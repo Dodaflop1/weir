@@ -1,0 +1,3 @@
+# The rolls of v26_futures_legs.golden as the `actions` input's events: `input lane:`, then known_at, effective, split, cash and roll, as f64 bits.
+# Never regenerate it: a change to these bits is a change to what saved programs compute.
+0 -: 431989235161f000 43198926abb08000 3ff0000000000000 0000000000000000 3ff037cd92723ea5

@@ -70,9 +70,17 @@ use crate::stream::run_row;
 /// (design 0037, phase 2, `broker::ACCOUNT_RULES_VERSION`): bit 11 of the flag
 /// word, eighteen more params (the calendar table they name among them), one
 /// arg (the bar's time, a timestamp input), sixteen outputs, and `flatby`
-/// sections after the timetables (`parse_flatby`).
+/// sections after the timetables (`parse_flatby`). IR 26 adds futures chains
+/// (design 0038, phase 3, `CHAIN_VERSION`): a `chain` section after the
+/// flat-by tables (`chain::ChainSpec`) and bit 12 of the flag word, the
+/// roll block: nine params, three args (`_roll`, `_roll_old_open`,
+/// `_expire`) and four outputs.
 pub(crate) const MIN_VERSION: u32 = 1;
-pub(crate) const MAX_VERSION: u32 = 25;
+pub(crate) const MAX_VERSION: u32 = 26;
+
+/// The first version with futures chains (design 0038, phase 3): the `chain` section and the broker's roll block
+/// (bit 12 of its flag word, `broker::ROLL_VERSION`).
+pub(crate) const CHAIN_VERSION: u32 = 26;
 
 /// The first version whose saved files carry calendar fields (LUC-119): `derived`, `zone` and `sessions`
 /// declaration lines, and `label` lines naming the outputs.
@@ -562,6 +570,8 @@ pub(crate) struct Ir {
     pub events: Vec<EventDecl>,
     /// The main program's `ev` reads: read j is input column `n_inputs + j`.
     pub reads: Vec<EvRead>,
+    /// Design 0038, phase 3: the futures chain the program trades (IR 26's `chain` section), or None.
+    pub chain: Option<crate::chain::ChainSpec>,
 }
 
 impl Ir {
@@ -1588,8 +1598,13 @@ fn make_flagged_broker(args: &[usize], tokens: &[&str], version: u32, ln: usize,
         rest = more;
     }
     if flags & broker::FLAG_ACCOUNT != 0 {
-        let (mine, _) = rest.split_at(broker::ACCOUNT_PARAMS);
+        let (mine, more) = rest.split_at(broker::ACCOUNT_PARAMS);
         blocks.account = Some(broker::AccountRules::new(mine, params[4], tables, &extra.flats).map_err(|e| perr(ln, e))?);
+        rest = more;
+    }
+    if flags & broker::FLAG_ROLL != 0 {
+        let (mine, _) = rest.split_at(broker::ROLL_PARAMS);
+        blocks.roll = Some(broker::RollBlock::new(mine).map_err(|e| perr(ln, e))?);
     }
     let b = Broker::with_blocks(args, &params, scale, blocks).map_err(|e| perr(ln, e))?;
     b.check_version(version).map_err(|e| perr(ln, e))?;
@@ -2185,6 +2200,25 @@ fn parse_body(lines: &mut Lines, version: u32) -> Res<Ir> {
         flats.push(parse_flatby(fl + 1, l, lines, flats.len(), &tables)?);
         next = lines.next();
     }
+    // IR 26: the futures chain (design 0038, phase 3)
+    let mut chain = None;
+    if let Some((cl, l)) = next {
+        if l.split_whitespace().next() == Some("chain") {
+            if version < CHAIN_VERSION {
+                return Err(perr(cl + 1, format!("`chain` needs IR {CHAIN_VERSION} or later (this file is IR {version})")));
+            }
+            let (mut spec, n) = crate::chain::ChainSpec::header(l.split_whitespace().skip(1), &tables)
+                .map_err(|e| perr(cl + 1, format!("`chain`: {e}")))?;
+            let mut body = Vec::with_capacity(n.min(1 << 12));
+            for _ in 0..n {
+                let (ln, text) = lines.next().ok_or_else(|| perr(0, "IR ended inside a chain's contract table"))?;
+                body.push((ln + 1, text));
+            }
+            spec.contracts(body.into_iter()).map_err(|(ln, e)| perr(ln, format!("`contract`: {e}")))?;
+            chain = Some(spec);
+            next = lines.next();
+        }
+    }
     // IR 17: the event inputs, each with its event program (design 0023, §5.2)
     let mut events: Vec<EventDecl> = Vec::new();
     while let Some((el, l)) = next {
@@ -2261,8 +2295,11 @@ fn parse_body(lines: &mut Lines, version: u32) -> Res<Ir> {
         last_use[o] = usize::MAX;
     }
     let tf = tf_checks(&ops);
+    if chain.is_some() && lanes_line.is_some() {
+        return Err(perr(0, "a futures chain (design 0038) runs on one instrument: a panel program can't have one"));
+    }
     Ok(Ir { version, decls: None, fingerprint: 0, n_inputs, ops, outputs, last_use, lanes: lanes_line.is_some(), tf,
-            events, reads })
+            events, reads, chain })
 }
 
 /// What the timeframes of a program need checked before any kernel steps

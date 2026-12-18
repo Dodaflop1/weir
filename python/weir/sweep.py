@@ -126,16 +126,6 @@ def _events_refused(prog):
                         "run the settings one by one: `make(**setting).backtest(data, name=table)`"])])
 
 
-def _futures_refused(prog):
-    """W0501: a sweep of a futures program (design 0038) isn't supported yet: its chain stage runs in the
-    program's own ``backtest(chain)``."""
-    from .diagnostics import Diagnostic, WeirError
-    return WeirError([Diagnostic(
-        "W0501", f"`weir.sweep` doesn't take futures programs yet: `{prog.name}` trades a futures chain", None,
-        "futures=", ["design 0038's phase 1 runs a futures chain in a program's own `backtest(chain)`",
-                     "run the settings one by one: `make(**setting).backtest(chain)`"])])
-
-
 def _kind(prog) -> str:
     return "portfolio" if isinstance(prog, Portfolio) else "strategy" if isinstance(prog, Strategy) else "signal"
 
@@ -186,7 +176,9 @@ def _input_key(prog) -> tuple:
 def _layout(ctx, prog, extra: dict, digest: bytes) -> Layout:
     """The layout for this program's inputs and this setting's columns, laid
     out once per process and shared by every setting with the same ones."""
-    key = (ctx.token, _input_key(prog), digest)
+    fut = getattr(prog, "futures", None)  # design 0038, phase 3: the chain stage's rows depend on the chain's rule
+    key = (ctx.token, _input_key(prog), digest,
+           None if fut is None else (fut.spec.root, fut.roll.key(), fut.bar_us, repr(fut.calendar)))
     with _LAYOUT_LOCK:
         layout = _LAYOUTS.get(key)
         if layout is not None:
@@ -195,7 +187,11 @@ def _layout(ctx, prog, extra: dict, digest: bytes) -> Layout:
         if layout.kind is not None:  # W0901 / W0902 read the program too: each program checks, as alone
             prog._panel_warnings(layout.g)
         return layout
-    layout = prog._prepare(ctx.data, {**ctx.cols, **extra})
+    if fut is not None:
+        from .futures import sweep_layout
+        layout = sweep_layout(prog, ctx.data, {**ctx.cols, **extra}, ctx.engine)
+    else:
+        layout = prog._prepare(ctx.data, {**ctx.cols, **extra})
     with _LAYOUT_LOCK:
         _LAYOUTS[key] = layout
         while len(_LAYOUTS) > _LAYOUT_CAP:
@@ -888,10 +884,10 @@ def sweep(make, data=None, *, grid=None, settings=None, reference=None, score=No
             except Exception as e:  # noqa: BLE001
                 failed(i, e)
                 continue
-            if built[0].event_inputs:  # the sweep's own limits, not this setting's: raised, never recorded
+            own = [n for n, d in built[0].event_inputs  # a futures chain's rolls are its own (design 0038, phase 3)
+                   if not (getattr(built[0], "futures", None) is not None and getattr(d, "actions", False))]
+            if own:  # the sweep's own limits, not this setting's: raised, never recorded
                 raise _events_refused(built[0])
-            if getattr(built[0], "futures", None) is not None:
-                raise _futures_refused(built[0])
             try:
                 k = _kind(built[0])
                 if kind is not None and k != kind:

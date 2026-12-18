@@ -398,6 +398,27 @@ impl Broker {
         self.pend_exit = false;
     }
 
+    /// Design 0038 (§9.2, D10): after a roll's two legs, equity at the new open against the thresholds; a breach
+    /// flattens the new leg at the same open (`engine_py.Broker._roll_check`).
+    pub(super) fn roll_check(&mut self, o: f64, overflow: &mut Overflow, row: usize) {
+        if !self.armed() {
+            return;
+        }
+        let equity = self.equity_at(o);
+        self.ev.low = py_min(self.ev.low, equity);
+        if self.rules().map_or(false, |r| r.trail == 2.0) {
+            self.ev.peak = py_max(self.ev.peak, equity);
+        }
+        let rule = self.reached(equity, true);
+        if rule != 0.0 {
+            self.breach(rule);
+            if self.close(o, ACCOUNT_EXIT, NAN, false, overflow, row) {
+                self.ev.fill = o;
+                self.post_fill(o);
+            }
+        }
+    }
+
     /// §3.2 step 2: after an exit fill, the equity (marked at the fill's price before costs) is checked against the
     /// thresholds; a breach is recorded (the account is flat after an exit).
     pub(super) fn post_fill(&mut self, raw: f64) {

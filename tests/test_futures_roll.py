@@ -53,6 +53,12 @@ CHI_TZ = "America/Chicago"
 ZH = ("NQZ26", "NQH27")
 
 
+def python_reference(fn):
+    """Design 0038, phase 3: a planted bug patches the Python reference engine, which futures programs no longer
+    run on by default (the Rust engine does, bit for bit): run the test on it."""
+    return mock.patch("weir.compiler._engine", lambda engine=None, ir=None: None)(fn)
+
+
 def caught(fn, *a, **k):
     with warnings.catch_warnings(record=True) as w:
         warnings.simplefilter("always", WeirWarning)
@@ -125,6 +131,7 @@ class Compatibility(unittest.TestCase):
     NEW = {"p1_explain_W0242", "p1_explain_W0967"}
     NEW.add("p1_explain_W0977")  # design 0030's phase 2, merged since: a score's interval assumes independence
     NEW |= {"p1_explain_W0923", "p1_explain_W0924"}  # design 0026's fragility report (phase 1)
+    NEW.add("p1_explain_W0243")  # design 0038's phase 3: a chain that disagrees with the program's contract table
     # this phase's wording: W0217 no longer concerns futures strategies, W0964 names a position held across a roll
     # with no factor, W0969 the expiry it can end in
     CHANGED = {"p1_explain_W0217", "p1_explain_W0964", "p1_explain_W0969"}
@@ -172,6 +179,7 @@ class HandCases(unittest.TestCase):
         tr = res.open_trade
         self.assertEqual((tr["rolls"], tr["entry_contract"]), (1, "NQZ26"))
 
+    @python_reference
     def test_the_hand_cases_planted_bug_is_caught(self):
         """``avg`` set to the new leg's fill: the next close's from_entry stop is 21,210 · 0.98 = 20,785.75 (on the
         grid), about 1,000 points tighter."""
@@ -395,6 +403,7 @@ class ReviewFixes(unittest.TestCase):
         self.assertEqual(pos[FILL], 2.0)
         self.assertTrue(np.all(pos == np.trunc(pos)))
 
+    @python_reference
     def test_per_contract_margin_holds_its_dollars_across_a_roll(self):
         """Option A (owner, LUC-145): each rate is read at the held contract's own close, and divided by r at the
         roll's fill. Margin.per_contract(12,000, 10,000), long 1 NQ from 20,000 on $20,000.
@@ -476,6 +485,7 @@ class Expiry(unittest.TestCase):
         self.assertEqual(sum(m.startswith("W0967: `hold`: 1 position closed at expiry") for m in w), 1)
         self.assertIn("W0967", weir.diagnostics.EXPLANATIONS)
 
+    @python_reference
     def test_no_position_held_past_the_deadline_planted(self):
         """Planted bug: the expiry ignored, the position is held into the deadline."""
         with mock.patch.object(engine_py.Broker, "_expire_open", lambda self, o, out: None):
@@ -729,17 +739,15 @@ class Refusals(unittest.TestCase):
             make(margin=Margin.per_contract(initial=1000, maintenance=900))
         with self.assertRaisesRegex(ValueError, "roll_fill"):
             make(futures=nq(), roll_fill="calendar")
+        # design 0038, phase 3 lifts the rest: IR text, saving, the Rust engine and snapshots
         s = make(futures=nq())
-        with self.assertRaisesRegex(ValueError, "phase 3"):
-            s.ir.to_text()
-        with self.assertRaises(WeirError):
-            s.saved_ir()
+        self.assertTrue(s.ir.to_text().startswith("weir-ir 26\n"))
+        self.assertTrue(s.saved_ir().startswith("weir-ir 26\n"))
         ch = hand_chain(hand_case_rows())
-        with self.assertRaisesRegex(RuntimeError, "Rust"):
-            s.backtest(ch, engine="rust")
+        np.testing.assert_array_equal(quiet(s.backtest, ch, engine="rust").bars.to_numpy(),
+                                      quiet(s.backtest, ch, engine="python").bars.to_numpy())
         lv = s.live(contracts=table())
-        with self.assertRaisesRegex(NotImplementedError, "phase 3"):
-            lv.state_bytes()
+        self.assertIsInstance(lv.state_bytes(), bytes)
 
     def test_live_checks_before_any_change(self):
         lv = long_from_entry().live(contracts=table())
@@ -753,7 +761,13 @@ class Refusals(unittest.TestCase):
 
 # =====================================================================================================================
 class PlantedBugs(unittest.TestCase):
-    """Each bug is patched in, the check that should catch it fails, and the patch is reverted."""
+    """Each bug is patched in, the check that should catch it fails, and the patch is reverted. The bugs are the
+    Python reference engine's (``python_reference``); Rust == Python is checked in ``test_futures_rust.py``."""
+
+    def setUp(self):
+        patch = mock.patch("weir.compiler._engine", lambda engine=None, ir=None: None)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def hand(self, **kw):
         """§4.2's hand case with the stop frozen at the fill (19,600), so only the roll moves it."""
@@ -866,11 +880,11 @@ class PlantedBugs(unittest.TestCase):
             assert rep.bars["roll_old_price"].iloc[FILL] == 21000.0
         orig = wf.replay
 
-        def bad(program, frame, cols):   # the old leg's price from the program's own `open`, not the log's column
+        def bad(program, frame, cols, eng=None):   # the old leg's price from the program's own `open`, not the log's
             f = frame.copy()
             m = f["_roll_old_open"].notna()
             f.loc[m, "_roll_old_open"] = f.loc[m, "open"]
-            return orig(program, f, cols)
+            return orig(program, f, cols, eng)
         self.caught(wf, "replay", bad, check)
 
 

@@ -146,7 +146,7 @@ fn b(v: bool) -> f64 {
 /// ±0.5, and both are whole or half numbers below 2^53). The sign of a zero
 /// result is `x`'s, as `rint` gives it.
 #[inline(always)]
-fn rint(x: f64) -> f64 {
+pub(crate) fn rint(x: f64) -> f64 {
     let r = x.round();
     let y = if (r - x).abs() == 0.5 && r % 2.0 != 0.0 { 2.0 * x - r } else { r };
     y.copysign(x)

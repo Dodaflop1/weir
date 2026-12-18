@@ -199,6 +199,7 @@ class Compatibility(unittest.TestCase):
         new = {f"p1_explain_W0{c}" for c in (240, 241, 242, 964, 965, 966, 967, 968, 969)}
         new.add("p1_explain_W0977")  # design 0030's phase 2: a score's interval assumes independent periods
         new |= {"p1_explain_W0923", "p1_explain_W0924"}  # design 0026's fragility report (phase 1)
+        new.add("p1_explain_W0243")  # design 0038's phase 3: a chain that disagrees with the program's table
         self.assertEqual(sorted(set(now) - set(before)), sorted(new))
         self.assertEqual(sorted(set(before) - set(now)), [])
         for name in before:
@@ -1163,26 +1164,29 @@ class Running(unittest.TestCase):
         self.sig = signal(futures=nq())(_close)
 
     def test_engines_saving_and_live(self):
-        with self.assertRaisesRegex(RuntimeError, "doesn't run futures chains yet"):
-            self.sig.backtest(self.chain, engine="rust")
-        with self.assertRaises(WeirError) as cm:
-            self.sig.saved_ir()
-        self.assertEqual(cm.exception.codes, ["W0501"])
+        """Since phase 3 both engines run a futures program, it saves as IR 26, and it runs live on its own table:
+        the spec's listing clipped to its calendar's range (the test calendar covers 2024 to 2029)."""
+        a = quiet(self.sig.backtest, self.chain, engine="rust")
+        np.testing.assert_array_equal(a, quiet(self.sig.backtest, self.chain, engine="python"))
+        self.assertTrue(self.sig.saved_ir().startswith("weir-ir 26\n"))
         self.assertIsInstance(self.sig.live(contracts=self.tb), wf.LiveChain)   # live since phase 2 (test_futures_roll)
-        with self.assertRaisesRegex(ValueError, "pass `live\\(contracts=table\\)`"):
-            self.sig.live()   # the test calendar covers 2024 to 2029 only
-        out = quiet(self.sig.backtest, self.chain)
-        self.assertEqual(len(out), len(self.chain))
+        live = self.sig.live()
+        self.assertEqual(live._names[0], "NQH24")
+        self.assertEqual(len(a), len(self.chain))
 
-    def test_a_sweep_refuses_a_futures_program(self):
+    def test_a_sweep_takes_a_futures_program(self):
+        """Phase 1 refused it (W0501); since phase 3 a sweep runs a futures program on a chain, each setting as its
+        own ``backtest(chain)`` would."""
         def make(n):
-            @signal(futures=nq())
-            def s(t: Time, close: Price) -> Ratio:
-                return adjusted(close) / lag(adjusted(close), n)
+            @strategy(futures=nq(), size=contracts(1), capital=100_000)
+            def s(t: Time, open: Price, high: Price, low: Price, close: Price) -> Orders:
+                a = adjusted(close)
+                return Orders(entry=where(a > lag(a, n), 1.0, -1.0), when_in_position="reverse")
             return s
-        with self.assertRaises(WeirError) as cm:
-            weir.sweep(make, self.chain, grid={"n": [1, 2]}, workers=1)
-        self.assertEqual(cm.exception.codes, ["W0501"])
+        res = quiet(weir.sweep, make, self.chain, grid={"n": [1, 2]}, workers=1)
+        for n, row in zip([1, 2], res.table.itertuples()):
+            alone = quiet(make(n).backtest, self.chain).stats()
+            self.assertEqual(row.sharpe, alone["sharpe"])
 
     def test_wrong_data(self):
         with self.assertRaisesRegex(TypeError, "pass a `weir.futures.Chain`"):

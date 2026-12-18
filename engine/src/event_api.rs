@@ -239,8 +239,15 @@ fn push_error(input: usize, e: PushError) -> TickError {
 
 /// An action's fields are valid (design 0020, `weir.actions.validate` and Python's time fields): `effective` whole
 /// microseconds of at most 2^53 in magnitude, `split` and `roll` finite and positive, `cash` finite and at least 0.
-fn check_action(input: usize, row: Option<usize>, fields: &mut dyn Iterator<Item = f64>) -> Result<(), TickError> {
+///
+/// A program that trades a futures chain (design 0038) takes its actions from the chain stage only, whose roll may
+/// have no factor (NaN, §3.4): `chain` allows that one value.
+fn check_action(input: usize, row: Option<usize>, fields: &mut dyn Iterator<Item = f64>, chain: bool)
+                -> Result<(), TickError> {
     for (field, v) in fields.take(4).enumerate() {
+        if chain && field == 3 && v.is_nan() {
+            continue;
+        }
         let ok = v.is_finite() && match field {
             0 => v == v.floor() && v.abs() <= LIMIT,
             2 => v >= 0.0,
@@ -440,7 +447,7 @@ fn input_of(program: &Program, input: usize) -> Result<&EventDecl, TickError> {
 fn push_to(src: &mut Source, next_seq: &mut u64, input: usize, known_at: f64, values: &[f64], revisions: bool)
            -> Result<EventPush, TickError> {
     if src.adjust().is_some() && values.len() >= 4 {
-        check_action(input, None, &mut values.iter().copied())?; // design 0020: an action's fields
+        check_action(input, None, &mut values.iter().copied(), false)?; // design 0020: an action's fields
     }
     src.check(known_at, values, revisions).map_err(|e| push_error(input, e))?;
     let seq = *next_seq;
@@ -557,6 +564,35 @@ impl Stream {
         if let Some(ev) = &mut self.events {
             for src in &mut ev.sources {
                 src.reserve_windows(n);
+            }
+        }
+    }
+
+    /// Design 0038, phase 3: the chain stage's roll as a design 0020 action, queued on time at its decision's end
+    /// (due on its fill row), not as a late event. Returns the input's last `known_at` before it, for `unpush_roll`.
+    pub(crate) fn push_roll(&mut self, input: usize, known_at: f64, values: &[f64]) -> Result<f64, TickError> {
+        let ev = match &mut self.events {
+            Some(ev) => ev,
+            None => return Err(TickError::NoEventInput { input, inputs: 0 }),
+        };
+        let StreamEvents { sources, next_seq, .. } = &mut **ev;
+        let (Some(src), Some(seq)) = (sources.get_mut(input), next_seq.get_mut(input)) else {
+            return Err(TickError::NoEventInput { input, inputs: 0 });
+        };
+        check_action(input, None, &mut values.iter().copied(), true)?;
+        src.check(known_at, values, false).map_err(|e| push_error(input, e))?;
+        let prev = src.push_on_time(*seq, known_at, values);
+        *seq += 1;
+        Ok(prev)
+    }
+
+    /// Undo `push_roll` (a row refused after it): the queue's last event, and the input's last `known_at`.
+    pub(crate) fn unpush_roll(&mut self, input: usize, prev: f64) {
+        if let Some(ev) = &mut self.events {
+            let StreamEvents { sources, next_seq, .. } = &mut **ev;
+            if let (Some(src), Some(seq)) = (sources.get_mut(input), next_seq.get_mut(input)) {
+                src.unpush(prev);
+                *seq = seq.saturating_sub(1);
             }
         }
     }
@@ -1222,7 +1258,7 @@ fn lane_tables(ir: &Ir, k: usize, cols: &EventColumns, lanes: usize, panel: bool
     let adjusts = d.needs[0].as_ref().map_or(false, |n| n.adjust);
     if adjusts {
         for row in 0..n {
-            check_action(k, Some(row), &mut cols.fields.iter().map(|f| f[row]))?;
+            check_action(k, Some(row), &mut cols.fields.iter().map(|f| f[row]), ir.chain.is_some())?;
         }
     }
     let e: Vec<f64> = cols.known_at.iter().map(|&x| x + d.delay).collect();

@@ -1,6 +1,6 @@
 # Design: futures as a chain of contracts, with causal rolls (LUC-100)
 
-Status: **Approved** by the owner (11 December 2026), with every recommended answer (D1–D11) accepted. No per-contract data is to be bought for now (D9). **Phase 1 built** (the chain, the roll rules and the signals in the Python engine, §13) and **phase 2 built** (trading the roll in the Python broker, live futures programs, §14); phases 3 to 6 are not. It extends design [0020](0020-adjusted-prices.md) (adjusted prices: approved, not built), whose types, `roll` actions and W0214/W0215 rules it reuses, and it fills the item 0020 §10 left out of scope: "rolling a futures position (trading the roll)". It also builds on [0022](0022-margin.md) (margin), [0018](0018-timeframes.md) (the `"CMES"` calendar), [0002](0002-fixed-point-prices.md) (ticks) and [0014](0014-order-layer.md) (the order layer), and it meets two designs written at the same time: 0036 (order layer v2) and 0037 (prop-firm account rules), checked against both in §9. Numbers follow the coordinator's allocation: compile errors **W0240–W0243**, runtime warnings **W0964–W0969**; the exit-reason codes are **`roll` = 10** and **`expiry` = 11**; the IR version and the broker flag-word bit are **the next free ones at build**.
+Status: **Approved** by the owner (11 December 2026), with every recommended answer (D1–D11) accepted. No per-contract data is to be bought for now (D9). **Phase 1 built** (the chain, the roll rules and the signals in the Python engine, §13), **phase 2 built** (trading the roll in the Python broker, live futures programs, §14) and **phase 3 built** (the IR, the Rust engine, snapshots and `Stream::update_chain`, §15); phases 4 to 6 are not. It extends design [0020](0020-adjusted-prices.md) (adjusted prices: approved, not built), whose types, `roll` actions and W0214/W0215 rules it reuses, and it fills the item 0020 §10 left out of scope: "rolling a futures position (trading the roll)". It also builds on [0022](0022-margin.md) (margin), [0018](0018-timeframes.md) (the `"CMES"` calendar), [0002](0002-fixed-point-prices.md) (ticks) and [0014](0014-order-layer.md) (the order layer), and it meets two designs written at the same time: 0036 (order layer v2) and 0037 (prop-firm account rules), checked against both in §9. Numbers follow the coordinator's allocation: compile errors **W0240–W0243**, runtime warnings **W0964–W0969**; the exit-reason codes are **`roll` = 10** and **`expiry` = 11**; the IR version and the broker flag-word bit are **the next free ones at build**.
 
 ## Plain-language summary
 
@@ -486,3 +486,92 @@ The bullets below give each part as built, with what the build found.
     - the expiry ignored (a position held past the deadline);
     - the stage's columns taken from the program instead of the log on replay;
     - and §4.2's `avg` set to the fill.
+
+## 15. Phase 3 as built
+
+Phase 3 builds §10's item 3: futures programs in the IR and on the Rust engine, the chain stage in Rust (`engine/src/chain.rs`), the broker's roll block in Rust, snapshots on both engines, `Stream::update_chain` and the C ABI, account rules on futures in Rust, and sweeps. Their results equal the Python engine's bit for bit. `weir.research` and `case-studies/bull-flag/` aren't edited. Phases 4 and 5 aren't started.
+
+**Approved by the owner (18 December 2026).** The design left eight phase-3 decisions open. The owner approved all eight as recommended:
+
+1. IR 26 adds a `chain` section. It holds:
+   - the rule and the bar;
+   - the calendar's session table;
+   - each contract's name, last trade and first notice;
+   - each contract's backstop cutoff and roll instant, worked out by Python so that Rust does no time-zone arithmetic.
+
+   Bit 12 enters IR 26 as phase 2 built it.
+2. `backtest(chain)` runs on the chain's own table. `save()`, the fingerprint, sweeps' keys and live use the program's table: the spec's listing, or the table given with `contracts=`. A chain that disagrees with the table a program runs on is W0243.
+3. Rust runs its own chain stage. `engine=None` runs futures programs on Rust when it is built.
+4. The Rust live API is `Stream::update_chain`, `Stream::open_interest` (with an explicit `known_at`) and `Stream::reserve_chain` (4 bars a row and 64 waiting values by default), plus the roll and row accessors. The C ABI mirrors it.
+5. Snapshots carry the stage's state, are the same bytes on both engines, and restore on either. `live.log` and `live.chain` start empty after a restore.
+6. `weir.sweep` takes a chain. `fragility()` still refuses futures strategies, with a reason that no longer names a phase.
+7. Account rules on futures run in Rust, mirroring phase 2.
+8. Panels, portfolios and live panels stay refused.
+
+The bullets below give each part as built, with what the build found.
+
+- **Compatibility first.** `tests/futures_rust_compat.py` was written and run on main (`cbcdbf9`) before any change, with `exchange_calendars` installed and with it hidden, and the two sets merged into `tests/fixtures/futures_rust_compat.json` (2,734 digests). It holds every digest of phase 2's fixture (programs without `futures=` on both engines, futures signals) and futures **strategies** on the Python engine (`fs_*`): each rule and carry, with legs, a spread with `roll_costs`, `roll_costs` alone, margin per contract, whole contracts from `percent_of_equity`, a daily loss, a flat-by, an expiry and daily bars. All of them are unchanged now that futures programs run on the Rust engine by default. The only new entry is W0243's explanation, which is added to every compat test's allowed list.
+- **The IR.**
+  - `IR.to_text(table=None)` and `saved_ir(contracts=None)` write a futures program as IR 26, whatever else it has. The `chain` section comes after the flat-by tables and before the event inputs:
+    - the header line: `chain <kind> <bar µs> <calendar id> <confirm> <exit_before> <published µs> <tick p> <tick q> <n>`;
+    - one `contract <k> <name> <last_trade> <first_notice> <cutoff> <roll instant>` line per contract.
+  - A cutoff or roll instant the calendar can't place is `nan`. The stage refuses a row only if it needs that value, as the Python stage raises.
+  - `exit_before` and `published` are written though the engine doesn't read them, so the fingerprint covers what Python worked out from them.
+  - The roll block's nine params, three args and four outputs are phase 2's.
+  - Below IR 26, bit 12 is refused with 0022's version message. Bits 13 to 52 are reserved.
+- **The program's table (found in the build).** The spec's listing from 2000 to 2035 can't be built on a calendar with a shorter range, such as the tests' hand-built CME calendar for 2024 to 2029. So the program's table is the listing clipped to its calendar's range (`weir.futures.program_table`), with any contract whose expiry the calendar can't place left out. Phase 2 refused `live()` without `contracts=` on such a calendar; it now runs on the clipped table.
+- **The chain stage in Rust.** `ChainStage` is mirrored method for method:
+  - the same comparisons and the same single division for the factor;
+  - the backstop, the three rules, the volume rule's sessions read from the calendar's `"1D"` table, and the expiry clock;
+  - daily bars ending at their session's close;
+  - the same refusals (spacing, a daily bar between sessions, a roll known after its fill, a gap in a backtest's chain).
+
+  A backtest whose chain the Rust stage refuses runs the Python stage to raise the error, so the message names the contract and the row as it always has. Open interest from a per-row column gets its publication time from Python, which passes it to the stage with its `known_at`.
+- **Running on Rust.**
+  - `backtest(chain)` runs `Program::run_chain`, the Rust stage, then the program on its rows through the existing column path, with its rolls as design 0020 actions.
+  - A roll with no factor carries a NaN ratio. The Rust engine now accepts that one value, and only in a program with a chain.
+  - The program's raw price inputs are on the spec's tick grid. `backtest_chain` and `update_chain` give them as tick counts, as Python's live object does (found in the build: the first live run on Rust fed prices to tick inputs).
+  - `backtest(live.log)` on Rust takes the logged stage columns as given.
+  - The phase-2 tests that plant bugs in the Python broker or stage now run on the Python reference engine (`python_reference`). Rust == Python is checked separately.
+- **Live.**
+  - On Rust, `LiveChain` feeds each row's contract bars to `Stream::update_chain`. The program's outputs then go through the same Python live object as on the Python engine, so steps, intents, legs and the log are built by the same code.
+  - The live object keeps checking the contract, the last trade and the grid in Python before anything changes. On Rust, the stage checks spacing and order itself.
+  - A refused row changes nothing, on either engine: the Python stage is restored from a copy, as Rust's is, and each contract's last bar and the bars for `live.chain` are kept only once the row is accepted. Found in review: a refused row left them behind, so the next valid row was refused on Python but not on Rust.
+  - A row's own open interest is queued before the stage, as a backtest's is: a bar whose end passes its publication (12-hour bars from 15:00 with `published="00:00"`) reads it. On a refusal it's taken back: Python removes it from its queue, and Rust's `Stream::retract_open_interest(n)` takes back the values pushed since the last row accepted. Found in review: queuing it after the row, the first fix, made live differ from a backtest on such bars.
+  - A row must come after the last row accepted, whether or not it reached the program. Found in review: a row with only a far contract's bar didn't count, so the next row could go back in time.
+  - The Rust stream's open-interest queue grows as Python's does: `LiveChain` reserves more before a push would pass it, and `warmup` reserves the chain's whole table first. Found in review: 2,452 values were refused on Rust. Both engines hold at most 2^20 values waiting, as a snapshot may, and refuse the same push past it.
+  - A strategy's splits memo is written to the real stream. Found in the build: the first Rust snapshot lacked it.
+- **Snapshots.**
+  - After the splits memo, a futures stream writes tag 49, then:
+    - the stage's state (held contract, row, last row's start, the rule's flags and counts, the session accumulating, the pending and last rolls, each contract's open interest);
+    - each contract's last bar;
+    - the open interest not yet known;
+    - the last row accepted, whether or not it reached the program;
+    - a strategy's position after the last row that reached the program (its first output), which labels the next fill bar's roll legs and a reversal's exit;
+    - the last row's stage columns.
+  - Python's `ChainStage.save` and `LiveChain.save_chain` write the same bytes, which tests check at random rows on random chains. A restore followed by a snapshot gives back the same bytes on both engines, and a live object restored on every bar, alternating engines, gives every step of an uninterrupted run bit for bit. Found in review: the position and Python's stage columns weren't kept, so the roll legs had quantity 0 after a restore between a decision and its fill.
+  - `weir.load_state(program, state, contracts=table)` restores a snapshot from either engine on either engine. A snapshot taken between a roll's decision and its fill restores with the roll pending.
+  - The broker's roll fields (the open trade's roll cash and count, the last close, the expiry flag) follow its account state in both engines.
+  - Another contract table makes another program, so its snapshots are refused (`WrongProgramError`).
+  - Both engines refuse a whole-number field the writer can't have written, such as `-0.0`. Found by the Rust snapshot fuzz test: such a field restored and saved again gave other bytes. In the same way, each contract's last bar, the last row, the position and the stage columns are written with one NaN and any other NaN is refused, and a session accumulator's close must be a session's close of the calendar (review).
+- **Sweeps.** The W0501 refusal is gone. A sweep lays out a futures program's inputs from the chain stage's rows, once per chain and rule (`weir.futures.sweep_layout`). Each setting gives the statistics its own `backtest(chain)` gives. A futures program's adjusting `actions` input is the chain's, not an event input a sweep must refuse. `fragility()` still refuses futures strategies, saying why: its data stresses aren't defined on a chain's contract bars.
+- **W0243.** `LiveChain.warmup(chain)` checks every contract of the chain against the live object's table: in it, with the same last trade and first notice. It refuses a mismatch with W0243 and its own reference page.
+- **The C ABI.** It adds:
+  - `weir_program_contracts`, `weir_program_contract_name` and `weir_program_contract_dates`;
+  - `weir_chain_run` and `weir_chain_backtest`;
+  - `weir_stream_update_chain`, `weir_stream_open_interest`, `weir_stream_reserve_chain` and `weir_stream_chain_state`;
+  - `WEIR_ROLL_FIELDS`, and the tick-error kinds 26 (a chain refusal, its reason in `got_count`) and 27 (an input a chain doesn't give).
+
+  `smoke.c` runs a golden chain through all of them.
+- **Not built in phase 3:** futures in panels, portfolios and live panels (§11). 0036's pyramiding and partial exits on a roll, and contract limits in mini-equivalents (phase 4). Validation on real data (phase 5). Difference adjustment (phase 6). Chains in the Rust fuzz target's random programs (`engine/fuzz`): the robustness tests corrupt and truncate the IR 26 golden files like every other, and Rust == Python runs on random chains from Python.
+- **Tests** (`tests/test_futures_rust.py`, plus updates to phase 1's and phase 2's tests where phase 3 changes what they pinned):
+  - **Compatibility.** The fixture, on the default engine.
+  - **The IR.** IR 26, the `chain` section's numbers against the Python stage (Z26's roll instant is 10 December 2026, 08:30 Chicago), bit 12, the table in the fingerprint, and programs without futures keeping their versions.
+  - **Rust == Python** on random chains and strategies (costs, spread, margin per contract, account rules), for each rule with signals, for a roll with no factor, an expiry and daily bars: outputs, trades, legs, the stage's frame, schedule, actions, counts and warnings.
+  - **batch == live == `backtest(live.log)`** on both engines, with snapshots at random rows and between a roll's decision and its fill, each restored on the other engine. The bytes are equal across engines.
+  - **Sweeps**, fragility's refusal, W0243, and the golden files.
+  - **Rust** (`cargo test`):
+    - the goldens `v26_futures_legs` and `v26_futures_spread` (`.golden` with `.events`, and `.chain-golden`: the bars, the stage's columns and the outputs, through `run_chain`, `backtest_chain` and `update_chain` with a snapshot every seventh row);
+    - `chain_rows_do_not_allocate` (the tick path, rejected rows included);
+    - the flag word's unit tests. `v26_future` became `v27_future`.
+

@@ -93,6 +93,18 @@ extern "C" {
                                             push); expected = the field (0 effective, 1 split, 2 cash, 3 roll),
                                             got = the value */
 #define WEIR_TICK_ACTION_CAPACITY 25     /* reserve_actions (or a backtest) given 0 actions: got_count = 0 */
+/* Design 0038's futures chains. */
+#define WEIR_TICK_CHAIN 26               /* the chain stage refused a row: row = the chain bar (a backtest's, or -1
+                                            live), got = the row's start (µs), got_count = why (1 not a contract,
+                                            2 at or after its last trade, 3 off the tick grid, 4 closer than the
+                                            bar, 5 two daily bars in a session, 6 between sessions, 7 not after the
+                                            last row, 8 too many bars, 9 a contract twice, 10 known after its fill,
+                                            11 no contract to hold, 12 no backstop cutoff, 13 no roll date, 14 no
+                                            session, 15 a gap in the chain, 16 open interest full, 17 no chain,
+                                            18 more taken back than pushed), expected = the contract (or the most
+                                            bars, the capacity, the values pushed), last = the
+                                            last trade, the price, the previous row or the instant concerned */
+#define WEIR_TICK_CHAIN_INPUT 27         /* an input a futures chain doesn't give: input */
 #define WEIR_TICK_OTHER 0xFFFFFFFFu      /* a kind added after this header */
 
 /* WeirSnapshotError.kind: why a snapshot was refused (Rust's SnapshotError). */
@@ -202,7 +214,7 @@ const char *weir_last_error(void);
 /* ---------------------------------------------------------------- programs */
 
 /* Load a program from IR text: the contents of a file saved by Python's
- * signal.save() (IR 7 to 25; IR 17 for event inputs, design 0023), or
+ * signal.save() (IR 7 to 26; IR 17 for event inputs, design 0023), or
  * signal.ir.to_text() (IR 1 to 6). A
  * strategy's broker has 15 outputs per bar, or 18 when it can exit twice in
  * one bar (IR 10, design 0016: a reversal at the open, then a market-on-close
@@ -244,6 +256,10 @@ const char *weir_last_error(void);
  * flatten); a reversing broker with account rules has two exit slots; the
  * bar's time is an input like any other, and a row outside the calendar
  * table the rules read is refused (WEIR_TICK_CALENDAR_RANGE).
+ * A futures program (IR 26, design 0038 phase 3) runs on its chain with
+ * weir_chain_backtest or, live, weir_stream_update_chain; a strategy's broker
+ * then appends roll_old_price, roll_new_price, roll_cost and zero_size, and
+ * exit reason 11 is `expiry`.
  * Count a program's outputs with
  * weir_program_outputs; nothing else differs. `ir` is a
  * NUL-terminated UTF-8 string. Returns a new program, which the caller frees
@@ -568,6 +584,52 @@ int weir_panel_stream_set_split_memo(WeirPanelStream *s, const uint8_t *memo, si
 size_t weir_panel_stream_events_taken(const WeirPanelStream *s, size_t input, int64_t lane, WeirTakenEvent *evs,
                                       size_t cap, double *values, size_t values_cap);
 double weir_panel_stream_event_end(const WeirPanelStream *s);
+
+/* Futures chains (design 0038 phase 3, IR 26). A futures program's contract table: its count (0 without a
+ * chain), contract k's name (as weir_program_input_name) and its last trade and first notice (NaN for none), µs. */
+size_t weir_program_contracts(const WeirProgram *p);
+size_t weir_program_contract_name(const WeirProgram *p, size_t k, char *buf, size_t len);
+int weir_program_contract_dates(const WeirProgram *p, size_t k, double *out);
+
+/* A roll in weir_chain_run's and weir_stream_chain_state's arrays: from, to (contract indices), factor (NaN: no
+ * factor), decided row, decided (bar start, µs), known_at, forced (0/1), reason (0 the rule, 1 the backstop, 2 the
+ * backstop with no factor), carried (bars), filled row, filled (bar start, NaN while pending). */
+#define WEIR_ROLL_FIELDS 11
+
+/* The chain stage over `n` contract bars in long format, sorted by t (`ohlcv`: five columns, open, high, low,
+ * close, volume), and `n_oi` open-interest values: writes the stage's 13 columns (weir_signals::STAGE_COLUMNS: t,
+ * open, high, low, close, volume, chain_volume, _roll, _roll_old_open, _contract, _margin_close, _expire,
+ * _roll_known), column after column over `*rows` rows, into `columns` (room for 13 * n); the filled rolls, then the
+ * pending one if `*pending`, into `rolls` (room for WEIR_ROLL_FIELDS * (contracts + 1)); and `counts` (rolls forced,
+ * bars deferred, bars carried, and the first row of each, NaN for none). WEIR_OK, WEIR_REJECTED (`detail` may be
+ * NULL; weir_last_error says why) or WEIR_PANIC. */
+int weir_chain_run(const WeirProgram *p, const double *t, const size_t *contract, const double *const *ohlcv,
+                   size_t n, const double *oi_known_at, const size_t *oi_contract, const double *oi_value,
+                   size_t n_oi, double *columns, double *rolls, double *counts, size_t *rows, size_t *n_rolls,
+                   int *pending, WeirTickError *detail);
+/* The chain stage, then the program on its rows: `out` (room for outputs * n) gets output j at row i at
+ * out[j * rows + i]. */
+int weir_chain_backtest(const WeirProgram *p, const double *t, const size_t *contract, const double *const *ohlcv,
+                        size_t n, const double *oi_known_at, const size_t *oi_contract, const double *oi_value,
+                        size_t n_oi, double *out, size_t *rows, WeirTickError *detail);
+/* Live: one row of `n` contract bars (`contracts[i]` and its open, high, low, close, volume at bars[5 * i]); every
+ * output to `out` and *ran 1 if the row reached the program. Nothing changes on WEIR_REJECTED; allocates nothing. */
+int weir_stream_update_chain(WeirStream *s, double t, const size_t *contracts, const double *bars, size_t n,
+                             double *out, size_t n_out, int *ran);
+/* An open-interest value of contract `contract`, known at `known_at` µs. */
+int weir_stream_open_interest(WeirStream *s, size_t contract, double known_at, double value);
+/* Take back the last `n` open-interest values pushed since the last row accepted (a row's own values, pushed
+ * before weir_stream_update_chain, when it refuses the row). */
+int weir_stream_retract_open_interest(WeirStream *s, size_t n);
+/* Room for `bars` contract bars per row (4 until then, at most 64) and `open_interest` waiting values (64 until
+ * then, at most 2^20); above either, WEIR_REJECTED. */
+int weir_stream_reserve_chain(WeirStream *s, size_t bars, size_t open_interest);
+/* After the last row: the stage's 13 columns of the last row that reached the program, the pending roll, the last
+ * roll filled, and 8 counts: forced, deferred, carried, the contract held, the last row accepted (µs), a strategy's
+ * position after the last row that reached the program, the open-interest values waiting and the room for them.
+ * Returns a mask: 1 pending, 2 a roll filled, 4 on the last row; -1 without a chain. */
+int weir_stream_chain_state(const WeirStream *s, double *row, double *pending_roll, double *last_roll,
+                            double *counts);
 
 #ifdef __cplusplus
 }

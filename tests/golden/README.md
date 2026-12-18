@@ -372,6 +372,18 @@ them; each is also split by snapshots every seven rows. Their calendars cover
 2024 and 2025, where the robustness tests' rows run. `v25_future` became
 `v26_future`.
 
+`v26_futures_legs` and `v26_futures_spread` are futures programs (design
+0038, phase 3): IR 26, with a `chain` section (NQZ26 and NQH27 on a CME-like
+session calendar, Z26's default roll, its fill carried a bar) and the
+broker's roll block (flag bit 12), written by `tests/futures_golden_program.py`.
+Each has a `.golden` (the program's inputs, the chain stage's outputs, with
+the rolls in `.events`) and a `.chain-golden`: the contract bars (`bar t
+contract open high low close volume`), then each row that reaches the program
+(`row`, the stage's 13 columns `->` the outputs). `Program::run_chain`,
+`Program::backtest_chain` and `Stream::update_chain` (restored from a
+snapshot every seventh row) must reproduce every bit from the bars alone.
+`v26_future` became `v27_future`.
+
 `snapshots/rolling_phase1.weir-state` was written by the Python engine of
 design 0019's phase 1 (main before LUC-103, when only Python ran these ops)
 after 230 rows of `v14_rolling`'s data; `rolling_phase1.ticks` holds the rows

@@ -5646,6 +5646,11 @@ class Broker:
             w.bool(self.seen[j])
         if self.acct:  # design 0037: the evaluation's state, after design 0039's latches
             self._save_account(w)
+        if self.roll:  # design 0038, phase 3: the open trade's roll cash and count, the last close, the expiry flag
+            w.f64(self.roll_cash)
+            w.f64(self.rolls)
+            w.f64(self.last_c)
+            w.bool(self.expired)
 
     def _series_fields(self) -> list:
         return [j for j, k in enumerate(self.kinds) if k in (1.0, 2.0)]
@@ -5678,6 +5683,11 @@ class Broker:
             r.check(ok and 0.0 <= a < 2.0 ** 53 and a == math.floor(a), "a broker's cost latch out of range")
         if self.acct:
             self._load_account(r)
+        if self.roll:
+            self.roll_cash, self.rolls, self.last_c = r.f64(), r.f64(), r.f64()
+            self.expired = r.bool()
+            r.check(self.rolls >= 0.0 and self.rolls == math.floor(self.rolls) and self.rolls < 2.0 ** 53,
+                    "a broker's roll count out of range")
 
     _MARGIN_STATE = ("i_l", "i_s", "m_l", "m_s")  # the rates read at the last close
     _FINANCING_STATE = ("fin", "t_prev", "g_skip", "cum_funding", "cum_borrow", "cum_carry")
@@ -6487,6 +6497,7 @@ TAG_EVENTS = 45  # an event input's live state (design 0023, D11): not a node, i
 TAG_PERIODS = 46  # `evper`: the per-period ring of `first`, `latest` and `period_ago` (design 0023, §3.5)
 TAG_ADJUST = 47  # the adjust kernel's state, after its event cursor's (design 0020, §6.4)
 TAG_SPLITS = 48  # the splits memo of a program whose broker splits (design 0020, phase 3), after the event inputs
+TAG_CHAIN = 49  # a futures program's chain stage (design 0038, phase 3), after the splits memo
 
 
 def _save_splits_memo(memo, w) -> None:
@@ -7077,10 +7088,14 @@ class PyStream:
                 src.save(w)
         if self.ir.splits:  # design 0020, phase 3: the splits memo, last (Rust's `save_splits_memo`)
             _save_splits_memo(self.split_memo, w)
+        if getattr(self.ir, "futures", None) is not None:  # design 0038, phase 3: the chain stage, after it
+            if getattr(self, "chain", None) is None:
+                raise ValueError("a futures program's live state is its `LiveChain`'s: call its `state_bytes()`")
+            self.chain.save_chain(w)
         return w.seal()
 
     @classmethod
-    def restore(cls, program: PyProgram, data) -> "PyStream":
+    def restore(cls, program: PyProgram, data, chain=None) -> "PyStream":
         """A fresh stream of ``program`` loaded with ``data``; raises a
         ``weir.snapshot.SnapshotError`` (and builds nothing) if it is refused."""
         s = cls(program.ir, program)
@@ -7096,6 +7111,11 @@ class PyStream:
                 src.load(r)
         if program.ir.splits:
             s.split_memo = _load_splits_memo(r)
+        if getattr(program.ir, "futures", None) is not None:  # design 0038, phase 3
+            if chain is None:
+                raise ValueError("a futures program's live state restores through `weir.load_state(program, state)`")
+            chain.load_chain(r)
+            s.chain = chain
         r.finish()
         return s
 
