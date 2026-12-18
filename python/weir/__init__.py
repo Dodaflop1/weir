@@ -50,7 +50,7 @@ from .units import AdjustedPrice, AdjustedVolume, Bool, Category, Duration, Noti
 from . import ta  # noqa: E402  (a submodule: `from weir import ta`, then `ta.rsi(...)`)
 from . import actions  # noqa: E402  (design 0020: `weir.actions.events`, `unadjust`, `from_factor`)
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
 
 def engine() -> str:
