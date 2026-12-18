@@ -3116,7 +3116,9 @@ SPLIT_VERSION = 18  # the first IR with bit 1 (design 0020, §6.1 and §6.3)
 # bit 12: design 0038's roll block (phase 2, the Python engine only: phase 3 gives it an IR version and Rust). Its
 # params: whether `roll_costs` is given, then its adverse move (slippage + half spread: a price, whole ticks on a
 # grid), commission rate, per unit and per order, percent fractions summed and the off-grid constants a grid rounds
-# with them (design 0039), and `roll_fill` (0 legs, 1 spread). Its args: `_roll`, `_roll_old_open`, `_expire`.
+# with them (design 0039), `roll_fill` (0 legs, 1 spread), and whether the margin rates are per contract (1: they
+# are divided by the roll's factor at its fill, so they keep the stated dollars on the new contract). Its args:
+# `_roll`, `_roll_old_open`, `_expire`.
 FLAG_ROLL = 4096
 FLAG_KNOWN = (FLAG_CAPACITY | FLAG_SPLIT | FLAG_MARGIN | FLAG_FINANCING | FLAG_ENTRY_ORDERS | FLAG_PERCENT_COSTS
               | FLAG_MANAGEMENT | FLAG_COST_SERIES | FLAG_ACCOUNT | FLAG_ROLL)
@@ -3126,7 +3128,7 @@ FLAG_ORDER = (FLAG_CAPACITY, FLAG_SPLIT, FLAG_MARGIN, FLAG_FINANCING, FLAG_ENTRY
 CAPACITY_PARAMS = 21             # 15 + the tick pair + the flag word + 3
 # design 0022 (§5.1): each set bit's params, args and outputs follow in bit order
 BLOCK_PARAMS = {FLAG_CAPACITY: 3, FLAG_SPLIT: 0, FLAG_MARGIN: 6, FLAG_FINANCING: 5, FLAG_ENTRY_ORDERS: 2,
-                FLAG_PERCENT_COSTS: 4, FLAG_MANAGEMENT: 5, FLAG_COST_SERIES: 10, FLAG_ACCOUNT: 18, FLAG_ROLL: 8}
+                FLAG_PERCENT_COSTS: 4, FLAG_MANAGEMENT: 5, FLAG_COST_SERIES: 10, FLAG_ACCOUNT: 18, FLAG_ROLL: 9}
 BLOCK_ARGS = {FLAG_CAPACITY: 3, FLAG_SPLIT: 1, FLAG_MARGIN: 2, FLAG_FINANCING: 3, FLAG_ENTRY_ORDERS: 2,
               FLAG_PERCENT_COSTS: 0, FLAG_MANAGEMENT: 2, FLAG_ACCOUNT: 1, FLAG_ROLL: 3}
 CAPACITY_OUTPUT_NAMES = BROKER_OUTPUTS[18:22]
@@ -3784,12 +3786,15 @@ class Broker:
         self.expired = False     # an `_expire` bar closed the contract: no entry fills until the next one is held
         self.last_c = NAN        # the last stepped close (an expiry with no bar fills there, §3.3)
         self._fill_bar_roll = False
+        self.rc_per_contract = False
         if self.roll:
             at, self.r_arg = self.blocks[FLAG_ROLL]
-            given, adv, rate, unit, order, fsum, off, mode = (float(x) for x in params[at:at + 8])
-            if given not in (0.0, 1.0) or mode not in (0.0, 1.0) or (mode == 1.0 and given == 0.0):
-                raise ValueError(f"broker: invalid roll block {params[at:at + 8]} (roll_fill=\"spread\" needs "
-                                 "roll_costs, W0242)")
+            given, adv, rate, unit, order, fsum, off, mode, per_contract = (float(x) for x in params[at:at + 9])
+            if given not in (0.0, 1.0) or mode not in (0.0, 1.0) or (mode == 1.0 and given == 0.0) \
+                    or per_contract not in (0.0, 1.0) or (per_contract == 1.0 and not self.margin):
+                raise ValueError(f"broker: invalid roll block {params[at:at + 9]} (roll_fill=\"spread\" needs "
+                                 "roll_costs, W0242; per-contract margin needs margin)")
+            self.rc_per_contract = per_contract == 1.0
             if not all(0.0 <= x < math.inf for x in (adv, rate, unit, order, off)) or not 0.0 <= fsum < 2.0 \
                     or (not self.tick and off):
                 raise ValueError(f"broker: invalid roll costs {params[at:at + 8]}")
@@ -3961,6 +3966,7 @@ class Broker:
         r = 1.0 if _isnan(r) else r
         if self.qty != 0.0 and _isnan(old_open) and not _isnan(self.last_c):
             self._close(self.last_c, EXPIRY, out)  # nothing to roll from (the old contract is gone): its last close
+        roll = False
         if self.qty != 0.0 and not _isnan(old_open):
             replaced = self.pend_exit or (self.pend != 0.0 and not self._rests())
             if not replaced:
@@ -3976,13 +3982,25 @@ class Broker:
                         self._close(fill, why, out)
                     if self.acct:
                         self._post_fill(fill)
-                elif self._roll_legs(r, old_open, o, out):
-                    self.expired = False
-                    if self.acct:  # D10: the roll is indivisible; its costs count, checked after both legs
-                        self._roll_check(o, out)
-                    return
+                else:
+                    roll = True
+        self._roll_rates(r)
+        if roll and self._roll_legs(r, old_open, o, out):
+            self.expired = False
+            if self.acct:  # D10: the roll is indivisible; its costs count, checked after both legs
+                self._roll_check(o, out)
+            return
         self._rescale(r, False)
         self.expired = False
+
+    def _roll_rates(self, r) -> None:
+        """Per-contract margin (D7, §4.3, as the owner decided on LUC-145): the rates read at the decision close
+        are the old contract's (``dollars / (close · pv)`` at its own close), which step 0 used; from here, the new
+        contract's open on, they are divided by ``r``, the ratio of the two decision closes, so they give the stated
+        dollars on the new contract until the next close reads its own."""
+        if self.margin and self.rc_per_contract and r != 1.0:
+            self.i_l, self.m_l = self.i_l / r, self.m_l / r
+            self.i_s, self.m_s = self.i_s / r, self.m_s / r
 
     def _expire_open(self, o, out) -> None:
         """§3.3 / W0967: a position closed at this open (reason ``expiry``), and no entry until the chain holds the

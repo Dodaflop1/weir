@@ -392,6 +392,38 @@ class ReviewFixes(unittest.TestCase):
         self.assertEqual(pos[FILL], 2.0)
         self.assertTrue(np.all(pos == np.trunc(pos)))
 
+    def test_per_contract_margin_holds_its_dollars_across_a_roll(self):
+        """Option A (owner, LUC-145): each rate is read at the held contract's own close, and divided by r at the
+        roll's fill. Margin.per_contract(12,000, 10,000), long 1 NQ from 20,000 on $20,000.
+
+        - The decision bar's maintenance is $10,000 (it was $9,900.99 at the next contract's close), and the level
+          for the fill bar's step 0 is where equity on the OLD contract meets $10,000 at 21,000: (400,000 - 20,000)
+          / (20 - 10,000 / 21,000), rounded up to the grid, 19,463.50.
+        - After the legs (cash 19,800, avg 20,200), the level on the NEW contract is (404,000 - 19,800) / (20 - 10,000
+          / 21,210), 19,673.8...: the fill bar's low of 19,676 doesn't reach it. Without the division by r the rate
+          would stay at 21,000's, the level 19,678.5..., and the same low would liquidate."""
+        rows = hand_case_rows(low_new=19676.0)
+        m = Margin.per_contract(initial=12_000, maintenance=10_000)
+
+        @strategy(futures=nq(), size=contracts(1), capital=20_000, margin=m)
+        def s(open: P, high: P, low: P, close: P) -> Orders:   # no stop: only the margin level can close it
+            return Orders(entry=1.0)
+
+        def check():
+            res = quiet(s.backtest, hand_chain(rows))
+            maint, liq, pos = col(res, "maintenance"), col(res, "liq_price"), col(res, "position")
+            assert abs(maint[DECIDE] - 10_000.0) < 1e-6, maint[DECIDE]
+            old_level = (400_000.0 - 20_000.0) / (20.0 - 10_000.0 / 21_000.0)
+            assert liq[DECIDE] == level_to_ticks(old_level, 1, 4, True) / 4, liq[DECIDE]
+            assert pos[FILL] == 1.0, "liquidated on the fill bar"
+            assert abs(maint[FILL] - 10_000.0) < 1e-6, maint[FILL]
+            new_level = (404_000.0 - 19_800.0) / (20.0 - 10_000.0 / 21_210.0)
+            assert liq[FILL] == level_to_ticks(new_level, 1, 4, True) / 4, liq[FILL]
+        check()
+        with mock.patch.object(engine_py.Broker, "_roll_rates", lambda self, r: None):
+            with self.assertRaises(AssertionError):
+                check()
+
     def test_a_live_reversal_on_the_decision_bar_names_both_contracts(self):
         """A reversal pending into a roll's fill: close NQZ26 at its open, enter short in NQH27."""
         @strategy(futures=nq(), size=contracts(1), capital=100_000)

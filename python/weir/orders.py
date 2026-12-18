@@ -703,8 +703,9 @@ class Margin:
     def per_contract(initial, maintenance, liquidation_fee_pct=0.0, deficit="owe") -> "PerContractMargin":
         """Margin in dollars per contract, for a futures strategy (design 0038, D7): ``initial`` and
         ``maintenance`` dollars per contract, both sides. It compiles to 0022's rates, ``dollars / (close ·
-        point_value)`` read at each decision close, with the close of the contract held at the next bar (the
-        next contract's on a roll's decision bar). Fixed amounts only for now."""
+        point_value)`` read at each decision close at the held contract's own close; at a roll's fill the broker
+        divides them by the roll's factor, so they give the stated dollars on the new contract. Fixed amounts only
+        for now."""
         return PerContractMargin(initial, maintenance, liquidation_fee_pct, deficit=deficit)
 
 
@@ -1504,11 +1505,13 @@ class Strategy(Signal):
 
     def _roll_block(self, price) -> tuple | None:
         """Design 0038 phase 2's roll block: whether `roll_costs` is given, its adverse move, commission rate, per
-        unit and per order, its percents summed and the off-grid constants, and `roll_fill`. None after a report."""
+        unit and per order, its percents summed and the off-grid constants, `roll_fill`, and whether the margin is
+        per contract (its rates are divided by the roll's factor at the fill). None after a report."""
         mode = 1.0 if self.roll_fill == "spread" else 0.0
+        per = 1.0 if isinstance(self.margin, PerContractMargin) else 0.0
         rc = self.roll_costs
         if rc is None:
-            return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, mode)
+            return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, mode, per)
         loc = self._input_loc("open")
         percent = _percent_costs(rc, loc)
         if percent is None:
@@ -1519,7 +1522,7 @@ class Strategy(Signal):
         adv, a_s, a_h = costs
         fs, fh = percent or (0.0, 0.0)
         return (1.0, adv, rc.commission_pct / 100.0, float(rc.commission_per_unit), float(rc.commission_per_order),
-                fs + fh, a_s + a_h, mode)
+                fs + fh, a_s + a_h, mode, per)
 
     def _management(self, o: Orders, price) -> tuple | None:
         """Design 0036 phase 2's block: ((fill bar, trail, the activation level's mode, breakeven moves the stop,

@@ -27,6 +27,13 @@ merged: ``ar_signal_cal_xc*`` come from the first, ``ar_signal_cal_noxc*``
 from the second, and every other digest was equal in both. The test compares
 the set its own environment produces.
 
+Re-recorded once since, as the owner decided on LUC-145's review (option A):
+the chain stage's ``_margin_close`` is now the held contract's own close on
+every row, including a roll's decision row, so the twelve ``fut_*_stage``
+digests (one per rule and carry; the chains use a hand-built calendar, so the
+sets with and without ``exchange_calendars`` share them) were recorded again
+from this branch. Every other digest equals the recording on main.
+
 The chains are integer random walks on a 0.25 grid, so the digests are the
 same bits on every machine. The roll schedule is hashed as CSV with ``\n``
 line endings on every platform (pandas writes ``\r\n`` on Windows otherwise);

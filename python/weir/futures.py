@@ -719,7 +719,6 @@ class ChainStage:
                 if c > 0.0 and nc > 0.0 and math.isfinite(c) and math.isfinite(nc):
                     forced = backstop and not self.wanted
                     self._decide(t, nc / c, forced, "backstop" if forced else "rule")
-                    margin_close = nc
                 elif backstop:
                     self._decide(t, nan, True, "backstop, no factor")
                 else:
