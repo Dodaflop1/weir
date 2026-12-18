@@ -103,6 +103,11 @@ def no_edge_ics(rng, T, n, H, kind="iid", windows=(5, 10, 20, 40, 80), sources=2
     return np.column_stack(cols)
 
 
+def lo_hi(rng, lo, hi):
+    """A uniform draw on [lo, hi): lo + (hi - lo) * rng.random(), the same bits on every platform."""
+    return lo + (hi - lo) * rng.random()
+
+
 def tolerance(p, reps, z=3.0):
     """p plus z binomial standard errors."""
     return p + z * math.sqrt(p * (1 - p) / reps)
@@ -326,6 +331,53 @@ class ShortScores(unittest.TestCase):
         self.assertIn("in 3 rows", msgs[0])
         self.assertTrue(sw.table["sharpe_lo"].isna().all() and sw.table["sharpe_hi"].isna().all())
         self.assertTrue(sw.table["sharpe"].notna().all())
+
+    def test_skip_with_gaps(self):
+        """"skip" strides from the first finite period, and its interval is NaN
+        exactly when ``_score_short`` says so, gaps or not."""
+        H = 20
+        x = np.full(300, np.nan)
+        for i in range(61, 201):
+            if i % H:  # finite except at multiples of 20: a stride from position 0 would find nothing
+                x[i] = 0.01 * math.sin(i) + 0.002
+        row = sw_mod._score_stats(pd.Series(x), 252, H, "skip")
+        self.assertFalse(sw_mod._score_short(x, H, "skip"))
+        self.assertTrue(math.isfinite(row["sharpe_lo"]))
+        self.assertEqual(row["periods"], 7)  # 61, 81, ..., 181
+        y = np.full(300, np.nan)
+        y[10] = 0.01
+        for i in range(31, 201):
+            if i % H != 10:  # the stride from 10 lands on 30, 50, ...: all missing
+                y[i] = 0.01 * math.cos(i)
+        self.assertGreaterEqual(int(np.isfinite(y).sum()), 2 * H)
+        self.assertTrue(sw_mod._score_short(y, H, "skip"))
+        self.assertTrue(math.isnan(sw_mod._score_stats(pd.Series(y), 252, H, "skip")["sharpe_lo"]))
+        self.assertFalse(sw_mod._score_short(y, H))  # the Hansen-Hodrick interval has its 2H periods
+        rng = np.random.default_rng(33)
+        for _ in range(300):  # NaN exactly when short, on random gappy scores
+            z = rng.standard_normal(int(lo_hi(rng, 30, 200))) * 0.01
+            z[rng.random(len(z)) < 0.6 * rng.random()] = np.nan
+            h = int(lo_hi(rng, 2, 25))
+            for ov_ in ("hansen_hodrick", "skip"):
+                lo = sw_mod._score_stats(pd.Series(z), 252, h, ov_)["sharpe_lo"]
+                self.assertEqual(math.isnan(lo), sw_mod._score_short(z, h, ov_), (h, ov_))
+
+    def test_a_skip_sweep_warns_on_exactly_its_nan_rows(self):
+        df = F.a_panel(21, n=10, T=260)
+        close = df["close"].unstack(level=1)
+        fwd = close.shift(-5) / close - 1.0
+        for H, grid in ((40, [1, 60]), (20, [1, 30, 60])):
+            with warnings.catch_warnings(record=True) as got:
+                warnings.simplefilter("always")
+                sw = weir.sweep(F.momentum_signal, df, grid={"n": grid},
+                                score=ic_series(fwd, horizon=H, overlap="skip"), workers=1)
+            nan_rows = int(sw.table["sharpe_lo"].isna().sum())
+            msgs = [str(w.message) for w in got if "W0977" in str(w.message)]
+            with self.subTest(H=H):
+                self.assertEqual(sw._short, list(sw.table["sharpe_lo"].isna()))
+                self.assertEqual(len(msgs), 1 if nan_rows else 0)
+                if nan_rows > 1:
+                    self.assertIn(f"in {nan_rows} rows", msgs[0])
 
     def test_skip_warns_on_its_own_length(self):
         """With overlap="skip" the table's `periods` counts every H-th period; the

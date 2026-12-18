@@ -357,14 +357,35 @@ def _overlap_warning(score) -> str | None:
     return None
 
 
+def _skip_periods(full, horizon: int):
+    """``overlap="skip"``'s periods: every ``horizon``-th one, from the first finite one."""
+    ok = np.flatnonzero(np.isfinite(full))
+    return full[ok[0]::horizon] if len(ok) else full[:0]
+
+
+def _score_short(series, horizon=None, overlap: str = "hansen_hodrick") -> bool:
+    """Whether a score is too short for an interval at its horizon (design 0030
+    §14): fewer than two horizons of finite periods, or, with ``"skip"``,
+    fewer than two finite periods to skip to. Exactly the rows whose interval
+    ``_score_stats`` makes NaN for it, and the rows W0977 counts."""
+    if horizon is None or horizon == 1 or overlap == "iid":
+        return False
+    full = np.asarray(series, dtype=np.float64)
+    if int(np.isfinite(full).sum()) < 2 * horizon:
+        return True
+    return overlap == "skip" and int(np.isfinite(_skip_periods(full, horizon)).sum()) < 2
+
+
 def _score_stats(series, periods: int, horizon=None, overlap: str = "hansen_hodrick") -> dict:
     """A signal's row: its score treated as a return series (§3). With a
     ``horizon`` (design 0030 D12), the interval reads the overlap: the
     first term of the Sharpe ratio's variance scaled by the Hansen–Hodrick
     ratio, corrected for the sample's length, with Student's t critical
     value (``overlap="hansen_hodrick"``; ``_overlap_se``), NaN below two
-    horizons of periods; or the interval from every ``horizon``-th period alone (``"skip"``: the whole row, its Sharpe ratio,
-    mean and period count included, comes from those periods)."""
+    horizons of periods; or the interval from every ``horizon``-th period
+    alone, counted from the first finite one (``"skip"``: the whole row, its
+    Sharpe ratio, mean and period count included, comes from those periods).
+    The interval is NaN exactly where ``_score_short`` says so."""
     import pandas as pd
 
     from .overfitting import _overlap_se
@@ -379,8 +400,8 @@ def _score_stats(series, periods: int, horizon=None, overlap: str = "hansen_hodr
     if horizon is None or horizon == 1 or overlap == "iid":
         se = math.sqrt((1 + 0.5 * sr ** 2) / max(1, n))
     elif overlap == "skip":  # the row from every horizon-th period alone: independent periods, fewer of them
-        row = _score_stats(pd.Series(full[::horizon]), periods)
-        if n < 2 * horizon:
+        row = _score_stats(pd.Series(_skip_periods(full, horizon)), periods)
+        if _score_short(full, horizon, overlap):
             row["sharpe_lo"] = row["sharpe_hi"] = math.nan
         return row
     else:  # NaN below two horizons of periods (the sweep warns W0977 once)
@@ -544,7 +565,9 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
             else:
                 value = pd.DataFrame(res.T, columns=list(prog.output_names), index=layout.long.index, copy=False)
         series = pd.Series(score(value))
-        return {"stats": _score_stats(series, periods, *_score_overlap(score)), "returns": series.astype(float),
+        h, ov = _score_overlap(score)
+        return {"stats": _score_stats(series, periods, h, ov), "returns": series.astype(float),
+                "short": _score_short(series.astype(float).to_numpy(), h, ov),
                 "exit_period": np.zeros(0, np.int32), "equity": None}
 
     pos = _positions(prog, outputs)
@@ -664,7 +687,7 @@ def _run_one(ctx, row, setting, built, threshold) -> dict:
         return {"row": row, "error": f"{type(e).__name__}: {e}"}
     r = red["returns"]
     res = {"row": row, "stats": red["stats"], "ret_index": r.index, "ret": r.to_numpy(dtype=np.float64),
-           "exits": _counts(red["exit_period"])}
+           "exits": _counts(red["exit_period"]), "short": bool(red.get("short", False))}
     key = _key(red["stats"]["sharpe"], row)
     eq = red["equity"]
     if ctx.keep and eq is not None and key is not None and (threshold is None or key > threshold):
@@ -905,10 +928,7 @@ def sweep(make, data=None, *, grid=None, settings=None, reference=None, score=No
                                 ref_row, results, errs, same_as, fps, assembly)
     if res.horizon is not None and res.horizon > 1 and res.overlap != "iid":
         from .overfitting import _short_score_warning
-        # the NaN rule's own n: each row's finite score periods (the table's `periods` counts those skipped to)
-        ok = res.table["error"].isna().to_numpy()
-        n = res.returns.notna().sum(axis=0).to_numpy() if len(res.returns.columns) == len(ok) else None
-        short = 0 if n is None else int(((n < 2 * res.horizon) & ok).sum())
+        short = sum(res._short)  # the rows whose interval _score_stats made NaN as too short (_score_short)
         if short:
             warnings.warn(_short_score_warning(short, res.horizon, "the score"), WeirWarning, stacklevel=2)
     return res
@@ -1722,6 +1742,7 @@ class SweepResult:
         table["error"] = pd.Series(errs, dtype=object)
         self.table = pd.DataFrame(table, index=pd.RangeIndex(n, name="setting"))
         self._exits = [None if r is None else r["exits"] for r in results]
+        self._short = [r is not None and bool(r.get("short", False)) for r in results]  # W0977's rows (design 0030)
         self._same_as = same_as
         self._curves = assembly.curves
         self.keep = assembly.keep
