@@ -314,7 +314,8 @@ class Compatibility(unittest.TestCase):
                     if f in now[k] and calendar_fields_compat.newly_saved(self, k, f, d.get(f), now[k]):
                         now[k][f] = d.get(f)
         changed = [k for k in before if now[k] != before[k]
-                   and k != "explain_W0501"]  # LUC-119 and LUC-142 reword W0501's explanation
+                   and k != "explain_W0501"  # LUC-119 and LUC-142 reword W0501's explanation
+                   and k not in ("explain_W0220", "explain_W0221")]  # LUC-150: they name the real `restated=`
         self.assertEqual(changed, [])
 
     def test_a_program_without_adjusted_has_no_actions_input(self):

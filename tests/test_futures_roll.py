@@ -128,6 +128,7 @@ class Compatibility(unittest.TestCase):
     # this phase's wording: W0217 no longer concerns futures strategies, W0964 names a position held across a roll
     # with no factor, W0969 the expiry it can end in
     CHANGED = {"p1_explain_W0217", "p1_explain_W0964", "p1_explain_W0969"}
+    CHANGED |= {"p1_explain_W0220", "p1_explain_W0221"}  # LUC-150: they name where `restated=` really is
 
     def test_programs_without_futures_and_futures_signals_are_unchanged(self):
         import futures_roll_compat

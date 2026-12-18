@@ -389,17 +389,17 @@ this error.
 
 Use a point-in-time table (`vintage="pit"`: every row was known at its
 `known_at`, a revision is a later row for the same period). For research on
-restated data only, opt in with `@signal(restated="allow")` (or
-`@strategy(..., restated="allow")`): results are marked (`attrs["restated"]`,
-`Result.restated`, a note in `stats()`, a line in `explain()`), and `save()`
-refuses the program (W0221). An event's timing (`age`, `count`, `arrived`,
-`known_at`) is not restated.""",
+restated data only, opt in with `Signal(fn, restated="allow")`,
+`@strategy(..., restated="allow")` or `@portfolio(..., restated="allow")`:
+results are marked (`attrs["restated"]`, `Result.restated`, a note in
+`stats()`, a line in `explain()`), and `save()` refuses the program (W0221).
+An event's timing (`age`, `count`, `arrived`, `known_at`) is not restated.""",
     "W0221": """A signal built on a restated event table can't be saved.
 
-`@signal(restated="allow")` lets a backtest read a `vintage="restated"` table
-(design 0023, D6). Live never sees restated values (they are published later,
-stamped with an earlier time), so a saved program would trade on numbers that
-don't exist yet. Save the version built on a point-in-time table.""",
+`restated="allow"` (on `Signal(...)`, `@strategy` or `@portfolio`) lets a
+backtest read a `vintage="restated"` table (design 0023, D6). Live never sees
+restated values (they are published later, stamped with an earlier time), so a
+saved program would trade on numbers that don't exist yet. Save the version built on a point-in-time table.""",
     "W0222": """An invalid event input declaration.
 
 An event input (design 0023, §3.1) is declared in the signature,

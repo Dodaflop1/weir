@@ -904,6 +904,11 @@ SERIES_COST_FIELDS = ("slippage", "half_spread", "slippage_pct", "half_spread_pc
 SMALL_PERCENT = 0.001  # design 0039, D1: a positive percent below a tenth of a basis point looks like a fraction
 
 
+def _at(loc):
+    """A location, or a function giving one: a cost's location is found only when it is reported (LUC-150)."""
+    return loc() if callable(loc) else loc
+
+
 def _percent_costs(costs, loc, decorator="@strategy") -> tuple | None:
     """Design 0039, phase 1: ``(fs, fh)``, the constant ``slippage_pct`` and ``half_spread_pct`` as fractions,
     or ``()`` when both are 0 (the broker is today's); None after a report. W0245 refuses a value that isn't a
@@ -913,7 +918,7 @@ def _percent_costs(costs, loc, decorator="@strategy") -> tuple | None:
     for name in PERCENT_COST_FIELDS:
         v = getattr(costs, name)
         if isinstance(v, bool) or not isinstance(v, (int, float, np.integer, np.floating)) or not 0.0 <= v < 100.0:
-            report(Diagnostic("W0245", f"`Costs({name}={v!r})` is out of range", loc, "costs",
+            report(Diagnostic("W0245", f"`Costs({name}={v!r})` is out of range", _at(loc), "costs",
                               ["a percent of each fill's price before costs: a finite number at least 0 and below "
                                "100 (0.1 means 0.1%; design 0039, D1)"]))
             return None
@@ -922,7 +927,7 @@ def _percent_costs(costs, loc, decorator="@strategy") -> tuple | None:
         return ()
     if decorator == "@portfolio":
         report(Diagnostic("W0247", "`slippage_pct=` and `half_spread_pct=` aren't supported on a `@portfolio` yet",
-                          loc, "costs", ["the portfolio broker gets percent costs in a later phase (design 0039, "
+                          _at(loc), "costs", ["the portfolio broker gets percent costs in a later phase (design 0039, "
                                          "D11); give its slippage and half spread as amounts for now"]))
         return None
     for name, v in zip(PERCENT_COST_FIELDS, values):
@@ -946,15 +951,16 @@ def _has_timetable(costs) -> bool:
     return any(costs._kind(n) == "timetable" for n in SERIES_COST_FIELDS)
 
 
-def _cost_series(costs, price, loc, t, scale=1.0) -> dict | None:
+def _cost_series(costs, price, loc, t, scale=1.0, costs_loc=None) -> dict | None:
     """Design 0039, phase 2: the series block of ``costs`` (``params``: the scale, ``max_age`` (0 for none), then
     each of slippage, half spread, slippage percent and half-spread percent's kind and timetable id; ``args``: each
     series, in that order, then ``t`` when a timetable is used), ``{}`` when no field is a series or a timetable;
     None after a report. W0245 refuses a series of the wrong unit, a series or timetable together with the same
     field's ``_ticks``, and a ``max_age`` that isn't a whole number of bars (or without a series); W0246 a
     timetable value out of range for its field."""
-    def bad(code, msg, hints):
-        report(Diagnostic(code, msg, loc, "costs", hints))
+    def bad(code, msg, hints):  # W0245 at the `costs=` that gave them (``costs_loc``, LUC-150)
+        where = _at(costs_loc) if code == "W0245" and costs_loc is not None else loc
+        report(Diagnostic(code, msg, where, "costs", hints))
         return None
 
     max_age = costs.max_age
@@ -1237,8 +1243,9 @@ class Strategy(Signal):
                              "different price types", ["give open, high, low and close the same price annotation"]))
                 return None
         loc = self._input_loc("open")
+        costs_loc = lambda: self._arg_loc("costs")  # noqa: E731 (LUC-150: W0245 at the `costs=` given)
         constant = self.costs._constants() if self.costs._over_time() else self.costs
-        percent = _percent_costs(constant, loc)
+        percent = _percent_costs(constant, costs_loc)
         if percent is None:
             return None
         costs = _adverse_cost(constant, price.tick, loc, off_grid=bool(percent) or self.costs._over_time())
@@ -1266,11 +1273,13 @@ class Strategy(Signal):
                 return None
             used = out.costs if self._costs_x == 1.0 else out.costs._scaled(self._costs_x)
         self.costs_used = used
-        series = _cost_series(used, price, loc, t, self._cost_scale)
+        if used is not self.costs:  # the rules' `Orders(costs=)`
+            costs_loc = lambda: self._arg_loc("costs", in_orders=True)  # noqa: E731
+        series = _cost_series(used, price, loc, t, self._cost_scale, costs_loc)
         if series is None:
             return None
         if used is not self.costs:
-            percent = _percent_costs(used._constants(), loc)
+            percent = _percent_costs(used._constants(), costs_loc)
             if percent is None:
                 return None
             costs = _adverse_cost(used._constants(), price.tick, loc, off_grid=bool(percent) or bool(series))

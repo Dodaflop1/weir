@@ -119,7 +119,8 @@ def _events_refused(prog):
     from .diagnostics import Diagnostic, WeirError
     names = ", ".join(f"`{n}`" for n, _ in prog.event_inputs)
     return WeirError([Diagnostic(
-        "W0501", f"`weir.sweep` doesn't take event inputs yet: `{prog.name}` has {names}", None,
+        "W0501", f"`weir.sweep` doesn't take event inputs yet: `{prog.name}` has {names}",
+        prog.event_inputs[0][1].loc,
         "event input", ["design 0023's phase 1 runs event inputs in a program's own `backtest(data, name=table)`; "
                         "a sweep doesn't pass event tables to its settings yet",
                         "run the settings one by one: `make(**setting).backtest(data, name=table)`"])])
