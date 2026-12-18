@@ -14,7 +14,7 @@
 ```{toctree}
 :hidden:
 
-getting-started
+tutorial/index
 guides/index
 explanation/index
 reference/index
