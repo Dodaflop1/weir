@@ -1047,6 +1047,44 @@ with the count and the first bar. Signal backtests check nothing.
 `warnings.filterwarnings("ignore", message="{code}")`."""
 
 
+EXPLANATIONS["W0923"] = """Runtime warning: a stress of the fragility report was not run, or had no effect.
+
+`weir.research.fragility` (design 0026) reruns a strategy under small,
+realistic stresses. A report with a silent gap would read as a pass, so the
+report warns once, listing every stress it couldn't test and why:
+
+- `delay_1`, `worst_fill` and `combined` need an engine change that comes in a
+  later phase of design 0026, and `volume_cap_10pct` its volume-cap phase;
+- `costs_x2`, `costs_x3` have no effect on a strategy with no costs (the
+  stressed program is the baseline's), and aren't run when a multiplier would
+  leave a tick count that isn't whole, or a percent at 100 or more;
+- the shift rows need `base=` (finer bars to rebuild from), a rule for every
+  input other than OHLCV (`aggregate=` or `prepare=`), and, for daily or longer
+  bars, a `base=` with no missing steps (a 24/7 market): moving a session's
+  daily bar would change which auction the close is;
+- `drop_best_k` has no effect when the baseline has no closed trades.
+
+A stress that wasn't run hasn't been passed. Give what the reason asks for, or
+turn the row off (`delay=0`, `costs=()`, `worst_fill=False`, `shifts=()`,
+`max_participation=None`, `combined=False`, `drop_best=()`)."""
+
+
+EXPLANATIONS["W0924"] = """Runtime warning: the fragility report's offset-0 rebuild doesn't reproduce the backtest on `data`.
+
+The shift stresses of `weir.research.fragility` (design 0026, D7) rebuild the
+bars from `base=` with their start moved by a fraction of a bar. The rebuild
+at offset 0, row `shift_0`, should be `data`'s own bars. When its statistics
+differ from `baseline`'s, the two series of bars differ: `base=` covers a
+shorter window, the vendor's bars follow another convention (a partial bar at
+a session's open or close, a session filter), or an input derived from the
+bars was aggregated with a first or last rule where `prepare=` should
+recompute it.
+
+The shift rows are then compared with `shift_0`, not with `baseline`, so the
+verdicts still measure only the shift. The warning gives both baselines'
+Sharpe ratios and trade counts."""
+
+
 EXPLANATIONS["W0930"] = """Runtime warning: two bars of one instrument at the same timestamp.
 
 Bars are intervals: two bars at one time are usually a file appended twice,

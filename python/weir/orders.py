@@ -514,6 +514,26 @@ class Costs:
         v["max_age"] = None
         return Costs(**v)
 
+    def _scaled(self, k) -> "Costs":
+        """Design 0026, D5 (amended by 0039, D10): every constant cost multiplied by ``k``, whole ticks kept whole;
+        a series or timetable field is left as it is (the broker's ``scale`` multiplies it) and ``max_age`` is
+        kept. Raises ``ValueError`` when a tick count would stop being whole or a percent would reach 100."""
+        v = self._values()
+        for n in ("commission_pct", "commission_per_unit", "commission_per_order"):
+            v[n] = v[n] * k
+        for n in SERIES_COST_FIELDS:
+            if self._kind(n) == "constant":
+                v[n] = v[n] * k
+        for n in ("slippage_ticks", "half_spread_ticks"):
+            x = v[n] * k
+            if x != int(x):
+                raise ValueError(f"{n}={v[n]!r} times {k!r} isn't a whole number of ticks")
+            v[n] = int(x)
+        for n in PERCENT_COST_FIELDS:
+            if self._kind(n) == "constant" and not v[n] < 100.0:
+                raise ValueError(f"{n} times {k!r} is {v[n]!r} percent, not below 100")
+        return Costs(**v)
+
     def describe(self) -> str:
         """Every field with its kind (constant, series or timetable), one per line, for ``weir explain``."""
         out = []
@@ -914,7 +934,8 @@ class Strategy(Signal):
     def __init__(self, fn, name=None, *, fills="tradingview", size=None, costs=None, capital=10_000.0,
                  sleeves=None, capacity=None, margin=None, borrow_pct=None, cash_pct=None, funding_pct=None,
                  funding_every=None, bar=None, account_rules=None, annotation_locals=None, restated=None,
-                 futures=None, splits=False, _entries_from_data=False, _resolved_signature=None, _cost_scale=1.0):
+                 futures=None, splits=False, _entries_from_data=False, _resolved_signature=None, _cost_scale=1.0,
+                 _costs_x=1.0):
         if capacity is not None and not isinstance(capacity, Capacity):
             raise TypeError(f"capacity must be a Capacity(...) or None, not {type(capacity).__name__}")
         self.capacity = capacity
@@ -957,6 +978,7 @@ class Strategy(Signal):
         # 0026's scale of its series and timetables (1 unless a stress sets it)
         self.costs_used = self.costs
         self._cost_scale = float(_cost_scale)
+        self._costs_x = float(_costs_x)  # design 0026: the stress on the rules' own `Orders(costs=)` constants
         self._costs_clock = False  # the rules' Orders(costs=) has a timetable: compiled again with a clock
         self.capital = float(capital)
         self._restated_arg = restated
@@ -1135,7 +1157,7 @@ class Strategy(Signal):
                                   ["put every cost in `Orders(costs=Costs(...))` and leave the strategy's `costs=` "
                                    "out: the rules' Costs replaces it whole (design 0039, D3)"]))
                 return None
-            used = out.costs
+            used = out.costs if self._costs_x == 1.0 else out.costs._scaled(self._costs_x)
         self.costs_used = used
         series = _cost_series(used, price, loc, t, self._cost_scale)
         if series is None:
@@ -1550,7 +1572,27 @@ class Strategy(Signal):
                         borrow_pct=self.borrow_pct, cash_pct=self.cash_pct, funding_pct=self.funding_pct,
                         funding_every=self.funding_every, bar=self.bar, account_rules=self.account_rules,
                         restated=self._restated_arg, futures=self.futures, splits=self.splits, _entries_from_data=True,
-                        _resolved_signature=self._resolved_signature)
+                        _resolved_signature=self._resolved_signature, _cost_scale=self._cost_scale,
+                        _costs_x=self._costs_x)
+
+    def _stressed(self, costs_x=1) -> "Strategy":
+        """Design 0026, D3: the same rules under a stress on the broker alone. ``costs_x`` multiplies every
+        constant cost (``Costs._scaled``) and, through the broker's ``scale``, every cost series and timetable,
+        whether the costs are the decorator's or the rules' ``Orders(costs=)``. The rule nodes are the
+        baseline's, node for node; only the broker line differs. Carried through ``with_entries()``. The delay,
+        worst-fill and volume-cap stresses come with their phases."""
+        if isinstance(costs_x, bool) or not isinstance(costs_x, (int, float, np.integer, np.floating)) \
+                or not 0 < costs_x < math.inf:
+            raise ValueError(f"costs_x must be a finite number above 0, not {costs_x!r}")
+        k = float(costs_x)
+        return Strategy(self.fn, self.name, fills=self.fills, size=self.size, costs=self.costs._scaled(k),
+                        capital=self.capital, sleeves=self.sleeves, capacity=self.capacity, margin=self.margin,
+                        borrow_pct=self.borrow_pct, cash_pct=self.cash_pct, funding_pct=self.funding_pct,
+                        funding_every=self.funding_every, bar=self.bar, account_rules=self.account_rules,
+                        annotation_locals=self._annotation_locals, restated=self._restated_arg, futures=self.futures,
+                        splits=self.splits, _entries_from_data=self._entries_from_data,
+                        _resolved_signature=self._resolved_signature, _cost_scale=self._cost_scale * k,
+                        _costs_x=self._costs_x * k)
 
     def with_futures(self, futures) -> "Strategy":
         """The same rules on another futures chain (design 0038, §5.1): ``momentum.with_futures(Futures(MNQ,

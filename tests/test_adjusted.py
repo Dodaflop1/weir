@@ -301,6 +301,7 @@ class Compatibility(unittest.TestCase):
         account = [f"explain_W0{c}" for c in (236, 237, 238, 239, 958, 959, 960, 961, 962, 963)]
         # design 0038's futures chains (phase 1), merged since, add their codes' explanations
         account += [f"explain_W0{c}" for c in (240, 241, 964, 965, 966, 968, 969)]
+        account += ["explain_W0923", "explain_W0924"]  # design 0026's fragility report (phase 1)
         self.assertEqual(sorted(set(now) - set(before)),
                          sorted(["explain_W0214", "explain_W0215", "explain_W0216", "explain_W0217", "explain_W0218",
                                  "explain_W0219", "explain_W0911"] + account))  # W0219: phase 3
