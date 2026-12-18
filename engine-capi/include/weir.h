@@ -255,6 +255,10 @@ const char *weir_last_error(void);
  * flatten); a reversing broker with account rules has two exit slots; the
  * bar's time is an input like any other, and a row outside the calendar
  * table the rules read is refused (WEIR_TICK_CALENDAR_RANGE).
+ * A futures program (IR 26, design 0038 phase 3) runs on its chain with
+ * weir_chain_backtest or, live, weir_stream_update_chain; a strategy's broker
+ * then appends roll_old_price, roll_new_price, roll_cost and zero_size, and
+ * exit reason 11 is `expiry`.
  * Count a program's outputs with
  * weir_program_outputs; nothing else differs. `ir` is a
  * NUL-terminated UTF-8 string. Returns a new program, which the caller frees

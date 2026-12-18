@@ -556,7 +556,7 @@ The bullets below give each part as built, with what the build found.
   - `WEIR_ROLL_FIELDS`, and the tick-error kinds 26 (a chain refusal, its reason in `got_count`) and 27 (an input a chain doesn't give).
 
   `smoke.c` runs a golden chain through all of them.
-- **Not built in phase 3:** futures in panels, portfolios and live panels (§11). 0036's pyramiding and partial exits on a roll, and contract limits in mini-equivalents (phase 4). Validation on real data (phase 5). Difference adjustment (phase 6).
+- **Not built in phase 3:** futures in panels, portfolios and live panels (§11). 0036's pyramiding and partial exits on a roll, and contract limits in mini-equivalents (phase 4). Validation on real data (phase 5). Difference adjustment (phase 6). Chains in the Rust fuzz target's random programs (`engine/fuzz`): the robustness tests corrupt and truncate the IR 26 golden files like every other, and Rust == Python runs on random chains from Python.
 - **Tests** (`tests/test_futures_rust.py`, plus updates to phase 1's and phase 2's tests where phase 3 changes what they pinned):
   - **Compatibility.** The fixture, on the default engine.
   - **The IR.** IR 26, the `chain` section's numbers against the Python stage (Z26's roll instant is 10 December 2026, 08:30 Chicago), bit 12, the table in the fingerprint, and programs without futures keeping their versions.
