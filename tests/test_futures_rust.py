@@ -20,6 +20,7 @@ Inputs are exact across platforms: integer tick walks, ``lo + (hi - lo) * rng.ra
 import json
 import math
 import os
+import struct
 import sys
 import unittest
 import warnings
@@ -76,6 +77,7 @@ def rows_of(ch):
 # =====================================================================================================================
 class Compatibility(unittest.TestCase):
     NEW = {"p1_explain_W0243"}  # this phase's: a chain that disagrees with the program's contract table
+    CHANGED = {"p1_explain_W0220", "p1_explain_W0221"}  # LUC-150: they name where `restated=` really is
 
     def test_everything_recorded_before_this_phase_is_unchanged(self):
         import futures_rust_compat
@@ -89,6 +91,8 @@ class Compatibility(unittest.TestCase):
         self.assertEqual(sorted(set(before) - set(now)), [])
         self.assertTrue(any(k.startswith("fs_") for k in before))
         for name in before:
+            if name in self.CHANGED:
+                continue
             with self.subTest(name=name):
                 self.assertEqual(now[name], before[name])
 
@@ -451,6 +455,132 @@ class LiveRows(unittest.TestCase):
                     back.open_interest(base.contracts[-1], known_at=us("2027-06-01 13:30") + k, value=float(k))
         if len(states) == 2:
             self.assertEqual(states["python"], states["rust"])
+
+
+def _intraday_oi_case(bar, hour, published, rule="open_interest"):
+    """A strategy on `bar` bars starting at `hour` Chicago, one a day, with a per-row open-interest column published
+    at `published`: with 12h bars from 15:00 and "00:00", a bar's end passes the publication of its own value."""
+    roll = wf.Roll.open_interest(published=published) if rule == "open_interest" else wf.Roll.volume()
+    fut = wf.Futures(wf.NQ, roll=roll, bar=bar, calendar=CME)
+
+    @strategy(futures=fut, size=contracts(1), capital=1_000_000)
+    def s(t: Time, open: P, high: P, low: P, close: P) -> Orders:
+        a = adjusted(close)
+        return Orders(entry=where(a > ema(a, 3), 1.0, 0.0))
+    tb = wf.NQ.listing("2026-09", "2027-03", calendar=CME)
+    names = list(tb["contract"])
+    last = dict(zip(names, tb["last_trade"]))
+    rows = []
+    for i, d in enumerate(pd.bdate_range("2026-08-24", "2027-03-10")):
+        t = (pd.Timestamp(d.date()).tz_localize("America/Chicago") + pd.Timedelta(hours=hour)).tz_convert("UTC")
+        for j, n in enumerate(names):
+            if t.value // 1000 >= last[n]:
+                continue
+            p = 20000 + i + 50 * j
+            oi = 1000.0 + (i * (j + 1) * 37 % 500) + (200 * j if i % 7 else -300 * j)
+            rows.append([t, n, p, p + 1, p - 1, p, 100.0, oi])
+    df = pd.DataFrame(rows, columns=["t", "contract", "open", "high", "low", "close", "volume", "open_interest"])
+    live_rows = [(int(t.value // 1000), {r.contract: {"open": r.open, "high": r.high, "low": r.low, "close": r.close,
+                                                      "volume": r.volume, "open_interest": r.open_interest}
+                                         for r in g.itertuples()}) for t, g in df.groupby("t", sort=True)]
+    return s, wf.Chain(df, tb), tb, live_rows
+
+
+def _reseal(data: bytes) -> bytes:
+    return data[:-8] + struct.pack("<Q", weir.snapshot.fnv1a(data[:-8]))
+
+
+class OwnOpenInterest(unittest.TestCase):
+    """A row's own open interest is read by the row when its publication comes before the row's end, as in a backtest
+    (review of 68b850c), and a refused row takes it back."""
+    ENGINES = LiveAndSnapshots.ENGINES
+
+    def test_live_equals_batch_when_a_bar_ends_after_the_publication(self):
+        for bar, hour, published in (("12h", 15, "00:00"), ("12h", 15, "08:30"), ("1h", 10, "08:30")):
+            s, ch, tb, rows = _intraday_oi_case(bar, hour, published)
+            batch = quiet(s.backtest, ch, engine="python").bars
+            cols = list(batch.columns)
+            states = {}
+            for eng in self.ENGINES:
+                with self.subTest(bar=bar, published=published, engine=eng):
+                    lv = s.live(contracts=tb, engine=eng)
+                    out, prev = [], None
+                    for t, b in rows:
+                        if prev is not None and bar == "12h":  # refused (too close), after its own value was queued
+                            before = lv.state_bytes()
+                            with self.assertRaises(ValueError):
+                                quiet(lv.update, prev + 6 * 3_600_000_000, bars=b)
+                            self.assertEqual(lv.state_bytes(), before)
+                        x = quiet(lv.update, t, bars=b)
+                        prev = t
+                        if x is not None:
+                            out.append(x.values)
+                    self.assertTrue(same(pd.DataFrame(out)[cols].to_numpy(), batch[cols].to_numpy()))
+                    states[eng] = lv.state_bytes()
+            if len(states) == 2:
+                self.assertEqual(states["python"], states["rust"])
+
+    def test_retract_takes_back_only_what_was_pushed_since_the_last_row(self):
+        if not RUST:
+            self.skipTest("the Rust engine isn't built")
+        s, ch, tb, rows = _intraday_oi_case("12h", 15, "00:00")
+        lv = s.live(contracts=tb, engine="rust")
+        stream = lv._inner._stream
+        quiet(lv.update, *rows[0][:1], bars=rows[0][1])
+        before = lv.state_bytes()
+        stream.open_interest(0, 1.0, 5.0)
+        with self.assertRaises(ValueError):
+            stream.retract_open_interest(2)
+        stream.retract_open_interest(1)
+        self.assertEqual(lv.state_bytes(), before)
+        with self.assertRaises(ValueError):
+            stream.retract_open_interest(1)
+        with self.assertRaises(ValueError):  # capped: a huge reserve is refused, not an abort
+            stream.reserve_chain(4, 1 << 45)
+        with self.assertRaises(ValueError):
+            stream.reserve_chain(65, 64)
+
+
+class SnapshotFields(unittest.TestCase):
+    """The chain section's new fields: a NaN with other bits, or a session accumulator whose close isn't a session's,
+    is corrupt on both engines (review of 68b850c)."""
+    ENGINES = LiveAndSnapshots.ENGINES
+
+    def _state(self):
+        s, ch, tb, rows = _intraday_oi_case("12h", 15, "00:00", rule="volume")
+        lv = s.live(contracts=tb, engine="python")
+        for t, b in rows[:90]:  # into the volume rule's window: a session accumulating
+            quiet(lv.update, t, bars=b)
+        self.assertIsNotNone(lv.stage.acc)
+        return s, tb, lv
+
+    def test_a_nan_a_snapshot_doesnt_write_is_corrupt(self):
+        s, tb, lv = self._state()
+        st = lv.state_bytes()
+        row_at = len(st) - 8 - 13 * 8          # the 13 stage columns, before the checksum
+        for at in (row_at - 8, row_at - 16, row_at, row_at + 8 * 12):   # position, last row, two stage columns
+            for bits in (0x7FF8000000000001, 0xFFF8000000000000):
+                bad = _reseal(st[:at] + struct.pack("<Q", bits) + st[at + 8:])
+                for eng in self.ENGINES:
+                    with self.subTest(at=at - row_at, bits=hex(bits), engine=eng):
+                        with self.assertRaises(weir.snapshot.CorruptSnapshotError):
+                            weir.load_state(s, bad, engine=eng, contracts=tb)
+        canonical = _reseal(st[:row_at - 8] + struct.pack("<d", math.nan) + st[row_at:])  # a NaN position is fine
+        for eng in self.ENGINES:
+            self.assertEqual(quiet(weir.load_state, s, canonical, engine=eng, contracts=tb).state_bytes(), canonical)
+
+    def test_a_session_close_that_isnt_one_is_corrupt(self):
+        s, tb, lv = self._state()
+        st = lv.state_bytes()
+        close = struct.pack("<d", float(lv.stage.sessions.closes[lv.stage.acc[0]]))
+        self.assertEqual(st.count(close), 1)
+        at = st.index(close)
+        for v in (0.0, float(np.frombuffer(close, "<f8")[0]) + 1.0, math.nan, math.inf):
+            bad = _reseal(st[:at] + struct.pack("<d", v) + st[at + 8:])
+            for eng in self.ENGINES:
+                with self.subTest(close=v, engine=eng):
+                    with self.assertRaises(weir.snapshot.CorruptSnapshotError):
+                        weir.load_state(s, bad, engine=eng, contracts=tb)
 
 
 # =====================================================================================================================

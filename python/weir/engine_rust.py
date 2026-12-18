@@ -310,6 +310,7 @@ def _declare_events(lib) -> None:
                             ip, ctypes.POINTER(_TickError)], i32),
         "weir_stream_update_chain": ([v, d, sp, _dptr, sz, _dptr, sz, ip], i32),
         "weir_stream_open_interest": ([v, sz, d, d], i32),
+        "weir_stream_retract_open_interest": ([v, sz], i32),
         "weir_stream_reserve_chain": ([v, sz, sz], i32),
         "weir_stream_chain_state": ([v, _dptr, _dptr, _dptr, _dptr], i32),
     }
@@ -826,6 +827,10 @@ class RustStream:
     def open_interest(self, k, known_at, value) -> None:
         if self._lib.weir_stream_open_interest(self._h, int(k), float(known_at), float(value)) != 0:
             raise self._error("pushing open interest")
+
+    def retract_open_interest(self, n) -> None:
+        if self._lib.weir_stream_retract_open_interest(self._h, int(n)) != 0:
+            raise self._error("taking back open interest")
 
     def reserve_chain(self, bars, open_interest) -> None:
         if self._lib.weir_stream_reserve_chain(self._h, int(bars), int(open_interest)) != 0:

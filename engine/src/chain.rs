@@ -327,6 +327,8 @@ pub enum Refusal {
     Gap { contract: usize, t: f64 },
     /// More open-interest values waiting than the stream holds.
     OpenInterestFull { capacity: usize },
+    /// Taking back more open-interest values than were pushed since the last row accepted.
+    Retract { pushed: usize },
     /// A program that doesn't trade a chain.
     NoChain,
 }
@@ -377,6 +379,9 @@ impl fmt::Display for Refusal {
             }
             Refusal::OpenInterestFull { capacity } => {
                 write!(f, "more than {capacity} open-interest values waiting to become known")
+            }
+            Refusal::Retract { pushed } => {
+                write!(f, "only {pushed} open-interest values were pushed since the last row accepted")
             }
             Refusal::NoChain => write!(f, "the program doesn't trade a futures chain"),
         }
@@ -746,6 +751,9 @@ impl Stage {
         r.check(canonical(count, 0.0, LIMIT), "a chain's count out of range")?;
         let acc = if r.bool()? {
             let (s, sh, sn, partial) = (r.f64()?, r.f64()?, r.f64()?, r.bool()?);
+            // a session's close (its identity), as Python finds the session from it
+            let close = s.is_finite() && matches!(spec.session_after(s - 1.0), Ok(at) if at.end == s);
+            r.check(close, "a chain's session isn't one of its calendar's")?;
             Some(Acc { s, sh, sn, partial })
         } else {
             None

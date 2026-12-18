@@ -100,8 +100,9 @@ extern "C" {
                                             bar, 5 two daily bars in a session, 6 between sessions, 7 not after the
                                             last row, 8 too many bars, 9 a contract twice, 10 known after its fill,
                                             11 no contract to hold, 12 no backstop cutoff, 13 no roll date, 14 no
-                                            session, 15 a gap in the chain, 16 open interest full, 17 no chain),
-                                            expected = the contract (or the most bars, the capacity), last = the
+                                            session, 15 a gap in the chain, 16 open interest full, 17 no chain,
+                                            18 more taken back than pushed), expected = the contract (or the most
+                                            bars, the capacity, the values pushed), last = the
                                             last trade, the price, the previous row or the instant concerned */
 #define WEIR_TICK_CHAIN_INPUT 27         /* an input a futures chain doesn't give: input */
 #define WEIR_TICK_OTHER 0xFFFFFFFFu      /* a kind added after this header */
@@ -213,7 +214,7 @@ const char *weir_last_error(void);
 /* ---------------------------------------------------------------- programs */
 
 /* Load a program from IR text: the contents of a file saved by Python's
- * signal.save() (IR 7 to 25; IR 17 for event inputs, design 0023), or
+ * signal.save() (IR 7 to 26; IR 17 for event inputs, design 0023), or
  * signal.ir.to_text() (IR 1 to 6). A
  * strategy's broker has 15 outputs per bar, or 18 when it can exit twice in
  * one bar (IR 10, design 0016: a reversal at the open, then a market-on-close
@@ -617,7 +618,11 @@ int weir_stream_update_chain(WeirStream *s, double t, const size_t *contracts, c
                              double *out, size_t n_out, int *ran);
 /* An open-interest value of contract `contract`, known at `known_at` µs. */
 int weir_stream_open_interest(WeirStream *s, size_t contract, double known_at, double value);
-/* Room for `bars` contract bars per row (4 until then, at most 64 here) and `open_interest` waiting values (64). */
+/* Take back the last `n` open-interest values pushed since the last row accepted (a row's own values, pushed
+ * before weir_stream_update_chain, when it refuses the row). */
+int weir_stream_retract_open_interest(WeirStream *s, size_t n);
+/* Room for `bars` contract bars per row (4 until then, at most 64) and `open_interest` waiting values (64 until
+ * then, at most 2^20); above either, WEIR_REJECTED. */
 int weir_stream_reserve_chain(WeirStream *s, size_t bars, size_t open_interest);
 /* After the last row: the stage's 13 columns of the last row that reached the program, the pending roll, the last
  * roll filled, and 8 counts: forced, deferred, carried, the contract held, the last row accepted (µs), a strategy's

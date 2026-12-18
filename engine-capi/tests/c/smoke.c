@@ -116,6 +116,7 @@ ABI(weir_chain_run, int (*)(const WeirProgram *, const double *, const size_t *,
 ABI(weir_chain_backtest, int (*)(const WeirProgram *, const double *, const size_t *, const double *const *, size_t, const double *, const size_t *, const double *, size_t, double *, size_t *, WeirTickError *));
 ABI(weir_stream_update_chain, int (*)(WeirStream *, double, const size_t *, const double *, size_t, double *, size_t, int *));
 ABI(weir_stream_open_interest, int (*)(WeirStream *, size_t, double, double));
+ABI(weir_stream_retract_open_interest, int (*)(WeirStream *, size_t));
 ABI(weir_stream_reserve_chain, int (*)(WeirStream *, size_t, size_t));
 ABI(weir_stream_chain_state, int (*)(const WeirStream *, double *, double *, double *, double *));
 ABI(weir_stream_reserve_actions, int (*)(WeirStream *, size_t));
@@ -1250,6 +1251,11 @@ static void futures_chain(void) {
           "a row that doesn't come after the last");
     check_tick_error(s, WEIR_TICK_CHAIN, "doesn't come after the last one");
     CHECK(weir_stream_open_interest(s, 9, 1.0, 1.0) == WEIR_REJECTED, "open interest of no contract");
+    CHECK(weir_stream_open_interest(s, 0, 1.0, 1.0) == WEIR_OK && weir_stream_retract_open_interest(s, 2) == WEIR_REJECTED
+          && weir_stream_retract_open_interest(s, 1) == WEIR_OK && weir_stream_retract_open_interest(s, 1) == WEIR_REJECTED,
+          "open interest taken back");
+    CHECK(weir_stream_reserve_chain(s, 4, (size_t)1 << 21) == WEIR_REJECTED
+          && weir_stream_reserve_chain(s, 65, 64) == WEIR_REJECTED, "a reserve too large");
     weir_stream_free(s);
 }
 

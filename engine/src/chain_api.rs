@@ -330,6 +330,7 @@ impl Program {
             row: [f64::NAN; 13],
             ran: false,
             last_row: f64::NAN,
+            pushed: 0,
             broker: self.inner.ir.ops.iter().any(|op| matches!(op, crate::ir::Op::Broker(_))),
             position: f64::NAN,
         }))
@@ -358,6 +359,8 @@ pub(crate) struct ChainLive {
     ran: bool,
     /// The last row accepted, whether or not it reached the program (NaN before the first): a row must come after it.
     last_row: f64,
+    /// Open-interest values pushed since the last row accepted (what `retract_open_interest` may take back).
+    pushed: usize,
     /// Whether the program is a strategy, whose first output is its position.
     broker: bool,
     /// A strategy's position after the last row that reached the program (NaN before it, or without a broker): what
@@ -379,8 +382,8 @@ impl ChainLive {
             w.u64(k as u64);
             w.f64(v);
         }
-        w.f64(self.last_row);
-        w.f64(self.position);
+        w.f64(canonical_nan(self.last_row));
+        w.f64(canonical_nan(self.position));
     }
 
     pub(crate) fn load(&mut self, spec: &ChainSpec, r: &mut Reader) -> Result<(), SnapshotError> {
@@ -401,11 +404,31 @@ impl ChainLive {
             self.capacity = self.queue.len();
         }
         self.last_row = r.f64()?;
-        r.check(self.last_row.is_nan() || self.last_row.is_finite(), "a chain's last row out of range")?;
+        r.check(written_nan(self.last_row) && !self.last_row.is_infinite(), "a chain's last row out of range")?;
         self.position = r.f64()?;
+        r.check(written_nan(self.position), "a chain's position isn't one a snapshot writes")?;
+        self.pushed = 0;
         Ok(())
     }
 }
+
+/// A NaN as a snapshot writes it (every NaN the same bits), so both engines write the same bytes.
+fn canonical_nan(v: f64) -> f64 {
+    if v.is_nan() {
+        f64::NAN
+    } else {
+        v
+    }
+}
+
+/// Not a NaN a snapshot doesn't write: one with other bits would come back as another value's bytes.
+fn written_nan(v: f64) -> bool {
+    !v.is_nan() || v.to_bits() == f64::NAN.to_bits()
+}
+
+/// The most open-interest values a stream may hold waiting (as a snapshot may), and contract bars in a row.
+const MAX_OPEN_INTEREST: usize = 1 << 20;
+const MAX_CHAIN_BARS: usize = 64;
 
 /// The tag before a stream's chain state in a snapshot, after the splits memo (Python's `TAG_CHAIN`).
 pub(crate) const TAG_CHAIN: u8 = 49;
@@ -417,10 +440,16 @@ impl Stream {
         Ok((spec, live))
     }
 
-    /// Room for `bars` contract bars per row (4 until then) and `open_interest` values waiting to become known
-    /// (64 until then). Call it at start-up; it allocates.
+    /// Room for `bars` contract bars per row (4 until then, at most 64) and `open_interest` values waiting to
+    /// become known (64 until then, at most 2^20). Call it at start-up; it allocates.
     pub fn reserve_chain(&mut self, bars: usize, open_interest: usize) -> Result<(), TickError> {
         let (_, live) = self.chain_live()?;
+        if bars > MAX_CHAIN_BARS {
+            return Err(refuse(None, f64::NAN, Refusal::TooManyBars { max: MAX_CHAIN_BARS }));
+        }
+        if open_interest > MAX_OPEN_INTEREST {
+            return Err(refuse(None, f64::NAN, Refusal::OpenInterestFull { capacity: MAX_OPEN_INTEREST }));
+        }
         live.max_bars = bars.max(1);
         live.capacity = open_interest.max(live.queue.len());
         live.queue.reserve(live.capacity.saturating_sub(live.queue.len()));
@@ -444,6 +473,22 @@ impl Stream {
         let at = live.queue.partition_point(|e| (e.0, e.1) <= key);
         live.queue.insert(at, (known_at, live.seq, contract, value));
         live.seq += 1;
+        live.pushed += 1;
+        Ok(())
+    }
+
+    /// Take back the last `n` open-interest values pushed since the last row accepted: a live runner pushes a row's
+    /// own values before [`Stream::update_chain`] (a row reads them when they're published before it ends), and
+    /// takes them back if the row is refused, so a refused row leaves the stream as it was.
+    pub fn retract_open_interest(&mut self, n: usize) -> Result<(), TickError> {
+        let (_, live) = self.chain_live()?;
+        if n > live.pushed {
+            return Err(refuse(None, f64::NAN, Refusal::Retract { pushed: live.pushed }));
+        }
+        let first = live.seq - n as u64;
+        live.queue.retain(|e| e.1 < first);
+        live.seq = first;
+        live.pushed -= n;
         Ok(())
     }
 
@@ -510,6 +555,7 @@ impl Stream {
             }
             Ok(None) => {
                 live.queue.drain(..visible);
+                live.pushed = 0;
                 for &(k, _) in bars {
                     live.last_bar[k] = t;
                 }
@@ -565,6 +611,7 @@ impl Stream {
         }
         if let Some(l) = self.chain.as_deref_mut() {
             l.queue.drain(..visible);
+            l.pushed = 0;
             for &(k, _) in bars {
                 l.last_bar[k] = t;
             }
@@ -626,7 +673,7 @@ impl Stream {
             w.u8(TAG_CHAIN);
             l.save(w);
             for &v in &l.row {
-                w.f64(v);
+                w.f64(canonical_nan(v));
             }
         }
     }
@@ -639,6 +686,7 @@ impl Stream {
         l.load(&spec, r)?;
         for v in &mut l.row {
             *v = r.f64()?;
+            r.check(written_nan(*v), "a chain's stage column isn't one a snapshot writes")?;
         }
         Ok(())
     }

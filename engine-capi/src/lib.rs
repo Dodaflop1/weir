@@ -200,6 +200,7 @@ impl WeirTickError {
                     ChainRefusal::Gap { contract, .. } => (15, contract, f64::NAN),
                     ChainRefusal::OpenInterestFull { capacity } => (16, capacity, f64::NAN),
                     ChainRefusal::NoChain => (17, 0, f64::NAN),
+                    ChainRefusal::Retract { pushed } => (18, pushed, f64::NAN),
                     _ => (18, 0, f64::NAN),
                 };
                 (d.kind, d.row, d.got, d.expected, d.got_count, d.last) = (26, row(r), *t, k, why, last)
@@ -2352,8 +2353,26 @@ pub unsafe extern "C" fn weir_stream_open_interest(s: *mut CStream, contract: us
     r.unwrap_or_else(|_| panicked())
 }
 
-/// Room for `bars` contract bars per row (at most 64 through this API) and `open_interest` waiting values
-/// (`Stream::reserve_chain`). Allocates.
+/// Live: take back the last `n` open-interest values pushed since the last row accepted
+/// (`Stream::retract_open_interest`). Returns WEIR_OK, WEIR_REJECTED or WEIR_PANIC.
+///
+/// # Safety
+/// `s` must be null or a live stream handle from this library.
+#[no_mangle]
+pub unsafe extern "C" fn weir_stream_retract_open_interest(s: *mut CStream, n: usize) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if s.is_null() {
+            return null_pointer();
+        }
+        let cs = unsafe { &mut *s };
+        let r = cs.stream.retract_open_interest(n);
+        status(cs, r)
+    }));
+    r.unwrap_or_else(|_| panicked())
+}
+
+/// Room for `bars` contract bars per row (at most 64) and `open_interest` waiting values (at most 2^20)
+/// (`Stream::reserve_chain`); WEIR_REJECTED above either. Allocates.
 ///
 /// # Safety
 /// `s` must be null or a live stream handle from this library.
