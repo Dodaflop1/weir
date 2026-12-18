@@ -956,7 +956,7 @@ def ic_series(fwd, method: str = "spearman", *, horizon=None, overlap: str = "ha
     come in blocks of three horizons (where ``p_max`` reads about 8% at a
     nominal 5%, not 5%: design 0030 §14). ``overlap``: ``"hansen_hodrick"`` (the
     default), ``"skip"`` (the sweep's row, Sharpe ratio and interval, from every
-    ``horizon``-th period only) or ``"iid"`` (the interval as if the periods were independent, which
+    ``horizon``-th period only, counted from the first finite one) or ``"iid"`` (the interval as if the periods were independent, which
     warns W0977). Without a horizon a sweep warns W0977 and uses the
     independent interval; ``horizon=1`` says the periods don't overlap.
 
