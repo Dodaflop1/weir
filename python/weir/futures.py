@@ -1454,11 +1454,13 @@ class LiveChain:
         stream = self._inner._stream
         st = stream.chain_state()
         need = st["queued"] + extra
-        if need > st["capacity"]:
-            stream.reserve_chain(self._max_bars, max(need, 2 * st["capacity"]))
+        if need > st["capacity"]:  # at most the most either engine holds: a push past it is refused on both
+            stream.reserve_chain(self._max_bars, min(max(need, 2 * st["capacity"]), MAX_OPEN_INTEREST))
 
     def _queue_oi(self, known, k, value) -> None:
         import bisect
+        if len(self._oi) >= MAX_OPEN_INTEREST:  # Rust's `Refusal::OpenInterestFull`, at the same push
+            raise ValueError(f"more than {MAX_OPEN_INTEREST} open-interest values waiting to become known")
         bisect.insort_right(self._oi, (known, self._oi_seq, k, value))
         self._oi_seq += 1
 
@@ -1555,13 +1557,15 @@ class LiveChain:
         own = self._row_oi(t, parsed)
         if own:
             self._room(len(own))
-        for k, known, v in own:
-            stream.open_interest(k, known, v)
+        pushed = 0
         try:
+            for k, known, v in own:
+                stream.open_interest(k, known, v)
+                pushed += 1
             ran, outs = stream.update_chain(t, [(k, vals) for k, (vals, _) in sorted(parsed.items())])
         except BaseException:  # a refused row changes nothing: its own open interest is taken back
-            if own:
-                stream.retract_open_interest(len(own))
+            if pushed:
+                stream.retract_open_interest(pushed)
             raise
         self._accept(t, parsed)
         st = stream.chain_state()
@@ -1790,6 +1794,7 @@ class LiveChain:
         self._last_bar = {}
         for k in range(len(self._names)):
             v = r.f64()
+            r.check(_written_nan(v), "a chain's last bar isn't one a snapshot writes")
             if not math.isnan(v):
                 self._last_bar[k] = v
         self._oi_seq = r.u64()
@@ -1826,6 +1831,7 @@ class LiveChain:
 
 
 _NAN_BITS = struct.pack("<d", math.nan)
+MAX_OPEN_INTEREST = 1 << 20  # open-interest values waiting, on either engine (Rust's `MAX_OPEN_INTEREST`)
 
 
 def _nan(v) -> float:

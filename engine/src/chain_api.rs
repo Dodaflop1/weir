@@ -372,7 +372,7 @@ impl ChainLive {
     pub(crate) fn save(&self, w: &mut Writer) {
         self.stage.save(w);
         for &t in &self.last_bar {
-            w.f64(t);
+            w.f64(canonical_nan(t));
         }
         w.u64(self.seq);
         w.u64(self.queue.len() as u64);
@@ -390,6 +390,7 @@ impl ChainLive {
         self.stage.load(spec, r)?;
         for t in &mut self.last_bar {
             *t = r.f64()?;
+            r.check(written_nan(*t), "a chain's last bar isn't one a snapshot writes")?;
         }
         self.seq = r.u64()?;
         let m = r.u64()?;

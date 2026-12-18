@@ -569,6 +569,44 @@ class SnapshotFields(unittest.TestCase):
         for eng in self.ENGINES:
             self.assertEqual(quiet(weir.load_state, s, canonical, engine=eng, contracts=tb).state_bytes(), canonical)
 
+    def test_a_last_bar_nan_a_snapshot_doesnt_write_is_corrupt(self):
+        s, tb, lv = self._state()
+        st = lv.state_bytes()
+        bars = b"".join(struct.pack("<d", lv._last_bar.get(k, math.nan)) for k in range(len(lv._names)))
+        self.assertEqual(st.count(bars), 1)
+        at = st.index(bars)
+        for bits in (0x7FF8000000000001, 0xFFF8000000000000):
+            bad = _reseal(st[:at] + struct.pack("<Q", bits) + st[at + 8:])
+            for eng in self.ENGINES:
+                with self.subTest(bits=hex(bits), engine=eng):
+                    with self.assertRaises(weir.snapshot.CorruptSnapshotError):
+                        weir.load_state(s, bad, engine=eng, contracts=tb)
+
+    def test_open_interest_waiting_is_capped_alike(self):
+        """2^20 values may wait on either engine: a restore with 600,000 waiting takes one more (the Rust reserve
+        grows only up to the cap), and with 2^20 both refuse the next push."""
+        s, ch, tb, rows = _intraday_oi_case("12h", 15, "00:00")
+        name = str(tb["contract"].iloc[-1])
+        for n, fits in ((600_000, True), (1 << 20, False)):
+            lv = s.live(contracts=tb, engine="python")
+            quiet(lv.update, *rows[0][:1], bars=rows[0][1])
+            base = us("2030-01-01 00:00")
+            for i in range(n):  # straight into the queue: what `open_interest` pushes, without its checks
+                lv._queue_oi(float(base + i), len(lv._names) - 1, float(i))
+            st = lv.state_bytes()
+            after = set()
+            for eng in self.ENGINES:
+                with self.subTest(waiting=n, engine=eng):
+                    back = quiet(weir.load_state, s, st, engine=eng, contracts=tb)
+                    if fits:
+                        back.open_interest(name, known_at=base + n, value=1.0)
+                        after.add(back.state_bytes())
+                    else:
+                        with self.assertRaisesRegex(ValueError, "more than 1048576 open-interest values waiting"):
+                            back.open_interest(name, known_at=base + n, value=1.0)
+                        self.assertEqual(back.state_bytes(), st)
+            self.assertLessEqual(len(after), 1)
+
     def test_a_session_close_that_isnt_one_is_corrupt(self):
         s, tb, lv = self._state()
         st = lv.state_bytes()
