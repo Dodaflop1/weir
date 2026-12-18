@@ -1251,10 +1251,15 @@ class LiveChain:
         intents = []
         replaced = v["next_exit"] == 1.0 or (v["next_entry"] != 0.0 and v["position"] != 0.0
                                              and math.isnan(v["entry_limit"]) and math.isnan(v["entry_stop"]))
+        q = v["position"]
         for it in step.intents:
             entry = it.get("reason") == "entry"
+            if entry and roll is not None and q != 0.0 and it.get("type") == "market" and replaced:
+                # a reversal replacing the roll (§4.1): the backtest closes the old contract at its open and opens
+                # the new position in the next contract, so the runner gets the two orders, each in its contract
+                intents.append({"type": "market", "side": -1 if q > 0 else 1, "qty": abs(q), "contract": held,
+                                "reason": "reverse"})
             intents.append({**it, "contract": nxt if entry else held})
-        q = v["position"]
         if roll is not None and q != 0.0 and not replaced and not math.isnan(q):
             side = 1 if q > 0 else -1
             if self.program.roll_fill == "spread":

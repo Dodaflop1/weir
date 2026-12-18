@@ -445,6 +445,11 @@ The bullets below give each part as built, with what the build found.
   - **Intents.** The intents name a `contract`. An entry names the one held at the next open. While a position is held into a pending roll, the intents start with its two market legs, or one `calendar_spread` order (`contract` the old, `to` the new). They are listed again while the fill is carried, and left out when a pending exit or reversal replaces the roll.
   - **Expected fills.** On the fill bar they start with both legs at the broker's prices.
   - **The log.** `live.log` holds the program's inputs and `_roll`, `_roll_old_open`, `_contract`, `_margin_close`, `_expire` and `_roll_known` (the decision's end on a fill row, which the replay's actions need). The contract names are in `log.attrs["contracts"]`.
+- **Review fixes (first push).**
+  - **A fill row with an open but no high, low or close.** A pending exit or reversal replacing the roll there wasn't filled. The row was skipped, so the exit filled on the next row at the new contract's open against the old average: §4.2's chain booked $4,200 of carry as profit. The old contract now closes at its open on that row, and a reversal opens at the new open, as on a row with prices.
+  - **`max_contracts`.** A non-whole value is refused on a futures strategy, and the broker truncates its cut toward zero as it does every size.
+  - **A live reversal pending into a roll.** It is listed as two orders, the close in the old contract (reason `reverse`) and the entry in the new one, as the backtest fills it.
+  - **Decision-bar margin.** On a roll's decision bar, `Margin.per_contract`'s rate is read at the next contract's close (D7, §4.3), so the old contract's maintenance and step-0 checks are a factor `r` low. That is as the design says, and the question is with the owner.
 - **Not built in phase 2:** Rust, the IR version and text for bit 12, snapshots and `Stream::update_chain` (phase 3); 0036's pyramiding and partial exits on a roll (not built in main either), and contract limits in mini-equivalents (phase 4); per-bar dollar margin; validation on real data (phase 5).
 - **Tests** (`tests/test_futures_roll.py`, with phase 1's `tests/test_futures.py` updated where phase 2 changes what it pinned):
   - **Compatibility.** The fixture.

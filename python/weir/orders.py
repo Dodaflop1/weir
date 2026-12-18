@@ -353,6 +353,16 @@ class Size:
     named: bool = field(default=False, compare=False)
 
 
+def _whole_contract_limit(futures, rules, name) -> None:
+    """Design 0038, D7: futures trade whole contracts, so a futures strategy's ``max_contracts`` must be whole
+    (the broker also truncates its cut toward zero)."""
+    m = getattr(rules, "max_contracts", None) if futures is not None else None
+    if isinstance(m, (int, float, np.integer, np.floating)) and not isinstance(m, bool) and math.isfinite(m) \
+            and not float(m).is_integer():
+        raise ValueError(f"`{name}` trades whole futures contracts: `AccountRules(max_contracts={m!r})` isn't a whole "
+                         "number (design 0038, D7)")
+
+
 def _roll_options(futures, roll_costs, roll_fill, margin, name, capacity=None, financing=()) -> None:
     """Design 0038, phase 2: ``roll_costs=``, ``roll_fill=`` and ``Margin.per_contract`` need ``futures=``; a
     futures strategy has no capacity (a volume cap could fill one leg of a roll and not the other) and no
@@ -996,6 +1006,7 @@ class Strategy(Signal):
                  funding_every=None, bar=None, account_rules=None, annotation_locals=None, restated=None,
                  futures=None, splits=False, roll_costs=None, roll_fill="legs", _entries_from_data=False,
                  _resolved_signature=None, _cost_scale=1.0):
+        _whole_contract_limit(futures, account_rules, name or fn.__name__)
         _roll_options(futures, roll_costs, roll_fill, margin, name or fn.__name__, capacity,
                       [n for n, v in (("borrow_pct", borrow_pct), ("cash_pct", cash_pct),
                                       ("funding_pct", funding_pct)) if v is not None])

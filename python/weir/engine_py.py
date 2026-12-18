@@ -3998,8 +3998,9 @@ class Broker:
     def _roll_skipped(self, roll_r, old_open, o, expire, out) -> None:
         """A row without full prices on a roll or expiry bar: the contract changes all the same. An expiry with no
         bar of the old contract fills at its last close (§3.3); a roll whose new contract has an open but no
-        high, low or close trades its legs at the opens, and its account checks wait for the next row with
-        prices."""
+        high, low or close trades its legs at the opens, or, when a pending exit or reversal replaces it, closes
+        the old contract at its open (a reversal opening at the new open); its account checks wait for the next
+        row with prices."""
         if expire:
             if self.qty != 0.0 and not _isnan(self.last_c):
                 self.pend_exit = False
@@ -4012,6 +4013,16 @@ class Broker:
                 acct, self.acct = self.acct, False
                 try:
                     self._roll_open(roll_r, old_open, o, out)
+                    if self.qty != 0.0 and not _isnan(old_open) and (
+                            self.pend_exit or (self.pend != 0.0 and not self._rests())):
+                        # a pending exit or reversal replaced the roll (§4.1): the old contract closes at its open
+                        # here, as on a row with prices, and a reversal's new position opens at the new open; the
+                        # old contract has no later row to close on, so waiting for one would book the carry
+                        reverse = self.pend != 0.0 and not self._rests()
+                        self.pend_exit = False
+                        if self._close(old_open, REVERSE if reverse else EXIT, out) and reverse \
+                                and self.qty == 0.0 and not self.expired:
+                            self._open(self.pend, o, out)
                 finally:
                     self.acct = acct
             else:
@@ -4472,6 +4483,8 @@ class Broker:
         px, valid, stop, q, adverse = self._request(side, raw)
         if self.acct and valid:  # design 0037, D7: the contract limit, then margin, then capacity
             q = self._contract_cut(q)
+            if self.roll and not _isnan(q):  # design 0038, D7: the cut rounds toward zero, to whole contracts
+                q = float(math.trunc(q))
         if self.margin and valid and not _isnan(q):
             q = self._margin_cut(q, px, out)  # design 0022, §3.3: after the size, before the volume cap
             if self.roll:  # design 0038, D7: the cut rounds toward zero, to whole contracts

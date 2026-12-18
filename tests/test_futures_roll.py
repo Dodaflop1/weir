@@ -344,6 +344,72 @@ class HandCases(unittest.TestCase):
 
 
 # =====================================================================================================================
+class ReviewFixes(unittest.TestCase):
+    """The review of the first push: each case fails without its fix."""
+
+    def exit_rows(self):
+        """§4.2's chain, the fill row with H27's open only (no high, low or close)."""
+        rows = hand_case_rows()
+        rows[FILL] = two(flat(21000), (21210.0, math.nan, math.nan, math.nan))
+        return rows
+
+    def test_a_pending_exit_on_a_fill_row_without_prices_fills_at_the_old_open(self):
+        """The exit decided at the 21,000 close fills at the old contract's open on the fill row (+$20,000), not at
+        the next row's open in H27 against the old average (+$24,200, the carry booked as profit)."""
+        @strategy(futures=nq(), size=contracts(1), capital=100_000)
+        def out(open: P, high: P, low: P, close: P) -> Orders:
+            return Orders(entry=where(close < 20999.0, 1.0, 0.0), exit=close >= 20999.0)
+        res = quiet(out.backtest, hand_chain(self.exit_rows()))
+        self.assertEqual(col(res, "exit_price")[FILL], 21000.0)
+        self.assertEqual(col(res, "exit_reason")[FILL], engine_py.EXIT)
+        tr = res.trades.iloc[0]
+        self.assertEqual((tr["pnl"], tr["exit_contract"], tr["rolls"]), (20_000.0, "NQZ26", 0))
+        self.assertEqual(col(res, "equity")[FILL + 1], 120_000.0)
+
+    def test_a_pending_reversal_on_a_fill_row_without_prices(self):
+        @strategy(futures=nq(), size=contracts(1), capital=100_000)
+        def rev(open: P, high: P, low: P, close: P) -> Orders:
+            return Orders(entry=where(close < 20999.0, 1.0, -1.0), when_in_position="reverse")
+        res = quiet(rev.backtest, hand_chain(self.exit_rows()))
+        self.assertEqual(col(res, "exit_price")[FILL], 21000.0)
+        self.assertEqual(col(res, "exit_reason")[FILL], engine_py.REVERSE)
+        self.assertEqual(col(res, "entry_price")[FILL], 21210.0)
+        self.assertEqual(col(res, "position")[FILL], -1.0)
+        tr = res.trades.iloc[0]
+        self.assertEqual((tr["pnl"], tr["exit_contract"]), (20_000.0, "NQZ26"))
+        self.assertEqual(res.open_trade["entry_contract"], "NQH27")
+
+    def test_a_non_whole_contract_limit(self):
+        """``max_contracts=2.5`` is refused on a futures strategy; and the broker truncates the cut all the same."""
+        rules = AccountRules(calendar=CME, max_contracts=2.5)
+        with self.assertRaisesRegex(ValueError, "max_contracts=2.5"):
+            long_from_entry(bar="1h", size=contracts(3), account_rules=rules)
+        import weir.orders as orders
+        with mock.patch.object(orders, "_whole_contract_limit", lambda *a: None):
+            s = long_from_entry(bar="1h", size=contracts(3), account_rules=rules)
+        res = quiet(s.backtest, hand_chain(hand_case_rows()))
+        pos = col(res, "position")
+        self.assertEqual(pos[FILL], 2.0)
+        self.assertTrue(np.all(pos == np.trunc(pos)))
+
+    def test_a_live_reversal_on_the_decision_bar_names_both_contracts(self):
+        """A reversal pending into a roll's fill: close NQZ26 at its open, enter short in NQH27."""
+        @strategy(futures=nq(), size=contracts(1), capital=100_000)
+        def rev(open: P, high: P, low: P, close: P) -> Orders:
+            return Orders(entry=where(close < 20999.0, 1.0, -1.0), when_in_position="reverse")
+        ch = hand_chain(hand_case_rows())
+        res = quiet(rev.backtest, ch)
+        _, steps = quiet(feed_live, rev, ch, table())
+        orders_ = [(i["type"], i["side"], i["contract"], i["reason"]) for i in steps[DECIDE].intents]
+        self.assertEqual(orders_, [("market", -1, "NQZ26", "reverse"), ("market", -1, "NQH27", "entry")])
+        self.assertFalse(any(i["reason"] == "roll" for i in steps[DECIDE].intents))
+        # following them gives the backtest's fills: the close in NQZ26 at 21,000, the short in NQH27 at 21,210
+        fills = [(f["kind"], f["contract"], f["price"]) for f in steps[FILL].expected_fills]
+        self.assertEqual(fills, [("reverse", "NQZ26", 21000.0), ("entry", "NQH27", 21210.0)])
+        self.assertEqual(col(res, "exit_price")[FILL], 21000.0)
+
+
+# =====================================================================================================================
 class Expiry(unittest.TestCase):
     def last_contract(self):
         """Z26 alone (no next contract), hourly from Thursday 17 December 12:30 Chicago: its deadline is Friday 18
