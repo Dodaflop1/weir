@@ -14,6 +14,7 @@ from __future__ import annotations
 import ast
 import difflib
 import inspect
+import linecache
 import math
 import os
 import sys
@@ -895,7 +896,7 @@ def _site_loc(site) -> Loc | None:
         line, end, col, end_col = list(code.co_positions())[lasti // 2]
     except (IndexError, ValueError):
         return None
-    if line is None:
+    if line is None or not linecache.getline(code.co_filename, line):  # no source (exec, the REPL): no location
         return None
     if col is None or end_col is None:
         return Loc(code.co_filename, line)
@@ -1339,10 +1340,18 @@ class Signal:
     _made_at = None  # the call that made the program, as ``_call_site()`` gives it
 
     def _arg_loc(self, name, *, in_orders=False) -> Loc | None:
-        """The ``name=`` argument that made this program (LUC-150): the keyword in its decorator's call, else the
-        call that made it (``Strategy(fn, ..., costs=...)``), else None. With ``in_orders``, the keyword in an
-        ``Orders(...)`` call in the function's body, or None."""
+        """The ``name=`` argument that made this program (LUC-150). When a call made it (``Strategy(fn, ...,
+        costs=...)``, a decorated function's ``fn`` reused), that call; when its decorator did, the keyword in the
+        decorator's call (the call when the decorator doesn't have it); when neither is known (no source, or an
+        unpickled program), the decorator's keyword or None. With ``in_orders``, the keyword in an ``Orders(...)``
+        call in the function's body, or None."""
         fnode, start, indent, filename = _fn_ast(self.fn)
+        site = None if in_orders else _site_loc(self._made_at)
+        if site is not None and not (fnode is not None and fnode.decorator_list and filename is not None
+                                     and os.path.abspath(site.filename) == os.path.abspath(filename)
+                                     and start + min(d.lineno for d in fnode.decorator_list) - 1 <= site.lineno
+                                     <= start + fnode.lineno - 1):
+            return site  # a call made it, not the decorator
         if fnode is not None:
             for top in (fnode.body if in_orders else fnode.decorator_list):
                 for node in ast.walk(top):
@@ -1354,7 +1363,14 @@ class Signal:
                     for kw in node.keywords:
                         if kw.arg == name:
                             return _ast_loc(kw, start, indent, filename)
-        return None if in_orders else _site_loc(self._made_at)
+        return site
+
+    def __getstate__(self):
+        """The program's state without ``_made_at`` (LUC-150), whose code object can't be pickled: a pickle is
+        what it was before."""
+        state = self.__dict__.copy()
+        state.pop("_made_at", None)
+        return state
 
     def _check_event_bars(self, decls, ir) -> None:
         """W0222: the event inputs and the timeframes must give one `bar` (design 0023, §3.1)."""

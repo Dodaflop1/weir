@@ -11,11 +11,16 @@
   decorator's keyword, the call that made the program, or the rules'
   ``Orders(costs=...)``. They no longer point at ``open``.
 
-Each location is checked by the source text it underlines.
+Each location is checked by the source text it underlines. A call that makes
+a program with a decorated function's ``fn`` is the location, not the
+decorator's valid argument; with no source (``exec``, the REPL) there is no
+location; and a program made by a call pickles as before, under spawn too.
 """
 
 import linecache
+import multiprocessing
 import os
+import pickle
 import sys
 import unittest
 
@@ -58,6 +63,10 @@ def rules(open: Price, high: Price, low: Price, close: Price) -> Orders:
 
 def weights(open: Price, close: Price) -> Weights:
     return Weights(where(close > 0.0, 0.5, 0.0))
+
+
+def _run_in_child(prog):
+    return prog.name, type(prog).__name__, prog.saved_ir()
 
 
 class Restated(unittest.TestCase):
@@ -195,6 +204,58 @@ class Costs_(unittest.TestCase):
         d = error(lambda: portfolio(weights, costs=Costs(slippage_pct=-0.1)))
         self.assertEqual(d.code, "W0245")
         self.assertEqual(underlined(d.loc), "portfolio(weights, costs=Costs(slippage_pct=-0.1))")
+
+
+
+@strategy(size=units(1), costs=Costs(slippage_pct=0.1), capacity=Capacity(0.1))
+def decorated(open: Price, high: Price, low: Price, close: Price, volume: Volume) -> Orders:
+    return Orders(entry=where(close > 0.0, 1.0, 0.0))
+
+
+class Review(unittest.TestCase):
+    def test_a_call_reusing_a_decorated_function_is_the_location(self):
+        d = error(lambda: Strategy(decorated.fn, "x", costs=Costs(slippage_pct=-1)))
+        self.assertEqual(d.code, "W0245")
+        self.assertEqual(underlined(d.loc), 'Strategy(decorated.fn, "x", costs=Costs(slippage_pct=-1))')
+        s = Strategy(decorated.fn, "y", capacity=Capacity(0.1, open_from="fill_bar"))
+        d = error(s.saved_ir)
+        self.assertEqual(d.code, "W0501")
+        self.assertEqual(underlined(d.loc), 'Strategy(decorated.fn, "y", capacity=Capacity(0.1, open_from="fill_bar"))')
+
+    def test_no_source_gives_no_location(self):
+        found = {}
+        src = (
+            "def rules(open: Price, high: Price, low: Price, close: Price, volume: Volume) -> Orders:\n"
+            "    return Orders(entry=where(close > 0.0, 1.0, 0.0))\n"
+            "def w(open: Price, close: Price) -> Weights:\n"
+            "    return Weights(where(close > 0.0, 0.5, 0.0))\n"
+            "found['W0245'] = error(lambda: Strategy(rules, 'x', costs=Costs(slippage_pct=-1)))\n"
+            "found['W0247'] = error(lambda: portfolio(w, costs=Costs(slippage_pct=0.1)))\n"
+            "found['W0501'] = error(Strategy(rules, 'y', capacity=Capacity(0.1, open_from='fill_bar')).saved_ir)\n")
+        exec(compile(src, "<string>", "exec"), {**globals(), "found": found})
+        for code, d in found.items():
+            with self.subTest(code=code):
+                self.assertEqual(d.code, code)
+                self.assertIsNone(d.loc)
+
+    def test_a_program_made_by_a_call_pickles(self):
+        progs = [Signal(restated_sig, restated="allow"), Signal(rules_signal),
+                 Strategy(rules, "s", costs=Costs(slippage=0.01))]  # `portfolio(fn, ...)` doesn't pickle on main either
+        for prog in progs:
+            with self.subTest(prog=prog.name):
+                back = pickle.loads(pickle.dumps(prog))
+                self.assertNotIn("_made_at", back.__dict__)
+                self.assertEqual(list(back.__dict__), [k for k in prog.__dict__ if k != "_made_at"])
+                self.assertEqual(back.ir.node_lines(), prog.ir.node_lines())
+
+    def test_a_program_made_by_a_call_pickles_under_spawn(self):
+        prog = Strategy(rules, "s", costs=Costs(slippage=0.01))
+        with multiprocessing.get_context("spawn").Pool(1) as pool:
+            self.assertEqual(pool.apply(_run_in_child, (prog,)), ("s", "Strategy", prog.saved_ir()))
+
+
+def rules_signal(t: Time, x: Ratio) -> Ratio:
+    return x * 2.0
 
 
 if __name__ == "__main__":
