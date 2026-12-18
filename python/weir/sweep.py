@@ -377,7 +377,12 @@ def _score_stats(series, periods: int, horizon=None, overlap: str = "hansen_hodr
     if horizon is None or horizon == 1 or overlap == "iid":
         se = math.sqrt((1 + 0.5 * sr ** 2) / max(1, n))
     elif overlap == "skip":  # the row from every horizon-th period alone: independent periods, fewer of them
-        return _score_stats(pd.Series(full[::horizon]), periods)
+        row = _score_stats(pd.Series(full[::horizon]), periods)
+        if n <= horizon:
+            row["sharpe_lo"] = row["sharpe_hi"] = math.nan
+        return row
+    elif n <= horizon:  # every period overlaps every other: no interval (the sweep warns W0977 once)
+        se = math.nan
     else:
         q, _ = _overlap_ratio(full, horizon)
         se = math.sqrt((q + 0.5 * sr ** 2) / max(1, n))
@@ -897,8 +902,15 @@ def sweep(make, data=None, *, grid=None, settings=None, reference=None, score=No
         _LOCAL_TOP.pop(token, None)
         _forget(token)
     msgs.emit(stacklevel=2)
-    return SweepResult._assemble(make, data, cols, engine, score, periods, freq, kind or "strategy", rows, names,
-                                 ref_row, results, errs, same_as, fps, assembly)
+    res = SweepResult._assemble(make, data, cols, engine, score, periods, freq, kind or "strategy", rows, names,
+                                ref_row, results, errs, same_as, fps, assembly)
+    if res.horizon is not None and res.horizon > 1 and res.overlap != "iid":
+        from .overfitting import _short_score_warning
+        n = res.table["periods"]
+        short = int(((n <= res.horizon) & res.table["error"].isna()).sum())
+        if short:
+            warnings.warn(_short_score_warning(short, res.horizon, "the score"), WeirWarning, stacklevel=2)
+    return res
 
 
 def _take(ctx, got, assembly, results, errs, errors, rows):

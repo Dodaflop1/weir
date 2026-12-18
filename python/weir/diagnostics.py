@@ -913,7 +913,10 @@ window's start, PBO leaves out the periods next to its block boundaries, and
 `overlap="skip"` instead computes the row from every `horizon`-th period.
 
 The warning also appears when the interval is forced to `overlap="iid"`
-with a horizon above 1, or with none. A score function of your own can set
+with a horizon above 1, or with none, and when a score has no more periods
+than its horizon. Then every period overlaps every other, no interval can be
+estimated from them, and `sharpe_lo` and `sharpe_hi` are NaN (as is
+walk-forward's interval when its out-of-sample series is that short). A score function of your own can set
 `score.horizon = h` to say the same. (The design's working code was W0944;
 design 0025 uses that.)"""
 

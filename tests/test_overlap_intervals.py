@@ -224,6 +224,64 @@ class ScoreStats(unittest.TestCase):
                          sw_mod._score_stats(pd.Series(x.to_numpy()[::10]), 252))
 
 
+class ShortScores(unittest.TestCase):
+    """A score with no more periods than its horizon has no interval: every
+    period overlaps every other, and the variance sum is 0 up to rounding."""
+
+    def test_no_interval_at_or_below_the_horizon(self):
+        rng = np.random.default_rng(30)
+        for n, H in ((2, 20), (15, 20), (20, 20), (5, 5), (2, 2)):
+            x = pd.Series(rng.standard_normal(n) * 0.01)
+            if n == 2:
+                x = pd.Series([0.1, 0.2])
+            with self.subTest(n=n, H=H):
+                row = sw_mod._score_stats(x, 252, H)
+                self.assertTrue(math.isnan(row["sharpe_lo"]) and math.isnan(row["sharpe_hi"]))
+                self.assertEqual(row["sharpe"], sw_mod._score_stats(x, 252)["sharpe"])  # the estimate stays
+                self.assertEqual(row["periods"], n)
+                row = sw_mod._score_stats(x, 252, H, "skip")
+                self.assertTrue(math.isnan(row["sharpe_lo"]) and math.isnan(row["sharpe_hi"]))
+
+    def test_one_period_above_the_horizon_has_an_interval(self):
+        rng = np.random.default_rng(31)
+        for H in (2, 5, 20):
+            x = pd.Series(rng.standard_normal(H + 1) * 0.01)
+            row = sw_mod._score_stats(x, 252, H)
+            with self.subTest(H=H):
+                self.assertTrue(math.isfinite(row["sharpe_lo"]) and math.isfinite(row["sharpe_hi"]))
+                self.assertLess(row["sharpe_lo"], row["sharpe_hi"])
+
+    def test_missing_periods_dont_count(self):
+        x = pd.Series([0.1, np.nan, 0.2, np.nan, 0.05] + [np.nan] * 30)  # 3 finite periods, 35 in all
+        row = sw_mod._score_stats(x, 252, 5)
+        self.assertTrue(math.isnan(row["sharpe_lo"]))
+
+    def test_walk_forward_out_of_sample_too_short(self):
+        rng = np.random.default_rng(32)
+        R = pd.DataFrame(rng.standard_normal((30, 3)) * 0.01)
+        with warnings.catch_warnings(record=True) as got:
+            warnings.simplefilter("always")
+            st = walk_forward(R, train=20, test=10, horizon=20)["stats"]  # 10 out-of-sample periods
+        self.assertTrue(math.isnan(st["sharpe_lo"]) and math.isnan(st["sharpe_hi"]))
+        self.assertTrue(any("W0977" in str(w.message) and "out-of-sample" in str(w.message) for w in got))
+        st = walk_forward(R, train=20, test=10, horizon=5)["stats"]
+        self.assertTrue(math.isfinite(st["sharpe_lo"]))
+
+    def test_a_sweep_warns_once(self):
+        df = F.a_panel(21, n=10, T=260)
+        close = df["close"].unstack(level=1)
+        fwd = close.shift(-5) / close - 1.0
+        H = 400  # more than the sweep's periods
+        with warnings.catch_warnings(record=True) as got:
+            warnings.simplefilter("always")
+            sw = weir.sweep(F.momentum_signal, df, grid={"n": [1, 2, 3]}, score=ic_series(fwd, horizon=H), workers=1)
+        msgs = [str(w.message) for w in got if "W0977" in str(w.message)]
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("in 3 rows", msgs[0])
+        self.assertTrue(sw.table["sharpe_lo"].isna().all() and sw.table["sharpe_hi"].isna().all())
+        self.assertTrue(sw.table["sharpe"].notna().all())
+
+
 # --------------------------------------------------------------- D12: calibration
 
 

@@ -714,14 +714,33 @@ def walk_forward(returns, *, train, test, anchored: bool = True, select="sharpe"
 
 def _overlap_interval(st: dict, r, horizon: int, periods: int) -> None:
     """``stats()``'s Sharpe interval, its first term scaled by the overlap's
-    long-run variance ratio (design 0030 D12): in place."""
+    long-run variance ratio (design 0030 D12): in place. NaN, with W0977,
+    when the series has no more periods than the horizon: its periods then
+    all overlap one another, and no interval can be estimated from them."""
     r = r[np.isfinite(r)]
+    if len(r) <= horizon:
+        st["sharpe_lo"] = st["sharpe_hi"] = math.nan
+        warnings.warn(_short_score_warning(1, horizon, "walk-forward's out-of-sample series"), _weir_warning(),
+                      stacklevel=3)
+        return
     sr = st["sharpe"] / math.sqrt(periods)
     if not math.isfinite(sr):
         return
     q, _ = _overlap_ratio(r, horizon)
     se = math.sqrt((q + 0.5 * sr ** 2) / max(1, len(r))) * math.sqrt(periods)
     st["sharpe_lo"], st["sharpe_hi"] = float(st["sharpe"] - 1.96 * se), float(st["sharpe"] + 1.96 * se)
+
+
+def _weir_warning():
+    from .diagnostics import WeirWarning
+    return WeirWarning
+
+
+def _short_score_warning(count: int, horizon: int, what: str) -> str:
+    """W0977's text for scores too short for their horizon (design 0030 §14)."""
+    return (f"W0977: {what} has no more periods than its horizon ({horizon}){'' if count == 1 else f' in {count} rows'}"
+            ": every period overlaps every other, so no interval can be estimated, and its sharpe_lo and "
+            "sharpe_hi are NaN. Score over more periods than the horizon")
 
 
 # ------------------------------------------------------- random search (D5)
