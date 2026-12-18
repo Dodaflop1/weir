@@ -28,7 +28,9 @@ from the second, and every other digest was equal in both. The test compares
 the set its own environment produces.
 
 The chains are integer random walks on a 0.25 grid, so the digests are the
-same bits on every machine.
+same bits on every machine. The roll schedule is hashed as CSV with ``\n``
+line endings on every platform (pandas writes ``\r\n`` on Windows otherwise);
+on Linux, where the fixture was recorded, that is the same text.
 """
 
 import hashlib
@@ -137,7 +139,7 @@ def _futures_digests() -> dict:
             r = wf.run(fut, ch)
             key = f"fut_{name}_{k}"
             out[f"{key}_stage"] = _sha(np.asarray(r.frame.to_numpy(), dtype=np.float64))
-            out[f"{key}_rolls"] = hashlib.sha256(r.rolls.to_csv(index=False).encode()).hexdigest()
+            out[f"{key}_rolls"] = hashlib.sha256(r.rolls.to_csv(index=False, lineterminator="\n").encode()).hexdigest()
             for sname, s in _signals(fut).items():
                 out[f"{key}_{sname}"] = _sha(np.asarray(s.backtest(ch), dtype=np.float64))
             out[f"{key}_mnq"] = _sha(np.asarray(
