@@ -338,7 +338,9 @@ class DefaultRule(unittest.TestCase):
         tz, th = chain.t[chain.k == 1], chain.t[chain.k == 2]
         at = row["decided"].value // 1000
         self.assertEqual(row["factor"], ch[th == at][0] / cz[tz == at][0])
-        self.assertEqual(f["_margin_close"].iloc[d], ch[th == at][0])       # the next contract's close
+        # the held contract's own close (the owner's option A on design 0038 phase 2's review; it was the next
+        # contract's close, and the broker now divides per-contract rates by the factor at the fill)
+        self.assertEqual(f["_margin_close"].iloc[d], cz[tz == at][0])
         self.assertEqual(f["_contract"].iloc[d], 1.0)
         self.assertEqual(f["_contract"].iloc[d + 1], 2.0)
         self.assertEqual(f["_roll"].iloc[d + 1], row["factor"])
