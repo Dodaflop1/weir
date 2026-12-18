@@ -732,6 +732,90 @@ class ChainStage:
                 "_roll": roll, "_roll_old_open": old_open, "_contract": float(h), "_margin_close": margin_close,
                 "_expire": expire}
 
+    # -- snapshots (design 0038, phase 3): Rust's `Stage::save`, byte for byte ----------------------------------------
+    _REASONS = ("rule", "backstop", "backstop, no factor")
+
+    def _save_roll(self, w, p, filled) -> None:
+        if p is None:
+            w.bool(False)
+            return
+        w.bool(True)
+        w.f64(float(p["from"]))
+        w.f64(float(p["r"]))
+        w.f64(float(p["row"]))
+        w.f64(float(p["t"]))
+        w.f64(float(p["known_at"]))
+        w.bool(bool(p["forced"]))
+        w.u8(self._REASONS.index(p["reason"]))
+        w.f64(float(p["carried"]))
+        w.f64(float(p["fill_row"]) if filled else 0.0)
+        w.f64(float(p["fill_t"]) if filled else math.nan)
+
+    def save(self, w) -> None:
+        w.f64(float(self.held))
+        w.f64(float(self.row))
+        w.f64(math.nan if self.last_t is None else float(self.last_t))
+        w.bool(self.wanted)
+        w.bool(self.expire_next)
+        w.bool(self.expired)
+        w.f64(float(self.count))
+        if self.acc is None:
+            w.bool(False)
+        else:
+            s, sh, sn, partial = self.acc
+            w.bool(True)
+            w.f64(float(self.sessions.closes[s]))
+            w.f64(float(sh))
+            w.f64(float(sn))
+            w.bool(partial)
+        for v in (self.forced, self.deferred, self.carried):
+            w.f64(float(v))
+        for v in (self.first_forced, self.first_deferred, self.first_carried):
+            w.f64(-1.0 if v is None else float(v))
+        self._save_roll(w, self.pending, False)
+        self._save_roll(w, self.rolls[-1] if self.rolls else None, True)
+        for o, k in zip(self.oi, self.oi_known):
+            w.f64(float(o))
+            w.f64(float(k))
+
+    def _load_roll(self, r, filled):
+        if not r.bool():
+            return None
+        f = r.f64()
+        r.check(f == math.floor(f) and 0 <= f and f + 1 < len(self.names), "a chain's roll out of range")
+        p = {"from": int(f), "to": int(f) + 1, "r": r.f64(), "row": r.f64(), "t": r.f64(), "known_at": r.f64(),
+             "forced": r.bool()}
+        code = r.u8()
+        r.check(code < 3, "a chain's roll reason out of range")
+        p["reason"] = self._REASONS[code]
+        p["carried"] = r.f64()
+        fill_row, fill_t = r.f64(), r.f64()
+        p["row"], p["carried"] = int(p["row"]), int(p["carried"])
+        if filled:
+            p.update(fill_row=int(fill_row), fill_t=fill_t, effective=fill_t)
+        return p
+
+    def load(self, r) -> None:
+        held, row, last_t = r.f64(), r.f64(), r.f64()
+        r.check(held == math.floor(held) and -1 <= held < len(self.names), "a chain's held contract out of range")
+        self.held, self.row = int(held), int(row)
+        self.last_t = None if math.isnan(last_t) else last_t
+        self.wanted, self.expire_next, self.expired = r.bool(), r.bool(), r.bool()
+        self.count = int(r.f64())
+        if r.bool():
+            close, sh, sn, partial = r.f64(), r.f64(), r.f64(), r.bool()
+            self.acc = (self.sessions.first_closing_at_or_after(close), sh, sn, partial)
+        else:
+            self.acc = None
+        self.forced, self.deferred, self.carried = (int(r.f64()) for _ in range(3))
+        self.first_forced, self.first_deferred, self.first_carried = (
+            None if v < 0 else int(v) for v in (r.f64(), r.f64(), r.f64()))
+        self.pending = self._load_roll(r, False)
+        last = self._load_roll(r, True)
+        self.rolls = [] if last is None else [last]
+        for k in range(len(self.names)):
+            self.oi[k], self.oi_known[k] = r.f64(), r.f64()
+
     def _initial(self, t: float) -> int:
         """The contract held at the first row: the first of the table whose backstop cutoff is after the row's
         end."""
@@ -826,6 +910,29 @@ def check_grid(chain: Chain, spec: Spec) -> None:
 def run(futures: Futures, chain: Chain, *, check: bool = True) -> StageRun:
     """Step ``chain`` through the chain stage (``ChainStage``), as a backtest does."""
     import pandas as pd
+    stage, oi = _prepare(futures, chain, check)
+    order = None if oi is None else np.argsort(oi[0], kind="stable")
+    j = 0
+    rows = []
+    for i in range(len(chain)):
+        t = float(chain.times[i])
+        if oi is not None:
+            while j < len(order) and oi[0][order[j]] <= stage.end(t):
+                q = order[j]
+                stage.open_interest(oi[0][q], int(oi[1][q]), oi[2][q])
+                j += 1
+        out = stage.update(t, chain.row(i))
+        if out is not None:
+            rows.append(out)
+    cols = ["t", *RAW, "chain_volume", "_roll", "_roll_old_open", "_contract", "_margin_close", "_expire"]
+    frame = pd.DataFrame({c: np.array([r[c] for r in rows], dtype=np.float64) for c in cols})
+    return _stage_run(futures, chain, frame, [{**p, "from": p["from"], "to": p["to"]} for p in stage.rolls], stage,
+                      oi)
+
+
+def _prepare(futures: Futures, chain: Chain, check: bool = True):
+    """The chain's checks (the root, the tick grid, each contract's bars at least `bar` apart), and the open
+    interest a `Roll.open_interest` rule reads as ``(known_at, contract, value)``: the stage that would run it."""
     if not isinstance(chain, Chain):
         raise TypeError(f"a futures program runs on a `weir.futures.Chain`, not {type(chain).__name__}")
     if chain.root is not None and chain.root != futures.spec.root:
@@ -852,39 +959,165 @@ def run(futures: Futures, chain: Chain, *, check: bool = True) -> StageRun:
         else:
             raise KeyError("`Roll.open_interest` needs open interest: an `open_interest` column in the chain's bars, "
                            "or `Chain(..., open_interest=table)` with `contract`, `known_at` and `open_interest`")
-    order = None if oi is None else np.argsort(oi[0], kind="stable")
-    j = 0
-    rows = []
-    for i in range(len(chain)):
-        t = float(chain.times[i])
-        if oi is not None:
-            while j < len(order) and oi[0][order[j]] <= stage.end(t):
-                q = order[j]
-                stage.open_interest(oi[0][q], int(oi[1][q]), oi[2][q])
-                j += 1
-        out = stage.update(t, chain.row(i))
-        if out is not None:
-            rows.append(out)
-    cols = ["t", *RAW, "chain_volume", "_roll", "_roll_old_open", "_contract", "_margin_close", "_expire"]
-    frame = pd.DataFrame({c: np.array([r[c] for r in rows], dtype=np.float64) for c in cols})
+    return stage, oi
+
+
+def _stage_run(futures, chain, frame, rolls, stage, oi) -> "StageRun":
+    """A ``StageRun`` from the stage's rows (``frame``, a ``t`` column first) and its filled rolls (dicts with
+    ``from``, ``to``, ``r``, ``row``, ``t``, ``known_at``, ``forced``, ``reason``, ``carried``, ``fill_row``,
+    ``fill_t``)."""
+    import pandas as pd
+    frame = frame.copy()
     frame.index = pd.DatetimeIndex(pd.to_datetime(frame.pop("t").astype(np.int64), unit="us", utc=True), name="t")
-    rolls = pd.DataFrame([{"from": stage.names[p["from"]], "to": stage.names[p["to"]], "decided": _ts(p["t"]),
+    names = list(chain.contracts)
+    table = pd.DataFrame([{"from": names[p["from"]], "to": names[p["to"]], "decided": _ts(p["t"]),
                            "filled": _ts(p["fill_t"]), "decided_row": p["row"], "filled_row": p["fill_row"],
                            "factor": p["r"], "forced": p["forced"], "reason": p["reason"],
-                           "carried": p["carried"]} for p in stage.rolls],
+                           "carried": p["carried"]} for p in rolls],
                          columns=["from", "to", "decided", "filled", "decided_row", "filled_row", "factor", "forced",
                                   "reason", "carried"])
     actions = pd.DataFrame({
-        "known_at": np.array([p["known_at"] for p in stage.rolls], dtype=np.int64),
-        "effective": np.array([p["effective"] for p in stage.rolls], dtype=np.float64),
-        "split": np.ones(len(stage.rolls)), "cash": np.zeros(len(stage.rolls)),
-        "roll": np.array([p["r"] for p in stage.rolls], dtype=np.float64)})
-    return StageRun(frame, actions, rolls, stage, oi is not None and chain.oi_events is None)
+        "known_at": np.array([p["known_at"] for p in rolls], dtype=np.int64),
+        "effective": np.array([p["fill_t"] for p in rolls], dtype=np.float64),
+        "split": np.ones(len(rolls)), "cash": np.zeros(len(rolls)),
+        "roll": np.array([p["r"] for p in rolls], dtype=np.float64)})
+    return StageRun(frame, actions, table, stage, oi is not None and chain.oi_events is None)
+
+
+def table_key(table) -> tuple:
+    """A contract table's identity, for a program's cache of engine programs (design 0038, phase 3)."""
+    names, last, first = table_arrays(table) if not isinstance(table, tuple) else table
+    return (tuple(names), np.asarray(last, dtype=np.float64).tobytes(), np.asarray(first, dtype=np.float64).tobytes())
+
+
+def engine_program(program, engine, table):
+    """``program``'s engine program (a Rust ``RustProgram``, or a ``PyProgram``) on contract table ``table``."""
+    program._chain_table = table if isinstance(table, tuple) else table_arrays(table)
+    try:
+        return program._program(engine)
+    finally:
+        program._chain_table = None
+
+
+def run_rust(futures: Futures, chain: Chain, program) -> "StageRun":
+    """The Rust engine's chain stage over ``chain`` (``Program::run_chain``), as a ``StageRun``: the same columns,
+    rolls and counts as :func:`run`, bit for bit."""
+    import types
+
+    import pandas as pd
+
+    from . import engine_rust as er
+    _, oi = _prepare(futures, chain, True)
+    prog = engine_program(program, er, chain)
+    out = er.run_chain(prog, len(chain.contracts), chain.t, chain.k, [chain.values[c] for c in RAW], oi)
+    cols = ["t", *RAW, "chain_volume", "_roll", "_roll_old_open", "_contract", "_margin_close", "_expire"]
+    frame = pd.DataFrame({c: out["columns"][j] for j, c in enumerate(cols)})
+    rolls = []
+    for v in out["rolls"][:out["n_filled"]]:
+        rolls.append({"from": int(v[0]), "to": int(v[1]), "r": float(v[2]), "row": int(v[3]), "t": float(v[4]),
+                      "known_at": float(v[5]), "forced": bool(v[6]), "reason": er.ROLL_REASONS[int(v[7])],
+                      "carried": int(v[8]), "fill_row": int(v[9]), "fill_t": float(v[10])})
+    c = out["counts"]
+    first = [None if math.isnan(x) else int(x) for x in c[3:6]]
+    stage = types.SimpleNamespace(forced=int(c[0]), deferred=int(c[1]), carried=int(c[2]), first_forced=first[0],
+                                  first_deferred=first[1], first_carried=first[2], names=list(chain.contracts))
+    return _stage_run(futures, chain, frame, rolls, stage, oi)
 
 
 def _ts(us):
     import pandas as pd
     return pd.Timestamp(int(us), unit="us", tz="UTC")
+
+
+# --- the chain in the IR (design 0038, phase 3) -----------------------------------------------------------------
+ROLL_KINDS = {"before_expiry": 0, "volume": 1, "open_interest": 2}
+STAGE_OUTPUTS = ("t", *RAW, "chain_volume", "_roll", "_roll_old_open", "_contract", "_margin_close", "_expire",
+                 "_roll_known")
+
+
+def program_table(futures: Futures):
+    """The program's own contract table (design 0038, phase 3, decision 2): the spec's listing over 2000 to 2035,
+    clipped to its calendar's range, as ``(names, last_trade, first_notice)``. ``save()``, ``saved_ir()``,
+    ``to_text()`` (so fingerprints and sweeps' keys) and ``live()`` use it; ``backtest(chain)`` uses the chain's own
+    table. A contract whose expiry the calendar can't place (past its range) is left out."""
+    import pandas as pd
+    spec = futures.spec
+    if spec.expiry is None:
+        raise ValueError(f"spec {spec.root!r} has no `expiry` function, so it has no default contract table: "
+                         "give one (`live(contracts=table)`, `save(path, contracts=table)`)")
+    cal = futures.resolved_calendar()
+    y0, m0 = max(LISTING_START, (cal.start.year, cal.start.month))
+    y1, m1 = min(LISTING_END, (cal.end.year, cal.end.month))
+    rows = []
+    for y in range(y0, y1 + 1):
+        for m in range(1, 13):
+            if (y, m) < (y0, m0) or (y, m) > (y1, m1) or MONTH_CODES[m - 1] not in spec.months:
+                continue
+            try:
+                lt = int(spec.expiry(y, m, futures.calendar))
+            except Exception:  # noqa: BLE001 -- an expiry the calendar can't place: not listed
+                continue
+            rows.append((spec.contract(y, m), lt, np.nan))
+    if not rows:
+        raise ValueError(f"{spec.root}'s calendar places no contract's expiry between 2000 and 2035")
+    tb = pd.DataFrame(rows, columns=["contract", "last_trade", "first_notice"])
+    tb = tb.sort_values("last_trade", kind="stable").reset_index(drop=True)
+    tb.attrs["root"] = spec.root
+    return tb
+
+
+def table_arrays(table):
+    """``(names, last_trade, first_notice)`` of a contract table (a DataFrame, a dict or a ``Chain``)."""
+    if isinstance(table, tuple):
+        return list(table[0]), np.asarray(table[1], dtype=np.float64), np.asarray(table[2], dtype=np.float64)
+    if isinstance(table, Chain):
+        return list(table.contracts), np.asarray(table.last_trade, dtype=np.float64), \
+            np.asarray(table.first_notice, dtype=np.float64)
+    names, last, first, _ = _table(table)
+    return names, last, first
+
+
+def _whole(v) -> str:
+    return "nan" if not math.isfinite(v) else str(int(v))
+
+
+def chain_lines(futures: Futures, names, last, first, calendar_id: int) -> list:
+    """The IR's ``chain`` section (IR 26): the rule, the bar, the calendar table it reads, the spec's tick, and one
+    ``contract`` line per contract of the table with every instant the stage needs worked out here, so the Rust
+    engine does no time-zone arithmetic (as design 0037's flat-by tables)::
+
+        chain <kind> <bar µs> <calendar id> <confirm> <exit_before> <published µs> <tick p> <tick q> <n>
+        contract <k> <name> <last_trade> <first_notice|nan> <cutoff|nan> <roll instant|nan>
+
+    ``kind`` is 0 ``before_expiry``, 1 ``volume``, 2 ``open_interest``. A cutoff or roll instant the calendar
+    can't place is ``nan``: the stage raises if it ever needs it, as the Python stage does."""
+    rule = futures.roll
+    stage = ChainStage(futures, names, last, first)
+    tick = futures.spec.tick
+    out = [f"chain {ROLL_KINDS[rule.kind]} {int(futures.bar_us)} {calendar_id} {rule.confirm} {rule.exit_before} "
+           f"{int(rule.published_us)} {tick.numerator} {tick.denominator} {len(names)}"]
+    for k, name in enumerate(names):
+        if any(ch.isspace() for ch in name) or not name:
+            raise ValueError(f"a contract's name can't hold a space: {name!r}")
+        try:
+            cutoff = stage.cutoff(k)
+        except ValueError:
+            cutoff = math.nan
+        inst = math.nan
+        if rule.kind == "before_expiry":
+            try:
+                inst = stage.roll_instant(k)
+            except ValueError:
+                inst = math.nan
+        out.append(f"contract {k} {name} {_whole(float(last[k]))} {_whole(float(first[k]))} {_whole(cutoff)} "
+                   f"{_whole(inst)}")
+    return out
+
+
+def calendar_table(futures: Futures):
+    """The ``"1D"`` table of the chain's calendar (its sessions), which the IR's ``chain`` section names."""
+    from . import calendars as cals
+    return cals.table_for(futures.resolved_calendar(), "1D", 0.0)
 
 
 def warn_run(name: str, r: StageRun, held_nofactor: int = 0) -> None:
@@ -928,23 +1161,21 @@ def held_warning(name: str, what: str) -> str:
 def backtest(program, data, engine, cols):
     """``program.backtest(chain)`` for a program declared with ``futures=`` (design 0038), or
     ``program.backtest(live.log)``, which takes the stage's logged columns as given."""
+    from .compiler import _engine
+    eng = _engine(engine, program.ir)
     if _is_log(data):
-        if engine == "rust":
-            raise RuntimeError(f"the Rust engine doesn't run futures chains yet: {NOT_YET}")
         if "actions" in cols:
             raise ValueError(f"`{program.name}` trades a futures chain, whose rolls are its only actions: leave "
                              "`actions=` out (the log's `_roll` and `_roll_known` give them)")
-        return replay(program, data, cols)
+        return replay(program, data, cols, eng)
     if not isinstance(data, Chain):
         raise TypeError(f"`{program.name}` trades futures (`futures=`): pass a `weir.futures.Chain` (each "
                         f"contract's bars and the contract table), not {type(data).__name__}")
     if "actions" in cols:
         raise ValueError(f"`{program.name}` trades a futures chain, whose rolls are its only actions: leave "
                          "`actions=` out (the chain stage computes them)")
-    if engine == "rust":
-        raise RuntimeError(f"the Rust engine doesn't run futures chains yet: {NOT_YET}")
-    r = run(program.futures, data)
-    out = program_on(program, r.frame, r.actions, cols)
+    r = run(program.futures, data) if eng is None else run_rust(program.futures, data, program)
+    out = program_on(program, r.frame, r.actions, cols, eng, data)
     strategy = hasattr(out, "bars")
     held = 0
     if strategy:  # design 0038, phase 2: the trade table's roll columns, the roll legs, the zero sizes
@@ -974,7 +1205,7 @@ def _is_log(data) -> bool:
     return cols is not None and all(c in cols for c in LOG_COLUMNS)
 
 
-def program_on(program, frame, actions, cols):
+def program_on(program, frame, actions, cols, eng=None, table=None):
     """Run ``program`` on the stage's rows (``frame``: the program's inputs and the stage's other outputs), taking
     every stage column as given: a backtest on a chain, and ``backtest(live.log)`` (design 0038, §3.2's log)."""
     inputs = [n for n, _ in program.inputs]
@@ -988,10 +1219,13 @@ def program_on(program, frame, actions, cols):
         if c in inputs:
             args[c] = frame[c].to_numpy(dtype=np.float64)
     program._on_chain = True
+    if eng is not None and table is not None:  # the engine program on the chain's own table (decision 2)
+        program._chain_table = table_arrays(table)
     try:
-        return program.backtest(frame[keep], engine="python", **args)
+        return program.backtest(frame[keep], engine="python" if eng is None else "rust", **args)
     finally:
         program._on_chain = False
+        program._chain_table = None
 
 
 def finish(program, res, r: StageRun) -> int:
@@ -1089,21 +1323,15 @@ class LiveChain:
     ``_contract``, ``_margin_close``, ``_expire``, ``chain_volume`` and ``_roll_known``, the decision's end on a
     fill row), indexed by bar start; ``program.backtest(live.log)`` takes them as given and reproduces every
     output. ``chain`` is the contract bars received, as a ``Chain``, so ``weir.futures.run`` recomputes the
-    log's columns. Snapshots are design 0038's phase 3."""
+    log's columns. ``state_bytes()`` and ``save_state(file)`` take a snapshot (design 0038, phase 3), and
+    ``weir.load_state(program, state, contracts=...)`` restores it on either engine; the log and the chain start
+    empty after a restore."""
 
-    def __init__(self, program, inner, contracts=None):
+    def __init__(self, program, inner, contracts=None, engine=None):
         import pandas as pd
         self.program, self._inner = program, inner
         f = program.futures
-        if contracts is None:
-            try:
-                table = f.spec.listing(calendar=f.calendar)
-            except ValueError as e:
-                raise ValueError(f"`{program.name}` live: the spec's default contract table (2000 to 2035) can't be "
-                                 f"built on its calendar ({e}); pass `live(contracts=table)`, e.g. "
-                                 f"`{f.spec.root}.listing(start, end, calendar=...)`") from None
-        else:
-            table = contracts
+        table = live_table(program, contracts)
         if isinstance(table, dict):
             table = pd.DataFrame(table)
         self._table = table
@@ -1112,7 +1340,12 @@ class LiveChain:
             raise ValueError(f"the contract table is {root}'s, but `{program.name}` trades {f.spec.root}")
         self._index = {c: i for i, c in enumerate(names)}
         self._names = names
-        self.stage = ChainStage(f, names, last, first)
+        self._table_arrays = (list(names), np.asarray(last, dtype=np.float64), np.asarray(first, dtype=np.float64))
+        self.stage = ChainStage(f, names, last, first)  # on the Rust engine, only for its calendar's sessions
+        self._rust = engine is not None
+        self._n_rolls = 0
+        if self._rust:
+            inner._stream.reserve_chain(max(4, min(64, len(names))), 1024)
         self._last_bar = {}          # contract index -> its last bar's start (each contract's own spacing)
         self._oi = []                # open interest not yet visible: (known_at, sequence, contract, value)
         self._oi_seq = 0
@@ -1137,7 +1370,10 @@ class LiveChain:
         if contract not in self._index:
             raise KeyError(f"{contract!r} isn't in the contract table")
         known = scalar_us(known_at, "known_at")
-        self._queue_oi(known, self._index[contract], float(value))
+        if self._rust:
+            self._inner._stream.open_interest(self._index[contract], known, float(value))
+        else:
+            self._queue_oi(known, self._index[contract], float(value))
         self._oi_log.append({"contract": contract, "known_at": known, "open_interest": float(value)})
 
     def _queue_oi(self, known, k, value) -> None:
@@ -1170,7 +1406,7 @@ class LiveChain:
                 except ValueError:
                     raise ValueError(f"the {c} of {name!r} at {_iso(t)} is {v!r}, off {spec.root}'s tick grid "
                                      f"({float(spec.tick)})") from None
-            if k in self._last_bar:
+            if k in self._last_bar and not self._rust:  # the Rust engine checks each contract's spacing itself
                 self.stage.check_spacing(self._last_bar[k], t, f"bars of {name}")
             oi = b.get("open_interest")
             out[k] = (vals, None if oi is None else float(oi))
@@ -1182,6 +1418,8 @@ class LiveChain:
         from .clock import scalar_us
         t = scalar_us(t, "t")
         parsed = self._parse(t, bars)
+        if self._rust:
+            return self._update_rust(t, parsed)
         st = self.stage
         for k, (vals, oi) in sorted(parsed.items()):
             self._last_bar[k] = t
@@ -1219,6 +1457,55 @@ class LiveChain:
             return self._step(res, out, filled)
         return res
 
+    def _update_rust(self, t, parsed):
+        """One row on the Rust engine: the stage is `Stream::update_chain`'s, then the program's outputs go through
+        the same Python live object as on the Python engine."""
+        stream = self._inner._stream
+        for k, (vals, oi) in sorted(parsed.items()):
+            if oi is not None and self.program.futures.roll.kind == "open_interest" and math.isfinite(oi):
+                stream.open_interest(k, self.stage.oi_known_at(t), oi)  # a per-row column (W0965)
+        ran, outs = stream.update_chain(t, [(k, vals) for k, (vals, _) in sorted(parsed.items())])
+        for k, (vals, oi) in sorted(parsed.items()):
+            self._last_bar[k] = t
+            self._bars.append({"t": t, "contract": self._names[k], **dict(zip(RAW, vals)),
+                               "open_interest": math.nan if oi is None else oi})
+        st = stream.chain_state()
+        self.roll = _roll_dict(self._names, st["pending"], carried_only=not ran)
+        if not ran:
+            return None
+        row = st["row"]
+        out = dict(zip(STAGE_OUTPUTS, row))
+        filled = None
+        if st["filled_now"] and st["last"] is not None:
+            v = st["last"]
+            filled = {"from": int(v[0]), "to": int(v[1]), "r": v[2], "known_at": v[5]}
+            self._n_rolls += 1
+        named = {}
+        for n in self._inputs:
+            if n in self._times:
+                named[n] = t
+            elif n in out:
+                named[n] = out[n]
+            elif n == "_split":
+                named[n] = 1.0
+            else:
+                raise KeyError(f"`{self.program.name}` has an input `{n}`, which a futures chain doesn't give")
+        res = self._replay(outs, named)
+        self._rows.append(out)
+        if self._strategy:
+            return self._step(res, out, filled)
+        return res
+
+    def _replay(self, outs, named):
+        """The Python live object's update with the outputs the Rust stream already gave for this row."""
+        inner = self._inner
+        real = inner._stream
+        inner._stream = _Given(outs, real)
+        try:
+            return inner.update(**named)
+        finally:
+            inner._stream = real
+
     def _push_action(self, p) -> None:
         """The roll as 0020's action, straight into the adjust kernel's queue at its decision's end: due on this
         row (its fill), as a backtest's actions table makes it. Not a late event: the stage pushes it, not the
@@ -1235,6 +1522,8 @@ class LiveChain:
 
     # --- what to send -------------------------------------------------------------------------------------------
     def _roll_view(self, carried_only=False):
+        if self._rust:
+            return self.roll
         p = self.stage.pending
         if p is None:
             return None
@@ -1300,6 +1589,7 @@ class LiveChain:
                                               utc=True), name="t")
         df = pd.DataFrame(data, index=idx)
         df.attrs["contracts"] = list(self._names)
+        df.attrs["table"] = (list(self._names), self._table_arrays[1].tolist(), self._table_arrays[2].tolist())
         return df
 
     @property
@@ -1340,24 +1630,144 @@ class LiveChain:
             raise ValueError(f"`{self.program.name}`'s actions are the chain's rolls: the stage pushes them")
         return self._inner.event(name, **kw)
 
-    def state_bytes(self):
-        raise NotImplementedError(f"a futures program's live state can't be saved yet: {NOT_YET}")
+    def state_bytes(self) -> bytes:
+        """The live state as bytes, a snapshot (design 0038, phase 3): the program's, then the chain stage's (its
+        state, each contract's last bar, the open interest not yet known). The same bytes from either engine;
+        ``weir.load_state(program, state, contracts=...)`` restores it on either. The log and ``chain`` aren't in
+        it: a restored live object's start empty."""
+        if not self._rust:
+            self._inner._stream.chain = self
+        return self._inner._stream.snapshot()
 
-    def save_state(self, file):
-        self.state_bytes()
+    def save_state(self, file) -> None:
+        from .live import write_state
+        write_state(file, self.state_bytes())
+
+    # --- snapshots: the Python engine's chain state, as the Rust engine writes it ---------------------------------
+    def save_chain(self, w) -> None:
+        """Rust's `ChainLive::save` and the row after it: the tag, the stage, each contract's last bar, the open
+        interest queue, the last row's stage columns."""
+        from .engine_py import TAG_CHAIN
+        w.u8(TAG_CHAIN)
+        self.stage.save(w)
+        for k in range(len(self._names)):
+            w.f64(self._last_bar.get(k, math.nan))
+        w.u64(self._oi_seq)
+        w.u64(len(self._oi))
+        for known, seq, k, v in self._oi:
+            w.f64(known)
+            w.u64(seq)
+            w.u64(k)
+            w.f64(v)
+        row = self._rows[-1] if self._rows else None
+        for c in STAGE_OUTPUTS:
+            w.f64(math.nan if row is None else float(row[c]))
+
+    def load_chain(self, r) -> None:
+        from .engine_py import TAG_CHAIN
+        r.check(r.u8() == TAG_CHAIN, "a chain's tag is missing")
+        self.stage.load(r)
+        self._last_bar = {}
+        for k in range(len(self._names)):
+            v = r.f64()
+            if not math.isnan(v):
+                self._last_bar[k] = v
+        self._oi_seq = r.u64()
+        m = r.u64()
+        r.check(m <= 1 << 20, "a chain's open-interest queue is too long")
+        self._oi = []
+        for _ in range(m):
+            known, seq, k, v = r.f64(), r.u64(), r.u64(), r.f64()
+            r.check(k < len(self._names) and math.isfinite(known), "a chain's open interest out of range")
+            self._oi.append((known, seq, int(k), v))
+        for _ in STAGE_OUTPUTS:
+            r.f64()
+
+    def _restored(self) -> None:
+        """After a restore: the roll waiting, as ``roll`` gives it."""
+        if self._rust:
+            st = self._inner._stream.chain_state()
+            self.roll = _roll_dict(self._names, st["pending"])
+        else:
+            self.roll = self._roll_view()
 
     def __repr__(self) -> str:
-        return f"<live futures {self.program.name}: {len(self._rows)} rows, {len(self.stage.rolls)} rolls>"
+        n = self._n_rolls if self._rust else len(self.stage.rolls)
+        return f"<live futures {self.program.name}: {len(self._rows)} rows, {n} rolls>"
+
+
+class _Given:
+    """A stream stand-in whose update returns outputs already computed (the Rust stream's `update_chain`)."""
+
+    def __init__(self, outs, real):
+        object.__setattr__(self, "_outs", outs)
+        object.__setattr__(self, "_real", real)
+
+    def __setattr__(self, name, value):  # e.g. the splits memo a live strategy writes: the real stream's
+        setattr(self._real, name, value)
+
+    def update(self, values):
+        return self._outs[0]
+
+    def update_all(self, values):
+        return list(self._outs)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+def _roll_dict(names, v, carried_only=False):
+    """A pending roll from the Rust stream's chain state (``ROLL_FIELDS`` values), as ``LiveChain.roll`` gives it."""
+    if v is None:
+        return None
+    return {"from": names[int(v[0])], "to": names[int(v[1])], "factor": v[2], "decided": _ts(v[4]),
+            "carried": int(v[8]), "forced": bool(v[6]), "legs": []}
+
+
+def live_table(program, contracts):
+    """The contract table a live futures program runs on: ``contracts``, or the program's own (decision 2)."""
+    if contracts is not None:
+        return contracts
+    try:
+        return program_table(program.futures)
+    except ValueError as e:
+        raise ValueError(f"`{program.name}` live: the spec's default contract table can't be built on its calendar "
+                         f"({e}); pass `live(contracts=table)`, e.g. "
+                         f"`{program.futures.spec.root}.listing(start, end, calendar=...)`") from None
 
 
 def live(program, engine, clock, contracts):
-    """``program.live()`` for a futures program (design 0038, phase 2): the Python engine."""
-    if engine == "rust":
-        raise RuntimeError(f"the Rust engine doesn't run futures chains yet: {NOT_YET}")
-    return LiveChain(program, program._live_inner(clock), contracts)
+    """``program.live()`` for a futures program (design 0038): the Rust engine when it is built (or asked for),
+    else the Python engine, each on the contract table ``contracts`` or the program's own."""
+    from .compiler import _engine
+    eng = _engine(engine, program.ir)
+    table = live_table(program, contracts)
+    prog = engine_program(program, eng, table)
+    return LiveChain(program, program._live_inner(clock, prog), table, eng)
 
 
-def replay(program, frame, cols):
+def load_state(program, data, engine, clock, contracts):
+    """``weir.load_state`` for a futures program (design 0038, phase 3): a ``LiveChain`` restored from a snapshot
+    either engine wrote, on the contract table ``contracts`` (the one the snapshot's live object ran on)."""
+    from . import engine_py
+    from .compiler import _engine
+    eng = _engine(engine, program.ir)
+    table = live_table(program, contracts)
+    prog = engine_program(program, eng, table)
+    lv = LiveChain(program, program._live_inner(clock, prog), table, eng)
+    if eng is None:
+        stream = engine_py.PyStream.restore(prog, data, chain=lv)
+    else:
+        stream = prog.restore(data)
+    lv._inner._stream = stream
+    lv._inner._row = int(stream.ticks)
+    if eng is not None:
+        stream.reserve_chain(max(4, min(64, len(lv._names))), 1024)
+    lv._restored()
+    return lv
+
+
+def replay(program, frame, cols, eng=None):
     """``program.backtest(live.log)``: the stage's columns as given, the rolls' actions from them."""
     import pandas as pd
     from .clock import to_us
@@ -1367,8 +1777,8 @@ def replay(program, frame, cols):
         "known_at": frame["_roll_known"].to_numpy(dtype=np.float64)[fill].astype(np.int64),
         "effective": t[fill], "split": np.ones(len(fill)), "cash": np.zeros(len(fill)),
         "roll": frame["_roll"].to_numpy(dtype=np.float64)[fill]})
-    out = program_on(program, frame, actions, cols)
     names = frame.attrs.get("contracts")
+    out = program_on(program, frame, actions, cols, eng, _log_table(frame, program) if eng is not None else None)
     if hasattr(out, "bars") and names is not None:  # the trade table's roll columns, from the log's own columns
         import types
         rolls = pd.DataFrame({"filled_row": fill, "reason": np.where(np.isnan(actions["roll"].to_numpy()),
@@ -1376,6 +1786,14 @@ def replay(program, frame, cols):
         finish(program, out, types.SimpleNamespace(frame=frame, rolls=rolls, names=list(names), fills=None,
                                                    zero_size=0, expired=0))
     return out
+
+
+def _log_table(frame, program):
+    """The contract table a live log was made on (``log.attrs["table"]``), else the program's own."""
+    t = frame.attrs.get("table")
+    if t is not None:
+        return (list(t[0]), np.asarray(t[1], dtype=np.float64), np.asarray(t[2], dtype=np.float64))
+    return table_arrays(program_table(program.futures))
 
 
 # --- a stitched series ------------------------------------------------------------------------------------------

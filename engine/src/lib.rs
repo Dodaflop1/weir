@@ -150,6 +150,8 @@ pub struct ReadmeDoctests;
 mod batch;
 mod broker;
 mod calendar;
+mod chain;
+mod chain_api;
 mod cs;
 mod event_api;
 mod events;
@@ -161,6 +163,8 @@ mod rolling;
 mod snapshot;
 mod stream;
 
+pub use chain::{ContractBar, Refusal as ChainRefusal, Roll as ChainRoll, RollReason, STAGE_COLUMNS};
+pub use chain_api::{ChainBars, ChainOpenInterest, ChainRun, DEFAULT_CHAIN_BARS, DEFAULT_OPEN_INTEREST};
 pub use event_api::{EventColumns, EventField, EventInput, EventPush, EventRowReason, GlobalEventReason, TakenEvent};
 pub use events::DEFAULT_EVENT_CAPACITY;
 pub use snapshot::SnapshotError;
@@ -442,6 +446,7 @@ impl Program {
             program: self.clone(),
             events: event_api::StreamEvents::new(&self.inner.ir),
             split_memo: Vec::new(),
+            chain: self.chain_live(),
         }
     }
 
@@ -931,6 +936,8 @@ pub struct Stream {
     /// Design 0020, phase 3: what a live process derives a bar's `_split` from (opaque bytes Weir's Python package
     /// writes), kept in snapshots of a program whose broker splits.
     split_memo: Vec<u8>,
+    /// Design 0038, phase 3: the futures chain stage's live state; `None` for a program without a chain.
+    chain: Option<Box<chain_api::ChainLive>>,
 }
 
 #[deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
@@ -1115,6 +1122,7 @@ impl Stream {
         if ir::splits(&inner.ir.ops) {
             stream.split_memo = ir::load_splits_memo(&mut r)?;
         }
+        stream.restore_chain_state(&mut r)?;
         r.finish()?;
         Ok(stream)
     }
@@ -1133,6 +1141,7 @@ impl Stream {
         if ir::splits(&inner.ir.ops) {
             ir::save_splits_memo(&self.split_memo, &mut w);
         }
+        self.snapshot_chain(&mut w);
         w.seal()
     }
 
@@ -1974,11 +1983,31 @@ pub enum TickError {
         /// For a table, the row; `None` for a push.
         row: Option<usize>,
     },
+    /// Design 0038: the chain stage refused a row (a backtest names the chain bar, `row`; live, nothing changed).
+    Chain {
+        /// The chain bar's index in a backtest's columns; `None` live.
+        row: Option<usize>,
+        /// The row's bar start, µs.
+        t: f64,
+        /// Why.
+        reason: chain::Refusal,
+    },
+    /// Design 0038: input `input` of a futures program isn't one the chain stage gives (`usize::MAX`: the stream's
+    /// program has such an input).
+    ChainInput {
+        /// The input.
+        input: usize,
+    },
 }
 
 impl fmt::Display for TickError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            TickError::Chain { row: Some(row), reason, .. } => write!(f, "chain bar {row}: {reason}"),
+            TickError::Chain { row: None, reason, .. } => write!(f, "{reason}"),
+            TickError::ChainInput { input } => {
+                write!(f, "input {input} isn't one a futures chain gives (the stage's columns, a timestamp or `_split`)")
+            }
             TickError::InputCount { expected, got } => write!(f, "expected {expected} inputs, got {got}"),
             TickError::OutputCount { expected, got } => {
                 write!(f, "the output buffer must hold {expected} values, but holds {got}")

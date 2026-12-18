@@ -17,7 +17,8 @@ use std::cell::RefCell;
 use std::ffi::{c_char, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use weir_signals::{EventRowReason, GlobalEventReason, PanelStream, Program, SnapshotError, Stream, TickError};
+use weir_signals::{ChainBars, ChainOpenInterest, ChainRefusal, ChainRoll, EventRowReason, GlobalEventReason, PanelStream,
+                   Program, RollReason, SnapshotError, Stream, TickError};
 
 /// The last failure on this thread, for `weir_last_error`. A rejected tick is
 /// kept as the `TickError` itself (numbers only), so rejecting a tick doesn't
@@ -179,6 +180,31 @@ impl WeirTickError {
             TickError::ActionValue { input, row: r, field, value } => {
                 (d.kind, d.input, d.row, d.expected, d.got) = (24, *input, row(r), *field, *value)
             }
+            TickError::Chain { row: r, t, reason } => {
+                // design 0038: expected = the contract (or the field, the most bars), got_count = why
+                let (why, k, last) = match *reason {
+                    ChainRefusal::NotAContract { contract } => (1, contract, f64::NAN),
+                    ChainRefusal::AfterLastTrade { contract, last_trade } => (2, contract, last_trade),
+                    ChainRefusal::OffGrid { contract, value, .. } => (3, contract, value),
+                    ChainRefusal::TooClose { prev, .. } => (4, 0, prev),
+                    ChainRefusal::SameSession { prev, .. } => (5, 0, prev),
+                    ChainRefusal::BetweenSessions { open, .. } => (6, 0, open),
+                    ChainRefusal::NotAfterLast { last, .. } => (7, 0, last),
+                    ChainRefusal::TooManyBars { max } => (8, max, f64::NAN),
+                    ChainRefusal::Duplicate { contract } => (9, contract, f64::NAN),
+                    ChainRefusal::KnownAfterFill { known_at, .. } => (10, 0, known_at),
+                    ChainRefusal::NoInitial { .. } => (11, 0, f64::NAN),
+                    ChainRefusal::NoCutoff { contract } => (12, contract, f64::NAN),
+                    ChainRefusal::NoRollDate { contract } => (13, contract, f64::NAN),
+                    ChainRefusal::NoSession { after } => (14, 0, after),
+                    ChainRefusal::Gap { contract, .. } => (15, contract, f64::NAN),
+                    ChainRefusal::OpenInterestFull { capacity } => (16, capacity, f64::NAN),
+                    ChainRefusal::NoChain => (17, 0, f64::NAN),
+                    _ => (18, 0, f64::NAN),
+                };
+                (d.kind, d.row, d.got, d.expected, d.got_count, d.last) = (26, row(r), *t, k, why, last)
+            }
+            TickError::ChainInput { input } => (d.kind, d.input) = (27, *input),
             _ => d.kind = u32::MAX,
         }
         d
@@ -2072,4 +2098,317 @@ pub unsafe extern "C" fn weir_panel_stream_events_taken(s: *const CPanelStream, 
 #[no_mangle]
 pub unsafe extern "C" fn weir_panel_stream_event_end(s: *const CPanelStream) -> f64 {
     if s.is_null() { f64::NAN } else { unsafe { (*s).stream.event_end() } }
+}
+
+
+// --- design 0038, phase 3: futures chains --------------------------------------------------------------------------
+
+/// The number of contracts in a futures program's table, 0 for a program without a chain (or a null handle).
+///
+/// # Safety
+/// `p` must be null or a live program handle from this library.
+#[no_mangle]
+pub unsafe extern "C" fn weir_program_contracts(p: *const Program) -> usize {
+    (!p.is_null()).then(|| unsafe { &*p }).and_then(|p| p.contracts()).map_or(0, |c| c.len())
+}
+
+/// Contract `k`'s name, as `weir_program_input_name`; `usize::MAX` for no such contract.
+///
+/// # Safety
+/// `p` must be null or a live program handle; `buf` null or valid for `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn weir_program_contract_name(p: *const Program, k: usize, buf: *mut c_char, len: usize) -> usize {
+    match (!p.is_null()).then(|| unsafe { &*p }).and_then(|p| p.contracts()).and_then(|c| c.get(k)) {
+        Some(name) => copy_name(name, buf, len),
+        None => usize::MAX,
+    }
+}
+
+/// Contract `k`'s last trade and first notice (NaN for none), µs, into `out[0..2]`. Returns 0, or 1 for no such
+/// contract (or a null pointer).
+///
+/// # Safety
+/// `p` must be null or a live program handle; `out` null or valid for 2 values.
+#[no_mangle]
+pub unsafe extern "C" fn weir_program_contract_dates(p: *const Program, k: usize, out: *mut f64) -> i32 {
+    if p.is_null() || out.is_null() {
+        return 1;
+    }
+    match unsafe { &*p }.contract_dates(k) {
+        Some((l, f)) => {
+            let o = unsafe { slice_mut(out, 2) };
+            o[0] = l;
+            o[1] = f;
+            0
+        }
+        None => 1,
+    }
+}
+
+/// The values of one roll in `weir_chain_run`'s and `weir_stream_chain_state`'s roll arrays.
+pub const WEIR_ROLL_FIELDS: usize = 11;
+
+fn roll_values(p: &ChainRoll, out: &mut [f64]) {
+    let reason = match p.reason {
+        RollReason::Rule => 0.0,
+        RollReason::Backstop => 1.0,
+        _ => 2.0,
+    };
+    let v = [p.from as f64, p.to as f64, p.factor, p.decided_row as f64, p.decided, p.known_at,
+             if p.forced { 1.0 } else { 0.0 }, reason, p.carried as f64, p.filled_row as f64, p.filled];
+    out[..WEIR_ROLL_FIELDS].copy_from_slice(&v);
+}
+
+/// One call's chain bars, from C arrays of `n` values each.
+unsafe fn chain_bars<'a>(t: *const f64, contract: *const usize, ohlcv: *const *const f64, n: usize)
+                         -> Option<ChainBars<'a>> {
+    if n > 0 && (t.is_null() || contract.is_null() || ohlcv.is_null()) {
+        return None;
+    }
+    let cols = unsafe { columns(ohlcv, if n > 0 { 5 } else { 0 }, n) }?;
+    let empty: &[f64] = &[];
+    let c = |j: usize| cols.get(j).copied().unwrap_or(empty);
+    Some(ChainBars { t: unsafe { slice(t, n) }, contract: unsafe { slice(contract, n) }, open: c(0), high: c(1),
+                     low: c(2), close: c(3), volume: c(4) })
+}
+
+/// The chain stage over a futures program's chain (design 0038, `Program::run_chain`): `n` contract bars in long
+/// format (`t`, `contract`, and `ohlcv` five columns: open, high, low, close, volume), sorted by `t`, and `n_oi`
+/// open-interest values (`oi_known_at`, `oi_contract`, `oi_value`; may be null when `n_oi` is 0, and are ignored
+/// unless the program's rule reads open interest). Writes the stage's columns (`weir_signals::STAGE_COLUMNS`, 13
+/// of them, column after column over `*rows` rows) into `columns` (room for `13 * n`), every filled roll into
+/// `rolls` (`WEIR_ROLL_FIELDS` values each; room for `WEIR_ROLL_FIELDS * (contracts + 1)`), then the pending
+/// roll, if any, after them, and into `counts` (6 values): rolls forced, bars deferred, bars carried, and the
+/// first row of each (NaN for none). `*n_rolls` is the filled rolls, `*pending` 1 if a pending roll follows them.
+/// Returns WEIR_OK, WEIR_REJECTED (`err` and `weir_last_error` say why, `detail` (may be null) the details) or
+/// WEIR_PANIC.
+///
+/// # Safety
+/// Pointer arguments must be null or valid for the sizes given.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn weir_chain_run(
+    p: *const Program, t: *const f64, contract: *const usize, ohlcv: *const *const f64, n: usize,
+    oi_known_at: *const f64, oi_contract: *const usize, oi_value: *const f64, n_oi: usize,
+    columns_out: *mut f64, rolls_out: *mut f64, counts: *mut f64, rows: *mut usize, n_rolls: *mut usize,
+    pending: *mut i32, detail: *mut WeirTickError,
+) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| -> Result<(), Option<TickError>> {
+        if p.is_null() || columns_out.is_null() || rolls_out.is_null() || counts.is_null() || rows.is_null()
+            || n_rolls.is_null() || pending.is_null() {
+            return Err(None);
+        }
+        let prog = unsafe { &*p };
+        let bars = unsafe { chain_bars(t, contract, ohlcv, n) }.ok_or(None)?;
+        let oi = if n_oi > 0 {
+            if oi_known_at.is_null() || oi_contract.is_null() || oi_value.is_null() {
+                return Err(None);
+            }
+            Some(ChainOpenInterest { known_at: unsafe { slice(oi_known_at, n_oi) },
+                                     contract: unsafe { slice(oi_contract, n_oi) },
+                                     value: unsafe { slice(oi_value, n_oi) } })
+        } else {
+            None
+        };
+        let run = prog.run_chain(&bars, oi.as_ref()).map_err(Some)?;
+        let nc = prog.contracts().map_or(0, |c| c.len());
+        let dst = unsafe { slice_mut(columns_out, 13 * n) };
+        dst[..13 * run.rows].copy_from_slice(&run.columns);
+        let rolls = unsafe { slice_mut(rolls_out, WEIR_ROLL_FIELDS * (nc + 1)) };
+        for (k, p) in run.rolls.iter().chain(run.pending.iter()).enumerate() {
+            if let Some(dst) = rolls.get_mut(k * WEIR_ROLL_FIELDS..(k + 1) * WEIR_ROLL_FIELDS) {
+                roll_values(p, dst);
+            }
+        }
+        let f = |v: Option<u64>| v.map_or(f64::NAN, |x| x as f64);
+        let cdst = unsafe { slice_mut(counts, 6) };
+        cdst.copy_from_slice(&[run.forced as f64, run.deferred as f64, run.carried as f64,
+                                                           f(run.first_forced), f(run.first_deferred),
+                                                           f(run.first_carried)]);
+        unsafe {
+            rows.write(run.rows);
+            n_rolls.write(run.rolls.len());
+            pending.write(i32::from(run.pending.is_some()));
+        }
+        Ok(())
+    }));
+    match r {
+        Ok(Ok(())) => 0,
+        Ok(Err(e)) => {
+            let msg = e.as_ref().map_or_else(|| "null pointer".to_string(), |e| e.to_string());
+            if let (Some(e), false) = (&e, detail.is_null()) {
+                unsafe { detail.write(WeirTickError::from(e)) };
+            }
+            set_last(Last::Message(msg));
+            1
+        }
+        Err(_) => {
+            set_last(Last::Static("panic during a chain run"));
+            2
+        }
+    }
+}
+
+/// A futures program on its chain (design 0038, `Program::backtest_chain`): the chain stage, then the program on
+/// its rows. The bars and open interest as for `weir_chain_run`; `out` has room for `outputs * n` values and gets
+/// output `j` at row `i` at `out[j * rows + i]`, with `*rows` the rows that reached the program. Returns WEIR_OK,
+/// WEIR_REJECTED (`detail`, may be null) or WEIR_PANIC.
+///
+/// # Safety
+/// Pointer arguments must be null or valid for the sizes given.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn weir_chain_backtest(
+    p: *const Program, t: *const f64, contract: *const usize, ohlcv: *const *const f64, n: usize,
+    oi_known_at: *const f64, oi_contract: *const usize, oi_value: *const f64, n_oi: usize,
+    out: *mut f64, rows: *mut usize, detail: *mut WeirTickError,
+) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| -> Result<(), Option<TickError>> {
+        if p.is_null() || out.is_null() || rows.is_null() {
+            return Err(None);
+        }
+        let prog = unsafe { &*p };
+        let bars = unsafe { chain_bars(t, contract, ohlcv, n) }.ok_or(None)?;
+        let oi = if n_oi > 0 {
+            if oi_known_at.is_null() || oi_contract.is_null() || oi_value.is_null() {
+                return Err(None);
+            }
+            Some(ChainOpenInterest { known_at: unsafe { slice(oi_known_at, n_oi) },
+                                     contract: unsafe { slice(oi_contract, n_oi) },
+                                     value: unsafe { slice(oi_value, n_oi) } })
+        } else {
+            None
+        };
+        let o = unsafe { slice_mut(out, prog.outputs().len() * n) };
+        let (run, _) = prog.backtest_chain(&bars, oi.as_ref(), o).map_err(Some)?;
+        unsafe { rows.write(run.rows) };
+        Ok(())
+    }));
+    match r {
+        Ok(Ok(())) => 0,
+        Ok(Err(e)) => {
+            let msg = e.as_ref().map_or_else(|| "null pointer".to_string(), |e| e.to_string());
+            if let (Some(e), false) = (&e, detail.is_null()) {
+                unsafe { detail.write(WeirTickError::from(e)) };
+            }
+            set_last(Last::Message(msg));
+            1
+        }
+        Err(_) => {
+            set_last(Last::Static("panic during a chain backtest"));
+            2
+        }
+    }
+}
+
+/// Live: one row of a futures program (design 0038, `Stream::update_chain`): `n` contract bars, `contracts[i]` a
+/// contract's index and `bars[5 * i .. 5 * i + 5]` its open, high, low, close and volume. Writes every output to
+/// `out` (`n_out` values) and `*ran` 1 if the row reached the program, 0 if not (no held or next contract bar).
+/// Returns WEIR_OK, WEIR_REJECTED (nothing changed; see `weir_stream_last_error`) or WEIR_PANIC. Allocates nothing.
+///
+/// # Safety
+/// Pointer arguments must be null or valid for the sizes given (handles must come from this library).
+#[no_mangle]
+pub unsafe extern "C" fn weir_stream_update_chain(s: *mut CStream, t: f64, contracts: *const usize, bars: *const f64,
+                                                  n: usize, out: *mut f64, n_out: usize, ran: *mut i32) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if s.is_null() || ((contracts.is_null() || bars.is_null()) && n > 0) || (out.is_null() && n_out > 0)
+            || ran.is_null() {
+            return null_pointer();
+        }
+        let cs = unsafe { &mut *s };
+        let mut row = [(0usize, [0.0f64; 5]); 64];
+        if n > row.len() {
+            let e = TickError::Chain { row: None, t, reason: ChainRefusal::TooManyBars { max: row.len() } };
+            return status(cs, Err(e));
+        }
+        let (ks, vs) = (unsafe { slice(contracts, n) }, unsafe { slice(bars, 5 * n) });
+        for i in 0..n {
+            row[i].0 = ks[i];
+            row[i].1.copy_from_slice(&vs[5 * i..5 * i + 5]);
+        }
+        let r = cs.stream.update_chain(t, &row[..n], unsafe { slice_mut(out, n_out) });
+        let r = r.map(|x| unsafe { ran.write(i32::from(x)) });
+        status(cs, r)
+    }));
+    r.unwrap_or_else(|_| panicked())
+}
+
+/// Live: an open-interest value of contract `contract` known at `known_at` µs (`Stream::open_interest`). Returns
+/// WEIR_OK, WEIR_REJECTED (see `weir_stream_last_error`) or WEIR_PANIC.
+///
+/// # Safety
+/// `s` must be null or a live stream handle from this library.
+#[no_mangle]
+pub unsafe extern "C" fn weir_stream_open_interest(s: *mut CStream, contract: usize, known_at: f64, value: f64) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if s.is_null() {
+            return null_pointer();
+        }
+        let cs = unsafe { &mut *s };
+        let r = cs.stream.open_interest(contract, known_at, value);
+        status(cs, r)
+    }));
+    r.unwrap_or_else(|_| panicked())
+}
+
+/// Room for `bars` contract bars per row (at most 64 through this API) and `open_interest` waiting values
+/// (`Stream::reserve_chain`). Allocates.
+///
+/// # Safety
+/// `s` must be null or a live stream handle from this library.
+#[no_mangle]
+pub unsafe extern "C" fn weir_stream_reserve_chain(s: *mut CStream, bars: usize, open_interest: usize) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if s.is_null() {
+            return null_pointer();
+        }
+        let cs = unsafe { &mut *s };
+        let r = cs.stream.reserve_chain(bars, open_interest);
+        status(cs, r)
+    }));
+    r.unwrap_or_else(|_| panicked())
+}
+
+/// A futures stream's chain after its last row: the stage's 13 columns for the last row that reached the program
+/// into `row` (NaN before the first), the pending roll into `pending_roll` and the last roll filled into
+/// `last_roll` (`WEIR_ROLL_FIELDS` values each), the counts (rolls forced, bars deferred, bars carried) and the
+/// contract held into `counts` (4 values; NaN before the first row). Returns a bit mask: 1 a pending roll, 2 a roll
+/// filled, 4 filled on the last row; -1 for a stream without a chain or a null pointer.
+///
+/// # Safety
+/// Pointer arguments must be null or valid for the sizes given.
+#[no_mangle]
+pub unsafe extern "C" fn weir_stream_chain_state(s: *const CStream, row: *mut f64, pending_roll: *mut f64,
+                                                 last_roll: *mut f64, counts: *mut f64) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if s.is_null() || row.is_null() || pending_roll.is_null() || last_roll.is_null() || counts.is_null() {
+            return -1;
+        }
+        let st = &unsafe { &*s }.stream;
+        let Some(c) = st.chain_counts() else { return -1 };
+        let mut mask = 0;
+        let r = unsafe { slice_mut(row, 13) };
+        match st.chain_row() {
+            Some(v) => r.copy_from_slice(v),
+            None => r.iter_mut().for_each(|x| *x = f64::NAN),
+        }
+        let pr = unsafe { slice_mut(pending_roll, WEIR_ROLL_FIELDS) };
+        pr.iter_mut().for_each(|x| *x = f64::NAN);
+        if let Some(p) = st.pending_roll() {
+            roll_values(&p, pr);
+            mask |= 1;
+        }
+        let lr = unsafe { slice_mut(last_roll, WEIR_ROLL_FIELDS) };
+        lr.iter_mut().for_each(|x| *x = f64::NAN);
+        if let Some((p, now)) = st.last_roll() {
+            roll_values(&p, lr);
+            mask |= 2 | if now { 4 } else { 0 };
+        }
+        let held = st.held_contract().map_or(f64::NAN, |k| k as f64);
+        let cdst = unsafe { slice_mut(counts, 4) };
+        cdst.copy_from_slice(&[c[0] as f64, c[1] as f64, c[2] as f64, held]);
+        mask
+    }));
+    r.unwrap_or(-1)
 }

@@ -159,6 +159,13 @@ CALENDAR_IR_VERSION = 24
 # arithmetic). Such a program is IR 25 by `save()` and `to_text()` alike, whatever else it has; every other program
 # keeps its version and its text.
 ACCOUNT_RULES_IR_VERSION = 25
+# IR 26 adds futures chains (design 0038, phase 3): a `chain` section after the flat-by tables (the roll rule, the
+# bar, the calendar table of its sessions, the spec's tick, and one `contract` line per contract of the table with
+# its last trade, first notice, backstop cutoff and roll instant, worked out by Python so the engines do no
+# time-zone arithmetic), and bit 12 of the broker flag word, the roll block (nine params, three args, four outputs,
+# as phase 2 built it). The program's raw inputs are the chain stage's outputs. A futures program is IR 26 by
+# `save()` and `to_text()` alike, whatever else it has; every other program keeps its version and its text.
+FUTURES_IR_VERSION = 26
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
@@ -362,7 +369,7 @@ class IR:
         from .events import ADJUST
         return any(n.op == "ev" and int(n.params[1]) == ADJUST for n in self.nodes)
 
-    def to_text(self) -> str:
+    def to_text(self, table=None) -> str:
         """Serialised form read by the Rust engine. One node per line:
         ``<op> <nargs> <args...> <nparams> <params...>``. A ``scan`` line is
         followed by its body in braces, ending with ``yield <k> <outputs...>``.
@@ -385,12 +392,14 @@ class IR:
         with an event input (design 0023) IR 17 (each unless it has a feature
         of IR 19 to 23), each with declaration lines, whatever else it has.
         A strategy with account rules (design 0037, phase 2) is IR 25,
-        whatever else it has. A broker that rolls futures (design 0038,
-        phase 2) has no IR version yet: its text is phase 3's."""
-        if any(n.op == "broker" and engine_py.broker_roll(n.params) for n in self.walk()):
-            raise ValueError("a broker that rolls futures (design 0038) has no IR text yet: saved programs and the "
-                             "Rust engine are the design's phase 3")
-        if self.account_rules:
+        whatever else it has, and a program that trades a futures chain
+        (design 0038, phase 3) IR 26, with its ``chain`` section: its rule,
+        the calendar table it reads and ``table`` (``(names, last_trade,
+        first_notice)``; the program's own table,
+        ``weir.futures.program_table``, by default)."""
+        if self.futures is not None:  # design 0038, phase 3: a futures program is IR 26, whatever else it has
+            lines = [f"weir-ir {FUTURES_IR_VERSION}", *self.declarations()]
+        elif self.account_rules:
             lines = [f"weir-ir {ACCOUNT_RULES_IR_VERSION}", *self.declarations()]
         elif self.cost_series:
             lines = [f"weir-ir {COST_SERIES_IR_VERSION}", *self.declarations()]
@@ -430,7 +439,7 @@ class IR:
             lines = [f"weir-ir {SAVED_IR_VERSION}", *self.declarations()]
         else:
             return self.legacy_text()
-        return "\n".join(lines + self.node_lines()) + "\n"
+        return "\n".join(lines + self.node_lines(table)) + "\n"
 
     @property
     def derived_identity(self) -> bool:
@@ -455,7 +464,7 @@ class IR:
         from .snapshot import fingerprint
         return fingerprint(self.legacy_text())
 
-    def node_lines(self) -> list:
+    def node_lines(self, table=None) -> list:
         """The lines from ``inputs`` to the output line. A program with a
         timeframe has its calendar tables before ``nodes``, numbered in order of
         first use, and a `tf` node names its table by that number. A program
@@ -473,6 +482,11 @@ class IR:
         for spec in self.events:
             if spec.decl.session and spec.decl.table.id not in tables:
                 tables[spec.decl.table.id] = len(tables)
+        if self.futures is not None:  # design 0038, phase 3: the chain stage reads its calendar's sessions
+            from .futures import calendar_table
+            gid = calendar_table(self.futures).id
+            if gid not in tables:
+                tables[gid] = len(tables)
         for n in self.nodes:  # design 0037: a broker's account rules read a calendar table too
             if n.op == "broker" and engine_py.broker_account(n.params):
                 gid = int(n.params[engine_py.broker_blocks(n.params)[engine_py.FLAG_ACCOUNT][0] + 1])
@@ -497,6 +511,10 @@ class IR:
             from .calendars import flat_lines, get_table
             for k, (gid, tod) in enumerate(flats):
                 lines += flat_lines(get_table(gid), tod, tables[gid], k)
+        if self.futures is not None:  # design 0038, phase 3: the chain section, after the flat-by tables
+            from . import futures as wf
+            names, last, first = wf.table_arrays(wf.program_table(self.futures) if table is None else table)
+            lines += wf.chain_lines(self.futures, names, last, first, tables[wf.calendar_table(self.futures).id])
         times = sum(ty.is_time for _, ty in self.inputs)
         for k, spec in enumerate(self.events):
             lines += _event_lines(k, spec, tables, times)
@@ -905,13 +923,8 @@ def _engine(engine: str | None, ir: IR | None = None):
     engines: timeframes since design 0018's phase 3, brokers with two exit slots since design 0016's phase 2,
     the rolling operators of design 0019, capacity brokers (design 0021) and margin and financing (design 0022)
     since their phase 2, event inputs (design 0023) since its phase 3, adjusted prices (design 0020) since
-    its phase 2, and account rules (design 0037) since its phase 2; futures chains (design 0038, phase 1) run
-    on Python only."""
-    if ir is not None and ir.futures is not None:  # design 0038, phase 1: the Python engine only
-        if engine == "rust":
-            from .futures import NOT_YET
-            raise RuntimeError(f"the Rust engine doesn't run futures chains yet: {NOT_YET}")
-        return None
+    its phase 2, account rules (design 0037) since its phase 2, and futures chains (design 0038) since its phase
+    3."""
     if engine in (None, "auto", "rust"):
         from . import engine_rust
         # engine="rust" without the library raises below; it doesn't warn first
@@ -1411,12 +1424,32 @@ class Signal:
 
     def _program(self, engine):
         key = getattr(engine, "__name__", "python")
+        table = getattr(self, "_chain_table", None)
+        if table is not None:  # design 0038, phase 3: a futures program on a given contract table
+            from .futures import table_key
+            key = (key, table_key(table))
+            if key not in self._programs:
+                text = self._chain_text(table)
+                self._programs[key] = (engine.RustProgram(self.ir, text) if engine
+                                       else engine_py.PyProgram(self.ir, text))
+            return self._programs[key]
         if key not in self._programs:
             # The Python engine needs the program's text only for a snapshot's fingerprint: it gets it then, so
             # a backtest of a timeframe doesn't encode its calendar's whole range first (design 0018, §13).
             self._programs[key] = (engine.RustProgram(self.ir, self.program_text()) if engine
                                    else engine_py.PyProgram(self.ir, self.program_text))
         return self._programs[key]
+
+    def _chain_text(self, table) -> str:
+        """Design 0038, phase 3: the program's text on contract table ``table`` (``(names, last_trade,
+        first_notice)``), as :meth:`program_text` gives it on the program's own table."""
+        if self.ir.derived:
+            return self.ir.to_text(table)
+        try:
+            self._check_saveable()
+            return self._saved_text(FUTURES_IR_VERSION, table)
+        except WeirError:
+            return self.ir.to_text(table)
 
     def program_text(self) -> str | None:
         """The program as both engines load it: :meth:`saved_ir` (what
@@ -1897,9 +1930,10 @@ class Signal:
             res.attrs["restated"] = True
         return res
 
-    def _live_inner(self, clock):
-        """The Python engine's live signal a futures chain feeds (``weir.futures.LiveChain``)."""
-        return LiveSignal(self, self._program(None).stream(), clock)
+    def _live_inner(self, clock, program):
+        """The live signal a futures chain feeds (``weir.futures.LiveChain``), on ``program`` (an
+        engine program on the chain's contract table)."""
+        return LiveSignal(self, program.stream(), clock)
 
     def live(self, *, universe=None, engine: str | None = None, clock=None, contracts=None):
         """A streaming instance: call ``.update(...)`` once per tick, O(1) work per call.
@@ -1936,7 +1970,7 @@ class Signal:
         return LiveSignal(self, program.stream(), clock)
 
     # --- saving: a file for Rust's `Program::load` (design 0006) ------------
-    def saved_ir(self) -> str:
+    def saved_ir(self, contracts=None) -> str:
         """The program as IR 7 text, exactly what :meth:`save` writes.
 
         The text is the compiled program (the same node lines the engines
@@ -1968,11 +2002,16 @@ class Signal:
         (LUC-119, :data:`CALENDAR_IR_VERSION`): the file carries each time
         zone's UTC offsets and each session calendar over 1970-2099, the Rust
         engine computes the fields from them, and the file's fingerprint is
-        the program's here."""
+        the program's here. A program that trades a futures chain (design
+        0038, phase 3) is IR 26, with its contract table: ``contracts``
+        (a contract table, as ``live(contracts=)`` takes it), or the spec's
+        listing from 2000 to 2035 on its calendar."""
         self._check_saveable()
+        table = self._saved_table(contracts)
         if self.ir.derived:
-            return self._calendar_saved_text()
-        version = (ACCOUNT_RULES_IR_VERSION if self.ir.account_rules
+            return self._calendar_saved_text(table)
+        version = (FUTURES_IR_VERSION if self.ir.futures is not None
+                   else ACCOUNT_RULES_IR_VERSION if self.ir.account_rules
                    else COST_SERIES_IR_VERSION if self.ir.cost_series
                    else MANAGEMENT_IR_VERSION if self.ir.management
                    else PERCENT_COSTS_IR_VERSION if self.ir.percent_costs
@@ -1987,9 +2026,23 @@ class Signal:
                    else TICKED_PORTFOLIO_IR_VERSION if self.ir.ticked_portfolio
                    else TWO_EXITS_IR_VERSION if self.ir.two_exits else PORTFOLIO_IR_VERSION if self.ir.portfolio
                    else ACCOUNT_IR_VERSION if self.ir.account else SAVED_IR_VERSION)
-        return self._saved_text(version)
+        return self._saved_text(version, table)
 
-    def _saved_text(self, version) -> str:
+    def _saved_table(self, contracts):
+        """The contract table a saved futures program carries (design 0038, phase 3): ``contracts``, or the
+        program's own (None: ``node_lines`` uses ``weir.futures.program_table``)."""
+        if contracts is None:
+            return None
+        if self.ir.futures is None:
+            raise TypeError(f"`{self.name}` doesn't trade futures: `contracts=` is for a futures program's table")
+        from . import futures as wf
+        names, last, first = wf.table_arrays(contracts)
+        root = getattr(contracts, "attrs", {}).get("root") if hasattr(contracts, "attrs") else None
+        if root is not None and root != self.ir.futures.spec.root:
+            raise ValueError(f"the contract table is {root}'s, but `{self.name}` trades {self.ir.futures.spec.root}")
+        return names, last, first
+
+    def _saved_text(self, version, table=None) -> str:
         """The saved form under the header ``weir-ir <version>``."""
         from . import __version__
         lines = [f"weir-ir {version}", f"writer weir-signals {__version__}",
@@ -2006,15 +2059,16 @@ class Signal:
         else:
             outputs = list(self.output_type.items())
         lines += [f"output {j} {name} {_unit_token(ty)}" for j, (name, ty) in enumerate(outputs)]
-        return "\n".join(lines + self.ir.node_lines()) + "\n"
+        return "\n".join(lines + self.ir.node_lines(table)) + "\n"
 
-    def _calendar_saved_text(self) -> str:
+    def _calendar_saved_text(self, table=None) -> str:
         """IR 24's saved form of a program with calendar fields (LUC-119): ``to_text()``'s declaration and node
         lines, with the lines the Rust engine needs to compute the fields (``label``, ``zone``, ``sessions``,
         ``derived``) among the declarations, where the fingerprint doesn't read them."""
         from . import __version__
         from . import calendars as cals
-        version = ACCOUNT_RULES_IR_VERSION if self.ir.account_rules else CALENDAR_IR_VERSION  # design 0037: IR 25
+        version = (FUTURES_IR_VERSION if self.ir.futures is not None  # design 0038: IR 26
+                   else ACCOUNT_RULES_IR_VERSION if self.ir.account_rules else CALENDAR_IR_VERSION)  # 0037: IR 25
         lines = [f"weir-ir {version}", f"writer weir-signals {__version__}",
                  f"signal {'_'.join(self.name.split()) or 'signal'}", *self.ir.declarations()]
         names = ["value"] if self.output_names is None else list(self.output_type)
@@ -2033,23 +2087,19 @@ class Signal:
         for k, (fld, key, src) in enumerate(self.ir.derived):
             kind, idx = ("sessions", tables.index(key)) if fld in sessions else ("zone", zones.index(key))
             lines.append(f"derived {first + k} {fld} {src} {kind} {idx}")
-        return "\n".join(lines + self.ir.node_lines()) + "\n"
+        return "\n".join(lines + self.ir.node_lines(table)) + "\n"
 
-    def save(self, path) -> None:
+    def save(self, path, contracts=None) -> None:
         """Save the compiled program to ``path`` (conventionally ``name.weir-ir``)
         for the Rust engine: ``weir_signals::Program::load(path)`` runs it with no
         Python in the process, bit for bit the same as ``backtest`` and ``live``
-        here. See :meth:`saved_ir` for the format and what can't be saved."""
-        text = self.saved_ir()
+        here. See :meth:`saved_ir` for the format and what can't be saved;
+        ``contracts`` is a futures program's contract table."""
+        text = self.saved_ir(contracts)
         with open(path, "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
 
     def _check_saveable(self) -> None:
-        if self.futures is not None:
-            from .futures import NOT_YET
-            raise WeirError([Diagnostic(
-                "W0501", f"`{self.name}` can't be saved yet: it trades a futures chain (design 0038)", None,
-                "Python engine only", [NOT_YET, "run it from Python: `backtest(chain)` works as usual"])])
         if self.ir.restated:  # design 0023, D6: live never sees restated values
             raise WeirError([Diagnostic(
                 "W0221", f"`{self.name}` can't be saved: its results come from a `vintage=\"restated\"` event "

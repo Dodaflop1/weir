@@ -1622,7 +1622,7 @@ def _read_state(state) -> bytes:
 
 
 def load_state(signal, state, *, universe=None, instruments=None, t=None, engine: str | None = None, clock=None,
-               listing=None):
+               listing=None, contracts=None):
     """A live signal or strategy restored from a snapshot (design 0006, D7):
     the counterpart of ``live.save_state(...)``. It continues bit for bit as
     the live object that saved the state would have, without replaying history.
@@ -1647,9 +1647,21 @@ def load_state(signal, state, *, universe=None, instruments=None, t=None, engine
 
     ``clock`` is the restored object's, as for ``live`` (design 0023), and
     ``listing`` the saved panel's ``listing``: the instruments whose events
-    were queued before they reported."""
+    were queued before they reported.
+
+    A futures program's state (design 0038, phase 3) restores as a
+    ``weir.futures.LiveChain`` on ``contracts``, the contract table the saved
+    live object ran on (``live(contracts=)``; the program's own by default)."""
     from .compiler import _engine
     data = _read_state(state)
+    if getattr(signal.ir, "futures", None) is not None:
+        if universe is not None:
+            raise TypeError(f"`{signal.name}` trades one futures chain: a live panel isn't supported")
+        from . import futures
+        try:
+            return futures.load_state(signal, data, engine, clock, contracts)
+        except WrongProgramError as e:
+            raise _explained(signal, e) from None
     program = signal._program(_engine(engine, signal.ir))
     try:
         if universe is None:

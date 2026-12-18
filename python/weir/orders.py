@@ -1890,9 +1890,10 @@ class Strategy(Signal):
         self._fill_warnings(bars, layout)
         return out
 
-    def _live_inner(self, clock):
-        """The Python engine's live strategy a futures chain feeds (``weir.futures.LiveChain``)."""
-        return LiveStrategy(self, self._program(None).stream(), clock)
+    def _live_inner(self, clock, program):
+        """The live strategy a futures chain feeds (``weir.futures.LiveChain``), on ``program`` (an
+        engine program on the chain's contract table)."""
+        return LiveStrategy(self, program.stream(), clock)
 
     def live(self, *, universe=None, engine: str | None = None, clock=None, contracts=None):
         """Per-bar intents and expected fills, one bar per ``update``.

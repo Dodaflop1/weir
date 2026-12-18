@@ -914,6 +914,26 @@ impl Source {
         Ok(())
     }
 
+    /// Design 0038: queue a checked event on time, whatever the last row's end (the chain stage's roll, known at
+    /// its decision's end and due on its fill row); returns the last `known_at` before it.
+    pub fn push_on_time(&mut self, seq: u64, known_at: f64, values: &[f64]) -> f64 {
+        let prev = self.last_known;
+        self.queue.push_back(Meta { e: known_at + self.delay, seq, known_at });
+        self.qvals.extend(values.iter().copied());
+        self.last_known = known_at;
+        prev
+    }
+
+    /// Undo `push_on_time`.
+    pub fn unpush(&mut self, prev: f64) {
+        if self.queue.pop_back().is_some() {
+            for _ in 0..self.width {
+                self.qvals.pop_back();
+            }
+        }
+        self.last_known = prev;
+    }
+
     /// Queue a checked event; returns whether it is late.
     pub fn push(&mut self, seq: u64, known_at: f64, values: &[f64]) -> bool {
         let e = known_at + self.delay;

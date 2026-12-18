@@ -305,6 +305,13 @@ def _declare_events(lib) -> None:
         "weir_panel_stream_reserve_events": ([v, sz, sz], i32),
         "weir_panel_stream_events_taken": ([v, sz, ctypes.c_int64, ep, sz, _dptr, sz], sz),
         "weir_panel_stream_event_end": ([v], d),
+        # design 0038, phase 3: futures chains
+        "weir_chain_run": ([v, _dptr, sp, ctypes.POINTER(_dptr), sz, _dptr, sp, _dptr, sz, _dptr, _dptr, _dptr, sp, sp,
+                            ip, ctypes.POINTER(_TickError)], i32),
+        "weir_stream_update_chain": ([v, d, sp, _dptr, sz, _dptr, sz, ip], i32),
+        "weir_stream_open_interest": ([v, sz, d, d], i32),
+        "weir_stream_reserve_chain": ([v, sz, sz], i32),
+        "weir_stream_chain_state": ([v, _dptr, _dptr, _dptr, _dptr], i32),
     }
     for name, (args, res) in sigs.items():
         fn = getattr(lib, name)
@@ -674,6 +681,55 @@ class _Events:
         return out
 
 
+_CHAIN, _CHAIN_INPUT = 26, 27  # design 0038: the chain stage refused a row; an input a chain doesn't give
+ROLL_FIELDS = 11  # `WEIR_ROLL_FIELDS`: from, to, factor, decided row, decided, known_at, forced, reason, carried,
+#                   filled row, filled
+ROLL_REASONS = ("rule", "backstop", "backstop, no factor")
+
+
+def _chain_error(detail, msg: str) -> Exception:
+    """Design 0038: a chain stage's refusal as Python's stage raises it (a ValueError), or a KeyError for a contract
+    not in the table."""
+    if detail.got_count == 1:
+        return KeyError(msg)
+    return ValueError(msg)
+
+
+def run_chain(program: "RustProgram", nc: int, t, k, ohlcv, oi=None) -> dict:
+    """Design 0038, phase 3: the Rust engine's chain stage over long contract bars (``Program::run_chain``):
+    ``{"columns": 13 x rows array, "rolls": [...], "pending": roll or None, "counts": 6 values}``."""
+    lib = program._lib
+    t = np.ascontiguousarray(t, dtype=np.float64)
+    k = np.ascontiguousarray(k, dtype=np.uintp)
+    n = len(t)
+    cols = [np.ascontiguousarray(c, dtype=np.float64) for c in ohlcv]
+    ptrs = (_dptr * 5)(*[c.ctypes.data_as(_dptr) for c in cols])
+    if oi is None:
+        ok, kk, ov = np.zeros(0), np.zeros(0, dtype=np.uintp), np.zeros(0)
+    else:
+        ok, kk, ov = (np.ascontiguousarray(oi[0], dtype=np.float64), np.ascontiguousarray(oi[1], dtype=np.uintp),
+                      np.ascontiguousarray(oi[2], dtype=np.float64))
+    out = np.empty(13 * max(n, 1))
+    rolls = np.empty(ROLL_FIELDS * (nc + 1))
+    counts = np.empty(6)
+    rows, n_rolls, pending = ctypes.c_size_t(), ctypes.c_size_t(), ctypes.c_int()
+    detail = _TickError()
+    sp = ctypes.POINTER(ctypes.c_size_t)
+    rc = lib.weir_chain_run(program._h, t.ctypes.data_as(_dptr), k.ctypes.data_as(sp), ptrs, n,
+                            ok.ctypes.data_as(_dptr), kk.ctypes.data_as(sp), ov.ctypes.data_as(_dptr), len(ok),
+                            out.ctypes.data_as(_dptr), rolls.ctypes.data_as(_dptr), counts.ctypes.data_as(_dptr),
+                            ctypes.byref(rows), ctypes.byref(n_rolls), ctypes.byref(pending), ctypes.byref(detail))
+    if rc != 0:
+        msg = (lib.weir_last_error() or b"").decode()
+        if rc == 1 and detail.kind == _CHAIN:
+            raise _chain_error(detail, msg)
+        raise RuntimeError(f"the Rust engine's chain stage failed: {msg}")
+    r = rows.value
+    m = n_rolls.value + pending.value
+    return {"columns": out[:13 * r].reshape(13, r), "rolls": rolls[:ROLL_FIELDS * m].reshape(m, ROLL_FIELDS),
+            "n_filled": n_rolls.value, "counts": counts}
+
+
 class RustStream:
     def __init__(self, program: RustProgram, handle=None):
         self._program = program  # keep the program alive
@@ -753,6 +809,39 @@ class RustStream:
             self._lib.weir_stream_free(h)
             self._h = None
 
+    # --- design 0038, phase 3: futures chains ----------------------------------------
+    def update_chain(self, t, bars) -> tuple:
+        """One live row of contract bars (``Stream::update_chain``): ``bars`` is ``[(contract index, (open, high,
+        low, close, volume)), ...]``. Returns ``(ran, outputs)``; a refused row changes nothing."""
+        n = len(bars)
+        ks = (ctypes.c_size_t * max(1, n))(*[int(k) for k, _ in bars])
+        vals = (ctypes.c_double * max(1, 5 * n))(*[float(x) for _, b in bars for x in b])
+        ran = ctypes.c_int()
+        if self._lib.weir_stream_update_chain(self._h, float(t), ks, vals, n, self._out, self._n_out,
+                                              ctypes.byref(ran)) != 0:
+            raise self._error("updating the chain")
+        self._taken()
+        return bool(ran.value), list(self._out)
+
+    def open_interest(self, k, known_at, value) -> None:
+        if self._lib.weir_stream_open_interest(self._h, int(k), float(known_at), float(value)) != 0:
+            raise self._error("pushing open interest")
+
+    def reserve_chain(self, bars, open_interest) -> None:
+        if self._lib.weir_stream_reserve_chain(self._h, int(bars), int(open_interest)) != 0:
+            raise self._error("reserving the chain")
+
+    def chain_state(self) -> dict:
+        """The chain after the last row: ``row`` (the stage's 13 columns), ``pending`` and ``last`` rolls
+        (``ROLL_FIELDS`` values, or None), ``filled_now``, ``counts`` (forced, deferred, carried) and ``held``."""
+        row, pend, last, counts = (ctypes.c_double * 13)(), (ctypes.c_double * ROLL_FIELDS)(), \
+            (ctypes.c_double * ROLL_FIELDS)(), (ctypes.c_double * 4)()
+        mask = self._lib.weir_stream_chain_state(self._h, row, pend, last, counts)
+        if mask < 0:
+            raise ValueError("the stream's program doesn't trade a futures chain")
+        return {"row": list(row), "pending": list(pend) if mask & 1 else None, "last": list(last) if mask & 2 else None,
+                "filled_now": bool(mask & 4), "counts": list(counts[:3]), "held": counts[3]}
+
     def update(self, values) -> float:
         buf = self._buf
         for i, v in enumerate(values):
@@ -776,6 +865,10 @@ class RustStream:
             return clock.time_error(names[detail.input], row, detail.last, detail.got)
         if detail.kind == _TIME_IS_NAN:
             return clock.time_nan_error(names[detail.input], row)
+        if detail.kind == _CHAIN:
+            return _chain_error(detail, msg.value.decode())
+        if detail.kind == _CHAIN_INPUT:
+            return ValueError(msg.value.decode())
         err = _tf_error(self._program.ir, detail, row)
         if err is not None:
             return err

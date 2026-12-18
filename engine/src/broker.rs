@@ -72,9 +72,9 @@ use crate::snapshot::{Reader, SnapshotError, Writer};
 /// financing's 4 (`O_FINANCING`), entry orders' 3 (`O_ENTRY_ORDERS`), percent
 /// costs' 3 (`O_ADVERSE`) and, with capacity too, 3 more (`O_IMPACT`), trade
 /// management's 2 (`O_MANAGEMENT`), then cost series' 4 values (`O_COSTS`) and
-/// 3 counts (`O_COST_COUNTS`), and account rules' 16 (`O_ACCOUNT`). `Broker::outputs`
+/// 3 counts (`O_COST_COUNTS`), account rules' 16 (`O_ACCOUNT`) and the futures roll block's 4 (`O_ROLL`). `Broker::outputs`
 /// gives the broker's own `n_out` of them in the file's order.
-pub const N_OUT: usize = 65;
+pub const N_OUT: usize = 69;
 /// The outputs of a capacity broker (design 0021) without margin or financing.
 #[cfg(test)]
 pub const N_OUT_CAPACITY: usize = 22;
@@ -93,7 +93,7 @@ pub const N_ARGS_CAPACITY: usize = 14;
 /// The most args a broker can have (every block of design 0022's flag word
 /// that this engine runs): also the width of the row `step_with_overflow`
 /// reads, in the file's order.
-pub const N_ARGS_MAX: usize = N_ARGS + 3 + 1 + 2 + 3 + 2 + 2 + 5 + 1;
+pub const N_ARGS_MAX: usize = N_ARGS + 3 + 1 + 2 + 3 + 2 + 2 + 5 + 1 + 3;
 pub const N_PARAMS: usize = 15;
 /// The params of a capacity broker (design 0021, D13): the 15, the tick pair
 /// (`0 0` off a grid), the flag word, then max participation, `k` and the open
@@ -128,6 +128,8 @@ const O_COSTS: usize = 42;
 const O_COST_COUNTS: usize = 46;
 /// Account rules' (design 0037): `eval_state` to `trades_left` (`engine_py.ACCOUNT_OUTPUT_NAMES`).
 const O_ACCOUNT: usize = 49;
+/// The futures roll block's (design 0038): `roll_old_price`, `roll_new_price`, `roll_cost`, `zero_size`.
+const O_ROLL: usize = 65;
 
 // The fixed positions of each block's args in the row `step` reads after `Broker::arg_pos` placed them.
 const A_CAPACITY: usize = N_ARGS;
@@ -142,6 +144,8 @@ const A_SERIES: usize = A_MANAGEMENT + 2;
 const A_SPLIT: usize = A_SERIES + 5;
 /// Account rules: the bar's time (design 0037), after the split's.
 const A_ACCOUNT: usize = A_SERIES + 6;
+/// The futures roll block (design 0038): `_roll`, `_roll_old_open`, `_expire`, after the account rules' time.
+const A_ROLL: usize = A_ACCOUNT + 1;
 
 // exit_reason codes
 const STOP: f64 = 1.0;
@@ -156,6 +160,8 @@ const LIQUIDATION: f64 = 7.0;
 /// An account rule's forced flatten, and the flat-by flatten (design 0037, D5 and D6).
 const ACCOUNT_EXIT: f64 = 8.0;
 const FLAT_TIME: f64 = 9.0;
+/// Design 0038: a position closed because its contract can't be rolled in time (W0967).
+const EXPIRY: f64 = 11.0;
 /// Phase 1's refusal, kept (design 0037, §13).
 const CAPACITY_REFUSED: &str = "`broker`: account rules with capacity are not supported yet (a capped exit would \
                                 leave a rest on the account level's path)";
@@ -196,6 +202,8 @@ pub(crate) const COST_SERIES_VERSION: u32 = 23;
 /// The first IR version with account rules (design 0037, phase 2): bit 11 of the broker flag word. IR 24 is
 /// calendar fields (LUC-119).
 pub(crate) const ACCOUNT_RULES_VERSION: u32 = 25;
+/// The first IR version with the futures roll block (design 0038, phase 3): bit 12 of the flag word.
+pub(crate) const ROLL_VERSION: u32 = 26;
 
 /// Bit 0 of the broker flag word (design 0022, §5.1): capacity (design 0021).
 pub(crate) const FLAG_CAPACITY: u64 = 1;
@@ -215,9 +223,11 @@ pub(crate) const FLAG_MANAGEMENT: u64 = 512;
 pub(crate) const FLAG_COST_SERIES: u64 = 1024;
 /// Bit 11: account rules (design 0037): daily loss, trailing drawdown, flat-by time, trade and contract limits.
 pub(crate) const FLAG_ACCOUNT: u64 = 2048;
+/// Bit 12: the futures roll block (design 0038): nine params, three args, four outputs.
+pub(crate) const FLAG_ROLL: u64 = 4096;
 /// The bits this engine runs.
 const FLAG_RUN: u64 = FLAG_CAPACITY | FLAG_SPLIT | FLAG_MARGIN | FLAG_FINANCING | FLAG_ENTRY_ORDERS
-    | FLAG_PERCENT_COSTS | FLAG_MANAGEMENT | FLAG_COST_SERIES | FLAG_ACCOUNT;
+    | FLAG_PERCENT_COSTS | FLAG_MANAGEMENT | FLAG_COST_SERIES | FLAG_ACCOUNT | FLAG_ROLL;
 
 /// The params each block this engine runs adds, in bit order (design 0022, §5.1).
 pub(crate) const CAPACITY_PARAMS: usize = 3;
@@ -227,13 +237,49 @@ pub(crate) const ENTRY_ORDERS_PARAMS: usize = 2;
 pub(crate) const PERCENT_COSTS_PARAMS: usize = 4;
 pub(crate) const MANAGEMENT_PARAMS: usize = 5;
 pub(crate) const COST_SERIES_PARAMS: usize = 10;
+pub(crate) const ROLL_PARAMS: usize = 9;
+
+/// The futures roll block (design 0038, §4.1, bit 12): whether `roll_costs` is given, its adverse move (slippage
+/// plus half spread: a price, whole ticks on a grid), commission rate, per unit and per order, its percent
+/// fractions summed and the off-grid constants a grid rounds with them, `roll_fill` (spread), and whether the
+/// margin rates are per contract (divided by the roll's factor at its fill).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct RollBlock {
+    pub given: bool,
+    pub adv: f64,
+    pub comm: Commission,
+    pub fsum: f64,
+    pub off: f64,
+    pub spread: bool,
+    pub per_contract: bool,
+}
+
+impl RollBlock {
+    /// The nine params as written, checked as `engine_py.Broker` checks them.
+    pub(crate) fn new(p: &[f64]) -> Result<RollBlock, String> {
+        let [given, adv, rate, unit, order, fsum, off, mode, per_contract] = match p {
+            [a, b, c, d, e, f, g, h, i] => [*a, *b, *c, *d, *e, *f, *g, *h, *i],
+            _ => return Err(format!("`broker`: the roll block takes {ROLL_PARAMS} params")),
+        };
+        let flag = |v: f64| v == 0.0 || v == 1.0;
+        if !flag(given) || !flag(mode) || (mode == 1.0 && given == 0.0) || !flag(per_contract) {
+            return Err(format!("`broker`: invalid roll block {p:?} (roll_fill=\"spread\" needs roll_costs, W0242)"));
+        }
+        let ok = |x: f64| (0.0..f64::INFINITY).contains(&x);
+        if ![adv, rate, unit, order, off].into_iter().all(ok) || !(0.0..2.0).contains(&fsum) {
+            return Err(format!("`broker`: invalid roll costs {:?}", &p[..8]));
+        }
+        Ok(RollBlock { given: given == 1.0, adv, comm: Commission { rate, unit, order }, fsum, off, spread: mode == 1.0,
+                       per_contract: per_contract == 1.0 })
+    }
+}
 
 /// The bits of the broker flag word that designs have claimed (design 0022,
 /// §5.1; design 0026 claims bits 5 and 6, design 0036 bits 7 and 9, design
-/// 0039 bits 8 and 10, design 0037 bit 11), each with its block's name and the
-/// first IR version that has it (`None`: not yet assigned). Bits 12 to 52 are
-/// reserved and must be 0.
-pub(crate) const FLAG_BITS: [(u32, &str, Option<u32>); 12] = [
+/// 0039 bits 8 and 10, design 0037 bit 11, design 0038 bit 12), each with its
+/// block's name and the first IR version that has it (`None`: not yet
+/// assigned). Bits 13 to 52 are reserved and must be 0.
+pub(crate) const FLAG_BITS: [(u32, &str, Option<u32>); 13] = [
     (0, "capacity (design 0021)", Some(CAPACITY_VERSION)),
     (1, "split adjustment (design 0020)", Some(SPLIT_VERSION)),
     (2, "margin (design 0022)", Some(MARGIN_VERSION)),
@@ -246,6 +292,7 @@ pub(crate) const FLAG_BITS: [(u32, &str, Option<u32>); 12] = [
     (9, "trade management (design 0036)", Some(MANAGEMENT_VERSION)),
     (10, "cost series (design 0039)", Some(COST_SERIES_VERSION)),
     (11, "account rules (design 0037)", Some(ACCOUNT_RULES_VERSION)),
+    (12, "futures rolls (design 0038)", Some(ROLL_VERSION)),
 ];
 
 /// A flag word is a whole number below 2^53 (design 0022, §5.1).
@@ -281,7 +328,7 @@ pub(crate) fn parse_flag_word(token: &str, version: u32) -> Result<u64, String> 
         }
     }
     if rest != 0 {
-        return Err(format!("`broker`: flag word {word} sets reserved bits ({rest:#x}): bits 12 to 52 must be 0"));
+        return Err(format!("`broker`: flag word {word} sets reserved bits ({rest:#x}): bits 13 to 52 must be 0"));
     }
     Ok(word)
 }
@@ -293,7 +340,8 @@ pub(crate) fn flagged_params(flags: u64) -> usize {
     for (bit, count) in [(FLAG_CAPACITY, CAPACITY_PARAMS), (FLAG_MARGIN, MARGIN_PARAMS),
                          (FLAG_FINANCING, FINANCING_PARAMS), (FLAG_ENTRY_ORDERS, ENTRY_ORDERS_PARAMS),
                          (FLAG_PERCENT_COSTS, PERCENT_COSTS_PARAMS), (FLAG_MANAGEMENT, MANAGEMENT_PARAMS),
-                         (FLAG_COST_SERIES, COST_SERIES_PARAMS), (FLAG_ACCOUNT, ACCOUNT_PARAMS)] {
+                         (FLAG_COST_SERIES, COST_SERIES_PARAMS), (FLAG_ACCOUNT, ACCOUNT_PARAMS),
+                         (FLAG_ROLL, ROLL_PARAMS)] {
         if flags & bit != 0 {
             n += count;
         }
@@ -609,6 +657,8 @@ pub(crate) struct Blocks {
     pub management: Option<Management>,
     pub cost_series: Option<CostSeries>,
     pub account: Option<AccountRules>,
+    /// Design 0038, phase 3: bit 12, the futures roll block.
+    pub roll: Option<RollBlock>,
 }
 
 /// The split a bar's `_split` arg gives the broker: `q` when finite and above 0, else 1 (no split). A NaN is a bar
@@ -708,6 +758,16 @@ pub struct Broker {
     /// Design 0037: account rules, and the evaluation's state (saved only with them).
     acct: Option<AccountRules>,
     ev: Evaluation,
+    /// Design 0038: the futures roll block, and its state (saved only with it): the open trade's cash from its rolls
+    /// (each roll's legs, adjustment and costs), its rolls so far, whether an expiry closed the contract (no entry
+    /// fills until the next one is held), the last stepped close (an expiry with no bar fills there), and per step
+    /// whether the bar is a roll's fill bar.
+    roll: Option<RollBlock>,
+    roll_cash: f64,
+    rolls: f64,
+    expired: bool,
+    last_c: f64,
+    fill_bar_roll: bool,
     // state
     cash: f64,
     qty: f64,
@@ -753,6 +813,12 @@ pub struct Broker {
     // per step (design 0022): the slot whose fill last brought a trade to 0, and whether a liquidation filled
     closed_slot: Option<usize>,
     liquidated: bool,
+}
+
+/// Design 0038, D7: a size in whole contracts, rounded toward zero (NaN and infinities as they are).
+#[inline]
+fn whole_contracts(q: f64) -> f64 {
+    if q.abs() < f64::INFINITY { q.trunc() + 0.0 } else { q }
 }
 
 /// A tick count as an integer, as Python's `int(x)` for the values the
@@ -933,9 +999,10 @@ impl Broker {
                               -> Result<Broker, String> {
         let no_blocks = blocks.capacity.is_none() && !blocks.split && blocks.margin.is_none()
             && blocks.financing.is_none() && blocks.entry_orders.is_none() && blocks.percent_costs.is_none()
-            && blocks.management.is_none() && blocks.cost_series.is_none() && blocks.account.is_none();
+            && blocks.management.is_none() && blocks.cost_series.is_none() && blocks.account.is_none()
+            && blocks.roll.is_none();
         let Blocks { capacity, split, margin, financing, entry_orders, percent_costs, management, cost_series,
-                     account } =
+                     account, roll } =
             blocks;
         let mut arg_pos = [0u8; N_ARGS_MAX];
         let mut n_args = 0;
@@ -972,6 +1039,22 @@ impl Broker {
             n_args += 1;
             if capacity.is_some() {
                 return Err(CAPACITY_REFUSED.into());
+            }
+        }
+        if let Some(rb) = &roll {
+            // design 0038: `_roll`, `_roll_old_open`, `_expire`, after every other block's args
+            for k in 0..3 {
+                arg_pos[n_args] = (A_ROLL + k) as u8;
+                n_args += 1;
+            }
+            if capacity.is_some() || financing.is_some() {
+                return Err("`broker`: a futures roll block with capacity or financing is not supported".into());
+            }
+            if rb.per_contract && margin.is_none() {
+                return Err("`broker`: per-contract margin in the roll block needs margin".into());
+            }
+            if tick.is_none() && rb.off != 0.0 {
+                return Err(format!("`broker`: invalid roll costs (off-grid constants {} without a tick grid)", rb.off));
             }
         }
         if args.len() != n_args || p.len() != N_PARAMS {
@@ -1073,6 +1156,12 @@ impl Broker {
                 n_out += 1;
             }
         }
+        if roll.is_some() {
+            for k in 0..4 {
+                out_pos[n_out] = (O_ROLL + k) as u8;
+                n_out += 1;
+            }
+        }
         let in_place = out_pos[..n_out].iter().enumerate().all(|(j, &k)| usize::from(k) == j);
         let (i_l, i_s, m_l, m_s) = match &margin {
             Some(m) => (m.initial, m.initial_short, m.maintenance, m.maintenance_short),
@@ -1125,6 +1214,12 @@ impl Broker {
             v_fill: [0.0; 4],
             acct: account,
             ev: Evaluation::default(),
+            roll,
+            roll_cash: 0.0,
+            rolls: 0.0,
+            expired: false,
+            last_c: NAN,
+            fill_bar_roll: false,
             cash: p[4],
             qty: 0.0,
             avg: NAN,
@@ -1194,6 +1289,10 @@ impl Broker {
     /// (the flag word's parser refuses them earlier, and this keeps a broker
     /// built otherwise honest).
     pub(crate) fn check_version(&self, version: u32) -> Result<(), String> {
+        if self.roll.is_some() && version < ROLL_VERSION {
+            return Err(format!("`broker`: a broker that rolls futures (design 0038) needs IR {ROLL_VERSION} or later \
+                                (this file is IR {version})"));
+        }
         if self.acct.is_some() && version < ACCOUNT_RULES_VERSION {
             return Err(format!("`broker`: a broker with account rules (design 0037) needs IR {ACCOUNT_RULES_VERSION} \
                                 or later (this file is IR {version})"));
@@ -1299,6 +1398,227 @@ impl Broker {
         }
         self.g_skip /= q; // design 0022: funding per unit, carried from skipped bars
         self.ref_q *= q;
+    }
+
+    // --- design 0038: a futures roll (§4.1) ---------------------------------------------
+
+    /// A level held as a price (a tick count on a grid) in the new contract: `x * r`, and on a grid back on it by
+    /// direction (`up` for a level reached by a rise), with 0002 D7's snap.
+    fn roll_level(&self, x: f64, r: f64, up: bool, overflow: &mut Overflow, row: usize) -> f64 {
+        if x.is_nan() || self.tick.is_none() {
+            return x * r;
+        }
+        self.round_level(self.price(x) * r, up, overflow, row)
+    }
+
+    /// A pending stop or target after a roll: an absolute price (mode 1) times `r`, a tick count (mode 3)
+    /// rescaled and re-rounded by direction, a `from_entry` ratio (mode 2) unchanged.
+    fn roll_arg(&self, v: f64, mode: f64, r: f64, up: bool, overflow: &mut Overflow, row: usize) -> f64 {
+        if mode == 1.0 {
+            v * r
+        } else if mode == 3.0 {
+            self.roll_level(v, r, up, overflow, row)
+        } else {
+            v
+        }
+    }
+
+    /// §4.1 step 2: every price-valued field times `r`, levels re-rounded by direction on a grid
+    /// (`engine_py.Broker._rescale`, operation for operation).
+    fn rescale(&mut self, r: f64, held: bool, overflow: &mut Overflow, row: usize) {
+        let side = if self.qty > 0.0 { 1.0 } else { -1.0 };
+        if held {
+            self.avg *= r;
+            self.stop = self.roll_level(self.stop, r, stop_up(side), overflow, row);
+            self.target = self.roll_level(self.target, r, target_up(side), overflow, row);
+            self.best = self.roll_level(self.best, r, stop_up(side), overflow, row);
+            self.floor = self.roll_level(self.floor, r, stop_up(side), overflow, row);
+        }
+        let ps = if self.pend != 0.0 { self.pend } else if self.qty != 0.0 { side } else { 1.0 };
+        if !self.mgmt.trail {
+            self.pend_stop = self.roll_arg(self.pend_stop, self.stop_mode, r, stop_up(ps), overflow, row);
+        }
+        self.pend_target = self.roll_arg(self.pend_target, self.target_mode, r, target_up(ps), overflow, row);
+        let stop_limit = !self.pend_trigger.is_nan() && !self.pend_limit.is_nan();
+        let up = if stop_limit { target_up(ps) } else { stop_up(ps) };
+        self.pend_limit = self.roll_level(self.pend_limit, r, up, overflow, row);
+        self.pend_trigger = self.roll_level(self.pend_trigger, r, target_up(ps), overflow, row);
+    }
+
+    /// The adverse move per unit of a roll leg at `raw` under `roll_costs` (in ticks on a grid): design 0039's
+    /// percent costs with the roll's own constants (`engine_py.percent_adverse`).
+    fn rc_adverse(&self, rb: &RollBlock, raw: f64, overflow: &mut Overflow, row: usize) -> f64 {
+        let r = self.price(raw).abs();
+        match &self.tick {
+            None => rb.adv + r * rb.fsum,
+            Some(tick) => {
+                let x = (rb.off + r * rb.fsum) + 0.0;
+                let n = if x > 0.0 { tick.level_to_ticks(x, true, overflow, row) } else { 0.0 };
+                if n.is_nan() {
+                    return NAN;
+                }
+                overflow.checked(ticks(rb.adv) + ticks(n), row)
+            }
+        }
+    }
+
+    /// The money `|q|` units pay for an adverse move of `a` per unit (ticks on a grid).
+    fn adv_money(&self, q: f64, a: f64) -> f64 {
+        let weight = q.abs() * self.pv;
+        match &self.tick {
+            None => weight * a,
+            Some(tick) => tick.money_move(weight, ticks(a)),
+        }
+    }
+
+    /// §4.1 steps 1 to 3: the old contract closed at its open, the levels rescaled, the same count bought (sold) at
+    /// the new open. Returns false (nothing traded) when a ticked fill overflows.
+    fn roll_legs(&mut self, rb: &RollBlock, r: f64, old_open: f64, o: f64, overflow: &mut Overflow, row: usize) -> bool {
+        let side = if self.qty > 0.0 { 1.0 } else { -1.0 };
+        let q = self.qty;
+        let (a_old, a_new) = if rb.spread {
+            (0.0, self.rc_adverse(rb, o, overflow, row))
+        } else if rb.given {
+            (self.rc_adverse(rb, old_open, overflow, row), self.rc_adverse(rb, o, overflow, row))
+        } else {
+            (self.adverse(old_open, 0.0, overflow, row), self.adverse(o, 0.0, overflow, row))
+        };
+        let f_old = self.fill_price(old_open, -side * a_old, overflow, row);
+        let f_new = self.fill_price(o, side * a_new, overflow, row);
+        if self.tick.is_some() && (f_old.is_nan() || f_new.is_nan()) {
+            return false;
+        }
+        let (c_old, c_new) = if rb.spread {
+            (0.0, rb.comm.on(q, self.pv, self.price(f_new)))
+        } else if rb.given {
+            (rb.comm.on(q, self.pv, self.price(f_old)), rb.comm.on(q, self.pv, self.price(f_new)))
+        } else {
+            (self.comm(q, f_old), self.comm(q, f_new))
+        };
+        let before = self.cash;
+        self.cash += self.money_move(q, f_old) - c_old; // the old leg's P&L, realised
+        self.rescale(r, true, overflow, row);
+        self.cash -= self.money_move(q, f_new); // u * pv * (avg * r - f)
+        self.cash -= c_new;
+        self.roll_cash += self.cash - before;
+        self.rolls += 1.0;
+        self.out[O_ROLL] = f_old;
+        self.out[O_ROLL + 1] = f_new;
+        self.out[O_ROLL + 2] = (c_old + c_new) + (self.adv_money(q, a_old) + self.adv_money(q, a_new));
+        if self.acct.is_some() {
+            self.acct_filled();
+        }
+        true
+    }
+
+    /// §4.1 on a roll's fill bar, at the open (`engine_py.Broker._roll_open`).
+    fn roll_open(&mut self, r: f64, old_open: f64, o: f64, overflow: &mut Overflow, row: usize) {
+        let Some(rb) = self.roll else { return };
+        let r = if r.is_nan() { 1.0 } else { r };
+        if self.qty != 0.0 && old_open.is_nan() && !self.last_c.is_nan() {
+            let c = self.last_c;
+            self.close(c, EXPIRY, NAN, false, overflow, row); // nothing to roll from: the old contract's last close
+        }
+        let mut roll = false;
+        if self.qty != 0.0 && !old_open.is_nan() {
+            let replaced = self.pend_exit || (self.pend != 0.0 && !self.rests());
+            if !replaced {
+                let side = if self.qty > 0.0 { 1.0 } else { -1.0 };
+                let (stop, is_liq) = if self.margin.is_some() { self.with_level(side, self.stop) } else { (self.stop, false) };
+                match tv_exit_fill(side, old_open, old_open, old_open, stop, self.target, self.tick.is_some()) {
+                    Some((fill, why)) => {
+                        // step 0: the old contract gapped through a level
+                        if why == STOP && is_liq {
+                            self.liquidate(fill, NAN, overflow, row);
+                        } else {
+                            self.close(fill, why, NAN, false, overflow, row);
+                        }
+                        if self.acct.is_some() {
+                            self.post_fill(fill);
+                        }
+                    }
+                    None => roll = true,
+                }
+            }
+        }
+        self.roll_rates(&rb, r);
+        if roll && self.roll_legs(&rb, r, old_open, o, overflow, row) {
+            self.expired = false;
+            if self.acct.is_some() {
+                self.roll_check(o, overflow, row); // D10: the roll is indivisible; its costs count after both legs
+            }
+            return;
+        }
+        self.rescale(r, false, overflow, row);
+        self.expired = false;
+    }
+
+    /// Per-contract margin (D7, §4.3): from the new contract's open on, the rates read at the decision close are
+    /// divided by `r`, so they give the stated dollars on the new contract until the next close reads its own.
+    fn roll_rates(&mut self, rb: &RollBlock, r: f64) {
+        if self.margin.is_some() && rb.per_contract && r != 1.0 {
+            self.i_l /= r;
+            self.m_l /= r;
+            self.i_s /= r;
+            self.m_s /= r;
+        }
+    }
+
+    /// §3.3 / W0967: a position closed at this open (reason `expiry`), and no entry until the chain holds the next
+    /// contract: a market entry waiting for this open is dropped, a resting one stays.
+    fn expire_open(&mut self, o: f64, overflow: &mut Overflow, row: usize) {
+        if self.qty != 0.0 {
+            self.pend_exit = false;
+            if self.close(o, EXPIRY, NAN, false, overflow, row) && self.acct.is_some() {
+                self.post_fill(o);
+            }
+        }
+        self.expired = true;
+        if self.pend != 0.0 && !self.rests() {
+            self.pend = 0.0;
+        }
+    }
+
+    /// A row without full prices on a roll or expiry bar (`engine_py.Broker._roll_skipped`): the contract changes
+    /// all the same.
+    fn roll_skipped(&mut self, roll_r: f64, old_open: f64, o: f64, expire: bool, overflow: &mut Overflow, row: usize) {
+        if expire {
+            if self.qty != 0.0 && !self.last_c.is_nan() {
+                self.pend_exit = false;
+                let c = self.last_c;
+                self.close(c, EXPIRY, NAN, false, overflow, row);
+            }
+            self.expired = true;
+            if self.pend != 0.0 && !self.rests() {
+                self.pend = 0.0;
+            }
+        } else if self.fill_bar_roll {
+            if !o.is_nan() {
+                let acct = self.acct.take();
+                self.roll_open(roll_r, old_open, o, overflow, row);
+                if self.qty != 0.0 && !old_open.is_nan() && (self.pend_exit || (self.pend != 0.0 && !self.rests())) {
+                    // a pending exit or reversal replaced the roll (§4.1): the old contract closes at its open here
+                    let reverse = self.pend != 0.0 && !self.rests();
+                    self.pend_exit = false;
+                    if self.close(old_open, if reverse { REVERSE } else { EXIT }, NAN, false, overflow, row) && reverse
+                        && self.qty == 0.0 && !self.expired {
+                        let (side, e) = (self.pend, self.cash);
+                        self.open(side, o, NAN, e, overflow, row);
+                    }
+                }
+                self.acct = acct;
+            } else {
+                self.rescale(if roll_r.is_nan() { 1.0 } else { roll_r }, false, overflow, row);
+                self.expired = false;
+            }
+        }
+        self.out[0] = self.qty;
+        self.out[1] = self.avg;
+        self.out[2] = self.cash;
+        self.out[8] = self.pend;
+        self.out[10] = self.stop;
+        self.out[11] = self.target;
+        self.out[13] = self.pend_limit;
     }
 
     /// The average price as a level (a breakeven floor, a target pinned at the entry): itself, but on a tick grid
@@ -1531,6 +1851,15 @@ impl Broker {
 
     #[inline]
     fn size(&self, side: f64, px: f64, stop: f64) -> f64 {
+        let q = self.size_units(side, px, stop);
+        if self.roll.is_some() {
+            return whole_contracts(q); // design 0038, D7: whole contracts, rounded toward zero
+        }
+        q
+    }
+
+    #[inline]
+    fn size_units(&self, side: f64, px: f64, stop: f64) -> f64 {
         let m = self.size_mode;
         if m == 0.0 {
             side * self.size_value
@@ -1930,6 +2259,9 @@ impl Broker {
         if self.acct.is_some() && valid && !planted(Bug::AccountContractCutAfterMargin) {
             // design 0037, D7: the contract limit, then margin, then capacity
             q = self.contract_cut(q);
+            if self.roll.is_some() {
+                q = whole_contracts(q); // design 0038, D7: the cut rounds toward zero, to whole contracts
+            }
         }
         if self.margin.is_some() && valid && !q.is_nan() {
             // design 0022, §3.3: after the size, before the volume cap, at the price before impact
@@ -1944,6 +2276,12 @@ impl Broker {
             if self.acct.is_some() && planted(Bug::AccountContractCutAfterMargin) {
                 q = self.contract_cut(q);
             }
+            if self.roll.is_some() {
+                q = q.trunc() + 0.0; // design 0038, D7: the cut rounds toward zero, to whole contracts
+            }
+        }
+        if self.roll.is_some() && valid && q == 0.0 {
+            self.out[O_ROLL + 3] = 1.0; // design 0038, D7: a size that rounds to 0 contracts places nothing
         }
         let capacity = self.capacity;
         if capacity.is_some() && valid {
@@ -1972,6 +2310,8 @@ impl Broker {
             self.qty = q;
             self.avg = fill;
             self.entry_comm = comm;
+            self.roll_cash = 0.0;
+            self.rolls = 0.0;
             self.pinned = false;
             if self.acct.is_some() {
                 // design 0037, D6: an entry fill counts toward the day's trades and trading days
@@ -2144,6 +2484,11 @@ impl Broker {
                 }
                 self.fin = 0.0;
             }
+            if self.roll.is_some() {
+                // design 0038, §4.2: the trade's P&L carries its rolls' legs and costs
+                value += self.roll_cash;
+                self.roll_cash = 0.0;
+            }
             self.closed_slot = Some(slot);
         }
         self.out[slot] = px;
@@ -2237,12 +2582,19 @@ impl Broker {
             // design 0037: the evaluation's state, after design 0039's latches
             self.save_account(w);
         }
+        if self.roll.is_some() {
+            // design 0038, phase 3: the open trade's roll cash and count, the last close, the expiry flag
+            w.f64(self.roll_cash);
+            w.f64(self.rolls);
+            w.f64(self.last_c);
+            w.bool(self.expired);
+        }
     }
 
     /// The node a cost timetable is looked up at (its `t` arg), if the broker has a timetable.
     pub(crate) fn timetable_clock(&self) -> Option<usize> {
         match &self.series {
-            Some(cs) if cs.timetabled() => self.args().last().copied(),
+            Some(cs) if cs.timetabled() => self.before_roll().last().copied(),
             _ => None,
         }
     }
@@ -2317,12 +2669,26 @@ impl Broker {
         if self.acct.is_some() {
             self.load_account(r)?;
         }
+        if self.roll.is_some() {
+            self.roll_cash = r.f64()?;
+            self.rolls = r.f64()?;
+            self.last_c = r.f64()?;
+            self.expired = r.bool()?;
+            r.check(self.rolls >= 0.0 && self.rolls.fract() == 0.0 && self.rolls < 9_007_199_254_740_992.0,
+                    "a broker's roll count out of range")?;
+        }
         Ok(())
     }
 
     /// The node the account rules read the bar's time at (their `t` arg), if the broker has them (design 0037).
     pub(crate) fn account_clock(&self) -> Option<usize> {
-        self.acct.as_ref().and_then(|_| self.args().last().copied())
+        self.acct.as_ref().and_then(|_| self.before_roll().last().copied())
+    }
+
+    /// Its args before the roll block's three (design 0038): all of them without one.
+    fn before_roll(&self) -> &[usize] {
+        let a = self.args();
+        if self.roll.is_some() { &a[..a.len().saturating_sub(3)] } else { a }
     }
 
     /// The range of the account rules' calendar table and their start, `(lo, hi, start)`.
@@ -2371,7 +2737,7 @@ impl Broker {
     fn step_bar(&mut self, a: &[f64; N_ARGS_MAX], overflow: &mut Overflow, row: usize) {
         let [o, h, l, c, entry, exit, stop_in, target_in, limit_in, on_close, be_in, open_ref, volume, delisting,
              i_series, m_series, t, borrow_in, funding_in, trigger_in, cancel_in, act_in, off_in, s0, s1, s2, s3,
-             t_cost, _, t_acct] = *a;
+             t_cost, _, t_acct, roll_r, old_open, expire_in] = *a;
         let liq = if self.margin.is_some() { self.liq_level() } else { NAN };
         #[rustfmt::skip]
         let out = [self.qty, self.avg, self.cash, NAN, NAN, NAN, 0.0, NAN, self.pend, 0.0, self.stop, self.target,
@@ -2388,7 +2754,9 @@ impl Broker {
                    // design 0039, phase 2: the values the bar's fills read, then cost_held, cost_unseen, cost_stale
                    NAN, NAN, NAN, NAN, 0.0, 0.0, 0.0,
                    // design 0037: the account rules' outputs (written below when the broker has them)
-                   NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN];
+                   NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN,
+                   // design 0038: roll_old_price, roll_new_price, roll_cost, zero_size
+                   NAN, NAN, 0.0, 0.0];
         self.out = out;
         self.exits = 0;
         if self.series.is_some() {
@@ -2409,7 +2777,17 @@ impl Broker {
             }
             self.account_outputs(NAN);
         }
+        let mut expire = false;
+        if self.roll.is_some() {
+            // design 0038: a roll's fill bar: a factor other than 1, the old contract's open, or the next contract
+            // held after an expiry (`_expire` 2); a factor of exactly 1 (no carry) still trades both legs
+            expire = expire_in == 1.0;
+            self.fill_bar_roll = expire_in == 2.0 || !old_open.is_nan() || roll_r != 1.0;
+        }
         if any_nan(&[o, h, l, c]) {
+            if self.roll.is_some() {
+                self.roll_skipped(roll_r, old_open, o, expire, overflow, row);
+            }
             self.out[9] = if self.pend_exit { 1.0 } else { 0.0 };
             if planted(Bug::ExpiryOnNanBars) && self.expire != 0.0 && self.rests() && self.age + 1.0 < self.expire {
                 self.age += 1.0; // a bar without prices counted as a chance to fill
@@ -2445,12 +2823,27 @@ impl Broker {
         self.liquidated = false;
         let mut u_open = self.qty; // design 0022 (D10): the position after the open's fills
         let ticked = self.tick.is_some();
+        // design 0038, §4.1: on a roll's fill bar, a position still held is the old contract's, so what closes it at
+        // this open (a pending exit, a reversal's closing leg, an account rule's flatten) fills at the old open
+        let rolling = self.roll.is_some() && self.fill_bar_roll;
+        let o_close = if rolling && self.qty != 0.0 && !old_open.is_nan() { old_open } else { o };
         if acct {
             // design 0037, §3.2 step 0: the evaluation's start or a new day, then a forced flatten
             self.account_roll(t_acct);
-            if self.forced_open(o, t_acct, overflow, row) {
+            if self.forced_open(o_close, t_acct, overflow, row) {
                 u_open = 0.0;
             }
+        }
+        if self.roll.is_some() {
+            if expire {
+                // design 0038, §3.3: the contract can't be rolled in time: closed at this open, entries stop
+                self.expire_open(o, overflow, row);
+                u_open = self.qty;
+            } else if rolling {
+                self.roll_open(roll_r, old_open, o, overflow, row);
+                u_open = self.qty;
+            }
+            self.last_c = c;
         }
         let bar = AcctBar { o, h, l, w_open, w_bar };
 
@@ -2461,14 +2854,17 @@ impl Broker {
         // design 0036, phase 2: the bar's intrabar path, and the segment of it where this bar's entry filled
         let mut path = if self.management || acct { tv_path(o, h, l, c, ticked) } else { [o, h, l, c] };
         let mut seg = None;
+        if self.expired && self.pend != 0.0 && !self.rests() {
+            self.pend = 0.0; // design 0038: no entry from an expiry until the next contract is held
+        }
         if self.pend != 0.0 && !self.rests() {
             let side = self.pend;
             let before = self.cash;
             let held = self.qty != 0.0;
-            let closed = self.qty == 0.0 || self.close(o, REVERSE, w_open, false, overflow, row);
+            let closed = self.qty == 0.0 || self.close(o_close, REVERSE, w_open, false, overflow, row);
             if acct && held && closed {
                 // design 0037: a breach on the closing leg cancels the new leg (D5)
-                self.post_fill(o);
+                self.post_fill(o_close);
             }
             if acct && closed && self.qty == 0.0 && (self.pend == 0.0 || self.refuse_entry(t_acct)) {
                 self.pend = 0.0;
@@ -2497,6 +2893,9 @@ impl Broker {
             // its level (the bar's volume)
             let side = self.pend;
             let mut raw = self.rest_fill(o, h, l);
+            if self.expired {
+                raw = NAN; // design 0038: it rests, and fills only once the next contract is held
+            }
             if acct && !raw.is_nan() && self.refuse_entry(t_acct) {
                 raw = NAN; // design 0037: it stays resting, and fills only once entries are allowed again
             }
@@ -2514,8 +2913,8 @@ impl Broker {
                 }
             }
         } else if self.pend_exit && self.qty != 0.0 {
-            if self.close(o, if resting { REST } else { EXIT }, w_open, false, overflow, row) && acct {
-                self.post_fill(o);
+            if self.close(o_close, if resting { REST } else { EXIT }, w_open, false, overflow, row) && acct {
+                self.post_fill(o_close);
             }
             u_open = self.qty;
         } else if self.qty != 0.0 && acct {
@@ -2985,6 +3384,7 @@ impl Broker {
 // entry limit (a buy limit) are reached by a fall; its target (a sell limit) by
 // a rise. A short's are the mirror image.
 #[inline]
+
 fn stop_up(side: f64) -> bool {
     side < 0.0
 }
