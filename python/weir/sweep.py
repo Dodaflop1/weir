@@ -327,16 +327,60 @@ def period_returns(equity, freq, last=None):
     return e.ffill().pct_change()
 
 
-def _score_stats(series, periods: int) -> dict:
-    """A signal's row: its score treated as a return series (§3)."""
+def _score_overlap(score) -> tuple:
+    """A score's ``(horizon, overlap)`` (design 0030 D12): the attributes
+    ``ic_series`` sets, or a score function of the user's own; ``(None,
+    "hansen_hodrick")`` without them."""
+    from .overfitting import OVERLAPS, _check_horizon
+
+    h = _check_horizon(getattr(score, "horizon", None))
+    ov = getattr(score, "overlap", "hansen_hodrick")
+    if ov not in OVERLAPS:
+        raise ValueError(f"the score's overlap must be one of {', '.join(map(repr, OVERLAPS))}, not {ov!r}")
+    if ov == "skip" and h is None:
+        raise ValueError("the score's overlap is \"skip\", which needs a horizon")
+    return h, ov
+
+
+def _overlap_warning(score) -> str | None:
+    """W0977's text when this score's interval assumes independent periods it may not have, else None."""
+    h, ov = _score_overlap(score)
+    if ov == "iid" and (h is None or h > 1):
+        return ("W0977: the score's interval is forced to treat its periods as independent (overlap=\"iid\")"
+                + ("" if h is None else f", but each reads {h} periods ahead, so consecutive periods overlap")
+                + "; the interval is too narrow. Drop overlap=\"iid\" for the Hansen–Hodrick interval")
+    if h is None and getattr(score, "_ic_series", False):
+        return ("W0977: the score's horizon is unknown, so its interval assumes independent periods; ICs "
+                "against forward returns of more than one period overlap, and that interval then excludes zero "
+                "far more often than it says. Give ic_series(fwd, horizon=h), h the periods fwd looks ahead "
+                "(horizon=1 if they don't overlap)")
+    return None
+
+
+def _score_stats(series, periods: int, horizon=None, overlap: str = "hansen_hodrick") -> dict:
+    """A signal's row: its score treated as a return series (§3). With a
+    ``horizon`` (design 0030 D12), the interval reads the overlap: the
+    first term of the Sharpe ratio's variance scaled by the Hansen–Hodrick
+    ratio (``overlap="hansen_hodrick"``), or the interval from every
+    ``horizon``-th period alone (``"skip"``: the whole row, its Sharpe ratio,
+    mean and period count included, comes from those periods)."""
     import pandas as pd
 
+    from .overfitting import _overlap_ratio
+
     r = pd.Series(series).astype(float)
+    full = r.to_numpy()
     r = r[np.isfinite(r)]
     n = len(r)
     sd = r.std(ddof=1) if n > 1 else 0.0
     sr = r.mean() / sd if sd > 0 else math.nan
-    se = math.sqrt((1 + 0.5 * sr ** 2) / max(1, n))
+    if horizon is None or horizon == 1 or overlap == "iid":
+        se = math.sqrt((1 + 0.5 * sr ** 2) / max(1, n))
+    elif overlap == "skip":  # the row from every horizon-th period alone: independent periods, fewer of them
+        return _score_stats(pd.Series(full[::horizon]), periods)
+    else:
+        q, _ = _overlap_ratio(full, horizon)
+        se = math.sqrt((q + 0.5 * sr ** 2) / max(1, n))
     k = math.sqrt(periods)
     return {"sharpe": float(sr * k), "sharpe_lo": float((sr - 1.96 * se) * k),
             "sharpe_hi": float((sr + 1.96 * se) * k), "score_mean": float(r.mean()) if n else math.nan,
@@ -496,7 +540,7 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
             else:
                 value = pd.DataFrame(res.T, columns=list(prog.output_names), index=layout.long.index, copy=False)
         series = pd.Series(score(value))
-        return {"stats": _score_stats(series, periods), "returns": series.astype(float),
+        return {"stats": _score_stats(series, periods, *_score_overlap(score)), "returns": series.astype(float),
                 "exit_period": np.zeros(0, np.int32), "equity": None}
 
     pos = _positions(prog, outputs)
@@ -833,6 +877,10 @@ def sweep(make, data=None, *, grid=None, settings=None, reference=None, score=No
                 if k == "signal" and score is None:  # the sweep's own arguments, not this setting: raised
                     raise TypeError("a sweep of a signal needs score=: a function from the signal's values to a "
                                     "per-period series, e.g. weir.research.ic_series(forward_returns)")
+                if k == "signal":
+                    text = _overlap_warning(score)  # once per sweep (design 0030 D12)
+                    if text is not None:
+                        warnings.warn(text, WeirWarning, stacklevel=2)
             if key is not None and key in seen:
                 same_as[i] = seen[key]
                 continue
@@ -1630,6 +1678,8 @@ class SweepResult:
         self._make, self._data, self._cols, self._engine, self._score = make, data, cols, engine, score
         self.periods, self.freq, self.kind, self.settings, self.parameters = periods, freq, kind, rows, names
         self.reference = ref_row
+        # a signal's score horizon (design 0030 D12): its statistics read the overlap of its periods
+        self.horizon, self.overlap = _score_overlap(score) if kind == "signal" else (None, "hansen_hodrick")
         n = len(rows)
         self.returns = assembly.returns(same_as)
         for i, pos in assembly.remap.items():  # a row on its own grid: its trades' periods on the final one
@@ -1738,13 +1788,21 @@ class SweepResult:
         return self.returns if len(ok) == len(self.settings) else self.returns[ok]  # no copy when every row ran
 
     def deflated_sharpe(self, **kw) -> dict:
-        """``weir.research.deflated_sharpe`` on the settings' returns (D7–D9)."""
-        from .overfitting import deflated_sharpe
+        """``weir.research.deflated_sharpe`` on the settings' returns (D7–D9).
+        For a score with a horizon (design 0030 D12), ``block`` defaults to
+        three horizons, so ``p_max``, ``n_eff`` and ``dsr_serial`` read the
+        overlap of its periods; ``dsr`` stays the published, i.i.d. one."""
+        from .overfitting import _overlap_block, deflated_sharpe
+        if self.horizon is not None:
+            kw.setdefault("block", _overlap_block(self.horizon))
         return deflated_sharpe(self._valid(), **kw)
 
     def pbo(self, **kw) -> dict:
-        """``weir.research.pbo`` on the settings' returns (D10)."""
+        """``weir.research.pbo`` on the settings' returns (D10), with the
+        score's ``horizon`` (design 0030 D12) unless given."""
         from .overfitting import pbo
+        if self.horizon is not None:
+            kw.setdefault("horizon", self.horizon)
         return pbo(self._valid(), **kw)
 
     def walk_forward(self, *, train, test, min_trades: int = 0, switch_cost=_DEFAULT, **kw) -> dict:
@@ -1771,6 +1829,8 @@ class SweepResult:
         if self.reference is not None and self.reference in R.columns:
             kw.setdefault("reference", self.reference)
         kw.setdefault("periods", self.periods)
+        if self.horizon is not None:
+            kw.setdefault("horizon", self.horizon)  # design 0030 D9: train only on the periods known at the start
         if switch_cost is _DEFAULT:
             switch_cost = None if self.kind == "signal" else "holdings"  # a signal holds nothing
         if isinstance(switch_cost, str):
@@ -1899,7 +1959,7 @@ class SweepResult:
         others = s.drop(index=i).dropna()
         return float((others < own).mean() * 100) if len(others) and not math.isnan(own) else math.nan
 
-    def report(self, *, train=None, test=None, min_trades: int = 0, draws: int = 10_000, block: int = 1,
+    def report(self, *, train=None, test=None, min_trades: int = 0, draws: int = 10_000, block: int | None = None,
                blocks: int = 16, seed: int = 0, switch_cost=_DEFAULT, control_runs: int | None = None,
                control_sample: int | None = 200, workers=None):
         """One table (D5): the number of settings, distinct programs and trials,
@@ -1913,7 +1973,13 @@ class SweepResult:
         Sharpe ratios and a note when they differ (it runs ``control_runs`` + 1 backtests per
         sampled setting, so it is off by default). A statistic that can't be
         computed (too few periods, every setting flat) is NaN, with the reason
-        under ``notes``."""
+        under ``notes``.
+
+        For a signal whose score has a horizon (design 0030 D12), the
+        interval is Hansen–Hodrick's, ``block`` defaults to three horizons,
+        PBO and walk-forward leave out the periods not yet known, and the
+        report adds ``horizon`` and ``dsr_serial``. Otherwise ``block``
+        defaults to 1."""
         import pandas as pd
 
         out: dict = {}
@@ -1935,11 +2001,17 @@ class SweepResult:
             out["reference_sharpe"] = float(t.at[self.reference, "sharpe"])
             out["reference_percentile"] = self.percentile(self.reference)
         out["median_sharpe"] = float(t["sharpe"].astype(float).median())
+        if self.horizon is not None:
+            out["horizon"] = self.horizon
         try:
-            d = self.deflated_sharpe(draws=draws, block=block, seed=seed)
+            d = self.deflated_sharpe(draws=draws, seed=seed, **({} if block is None else {"block": block}))
             out.update(trials=d["n"], n_eff=d["n_eff"], dsr=d["dsr"], dsr_eff=d["dsr_eff"], p_max=d["p_max"])
+            if self.horizon is not None:
+                out["dsr_serial"] = d["dsr_serial"]
         except ValueError as e:
             out.update(trials=math.nan, n_eff=math.nan, dsr=math.nan, dsr_eff=math.nan, p_max=math.nan)
+            if self.horizon is not None:
+                out["dsr_serial"] = math.nan
             notes.append(f"deflated_sharpe: {e}")
         try:
             out["pbo"] = self.pbo(blocks=blocks)["pbo"]

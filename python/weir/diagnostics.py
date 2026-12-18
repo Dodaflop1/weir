@@ -893,6 +893,31 @@ before, and so does a warmup with that table. (Code from design 0020's
 W0214-W0219.)"""
 
 
+EXPLANATIONS["W0977"] = """Runtime warning: a score's interval assumes independent periods.
+
+A sweep of a signal treats its score, such as `ic_series(fwd)`, as a return
+series and gives its Sharpe ratio a 95% interval (design 0017, §3). That
+interval assumes each period is independent of the others. An IC against
+20-period forward returns isn't: consecutive ICs share 19 of their 20
+returns. On a signal with no edge, the independent interval then excludes
+zero more than half the time instead of 5% (design 0030, D12 and §10.3).
+
+The sweep doesn't know how far the score looks ahead. Tell it with
+`ic_series(fwd, horizon=20)`, the number of periods `fwd` looks ahead
+(`weir.research.forward_returns(p, 20)` is 20), or `horizon=1` if the
+periods don't overlap. With a horizon, the interval is Hansen and Hodrick's
+(the autocovariances up to `horizon` - 1 lags; Newey and West's if that
+comes out negative), walk-forward trains only on the periods known at each
+window's start, PBO leaves out the periods next to its block boundaries, and
+`deflated_sharpe`'s multiplier draws come in blocks of three horizons.
+`overlap="skip"` instead computes the row from every `horizon`-th period.
+
+The warning also appears when the interval is forced to `overlap="iid"`
+with a horizon above 1, or with none. A score function of your own can set
+`score.horizon = h` to say the same. (The design's working code was W0944;
+design 0025 uses that.)"""
+
+
 EXPLANATIONS["W0940"] = """Runtime warning: the benchmark doesn't cover the whole strategy.
 
 `stats(benchmark=)`, `by_year(benchmark=)` and `by_month(benchmark=)` compare

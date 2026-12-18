@@ -174,6 +174,52 @@ def _lrv_ratio(r, block: int) -> float:
     return float(np.sum(sums * sums) / (len(z) - 1))
 
 
+def _check_horizon(horizon):
+    """None, or a whole number of periods of at least 1 (design 0030 D12)."""
+    if horizon is None:
+        return None
+    if isinstance(horizon, bool) or not isinstance(horizon, (int, np.integer)) or horizon < 1:
+        raise ValueError(f"horizon= must be a whole number of periods of at least 1, or None, not {horizon!r}")
+    return int(horizon)
+
+
+def _overlap_ratio(x, horizon: int) -> tuple[float, str]:
+    """The long-run variance of a mean of ``x`` over its i.i.d. variance, for
+    a series whose periods overlap ``horizon`` - 1 neighbours on each side
+    (design 0030 D12): ``(ratio, method)``.
+
+    Hansen and Hodrick (1980): the autocovariances at lags 1 to ``horizon``
+    - 1, equally weighted, ``1 + 2 * sum(gamma_j) / gamma_0``. That sum can
+    come out zero or negative; then Newey and West (1987), Bartlett weights
+    over ``horizon`` lags, which never does. ``method`` says which:
+    ``"hansen_hodrick"`` or ``"newey_west"``. NaN periods are missing: a lag
+    pairs periods by position, and only pairs where both are finite count.
+    1.0 at ``horizon=1`` (no overlap), and for fewer than two finite periods."""
+    x = np.asarray(x, dtype=np.float64)
+    ok = np.isfinite(x)
+    n = int(ok.sum())
+    if horizon <= 1 or n < 2:
+        return 1.0, "hansen_hodrick"
+    d = np.where(ok, x - x[ok].mean(), 0.0)  # a missing period adds nothing to any lag's sum
+    g0 = float(d @ d) / n
+    if not g0 > 0:
+        return 1.0, "hansen_hodrick"
+    g = [float(d[j:] @ d[:len(d) - j]) / n if j < len(d) else 0.0 for j in range(1, horizon + 1)]
+    hh = g0 + 2.0 * sum(g[:horizon - 1])
+    if hh > 0:
+        return hh / g0, "hansen_hodrick"
+    nw = g0 + 2.0 * sum((1.0 - j / (horizon + 1)) * g[j - 1] for j in range(1, horizon + 1))
+    return nw / g0, "newey_west"
+
+
+def _overlap_block(horizon) -> int:
+    """The multiplier block for statistics on a score of this horizon: three
+    horizons (design 0030 §14: the smallest multiple of the horizon whose
+    max-statistic p-value held its rate on no-edge scores). 1 without one."""
+    h = _check_horizon(horizon)
+    return 1 if h is None or h == 1 else 3 * h
+
+
 def _expected_max(n: float) -> float:
     """e(N): the expected maximum of N independent standard normals, as
     approximated in Bailey and López de Prado (2014). 0 for N <= 1."""
@@ -379,7 +425,7 @@ def _rank_winner(ins, oos, N):
     return np.log(w / (1 - w)), ins[rows, star], x
 
 
-def pbo(returns, *, blocks: int = 16, metric: str = "sharpe") -> dict:
+def pbo(returns, *, blocks: int = 16, metric: str = "sharpe", horizon=None) -> dict:
     """The probability of backtest overfitting by combinatorially symmetric
     cross-validation (Bailey, Borwein, López de Prado and Zhu 2017; design 0017 D10).
 
@@ -400,6 +446,12 @@ def pbo(returns, *, blocks: int = 16, metric: str = "sharpe") -> dict:
     the top out of sample and PBO is low with no edge at all; use
     ``deflated_sharpe``'s ``p_max`` for "is the best setting luck?". CSCV is
     not causal by design: a split may train on blocks after its test blocks.
+
+    ``horizon``: for a score whose periods overlap (an IC against ``horizon``-period
+    forward returns, design 0030 D12), the last ``horizon`` - 1 periods of every
+    block but the last are left out of both halves, so no in-sample period
+    shares a forward return with an out-of-sample one. None (or 1) leaves
+    every period in.
     """
     if metric not in ("sharpe", "mean"):
         raise ValueError(f"metric must be 'sharpe' or 'mean', not {metric!r}")
@@ -413,6 +465,12 @@ def pbo(returns, *, blocks: int = 16, metric: str = "sharpe") -> dict:
     if N < 2:
         raise ValueError("PBO needs at least two distinct, non-flat settings")
     parts = np.array_split(np.arange(T), blocks)
+    h = _check_horizon(horizon)
+    if h is not None and h > 1:
+        parts = [p[:len(p) - (h - 1)] if k < blocks - 1 else p for k, p in enumerate(parts)]
+        if min(len(p) for p in parts) < 2:
+            raise ValueError(f"{T} periods are too few for {blocks} blocks at horizon {h} (each block needs "
+                             f"at least 2 periods after its last {h - 1} are left out)")
     s1 = np.stack([X[p[0]:p[-1] + 1].sum(axis=0) for p in parts])
     s2 = np.stack([np.einsum("ij,ij->j", X[p[0]:p[-1] + 1], X[p[0]:p[-1] + 1]) for p in parts])
     cnt = np.array([len(p) for p in parts], dtype=np.float64)
@@ -459,7 +517,8 @@ def _is_duration(x) -> bool:
 
 
 def walk_forward(returns, *, train, test, anchored: bool = True, select="sharpe", min_trades: int = 0,
-                 trades=None, switch_cost=None, first_test=None, reference=None, periods: int = 252) -> dict:
+                 trades=None, switch_cost=None, first_test=None, reference=None, periods: int = 252,
+                 horizon=None) -> dict:
     """Walk-forward selection on a returns matrix (design 0017 D11).
 
     ``train`` and ``test`` are durations (``"365D"``, a ``Timedelta``; the
@@ -494,6 +553,18 @@ def walk_forward(returns, *, train, test, anchored: bool = True, select="sharpe"
     (:func:`weir.research.stats` of the series, with ``periods`` per year),
     ``picks`` (distinct picks) and ``cash_windows``.
 
+    ``horizon``: for a score whose period *t* is known only ``horizon``
+    periods later (an IC against ``horizon``-period forward returns, design
+    0030 D9 and D12). The training rows of a test window that starts at
+    period *a* are then those before *a* - ``horizon``: the periods whose
+    score is known by the end of the period before the window, when the pick
+    must exist. Positions count the input's own periods, those NaN in every
+    column included. ``windows`` gains ``purged_periods`` (the training
+    periods left out, as not yet known), and the out-of-sample Sharpe
+    ratio's interval in ``stats`` reads the overlap of its periods
+    (Hansen–Hodrick, as a sweep's table). None, the default, purges
+    nothing, as before.
+
     No lookahead: the selection for a window reads its training rows only,
     and window boundaries are set from the first period, never the last, so
     truncating the data leaves every earlier out-of-sample return unchanged.
@@ -508,6 +579,8 @@ def walk_forward(returns, *, train, test, anchored: bool = True, select="sharpe"
                          "(k, old, new, boundary) -> fraction, or None")
     R, labels, index, kept = _matrix(returns, mask=True)
     T, N = R.shape
+    h = _check_horizon(horizon)
+    pos = np.flatnonzero(kept)  # each kept row's position among the input's periods: a horizon counts those
     if len(set(map(repr, labels))) != len(labels):
         raise ValueError("walk_forward needs unique column labels")
     if T == 0:
@@ -591,7 +664,10 @@ def walk_forward(returns, *, train, test, anchored: bool = True, select="sharpe"
         a, b = int(np.searchsorted(key, s, "left")), int(np.searchsorted(key, e, "left"))
         if b > a:
             lo = 0 if anchored else int(np.searchsorted(key, s - tr, "left"))
-            pick, train_sr = choose(lo, a)
+            # the training rows known at the window's start: period t is known at the end of t + horizon, and
+            # the pick must exist by the end of the period before a, so t < a - horizon (in input periods)
+            hi = a if h is None else max(lo, int(np.searchsorted(pos, pos[a] - h, "left")))
+            pick, train_sr = choose(lo, hi)
             r = R[a:b, pick].copy() if pick is not None else np.zeros(b - a)
             cost = 0.0
             if k > 0 and pick != prev:
@@ -605,14 +681,16 @@ def walk_forward(returns, *, train, test, anchored: bool = True, select="sharpe"
             own = float(_sharpe(R[a:b, pick:pick + 1])[0]) if (pick is not None and b - a > 1) else math.nan
             rank = (int(np.sum(test_sr > own)) + 1) if np.isfinite(own) else None
             rows.append({
-                "train_start": index[lo] if a > lo else None, "train_end": index[a - 1] if a > lo else None,
-                "test_start": index[a], "test_end": index[b - 1], "train_periods": a - lo, "test_periods": b - a,
+                "train_start": index[lo] if hi > lo else None, "train_end": index[hi - 1] if hi > lo else None,
+                "test_start": index[a], "test_end": index[b - 1], "train_periods": hi - lo, "test_periods": b - a,
                 "pick": None if pick is None else labels[pick], "train_sharpe": train_sr * ann,
                 "test_sharpe": own * ann, "test_rank": rank, "settings": len(dist), "switch_cost": cost,
                 "median_test_sharpe": float(np.nanmedian(test_sr)) * ann if np.isfinite(test_sr).any() else math.nan,
                 "reference_test_sharpe": (float(_sharpe(R[a:b, ref:ref + 1])[0]) * ann
                                           if ref is not None and b - a > 1 else math.nan),
             })
+            if h is not None:
+                rows[-1]["purged_periods"] = a - max(lo, hi)
             out_idx.append(index[a:b])
             out_ret.append(r)
             prev, k = pick, k + 1
@@ -624,10 +702,24 @@ def walk_forward(returns, *, train, test, anchored: bool = True, select="sharpe"
     equity = np.concatenate([[1.0], np.cumprod(1.0 + oos.to_numpy())])
     windows = pd.DataFrame(rows)
     picks = windows["pick"].dropna()
-    return {"returns": oos, "windows": windows,
-            "stats": _stats(pd.Series(equity), [], capital=1.0, periods=periods, freq=None),
+    st = _stats(pd.Series(equity), [], capital=1.0, periods=periods, freq=None)
+    if h is not None and h > 1:
+        _overlap_interval(st, pd.Series(equity).pct_change().dropna().to_numpy(), h, periods)
+    return {"returns": oos, "windows": windows, "stats": st,
             "picks": int(picks.map(repr).nunique()), "cash_windows": int(windows["pick"].isna().sum()),
             "switch_cost_model": "none" if switch_cost is None else "given"}
+
+
+def _overlap_interval(st: dict, r, horizon: int, periods: int) -> None:
+    """``stats()``'s Sharpe interval, its first term scaled by the overlap's
+    long-run variance ratio (design 0030 D12): in place."""
+    r = r[np.isfinite(r)]
+    sr = st["sharpe"] / math.sqrt(periods)
+    if not math.isfinite(sr):
+        return
+    q, _ = _overlap_ratio(r, horizon)
+    se = math.sqrt((q + 0.5 * sr ** 2) / max(1, len(r))) * math.sqrt(periods)
+    st["sharpe_lo"], st["sharpe_hi"] = float(st["sharpe"] - 1.96 * se), float(st["sharpe"] + 1.96 * se)
 
 
 # ------------------------------------------------------- random search (D5)
@@ -737,7 +829,10 @@ def _wide(x):
     return pd.DataFrame(np.asarray(x, dtype=np.float64))
 
 
-def ic_series(fwd, method: str = "spearman"):
+OVERLAPS = ("hansen_hodrick", "skip", "iid")
+
+
+def ic_series(fwd, method: str = "spearman", *, horizon=None, overlap: str = "hansen_hodrick"):
     """A score for signal sweeps: returns a function from a panel signal's
     values to its cross-sectional information coefficient per timestamp.
 
@@ -747,11 +842,32 @@ def ic_series(fwd, method: str = "spearman"):
     (ranks, ties averaged) or "pearson". A timestamp with fewer than three
     instruments where both are finite has a NaN IC. The statistics treat the
     IC series as a return series, so its Sharpe ratio is the information ratio.
+
+    ``horizon``: the periods ``fwd`` looks ahead (``forward_returns(p, 20)``
+    is 20; design 0030 D12). Consecutive ICs against 20-period returns share
+    19 of them, so an interval that treats the ICs as independent excludes
+    zero far more often than it says. With a horizon, ``weir.sweep`` gives the
+    score's Sharpe ratio a Hansen–Hodrick interval, its walk-forward trains
+    only on the periods known at each window's start, PBO leaves the
+    periods next to its block boundaries out, and DSR's multiplier draws
+    come in blocks of three horizons. ``overlap``: ``"hansen_hodrick"`` (the
+    default), ``"skip"`` (the sweep's row, Sharpe ratio and interval, from every
+    ``horizon``-th period only) or ``"iid"`` (the interval as if the periods were independent, which
+    warns W0977). Without a horizon a sweep warns W0977 and uses the
+    independent interval; ``horizon=1`` says the periods don't overlap.
+
+    The function returned carries ``horizon`` and ``overlap`` as attributes,
+    which the sweep reads; a score function of your own may set them too.
     """
     import pandas as pd
 
     if method not in ("spearman", "pearson"):
         raise ValueError(f"method must be 'spearman' or 'pearson', not {method!r}")
+    horizon = _check_horizon(horizon)
+    if overlap not in OVERLAPS:
+        raise ValueError(f"overlap= must be one of {', '.join(map(repr, OVERLAPS))}, not {overlap!r}")
+    if overlap == "skip" and horizon is None:
+        raise ValueError("overlap=\"skip\" scores every horizon-th period: it needs horizon=")
     f_wide = _wide(fwd).astype(float)
 
     def score(signal_values):
@@ -773,4 +889,5 @@ def ic_series(fwd, method: str = "spearman"):
             ic = np.where((cnt >= 3) & (den > 0), num / den, np.nan)
         return pd.Series(ic, index=s.index, name="ic")
 
+    score.horizon, score.overlap, score._ic_series = horizon, overlap, True
     return score
