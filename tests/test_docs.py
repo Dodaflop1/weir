@@ -493,13 +493,20 @@ def doc_blocks(path):
         return fenced_blocks(f.read())
 
 
-def doc_script(path, missing=()):
+MARK = "<<weir doc block at line {}>>"
+
+
+def doc_script(path, missing=(), root=ROOT):
     """(script, the text blocks to find in its output, the blocks left out) for one document.
 
-    A ```text block is a python block's output when it is the next block after
-    it, in the same section (no heading between them).
+    ``path`` is the document's path in the repository at ``root``. A ```text
+    block is a python block's output when it is the next block after it, in
+    the same section (no heading between them). Each python block prints a
+    marker first, so a text block is compared only with what its own block
+    printed (``block_output``). The expected entries are (line of the python
+    block, line of the text block, text).
     """
-    with open(os.path.join(ROOT, path), encoding="utf-8") as f:
+    with open(os.path.join(root, path), encoding="utf-8") as f:
         lines = f.read().splitlines()
     blocks = fenced_blocks("\n".join(lines))
     code = rl.code_mask(lines) if rl else [False] * len(lines)
@@ -509,19 +516,31 @@ def doc_script(path, missing=()):
              "    assert _weir.engine() == 'rust', 'the Rust engine is required: ' + _weir.engine()\n"]
     if path in PRELUDE:
         parts.append(f"# --- the test's setup for {path}\n{textwrap.dedent(PRELUDE[path]).strip()}\n")
-    expected, left_out, ran_until = [], [], None
+    expected, left_out, ran = [], [], None   # ran: (first line, last line) of the python block before
     for lang, line, text in blocks:
         key = (path, block_hash(text))
-        if lang == "text" and ran_until is not None and not any(ran_until < h < line for h in heading_at):
-            expected.append((line, text))
-        ran_until = None
+        if lang == "text" and ran is not None and not any(ran[1] < h < line for h in heading_at):
+            expected.append((ran[0], line, text))
+        ran = None
         if lang == "python":
             if key in SKIP or NEEDS.get(key) in missing:
                 left_out.append((line, SKIP.get(key) or f"needs {NEEDS[key]}"))
                 continue
-            parts.append(f"# --- {path}, block at line {line}\n{text}")
-            ran_until = line + text.count("\n")
+            parts.append(f"# --- {path}, block at line {line}\nprint({MARK.format(line)!r}, flush=True)\n{text}")
+            ran = (line, line + text.count("\n"))
     return "\n".join(parts), expected, left_out
+
+
+def block_output(stdout, line):
+    """The lines the python block at ``line`` printed: from its marker to the next block's."""
+    out, inside = [], False
+    for printed in stdout.splitlines():
+        if printed.startswith("<<weir doc block at line "):
+            inside = printed == MARK.format(line)
+            continue
+        if inside:
+            out.append(printed.strip())
+    return out
 
 
 def missing_packages():
@@ -564,18 +583,43 @@ class DocExampleLists(unittest.TestCase):
         self.assertEqual(sum(1 for lang, _, _ in fenced_blocks(readme) if lang == "python"), flush + indented)
 
     def test_a_text_block_belongs_to_the_python_block_before_it(self):
-        global PRELUDE
-        tmp = os.path.join("docs", "_test_doc_script.md")
-        full = os.path.join(ROOT, tmp)
-        with open(full, "w", encoding="utf-8") as f:
-            f.write("```python\nprint(1)\n```\n\n```text\n1\n```\n\n```text\nnot checked\n```\n")
+        root = tempfile.mkdtemp(prefix="weir-doc-script-")   # never inside docs/: other tests list it
         try:
-            script, expected, left = doc_script(tmp)
+            write(os.path.join(root, "doc.md"), """
+                ```python
+                print(1)
+                ```
+
+                ```text
+                1
+                ```
+
+                ```text
+                not checked: not right after a python block
+                ```
+
+                ```python
+                print("timestamp")
+                ```
+
+                ## A heading
+
+                ```text
+                not checked: another section
+                ```
+                """)
+            script, expected, left = doc_script("doc.md", root=root)
             self.assertIn("print(1)", script)
-            self.assertEqual(expected, [(6, "1\n")])
+            self.assertEqual(expected, [(2, 6, "1\n")])
             self.assertEqual(left, [])
+            # each block's output is only what it printed, after its marker
+            res = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=dict(os.environ, WEIR_ENGINE="python",
+                                                         PYTHONPATH=os.path.join(ROOT, "python")))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(block_output(res.stdout, 2), ["1"])
+            self.assertEqual(block_output(res.stdout, 14), ["timestamp"])
         finally:
-            os.remove(full)
+            shutil.rmtree(root, ignore_errors=True)
 
 
 def run_script(path, script, tmp, engine):
@@ -623,13 +667,13 @@ class DocExamples(unittest.TestCase):
                 res = run_script(path, script, self.tmp, engine)
                 self.assertEqual(res.returncode, 0, f"{path} on the {engine} engine:\n"
                                                     f"{res.stdout[-3000:]}\n{res.stderr[-5000:]}")
-                printed = {line.strip() for line in res.stdout.splitlines()}
-                for line, text in expected:
+                for code_line, line, text in expected:
+                    printed = set(block_output(res.stdout, code_line))
                     for shown in text.splitlines():
                         shown = shown.strip()
                         if shown and not LOCATION.match(shown):
-                            self.assertIn(shown, printed, f"{path}:{line} shows {shown!r}, which its code "
-                                                          f"no longer prints ({engine} engine)")
+                            self.assertIn(shown, printed, f"{path}:{line} shows {shown!r}, which the block at "
+                                                          f"line {code_line} no longer prints ({engine} engine)")
                 ran += 1
         self.assertGreater(ran, 2)
 
@@ -730,6 +774,7 @@ class DiagnosticExamples(unittest.TestCase):
     def run_examples(self, **env):
         e = dict(os.environ, NO_COLOR="1")
         e.pop("WEIR_ENGINE", None)
+        e.pop("WEIR_REQUIRE_RUST", None)
         e.update(env)
         res = subprocess.run([sys.executable, os.path.join(EXT, "weir_reference.py")], env=e,
                              capture_output=True, text=True, encoding="utf-8", timeout=TIMEOUT)
@@ -744,7 +789,14 @@ class DiagnosticExamples(unittest.TestCase):
             if os.environ.get("CI"):
                 self.fail("the Rust engine isn't built: run `python scripts/build_engine.py`")
             self.skipTest("the Rust engine isn't built")
-        self.assertEqual(self.run_examples(), self.run_examples(WEIR_ENGINE="python"))
+        self.assertEqual(self.run_examples(WEIR_REQUIRE_RUST="1"), self.run_examples(WEIR_ENGINE="python"))
+
+    def test_the_rust_run_fails_without_rust(self):
+        e = dict(os.environ, NO_COLOR="1", WEIR_ENGINE="python", WEIR_REQUIRE_RUST="1")
+        res = subprocess.run([sys.executable, os.path.join(EXT, "weir_reference.py"), "W0101"], env=e,
+                             capture_output=True, text=True, encoding="utf-8", timeout=TIMEOUT)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("the Rust engine is required", res.stdout + res.stderr)
 
 
 if __name__ == "__main__":

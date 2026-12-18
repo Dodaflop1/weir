@@ -483,7 +483,11 @@ def main(argv=None) -> int:
     parser.add_argument("codes", nargs="*", help="codes to run (default: every example)")
     args = parser.parse_args(argv)
     os.environ.setdefault("NO_COLOR", "1")
-    import_weir()
+    weir = import_weir()
+    if os.environ.get("WEIR_REQUIRE_RUST") == "1" and weir.engine() != "rust":
+        print(f"the Rust engine is required (WEIR_REQUIRE_RUST=1), but Weir runs on {weir.engine()}",
+              file=sys.stderr)
+        return 1
     codes = args.codes or sorted(f[:-3] for f in os.listdir(EXAMPLES) if re.fullmatch(r"W\d{4}\.py", f))
     failed = 0
     for code in codes:
