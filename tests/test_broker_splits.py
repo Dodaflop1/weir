@@ -75,8 +75,8 @@ class Compatibility(unittest.TestCase):
     CHANGED = {**{f"p2_adj_strategy_{i}": {"bars", "live", "trades", "warned", "live_warned"} for i in range(8)},
                "p2_p1_explain_W0217": None}
     NEW = {"p2_p1_explain_W0219"}  # the one new digest: W0219's explanation (a split pushed twice)
-    # design 0038's futures chains (phase 1), merged since, add their codes' explanations
-    NEW |= {f"p2_p1_explain_W0{c}" for c in (240, 241, 964, 965, 966, 968, 969)}
+    # design 0038's futures chains and rolls (phases 1 and 2), merged since, add their codes' explanations
+    NEW |= {f"p2_p1_explain_W0{c}" for c in (240, 241, 242, 964, 965, 966, 967, 968, 969)}
 
     def test_programs_without_the_bit_are_unchanged(self):
         """Every digest recorded on main before phase 3 (``broker_splits_compat.py``): IR versions, saved texts,
@@ -994,6 +994,9 @@ UNCHANGED = {
     "cont", "ev_state", "ev_day", "day_end", "day_start", "day_cash", "a_S", "peak", "last_eq", "flat_at", "trades",
     "tdays", "best_day", "day_closed", "filled_today", "force_pend", "passed_once", "a_cursor", "cursor_t",
     "last_t", "a_blocked", "a_refused", "a_cut", "a_amb", "a_gap", "a_event", "a_low", "a_fill",
+    # design 0038's roll block (bit 12): money, counts, flags and params; a futures chain has no splits (q = 1)
+    "roll", "o_roll", "roll_cash", "rolls", "expired", "last_c", "_fill_bar_roll", "rc_given", "rc_spread", "rc",
+    "r_arg",
 }
 
 

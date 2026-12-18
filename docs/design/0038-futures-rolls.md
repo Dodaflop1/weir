@@ -1,6 +1,6 @@
 # Design: futures as a chain of contracts, with causal rolls (LUC-100)
 
-Status: **Approved** by the owner (11 December 2026), with every recommended answer (D1–D11) accepted. No per-contract data is to be bought for now (D9). **Phase 1 built** (the chain, the roll rules and the signals in the Python engine, §13); phases 2 to 6 are not. It extends design [0020](0020-adjusted-prices.md) (adjusted prices: approved, not built), whose types, `roll` actions and W0214/W0215 rules it reuses, and it fills the item 0020 §10 left out of scope: "rolling a futures position (trading the roll)". It also builds on [0022](0022-margin.md) (margin), [0018](0018-timeframes.md) (the `"CMES"` calendar), [0002](0002-fixed-point-prices.md) (ticks) and [0014](0014-order-layer.md) (the order layer), and it meets two designs written at the same time: 0036 (order layer v2) and 0037 (prop-firm account rules), checked against both in §9. Numbers follow the coordinator's allocation: compile errors **W0240–W0243**, runtime warnings **W0964–W0969**; the exit-reason codes are **`roll` = 10** and **`expiry` = 11**; the IR version and the broker flag-word bit are **the next free ones at build**.
+Status: **Approved** by the owner (11 December 2026), with every recommended answer (D1–D11) accepted. No per-contract data is to be bought for now (D9). **Phase 1 built** (the chain, the roll rules and the signals in the Python engine, §13) and **phase 2 built** (trading the roll in the Python broker, live futures programs, §14); phases 3 to 6 are not. It extends design [0020](0020-adjusted-prices.md) (adjusted prices: approved, not built), whose types, `roll` actions and W0214/W0215 rules it reuses, and it fills the item 0020 §10 left out of scope: "rolling a futures position (trading the roll)". It also builds on [0022](0022-margin.md) (margin), [0018](0018-timeframes.md) (the `"CMES"` calendar), [0002](0002-fixed-point-prices.md) (ticks) and [0014](0014-order-layer.md) (the order layer), and it meets two designs written at the same time: 0036 (order layer v2) and 0037 (prop-firm account rules), checked against both in §9. Numbers follow the coordinator's allocation: compile errors **W0240–W0243**, runtime warnings **W0964–W0969**; the exit-reason codes are **`roll` = 10** and **`expiry` = 11**; the IR version and the broker flag-word bit are **the next free ones at build**.
 
 ## Plain-language summary
 
@@ -398,3 +398,86 @@ The bullets below give each decision in detail, with what the build found.
   - **`check_continuous`.**
   - **After review.** Compatibility without `exchange_calendars`. Bars closer than `bar=` refused: 15-minute bars declared hourly, for each rule; declared daily; contracts on offset grids. Every roll's `known_at` at or before its fill, on 12 random chains with hourly, 15-minute and daily bars. The daily backstop (decided on Thursday, filled at Friday's open) and expiry (Thursday's bar), and daily bars across a DST change. W0240 on `2 * close - open`, pivots in ticks and in floats, a negation, a level times a series and levels times different series; a daily bar between two sessions refused, and accepted on a calendar with that session. Ranges that compile: `(high + low) / 2 - close`, `2 * close - open - close`, `-(high - low)`, a `where` of two ranges, `ema(close * fx - open * fx, 10)`, `lag(high * k - low * k, 1)` and `(close - open) * fx / k`.
   - **Planted bugs**, each caught: the factor from the fill bar's opens, the factor from the bar after the fill (a lookahead), open interest read on its stamp date, the volume rule reading the session so far, a roll back.
+
+## 14. Phase 2 as built
+
+Phase 2 builds §10's item 2 (D5, D7) in the Python engine: the broker's roll block, `roll_costs`, `roll_fill` and W0242, the level rescale, whole contracts, `Margin.per_contract`, the trade table, W0967, live futures programs with `step.roll` and the legs as intents, and the account rules' three requirements (D10, §9.2). Nothing changed in Rust, the C API, the IR versions or `weir.research`, and `case-studies/bull-flag/` isn't edited.
+
+**Approved by the owner (18 December 2026).** The design left thirteen phase-2 decisions open. The owner approved all thirteen as recommended:
+
+1. The roll block takes the broker's flag bit 12 now, in the Python broker only. Futures programs still refuse Rust and `save()`, and phase 3 gives the bit an IR version and Rust.
+2. `roll_costs=` and `roll_fill=` go on `@strategy`, next to `costs=`, so `with_futures()` keeps them as it keeps `costs`.
+3. `roll_fill="spread"` fills both legs at the raw opens. The pair pays the commission once (per contract and per order), and the slippage and half spread once, as an adverse price on the new leg.
+4. `roll_costs` takes constant fields only, percents included. A series or a timetable there is refused. Without `roll_costs` the legs pay the strategy's own `Costs` like any fill, series values included.
+5. `capacity=` and financing (`borrow_pct`, `cash_pct`, `funding_pct`, `Orders(funding=)`, `Orders(borrow=)`) are refused on a futures strategy.
+6. A non-whole `contracts(n)` on a futures strategy is refused when the strategy is defined. Computed sizes round toward zero, and zero sizes are counted in `res.futures.zero_size`.
+7. `Margin.per_contract` takes fixed dollar amounts only. Per-bar dollar series are left for later.
+8. From an `_expire` bar until the chain holds the next contract, no entry fills: a market entry waiting for that open is dropped, and a resting entry stays and is rescaled at the roll.
+9. `live()` uses the spec's default listing (2000 to 2035), or `live(contracts=table)`. Bars come through `live.update(t, bars={...})`, published open interest through `live.open_interest(contract, known_at=, value=)`.
+10. `live.log` is the program's inputs plus the stage's columns, and `backtest(live.log)` takes them as given. `live.chain` returns the contract bars received as a `Chain`.
+11. While a held position's roll fill waits (W0969), its legs are listed again on each bar, and `step.roll["carried"]` counts the bars. Every intent of a futures strategy carries a `contract` key.
+12. Live snapshots (`state_bytes`, `save_state`) of a futures program are refused, naming phase 3.
+13. W0217 is retired for futures strategies. The one case still true, a position held across a roll with no factor, is named in W0964's text. Values latched from 0039's cost series are not rescaled at a roll: costs aren't levels.
+
+The bullets below give each part as built, with what the build found.
+
+- **Compatibility first.** `tests/futures_roll_compat.py` was written and run on main (`4c7c87c`) before any change. `tests/fixtures/futures_roll_compat.json` holds 2,385 digests: every digest of phase 1's `futures_compat` (programs without `futures=` on both engines, the account-rules and margin forms, the case study's Momentum strategy at NQ's and MNQ's point values, `contracts(n)`, compile errors and `weir explain` texts) and futures **signals** on random chains for each rule (`fut_*`: the stage's frame and roll schedule, four signals, and MNQ), which phase 2 mustn't change. It was recorded with `exchange_calendars` installed and with it hidden, and the two sets merged. The test compares its own environment's set. All are unchanged except the explanations this phase adds (W0242, W0967) or rewords: W0217 (a futures strategy never warns), W0964 (a position held across a roll with no factor) and W0969 (the expiry it can end in).
+- **The roll block.** Bit 12 of 0022's flag word, after the account bit in bit order. Eight params: whether `roll_costs` is given, its adverse move (slippage plus half spread, whole ticks on a grid), commission rate, per unit and per order, its percent fractions summed and the off-grid constants a grid rounds with them (0039 D9), and `roll_fill` (0 legs, 1 spread). Three args: `_roll`, `_roll_old_open`, `_expire`, hidden inputs the chain stage fills. Four outputs: `roll_old_price`, `roll_new_price`, `roll_cost` (the roll's commissions plus its adverse moves, in money) and `zero_size`. The bit is refused by the IR text (`to_text()` raises, naming phase 3), so no saved program or Rust engine ever sees it.
+- **The fill bar.** The broker rolls at the open, before 0014's step 1 and after 0037's step 0. In order:
+  - With a position, its stop, target and liquidation level are first checked against the old contract's open (§4.1 step 0). A gap fills there and nothing is rolled.
+  - A pending exit or reversal, or 0037's forced flatten at the open, replaces the roll: the old contract is closed at its open (the step's `o_close`) and a reversal opens in the new contract.
+  - Otherwise come the two legs. The old leg's P&L goes into cash. Then `avg · r`, and every level times `r`, re-rounded by direction. Then the new leg, with `cash -= u · pv · (f − avg · r)` and its commission.
+  - Then the bar runs as usual, its brackets active in the new contract.
+- **The factor of 1 (found in the build).** The design keys the roll on `_roll ≠ 1`. A roll with no carry (two equal closes, as on a hand chain with flat prices) has `r = 1` exactly and still trades two legs and their costs. The broker therefore recognises a fill bar by `_roll_old_open` being given. A fill after an expiry has no old open, so the stage marks it with `_expire = 2` (1 is the expiry itself). The phase-1 digests of the stage's frames are unchanged: no recorded chain has that case.
+- **What is rescaled.** `avg`; the stop, target, best price and breakeven floor (each rounded as a stop or a target of the position's side); the pending stop and target held as prices (modes 1 and 3; a `from_entry` ratio is unchanged); a pending limit, stop entry and stop-limit, the stop-limit's limit taking its stop's rounding. A trail's distance is read as given (§9.1). A roll with no factor rescales by 1. On a tick grid `avg` is kept in ticks, as after a split, so `avg · r` is a fraction of a tick and 0002's level rounding applies only to levels.
+- **Accounting.** A trade's `trade_pnl` adds the cash its rolls moved (each roll's two legs, adjustment and costs), so 0014's identity `final equity = capital + Σ trade P&L` holds with rolls. `equity_after = equity_before − roll_cost` at the marks (§4.2), which the invariant test checks on every roll.
+- **Expiry (W0967).** On an `_expire` bar the position is closed at the open with reason `expiry` (code 11). If the old contract has no bar there, it closes at the last close the broker saw. Entries stay blocked until the next fill bar (decision 8).
+- **Whole contracts.** Every computed size, and 0022's margin cut, is truncated toward zero. A size that truncates to 0 places nothing and sets `zero_size` on the bar.
+- **Margin per contract.** `Margin.per_contract(initial, maintenance, liquidation_fee_pct=0, deficit="owe")` (also `weir.futures.Margin`) compiles to 0022's rate series `(dollars / point_value) / _margin_close`, from a hidden input the stage fills. Its constants are placeholders that are never read on a chain. Giving `Orders(initial_margin=)` as well is refused.
+- **The account rules (D10, §9.2).** A roll is indivisible: 0037's check runs once, after both legs, on the equity at the new open. A breach (the roll's costs reaching the daily loss, for example) flattens the new leg at the same open, with reason `account`. A roll is not an entry, so it isn't cut by `max_contracts` and doesn't count toward `max_trades_per_day`. A flat-by flatten at the open closes the old contract at its open and opens nothing. A futures strategy with account rules runs on the Python engine. `engine="rust"` keeps refusing it, naming phase 3.
+- **The trade table and `res.futures`.** One row per trade, with `rolls`, `roll_costs`, `entry_contract` and `exit_contract`. An exit at the old open on a fill bar is the old contract's. `res.open_trade` carries the same fields. `res.futures` (the `StageRun`) gains:
+  - `fills`: each roll leg, with its time, row, contract, side, quantity and price;
+  - `zero_size`;
+  - `expired`.
+- **Live.** `program.live(contracts=None)` returns a `weir.futures.LiveChain` for a signal or a strategy. It wraps the Python engine's live object and runs the same `ChainStage`, checking each row's bars before anything changes (a contract in the table, no bar at or after its last trade, prices on the grid, spacing).
+  - **The rolls' actions.** They reach the adjust kernel by being queued at their decision's end on the fill row, not as late user events. A user's `live.event("actions", ...)` is refused.
+  - **`step.roll`.** None, or `{from, to, factor, decided, carried, forced, legs}`.
+  - **Intents.** The intents name a `contract`. An entry names the one held at the next open. While a position is held into a pending roll, the intents start with its two market legs, or one `calendar_spread` order (`contract` the old, `to` the new). They are listed again while the fill is carried, and left out when a pending exit or reversal replaces the roll.
+  - **Expected fills.** On the fill bar they start with both legs at the broker's prices.
+  - **The log.** `live.log` holds the program's inputs and `_roll`, `_roll_old_open`, `_contract`, `_margin_close`, `_expire` and `_roll_known` (the decision's end on a fill row, which the replay's actions need). The contract names are in `log.attrs["contracts"]`.
+- **Not built in phase 2:** Rust, the IR version and text for bit 12, snapshots and `Stream::update_chain` (phase 3); 0036's pyramiding and partial exits on a roll (not built in main either), and contract limits in mini-equivalents (phase 4); per-bar dollar margin; validation on real data (phase 5).
+- **Tests** (`tests/test_futures_roll.py`, with phase 1's `tests/test_futures.py` updated where phase 2 changes what it pinned):
+  - **Compatibility.** The fixture.
+  - **The broker's hand cases.**
+    - §4.2's, with every number checked: +$20,000, `avg` 20,200, the stop 19,796, −$20,200, equity unchanged. Its planted bug (`avg` set to the fill) gives a stop of 20,785.75.
+    - A long and a short with levels landing between ticks, rounded by direction.
+    - A `from_entry` level decided before a roll and filled in the new contract.
+    - A pending limit rescaled and filled.
+    - A pending exit and a reversal replacing the roll.
+    - A gap through the stop on the old open.
+    - A stop hit after the roll on the same bar.
+    - Costs on both legs, `roll_costs`, and `roll_fill="spread"`, with the equity identity.
+    - Margin per contract, and a roll whose costs breach maintenance.
+    - Whole contracts and zero sizes.
+    - Expiry on the last contract (W0967, entries blocked).
+  - **Account rules.** Roll costs reaching the daily loss, on a zero-carry roll. A contract limit never cutting a roll. A flat-by flatten replacing the roll.
+  - **Invariants** on 10 random chains (2 to 5 contracts, carry positive, negative and zero, bars missing) and random strategies:
+    - equity changes by the roll's costs alone;
+    - the side and count are unchanged by a roll;
+    - no position is held on a bar ending past its contract's last trade;
+    - the P&L identity holds;
+    - every fill is at its own contract's open or inside its bar.
+  - **batch == live == `backtest(live.log)`**, bit for bit, on random chains with legs and spread rolls. The log's stage columns equal `wf.run` on `live.chain`. Intents and fills name contracts. Carried legs are listed again. Futures signals run live. MNQ against NQ: the same fills and exactly one tenth of the P&L.
+  - **Refusals.** Capacity, financing, `contracts(1.5)`, W0242, the options without `futures=`, IR text, saving, Rust, snapshots. Live checks run before anything changes.
+  - **Planted bugs**, each caught and then reverted:
+    - levels not rescaled;
+    - levels rescaled by the difference;
+    - the cash adjustment left out;
+    - the old leg filled at the new open;
+    - roll costs on one leg only;
+    - the old contract's gap ignored;
+    - a stop-limit's limit rounded past its stop;
+    - a roll leg written to an exit slot;
+    - the expiry ignored (a position held past the deadline);
+    - the stage's columns taken from the program instead of the log on replay;
+    - and §4.2's `avg` set to the fill.

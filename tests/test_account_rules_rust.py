@@ -62,8 +62,8 @@ class Compatibility(unittest.TestCase):
         now = json.loads(json.dumps(compat.digests(), default=lambda v: None if v != v else v))
         # design 0020's phase 3 (#171), merged since, adds W0219's explanation (a split pushed twice)
         new = {"explain_W0219"}
-        # design 0038's phase 1 (#172), merged since, adds its codes' explanations (futures chains)
-        new |= {f"explain_W0{c}" for c in (240, 241, 964, 965, 966, 968, 969)}
+        # design 0038's phases 1 (#172) and 2, merged since, add their codes' explanations (futures chains and rolls)
+        new |= {f"explain_W0{c}" for c in (240, 241, 242, 964, 965, 966, 967, 968, 969)}
         self.assertEqual(sorted(set(now) ^ set(before)), sorted(new))
         now = {k: v for k, v in now.items() if k not in new}
         # and rewords W0217's (its warning now covers rolls only: the broker rescales across splits)
