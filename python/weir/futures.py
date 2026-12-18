@@ -64,9 +64,8 @@ DAY_US = 86_400_000_000
 RAW = ("open", "high", "low", "close", "volume")
 PRICES = ("open", "high", "low", "close")
 
-NOT_YET = ("design 0038's phase 1 builds futures chains for signals and backtests in the Python engine; trading the "
-           "roll in the broker and live updates with contract bars are its phase 2, saved programs and the Rust "
-           "engine its phase 3")
+NOT_YET = ("design 0038's phases 1 and 2 build futures chains, the broker's rolls and live updates with contract "
+           "bars in the Python engine; saved programs, snapshots and the Rust engine are its phase 3")
 
 
 def _warn(message: str) -> None:
@@ -795,6 +794,12 @@ class StageRun:
         self.first_forced, self.first_deferred = stage.first_forced, stage.first_deferred
         self.first_carried = stage.first_carried
         self.oi_column = oi_column
+        self.names = list(stage.names)
+        # a strategy's run (design 0038, phase 2): each roll leg the broker filled, the entries whose size rounded to
+        # 0 contracts, and the positions closed at an expiry (W0967); empty for a signal
+        self.fills = None
+        self.zero_size = 0
+        self.expired = 0
 
     def __repr__(self) -> str:
         return (f"<StageRun {len(self.frame)} rows, {len(self.rolls)} rolls ({self.forced} forced), "
@@ -881,12 +886,18 @@ def _ts(us):
     return pd.Timestamp(int(us), unit="us", tz="UTC")
 
 
-def warn_run(name: str, r: StageRun) -> None:
-    """The stage's runtime warnings, once per backtest with the count and the first row (design 0038, §11)."""
+def warn_run(name: str, r: StageRun, held_nofactor: int = 0) -> None:
+    """The stage's runtime warnings, once per backtest with the count and the first row (design 0038, §11). A
+    strategy that held a position across a roll with no factor is told so in W0964 (``held_nofactor``): its broker
+    rolled it with a factor of 1, so its average price and levels kept the old contract's values."""
     if r.forced:
         nofactor = int((r.rolls["reason"] == "backstop, no factor").sum()) if len(r.rolls) else 0
         why = (f"; {nofactor} with no factor (a non-positive or missing close at the backstop: the roll has no "
                "ratio, so the adjusted series is NaN from its fill)" if nofactor else "")
+        if held_nofactor:
+            why += (f"; a position was held across {held_nofactor} of them, and the broker rolled it with a factor "
+                    "of 1: its average price, stop, target and waiting orders kept the old contract's values "
+                    "against the new contract's prices")
         _warn(f"W0964: `{name}`: {r.forced} roll{'s' if r.forced > 1 else ''} forced by the backstop (the first "
               f"decided on row {r.first_forced}): the roll rule hadn't fired by the end of the session before the "
               f"contract's deadline{why}")
@@ -914,7 +925,15 @@ def held_warning(name: str, what: str) -> str:
 
 # --- a program on a chain ----------------------------------------------------------------------------------------
 def backtest(program, data, engine, cols):
-    """``program.backtest(chain)`` for a program declared with ``futures=`` (design 0038, phase 1)."""
+    """``program.backtest(chain)`` for a program declared with ``futures=`` (design 0038), or
+    ``program.backtest(live.log)``, which takes the stage's logged columns as given."""
+    if _is_log(data):
+        if engine == "rust":
+            raise RuntimeError(f"the Rust engine doesn't run futures chains yet: {NOT_YET}")
+        if "actions" in cols:
+            raise ValueError(f"`{program.name}` trades a futures chain, whose rolls are its only actions: leave "
+                             "`actions=` out (the log's `_roll` and `_roll_known` give them)")
+        return replay(program, data, cols)
     if not isinstance(data, Chain):
         raise TypeError(f"`{program.name}` trades futures (`futures=`): pass a `weir.futures.Chain` (each "
                         f"contract's bars and the contract table), not {type(data).__name__}")
@@ -924,40 +943,116 @@ def backtest(program, data, engine, cols):
     if engine == "rust":
         raise RuntimeError(f"the Rust engine doesn't run futures chains yet: {NOT_YET}")
     r = run(program.futures, data)
-    frame = r.frame
+    out = program_on(program, r.frame, r.actions, cols)
+    strategy = hasattr(out, "bars")
+    held = 0
+    if strategy:  # design 0038, phase 2: the trade table's roll columns, the roll legs, the zero sizes
+        held = finish(program, out, r)
+    warn_run(program.name, r, held)
+    if strategy:
+        warn_strategy(program.name, r)
+    return out
+
+
+STAGE_COLUMNS = ("_roll", "_roll_old_open", "_expire")
+LOG_COLUMNS = ("_roll", "_roll_old_open", "_contract", "_margin_close", "_expire", "_roll_known")
+
+
+def _is_log(data) -> bool:
+    """Whether ``data`` is a futures live log: a DataFrame indexed by time with the stage's columns."""
+    cols = getattr(data, "columns", None)
+    return cols is not None and all(c in cols for c in LOG_COLUMNS)
+
+
+def program_on(program, frame, actions, cols):
+    """Run ``program`` on the stage's rows (``frame``: the program's inputs and the stage's other outputs), taking
+    every stage column as given: a backtest on a chain, and ``backtest(live.log)`` (design 0038, §3.2's log)."""
     inputs = [n for n, _ in program.inputs]
     keep = [c for c in (*RAW, "chain_volume") if c in inputs]
     args = dict(cols)
     if program.ir.adjusted:
-        args["actions"] = RollActions(r.actions)
+        args["actions"] = RollActions(actions)
     if getattr(program, "splits", False):  # design 0020's split broker (bit 1): a chain has no splits, q = 1
         args["_split"] = np.ones(len(frame))
+    for c in STAGE_COLUMNS + ("_margin_close",):
+        if c in inputs:
+            args[c] = frame[c].to_numpy(dtype=np.float64)
     program._on_chain = True
     try:
-        out = program.backtest(frame[keep], engine="python", **args)
+        return program.backtest(frame[keep], engine="python", **args)
     finally:
         program._on_chain = False
-    warn_run(program.name, r)
-    if hasattr(out, "bars"):  # a strategy: the roll schedule, and W0217 for a position held across a roll
-        out.futures = r
-        _held_across(program, out, r)
-    return out
 
 
-def _held_across(program, res, r: StageRun) -> None:
-    if not len(r.rolls):
-        return
+def finish(program, res, r: StageRun) -> int:
+    """A strategy's result on a chain: ``res.futures`` (the run, with each roll leg in ``fills``, the zero sizes and
+    the expiries) and the trade table's ``rolls``, ``roll_costs``, ``entry_contract`` and ``exit_contract``
+    (§4.2). Returns the rolls with no factor a position was held across (for W0964)."""
+    import pandas as pd
+    res.futures = r
     bars = res.bars
-    exposed = np.zeros(len(bars), dtype=bool)
-    for c in program._EXPOSED:
-        if c in bars:
-            v = bars[c].to_numpy(dtype=np.float64)
-            exposed |= (v != 0.0) & ~np.isnan(v)
-    rows = [int(x) for x in r.rolls["filled_row"] if int(x) > 0 and exposed[int(x) - 1]]
-    if rows:
-        k = len(rows)
-        what = f"{k} rolls (the first on row {rows[0]})" if k > 1 else f"a roll (on row {rows[0]})"
-        _warn(held_warning(program.name, what))
+    frame = r.frame
+    n = len(bars)
+    old = bars["roll_old_price"].to_numpy(dtype=np.float64)
+    new = bars["roll_new_price"].to_numpy(dtype=np.float64)
+    cost = bars["roll_cost"].to_numpy(dtype=np.float64)
+    pos = bars["position"].to_numpy(dtype=np.float64)
+    contract = frame["_contract"].to_numpy(dtype=np.float64).astype(np.int64)
+    roll = frame["_roll"].to_numpy(dtype=np.float64)
+    rolled = ~np.isnan(old)
+    fill_rows = np.flatnonzero(roll != 1.0)
+    prev = {int(i): int(contract[i - 1]) if i > 0 else int(contract[i]) for i in fill_rows}
+    legs = []
+    for i in np.flatnonzero(rolled):
+        q = float(pos[i - 1]) if i > 0 else 0.0  # the position held into the bar: a roll keeps its count
+        side = 1.0 if q > 0 else -1.0
+        t = bars.index[i]
+        legs.append({"t": t, "row": int(i), "contract": r.names[prev[int(i)]], "side": -side, "qty": abs(q),
+                     "price": float(old[i]), "reason": "roll"})
+        legs.append({"t": t, "row": int(i), "contract": r.names[int(contract[i])], "side": side, "qty": abs(q),
+                     "price": float(new[i]), "reason": "roll"})
+    r.fills = pd.DataFrame(legs, columns=["t", "row", "contract", "side", "qty", "price", "reason"])
+    r.zero_size = int(np.nansum(bars["zero_size"].to_numpy(dtype=np.float64)))
+    reasons = bars["exit_reason"].to_numpy(dtype=np.float64)
+    r.expired = int((reasons == 11.0).sum())
+    if "exit2_reason" in bars:
+        r.expired += int((bars["exit2_reason"].to_numpy(dtype=np.float64) == 11.0).sum())
+    r.first_expired = int(np.flatnonzero(reasons == 11.0)[0]) if (reasons == 11.0).any() else None
+    tr = res.trades
+    rolls_n, rcost, ec, xc = [], [], [], []
+    for e, x in zip(tr["entry_bar"].to_numpy(), tr["exit_bar"].to_numpy()):
+        e, x = int(e), int(x)
+        rolls_n.append(int(rolled[e + 1:x + 1].sum()))
+        rcost.append(float(np.nansum(cost[e + 1:x + 1])))
+        ec.append(r.names[int(contract[e])])
+        at_old = x > e and int(x) in prev and not rolled[x]  # closed at the old contract's open on a roll bar
+        xc.append(r.names[prev[x]] if at_old else r.names[int(contract[x])])
+    tr["rolls"] = np.array(rolls_n, dtype=np.int64)
+    tr["roll_costs"] = np.array(rcost, dtype=np.float64)
+    tr["entry_contract"] = ec
+    tr["exit_contract"] = xc
+    if res.open_trade is not None:
+        e = int(res.open_trade["entry_bar"])
+        res.open_trade["rolls"] = int(rolled[e + 1:].sum())
+        res.open_trade["roll_costs"] = float(np.nansum(cost[e + 1:]))
+        res.open_trade["entry_contract"] = r.names[int(contract[e])]
+    held = 0
+    if len(r.rolls):
+        for i, why in zip(r.rolls["filled_row"], r.rolls["reason"]):
+            i = int(i)
+            if why == "backstop, no factor" and 0 < i < n and rolled[i]:
+                held += 1
+    return held
+
+
+def warn_strategy(name: str, r: StageRun) -> None:
+    """W0967 (design 0038, §3.3): positions closed at an expiry, once per backtest with the count and the first row."""
+    if r.expired:
+        k = r.expired
+        _warn(f"W0967: `{name}`: {k} position{'s' if k > 1 else ''} closed at expiry (the first on row "
+              f"{r.first_expired}): the contract couldn't be rolled before its deadline (no next contract in the "
+              "table, or a roll's fill still waiting for an open), so the broker closed it at the open of the last "
+              "bar that ends by the deadline, and no entry fills until the chain holds the next contract")
 
 
 class RollActions:
@@ -966,6 +1061,300 @@ class RollActions:
 
     def __init__(self, frame):
         self.frame = frame
+
+
+# --- live (design 0038, phase 2: §3.2's live, §4.2's intents) ---------------------------------------------------
+class LiveChain:
+    """A futures program live: ``update(t, bars={"NQZ26": {...}, "NQH27": {...}})`` takes one row's contract bars
+    (``open``, ``high``, ``low``, ``close``, ``volume`` and, for ``Roll.open_interest``, ``open_interest``; a
+    contract left out has no bar), runs them through the same chain stage a backtest does, then the program. It
+    returns the program's output (a strategy's ``Step``, with ``roll``), or None for a row where neither the held
+    nor the next contract has a bar (the program doesn't see it, as in a backtest).
+
+    ``roll`` (``step.roll`` on a strategy, ``live.roll`` after every update) is None, or the roll decided or
+    waiting: ``{"from", "to", "factor", "decided", "carried", "forced", "legs"}``, with the legs to send. On a
+    strategy each intent carries a ``contract`` key (§9.1, D18), and while a position is held into a roll's fill
+    the intents hold its two legs (or one spread order with ``roll_fill="spread"``), listed again on each bar the
+    fill waits (W0969). ``expected_fills`` on the fill bar lists both legs.
+
+    ``log`` is every row the program saw: its inputs and the stage's columns (``_roll``, ``_roll_old_open``,
+    ``_contract``, ``_margin_close``, ``_expire``, ``chain_volume`` and ``_roll_known``, the decision's end on a
+    fill row), indexed by bar start; ``program.backtest(live.log)`` takes them as given and reproduces every
+    output. ``chain`` is the contract bars received, as a ``Chain``, so ``weir.futures.run`` recomputes the
+    log's columns. Snapshots are design 0038's phase 3."""
+
+    def __init__(self, program, inner, contracts=None):
+        import pandas as pd
+        self.program, self._inner = program, inner
+        f = program.futures
+        table = contracts if contracts is not None else f.spec.listing(calendar=f.calendar)
+        if isinstance(table, dict):
+            table = pd.DataFrame(table)
+        self._table = table
+        names, last, first, root = _table(table)
+        if root is not None and root != f.spec.root:
+            raise ValueError(f"the contract table is {root}'s, but `{program.name}` trades {f.spec.root}")
+        self._index = {c: i for i, c in enumerate(names)}
+        self._names = names
+        self.stage = ChainStage(f, names, last, first)
+        self._last_bar = {}          # contract index -> its last bar's start (each contract's own spacing)
+        self._oi = []                # open interest not yet visible: (known_at, sequence, contract, value)
+        self._oi_seq = 0
+        self._bars = []              # every contract bar received, for `chain`
+        self._oi_log = []            # open-interest events pushed with `open_interest(...)`
+        self._rows = []              # what the program saw
+        self._strategy = hasattr(program, "_broker_names")
+        self._inputs = [n for n, _ in program.inputs]
+        self._times = {n for n, ty in program.inputs if ty.is_time}
+        self._actions = None
+        if program.ir.adjusted:
+            self._actions = [k for k, (n, d) in enumerate(program.event_inputs) if d.actions][0]
+        inner._watch = False  # the chain's rolls are rolled by the broker: no W0217 (design 0038, phase 2)
+        self.roll = None
+        self._pending_legs = None
+
+    # --- input --------------------------------------------------------------------------------------------------
+    def open_interest(self, contract, *, known_at, value) -> None:
+        """An open-interest value with its real publication time (``Roll.open_interest``), visible from the first
+        row whose end reaches ``known_at``, as ``Chain(..., open_interest=table)`` makes it in a backtest."""
+        from .clock import scalar_us
+        if contract not in self._index:
+            raise KeyError(f"{contract!r} isn't in the contract table")
+        known = scalar_us(known_at, "known_at")
+        self._queue_oi(known, self._index[contract], float(value))
+        self._oi_log.append({"contract": contract, "known_at": known, "open_interest": float(value)})
+
+    def _queue_oi(self, known, k, value) -> None:
+        import bisect
+        bisect.insort_right(self._oi, (known, self._oi_seq, k, value))
+        self._oi_seq += 1
+
+    def _parse(self, t, bars) -> dict:
+        """The row's contract bars, checked before anything changes: each contract in the table, no bar at or
+        after its last trade, prices on the spec's grid, each contract's bars at least `bar` apart."""
+        if not isinstance(bars, dict):
+            raise TypeError("`bars=` takes {contract: {open, high, low, close, volume}} for the row")
+        from .ticks import tick_counts
+        spec = self.program.futures.spec
+        out = {}
+        for name, b in bars.items():
+            if name not in self._index:
+                raise KeyError(f"a bar of {name!r}, which isn't in the contract table")
+            k = self._index[name]
+            if t >= self.stage.last_trade[k]:
+                raise ValueError(f"a bar of {name!r} at {_iso(t)} starts at or after its last trade "
+                                 f"({_iso(self.stage.last_trade[k])})")
+            try:
+                vals = tuple(float(b[c]) if b.get(c) is not None else math.nan for c in RAW)
+            except (TypeError, ValueError, AttributeError):
+                raise TypeError(f"the bar of {name!r} needs numbers for {list(RAW)}") from None
+            for c, v in zip(PRICES, vals[:4]):
+                try:
+                    tick_counts(np.array([v]), spec.tick, c)
+                except ValueError:
+                    raise ValueError(f"the {c} of {name!r} at {_iso(t)} is {v!r}, off {spec.root}'s tick grid "
+                                     f"({float(spec.tick)})") from None
+            if k in self._last_bar:
+                self.stage.check_spacing(self._last_bar[k], t, f"bars of {name}")
+            oi = b.get("open_interest")
+            out[k] = (vals, None if oi is None else float(oi))
+        if self.stage.last_t is not None and t <= self.stage.last_t:
+            raise ValueError(f"row at {_iso(t)} doesn't come after the last one ({_iso(self.stage.last_t)})")
+        return out
+
+    def update(self, t, *, bars):
+        from .clock import scalar_us
+        t = scalar_us(t, "t")
+        parsed = self._parse(t, bars)
+        st = self.stage
+        for k, (vals, oi) in sorted(parsed.items()):
+            self._last_bar[k] = t
+            self._bars.append({"t": t, "contract": self._names[k], **dict(zip(RAW, vals)),
+                               "open_interest": math.nan if oi is None else oi})
+            if oi is not None and self.program.futures.roll.kind == "open_interest" and math.isfinite(oi):
+                self._queue_oi(st.oi_known_at(t), k, oi)   # a per-row column: known the next trading morning (W0965)
+        end = st.end(t)
+        while self._oi and self._oi[0][0] <= end:
+            known, _, k, v = self._oi.pop(0)
+            st.open_interest(known, k, v)
+        fills_before = len(st.rolls)
+        out = st.update(t, {k: vals for k, (vals, _) in parsed.items()})
+        if out is None:
+            self.roll = self._roll_view(carried_only=True)
+            return None
+        filled = st.rolls[-1] if len(st.rolls) > fills_before else None
+        if filled is not None and self._actions is not None:
+            self._push_action(filled)
+        out["_roll_known"] = filled["known_at"] if filled is not None else math.nan
+        named = {}
+        for n in self._inputs:
+            if n in self._times:
+                named[n] = t
+            elif n in out:
+                named[n] = out[n]
+            elif n == "_split":
+                named[n] = 1.0
+            else:
+                raise KeyError(f"`{self.program.name}` has an input `{n}`, which a futures chain doesn't give")
+        res = self._inner.update(**named)
+        self._rows.append(out)
+        self.roll = self._roll_view()
+        if self._strategy:
+            return self._step(res, out, filled)
+        return res
+
+    def _push_action(self, p) -> None:
+        """The roll as 0020's action, straight into the adjust kernel's queue at its decision's end: due on this
+        row (its fill), as a backtest's actions table makes it. Not a late event: the stage pushes it, not the
+        user."""
+        stream = self._inner._stream
+        k = self._actions
+        values = [float(p["effective"]), 1.0, 0.0, float(p["r"]), math.nan, math.nan, math.nan, math.nan]
+        src = stream.sources[k]
+        src.check(float(p["known_at"]), values, False)
+        seq = stream.events.next_seq[k]
+        src.queue.append([float(p["known_at"]) + src.delay, seq, float(p["known_at"]), values])
+        src.last_known = float(p["known_at"])
+        stream.events.next_seq[k] += 1
+
+    # --- what to send -------------------------------------------------------------------------------------------
+    def _roll_view(self, carried_only=False):
+        p = self.stage.pending
+        if p is None:
+            return None
+        return {"from": self._names[p["from"]], "to": self._names[p["to"]], "factor": p["r"],
+                "decided": _ts(p["t"]), "carried": int(p["carried"]), "forced": bool(p["forced"]),
+                "legs": []}
+
+    def _step(self, step, out, filled):
+        held = self._names[int(out["_contract"])]
+        roll = self.roll
+        v = step.values
+        nxt = roll["to"] if roll is not None else held
+        intents = []
+        replaced = v["next_exit"] == 1.0 or (v["next_entry"] != 0.0 and v["position"] != 0.0
+                                             and math.isnan(v["entry_limit"]) and math.isnan(v["entry_stop"]))
+        for it in step.intents:
+            entry = it.get("reason") == "entry"
+            intents.append({**it, "contract": nxt if entry else held})
+        q = v["position"]
+        if roll is not None and q != 0.0 and not replaced and not math.isnan(q):
+            side = 1 if q > 0 else -1
+            if self.program.roll_fill == "spread":
+                legs = [{"type": "calendar_spread", "side": side, "qty": abs(q), "contract": held, "to": roll["to"],
+                         "reason": "roll"}]
+            else:
+                legs = [{"type": "market", "side": -side, "qty": abs(q), "contract": held, "reason": "roll"},
+                        {"type": "market", "side": side, "qty": abs(q), "contract": roll["to"], "reason": "roll"}]
+            roll["legs"] = legs
+            intents = legs + intents
+        fills = []
+        before = self._prev_position or 0.0
+        rolled = filled is not None and not math.isnan(v["roll_old_price"])
+        if rolled:  # §4.2: both legs, at the prices the broker filled them
+            old, side = self._names[int(filled["from"])], (1 if before > 0 else -1)
+            fills += [{"kind": "roll", "contract": old, "price": v["roll_old_price"], "qty": -side * abs(before)},
+                      {"kind": "roll", "contract": held, "price": v["roll_new_price"], "qty": side * abs(before)}]
+        # on a fill bar where the position wasn't rolled, its exit at the open was the old contract's (§4.1)
+        at_old = filled is not None and not rolled and before != 0.0
+        for f in step.expected_fills:
+            old = at_old and f["kind"] != "entry"
+            fills.append({**f, "contract": self._names[int(filled["from"])] if old else held})
+            at_old = at_old and not old
+        self._prev_position = q
+        from .orders import FuturesStep
+        return FuturesStep(step.values, intents, fills, step.on_close, step.unfilled, step.margin, step.evaluation,
+                           roll=roll, contract=held)
+
+    _prev_position = None
+
+    # --- the log ------------------------------------------------------------------------------------------------
+    @property
+    def log(self):
+        import pandas as pd
+        cols = [n for n in (*RAW, "chain_volume") if n in self._inputs or n == "chain_volume"]
+        stage = ["_roll", "_roll_old_open", "_contract", "_margin_close", "_expire", "_roll_known"]
+        data = {c: np.array([r[c] for r in self._rows], dtype=np.float64) for c in (*cols, *stage)}
+        idx = pd.DatetimeIndex(pd.to_datetime(np.array([r["t"] for r in self._rows], dtype=np.int64), unit="us",
+                                              utc=True), name="t")
+        df = pd.DataFrame(data, index=idx)
+        df.attrs["contracts"] = list(self._names)
+        return df
+
+    @property
+    def chain(self) -> "Chain":
+        import pandas as pd
+        df = pd.DataFrame(self._bars, columns=["t", "contract", *RAW, "open_interest"])
+        df["t"] = pd.to_datetime(df["t"].astype(np.int64), unit="us", utc=True)
+        if self.program.futures.roll.kind != "open_interest" or self._oi_log or df["open_interest"].isna().all():
+            df = df.drop(columns="open_interest")
+        oi = None
+        if self._oi_log:
+            oi = pd.DataFrame(self._oi_log)
+            oi["known_at"] = pd.to_datetime(oi["known_at"].astype(np.int64), unit="us", utc=True)
+        return Chain(df, self._table, open_interest=oi)
+
+    def warmup(self, chain: "Chain"):
+        """Feed a ``Chain``'s rows one by one, as ``update`` does; returns the last row's output."""
+        if not isinstance(chain, Chain):
+            raise TypeError(f"`warmup` takes a `weir.futures.Chain`, not {type(chain).__name__}")
+        if chain.oi_events is not None:
+            for known, k, v in zip(*chain.oi_events):
+                self.open_interest(chain.contracts[int(k)], known_at=float(known), value=float(v))
+        out = None
+        for i in range(len(chain)):
+            t = float(chain.times[i])
+            a, b = chain.starts[i], chain.starts[i + 1]
+            bars = {}
+            for j in range(a, b):
+                d = {c: float(chain.values[c][j]) for c in RAW}
+                if chain.oi_column:
+                    d["open_interest"] = float(chain.values["open_interest"][j])
+                bars[chain.contracts[int(chain.k[j])]] = d
+            out = self.update(t, bars=bars)
+        return out
+
+    def event(self, name, /, **kw) -> None:
+        if self._actions is not None and name == self.program.event_inputs[self._actions][0]:
+            raise ValueError(f"`{self.program.name}`'s actions are the chain's rolls: the stage pushes them")
+        return self._inner.event(name, **kw)
+
+    def state_bytes(self):
+        raise NotImplementedError(f"a futures program's live state can't be saved yet: {NOT_YET}")
+
+    def save_state(self, file):
+        self.state_bytes()
+
+    def __repr__(self) -> str:
+        return f"<live futures {self.program.name}: {len(self._rows)} rows, {len(self.stage.rolls)} rolls>"
+
+
+def live(program, engine, clock, contracts):
+    """``program.live()`` for a futures program (design 0038, phase 2): the Python engine."""
+    if engine == "rust":
+        raise RuntimeError(f"the Rust engine doesn't run futures chains yet: {NOT_YET}")
+    return LiveChain(program, program._live_inner(clock), contracts)
+
+
+def replay(program, frame, cols):
+    """``program.backtest(live.log)``: the stage's columns as given, the rolls' actions from them."""
+    import pandas as pd
+    from .clock import to_us
+    t = np.asarray(to_us(frame.index, "log"), dtype=np.float64)
+    fill = np.flatnonzero(frame["_roll"].to_numpy(dtype=np.float64) != 1.0)
+    actions = pd.DataFrame({
+        "known_at": frame["_roll_known"].to_numpy(dtype=np.float64)[fill].astype(np.int64),
+        "effective": t[fill], "split": np.ones(len(fill)), "cash": np.zeros(len(fill)),
+        "roll": frame["_roll"].to_numpy(dtype=np.float64)[fill]})
+    out = program_on(program, frame, actions, cols)
+    names = frame.attrs.get("contracts")
+    if hasattr(out, "bars") and names is not None:  # the trade table's roll columns, from the log's own columns
+        import types
+        rolls = pd.DataFrame({"filled_row": fill, "reason": np.where(np.isnan(actions["roll"].to_numpy()),
+                                                                     "backstop, no factor", "rule")})
+        finish(program, out, types.SimpleNamespace(frame=frame, rolls=rolls, names=list(names), fills=None,
+                                                   zero_size=0, expired=0))
+    return out
 
 
 # --- a stitched series ------------------------------------------------------------------------------------------

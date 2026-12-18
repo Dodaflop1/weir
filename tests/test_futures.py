@@ -1185,20 +1185,22 @@ class Running(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "leave `actions=` out"):
             a.backtest(self.chain, actions=pd.DataFrame())
 
-    def test_a_strategy_holding_across_a_roll_warns_w0217(self):
+    def test_a_strategy_holding_across_a_roll_is_rolled_without_w0217(self):
+        """Phase 1 warned W0217 here; since phase 2 the broker rolls the position (design 0038, D5), so neither
+        the chain nor the adjust kernel warns."""
         @strategy(futures=nq(), size=contracts(1), capital=100_000)
         def hold(open: Price, high: Price, low: Price, close: Price) -> Orders:
             return Orders(entry=close > 0)
         res, w = caught(hold.backtest, self.chain)
         self.assertEqual(len(res.futures.rolls), 1)
-        self.assertEqual(sum(m.startswith("W0217: `hold` held a position") and "design 0038's phase 2" in m
-                             for m in w), 1)
+        self.assertEqual(len(res.futures.fills), 2)
+        self.assertFalse(any("W0217" in m for m in w))
 
         @strategy(futures=nq(), size=contracts(1), capital=100_000)
         def adj(t: Time, open: Price, high: Price, low: Price, close: Price) -> Orders:
             return Orders(entry=adjusted(close) > 0)
         _, w = caught(adj.backtest, self.chain)
-        self.assertEqual(sum("W0217" in m for m in w), 1)   # once: the chain's, not also the kernel's
+        self.assertFalse(any("W0217" in m for m in w))
 
     def test_mnq_against_nq(self):
         """The same rules and bars on NQ and MNQ: the same trades, one tenth of the P&L."""
@@ -1214,8 +1216,10 @@ class Running(unittest.TestCase):
         b = quiet(strategy(futures=nq(spec=wf.MNQ), size=contracts(1))(rules).backtest,
                   wf.Chain(mini, table(spec=wf.MNQ)))
         self.assertGreater(len(a.trades), 3)
-        pd.testing.assert_frame_equal(a.trades.drop(columns="pnl"), b.trades.drop(columns="pnl"))
+        names = ["pnl", "roll_costs", "entry_contract", "exit_contract"]
+        pd.testing.assert_frame_equal(a.trades.drop(columns=names), b.trades.drop(columns=names))
         np.testing.assert_allclose(b.trades["pnl"], a.trades["pnl"] / 10.0, rtol=1e-12)
+        self.assertEqual(list(b.trades["entry_contract"]), ["M" + c for c in a.trades["entry_contract"]])
 
 
 # =====================================================================================================================
