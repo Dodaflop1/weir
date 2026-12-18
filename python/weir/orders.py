@@ -568,16 +568,22 @@ class Costs:
     def _scaled(self, k) -> "Costs":
         """Design 0026, D5 (amended by 0039, D10): every constant cost multiplied by ``k``, whole ticks kept whole;
         a series or timetable field is left as it is (the broker's ``scale`` multiplies it) and ``max_age`` is
-        kept. Raises ``ValueError`` when a tick count would stop being whole or a percent would reach 100."""
+        kept. Each product is exact in decimal (``decimal_fraction``), then rounded once to a float, so an amount
+        on a tick grid stays on it. Raises ``ValueError`` when a tick count would stop being whole or a percent
+        would reach 100."""
+        # exactly, through each number's shortest decimal spelling: 0.07 * 3 is 0.21 (on a 0.01 grid), not
+        # 0.21000000000000002
+        q = decimal_fraction(k)
+        exact = lambda x: float(decimal_fraction(x) * q)  # noqa: E731
         v = self._values()
         for n in ("commission_pct", "commission_per_unit", "commission_per_order"):
-            v[n] = v[n] * k
+            v[n] = exact(v[n])
         for n in SERIES_COST_FIELDS:
             if self._kind(n) == "constant":
-                v[n] = v[n] * k
+                v[n] = exact(v[n])
         for n in ("slippage_ticks", "half_spread_ticks"):
-            x = v[n] * k
-            if x != int(x):
+            x = decimal_fraction(v[n]) * q
+            if x.denominator != 1:
                 raise ValueError(f"{n}={v[n]!r} times {k!r} isn't a whole number of ticks")
             v[n] = int(x)
         for n in PERCENT_COST_FIELDS:

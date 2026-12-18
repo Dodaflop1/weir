@@ -660,7 +660,7 @@ def fragility(strategy, data=None, *, base=None, prepare=None, periods: int = 25
         row["control_median"] = c["median"] if c else math.nan
         rows.append(row)
     table = pd.DataFrame(rows, index=pd.Index(order, name="stress"), columns=list(COLUMNS))
-    for c in ("note", "verdict"):
+    for c in ("note", "verdict", "ruined"):  # object columns: pandas would turn a None ruin into NaT or NaN
         table[c] = pd.Series([r[c] for r in rows], index=table.index, dtype=object)
     table["trades"] = pd.array([None if (isinstance(v, float) and math.isnan(v)) else int(v)
                                 for v in table["trades"]], dtype="Int64")
@@ -674,9 +674,13 @@ def fragility(strategy, data=None, *, base=None, prepare=None, periods: int = 25
     rep._drops, rep._shift_data, rep._selected = curves, shift_data, selected
 
     # warnings: everything the rows gave except W0910, then the report's own (D14)
+    seen = set()  # each distinct warning once, though every row and every control run may have given it
     for w in caught:
-        if not str(w.message).startswith("W0910"):
-            warnings.warn_explicit(w.message, w.category, w.filename, w.lineno)
+        key = (w.category, str(w.message))
+        if str(w.message).startswith("W0910") or key in seen:
+            continue
+        seen.add(key)
+        warnings.warn_explicit(w.message, w.category, w.filename, w.lineno)
     level = engine_py._user_stacklevel()
     skipped = [(n, notes[n]) for n in order if status[n] in (STATUS_NOT_RUN, STATUS_NO_EFFECT)]
     if skipped:

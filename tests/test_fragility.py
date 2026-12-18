@@ -173,6 +173,41 @@ class Stressed(unittest.TestCase):
                 self.assertTrue(same(a.equity, b.equity))
                 self.assertTrue(same(a.trades["pnl"], b.trades["pnl"]))
 
+    def test_amounts_on_a_tick_grid(self):
+        """Non-dyadic amounts scale exactly (0.07 * 3 is 0.21, not 0.21000000000000002, which is off a 0.01
+        grid): the decorator's costs, the rules' own and roll costs go through the same product."""
+        c = Costs(slippage=0.07, half_spread=0.05, commission_per_order=0.1, commission_per_unit=0.07,
+                  commission_pct=0.07)
+        self.assertEqual(c._scaled(3), Costs(slippage=0.21, half_spread=0.15, commission_per_order=0.3,
+                                             commission_per_unit=0.21, commission_pct=0.21))
+        self.assertEqual(c._scaled(2), Costs(slippage=0.14, half_spread=0.1, commission_per_order=0.2,
+                                             commission_per_unit=0.14, commission_pct=0.14))
+        df = self.df.copy()
+        for col in ("open", "high", "low", "close"):
+            df[col] = (df[col] * 100).round() / 100
+        cost = Costs(slippage=0.07, half_spread=0.05, commission_per_order=0.1)
+
+        @strategy(size=units(10), costs=cost)
+        def ticked(open: Price(tick=0.01), high: Price(tick=0.01), low: Price(tick=0.01),
+                   close: Price(tick=0.01)) -> Orders:
+            return Orders(entry=where(ema(close, 12) > ema(close, 48), 1.0, -1.0), when_in_position="reverse")
+
+        @strategy(size=units(10))
+        def rules(open: Price(tick=0.01), high: Price(tick=0.01), low: Price(tick=0.01),
+                  close: Price(tick=0.01)) -> Orders:
+            return Orders(entry=where(ema(close, 12) > ema(close, 48), 1.0, -1.0), when_in_position="reverse",
+                          costs=Costs(slippage=0.07, half_spread=0.05, commission_per_order=0.1))
+        for s in (ticked, rules):
+            rep, msgs = caught(fragility, s, df, periods=365, freq="D", drop_best=(), workers=1)
+            with self.subTest(s.name):
+                self.assertEqual(list(rep.table.loc[["costs_x2", "costs_x3"], "status"]), ["ran", "ran"])
+                self.assertFalse([m for m in msgs if "W0405" in m])
+                hand = Costs(slippage=0.21, half_spread=0.15, commission_per_order=0.3)
+                if s is ticked:
+                    self.assertEqual(rep.program("costs_x3").costs, hand)
+                    self.assertTrue(same(rep.result("costs_x3").equity, quiet(
+                        strategy(size=units(10), costs=hand)(ticked.fn).backtest, df).equity))
+
     def test_whole_ticks(self):
         c = Costs(slippage_ticks=1, half_spread_ticks=2, max_age=3)
         self.assertEqual(c._scaled(2), Costs(slippage_ticks=2, half_spread_ticks=4, max_age=3))
@@ -564,6 +599,33 @@ class Verdicts(unittest.TestCase):
                     workers=1)
         self.assertIn("not below 100", rep.not_run["costs_x3"])
 
+    def test_ruined_is_none_where_no_ruin(self):
+        """Only costs_x3 is ruined: every other row's `ruined` is None (an object column, not NaT or NaN), and only
+        its line of the text report says "ruined"."""
+        df = resample(minutes(3_000, 9, 0.00003, regime=800))
+        rep = quiet(fragility, ema_cross(Costs(commission_per_order=400.0), size=units(10)), df, periods=365,
+                    freq="D", workers=1)
+        t = rep.table
+        self.assertEqual(t["ruined"].dtype, object)
+        self.assertIsInstance(t.at["costs_x3", "ruined"], pd.Timestamp)
+        self.assertEqual([n for n in t.index if t.at[n, "ruined"] is not None], ["costs_x3"])
+        lines = [line.split()[0] for line in str(rep).splitlines() if line.endswith("ruined")]
+        self.assertEqual(lines, ["costs_x3"])
+
+    def test_warnings_once(self):
+        """A warning every backtest gives (W0950, capacity at the fill bar) is re-emitted once per distinct
+        message, not once per row and control run."""
+        from weir.orders import Capacity
+        df = resample(minutes(3_000, 9, 0.00003, regime=800))
+
+        @strategy(size=units(10), costs=Costs(commission_per_order=1.0), capacity=Capacity(0.5, open_from="fill_bar"))
+        def cap(open: Price, high: Price, low: Price, close: Price, volume: Volume) -> Orders:
+            return Orders(entry=where(ema(close, 12) > ema(close, 48), 1.0, -1.0), when_in_position="reverse")
+        _, msgs = caught(fragility, cap, df, periods=365, freq="D", workers=1, control=5)
+        w = [m for m in msgs if m.startswith("W0950")]
+        self.assertTrue(w)
+        self.assertEqual(len(w), len(set(w)))
+
     def test_one_w0910(self):
         """A short without a stop on a rising market, sized past the account: every row ruined, one W0910."""
         df = resample(minutes(3_000, 2, 0.0002))
@@ -574,7 +636,10 @@ class Verdicts(unittest.TestCase):
         w = [m for m in msgs if m.startswith("W0910")]
         self.assertEqual(len(w), 1)
         self.assertIn("baseline, costs_x2", w[0])
-        self.assertIsNotNone(rep.table.at["costs_x2", "ruined"])
+        for n in ("baseline", "costs_x2"):
+            self.assertIsInstance(rep.table.at[n, "ruined"], pd.Timestamp)
+        self.assertEqual(rep.table["ruined"].dtype, object)
+        self.assertIsNone(rep.table.at["delay_1", "ruined"])
 
     def test_explanations(self):
         self.assertIn("fragility report", weir.explain_error("W0923"))
