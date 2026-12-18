@@ -14,7 +14,9 @@ from __future__ import annotations
 import ast
 import difflib
 import inspect
+import linecache
 import math
+import os
 import sys
 import textwrap
 import warnings
@@ -24,7 +26,7 @@ from functools import cached_property
 import numpy as np
 
 from . import checks, clock, engine_py, events, frames, panel, ticks
-from .diagnostics import Diagnostic, Loc, WeirError, WeirWarning
+from .diagnostics import _PKG_DIR, Diagnostic, Loc, WeirError, WeirWarning
 from .live import EventsMixin
 from .expr import (_TA_USES, _TIME_INPUTS, _TRACES, CALENDAR_FIELDS, CO_KINDS, INTERPOLATIONS, OPERATORS_0040,
                    RANK_METHODS, ROLLING_0019, TIMEZONES, Expr, _as_float, _poison, _public_name, _tick_mismatch,
@@ -894,6 +896,31 @@ def _fn_ast(fn):
     return None, 0, 0, None
 
 
+def _call_site():
+    """``(code, instruction)`` of the innermost frame outside the package: where a program is being made, kept
+    without the frame, and turned into a location (``_site_loc``) only when an error names it (LUC-150)."""
+    f = sys._getframe(1)
+    while f is not None and os.path.abspath(f.f_code.co_filename).startswith(_PKG_DIR):
+        f = f.f_back
+    return None if f is None else (f.f_code, f.f_lasti)
+
+
+def _site_loc(site) -> Loc | None:
+    """The location of a ``_call_site()``: the expression its instruction evaluates (as ``caller_loc``)."""
+    if site is None:
+        return None
+    code, lasti = site
+    try:
+        line, end, col, end_col = list(code.co_positions())[lasti // 2]
+    except (IndexError, ValueError):
+        return None
+    if line is None or not linecache.getline(code.co_filename, line):  # no source (exec, the REPL): no location
+        return None
+    if col is None or end_col is None:
+        return Loc(code.co_filename, line)
+    return Loc(code.co_filename, line, end, col, end_col)
+
+
 def _ast_loc(node, start, indent, filename) -> Loc:
     return Loc(filename, start + node.lineno - 1, start + (node.end_lineno or node.lineno) - 1,
                node.col_offset + indent, (node.end_col_offset or node.col_offset) + indent)
@@ -1015,6 +1042,8 @@ class Signal:
     """A compiled signal. Use ``.backtest(...)`` on history and ``.live()`` per tick."""
 
     def __init__(self, fn, name=None, *, annotation_locals=None, restated=None, futures=None):
+        if self._made_at is None:  # LUC-150: where the program was made, for an argument the source doesn't show
+            self._made_at = _call_site()
         self.fn = fn
         self.name = name or fn.__name__
         self.futures = _futures_arg(futures)  # design 0038: the chain the program trades, or None
@@ -1312,10 +1341,49 @@ class Signal:
                 ["a restated table holds final values stamped with the first print's time: numbers that didn't "
                  "exist yet when the backtest trades on them, and that live never sees",
                  "use a point-in-time table (`vintage=\"pit\"`), or, for research only, opt in with "
-                 f"`{self._decorator}(..., restated=\"allow\")`: the results are marked and `save()` refuses it "
-                 "(W0221)"])])
+                 f"{self._restated_opt_in()}: the results are marked and `save()` refuses it (W0221)"])])
+
+    def _restated_opt_in(self) -> str:
+        """How W0220 names the opt-in: the ``@signal`` decorator has no ``restated=`` (LUC-150)."""
+        if self._decorator == "@signal":
+            return "`Signal(fn, restated=\"allow\")` (the `@signal` decorator has no `restated=`)"
+        return f"`{self._decorator}(..., restated=\"allow\")`"
 
     _decorator = "@signal"
+    _made_at = None  # the call that made the program, as ``_call_site()`` gives it
+
+    def _arg_loc(self, name, *, in_orders=False) -> Loc | None:
+        """The ``name=`` argument that made this program (LUC-150). When a call made it (``Strategy(fn, ...,
+        costs=...)``, a decorated function's ``fn`` reused), that call; when its decorator did, the keyword in the
+        decorator's call (the call when the decorator doesn't have it); when neither is known (no source, or an
+        unpickled program), the decorator's keyword or None. With ``in_orders``, the keyword in an ``Orders(...)``
+        call in the function's body, or None."""
+        fnode, start, indent, filename = _fn_ast(self.fn)
+        site = None if in_orders else _site_loc(self._made_at)
+        if site is not None and not (fnode is not None and fnode.decorator_list and filename is not None
+                                     and os.path.abspath(site.filename) == os.path.abspath(filename)
+                                     and start + min(d.lineno for d in fnode.decorator_list) - 1 <= site.lineno
+                                     <= start + fnode.lineno - 1):
+            return site  # a call made it, not the decorator
+        if fnode is not None:
+            for top in (fnode.body if in_orders else fnode.decorator_list):
+                for node in ast.walk(top):
+                    if not isinstance(node, ast.Call):
+                        continue
+                    callee = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", None)
+                    if in_orders and callee != "Orders":
+                        continue
+                    for kw in node.keywords:
+                        if kw.arg == name:
+                            return _ast_loc(kw, start, indent, filename)
+        return site
+
+    def __getstate__(self):
+        """The program's state without ``_made_at`` (LUC-150), whose code object can't be pickled: a pickle is
+        what it was before."""
+        state = self.__dict__.copy()
+        state.pop("_made_at", None)
+        return state
 
     def _check_event_bars(self, decls, ir) -> None:
         """W0222: the event inputs and the timeframes must give one `bar` (design 0023, §3.1)."""
@@ -2105,7 +2173,8 @@ class Signal:
         if self.ir.restated:  # design 0023, D6: live never sees restated values
             raise WeirError([Diagnostic(
                 "W0221", f"`{self.name}` can't be saved: its results come from a `vintage=\"restated\"` event "
-                         "table (`restated=\"allow\"`)", None, "not point in time",
+                         "table (`restated=\"allow\"`)",
+                next((d.loc for _, d in self.event_inputs if d.restated), None), "not point in time",
                 ["restated values are final figures stamped with the first print's time; live never sees them, so "
                  "a saved program would trade on numbers that don't exist yet",
                  "save the signal built on a point-in-time table (`vintage=\"pit\"`)"])])
@@ -2113,7 +2182,8 @@ class Signal:
                for n in self.ir.walk()):
             # design 0021, D1: a saved file runs live from Rust and C, where nothing could refuse it
             raise WeirError([Diagnostic(
-                "W0501", f"`{self.name}` can't be saved: it has `Capacity(open_from=\"fill_bar\")`", None,
+                "W0501", f"`{self.name}` can't be saved: it has `Capacity(open_from=\"fill_bar\")`",
+                self._arg_loc("capacity"),
                 "backtest only",
                 ["`open_from=\"fill_bar\"` caps fills at the open by the fill bar's own volume, traded after the "
                  "open: a lookahead that only a backtest may measure (design 0021, D1), so it is never saved",

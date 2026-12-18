@@ -205,6 +205,8 @@ class Compatibility(unittest.TestCase):
         for name in before:
             if name == "p1_explain_W0217":  # phase 2 says a futures strategy never warns (test_futures_roll checks it)
                 continue
+            if name in ("p1_explain_W0220", "p1_explain_W0221"):  # LUC-150: they name where `restated=` really is
+                continue
             with self.subTest(name=name):
                 self.assertEqual(now[name], before[name])
 
