@@ -1,0 +1,49 @@
+name: pages
+
+# The lookahead replay case study's website (case-studies/lookahead-replay/site/), published with GitHub
+# Pages at https://<owner>.github.io/weir/lookahead-replay/. Runs on main only, when the site changes.
+# Needs Settings -> Pages -> Build and deployment -> Source: GitHub Actions. The site's data
+# (site/data.js) is written by study.py; tests/test_lookahead_replay.py fails if it drifts.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "case-studies/lookahead-replay/site/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Publish the website
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}lookahead-replay/
+    steps:
+      - uses: actions/checkout@v7
+      - name: Lay out the site
+        run: |
+          mkdir -p _site/lookahead-replay
+          cp case-studies/lookahead-replay/site/index.html case-studies/lookahead-replay/site/data.js _site/lookahead-replay/
+          cat > _site/index.html <<'EOF'
+          <!doctype html>
+          <meta charset="utf-8">
+          <title>Weir</title>
+          <meta http-equiv="refresh" content="0; url=lookahead-replay/">
+          <p><a href="lookahead-replay/">The lookahead replay-check case study</a> · <a href="https://github.com/Dodaflop1/weir">Weir on GitHub</a></p>
+          EOF
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - id: deployment
+        uses: actions/deploy-pages@v4
