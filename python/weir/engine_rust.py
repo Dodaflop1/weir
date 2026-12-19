@@ -738,13 +738,35 @@ class RustStream:
         self._h = handle if handle is not None else self._lib.weir_stream_new(program._h)
         self._n = len(program.ir.inputs)
         self._buf = (ctypes.c_double * max(1, self._n))()
-        self._update = self._lib.weir_stream_update
-        self._failed = self._lib.weir_stream_last_error
         self._n_out = program.n_out
         self._out = (ctypes.c_double * self._n_out)()
+        self._one = ctypes.c_double()
+        # Audit 0.8, S5: the tick calls take ctypes objects built once (``_bind``), through function pointers of
+        # their own without ``argtypes``, so a call converts nothing. Same exports, same status codes.
+        self._update = self._lib["weir_stream_update_checked"]
+        self._update.argtypes, self._update.restype = None, ctypes.c_int
+        self._update_into = self._lib["weir_stream_update_into"]
+        self._update_into.argtypes, self._update_into.restype = None, ctypes.c_int
+        self._bind()
         self.events = _Events(program.ir) if getattr(program.ir, "events", None) else None
         if self.events is not None:
             self.events.error = self._detail
+
+    def _bind(self) -> None:
+        """The tick calls' arguments for the current handle; called again whenever ``_h`` is replaced."""
+        h, n = ctypes.c_void_p(self._h), ctypes.c_size_t(self._n)
+        self._update_args = (h, self._buf, n, ctypes.byref(self._one))
+        self._update_into_args = (h, self._buf, n, self._out, ctypes.c_size_t(self._n_out))
+
+    def _fill(self, values) -> None:
+        """The input buffer from one tick's values: by slice, or one by one (as before) for anything a slice
+        assignment refuses, such as a different length or a generator, so its errors are unchanged."""
+        try:
+            self._buf[:self._n] = values
+        except (TypeError, ValueError):
+            buf = self._buf
+            for i, v in enumerate(values):
+                buf[i] = v
 
     # --- event inputs (design 0023) ---------------------------------------------------
     def _detail(self):
@@ -851,15 +873,12 @@ class RustStream:
                 "last_row": counts[4], "position": counts[5], "queued": int(counts[6]), "capacity": int(counts[7])}
 
     def update(self, values) -> float:
-        buf = self._buf
-        for i, v in enumerate(values):
-            buf[i] = v
-        v = self._update(self._h, buf, self._n)
-        # NaN is also what a rejected tick returns; the engine says which it was
-        if v != v and self._failed(self._h, None, None, 0):
+        self._fill(values)
+        # a status code, so a NaN output needs no second call to tell it from a rejected tick
+        if self._update(*self._update_args):
             raise self._error("updating")
         self._taken()
-        return v
+        return self._one.value
 
     def _error(self, what: str) -> Exception:
         """The exception for a call the engine rejected; it changed nothing."""
@@ -899,10 +918,8 @@ class RustStream:
         return _snapshot(self._lib.weir_stream_snapshot, self._h)
 
     def update_all(self, values) -> list:
-        buf = self._buf
-        for i, v in enumerate(values):
-            buf[i] = v
-        if self._lib.weir_stream_update_into(self._h, buf, self._n, self._out, self._n_out) != 0:
+        self._fill(values)
+        if self._update_into(*self._update_into_args):
             raise self._error("updating")
         self._taken()
         return self._out[:]  # a list, as list() gives, for a third of the cost
@@ -948,6 +965,7 @@ class RustStream:
             fresh = _restore(self._lib, self._lib.weir_stream_restore, self._program._h, saved)
             self._lib.weir_stream_free(self._h)
             self._h = fresh
+            self._bind()
             self.events.taken, self.events.late = [], []
             raise
         return out
@@ -973,6 +991,22 @@ class RustPanelStream:
         if self.events is not None:
             self.events.error = self._detail
             self._global = [spec.decl.scope == "global" for spec in ir.events]
+
+    def _bind(self) -> None:
+        """The tick calls' arguments for the current handle; called again whenever ``_h`` is replaced."""
+        h, n = ctypes.c_void_p(self._h), ctypes.c_size_t(self._n)
+        self._update_args = (h, self._buf, n, ctypes.byref(self._one))
+        self._update_into_args = (h, self._buf, n, self._out, ctypes.c_size_t(self._n_out))
+
+    def _fill(self, values) -> None:
+        """The input buffer from one tick's values: by slice, or one by one (as before) for anything a slice
+        assignment refuses, such as a different length or a generator, so its errors are unchanged."""
+        try:
+            self._buf[:self._n] = values
+        except (TypeError, ValueError):
+            buf = self._buf
+            for i, v in enumerate(values):
+                buf[i] = v
 
     # --- event inputs (design 0023) ---------------------------------------------------
     def _detail(self):

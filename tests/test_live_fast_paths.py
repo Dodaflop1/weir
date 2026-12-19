@@ -22,8 +22,8 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 
-from weir import Orders, Price, Ratio, Time, Volume, clock, engine_rust, rolling_mean, rolling_std, signal, strategy, ticks, zscore
-from weir import engine_py
+from weir import Orders, Price, Ratio, Time, Volume, clock, ema, engine_rust, rolling_mean, rolling_std, signal, strategy, ticks, where, zscore
+from weir import engine_py, lag, fillna
 from weir.compiler import LiveSignal
 from weir.orders import BROKER_OUTPUTS, COLUMN_EMPTY, OWN_COLUMNS, Strategy
 
@@ -306,6 +306,152 @@ class StrategyColumns(unittest.TestCase):
                     self.assertEqual([bits(x) for x in step.values.values()], [bits(x) for x in ref.values()])
                     self.assertEqual(list(step.values), list(hist.columns))
                     np.testing.assert_array_equal(np.array(list(step.values.values())), hist.iloc[i].to_numpy())
+
+
+def old_update(stream, values):
+    """``RustStream.update`` before S5: fill one by one, ``weir_stream_update``, and a second call on NaN."""
+    buf = stream._buf
+    for i, v in enumerate(values):
+        buf[i] = v
+    lib, h = stream._lib, stream._h
+    v = lib.weir_stream_update(h, buf, stream._n)
+    if v != v and lib.weir_stream_last_error(h, None, None, 0):
+        raise stream._error("updating")
+    stream._taken()
+    return v
+
+
+def old_update_all(stream, values):
+    buf = stream._buf
+    for i, v in enumerate(values):
+        buf[i] = v
+    if stream._lib.weir_stream_update_into(stream._h, buf, stream._n, stream._out, stream._n_out) != 0:
+        raise stream._error("updating")
+    stream._taken()
+    return list(stream._out)
+
+
+@signal
+def mean_rev(close: Price, vol: Volume) -> Ratio:
+    z = (close - ema(close, 20)) / rolling_std(close, 20)
+    return z.where(vol > rolling_mean(vol, 50))
+
+
+@signal
+def cross(close: Price) -> Ratio:
+    f, s = ema(close, 3), ema(close, 7)
+    return fillna(where((f > s) & (lag(f, 1) <= lag(s, 1)), 1.0, 0.0), 0.0)
+
+
+@signal
+def stamped(t: Time, close: Price) -> {"z": Ratio, "m": Price}:
+    return {"z": (close - rolling_mean(close, "3min")) / rolling_std(close, "3min"), "m": rolling_mean(close, 4)}
+
+
+def tape(n=400):
+    k = np.arange(n)
+    close = 100.0 + (k * 13 % 29) * 0.25 - (k * 5 % 17) * 0.5
+    close[::37] = np.nan
+    vol = 1.0 + (k * 7 % 11)
+    return close, vol
+
+
+@unittest.skipUnless(engine_rust.available(), "the Rust engine isn't built")
+class Binding(unittest.TestCase):
+    """S5: the tick calls through ``weir_stream_update_checked`` with arguments built once."""
+
+    def pair(self, sig):
+        return sig.live(engine="rust")._stream, sig.live(engine="rust")._stream
+
+    def test_same_outputs_and_state_as_the_old_call(self):
+        close, vol = tape()
+        k = np.arange(len(close))
+        t = 1_700_000_000_000_000 + k * 30_000_000
+        for sig, rows in [(mean_rev, list(zip(close.tolist(), vol.tolist()))),
+                          (mean_rev, [(np.float64(c), int(v)) for c, v in zip(close, vol)]),
+                          (cross, [(c,) for c in close.tolist()]), (cross, [[c] for c in close]),
+                          (stamped, list(zip(t.astype(float).tolist(), close.tolist())))]:
+            with self.subTest(signal=sig.name, kind=type(rows[0][0]).__name__):
+                new, old = self.pair(sig)
+                for row in rows:
+                    if sig.output_names is None:
+                        self.assertEqual(bits(new.update(row)), bits(old_update(old, row)))
+                    else:
+                        self.assertEqual([bits(x) for x in new.update_all(row)],
+                                         [bits(x) for x in old_update_all(old, row)])
+                self.assertEqual(new.snapshot(), old.snapshot())
+
+    def test_nan_outputs_are_values_not_errors(self):
+        new, _ = self.pair(mean_rev)
+        out = [new.update((math.nan, 1.0)) for _ in range(5)]
+        self.assertTrue(all(math.isnan(x) for x in out))
+
+    def test_a_rejected_tick_raises_the_same_error_and_changes_nothing(self):
+        new, old = self.pair(stamped)
+        for row in [(100.0, 1.0), (160_000_000.0, 2.0)]:
+            new.update_all(row), old_update_all(old, row)
+        before = new.snapshot()
+        for bad in [(50.0, 3.0), (math.nan, 3.0)]:
+            with self.assertRaises(ValueError) as a:
+                new.update_all(bad)
+            with self.assertRaises(ValueError) as b:
+                old_update_all(old, bad)
+            self.assertEqual(str(a.exception), str(b.exception))
+            self.assertEqual(new.snapshot(), before)
+        self.assertEqual([bits(x) for x in new.update_all((200_000_000.0, 4.0))],
+                         [bits(x) for x in old_update_all(old, (200_000_000.0, 4.0))])
+
+        @signal
+        def one(t: Time, close: Price) -> Price:
+            return close
+
+        new, old = one.live(engine="rust")._stream, one.live(engine="rust")._stream
+        new.update((10.0, 1.0)), old_update(old, (10.0, 1.0))
+        with self.assertRaises(ValueError) as a:
+            new.update((5.0, 2.0))
+        with self.assertRaises(ValueError) as b:
+            old_update(old, (5.0, 2.0))
+        self.assertEqual(str(a.exception), str(b.exception))
+        self.assertEqual(new.snapshot(), old.snapshot())
+        self.assertEqual(bits(new.update((11.0, math.nan))), bits(old_update(old, (11.0, math.nan))))
+
+    def test_values_the_slice_refuses_are_filled_as_before(self):
+        new, old = self.pair(mean_rev)
+        for row in [[1.0, 2.0], [1.5, 2.0], [2.0, 3.0]]:
+            self.assertEqual(bits(new.update(iter(row))), bits(old_update(old, iter(row))))
+            self.assertEqual(bits(new.update(x for x in row)), bits(old_update(old, (x for x in row))))
+        for bad in [(1.0, "x"), (1.0, None)]:
+            with self.assertRaises(TypeError) as a:
+                new.update(bad)
+            with self.assertRaises(TypeError) as b:
+                old_update(old, bad)
+            self.assertEqual(str(a.exception), str(b.exception))
+
+    def test_a_restored_handle_is_rebound(self):
+        # as RustStream._feed_events does when a history fails: a restored handle replaces ``_h``, then ``_bind``
+        close, vol = tape(60)
+        s, ref = self.pair(mean_rev)
+        for c, v in zip(close[:30].tolist(), vol[:30].tolist()):
+            s.update((c, v)), old_update(ref, (c, v))
+        lib = s._lib
+        fresh = engine_rust._restore(lib, lib.weir_stream_restore, s._program._h, s.snapshot())
+        lib.weir_stream_free(s._h)
+        s._h = fresh
+        s._bind()
+        for c, v in zip(close[30:].tolist(), vol[30:].tolist()):
+            self.assertEqual(bits(s.update((c, v))), bits(old_update(ref, (c, v))))
+        self.assertEqual(s.snapshot(), ref.snapshot())
+
+    def test_live_equals_backtest_on_both_engines(self):
+        close, vol = tape()
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                hist = np.asarray(mean_rev.backtest(close=close, vol=vol, engine=engine), dtype=np.float64)
+                live = mean_rev.live(engine=engine)
+                a = np.array([live.update(c, v) for c, v in zip(close.tolist(), vol.tolist())])
+                np.testing.assert_array_equal(np.isnan(a), np.isnan(hist))
+                ok = ~np.isnan(hist)
+                np.testing.assert_array_equal(a[ok].view(np.uint64), hist[ok].view(np.uint64))
 
 
 if __name__ == "__main__":
