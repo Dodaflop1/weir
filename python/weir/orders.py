@@ -1184,7 +1184,8 @@ class Strategy(Signal):
         import pandas as pd
         if isinstance(index, frames.Native):
             index = None
-        return pd.DataFrame(dict(zip(self.bar_columns, self._pad(out))), index=index)
+        # One block, no copy: `_pad`'s array (or the engine's own) is fresh and held by nothing else (audit S3)
+        return pd.DataFrame(self._pad(out).T, columns=list(self.bar_columns), index=index, copy=False)
 
     def _input_loc(self, name):
         _, _, _, (fnode, start, indent, filename) = self._resolved_signature

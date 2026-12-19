@@ -14,6 +14,10 @@ What changed in each release of Weir (`weir-signals` on PyPI and crates.io), wri
 
   Times are from one 2.1 GHz host. Nothing changes in the API, the C ABI or saved programs.
 
+- **Faster backtest results** (the 0.8.0 audit, `docs/audit-0.8.md`, S3). A backtest builds its results table from the engine's output in one step instead of copying it column by column: a 1M-bar strategy (ATR Trend) takes about 183 ms instead of 255, and a signal with four outputs over 10M rows about 357 ms instead of 444. Results are unchanged bit for bit.
+
+  Times are from one 2.3 GHz host. Nothing changes in the API, the C ABI or saved programs.
+
 ### Changed
 
 - One difference: if the engine ever panicked inside a single stream's `update()`, it now raises an error instead of returning NaN (`update_all()` and panels already raised).
