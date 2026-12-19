@@ -1992,7 +1992,8 @@ class Signal:
                 return self._mark(pd.Series(out[0], index=index, name=self.name))
             return out[0]
         import pandas as pd
-        return self._mark(pd.DataFrame(dict(zip(self.output_names, out)), index=index))
+        # One block, no copy: the engine's (k, T) array is fresh and held by nothing else (audit S3)
+        return self._mark(pd.DataFrame(out.T, columns=list(self.output_names), index=index, copy=False))
 
     def _mark(self, res):
         """A pandas result of a restated signal carries ``attrs["restated"]`` (design 0023, D6)."""
