@@ -201,7 +201,9 @@ impl WeirTickError {
                     ChainRefusal::OpenInterestFull { capacity } => (16, capacity, f64::NAN),
                     ChainRefusal::NoChain => (17, 0, f64::NAN),
                     ChainRefusal::Retract { pushed } => (18, pushed, f64::NAN),
-                    _ => (18, 0, f64::NAN),
+                    // a refusal added after this crate: `Refusal` is #[non_exhaustive], so this arm can't go; it
+                    // gives why = SIZE_MAX (weir.h), never one of the codes above (audit 0.8, finding 5)
+                    _ => (usize::MAX, 0, f64::NAN),
                 };
                 (d.kind, d.row, d.got, d.expected, d.got_count, d.last) = (26, row(r), *t, k, why, last)
             }

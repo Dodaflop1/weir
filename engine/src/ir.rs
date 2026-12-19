@@ -391,7 +391,22 @@ fn reserve_one(op: &mut Op, n: usize) {
         Op::Co(k, ..) => k.reserve(n),
         Op::Scan(sc) => reserve_time_windows(&mut sc.ops, n),
         Op::Gated(g) => reserve_one(&mut g.op, n),
-        _ => {}
+        // no time window (a new variant must be added here: no wildcard, audit 0.8 finding 5)
+        Op::Input(_)
+        | Op::Const(_)
+        | Op::Un(..)
+        | Op::Bin(..)
+        | Op::Where(..)
+        | Op::St(..)
+        | Op::Fixed(..)
+        | Op::Slot(_)
+        | Op::Broker(_)
+        | Op::Cs(_)
+        | Op::Portfolio(_)
+        | Op::Tf(..)
+        | Op::When(..)
+        | Op::Per(..)
+        | Op::Cal(_) => {}
     }
 }
 
@@ -446,7 +461,9 @@ fn save_op(op: &Op, w: &mut Writer) {
             save_op(&g.op, w);
             w.f64s(&g.held);
         }
-        _ => {}
+        // no state (a new variant must be added here: no wildcard, audit 0.8 finding 5)
+        Op::Input(_) | Op::Const(_) | Op::Un(..) | Op::Bin(..) | Op::Where(..) | Op::Slot(_) | Op::Cs(_) => {}
+        Op::Cal(_) => {}
     }
 }
 
@@ -502,7 +519,9 @@ fn load_op(op: &mut Op, r: &mut Reader) -> Result<(), SnapshotError> {
             load_op(&mut g.op, r)?;
             r.f64s_into(&mut g.held)?;
         }
-        _ => {}
+        // no state (a new variant must be added here: no wildcard, audit 0.8 finding 5)
+        Op::Input(_) | Op::Const(_) | Op::Un(..) | Op::Bin(..) | Op::Where(..) | Op::Slot(_) | Op::Cs(_) => {}
+        Op::Cal(_) => {}
     }
     Ok(())
 }
@@ -1199,7 +1218,10 @@ fn make_rolling(op: &str, a: &[usize], p: &[f64], version: u32, ln: usize) -> Re
         "rco" => (2, 3),
         "trco" => (3, 3),
         "rmdev" => (1, 1),
-        _ => (1, p.first().map_or(0, |&n| if n >= 1.0 && n.fract() == 0.0 && n < 1e9 { n as usize + 1 } else { 0 })),
+        "rwsum" => {
+            (1, p.first().map_or(0, |&n| if n >= 1.0 && n.fract() == 0.0 && n < 1e9 { n as usize + 1 } else { 0 }))
+        }
+        _ => return Err(no_constructor(op, "ROLLING_OPS", ln)),
     };
     if a.len() != nargs {
         return Err(perr(ln, format!("`{op}` takes {nargs} args, got {}", a.len())));
@@ -1252,13 +1274,14 @@ fn make_rolling(op: &str, a: &[usize], p: &[f64], version: u32, ln: usize) -> Re
             }
         }
         "rmdev" => Op::St(Stateful::RollMeanDev(RollMeanDev::new(window(p, ln)?)), a[0]),
-        _ => {
+        "rwsum" => {
             let w = &p[1..];
             if let Some(bad) = w.iter().find(|v| !v.is_finite()) {
                 return Err(perr(ln, format!("`rwsum`: weight {bad} is not finite")));
             }
             Op::St(Stateful::RollWeighted(RollWeighted::new(w.to_vec())), a[0])
         }
+        _ => return Err(no_constructor(op, "ROLLING_OPS", ln)),
     })
 }
 
@@ -1279,7 +1302,8 @@ fn make_operator(op: &str, a: &[usize], p: &[f64], version: u32, ln: usize) -> R
         "floor" | "ceil" | "cumprod" => (1, 0),
         "round" => (1, 1),
         "rmom" | "rargext" => (1, 2),
-        _ => (2, 1),
+        "valuewhen" => (2, 1),
+        _ => return Err(no_constructor(op, "OPERATORS_OPS", ln)),
     };
     if a.len() != nargs {
         return Err(perr(ln, format!("`{op}` takes {nargs} args, got {}", a.len())));
@@ -1317,7 +1341,7 @@ fn make_operator(op: &str, a: &[usize], p: &[f64], version: u32, ln: usize) -> R
             Op::St(Stateful::RollMoment(RollMoment::new(n, kurt)), a[0])
         }
         "rargext" => Op::St(Stateful::RollArgExt(RollArgExt::new(window(p, ln)?, flag(p[1], "is_max")?)), a[0]),
-        _ => {
+        "valuewhen" => {
             let k = p[0];
             if !(k >= 0.0 && k.fract() == 0.0 && k <= MAX_OCCURRENCE as f64) {
                 return Err(perr(ln, format!("`valuewhen`: invalid occurrence {k} (a whole number from 0 to \
@@ -1325,7 +1349,14 @@ fn make_operator(op: &str, a: &[usize], p: &[f64], version: u32, ln: usize) -> R
             }
             Op::When(Box::new(ValueWhen::new(k as usize + 1)), a[0], a[1])
         }
+        _ => return Err(no_constructor(op, "OPERATORS_OPS", ln)),
     })
+}
+
+/// The error for a name in `ROLLING_OPS` or `OPERATORS_OPS` that its constructor has no arm for: an engine bug,
+/// refused loudly rather than parsed as another op (audit 0.8, finding 5).
+fn no_constructor(op: &str, list: &str, ln: usize) -> ParseError {
+    perr(ln, format!("`{op}` is in {list} but has no constructor (an engine bug)"))
 }
 
 /// `op` gated by node `g` (`on <g>`, design 0018, D7): a stateful node, and a
@@ -2426,6 +2457,59 @@ pub(crate) fn args_of(op: &Op) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::{parse, ParseOutcome};
+    use super::{make_operator, make_rolling, Op, OPERATORS_OPS, OPERATORS_VERSION, ROLLING_OPS, ROLLING_VERSION};
+    use crate::kernels::{BinOp, Stateful, Timed, UnOp};
+    use crate::rolling::Co;
+
+    /// An op's name, valid params for it, and whether a node is the one its constructor builds.
+    type Case = (&'static str, &'static [f64], fn(&Op) -> bool);
+
+    /// Every name in `ROLLING_OPS` and `OPERATORS_OPS` reaches its own constructor arm (audit 0.8, finding 5): a
+    /// name added to a list without one is an error, never another op. Each case is a valid node of that op.
+    #[test]
+    fn every_listed_op_reaches_its_own_constructor() {
+        let rolling: [Case; 6] = [
+            ("rord", &[1.0, 5.0, 0.3, 0.0, 0.0, 1.0, 0.0], |o| matches!(o, Op::St(Stateful::RollOrder(_), _))),
+            ("trord", &[2.0, 5e6, 0.0, 0.0, 0.0, 1.0, 0.0], |o| matches!(o, Op::Tw(Timed::Order(_), ..))),
+            ("rco", &[6.0, 2.0, 1.0], |o| matches!(o, Op::Co(c, ..) if matches!(**c, Co::Roll(_)))),
+            ("trco", &[0.0, 1e6, 0.0], |o| matches!(o, Op::Co(c, ..) if matches!(**c, Co::Time(_)))),
+            ("rmdev", &[3.0], |o| matches!(o, Op::St(Stateful::RollMeanDev(_), _))),
+            ("rwsum", &[3.0, 0.25, -1.0, 2.5], |o| matches!(o, Op::St(Stateful::RollWeighted(_), _))),
+        ];
+        assert_eq!(rolling.map(|(op, ..)| op), ROLLING_OPS, "a case per listed op, in order");
+        for (op, p, is_own) in rolling {
+            let nargs = match op { "trord" | "rco" => 2, "trco" => 3, _ => 1 };
+            let a = (0..nargs).collect::<Vec<_>>();
+            match make_rolling(op, &a, p, ROLLING_VERSION, 1) {
+                Ok(node) => assert!(is_own(&node), "`{op}` built {node:?}"),
+                Err(e) => panic!("`{op}`: {}", e.message),
+            }
+        }
+        let operators: [Case; 8] = [
+            ("mod", &[], |o| matches!(o, Op::Bin(BinOp::Mod, ..))),
+            ("floor", &[], |o| matches!(o, Op::Un(UnOp::Floor, _))),
+            ("ceil", &[], |o| matches!(o, Op::Un(UnOp::Ceil, _))),
+            ("round", &[2.0], |o| matches!(o, Op::Un(UnOp::Round(..), _))),
+            ("cumprod", &[], |o| matches!(o, Op::St(Stateful::CumProd(_), _))),
+            ("rmom", &[5.0, 0.0], |o| matches!(o, Op::St(Stateful::RollMoment(_), _))),
+            ("rargext", &[5.0, 1.0], |o| matches!(o, Op::St(Stateful::RollArgExt(_), _))),
+            ("valuewhen", &[0.0], |o| matches!(o, Op::When(..))),
+        ];
+        assert_eq!(operators.map(|(op, ..)| op), OPERATORS_OPS, "a case per listed op, in order");
+        for (op, p, is_own) in operators {
+            let a: &[usize] = if matches!(op, "mod" | "valuewhen") { &[0, 1] } else { &[0] };
+            match make_operator(op, a, p, OPERATORS_VERSION, 1) {
+                Ok(node) => assert!(is_own(&node), "`{op}` built {node:?}"),
+                Err(e) => panic!("`{op}`: {}", e.message),
+            }
+        }
+        // a name in neither constructor is refused loudly, not parsed as `rwsum` or `valuewhen`
+        for e in [make_rolling("rnew", &[0], &[1.0, 1.0], ROLLING_VERSION, 7).err(),
+                  make_operator("onew", &[0, 1], &[0.0], OPERATORS_VERSION, 7).err()] {
+            let e = e.expect("an unknown name is refused");
+            assert!(e.line == 7 && e.message.contains("has no constructor"), "{}", e.message);
+        }
+    }
 
     #[test]
     fn fixed_point_ir_checks_arity_and_parameters() {
