@@ -6,6 +6,7 @@ How Weir is built and changed: the contributors' guide, and the design documents
 :maxdepth: 1
 
 contributing
+/audit-0.8
 ```
 
 ```{toctree}
