@@ -16,7 +16,7 @@ What changed in each release of Weir (`weir-signals` on PyPI and crates.io), wri
 
 ### Changed
 
-- On a panic inside the Rust engine, which should never happen, a live `update()` now raises `RuntimeError` instead of returning NaN (`RustStream.update`, matching `update_all`, which several outputs already used).
+- One difference: if the engine ever panicked inside a single stream's `update()`, it now raises an error instead of returning NaN (`update_all()` and panels already raised).
 
 ## 0.8.0 (December 2026)
 

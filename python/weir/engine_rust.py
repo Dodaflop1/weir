@@ -992,22 +992,6 @@ class RustPanelStream:
             self.events.error = self._detail
             self._global = [spec.decl.scope == "global" for spec in ir.events]
 
-    def _bind(self) -> None:
-        """The tick calls' arguments for the current handle; called again whenever ``_h`` is replaced."""
-        h, n = ctypes.c_void_p(self._h), ctypes.c_size_t(self._n)
-        self._update_args = (h, self._buf, n, ctypes.byref(self._one))
-        self._update_into_args = (h, self._buf, n, self._out, ctypes.c_size_t(self._n_out))
-
-    def _fill(self, values) -> None:
-        """The input buffer from one tick's values: by slice, or one by one (as before) for anything a slice
-        assignment refuses, such as a different length or a generator, so its errors are unchanged."""
-        try:
-            self._buf[:self._n] = values
-        except (TypeError, ValueError):
-            buf = self._buf
-            for i, v in enumerate(values):
-                buf[i] = v
-
     # --- event inputs (design 0023) ---------------------------------------------------
     def _detail(self):
         detail = _TickError()
