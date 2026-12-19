@@ -2461,11 +2461,14 @@ mod tests {
     use crate::kernels::{BinOp, Stateful, Timed, UnOp};
     use crate::rolling::Co;
 
+    /// An op's name, valid params for it, and whether a node is the one its constructor builds.
+    type Case = (&'static str, &'static [f64], fn(&Op) -> bool);
+
     /// Every name in `ROLLING_OPS` and `OPERATORS_OPS` reaches its own constructor arm (audit 0.8, finding 5): a
     /// name added to a list without one is an error, never another op. Each case is a valid node of that op.
     #[test]
     fn every_listed_op_reaches_its_own_constructor() {
-        let rolling: [(&str, &[f64], fn(&Op) -> bool); 6] = [
+        let rolling: [Case; 6] = [
             ("rord", &[1.0, 5.0, 0.3, 0.0, 0.0, 1.0, 0.0], |o| matches!(o, Op::St(Stateful::RollOrder(_), _))),
             ("trord", &[2.0, 5e6, 0.0, 0.0, 0.0, 1.0, 0.0], |o| matches!(o, Op::Tw(Timed::Order(_), ..))),
             ("rco", &[6.0, 2.0, 1.0], |o| matches!(o, Op::Co(c, ..) if matches!(**c, Co::Roll(_)))),
@@ -2482,7 +2485,7 @@ mod tests {
                 Err(e) => panic!("`{op}`: {}", e.message),
             }
         }
-        let operators: [(&str, &[f64], fn(&Op) -> bool); 8] = [
+        let operators: [Case; 8] = [
             ("mod", &[], |o| matches!(o, Op::Bin(BinOp::Mod, ..))),
             ("floor", &[], |o| matches!(o, Op::Un(UnOp::Floor, _))),
             ("ceil", &[], |o| matches!(o, Op::Un(UnOp::Ceil, _))),
