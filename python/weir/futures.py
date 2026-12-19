@@ -1466,7 +1466,8 @@ class LiveChain:
 
     def _parse(self, t, bars) -> dict:
         """The row's contract bars, checked before anything changes: each contract in the table, no bar at or
-        after its last trade, prices on the spec's grid, each contract's bars at least `bar` apart."""
+        after its last trade, prices on the spec's grid, each contract's bars at least `bar` apart and, on a daily
+        chain, its first bar inside a session."""
         if not isinstance(bars, dict):
             raise TypeError("`bars=` takes {contract: {open, high, low, close, volume}} for the row")
         from .ticks import tick_counts
@@ -1489,8 +1490,11 @@ class LiveChain:
                 except ValueError:
                     raise ValueError(f"the {c} of {name!r} at {_iso(t)} is {v!r}, off {spec.root}'s tick grid "
                                      f"({float(spec.tick)})") from None
-            if k in self._last_bar and not self._rust:  # the Rust engine checks each contract's spacing itself
-                self.stage.check_spacing(self._last_bar[k], t, f"bars of {name}")
+            if k in self._last_bar:
+                if not self._rust:  # the Rust engine checks each contract's spacing itself
+                    self.stage.check_spacing(self._last_bar[k], t, f"bars of {name}")
+            elif self.stage.daily:  # a contract's first bar, as a backtest checks it and with its message, on both
+                self.stage.check_daily(t, f"chain bars of {name}")  # engines, whether or not it reaches the stage
             oi = b.get("open_interest")
             out[k] = (vals, None if oi is None else float(oi))
         # after the last row accepted, whether or not it reached the program (the stage's `last_t` is only those)

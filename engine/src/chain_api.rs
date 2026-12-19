@@ -499,8 +499,8 @@ impl Stream {
     /// whether the program ran: a row where neither the held nor the next contract has a bar doesn't reach it.
     ///
     /// The row is checked first (at most the reserved number of bars, each contract in the table and once, no bar
-    /// at or after its last trade, prices on the tick grid, each contract's bars at least `bar` apart, after the
-    /// last row): a [`TickError`] leaves the stream exactly as it was. Allocates nothing.
+    /// at or after its last trade, prices on the tick grid, each contract's bars at least `bar` apart and, on a
+    /// daily chain, its first bar inside a session, after the last row): a [`TickError`] leaves the stream exactly as it was. Allocates nothing.
     pub fn update_chain(&mut self, t: f64, bars: &[ContractBar], out: &mut [f64]) -> Result<bool, TickError> {
         let k_out = self.program.inner.ir.outputs.len();
         if out.len() != k_out {
@@ -530,6 +530,10 @@ impl Stream {
             }
             if !live.last_bar[k].is_nan() {
                 spec.check_spacing(live.last_bar[k], t).map_err(|e| refuse(None, t, e))?;
+            } else if spec.daily {
+                // a contract's first daily bar inside a session, as a backtest checks it, whether or not it
+                // reaches the stage
+                spec.check_daily(t).map_err(|e| refuse(None, t, e))?;
             }
         }
         // after the last row accepted, whether or not it reached the program (the stage's `last_t` is only those)

@@ -275,6 +275,88 @@ class LiveAndSnapshots(unittest.TestCase):
             self.assertEqual(step.values["roll_old_price"], 21000.0)
             self.assertEqual(step.contract, "NQH27")
 
+    def good_friday(self, monday_z27):
+        """A daily chain from 22 March to 2 April 2027, M27 held and U27 next, and an NQZ27 bar on Good Friday (26
+        March, which CME's calendar has no session for) in a row of its own; with ``monday_z27``, a valid NQZ27 bar
+        on Monday 29 March too. Returns the program, the table, the rows and Good Friday's row."""
+        from test_futures import grid
+        fut = nq(bar="1D")
+
+        @strategy(futures=fut, size=contracts(1), capital=100_000, bar="1D")
+        def hold(open: P, high: P, low: P, close: P) -> Orders:
+            return Orders(entry=1.0)
+        tb = table("2027-06", "2027-12")
+        times = [int(t) for t in grid("2027-03-22 00:00", "2027-04-02 00:00", wf._bar_us("1D"))]
+        friday, monday = us("2027-03-25 17:00"), us("2027-03-28 17:00")
+        self.assertNotIn(friday, times)
+        self.assertIn(monday, times)
+
+        def bar(p):
+            return {"open": p, "high": p + 1.0, "low": p - 1.0, "close": p, "volume": 100.0}
+        rows = []
+        for i, t in enumerate(sorted(times + [friday])):
+            b = {} if t == friday else {"NQM27": bar(20_000.0 + i), "NQU27": bar(20_100.0 + i)}
+            if t == friday or (monday_z27 and t == monday):
+                b["NQZ27"] = bar(20_200.0 + i)
+            rows.append((float(t), b))
+        return hold, tb, rows, float(friday)
+
+    def test_a_first_bar_between_sessions_is_refused_live_as_in_a_backtest(self):
+        """Audit 0.8.0: a backtest refuses a contract's first daily bar between two sessions; live refuses it too,
+        at its row and with the backtest's message, even when neither the held nor the next contract has a bar in
+        the row. The refused row changes nothing, so the recorded chain replays as a backtest."""
+        for monday_z27 in (False, True):
+            hold, tb, rows, friday = self.good_friday(monday_z27)
+            whole = pd.DataFrame([{"t": pd.Timestamp(int(t), unit="us", tz="UTC"), "contract": c, **v}
+                                  for t, b in rows for c, v in b.items()])
+            with self.assertRaises(ValueError) as batch:
+                quiet(hold.backtest, wf.Chain(whole, tb), engine="python")
+            self.assertRegex(str(batch.exception), r"^chain bars of NQZ27: the daily bar at 2027-03-25 "
+                                                   r"22:00:00\+00:00 .* starts between two sessions")
+            results = {}
+            for eng in self.ENGINES:
+                with self.subTest(monday_z27=monday_z27, engine=eng):
+                    lv = hold.live(contracts=tb, engine=eng)
+                    steps = []
+                    for t, b in rows:
+                        if t == friday:
+                            with self.assertRaises(ValueError) as live:
+                                quiet(lv.update, t, bars=b)
+                            self.assertEqual(str(live.exception), str(batch.exception))
+                            continue
+                        steps.append(quiet(lv.update, t, bars=b))   # Monday's row too, the held contract included
+                    self.assertEqual(len(steps), len(rows) - 1)
+                    self.assertNotIn(friday, lv.chain.t.tolist())   # the refused row left nothing behind
+                    res = quiet(hold.backtest, lv.chain, engine=eng)
+                    rep = quiet(hold.backtest, lv.log, engine=eng)
+                    cols = list(res.bars.columns)
+                    vals = pd.DataFrame([x.values for x in steps if x is not None])
+                    self.assertTrue(same(vals[cols].to_numpy(), res.bars[cols].to_numpy()))
+                    self.assertTrue(same(rep.bars[cols].to_numpy(), res.bars[cols].to_numpy()))
+                    results[eng] = res.bars[cols].to_numpy()
+            if len(results) == 2:
+                self.assertTrue(same(results["python"], results["rust"]))
+
+    def test_the_rust_stream_refuses_a_first_bar_between_sessions_itself(self):
+        """The Rust stream's own check (for C ABI callers, who don't go through `LiveChain`): the Good Friday row
+        straight to `Stream::update_chain` is refused, and the stream is unchanged."""
+        if not RUST:
+            self.skipTest("the Rust engine isn't built")
+        hold, tb, rows, friday = self.good_friday(monday_z27=True)
+        lv = hold.live(contracts=tb, engine="rust")
+        stream = lv._inner._stream
+        index = {c: i for i, c in enumerate(tb["contract"])}
+        def order(b):
+            return sorted((index[c], tuple(v[f] for f in wf.RAW)) for c, v in b.items())
+        for t, b in rows:
+            if t == friday:
+                before = repr(stream.chain_state())   # repr: the row holds NaN
+                with self.assertRaisesRegex(Exception, "starts between two sessions of the chain's calendar"):
+                    stream.update_chain(t, order(b))
+                self.assertEqual(repr(stream.chain_state()), before)
+                continue
+            stream.update_chain(t, order(b))
+
     def test_another_table_is_another_program(self):
         s = long_from_entry()
         lv = s.live(contracts=table())
