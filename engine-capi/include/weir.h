@@ -101,7 +101,8 @@ extern "C" {
                                             last row, 8 too many bars, 9 a contract twice, 10 known after its fill,
                                             11 no contract to hold, 12 no backstop cutoff, 13 no roll date, 14 no
                                             session, 15 a gap in the chain, 16 open interest full, 17 no chain,
-                                            18 more taken back than pushed), expected = the contract (or the most
+                                            18 more taken back than pushed, SIZE_MAX a refusal added after this
+                                            header), expected = the contract (or the most
                                             bars, the capacity, the values pushed), last = the
                                             last trade, the price, the previous row or the instant concerned */
 #define WEIR_TICK_CHAIN_INPUT 27         /* an input a futures chain doesn't give: input */
