@@ -905,7 +905,7 @@ class RustStream:
         if self._lib.weir_stream_update_into(self._h, buf, self._n, self._out, self._n_out) != 0:
             raise self._error("updating")
         self._taken()
-        return list(self._out)
+        return self._out[:]  # a list, as list() gives, for a third of the cost
 
     def feed(self, columns, events=None) -> np.ndarray:
         """Ticks through the row schedule; returns (n_outputs, T). ``events`` (design 0023): per event input,

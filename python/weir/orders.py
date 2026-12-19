@@ -1126,16 +1126,31 @@ class Strategy(Signal):
         they were before them."""
         return self._base_columns + list(self.output_names[self._broker_outputs:])
 
+    def _broker_layout(self) -> tuple:
+        """``(ir, broker names, base columns, padded)``, derived once per IR: a live bar reads them three times
+        (audit 0.8, S4). Keyed on the IR object, which a strategy compiled twice (``__init__``) replaces."""
+        ir = self.ir
+        layout = self.__dict__.get("_layout")
+        if layout is None or layout[0] is not ir:
+            names = engine_py.broker_output_names(next(n for n in ir.nodes if n.op == "broker").params)
+            base = list(BROKER_OUTPUTS) + [n for n in names if n in OWN_COLUMNS]
+            layout = self._layout = (ir, names, base, list(names) != base)
+        return layout
+
+    def __getstate__(self):
+        state = super().__getstate__()
+        state.pop("_layout", None)  # derived; a pickle is what it was before
+        return state
+
     @property
     def _base_columns(self) -> list:
         """``bar_columns``' broker part: every broker's columns, then design 0039's and design 0036 phase 2's
-        this one has."""
-        return list(BROKER_OUTPUTS) + [n for n in self._broker_names if n in OWN_COLUMNS]
+        this one has. (Shared: don't change it in place.)"""
+        return self._broker_layout()[2]
 
     @property
     def _broker_names(self) -> tuple:
-        node = next(n for n in self.ir.nodes if n.op == "broker")
-        return engine_py.broker_output_names(node.params)
+        return self._broker_layout()[1]
 
     @property
     def _broker_outputs(self) -> int:
@@ -1157,10 +1172,10 @@ class Strategy(Signal):
 
     def _pad_values(self, v: dict) -> dict:
         """One bar's outputs by name -> ``bar_columns`` order."""
-        names, base = self._broker_names, self._base_columns
-        k = len(names)
-        if list(names) == base:
+        _, names, base, padded = self._broker_layout()
+        if not padded:
             return v
+        k = len(names)
         items = list(v.items())
         return {**{n: v[n] if n in v else COLUMN_EMPTY[n] for n in base}, **dict(items[k:])}
 

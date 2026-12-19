@@ -10,6 +10,9 @@ values are the same on every platform.
 from __future__ import annotations
 
 import datetime as dt
+import importlib
+import os
+import sys
 import math
 import struct
 import unittest
@@ -19,7 +22,10 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 
-from weir import Price, Ratio, Time, Volume, clock, engine_rust, rolling_mean, rolling_std, signal, ticks, zscore
+from weir import Orders, Price, Ratio, Time, Volume, clock, engine_rust, rolling_mean, rolling_std, signal, strategy, ticks, zscore
+from weir import engine_py
+from weir.compiler import LiveSignal
+from weir.orders import BROKER_OUTPUTS, COLUMN_EMPTY, OWN_COLUMNS, Strategy
 
 ENGINES = ["python", "rust"] if engine_rust.available() else ["python"]
 TICKS = [Fraction(1, 100), Fraction(1, 4), Fraction(5), Fraction(1, 3), Fraction(3, 8), Fraction(1, 2**20),
@@ -210,6 +216,96 @@ class TimeInput(unittest.TestCase):
                     live.update(9, 1.0)
                 self.assertIn("went backwards", str(e.exception))
                 self.assertEqual(live.update(10.0, 2.0), 2.0)
+
+
+def old_layout(s):
+    """The broker's names and the base columns, derived from the IR as every live bar did before S4."""
+    node = next(n for n in s.ir.nodes if n.op == "broker")
+    names = engine_py.broker_output_names(node.params)
+    return names, list(BROKER_OUTPUTS) + [n for n in names if n in OWN_COLUMNS]
+
+
+def old_pad_values(s, v):
+    names, base = old_layout(s)
+    k = len(names)
+    if list(names) == base:
+        return v
+    items = list(v.items())
+    return {**{n: v[n] if n in v else COLUMN_EMPTY[n] for n in base}, **dict(items[k:])}
+
+
+GOLDEN = ["account_rules", "calendar_fields", "capacity", "cost_series", "entry_orders", "margin", "percent_costs",
+          "splits", "trade_management"]
+
+
+def golden_strategies():
+    """``(label, module, strategy)`` for every golden program's strategies: brokers with every column set."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    out = []
+    for g in GOLDEN:
+        m = importlib.import_module(f"{g}_golden_program")
+        for fn in ("strategy", "panel_strategy", "eod_strategy", "worst_strategy", "cases_strategy"):
+            if hasattr(m, fn):
+                out.append((f"{g}.{fn}", m, getattr(m, fn)()))
+    return out
+
+
+@strategy
+def trend(open: Price, high: Price, low: Price, close: Price) -> Orders:
+    m = rolling_mean(close, 5)
+    return Orders(entry=close > m, exit=close < m)
+
+
+class StrategyColumns(unittest.TestCase):
+    """S4: a strategy's broker names are derived once per IR, with the same values and order as before."""
+
+    def test_layout_matches_the_ir_on_every_broker(self):
+        for label, _, s in golden_strategies():
+            with self.subTest(strategy=label):
+                names, base = old_layout(s)
+                self.assertEqual(s._broker_names, names)
+                self.assertEqual(s._base_columns, base)
+                self.assertEqual(s._broker_outputs, len(names))
+                self.assertEqual(s.bar_columns, base + list(s.output_names[len(names):]))
+                v = {n: float(i) for i, n in enumerate(s.output_names)}
+                self.assertEqual(list(s._pad_values(dict(v)).items()), list(old_pad_values(s, dict(v)).items()))
+
+    def test_a_new_ir_is_never_read_from_the_cache(self):
+        _, _, a = golden_strategies()[0]
+        b = trend
+        a._broker_layout()
+        state = a.__dict__.copy()
+        try:
+            a.ir = b.ir  # as Strategy.__init__ does when it compiles a second time
+            self.assertEqual(a._broker_names, old_layout(b)[0])
+            self.assertEqual(a._base_columns, old_layout(b)[1])
+        finally:
+            a.__dict__.clear()
+            a.__dict__.update(state)
+
+    def test_pickle_leaves_the_cache_out(self):
+        trend._broker_layout()
+        self.assertIn("_layout", trend.__dict__)
+        state = trend.__getstate__()
+        self.assertNotIn("_layout", state)
+        self.assertEqual(set(state), set(trend.__dict__) - {"_layout", "_made_at"})
+
+    def test_live_steps_are_unchanged_on_both_engines(self):
+        k = np.arange(300)
+        close = 100.0 + (k * 7 % 23) - (k * 3 % 11) * 0.5
+        cols = dict(open=close - 0.25, high=close + 1.0, low=close - 1.0, close=close)
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                hist = trend.backtest(pd.DataFrame(cols), engine=engine).bars
+                fast, raw = trend.live(engine=engine), trend.live(engine=engine)
+                for i in range(len(close)):
+                    row = {n: float(c[i]) for n, c in cols.items()}
+                    step = fast.update(**row)
+                    ref = old_pad_values(trend, LiveSignal.update(raw, **row))
+                    self.assertEqual(list(step.values), list(ref))
+                    self.assertEqual([bits(x) for x in step.values.values()], [bits(x) for x in ref.values()])
+                    self.assertEqual(list(step.values), list(hist.columns))
+                    np.testing.assert_array_equal(np.array(list(step.values.values())), hist.iloc[i].to_numpy())
 
 
 if __name__ == "__main__":
