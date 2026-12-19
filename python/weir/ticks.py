@@ -65,6 +65,24 @@ def tick_counts(values: np.ndarray, tick: Fraction, name: str, *, start: int = 0
     return counts
 
 
+def tick_count(value, tick: Fraction, name: str, *, row: int = 0) -> float:
+    """One live price as a tick count: ``tick_counts`` on ``np.array([value])``, the same float bit for bit
+    (-0.0 included), without the column machinery. Anything the plain float steps don't settle (NaN, a value
+    off the grid or out of range, ``|value / tick|`` at or past 2^48, a value that isn't a number) goes through
+    ``tick_counts`` itself, so its errors and its rounding near the limit are the column's."""
+    if isinstance(value, (float, int, np.floating, np.integer)) and not isinstance(value, np.timedelta64):
+        x = float(value)
+        scaled = (x * tick.denominator) / tick.numerator  # as ``_scaled``: both are exact as floats (W0210)
+        if abs(scaled) < 2.0 ** 48:  # False for NaN and inf
+            count = float(round(scaled))  # round half to even, like np.rint
+            if count == 0.0:
+                count = math.copysign(0.0, scaled)  # np.rint keeps the sign: rint(-0.0) and rint(-0.3) are -0.0
+            # np.spacing is math.ulp for a finite count >= 0; clipped as in ``tick_counts``
+            if abs(scaled - count) <= min(max(4 * math.ulp(abs(count)), 1e-6), 0.125):
+                return count
+    return float(tick_counts(np.array([value], dtype=np.float64), tick, name, start=row)[0])
+
+
 def ticks_to_price(count, p: int, q: int) -> float:
     if math.isnan(count):
         return math.nan

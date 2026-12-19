@@ -2379,8 +2379,7 @@ class LiveSignal(EventsMixin):
                 values[i] = clock.scalar_us(values[i], self._names[i])
             logged = list(values)
             for i, tick in self._ticks:
-                arr = np.array([values[i]], dtype=np.float64)
-                values[i] = float(ticks.tick_counts(arr, tick, self._names[i], start=self._row)[0])
+                values[i] = ticks.tick_count(values[i], tick, self._names[i], row=self._row)
         else:
             logged = values
         if self.signal.ir.derived:
