@@ -454,5 +454,39 @@ class Binding(unittest.TestCase):
                 np.testing.assert_array_equal(a[ok].view(np.uint64), hist[ok].view(np.uint64))
 
 
+class FuturesChainGrid(unittest.TestCase):
+    """S1 at ``futures.py``'s live chain: a contract bar's prices are on the spec's grid exactly when
+    ``tick_counts`` on a one-element array says so, and an off-grid price is refused with the same message."""
+
+    def test_the_chain_accepts_and_refuses_as_the_column_does(self):
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from test_futures import table, us
+        from test_futures_roll import long_from_entry
+
+        from weir import futures as wf
+
+        spec = wf.NQ
+        t = us("2026-12-10 04:30")
+        cases = price_cases(spec.tick)[::7] + [-0.0, 0.0, math.nan, 21000.25, 21000.1]
+        cases = [v for v in cases if isinstance(v, (float, np.floating))]
+        for engine in ENGINES:
+            lv = long_from_entry().live(contracts=table(), engine=engine)
+            for v in cases:
+                with self.subTest(engine=engine, value=repr(v)):
+                    old = outcome(old_tick_count, v, spec.tick, "close")
+                    bar = {"open": 1.0, "high": 1.0, "low": 1.0, "close": v, "volume": 1.0}
+                    try:
+                        lv._parse(t, {"NQZ26": bar})
+                        got = "ok"
+                    except ValueError as e:
+                        got = str(e)
+                    if old[0] == "ok":
+                        self.assertEqual(got, "ok")
+                    else:
+                        self.assertEqual(got, f"the close of 'NQZ26' at {wf._iso(t)} is {float(v)!r}, off NQ's "
+                                              f"tick grid ({float(spec.tick)})")
+            self.assertEqual(lv.stage.row, -1)  # nothing was fed
+
+
 if __name__ == "__main__":
     unittest.main()

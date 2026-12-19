@@ -12,7 +12,11 @@ What changed in each release of Weir (`weir-signals` on PyPI and crates.io), wri
   - a strategy works out its broker's columns once instead of on every bar: about 9 µs a bar instead of 15 with plain prices;
   - each tick calls the engine once, with arguments built in advance, even when the output is NaN: the engine call from Python takes 0.7–1.0 µs instead of 1.0–1.5.
 
-  Times are from one 2.1 GHz host. Nothing changes in the API, the C ABI or saved programs. One difference: if the engine ever panicked, `update()` now raises an error instead of returning NaN.
+  Times are from one 2.1 GHz host. Nothing changes in the API, the C ABI or saved programs.
+
+### Changed
+
+- On a panic inside the Rust engine, which should never happen, a live `update()` now raises `RuntimeError` instead of returning NaN (`RustStream.update`, matching `update_all`, which several outputs already used).
 
 ## 0.8.0 (December 2026)
 
