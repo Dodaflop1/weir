@@ -793,7 +793,7 @@ class LivePanel(EventsMixin):
                 except ValueError:
                     for inst, v in zip(present, cols[c]):  # name the instrument
                         try:
-                            ticks.tick_counts(np.array([v]), ty.tick, f"{name}` of `{inst}")
+                            ticks.tick_count(v, ty.tick, f"{name}` of `{inst}")
                         except ValueError as e:
                             raise ValueError(str(e).replace(" at row 0", "")) from None
                     raise

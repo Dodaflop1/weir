@@ -2,6 +2,18 @@
 
 What changed in each release of Weir (`weir-signals` on PyPI and crates.io), written for people who use it. Design numbers point to the documents in [`docs/design/`](docs/design/).
 
+## Unreleased
+
+### Performance
+
+- **Faster live updates** (the 0.8.0 audit, `docs/audit-0.8.md`, S1, S2, S4 and S5). Results are unchanged bit for bit; only the Python around the engine is faster:
+  - a price on a tick grid (`Price(tick=...)`) is checked with plain float steps instead of the column code: a signal with one such input takes about 2 µs a tick instead of 21, and a strategy with ticked OHLC about 13 µs a bar instead of 102;
+  - a `Time` input given as microseconds is checked the same way: about 1.7 µs a tick instead of 7.6;
+  - a strategy works out its broker's columns once instead of on every bar: about 9 µs a bar instead of 15 with plain prices;
+  - each tick calls the engine once, with arguments built in advance, even when the output is NaN: the engine call from Python takes 0.7–1.0 µs instead of 1.0–1.5.
+
+  Times are from one 2.1 GHz host. Nothing changes in the API, the C ABI or saved programs. One difference: if the engine ever panicked, `update()` now raises an error instead of returning NaN.
+
 ## 0.8.0 (December 2026)
 
 Everything merged since 0.7.0, up to 18 December 2026.
