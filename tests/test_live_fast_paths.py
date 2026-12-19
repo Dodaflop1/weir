@@ -14,11 +14,12 @@ import math
 import struct
 import unittest
 from fractions import Fraction
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
 
-from weir import Price, Ratio, Volume, clock, engine_rust, signal, ticks, zscore
+from weir import Price, Ratio, Time, Volume, clock, engine_rust, rolling_mean, rolling_std, signal, ticks, zscore
 
 ENGINES = ["python", "rust"] if engine_rust.available() else ["python"]
 TICKS = [Fraction(1, 100), Fraction(1, 4), Fraction(5), Fraction(1, 3), Fraction(3, 8), Fraction(1, 2**20),
@@ -139,6 +140,76 @@ class TickCount(unittest.TestCase):
                 for c, v, r in zip(close, vol, rows):
                     self.assertEqual({n: bits(x) for n, x in live2.update(np.float64(c), int(v)).items()},
                                      {n: bits(x) for n, x in r.items()})
+
+
+def time_cases() -> list:
+    """Timestamps as integer microseconds of several types, at the edges of ``to_us``'s check, and as datetimes."""
+    m = 2**53
+    out = [0, -0.0, 0.0, 1_700_000_000_000_000, 1.7e15, -1, 1, m, -m, float(m), -float(m), m + 1, -(m + 1),
+           float(m) + 2, 2**63, 2**80, 0.5, -0.5, 1e15 + 0.5, float(np.nextafter(2.0**52, 0)), 2.0**52 + 1,
+           math.nan, math.inf, -math.inf, True, False, np.int64(1_700_000_000_000_000), np.int32(-5),
+           np.uint64(2**63), np.float64(1.7e15), np.float32(16_777_216.0), np.float32(0.5), np.float16(2.0),
+           np.longdouble(3.0), np.timedelta64(5, "us"), "17", None, [1.0]]
+    rng = np.random.default_rng(3)
+    out += [int(k) for k in rng.integers(-2**53, 2**53, 300)] + [float(k) for k in rng.integers(0, 2**62, 50)]
+    utc, ny = dt.timezone.utc, ZoneInfo("America/New_York")
+    out += [dt.datetime(2024, 3, 10, 6, 59, 59, 999_999), dt.datetime(2024, 3, 10, 7, 0, tzinfo=utc),
+            dt.datetime(2024, 3, 10, 3, 0, tzinfo=ny), dt.datetime(2024, 11, 3, 1, 30, tzinfo=ny, fold=1),
+            dt.datetime(1969, 12, 31, 23, 59, 59, 999_999), pd.Timestamp("2024-01-01 00:00:00.000001"),
+            pd.Timestamp("2024-01-01", tz="Asia/Tokyo"), pd.Timestamp("2024-01-01 00:00:00.0000005"),
+            np.datetime64("2024-01-01T00:00:00.123456789"), np.datetime64("NaT", "ns"), pd.NaT]
+    return out
+
+
+class TimeInput(unittest.TestCase):
+    """S2: ``clock.scalar_us`` takes integer microseconds without the column check."""
+
+    def test_same_float_or_error_as_the_column(self):
+        for v in time_cases():
+            with self.subTest(value=repr(v)):
+                self.assertEqual(outcome(clock.scalar_us, v, "t"), outcome(old_scalar_us, v, "t"))
+
+    def test_negative_zero(self):
+        self.assertEqual(bits(clock.scalar_us(-0.0)), bits(old_scalar_us(-0.0)))
+
+    def test_live_equals_backtest_on_both_engines(self):
+        @signal
+        def gap(t: Time, close: Price) -> Ratio:
+            return (close - rolling_mean(close, "5min")) / rolling_std(close, "7min")
+
+        us = 1_700_000_000_000_000 + np.arange(40) * 60_000_000
+        close = np.arange(40, dtype=np.float64) % 7
+        naive = [dt.datetime(2023, 11, 14, 22, 13, 20) + dt.timedelta(minutes=i) for i in range(40)]
+        aware = [(d.replace(tzinfo=dt.timezone.utc)).astimezone(ZoneInfo("Europe/London")) for d in naive]
+        feeds = {"int": us.tolist(), "float": us.astype(np.float64).tolist(), "np.int64": list(us),
+                 "np.float64": list(us.astype(np.float64)), "naive": naive, "aware": aware}
+        for engine in ENGINES:
+            hist = np.asarray(gap.backtest(t=us, close=close, engine=engine), dtype=np.float64)
+            for kind, ts in feeds.items():
+                with self.subTest(engine=engine, kind=kind):
+                    live = gap.live(engine=engine)
+                    a = np.array([live.update(t, c) for t, c in zip(ts, close.tolist())])
+                    np.testing.assert_array_equal(np.isnan(a), np.isnan(hist))
+                    ok = ~np.isnan(hist)
+                    np.testing.assert_array_equal(a[ok].view(np.uint64), hist[ok].view(np.uint64))
+
+    def test_errors_are_unchanged(self):
+        @signal
+        def s(t: Time, close: Price) -> Price:
+            return close
+
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                live = s.live(engine=engine)
+                live.update(10, 1.0)
+                for bad in (math.nan, 1.5, math.inf, 2.0**54):
+                    with self.assertRaises(ValueError) as e:
+                        live.update(bad, 1.0)
+                    self.assertEqual(str(e.exception), outcome(old_scalar_us, bad, "t")[1])
+                with self.assertRaises(ValueError) as e:
+                    live.update(9, 1.0)
+                self.assertIn("went backwards", str(e.exception))
+                self.assertEqual(live.update(10.0, 2.0), 2.0)
 
 
 if __name__ == "__main__":

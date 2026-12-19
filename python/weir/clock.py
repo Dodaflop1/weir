@@ -10,6 +10,7 @@ here, by one function for both schedules, and fed in as extra input columns.
 from __future__ import annotations
 
 import datetime as _dt
+import math
 
 import numpy as np
 
@@ -58,6 +59,11 @@ def to_us(values, name="t") -> np.ndarray:
 
 def scalar_us(v, name="t") -> float:
     """One timestamp (datetime, pd.Timestamp, np.datetime64 or integer us) as float us."""
+    if isinstance(v, (float, int, np.floating, np.integer)) and not isinstance(v, np.timedelta64):
+        # ``to_us``'s check on one value: finite, whole and within ±MAX_US; anything else takes it for its error
+        x = float(v)
+        if math.isfinite(x) and x == math.floor(x) and abs(x) <= MAX_US:
+            return x
     import pandas as pd
 
     if isinstance(v, (_dt.datetime, np.datetime64, pd.Timestamp)):
