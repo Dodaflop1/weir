@@ -1,0 +1,125 @@
+Data: 17,520 hourly prices from a random walk (seed 7), 2024-01-01 01:00 to 2025-12-31 00:00 local time.
+
+1. The backtest
+---------------
+Sharpe ratio 1.79, total return +94% over two years, no trading costs.
+On a random walk the honest Sharpe ratio is about 0. This one is too good to be true.
+
+2. The check
+------------
+Same history, run twice: 17,520 decisions, all identical, bit for bit.
+Changed only the prices after a cutoff, at 240 cutoffs (every hour of 10 random days).
+Cutoffs where a decision BEFORE the cutoff changed: 36 of 240.
+Comparing the three inputs as well: one changed before the cutoff at 50 of 240.
+  At 14 cutoffs an input changed but no decision did. At 14 of them the
+  position was at its maximum size all evening, so the changed input could not move it.
+
+3. Trace
+--------
+First flagged cutoff: 2024-05-27 20:00. Prices after it were replaced.
+  First decision that changed: 2024-05-27 20:00, 0 hours before the cutoff.
+  1 decision at or before the cutoff changed.
+  Inputs that changed before the cutoff: daily_trend.
+  At 2024-05-27 20:00, daily_trend used the daily row dated 2024-05-27.
+  That row's close is the price recorded at 2024-05-28 00:00 local, after the cutoff.
+Across all 36 flagged cutoffs:
+  the cutoff's local hour was always one of [19, 20, 21, 22, 23];
+  the first changed decision was 0 to 4 hours before the cutoff;
+  the only input that ever changed early: ['daily_trend'].
+For every hour of the flawed run, compare the hour with the moment the daily close
+it used was recorded:
+  3,650 of 17,520 hours used a close recorded later, up to 5 hours later;
+  all of them at local hours [19, 20, 21, 22, 23].
+19:00 local is midnight UTC. The daily dates are local days, but this line reads
+them as UTC days, so each close is treated as known 5 hours too early:
+  pipeline.py:82  return (dates + pd.Timedelta(days=1)).dt.tz_localize("UTC")
+Weir compiled the rule without complaint: the future was already inside the
+daily_trend column before the rule ever saw it.
+
+4. The fix, on the same history
+-------------------------------
+Fix: read the dates in local time.  pipeline.py:87  return (dates + pd.Timedelta(days=1)).dt.tz_localize(tz)
+Sharpe ratio -0.22, total return -11% (was 1.79 and +94%).
+Hours that used a daily close recorded later: 0.
+Same 240 cutoffs: a decision before the cutoff changed at 0 of them; an input at 0.
+
+5. Re-check on fresh data
+-------------------------
+50 new price histories x 4 random cutoffs = 200 checks per version.
+Flawed version: an earlier decision changed in 32 of 200 checks.
+  43 of the 200 random cutoffs fell between 19:00 and 23:59 local;
+  caught 32 of those, and 0 of the rest.
+  Histories where at least one of their 4 checks caught it: 27 of 50.
+  Comparing inputs as well: caught in 43 of 200 checks (43 of the 43 late-evening cutoffs).
+Fixed version: an earlier decision changed in 0 of 200 checks;
+  an input changed in 0 of 200.
+Sharpe ratio across the 50 new histories:
+  flawed  median  2.20   lowest  0.34   highest  3.04
+  fixed   median  0.17   lowest -1.71   highest  1.52
+
+6. Four more ways to leak
+-------------------------
+The same 240 cutoffs, the same history, five versions of the pipeline.
+'decision' and 'input': cutoffs where an earlier decision, or an earlier input, changed.
+'reach': how far before the cutoff the first change was.
+
+  version                       decision    input   reach          Sharpe   in the Weir rule
+  1. clock mismatch (above)      36/240   50/240    4 hours          1.79   can't be written there
+  2. whole-history average      240/240  240/240    to the start    -0.22   refused: W0102
+  3. centred smoothing          235/240  240/240    11 hours         5.41   refused: W0104
+  4. leaky column, delivered      0/240    0/240    -                1.79   can't be written there
+  5. no bug (the fix)             0/240    0/240    -               -0.22   compiles
+
+The whole-history average leaks without flattering the backtest: same Sharpe as the fix.
+The leaky column delivered ready-made passes every check: its future was baked in before
+the data arrived, so changing the future changes nothing the check can see.
+
+7. What the compiler catches
+----------------------------
+Every version above compiled: the leaks were in finished columns or in the data.
+Written inside the rule, a read of the future is refused. Weir's real messages:
+
+  error[W0101]: lookahead bias: this reads data from the future
+     --> pipeline.py:197:20
+      |
+  197 |             return lag(momentum, -1)  # next hour's value
+      |                    ^^^^^^^^^^^^^^^^^ value from 1 tick in the future
+      |
+      = help: use a positive lag for past data, e.g. `lag(x, 1)`
+              to judge a signal against future returns, do it outside the signal: `weir.research.forward_returns(prices, k)`
+
+  weir: signal failed to compile (1 error)
+
+  error[W0102]: lookahead bias: `.mean()` summarises the whole history, including the future
+     --> pipeline.py:204:34
+      |
+  204 |             return daily_trend - daily_trend.mean()  # average over the whole history
+      |                                  ^^^^^^^^^^^^^^^^^^ full-sample statistic
+      |
+      = help: use a causal version: `rolling_mean(x, n)` or `expanding_mean(x)`
+
+  weir: signal failed to compile (1 error)
+
+  error[W0104]: lookahead bias: centred window uses future ticks
+     --> pipeline.py:211:20
+      |
+  211 |             return momentum.rolling(25, center=True).mean()  # half the window in the future
+      |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ center=True
+      |
+      = help: Weir windows always end at the current tick; drop `center=True`
+
+  weir: signal failed to compile (1 error)
+
+8. The same bug on a real clock, with daylight saving
+-----------------------------------------------------
+The same random moves, stamped in New York time: UTC-5 in winter, UTC-4 in summer.
+Sharpe ratio with the bug 1.56, fixed -0.09.
+Hours that used a daily close recorded later:
+  winter (UTC-5): 1,270 hours, at local hours [19, 20, 21, 22, 23], up to 5 hours ahead
+  summer (UTC-4): 1,904 hours, at local hours [20, 21, 22, 23], up to 4 hours ahead
+Replay check, every hour of 10 random winter days and 10 random summer days:
+  winter: an earlier input changed at 50 of 240 cutoffs, at local hours [19, 20, 21, 22, 23],
+          reaching up to 4 hours back; fixed version: 0 of 240.
+  summer: an earlier input changed at 40 of 240 cutoffs, at local hours [20, 21, 22, 23],
+          reaching up to 3 hours back; fixed version: 0 of 240.
+The check needed no change: the leak follows the clock, and so do the cutoffs that expose it.

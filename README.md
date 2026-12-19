@@ -83,6 +83,10 @@ The same strategies at the audited speed: 15-minute bars of the 20 most-traded B
 
 This is the strategy I tried to run live on Alpaca. I built the bull flag rule for rule from Ross Cameron's video (pole, 2 to 4 red pullback candles on lighter volume, no false breakout, at most a 50% retrace, entry on the first new high) and tested it on every US small cap gapping up 10% on 5× relative volume, on 1-minute and 5-minute bars from Yahoo Finance. The textbook pattern is rare: about 50 setups per timeframe in 19 and 50 trading days. On each timeframe one squeeze makes nearly all the profit, and every positive Sharpe's interval includes zero. The 1-minute version loses without its best trade, or when the high of day ignores the pre-market; the 5-minute version only just beats random entry times on the same stocks, and a cent a share in costs turns its typical trade into a loss. A live shadow test comes next. **[Read the case study →](case-studies/bull-flag/)**
 
+### Case study: can tomorrow's data change a decision already made today?
+
+I planted a lookahead bug in a strategy's data preparation: one line read a daily table's local dates as UTC, so each day's close was known five hours early. On a random walk, where nothing can be predicted, it showed a Sharpe ratio of 1.79. Weir's compiler couldn't see it, because the leak was in a column built in pandas before the rule saw it. A replay check found it: change only the data after a cutoff and see whether any earlier decision moves. Earlier decisions moved only for cutoffs between 19:00 and midnight, which pointed at the clock. After the fix, the Sharpe ratio is −0.22 and none of 200 checks on fresh data moved a past decision. Four more planted leaks show which checks catch what: the compiler refuses three of them when they're written in a rule, and one, a column delivered with the future already baked in, passes everything. The check, `replay_check.py`, works on any pipeline. **[Read the case study →](case-studies/lookahead-replay/)** or **[explore it interactively →](https://dodaflop1.github.io/weir/lookahead-replay/)**
+
 ---
 
 ## Why I built this
