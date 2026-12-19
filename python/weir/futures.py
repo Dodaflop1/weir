@@ -1470,7 +1470,7 @@ class LiveChain:
         chain, its first bar inside a session."""
         if not isinstance(bars, dict):
             raise TypeError("`bars=` takes {contract: {open, high, low, close, volume}} for the row")
-        from .ticks import tick_counts
+        from .ticks import tick_count
         spec = self.program.futures.spec
         out = {}
         for name, b in bars.items():
@@ -1486,7 +1486,7 @@ class LiveChain:
                 raise TypeError(f"the bar of {name!r} needs numbers for {list(RAW)}") from None
             for c, v in zip(PRICES, vals[:4]):
                 try:
-                    tick_counts(np.array([v]), spec.tick, c)
+                    tick_count(v, spec.tick, c)
                 except ValueError:
                     raise ValueError(f"the {c} of {name!r} at {_iso(t)} is {v!r}, off {spec.root}'s tick grid "
                                      f"({float(spec.tick)})") from None

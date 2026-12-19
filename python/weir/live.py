@@ -380,7 +380,7 @@ def _event_value(v, ty, label, field_name) -> float:
         return _category(v, label, field_name)
     x = _number(v, label, field_name)
     if ty.tick is not None and not math.isnan(x):
-        x = float(ticks.tick_counts(np.array([x]), ty.tick, name)[0])
+        x = ticks.tick_count(x, ty.tick, name)
     return x
 
 
@@ -793,7 +793,7 @@ class LivePanel(EventsMixin):
                 except ValueError:
                     for inst, v in zip(present, cols[c]):  # name the instrument
                         try:
-                            ticks.tick_counts(np.array([v]), ty.tick, f"{name}` of `{inst}")
+                            ticks.tick_count(v, ty.tick, f"{name}` of `{inst}")
                         except ValueError as e:
                             raise ValueError(str(e).replace(" at row 0", "")) from None
                     raise
