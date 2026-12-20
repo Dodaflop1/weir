@@ -14,7 +14,7 @@ I planted one realistic lookahead bug in a small trading strategy, then found it
 
 ![Two panels. Top: with the bug, the backtest climbs to +94% over two years; after the fix it ends at -11%. Bottom: changing only the prices after a cutoff changed earlier decisions at 36 of 240 cutoffs with the bug, all of them between 19:00 and 23:00 local time, and at none after the fix.](figure.png)
 
-The full output is in [results.txt](results.txt). Every number here comes from it, and a test fails if it drifts from what the code prints.
+The full output is in [results.txt](results.txt), and the numbers on this page are copied from it. A test fails if results.txt, the website's data or the example's output below drift from what the code prints; the numbers typed into this page are checked by hand.
 
 ## A few words used below
 
@@ -66,7 +66,7 @@ The check is [replay_check.py](replay_check.py), which works on any pipeline (se
 
 **Comparing decisions alone isn't enough.** At 14 of the 50 late-evening cutoffs, the leaky input changed but no decision did: in every one, the position was already at its maximum size all evening. Comparing the inputs as well caught all 50. On the fresh data, decisions caught 32 of the 43 late-evening cutoffs, and inputs caught all 43.
 
-**Shuffling the future isn't enough either.** My first version of the general check replaced the future by shuffling its rows. On a toy pipeline that compares each price with the average of the whole history, it caught 6 of 20 cutoffs, and those only through rounding: an average doesn't depend on the order of what it averages. The check now redraws the future rows at random, with replacement and never a row in its own place, which moves totals and averages too.
+**Shuffling the future isn't enough either.** My first version of the general check replaced the future by shuffling its rows. On a toy pipeline that compares each price with the average of the whole history, it caught 6 of 20 cutoffs on my machine, and those only through floating-point rounding, which can differ between machines: an average doesn't depend on the order of what it averages. The check now redraws the future rows at random, with replacement and never a row in its own place, which moves totals and averages too.
 
 ## The fix, and the re-check on fresh data
 
@@ -162,7 +162,7 @@ Columns that changed before a cutoff: price.
 - **The fresh re-check is evidence, not proof.** The fix passed 200 of 200 checks, but this bug shows at about one random cutoff in five, so a narrower leak could pass 200 checks too.
 - **Fixing the leak doesn't make the strategy good.** On a random walk it has no edge, and one fresh history still scored a Sharpe ratio of 1.52 by luck alone. A good-looking two-year backtest can be chance.
 - **The data is synthetic and simplified:** no opening hours, holidays, trading costs or real market behaviour.
-- **Tested on three computers, not on every one.** The printed output matched line for line on Linux, on GitHub's servers and on Windows, with the same package versions.
+- **Checked on three operating systems, not on every setup.** The printed output matched line for line on Linux, macOS and Windows, on Python 3.11 and 3.13 and with different numpy versions: Weir's tests compare it with results.txt on every change.
 
 ## Reproduce
 
@@ -171,7 +171,7 @@ pip install numpy pandas matplotlib
 python study.py          # prints the report (results.txt is one run), redraws figure.png and site/data.js
 ```
 
-Run it from this folder. It needs no download and no network, and takes about 20 seconds with the Rust engine (`python scripts/build_engine.py` from the repository root); without it Weir falls back to its Python engine, which gives the same bits more slowly. `python study.py --no-figure` skips the figure and works without matplotlib. The website is `site/index.html`, which reads `site/data.js` and opens straight from disk. The tests are `tests/test_lookahead_replay.py`.
+Run it from this folder. It needs no download and no network, and takes about 20 seconds with the Rust engine (`python scripts/build_engine.py` from the repository root); without it Weir falls back to its Python engine, which gives the same bits more slowly. `python study.py --no-figure` skips the figure and works without matplotlib. The website is `site/`, and its data is `site/data.js`. To see it as it is published, serve the folder (`python -m http.server -d site`) and open http://localhost:8000; opened straight from disk it still works, but some browsers block its fonts and use system ones. The tests are `tests/test_lookahead_replay.py`.
 
 ## Files
 
