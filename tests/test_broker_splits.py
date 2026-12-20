@@ -101,10 +101,34 @@ class Compatibility(unittest.TestCase):
         for k, d in before.items():
             if now[k] == d:
                 continue
-            self.assertIn(k, self.CHANGED, k)
+            self.assertIn(k, self.CHANGED, moved(k, d, now[k]))
             fields = self.CHANGED[k]
             if fields is not None:
-                self.assertLessEqual({f for f in d if d[f] != now[k].get(f)}, fields, k)
+                self.assertLessEqual({f for f in d if d[f] != now[k].get(f)}, fields, moved(k, d, now[k]))
+
+
+def moved(key, before, now) -> str:
+    """What changed in digest ``key``, for a failure message: each field that differs, with the fixture's value
+    and this run's (``field: before -> now``); a digest that isn't a dict (an explanation's hash) whole."""
+    if not (isinstance(before, dict) and isinstance(now, dict)):
+        return f"{key} moved: {before!r} -> {now!r}"
+    fields = sorted(set(before) | set(now))
+    lines = [f"  {f}: {before.get(f, '<absent>')!r} -> {now.get(f, '<absent>')!r}"
+             for f in fields if before.get(f, "<absent>") != now.get(f, "<absent>")]
+    return f"{key} moved ({len(lines)} of {len(fields)} fields; fixture -> this run):\n" + "\n".join(lines)
+
+
+class FailureMessage(unittest.TestCase):
+    """``Compatibility``'s message names what moved (LUC-157: a macOS x86_64 run said only the digest's name)."""
+
+    def test_names_each_field_that_moved_with_both_values(self):
+        msg = moved("p2_x", {"bars_rust": "aa", "text": "t", "trades_rust": "bb"},
+                    {"bars_rust": "cc", "text": "t", "snapshot_rust": "dd", "trades_rust": "bb"})
+        self.assertEqual(msg, "p2_x moved (2 of 4 fields; fixture -> this run):\n"
+                              "  bars_rust: 'aa' -> 'cc'\n  snapshot_rust: '<absent>' -> 'dd'")
+
+    def test_a_digest_that_is_not_a_dict_is_shown_whole(self):
+        self.assertEqual(moved("p2_p1_explain_W0217", "ab", "cd"), "p2_p1_explain_W0217 moved: 'ab' -> 'cd'")
 
 
 @unittest.skipUnless(RUST, "the Rust engine is not built: Rust == Python across splits is not checked")
