@@ -44,6 +44,10 @@ WEIR_PROPTEST_N=3000 python -m unittest tests.test_guarantees   # longer propert
 python bench/bench.py
 ```
 
+### Dependency audit and coverage
+
+Two reports run on every pull request and on `main`; neither is a required check. The `audit` workflow (also weekly) checks every dependency for known security advisories: Rust with [cargo-deny](https://github.com/EmbarkStudios/cargo-deny), which also checks licences and sources against `deny.toml`, and Python with [pip-audit](https://github.com/pypa/pip-audit). The `coverage` workflow runs the whole test suite under [coverage.py](https://coverage.readthedocs.io) (settings in `.coveragerc`) and [cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov), writes the totals and per-file percentages to the run's summary page, and uploads the HTML reports as artifacts; there is no threshold. To run them locally: `cargo deny check` (and `cargo deny --manifest-path engine/fuzz/Cargo.toml check`), `pip-audit` (audits the Python environment it runs in), `python -m pytest tests -n auto --cov --cov-report=html` and `cargo llvm-cov --workspace --release --html`.
+
 ## Packaging
 
 `pip install .` and `python -m build` compile the engine themselves: `setup.py` runs `scripts/build_engine.py` during `build_py` and copies the library into the package's `weir/_lib/`. The wheel is tagged `py3-none-<platform>` because the engine is loaded with ctypes, not as a CPython extension, so one wheel per platform covers every Python ≥ 3.11. The sdist carries the Rust sources and builds the engine with cargo on install. `WEIR_BUILD_ENGINE=0` builds a pure-Python package instead.
