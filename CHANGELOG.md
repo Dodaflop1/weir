@@ -2,7 +2,9 @@
 
 What changed in each release of Weir (`weir-signals` on PyPI and crates.io), written for people who use it. Design numbers point to the documents in [`docs/design/`](docs/design/).
 
-## Unreleased
+## 0.8.1 (December 2026)
+
+Speed-ups from the 0.8.0 audit, merged since 0.8.0, up to 20 December 2026.
 
 ### Performance
 
