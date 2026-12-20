@@ -33,7 +33,7 @@ jobs:
       - name: Lay out the site
         run: |
           mkdir -p _site/lookahead-replay
-          cp case-studies/lookahead-replay/site/index.html case-studies/lookahead-replay/site/data.js _site/lookahead-replay/
+          cp -R case-studies/lookahead-replay/site/. _site/lookahead-replay/
           cat > _site/index.html <<'EOF'
           <!doctype html>
           <meta charset="utf-8">

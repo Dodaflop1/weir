@@ -379,25 +379,31 @@ def website_data(prices, base, base_fixed, sweep, sweep_fixed, sweep_cutoffs, sw
     window = list(range(day0, day0 + 30))
     explorer = {"labels": [prices.index[i].strftime("%a %d %b %H:%M") for i in window],
                 "hours": [prices.index[i].strftime("%H:%M") for i in window],
+                "previous_close": round(float(prices.iloc[day0 - 1]), 4),
+                "price": r4(prices.to_numpy()[window]),
+                "momentum": r4(base["momentum"].to_numpy()[window] * 100),
+                "volatility": r4(base["volatility"].to_numpy()[window] * 100),
                 "flawed": r4(base["decision"].to_numpy()[window]),
                 "fixed": r4(base_fixed["decision"].to_numpy()[window]),
                 "trend": r4(base["daily_trend"].to_numpy()[window] * 100),
+                "trend_fixed": r4(base_fixed["daily_trend"].to_numpy()[window] * 100),
                 "row_used": [pd.Timestamp(base["daily_row_used"].iloc[i]).strftime("%d %b") for i in window],
                 "cutoffs": []}
     for k, cutoff in enumerate(sweep_cutoffs):
         if not day0 <= cutoff < day0 + 24:
             continue
         seed = sweep_seeds[k]
+        replay_prices = P.change_the_future(prices, cutoff, np.random.default_rng(seed))
         changed = {}
         for name, run, b in (("flawed", flawed, base), ("fixed", fixed, base_fixed)):
-            other = run(P.change_the_future(prices, cutoff, np.random.default_rng(seed)))
+            other = run(replay_prices)
             moved = ~R.same(b["decision"].to_numpy()[window], other["decision"].to_numpy()[window])
             trend_moved = ~R.same(b["daily_trend"].to_numpy()[window], other["daily_trend"].to_numpy()[window])
             changed[name] = {"decision": r4(other["decision"].to_numpy()[window]),
                              "moved": [bool(m) for m in moved], "trend_moved": [bool(m) for m in trend_moved],
                              "trend": r4(other["daily_trend"].to_numpy()[window] * 100)}
         explorer["cutoffs"].append({"index": cutoff - day0, "label": prices.index[cutoff].strftime("%H:%M"),
-                                    **changed})
+                                    "price": r4(replay_prices.to_numpy()[window]), **changed})
 
     per_seed = res.drop_duplicates("seed")
     in_window = res["hour"].isin(LATE)
