@@ -1,447 +1,138 @@
 <!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Lookahead replay check</title>
-<meta name="claude:search" content="An interactive explainer of a lookahead bug in a trading backtest on random-walk prices, and the replay check that found it: change only the data after a cutoff and see whether any earlier decision moves. Readers pick a cutoff hour and watch which past decisions change, then follow the trace to one time-zone line, the fix, a re-check on fresh data, four more kinds of leak and a daylight-saving variant. Like a data-journalism article with live charts.">
-<meta name="claude:viewport-fit-sides" content="cover">
-<meta name="description" content="Can tomorrow's data change a decision a system already made today? A planted lookahead bug, the replay check that finds it, the fix, and what the evidence doesn't prove.">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Sofia+Sans+Condensed:wght@700;800&family=Instrument+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400&display=swap" rel="stylesheet">
-<style>
-:root{color-scheme:light dark;
---bg:light-dark(#ffffff,#120d0b);--ink:light-dark(#141414,#f3eee9);--muted:light-dark(#5c5c5c,#a89f98);
---line:light-dark(#e2e2e2,#332924);--panel:light-dark(#f3f3f3,#1d1512);--accent:light-dark(#e8401a,#ff6a40);
---accent-ink:light-dark(#ffffff,#120d0b);--soft:light-dark(#ffd9cd,#4a2418);--code:light-dark(#f6f4f2,#1a1310)}
-:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
-*{box-sizing:border-box;min-width:0}
-html{scroll-padding-top:24px}
-body{margin:0;background:var(--bg);color:var(--ink);font:16.5px/1.6 "Instrument Sans",system-ui,-apple-system,"Segoe UI",sans-serif;overflow-x:clip}
-h1,h2,h3{font-family:"Sofia Sans Condensed","Arial Narrow",system-ui,sans-serif;font-weight:800;line-height:1.05;margin:0 0 .4em}
-h1{font-size:clamp(36px,6vw,64px);max-width:13em}
-h2{font-size:clamp(30px,4vw,44px);max-width:20em}
-h3{font-size:22px;font-weight:700;margin-top:1.4em}
-p,li{max-width:68ch}
-a{color:inherit;text-decoration-color:var(--accent);text-underline-offset:3px}
-a:hover{color:var(--accent)}
-code,pre{font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13.5px}
-code{background:var(--code);padding:.1em .35em;border-radius:4px;overflow-wrap:anywhere}
-pre{background:var(--code);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5;margin:0}
-pre code{background:none;padding:0;overflow-wrap:normal}
-.band{padding-block:clamp(36px,5vw,72px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px));border-top:1px solid var(--line)}
-.wrap{max-width:1240px;margin:0 auto}
-.lede{font-size:clamp(17px,1.6vw,20px);color:var(--muted);max-width:44em}
-.muted{color:var(--muted)}
-.small{font-size:14px}
-.accent{color:var(--accent)}
-b.num{font-variant-numeric:tabular-nums}
-
-/* hero */
-.hero{position:relative;padding:0;border:0;overflow:hidden;min-height:min(86vh,760px);display:grid;grid-template-rows:auto 1fr}
-.hero .top{padding:clamp(28px,5vw,64px) max(5vw,16px,env(safe-area-inset-right,0px)) 0 max(5vw,16px,env(safe-area-inset-left,0px));position:relative;z-index:1}
-.hero svg{display:block;width:100%;height:100%;min-height:300px}
-.figs{display:flex;flex-wrap:wrap;gap:12px 40px;margin-top:22px}
-.fig{display:grid}
-.fig b{font:800 clamp(40px,6vw,68px)/1 "Sofia Sans Condensed","Arial Narrow",sans-serif}
-.fig>span{font-size:14px;color:var(--muted)}
-.nav{display:flex;gap:6px 18px;flex-wrap:wrap;margin-top:22px;font-size:14.5px}
-.nav a{text-decoration:none;border-bottom:2px solid var(--line)}
-.nav a:hover{border-color:var(--accent)}
-
-/* explorer */
-.controls{display:flex;flex-wrap:wrap;gap:12px 24px;align-items:center;margin:18px 0 10px}
-.seg{display:inline-flex;border:1.5px solid var(--ink);border-radius:999px;overflow:hidden}
-.seg button{font:600 15px/1 inherit;font-family:inherit;border:0;background:none;color:var(--ink);padding:0 18px;min-height:44px;cursor:pointer}
-.seg button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
-.slider{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:12px;align-items:center;flex:1 1 320px}
-.slider input{width:100%;accent-color:var(--accent);height:44px}
-.slider output{font:800 28px/1 "Sofia Sans Condensed",sans-serif;min-width:3.2em;text-align:right}
-button:focus-visible,input:focus-visible,a:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
-.step{min-width:44px;min-height:44px;border:1.5px solid var(--line);background:var(--bg);color:var(--ink);border-radius:8px;font:600 18px/1 inherit;cursor:pointer}
-.chart{width:100%;display:block}
-.say{font-size:17px;margin:10px 0 0;min-height:3.4em;max-width:none}
-.say b{color:var(--accent)}
-.legend{display:flex;flex-wrap:wrap;gap:6px 20px;font-size:14px;color:var(--muted);margin-top:8px}
-.legend i{display:inline-block;width:14px;height:10px;border-radius:2px;margin-right:6px;vertical-align:baseline}
-
-/* grids */
-.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:28px 48px;align-items:start}
-.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:20px;margin:22px 0}
-.stat{border-top:3px solid var(--ink);padding-top:10px}
-.stat.hot{border-color:var(--accent)}
-.stat b{display:block;font:800 clamp(34px,4vw,48px)/1.05 "Sofia Sans Condensed",sans-serif}
-.stat>span{font-size:14.5px;color:var(--muted)}
-.clock{display:grid;grid-template-columns:repeat(24,minmax(0,1fr));gap:3px;margin:14px 0 6px}
-.clock div{aspect-ratio:1/1.6;border-radius:3px;background:var(--panel);display:grid;place-items:end center;font-size:11px;color:var(--muted);padding-bottom:3px;position:relative}
-.clock div.on{background:var(--accent);color:var(--accent-ink);font-weight:600}
-.hours{display:grid;grid-template-columns:repeat(24,minmax(0,1fr));gap:3px;font-size:10.5px;color:var(--muted);text-align:center}
-.diff{display:grid;gap:10px}
-.diff pre{border-left:4px solid var(--line)}
-.diff pre.bad{border-color:var(--accent)}
-.diff pre.good{border-color:var(--ink)}
-.tag{font-size:13px;font-weight:600;margin-bottom:-4px}
-
-/* table */
-.scroll{overflow-x:auto}
-table{border-collapse:collapse;width:100%;font-size:15px}
-th,td{text-align:left;padding:10px 12px 10px 0;border-bottom:1px solid var(--line);vertical-align:top}
-th{font-size:13.5px;color:var(--muted);font-weight:600}
-td.n{font-variant-numeric:tabular-nums;white-space:nowrap}
-.bar{height:8px;background:var(--panel);border-radius:4px;margin-top:6px;width:100%;min-width:60px}
-.bar i{display:block;height:100%;border-radius:4px;background:var(--accent)}
-tr.ok .bar i{background:var(--ink)}
-pre.msg{font-size:12.5px;white-space:pre;margin:10px 0 0}
-ul.limits{padding-left:1.1em}
-ul.limits li{margin-bottom:.7em}
-footer{font-size:14px;color:var(--muted)}
-@media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--line)}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal;color:var(--muted)}.stack td:empty{display:none}.clock div{font-size:9px}}
-@media(prefers-reduced-motion:reduce){*{transition:none!important}}
-</style>
-<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>An 8 PM trade used the midnight price · Weir · Luca Bonnici</title>
+  <meta name="description" content="Luca Bonnici’s interactive Python experiment shows how a time zone bug changed the size of an earlier trade.">
+  <meta name="author" content="Luca Bonnici">
+  <link rel="canonical" href="https://dodaflop1.github.io/weir/lookahead-replay/">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="An 8 PM trade used the midnight price · Weir · Luca Bonnici">
+  <meta property="og:description" content="Luca Bonnici’s interactive Python experiment shows how a time zone bug changed the size of an earlier trade.">
+  <meta property="og:url" content="https://dodaflop1.github.io/weir/lookahead-replay/">
+  <meta name="twitter:card" content="summary">
+  <link rel="icon" href="weir.svg?v=4" type="image/svg+xml">
+  <link rel="preload" href="fonts/geist.woff2" as="font" type="font/woff2" crossorigin>
+  <script src="theme.js"></script>
+  <link rel="stylesheet" href="style.css?v=4">
+  <script defer src="data.js?v=4"></script>
+  <script defer src="replay.js?v=6"></script>
 </head>
 <body>
-
-<header class="hero">
-  <div class="top wrap" style="max-width:none;margin:0">
-    <h1>A backtest made <span data-k="headline.return_flawed" data-f="pct">+94</span>% on prices nobody can predict</h1>
-    <p class="lede">It was a bug: the system's past decisions quietly depended on data from later. Changing only the future, and watching which past decisions moved, found it, traced it to one line, and confirmed the fix.</p>
-    <div class="figs">
-      <div class="fig"><b class="accent" data-k="headline.sharpe_flawed">1.79</b><span>Sharpe ratio with the bug</span></div>
-      <div class="fig"><b data-k="headline.sharpe_fixed">−0.22</b><span>after a one-word fix</span></div>
-      <div class="fig"><b>0 <span style="font-size:.45em;color:var(--muted);font-family:'Instrument Sans',sans-serif;font-weight:500">of</span> <span data-k="holdout.checks">200</span></b><span>fresh checks that moved a past decision after the fix</span></div>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="wrap masthead">
+    <div class="brand">
+      <a class="author" href="https://dodaflop1.github.io/">Luca Bonnici</a>
+      <span aria-hidden="true">/</span>
+      <a href="https://dodaflop1.github.io/weir.html">Weir</a>
     </div>
-    <nav class="nav" aria-label="Sections">
-      <a href="#check">The check</a><a href="#pattern">The pattern</a><a href="#line">The line</a><a href="#fresh">Fresh data</a><a href="#more">More leaks</a><a href="#compiler">The compiler</a><a href="#dst">Daylight saving</a><a href="#tool">Use it</a><a href="#limits">Limits</a><a href="#run">Run it</a>
+    <nav aria-label="Project">
+      <a href="index.html" aria-current="page">Demo</a>
+      <a href="method.html">How it works</a>
+      <a class="source" href="https://github.com/Dodaflop1/weir/tree/main/case-studies/lookahead-replay">GitHub <span aria-hidden="true">↗</span></a>
+      <button type="button" id="theme-toggle" hidden aria-label="Switch to light mode">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <g class="sun">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 1v2.5M12 20.5V23M1 12h2.5M20.5 12H23M4.2 4.2 6 6m12 12 1.8 1.8M4.2 19.8 6 18M18 6l1.8-1.8"/>
+          </g>
+          <path class="moon" d="M21.5 13A9.5 9.5 0 0 1 11 2.5 9.5 9.5 0 1 0 21.5 13Z"/>
+        </svg>
+      </button>
     </nav>
-  </div>
-  <svg id="hero" role="img" aria-label="Cumulative return over two years: with the bug it climbs steadily to +94%; after the fix it ends at −11%."></svg>
-</header>
+  </header>
 
-<section class="band"><div class="wrap two">
-  <div>
-    <h2>The prices are a random walk, so a good result means a bug</h2>
-    <p>Every hourly move here is drawn at random, independent of everything before it. No rule can predict the next one, so the honest long-run result for any strategy is no edge at all: a <b>Sharpe ratio</b> (average return divided by how much returns swing, scaled to a year) of about 0.</p>
-    <p>The strategy looks at three numbers every hour: <b>momentum</b> over the last day, <b>volatility</b> over the last week, and a <b>daily trend</b> taken from a separate table of daily closing prices. The inputs are prepared in pandas; the decision rule is written in <a href="https://github.com/Dodaflop1/weir">Weir</a>, which refuses to compile a rule that reads future values.</p>
-  </div>
-  <div>
-    <h3 style="margin-top:0">Why the result looked convincing</h3>
-    <p>A Sharpe ratio of <span data-k="headline.sharpe_flawed">1.79</span> is good but not absurd. The curve climbs with ordinary dips, the strategy trades every day, nothing crashes and nothing warns. Without knowing the prices were random, nothing about it stands out.</p>
-    <p class="muted small"><span data-k="headline.hours" data-f="int">17,520</span> hourly prices, two years, seed 7. No trading costs. Every number on this page is written by <code>study.py</code>.</p>
-  </div>
-</div></section>
+  <main id="main" class="wrap">
+    <section class="opening">
+      <div>
+        <h1>An 8 PM trade used<br>the midnight price.</h1>
+        <p>I built a replay test for Weir, my Python library for trading signals. It caught a time zone bug I planted in a simulation.</p>
+      </div>
+      <div class="strategy">
+        <h2>The strategy follows the trend</h2>
+        <p>Each hour, it averages two percentage changes. One compares the price with 24 hours ago. The other compares the last two daily closing prices.</p>
+        <p>A positive average signals a rise in the next hour, a negative one a fall. Stronger trends lead to larger trades, up to a limit.</p>
+      </div>
+    </section>
 
-<section class="band" id="check"><div class="wrap">
-  <h2>The check: change only the future, and watch the past</h2>
-  <p class="lede">Replay the same history twice and confirm every decision matches, bit for bit. Then pick a cutoff, replace every price after it with a different random path, and rebuild everything from scratch. In an honest system, no decision at or before the cutoff can change.</p>
-  <div class="controls">
-    <div class="seg" role="group" aria-label="Which version">
-      <button id="v-flawed" aria-pressed="true">With the bug</button><button id="v-fixed" aria-pressed="false">After the fix</button>
-    </div>
-    <div class="slider">
-      <button class="step" id="prev" aria-label="Earlier cutoff">‹</button>
-      <input id="cut" type="range" min="0" max="23" value="20" aria-label="Cutoff hour">
-      <button class="step" id="next" aria-label="Later cutoff">›</button>
-    </div>
-    <div><span class="muted small">cutoff</span> <output id="cutlabel" for="cut">21:00</output></div>
-  </div>
-  <svg class="chart" id="explorer" role="img" aria-label="Hourly decisions around the cutoff, before and after the future was replaced"></svg>
-  <div class="legend">
-    <span><i style="background:var(--muted);opacity:.45"></i>decision on the real history</span>
-    <span><i style="background:var(--ink);height:3px"></i>decision after the future was replaced</span>
-    <span><i style="background:var(--accent)"></i>a past decision that changed</span>
-    <span><i style="background:var(--panel);border:1px solid var(--line)"></i>replaced future</span>
-  </div>
-  <p class="say" id="say" aria-live="polite"></p>
-  <p class="muted small">Hourly decisions on <span id="exday">Mon 27 May</span>, the day of the first cutoff the check flagged. Each cutoff uses exactly the replaced future the check itself used. A decision is a position size: positive to buy, negative to sell, larger when the signals agree and the market is calm.</p>
-</div></section>
+    <section id="check" aria-labelledby="replay-title">
+      <div class="toolbar">
+        <div>
+          <h2 id="replay-title">Can future prices change an earlier trade?</h2>
+          <p>Replay with new prices only after <label class="time"><select id="cutoff" aria-label="Change only the prices after"></select></label></p>
+        </div>
+        <div class="switch" role="group" aria-label="When the strategy can read the closing price">
+          <button type="button" data-version="flawed" aria-pressed="true">With the bug</button>
+          <button type="button" data-version="fixed" aria-pressed="false">After the fix</button>
+        </div>
+      </div>
+      <div class="experiment">
+        <figure class="prices">
+          <figcaption>Simulated price per share <span id="day"></span></figcaption>
+          <svg id="prices" role="img" aria-label="Original and replayed prices through midnight"></svg>
+        </figure>
+        <div class="result" role="status" aria-atomic="true">
+          <h3 id="question"></h3>
+          <p class="unit">Position per $100 in the account, including borrowing</p>
+          <dl class="amounts">
+            <div><dt>Original</dt><dd id="original"></dd></div>
+            <div><dt>Replay</dt><dd id="replayed"></dd></div>
+          </dl>
+          <h4 id="outcome"></h4>
+          <p id="reason"></p>
+        </div>
+      </div>
+      <details class="audit">
+        <summary id="explain-bet">How the strategy sized the bet</summary>
+        <div class="pair">
+          <div>
+            <p id="bet-rule"></p>
+            <p>A bet on a fall is called a short position. A $100 short earns $1 if the price falls 1% over the next hour and loses $1 if it rises 1%.</p>
+            <p>Differences use the positions shown, rounded to cents.</p>
+          </div>
+          <table>
+            <caption id="audit-time"></caption>
+            <thead><tr><th scope="col">What the strategy used</th><th scope="col">Original</th><th scope="col">Replay</th></tr></thead>
+            <tbody id="inputs"></tbody>
+          </table>
+        </div>
+      </details>
+      <details class="audit">
+        <summary id="inspect">Compare all earlier bets</summary>
+        <div class="table-scroll">
+          <table>
+            <caption>Each row shows the size of the short position for the next hour, per $100 in the account.</caption>
+            <thead><tr><th scope="col">Local time</th><th scope="col">Original</th><th scope="col">Replay</th><th scope="col">Difference</th></tr></thead>
+            <tbody id="positions"></tbody>
+          </table>
+        </div>
+      </details>
+    </section>
+    <p class="fallback">Changing only prices after 9 PM made the strategy bet $7.47 less on a fall at 8 PM per $100 in the account. Correcting the time zone kept that bet identical. Enable JavaScript to try the replay.</p>
 
-<section class="band" id="pattern"><div class="wrap two">
-  <div>
-    <h2>Only late-evening cutoffs exposed it</h2>
-    <p>The check ran at every hour of 10 random days: <span data-k="headline.sweep">240</span> cutoffs. With the bug, an earlier decision changed at <b class="accent" data-k="headline.sweep_flawed_decision">36</b>, and an earlier <i>input</i> at <b class="accent" data-k="headline.sweep_flawed_input">50</b>. Every one fell between 19:00 and midnight. After the fix: <b data-k="headline.sweep_fixed">0</b>.</p>
-    <p>A leak that only shows at certain times of day points at the clock. The only input that ever changed early was <code>daily_trend</code>.</p>
-    <svg class="chart" id="sweep" role="img" aria-label="Cutoffs that changed an earlier decision or input, by hour of the day: only hours 19 to 23 are non-zero"></svg>
-    <div class="legend"><span><i style="background:var(--accent)"></i>an earlier decision changed</span><span><i style="background:var(--soft)"></i>an earlier input changed</span></div>
-  </div>
-  <div>
-    <h3 style="margin-top:0">Then measure the leak directly</h3>
-    <p>For every hour, compare it with the moment the daily close it used was actually recorded. <b class="accent" data-k="headline.leaky_hours" data-f="int">3,650</b> of <span data-k="headline.hours" data-f="int">17,520</span> hours used a close recorded later, up to <b data-k="headline.max_ahead">5</b> hours later: every hour from 19:00 to 23:00, every day.</p>
-    <div class="clock" id="clock" aria-label="Hours of the day that used a future close, with how many hours ahead"></div>
-    <div class="hours" id="clockh"></div>
-    <p class="muted small">Filled: the hour used a daily close from the future, by the number of hours shown.</p>
-    <h3>Two things that changed my mind</h3>
-    <p><b>One random check usually misses it.</b> The leak only shows when the cutoff lands in the last five hours of a day, about one cutoff in five.</p>
-    <p><b>Comparing decisions alone isn't enough.</b> At <span id="missed">14</span> late-evening cutoffs the input changed but no decision did: the position was already at its maximum size all evening. Comparing the inputs caught them all.</p>
-  </div>
-</div></section>
+    <section class="pair why">
+      <div>
+        <h2>Why midnight mattered</h2>
+        <p>The simulated exchange recorded each day’s closing price at local midnight. My code read that as midnight UTC, or <strong>7 PM at the exchange</strong>. The strategy could see the price five hours early.</p>
+        <p>I ran <strong>200 tests on new price histories</strong>. Future prices changed at least one earlier trade in 32 tests. After I switched to local time, that count fell to zero.</p>
+        <a href="method.html" class="more">See the code and the tests <span aria-hidden="true">→</span></a>
+      </div>
+      <figure class="wealth">
+        <figcaption>What $100 became over two years</figcaption>
+        <div class="plot">
+          <svg id="equity" role="img" aria-label="The same $100 grew to about $194 with early access to prices and fell to about $89 with the correct time zone."></svg>
+          <input id="sample" type="range" aria-label="Compare simulated account values by date" min="0">
+        </div>
+        <p id="wealth-note">On the same random prices, the bug turned an $11 loss into a $94 gain. Both simulations exclude trading costs.</p>
+      </figure>
+    </section>
+  </main>
 
-<section class="band" id="line"><div class="wrap two">
-  <div>
-    <h2>One line read local dates as UTC</h2>
-    <p>The daily table ships one row per date, with no time zone. Each local day ends at local midnight. The flawed line treats each date as a UTC day, and midnight UTC is 19:00 local, so every closing price became "known" five hours before it existed.</p>
-    <div class="diff">
-      <div class="tag accent">With the bug</div><pre class="bad"><code id="c-bad"></code></pre>
-      <div class="tag">After the fix</div><pre class="good"><code id="c-good"></code></pre>
-    </div>
-  </div>
-  <div>
-    <h3 style="margin-top:0">Why the compiler didn't catch it</h3>
-    <p>This is the decision rule, in Weir. It compiled without complaint, and rightly: it never reads a future value of its inputs. The future was already inside the <code>daily_trend</code> column before the rule saw it.</p>
-    <pre><code id="c-rule"></code></pre>
-    <p class="muted small">The replay check caught this bug, not the compiler. They cover different ground: see <a href="#compiler">what the compiler does refuse</a>.</p>
-  </div>
-</div></section>
-
-<section class="band" id="fresh"><div class="wrap">
-  <h2>The fix held on data it had never seen</h2>
-  <p class="lede"><span data-k="holdout.histories">50</span> new price histories, 4 random cutoffs each, none used while finding or fixing the bug: <span data-k="holdout.checks">200</span> checks per version.</p>
-  <div class="stats">
-    <div class="stat"><b><span data-k="holdout.fixed_decision">0</span> / <span data-k="holdout.fixed_input">0</span></b><span>checks where an earlier decision / input changed, after the fix</span></div>
-    <div class="stat hot"><b class="accent"><span data-k="holdout.flawed_decision">32</span> / <span data-k="holdout.flawed_input">43</span></b><span>the same, with the bug: every input catch at one of the <span data-k="holdout.late">43</span> late-evening cutoffs</span></div>
-    <div class="stat hot"><b class="accent"><span data-k="holdout.histories_caught">27</span> of <span data-k="holdout.histories">50</span></b><span>histories where at least one of their 4 decision checks caught the bug</span></div>
-  </div>
-  <svg class="chart" id="dots" role="img" aria-label="Sharpe ratio on each of the 50 fresh histories: with the bug, all positive; after the fix, scattered around zero"></svg>
-  <p class="muted small">Each dot is one fresh history's Sharpe ratio. With the bug, every history made money. After the fix, results scatter around zero as they must on a random walk; one still reached <span id="luckiest">1.52</span> by luck alone.</p>
-</div></section>
-
-<section class="band" id="more"><div class="wrap">
-  <h2>Four more ways to leak, and what catches each</h2>
-  <p class="lede">The same 240 cutoffs on the same history, for five versions of the pipeline. "Reach" is how far before the cutoff the first change was.</p>
-  <div class="scroll"><table class="stack" id="zoo">
-    <thead><tr><th>Version</th><th>Where the leak is</th><th>Earlier decision changed</th><th>Earlier input changed</th><th>Reach</th><th>Sharpe</th><th>Written in the Weir rule</th></tr></thead>
-    <tbody></tbody>
-  </table></div>
-  <div class="two" style="margin-top:24px">
-    <p><b>The whole-history average leaks without flattering the backtest.</b> Standardising an input with its average over all two years gives the same Sharpe ratio as the fix, yet every past decision depends on the future. A leak doesn't have to look good to be a leak, and the check finds it either way.</p>
-    <p><b>The leaky column delivered ready-made passes everything.</b> Its future was baked in before the data arrived, so changing the future changes nothing the check can see, and the compiler never sees how it was made. Only knowing where the data came from would catch it.</p>
-  </div>
-</div></section>
-
-<section class="band" id="compiler"><div class="wrap">
-  <h2>What the compiler refuses, in its own words</h2>
-  <p class="lede">Written inside the Weir rule, these leaks never compile. These are Weir's real messages, printed by the study.</p>
-  <div class="two" id="msgs"></div>
-</div></section>
-
-<section class="band" id="dst"><div class="wrap two">
-  <div>
-    <h2>The same bug on a real clock</h2>
-    <p>New York changes its clock twice a year: UTC−5 in winter, UTC−4 in summer. Run on the same random moves with New York timestamps, the same line leaks five hours in winter and four in summer.</p>
-    <p>The check needed no change. The leak follows the clock, and so do the cutoffs that expose it.</p>
-  </div>
-  <div id="dstrows"></div>
-</div></section>
-
-<section class="band" id="tool"><div class="wrap two">
-  <div>
-    <h2>Use the check on your own pipeline</h2>
-    <p><a href="https://github.com/Dodaflop1/weir/blob/main/case-studies/lookahead-replay/replay_check.py"><code>replay_check.py</code></a> is one file that needs only numpy and pandas. Give it a function that runs your whole pipeline, from raw data to decisions, and it replays the data, changes only the future at each cutoff, and reports the first value that moved.</p>
-    <p>Return intermediate values as extra columns, not just the final decision: that's how the capped-position cases above were caught. By default it redraws the future rows at random, with replacement, so totals and averages of the whole history move too. Merely shuffling the future misses a whole-history average, because an average doesn't depend on order.</p>
-  </div>
-  <div><pre><code id="c-use"></code></pre><pre style="margin-top:10px"><code id="c-out"></code></pre></div>
-</div></section>
-
-<section class="band" id="limits"><div class="wrap">
-  <h2>What this does not prove</h2>
-  <ul class="limits">
-    <li><b>Passing is not proof that there is no leak.</b> The check only finds leaks the changed data can reveal. A column built elsewhere with hindsight, a price table revised after the fact, or a wrong timestamp in the raw file never changes when the future does.</li>
-    <li><b>The fresh re-check is evidence, not proof.</b> The fix passed 200 of 200 checks, but this bug shows at about one random cutoff in five; a narrower leak could pass 200 checks too.</li>
-    <li><b>Fixing the leak doesn't make the strategy good.</b> On a random walk it has no edge, and one fresh history still scored a Sharpe ratio above 1.5 by luck.</li>
-    <li><b>The data is synthetic.</b> No opening hours, holidays, trading costs or real market behaviour.</li>
-    <li><b>Tested on three computers, not on every one.</b> With the pinned package versions, the printed output matched line for line on Linux, on GitHub's servers and on Windows.</li>
-  </ul>
-</div></section>
-
-<section class="band" id="run"><div class="wrap two">
-  <div>
-    <h2>Run it yourself</h2>
-    <p>It needs Python 3.12 or newer, runs offline, and prints every number on this page in about half a minute.</p>
-  </div>
-  <div><pre><code>git clone https://github.com/Dodaflop1/weir.git
-cd weir/case-studies/lookahead-replay
-pip install numpy pandas matplotlib
-python study.py</code></pre>
-  <p class="small muted">Windows: the same lines in Git Bash. Full steps, the code and the complete output are in the <a href="https://github.com/Dodaflop1/weir/tree/main/case-studies/lookahead-replay">case study on GitHub</a>.</p></div>
-</div></section>
-
-<footer class="band"><div class="wrap">
-  <p>A case study of <a href="https://github.com/Dodaflop1/weir">Weir</a>. The numbers, charts and code on this page come from <code>site/data.js</code>, written by <code>study.py</code>; a test fails if they drift from what the code prints.</p>
-</div></footer>
-
-<script src="data.js"></script>
-<script>
-{
-const S = window.STUDY;
-const $ = s => document.querySelector(s);
-const NS = "http://www.w3.org/2000/svg";
-const minus = x => String(x).replace("-", "−");
-const fmt = (v, f) => f === "int" ? Number(v).toLocaleString("en-US") : f === "pct" ? (v > 0 ? "+" : "") + minus(v) : minus(typeof v === "number" ? (Number.isInteger(v) ? v : v.toFixed(2)) : v);
-const get = path => path.split(".").reduce((o, k) => o?.[k], S);
-for (const el of document.querySelectorAll("[data-k]")) {
-  const v = get(el.dataset.k);
-  if (v !== undefined) el.textContent = fmt(v, el.dataset.f);
-}
-const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
-function el(tag, attrs, parent) {
-  const e = document.createElementNS(NS, tag);
-  for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, v);
-  if (parent) parent.appendChild(e);
-  return e;
-}
-function text(parent, x, y, s, attrs) { const t = el("text", { x, y, ...attrs }, parent); t.textContent = s; return t; }
-
-/* hero: the two equity curves, the flawed one as a solid mass bleeding off the right and bottom */
-function drawHero() {
-  const svg = $("#hero"); svg.replaceChildren();
-  const W = svg.clientWidth, H = Math.max(svg.clientHeight, 300);
-  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
-  const a = S.equity.flawed, b = S.equity.fixed, n = a.length;
-  const lo = Math.min(...b, ...a, -25), hi = Math.max(...a) * 1.04;
-  const x = i => W * 0.04 + (W * 0.96) * i / (n - 1), y = v => H - (v - lo) / (hi - lo) * H * 0.92;
-  const path = arr => arr.map((v, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join("");
-  el("path", { d: path(a) + `L${W},${y(a[n - 1])}L${W},${H}L${x(0)},${H}Z`, fill: "var(--accent)" }, svg);
-  el("line", { x1: 0, x2: W, y1: y(0), y2: y(0), stroke: "var(--bg)", "stroke-width": 1.5, "stroke-dasharray": "2 5" }, svg);
-  el("path", { d: path(b), fill: "none", stroke: "var(--ink)", "stroke-width": 2.5 }, svg);
-  const j0 = Math.floor(n * 0.5), j1 = Math.floor(n * 0.75);
-  text(svg, x(j0), y(Math.max(...b.slice(j0, j1 + 1))) - 12, `after the fix: ${minus(S.headline.return_fixed)}%`, { fill: "var(--ink)", "font-size": 15, "font-weight": 600 });
-  const i0 = Math.floor(n * 0.7), i1 = Math.floor(n * 0.86);
-  text(svg, x(i1), y(Math.max(...a.slice(i0, i1 + 1))) - 14, `with the bug: +${S.headline.return_flawed}%`, { fill: "var(--accent)", "font-size": 15, "font-weight": 600, "text-anchor": "end" });
-  text(svg, x(0) + 4, H - 12, S.equity.dates[0].slice(0, 4), { fill: "var(--accent-ink)", "font-size": 13 });
-}
-
-/* the explorer */
-const E = S.explorer;
-let version = "flawed", ci = Math.min(20, E.cutoffs.length - 1);
-$("#exday").textContent = E.labels[0].slice(0, 10);
-function drawExplorer() {
-  const c = E.cutoffs[ci], run = c[version], base = E[version];
-  $("#cutlabel").textContent = c.label;
-  const svg = $("#explorer"); svg.replaceChildren();
-  const W = svg.clientWidth, H = Math.min(360, Math.max(240, W * 0.42));
-  svg.setAttribute("viewBox", `0 0 ${W} ${H}`); svg.style.height = H + "px";
-  const n = E.hours.length, L = 34, R = 8, T = 14, B = 40;
-  const all = [...base, ...run.decision].filter(v => v !== null);
-  const m = Math.max(1, ...all.map(Math.abs)) * 1.08;
-  const bw = (W - L - R) / n, x = i => L + bw * i, y = v => T + (H - T - B) * (1 - (v + m) / (2 * m));
-  el("rect", { x: x(c.index + 1), y: T, width: W - R - x(c.index + 1), height: H - T - B, fill: "var(--panel)" }, svg);
-  text(svg, x(c.index + 1) + 6, T + 14, "future replaced", { fill: "var(--muted)", "font-size": 12.5 });
-  for (const v of [-1, 0, 1]) {
-    el("line", { x1: L, x2: W - R, y1: y(v), y2: y(v), stroke: "var(--line)", "stroke-width": v ? 1 : 1.5 }, svg);
-    text(svg, L - 6, y(v) + 4, minus(v), { fill: "var(--muted)", "font-size": 12, "text-anchor": "end" });
-  }
-  let moved = 0, first = -1;
-  for (let i = 0; i < n; i++) {
-    const v = base[i]; if (v === null) continue;
-    const past = i <= c.index, changed = past && run.moved[i];
-    if (changed) { moved++; if (first < 0) first = i; }
-    el("rect", { x: x(i) + bw * 0.18, y: Math.min(y(0), y(v)), width: bw * 0.64, height: Math.max(1.5, Math.abs(y(v) - y(0))), rx: 2,
-      fill: changed ? "var(--accent)" : "var(--muted)", "fill-opacity": changed ? 1 : 0.4 }, svg);
-  }
-  const pts = run.decision.map((v, i) => v === null ? null : [x(i) + bw / 2, y(v)]);
-  el("path", { d: pts.map((p, i) => p ? `${i && pts[i - 1] ? "L" : "M"}${p[0].toFixed(1)},${p[1].toFixed(1)}` : "").join(""), fill: "none", stroke: "var(--ink)", "stroke-width": 2 }, svg);
-  el("line", { x1: x(c.index + 1), x2: x(c.index + 1), y1: T - 6, y2: H - B + 4, stroke: "var(--ink)", "stroke-width": 2 }, svg);
-  const step = W < 560 ? 6 : 3;
-  for (let i = 0; i < n; i += step) text(svg, x(i) + bw / 2, H - B + 18, E.hours[i], { fill: "var(--muted)", "font-size": 11.5, "text-anchor": "middle" });
-  text(svg, x(c.index + 1), H - 6, `cutoff ${c.label}`, { fill: "var(--ink)", "font-size": 12.5, "font-weight": 600, "text-anchor": x(c.index + 1) > W - 70 ? "end" : "middle" });
-  const trendMoved = run.trend_moved.slice(0, c.index + 1).indexOf(true);
-  let say;
-  if (moved) {
-    say = `<b>${moved} past decision${moved > 1 ? "s" : ""} changed</b>, the first at ${E.hours[first]}, though only prices after ${c.label} were replaced. `;
-  } else if (trendMoved >= 0) {
-    say = `<b>No decision moved, but an input did:</b> daily_trend changed from ${E.hours[trendMoved]}. The position was already at its maximum size, so the leak hid in the input. `;
-  } else {
-    say = `No decision or input at or before ${c.label} changed. `;
-  }
-  if (version === "flawed" && trendMoved >= 0) say += `The input daily_trend changed from ${E.hours[trendMoved]}: from then on it used the close dated ${E.row_used[trendMoved]}, a price recorded at the coming midnight, after the cutoff.`;
-  else if (version === "flawed") say += "Cutoffs before 19:00 can't see this leak: try a late-evening one.";
-  else say += "After the fix, no cutoff changes anything in the past.";
-  $("#say").innerHTML = say;
-}
-for (const v of ["flawed", "fixed"]) $("#v-" + v).addEventListener("click", () => {
-  version = v; for (const w of ["flawed", "fixed"]) $("#v-" + w).setAttribute("aria-pressed", String(w === v)); drawExplorer();
-});
-const cut = $("#cut"); cut.max = E.cutoffs.length - 1; cut.value = ci;
-cut.addEventListener("input", () => { ci = +cut.value; drawExplorer(); });
-$("#prev").addEventListener("click", () => { ci = Math.max(0, ci - 1); cut.value = ci; drawExplorer(); });
-$("#next").addEventListener("click", () => { ci = Math.min(E.cutoffs.length - 1, ci + 1); cut.value = ci; drawExplorer(); });
-
-/* sweep by hour */
-function drawSweep() {
-  const svg = $("#sweep"); svg.replaceChildren();
-  const W = svg.clientWidth, H = 220, L = 26, B = 26, T = 10;
-  svg.setAttribute("viewBox", `0 0 ${W} ${H}`); svg.style.height = H + "px";
-  const per = S.sweep.per_hour, bw = (W - L) / 24, y = v => T + (H - T - B) * (1 - v / per);
-  for (const v of [0, per / 2, per]) { el("line", { x1: L, x2: W, y1: y(v), y2: y(v), stroke: "var(--line)" }, svg); text(svg, L - 6, y(v) + 4, v, { fill: "var(--muted)", "font-size": 11.5, "text-anchor": "end" }); }
-  for (let h = 0; h < 24; h++) {
-    const inp = S.sweep.flawed_input[h], dec = S.sweep.flawed_decision[h];
-    if (inp) el("rect", { x: L + bw * h + bw * 0.12, y: y(inp), width: bw * 0.76, height: y(0) - y(inp), fill: "var(--soft)", rx: 2 }, svg);
-    if (dec) el("rect", { x: L + bw * h + bw * 0.12, y: y(dec), width: bw * 0.76, height: y(0) - y(dec), fill: "var(--accent)", rx: 2 }, svg);
-    if (h % 3 === 0 || h >= 19) text(svg, L + bw * h + bw / 2, H - 8, String(h).padStart(2, "0"), { fill: h >= 19 ? "var(--ink)" : "var(--muted)", "font-size": 11, "text-anchor": "middle" });
-  }
-  text(svg, L + 4, T + 12, `of ${per} cutoffs at each hour`, { fill: "var(--muted)", "font-size": 12 });
-}
-
-/* clock strip */
-$("#clock").innerHTML = S.ahead_by_hour.map((c, h) => `<div class="${c ? "on" : ""}" title="${String(h).padStart(2, "0")}:00">${c ? "+" + (24 - h) : ""}</div>`).join("");
-$("#clockh").innerHTML = S.ahead_by_hour.map((_, h) => `<span>${h % 3 === 0 || h >= 19 ? String(h).padStart(2, "0") : ""}</span>`).join("");
-$("#missed").textContent = S.headline.sweep_flawed_input - S.headline.sweep_flawed_decision;
-
-/* code */
-$("#c-bad").textContent = S.code.known_at_flawed;
-$("#c-good").textContent = S.code.known_at_fixed;
-$("#c-rule").textContent = S.code.position;
-
-/* fresh-data dots */
-function drawDots() {
-  const svg = $("#dots"); svg.replaceChildren();
-  const W = svg.clientWidth, H = 150, L = 100, R = 12;
-  svg.setAttribute("viewBox", `0 0 ${W} ${H}`); svg.style.height = H + "px";
-  const a = S.holdout.sharpe_flawed, b = S.holdout.sharpe_fixed;
-  const lo = Math.floor(Math.min(...a, ...b)), hi = Math.ceil(Math.max(...a, ...b));
-  const x = v => L + (W - L - R) * (v - lo) / (hi - lo);
-  for (let v = lo; v <= hi; v++) { el("line", { x1: x(v), x2: x(v), y1: 10, y2: H - 26, stroke: v ? "var(--line)" : "var(--muted)" }, svg); text(svg, x(v), H - 8, minus(v), { fill: "var(--muted)", "font-size": 11.5, "text-anchor": "middle" }); }
-  [[b, 45, "var(--ink)", "after the fix"], [a, 95, "var(--accent)", "with the bug"]].forEach(([arr, yy, col, lab]) => {
-    text(svg, 0, yy + 4, lab, { fill: "var(--ink)", "font-size": 13 });
-    arr.forEach((v, i) => el("circle", { cx: x(v), cy: yy + ((i % 5) - 2) * 4, r: 4.5, fill: col, "fill-opacity": 0.8, stroke: "var(--bg)", "stroke-width": 1 }, svg));
-  });
-}
-$("#luckiest").textContent = Math.max(...S.holdout.sharpe_fixed).toFixed(2);
-
-/* zoo table */
-$("#zoo tbody").innerHTML = S.zoo.map(z => {
-  const esc = s => String(s).replace(/[&<>"']/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]);
-  const bar = v => `<div class="bar"><i style="width:${(100 * v / z.cutoffs).toFixed(1)}%"></i></div>`;
-  return `<tr class="${z.input ? "" : "ok"}"><td><b>${esc(z.name)}</b></td><td>${esc(z.where)}</td>
-    <td class="n">${z.decision} of ${z.cutoffs}${bar(z.decision)}</td><td class="n">${z.input} of ${z.cutoffs}${bar(z.input)}</td>
-    <td>${esc(z.reach)}</td><td class="n">${esc(minus(z.sharpe.toFixed(2)))}</td><td>${esc(z.in_rule)}</td></tr>`;
-}).join("");
-
-/* compiler messages */
-const titles = { peeks: "Reading the next hour", whole_history: "A whole-history average", centred: "A centred window" };
-$("#msgs").innerHTML = Object.keys(titles).map(k => `<div><h3>${titles[k]}</h3><pre class="msg"><code data-m="${k}"></code></pre></div>`).join("");
-for (const c of document.querySelectorAll("[data-m]")) c.textContent = S.compiler[c.dataset.m] ?? "(it compiled)";
-
-/* daylight saving */
-$("#dstrows").innerHTML = ["winter", "summer"].map(s => {
-  const d = S.dst[s];
-  const cells = d.flagged_by_hour.map((f, h) => `<div class="${f ? "on" : ""}" title="${String(h).padStart(2, "0")}:00: ${f} of ${d.cutoffs_by_hour[h]} cutoffs">${f ? "+" + (24 - h) : ""}</div>`).join("");
-  return `<h3 style="margin-top:0">${s[0].toUpperCase() + s.slice(1)}, UTC${minus(d.utc_offset)}</h3>
-    <p class="small">${d.flagged} of ${d.cutoffs} cutoffs flagged, all at ${String(d.local_hours[0]).padStart(2, "0")}:00 to 23:00; the leak is up to ${d.max_ahead} hours ahead. After the fix: ${d.fixed_flagged}.</p>
-    <div class="clock">${cells}</div><div class="hours">${d.flagged_by_hour.map((_, h) => `<span>${h % 3 === 0 || h >= 19 ? String(h).padStart(2, "0") : ""}</span>`).join("")}</div>`;
-}).join('<div style="height:18px"></div>');
-
-/* the tool */
-$("#c-use").textContent = S.code.usage || "";
-$("#c-out").textContent = S.code.usage_output || "";
-
-function drawAll() { drawHero(); drawExplorer(); drawSweep(); drawDots(); }
-const ro = new ResizeObserver(() => drawAll());
-for (const id of ["#hero", "#explorer", "#sweep", "#dots"]) ro.observe($(id));
-new MutationObserver(drawAll).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
-drawAll();
-}
-</script>
+  <footer class="wrap">
+    <a href="https://dodaflop1.github.io/">Luca Bonnici <span aria-hidden="true">↗</span></a>
+    <a href="https://dodaflop1.github.io/weir.html">About Weir <span aria-hidden="true">↗</span></a>
+    <a href="https://github.com/Dodaflop1/weir/tree/main/case-studies/lookahead-replay">Source code <span aria-hidden="true">↗</span></a>
+  </footer>
 </body>
 </html>

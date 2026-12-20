@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>How the replay test works · Weir · Luca Bonnici</title>
+  <meta name="description" content="How a time zone error affected a trend-following strategy and how I tested the correction on 50 new price histories.">
+  <meta name="author" content="Luca Bonnici">
+  <link rel="canonical" href="https://dodaflop1.github.io/weir/lookahead-replay/method.html">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="How the replay test works · Weir · Luca Bonnici">
+  <meta property="og:description" content="How a time zone error affected a trend-following strategy and how I tested the correction on 50 new price histories.">
+  <meta property="og:url" content="https://dodaflop1.github.io/weir/lookahead-replay/method.html">
+  <meta name="twitter:card" content="summary">
+  <link rel="icon" href="weir.svg?v=4" type="image/svg+xml">
+  <link rel="preload" href="fonts/geist.woff2" as="font" type="font/woff2" crossorigin>
+  <script src="theme.js"></script>
+  <link rel="stylesheet" href="style.css?v=4">
+  <script defer src="data.js?v=4"></script>
+  <script defer src="method.js?v=4"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="wrap masthead">
+    <div class="brand">
+      <a class="author" href="https://dodaflop1.github.io/">Luca Bonnici</a>
+      <span aria-hidden="true">/</span>
+      <a href="https://dodaflop1.github.io/weir.html">Weir</a>
+    </div>
+    <nav aria-label="Project">
+      <a href="index.html">Demo</a>
+      <a href="method.html" aria-current="page">How it works</a>
+      <a class="source" href="https://github.com/Dodaflop1/weir/tree/main/case-studies/lookahead-replay">GitHub <span aria-hidden="true">↗</span></a>
+      <button type="button" id="theme-toggle" hidden aria-label="Switch to light mode">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <g class="sun">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 1v2.5M12 20.5V23M1 12h2.5M20.5 12H23M4.2 4.2 6 6m12 12 1.8 1.8M4.2 19.8 6 18M18 6l1.8-1.8"/>
+          </g>
+          <path class="moon" d="M21.5 13A9.5 9.5 0 0 1 11 2.5 9.5 9.5 0 1 0 21.5 13Z"/>
+        </svg>
+      </button>
+    </nav>
+  </header>
+
+  <main id="main" class="wrap method">
+    <h1>How the replay test works</h1>
+    <p class="lead">A backtest simulates how a strategy would have traded in the past. If it uses prices that nobody knew yet, it can make a losing strategy look profitable. Traders call this lookahead bias.</p>
+
+    <section>
+      <h2>What does the strategy do each hour?</h2>
+      <p>I wrote a trend-following rule in <a href="https://github.com/Dodaflop1/weir">Weir</a>, my Python library for trading signals. It takes a position for the next hour using three measurements.</p>
+      <dl class="rule">
+        <div><dt>24-hour move</dt><dd>How far has the price risen or fallen since this hour yesterday?</dd></div>
+        <div><dt>Daily trend</dt><dd>How much did the price change between the two most recent daily closes?</dd></div>
+        <div><dt>Volatility</dt><dd>How much did hourly prices fluctuate over the past week?</dd></div>
+      </dl>
+      <p>The rule averages the first two percentages. A positive average means it bets on a rise, a negative one on a fall. At zero it sits out. Stronger trends increase the position up to a limit. Higher volatility reduces it.</p>
+      <details class="audit">
+        <summary>Read the trading rule in Python</summary>
+        <pre><code id="position"></code></pre>
+        <p>The code scales the average of the two moves by a typical daily move of 1.47%. It limits that score to the range from −1 to +1. It then multiplies by 0.3% divided by volatility, capped at 2.</p>
+        <p>A result of −1 means a $100 bet on a fall for every $100 in the account. The simulation allows positions up to twice the account value.</p>
+      </details>
+    </section>
+
+    <section id="pattern">
+      <h2>How the 8 PM trade exposed the bug</h2>
+      <p>First I ran the same two years of random prices twice. Every hourly position matched. Then I changed only the prices after 9 PM on May 27 and ran the strategy again.</p>
+      <p>At 8 PM the price was <strong>$80.05</strong> in both runs. The midnight close was different. The buggy strategy had already used it to calculate the daily trend.</p>
+      <table>
+        <caption>What the strategy saw at 8 PM with the bug</caption>
+        <thead><tr><th scope="col">Measurement</th><th scope="col">Original</th><th scope="col">Replay</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Price at 8 PM</th><td>$80.05</td><td>$80.05</td></tr>
+          <tr><th scope="row">24-hour move</th><td>−1.41%</td><td>−1.41%</td></tr>
+          <tr><th scope="row">Midnight price used early</th><td>$79.89</td><td>$80.07</td></tr>
+          <tr><th scope="row">Daily trend</th><td>−1.52%</td><td>−1.30%</td></tr>
+          <tr><th scope="row">Short position per $100</th><td>$100.30</td><td>$92.83</td></tr>
+        </tbody>
+      </table>
+      <p>Both runs predicted a fall. The replay’s higher closing price made the downward trend look weaker. The positions shown here differ by $7.47 per $100 in the account. That’s how much the trade size changed, before any profit or loss.</p>
+    </section>
+
+    <section id="line">
+      <h2>When was the closing price available?</h2>
+      <p>The closing prices came with a date and no time zone. I deliberately read midnight as UTC. At the exchange, that was 7 PM. I fixed the error by using the exchange’s time zone.</p>
+      <figure class="diff">
+        <figcaption><a href="https://github.com/Dodaflop1/weir/blob/main/case-studies/lookahead-replay/pipeline.py#L80-L87">pipeline.py ↗</a></figcaption>
+        <div><span>−</span><code id="flawed">return (dates + pd.Timedelta(days=1)).dt.tz_localize("UTC")</code></div>
+        <div><span>+</span><code id="fixed">return (dates + pd.Timedelta(days=1)).dt.tz_localize(tz)</code></div>
+      </figure>
+      <p>With the fix, the strategy used the previous day’s close of $81.12 at 8 PM. It took the same <strong>$100.78 short position in both runs</strong>.</p>
+      <p>Weir checks the trading rule for attempts to read future values. Here, pandas had already put the future price into the daily trend before Weir saw it. That’s why I tested the whole process.</p>
+    </section>
+
+    <section id="fresh">
+      <h2>Could later prices still change earlier trades?</h2>
+      <p>I generated 50 new price histories and picked four times in each. That gave me 200 tests. Each time, I replaced only later prices and checked every position up to that point.</p>
+      <figure class="tests">
+        <figcaption>Tests where at least one earlier position changed</figcaption>
+        <div><span>With the bug</span><span class="ruler"><i id="fail-bar"></i></span><strong id="before">32 of 200</strong></div>
+        <div><span>After the fix</span><span class="ruler"><i id="pass-bar"></i></span><strong id="after">0 of 200</strong></div>
+      </figure>
+      <p>Only 43 of the 200 tests fell in the five-hour window. In all 43, the incorrect time zone changed the daily trend. In 11 of those tests the position was already at its limit, so its size stayed the same.</p>
+      <p><strong>After the fix, both the trend and the position stayed the same in all 200 tests.</strong> The test can still miss errors if the original data already contains information from the future.</p>
+      <details class="audit">
+        <summary>How I found the five-hour window</summary>
+        <p>Before testing new prices, I checked every hour on ten days. Of those 240 tests, 50 changed the daily trend and 36 changed a bet. All failures occurred from 7 PM through 11 PM, which pointed to a clock error. With local time, both counts fell to zero.</p>
+      </details>
+    </section>
+
+    <section>
+      <h2>Reproduce the study</h2>
+      <p>The demo displays saved results from <a href="https://github.com/Dodaflop1/weir/blob/main/case-studies/lookahead-replay/study.py">study.py</a>. I used pandas 3.1.2 and synthetic prices with no trading fees. The <a href="https://github.com/Dodaflop1/weir/tree/main/case-studies/lookahead-replay#reproduce">full study</a> includes setup instructions and other types of lookahead bias.</p>
+      <a class="more" href="index.html#check">← Back to the replay</a>
+    </section>
+  </main>
+
+  <footer class="wrap">
+    <a href="https://dodaflop1.github.io/">Luca Bonnici <span aria-hidden="true">↗</span></a>
+    <a href="https://dodaflop1.github.io/weir.html">About Weir <span aria-hidden="true">↗</span></a>
+    <a href="https://github.com/Dodaflop1/weir/tree/main/case-studies/lookahead-replay">Source code <span aria-hidden="true">↗</span></a>
+  </footer>
+</body>
+</html>
