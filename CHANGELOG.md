@@ -2,7 +2,9 @@
 
 What changed in each release of Weir (`weir-signals` on PyPI and crates.io), written for people who use it. Design numbers point to the documents in [`docs/design/`](docs/design/).
 
-## Unreleased
+## 0.8.1 (December 2026)
+
+Speed-ups and a futures live fix from the 0.8.0 audit, merged since 0.8.0, up to 20 December 2026.
 
 ### Performance
 
@@ -21,6 +23,10 @@ What changed in each release of Weir (`weir-signals` on PyPI and crates.io), wri
 ### Changed
 
 - One difference: if the engine ever panicked inside a single stream's `update()`, it now raises an error instead of returning NaN (`update_all()` and panels already raised).
+
+### Fixed
+
+- **Futures live checks a contract's first daily bar against the calendar, as a backtest does.** On a daily futures chain, live accepted a contract's first bar between sessions (on Good Friday, say) when that row had no bar of the held or next contract; a backtest refused it. Live now refuses that row with the backtest's message, on both engines and from Rust and C. A later valid row that this used to make live refuse is now accepted.
 
 ## 0.8.0 (December 2026)
 

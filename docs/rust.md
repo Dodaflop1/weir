@@ -415,7 +415,7 @@ A saved file is text, so it reads well in review and diffs:
 
 ```text
 weir-ir 7
-writer weir-signals 0.8.0
+writer weir-signals 0.8.1
 signal mean_rev
 input 0 close Price
 input 1 t Time time
@@ -448,7 +448,7 @@ A signal with a higher timeframe ([design 0018](design/0018-timeframes.md)) save
 
 ```text
 weir-ir 12
-writer weir-signals 0.8.0
+writer weir-signals 0.8.1
 signal daily_trend
 input 0 t Time time
 input 1 close Price
