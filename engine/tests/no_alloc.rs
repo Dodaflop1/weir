@@ -898,6 +898,41 @@ fn events_do_not_allocate() {
     }
 }
 
+/// `reserve_events(n)` reserves for `at_open` too: `n` events taken by one row and not yet visible at its open, and
+/// `n` more taken by the next before the first `n` leave. Two such full rows allocate nothing.
+#[test]
+fn reserved_events_waiting_for_the_open_do_not_allocate() {
+    const H: f64 = 3_600_000_000.0;
+    const N: usize = 600; // well past the 64 a new stream has room for
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/golden");
+    let program = Program::load(dir.join("v17_events.weir-ir")).unwrap(); // `eps` is read at the open
+    let mut stream = program.stream();
+    stream.reserve_events(0, N).unwrap();
+    stream.reserve_time_windows(4 * N);
+    let open_new = program.outputs().iter().position(|o| o.name() == "open_new").unwrap();
+    let mut out = vec![0.0; program.outputs().len()];
+    let mut row = |r: usize, events: usize| -> Result<f64, TickError> {
+        let t = 1.7e15 + H * r as f64;
+        for i in 0..events {
+            stream.push_event(0, t + 1e6 * (i + 1) as f64, &[1.0, 2.0, 0.0, 0.0])?; // all of one period
+        }
+        stream.update_into(&[t, 1.0], &mut out)?;
+        Ok(out[open_new])
+    };
+    // the period's first event, taken and then seen at the open, before counting
+    assert_eq!((row(0, 1), row(1, 0)), (Ok(0.0), Ok(1.0)));
+    let mut seen = [0.0; 3];
+    let (res, allocs) = allocations(|| {
+        for ((r, events), seen) in [(2, N), (3, N), (4, 0)].into_iter().zip(&mut seen) {
+            *seen = row(r, events)?;
+        }
+        Ok::<(), TickError>(())
+    });
+    res.unwrap();
+    assert_eq!(seen, [0.0, N as f64, N as f64], "each row's events reach the open one row later");
+    assert_eq!(allocs, 0, "{allocs} allocations with {N} events reserved");
+}
+
 #[test]
 #[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn adjusted_prices_do_not_allocate() {

@@ -981,6 +981,52 @@ class Diagnostics(unittest.TestCase):
             return eps.v
         self.assertEqual(codes(dates_no_tz), ["W0222"])
 
+    def test_every_invalid_declaration_is_w0222_and_says_why(self):
+        ok = {"actual": Price, "bar": "1h"}
+        cases = [
+            ({"bar": "1h"}, "event input `eps` declares no fields"),
+            ({"count": Price, "bar": "1h"}, "event field `count` of `eps` has a reserved name"),
+            ({"actual": 42, "bar": "1h"}, "event field `actual` of `eps` has no unit"),
+            ({"actual": Price}, "event input `eps` needs `bar=`, the base bar length"),
+            ({"actual": Price, "bar": 3600}, "`bar=` of `eps` must be a duration or \"session\", found 3600"),
+            ({"actual": Price, "bar": "session"}, "`bar=\"session\"` of `eps` needs `calendar=`"),
+            ({"actual": Price, "bar": "session", "calendar": "24/7"},
+             "`calendar=` of `eps`: a session calendar is needed: \"24/7\" has no sessions"),
+            (dict(ok, calendar="XNYS"), "`calendar=` of `eps` needs `bar=\"session\"`"),
+            (dict(ok, delay=5), "`delay=` of `eps` must be a duration, found 5"),
+            (dict(ok, scope="panel"), "`scope=` of `eps` must be \"instrument\" or \"global\", found 'panel'"),
+            (dict(ok, revision=True), "`revision=True` of `eps` needs `period=True`"),
+            (dict(ok, dates="start", tz="UTC"), "`dates=` of `eps` must be \"end\", found 'start'"),
+            (dict(ok, tz="UTC"), "`dates=` of `eps` must be \"end\", found None"),
+            (dict(ok, dates="end"), "`dates=\"end\"` of `eps` needs `tz=`, a time zone"),
+            (dict(ok, dates="end", tz="Mars/Olympus"), "`tz=` of `eps`: "),
+            (dict(ok, real_midnights="yes"), "`real_midnights=` of `eps` must be True or False, found 'yes'"),
+            (dict(ok, dates="end", tz="UTC", real_midnights=True),
+             "`eps` declares both `dates=\"end\"` and `real_midnights=True`"),
+            (dict(ok, t="close"), "`t=` of `eps` must name the signal's `Time` input, found 'close'"),
+        ]
+        for kw, message in cases:
+            with self.subTest(message):
+                def prog(t: Time, close: Price, eps: Events(**kw)):
+                    return close
+                with self.assertRaises(WeirError) as cm:
+                    Signal(prog)
+                self.assertEqual(cm.exception.codes, ["W0222"])  # that one and nothing else
+                self.assertIn(message, str(cm.exception))
+
+        def no_time(close: Price, eps: Events(**ok)):
+            return close
+
+        def two_bars(t: Time, a: Events(x=Ratio, bar="1h"), b: Events(x=Ratio, bar="15min")):
+            return a.x + b.x
+        for prog, message in ((no_time, "`eps` is an event input, but the signal has no `Time` input"),
+                              (two_bars, "`a` declares `bar=` 1h but `b` declares 15min")):
+            with self.subTest(message):
+                with self.assertRaises(WeirError) as cm:
+                    Signal(prog)
+                self.assertEqual(cm.exception.codes, ["W0222"])
+                self.assertIn(message, str(cm.exception))
+
     def test_restated_values_are_tainted_through_every_op(self):
         from test_guarantees import gen_num
 

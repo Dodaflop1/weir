@@ -2436,3 +2436,6 @@ pub unsafe extern "C" fn weir_stream_chain_state(s: *const CStream, row: *mut f6
     }));
     r.unwrap_or(-1)
 }
+
+#[cfg(test)]
+mod boundary_tests;

@@ -274,3 +274,24 @@ fn hourly_text() -> String {
      ev 0 5 0.0 0.0 0.0 0.0 0.0\nev 0 5 0.0 0.0 1.0 0.0 0.0\nev 0 5 0.0 4.0 -1.0 0.0 0.0\n\
      ev 0 5 0.0 1.0 -1.0 0.0 0.0\nconst 0 1 3600000000.0\noutputs 4 0 1 2 3\n".to_string()
 }
+
+/// A push to the lane one past the last is an error naming the lane, not a panic, and changes nothing: before any
+/// lane exists, and once two do.
+#[test]
+fn a_push_to_the_lane_after_the_last_is_an_error() {
+    let mut s = hourly().panel_stream();
+    let mut out = [0.0; 8];
+    for lanes in [0, 2] {
+        if lanes > 0 {
+            s.update(&[T0, T0], &[true, true], &mut out).unwrap();
+        }
+        let before = s.snapshot();
+        for lane in [lanes, lanes + 1] {
+            assert_eq!(s.push_event(0, Some(lane), T0 + 1.5 * H, &[1.0]),
+                       Err(TickError::EventLane { input: 0, lane: Some(lane), lanes }));
+        }
+        assert_eq!(s.snapshot(), before, "{lanes} lanes: a refused push changed the state");
+    }
+    // the last lane takes it, with the first sequence number
+    assert_eq!(s.push_event(0, Some(1), T0 + 1.5 * H, &[1.0]).map(|p| (p.seq, p.late)), Ok((0, false)));
+}
