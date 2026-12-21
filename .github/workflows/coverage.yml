@@ -8,9 +8,9 @@ name: coverage
 #
 #   The whole pytest suite on the Rust engine, under coverage.py, with the
 #   engine built with LLVM coverage instrumentation (cargo-llvm-cov).
-#   `cargo test --workspace` runs first with the same instrumentation, so the
-#   Rust report counts lines run by the Rust tests and by the Python tests
-#   (which reach the engine through weir-capi).
+#   `cargo test --workspace` runs first with the same instrumentation, and the
+#   C smoke test last, so the Rust report counts lines run by the Rust tests,
+#   the Python tests (which reach the engine through weir-capi) and the C test.
 #
 #   There is no separate run on the Python engine: the suite expects the Rust
 #   engine (its compatibility digests and cross-engine tests run both), so
@@ -77,6 +77,12 @@ jobs:
         run: python -c "import sys; sys.path.insert(0, 'python'); import weir; assert weir.engine() == 'rust', weir.engine()"
       - name: Run the Python tests (coverage.py)
         run: python -m pytest $PYTEST_ARGS
+      - name: Run the C smoke test (C functions the Python tests never call)
+        # The c-api workflow's command, against the instrumented library.
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -pedantic -I engine-capi/include engine-capi/tests/c/smoke.c \
+             -L target/release -lweir_engine -lm -Wl,-rpath,"$PWD/target/release" -o smoke
+          ./smoke tests/golden
       - name: Reports
         # Runs even when a test failed: the numbers are still worth seeing.
         if: ${{ !cancelled() }}
@@ -93,7 +99,7 @@ jobs:
             echo
             coverage report --format=markdown --sort=cover
             echo
-            echo "## Rust coverage (cargo tests and the Python tests)"
+            echo "## Rust coverage (cargo tests, the Python tests and the C smoke test)"
             echo
             echo "Line coverage, least covered first."
             echo
