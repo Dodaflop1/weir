@@ -2,18 +2,21 @@ name: coverage
 
 # The coverage report (LUC-122): which lines the tests run, Python and Rust.
 # A report only: no threshold, nothing fails on a low number, and nothing is
-# uploaded to a third-party service. Each job writes a summary (total and per
+# uploaded to a third-party service. The job writes a summary (total and per
 # file) to the run's summary page and uploads the HTML reports as an artifact.
 # Runs on every pull request and on pushes to main. Not a required check.
 #
-#   - "Rust engine": the whole pytest suite on the Rust engine, under
-#     coverage.py, with the engine built with LLVM coverage instrumentation
-#     (cargo-llvm-cov). `cargo test --workspace` runs first with the same
-#     instrumentation, so the Rust report counts lines run by the Rust tests
-#     and by the Python tests (which reach the engine through weir-capi).
-#   - "Python engine": the whole pytest suite on the Python reference engine
-#     (WEIR_ENGINE=python), under coverage.py. The Rust engine is still built:
-#     some tests compare the two engines.
+#   The whole pytest suite on the Rust engine, under coverage.py, with the
+#   engine built with LLVM coverage instrumentation (cargo-llvm-cov).
+#   `cargo test --workspace` runs first with the same instrumentation, so the
+#   Rust report counts lines run by the Rust tests and by the Python tests
+#   (which reach the engine through weir-capi).
+#
+#   There is no separate run on the Python engine: the suite expects the Rust
+#   engine (its compatibility digests and cross-engine tests run both), so
+#   WEIR_ENGINE=python fails thousands of tests by design. The reference
+#   engine, python/weir/engine_py.py, is measured here through those
+#   cross-engine tests.
 #
 # To run it locally, see CONTRIBUTING.md ("Dependency audit and coverage").
 
@@ -38,7 +41,7 @@ env:
 
 jobs:
   rust-engine:
-    name: Coverage / Rust engine (Python and Rust)
+    name: Coverage (Python and Rust)
     runs-on: ubuntu-latest
     env:
       # Without LTO the instrumented test binaries and the instrumented
@@ -107,50 +110,14 @@ jobs:
           t = data["totals"]["lines"]
           print(f"| **Total** | **{t['count']}** | **{t['count'] - t['covered']}** | **{t['percent']:.1f}%** |")
           EOF
-          } >> "$GITHUB_STEP_SUMMARY"
+          } > coverage-summary.md
+          # on the run's summary page, and in this step's log
+          cat coverage-summary.md >> "$GITHUB_STEP_SUMMARY"
+          cat coverage-summary.md
       - name: Upload the HTML reports
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
-          name: coverage-rust-engine
-          path: coverage-html/
-          if-no-files-found: ignore
-
-  python-engine:
-    name: Coverage / Python engine
-    runs-on: ubuntu-latest
-    env:
-      WEIR_ENGINE: python
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.13"
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install Python dependencies
-        run: python -m pip install numpy pandas polars pyarrow exchange_calendars "TA-Lib==0.8.4" "pytest>=8" "pytest-xdist>=3.6" coverage pytest-cov
-      - name: Build the Rust engine (for the tests that compare the two engines)
-        run: python scripts/build_engine.py
-      - name: Check the Python engine is the one under test
-        run: python -c "import sys; sys.path.insert(0, 'python'); import weir; assert weir.engine() == 'python', weir.engine()"
-      - name: Run the Python tests (coverage.py)
-        run: python -m pytest $PYTEST_ARGS
-      - name: Report
-        if: ${{ !cancelled() }}
-        run: |
-          coverage combine --append || true
-          coverage html -q -d coverage-html/python --title "Weir: Python, Python engine"
-          {
-            echo "## Python coverage (tests on the Python engine)"
-            echo
-            echo "Statement and branch coverage, least covered first."
-            echo
-            coverage report --format=markdown --sort=cover
-          } >> "$GITHUB_STEP_SUMMARY"
-      - name: Upload the HTML report
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: coverage-python-engine
+          name: coverage-html
           path: coverage-html/
           if-no-files-found: ignore
