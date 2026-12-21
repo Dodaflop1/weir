@@ -3611,18 +3611,21 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
     fn planted_second_exit_over_slot_1_is_caught() {
         crate::panel_tests::assert_caught(Bug::SecondExitOverSlot1, two_exit_goldens_mismatch);
         crate::panel_tests::assert_caught(Bug::SecondExitOverSlot1, single_golden_mismatch);
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
     fn planted_close_skipped_after_a_reversal_is_caught() {
         crate::panel_tests::assert_caught(Bug::CloseSkippedAfterReversal, single_golden_mismatch);
         crate::panel_tests::assert_caught(Bug::CloseSkippedAfterReversal, crate::panel_tests::check_goldens);
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
     fn planted_reversal_charged_the_new_entrys_commission_is_caught() {
         crate::panel_tests::assert_caught(Bug::ReversalChargedNewEntry, single_golden_mismatch);
         crate::panel_tests::assert_caught(Bug::ReversalChargedNewEntry, crate::panel_tests::check_goldens);
@@ -3890,6 +3893,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "replays golden files: over 2 minutes under Miri")]
     fn the_capacity_goldens_hold() {
         assert_eq!(golden_mismatch("v15_capacity"), None);
         assert_eq!(crate::panel_tests::check_goldens(), None);
@@ -3964,6 +3968,7 @@ mod tests {
     // ---------------------------------------------------------- planted bugs (design 0021, §6)
 
     #[test]
+    #[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
     fn planted_capacity_bugs_are_caught() {
         for bug in [Bug::BudgetNotShared, Bug::ImpactOnOwnFill, Bug::EntryRestCarried, Bug::ExitRestCancelled,
                     Bug::EntryCommissionOnFirstPartial, Bug::BracketWhileExiting, Bug::DelistingCapped,
@@ -3975,6 +3980,7 @@ mod tests {
 
     /// Which checks see each bug: the hand cases alone, or the goldens alone, where §6 names them.
     #[test]
+    #[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
     fn planted_capacity_bugs_are_caught_where_section_6_says() {
         let goldens = || golden_mismatch("v15_capacity").or_else(crate::panel_tests::check_goldens);
         for bug in [Bug::BudgetNotShared, Bug::ImpactOnOwnFill, Bug::ExitRestCancelled,
@@ -4024,6 +4030,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "replays golden files: over 2 minutes under Miri")]
     fn the_margin_goldens_hold() {
         assert_eq!(margin_goldens_mismatch(), None);
     }
@@ -4256,6 +4263,7 @@ mod tests {
     /// by snapshots too), then reverted. (The trade table's order, `funding_per_bar`'s and the portfolio's
     /// are Python's and phase 3's.)
     #[test]
+    #[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
     fn planted_margin_bugs_are_caught() {
         for bug in MARGIN_BUGS {
             crate::panel_tests::assert_caught(bug, margin_mismatch);
@@ -4264,6 +4272,7 @@ mod tests {
 
     /// Which checks see each bug: the hand cases alone, or the goldens alone.
     #[test]
+    #[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
     fn planted_margin_bugs_are_caught_where_expected() {
         for bug in [Bug::LimitLevelFromOpen, Bug::CommissionOnlyCutCounted, Bug::NoForgivenessAfterFunding,
                     Bug::ShortLimitKeptWhenUnborrowable, Bug::OweFlooredAtZero, Bug::RoundingResidueLevel,
@@ -4718,11 +4727,13 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "replays golden files: over 2 minutes under Miri")]
     fn the_entry_orders_goldens_hold() {
         assert_eq!(entry_orders_goldens_mismatch(), None);
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
     fn planted_entry_order_bugs_are_caught() {
         for bug in [Bug::BuyStopRoundedDown, Bug::GapAtTheLevel, Bug::StopLimitAboveCap, Bug::StopLimitForgetsTrigger,
                     Bug::ExpiryOnNanBars, Bug::ExpiryOffByOne] {
@@ -4934,11 +4945,13 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "replays golden files: over 2 minutes under Miri")]
     fn the_percent_cost_goldens_hold() {
         assert_eq!(percent_goldens_mismatch(), None);
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
     fn planted_percent_cost_bugs_are_caught() {
         for bug in [Bug::PercentOfSignedPrice, Bug::PercentAfterCosts, Bug::CostRoundedDown, Bug::CostSnapSkipped,
                     Bug::CostRoundedApart] {
@@ -5053,11 +5066,13 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "replays golden files: over 2 minutes under Miri")]
     fn the_cost_series_goldens_hold() {
         assert_eq!(series_goldens_mismatch(), None);
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
     fn planted_cost_series_bugs_are_caught() {
         for bug in [Bug::SeriesReadAtFillBar, Bug::InvalidLatchedAsZero, Bug::WarmupCountedAsHeld,
                     Bug::ScaleOnConstants, Bug::StaleRestFills] {
@@ -5331,11 +5346,13 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "replays golden files: over 2 minutes under Miri")]
     fn the_management_goldens_hold() {
         assert_eq!(management_goldens_mismatch(), None);
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
     fn planted_management_bugs_are_caught() {
         for bug in [Bug::FillBarPathFromOpen, Bug::NearExtremeWrongWay, Bug::TrailLoosens, Bug::FloorLostOnUpdate,
                     Bug::BestBeforeFill] {
@@ -5423,6 +5440,7 @@ mod tests {
     /// `tv_exit_fill` (now `path_exit` from the open) gives exactly the old results on random bars, including a
     /// high below the low, an open outside the bar, NaN, infinite and equal levels, and tick counts.
     #[test]
+    #[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
     fn tv_exit_fill_is_the_old_rule() {
         fn pick(rng: &mut crate::panel_tests::Rng, ticked: bool) -> f64 {
             let r = rng.next();
@@ -5507,12 +5525,14 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "replays golden files: over 2 minutes under Miri")]
     fn the_account_goldens_hold() {
         assert_eq!(account_goldens_mismatch(), None);
     }
 
     /// §8.3's planted bugs that the Rust broker can hold, each caught by the goldens, then reverted.
     #[test]
+    #[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
     fn planted_account_bugs_are_caught() {
         let bugs = [Bug::AccountCheckAtClose, Bug::AccountLevelInactiveOnFillBar, Bug::AccountLevelRoundedWithTrader,
                     Bug::AccountDailyFloorAtMidnight, Bug::AccountLateDayClosedOnNextClose,

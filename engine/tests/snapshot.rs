@@ -132,6 +132,7 @@ fn streams_mismatch(count: usize, seed: u64) -> Option<String> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn the_programs_include_two_exit_brokers() {
     // IR 10 is IR 9 plus brokers with two exit slots: the generator writes it only for them (one kind in 24 is a
     // plain strategy since design 0037 added the account kind: 360 programs)
@@ -140,6 +141,7 @@ fn the_programs_include_two_exit_brokers() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn a_restored_stream_continues_bit_for_bit() {
     if let Some(m) = streams_mismatch(240, 42) {
         panic!("{m}");
@@ -230,6 +232,7 @@ fn panels_mismatch(count: usize, seed: u64) -> Option<String> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn a_restored_panel_continues_bit_for_bit() {
     if let Some(m) = panels_mismatch(200, 7) {
         panic!("{m}");
@@ -259,6 +262,7 @@ fn ir(body: &str) -> String {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn a_snapshot_of_another_program_is_refused() {
     let progs = programs(40, 3);
     for (i, (_, p)) in progs.iter().enumerate() {
@@ -323,6 +327,7 @@ fn restore(p: &Program, bytes: &[u8], panel: bool) -> Result<Vec<u8>, SnapshotEr
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn every_single_byte_corruption_is_refused() {
     for (p, snap, panel) in victims() {
         assert_eq!(restore(&p, &snap, panel).as_ref(), Ok(&snap));
@@ -342,6 +347,7 @@ fn every_single_byte_corruption_is_refused() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn truncation_at_every_length_is_refused() {
     for (p, snap, panel) in victims() {
         for len in 0..snap.len() {
@@ -370,6 +376,7 @@ fn another_format_version_is_refused() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn impossible_state_is_refused_or_runs_without_panicking() {
     let mut rng = Rng::new(5);
     let (mut accepted, mut refused) = (0, 0);

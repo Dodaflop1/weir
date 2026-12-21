@@ -44,6 +44,22 @@ WEIR_PROPTEST_N=3000 python -m unittest tests.test_guarantees   # longer propert
 python bench/bench.py
 ```
 
+### Dependency audit and coverage
+
+Two reports run on every pull request and on `main`; neither is a required check. The `audit` workflow (also weekly) checks every dependency for known security advisories: Rust with [cargo-deny](https://github.com/EmbarkStudios/cargo-deny), which also checks licences and sources against `deny.toml`, and Python with [pip-audit](https://github.com/pypa/pip-audit). The `coverage` workflow runs the whole test suite under [coverage.py](https://coverage.readthedocs.io) (settings in `.coveragerc`) and [cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov), writes the totals and per-file percentages to the run's summary page, and uploads the HTML reports as artifacts; there is no threshold. To run them locally: `cargo deny check` (and `cargo deny --manifest-path engine/fuzz/Cargo.toml check`), `pip-audit` (audits the Python environment it runs in), `python -m pytest tests -n auto --cov --cov-report=html` and `cargo llvm-cov --workspace --release --html`.
+
+## Mutation testing and memory-safety checks
+
+Two slow workflows run weekly (and on demand from the Actions tab), never on pull requests, and are not required checks. `mutation` plants small bugs, one at a time, and lists in its summary each one that no test caught: [cargo-mutants](https://mutants.rs) over `engine/`, and [mutmut](https://github.com/boxed/mutmut) over the Python code where a wrong answer is silent (the scopes, and why, are in `scripts/mutation/python_mutants.py`). `memory safety` runs the engine's tests under [Miri](https://github.com/rust-lang/miri), and the C ABI, `smoke.c` and the Python suite under AddressSanitizer and UndefinedBehaviorSanitizer; a test too slow for Miri is marked `#[cfg_attr(miri, ignore = "...")]`. To run a slice of each locally (the workflows' `env:` blocks hold the settings that make them faster):
+
+```bash
+cargo install cargo-mutants --locked
+cargo mutants -p weir-signals --shard 0/100 --cargo-arg=--release -- --lib --tests
+pip install mutmut && python scripts/build_engine.py && python scripts/mutation/python_mutants.py checks
+rustup toolchain install nightly --component miri rust-src
+MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-deterministic-floats" cargo +nightly miri test -p weir-signals --lib
+```
+
 ## Packaging
 
 `pip install .` and `python -m build` compile the engine themselves: `setup.py` runs `scripts/build_engine.py` during `build_py` and copies the library into the package's `weir/_lib/`. The wheel is tagged `py3-none-<platform>` because the engine is loaded with ctypes, not as a CPython extension, so one wheel per platform covers every Python ≥ 3.11. The sdist carries the Rust sources and builds the engine with cargo on install. `WEIR_BUILD_ENGINE=0` builds a pure-Python package instead.

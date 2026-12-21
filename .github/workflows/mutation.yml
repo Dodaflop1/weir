@@ -1,0 +1,135 @@
+name: mutation
+
+# Mutation testing (LUC-122): plant one small bug at a time (`<` for `<=`, `+` for `-`, a
+# constant changed, a call's argument dropped) and check that some test fails. A mutant
+# every test still passes ("missed" in Rust, "survived" in Python) is a place where a real
+# bug of that shape would go unnoticed.
+#
+# - Rust: cargo-mutants over engine/ (crate weir-signals), against its own tests (unit and
+#   integration; not the doctests, nor robustness.rs's 90-second
+#   every_single_byte_corruption_is_survived, which can only catch a panic). 24 shards.
+# - Python: mutmut over the code where a wrong answer is silent, each scope with the tests
+#   written for it (scripts/mutation/python_mutants.py says which and why).
+#
+# Weekly and on demand; never on pull requests and never a required check. Survivors don't
+# fail a job: each job's summary lists them (file, line, the change), the "report" job
+# adds the shards up, and the full results are artifacts. A red job means a tool could
+# not run. To run a slice locally, see "Mutation testing and memory-safety checks" in
+# CONTRIBUTING.md.
+
+on:
+  schedule:
+    - cron: "23 1 * * 6"   # Saturdays, 01:23 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutation-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  rust:
+    name: mutants / rust ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
+    env:
+      # the release profile at opt-level 1, without LTO, built incrementally: each mutant
+      # rebuilds in seconds, and the tests still run fast
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_INCREMENTAL: "true"
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-mutants
+        run: cargo install cargo-mutants --version 27.1.0 --locked
+      - name: cargo mutants, shard ${{ matrix.shard }} of 24
+        # Exit codes: 0 all caught, 2 some missed, 3 some timed out: all reported below.
+        # `timeout` stops it (SIGINT) before the job's limit, keeping what it finished.
+        run: |
+          set +e
+          timeout -s INT 300m cargo mutants -p weir-signals --shard ${{ matrix.shard }}/24 --sharding round-robin \
+            -j 2 --cargo-arg=--release --output mutants-shard \
+            -- --lib --tests -- --skip every_single_byte_corruption_is_survived
+          rc=$?
+          case $rc in
+            0|2|3) exit 0 ;;
+            124|130) echo "::warning::stopped at the time limit; the report covers the mutants it finished"; exit 0 ;;
+            *) exit $rc ;;
+          esac
+      - name: Report the missed mutants
+        if: always()
+        run: python3 scripts/mutation/rust_report.py mutants-shard/mutants.out --title "Rust mutants, shard ${{ matrix.shard }} of 24" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: mutants-rust-${{ matrix.shard }}
+          path: mutants-shard/mutants.out/
+          retention-days: 30
+          if-no-files-found: ignore
+
+  python:
+    name: mutants / python ${{ matrix.scope }} ${{ matrix.k }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { scope: checks, k: 0, n: 1 }
+          - { scope: fills, k: 0, n: 4 }
+          - { scope: fills, k: 1, n: 4 }
+          - { scope: fills, k: 2, n: 4 }
+          - { scope: fills, k: 3, n: 4 }
+          - { scope: live, k: 0, n: 4 }
+          - { scope: live, k: 1, n: 4 }
+          - { scope: live, k: 2, n: 4 }
+          - { scope: live, k: 3, n: 4 }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Python dependencies
+        run: python -m pip install numpy pandas polars pyarrow exchange_calendars "TA-Lib==0.8.4" "pytest>=8" "mutmut==3.10.0"
+      - name: Build the Rust engine
+        run: python scripts/build_engine.py
+      - name: mutmut, scope ${{ matrix.scope }}, shard ${{ matrix.k }} of ${{ matrix.n }}
+        run: python scripts/mutation/python_mutants.py ${{ matrix.scope }} --shard ${{ matrix.k }}/${{ matrix.n }} --minutes 290 --out mutants-report
+      - name: Report the surviving mutants
+        if: always()
+        run: cat mutants-report/summary.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: mutants-python-${{ matrix.scope }}-${{ matrix.k }}
+          path: mutants-report/
+          retention-days: 30
+          if-no-files-found: ignore
+
+  report:
+    name: mutants / report
+    needs: [rust, python]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: mutants-*
+          path: results
+      - name: All shards, one table each
+        run: |
+          {
+            python3 scripts/mutation/rust_report.py results/mutants-rust-*/ --title "Rust mutants (engine/), all shards"
+            python3 scripts/mutation/python_mutants.py merge results/mutants-python-*/results.json
+          } >> "$GITHUB_STEP_SUMMARY"

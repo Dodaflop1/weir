@@ -1,0 +1,58 @@
+# cargo-deny settings for the dependency audit (.github/workflows/audit.yml).
+#
+#     cargo deny check                                           # the workspace
+#     cargo deny --manifest-path engine/fuzz/Cargo.toml check    # the fuzz crate
+#
+# (cargo-deny finds this file by looking up from the manifest's directory.)
+#
+# The workspace (weir-signals, weir-capi) has no third-party dependencies by
+# design (docs/design/0006-rust-api.md); the fuzz crate has a few. Both are
+# checked with this file. engine/experiments/jit is a throwaway prototype that
+# no longer builds against the engine and is never built by CI, so it is not
+# checked.
+[graph]
+all-features = true
+
+[advisories]
+# Every RustSec advisory, including unmaintained and unsound crates, is an error.
+# An ignore needs a written reason next to it, and the PR that adds it lists it.
+ignore = []
+
+[licenses]
+# Weir is MIT. Only permissive licences that fit an MIT project are allowed;
+# anything else (copyleft, unknown, no licence) fails the check.
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    # LLVM's old licence: libfuzzer-sys bundles libFuzzer under it (fuzz crate only).
+    "NCSA",
+]
+confidence-threshold = 0.9
+# The list covers both crates checked, so an entry one of them never uses is fine.
+unused-allowed-license = "allow"
+
+[licenses.private]
+# Our own unpublished crates (`publish = false`, e.g. the fuzz crate, which has no
+# licence field) are not checked; their dependencies still are.
+ignore = true
+
+[bans]
+# Two versions of one crate is a warning, not an error: it costs build time, not safety.
+multiple-versions = "warn"
+wildcards = "deny"
+# Path dependencies inside this repository (weir-capi -> weir-signals) carry no version.
+allow-wildcard-paths = true
+
+[sources]
+# Crates come from crates.io only: no git dependencies, no other registries.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

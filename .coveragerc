@@ -1,0 +1,13 @@
+# coverage.py settings for the coverage report (.github/workflows/coverage.yml).
+# A report only: nothing here fails a build.
+[run]
+source = weir
+branch = true
+parallel = true
+# Some tests run Weir in a subprocess (the CLI, sweeps' spawned workers): measure those too.
+patch = subprocess
+
+[report]
+show_missing = false
+skip_empty = true
+precision = 1

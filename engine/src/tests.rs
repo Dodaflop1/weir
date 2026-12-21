@@ -320,6 +320,7 @@ fn streamed(p: &Program, cols: &[Vec<f64>], t: usize) -> (Vec<f64>, u64) {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn backtest_blocks_carry_state_bit_for_bit() {
     use crate::batch::{run_blocked, BLOCK};
     for (ir, ticked) in [(RICH, false), (TICKED, true)] {

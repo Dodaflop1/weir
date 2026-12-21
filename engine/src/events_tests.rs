@@ -138,6 +138,7 @@ fn a_global_input_stepped_once_per_lane_is_caught() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn the_queue_left_out_of_a_snapshot_is_caught() {
     assert!(single_matches(usize::MAX) && single_matches(3) && single_matches(40));
     plant(Some(Bug::EventQueueNotSaved));

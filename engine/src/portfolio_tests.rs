@@ -208,6 +208,7 @@ fn account_mismatch(seeds: std::ops::Range<u64>) -> Option<String> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn the_long_layout_equals_the_dense_grid_on_portfolios() {
     for (seed, p, _, _, d) in cases(0..40) {
         assert_eq!(crate::panel_tests::long_mismatch(&p, &d, seed), None);
@@ -236,6 +237,7 @@ fn presence_mismatch(seeds: std::ops::Range<u64>) -> Option<String> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn the_long_layout_equals_the_dense_grid_on_portfolios_at_every_presence() {
     assert_eq!(presence_mismatch(0..20), None);
     assert_caught(Bug::LongScatterNextStep, || presence_mismatch(0..4));
@@ -262,22 +264,26 @@ fn selection_mismatch(seeds: std::ops::Range<u64>) -> Option<String> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn selected_outputs_equal_the_full_run_on_portfolios() {
     assert_eq!(selection_mismatch(0..20), None);
     assert_caught(Bug::SelectedOutputShifted, || selection_mismatch(0..4));
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn portfolio_backtest_equals_live() {
     assert_eq!(schedules_mismatch(0..120), None);
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn the_account_is_cash_plus_the_holdings_in_lane_order() {
     assert_eq!(account_mismatch(0..120), None);
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "random programs: over 2 minutes under Miri")]
 fn random_portfolios_trade() {
     // the cases are not vacuous: they fill, short, miss orders, scale buys and delist with positions open
     let (mut fills, mut shorts, mut missed, mut shortfalls, mut delists, mut busts) = (0, 0, 0, 0, 0, 0);
@@ -302,6 +308,7 @@ fn random_portfolios_trade() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn one_lane_always_present_is_the_single_instrument_run() {
     for (s, p, _, _, mut d) in cases(0..60) {
         let t = d.rows;
@@ -504,6 +511,7 @@ fn scaled_position_mismatch() -> Option<String> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_scaled_buys_not_checked_again_are_caught() {
     assert_caught(Bug::ScaledBuyNotChecked, scaled_min_mismatch);
     assert_caught(Bug::ScaledBuyNotChecked, check_goldens);
@@ -545,6 +553,7 @@ fn lots_read_as_exact_decimals_and_round_toward_zero() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "replays golden files: over 2 minutes under Miri")]
 fn the_goldens_catch_most_planted_bugs() {
     for bug in [Bug::SolvePreTrade, Bug::AbsentTradesAtMark, Bug::DelistingLeftOpen, Bug::RebalanceLaneZero,
                 Bug::RebalanceEveryBar, Bug::BuysBeforeSells, Bug::LotsNearest] {
@@ -568,12 +577,14 @@ fn planted_two_cycle_to_the_max_is_caught() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_stale_new_portfolio_lane_is_caught() {
     // the batch schedule makes every lane at the start; only the live one adds lanes as they list
     assert_caught(Bug::StaleNewLane, || schedules_mismatch(0..60));
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_delisting_left_open_is_caught_on_random_panels() {
     // a lane that delisted holds nothing from its last row on
     let check = || {
@@ -593,6 +604,7 @@ fn planted_delisting_left_open_is_caught_on_random_panels() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "replays golden files: over 2 minutes under Miri")]
 fn golden_portfolio_runs_in_both_schedules() {
     let (p, d, _) = read_golden("v9_portfolio");
     assert_eq!(p.ir_version(), 9);
@@ -675,6 +687,7 @@ fn split_mismatch(seeds: std::ops::Range<u64>) -> (Option<String>, [usize; 4]) {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn a_restored_portfolio_continues_bit_for_bit() {
     let (m, [splits, pending, held, listed]) = split_mismatch(0..120);
     assert_eq!(m, None);
@@ -684,6 +697,7 @@ fn a_restored_portfolio_continues_bit_for_bit() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn a_restored_single_instrument_portfolio_continues_bit_for_bit() {
     for (s, p, _, _, d) in cases(0..60) {
         let t = d.rows;
@@ -711,6 +725,7 @@ fn a_restored_single_instrument_portfolio_continues_bit_for_bit() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_portfolio_missing_from_the_snapshot_is_caught() {
     // design 0015 §9 phase 4: a restored live portfolio that starts afresh (no cash spent, nothing held or pending)
     assert_caught(Bug::PortfolioNotSaved, || split_mismatch(0..60).0);
@@ -768,6 +783,7 @@ fn portfolio_orders_include_the_liquidation_of_a_bust_account() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn portfolio_orders_are_the_order_outputs_until_a_bust() {
     let mut checked = 0;
     // `absent="last_close"` (refused live) gives absent lanes orders too: left out
@@ -812,6 +828,7 @@ fn portfolio_orders_are_the_order_outputs_until_a_bust() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_orders_from_post_fill_positions_are_caught() {
     // the goldens rebalance on rows whose open filled the previous orders
     assert_caught(Bug::OrdersFromPostFillPositions, check_goldens);

@@ -310,11 +310,13 @@ fn plain_programs() -> Vec<(Program, bool)> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "replays golden files: over 2 minutes under Miri")]
 fn goldens_reproduce_the_python_engine() {
     assert_eq!(check_goldens(), None);
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "random programs: over 2 minutes under Miri")]
 fn batch_equals_live_on_random_panels() {
     let programs = cs_programs().into_iter().map(|p| (p, false)).chain(plain_programs());
     for (i, (p, ints)) in programs.enumerate() {
@@ -349,6 +351,7 @@ fn single_instrument_mismatch(p: &Program, d: &Panel) -> Option<String> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn a_lane_without_cs_ops_is_the_instrument_alone() {
     for (p, ints) in plain_programs() {
         for seed in 0..40 {
@@ -359,6 +362,7 @@ fn a_lane_without_cs_ops_is_the_instrument_alone() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn one_lane_always_present_is_the_single_instrument_run() {
     for p in cs_programs() {
         for seed in 0..20 {
@@ -379,6 +383,7 @@ fn one_lane_always_present_is_the_single_instrument_run() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn absent_cells_are_nan_and_their_values_ignored() {
     for p in cs_programs() {
         let d = random_panel(&p, 77);
@@ -404,6 +409,7 @@ fn absent_cells_are_nan_and_their_values_ignored() {
 // -------------------------------------------------------------- rejected calls
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn panel_shapes_are_checked() {
     let p = cs_programs().pop().unwrap(); // two inputs, two outputs
     let p = &p;
@@ -441,6 +447,7 @@ fn assert_rejected(bad: impl FnOnce(&mut PanelStream) -> Result<(), TickError>, 
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn rejected_cross_sections_change_nothing() {
     // v7_panel_cs: inputs (a, s, f, t), 12 outputs, 8 lanes after warm-up; t is input 3.
     // Lane 0 is present on every row, so its last timestamp is that of row rows / 2 - 1.
@@ -535,6 +542,7 @@ pub(crate) fn assert_caught(bug: Bug, check: impl Fn() -> Option<String>) {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_absent_lane_stepped_with_nan_is_caught() {
     // both schedules step absent lanes, so they still agree with each other: the goldens catch it
     assert_caught(Bug::AbsentStepsNan, check_goldens);
@@ -547,21 +555,25 @@ fn planted_absent_lane_stepped_with_nan_is_caught() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_reduction_in_value_order_is_caught() {
     assert_caught(Bug::ValueOrderSum, check_goldens);
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_ties_broken_by_value_are_caught() {
     assert_caught(Bug::TiesByValue, check_goldens);
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_absent_lanes_counted_are_caught() {
     assert_caught(Bug::AbsentCounted, check_goldens);
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_stale_new_lane_is_caught() {
     assert_caught(Bug::StaleNewLane, check_goldens);
     // only the live schedule adds lanes, so batch == live catches it too
@@ -695,11 +707,13 @@ fn strategy_schedules_mismatch(p: &Program, seeds: std::ops::Range<u64>) -> Opti
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn panel_strategy_backtest_equals_live() {
     assert_eq!(strategy_schedules_mismatch(&strategy_program(), 0..60), None);
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn each_sleeve_is_the_strategy_alone_on_its_instrument() {
     let p = strategy_program();
     for seed in 0..60 {
@@ -708,6 +722,7 @@ fn each_sleeve_is_the_strategy_alone_on_its_instrument() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn the_account_is_the_sum_of_the_sleeves() {
     let p = strategy_program();
     let mut filled = 0;
@@ -720,6 +735,7 @@ fn the_account_is_the_sum_of_the_sleeves() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn strategy_panels_cover_delistings_gaps_and_pending_orders() {
     let p = strategy_program();
     let (mut delist_closes, mut gaps_pending) = (0, 0);
@@ -788,6 +804,7 @@ fn cs_account_needs_ir_8_and_its_parameters() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_absent_broker_stepped_is_caught() {
     // only the live schedule steps the absent broker, so batch == live catches it (the golden panel
     // has no order pending across a gap, so it can't)
@@ -800,6 +817,7 @@ fn planted_sleeves_in_value_order_are_caught() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_stale_new_lane_is_caught_on_strategies() {
     // a lane that lists late must start with a fresh broker and its own sleeve
     assert_caught(Bug::StaleNewLane, || strategy_schedules_mismatch(&strategy_program(), 0..30));
@@ -833,11 +851,13 @@ fn long_layout_mismatch(seeds: std::ops::Range<u64>) -> Option<String> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn the_long_layout_equals_the_dense_grid() {
     assert_eq!(long_layout_mismatch(0..40), None);
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn backtest_panel_long_checks_its_cells() {
     let p = cs_programs().pop().unwrap(); // two inputs, two outputs
     let col = [1.0; 4];
@@ -890,6 +910,7 @@ fn backtest_panel_long_checks_each_lanes_timestamps_as_the_grid_does() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_off_by_one_lane_map_is_caught() {
     assert_caught(Bug::LongLaneOffByOne, || long_layout_mismatch(0..10));
     assert_caught(Bug::LongLaneOffByOne, check_goldens);
@@ -990,6 +1011,7 @@ fn presence_mismatch(seeds: std::ops::Range<u64>) -> Option<String> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn the_long_layout_equals_the_dense_grid_at_every_presence() {
     // the panels are what they say: every cell at 100%, about the share asked for below
     let p = strategy_program();
@@ -1064,6 +1086,7 @@ fn gap_mismatch() -> Option<String> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn a_lane_absent_mid_history_resumes_where_it_left_off() {
     assert_eq!(gap_mismatch(), None);
     // with absent lanes stepped on NaN (a planted bug), both layouts fill the same NaN at the same
@@ -1085,6 +1108,7 @@ fn a_lane_absent_mid_history_resumes_where_it_left_off() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_scatter_from_the_next_step_is_caught() {
     assert_caught(Bug::LongScatterNextStep, || long_layout_mismatch(0..10));
     assert_caught(Bug::LongScatterNextStep, || presence_mismatch(0..4));
@@ -1092,6 +1116,7 @@ fn planted_scatter_from_the_next_step_is_caught() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_cs_reading_another_row_is_caught() {
     // shared by both layouts, so they still agree with each other: the goldens (Rust == Python) catch it
     assert_caught(Bug::CsReadsOtherRow, check_goldens);
@@ -1196,12 +1221,14 @@ fn sweep_selection_mismatch(seeds: std::ops::Range<u64>) -> Option<String> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn selected_outputs_equal_the_full_run() {
     assert_eq!(selection_mismatch(0..30), None);
     assert_eq!(sweep_selection_mismatch(0..40), None);
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn backtest_panel_long_outputs_checks_its_selection() {
     let p = cs_programs().pop().unwrap(); // two inputs, two outputs
     let col = [1.0; 4];
@@ -1224,6 +1251,7 @@ fn backtest_panel_long_outputs_checks_its_selection() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn an_unselected_output_still_runs() {
     // the account reads every sleeve's equity, a broker output: selecting the account alone must still
     // run the brokers, and must still give the account its bits
@@ -1236,6 +1264,7 @@ fn an_unselected_output_still_runs() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_selected_output_in_the_wrong_column_is_caught() {
     assert_caught(Bug::SelectedOutputShifted, || selection_mismatch(0..6));
     assert_caught(Bug::SelectedOutputShifted, || sweep_selection_mismatch(0..6));
