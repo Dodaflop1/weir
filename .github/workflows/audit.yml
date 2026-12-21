@@ -40,10 +40,8 @@ jobs:
         run: cargo deny --locked check
       - name: The fuzz crate (engine/fuzz, its own workspace)
         # Runs even when the workspace failed, so both results show.
-        # Not --locked: engine/fuzz/Cargo.lock still records weir-signals 0.7.0,
-        # so cargo refreshes that one line on the runner (nothing is committed).
         if: ${{ !cancelled() }}
-        run: cargo deny --manifest-path engine/fuzz/Cargo.toml check
+        run: cargo deny --locked --manifest-path engine/fuzz/Cargo.toml check
 
   python:
     name: Python dependency audit (pip-audit)
