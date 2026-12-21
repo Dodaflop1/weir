@@ -64,6 +64,7 @@ fn check_golden_and_restarts() -> Option<String> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "replays golden files: over 2 minutes under Miri")]
 fn the_golden_reproduces_the_python_engine() {
     assert_eq!(check_golden(), None);
 }
@@ -71,6 +72,7 @@ fn the_golden_reproduces_the_python_engine() {
 /// Every kernel's state is in the snapshot: the rings, the deques, the
 /// counters and moments, the runs, the row counter, the gated nodes' held outputs.
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn restarts_at_every_row_continue_bit_for_bit() {
     assert_eq!(check_restarts(1), None);
 }
@@ -124,6 +126,7 @@ fn check_panel(every: usize) -> Option<String> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "replays golden files: over 2 minutes under Miri")]
 fn the_panel_golden_in_every_schedule() {
     assert_eq!(check_panel(1), None);
 }
@@ -132,6 +135,7 @@ fn the_panel_golden_in_every_schedule() {
 /// 0019 §11 amendment 3: the tags and layouts are kept) restores here and
 /// continues with the outputs phase 1 recorded.
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn a_phase_1_python_snapshot_restores_and_continues() {
     let dir = golden_dir().join("snapshots");
     let p = Program::load(golden_dir().join(format!("{GOLDEN}.weir-ir"))).unwrap();
@@ -254,6 +258,7 @@ fn check_brute_force() -> Option<String> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn order_statistics_equal_a_brute_force_resort() {
     assert_eq!(check_brute_force(), None);
 }
@@ -433,68 +438,81 @@ fn the_sorted_window_is_rebuilt_from_the_ring() {
 // ------------------------------------------------------------- planted bugs (§6.4, §11)
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_removal_by_numeric_order_is_caught() {
     assert_caught(Bug::RemovedByNumericOrder, check_golden);
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_leaving_value_kept_beside_a_duplicate_is_caught() {
     assert_caught(Bug::LeavingKeptBesideDuplicate, check_golden);
     assert_caught(Bug::LeavingKeptBesideDuplicate, check_brute_force);
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_nan_inserted_is_caught() {
     assert_caught(Bug::NanInserted, check_golden);
     assert_caught(Bug::NanInserted, check_brute_force);
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_pct_counting_nan_ticks_is_caught() {
     assert_caught(Bug::PctCountsNanTicks, check_golden);
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_linear_interpolation_written_otherwise_is_caught() {
     assert_caught(Bug::LinearWrittenOtherwise, check_golden);
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_no_recompute_is_caught() {
     assert_caught(Bug::NoRecompute, check_golden);
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_pivot_not_moved_is_caught() {
     assert_caught(Bug::PivotNotMoved, check_golden);
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_pair_with_only_x_nan_complete_is_caught() {
     assert_caught(Bug::OnlyXNanComplete, check_golden);
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_x_not_shifted_is_caught() {
     assert_caught(Bug::XNotShifted, check_golden);
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_ddof_0_in_cov_is_caught() {
     assert_caught(Bug::CovDdof0, check_golden);
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_corr_not_clamped_is_caught() {
     assert_caught(Bug::CorrNotClamped, check_golden);
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_r2_not_clamped_is_caught() {
     assert_caught(Bug::R2NotClamped, check_golden);
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_no_run_counter_is_caught() {
     assert_caught(Bug::NoRunCounter, check_golden);
 }
@@ -505,6 +523,7 @@ fn planted_sorted_window_saved_is_caught() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_regression_counter_not_saved_is_caught() {
     // the batch and an unbroken live run don't restore anything: only a restart sees it
     assert_caught(Bug::RegressionCounterNotSaved, check_golden_and_restarts);

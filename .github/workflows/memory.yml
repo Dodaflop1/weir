@@ -1,0 +1,112 @@
+name: memory safety
+
+# Memory-safety checks (LUC-122), weekly and on demand; never on pull requests and never a
+# required check. A failure here is a finding to report with its repro, not to work around.
+#
+# - Miri runs the engine's tests (crate weir-signals) in Rust's interpreter, which stops at
+#   undefined behaviour, a memory leak or an arithmetic overflow. Tests too slow for it are
+#   marked `#[cfg_attr(miri, ignore = "...")]`, each with its reason, and run in a last step
+#   as far as its time allows. Isolation is off so the golden tests can read tests/golden;
+#   floats are deterministic because Miri otherwise adds random rounding error to powf, exp
+#   and the like, which the bit-for-bit tests rightly refuse.
+# - AddressSanitizer and UndefinedBehaviorSanitizer on the C ABI (crate weir-capi): the
+#   library built with -Zsanitizer=address (nightly, with debug assertions and overflow
+#   checks on), its own tests under it, the C smoke test compiled with
+#   -fsanitize=address,undefined against it, and the Python suite through it (ctypes).
+#
+# To run them locally, see "Mutation testing and memory-safety checks" in CONTRIBUTING.md.
+
+on:
+  schedule:
+    - cron: "47 2 * * 0"   # Sundays, 02:47 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: memory-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  miri:
+    name: Miri / engine tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    env:
+      MIRIFLAGS: -Zmiri-disable-isolation -Zmiri-deterministic-floats
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      - name: Set up Miri
+        run: cargo miri setup
+      - name: Miri, the engine's unit tests (engine/src)
+        run: cargo miri test -p weir-signals --lib
+      - name: Miri, the engine's integration tests (engine/tests)
+        if: always()
+        run: cargo miri test -p weir-signals --test '*'
+      - name: Miri, the slow tests, as far as the time allows
+        # The tests marked `cfg_attr(miri, ignore)` (each over 2 minutes under Miri; there is
+        # no other `ignore` in the engine) run until the step's time is up. Being stopped
+        # there is not a failure; a test that failed before then is.
+        if: always()
+        run: |
+          set +e
+          timeout -s INT 200m cargo miri test -p weir-signals --no-fail-fast --lib --test '*' -- --ignored 2>&1 | tee slow.log
+          rc=${PIPESTATUS[0]}
+          if grep -q '\.\.\. FAILED' slow.log; then exit 1; fi
+          if [ "$rc" -eq 124 ] || [ "$rc" -eq 130 ]; then
+            echo "::notice::stopped at the time limit; every slow test that finished passed"
+            exit 0
+          fi
+          exit "$rc"
+
+  sanitizers:
+    name: ASan + UBSan / C ABI
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_TARGET_DIR: target-asan
+      # the sanitizer needs an explicit target, so that build scripts and proc macros aren't instrumented
+      SAN_TARGET: x86_64-unknown-linux-gnu
+      RUSTFLAGS: -Zsanitizer=address
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "true"
+      CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: "true"
+      ASAN_OPTIONS: detect_leaks=1:abort_on_error=1:detect_stack_use_after_return=1:strict_string_checks=1
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Build weir-capi with AddressSanitizer
+        run: cargo build --release -p weir-capi --target "$SAN_TARGET"
+      - name: weir-capi's tests under AddressSanitizer
+        run: cargo test --release -p weir-capi --target "$SAN_TARGET"
+      - name: Compile smoke.c with -fsanitize=address,undefined and run it against the ASan library
+        run: |
+          lib="$PWD/$CARGO_TARGET_DIR/$SAN_TARGET/release"
+          gcc -std=c11 -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all \
+              -Wall -Wextra -Werror -pedantic -I engine-capi/include engine-capi/tests/c/smoke.c \
+              -L "$lib" -lweir_engine -lm -Wl,-rpath,"$lib" -o smoke-asan
+          ./smoke-asan tests/golden
+      - name: Install Python dependencies
+        run: python -m pip install numpy pandas polars pyarrow exchange_calendars "TA-Lib==0.8.4" "pytest>=8" "pytest-xdist>=3.6"
+      - name: The Python suite through the ASan library
+        # Python itself is not built with ASan, so the runtime is preloaded, and its own
+        # allocations at exit would read as leaks: leak checking is off for this step only.
+        run: |
+          export WEIR_ENGINE_LIB="$PWD/$CARGO_TARGET_DIR/$SAN_TARGET/release/libweir_engine.so"
+          export LD_PRELOAD="$(gcc -print-file-name=libasan.so)"
+          export ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:detect_stack_use_after_return=1
+          python -c "import sys; sys.path.insert(0, 'python'); import weir; assert weir.engine() == 'rust', weir.engine()"
+          python -m pytest tests -n auto -q -p no:cacheprovider

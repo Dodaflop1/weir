@@ -121,6 +121,7 @@ fn read_golden(path: &Path) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "replays golden files: over 2 minutes under Miri")]
 fn golden_programs_reproduce_their_bits() {
     let files = cases("golden");
     assert!(files.len() >= 10, "golden files missing: {files:?}");
@@ -209,6 +210,7 @@ fn read_panel_golden(path: &Path) -> PanelGolden {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "replays golden files: over 2 minutes under Miri")]
 fn panel_golden_programs_reproduce_their_bits() {
     let files = cases("panel-golden");
     assert!(files.len() >= 2, "panel golden files missing: {files:?}");
@@ -388,6 +390,7 @@ fn read_chain_golden(path: &Path) -> ChainGolden {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "replays golden files: over 2 minutes under Miri")]
 fn chain_golden_files_reproduce_their_bits() {
     let files = cases("chain-golden");
     assert!(files.len() >= 2, "chain golden files missing: {files:?}");

@@ -71,6 +71,7 @@ fn exercise(bytes: &[u8], what: &str, rng: &mut Rng) -> Result<(), LoadError> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn truncated_files_are_load_errors() {
     let mut rng = Rng(1);
     for (name, bytes) in golden_files() {
@@ -87,6 +88,7 @@ fn truncated_files_are_load_errors() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn every_single_byte_corruption_is_survived() {
     let mut rng = Rng(2);
     let mut refused = 0usize;
@@ -120,6 +122,7 @@ fn every_single_byte_corruption_is_survived() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "random programs: over 2 minutes under Miri")]
 fn random_bytes_and_token_soup_are_survived() {
     let mut rng = Rng(3);
     for _ in 0..3000 {
@@ -160,6 +163,7 @@ fn non_utf8_bytes_name_their_line() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn generated_programs_load_and_run() {
     // the generator the allocation test and the benchmark share must produce
     // valid programs of every kind, and running them must not panic
@@ -203,6 +207,7 @@ fn generated_programs_load_and_run() {
 /// beyond any signal (IR 1-6 name no inputs, so nothing else bounds it), and arg, param and output counts
 /// longer than their line. Each is a `Parse` error on its line, never an abort.
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn huge_counts_are_parse_errors() {
     for (text, line) in [
         ("weir-ir 5\ninputs 3000000000\nnodes 1\nconst 0 1 1.0\noutput 0\n", 2),

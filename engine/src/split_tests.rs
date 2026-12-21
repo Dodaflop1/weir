@@ -126,6 +126,7 @@ fn golden_matches() -> bool {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "replays golden files: over 2 minutes under Miri")]
 fn the_golden_catches_every_planted_split_bug() {
     assert!(golden_matches());
     for bug in [Bug::SplitDividesQuantity, Bug::SplitKeepsLevels, Bug::SplitKeepsPending, Bug::SplitAfterTheOpen,

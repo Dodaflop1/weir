@@ -145,6 +145,7 @@ fn bits(v: &[f64]) -> Vec<u64> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn ticks_do_not_allocate() {
     let mut rng = Rng::new(1);
     for (name, program) in programs() {
@@ -190,6 +191,7 @@ fn panel_rows(rng: &mut Rng, program: &Program, lanes: usize, rows: usize) -> (V
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn panel_cross_sections_do_not_allocate() {
     let mut rng = Rng::new(2);
     for (name, program) in panel_programs() {
@@ -230,6 +232,7 @@ fn assert_same_future(a: &mut Stream, b: &mut Stream, rows: &[f64], what: &str) 
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn rejected_ticks_do_not_allocate_or_change_state() {
     let mut rng = Rng::new(3);
     for (name, program) in programs() {
@@ -280,6 +283,7 @@ fn rejected_ticks_do_not_allocate_or_change_state() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn rejected_cross_sections_do_not_allocate_or_change_state() {
     let mut rng = Rng::new(4);
     for (name, program) in panel_programs().into_iter().step_by(3) {
@@ -334,6 +338,7 @@ fn rejected_cross_sections_do_not_allocate_or_change_state() {
 /// and a restored stream with its windows reserved again ticks without
 /// allocating. `restore` itself may allocate.
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn snapshot_into_does_not_allocate() {
     let mut rng = Rng::new(8);
     for (name, program) in programs() {
@@ -378,6 +383,7 @@ fn snapshot_into_does_not_allocate() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn panel_snapshot_into_does_not_allocate() {
     let mut rng = Rng::new(9);
     for (name, program) in programs().into_iter().step_by(2) {
@@ -413,6 +419,7 @@ const WINDOW: &str = "weir-ir 7\nsignal window\ninput 0 x Ratio\ninput 1 t Time 
 const RESERVE: usize = 16;
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn an_unreserved_time_window_allocates_only_past_its_largest_size() {
     let program = Program::from_ir(WINDOW).unwrap();
     let mut rng = Rng::new(5);
@@ -456,6 +463,7 @@ fn an_unreserved_time_window_allocates_only_past_its_largest_size() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn each_kind_is_covered() {
     // the generator reaches every op family the tick path has
     let mut rng = Rng::new(6);
@@ -537,6 +545,7 @@ fn golden_portfolio_sections(name: &str) -> (Program, Vec<Section>, usize) {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn a_live_portfolio_allocates_only_when_an_instrument_lists() {
     for name in ["v9_portfolio", "v9_portfolio_lots", "v11_portfolio_ticks"] {
         live_portfolio_allocates_only_when_an_instrument_lists(name);
@@ -654,6 +663,7 @@ fn feed(stream: &mut Stream, rows: &[f64]) -> u64 {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn a_long_count_window_allocates_only_while_it_warms_up() {
     for n in LONG {
         long_count_window_allocates_only_while_it_warms_up(n);
@@ -723,6 +733,7 @@ fn long_count_window_allocates_only_while_it_warms_up(n: usize) {
 /// one tick in a hundred: its ring fills only after 500,100 ticks, and no tick
 /// allocates, before or after (the ring is reserved at load).
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn a_sparse_valuewhen_never_allocates() {
     let text = "weir-ir 20\nwriter weir-tests 0\nsignal sparse\ninput 0 x Ratio\ninput 1 c Ratio\n\
                 output 0 y0 Ratio\ninputs 2\nnodes 3\ninput 0 1 0.0\ninput 0 1 1.0\nvaluewhen 2 1 0 1 5000.0\n\
@@ -782,6 +793,7 @@ fn event_values(rng: &mut Rng, program: &Program, e: usize, i: usize, t: f64, v:
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn events_do_not_allocate() {
     const H: f64 = 3_600_000_000.0;
     let mut rng = Rng::new(23);
@@ -887,6 +899,7 @@ fn events_do_not_allocate() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn adjusted_prices_do_not_allocate() {
     const H: f64 = 3_600_000_000.0;
     let mut rng = Rng::new(20);

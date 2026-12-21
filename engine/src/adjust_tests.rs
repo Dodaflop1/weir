@@ -78,6 +78,7 @@ fn backtest_matches() -> bool {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn the_pending_actions_left_out_of_a_snapshot_are_caught() {
     let splits = [6, 30, 52, 68, 101];
     assert!(single_matches(usize::MAX) && splits.iter().all(|&k| single_matches(k)));
@@ -88,6 +89,7 @@ fn the_pending_actions_left_out_of_a_snapshot_are_caught() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn an_action_applied_when_it_becomes_visible_is_caught() {
     assert!(backtest_matches() && single_matches(usize::MAX));
     plant(Some(Bug::ActionAppliedWhenVisible));

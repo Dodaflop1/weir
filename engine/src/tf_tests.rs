@@ -94,6 +94,7 @@ fn check_goldens() -> Option<String> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "replays golden files: over 2 minutes under Miri")]
 fn goldens_reproduce_the_python_engine() {
     assert_eq!(check_goldens(), None);
 }
@@ -102,6 +103,7 @@ fn goldens_reproduce_the_python_engine() {
 /// continues bit for bit: the cursor, the open bucket and every gated node's
 /// held outputs are in the snapshot.
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn restarts_at_every_row_continue_bit_for_bit() {
     for name in GOLDENS {
         let (p, cols, rows) = read_golden(name);
@@ -118,6 +120,7 @@ fn restarts_at_every_row_continue_bit_for_bit() {
 /// own rows, so lane 0 gives the golden, lane 1 what the program gives its rows
 /// alone; the panel's batch, its long layout and its live schedule agree.
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn each_lane_gates_on_its_own_rows() {
     // `v13_timeframes` ranks across lanes: `check_panel_golden` runs its lanes alone, on its per-lane outputs
     for name in GOLDENS.iter().filter(|&&n| n != "v13_timeframes") {
@@ -154,6 +157,7 @@ fn each_lane_gates_on_its_own_rows() {
 // ------------------------------------------------------------- rejections
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn a_row_outside_the_table_or_too_close_is_rejected_before_any_kernel_steps() {
     let (p, cols, _) = read_golden("v12_xnys");
     let t = cols[0][0];
@@ -406,16 +410,19 @@ fn tf_nodes_and_gates_are_checked() {
 // ------------------------------------------------------------- planted bugs
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_cursor_stuck_at_a_gap_is_caught() {
     assert_caught(Bug::CursorStuckAtGap, check_goldens);
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_gate_stepping_on_false_is_caught() {
     assert_caught(Bug::GateStepsOnFalse, check_goldens);
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_run_off_by_one_period_is_caught() {
     assert_caught(Bug::RunOffByOnePeriod, check_goldens);
     // and by the cursor's walk over the hand-expanded table
@@ -428,6 +435,7 @@ fn planted_run_off_by_one_period_is_caught() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_so_far_reset_on_the_wrong_row_is_caught() {
     assert_caught(Bug::SoFarResetWrongRow, check_goldens);
 }
@@ -526,6 +534,7 @@ fn check_panel_golden(every: usize) -> Option<String> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "replays golden files: over 2 minutes under Miri")]
 fn fresh_on_the_panel_golden_in_every_schedule() {
     assert_eq!(check_panel_golden(1), None);
 }
@@ -534,6 +543,7 @@ fn fresh_on_the_panel_golden_in_every_schedule() {
 /// (UTC), so on Friday it is the one lane whose completed day is stale; lane 1
 /// misses Tuesday's closing row and is fresh again on its next row.
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn fresh_marks_the_stale_lane() {
     let (p, d, cells) = crate::panel_tests::read_golden("v13_timeframes");
     let t = d.rows;
@@ -577,23 +587,27 @@ fn fresh_with_a_bucket_shorter_than_the_bar() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_fresh_across_lanes_is_caught() {
     assert_caught(Bug::FreshAcrossLanes, || check_panel_golden(97));
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_fresh_only_on_the_closing_row_is_caught() {
     // lane 0 has every closing row, so the single-instrument golden can't see it: lane 1 of the panel does
     assert_caught(Bug::FreshOnlyOnClosingRow, || check_panel_golden(97));
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_fresh_not_restored_is_caught() {
     // the batch and an unbroken live run don't restore anything: only a restart sees it
     assert_caught(Bug::FreshNotRestored, || check_panel_golden(5));
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_fresh_by_bucket_length_is_caught() {
     // the same on `fmod` buckets; on the session calendar, wrong across nights, the weekend and Thanksgiving
     assert_caught(Bug::FreshByBucketLength, || check_panel_golden(97));
@@ -603,6 +617,7 @@ fn planted_fresh_by_bucket_length_is_caught() {
 /// lowest lane on a tie, as Python reports it: in the dense and the long
 /// layout alike (review of LUC-72).
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn a_panels_row_outside_the_table_is_the_earliest_in_time() {
     let (p, cols, _) = read_golden("v12_xnys");
     let t = cols[0].len();

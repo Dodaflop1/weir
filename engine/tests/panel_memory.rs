@@ -132,6 +132,7 @@ fn dense_peak(p: &Program, lanes: usize, per_lane: usize, rows: usize) -> isize 
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn a_long_panels_memory_grows_with_its_cells_not_the_grid() {
     let (lanes, per_lane, rows) = (40, 500, 4_000);
     for name in ["v8_panel_strategy.weir-ir", "v7_panel_cs.weir-ir", "v9_portfolio.weir-ir"] {
