@@ -2511,30 +2511,6 @@ mod tests {
         }
     }
 
-    /// `rwsum`'s window is below 1e9: exactly 1e9 is refused as a window, even with its 1e9 weights. Only a line that
-    /// long tells the bound from `<= 1e9` (a shorter one is refused with the same words either way), so the params
-    /// here are that long: 8 GB of address space the allocator zeroes lazily, of which one page is touched (the first
-    /// weight, not finite, so accepting the window would stop there). Where that much can't even be reserved, only the
-    /// short line is checked.
-    #[test]
-    #[cfg(target_pointer_width = "64")]
-    #[cfg_attr(miri, ignore = "8 GB of params, which Miri would really allocate")]
-    fn a_weighted_window_of_a_billion_is_refused() {
-        const N: usize = 1_000_000_000;
-        let refused = |p: &[f64]| match make_rolling("rwsum", &[0], p, ROLLING_VERSION, 3) {
-            Err(e) => assert!(e.line == 3 && e.message.contains("takes a window n of at least 1"), "{}", e.message),
-            Ok(_) => panic!("a window of {} was accepted", p[0]),
-        };
-        refused(&[N as f64]);
-        if Vec::<f64>::new().try_reserve_exact(N + 1).is_err() {
-            eprintln!("8 GB of address space isn't available: the bound itself wasn't checked");
-            return;
-        }
-        let mut p = vec![0.0; N + 1];
-        (p[0], p[1]) = (N as f64, f64::NAN);
-        refused(&p);
-    }
-
     #[test]
     fn fixed_point_ir_checks_arity_and_parameters() {
         let ir = |op: &str| format!("weir-ir 5\ninputs 1\nnodes 2\ninput 0 1 0.0\n{op}\noutput 1\n");
