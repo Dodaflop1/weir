@@ -57,6 +57,8 @@ This is the text to publish as a docs page (§5, item 8).
 >
 > **Limits.** "Bit for bit" means the same inputs on the same machine. It also holds between machines, except for programs that use `log`, `exp` or a power: those call the operating system's maths library, which may differ in the last digit. The promise runs forward only: an older Weir refuses a newer file and says to upgrade. A feature release may refuse source that sees the future (D11), and may stop supporting an old Python or Rust (D12, D13). The exceptions for bugs are in D9.
 
+**One more limit, accepted by the owner on 22 December 2026.** Live state restored on the same Python source is refused if `exchange_calendars` was upgraded and the exchange's calendar changed: the calendar is part of the program. A saved program carries its calendar, so it isn't affected.
+
 The maths-library limit is a fact of the code: the Linux library imports `exp`, `log` and `pow` from the system (`engine/src/kernels.rs:177`, `:180`, `:196`), and the README already makes the same exception between the two engines.
 
 **It mostly holds already.** As a one-off check for this document, I saved a signal and a strategy, and took their snapshots, with the published 0.4.0, 0.5.0, 0.6.0, 0.7.0 and 0.8.0. On `main`, both compile to the same text, give the same outputs, and restore every snapshot, on both engines. The known break is 0.6.0's snapshots of programs with calendar fields, refused on purpose since 0.7.0 (`tests/test_snapshots_v060.py`).
@@ -170,6 +172,13 @@ Sizes: **S** is one small PR, **M** one full PR, **L** several PRs.
 **Attributes.** The attributes without a leading underscore of the classes above, and of the objects they return: live signals, strategies, panels, portfolios and chains; steps, intents, fills and late ticks; the assembler; and reports. The class names and locations of returned objects that aren't exported (`weir.live.LivePanel`, for one) are private. **Except these, which are private:** everything on `IR` but `to_text()`; the node fields of `Expr` (`op`, `args`, `params`, `ty`, `coef`, `level`, `dev`, `gate`, `in_step`, `clocks`, `loc`, `out_types`, `restated`); the upper-case constants of `Strategy` and `Portfolio`; and everything on `Calendar` and `TimeTable` but their constructors.
 
 **The command line:** `weir explain CODE` and `weir check FILE...`, with their exit codes.
+
+**Decided by the owner on 22 December 2026, after this list was approved:**
+
+- **Paper trading is public but provisional, like futures:** the names in `weir.run.__all__`, and the commands `weir run` and `weir replay`.
+- **Also public:** `weir.actions.split_column` and `weir.__version__`.
+- **Also private:** `Expr.scan`.
+- **Also provisional, with futures (D5):** `roll_costs=`, `roll_fill=`, `contracts=` (a futures contract table), `with_futures()` and `Margin.per_contract()`.
 
 ## Appendix B: the public Rust API
 
