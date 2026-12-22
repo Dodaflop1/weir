@@ -2062,6 +2062,42 @@ def held_ratio(split, e, x) -> float:
     return math.prod(float(v) for v in split[e + 1:x + 1]) if x > e else 1.0
 
 
+def splits_after(split, e, x) -> list:
+    """The splits after bar ``e`` up to bar ``x``, in time order, bars without one left out (design 0020)."""
+    if split is None or x <= e:
+        return []
+    part = np.asarray(split[e + 1:x + 1], dtype=float)
+    return part[part != 1.0].tolist()
+
+
+def held_units(q, split, e, x) -> float:
+    """What ``q`` units held after bar ``e`` are on bar ``x``: multiplied by each split in turn, as the broker does,
+    so the result is its own to the bit (``held_ratio``, their product, can differ by an ulp)."""
+    for r in splits_after(split, e, x):
+        q = q * r
+    return q
+
+
+def split_levels(br, q, qty, avg, pend, lv) -> list:
+    """The levels in force after a split of ``q`` (design 0020, §6.3), by the broker's own rule (``Broker._split``):
+    ``lv`` (stop, target, entry limit, entry stop) as of the last close, in the units of the scratch broker ``br``,
+    whose position ``qty``, average ``avg`` and entry waiting ``pend`` are set to the last close's and rescaled."""
+    br.qty, br.avg, br.pend = qty, avg, pend
+    br.stop, br.target, br.pend_limit, br.pend_trigger = lv[:4]
+    br._split(q)
+    return [br.stop, br.target, br.pend_limit, br.pend_trigger]
+
+
+def average_units(x, tick) -> float:
+    """An average price from the bars in the broker's units: on a tick grid a count, whole unless a split left the
+    average between two ticks (design 0020)."""
+    if tick is None or x != x:
+        return x
+    n = Fraction(x) / tick
+    whole = round(n)
+    return float(whole) if abs(n - whole) < Fraction(1, 10**6) else float(n)
+
+
 _TRADE_COLUMNS = ("entry_price", "exit_price", "entry_qty", "exit_reason", "trade_pnl",
                   "exit2_price", "exit2_reason", "exit2_pnl")
 _EXIT_QTY_COLUMNS = ("exit_qty", "exit2_qty")
@@ -2116,8 +2152,8 @@ def walk_trades(entry_px, exit_px, qty, reason, pnl, exit2_px, reason2, pnl2, ex
         if cur is None:
             continue
         if split is not None and t > cur["at"]:
-            r = held_ratio(split, cur["at"], t)
-            cur["left"], cur["ratio"], cur["at"] = cur["left"] * r, cur["ratio"] * r, t
+            cur["left"] = held_units(cur["left"], split, cur["at"], t)
+            cur["ratio"], cur["at"] = cur["ratio"] * held_ratio(split, cur["at"], t), t
         px, why, p, q = ((exit_px[t], reason[t], pnl[t], exit_qty[t]) if slot == 0
                          else (exit2_px[t], reason2[t], pnl2[t], exit2_qty[t]))
         if cur["first"] is None:
@@ -2182,8 +2218,9 @@ def _capacity_trade_table(entry_px, exit_px, qty, reason, pnl, exit2_px, reason2
         open_trade = {"entry_bar": int(t), "side": 1 if q[t] > 0 else -1, "qty": abs(q[t]),
                       "entry_price": cols[0][t], "remaining": abs(cur["left"]), "exit_fills": len(cur["fills"])}
         if split is not None:  # the splits it has been held across so far, and what is left in today's shares
-            r = held_ratio(split, cur["at"], len(split) - 1)
-            open_trade["split_ratio"], open_trade["remaining"] = cur["ratio"] * r, abs(cur["left"] * r)
+            n = len(split) - 1
+            open_trade["split_ratio"] = cur["ratio"] * held_ratio(split, cur["at"], n)
+            open_trade["remaining"] = abs(held_units(cur["left"], split, cur["at"], n))
     return df, open_trade
 
 
@@ -2554,7 +2591,8 @@ class _Impacts:
     ``prices``: the kept open and close, in the broker's units, and with a margin series the broker's margin args
     and the bars it stepped (``kept_prices``); ``margin``: the margin args when both are constants."""
 
-    def __init__(self, params, b, prices, tick, margin=None):
+    def __init__(self, params, b, prices, tick, margin=None, split=None):
+        self.split = split  # each bar's split (design 0020), or None
         self.broker = br = engine_py.Broker(params, overflow=engine_py._Overflow())
         self.b, self.o, self.c, self.tick = b, prices.open, prices.close, tick
         self.seed = prices.seed.row() if prices.seed is not None else None
@@ -2607,12 +2645,25 @@ class _Impacts:
             br.qty, br.avg, br.cash = 0.0, math.nan, 0.0
             lv = [math.nan] * 5
         else:
-            br.qty, br.avg, br.cash = b["position"][prev], self.units(b["avg_price"][prev]), b["cash"][prev]
+            br.qty, br.avg, br.cash = b["position"][prev], average_units(b["avg_price"][prev], self.tick), b["cash"][prev]
             lv = [self.units(b[k][prev]) for k in ("stop", "target", "entry_limit", "entry_stop", "liq_price")]
         o, c = self.o[t], self.c[t]
         w_bar = b["volume"][t]
         w_open = (w_bar if br.open_from == 1.0 else b["open_volume"][prev] if prev is not None
                   else seed["open_volume"] if seed is not None else math.nan)
+        if self.split is not None and self.split[t] != 1.0:  # design 0020: before anything else on the bar
+            pend = b["next_entry"][prev] if prev is not None else seed["next_entry"] if seed is not None else 0.0
+            lv[:4] = split_levels(br, self.split[t], br.qty, br.avg, pend, lv)
+            if br.margin:
+                if self.by_series:
+                    self._rates(t)
+                lv[4] = br._liq_level(br.m_l, br.m_s)
+        if self.split is not None and br.open_from != 1.0:  # the open reference: in the shares of its own close
+            last = t - 1
+            while last >= 0 and (self.o[last] != self.o[last] or self.c[last] != self.c[last]):
+                last -= 1
+            factor = held_units(1.0, self.split, last, t)
+            w_open = w_open * factor if factor != 1.0 else w_open
         out, total, u = [], 0.0, 0.0
         start = o  # where the bar's path starts for a liquidation: after a resting entry filled inside it, there
         for k, (slot, reason, px, q, side) in enumerate(fills):
@@ -2665,7 +2716,7 @@ def _cost_events(f) -> tuple:
     return bars, slot, np.cumsum(slot == 1) - 1
 
 
-def cost_table(b, strategy, prices=None, exact=False, times=None):
+def cost_table(b, strategy, prices=None, exact=False, times=None, split=None):
     """``res.costs()`` (design 0039, §4) from one instrument's bars (``b``: column -> array, in time order): a row
     per trade, the closed ones in exit order, then the one still open (``open``), with the money each paid in
     ``commission``, ``slippage``, ``spread``, ``impact`` and ``rounding``, and their ``total``, which sum to the
@@ -2676,8 +2727,9 @@ def cost_table(b, strategy, prices=None, exact=False, times=None):
     margin args (``_Impacts``). With cost series (design 0039, phase 2) each fill's series and timetable values are
     the bar's ``cost_*`` columns, scaled; a market-on-close priced at its bar's end by a timetable with ``bar=``
     reads the timetable at ``times`` (the bars' starts, µs) instead. ``exact=True`` computes in Fractions, whose
-    parts sum exactly, one fill at a time (slow on long runs); otherwise in floats, with numpy. 0022's liquidation
-    fee is not a cost here: ``res.margin`` reports it."""
+    parts sum exactly, one fill at a time (slow on long runs); otherwise in floats, with numpy. ``split``: each
+    bar's split, for a broker that rescales across them (design 0020): an exit pays on the shares it closed, those
+    after the splits. 0022's liquidation fee is not a cost here: ``res.margin`` reports it."""
     import pandas as pd
 
     params = next(n for n in strategy.ir.nodes if n.op == "broker").params
@@ -2702,7 +2754,11 @@ def cost_table(b, strategy, prices=None, exact=False, times=None):
     carried = seed.row()["position"] if seed is not None and (trade < 0).any() else math.nan
     q0 = np.r_[q[slot == 1], carried][trade]
     side = np.where(q0 > 0.0, 1.0, -1.0) * np.where(slot == 1, 1.0, -1.0)
-    q = np.where(np.isnan(q), -q0, q)  # an exit without a quantity closes the whole position
+    whole = q0
+    if split is not None and (np.asarray(split) != 1.0).any():
+        opened = np.r_[t[slot == 1], -1][trade]
+        whole = np.array([held_units(x, split, int(a), int(z)) for x, a, z in zip(q0, opened, t)], dtype=float)
+    q = np.where(np.isnan(q), -whole, q)  # an exit without a quantity closes the whole position
     reason = np.where(slot == 2, f["exit2_reason"][t], f["exit_reason"][t])
     money = np.zeros(len(t))  # design 0021's impact of each fill, without percent costs
     if cap and not pct:
@@ -2711,8 +2767,8 @@ def cost_table(b, strategy, prices=None, exact=False, times=None):
                              "its backtest kept: this result has none (it wasn't made by `backtest()` or `warmup()`)")
         cols = {k: np.asarray(b[k], dtype=float) if k in b else np.full(n, math.nan)
                 for k in ("stop", "target", "entry_limit", "entry_stop", "liq_price", "volume", "open_volume",
-                          "impact", "position", "avg_price", "cash")}
-        impacts = _Impacts(params, cols, prices, tick, _margin_constants(strategy.ir))
+                          "impact", "position", "avg_price", "cash", "next_entry")}
+        impacts = _Impacts(params, cols, prices, tick, _margin_constants(strategy.ir), split)
         starts = np.flatnonzero(np.r_[True, t[1:] != t[:-1]]) if len(t) else np.array([], dtype=np.int64)
         for k0, k1 in zip(starts, np.r_[starts[1:], len(t)]):
             money[k0:k1] = impacts.bar(int(t[k0]), [(int(slot[i]), reason[i], px[i], q[i], side[i])
@@ -2741,9 +2797,9 @@ def cost_table(b, strategy, prices=None, exact=False, times=None):
     is_open = np.zeros(n_tr, dtype=bool)
     if n_tr:  # only the last trade can still be open: no exit, or (capacity) exits that left part of it
         mine = np.flatnonzero((trade == n_tr - 1) & exits)
-        left = q0[-1]
+        left, at = q0[-1], int(t[entries[-1]])
         for i in mine:
-            left = left + q[i]
+            left, at = held_units(left, split, at, int(t[i])) + q[i], int(t[i])
         is_open[-1] = not len(mine) or (cap and left != 0.0)
     order = np.r_[np.flatnonzero(~is_open), np.flatnonzero(is_open)]
     if exact:
@@ -2953,7 +3009,7 @@ class _Seed:
             br = kernels[bi]
             row = {"position": br.qty, "avg_price": br.avg, "cash": br.cash, "stop": br.stop, "target": br.target,
                    "entry_limit": br.pend_limit, "entry_stop": br.pend_trigger if br.entry_orders else math.nan,
-                   "liq_price": br._liq_level(br.m_l, br.m_s) if br.margin else math.nan,
+                   "liq_price": br._liq_level(br.m_l, br.m_s) if br.margin else math.nan, "next_entry": br.pend,
                    "rates": (br.i_l, br.m_l, br.i_s, br.m_s) if br.margin else None}
             # the open reference latched at the last close: `_open_reference`'s scan holds (NaN flag, value)
             latch = nodes[s.ir.outputs[list(s.output_names).index("open_volume")]]
@@ -3472,7 +3528,8 @@ class Result(Tables):
         for a capacity strategy without percent costs, the open and close the backtest kept). 0022's liquidation
         fee isn't among them: ``res.margin`` reports it."""
         times = self._times_us()
-        return cost_table(self.bars, self.strategy, self._prices, exact, times[0] if times else None)
+        return cost_table(self.bars, self.strategy, self._prices, exact, times[0] if times else None,
+                          self._split)
 
     def excursions(self, data=None, **cols):
         """How far each closed trade went against the position and in its favour (LUC-118): a row per row of
@@ -3496,6 +3553,8 @@ class Result(Tables):
         high and low; on the exit bar, the path up to the exit (nothing after an exit at the open, the path up to
         the level for a stop, target or liquidation, the whole bar for a market-on-close; a liquidation on the fill
         bar that fired on an extreme from before the fill adds its level). A short's worst is its highest price.
+        Across a split (design 0020) they are in the shares the trade was entered in, as ``entry_price`` is: a
+        price after a split of ``q`` counts as ``q`` times itself.
         ``data`` (and ``**cols``) is the data the backtest ran on, since a result keeps no highs or lows. Data that
         clearly doesn't match the result (its closes don't mark the positions at the result's equity, a bar it
         traded has no prices, or a fill falls outside its bar) is refused; other differences, such as a held bar
@@ -3504,7 +3563,7 @@ class Result(Tables):
         layout = _quietly(self.strategy._prepare_single, data, cols)
         inputs = _excursion_inputs(self.strategy, layout, self.bars)
         b = {k: self.bars[k].to_numpy() for k in self.bars.columns}
-        return excursions.table(b, inputs, self.strategy, self.trades)
+        return excursions.table(b, inputs, self.strategy, self.trades, self._split)
 
     def excursion_summary(self, data=None, **cols):
         """The medians of ``excursions()`` for all trades, the winners and the losers (``weir.excursions.summary``):
@@ -3675,7 +3734,8 @@ class PanelResult(Tables):
             b = {k: self.bars[k].to_numpy()[rows] for k in self.bars.columns if k not in ACCOUNT_OUTPUTS}
             lane = {k: None if v is None else (tuple(x[rows] for x in v) if k == "margin" else v[..., rows])
                     for k, v in inputs.items()}
-            frames.append(excursions.table(b, lane, s, self.trades[names == name]))
+            split = None if self._split is None else self._split[rows]
+            frames.append(excursions.table(b, lane, s, self.trades[names == name], split))
         return pd.concat(frames).sort_index()  # every instrument's rows, back in the trade table's order
 
     def excursion_summary(self, data=None, **cols):

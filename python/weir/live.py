@@ -1198,10 +1198,14 @@ class SplitsMixin:
     actions pushed (``LiveSplits``) when a row leaves it out."""
 
     # --- design 0020, phase 3: each instrument's `_split`, derived when a row leaves it out ----------------------
+    _split_used = None  # while a warmup feeds: (the row's time, instrument) -> the `_split` derived for it
+
     def _row(self, inst, row, t_us) -> tuple:
         from .orders import SPLIT_INPUT, split_error
         if self.signal.splits and hasattr(row, "keys") and SPLIT_INPUT not in row:
             row = {**row, SPLIT_INPUT: self._live_splits().peek(inst, t_us)}
+            if self._split_used is not None:
+                self._split_used[t_us, inst] = row[SPLIT_INPUT]
         values, logged = super()._row(inst, row, t_us)
         if self.signal.splits:
             q = values[self._names.index(SPLIT_INPUT)]
@@ -1232,7 +1236,8 @@ class SplitsMixin:
     def _feed(self, data, events=None):
         """``LivePanel._feed``; with splits and an actions table but no ``_split`` column, the table's actions are
         kept first (``LiveSplits.seed``), so each row's ``_split`` is the backtest's (``weir.actions.split_rows``),
-        and the ones after the last row stay pending; a strategy that doesn't adjust takes the table only for it."""
+        and the ones after the last row stay pending; a strategy that doesn't adjust takes the table only for it.
+        The ``_split`` derived for each row joins the long table's columns: the result's trades need it."""
         from .orders import SPLIT_INPUT, _quiet_events
         events = dict(events or {})
         if self.signal.splits and "actions" in events and SPLIT_INPUT not in getattr(data, "columns", ()):
@@ -1246,7 +1251,16 @@ class SplitsMixin:
             for inst in ([None] if insts is None else _pandas().unique(insts)):
                 mine = np.ones(len(eff), dtype=bool) if insts is None else insts == inst
                 sp.seed(inst, eff[mine], q[mine])
-        return super()._feed(data, events)
+        if not self.signal.splits or SPLIT_INPUT in getattr(data, "columns", ()):
+            return super()._feed(data, events)
+        self._split_used = {}
+        try:
+            res, long = super()._feed(data, events)
+            long.src[SPLIT_INPUT] = np.array([self._split_used[float(t), inst] for t, inst in
+                                              zip(long.us, long.instruments)], dtype=float)
+        finally:
+            self._split_used = None
+        return res, long
 
     def event(self, name, instrument=None, /, *, known_at, period=None, revision=None, **fields) -> None:
         """``LivePanel.event``; for a strategy or portfolio whose broker splits (design 0020), an ``"actions"`` push is also kept
@@ -1471,7 +1485,8 @@ class LivePortfolio(SplitsMixin, LivePanel):
         pd = _pandas()
         g = panel.grid(long)
         bars = pd.DataFrame(res.T, columns=list(self.signal.output_names), index=long.index, copy=False)
-        return PortfolioResult(bars, self.signal, g.t, g.lane, list(g.lanes), long.level0)
+        return PortfolioResult(bars, self.signal, g.t, g.lane, list(g.lanes), long.level0,
+                               **self.signal._split_inputs(long.src))
 
     def _restored(self, instruments, t, listing=None) -> None:
         """As ``LivePanel._restored``, then the holdings and the pending

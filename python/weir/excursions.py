@@ -26,6 +26,10 @@ fill and lost at the liquidation's level, which ends its path. R is the distance
 the trade had when it filled, priced from the fill (D9): with ``frozen=True`` the level the broker froze, else
 the stop read at the last close before the fill. Everything is computed in the broker's units (tick
 counts on a grid, so the path's tie rule compares whole ticks) and given back as prices.
+
+A trade held across a split (design 0020) is measured in the shares it was entered in: prices after a split of ``q``
+new shares per old count as ``q`` times themselves, and the levels of the last close are rescaled on the split's bar
+as the broker rescales them.
 """
 
 import math
@@ -65,7 +69,7 @@ KEYS = ("instrument", "entry_bar", "entry_time", "exit_bar", "exit_time", "side"
 ARGS = ("entry", "exit", "stop", "target", "limit", "stop_level")  # the broker's order args ``table`` reads
 
 
-def table(b, inputs, strategy, trades):
+def table(b, inputs, strategy, trades, split=None):
     """The excursions of one instrument's closed trades, a row per row of ``trades`` (its trade table), with the
     same index: the trade's columns in ``KEYS`` it has, then ``COLUMNS``.
 
@@ -74,9 +78,9 @@ def table(b, inputs, strategy, trades):
     counts on a grid); its order args by name (``ARGS``: the entry, the exit, the stop, the target, the entry's
     limit and stop levels), which give each trade's stop and target at its fill; and ``margin``, with a margin
     series its args ``(initial, maintenance)``, which a liquidation's rebuilt level reads (None: constants or no
-    margin). Refuses data that clearly isn't the result's: a bar it traded that has no prices here, a position's
-    mark at a close that isn't the result's equity, or a fill outside its bar's low and high (other differences
-    can't be seen)."""
+    margin). ``split``: each bar's split, for a broker that rescales across them. Refuses data that clearly isn't the
+    result's: a bar it traded that has no prices here, a position's mark at a close that isn't the result's equity,
+    or a fill outside its bar's low and high (other differences can't be seen)."""
     from . import orders
 
     params = next(n for n in strategy.ir.nodes if n.op == "broker").params
@@ -85,13 +89,13 @@ def table(b, inputs, strategy, trades):
     n = len(o)
     col = (lambda k: np.asarray(b[k], dtype=float) if k in b else np.full(n, math.nan))  # noqa: E731
     walk = [col(k) for k in orders._TRADE_COLUMNS + orders._EXIT_QTY_COLUMNS]
-    closed, _ = orders.walk_trades(*walk)
+    closed, _ = orders.walk_trades(*walk, split=split)
     got = [(tr["entry_bar"], tr["fills"][-1][0]) for tr in closed]
     want = list(zip(trades["entry_bar"].to_numpy().tolist(), trades["exit_bar"].to_numpy().tolist()))
     if got != want:
         raise ValueError("excursions: the bars' fills don't make the result's trades; this is a bug in Weir")
     events = orders.fill_events(walk[0], walk[1], walk[3], walk[5], walk[8], walk[9])
-    walker = _Walker(params, tick, col, (o, h, l, c), inputs, events, strategy)
+    walker = _Walker(params, tick, col, (o, h, l, c), inputs, events, strategy, split)
     walker.check_marks()
     rows = [walker.trade(tr) for tr in closed]
     entry = trades["entry_price"].to_numpy(dtype=float)
@@ -116,10 +120,11 @@ def table(b, inputs, strategy, trades):
 class _Walker:
     """Walks one instrument's trades over its bars (``table``)."""
 
-    def __init__(self, params, tick, col, ohlc, inputs, events, strategy):
+    def __init__(self, params, tick, col, ohlc, inputs, events, strategy, split=None):
         from . import orders
 
         self.tick, self.ticked = tick, bool(tick)
+        self.split = split if split is not None and (np.asarray(split) != 1.0).any() else None
         self.col = col
         self.o, self.h, self.l, self.c = ohlc
         self.args = {k: np.asarray(inputs[k], dtype=float) for k in ARGS}
@@ -141,12 +146,38 @@ class _Walker:
         from fractions import Fraction
         return float(round(Fraction(x) / Fraction(*self.tick)))
 
-    def price(self, x):
-        return engine_py.ticks_to_price(x, *self.tick) if self.ticked else x
+    def price(self, x):  # a price across a split can be a fraction of a tick (design 0020)
+        return engine_py.count_to_price(x, *self.tick) if self.ticked else x
+
+    def average(self, t):
+        """The average price at bar ``t``'s close, in the broker's units."""
+        from fractions import Fraction
+        from . import orders
+        return orders.average_units(self.col("avg_price")[t], Fraction(*self.tick) if self.ticked else None)
 
     def levels(self, t):
-        """The levels in force at bar ``t``'s open, in the broker's units: those of the last close."""
-        return [math.nan] * len(LEVELS) if t == 0 else [self.units(v[t - 1]) for v in self.lv]
+        """The levels in force at bar ``t``'s open, in the broker's units: those of the last close, rescaled by a
+        split on the bar."""
+        from . import orders
+
+        if t == 0:
+            return [math.nan] * len(LEVELS)
+        lv = [self.units(v[t - 1]) for v in self.lv]
+        if self.split is not None and self.split[t] != 1.0:
+            br = engine_py.Broker(self.params, overflow=engine_py._Overflow())
+            lv[:4] = orders.split_levels(br, self.split[t], self.col("position")[t - 1], self.average(t - 1),
+                                         self.col("next_entry")[t - 1], lv)
+            if self.br.margin:
+                lv[4] = self._rebuilt_liq(t, [])
+        return lv
+
+    def _split_arg(self, v, mode, j, e, up):
+        """A level the rules gave at bar ``j``'s close as the broker applies it on bar ``e``, across the splits
+        between (``Broker._split_arg``)."""
+        from . import orders
+        for q in orders.splits_after(self.split, j, e):
+            v = self.br._split_arg(v, mode, q, up)
+        return v
 
     def path(self, t):
         """Bar ``t``'s intrabar path; with account rules' ``path="worst"``, the other order on a bar where it took
@@ -168,6 +199,13 @@ class _Walker:
         if self.ticked:
             p, q = self.tick
             mark = cash + (w * ((self.c - np.round(avg * q / p)) * p)) / q
+            if engine_py.broker_split(self.params):
+                # a split, maybe one before these bars (a live warmup's), can leave the average between two ticks; the
+                # bars give it as a price, rounded, so the mark is the result's within a few roundings of its terms
+                a = avg * q / p
+                near = cash + (w * ((self.c - a) * p)) / q
+                size = np.abs(cash) + np.abs(eq) + np.abs(w) * (np.abs(self.c) + np.abs(a)) * p / q
+                mark = np.where(np.abs(near - eq) <= 16.0 * np.finfo(float).eps * size, eq, mark)
         else:
             mark = cash + w * (self.c - avg)
         bad = np.flatnonzero((pos != 0.0) & self.stepped & ~np.isnan(eq) & (mark != eq))
@@ -198,14 +236,19 @@ class _Walker:
             path, seg = self._until((raw,) + path[seg + 1:], x, slot, why, side), 0
         # each part's (highest, its bar, lowest, its bar), in time order: the fill bar, the bars between, the exit bar
         parts = [(path_best(1.0, path, seg, raw), e, path_best(-1.0, path, seg, raw), e)]
+        # what one share entered is on each bar from `e` to `x` (design 0020): prices there are put back into its own
+        held_as = None if self.split is None else np.cumprod(np.r_[1.0, self.split[e + 1:x + 1]])
         stepped = np.flatnonzero(self.stepped[e + 1:x]) + (e + 1)
         if len(stepped):
             hs, ls = self.h[stepped], self.l[stepped]
+            if held_as is not None:
+                hs, ls = hs * held_as[stepped - e], ls * held_as[stepped - e]
             i, j = int(np.argmax(hs)), int(np.argmin(ls))  # the first bar of each extreme
             parts.append((hs[i], int(stepped[i]), ls[j], int(stepped[j])))
         if x > e:
             held = self._until(self.path(x), x, slot, why, side)
-            parts.append((path_best(1.0, held, 0, held[0]), x, path_best(-1.0, held, 0, held[0]), x))
+            k = 1.0 if held_as is None else held_as[-1]
+            parts.append((path_best(1.0, held, 0, held[0]) * k, x, path_best(-1.0, held, 0, held[0]) * k, x))
         hi, hi_bar, lo, lo_bar = parts[0]
         for p_hi, p_hi_bar, p_lo, p_lo_bar in parts[1:]:  # a later part counts only where it goes strictly beyond
             if p_hi > hi:
@@ -272,8 +315,15 @@ class _Walker:
         if j is None:
             return math.nan, math.nan
         br, fill = self.br, self.units(self.entry_px[e])
-        return (br._entry_stop(self.args["stop"][j], side, fill, raw),
-                br._level(br.target_mode, self.args["target"][j], side, fill, br._target_up(side)))
+        up = br._target_up(side)
+        return (br._entry_stop(self._stop_arg(j, e, side), side, fill, raw),
+                br._level(br.target_mode, self._split_arg(self.args["target"][j], br.target_mode, j, e, up), side,
+                          fill, up))
+
+    def _stop_arg(self, j, e, side):
+        """The stop the rules gave at bar ``j``'s close (a trail's distance), in bar ``e``'s shares."""
+        br = self.br
+        return self._split_arg(self.args["stop"][j], br.stop_mode, j, e, True if br.trail else br._stop_up(side))
 
     def _decision_stop(self, e, side, raw) -> float:
         """The stop the broker applies to the trade that filled at bar ``e`` (``raw`` before costs), as known at its
@@ -287,7 +337,7 @@ class _Walker:
         j = self._decision_bar(e, side) if br.frozen != 0.0 or br.fill_bar else self._last_close(e)
         if j is None:
             return math.nan
-        return br._entry_stop(self.args["stop"][j], side, self.units(self.entry_px[e]), raw)
+        return br._entry_stop(self._stop_arg(j, e, side), side, self.units(self.entry_px[e]), raw)
 
     def _last_close(self, e):
         """The last close with prices before bar ``e`` (None if none)."""
@@ -354,9 +404,11 @@ class _Walker:
                 br._rates(self.margin[0][j[-1]], self.margin[1][j[-1]], scratch)
         p = t - 1
         if p >= 0:
-            br.qty, br.avg, br.cash = self.col("position")[p], self.units(self.col("avg_price")[p]), self.col("cash")[p]
+            br.qty, br.avg, br.cash = self.col("position")[p], self.average(p), self.col("cash")[p]
         else:
             br.qty, br.avg, br.cash = 0.0, math.nan, 0.0
+        if self.split is not None and self.split[t] != 1.0:
+            br._split(self.split[t])
         for s, q, px in earlier:
             if s != 1 and q != q:  # an exit without a quantity closes the whole position
                 q = -br.qty
