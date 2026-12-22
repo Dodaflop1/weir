@@ -45,6 +45,7 @@
 use crate::broker::{any_nan, fill_price, split_ratio, Commission};
 use crate::cs::{planted, Bug};
 use crate::kernels::{fractional, gcd, Neumaier, Overflow, TickScale, MAX_TICKS, NAN};
+use crate::panel::AbsentFill;
 use crate::snapshot::{Reader, SnapshotError, Writer};
 
 /// Per-lane outputs: `units`, `mark`, `weight`, `target`, `order`,
@@ -220,6 +221,18 @@ impl Portfolio {
     /// IR's order, `engine_py.Portfolio`'s too).
     pub(crate) fn new(args: &[usize], p: &[f64]) -> Result<Portfolio, String> {
         Portfolio::with_ticks(args, p, None)
+    }
+
+    /// After a row: the fills it made in absent lanes, in lane order, pushed to `fills`. Every lane's fill slot is
+    /// then cleared, so that none is read again on a later row.
+    pub(crate) fn take_absent_fills(&self, present: &[bool], out: &mut [f64], row: usize, fills: &mut Vec<AbsentFill>) {
+        for (lane, (o, &here)) in out.chunks_exact_mut(N_OUT).zip(present).enumerate() {
+            if !here && !o[FILL].is_nan() {
+                fills.push(AbsentFill { row, lane, qty: o[FILL], price: self.price_of(o[FILL + 1]), cost: o[FILL + 2],
+                                        reason: o[REASON] });
+            }
+            o[FILL] = NAN;
+        }
     }
 
     /// `new` with open and close on the tick grid `tick` (IR 11), or none.

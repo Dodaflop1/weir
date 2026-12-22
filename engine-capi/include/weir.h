@@ -647,6 +647,27 @@ int weir_stream_set_split_memo(WeirStream *s, const uint8_t *memo, size_t len);
 size_t weir_panel_stream_split_memo(const WeirPanelStream *s, uint8_t *out, size_t cap);
 int weir_panel_stream_set_split_memo(WeirPanelStream *s, const uint8_t *memo, size_t len);
 
+/* A fill of a portfolio with absent="last_close" in lane `lane`, which has no cell on grid row `row`. `reason` is
+ * the fill_reason code. */
+typedef struct WeirAbsentFill {
+    size_t row;
+    size_t lane;
+    double qty;
+    double price;
+    double cost;
+    double reason;
+} WeirAbsentFill;
+
+/* weir_panel_batch_long_events_actions (n_tables 0 for a program without event inputs), also writing those fills,
+ * which no output holds: up to `fills_cap` of them to `fills`, by grid row, then lane, and how many there were to
+ * *n_fills (above `fills_cap`: the rest didn't fit). */
+int weir_panel_batch_long_absent_fills(const WeirProgram *p, const double *const *cols, size_t n_cols,
+                                       const size_t *row, const size_t *lane, size_t cells, size_t lanes,
+                                       size_t rows, const WeirEventTable *tables, size_t n_tables,
+                                       const size_t *outputs, size_t n_outputs, size_t actions, double *out,
+                                       WeirAbsentFill *fills, size_t fills_cap, size_t *n_fills, char *err,
+                                       size_t err_len, WeirPanelOverflow *overflow);
+
 #ifdef __cplusplus
 }
 #endif

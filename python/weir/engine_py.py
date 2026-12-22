@@ -6719,7 +6719,8 @@ class PyProgram:
             warn_overflow(overflow.count, overflow.first, self.ir.lots)
         return out
 
-    def batch_panel(self, columns: list[np.ndarray], presence: np.ndarray, rows: np.ndarray | None = None):
+    def batch_panel(self, columns: list[np.ndarray], presence: np.ndarray, rows: np.ndarray | None = None,
+                    absent_fills: list | None = None):
         """Column schedule over a panel (design 0004).
 
         ``columns`` are (T, N) grids, one per input: a row per distinct
@@ -6730,8 +6731,8 @@ class PyProgram:
         a single instrument. A ``cs_*`` node runs row by row over the grid,
         reading each present lane's value at that row (D3). An absent cell's
         output is NaN and the lane's state is untouched there. ``rows`` (T, N),
-        if given, labels each cell for overflow warnings.
-        Returns (n_outputs, T, N)."""
+        if given, labels each cell for overflow warnings; ``absent_fills`` is
+        as in ``batch_panel_long``. Returns (n_outputs, T, N)."""
         presence = np.asarray(presence, dtype=bool)
         T, N = presence.shape
         overflow = _Overflow() if self.ir.counts_overflow else None
@@ -6744,7 +6745,8 @@ class PyProgram:
         if self.ir.lanes:
             pos = np.cumsum(presence, axis=0) - 1  # position of each present cell within its lane
             row_lanes = [[(int(j), int(pos[t, j])) for j in np.flatnonzero(presence[t])] for t in range(T)]
-        outs = self._run(lane_cols, [len(p) for p in present], labels, overflow, row_lanes)
+        outs = self._run(lane_cols, [len(p) for p in present], labels, overflow, row_lanes,
+                         absent_fills=absent_fills)
         out = np.full((len(self.ir.outputs), T, N), OUTPUT_NAN)
         for lane, p in enumerate(present):
             out[:, p, lane] = outs[lane]
@@ -6753,7 +6755,7 @@ class PyProgram:
         return out
 
     def batch_panel_long(self, columns: list[np.ndarray], t, lane, lanes: int, rows: int, cells=None,
-                         outputs=None, events=None, actions=None):
+                         outputs=None, events=None, actions=None, absent_fills=None):
         """Column schedule over a panel given as its present cells (LUC-57):
         ``columns`` (R,) each, one per input, ``t`` / ``lane`` (R,) each
         cell's grid row and lane, timestamp-major (``t`` never decreases);
@@ -6764,7 +6766,10 @@ class PyProgram:
         overflow warnings (else the cell's own index). Returns
         (n_outputs, R); with ``outputs`` (output indices, design 0017 phase
         5), (len(outputs), R), row m being output ``outputs[m]``: every
-        output is computed, only those are returned."""
+        output is computed, only those are returned. ``absent_fills``: a list
+        that gets the fills a portfolio with ``absent="last_close"`` made in
+        lanes without a cell on the row, which no output holds (LUC-172):
+        ``(grid row, lane, qty, price, cost, reason)``, by row, then lane."""
         sel = output_selection(outputs, len(self.ir.outputs))
         t = np.asarray(t, dtype=np.intp)
         lane = np.asarray(lane, dtype=np.intp)
@@ -6776,7 +6781,8 @@ class PyProgram:
         label = np.arange(R) if cells is None else np.asarray(cells)
         labels = [[int(r) for r in label[p]] for p in present]
         row_lanes = row_cells(t, lane, present, T) if self.ir.lanes else None
-        outs = self._run(lane_cols, [len(p) for p in present], labels, overflow, row_lanes, events, actions)
+        outs = self._run(lane_cols, [len(p) for p in present], labels, overflow, row_lanes, events, actions,
+                         absent_fills)
         out = np.full((len(self.ir.outputs) if sel is None else len(sel), R), OUTPUT_NAN)
         for j, p in enumerate(present):
             out[:, p] = outs[j] if sel is None else outs[j][sel]
@@ -6784,7 +6790,8 @@ class PyProgram:
             warn_overflow(overflow.count, overflow.first, self.ir.lots)
         return out
 
-    def _run(self, lane_cols, Ts, labels, overflow, row_lanes, events=None, actions=None) -> list:
+    def _run(self, lane_cols, Ts, labels, overflow, row_lanes, events=None, actions=None,
+             absent_fills=None) -> list:
         """The column schedule proper, node by node over every lane.
         ``lane_cols[l]`` are lane l's input columns (its present rows only),
         ``Ts[l]`` their length, ``labels[l]`` maps a position to the row
@@ -6808,7 +6815,7 @@ class PyProgram:
                 self._cs_column(i, node, cols, Ts, row_lanes)
                 continue
             if node.op == PORTFOLIO:
-                self._portfolio_column(i, node, cols, Ts, row_lanes, overflow, labels)
+                self._portfolio_column(i, node, cols, Ts, row_lanes, overflow, labels, absent_fills)
                 continue
             for lane in range(N):
                 self._column(i, node, cols[lane], lane_cols[lane], Ts[lane], overflow, labels[lane])
@@ -6842,10 +6849,11 @@ class PyProgram:
         for lane in range(N):
             cols[lane][i] = res[lane]
 
-    def _portfolio_column(self, i, node, cols, Ts, row_lanes, overflow, labels) -> None:
+    def _portfolio_column(self, i, node, cols, Ts, row_lanes, overflow, labels, absent_fills=None) -> None:
         """The portfolio node (design 0015): every grid row runs ``Portfolio.row``
         over all lanes, reading the present lanes' args, and scatters each
-        present lane's outputs into the node and its slots."""
+        present lane's outputs into the node and its slots; a fill in an
+        absent lane goes to ``absent_fills``, if given."""
         N = len(cols)
         k = Portfolio(node.params, overflow)
         k.add_lanes(N)
@@ -6856,7 +6864,7 @@ class PyProgram:
         out = [[NAN] * n_out for _ in range(N)]
         pos = [0] * N  # each present lane's position on this row: an overflow's label
         k.row_of = lambda j: pos[j] if labels[j] is None else labels[j][pos[j]]
-        for pairs in row_lanes:
+        for at, pairs in enumerate(row_lanes):
             for j, p in pairs:
                 c = cols[j]
                 present[j] = True
@@ -6868,6 +6876,12 @@ class PyProgram:
                 r, oj = res[j], out[j]
                 for m in range(n_out):
                     r[m][p] = oj[m]
+            if absent_fills is not None:
+                for j, oj in enumerate(out):
+                    if not present[j] and not _isnan(oj[5]):
+                        absent_fills.append((at, j, oj[5], k._p(oj[6]), oj[7], oj[8]))
+                    oj[5] = NAN  # so that no later row reads it again
+            for j, _ in pairs:
                 present[j] = False
         for lane in range(N):
             cols[lane][i:i + n_out] = res[lane]

@@ -374,6 +374,12 @@ class Portfolio(Signal):
                                      for x in out["open_"]], dtype=float)
         return out
 
+    def _absent_fills(self) -> list | None:
+        """The list an engine's run puts the fills in that no row shows: with ``absent="last_close"`` an instrument
+        trades at its last close on a timestamp it has no row for. ``(grid row, lane, qty, price, cost, reason code)``,
+        by row, then lane. None for any other portfolio, which makes none."""
+        return [] if self.absent == "last_close" else None
+
     @property
     def _lots(self) -> bool:
         """Whether orders are in whole lots (``Weights(lot=)``), so that a split may leave cash in lieu."""
@@ -397,11 +403,13 @@ class Portfolio(Signal):
                           WeirWarning, stacklevel=2)
         kind = panel.kind(data, self._bar_cols(cols))
         if kind is not None:
-            res, layout = self._run_panel(kind, data, cols, engine)
+            absent = self._absent_fills()
+            res, layout = self._run_panel(kind, data, cols, engine, absent)
             import pandas as pd
             long, g = layout.long, layout.g
             bars = pd.DataFrame(res.T, columns=list(self.output_names), index=long.index, copy=False)
-            out = PortfolioResult(bars, self, g.t, g.lane, list(g.lanes), long.level0, **self._split_inputs(long.src))
+            out = PortfolioResult(bars, self, g.t, g.lane, list(g.lanes), long.level0, absent_fills=absent or (),
+                                  **self._split_inputs(long.src))
         else:
             out, layout = self._backtest_one(data, cols, engine)
         out._events_later = self._event_rows_later(layout)
@@ -493,7 +501,8 @@ def portfolio(fn=None, *, name=None, capital=100_000.0, costs=None, fills="tradi
     estimated on the pre-trade equity (the crypto study's rule).
     ``absent``: ``"hold"`` (default): an instrument with no bar at a
     decision or fill doesn't trade; ``"last_close"``: it trades at its last
-    close, as a forward-filled frame does (backtests only).
+    close, as a forward-filled frame does (backtests only). Such a fill is
+    in the result's ``fills`` and trades, though ``bars`` has no row for it.
     ``min_notional`` (default 0): an order whose notional at the decision's
     close is below it is skipped, and the instrument keeps its units; the
     forced closes (a delisting, a liquidation) always trade. With
@@ -668,9 +677,10 @@ class PortfolioResult(Tables):
     ``stats()``: the account's statistics.
 
     ``split`` and ``open_``: each row's ``_split`` and open, for a portfolio
-    that splits (``Portfolio._split_inputs``)."""
+    that splits (``Portfolio._split_inputs``). ``absent_fills``: the fills in
+    instruments without a row (``Portfolio._absent_fills``)."""
 
-    def __init__(self, bars, pf: Portfolio, t, lane, instruments, level0, split=None, open_=None):
+    def __init__(self, bars, pf: Portfolio, t, lane, instruments, level0, split=None, open_=None, absent_fills=()):
         import pandas as pd
 
         self.portfolio = pf
@@ -699,11 +709,12 @@ class PortfolioResult(Tables):
             series = col[k][first]
             hit = np.flatnonzero(np.diff(np.concatenate([[0.0], series])) > 0)
             self._first_rows[k] = self._times[hit[0]] if len(hit) else None
-        self.fills = self._fills()
+        self.fills = self._fills(absent_fills)
         self.trades, self.open_trades = self._episodes(split, open_)
 
-    def _fills(self):
-        """One row per fill, ordered as they happened: by timestamp; at the open
+    def _fills(self, absent=()):
+        """One row per fill, those of ``absent`` (instruments without a row) included, ordered as they happened: by
+        timestamp; at the open
         (``fills="tradingview"``) the rebalance or liquidation fills, sells
         before buys, each in lane order, then the delisting closes; at the
         close (``fills="close"``) the delisting closes, then the fills."""
@@ -727,6 +738,14 @@ class PortfolioResult(Tables):
                 "time": b.index.get_level_values(0)[r] if isinstance(b.index, pd.MultiIndex) else r,
                 "instrument": np.asarray(self.instruments, dtype=object)[self._lane[r]],
                 "qty": qty[r], "price": b[p].to_numpy()[r], "cost": b[c].to_numpy()[r], "reason": reason}))
+        if len(absent):
+            t, lane, qty, price, cost, reason = zip(*absent)
+            rows.append(pd.DataFrame({
+                "_t": np.array(t, dtype=np.int64), "_phase": 1 if at_close else 0,
+                "_side": np.where(np.array(qty) < 0, 0, 1), "_lane": np.array(lane, dtype=np.int64),
+                "time": self._times[list(t)], "instrument": np.asarray(self.instruments, dtype=object)[list(lane)],
+                "qty": qty, "price": price, "cost": cost,
+                "reason": np.array([engine_py.FILL_REASONS.get(x, "?") for x in reason], dtype=object)}))
         cols = ["time", "instrument", "qty", "price", "cost", "reason"]
         if not rows:
             return pd.DataFrame({c: pd.Series(dtype=object if c in ("instrument", "reason") else float)

@@ -38,6 +38,11 @@ class _PanelOverflow(ctypes.Structure):
     _fields_ = [("count", ctypes.c_uint64), ("first_row", ctypes.c_size_t), ("first_lane", ctypes.c_size_t)]
 
 
+class _AbsentFill(ctypes.Structure):
+    _fields_ = [("row", ctypes.c_size_t), ("lane", ctypes.c_size_t), ("qty", ctypes.c_double),
+                ("price", ctypes.c_double), ("cost", ctypes.c_double), ("reason", ctypes.c_double)]
+
+
 class _SnapshotError(ctypes.Structure):
     """``WeirSnapshotError`` in ``engine-capi/include/weir.h``: why a snapshot was refused."""
     _fields_ = [("kind", ctypes.c_uint32), ("expected", ctypes.c_uint64), ("found", ctypes.c_uint64),
@@ -282,6 +287,10 @@ def _declare_events(lib) -> None:
         "weir_panel_batch_long_events_actions": ([v, ctypes.POINTER(_dptr), sz, sp, sp, sz, sz, sz, tp, sz, sp, sz,
                                                   sz, _dptr, ctypes.c_char_p, sz, ctypes.POINTER(_PanelOverflow)],
                                                  i32),
+        # LUC-172: with the fills of a portfolio with absent="last_close" in lanes without a cell on the row
+        "weir_panel_batch_long_absent_fills": ([v, ctypes.POINTER(_dptr), sz, sp, sp, sz, sz, sz, tp, sz, sp, sz, sz,
+                                                _dptr, ctypes.POINTER(_AbsentFill), sz, sp, ctypes.c_char_p, sz,
+                                                ctypes.POINTER(_PanelOverflow)], i32),
         "weir_stream_reserve_actions": ([v, sz], i32),
         "weir_stream_adjust_state": ([v, _dptr, sz], i32),
         "weir_stream_set_adjust_memo": ([v, d, d], i32),
@@ -549,7 +558,7 @@ class RustProgram:
         return out.transpose(0, 2, 1)
 
     def batch_panel_long(self, columns, t, lane, lanes: int, rows: int, cells=None, outputs=None,
-                         events=None, actions=None) -> np.ndarray:
+                         events=None, actions=None, absent_fills=None) -> np.ndarray:
         """Column schedule over a panel given as its present cells (LUC-57), as
         ``PyProgram.batch_panel_long``: ``columns`` (R,) each, one per input,
         ``t`` / ``lane`` (R,) each cell's grid row and lane, timestamp-major
@@ -559,7 +568,9 @@ class RustProgram:
         gives those cells, in memory proportional to R. With ``outputs``
         (output indices, design 0017 phase 5), (len(outputs), R) through
         ``weir_panel_batch_long_outputs``: every output is computed, only
-        those are stored, and each has the same bits."""
+        those are stored, and each has the same bits. ``absent_fills``: a list
+        that gets the portfolio's fills in absent lanes, as
+        ``PyProgram.batch_panel_long`` gives them."""
         R = len(t)
         sel = _tf().output_selection(outputs, self.n_out)
         _tf().tf_long_checks(self.ir, columns, t, lane, lanes, cells)
@@ -569,9 +580,10 @@ class RustProgram:
         out = np.empty((self.n_out if sel is None else len(sel), R), dtype=np.float64)
         err = ctypes.create_string_buffer(512)
         overflow = _PanelOverflow()
-        if self.ir.events:
-            if events is None:
+        if self.ir.events or absent_fills is not None:
+            if self.ir.events and events is None:
                 raise ValueError("this program has event inputs: pass their tables")
+            events = events or []
             # the rows' checks, lane by lane, with the Python engine's messages (`PyProgram.batch_panel_long`)
             present = _tf().lane_cells(np.asarray(lane, dtype=np.intp), lanes)
             label = np.arange(R) if cells is None else np.asarray(cells)
@@ -582,11 +594,24 @@ class RustProgram:
             tables, keep = _event_tables(self.ir, events)
             selp = None if sel is None else _usize(sel)
             cap = _tf().DEFAULT_ACTION_CAPACITY if actions is None else int(actions)
-            rc = self._lib.weir_panel_batch_long_events_actions(
-                self._h, ptrs, len(cols), row_ix.ctypes.data_as(sp), lane_ix.ctypes.data_as(sp), R, lanes, rows,
-                tables, len(events), None if selp is None else selp.ctypes.data_as(sp),
-                0 if selp is None else len(selp), cap, out.ctypes.data_as(_dptr), err, len(err),
-                ctypes.byref(overflow))
+            args = (self._h, ptrs, len(cols), row_ix.ctypes.data_as(sp), lane_ix.ctypes.data_as(sp), R, lanes, rows,
+                    tables, len(events), None if selp is None else selp.ctypes.data_as(sp),
+                    0 if selp is None else len(selp), cap, out.ctypes.data_as(_dptr))
+            if absent_fills is None:
+                rc = self._lib.weir_panel_batch_long_events_actions(*args, err, len(err), ctypes.byref(overflow))
+            else:
+                # a lane that leaves makes at most two (its waiting order's, then the one that closes it), so the
+                # second pass is a guard; the pages of an empty array that nothing writes cost no memory
+                room, n = 2 * R + 1, ctypes.c_size_t(0)
+                while True:
+                    made = np.empty(room, dtype=np.dtype(_AbsentFill))
+                    rc = self._lib.weir_panel_batch_long_absent_fills(
+                        *args, made.ctypes.data_as(ctypes.POINTER(_AbsentFill)), room, ctypes.byref(n), err, len(err),
+                        ctypes.byref(overflow))
+                    if rc != 0 or n.value <= room:
+                        break
+                    room = n.value
+                absent_fills += made[:n.value].tolist() if rc == 0 else []
             del keep
         elif sel is None:
             rc = self._lib.weir_panel_batch_long(self._h, ptrs, len(cols), row_ix.ctypes.data_as(sp),
