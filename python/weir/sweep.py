@@ -536,7 +536,7 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
                 mi = layout.cache["pf_index"] = pd.MultiIndex.from_arrays([times, [prog.name] * T])
             bars = pd.DataFrame(out[sel].T, columns=names, index=mi, copy=False)
             res = PortfolioResult(bars, prog, np.arange(T), np.zeros(T, dtype=np.int64), [prog.name], times,
-                                  **prog._split_inputs(dict(zip([n for n, _ in prog.inputs], layout.arrays))))
+                                  **prog._split_inputs_single(layout))
         else:
             g, long = layout.g, layout.long
             bars = pd.DataFrame(out[sel].T, columns=names, index=long.index,

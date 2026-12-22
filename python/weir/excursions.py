@@ -199,9 +199,13 @@ class _Walker:
         if self.ticked:
             p, q = self.tick
             mark = cash + (w * ((self.c - np.round(avg * q / p)) * p)) / q
-            if self.split is not None:  # a split can leave the average between two ticks, which the bars give rounded
-                near = cash + (w * ((self.c - avg * q / p) * p)) / q
-                mark = np.where(np.abs(near - eq) <= 1e-9 * (np.abs(cash) + np.abs(eq)), eq, mark)
+            if engine_py.broker_split(self.params):
+                # a split, maybe one before these bars (a live warmup's), can leave the average between two ticks; the
+                # bars give it as a price, rounded, so the mark is the result's within a few roundings of its terms
+                a = avg * q / p
+                near = cash + (w * ((self.c - a) * p)) / q
+                size = np.abs(cash) + np.abs(eq) + np.abs(w) * (np.abs(self.c) + np.abs(a)) * p / q
+                mark = np.where(np.abs(near - eq) <= 16.0 * np.finfo(float).eps * size, eq, mark)
         else:
             mark = cash + w * (self.c - avg)
         bad = np.flatnonzero((pos != 0.0) & self.stepped & ~np.isnan(eq) & (mark != eq))

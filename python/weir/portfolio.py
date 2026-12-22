@@ -364,6 +364,16 @@ class Portfolio(Signal):
         return {"split": np.asarray(columns[self.SPLIT_INPUT], dtype=float),
                 "open_": np.asarray(columns["open"], dtype=float)}
 
+    def _split_inputs_single(self, layout) -> dict:
+        """``_split_inputs`` of one instrument's layout, whose ticked open is in tick counts (a panel's long table
+        has prices)."""
+        out = self._split_inputs(dict(zip([n for n, _ in self.inputs], layout.arrays)))
+        tick = dict(self.inputs)["open"].tick
+        if out and tick is not None:
+            out["open_"] = np.array([engine_py.ticks_to_price(x, tick.numerator, tick.denominator)
+                                     for x in out["open_"]], dtype=float)
+        return out
+
     @property
     def _lots(self) -> bool:
         """Whether orders are in whole lots (``Weights(lot=)``), so that a split may leave cash in lieu."""
@@ -419,7 +429,7 @@ class Portfolio(Signal):
         bars = pd.DataFrame(out.T, columns=list(self.output_names),
                             index=pd.MultiIndex.from_arrays([times, [self.name] * T]), copy=False)
         return PortfolioResult(bars, self, np.arange(T), np.zeros(T, dtype=np.int64), [self.name], times,
-                               **self._split_inputs(dict(zip([n for n, _ in self.inputs], layout.arrays)))), layout
+                               **self._split_inputs_single(layout)), layout
 
     def live(self, *, universe=None, engine: str | None = None, clock=None):
         """Run live on many instruments (design 0015, D13): ``update(t,

@@ -48,13 +48,13 @@ def bars(px, split, start="2024-01-01", close=None, **cols):
 
 def portfolio(**kw):
     """Holds the weight in column ``w``, rebalancing where ``r`` is 1; ``lot`` in column ``lot`` with ``lots=True``."""
-    lots = kw.pop("lots", False)
+    lots, P = kw.pop("lots", False), kw.pop("price", Price)
     kw = {"capital": 1000.0, "cash_buffer": 0.0, "splits": True, **kw}
     if lots:
-        def pf(open: Price, close: Price, w: Ratio, r: Bool, lot: Volume) -> Weights:
+        def pf(open: P, close: P, w: Ratio, r: Bool, lot: Volume) -> Weights:
             return Weights(w, rebalance=r, lot=lot)
     else:
-        def pf(open: Price, close: Price, w: Ratio, r: Bool) -> Weights:
+        def pf(open: P, close: P, w: Ratio, r: Bool) -> Weights:
             return Weights(w, rebalance=r)
     return weir.portfolio(name="pf", **kw)(pf)
 
@@ -219,6 +219,17 @@ class HandCases(unittest.TestCase):
                          (0.0, 1000.0, "cash_in_lieu", 1, .01))
         self.assertEqual(t["exit_time"], res.equity.index[2])
 
+    def test_cash_in_lieu_on_a_tick_grid(self):
+        # one instrument's frame reaches the engine in ticks: the remainder is still paid at a price
+        pf = portfolio(lots=True, price=Price(tick=0.01))
+        res = every_way(self, pf, bars([10, 10, 40, 40, 40], [1, 1, .25, 1, 1], w=[.5, 0, 0, 0, 0],
+                                       r=[1, 0, 0, 1, 0], lot=[1.0] * 5))
+        self.assertEqual(res.trades["pnl"].tolist(), [0.0])
+        self.assertEqual(quiet(res.stats)["win_rate_pct"], 0.0)
+        res = every_way(self, pf, bars([10, 10, 1000, 1000], [1, 1, .01, 1], w=[.5, 0, 0, 0], r=[1, 0, 0, 0],
+                                       lot=[1.0] * 4))
+        self.assertEqual(res.trades[["pnl", "exit_price", "reason"]].values.tolist(), [[0.0, 1000.0, "cash_in_lieu"]])
+
     def test_a_portfolio_that_does_not_split_is_unchanged(self):
         df = bars([10, 10, 5, 5, 5], [1] * 5, w=[.5, 0, 0, 0, 0], r=[1, 0, 1, 0, 0]).drop(columns="_split")
         res = quiet(portfolio(splits=False).backtest, df)
@@ -256,6 +267,30 @@ class Accounts(unittest.TestCase):
                 in_lieu += int((res.trades["reason"] == "cash_in_lieu").sum())
                 opened += sum(e["split_ratio"] != 1.0 for e in res.open_trades.values())
         self.assertGreater(min(held, in_lieu, shorts, opened), 5, (held, in_lieu, shorts, opened))
+
+    def test_a_ticked_frame_is_its_one_instrument_panel(self):
+        # both engines and a sweep on the frame and on the panel, and a live warmup on the panel
+        n = 0
+        for seed in range(24):
+            rng = np.random.default_rng(4200 + seed)
+            T = 40
+            q = np.ones(T)
+            q[rng.choice(np.arange(3, T), 4, replace=False)] = rng.choice([2.0, 3.0, .25, 1.0 / 3.0, .1, .01], 4)
+            c = 50.0 * np.cumprod(1.0 + rng.integers(-40, 41, T) / 1024.0) / np.cumprod(q)
+            o = c * (1.0 + rng.integers(-6, 7, T) / 1024.0)
+            df = bars(np.maximum(np.round(o / .01), 1.0) * .01, q, close=np.maximum(np.round(c / .01), 1.0) * .01,
+                      w=rng.integers(-32, 33, T) / 64.0, r=rng.random(T) < .3, lot=np.full(T, [1.0, 5.0][seed % 2]))
+            df = weir.round_to_tick(df, {"open": .01, "close": .01})
+            df.loc[df.index[rng.random(T) < .05], "open"] = nan
+            pf = portfolio(lots=True, long_only=False, price=Price(tick=0.01), capital=10_000.0,
+                           costs=Costs(commission_per_unit=0.0078125))
+            one = every_way(self, pf, df)
+            panel = every_way(self, pf, pd.concat({"pf": df}).swaplevel())
+            check_accounts(self, one, seed)
+            pd.testing.assert_frame_equal(one.trades, panel.trades, check_exact=True)
+            self.assertEqual(one.open_trades, panel.open_trades)
+            n += int((one.trades["reason"] == "cash_in_lieu").sum())
+        self.assertGreater(n, 3)
 
     def test_every_way_gives_the_same_trades(self):
         for seed in range(12):
@@ -473,6 +508,29 @@ class Strategies(unittest.TestCase):
             t, c = s.backtest(df), s.backtest(df).costs(exact)
             self.assertEqual((float(c["commission"].iloc[0]), float(c["slippage"].iloc[0])), (150.0, 75.0))
             self.assertEqual(float(c["total"].iloc[0]), -t.trades["pnl"].iloc[0])
+
+    def test_excursions_after_a_split_the_bars_dont_show(self):
+        # a second warmup's bars hold no split, but the average it carries in is between two ticks (11 / 2)
+        P = Price(tick=1.0)
+
+        def rules(open: P, high: P, low: P, close: P, en: Bool, ex: Bool) -> Orders:
+            return Orders(entry=en, exit=ex)
+        s = Strategy(rules, "s", size=weir.units(100), splits=True)
+        px = np.array([11, 11, 6, 6, 7, 7, 8, 8], dtype=float)
+        df = pd.DataFrame({"open": px, "high": px + 1, "low": px - 1, "close": px, "en": [1.0, 0, 0, 0, 0, 1, 0, 0],
+                           "ex": [0, 0, 0, 0, 1.0, 0, 0, 0], "_split": [1.0, 1, 2, 1, 1, 1, 1, 1]},
+                          index=pd.date_range("2024-01-01", periods=8))
+        for engine in ENGINES:
+            live = s.live(engine=engine)
+            live.warmup(df.iloc[:3])
+            rest = df.iloc[3:]
+            res = live.warmup(rest)
+            self.assertEqual(len(res.excursions(rest)), len(res.trades))
+            for tick in (-1.0, 1.0):  # one tick off is still other data
+                other = rest.copy()
+                other.iloc[0, other.columns.get_loc("close")] += tick
+                with self.assertRaisesRegex(ValueError, "doesn't match the result"):
+                    res.excursions(other)
 
     def test_excursions_in_the_shares_entered(self):
         def rules(open: Price, high: Price, low: Price, close: Price, en: Bool, ex: Bool) -> Orders:
