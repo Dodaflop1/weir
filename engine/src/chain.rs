@@ -33,6 +33,8 @@ const DAY_US: f64 = 86_400_000_000.0;
 pub(crate) const MAX_CONTRACTS: usize = 1 << 16;
 /// The chain stage's columns, in order: what `Program::run_chain` and `Stream::chain_row` give for each row that
 /// reaches the program.
+///
+/// **Provisional**, with futures: may change in a 1.x feature release.
 pub const STAGE_COLUMNS: [&str; 13] = ["t", "open", "high", "low", "close", "volume", "chain_volume", "_roll",
                                        "_roll_old_open", "_contract", "_margin_close", "_expire", "_roll_known"];
 
@@ -45,6 +47,8 @@ pub(crate) enum Kind {
 }
 
 /// Why a roll was decided (`weir.futures`' `reason`): the rule, the backstop, or the backstop with no factor.
+///
+/// **Provisional**, with futures: may change in a 1.x feature release.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RollReason {
@@ -292,6 +296,8 @@ impl ChainSpec {
 
 /// Why the stage refused a row (live: before anything changed; a backtest: naming the row). Each variant's fields
 /// are the contract (an index into `Program::contracts`), instants in µs, or counts, as its text says.
+///
+/// **Provisional**, with futures: may change in a 1.x feature release.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 #[allow(missing_docs)]
@@ -390,6 +396,8 @@ impl fmt::Display for Refusal {
 }
 
 /// A decided roll, waiting for its fill (§3.2), or the last one filled.
+///
+/// **Provisional**, with futures: may change in a 1.x feature release.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Roll {
@@ -461,6 +469,8 @@ pub(crate) struct Stage {
 }
 
 /// One row's contract bars: `(contract index, [open, high, low, close, volume])`.
+///
+/// **Provisional**, with futures: may change in a 1.x feature release.
 pub type ContractBar = (usize, [f64; 5]);
 
 fn bar_of(bars: &[ContractBar], k: Option<usize>) -> Option<[f64; 5]> {

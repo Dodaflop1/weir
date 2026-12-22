@@ -30,6 +30,8 @@ counts on a grid, so the path's tie rule compares whole ticks) and given back as
 A trade held across a split (design 0020) is measured in the shares it was entered in: prices after a split of ``q``
 new shares per old count as ``q`` times themselves, and the levels of the last close are rescaled on the split's bar
 as the broker rescales them.
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release. Use ``from weir import ...``.
 """
 
 import math

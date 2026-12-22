@@ -18,6 +18,8 @@ more node in the program (``broker``), so it runs in both schedules like any
 other kernel, in Rust (``engine/src/broker.rs``) or the Python reference.
 Fills follow TradingView's broker emulator; see ``engine_py.Broker`` for the
 exact rules.
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release. Use ``from weir import ...``.
 """
 
 from __future__ import annotations
@@ -1006,7 +1008,7 @@ def _cost_series(costs, price, loc, t, scale=1.0, costs_loc=None) -> dict | None
 
 class Strategy(Signal):
     """A compiled strategy. ``.backtest(...)`` returns a ``Result``; ``.live()``
-    gives per-bar intents and expected fills."""
+    gives per-bar intents and expected fills. Its upper-case constants are private."""
 
     # design 0020, W0217: a position, and an entry waiting for the next bar (market or resting), sized and priced
     # in the shares before a split or roll that takes effect on that bar
@@ -2017,7 +2019,8 @@ def strategy(fn=None, *, name=None, fills="tradingview", size=None, costs=None, 
     for the roll's legs in place of ``costs`` (constant fields only).
     ``roll_fill="spread"`` fills both legs at the opens and charges one
     ``roll_costs`` for the pair, as a calendar-spread order (W0242 without
-    ``roll_costs``)."""
+    ``roll_costs``). **Provisional:** ``futures=`` may change in a 1.x feature
+    release; saved futures programs keep working."""
     def build(f, annotation_locals=None):
         if annotation_locals is None:
             annotation_locals = sys._getframe(1).f_locals

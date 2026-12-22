@@ -1,6 +1,6 @@
 """The generated reference (design 0035, §3.3 and D4).
 
-Three parts of the site are written from the code each time it is built, and
+Four parts of the site are written from the code each time it is built, and
 are not committed, so they can't go stale:
 
 * **Diagnostics:** one page per code in ``weir.diagnostics.EXPLANATIONS``. The
@@ -16,6 +16,11 @@ are not committed, so they can't go stale:
   export in no group, a name in two groups, or a group naming something that
   isn't exported fails the build. Each entry has a permanent anchor, its name
   (``/reference/operators/#ema``, D14).
+* **Submodules:** the public names of the seven public submodules
+  (``SUBMODULES``), and what is private (``PRIVATE_ATTRIBUTES`` and
+  ``UNDECIDED``; design 0042, D1 and D2). A name that is gone, a module whose
+  ``__all__`` says otherwise, or a module of the package that is neither public
+  nor marked private in its docstring fails the build.
 * **Command line:** the help of ``weir.__main__.build_parser()``.
 
 Run ``python docs/_ext/weir_reference.py W0101 [W0102 ...]`` to run examples
@@ -29,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib
 import inspect
 import io
 import linecache
@@ -44,6 +50,7 @@ EXAMPLES = os.path.join(SITE, "reference", "diagnostics")
 
 # The generated files, relative to the site's source directory. .gitignore lists them.
 OPERATORS_PAGE = "reference/operators.md"
+SUBMODULES_PAGE = "reference/submodules.md"
 CLI_PAGE = "reference/command-line.md"
 DIAGNOSTICS_DIR = "reference/diagnostics"
 
@@ -108,6 +115,45 @@ GROUPS: list[tuple[str, str, list[str]]] = [
       "WrongKindError", "UnsupportedVersionError", "CorruptSnapshotError", "TruncatedSnapshotError"]),
     ("Submodules", "Imported with the package: `from weir import ta`.", ["ta", "margin", "actions"]),
 ]
+
+PROVISIONAL = ("**Provisional.** The names below and `futures=` may change in a 1.x feature release, with a changelog entry. "
+               "Saved futures programs and their snapshots keep working, with the same outputs.")
+
+# The seven public submodules (design 0042, Appendix A): (module, intro, public names). `None` means its `__all__`.
+SUBMODULES: list[tuple[str, str, list[str] | None]] = [
+    ("research", "Judging a signal or a backtest, outside `@signal`.",
+     ["stats", "random_entry_control", "forward_returns", "information_coefficient", "fragility", "deflated_sharpe",
+      "effective_trials", "ic_series", "pbo", "walk_forward", "random_settings", "choice", "integers", "uniform",
+      "loguniform"]),
+    ("ta", "TradingView-style indicators.", None),
+    ("margin", "Perpetual funding as a column of the bars.", ["funding_per_bar"]),
+    ("actions", "Splits, dividends and rolls for adjusted prices.", ["events", "unadjust", "from_factor"]),
+    ("account_rules", "A prop firm's evaluation rules, for `@strategy(account_rules=)`.",
+     ["AccountRules", "DailyLoss", "MaxDrawdown", "before_close"]),
+    ("calendars", "Daily bars put on a calendar's sessions. `Calendar` itself is in `weir`.", ["restamp_daily"]),
+    ("futures", PROVISIONAL,
+     ["Futures", "Spec", "Roll", "Chain", "Margin", "NQ", "MNQ", "ES", "MES", "cme_equity_index_expiry",
+      "check_continuous"]),
+]
+
+# Documented modules that design 0042 doesn't place: neither public nor private until the owner decides.
+UNDECIDED = {"run": "paper trading, with the commands `weir run` and `weir replay`"}
+
+# How a private module's docstring says so.
+PRIVATE_MARK = "**Private** (design 0042, D2)"
+
+# The attributes without a leading underscore that are private all the same (design 0042, Appendix A), by class.
+# ALL_BUT: every one except these.
+ALL_BUT = "all but"
+PRIVATE_ATTRIBUTES: dict[str, tuple] = {
+    "IR": (ALL_BUT, "to_text"),
+    "Expr": ("op", "args", "params", "ty", "coef", "level", "dev", "gate", "in_step", "clocks", "loc", "out_types",
+             "restated"),
+    "Strategy": ("DELIST_INPUT", "ENTRY_INPUT", "MARGIN_CLOSE", "ROLL_INPUTS", "SPLIT_INPUT", "TIME_INPUT"),
+    "Portfolio": ("DELIST_INPUT", "SPLIT_INPUT", "TIME_INPUT"),
+    "Calendar": (ALL_BUT, "session", "exchange"),   # its constructors, with Calendar(...) itself
+    "TimeTable": (ALL_BUT,),                        # by_time(...) makes one
+}
 
 
 # ------------------------------------------------------------------ helpers
@@ -248,9 +294,9 @@ def check_groups(exported: list[str], groups=GROUPS) -> None:
         raise ValueError("the operator reference: " + "; ".join(problems))
 
 
-def operator_entry(name: str, obj) -> str:
+def operator_entry(name: str, obj, anchor: str | None = None) -> str:
     kind = kind_of(obj)
-    out = [f'<span id="{name}"></span>', "", f"**`{name}`** · {kind}", ""]
+    out = [f'<span id="{anchor or name}"></span>', "", f"**`{name}`** · {kind}", ""]
     sig = signature_of(name, obj)
     if sig:
         out += ["```python", sig, "```", ""]
@@ -276,6 +322,107 @@ def operators_page(weir) -> str:
         for n in names:
             out.append(operator_entry(n, getattr(weir, n)))
     return "\n".join(out)
+
+
+# ------------------------------------------------------------------ submodules
+
+def public_names(module, names: list[str] | None) -> list[str]:
+    return list(module.__all__) if names is None else names
+
+
+def package_modules(weir) -> list[str]:
+    """Every module of the package but the package itself and its command: ``orders``, ``ta``, ``ta.bands``, ..."""
+    root = os.path.dirname(weir.__file__)
+    found = []
+    for folder, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if os.path.exists(os.path.join(folder, d, "__init__.py"))]
+        for f in files:
+            if f.endswith(".py"):
+                rel = os.path.relpath(os.path.join(folder, f[:-3]), root).replace(os.sep, ".")
+                found.append(rel.removesuffix(".__init__"))
+    return sorted(set(found) - {"__init__", "__main__"})
+
+
+def check_submodules(weir, submodules=SUBMODULES, attributes=None) -> None:
+    """The lists above against the code: every name exists, agrees with its module's ``__all__``, and every other
+    module says it is private."""
+    attributes = PRIVATE_ATTRIBUTES if attributes is None else attributes
+    problems = []
+    for mod, _, names in submodules:
+        module = importlib.import_module(f"weir.{mod}")
+        listed = getattr(module, "__all__", None)
+        if listed is None and mod != "research":   # research.py isn't edited during the shadow run (design 0042, D2)
+            problems.append(f"weir.{mod} has no __all__")
+        elif listed is not None and names is not None and set(listed) != set(names):
+            problems.append(f"weir.{mod}.__all__ and SUBMODULES differ: "
+                            + ", ".join(sorted(set(listed) ^ set(names))))
+        problems += [f"weir.{mod}.{n} doesn't exist" for n in public_names(module, names) if not hasattr(module, n)]
+    public = {mod for mod, _, _ in submodules}
+    for mod in package_modules(weir):
+        if mod in public or mod.split(".")[0] in UNDECIDED:
+            continue
+        if PRIVATE_MARK not in (importlib.import_module(f"weir.{mod}").__doc__ or ""):
+            problems.append(f"weir.{mod} is not in SUBMODULES and its docstring doesn't say {PRIVATE_MARK!r}")
+    for cls, names in attributes.items():
+        problems += [f"{cls}.{n} doesn't exist" for n in names
+                     if n != ALL_BUT and not hasattr(getattr(weir, cls), n)]
+    for cls in ("Strategy", "Portfolio"):
+        constants = {n for n in dir(getattr(weir, cls)) if n.isupper() and not n.startswith("_")}
+        if constants != set(attributes[cls]):
+            problems.append(f"{cls}'s upper-case constants and PRIVATE_ATTRIBUTES differ: "
+                            + ", ".join(sorted(constants ^ set(attributes[cls]))))
+    if problems:
+        raise ValueError("the submodule reference: " + "; ".join(problems))
+
+
+def data_entry(name: str, obj, anchor: str) -> str:
+    """A constant: its type and value (its class's docstring isn't its own)."""
+    return "\n".join([f'<span id="{anchor}"></span>', "", f"**`{name}`** · {type(obj).__name__}", "",
+                      "```python", f"{name} = {obj!r}", "```", ""])
+
+
+def private_section() -> list[str]:
+    def attributes(names):
+        if names[0] != ALL_BUT:
+            return ", ".join(f"`{n}`" for n in names)
+        return "everything" + (" but " + ", ".join(f"`{n}`" for n in names[1:]) if len(names) > 1 else "")
+
+    out = ["## What is private", "",
+           "The public API is the names on this page and on [Operators](operators.md), the attributes of those classes "
+           "and of the objects they return, the columns of result tables and the keys of `stats()`, and the "
+           "[`weir` command](command-line.md). Tables may gain columns, so select them by name.", "",
+           "Everything else is private, and may change in any release:", "",
+           "- **Other modules**, such as `weir.orders` or `weir.engine_py`. Write `from weir import Costs`, not "
+           "`from weir.orders import Costs`.",
+           "- **Other names in the seven submodules**, and any other name that starts with an underscore.",
+           "- **The class of an object Weir returns, when `weir` doesn't export it** (`weir.live.LivePanel`, for one). "
+           "The object's attributes are public.",
+           "- **Text:** the wording of warnings and errors, `repr`, what `explain()` prints, and pickles.",
+           "- **These attributes:**", "", "| Class | Private |", "|---|---|"]
+    out += [f"| `{cls}` | {attributes(names)} |" for cls, names in PRIVATE_ATTRIBUTES.items()]
+    out += ["", "A `Calendar` is made with `Calendar(...)`, `Calendar.session(...)` or `Calendar.exchange(...)`, and a "
+            "`TimeTable` with `by_time(...)`.", ""]
+    for mod, what in UNDECIDED.items():
+        out += [f"**Not decided yet:** `weir.{mod}` ({what}). It is new and may still change.", ""]
+    return out
+
+
+def submodules_page(weir) -> str:
+    check_submodules(weir)
+    out = ["# Submodules", "",
+           "`weir` exports most of what you need: see [Operators](operators.md). These seven submodules hold the rest "
+           "of the public API. Each public name is here with its signature and docstring, generated from the code when "
+           "the site is built. An entry's address is permanent: `submodules/#research.stats`.", ""]
+    out += [f"- [`weir.{mod}`](#weir{mod})" + (" (provisional)" if intro is PROVISIONAL else "")
+            for mod, intro, _ in SUBMODULES]
+    out += ["- [What is private](#what-is-private)", ""]
+    for mod, intro, names in SUBMODULES:
+        module = importlib.import_module(f"weir.{mod}")
+        out += [f"## `weir.{mod}`", "", intro, ""]
+        for n in public_names(module, names):
+            obj, anchor = getattr(module, n), f"{mod}.{n}"
+            out.append(operator_entry(n, obj, anchor) if callable(obj) else data_entry(n, obj, anchor))
+    return "\n".join(out + private_section())
 
 
 # ------------------------------------------------------------------ command line
@@ -449,7 +596,7 @@ def generate(site_dir: str = SITE, examples_dir: str = EXAMPLES) -> list[str]:
     from weir.diagnostics import EXPLANATIONS
     os.environ.setdefault("NO_COLOR", "1")
     check_examples(EXPLANATIONS, examples_dir)
-    written = {OPERATORS_PAGE: operators_page(weir), CLI_PAGE: cli_page(),
+    written = {OPERATORS_PAGE: operators_page(weir), SUBMODULES_PAGE: submodules_page(weir), CLI_PAGE: cli_page(),
                f"{DIAGNOSTICS_DIR}/index.md": diagnostics_index(EXPLANATIONS)}
     for code, text in sorted(EXPLANATIONS.items()):
         example = None

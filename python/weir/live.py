@@ -20,6 +20,8 @@ that arrives after its timestamp closed is *late*: it is dropped, so its
 instrument is absent at that timestamp for its own state too, and reported.
 The engine never sees arrival times: its outputs are a pure function of the
 log.
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release. Use ``from weir import ...``.
 """
 
 from __future__ import annotations

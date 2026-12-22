@@ -7,6 +7,8 @@
    Identical sub-expressions are merged (CSE) and constant expressions folded.
 4. **Run.** The same IR drives both schedules of the same kernels:
    ``.backtest()`` (column at a time) and ``.live()`` (one tick at a time).
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release. Use ``from weir import ...``.
 """
 
 from __future__ import annotations
@@ -337,6 +339,8 @@ def _event_lines(k, spec, tables, times=1) -> list:
 
 @dataclass
 class IR:
+    """The program a signal compiles to (``signal.ir``). Only ``to_text()`` is public; everything else here is
+    private."""
     inputs: list   # [(name, Type)]: the signal's inputs, then one per derived calendar column
     nodes: list    # [Node], topologically sorted
     outputs: list  # node indices, one per signal output
@@ -2558,7 +2562,8 @@ def signal(fn=None, *, name: str | None = None, futures=None):
 
     ``futures``: a ``weir.futures.Futures`` (design 0038): the signal runs on
     a futures chain (``backtest(chain)``), whose stage gives the held
-    contract's bars and its rolls to ``adjusted()``.
+    contract's bars and its rolls to ``adjusted()``. **Provisional:** it may
+    change in a 1.x feature release; saved futures programs keep working.
     """
     def build(f, annotation_locals=None):
         if annotation_locals is None:

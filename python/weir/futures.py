@@ -40,6 +40,10 @@ Trading the roll in the broker (phase 2), the Rust engine and saved programs
 (phase 3) are later phases: until phase 2 a strategy holding a position across
 a roll keeps the old contract's levels against the new contract's prices, and
 W0217 says so.
+
+**Provisional** (design 0042, D5): the names in ``__all__`` are public, but they and ``futures=`` may change in a
+1.x feature release, with a changelog entry. Saved futures programs and their snapshots keep working, with the same
+outputs. Everything else in this module is private and may change in any release.
 """
 
 from __future__ import annotations
@@ -2055,6 +2059,5 @@ def check_continuous(series, spec: Spec, *, start=None, end=None, calendar=None,
 
 from .orders import Margin  # noqa: E402  (design 0038, D7: `weir.futures.Margin.per_contract(...)`)
 
-__all__ = ["Spec", "NQ", "MNQ", "ES", "MES", "cme_equity_index_expiry", "Roll", "Futures", "Chain", "ChainStage",
-           "LiveChain", "Margin",
-           "StageRun", "run", "check_continuous"]
+__all__ = ["Futures", "Spec", "Roll", "Chain", "Margin", "NQ", "MNQ", "ES", "MES", "cme_equity_index_expiry",
+           "check_continuous"]

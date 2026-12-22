@@ -18,6 +18,8 @@ warning, with W0901 (survivor-only panels) and the facts behind it.
 The bar checks are one fused pass that marks *candidate* bars, a superset
 of every bar the three codes report (§3.2); the exact per-code masks then
 run on the candidates only, usually none.
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release. Use ``from weir import ...``.
 """
 
 from __future__ import annotations

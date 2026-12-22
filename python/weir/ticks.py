@@ -1,4 +1,7 @@
-"""Conversions at the boundary between floating prices and integer ticks."""
+"""Conversions at the boundary between floating prices and integer ticks.
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release. Use ``from weir import ...``.
+"""
 
 from __future__ import annotations
 

@@ -10,6 +10,8 @@ The core idea, shared by both engines: every stateful operator is a single
 column (column schedule); *live* runs every kernel once per tick (row schedule).
 Each kernel sees the same inputs in the same order either way, so the two
 modes produce bit-identical results by construction.
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release. Use ``from weir import ...``.
 """
 
 from __future__ import annotations

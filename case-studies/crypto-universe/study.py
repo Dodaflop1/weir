@@ -82,10 +82,8 @@ momentum_data = _load("crypto_momentum_fetch_data", os.path.join(HERE, "..", "cr
 
 from strategies import atr_trend, ewo_signal, trend_targets  # noqa: E402
 from ut_bot import ut_bot  # noqa: E402
-from weir import (Costs, Notional, Orders, Price, Ratio, Volume, from_entry, isnan, lag, notional,  # noqa: E402
-                  percent_of_equity, rolling_mean, strategy, where)
-from weir.orders import BROKER_OUTPUTS  # noqa: E402
-from weir.diagnostics import WeirWarning  # noqa: E402
+from weir import (Costs, Notional, Orders, Price, Ratio, Volume, WeirWarning, from_entry, isnan, lag,  # noqa: E402
+                  notional, percent_of_equity, rolling_mean, strategy, where)
 from weir.research import random_entry_control, stats  # noqa: E402
 
 # --- Parameters (all documented in the README) ---------------------------------------------------------------
@@ -98,6 +96,12 @@ RUNS = 300                  # random-entry control runs per strategy (each is a 
 SEED = 39
 PERIODS, FREQ = 365, "D"    # crypto trades every day
 BTC = "BTCUSDT"
+# the columns of `res.bars` that the broker writes, compared one by one in `sleeves_match_per_coin`
+BROKER_COLUMNS = ["position", "avg_price", "cash", "equity", "entry_price", "exit_price", "exit_reason", "trade_pnl",
+                  "next_entry", "next_exit", "stop", "target", "entry_qty", "entry_limit", "on_close", "exit2_price",
+                  "exit2_reason", "exit2_pnl", "entry_req", "exit_qty", "exit2_qty", "impact", "liq_price",
+                  "maintenance", "margin_capped", "margin_clamped", "forgiven", "funding", "borrow", "carry",
+                  "borrow_refused", "entry_stop", "entry_bars_left", "stop_limit_refused"]
 
 
 def liquid(close, quote_volume):
@@ -425,7 +429,7 @@ def sleeves_match_per_coin(build, long, res) -> dict:
     Returns the number of coins checked, the coins that differ in any other way (`bad`), and the number of
     open trades that became `close` trades (`closed`), of which `two_exits` on a bar that also reversed."""
     end = long.index.get_level_values(0).max()
-    cols = list(BROKER_OUTPUTS)
+    cols = BROKER_COLUMNS
     out = {"coins": 0, "closed": 0, "two_exits": 0, "bad": []}
     for name, sub, alone in per_coin_runs(build, long, 0.0):
         mine = res[name]

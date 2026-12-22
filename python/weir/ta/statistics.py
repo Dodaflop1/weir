@@ -1,7 +1,10 @@
 """Rolling statistics: ``percentile_nearest_rank`` (design 0019, §3.6 and D3).
 
 ``ta.percentile_linear_interpolation`` and ``ta.median`` follow once TradingView's
-exported values say which interpolation they use (D3)."""
+exported values say which interpolation they use (D3).
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release. Use ``from weir import ta``.
+"""
 
 from __future__ import annotations
 

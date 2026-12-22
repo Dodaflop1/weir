@@ -23,13 +23,17 @@
 
 ## Adding an operator
 
-1. **Front end** (`expr.py`): add the public function. Validate its inputs, decide its output unit, and `report()` a `Diagnostic` for misuse. Export it in `__init__.py`.
+1. **Front end** (`expr.py`): add the public function. Validate its inputs, decide its output unit, and `report()` a `Diagnostic` for misuse. Export it in `__init__.py`, and put it in a group of `GROUPS` in `docs/_ext/weir_reference.py`.
 2. **IR** (`compiler.py`): add the op name to `ARITY`, and to `STATELESS` or `_STATE`. A stateful op also goes in `expr.STATEFUL`, so that on a higher timeframe (design 0018) it steps only where its clock ticks, and its public function takes `on=` (decorate it with `_takes_on`).
    (`scan` is the one op with a nested program, its loop body; see `Body` in `compiler.py` and `Scan` in `program.rs`. An op that can run inside a scan body needs no extra work: bodies use the same row schedule.)
    An op with several outputs (like `scan`) is followed in the IR by one `slot` node per extra output. Give it `Node.n_out` and `make_multi` in Python and `Op::n_outputs` in Rust; both schedules then write all its outputs in one step.
 3. **Reference kernel** (`engine_py.py`): write the clearest correct version. For a stateful op, write a class with `step(x) -> y`.
 4. **Rust kernel** (`kernels.rs` + `program.rs`): mirror the Python kernel **operation for operation**, in the same order. The test suite checks the two engines agree bit for bit.
 5. **Tests**: add a pandas comparison to `tests/test_kernels.py`, add the op to the random program generator in `tests/test_guarantees.py`, and add error-code tests to `tests/test_compiler.py`.
+
+## Public or private
+
+[Design 0042](docs/design/0042-stability.md) says what users may rely on. The public names are `weir.__all__` and the lists of `SUBMODULES` in `docs/_ext/weir_reference.py`. A new module is private: end its docstring with the same **Private** paragraph as the others, or the docs build fails.
 
 ## Rules every kernel follows
 

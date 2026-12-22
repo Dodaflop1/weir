@@ -25,6 +25,7 @@ The tests skip when ``docs/`` isn't present, e.g. when
 ``scripts/run_installed_tests.py`` runs the suite against an installed wheel.
 """
 
+import importlib
 import importlib.util
 import os
 import shutil
@@ -398,7 +399,7 @@ TIMEOUT = 600
 
 # Generated pages (not committed; they may be in a checkout that built the site) and history.
 NOT_RUN = ("docs/design/", "docs/_build/", "docs/reference/diagnostics/", "docs/reference/operators.md",
-           "docs/reference/command-line.md")
+           "docs/reference/submodules.md", "docs/reference/command-line.md")
 
 # Blocks that can't run, by (file, the first 12 hex digits of the SHA-256 of the block's text): the reason.
 # An entry that matches no block fails, so an edited block is looked at again. Phase 5 empties the README's.
@@ -711,6 +712,39 @@ class Reference(unittest.TestCase):
         groups = wr.GROUPS + [("Ema", "", [])]
         with self.assertRaisesRegex(ValueError, "anchor is also a name's: ema"):
             wr.check_groups(list(self.weir.__all__), groups)
+
+    def test_the_public_submodules_and_what_is_private(self):
+        wr.check_submodules(self.weir)
+        page = wr.submodules_page(self.weir)
+        self.assertEqual(len(wr.SUBMODULES), 7)
+        for anchor in ("research.stats", "ta.rsi", "margin.funding_per_bar", "futures.NQ", "calendars.restamp_daily"):
+            self.assertIn(f'<span id="{anchor}"></span>', page)
+        self.assertIn("NQ = Spec('NQ'", page)
+        self.assertIn("| `IR` | everything but `to_text` |", page)
+        self.assertEqual(page.count(wr.PROVISIONAL), 1)
+
+    def test_a_stale_submodule_list_fails(self):
+        def changed(mod, names):
+            return [(m, i, names if m == mod else n) for m, i, n in wr.SUBMODULES]
+        for submodules, attributes, message in (
+                (changed("actions", ["events", "unadjust"]), None, "weir.actions.__all__ and SUBMODULES differ: from_f"),
+                (changed("research", ["stats", "gone"]), None, "weir.research.gone doesn't exist"),
+                ([s for s in wr.SUBMODULES if s[0] != "margin"], None, "weir.margin is not in SUBMODULES"),
+                (wr.SUBMODULES, dict(wr.PRIVATE_ATTRIBUTES, Expr=("gone",)), "Expr.gone doesn't exist"),
+                (wr.SUBMODULES, dict(wr.PRIVATE_ATTRIBUTES, Portfolio=("TIME_INPUT",)), "DELIST_INPUT, SPLIT_INPUT")):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                wr.check_submodules(self.weir, submodules, attributes)
+
+    def test_names_left_out_of_the_public_lists_still_import(self):
+        """Marking a name private doesn't move it: what 0.8 could import from these modules still imports."""
+        for mod, names in {
+                "futures": "ChainStage LiveChain StageRun run",
+                "calendars": "Calendar CalendarError Table table fx continuous resolve TimeTable by_time",
+                "actions": "split_column validate", "orders": "BROKER_OUTPUTS Strategy Costs",
+                "diagnostics": "WeirWarning WeirError EXPLANATIONS"}.items():
+            module = importlib.import_module(f"weir.{mod}")
+            for n in names.split():
+                self.assertTrue(hasattr(module, n), f"weir.{mod}.{n}")
 
     def test_every_live_code_has_an_example(self):
         wr.check_examples(self.explanations)

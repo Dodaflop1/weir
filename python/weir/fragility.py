@@ -26,6 +26,9 @@ is its program run alone, bit for bit, on either engine.
 ``research.py`` doesn't import this module and doesn't change: ``weir/__init__``
 sets ``weir.research.fragility`` (design 0026, D1), so the bull-flag shadow
 run's hash of ``research.py`` holds.
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release.
+Use ``from weir.research import ...``.
 """
 
 from __future__ import annotations

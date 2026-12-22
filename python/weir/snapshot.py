@@ -13,6 +13,8 @@ The errors mirror Rust's ``SnapshotError``: :class:`WrongProgramError`,
 :class:`WrongKindError`, :class:`UnsupportedVersionError`,
 :class:`CorruptSnapshotError` and :class:`TruncatedSnapshotError`, all
 subclasses of :class:`SnapshotError`, with the same fields and messages.
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release. Use ``from weir import ...``.
 """
 
 from __future__ import annotations

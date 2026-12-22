@@ -25,6 +25,8 @@ and ``live(universe=...)`` runs them live (``weir.live.LivePortfolio``:
 intents, expected fills, delisting closes, snapshots). Phase 3 (D8): whole
 lots (``Weights(lot=...)``), a minimum order (``min_notional=``) and open and
 close on a tick grid (``Price(tick=...)``).
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release. Use ``from weir import ...``.
 """
 
 from __future__ import annotations
@@ -117,7 +119,8 @@ def _number(name, value, *, low, low_ok=True, high=None) -> float:
 
 
 class Portfolio(Signal):
-    """A compiled portfolio. ``.backtest(panel)`` returns a ``PortfolioResult``."""
+    """A compiled portfolio. ``.backtest(panel)`` returns a ``PortfolioResult``. Its upper-case constants are
+    private."""
 
     _decorator = "@portfolio"  # how W0220 names the opt-in
     _fills_bars = True  # design 0028: W0930-W0933 on the open and close it fills on (and high, low if read)
