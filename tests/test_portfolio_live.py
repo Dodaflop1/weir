@@ -619,6 +619,10 @@ def margin_cases(seeds):
         yield seed, pf, df
 
 
+def _as_given(open: Price, close: Price, w: Ratio, flag: Bool) -> Weights:
+    return Weights(w, rebalance=flag)
+
+
 def _half_each(open: Price, close: Price) -> Weights:
     return Weights(weir.where(open > 0.0, 0.5, 0.0))
 
@@ -707,6 +711,32 @@ class AfterAWarmup(unittest.TestCase):
         for engine in ENGINES:
             self.assertEqual({n: (i.qty, i.reason) for n, i in self.bust_without_b(engine, False).items()},
                              {"A": (90.0, "liquidation"), "B": (-19.0, "liquidation")})
+
+    def later_busts(self, engine, warm):
+        """The intents of each step after the first ``warm`` days went through ``warmup``, checked against a live object
+        that got every day through ``update``. B is bought on day 1, then has no row; A's rise ruins the account on
+        day 3."""
+        pf = weir.portfolio(capital=1000.0, long_only=False, max_gross=3.0, cash_buffer=0.0)(_as_given)
+        days = pd.date_range("2024-01-01", periods=5)
+        secs = [(days[i], {n: dict(open=px, close=px, w=w if i == 0 else 0.0, flag=float(i == 0), _delist=0.0)
+                           for n, px, w in (("A", a, -.9), ("B", 10.0, .19)) if n == "A" or i < 2})
+                for i, a in enumerate((10.0, 10.0, 10.0, 40.0, 40.0))]
+        live, twin = (pf.live(universe=["A", "B"], engine=engine) for _ in range(2))
+        live.warmup(pd.DataFrame({(t, n): r for t, rows in secs[:warm] for n, r in rows.items()}).T)
+        want = [twin.update(*sec) for sec in secs][warm:]
+        got = [live.update(*sec) for sec in secs[warm:]]
+        self.assertEqual([repr(x) for x in got], [repr(x) for x in want])
+        return [{n: (i.qty, i.reason) for n, i in step.intents.items()} for step in got]
+
+    def test_a_bust_on_a_later_update_while_b_is_still_absent(self):
+        for engine in ENGINES:
+            self.assertEqual(self.later_busts(engine, 2),
+                             [{}, {"A": (90.0, "liquidation"), "B": (-19.0, "liquidation")},
+                              {"B": (-19.0, "liquidation")}])
+
+    def test_a_bust_inside_the_warmup(self):
+        for engine in ENGINES:
+            self.assertEqual(self.later_busts(engine, 4), [{"B": (-19.0, "liquidation")}])
 
     def test_an_ordinary_order_missed_after_a_warmup(self):
         # B's order, decided at the warmup's last close, has no bar to fill on
