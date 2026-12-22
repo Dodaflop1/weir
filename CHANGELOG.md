@@ -4,6 +4,15 @@ What changed in each release of Weir (`weir-signals` on PyPI and crates.io), wri
 
 ## Unreleased
 
+### Changed
+
+- **Durations are written one way everywhere** (design 0042, D14). Every argument that takes a duration (`bar=`, `funding_every=`, `halflife=`, `deadline=`, time windows, walk-forward's `train=` and `test=`, and the rest) now reads `"5min"`, `"1.5h"`, `"1h30min"`, `"1D"` or `"1W"`, in the units us, ms, s, min, h, d and w, or a `timedelta`. `"1h30min"` and `"1W"` used to work in some arguments only. Results, saved programs and snapshots don't change. **Some forms that worked are now refused, and the error says what to write:**
+  - a bare number: `bar=300_000_000` is `bar="300000000us"` (or `"5min"`), and `deadline=2` is `deadline="2s"`. Counts of bars or periods, such as `rolling_mean(x, 20)` and `train=100`, are unchanged;
+  - `"5m"` (minutes or months?): write `"5min"`;
+  - spaces and words: `"5 min"`, `"2 days"`, `"1hour"`, `"30sec"`, `"500µs"`; write `"5min"`, `"2D"`, `"1h"`, `"30s"`, `"500us"`;
+  - `"08:00:00"` and `"P1D"`: write `"8h"` and `"1D"`;
+  - numpy's `timedelta64` and pandas offsets: write `pd.Timedelta(...)` of them. Some arguments read a `timedelta64` in nanoseconds as a number of microseconds or bars.
+
 ### Fixed
 
 - **Futures live refuses a bar with the backtest's exact message**, on both engines: bars too close together, between two sessions, or off the tick grid. The Rust crate and the C ABI keep their own text.

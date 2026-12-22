@@ -10,7 +10,6 @@ signal at once, each pointing at the exact source that caused it.
 from __future__ import annotations
 
 import ast
-import datetime as _dt
 import functools
 import linecache
 import math
@@ -20,7 +19,9 @@ from fractions import Fraction
 
 import numpy as np
 
+from . import durations
 from .diagnostics import Diagnostic, Loc, WeirError, caller_loc
+from .durations import is_duration as _is_duration
 from .ticks import MAX_TICKS, NEAREST_TIES_UP, ticks_to_price
 from .units import (CASH_ADJ, ERROR, MAX_TICK_PART, SPLIT_ADJ, Bool, Category, Duration, Price, Ratio, Time, Type,
                     Volume, decimal_fraction, tick_fits, tick_text)
@@ -1311,15 +1312,6 @@ def _window(n, fname: str, loc, minimum: int = 1, what: str = "window") -> int |
     return n
 
 
-_DURATION_RE = re.compile(r"^\s*(\d+(?:\.\d*)?|\.\d+)\s*([a-zA-Zµ]+)\s*$")
-_DURATION_UNITS = {"us": "us", "µs": "us", "ms": "ms", "s": "s", "sec": "s", "min": "min", "h": "h", "d": "d"}
-
-
-def _is_duration(w) -> bool:
-    """A time window or half-life: "5min", minutes(5), or a datetime.timedelta."""
-    return isinstance(w, (str, _dt.timedelta)) or (isinstance(w, Expr) and w.ty.kind == "num" and w.ty.has_time)
-
-
 def _fold(e: Expr):
     """The value of a constant expression (e.g. `minutes(5) * 2`), else None."""
     from . import engine_py
@@ -1333,41 +1325,26 @@ def _fold(e: Expr):
     return engine_py._node_fn(e.op, e.params)(*vals)
 
 
-def _duration_us(w, fname: str, loc, what: str = "window") -> float | None:
-    """A duration as whole microseconds (a float), or None after reporting why not."""
-    example = ['write e.g. `"5min"`, `"30s"`, `"250ms"`, `"1h"` or `minutes(5)`']
-    if isinstance(w, str):
-        m = _DURATION_RE.match(w)
-        unit = _DURATION_UNITS.get(m.group(2).lower()) if m else None
-        if not m or unit is None:
-            report(Diagnostic("W0301", f"`{fname}` {what} {w!r} is not a duration", loc, f"{what} = {w!r}",
-                              example + ["units: us, ms, s, min, h, d"]))
-            return None
-        us = float(m.group(1)) * US[unit]
-    elif isinstance(w, _dt.timedelta):
-        us = w / _dt.timedelta(microseconds=1)
-    elif type(w).__name__ == "timedelta64":   # numpy's, e.g. np.timedelta64(5, "m")
-        us = float(w / np.timedelta64(1, "us")) if not np.isnat(w) else math.nan
-    elif not isinstance(w, Expr):
-        report(Diagnostic("W0301", f"`{fname}` {what} must be a duration, found {w!r}", loc, f"{what} = {w!r}",
-                          example + (["a bare number has no unit: write `\"5min\"` or `minutes(5)`"]
-                                     if isinstance(w, (int, float)) and not isinstance(w, bool) else [])))
+def _duration_us(w, fname: str, loc, what: str = "window", *, zero: bool = False) -> float | None:
+    """A duration as whole microseconds (a float), or None after reporting why not (W0301)."""
+    try:
+        return float(durations.parse(w, zero=zero))
+    except durations.DurationError as e:
+        if e.kind == "form":
+            message, label = f"{w!r} is not a duration", f"{what} = {w!r}"
+        elif e.kind == "type" and isinstance(w, Expr):
+            series = w.ty == Duration
+            message = "must be a constant, not a series" if series else f"must be a duration, found `{w.ty.name}`"
+            label = f"variable {what}" if series else f"{what} is {w.ty.name}"
+        elif e.kind == "type":
+            message, label = f"must be a duration, found {w!r}", f"{what} = {w!r}"
+        else:
+            found = "" if e.us is None else f", found {float(e.us):g} us"
+            least = f"must be a whole number of microseconds, at least {0 if zero else 1}"
+            message = ("is too long" if e.kind == "long" else least) + found
+            label = f"{what} = {w!r}"
+        report(Diagnostic("W0301", f"`{fname}` {what} {message}", loc, label, [e.hint]))
         return None
-    else:
-        if w.ty != Duration:
-            report(Diagnostic("W0301", f"`{fname}` {what} must be a duration, found `{w.ty.name}`", loc,
-                              f"{what} is {w.ty.name}", example))
-            return None
-        us = _fold(w)
-        if us is None:
-            report(Diagnostic("W0301", f"`{fname}` {what} must be a constant, not a series", loc, f"variable {what}",
-                              ["windows are fixed at compile time"] + example))
-            return None
-    if not (us >= 1.0 and float(us).is_integer() and us < 2.0 ** 53):
-        report(Diagnostic("W0301", f"`{fname}` {what} must be a whole number of microseconds, at least 1, "
-                                   f"found {us!r} us", loc, f"{what} = {w!r}", example))
-        return None
-    return float(us)
 
 
 def _time_input(t, fname: str, loc):
@@ -2404,15 +2381,12 @@ def valuewhen(cond, x, occurrence=0) -> Expr:
 # ---------------------------------------------------------------------------
 # Time (#3): durations and calendar fields
 # ---------------------------------------------------------------------------
-US = {"us": 1, "ms": 1_000, "s": 1_000_000, "min": 60_000_000, "h": 3_600_000_000, "d": 86_400_000_000}
-
-
 def _duration(n, unit, fname) -> Expr:
     loc = caller_loc()
     if not _is_number(n):
         report(Diagnostic("W0301", f"`{fname}` needs a constant number", loc, "not a number", []))
         return _poison(loc)
-    return Expr("const", (), (float(round(float(n) * US[unit])),), Duration, loc)
+    return Expr("const", (), (float(round(float(n) * durations.US[unit])),), Duration, loc)
 
 
 def microseconds(n) -> Expr:

@@ -30,7 +30,7 @@ from fractions import Fraction
 
 import numpy as np
 
-from . import checks, engine_py, frames, panel
+from . import checks, durations, engine_py, frames, panel
 from .relative import Tables, extend
 from .compiler import _STATE, MULTI_OUT, LiveSignal, Signal, _ast_loc, _engine
 from .diagnostics import Diagnostic, WeirError
@@ -762,31 +762,20 @@ class PerContractMargin(Margin):
         return (1.0, 0.5, math.nan, math.nan, fee / 100.0, deficit)
 
 
-MAX_DURATION_US = 1 << 53  # design 0022 §5.2: the engines read durations as whole µs below 2^53
-
-
 def _duration_us(x, what) -> int:
-    """A duration (``"8h"``, ``"1D"``, a ``timedelta``, or microseconds as an int) in whole microseconds, positive
-    and below 2^53 (W0405 beyond)."""
-    import pandas as pd
-    if isinstance(x, (int, np.integer)) and not isinstance(x, bool):
-        us = int(x)
-    else:
-        try:
-            td = pd.Timedelta(x)
-        except (ValueError, TypeError):
-            raise ValueError(f"{what} must be a duration such as \"8h\" or \"1D\", not {x!r}") from None
-        if td.value % 1000:
-            raise ValueError(f"{what} must be a whole number of microseconds, not {x!r}")
-        us = td.value // 1000
-    if us <= 0:
-        raise ValueError(f"{what} must be positive, not {x!r}")
-    if us >= MAX_DURATION_US:
-        # a saved program must load: the engines read durations as whole microseconds below 2^53 (design 0022,
-        # §5.2), so a longer one is refused here, not by the engine that runs the saved file (LUC-110's review)
-        raise WeirError([_diag(f"{what}={x!r} is too long: {us} microseconds", None, what,
-                               ["durations must be under 2^53 microseconds (about 285 years)"])])
-    return us
+    """A duration (``"8h"``, ``"1D"``, a ``timedelta``: :mod:`weir.durations`) in whole microseconds, positive and
+    below 2^53 (W0405 beyond)."""
+    try:
+        return durations.parse(x)
+    except durations.DurationError as e:
+        if e.kind == "long":
+            # a saved program must load: the engines read durations as whole microseconds below 2^53 (design 0022,
+            # §5.2), so a longer one is refused here, not by the engine that runs the saved file (LUC-110's review)
+            raise WeirError([_diag(f"{what}={x!r} is too long: {int(e.us)} microseconds", None, what,
+                                   [e.hint])]) from None
+        if e.kind == "range":
+            raise ValueError(f"{what}={x!r}: {e.hint}") from None
+        raise ValueError(f"{what} must be a duration such as \"8h\" or \"1D\", not {x!r}: {e.hint}") from None
 
 
 def _financing_params(borrow_pct, cash_pct, funding_pct, funding_every, bar) -> tuple | None:
