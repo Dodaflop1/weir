@@ -87,7 +87,7 @@ def market(seed: int = SEED) -> tuple:
     rng = np.random.default_rng(seed)
     days = pd.bdate_range("2015-01-01", periods=SESSIONS_N)
     opens = (days + pd.Timedelta(hours=9, minutes=30)).tz_localize(NY).tz_convert("UTC")
-    quarter_ends = pd.date_range("2014-12-31", days[-1], freq="QE")
+    quarter_ends = pd.date_range("2014-12-31", days[-1], freq=pd.offsets.QuarterEnd(startingMonth=12))
     frames, reports = [], []
     for j in range(N):
         gap = 0.004 * rng.standard_normal(SESSIONS_N)
