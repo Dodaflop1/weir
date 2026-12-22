@@ -8,6 +8,9 @@ What changed in each release of Weir (`weir-signals` on PyPI and crates.io), wri
 
 - **Futures live refuses a bar with the backtest's exact message**, on both engines: bars too close together, between two sessions, or off the tick grid. The Rust crate and the C ABI keep their own text.
 - **`first`, `latest` and `period_ago` no longer allocate as their first periods arrive** on the Rust engine, and a cloned stream keeps the room its original reserved for events, actions and open interest.
+- **Live refuses the input values a backtest refuses**: a `_split` that is blank, 0, negative or infinite (single instruments, panels, portfolios and `warmup`), and, on a single instrument, a fractional or infinite `Category`. A bar refused for one of these values, or for one that isn't a number, leaves the live object as it was, on both engines.
+- **Single-instrument live takes `None` as a blank**, as a backtest and a live panel do.
+- **A backtest applies the splits of an actions table given with `known_at` and `effective` columns** whatever the unit of its times. It ignored them unless they were in microseconds.
 
 ## 0.8.1 (December 2026)
 

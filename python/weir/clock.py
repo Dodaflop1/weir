@@ -72,7 +72,10 @@ def scalar_us(v, name="t") -> float:
             raise ValueError(f"timestamp `{name}` is missing (NaT)")
         if ts.tzinfo is not None:
             ts = ts.tz_convert("UTC").tz_localize(None)
-        return float(ts.value // 1000)  # ns -> us, flooring like datetime64[us]
+        try:
+            return float(ts.value // 1000)  # ns -> us, flooring like datetime64[us]
+        except OverflowError:  # a time past the nanosecond range (the year 2262): in us, as a column's
+            return float(ts.asm8.astype("datetime64[us]").astype(np.int64))
     return float(to_us(np.array([v], dtype=np.float64), name)[0])
 
 

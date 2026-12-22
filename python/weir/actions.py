@@ -217,6 +217,16 @@ def events(table, *, tz: str | None = None):
     return pd.DataFrame(out)
 
 
+def effective_us(ev, tz: str | None = None) -> np.ndarray:
+    """The ``effective`` column of a table ``events`` has checked, as float µs: a column of datetimes in any unit
+    or time zone is converted as the checks read it, never taken as its own unit's count."""
+    import pandas as pd
+    col = ev["effective"]
+    if isinstance(getattr(col, "dtype", None), pd.DatetimeTZDtype) or np.asarray(_values(col)).dtype.kind == "M":
+        return _instants(pd.Series(_values(col)), tz, "effective", "start")
+    return np.asarray(col, dtype=np.float64)
+
+
 def _values(col):
     return col.to_numpy() if hasattr(col, "to_numpy") else list(col)
 
@@ -271,7 +281,7 @@ def unadjust(bars, actions, as_of, *, prices=("open", "high", "low", "close"), v
     long, single = _long(bars)
     out = long.copy()
     cutoff = float(_instants(pd.Series([as_of]), tz, "as_of", "end")[0])
-    ev = ev[np.asarray(ev["effective"], dtype=np.float64) <= cutoff]
+    ev = ev[effective_us(ev, tz) <= cutoff]
     inst_level = long.index.get_level_values(1)
     close_all = out["close"].to_numpy(dtype=np.float64) if "close" in out else None
     for inst in pd.unique(inst_level):
@@ -284,7 +294,7 @@ def unadjust(bars, actions, as_of, *, prices=("open", "high", "low", "close"), v
             continue
         k_price = np.ones(len(rows))  # what the vendor multiplied each row's prices by, for the actions done so far
         k_vol = np.ones(len(rows))
-        eff = np.asarray(mine["effective"], dtype=np.float64)
+        eff = effective_us(mine, tz)
         close = None if close_all is None else close_all[rows]
         for e in sorted(set(eff.tolist()), reverse=True):
             g = mine[eff == e]
@@ -360,7 +370,7 @@ def split_column(bars, actions, *, tz: str | None = None):
     out = np.ones(len(long))
     inst_level = long.index.get_level_values(1)
     t_all = _times_us(long.index.get_level_values(0))
-    eff_all = np.asarray(ev["effective"], dtype=np.float64)
+    eff_all = effective_us(ev, tz)
     q_all = np.asarray(ev["split"], dtype=np.float64)
     for inst in pd.unique(inst_level):
         rows = np.flatnonzero(np.asarray(inst_level == inst))

@@ -2363,8 +2363,7 @@ def split_single(prog, data, cols) -> dict:
     from . import actions
     ev = _quiet_events(table)
     t = _bar_times_us(prog, data, cols)
-    q = actions.split_rows(t, np.asarray(ev["effective"], dtype=np.float64),
-                           np.asarray(ev["split"], dtype=np.float64))
+    q = actions.split_rows(t, actions.effective_us(ev), np.asarray(ev["split"], dtype=np.float64))
     return {**out, SPLIT_INPUT: q}
 
 
@@ -2416,7 +2415,7 @@ def split_defaults(prog, long, g) -> None:
         return
     from . import actions
     ev = _quiet_events(table)
-    eff = np.asarray(ev["effective"], dtype=np.float64)
+    eff = actions.effective_us(ev)
     q = np.asarray(ev["split"], dtype=np.float64)
     inst = ev["instrument"].to_numpy() if "instrument" in ev else None
     out = np.ones(len(long.us))
@@ -2430,16 +2429,34 @@ def split_defaults(prog, long, g) -> None:
 def check_split(prog, layout) -> None:
     """A ``_split`` column must be finite and above 0 on every row (design 0020): q new shares per old, 1 for
     none."""
-    if not _splitting(prog):
-        return
+    if _splitting(prog):
+        check_split_column(prog, layout.arrays)
+
+
+def check_split_column(prog, arrays) -> None:
+    """``check_split`` on the program's input columns ``arrays``."""
     names = [n for n, _ in prog.inputs]
     if SPLIT_INPUT not in names:
         return
-    q = np.asarray(layout.arrays[names.index(SPLIT_INPUT)], dtype=np.float64)
+    q = np.asarray(arrays[names.index(SPLIT_INPUT)], dtype=np.float64)
     bad = np.flatnonzero(~(np.isfinite(q) & (q > 0.0)))
     if len(bad):
-        raise ValueError(f"`_split` at row {int(bad[0])} is {float(q[bad[0]])}: a split is q new shares per old, "
-                         "finite and above 0, and 1 on a bar without one")
+        raise split_error(f" at row {int(bad[0])}", q[bad[0]])
+
+
+def split_error(where: str, q) -> ValueError:
+    return ValueError(f"`{SPLIT_INPUT}`{where} is {float(q)}: a split is q new shares per old, finite and above 0, "
+                      "and 1 on a bar without one")
+
+
+def split_value(value, name: str, row: int) -> float:
+    """One live ``_split`` as ``check_split`` takes a column of them, with its error for ``row``."""
+    if value.__class__ is float and 0.0 < value < math.inf:
+        return value
+    q = math.nan if value is None else float(value)
+    if not 0.0 < q < math.inf:
+        raise split_error(f" at row {row}", q)
+    return q
 
 
 def live_splits(live):
@@ -4025,10 +4042,11 @@ class LiveStrategy(LiveSignal):
             return out
         if table is None:
             raise MissingActionsError(f"`{s.name}` rescales across splits (design 0020): {SPLIT_NEEDED}")
+        from .actions import effective_us
         t = _bar_times_us(s, data, cols)
         ev = _quiet_events(table)
         sp = live_splits(self)
-        sp.seed(None, np.asarray(ev["effective"], dtype=np.float64), np.asarray(ev["split"], dtype=np.float64))
+        sp.seed(None, effective_us(ev), np.asarray(ev["split"], dtype=np.float64))
         q = np.ones(len(t))
         for i, ti in enumerate(t):
             q[i] = sp.peek(None, float(ti))
@@ -4038,10 +4056,16 @@ class LiveStrategy(LiveSignal):
     def warmup(self, data=None, **cols) -> Result:
         """Feed history bar by bar; returns the same ``Result`` a backtest would."""
         s = self.signal
-        if s.splits:  # design 0020: `_split` from `actions=`, as a backtest derives it, continuing this live object
-            cols = self._warmup_splits(data, cols)
-        seed = _Seed.of(s, self._stream) if _keeps_prices(s) else None  # the state this warmup starts from
-        out, index, arrays = self._feed(data, cols)
+        kept = live_splits(self).saved() if s.splits else None
+        try:
+            if s.splits:  # design 0020: `_split` from `actions=`, as a backtest derives it, continuing this live object
+                cols = self._warmup_splits(data, cols)
+            seed = _Seed.of(s, self._stream) if _keeps_prices(s) else None  # the state this warmup starts from
+            out, index, arrays = self._feed(data, cols)
+        except BaseException:  # refused: no row was fed, so no split was applied either
+            if kept is not None:
+                live_splits(self).put_back(kept)
+            raise
         prices = kept_prices(s, dict(zip([n for n, _ in s.inputs], arrays)),
                              lambda: _quietly(s._prepare_single, data, cols), _stream_engine(self._stream), seed,
                              lambda: _replay_feed(s, arrays, cols))

@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from . import clock, ticks
+from .panel import LIVE_LABEL
 from .snapshot import WrongProgramError
 
 NAN = float("nan")
@@ -87,9 +88,7 @@ def _number(v, inst, name) -> float:
 
 def _category(v, inst, name) -> float:
     if isinstance(v, (str, bytes)):
-        raise TypeError(f"Category input `{name}` of {inst!r} is the label {v!r}: live, a Category takes whole-"
-                        "number codes. A backtest numbers labels over the whole history, which live can't know, "
-                        "so map the labels to fixed codes (e.g. sectors 0..10) for both")
+        raise TypeError(f"Category input `{name}` of {inst!r} is the label {v!r}: {LIVE_LABEL}")
     x = _number(v, inst, name)
     if not math.isnan(x) and (math.isinf(x) or x != round(x)):
         raise ValueError(f"Category input `{name}` of {inst!r} must be a whole-number code, not {x!r}")
@@ -431,12 +430,23 @@ class LiveSplits:
             raise CorruptSnapshotError(0, f"the splits memo isn't readable ({type(err).__name__}: {err})") from None
         self._n, self.pending, self.applied, self.prev = n, pending, applied, prev
 
+    def saved(self) -> tuple:
+        """What ``put_back`` returns to: a warmup that is refused leaves the splits as they were."""
+        return ({k: list(v) for k, v in self.pending.items()}, {k: list(v) for k, v in self.applied.items()},
+                dict(self.prev), self._n, self._stream.split_memo if self._stream is not None else b"")
+
+    def put_back(self, saved) -> None:
+        self.pending, self.applied, self.prev, self._n, memo = saved
+        if self._stream is not None:
+            self._stream.split_memo = memo
+
     def duplicate(self, instrument, effective, split, label) -> bool:
         """Whether an action pushed now repeats a split already pending or already applied (the same instrument,
         effective time and q): warned W0219, and ignored, so a split pushed twice (again after a restore, or after
-        a warmup whose table had it) never applies twice. Values that don't parse are left to the push's checks."""
+        a warmup whose table had it) never applies twice. Values that don't parse are left to the push's checks,
+        but for text that isn't a time: refused here, before the action is queued anywhere."""
+        stamp = _pandas().Timestamp(effective) if isinstance(effective, str) else effective
         try:
-            stamp = _pandas().Timestamp(effective) if isinstance(effective, str) else effective
             eff = _event_value(stamp, _time_type(), label, "effective")
             q = _number(split, label, "split")
         except (TypeError, ValueError):
@@ -1116,10 +1126,15 @@ class SplitsMixin:
 
     # --- design 0020, phase 3: each instrument's `_split`, derived when a row leaves it out ----------------------
     def _row(self, inst, row, t_us) -> tuple:
-        from .orders import SPLIT_INPUT
+        from .orders import SPLIT_INPUT, split_error
         if self.signal.splits and hasattr(row, "keys") and SPLIT_INPUT not in row:
             row = {**row, SPLIT_INPUT: self._live_splits().peek(inst, t_us)}
-        return super()._row(inst, row, t_us)
+        values, logged = super()._row(inst, row, t_us)
+        if self.signal.splits:
+            q = values[self._names.index(SPLIT_INPUT)]
+            if not 0.0 < q < math.inf:  # as `orders.check_split`, before anything changes
+                raise split_error(f" of `{inst}`", q)
+        return values, logged
 
     def _live_splits(self) -> "LiveSplits":
         if getattr(self, "_splits", None) is None:
@@ -1135,7 +1150,8 @@ class SplitsMixin:
         if self.signal.splits and "actions" in events and SPLIT_INPUT not in getattr(data, "columns", ()):
             table = events["actions"] if self.signal.ir.adjusted else events.pop("actions")
             ev = _quiet_events(table)
-            eff = np.asarray(ev["effective"], dtype=np.float64)
+            from .actions import effective_us
+            eff = effective_us(ev)
             q = np.asarray(ev["split"], dtype=np.float64)
             insts = ev["instrument"].to_numpy() if "instrument" in ev else None
             sp = self._live_splits()
