@@ -40,7 +40,7 @@ These hold for every 1.x release. "The same" means the same to the last digit.
 
 ## What is public
 
-- **Python:** the names in `weir.__all__`, which are the ones the reference lists, and `weir.__version__`; the names that design 0042 lists from `weir.research`, `weir.ta`, `weir.margin`, `weir.actions`, `weir.account_rules`, `weir.calendars`, `weir.futures` (provisional) and `weir.run` (provisional); the attributes of what they return, except a few the design names; the columns of result tables and the names in `stats()`; and the commands `weir explain`, `weir check`, `weir run` (provisional) and `weir replay` (provisional). Result tables may gain columns, so pick columns by name, not by position.
+- **Python:** the names in `weir.__all__`, which are the ones the reference lists, and `weir.__version__`; the names that design 0042 lists from `weir.research`, `weir.ta`, `weir.margin`, `weir.actions`, `weir.account_rules`, `weir.calendars`, `weir.futures` (provisional) and `weir.run` (provisional); the attributes of what they return, except those the reference lists as private; the columns of result tables and the names in `stats()`; and the commands `weir explain`, `weir check`, `weir run` (provisional) and `weir replay` (provisional). Result tables may gain columns, so pick columns by name, not by position.
 - **Rust:** what the crate's page on [docs.rs](https://docs.rs/weir-signals) shows.
 - **C:** everything in [`weir.h`](../../engine-capi/include/weir.h) except its last section, marked private. A compiled C program works with a newer 1.x library without being compiled again, unless it uses the futures functions.
 - **Not public:** everything else, including the wording of warnings and errors, how objects print, and pickled objects.

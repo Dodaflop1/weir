@@ -177,7 +177,7 @@ Sizes: **S** is one small PR, **M** one full PR, **L** several PRs.
 
 - **Paper trading is public but provisional, like futures:** the names in `weir.run.__all__`, and the commands `weir run` and `weir replay`.
 - **Also public:** `weir.actions.split_column` and `weir.__version__`.
-- **Also private:** `Expr.scan`.
+- **Also private:** `Expr.scan`, and the other attributes that the reference's Submodules page lists as private.
 - **Also provisional, with futures (D5):** `roll_costs=`, `roll_fill=`, `contracts=` (a futures contract table), `with_futures()` and `Margin.per_contract()`.
 
 ## Appendix B: the public Rust API
