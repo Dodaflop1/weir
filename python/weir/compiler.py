@@ -2417,21 +2417,25 @@ class LiveSignal(EventsMixin):
             out = run(values)
         if outs is not None:
             out = dict(zip(outs, out))
-        if self._watch:
-            st = self._stream.adjust_state()
-            step = st.s if r0 is None else float(_actions().roll_steps(r0, st.r)[0])  # design 0020, phase 3
-            self._watch_row(st, st.d, step, values, [out[self.signal.output_names[j]]
-                                                     for j in self.signal._exposed_outputs()])
         self._row += 1
         if self._logs:
             for n, v in zip(self._names, logged):
                 self._log[n].append(v)
+        if self._watch:
+            st = self._stream.adjust_state()
+            step = st.s if r0 is None else float(_actions().roll_steps(r0, st.r)[0])  # design 0020, phase 3
+            self._watch_row(st, st.d, step, values, [out[self.signal.output_names[j]]
+                                                     for j in self.signal._exposed_outputs()], self._row - 1)
         if self._events is not None:
             self._sync()
             self._contract(now)
         return out
 
-    def _watch_row(self, state, cash, step, values, exposed) -> None:
+    def _warmup_state(self) -> tuple:
+        """What a refused warmup puts back beside the stream (``LivePanel._warmup_state``)."""
+        return list(self._log.values()) if self._logs else [], {"_row": self._row}
+
+    def _watch_row(self, state, cash, step, values, exposed, row) -> None:
         """Design 0020: W0218 for a dividend on this row that can't be applied, W0217 for a split or roll on a
         held position or a waiting order, as a backtest's checks find them (``actions.watch``, its memory in the
         lane's adjust kernel ``state``, which snapshots keep); one warning per row."""
@@ -2446,7 +2450,7 @@ class LiveSignal(EventsMixin):
         if not (bad or across):
             return
         t = [values[i] for i in self._times]
-        at = f"the row at {_iso_us(float(t[0]))}" if t else f"row {self._row}"
+        at = f"the row at {_iso_us(float(t[0]))}" if t else f"row {row}"
         if bad:
             warnings.warn(actions.dividend_warning(sig.name, f"the dividend on {at} was"), WeirWarning,
                           stacklevel=engine_py._user_stacklevel())
@@ -2484,7 +2488,8 @@ class LiveSignal(EventsMixin):
         an event input takes each input's table by name, as ``backtest`` does: each
         event is pushed just before the first row whose end reaches it, the rest
         after the last row."""
-        out, index, _ = self._feed(data, cols)
+        with self._undone_if_refused():
+            out, index, _ = self._feed(data, cols)
         return out[0] if self.signal.output_names is None else self.signal._shape(out, index)
 
     @property
@@ -2528,7 +2533,7 @@ class LiveSignal(EventsMixin):
             for r, (d, step, roll) in enumerate(self._stream.adjust_fed):
                 if r0 is not None:  # design 0020, phase 3: a broker that splits is exposed to the rolls alone
                     step, r0 = float(_actions().roll_steps(r0, roll)[0]), roll
-                self._watch_row(st, d, step, [c[r] for c in arrays], [out[j][r] for j in exposed])
+                self._watch_row(st, d, step, [c[r] for c in arrays], [out[j][r] for j in exposed], self._row)
         self._row += out.shape[1]
         if hasattr(self, "_log"):
             for (n, ty), arr in zip(self.signal.inputs, arrays):

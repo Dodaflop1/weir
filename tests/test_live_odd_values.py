@@ -31,8 +31,8 @@ os.environ["NO_COLOR"] = "1"
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "python"))
 
 from weir import (Bool, Capacity, Category, Costs, Events, Margin, Orders, Price, Ratio, Time, Volume,  # noqa: E402
-                  Weights, adjusted, clock, cs_rank, ema, engine_rust, hour, portfolio, rolling_mean, signal, strategy,
-                  where, zscore)
+                  WeirWarning, Weights, adjusted, clock, cs_rank, ema, engine_rust, hour, lag, portfolio, rolling_mean,
+                  signal, strategy, where, zscore)
 
 ENGINES = ["python", "rust"] if engine_rust.available() else ["python"]
 NAN, INF = math.nan, math.inf
@@ -384,6 +384,148 @@ class Refusals(unittest.TestCase):
                 self.assertEqual(before, live.state_bytes())
 
 
+DAYS = pd.date_range("2024-01-01", periods=8)
+GRID = Price(tick=0.25)
+
+
+def adjusting(t: Time, open: GRID, high: GRID, low: GRID, close: GRID) -> Orders:
+    return Orders(entry=where(adjusted(close) > 0, 1, 0))
+
+
+def raw(t: Time, open: GRID, high: GRID, low: GRID, close: GRID) -> Orders:
+    return Orders(entry=where(close > 0, 1, 0))
+
+
+def adjusting_weights(t: Time, open: GRID, close: GRID) -> Weights:
+    return Weights(w=where(adjusted(close) > 0, 0.5, 0.0), rebalance=lag(close, 1) != lag(close, 1))
+
+
+def splitting() -> list:
+    return [strategy(adjusting, sleeves=1), strategy(raw, sleeves=1, splits=True), portfolio(adjusting_weights)]
+
+
+def held(res) -> float:
+    return float(res.bars["units" if "units" in res.bars else "position"].iloc[-1])
+
+
+class Warmups(unittest.TestCase):
+    """A warmup that raises, at any row and for any reason, leaves the live object as it was."""
+
+    def bars(self, prog, **odd):
+        out = pd.DataFrame({n: [100.0] * len(DAYS) for n, ty in prog.inputs if ty.tick is not None}, index=DAYS)
+        for name, (row, value) in odd.items():
+            out.loc[DAYS[row], name] = value
+        return out
+
+    def actions(self, *rows):
+        return pd.DataFrame([{"known_at": DAYS[i], "effective": DAYS[i], "split": 1.0, "cash": 0.0, "roll": 1.0, **kw}
+                             for i, kw in rows])
+
+    def test_a_panel_retried_with_a_corrected_table(self):
+        for prog in splitting():
+            long = lambda b: pd.concat({"A": b}).swaplevel()  # noqa: E731
+            for engine in ENGINES:
+                for row in (0, 5):  # before and after the split's row
+                    with self.subTest(program=prog.name, engine=engine, refused_row=row):
+                        wrong, right = (self.actions((3, {"split": q})).assign(instrument="A") for q in (3.0, 2.0))
+                        want = quiet(prog.backtest, long(self.bars(prog)), actions=right, engine=engine)
+                        live = prog.live(universe=[], engine=engine)
+                        before = state(live)
+                        _, refused = refusal(live.warmup, long(self.bars(prog, close=(row, 100.1))), actions=wrong)
+                        self.assertIn("off the tick grid", str(refused))
+                        self.assertEqual(before, state(live))
+                        self.assertEqual((live.instruments, len(live.log)), ([], 0))
+                        got = quiet(live.warmup, long(self.bars(prog)), actions=right)
+                        pd.testing.assert_frame_equal(got.bars, want.bars, check_exact=True)
+
+    def test_a_warning_made_an_error(self):
+        """W0217 is raised after the rows were fed."""
+        prog = splitting()[0]
+        later = DAYS[-1] + pd.Timedelta(days=1)
+        table_ = self.actions((2, {"split": 2.0}), (4, {"roll": 1.1}))
+        for engine in ENGINES:
+            for panel in (False, True):
+                with self.subTest(engine=engine, panel=panel):
+                    live = prog.live(engine=engine, **({"universe": ["A"]} if panel else {}))
+                    bars = self.bars(prog)
+                    frame = pd.concat({"A": bars}).swaplevel() if panel else bars
+                    kw = {"actions": table_.assign(instrument="A") if panel else table_}
+                    before = state(live)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("error", WeirWarning)
+                        with self.assertRaisesRegex(WeirWarning, "W0217"):
+                            live.warmup(frame, **kw)
+                    self.assertEqual(before, state(live))
+                    n = held(quiet(live.warmup, frame, **kw))
+                    quiet(live.event, "actions", *(["A"] if panel else []), known_at=later, effective=later, split=2.0)
+                    bar = dict(bars.iloc[0])
+                    out = quiet(live.update, later, {"A": bar})["A"] if panel else quiet(live.update, t=later, **bar)
+                    self.assertEqual(out.values["position"], 2 * n)
+
+    def test_an_update_whose_warning_is_an_error(self):
+        """The bar was taken, so its split is too: it isn't applied again on the next bar."""
+        prog = splitting()[0]
+        for engine in ENGINES:
+            for panel in (False, True):
+                with self.subTest(engine=engine, panel=panel):
+                    live = prog.live(engine=engine, **({"universe": ["A"]} if panel else {}))
+                    bar, who = dict(self.bars(prog).iloc[0]), ["A"] if panel else []
+
+                    def update(day):
+                        out = live.update(day, {"A": bar})["A"] if panel else live.update(t=day, **bar)
+                        return out.values["position"]
+                    for day in DAYS[:3]:
+                        n = quiet(update, day)
+                    for kw in ({"split": 2.0}, {"roll": 1.1}):
+                        quiet(live.event, "actions", *who, known_at=DAYS[3], effective=DAYS[3], **kw)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("error", WeirWarning)
+                        with self.assertRaisesRegex(WeirWarning, "W0217"):
+                            update(DAYS[3])
+                    self.assertEqual(quiet(update, DAYS[4]), 2 * n)
+                    self.assertEqual(live.log["_split"].tolist(), [1.0, 1.0, 1.0, 2.0, 1.0])
+
+    def test_the_room_reserved_for_actions_is_kept(self):
+        prog = splitting()[0]
+        week = pd.Timedelta(days=7)
+        far = pd.DataFrame([{"known_at": DAYS[-1], "effective": DAYS[-1] + i * 5 * week, "split": 1.5, "cash": 0.0,
+                             "roll": 1.0} for i in range(1, 13)])
+        for engine in ENGINES:
+            live, bars = prog.live(engine=engine), self.bars(prog)
+            live.reserve_actions(12)
+            quiet(live.warmup, bars, actions=self.actions((0, {})))
+            # the same days again: refused by the engine
+            _, refused = refusal(live.warmup, bars, actions=self.actions((0, {})))
+            self.assertIn("went backwards", str(refused))
+            _, refused = refusal(live.warmup, bars.set_index(DAYS + week * 2), actions=far)
+            self.assertIsNone(refused)
+
+    def test_an_actions_table_of_kinds_and_values(self):
+        """The table's plain form, which a backtest takes, for a panel that adjusts prices."""
+        table_ = pd.DataFrame({"effective": [DAYS[3]], "kind": ["split"], "value": [2.0], "instrument": ["A"]})
+        for prog in splitting():
+            long = pd.concat({"A": self.bars(prog)}).swaplevel()
+            for engine in ENGINES:
+                with self.subTest(program=prog.name, engine=engine):
+                    want = quiet(prog.backtest, long, actions=table_, engine=engine)
+                    got = quiet(prog.live(universe=["A"], engine=engine).warmup, long, actions=table_)
+                    pd.testing.assert_frame_equal(got.bars, want.bars, check_exact=True)
+
+
+class AssemblerTicks(unittest.TestCase):
+    def test_a_price_off_its_grid_is_refused_at_its_tick(self):
+        """Not when the timestamp closes, where the other instruments' rows were lost with it."""
+        for engine in ENGINES:
+            live = ticked.live(universe=["A", "B"], engine=engine)
+            asm = live.assembler()
+            self.assertEqual(asm.push("A", T0, close=100.0, x=1.0), [])
+            with self.assertRaisesRegex(ValueError, "input `close` of `B`: 100.1 is off the tick grid"):
+                asm.push("B", T0, close=100.1, x=1.0)
+            self.assertEqual(asm.open, (T0, ["A"]))
+            closed, = asm.push("B", T0, close=100.25, x=1.0)
+            self.assertEqual(sorted(closed.values), ["A", "B"])
+
+
 class Times(unittest.TestCase):
     def test_a_time_past_the_nanosecond_range(self):
         far = np.datetime64("2500-01-01T00:00:00.000007", "us")
@@ -458,8 +600,13 @@ class CategoryColumns(unittest.TestCase):
         "bools": [True, False, None, True], "a bool among numbers": [7, True, None, 0.0],
         "Decimal": [Decimal(7), Decimal(1), None, Decimal(0)], "Fraction": [Fraction(7), Fraction(1), None, 0],
         "numpy scalars": [np.int64(7), np.float32(1), None, np.bool_(False)], "blanks": [None] * 4}
+    REFUSED = {"a fraction": Decimal("1.5"), "an int past 2^53": 2**53 + 1,
+               "a numpy int past 2^53": np.int64(2**53 + 1), "an int past every float": 10**400,
+               "a Decimal a float rounds": Decimal("7.00000000000000000001")}
     LABELS = {"numeric text": (["7", "1", None, "0"], [2, 1, NAN, 0]),
-              "a label among numbers": ([7, "tech", None, 1], [1, 2, NAN, 0])}
+              "a label among numbers": ([7, "tech", None, 1], [1, 2, NAN, 0]),
+              "time spans": ([np.timedelta64(7, "D"), np.timedelta64(1, "D"), None, np.timedelta64(7, "D")],
+                             [1, 0, NAN, 1])}
 
     @staticmethod
     def program():
@@ -503,6 +650,22 @@ class CategoryColumns(unittest.TestCase):
         for bad in (0.5, INF, Decimal("1.5")):
             with self.subTest(bad), self.assertRaisesRegex(ValueError, "whole-number codes or labels; row 1 is"):
                 list(self.backtests([7, bad, None, 1]))
+
+    def test_two_codes_never_become_one(self):
+        self.assertEqual(float(2**53), float(2**53 + 1))
+        for what, bad in self.REFUSED.items():
+            with self.subTest(what), self.assertRaisesRegex(ValueError, "Category input `cat` .* row 1"):
+                list(self.backtests([7, bad, None, 1]))
+
+    def test_a_wide_panel(self):
+        days = pd.date_range("2024-01-01", periods=4)
+        for blank in (None, NAN, pd.NA, pd.NaT):
+            cat = pd.DataFrame({"A": pd.Series([7, 1, blank, 0], dtype=object, index=days)})
+            for engine in ENGINES:
+                with self.subTest(blank=blank, engine=engine):
+                    out = self.program().backtest(close=pd.DataFrame({"A": [1.0] * 4}, index=days), cat=cat,
+                                                  engine=engine)
+                    np.testing.assert_array_equal(self.codes(out), [7, 1, NAN, 0])
 
     def test_an_event_field(self):
         @signal

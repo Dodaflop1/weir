@@ -3992,12 +3992,15 @@ class LiveStrategy(LiveSignal):
         if named and self.signal.splits and SPLIT_INPUT not in named:  # design 0020: derived from pushed actions
             t_split = live_split_time(self.signal, named)
             named = {**named, SPLIT_INPUT: live_splits(self).peek(None, t_split)}
-        out = super().update(*values, **named)
-        if self.signal.splits:
-            if t_split is None and named:
-                t_split = live_split_time(self.signal, named, required=False)
-            if t_split is not None:
-                live_splits(self).commit(None, t_split)
+        row = self._row
+        try:
+            out = super().update(*values, **named)
+        finally:  # the row was taken: also when a warning made an error is raised after it
+            if self.signal.splits and self._row != row:
+                if t_split is None and named:
+                    t_split = live_split_time(self.signal, named, required=False)
+                if t_split is not None:
+                    live_splits(self).commit(None, t_split)
         v = self.signal._pad_values(out)
         self.capped += int(v["margin_capped"] != 0.0)
         self.clamped += int(v["margin_clamped"] != 0.0)
@@ -4056,16 +4059,11 @@ class LiveStrategy(LiveSignal):
     def warmup(self, data=None, **cols) -> Result:
         """Feed history bar by bar; returns the same ``Result`` a backtest would."""
         s = self.signal
-        kept = live_splits(self).saved() if s.splits else None
-        try:
+        with self._undone_if_refused():
             if s.splits:  # design 0020: `_split` from `actions=`, as a backtest derives it, continuing this live object
                 cols = self._warmup_splits(data, cols)
             seed = _Seed.of(s, self._stream) if _keeps_prices(s) else None  # the state this warmup starts from
             out, index, arrays = self._feed(data, cols)
-        except BaseException:  # refused: no row was fed, so no split was applied either
-            if kept is not None:
-                live_splits(self).put_back(kept)
-            raise
         prices = kept_prices(s, dict(zip([n for n, _ in s.inputs], arrays)),
                              lambda: _quietly(s._prepare_single, data, cols), _stream_engine(self._stream), seed,
                              lambda: _replay_feed(s, arrays, cols))
