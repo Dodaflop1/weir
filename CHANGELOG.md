@@ -11,6 +11,7 @@ What changed in each release of Weir (`weir-signals` on PyPI and crates.io), wri
 - **Live refuses the input values a backtest refuses**: a `_split` that is blank, 0, negative or infinite (single instruments, panels, portfolios and `warmup`), and, on a single instrument, a fractional or infinite `Category`. A bar refused for one of these values, or for one that isn't a number, leaves the live object as it was, on both engines.
 - **Single-instrument live takes `None` as a blank**, as a backtest and a live panel do.
 - **A backtest applies the splits of an actions table given with `known_at` and `effective` columns** whatever the unit of its times. It ignored them unless they were in microseconds.
+- **A live panel keeps an instrument whose `_delist` is blank.** The position stayed open, as in a backtest, but the instrument left the universe and its next bar was refused.
 
 ## 0.8.1 (December 2026)
 

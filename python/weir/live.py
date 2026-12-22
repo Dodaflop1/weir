@@ -86,6 +86,13 @@ def _number(v, inst, name) -> float:
         raise TypeError(f"input `{name}` of {inst!r} must be a number, not {v!r}") from e
 
 
+def _delisted(v, inst, name) -> bool:
+    """Whether a row's ``_delist`` takes its instrument out: any number but 0. A blank isn't a delisting, as for
+    the engines, which hold the position there."""
+    x = _number(v, inst, name)
+    return x != 0.0 and not math.isnan(x)
+
+
 def _category(v, inst, name) -> float:
     if isinstance(v, (str, bytes)):
         raise TypeError(f"Category input `{name}` of {inst!r} is the label {v!r}: {LIVE_LABEL}")
@@ -1230,7 +1237,7 @@ class LivePanelStrategy(SplitsMixin, LivePanel):
         self._commit_splits(rows)  # design 0020
         delist = Strategy.DELIST_INPUT
         for inst, row in rows.items():
-            if delist in row and _number(row[delist], inst, delist) and inst in self._universe:
+            if delist in row and _delisted(row[delist], inst, delist) and inst in self._universe:
                 self.remove(inst)  # delisted: its last bar has been sent
         return out
 
@@ -1354,7 +1361,7 @@ class LivePortfolio(SplitsMixin, LivePanel):
         self._commit_splits(rows)  # design 0020
         delist = Portfolio.DELIST_INPUT
         for inst, row in rows.items():
-            if delist in row and _number(row[delist], inst, delist) and inst in self._universe:
+            if delist in row and _delisted(row[delist], inst, delist) and inst in self._universe:
                 self.remove(inst)  # delisted: its last bar has been sent
         return out
 

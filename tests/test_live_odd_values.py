@@ -10,7 +10,7 @@ backtest of the whole history is the reference:
   to the backtest's outputs;
 * what it takes, ``update`` and ``warmup`` take, with the same outputs bit for bit.
 
-``_delist`` other than 0 is left out of the panel sweep: live, it takes the instrument out of the universe.
+``_delist`` other than blank or 0 is left out of the panel sweep: live, it takes the instrument out of the universe.
 """
 
 from __future__ import annotations
@@ -255,7 +255,7 @@ class Sweep(unittest.TestCase):
                     # a time is odd on the last bar only: later bars would go back from it
                     for i in (N - 1,) if ty.is_time else (0, LATER):
                         for value in times(i) if ty.is_time else VALUES:
-                            if col == "_delist" and not single and value != 0:
+                            if col == "_delist" and not single and value is not None and value and value == value:
                                 continue
                             if name == "weights" and col in ("open", "close") and value is not None and abs(value) < 1:
                                 continue  # a price of 0: the Python portfolio divides by it, in both schedules
@@ -430,6 +430,22 @@ class ActionsTableTimes(unittest.TestCase):
         np.testing.assert_array_equal(split_column(bars, actions).to_numpy(), want)
         back = unadjust(bars * 0 + 50.0, actions, bars.index[-1])
         np.testing.assert_array_equal(back["close"].to_numpy(), np.where(np.arange(10) < 5, 100.0, 50.0))
+
+
+class Delisting(unittest.TestCase):
+    """A blank ``_delist`` isn't a delisting: the engines hold the position, so live keeps the instrument."""
+
+    def test_a_blank(self):
+        for name in ("sleeves_and_splits", "weights"):
+            prog = programs()[name][0]
+            for engine in ENGINES:
+                for value, stays in ((None, True), (NAN, True), (0.0, True), (False, True), (True, False)):
+                    with self.subTest(program=name, engine=engine, value=value):
+                        live = prog.live(universe=["A", "B"], engine=engine)
+                        rows = {i: {n: v[0] for n, v in columns(prog, 1).items()} for i in "AB"}
+                        rows["B"]["_delist"] = value
+                        live.update(T0, rows)
+                        self.assertEqual(live.universe, ["A", "B"] if stays else ["A"])
 
 
 if __name__ == "__main__":
