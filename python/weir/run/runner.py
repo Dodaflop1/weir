@@ -15,7 +15,8 @@ import warnings
 from collections import deque
 from dataclasses import dataclass
 
-from ..live import Assembler, _name_order, _seconds
+from .. import durations
+from ..live import Assembler, _name_order
 from . import program as programs
 from .book import Book
 from .errors import DataError, ParityError, Refused
@@ -71,7 +72,7 @@ class Runner:
         if not isinstance(self.broker, PaperBroker):
             raise TypeError(f"the only broker so far is the paper one, not {type(self.broker).__name__}")
         self.bar_us = programs.bar_us(strategy, bar)
-        self.tolerance = round(_seconds(clock_tolerance) * 1e6)
+        self.tolerance = durations.parse(clock_tolerance, zero=True)
         self.now = -math.inf  # the runner's clock, in µs: when the last bar arrived
         self._choose(universe, instrument)
         self.inputs = self.source.given(strategy.inputs)
@@ -87,9 +88,9 @@ class Runner:
         self.fingerprint = programs.fingerprint(strategy)
         self.assembler = None
         if not self.single:
-            seconds = _seconds(deadline)  # the Assembler compares it with its clock: both in µs here
-            self.assembler = Assembler(_Journaled(self.live, self._closed), clock=lambda: self.now,
-                                       deadline=None if seconds is None else float(round(seconds * 1e6)))
+            self.assembler = Assembler(_Journaled(self.live, self._closed), clock=lambda: self.now)
+            if deadline is not None:  # the Assembler compares it with its clock: both in µs here, so exactly
+                self.assembler.deadline = float(durations.parse(deadline, zero=True))
         elif deadline is not None:
             raise TypeError("`deadline=` closes a cross-section of several instruments; this run has one")
         self.run_dir = os.fspath(run_dir)
@@ -304,7 +305,7 @@ class Runner:
         q, gone = values.get("_split", 1.0), values.get("_delist", 0.0)
         if not (0.0 < q < math.inf):
             return f"`_split` is {q}: it is the new shares per old, above 0, and 1 on a bar without a split"
-        if gone not in (0.0, 1.0):
+        if gone not in (0.0, 1.0) and not math.isnan(gone):  # a blank is no delisting, live and in a backtest
             return f"`_delist` is {gone}: it is 1 on an instrument's last bar and 0 on every other"
         for n in self._categories:
             x = values[n]

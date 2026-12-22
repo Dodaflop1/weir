@@ -59,32 +59,29 @@ class StrategyTrades:
 
 
 class PortfolioTrades:
-    """A portfolio's closed episodes as they close, from flat to flat, as ``PortfolioResult.trades`` has them."""
+    """A portfolio's closed trades as they close, by ``weir.portfolio.Episodes``, which its backtest's table is made
+    of."""
 
-    def __init__(self):
-        self.open: dict = {}
+    def __init__(self, program):
+        from ..portfolio import Episodes
+        self.episodes, self.lots, self.splits = Episodes(), program._lots, program.splits
+        # instrument -> its last mark: what cash in lieu is paid at when a split's bar has no open
+        self.marks: dict = {}
 
-    def step(self, t, fills) -> list:
-        rows = []
-        for inst, f in fills:
-            e, q, px, cost = self.open.get(inst), f.qty, f.price, f.cost
-            if e is not None and (e["units"] + q == 0.0 or (e["units"] > 0) != (e["units"] + q > 0)):
-                close_q = -e["units"]
-                part = close_q / q
-                pnl = e["pnl"] + (-close_q * px - cost * part)
-                rows.append([inst, iso(e["t"]), iso(t), e["side"], "", number(e["price"]), number(px), number(pnl),
-                             f.reason, "", "", str(e["n"] + 1)])
-                del self.open[inst]
-                q, cost, e = q - close_q, cost * (1.0 - part), None
-                if q == 0.0:
-                    continue
-            if e is None:
-                e = self.open[inst] = {"t": t, "side": "long" if q > 0 else "short", "price": px, "units": 0.0,
-                                       "pnl": 0.0, "n": 0}
-            e["units"] += q
-            e["pnl"] += -q * px - cost
-            e["n"] += 1
-        return rows
+    def step(self, t, fills, step, bars) -> list:
+        from ..portfolio import Split
+        splits = []
+        for inst, v in step.values.items() if self.splits else ():
+            q = engine_py.split_ratio(bars[inst]["_split"])
+            if q != 1.0:
+                price = bars[inst]["open"]
+                if math.isnan(price):
+                    price = self.marks.get(inst, NAN) / q
+                splits.append(Split(inst, q, v["units"], price) if self.lots else Split(inst, q))
+            self.marks[inst] = v["mark"]
+        return [[e["instrument"], iso(e["entry_time"]), iso(t), "long" if e["side"] > 0 else "short", "",
+                 number(e["entry_price"]), number(e["exit_price"]), number(e["pnl"]), e["reason"], "", "",
+                 str(e["n_fills"])] for e in self.episodes.step(t, fills, splits)]
 
 
 class Rows:
@@ -105,7 +102,7 @@ class Book:
         self.broker = broker if broker is not None else PaperBroker()
         self.columns = list(program.output_names if self.portfolio else program.bar_columns)
         self._orders = PortfolioOrders(fingerprint) if self.portfolio else {}
-        self._trades = PortfolioTrades() if self.portfolio else {}
+        self._trades = PortfolioTrades(program) if self.portfolio else {}
 
     def step(self, t: int, step, bars: dict) -> Rows:
         """``step`` is a ``PortfolioStep``, or a strategy's ``({instrument: Step}, equity, cash)``; ``bars`` each
@@ -117,7 +114,7 @@ class Book:
             orders, fills = self._orders.step(t, step)
             # sells before buys, as the backtest's fills are ordered; lane order within each
             done = sorted(step.expected_fills.items(), key=lambda f: f[1].qty > 0)
-            trades = self._trades.step(t, done + list(step.delist_closes.items()))
+            trades = self._trades.step(t, done + list(step.delist_closes.items()), step, bars)
         else:
             steps, equity, cash = step
             outputs = {}

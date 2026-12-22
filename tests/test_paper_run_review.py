@@ -23,8 +23,8 @@ sys.path.insert(0, HERE)
 
 import weir  # noqa: E402
 from weir import engine_py  # noqa: E402
-from test_paper_run import (MIN, PYTHON, STRATEGY, T0, CommandLine, Runs, bars, cells, cross, day_files,  # noqa: E402
-                            quiet, random_cases, us, utc)
+from test_paper_run import (MIN, PYTHON, STRATEGY, T0, CommandLine, Runs, bars, bits, cells, cross,  # noqa: E402
+                            day_files, quiet, random_cases, us, utc)
 from weir import (Capacity, Category, Orders, Price, Ratio, Volume, Weights, portfolio, strategy, units,  # noqa: E402
                   where)
 from weir.account_rules import AccountRules  # noqa: E402
@@ -56,8 +56,9 @@ def fills_nobody_listed(run) -> list:
         mine = fills.get((t, inst), [])
         entered = any(f["reason"] == "entry" for f in mine)
         for f in mine:
-            if f["id"] not in before.get(inst, ()) and f["reason"] not in ("close", "flat_time", "delist", "liquidation") \
-                    and not (entered and f["reason"] in ("stop", "target", "account")):
+            at_once = f["reason"] in ("close", "flat_time", "delist", "liquidation")
+            at_once |= entered and f["reason"] in ("stop", "target", "account")
+            if f["id"] not in before.get(inst, ()) and not at_once:
                 out.append((t, inst, f["reason"], f["id"]))
         before[inst] = {o["id"] for o in orders.get((t, inst), [])}
     return out
@@ -333,11 +334,51 @@ class OddValues(Runs):
             self.refused(splits, odd("_split", 1.0, v), "`_split`")
         for v in (0.5, math.inf):
             self.refused(sector, odd("kind", 1.0, v), "`kind`")
-        for v in (math.nan, 2.0, -1.0):
+        for v in (2.0, -1.0, math.inf):
             df = pd.concat([odd("_delist", 0.0, v).assign(instrument="A"),
                             bars(20).assign(instrument="B", _delist=0.0)])
             self.refused(sleeved(), df, "`_delist`")
         self.run_it(sector, odd("kind", 1.0, math.nan))  # a missing category is a value
+        # and a blank `_delist` is no delisting, live and in a backtest
+        df = pd.concat([odd("_delist", 0.0, math.nan).assign(instrument="A"),
+                        bars(20).assign(instrument="B", _delist=0.0)])
+        run = self.run_it(sleeved(), df)
+        replay(run.run_dir, sleeved())
+        want = self.run_it(sleeved(), df.fillna({"_delist": 0.0}))
+        self.assertEqual(day_files(run.run_dir, "outputs"), day_files(want.run_dir, "outputs"))
+
+    def test_live_and_the_backtest_agree_on_what_the_runner_takes(self):
+        """Each value of an input the runner checks: refused here exactly when live or the backtest refuses it, or they
+        read it two ways."""
+        splits = strategy(size=units(1), splits=True, name="splits")(cross.fn)
+
+        @strategy(size=units(1), sleeves=2)
+        def sector(open: Price, high: Price, low: Price, close: Price, kind: Category) -> Orders:
+            return Orders(entry=where(kind == 1.0, 1.0, 0.0))
+
+        def outcome(fn):
+            try:
+                return [bits(x) for x in quiet(fn)]
+            except (ValueError, KeyError, TypeError, DataError):
+                return "refused"
+        for s, col, usual in ((splits, "_split", 1.0), (sector, "kind", 1.0), (sleeved(), "_delist", 0.0)):
+            for v in (math.nan, 0.0, 1.0, 2.0, -1.0, 0.5, math.inf, -math.inf):
+                if col == "_delist" and v == 1.0:
+                    continue  # the instrument's last bar, and here there are more
+                x = np.full(20, usual)
+                x[12] = v
+                df = bars(20).assign(**{col: x})
+                panel = s.sleeves is not None
+                whole = df.set_index(pd.MultiIndex.from_arrays([df.index, ["A"] * 20])) if panel else df
+
+                def live():
+                    a = s.live(**({"universe": ["A"]} if panel else {}))
+                    return [a.update(t, {"A": r}).equity if panel else a.update(**r).values["equity"]
+                            for t, r in zip(df.index, df.to_dict("records"))]
+                a, b = outcome(live), outcome(lambda: s.backtest(whole).equity)
+                mine = outcome(lambda: self.run_it(s, df.assign(instrument="A") if panel else df).equity)
+                with self.subTest(col=col, value=v):
+                    self.assertEqual(mine, a if a == b else "refused")
 
 
 # --- item 6: which market --------------------------------------------------------------------------
@@ -926,6 +967,54 @@ class SmallThings(CommandLine):
             g.write(f.read()[:90])
         with self.assertRaisesRegex(DataError, "stopped before its first bar"):
             replay(d, cross)
+
+
+# --- what changed on main: trades across a split, and durations as text ---------------------------------
+class PortfolioSplits(Runs):
+    def test_a_trade_held_across_a_split(self):
+        """49.5 shares at 10, 2 for 1, 99 sold at 5: nothing made and nothing left open."""
+        @portfolio(capital=1000.0, splits=True)
+        def pf(open: Price, close: Price, w: Ratio) -> Weights:
+            return Weights(w, rebalance=~weir.isnan(w))
+        nan = math.nan
+        px = [10.0, 10, 5, 5, 5, 5]
+        df = pd.DataFrame({"open": px, "close": px, "w": [0.5, nan, nan, 0, nan, nan], "_split": [1.0, 1, 2, 1, 1, 1]},
+                          index=pd.date_range("2024-01-01", periods=6, tz="UTC"))
+        run = self.run_it(pf, df)
+        self.assertEqual([(r["pnl"], r["reason"], r["fills"]) for r in cells(os.path.join(run.run_dir, "trades.csv"))],
+                         [("0.0", "rebalance", "2")])
+        replay(run.run_dir, pf)
+
+    def test_random_portfolios_with_lots_and_missing_opens(self):
+        from test_broker_splits import pf_panel, pf_split, random_pf
+        trades = lieu = 0
+        for seed in range(24):
+            df, rng = pf_panel(900 + seed)
+            df = pf_split(df, rng, n=3, qs=(2.0, 3.0, 0.25, 0.01, 1.0 / 3.0, 10.0)).assign(_delist=0.0)
+            if seed % 2:
+                df.loc[(df["_split"] != 1.0) & (rng.random(len(df)) < 0.5), "open"] = math.nan
+            pf = random_pf(seed, lots=seed % 3 != 0)
+            run = self.run_it(pf, utc(df))  # the check compares trades.csv with the backtest's own table
+            got = cells(os.path.join(run.run_dir, "trades.csv"))
+            trades, lieu = trades + len(got), lieu + sum(r["reason"] == "cash_in_lieu" for r in got)
+            replay(run.run_dir, pf, engine="python")
+        self.assertGreater(trades, 100)
+        self.assertGreater(lieu, 0)
+
+
+class Durations(CommandLine):
+    test_run_and_replay = test_as_a_process = test_exit_codes = test_a_difference_exits_with_2 = None
+
+    def test_one_way_to_write_them(self):
+        for bar in ("5m", "15 min", "900000000"):
+            code, _, err = self.weir("run", self.file, "--bars", self.bars, "--run", self.dir(), "--bar", bar)
+            self.assertEqual(code, 4, bar)
+            self.assertTrue(err)
+        df = two(bars(20))
+        self.run_it(sleeved(), df, bar="15min", deadline="0s", clock_tolerance="0s")
+        for kw in ({"deadline": 2}, {"clock_tolerance": 2}, {"bar": 15 * MIN}):
+            with self.assertRaises(ValueError):
+                self.run_it(sleeved(), df, **kw)
 
 
 # --- an exit that was filled whole, whatever the rounding ----------------------------------------------------

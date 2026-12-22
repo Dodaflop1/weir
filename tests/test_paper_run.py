@@ -539,7 +539,7 @@ class Arrivals(Runs):
             step = spacing(df)
             data = arriving(df, k, 0.08, step)
             for engine in ENGINES:
-                run = self.run_it(s, data, bar=step, deadline=pd.Timedelta(step * 0.8, unit="us"), engine=engine)
+                run = self.run_it(s, data, bar=f"{step}us", deadline=f"{step * 4 // 5}us", engine=engine)
                 journal = {(int(r["t"]), r["instrument"]): r for r in day_files(run.run_dir, "bars", "# weir-bars 1")}
                 closes = cells(os.path.join(run.run_dir, "closes.csv"))
                 late = {(int(r["t"]), r["instrument"]) for r in closes if r["kind"] == "late"}
@@ -560,8 +560,8 @@ class Arrivals(Runs):
     def test_on_time_arrivals_change_nothing(self):
         for k, (s, df) in enumerate(self.corpus()):
             step = spacing(df)
-            a = self.run_it(s, arriving(df, k, 0.0, step), bar=step)
-            b = self.run_it(s, df, bar=step)
+            a = self.run_it(s, arriving(df, k, 0.0, step), bar=f"{step}us")
+            b = self.run_it(s, df, bar=f"{step}us")
             for name in ("bars", "steps", "outputs"):
                 self.assertEqual(day_files(a.run_dir, name, None if name != "bars" else "# weir-bars 1"),
                                  day_files(b.run_dir, name, None if name != "bars" else "# weir-bars 1"))
@@ -1129,7 +1129,7 @@ class PlantedBugs(Runs):
         s, df = strategy_cases(range(1))[0][1:]
         df = utc(df)
         data = arriving(df, 3, 0.1, spacing(df))
-        kw = dict(bar=spacing(df))
+        kw = dict(bar=f"{spacing(df)}us")
         quiet(self.run_it, s, data, **kw)
 
         def always_on_time(self, us_):
