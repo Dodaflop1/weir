@@ -11,7 +11,9 @@
 //! Every failure also records a message for `weir_last_error`, per thread.
 //!
 //! `include/weir.h` declares every function here, one to one, for C callers;
-//! `tests/c/smoke.c` compiles against it in CI.
+//! `tests/c/smoke.c` compiles against it in CI. Its last section holds the
+//! functions private to Weir's Python package (design 0042, Appendix C);
+//! `tests/header.rs` lists them.
 
 use std::cell::RefCell;
 use std::ffi::{c_char, CStr};
@@ -337,6 +339,13 @@ pub unsafe extern "C" fn weir_program_load(path: *const c_char) -> *mut Program 
             std::ptr::null_mut()
         }
     }
+}
+
+/// The version of this library, `"MAJOR.MINOR.PATCH"`: this crate's, which is released as weir-signals' (a test
+/// compares the two). Static and NUL-terminated; never null.
+#[no_mangle]
+pub extern "C" fn weir_version() -> *const c_char {
+    concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr() as *const c_char
 }
 
 /// The last failure on this thread, as text: `""` if there was none. The

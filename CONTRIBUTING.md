@@ -6,6 +6,7 @@
 |---|---|
 | `python/weir/units.py` | Unit algebra (`price`, `volume`, rational exponents) |
 | `python/weir/expr.py` | Every operator: builds an expression node and type-checks it on the spot |
+| `python/weir/durations.py` | The one parser for every argument that takes a duration (design 0042, D14) |
 | `python/weir/diagnostics.py` | Error codes, source spans, rendering, `explain_error` |
 | `python/weir/compiler.py` | `@signal`: trace → report → lower to IR (CSE, constant folding) → run |
 | `python/weir/engine_py.py` | Reference engine: the readable specification of every kernel |

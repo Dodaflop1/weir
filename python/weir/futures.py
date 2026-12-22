@@ -53,6 +53,7 @@ import warnings
 
 import numpy as np
 
+from . import durations
 from .diagnostics import WeirWarning
 
 # CME's month codes
@@ -241,17 +242,17 @@ class Roll:
 
 
 def _bar_us(bar) -> int:
-    from . import calendars as cals
     if bar is None:
         raise ValueError("`Futures` needs `bar=`, the bar length (\"1h\", \"15min\", \"1D\"): the roll rules and the "
                          "backstop decide on the bar whose end reaches an instant (design 0038, §3.3)")
     try:
-        kind, period = cals.parse_spec(bar)
-    except cals.CalendarError:
-        raise ValueError(f"`bar={bar!r}`: a bar length such as \"1h\", \"15min\" or \"1D\"") from None
-    if kind not in ("fixed", "1D"):
-        raise ValueError(f"`bar={bar!r}`: a bar length such as \"1h\", \"15min\" or \"1D\", not a calendar period")
-    return int(period)
+        us = durations.parse(bar)
+    except durations.DurationError as e:
+        raise ValueError(f"`bar={bar!r}`: a bar length such as \"1h\", \"15min\" or \"1D\": {e.hint}") from None
+    if DAY_US % us != 0:
+        raise ValueError(f"`bar={bar!r}`: a bar length such as \"1h\", \"15min\" or \"1D\", which divides a "
+                         "day evenly")
+    return us
 
 
 class Futures:

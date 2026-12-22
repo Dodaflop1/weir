@@ -307,6 +307,15 @@ def sparse_panel(T: int, N: int = 40, per_lane: int = 600, seed: int = 0) -> pd.
 
 
 def peak_bytes(fn) -> int:
+    """The peak while ``fn`` runs, with pandas' copy-on-write: always on from pandas 3, an option before it, where the
+    default copies the trade table once more and so measures pandas' own copies."""
+    if int(pd.__version__.split(".")[0]) < 3:
+        with pd.option_context("mode.copy_on_write", True):
+            return _peak_bytes(fn)
+    return _peak_bytes(fn)
+
+
+def _peak_bytes(fn) -> int:
     gc.collect()
     tracemalloc.start()
     try:

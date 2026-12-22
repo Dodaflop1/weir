@@ -121,7 +121,9 @@ class HandCase(unittest.TestCase):
 
 
 # --- the year and month tables (§3.3) ----------------------------------------------------------------------
-QUARTERS = pd.date_range("2021-03-31", periods=16, freq="QE")
+# pandas 2.2 renamed the period-end frequencies ("Q" to "QE", ...); each version is given its own name for them
+QE, ME, BME = ("QE", "ME", "BME") if tuple(map(int, pd.__version__.split(".")[:2])) >= (2, 2) else ("Q", "M", "BM")
+QUARTERS = pd.date_range("2021-03-31", periods=16, freq=QE)
 # 2021 opens at capital (10,000), not at its first value; 2023 opens underwater (16,000 was 2022's peak);
 # the account is ruined in 2024's second quarter and recovers on paper afterwards
 YEARLY = [11_000, 12_000, 9_000, 10_000, 8_000, 9_000, 16_000, 15_000, 14_000, 12_000, 13_500, 16_000,
@@ -139,7 +141,7 @@ def sharpe_row(path, periods):
 class YearTable(unittest.TestCase):
     def table(self, values=YEARLY, index=QUARTERS, exits=EXITS):
         acct = Account(pd.Series(values, index=index, dtype=float), 10_000.0, exits)
-        return caught(acct.by_year, periods=4, freq="QE")
+        return caught(acct.by_year, periods=4, freq=QE)
 
     def test_by_hand(self):
         t, msgs = self.table()
@@ -160,7 +162,7 @@ class YearTable(unittest.TestCase):
 
     def test_a_ruined_account_does_not_compound_to_return_pct(self):
         t, _ = self.table()
-        s, _ = caught(stats, pd.Series(YEARLY, index=QUARTERS, dtype=float), [], 10_000.0, periods=4, freq="QE")
+        s, _ = caught(stats, pd.Series(YEARLY, index=QUARTERS, dtype=float), [], 10_000.0, periods=4, freq=QE)
         self.assertAlmostEqual(s["return_pct"], -20.0, places=12)               # the true final equity
         self.assertEqual(np.prod(1 + t["return_pct"] / 100), 0.0)               # the rows stop at -100%
 
@@ -168,11 +170,11 @@ class YearTable(unittest.TestCase):
         values = YEARLY[:12]
         t, msgs = self.table(values, QUARTERS[:12], EXITS[:3])
         self.assertEqual(msgs, [])
-        s = stats(pd.Series(values, index=QUARTERS[:12], dtype=float), [], 10_000.0, periods=4, freq="QE")
+        s = stats(pd.Series(values, index=QUARTERS[:12], dtype=float), [], 10_000.0, periods=4, freq=QE)
         self.assertAlmostEqual(np.prod(1 + t["return_pct"] / 100), 1 + s["return_pct"] / 100, places=12)
 
     def test_partial_first_and_last_years(self):
-        index = pd.date_range("2021-06-30", periods=10, freq="QE")              # Q2 2021 to Q3 2023
+        index = pd.date_range("2021-06-30", periods=10, freq=QE)              # Q2 2021 to Q3 2023
         t, _ = self.table(YEARLY[:10], index, [])
         self.assertEqual(list(t["partial"]), [True, False, True])
 
@@ -562,7 +564,7 @@ class Calendars(unittest.TestCase):
         days = exchange_days()                              # starts on 3 January: 2 January was a holiday
         eq = walk(10_000.0, days, 5)
         self.assertEqual(list(Account(eq).by_year()["partial"]), [False])
-        months = Account(eq["2023-03-15":]).by_month(freq="ME", periods=12)
+        months = Account(eq["2023-03-15":]).by_month(freq=ME, periods=12)
         self.assertTrue(months["partial"].iloc[0])
         self.assertFalse(months["partial"].iloc[1:].any())
         # a month-long halt doesn't hide a partial first month
@@ -625,14 +627,14 @@ class Partial(unittest.TestCase):
             self.assertFalse(months.iloc[0] or months.iloc[-1], gap)
 
     def test_monthly_and_weekly_bars(self):
-        bme = pd.date_range("2019-01-31", "2023-12-29", freq="BME")
-        self.assertEqual(list(Account(walk(10_000.0, bme, 19)).by_year(freq="BME", periods=12)["partial"]),
+        bme = pd.date_range("2019-01-31", "2023-12-29", freq=BME)
+        self.assertEqual(list(Account(walk(10_000.0, bme, 19)).by_year(freq=BME, periods=12)["partial"]),
                          [False] * 5)
-        one = pd.date_range("2022-01-31", "2022-12-30", freq="BME")
-        self.assertEqual(list(Account(walk(10_000.0, one, 19)).by_year(freq="BME", periods=12)["partial"]), [False])
-        self.assertEqual(list(Account(walk(10_000.0, one[1:], 19)).by_year(freq="BME", periods=12)["partial"]),
+        one = pd.date_range("2022-01-31", "2022-12-30", freq=BME)
+        self.assertEqual(list(Account(walk(10_000.0, one, 19)).by_year(freq=BME, periods=12)["partial"]), [False])
+        self.assertEqual(list(Account(walk(10_000.0, one[1:], 19)).by_year(freq=BME, periods=12)["partial"]),
                          [True])                                              # from February
-        self.assertEqual(list(Account(walk(10_000.0, one[:-1], 19)).by_year(freq="BME", periods=12)["partial"]),
+        self.assertEqual(list(Account(walk(10_000.0, one[:-1], 19)).by_year(freq=BME, periods=12)["partial"]),
                          [True])                                              # to November
         fridays = pd.date_range("2022-01-07", "2022-12-30", freq="W-FRI")
         self.assertEqual(list(Account(walk(10_000.0, fridays, 20)).by_year(freq="W-FRI", periods=52)["partial"]),

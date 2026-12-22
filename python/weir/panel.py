@@ -20,11 +20,17 @@ instrument exactly what it gives on that instrument's own frame.
 
 from __future__ import annotations
 
+import decimal
+import math
+import numbers
+
 import numpy as np
 
 from . import clock
+from . import frames as frames_
 
 LONG, WIDE = "long", "wide"
+_NUMBERS = (numbers.Real, decimal.Decimal, np.bool_)
 
 
 def _pandas():
@@ -138,6 +144,29 @@ def from_long(df, cols: dict) -> Long:
                 codes=(tc, level_us, ic, np.asarray(idx.levels[1], dtype=object)))
 
 
+def _wide_times(given, g):
+    """The cells of ``g`` (``given``, a wide input's frame, on the panel's rows and instruments) as ``datetime64[us]``
+    in UTC, NaT where missing, when ``given`` holds datetimes; else None. Datetimes mustn't be read as plain numbers:
+    those count in the column's own unit (seconds, ..., nanoseconds), and Weir's in microseconds (LUC-165)."""
+    pd = _pandas()
+
+    def dated(dtype):
+        return isinstance(dtype, pd.DatetimeTZDtype) or getattr(dtype, "kind", "O") == "M"
+    if not any(dated(d) for d in given.dtypes):
+        return None
+    out = np.full(g.shape, np.datetime64("NaT"), dtype="datetime64[us]")
+    for j in range(g.shape[1]):
+        s = g.iloc[:, j]
+        if s.isna().all():
+            continue  # an instrument the input doesn't have, or has no time for
+        if not dated(s.dtype):
+            raise TypeError("datetimes beside other values")  # read as objects, one by one
+        if isinstance(s.dtype, pd.DatetimeTZDtype):
+            s = s.dt.tz_convert("UTC").dt.tz_localize(None)
+        out[:, j] = s.to_numpy().astype("datetime64[us]")
+    return out
+
+
 def from_wide(data, cols: dict) -> Long:
     pd = _pandas()
     src = dict(data) if isinstance(data, dict) else {}
@@ -174,7 +203,9 @@ def from_wide(data, cols: dict) -> Long:
     for name, f in frames.items():
         g = f.reindex(index=times, columns=insts)
         try:
-            arr = g.to_numpy(dtype=np.float64)
+            arr = _wide_times(f, g)
+            if arr is None:
+                arr = frames_.pandas_float64(g)
         except (TypeError, ValueError):
             arr = g.to_numpy(dtype=object)  # labels, e.g. a `Category` such as a sector name
         grids[name] = arr
@@ -188,7 +219,8 @@ def from_wide(data, cols: dict) -> Long:
                 raise KeyError(f"per-instrument input `{name}` has no value for instrument {missing[0]!r}")
             row = v.reindex(insts)
             try:
-                row = row.to_numpy(dtype=np.float64)
+                times_ = _wide_times(v.to_frame(), row.to_frame())
+                row = frames_.pandas_float64(row) if times_ is None else times_[:, 0]
             except (TypeError, ValueError):
                 row = row.to_numpy(dtype=object)  # labels, e.g. a `Category`
             grids[name] = np.broadcast_to(row, present.shape)
@@ -503,16 +535,48 @@ def from_engine(out: np.ndarray, cells) -> np.ndarray:
     return res
 
 
+LIVE_LABEL = ("live, a Category takes whole-number codes. A backtest numbers labels over the whole history, which live "
+              "can't know, so map the labels to fixed codes (e.g. sectors 0..10) for both")
+
+
+def category_error(name: str, row: int, value) -> ValueError:
+    return ValueError(f"Category input `{name}` must hold whole-number codes or labels; row {row} is "
+                      f"{np.float64(value)!r}")
+
+
+def plain_numbers(arr: np.ndarray, name: str) -> np.ndarray:
+    """An object column holding only numbers (``True`` and ``Decimal`` too, not text) and blanks as float64, the codes
+    live reads in the same values; any other column, one with a label in it included, unchanged. A number float64
+    would round is refused: two codes must not become one."""
+    if arr.dtype != object:
+        return arr
+    import pandas as pd
+    blank = np.asarray(pd.isna(arr), dtype=bool)
+    if not all(isinstance(v, _NUMBERS) and not isinstance(v, np.timedelta64) for v in arr[~blank]):
+        return arr
+    out = np.full(len(arr), np.nan)
+    for i in np.flatnonzero(~blank).tolist():
+        v = int(arr[i]) if isinstance(arr[i], numbers.Integral) else arr[i]
+        try:
+            x = float(v)
+        except OverflowError:
+            x = math.inf
+        if v != x and (math.isinf(x) or x == math.floor(x)):  # Python compares its own numbers exactly, not rounded
+            raise ValueError(f"Category input `{name}` has a number at row {i} that a float can't hold exactly, so it "
+                             "could be taken for another code: use smaller codes, or text labels")
+        out[i] = x
+    return out
+
+
 def category_codes(values, name: str) -> np.ndarray:
     """A `Category` input as float codes: whole numbers as given, or labels
     (strings and other objects) numbered in sorted order. Missing is NaN."""
-    arr = np.asarray(values.to_numpy() if hasattr(values, "to_numpy") else values)
+    arr = plain_numbers(np.asarray(values.to_numpy() if hasattr(values, "to_numpy") else values), name)
     if arr.dtype.kind in "biuf":
         out = arr.astype(np.float64)
         bad = np.flatnonzero(np.isfinite(out) & (out != np.round(out)) | np.isinf(out))
         if len(bad):
-            raise ValueError(f"Category input `{name}` must hold whole-number codes or labels; row {int(bad[0])} "
-                             f"is {out[bad[0]]!r}")
+            raise category_error(name, int(bad[0]), out[bad[0]])
         return out
     import pandas as pd
     try:
@@ -522,6 +586,21 @@ def category_codes(values, name: str) -> np.ndarray:
     out = codes.astype(np.float64)
     out[codes < 0] = np.nan
     return out
+
+
+def category_code(value, name: str, row: int) -> float:
+    """One live `Category` value as ``category_codes`` takes a column of codes, with its error for ``row``. A label
+    is refused: a backtest numbers labels over the whole history, which live can't know."""
+    if value.__class__ is float and value % 1.0 == 0.0:  # NaN for an infinite value
+        return value
+    if value is None:
+        return math.nan
+    if isinstance(value, (str, bytes)):
+        raise TypeError(f"Category input `{name}` is the label {value!r}: {LIVE_LABEL}")
+    x = float(value)
+    if x != x or (abs(x) < math.inf and x == math.floor(x)):
+        return x
+    raise category_error(name, row, x)
 
 
 # W0901: a long history in which no instrument ever delists is probably survivor-only data.

@@ -23,6 +23,8 @@
  * - Every failure records a message for weir_last_error(), per thread.
  * - Handles are not thread-safe: use a stream from one thread at a time. A
  *   program may be shared between threads for reading and making streams.
+ * - The last section, "private", is for Weir's own Python package: its
+ *   functions may change or go in any release. Don't call them.
  * - The tick functions (weir_stream_update*, weir_stream_update_panel) don't
  *   allocate once the stream has warmed up and its time windows are reserved,
  *   rejected calls included (design 0006, D6).
@@ -205,6 +207,12 @@ typedef struct WeirTakenEvent {
                            given to the push), though known before it */
 } WeirTakenEvent;
 
+/* ---------------------------------------------------------------- version */
+
+/* The version of the library loaded, "MAJOR.MINOR.PATCH" (that of the weir-signals release it was built from),
+ * NUL-terminated. Never null; the text is static, so don't free it. */
+const char *weir_version(void);
+
 /* ----------------------------------------------------------------- errors */
 
 /* The last failure on the calling thread, as text: "" if there was none.
@@ -274,18 +282,6 @@ WeirProgram *weir_program_from_ir(const char *ir);
  * set, also when the file can't be read. */
 WeirProgram *weir_program_load(const char *path);
 
-/* Load IR text, writing the message for a failure into `err` (at most
- * `err_len` bytes including the NUL; `err` may be NULL when err_len is 0).
- * Returns a new program or NULL. The older form of weir_program_from_ir,
- * kept for Python's ctypes binding. */
-WeirProgram *weir_compile(const char *ir, char *err, size_t err_len);
-
-/* weir_compile, also marking the `n_time` inputs listed in `time` as
- * timestamps (for IR 1 to 6, which doesn't declare them). An index out of
- * range fails. `time` may be NULL when n_time is 0. */
-WeirProgram *weir_compile_with_time_inputs(const char *ir, const size_t *time, size_t n_time,
-                                           char *err, size_t err_len);
-
 /* Free a program. NULL is a no-op. Streams made from it stay valid. */
 void weir_program_free(WeirProgram *p);
 
@@ -335,13 +331,8 @@ void weir_stream_free(WeirStream *s);
 
 /* One tick of `n` input values; writes the first output to *out. Returns
  * WEIR_OK, WEIR_REJECTED (nothing changed: see weir_stream_last_error), or
- * WEIR_PANIC. This is the status-code form of weir_stream_update. */
+ * WEIR_PANIC. */
 int weir_stream_update_checked(WeirStream *s, const double *values, size_t n, double *out);
-
-/* One tick, returning the first output, or NaN if the tick was rejected
- * (then weir_stream_last_error returns 1). Kept for Python's ctypes binding;
- * prefer weir_stream_update_checked, where misuse can't look like data. */
-double weir_stream_update(WeirStream *s, const double *values, size_t n);
 
 /* One tick, writing all `n_out` outputs to `out` (n_out must equal the
  * program's output count). Returns WEIR_OK, WEIR_REJECTED or WEIR_PANIC. */
@@ -520,30 +511,18 @@ int weir_panel_batch_long_events_actions(const WeirProgram *p, const double *con
 int weir_stream_push_event(WeirStream *s, size_t input, double known_at, const double *values, size_t n,
                            double clock, uint64_t *seq, int *late);
 
-/* The push Weir's Python package makes: `values` holds every value an event keeps (fields + 4: its fields,
- * period, revision, the time the vendor gave and the clock, NaN where there is none); check_revisions 0 skips
- * the revision check. */
-int weir_stream_push_event_raw(WeirStream *s, size_t input, double known_at, const double *values, size_t n,
-                               int check_revisions, uint64_t *seq, int *late);
-
 /* Room for `n` queued events of input `input` (64 until then). Allocates. */
 int weir_stream_reserve_events(WeirStream *s, size_t input, size_t n);
 
 /* Adjusted prices (design 0020): a program that adjusts reads the event input `actions` (fields effective,
  * split, cash, roll), pushed with weir_stream_push_event. Its adjust kernel holds up to 8 actions announced but
  * not yet effective per lane; weir_stream_reserve_actions reserves `n` (allocates; call at start-up), and an
- * update that would leave more is WEIR_TICK_ACTIONS_FULL, changing nothing. weir_stream_adjust_state writes
- * [first row's start, product of the splits, product of the rolls, the row's cash, the row's step, the live
- * checks' last close, their exposure, pending actions] (up to `len` values) and returns 1 if the program adjusts,
- * else 0; weir_stream_set_adjust_memo writes the live checks' memory, which snapshots keep (Weir's Python package
- * makes these two calls). */
+ * update that would leave more is WEIR_TICK_ACTIONS_FULL, changing nothing. */
 int weir_stream_reserve_actions(WeirStream *s, size_t n);
-int weir_stream_adjust_state(const WeirStream *s, double *out, size_t len);
-int weir_stream_set_adjust_memo(WeirStream *s, double prev, double exposed);
 
 /* The events of input `input` the last update took, in the order applied: copies up to `cap` into `evs` and
- * their values (fields + 4 each, as weir_stream_push_event_raw takes them) into `values` (up to `values_cap`),
- * and returns how many there are; call with cap 0 to count. */
+ * their values into `values` (up to `values_cap`), fields + 4 each: its fields, period, revision, the time the
+ * vendor gave and the clock, NaN where there is none. Returns how many there are; call with cap 0 to count. */
 size_t weir_stream_events_taken(const WeirStream *s, size_t input, WeirTakenEvent *evs, size_t cap, double *values,
                                 size_t values_cap);
 
@@ -552,15 +531,14 @@ double weir_stream_event_end(const WeirStream *s);
 
 /* The same on a panel stream. `lane` is a per-instrument input's lane, or -1 for a global input. An instrument
  * with no lane yet pushes to a listing (listing == weir_panel_stream_listings starts a new one; with raw nonzero
- * `values` are as weir_panel_stream_push_event_raw's); weir_panel_stream_update_listings gives new lane
+ * `values` holds fields + 4 values, as weir_panel_stream_events_taken gives them, and check_revisions 0 skips the
+ * revision check); weir_panel_stream_update_listings gives new lane
  * listing_lanes[i] the events of listing listing_ids[i], all visible on its first row, and removes those listings
  * (the others move down). A cross-section is also rejected when a present lane's row can't join an event input,
  * when a global input can't step on it (WEIR_TICK_GLOBAL_EVENT_ROWS), or for a listing given to a lane it doesn't
  * add. */
 int weir_panel_stream_push_event(WeirPanelStream *s, size_t input, int64_t lane, double known_at,
                                  const double *values, size_t n, double clock, uint64_t *seq, int *late);
-int weir_panel_stream_push_event_raw(WeirPanelStream *s, size_t input, int64_t lane, double known_at,
-                                     const double *values, size_t n, int check_revisions, uint64_t *seq, int *late);
 int weir_panel_stream_push_listing(WeirPanelStream *s, size_t listing, size_t input, double known_at,
                                    const double *values, size_t n, int raw, int check_revisions, uint64_t *seq,
                                    int *late);
@@ -571,17 +549,6 @@ int weir_panel_stream_update_listings(WeirPanelStream *s, const double *values, 
                                       const size_t *listing_ids, size_t n_listings, double *out, size_t n_out);
 int weir_panel_stream_reserve_events(WeirPanelStream *s, size_t input, size_t n);
 int weir_panel_stream_reserve_actions(WeirPanelStream *s, size_t n);
-int weir_panel_stream_adjust_state(const WeirPanelStream *s, size_t lane, double *out, size_t len);
-int weir_panel_stream_set_adjust_memo(WeirPanelStream *s, size_t lane, double prev, double exposed);
-
-/* Splits in the broker (design 0020 phase 3, IR 18): `_split` is an input like any other. A stream of a program
- * whose broker or portfolio splits also keeps a "splits memo" in its snapshots, opaque bytes Weir's Python package
- * derives a bar's `_split` from live: weir_stream_split_memo copies up to `cap` bytes into `out` and returns its
- * length (cap 0 to size it); weir_stream_set_split_memo replaces it (allocates; 0, or -1 for a null handle). */
-size_t weir_stream_split_memo(const WeirStream *s, uint8_t *out, size_t cap);
-int weir_stream_set_split_memo(WeirStream *s, const uint8_t *memo, size_t len);
-size_t weir_panel_stream_split_memo(const WeirPanelStream *s, uint8_t *out, size_t cap);
-int weir_panel_stream_set_split_memo(WeirPanelStream *s, const uint8_t *memo, size_t len);
 size_t weir_panel_stream_events_taken(const WeirPanelStream *s, size_t input, int64_t lane, WeirTakenEvent *evs,
                                       size_t cap, double *values, size_t values_cap);
 double weir_panel_stream_event_end(const WeirPanelStream *s);
@@ -631,6 +598,54 @@ int weir_stream_reserve_chain(WeirStream *s, size_t bars, size_t open_interest);
  * Returns a mask: 1 pending, 2 a roll filled, 4 on the last row; -1 without a chain. */
 int weir_stream_chain_state(const WeirStream *s, double *row, double *pending_roll, double *last_roll,
                             double *counts);
+
+/* ---------------------------------------------------------------- private
+ *
+ * PRIVATE: everything from here to the end of this header is for Weir's own
+ * Python package, and is not part of the C interface. These functions may
+ * change or be removed in any release, without notice. Don't call them. */
+
+/* Load IR text, writing the message for a failure into `err` (at most
+ * `err_len` bytes including the NUL; `err` may be NULL when err_len is 0).
+ * Returns a new program or NULL. Use weir_program_from_ir instead. */
+WeirProgram *weir_compile(const char *ir, char *err, size_t err_len);
+
+/* weir_compile, also marking the `n_time` inputs listed in `time` as
+ * timestamps (for IR 1 to 6, which doesn't declare them). An index out of
+ * range fails. `time` may be NULL when n_time is 0. */
+WeirProgram *weir_compile_with_time_inputs(const char *ir, const size_t *time, size_t n_time,
+                                           char *err, size_t err_len);
+
+/* One tick, returning the first output, or NaN if the tick was rejected
+ * (then weir_stream_last_error returns 1). Use weir_stream_update_checked
+ * instead, where misuse can't look like data. */
+double weir_stream_update(WeirStream *s, const double *values, size_t n);
+
+/* A push with every value an event keeps: `values` holds fields + 4 (its fields, period, revision, the time the
+ * vendor gave and the clock, NaN where there is none); check_revisions 0 skips the revision check. On a panel
+ * stream, `lane` is as in weir_panel_stream_push_event. */
+int weir_stream_push_event_raw(WeirStream *s, size_t input, double known_at, const double *values, size_t n,
+                               int check_revisions, uint64_t *seq, int *late);
+int weir_panel_stream_push_event_raw(WeirPanelStream *s, size_t input, int64_t lane, double known_at,
+                                     const double *values, size_t n, int check_revisions, uint64_t *seq, int *late);
+
+/* The adjust kernel (design 0020) after the last update: *_adjust_state writes [first row's start, product of the
+ * splits, product of the rolls, the row's cash, the row's step, the live checks' last close, their exposure,
+ * pending actions] (up to `len` values) and returns 1 if the program adjusts, else 0; *_set_adjust_memo writes the
+ * live checks' memory, which snapshots keep. */
+int weir_stream_adjust_state(const WeirStream *s, double *out, size_t len);
+int weir_stream_set_adjust_memo(WeirStream *s, double prev, double exposed);
+int weir_panel_stream_adjust_state(const WeirPanelStream *s, size_t lane, double *out, size_t len);
+int weir_panel_stream_set_adjust_memo(WeirPanelStream *s, size_t lane, double prev, double exposed);
+
+/* The splits memo (design 0020 phase 3, IR 18): a stream of a program whose broker or portfolio splits keeps it in
+ * its snapshots, opaque bytes a bar's `_split` is derived from live. *_split_memo copies up to `cap` bytes into
+ * `out` and returns its length (cap 0 to size it); *_set_split_memo replaces it (allocates; 0, or -1 for a null
+ * handle). */
+size_t weir_stream_split_memo(const WeirStream *s, uint8_t *out, size_t cap);
+int weir_stream_set_split_memo(WeirStream *s, const uint8_t *memo, size_t len);
+size_t weir_panel_stream_split_memo(const WeirPanelStream *s, uint8_t *out, size_t cap);
+int weir_panel_stream_set_split_memo(WeirPanelStream *s, const uint8_t *memo, size_t len);
 
 #ifdef __cplusplus
 }

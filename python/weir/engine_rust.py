@@ -442,7 +442,7 @@ def _snapshot(fn, h) -> bytes:
     buf = (ctypes.c_uint8 * max(1, n.value))()
     if fn(h, buf, n.value, ctypes.byref(n)) != 0:
         raise RuntimeError("engine error while writing a snapshot")
-    return bytes(buf[:n.value])
+    return bytes(memoryview(buf)[:n.value])  # not `buf[:n]`, a list of one int per byte
 
 
 def _restore(lib, fn, program_h, data):
