@@ -447,6 +447,53 @@ class Shifts(unittest.TestCase):
         self.assertEqual(list(out["close"]), [.4, .7])
         self.assertEqual(list(out["volume"]), [9., 18.])
 
+    # (bar, first bar, base step): grids that don't start on a whole multiple of the bar since 1970 (UTC), then two
+    # that do, except in India's time zone
+    GRIDS = (("1h", "2024-01-02 09:30", "5min"), ("1h", "2024-01-02 09:15", "5min"),
+             ("4h", "2024-01-02 01:30", "30min"),
+             ("1D", "2024-01-02 22:00", "1h"), ("7D", "2024-01-01", "1D"), ("1h", "2024-01-02 09:00", "5min"),
+             ("15min", "2024-01-02 09:30", "5min"))
+
+    def test_bars_start_where_the_datas_do(self):
+        """Every bar is labelled ``origin + offset + n * bar`` and holds the rows from there, in every unit pandas
+        stores times in and with time zones (the origin was read in nanoseconds as microseconds: hourly bars from
+        9:30 were rebuilt from 10:00)."""
+        for unit in ("s", "ms", "us", "ns"):
+            for tz in (None, "UTC", "America/New_York", "Asia/Kolkata"):
+                for origin_unit in ("s", "ns"):
+                    for bar, start, step in self.GRIDS:
+                        bar_, step_ = pd.Timedelta(bar), pd.Timedelta(step)
+                        k = bar_ // step_
+                        idx = pd.date_range(pd.Timestamp(start, tz=tz), periods=5 * k, freq=step_).as_unit(unit)
+                        base = pd.DataFrame({"open": np.arange(5.0 * k)}, index=idx)
+                        us = pd.Timedelta("1us")
+                        for off in (0, k // 3):
+                            out = fr.rebuild_bars(base, bar_ // us, off * (step_ // us), idx[0].as_unit(origin_unit),
+                                                  {"open": "first"})
+                            n = 5 if off == 0 else 4
+                            with self.subTest(unit=unit, tz=tz, bar=bar, start=start, off=off):
+                                self.assertEqual(list(out.index), [idx[0] + off * step_ + j * bar_ for j in range(n)])
+                                self.assertEqual(out["open"].tolist(), [float(off + j * k) for j in range(n)])
+                                self.assertEqual((out.index.unit, out.index.tz), (idx.unit, idx.tz))
+
+    def test_hourly_bars_from_half_past_nine(self):
+        """A US stock's hourly bars, 9:30 to 15:30: ``shift_0`` is the baseline, and a shift moves from 9:30."""
+        m = minutes(30 * 1440, 9, 0.00003, regime=600, start="2024-01-02")
+        at = m.index.hour * 60 + m.index.minute
+        m = m[(at >= 570) & (at < 930)]
+        s = ema_cross()
+        for tz in (None, "America/New_York"):
+            base = m.tz_localize(tz)
+            bars = resample(base, "1h", offset="30min")
+            self.assertEqual(str(bars.index[0].time()), "09:30:00")
+            rep, msgs = caught(fragility, s, bars, base=base, periods=252, freq="B", drop_best=(), workers=1)
+            self.assertFalse([x for x in msgs if x.startswith("W0924")])
+            for c in STATS:
+                self.assertEqual(rep.table.at["shift_0", c], rep.table.at["baseline", c])
+            got = rep._shift_data["shift_1/3"][0]
+            self.assertEqual({str(t.time()) for t in got.index},
+                             {f"{h}:50:00" for h in ("09", "10", "11", "12", "13")})
+
     def test_offset_zero_is_the_pandas_bars(self):
         s = ema_cross()
         for engine in ENGINES:
