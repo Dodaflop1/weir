@@ -209,7 +209,7 @@ class Timeframe(_Accessors):
         return f"<timeframe {self._clock.label if self._clock else '?'}>"
 
 
-_DAYS = re.compile(r"^\s*(\d+)\s*([DdWw])\s*$")
+_DAYS = re.compile(r"([0-9]+)([DdWw])")
 
 
 def _w0212(message, loc, label, hints) -> None:
@@ -270,10 +270,10 @@ def timeframe(spec, *, bar=None, calendar="24/7", tz="UTC", hours="regular", t=N
         return Timeframe(None)
     bar_us = _duration_us(bar, "timeframe", loc, "bar length")
     kind, period, origin, label = None, None, 0.0, None
-    m = _DAYS.match(spec) if isinstance(spec, str) else None
-    if isinstance(spec, str) and spec.strip() == "month":
+    m = _DAYS.fullmatch(spec) if isinstance(spec, str) else None
+    if isinstance(spec, str) and spec == "month":
         kind, period, label = "month", 28 * DAY_US, "month"   # the shortest month, for the `bar=` check
-    elif isinstance(spec, str) and spec.strip() in ("1M", "M"):
+    elif isinstance(spec, str) and spec in ("1M", "M"):
         _w0212(f"{spec!r} is ambiguous: write \"month\" for calendar months", loc, "spec",
                ['`timeframe("month", bar="1h")`; for minutes, `"1min"`'])
     elif m and m.group(2) in "Ww":

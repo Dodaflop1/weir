@@ -98,10 +98,14 @@ fn rust_signatures() -> BTreeMap<String, (String, Vec<String>)> {
 
 /// The prototypes in weir.h, with parameter names dropped.
 fn header_signatures() -> BTreeMap<String, (String, Vec<String>)> {
-    let h = read("include/weir.h");
+    signatures(&read("include/weir.h"))
+}
+
+/// The prototypes in a piece of the header.
+fn signatures(h: &str) -> BTreeMap<String, (String, Vec<String>)> {
     // drop comments and preprocessor lines
     let mut text = String::new();
-    let mut rest = h.as_str();
+    let mut rest = h;
     while let Some(i) = rest.find("/*") {
         text.push_str(&rest[..i]);
         rest = &rest[i + rest[i..].find("*/").unwrap() + 2..];
@@ -155,4 +159,37 @@ fn the_header_declares_every_function_with_its_types() {
         }
     }
     assert!(wrong.is_empty(), "prototypes differ:\n{}", wrong.join("\n"));
+}
+
+/// Design 0042, Appendix C: the functions for Weir's own Python package. Every other one is public, and from 1.0
+/// can't be moved here.
+const PRIVATE: [&str; 13] = [
+    "weir_compile",
+    "weir_compile_with_time_inputs",
+    "weir_panel_stream_adjust_state",
+    "weir_panel_stream_push_event_raw",
+    "weir_panel_stream_set_adjust_memo",
+    "weir_panel_stream_set_split_memo",
+    "weir_panel_stream_split_memo",
+    "weir_stream_adjust_state",
+    "weir_stream_push_event_raw",
+    "weir_stream_set_adjust_memo",
+    "weir_stream_set_split_memo",
+    "weir_stream_split_memo",
+    "weir_stream_update",
+];
+
+#[test]
+fn the_private_section_holds_the_python_packages_functions_and_no_other() {
+    let h = read("include/weir.h");
+    let at = h.find("-- private").expect("weir.h has a private section");
+    let (public, private) = h.split_at(h[..at].rfind("/*").unwrap());
+    let names: Vec<String> = signatures(private).into_keys().collect();
+    assert_eq!(names, PRIVATE);
+    // the public part doesn't send its reader to a private function, in a prototype or a comment
+    // (`weir_stream_update*` is a pattern for the public ones)
+    let ends = |rest: &str| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '*');
+    let names_it = |p: &&&str| public.match_indices(**p).any(|(i, _)| ends(&public[i + p.len()..]));
+    let named: Vec<&&str> = PRIVATE.iter().filter(names_it).collect();
+    assert!(named.is_empty(), "the public part of weir.h names {named:?}");
 }

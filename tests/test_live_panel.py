@@ -274,8 +274,8 @@ def check_assembler(cases, engine, *, jitter, late_p, deadline, expect_late) -> 
     return failures
 
 
-ON_TIME = dict(jitter=0.3, late_p=0.0, deadline=0.5, expect_late=False)
-LATE = dict(jitter=0.6, late_p=0.08, deadline=0.8, expect_late=True)
+ON_TIME = dict(jitter=0.3, late_p=0.0, deadline="500ms", expect_late=False)
+LATE = dict(jitter=0.6, late_p=0.08, deadline="800ms", expect_late=True)
 
 
 # --- tests ----------------------------------------------------------------------------
@@ -424,7 +424,7 @@ class Rules(unittest.TestCase):
         self.assertEqual(asm.poll(100.0), [])
 
     def test_push_checks_the_deadline_first(self):
-        live, asm, clock = self.make(deadline=1.0)
+        live, asm, clock = self.make(deadline="1s")
         asm.push("A", T(0), a=1.0)
         clock.now = 1.0
         with warnings.catch_warnings(record=True) as w:
@@ -512,12 +512,15 @@ class Rules(unittest.TestCase):
 
     def test_deadline_forms(self):
         import datetime as dt
-        for d in (2, 2.0, "2s", "2000ms", dt.timedelta(seconds=2), pd.Timedelta("2s")):
+        for d in ("2s", "2000ms", dt.timedelta(seconds=2), pd.Timedelta("2s")):
             self.assertEqual(Assembler(zs.live(universe=[]), deadline=d).deadline, 2.0)
+        for d in (2, 2.0):  # seconds until 0.8 (design 0042, D14)
+            with self.assertRaisesRegex(ValueError, 'write `"2s"`'):
+                Assembler(zs.live(universe=[]), deadline=d)
 
     def test_default_clock_is_monotonic(self):
         import time
-        asm = zs.live(universe=["A"]).assembler(deadline=60)
+        asm = zs.live(universe=["A"]).assembler(deadline="60s")
         self.assertIs(asm.clock, time.monotonic)
         self.assertEqual([s.reason for s in asm.push("A", T(0), a=1.0)], ["complete"])
 

@@ -29,6 +29,7 @@ from statistics import NormalDist
 
 import numpy as np
 
+from . import durations
 from .frames import pandas_float64
 
 __all__ = [
@@ -595,12 +596,14 @@ def pbo(returns, *, blocks: int = 16, metric: str = "sharpe", horizon=None) -> d
 # ------------------------------------------------------------ D11: walk-forward
 
 
-def _is_duration(x) -> bool:
-    import datetime as dt
-
+def _window_length(x, what: str):
     import pandas as pd
 
-    return isinstance(x, (str, pd.Timedelta, dt.timedelta, pd.DateOffset))
+    try:
+        return pd.Timedelta(durations.parse(x) * 1_000, "ns")
+    except durations.DurationError as e:
+        raise ValueError(f"{what} must be a duration such as \"365D\" or a number of periods, not {x!r}: "
+                         f"{e.hint}") from None
 
 
 def walk_forward(returns, *, train, test, anchored: bool = True, select="sharpe", min_trades: int = 0,
@@ -700,20 +703,18 @@ def walk_forward(returns, *, train, test, anchored: bool = True, select="sharpe"
         raise ValueError("walk_forward needs unique column labels")
     if T == 0:
         raise ValueError("no periods")
-    timed = _is_duration(train) or _is_duration(test)
-    if timed and not (_is_duration(train) and _is_duration(test)):
+    timed = durations.is_duration(train) or durations.is_duration(test)
+    if timed and not (durations.is_duration(train) and durations.is_duration(test)):
         raise ValueError(f"train={train!r} and test={test!r}: give both as durations (\"365D\") "
                          "or both as numbers of periods, not one of each")
     if timed:
         if not isinstance(index, pd.DatetimeIndex):
             raise ValueError("train= and test= as durations need returns with a DatetimeIndex")
         key = index
-        tr, te = pd.Timedelta(train), pd.Timedelta(test)
+        tr, te = _window_length(train, "train="), _window_length(test, "test=")
         start = pd.Timestamp(first_test) if first_test is not None else key[0] + tr
         if start.tzinfo is None and key.tz is not None:
             start = start.tz_localize(key.tz)
-        if tr <= pd.Timedelta(0) or te <= pd.Timedelta(0):
-            raise ValueError("train and test must be positive durations")
         if not key.is_monotonic_increasing:
             raise ValueError("returns' index must be sorted")
     else:

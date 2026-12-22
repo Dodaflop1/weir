@@ -48,6 +48,7 @@ pub struct ChainOpenInterest<'a> {
 /// What the chain stage made of a chain: the program's rows and the stage's other columns, the roll schedule and
 /// the warnings' counts.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct ChainRun {
     /// The rows that reached the program.
     pub rows: usize,
@@ -69,13 +70,6 @@ pub struct ChainRun {
     pub first_deferred: Option<u64>,
     /// The first row a fill waited on.
     pub first_carried: Option<u64>,
-}
-
-impl ChainRun {
-    /// The names of [`ChainRun::columns`]' columns.
-    pub fn column_names() -> &'static [&'static str] {
-        &STAGE_COLUMNS
-    }
 }
 
 /// A price on a tick grid `(p, q)` as its tick count (`weir.ticks.tick_counts`: the chain's prices are checked on
@@ -111,7 +105,34 @@ impl Program {
         self.inner.ir.chain.as_ref().map(|c| &c.names[..])
     }
 
-    /// A contract's index in [`Program::contracts`].
+    /// The index in [`Program::contracts`] of the contract called `name`, which its bars are given with; `None` for
+    /// no such contract, or a program that doesn't trade a chain. Resolve names once, at start-up.
+    ///
+    /// ```
+    /// use weir_signals::{ChainBars, Program};
+    ///
+    /// // the close of the contract held, on hourly bars of NQZ26 then NQH27
+    /// let ir = "weir-ir 26\nsignal held\ninput 0 close Price tick=1/4\noutput 0 value Price\ninputs 1\n\
+    ///           calendar 0 1 1\nshape 1 0 82800000000\ngroup 5 604800000000 1 1\n\
+    ///           run 5 1796598000000000 86400000000 20794 1 0\n\
+    ///           chain 0 3600000000 0 1 1 30600000000 1 4 2\n\
+    ///           contract 0 NQZ26 1797604200000000 nan 1797544800000000 1796913000000000\n\
+    ///           contract 1 NQH27 1805463000000000 nan 1805403600000000 1804775400000000\n\
+    ///           nodes 2\ninput 0 1 0.0\nt2p 1 0 2 1 4\noutput 1\n";
+    /// let program = Program::from_ir(ir)?;
+    /// let (z26, h27) = (program.contract_index("NQZ26").unwrap(), program.contract_index("NQH27").unwrap());
+    /// assert_eq!((z26, h27), (0, 1));
+    /// assert_eq!(program.contract_index("NQM27"), None);
+    ///
+    /// // one bar of each contract, in the session of 7 December 2026: the chain holds NQZ26
+    /// let (t, price) = ([1_796_598_000_000_000.0; 2], [21_000.25, 21_285.0]);
+    /// let bars = ChainBars { t: &t, contract: &[z26, h27], open: &price, high: &price, low: &price, close: &price,
+    ///                        volume: &[900.0, 100.0] };
+    /// let mut out = [0.0; 2];
+    /// let (run, _) = program.backtest_chain(&bars, None, &mut out)?;
+    /// assert_eq!((run.rows, out[0]), (1, 21_000.25));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn contract_index(&self, name: &str) -> Option<usize> {
         self.contracts()?.iter().position(|n| &**n == name)
     }
@@ -655,7 +676,7 @@ impl Stream {
         }
     }
 
-    /// The stage's columns for the last row that reached the program ([`ChainRun::column_names`]); `None` before
+    /// The stage's columns for the last row that reached the program ([`STAGE_COLUMNS`]); `None` before
     /// the first, or for a program without a chain.
     pub fn chain_row(&self) -> Option<&[f64; 13]> {
         let l = self.chain.as_deref()?;
