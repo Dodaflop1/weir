@@ -854,9 +854,9 @@ pub(crate) struct Commission {
 
 impl Commission {
     /// The commission on `q` units (either sign) of point value `pv` filled at
-    /// `price` (a price, not ticks): `((|q| * pv) * |price|) * rate + |q| * unit
-    /// + order`, in that order of operations (the Python engine's). The percent is of the notional's size, so it is
-    /// a cost at a negative price too (LUC-175).
+    /// `price` (a price, not ticks), in this order of operations (the Python engine's):
+    /// `((|q| * pv) * |price|) * rate + |q| * unit + order`. The percent is of the notional's size, so it is a cost at
+    /// a negative price too (LUC-175).
     #[inline]
     pub(crate) fn on(&self, q: f64, pv: f64, price: f64) -> f64 {
         let a = q.abs();
