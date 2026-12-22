@@ -15,6 +15,8 @@ What changed in each release of Weir (`weir-signals` on PyPI and crates.io), wri
 
 ### Fixed
 
+- **A date input in a wide panel is read correctly whatever unit pandas stores it in.** This is about an extra `Time` input, such as an expiry, passed as a wide DataFrame or as one date per instrument. Dates stored in seconds or milliseconds gave a wrong date without an error, and dates stored in nanoseconds, which pandas before 3 always makes, were refused. Long panels and single instruments were not affected.
+- **Nullable pandas columns (`Float64`, `Int64`) with missing values work before pandas 3 too**, in backtests, `pbo` and `walk_forward`: a missing value is NaN, as it already was with pandas 3. They raised an error.
 - **Futures live refuses a bar with the backtest's exact message**, on both engines: bars too close together, between two sessions, or off the tick grid. The Rust crate and the C ABI keep their own text.
 - **`first`, `latest` and `period_ago` no longer allocate as their first periods arrive** on the Rust engine, and a cloned stream keeps the room its original reserved for events, actions and open interest.
 

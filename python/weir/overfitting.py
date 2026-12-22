@@ -30,6 +30,7 @@ from statistics import NormalDist
 import numpy as np
 
 from . import durations
+from .frames import pandas_float64
 
 __all__ = [
     "choice",
@@ -63,7 +64,7 @@ def _matrix(returns, *, mask: bool = False):
         returns = returns.to_frame()
     if isinstance(returns, pd.DataFrame):
         labels, index = list(returns.columns), returns.index
-        R = np.array(returns.to_numpy(dtype=np.float64), dtype=np.float64, order="K", copy=True)
+        R = np.array(pandas_float64(returns), dtype=np.float64, order="K", copy=True)
     else:
         R = np.array(returns, dtype=np.float64, order="K", copy=True)
         if R.ndim == 1:
@@ -843,7 +844,7 @@ def _raw(returns) -> tuple:
     if isinstance(returns, pd.Series):
         returns = returns.to_frame()
     if isinstance(returns, pd.DataFrame):
-        return np.asarray(returns.to_numpy(dtype=np.float64), dtype=np.float64), returns.index
+        return pandas_float64(returns), returns.index
     X = np.asarray(returns, dtype=np.float64)
     X = X[:, None] if X.ndim == 1 else X
     return X, pd.RangeIndex(X.shape[0])

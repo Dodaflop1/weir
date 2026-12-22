@@ -75,6 +75,11 @@ def _tick(s):
     return ty.tick
 
 
+def _float_tick(s):
+    """``_tick`` as a float: numpy before 2 can't round a column divided by a Fraction."""
+    return None if _tick(s) is None else float(_tick(s))
+
+
 def _slip(s):
     """The constant adverse move per unit (slippage and half spread), as a price."""
     c, tick = s.costs, _tick(s)
@@ -375,7 +380,7 @@ class Guarantees(unittest.TestCase):
         for name, s, df, res in single_cases()[::2]:
             cut = int(rng.integers(len(df) // 3, len(df)))
             corpus = eo if name.startswith("eo") else mg
-            noisy = corpus.perturb(df, np.arange(len(df)) > cut, np.random.default_rng(3), _tick(s))
+            noisy = corpus.perturb(df, np.arange(len(df)) > cut, np.random.default_rng(3), _float_tick(s))
             other = quiet(s.backtest, noisy, engine="python")
             a, b = res.excursions(df), other.excursions(noisy)
             a, b = a[a["exit_bar"] <= cut], b[b["exit_bar"] <= cut]
@@ -402,7 +407,7 @@ class Guarantees(unittest.TestCase):
             if not len(res.trades):
                 continue
             px = ["open", "high", "low", "close"]
-            unit = _tick(s) or 0.0
+            unit = _float_tick(s) or 0.0
             for other in (df.assign(**{k: np.round(df[k] / 2 / (unit or 1)) * (unit or 1) for k in px}),
                           df.assign(**{k: df[k] - 1.0 for k in px})):
                 with self.subTest(name=name), self.assertRaisesRegex(ValueError, "the data doesn't match the result"):
