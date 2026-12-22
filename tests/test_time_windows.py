@@ -113,8 +113,11 @@ def pandas_ref(op, x, t, w):
 
 
 def pandas_ema(x, t, h):
+    """pandas' ``ewm(halflife=, times=)`` mean. The times count from the first row: only their differences matter, and
+    pandas takes them as float64, which rounds nanoseconds since 1970 to 256 ns (pandas before 3 always counts in
+    nanoseconds)."""
     return pd.Series(x).ewm(halflife=pd.Timedelta(microseconds=h),
-                            times=pd.to_datetime(t.astype(np.int64), unit="us")).mean().to_numpy()
+                            times=pd.to_datetime((t - t[0]).astype(np.int64), unit="us")).mean().to_numpy()
 
 
 def close(a, b, scale, rtol=1e-9) -> bool:

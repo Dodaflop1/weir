@@ -28,8 +28,11 @@ STUDY = os.path.join(HERE, "..", "case-studies", "lookahead-replay")
 sys.path.insert(0, os.path.join(HERE, "..", "python"))
 sys.path.insert(0, STUDY)
 
+import lookahead_replay_compat  # noqa: E402
 import pipeline as P  # noqa: E402
 import replay_check as R  # noqa: E402
+
+lookahead_replay_compat.install(P)  # pandas before 3 only: see there
 
 
 def walk(n=500, seed=0):
@@ -172,7 +175,8 @@ class TheCommittedResults(unittest.TestCase):
     def test_the_report_and_the_website_data_are_what_the_code_prints(self):
         with tempfile.TemporaryDirectory() as tmp:
             site = os.path.join(tmp, "data.js")
-            res = subprocess.run([sys.executable, "study.py", "--no-figure", "--site", site], cwd=STUDY,
+            res = subprocess.run([sys.executable, lookahead_replay_compat.__file__, "study.py", "--no-figure", "--site", site],
+                                 cwd=STUDY,
                                  capture_output=True, text=True, encoding="utf-8", timeout=900)
             self.assertEqual(res.returncode, 0, res.stderr)
             with open(os.path.join(STUDY, "results.txt"), encoding="utf-8") as f:

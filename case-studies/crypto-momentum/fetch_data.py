@@ -240,7 +240,7 @@ def split_segments(panel: pd.DataFrame, gap_days: int) -> pd.DataFrame:
         jump = np.abs(np.log(g["close"] / g["close"].shift())) > np.log(REDENOMINATION)
         new = (gap > pd.Timedelta(days=gap_days)) | ((gap >= pd.Timedelta(days=2)) & jump)
         seg = new.cumsum().to_numpy()
-        name = np.where(seg == 0, sym, sym + "#" + (seg + 1).astype(str))
+        name = np.where(seg == 0, sym, np.char.add(f"{sym}#", (seg + 1).astype(str)))
         out.append(g.assign(instrument=name))
     return pd.concat(out, ignore_index=True)
 

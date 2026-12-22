@@ -644,7 +644,29 @@ class RandomSettings(unittest.TestCase):
             random_settings({"k": [1, 2]}, 3)
 
 
+class NullableReturns(unittest.TestCase):
+    def test_missing_values_read_as_nan(self):
+        """``pd.NA`` in a nullable column is NaN, as pandas 3 reads it; pandas before 3 refuses it (LUC-165)."""
+        rng = np.random.default_rng(3)
+        plain = pd.DataFrame(rng.normal(0, 0.01, (200, 3)))
+        plain.iloc[0] = np.nan
+        plain.iloc[50, 1] = np.nan
+        nullable = plain.astype("Float64")
+        self.assertTrue(nullable.isna().equals(plain.isna()))
+        self.assertEqual(pbo(nullable)["pbo"], pbo(plain)["pbo"])
+        got, want = (walk_forward(r, train=60, test=30)["returns"] for r in (nullable, plain))
+        pd.testing.assert_series_equal(got, want)
+
+
 # --------------------------------------------------------------------- ic_series
+
+
+def stack(frame):
+    """Every cell in long format, NaN ones too. pandas before 2.1 has no ``future_stack=``."""
+    try:
+        return frame.stack(future_stack=True)
+    except TypeError:
+        return frame.stack(dropna=False)
 
 
 class IcSeries(unittest.TestCase):
@@ -663,7 +685,7 @@ class IcSeries(unittest.TestCase):
                     self.assertTrue(math.isnan(ic.iloc[t]))
                 else:
                     self.assertAlmostEqual(ic.iloc[t], ref, places=12)
-        long = ic_series(fwd.stack())(sig.stack(future_stack=True))
+        long = ic_series(stack(fwd))(stack(sig))
         pd.testing.assert_series_equal(long, ic_series(fwd)(sig), check_names=False)
 
 
