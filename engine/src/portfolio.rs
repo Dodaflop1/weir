@@ -827,13 +827,13 @@ impl Portfolio {
                     k += 1;
                 }
             } else if self.units[j] != 0.0 {
-                held.add(self.money(self.units[j], self.mark[j]));
+                let v = self.money(self.units[j], self.mark[j]);
+                if !(unpriced && v < 0.0) {
+                    held.add(v); // LUC-173: a holding worth less than 0 adds nothing to size with
+                }
             }
         }
-        let mut t_eq = equity - held.value();
-        if unpriced && t_eq > equity {
-            t_eq = equity; // LUC-173: a holding worth less than 0 doesn't add to what the others are sized on
-        }
+        let t_eq = equity - held.value();
         if equity <= 0.0 {
             return NAN; // a bust account doesn't rebalance (step 6 liquidates it)
         }

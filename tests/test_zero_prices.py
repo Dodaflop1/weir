@@ -188,6 +188,28 @@ class HandCases(unittest.TestCase):
         self.assertEqual((a["order"].iloc[1], b["order"].iloc[1]), (0.0, -4_950.0))
         self.assertEqual(b["units"].tolist(), [0.0, 5_000.0, 50.0])
 
+    def test_a_holding_below_zero_doesnt_cancel_one_above(self):
+        """Equity 80,000: 50,000 of cash, A worth -50,000 and C, without a bar, 80,000. C alone takes up the whole
+        equity, so B, whose target is all of it, buys nothing. D's target is 0, so it is closed all the same."""
+        @portfolio(name="abc", capital=100_000.0, cash_buffer=0.0)
+        def pf(open: Price, close: Price, w: Ratio, go: Ratio) -> Weights:
+            return Weights(w, rebalance=go > 0.0)
+        for d in (0.0, 0.025):
+            df = panel(A=([10, 10, -20, 10], [.25] * 4), B=([10] * 4, [0, 0, 1, 1]), C=([10, 32, 32, 32], [.25] * 4),
+                       D=([10] * 4, [d, d, 0, 0]))
+            df["go"] = [float(t in (DAYS[0], DAYS[2])) for t in df.index.get_level_values(0)]
+            df = df.drop((DAYS[2], "C"))
+            ref = None
+            for engine in ENGINES:
+                with self.subTest(engine=engine, d=d):
+                    b = quiet(pf.backtest, df, engine=engine).bars
+                    ref = b if ref is None else ref
+                    day = b.loc[DAYS[2]]
+                    self.assertEqual(day["equity"].iloc[0], 80_000.0)
+                    self.assertEqual(day["order"].to_dict(), {"A": 0.0, "B": 0.0, "D": -d * 10_000.0})
+                    for c in b.columns:
+                        self.assertTrue(same(b[c].to_numpy(), ref[c].to_numpy()), c)
+
     def test_a_last_close_below_zero_on_a_day_without_a_bar(self):
         """A has no bar on day 3 and is still valued at -9.9: B isn't sized on more than the equity then either."""
         df = panel(A=([10, -9.9, 10, 10], [.5] * 4), B=([10] * 4, [.5, .5, 1, 1])).drop((DAYS[2], "A"))

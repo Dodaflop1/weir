@@ -6346,10 +6346,10 @@ class Portfolio:
                     idx[k] = j  # the solve's lanes: idx[:k] (k <= m, so participants not yet read stay intact)
                     k += 1
             elif self.units[j] != 0.0:
-                held.add(self._money(self.units[j], self.mark[j]))
+                v = self._money(self.units[j], self.mark[j])
+                if not (unpriced and v < 0.0):  # LUC-173: a holding worth less than 0 adds nothing to size with
+                    held.add(v)
         T = equity - held.value()
-        if unpriced and T > equity:
-            T = equity  # LUC-173: a holding worth less than 0 doesn't add to what the others are sized on
         if equity <= 0.0:
             return NAN  # a bust account doesn't rebalance (step 6 liquidates it)
         if T <= 0.0:
