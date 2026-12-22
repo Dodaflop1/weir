@@ -13,7 +13,8 @@ import numpy as np
 from . import program as programs
 from .book import STEP_COLUMNS, TRADE_COLUMNS, Book, Rebuild
 from .errors import DataError, ParityError, Refused, StrategyError
-from .journal import (BARS_VERSION, DAY_COLUMNS, EVENT_COLUMNS, FILLS_VERSION, Lock, Reader, read_manifest, sha256)
+from .journal import (BARS_VERSION, DAY_COLUMNS, EVENT_COLUMNS, FILLS_VERSION, FIRST_FILES, Lock, Reader,
+                      read_manifest, sha256)
 from .orders import number
 from .paper import FILL_COLUMNS
 from .sources import CsvBars, iso
@@ -123,16 +124,13 @@ class Check:
         the first difference; returns the day's counts. ``killed``: the last day of a run that never finished it, whose
         last bar may be written in part: what there is of it is checked, and ``partial`` in the counts says so."""
         start, stop = self.checked, self.days[day]
-        splits = self.inputs.index("_split") if getattr(self.program, "splits", False) else None
         want = {"steps": [], "outputs": [], "trades": [], "fills": []}
         n_steps, at = 0, start
         for t, step in self.rebuild.steps(res.bars, start, stop):
-            given = None
-            if splits is not None:
-                given = {}
-                while at < stop and self.t[at] == t:
-                    given[self.labels[at]] = float(self.values[at, splits])
-                    at += 1
+            given = {}
+            while at < stop and self.t[at] == t:
+                given[self.labels[at]] = dict(zip(self.inputs, self.values[at].tolist()))
+                at += 1
             rows = self.book.step(t, step, given)
             n_steps += 1
             for k in want:
@@ -226,12 +224,27 @@ class Replay:
 
 def _open(run_dir):
     run_dir = os.fspath(run_dir)
+    if not _begun(run_dir):
+        raise DataError(f"{run_dir}: the run was stopped before its first bar, so there is nothing to replay. Start it "
+                        "again in a new directory")
     manifest = read_manifest(run_dir)
     try:
         Lock(run_dir).release()  # nobody is writing it
     except OSError:
         pass  # a copy that can't be written has no writer
     return run_dir, manifest
+
+
+def _begun(run_dir) -> bool:
+    """False for a directory a run was killed in while it made its first files: they are missing in the order they are
+    made, or the manifest is cut short, and there are no bars."""
+    there = [os.path.exists(os.path.join(run_dir, n)) for n in FIRST_FILES]
+    if all(there):
+        return True
+    if any(there[there.index(False):]) or not there[0]:
+        return True  # something else is wrong with it
+    bars = os.path.join(run_dir, "bars")
+    return os.path.isdir(bars) and bool(os.listdir(bars))
 
 
 def replay(run_dir, strategy=None, *, engine: str | None = None) -> Replay:
@@ -312,6 +325,8 @@ def _committed(run_dir, stopped) -> dict:
     if days != sorted(set(days)):
         raise DataError("days.csv was edited: its days repeat or are out of order")
     out = {r[0]: dict(zip(DAY_COLUMNS, r)) for r in rows}
+    if any(row["parity"] != "ok" for row in out.values()):
+        raise DataError("days.csv was edited: `parity` is `ok` on every day a run finishes")
     seen = {"closes": 0, "events": 0}
     for day, row in out.items():
         for name in ("bars", "steps", "outputs"):
@@ -370,7 +385,8 @@ class Comparison:
 def compare(run_dir, data) -> Comparison:
     """The run's bars against ``data`` (a path, a frame or a ``CsvBars``), over the time the run covers."""
     run_dir, m = _open(run_dir)
-    source = data if isinstance(data, CsvBars) else CsvBars(data)
+    # a file or a frame is read as the run read its own
+    source = data if isinstance(data, CsvBars) else CsvBars(data, tz=m["bars"].get("tz"), time=m["bars"].get("time"))
     inputs, times = m["bars"]["inputs"], set(m["bars"]["time_inputs"])
     universe = set(m["run"]["universe"])
     ran = {}

@@ -57,6 +57,7 @@ from weir.run import runner as runner_module  # noqa: E402
 
 ENGINES = ["python", "rust"] if weir.engine() == "rust" else ["python"]
 MIN = 60_000_000
+BAR = dict(open=1.0, high=1.0, low=1.0, close=1.0)
 T0 = 1_704_067_200_000_000  # 2024-01-01
 FEATURES = ("margin", "capacity", "account_rules", "entry_orders", "trade_management", "cost_series", "percent_costs",
             "splits")
@@ -420,7 +421,7 @@ class OrdersAndFills(Runs):
             values, expected_fills, unfilled, on_close = {"position": 1.0}, [], [], []
             intents = [{"type": "market", "side": -1, "reason": "account"},
                        {"type": "stop", "side": -1, "reason": "account", "price": 1.0, "qty": 1.0}]
-        orders, _ = o.step(T0, S)
+        orders, _ = o.step(T0, S, BAR)
         self.assertNotEqual(orders[0]["id"], orders[1]["id"])
 
     def test_an_exit_after_an_entry_filled_on_its_bar(self):
@@ -430,9 +431,9 @@ class OrdersAndFills(Runs):
                                       expected_fills=list(fills)))
         out = {"type": "market", "side": -1, "reason": "exit"}
         o = orders_module.StrategyOrders(1, "A")
-        a = o.step(T0, bar(1.0, [out]))[0][0]["id"]
+        a = o.step(T0, bar(1.0, [out]), BAR)[0][0]["id"]
         b = o.step(T0 + MIN, bar(1.0, [out], [{"kind": "exit", "price": 1.0}, {"kind": "entry", "price": 1.0,
-                                                                              "qty": 1.0}]))
+                                                                              "qty": 1.0}]), BAR)
         self.assertEqual(b[1][0]["id"], a)
         self.assertNotEqual(b[0][0]["id"].split(".")[0], a.split(".")[0])
 

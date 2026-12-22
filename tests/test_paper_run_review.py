@@ -22,10 +22,12 @@ sys.path.insert(0, os.path.join(HERE, "..", "python"))
 sys.path.insert(0, HERE)
 
 import weir  # noqa: E402
+from weir import engine_py  # noqa: E402
 from test_paper_run import (MIN, PYTHON, STRATEGY, T0, CommandLine, Runs, bars, cells, cross, day_files,  # noqa: E402
-                            quiet, random_cases, utc)
+                            quiet, random_cases, us, utc)
 from weir import (Capacity, Category, Orders, Price, Ratio, Volume, Weights, portfolio, strategy, units,  # noqa: E402
                   where)
+from weir.account_rules import AccountRules  # noqa: E402
 from weir.run import CsvBars, DataError, ParityError, Refused, Runner, compare, order_id, replay  # noqa: E402
 from weir.run import journal as journal_module  # noqa: E402
 
@@ -131,11 +133,13 @@ def ticks():
 # --- item 3: order ids ------------------------------------------------------------------------
 class OneOrderPerBase(Runs):
     def check(self, s, df, name=""):
-        """From the files alone. An entry's order is over once anything of it filled, was cut or was refused, or a
-        market order's next open came: an entry listed after that is another order, with another base."""
+        """From the files alone. An entry's order is over once anything of it filled or was cut, or a market order's
+        next open with a price came: an entry listed after that is another order, with another base."""
         run = self.run_it(s, df)
         replay(run.run_dir, s)
         out = {(int(r["t"]), r["instrument"]): r for r in day_files(run.run_dir, "outputs")}
+        no_price = {(int(r["t"]), r["instrument"]) for r in day_files(run.run_dir, "bars", "# weir-bars 1")
+                    if "nan" in (r["open"], r["high"], r["low"], r["close"])}
         rows, over, open_ = day_files(run.run_dir, "steps"), {}, {}
         sent = [r["id"] for r in rows if r["kind"] == "order"]
         self.assertEqual(len(sent), len(set(sent)), name)
@@ -147,10 +151,9 @@ class OneOrderPerBase(Runs):
             mine = by.get((t, inst), [])
             done = any(r["kind"] == "fill" and r["reason"] in ("entry", "reverse") for r in mine)
             done |= not math.isnan(float(o["entry_req"])) and float(o["entry_req"]) != 0.0
-            refusals = ("borrow_refused", "stop_limit_refused", "cost_refused", "rule_refused", "margin_capped")
-            done |= any(float(o.get(c, 0.0)) > 0.0 for c in refusals)
+            done |= float(o.get("margin_capped", 0.0)) > 0.0
             was = open_.pop(inst, None)
-            if was is not None and (done or was[1] == "market"):
+            if was is not None and (done or (was[1] == "market" and (t, inst) not in no_price)):
                 over.setdefault(inst, set()).add(was[0])
             for r in mine:
                 if r["kind"] == "order" and r["reason"] == "entry":
@@ -206,21 +209,11 @@ class OneOrderPerBase(Runs):
     def test_the_rules_are_needed(self):
         """Planted: an entry kept through a cut or a refusal, and a market entry anchored to the one before it."""
         from weir.run.orders import StrategyOrders
-        with mock.patch.object(StrategyOrders, "_entry_over", staticmethod(lambda step: False)):
+        with mock.patch.object(StrategyOrders, "_entry_over", lambda *a: False):
             with self.assertRaisesRegex(AssertionError, "finished order"):
                 self.test_random_programs_with_cuts_and_refusals()
-        real = StrategyOrders._orders
-
-        def resting(orders, now, step):
-            out = real(orders, now, step)
-            if orders.entry is not None and orders.last is not None and orders.entry[1][0] == "market":
-                orders.entry = (orders.last, orders.entry[1])
-                for o in out:
-                    if o["reason"] == "entry":
-                        o["id"] = orders._id(orders.last, "entry", orders.i)
-            return out
-        with mock.patch.object(StrategyOrders, "_orders", resting), self.assertRaises(AssertionError):
-            self.test_a_reversal_cut_by_capacity_and_asked_for_again()
+            with self.assertRaises(AssertionError):
+                self.test_a_reversal_cut_by_capacity_and_asked_for_again()
 
     def test_the_repos_own_programs(self):
         from test_paper_run import feature_cases
@@ -563,6 +556,326 @@ class Messages(CommandLine):
 def tempfile_root():
     import tempfile
     return tempfile.gettempdir()
+
+
+
+# --- the second look -------------------------------------------------------------------------------------
+class EntriesAsTheEngineHasThem(Runs):
+    """A resting entry keeps its id for as long as the engine keeps it, and never longer. The engine's own broker says
+    which: an entry is over when the broker tries to fill it, whether or not anything filled."""
+
+    @staticmethod
+    def spy():
+        """The Python broker, logging after every bar the number of the entry it holds (None: none)."""
+        real_step, real_open = engine_py.Broker.step, engine_py.Broker._open
+        logs = {}
+
+        def opened(b, *a, **k):
+            b.__dict__["_tried"] = True
+            return real_open(b, *a, **k)
+
+        def step(b, args):
+            log = logs.setdefault(id(b), [])
+            side, rests, trigger = b.pend, b._rests(), b.pend_trigger
+            b.__dict__["_tried"] = False
+            out = real_step(b, args)
+            skipped = any(math.isnan(args[i]) for i in range(4))
+            n = log[-1][1] if log else 0
+            if b.pend != 0.0:
+                fresh = math.isnan(trigger) and not math.isnan(b.pend_trigger) and not math.isnan(b.pend_limit)
+                if (side == 0.0 or b._tried or side != b.pend or (not rests and not skipped)
+                        or (rests and fresh)):  # a triggered stop-limit asked for again waits for its stop again
+                    n += 1
+                log.append((n, n))
+            else:
+                log.append((None, n))
+            keep.append(b)
+            return out
+        keep = []  # so no id is used twice
+        return logs, mock.patch.multiple(engine_py.Broker, step=step, _open=opened)
+
+    def check(self, s, df, name=""):
+        logs, patch = self.spy()
+        with patch:
+            run = self.run_it(s, df, engine="python")
+        log = next(iter(logs.values()))  # the live stream's broker: the first to step
+        entry = {int(r["t"]): r["id"].split(".")[0] for r in day_files(run.run_dir, "steps")
+                 if r["kind"] == "order" and r["reason"] == "entry"}
+        times = [int(r["t"]) for r in day_files(run.run_dir, "outputs")]
+        self.assertEqual(len(times), len(log), name)
+        base_of, order_of, before, kept = {}, {}, None, 0
+        for t, (n, _) in zip(times, log):
+            base = entry.get(t)
+            if base is not None:
+                self.assertIsNotNone(n, name)
+                self.assertEqual(order_of.setdefault(base, n), n, f"{name}: two orders with one base at {t}")
+                if before is not None and before[0] == n:  # listed on the bar before too, and still the same order
+                    self.assertEqual(base, before[1], f"{name}: an order that still works changed its id at {t}")
+                    kept += 1
+            before = None if base is None else (n, base)
+            base_of[base] = n
+        return kept, len(order_of)
+
+    def frame(self, seed, n=120):
+        rng = np.random.default_rng(seed)
+        c = 100.0 + np.cumsum(rng.integers(-8, 9, n)) / 8.0
+        o = np.r_[c[:1], c[:-1]]
+        some = lambda p: (rng.random(n) < p).astype(float)  # noqa: E731
+        df = pd.DataFrame({"open": o, "high": np.maximum(o, c) + 0.25, "low": np.minimum(o, c) - 0.25, "close": c,
+                           "volume": rng.choice([0.0, 20.0, 60.0, 1000.0], n), "go": rng.choice([-1.0, 0, 0, 1.0], n),
+                           "at": np.round(c) + rng.integers(-3, 4, n) / 2.0, "cap": rng.integers(-1, 3, n) / 2.0,
+                           "rate": rng.choice([math.nan, 1.0, 1.0], n), "off": some(0.08), "out": some(0.2),
+                           "sl": rng.choice([math.nan, 0.98, 0.98], n), "slip": rng.choice([math.nan] * 5 + [0.1], n)},
+                          index=pd.date_range("2024-01-01 14:30", periods=n, freq="1min", tz="UTC"))
+        df["sl"] *= np.where(df["go"] < 0, 2.0 * c - 0.98 * c, c) / np.where(df["go"] < 0, 1.0, 1.0)
+        gone = rng.random(n) < 0.08
+        df.loc[gone, ["open", "high", "low", "close"][seed % 4]] = math.nan
+        return df
+
+    def program(self, seed):
+        """Every way an entry can be placed, moved, held back, cut, refused, cancelled or let go."""
+        kind = ("market", "limit", "stop", "stop_limit")[seed % 4]
+        reverse = kind == "market" and seed % 8 == 0
+        opts = {}
+        what = seed // 4 % 6
+        if what == 1:
+            opts["capacity"] = Capacity(0.1)
+        if what == 2:
+            opts["margin"] = weir.Margin(0.5, 0.25, 0.0)
+        if what == 3:
+            opts["account_rules"] = AccountRules("24/7", max_trades_per_day=5, max_contracts=7)
+        size = (units(10), weir.risk(50.0), weir.percent_of_equity(400))[seed // 24 % 3 if what != 3 else 0]
+        costly = what == 4
+        expire = 9 if seed % 3 == 0 and kind != "market" else None
+
+        @strategy(size=size, name=f"any{seed}", bar="1min", borrow_pct=5.0 if what != 3 else None, **opts)
+        def rules(open: Price, high: Price, low: Price, close: Price, volume: Volume, go: Ratio, at: Price, cap: Price,
+                  rate: Ratio, off: weir.Bool, out: weir.Bool, sl: Price, slip: Price) -> Orders:
+            typ = {"market": "market", "limit": weir.limit(at), "stop": weir.stop(at),
+                   "stop_limit": weir.stop_limit(at, at + cap)}[kind]
+            more = {} if kind == "market" else {"cancel": off, "expire": expire}
+            if what != 3:
+                more["borrow"] = rate
+            if costly:
+                more["costs"] = weir.Costs(slippage=slip, max_age=6)
+            return Orders(entry=go, entry_type=typ, exit=out, stop=sl,
+                          when_in_position="reverse" if reverse else "ignore", **more)
+        return rules
+
+    def test_random_programs_both_ways(self):
+        kept = orders = 0
+        for seed in range(144):
+            k, n = self.check(self.program(seed), self.frame(seed), f"seed {seed}")
+            kept, orders = kept + k, orders + n
+        self.assertGreater(kept, 1500)
+        self.assertGreater(orders, 2000)
+
+    def test_planted(self):
+        """The random programs reach every branch of the rule: each of these is caught."""
+        from weir.run.orders import StrategyOrders
+        real = StrategyOrders._entry_over
+
+        def changed(**outputs):
+            """The rule, blind to some outputs."""
+            def over(orders, step, bar, split):
+                class Blind:
+                    values = {**step.values, **outputs}
+                    expected_fills, unfilled = step.expected_fills, step.unfilled
+                return real(orders, Blind, bar, split)
+            return over
+
+        def by_flag(orders, step, bar, split):  # the rule before this: any refusal ends the order
+            return real(orders, step, bar, split) or step.values["borrow_refused"] != 0.0
+
+        def no_level(orders, step, bar, split):  # a try whose size came to nothing isn't seen
+            far = {"open": bar["open"], "high": bar["open"], "low": bar["open"], "close": bar["close"]}
+            shown = any(f["kind"] == "entry" for f in step.expected_fills) or orders.entry[1]["type"] == "market" or \
+                not math.isnan(step.values["entry_req"]) or step.values["margin_capped"] != 0.0
+            return real(orders, step, bar, split) if shown else math.isnan(sum(far.values()))
+
+        def no_gap(orders, step, bar, split):  # a bar without prices taken for one with
+            return real(orders, step, {k: 100.0 if math.isnan(v) else v for k, v in bar.items()}, split)
+        plants = {"by flag": by_flag, "no level": no_level, "no gap": no_gap, "stale costs": changed(cost_stale=0.0)}
+        for name, plant in plants.items():
+            with self.subTest(name), mock.patch.object(StrategyOrders, "_entry_over", plant):
+                with self.assertRaises(AssertionError):
+                    for seed in range(144):
+                        self.check(self.program(seed), self.frame(seed))
+        blind = changed(rule_refused=0.0)
+        with mock.patch.object(StrategyOrders, "_entry_over", blind), self.assertRaises(AssertionError):
+            self.test_an_entry_the_account_rules_hold_back()
+
+    def test_an_entry_the_account_rules_hold_back(self):
+        """Its level is reached on a bar that ends after the flat-by time, after a gap the rules couldn't expect. That
+        bar is the day's last, so the entry is listed again for the next day: it was never let go of."""
+        @strategy(size=units(1), bar="1min", account_rules=AccountRules("24/7", flat_by="23:00"))
+        def held(open: Price, high: Price, low: Price, close: Price, go: Ratio) -> Orders:
+            return Orders(entry=go, entry_type=weir.limit(close * 0.995))
+        times = pd.DatetimeIndex(["2024-01-01 21:59", "2024-01-01 22:00", "2024-01-01 23:59", "2024-01-02 00:00",
+                                  "2024-01-02 00:01"], tz="UTC")
+        df = pd.DataFrame({"open": 100.0, "high": 101.0, "low": [99.8, 99.8, 99.0, 99.8, 99.0], "close": 100.0,
+                           "go": [1.0, 0, 0, 0, 0]}, index=times)
+        self.check(held, df)
+        run = self.run_it(held, df)
+        steps = [r for r in day_files(run.run_dir, "steps") if r["reason"] == "entry"]
+        self.assertEqual([(r["kind"], r["id"]) for r in steps],
+                         [("order", order_id(run.fingerprint, us(times[:1])[0], "held", "entry", k)) for k in range(4)]
+                         + [("fill", order_id(run.fingerprint, us(times[:1])[0], "held", "entry", 3))])
+
+    def one(self, kind, rows, **kw):
+        """Hand-written bars: the ids' bases of the entry listed on each (None: none)."""
+        @strategy(size=units(1), bar="1min", borrow_pct=5.0)
+        def hand(open: Price, high: Price, low: Price, close: Price, go: Ratio, at: Price, cap: Price,
+                 rate: Ratio) -> Orders:
+            typ = {"limit": weir.limit(at), "stop_limit": weir.stop_limit(at, at + cap), "market": "market"}[kind]
+            return Orders(entry=go, entry_type=typ, borrow=rate)
+        n = len(rows["go"])
+        df = pd.DataFrame({"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "at": 90.0, "cap": 0.5,
+                           "rate": 1.0, **rows}, index=pd.date_range("2024-01-01", periods=n, freq="1min", tz="UTC"))
+        self.check(hand, df)
+        run = self.run_it(hand, df)
+        ids = {int(r["t"]): r["id"] for r in day_files(run.run_dir, "steps") if r["kind"] == "order"
+               and r["reason"] == "entry"}
+        return [ids.get(T0 + i * MIN) for i in range(n)], lambda i, k: order_id(run.fingerprint, T0 + i * MIN, "hand",
+                                                                                "entry", k)
+
+    def test_a_refused_request_leaves_the_resting_order_alone(self):
+        nan = math.nan
+        got, oid = self.one("limit", {"go": [1.0, 0, -1, 0, 0], "rate": [1, 1, nan, 1, 1.0]})
+        self.assertEqual(got, [oid(0, k) for k in range(5)])
+        got, oid = self.one("stop_limit", {"go": [1.0, 0, 1, 0, 0], "at": 110.0, "cap": [1, 1, -1, 1, 1.0]})
+        self.assertEqual(got, [oid(0, k) for k in range(5)])
+
+    def test_a_stop_limit_past_its_stop_is_the_same_order(self):
+        """An open beyond the limit triggers it into a limit order at that limit."""
+        got, oid = self.one("stop_limit", {"go": [1.0, 0, 0, 0], "at": 101.0, "cap": 0.5,
+                                           "open": [100, 105, 105, 105.0], "high": [100, 106, 106, 106.0],
+                                           "low": [100, 104, 104, 104.0],
+                                           "close": [100, 105, 105, 105.0]})
+        self.assertEqual(got, [oid(0, k) for k in range(4)])
+
+    def test_a_market_entry_waiting_for_a_price(self):
+        nan = math.nan
+        got, oid = self.one("market", {"go": [1.0, 0, 0, 0], "open": [100, nan, nan, 100.0]})
+        self.assertEqual(got, [oid(0, 0), oid(0, 1), oid(0, 2), None])
+
+
+class DaysInTheirZones(Runs):
+    def run_days(self, starts, arrived, **kw):
+        df = pd.DataFrame({"open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "t": starts, "arrived": arrived})
+        return self.run_it(cross, CsvBars(df, **kw), bar="1D")
+
+    def test_midnights_that_do_not_exist_or_come_twice(self):
+        from datetime import date, timedelta
+        from weir import calendars
+        for zone, start in (("America/Santiago", date(2024, 9, 5)), ("America/Santiago", date(2024, 4, 4)),
+                            ("Africa/Cairo", date(2024, 4, 23)), ("Africa/Cairo", date(2024, 10, 29)),
+                            ("Asia/Beirut", date(2024, 3, 28)), ("America/Havana", date(2024, 3, 8)),
+                            ("America/Havana", date(2024, 11, 1)), ("America/Sao_Paulo", date(2018, 11, 2))):
+            days = [start + timedelta(days=i) for i in range(6)]
+            t = [calendars.instant(d, timedelta(0), calendars.zone(zone)) for d in days]
+            self.assertEqual(len(set(np.diff(t).tolist())), 2, zone)  # one of them isn't 24 hours
+            for starts in (t[:-1], [str(d) for d in days[:-1]]):
+                with self.subTest(zone=zone, start=start, starts=starts[0]):
+                    arrived = pd.to_datetime(t[1:], unit="us", utc=True)
+                    self.assertEqual(len(self.run_days(starts, arrived, tz=zone).equity), 5)
+                    early = arrived - pd.Timedelta(minutes=30)
+                    with self.assertRaisesRegex(DataError, "before its end"):
+                        self.run_days(starts, early, tz=zone)
+
+    def test_a_display_zone_is_not_the_days_zone(self):
+        """UTC days shown in another zone's time."""
+        for zone in ("America/New_York", "Europe/London"):
+            for start in ("2024-03-07", "2024-03-28", "2024-10-24", "2024-10-31", "2024-06-01"):
+                t = pd.date_range(start, periods=6, freq="1D", tz="UTC")
+                for late in (0, -60):
+                    arrived = t[1:] + pd.Timedelta(minutes=late)
+                    with self.subTest(zone=zone, start=start, late=late):
+                        # London's own midnights are the same instants until its clocks change
+                        same = zone == "Europe/London" and start in ("2024-03-07", "2024-10-31")
+                        if same and late == 0:
+                            self.assertEqual(len(self.run_days(t[:-1].tz_convert(zone), arrived).equity), 5)
+                        else:
+                            with self.assertRaisesRegex(DataError, "before its end" if same else "tz="):
+                                self.run_days(t[:-1].tz_convert(zone), arrived.tz_convert(zone))
+                        if late == 0:
+                            self.assertEqual(len(self.run_days(t[:-1].tz_convert(zone), arrived, tz="UTC").equity), 5)
+
+    def test_a_short_last_day_is_not_guessed(self):
+        """London and UTC midnights are the same instants until the clocks change: only a later bar tells."""
+        for n in (2, 3):
+            t = pd.date_range("2024-03-30", periods=n + 1, freq="1D", tz="Europe/London")
+            if n == 2:  # ends with the short day itself
+                with self.assertRaisesRegex(DataError, "tz="):
+                    self.run_days(t[:-1], t[1:])
+            else:
+                self.assertEqual(len(self.run_days(t[:-1], t[1:]).equity), 3)
+            self.assertEqual(len(self.run_days(t[:-1], t[1:], tz="Europe/London").equity), n)
+
+    def test_a_zone_the_days_do_not_fit(self):
+        t = pd.date_range("2024-03-07", periods=6, freq="1D", tz="UTC")
+        with self.assertRaisesRegex(DataError, "same time of day"):
+            self.run_days(t[:-1], t[1:], tz="America/New_York")
+        five = pd.date_range("2024-03-07 17:00", periods=6, freq="1D", tz="America/New_York")  # days that end at 17:00
+        self.assertEqual(len(self.run_days(five[:-1], five[1:], tz="America/New_York").equity), 5)
+
+    def test_times_near_1970(self):
+        for text in ("1967-06-01", "1970-03-01", "1972-12-31"):
+            x = int(pd.Timestamp(text).value // 1000)
+            self.assertEqual(CsvBars(pd.DataFrame({"t": [x], "x": 1.0})).t.tolist(), [x])
+        for year in (1962, 1975, 1990, 2024, 2090):
+            s = int(pd.Timestamp(f"{year}-06-01").timestamp())
+            for x in (s, s * 1000):
+                with self.assertRaisesRegex(DataError, "dates and times"):
+                    CsvBars(pd.DataFrame({"t": [x], "x": 1.0}))
+
+
+class SmallThings(CommandLine):
+    test_run_and_replay = test_as_a_process = test_exit_codes = test_a_difference_exits_with_2 = None
+
+    def test_the_stored_time_column(self):
+        df = bars(20).rename_axis('when').reset_index()
+        run = self.run_it(cross, CsvBars(df, time='when'))
+        self.assertEqual(compare(run.run_dir, df).bars, 20)
+
+    def test_against_reads_the_file_as_the_run_did(self):
+        path = os.path.join(self.tmp, "naive.csv")
+        bars(60).tz_localize(None).to_csv(path, index_label="t")
+        d = self.dir()
+        self.assertEqual(self.weir("run", self.file, "--bars", path, "--run", d, "--tz", "Asia/Tokyo")[0], 0)
+        code, out, _ = self.weir("replay", d, "--against", path)
+        self.assertEqual(code, 0)
+        self.assertIn("60 bars compared: 0 values differ, 0 bars the run never used, 0 bars the data doesn't have", out)
+
+    def test_a_changed_verdict(self):
+        run = self.run_it(cross, bars(5))
+        edit(os.path.join(run.run_dir, "days.csv"), lambda t: t.replace(",ok,", ",no,"))
+        with self.assertRaisesRegex(DataError, "parity"):
+            replay(run.run_dir, cross)
+
+    def test_killed_before_the_first_bar(self):
+        run = self.run_it(cross, bars(5))
+        names = [".gitignore", "run.toml", "bars", "steps", "outputs", "trades.csv", "fills.csv", "closes.csv",
+                 "events.csv", "days.csv"]  # in the order they are made
+        import shutil
+        for k in range(1, len(names)):
+            d = self.dir()
+            os.makedirs(d)
+            for n in names[:k]:
+                src = os.path.join(run.run_dir, n)
+                if os.path.isdir(src):
+                    os.makedirs(os.path.join(d, n))
+                else:
+                    shutil.copy(src, d)
+            with self.subTest(names[k]), self.assertRaisesRegex((DataError, Refused), "stopped before its first bar"):
+                replay(d, cross)
+        d = self.dir()
+        os.makedirs(d)
+        shutil.copy(os.path.join(run.run_dir, ".gitignore"), d)
+        with open(os.path.join(run.run_dir, "run.toml"), "rb") as f, open(os.path.join(d, "run.toml"), "wb") as g:
+            g.write(f.read()[:90])
+        with self.assertRaisesRegex(DataError, "stopped before its first bar"):
+            replay(d, cross)
 
 
 if __name__ == "__main__":

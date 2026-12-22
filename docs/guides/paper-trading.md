@@ -90,7 +90,7 @@ A run needs a directory of its own. The files are plain text, and nothing in the
 
 A day is the UTC date of its bars' starts. When it ends, the runner reads its files back and compares them with the backtest of all the bars so far: every output, order, fill, trade and account value. Only then does the day get its row in `days.csv`. If anything differs, the run records that, stops with exit code 2 and writes no more, and `weir replay` fails on it from then on. That would be a bug in Weir: please report it.
 
-`weir replay` makes the same comparison later. `--engine python` replays a run of the Rust engine on the Python one, which checks the two against each other. `--against newer.csv` also lists the bars that a file downloaded again has differently.
+`weir replay` makes the same comparison later. `--engine python` replays a run of the Rust engine on the Python one, which checks the two against each other. `--against newer.csv` also lists the bars that a file downloaded again has differently; it is read with the run's `--tz`.
 
 **Commission in `fills.csv`.** A portfolio gives each fill's commission. A strategy's broker charges its costs inside each trade's P&L and doesn't split them by fill, so the column is empty. The costs were charged all the same: `pnl` in `trades.csv` and the account are after costs, and `strategy.backtest(...).costs()` lists them by trade.
 
@@ -111,7 +111,7 @@ Without more information, a bar arrives when it ends: its start plus `--bar`. If
 - A missing bar stays missing, as in a backtest of the same data.
 - A bar said to have arrived before its own end hadn't closed, so using it would be lookahead. Up to 2 seconds early, it waits for its end; earlier than that, the run stops.
 
-**Times and days.** Times are dates with a time, or whole microseconds since 1970; numbers that look like seconds, milliseconds or `20240101` are refused. `--tz America/New_York` says which zone the times without one are in. For daily bars it also says when a day ends, which matters when the clocks change and a day has 23 or 25 hours. If daily bars have an `arrived` column and the file can't say which zone its days are in, the run asks for `--tz` instead of guessing.
+**Times and days.** Times are dates with a time, or whole microseconds since 1970; numbers that look like seconds, milliseconds or `20240101` are refused, and so are microseconds within 49 days of 1970, which look the same: write those as dates. `--tz America/New_York` says which zone the times without one are in. For daily bars it also says when a day ends, which matters when the clocks change and a day has 23 or 25 hours. If daily bars have an `arrived` column and the file can't say which zone its days are in, the run asks for `--tz` instead of guessing.
 
 ## Several instruments
 

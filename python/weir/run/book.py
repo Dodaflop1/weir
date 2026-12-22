@@ -107,9 +107,9 @@ class Book:
         self._orders = PortfolioOrders(fingerprint) if self.portfolio else {}
         self._trades = PortfolioTrades() if self.portfolio else {}
 
-    def step(self, t: int, step, splits=None) -> Rows:
-        """``step`` is a ``PortfolioStep``, or a strategy's ``({instrument: Step}, equity, cash)``; ``splits`` each
-        instrument's ``_split`` on a strategy whose broker applies them."""
+    def step(self, t: int, step, bars: dict) -> Rows:
+        """``step`` is a ``PortfolioStep``, or a strategy's ``({instrument: Step}, equity, cash)``; ``bars`` each
+        instrument's inputs, by name."""
         orders, fills, trades = [], [], []
         if self.portfolio:
             equity, cash = step.account["equity"], step.account["cash"]
@@ -126,8 +126,8 @@ class Book:
                 if inst not in self._orders:
                     self._orders[inst] = StrategyOrders(self.fp, inst)
                     self._trades[inst] = StrategyTrades(inst, self.program)
-                q = engine_py.split_ratio(splits[inst]) if splits else 1.0
-                new, done = self._orders[inst].step(t, s, q)
+                q = engine_py.split_ratio(bars[inst]["_split"]) if self.program.splits else 1.0
+                new, done = self._orders[inst].step(t, s, bars[inst], q)
                 orders += [{"instrument": inst, **o} for o in new]
                 fills += [{"instrument": inst, **f} for f in done]
                 trades += self._trades[inst].step(t, s.values, q)

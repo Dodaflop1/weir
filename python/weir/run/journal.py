@@ -36,6 +36,8 @@ DAY_COLUMNS = ("day", "steps", "bars", "fills", "trades", "late", "refused", "eq
                "sha256_bars", "sha256_steps", "sha256_outputs", "closes_bytes", "sha256_closes", "events_bytes",
                "sha256_events")  # the last four: closes.csv and events.csv as far as they went when the day ended
 PER_DAY = ("bars", "steps", "outputs")
+# what a run makes before its first bar, in this order
+FIRST_FILES = (".gitignore", MANIFEST, *PER_DAY, "trades.csv", "fills.csv", "closes.csv", "events.csv", "days.csv")
 OURS = {".lock", ".gitignore"}  # all a directory without a manifest may hold
 
 

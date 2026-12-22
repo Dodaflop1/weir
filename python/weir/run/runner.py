@@ -151,6 +151,7 @@ class Runner:
                         "clock_tolerance_us": self.tolerance, "universe": self.universe},
                 "bars": {"source": self.source.name, "inputs": self.inputs,
                          "time_inputs": [n for n in self.inputs if n in times],
+                         "tz": self.source.tz, "time": self.source.time_given,
                          "instrument": self.name if self.single else None},
                 "broker": {"name": self.broker.name},
             }, self.inputs, Book(self.strategy, self.fingerprint).columns)
@@ -337,8 +338,7 @@ class Runner:
             _, reason, at, missing = self.assembler.closes[-1]
             self._journal.closes.write([[str(t), "close", reason, str(int(at)), "", json.dumps(missing)
                                          if missing else ""]])
-        splits = {i: rows[i]["_split"] for i in rows} if getattr(self.strategy, "splits", False) else None
-        out = self._book.step(t, self._as_booked(step), splits)
+        out = self._book.step(t, self._as_booked(step), rows)
         self._journal.output.write(out.outputs)
         self._journal.steps.write(out.steps)
         self._journal.trades.write(out.trades)

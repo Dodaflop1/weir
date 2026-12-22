@@ -54,10 +54,10 @@ class CsvBars:
     came: then late bars are late in the replay too. Without ``arrived`` the rows may be in any order, and two rows of
     one instrument at one time are refused.
 
-    ``tz`` is the time zone of times that name none, and the one whose days daily bars are. A daily bar ends a calendar
-    day after it starts, which is 23 or 25 hours when the clocks change; a frame's own zone says so too. Daily bars with
-    an ``arrived`` column whose zone can't be told (offsets such as ``-05:00``, or UTC times that aren't midnight) are
-    refused without ``tz``: when such a bar ended would be a guess."""
+    ``tz`` is the time zone of times that name none, and the one whose days daily bars are. A daily bar ends when the
+    next local day starts, 23 or 25 hours later when the clocks change (or at the same time of day, for bars that don't
+    start at midnight). A frame's own zone is used when every bar starts a day in it. Daily bars with an ``arrived``
+    column whose zone can't be told for certain are refused without ``tz``: when such a bar ended would be a guess."""
 
     name = "csv"
 
@@ -66,7 +66,7 @@ class CsvBars:
         problem = None if tz is None else clock.check_timezone(tz)
         if problem:
             raise ValueError(problem)
-        self.tz = tz
+        self.tz, self.time_given = tz, time
         self.path = None
         if isinstance(data, (str, os.PathLike)):
             self.path = os.fspath(data)
@@ -153,6 +153,8 @@ class CsvBars:
                 local = self.tz is not None and naive.all()
                 v = pd.to_datetime(v, utc=not local, format="ISO8601")
             if self.tz is not None and v.dtype.kind == "M" and not isinstance(v.dtype, pd.DatetimeTZDtype):
+                if (v == v.dt.normalize()).all():  # dates: each is the first instant of its day in the zone
+                    return self._day_starts(v.dt.date)
                 from zoneinfo import ZoneInfo
                 v = v.dt.tz_localize(ZoneInfo(self.tz))
             return clock.to_us(v, what).astype(np.int64)
@@ -161,43 +163,68 @@ class CsvBars:
         except Exception as e:  # noqa: BLE001 - pandas' ambiguous and missing local times have classes of their own
             raise DataError(f"the bars' times can't be read: {str(e) or type(e).__name__}") from None
 
+    def _day_starts(self, dates) -> np.ndarray:
+        """The first instant of each date in ``tz``: midnight, the first one when the clocks repeat it, and the end of
+        the gap when they skip it."""
+        from .. import calendars
+        zone = calendars.zone(self.tz)
+        start = {d: calendars.instant(d, _dt.timedelta(0), zone) for d in set(dates)}
+        return np.array([start[d] for d in dates], dtype=np.int64)
+
     @staticmethod
     def _check_unit(v, what) -> None:
         """Whole numbers are µs: refuse the units they are usually mistaken for, all of which would be 1970."""
         x = np.abs(np.asarray(v, dtype=np.float64))
         top = np.nanmax(x) if len(x) and not np.isnan(x).all() else math.inf
-        for low, high, unit in ((1.9e7, 2.2e7, "a date such as 20240101"), (1e8, 1e11, "seconds since 1970"),
-                                (1e11, 1e14, "milliseconds since 1970"), (1e17, math.inf, "nanoseconds since 1970")):
-            if low <= top < high:
-                raise DataError(f"the times of `{what}` look like {unit}; whole numbers are microseconds since 1970. "
-                                "Write them as dates and times, or convert them")
-        if top < 1e14:
-            raise DataError(f"the times of `{what}` are whole numbers, which are microseconds since 1970, and all of "
-                            "them are before 1973: write them as dates and times")
+        # 4.2e12: milliseconds up to 2103. As microseconds that is within 49 days of 1970, the only times given up
+        unit = next((u for low, high, u in ((1.9e7, 2.2e7, "a date such as 20240101"),
+                                            (0.0, 1e10, "seconds since 1970"),
+                                            (1e10, 4.2e12, "milliseconds since 1970"),
+                                            (1e17, math.inf, "nanoseconds since 1970")) if low <= top < high), None)
+        if unit is not None:
+            raise DataError(f"the times of `{what}` look like {unit}; whole numbers are microseconds since 1970. Write "
+                            "them as dates and times (2024-01-31 09:30), which also works for times near 1970")
 
     def _ends(self, bar_us: int) -> np.ndarray:
         """When each bar ends. ``self.unsure`` is set for daily bars of a zone that can't be told."""
         self.unsure = False
-        if bar_us < DAY_US or bar_us % DAY_US:
+        if bar_us < DAY_US or bar_us % DAY_US or not len(self.t):
             return self.t + bar_us
-        if self.tz is None and (self.zone is None or (self.zone == "UTC" and (self.t % DAY_US).any())):
-            if self.arrived is not None:
-                raise DataError("the bars are daily and say when they arrived, but not in which time zone their days "
-                                "are, so when each one ended can't be told (a day has 23 or 25 hours when the clocks "
-                                "change): pass `tz=` (`--tz`), such as America/New_York, or UTC")
-            self.unsure = True
-            return self.t + bar_us
-        if self.zone == "UTC":
-            return self.t + bar_us
+        ends = self._calendar_ends(bar_us // DAY_US)
+        if ends is not None:
+            return ends
+        if self.arrived is not None:
+            raise DataError("the bars are daily and say when they arrived, but not for certain in which time zone "
+                            "their days are, so when each one ended can't be told (a day has 23 or 25 hours when the "
+                            "clocks change): pass `tz=` (`--tz`), such as America/New_York, or UTC")
+        self.unsure = True
+        return self.t + bar_us
+
+    def _calendar_ends(self, days: int):
+        """Each bar's end, ``days`` calendar days after its start in the days' zone; None when the zone is a guess.
+        A zone the data merely shows its times in is believed only if every bar starts a day there, and a day shorter
+        than 24 hours only if a later bar starts a day too: until then UTC's days look the same."""
         from .. import calendars
-        zone, days = calendars.zone(self.zone), _dt.timedelta(days=bar_us // DAY_US)
+        if self.zone is None:
+            return None
+        zone, more = calendars.zone(self.zone), _dt.timedelta(days=days)
         starts, inverse = np.unique(self.t, return_inverse=True)
-        ends = np.empty(len(starts), dtype=np.int64)
-        for i, us in enumerate(starts.tolist()):
-            local = calendars.local(us, zone)
-            tod = _dt.timedelta(hours=local.hour, minutes=local.minute, seconds=local.second,
-                                microseconds=local.microsecond)
-            ends[i] = calendars.instant(local.date() + days, tod, zone)
+        local = [calendars.local(us, zone) for us in starts.tolist()]
+        midnight = all(calendars.instant(x.date(), _dt.timedelta(0), zone) == us
+                       for x, us in zip(local, starts.tolist()))
+        if not midnight and self.tz is None:
+            return None
+        tod = _dt.timedelta(0)
+        if not midnight:
+            if len({x.time() for x in local}) > 1:
+                raise DataError(f"the bars are daily, but in {self.tz} they don't start at the same time of day, so "
+                                "their days are in another time zone: name that one with `tz=` (`--tz`)")
+            x = local[0]
+            tod = _dt.timedelta(hours=x.hour, minutes=x.minute, seconds=x.second, microseconds=x.microsecond)
+        ends = np.array([calendars.instant(x.date() + more, tod, zone) for x in local], dtype=np.int64)
+        short = ends - starts < days * DAY_US
+        if self.tz is None and (short & (ends > starts[-1])).any():
+            return None
         return ends[inverse.reshape(-1)]
 
     def __len__(self) -> int:

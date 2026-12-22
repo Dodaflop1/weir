@@ -5,10 +5,11 @@
 ``base.N``, with N the bars from the anchor to the bar it is sent on. The anchor is a bar's own timestamp, the only
 time a backtest of the log has:
 
-* a market entry: the bar it is listed on, always. It is for the next open and no later one, so an entry listed again
-  is another order, whether the first filled, was cut (0021) or was refused (0022, 0037, 0039);
-* a resting entry: the bar it was first listed on, for as long as every bar lists it with the same side and type (a
-  moved level is the same order, amended), and nothing of it has filled, been cut or been refused;
+* an entry: the bar it was first listed on, for as long as every bar lists it and the broker still holds it. The broker
+  lets go of an entry when it tries to fill it, whether that fills all of it, part of it or nothing (0021, 0022): one
+  listed after that is another order. A market entry is tried at the next bar with prices, so it lasts longer only over
+  bars without any. A resting one lasts until its level is reached: a request that was refused, or that moves its level,
+  leaves it the same order, and so does a stop-limit whose stop was passed (it is a limit from then on);
 * a market exit, an account flatten, a portfolio's liquidation: the bar it was first listed on;
 * a rebalance: its step;
 * a stop, a target, an account level, a carried rest (0021): the entry's anchor, so a stop can go out with its entry;
@@ -17,14 +18,15 @@ time a backtest of the log has:
 
 Two orders of a run can't have one key. An instrument has at most one entry, one market exit and one of each bracket at
 a time, each reason that can share an anchor with another is a different word (an account rule's level is
-``account_level``, its flatten ``account``), and an entry's anchor is never used twice: a fill, a cut or a refusal ends
-the entry.
+``account_level``, its flatten ``account``), and an entry's anchor is never used twice, because the broker's
+attempt to fill an entry ends it.
 The hash can still collide, with a chance of about n^2 / 2^65 for n orders.
 """
 
 from __future__ import annotations
 
 import json
+import math
 
 from ..snapshot import fnv1a
 
@@ -48,7 +50,6 @@ def more(d: dict) -> str:
 
 INTENT_FIELDS = ("type", "side", "reason", "qty", "price", "limit")
 AT_CLOSE = ("close", "flat_time")
-REFUSALS = ("borrow_refused", "stop_limit_refused", "cost_refused", "rule_refused", "margin_capped", "zero_size")
 LEVEL = "account_level"  # the id's reason for the account level: a flatten decided on its anchor bar is `account` too
 
 
@@ -60,7 +61,7 @@ class StrategyOrders:
         self.i = -1                # this instrument's bars so far, less one
         self.last = None           # (t, i) of the bar before
         self.position = 0.0
-        self.entry = None          # (anchor, (type, side)) of the entry listed on the bar before
+        self.entry = None          # (anchor, the order) of the entry listed on the bar before
         self.exit = None           # (anchor, reason) of the market exit listed on the bar before
         self.trade = None          # the open trade's anchor: its entry's
         self.resting = False       # an exit was cut and its rest is carried (0021)
@@ -68,12 +69,14 @@ class StrategyOrders:
     def _id(self, anchor, reason, i) -> str:
         return order_id(self.fp, anchor[0], self.instrument, reason, i - anchor[1])
 
-    def step(self, t: int, step, split: float = 1.0) -> tuple:
-        """``(orders, fills)`` of one bar: dicts with ``id``, ``reason``, ``type``, ``side``, ``qty``, ``price``..."""
+    def step(self, t: int, step, bar: dict, split: float = 1.0) -> tuple:
+        """``(orders, fills)`` of one bar, ``bar`` its inputs: dicts with ``id``, ``reason``, ``type``, ``side``,
+        ``qty``, ``price``..."""
         self.i += 1
+        over = self.entry is not None and self._entry_over(step, bar, split)
         now = (t, self.i)
         fills = self._fills(now, step, split)
-        if self._entry_over(step):
+        if over:
             self.entry = None
         orders = self._orders(now, step)
         self.last, self.position = now, step.values["position"]
@@ -81,13 +84,31 @@ class StrategyOrders:
             self.trade, self.resting = None, False
         return orders, fills
 
-    @staticmethod
-    def _entry_over(step) -> bool:
-        """Whether this bar ended the entry listed before it: filled, even in part (a reversal's closing half too),
-        cut, or refused."""
-        v = step.values
-        return (any(f["kind"] in ("entry", "reverse") for f in step.expected_fills)
-                or any(u["kind"] == "entry" for u in step.unfilled) or any(v.get(c, 0.0) > 0.0 for c in REFUSALS))
+    def _entry_over(self, step, bar, split) -> bool:
+        """Whether the broker let go of the entry listed on the bar before, by trying to fill it on this one. Most tries
+        show in the outputs. One whose size came to nothing doesn't (a ``risk()`` size without a stop, a percentage of
+        no equity), so the level is compared with the bar as the broker does."""
+        o, h, l, c = (bar[k] for k in ("open", "high", "low", "close"))
+        if math.isnan(o + h + l + c):
+            return False  # a bar without prices is skipped whole
+        it, v = self.entry[1], step.values
+        if it["type"] == "market":
+            return True
+        if (any(f["kind"] == "entry" for f in step.expected_fills) or not math.isnan(v["entry_req"])
+                or v["margin_capped"] != 0.0):
+            return True
+        # flat when the entry is looked at: before the bar, or once an account rule closed the position at its open
+        flat = self.position == 0.0 or v.get("flat_gap", 0.0) != 0.0 or (
+            self.exit is not None and self.exit[1] == "account")
+        if not flat or v.get("cost_stale", 0.0) != 0.0 or v.get("rule_refused", 0.0) != 0.0:
+            return False  # held back (0037, 0039): it keeps resting. A request refused on top of a try lists nothing
+        up = 1.0 if it["side"] > 0 else -1.0  # a sell is a buy upside down
+        o, h, l = (o, h, l) if up > 0.0 else (-o, -l, -h)
+        stop = up * it["price"] / split if it["type"] != "limit" else None
+        cap = up * it.get("limit", it["price"]) / split if it["type"] != "stop" else math.inf
+        if stop is not None and o <= cap:
+            return h >= stop
+        return l <= cap  # a limit, or a stop-limit whose open passed both: a limit from there
 
     def _fills(self, now, step, split) -> list:
         out = []
@@ -100,8 +121,8 @@ class StrategyOrders:
             reason, typ = kind, "market"
             sent = self.i - 1  # whatever fills on this bar was sent on the one before, but for a market-on-close
             if kind == "entry":
-                anchor, what = self.entry if self.entry is not None else (before, ("market", 0))
-                typ, self.trade, self.resting = what[0], anchor, False
+                anchor, order = self.entry if self.entry is not None else (before, {"type": "market"})
+                typ, self.trade, self.resting = order["type"], anchor, False
                 self.exit = None  # an exit listed from here on is the new trade's
             elif kind == "reverse":  # the reversing entry's own order closes the old position first
                 anchor, reason = (self.entry[0] if self.entry is not None else before), "entry"
@@ -132,10 +153,11 @@ class StrategyOrders:
         for it in step.intents:
             reason, typ = it["reason"], it["type"]
             if reason == "entry":
-                what = (typ, it["side"])
-                same = typ != "market" and self.entry is not None and self.entry[1] == what
+                was = self.entry[1] if self.entry is not None else None
+                # a limit that is a stop-limit now was asked for anew: its stop must be passed again
+                same = was is not None and was["side"] == it["side"] and (was["type"], typ) != ("limit", "stop_limit")
                 anchor = self.entry[0] if same else now
-                entry = (anchor, what)
+                entry = (anchor, it)
             elif reason == "exit" and self.resting:
                 anchor, reason = self.trade or now, "rest"
             elif typ == "market":  # an exit, or an account rule's flatten

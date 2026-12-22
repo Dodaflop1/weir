@@ -388,8 +388,7 @@ The rest are technical choices made in the build, not owner decisions:
 
    | Order | Anchor | Reason in the key |
    |---|---|---|
-   | a market entry, and the closing half of a reversal (one order) | the bar it is listed on, always: it is for the next open only, so an entry listed again is another order | `entry` |
-   | a resting entry (limit, stop, stop-limit) | the bar it was first listed on, for as long as every bar lists it with the same side and type and nothing of it has filled, been cut (0021) or been refused (0022, 0037, 0039); a moved level is the same order amended | `entry` |
+   | an entry, and the closing half of a reversal (one order) | the bar it was first listed on, for as long as every bar lists it and the broker holds it | `entry` |
    | a market exit | the bar it was first listed on | `exit` |
    | a stop, a target, a carried rest (0021), also one that fills on its entry's own bar (0036, D6) | the entry's anchor | `stop`, `target`, `rest` |
    | an account rule's level (0037) | the entry's anchor | `account_level` |
@@ -397,6 +396,8 @@ The rest are technical choices made in the build, not owner decisions:
    | a market-on-close, the flat-by flatten (also at the open after a gap), a delisting | the bar itself | `close`, `flat_time`, `delist` |
    | a strategy's liquidation (0022) | the bar before, whose close set its level | `liquidation` |
    | a portfolio's rebalance; its liquidation | the step; the step it was first listed on | `rebalance`; `liquidation` |
+
+   **When an entry is over.** The broker lets go of an entry when it tries to fill it, whether that fills all of it, part of it or nothing (0021's cap, 0022's margin, a size that comes to nothing). An entry listed after that is another order, with another base. So a market entry lasts one bar, or longer only over bars without prices. A resting entry lasts until its level is reached. Until then it is one order: when its level moves, when another request is refused (0022's missing borrow rate, W0955's stop-limit, 0037, 0039), while account rules or stale costs (0037, 0039) hold it back but it stays listed, and when a stop-limit's stop is passed and it goes on as a limit. An entry that isn't listed for a bar, because it was cancelled, expired or blocked by an account rule, comes back as another order. So does a stop-limit asked for again once its stop was passed: it waits for its stop anew. One cancelled and asked for again at the same close never left the list, and is the same order amended.
 
    `N` counts the instrument's bars from the anchor. For a portfolio it counts cross-sections, because a bust account's liquidation is listed again for an instrument with no bar. `account_level` has a word of its own because its orders are also called `account`, and a flatten decided on a bar could share the anchor of a trade whose entry was decided there. With it, no two orders of a run have the same key; only the 64-bit hash could collide.
 
@@ -410,7 +411,7 @@ Also:
 - **`_delist` comes from the bars.** A backtest of a panel closes an instrument on its last row; a run can't know which row that is. With the column in the data the two are equal.
 - **Bars closer together than `bar=` are refused** as overlapping. §3.7's full grid check needs the calendar, so it comes with phase 2.
 - **A run that finds a difference records it** (an event) as the last thing it writes, and every later replay fails. D3's "nothing more is written" is about the steps.
-- **A daily bar ends a calendar day after it starts,** in its own time zone: 23 or 25 hours when the clocks change. The zone is `tz=` (`--tz`), a frame's own, or UTC for times that name none. With an `arrived` column and a zone that can't be told, the run is refused instead of guessing.
+- **A daily bar ends a calendar day after it starts,** in its own time zone: 23 or 25 hours when the clocks change. The zone is `tz=` (`--tz`); or a frame's own, when every bar starts a day in it; or UTC for times that name none. A day ends at the first instant of the next one, so a midnight the clocks skip or repeat is no special case. With an `arrived` column and a zone that can't be told for certain, the run is refused instead of guessing.
 - **A `_split`, `_delist` or `Category` value the backtest refuses, or reads another way than `live()`, stops the run** before the model sees it (exit 3).
 - **Exit code 8** is new: the run's files can't be written.
 - **`days.csv` also has the length and hash of `closes.csv` and `events.csv`** when the day ended, so an edit to either shows.
