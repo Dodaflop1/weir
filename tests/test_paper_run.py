@@ -334,7 +334,7 @@ class OrdersAndFills(Runs):
                         self.assertEqual(f["id"], order_id(run.fingerprint, t, inst, f["reason"]), name)
                     elif f["reason"] in ("delist", "liquidation"):
                         continue
-                    elif f["id"] not in last:  # a stop or target hit on its entry's own bar
+                    elif f["id"] not in last:  # a stop, target or account level hit on its entry's own bar
                         self.assertIn(f["reason"], ("stop", "target", "account"), name)
                         self.assertIn("entry", [g["reason"] for g in fills], name)
                         at_once += 1

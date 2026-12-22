@@ -13,7 +13,8 @@ time a backtest of the log has:
   from then on, at that very close too, waits for its stop anew and is another. So is an entry on the other side;
 * a market exit, an account flatten, a portfolio's liquidation: the bar it was first listed on;
 * a rebalance: its step;
-* a stop, a target, an account level, a carried rest (0021): the entry's anchor, so a stop can go out with its entry;
+* a stop, a target, an account level, a carried rest (0021): the entry's anchor, so a stop can go out with its entry. A
+  stop, a target or an account level may fill on its entry's own bar, before any bar lists it;
 * a market-on-close, a delisting: the bar itself;
 * a strategy's liquidation (0022): the bar before, whose close set the level.
 

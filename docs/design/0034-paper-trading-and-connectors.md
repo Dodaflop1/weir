@@ -391,7 +391,7 @@ The rest are technical choices made in the build, not owner decisions:
    | an entry, and the closing half of a reversal (one order) | the bar it was first listed on, for as long as every bar lists it and the broker holds it | `entry` |
    | a market exit | the bar it was first listed on | `exit` |
    | a stop, a target, a carried rest (0021), also one that fills on its entry's own bar (0036, D6) | the entry's anchor | `stop`, `target`, `rest` |
-   | an account rule's level (0037) | the entry's anchor | `account_level` |
+   | an account rule's level (0037), also one that fills on its entry's own bar | the entry's anchor | `account_level` |
    | an account rule's flatten at the open | the bar it was first listed on | `account` |
    | a market-on-close, the flat-by flatten (also at the open after a gap), a delisting | the bar itself | `close`, `flat_time`, `delist` |
    | a strategy's liquidation (0022) | the bar before, whose close set its level | `liquidation` |
