@@ -938,8 +938,13 @@ def check_grid(chain: Chain, spec: Spec) -> None:
             s = _scaled(v, spec.tick)
             bad = np.flatnonzero(np.isfinite(v) & (np.abs(s - np.rint(s)) > 1e-6))
             j = int(bad[0]) if len(bad) else 0
-            raise ValueError(f"chain bars: the {c} of {chain.contracts[chain.k[j]]} at {_iso(chain.t[j])} is "
-                             f"{float(v[j])!r}, off {spec.root}'s tick grid ({float(spec.tick)})") from None
+            raise _off_grid(c, chain.contracts[chain.k[j]], chain.t[j], float(v[j]), spec) from None
+
+
+def _off_grid(c: str, name: str, t: float, v: float, spec: Spec) -> ValueError:
+    """The refusal of a price off the tick grid, in a backtest and live."""
+    return ValueError(f"chain bars: the {c} of {name} at {_iso(t)} is {v!r}, off {spec.root}'s tick grid "
+                      f"({float(spec.tick)})")
 
 
 def run(futures: Futures, chain: Chain, *, check: bool = True) -> StageRun:
@@ -1466,13 +1471,14 @@ class LiveChain:
 
     def _parse(self, t, bars) -> dict:
         """The row's contract bars, checked before anything changes: each contract in the table, no bar at or
-        after its last trade, prices on the spec's grid, each contract's bars at least `bar` apart and, on a daily
-        chain, its first bar inside a session."""
+        after its last trade, prices on the spec's grid (a backtest checks a column at a time, so the first price
+        off it is the first by column, then by contract)."""
         if not isinstance(bars, dict):
             raise TypeError("`bars=` takes {contract: {open, high, low, close, volume}} for the row")
         from .ticks import tick_count
         spec = self.program.futures.spec
         out = {}
+        off = set()  # the prices off the grid, by column and contract
         for name, b in bars.items():
             if name not in self._index:
                 raise KeyError(f"a bar of {name!r}, which isn't in the contract table")
@@ -1488,19 +1494,26 @@ class LiveChain:
                 try:
                     tick_count(v, spec.tick, c)
                 except ValueError:
-                    raise ValueError(f"the {c} of {name!r} at {_iso(t)} is {v!r}, off {spec.root}'s tick grid "
-                                     f"({float(spec.tick)})") from None
-            if k in self._last_bar:
-                if not self._rust:  # the Rust engine checks each contract's spacing itself
-                    self.stage.check_spacing(self._last_bar[k], t, f"bars of {name}")
-            elif self.stage.daily:  # a contract's first bar, as a backtest checks it and with its message, on both
-                self.stage.check_daily(t, f"chain bars of {name}")  # engines, whether or not it reaches the stage
+                    off.add((PRICES.index(c), k))
             oi = b.get("open_interest")
             out[k] = (vals, None if oi is None else float(oi))
+        if off:
+            j, k = min(off)
+            raise _off_grid(PRICES[j], self._names[k], t, out[k][0][j], spec)
+        return out
+
+    def _check_times(self, t, parsed) -> None:
+        """Each contract's bars at least `bar` apart and, on a daily chain, its first bar inside a session, then the
+        row after the last one: in a backtest's order and with its messages. The Rust stream makes the same checks
+        in the same order itself."""
+        for k in sorted(parsed):
+            if k in self._last_bar:
+                self.stage.check_spacing(self._last_bar[k], t, f"chain bars of {self._names[k]}")
+            elif self.stage.daily:  # a contract's first bar, whether or not it reaches the stage
+                self.stage.check_daily(t, f"chain bars of {self._names[k]}")
         # after the last row accepted, whether or not it reached the program (the stage's `last_t` is only those)
         if self._last_row is not None and t <= self._last_row:
             raise ValueError(f"row at {_iso(t)} doesn't come after the last one ({_iso(self._last_row)})")
-        return out
 
     def update(self, t, *, bars):
         from .clock import scalar_us
@@ -1508,31 +1521,12 @@ class LiveChain:
         parsed = self._parse(t, bars)
         if self._rust:
             return self._update_rust(t, parsed)
-        st = self.stage
-        backup, seq = st.backup(), self._oi_seq
-        try:  # a refused row changes nothing: the stage and the queue are restored, the rest kept once accepted
-            for k, known, v in self._row_oi(t, parsed):
-                self._queue_oi(known, k, v)
-            end = st.end(t)
-            visible = 0
-            for known, _, k, v in self._oi:
-                if known > end:
-                    break
-                st.open_interest(known, k, v)
-                visible += 1
-            fills_before = len(st.rolls)
-            out = st.update(t, {k: vals for k, (vals, _) in parsed.items()})
-        except BaseException:
-            st.restore(backup)
-            self._oi = [e for e in self._oi if e[1] < seq]
-            self._oi_seq = seq
-            raise
-        del self._oi[:visible]
+        self._check_times(t, parsed)
+        out, filled = self._run_stage(t, parsed)
         self._accept(t, parsed)
         if out is None:
             self.roll = self._roll_view(carried_only=True)
             return None
-        filled = st.rolls[-1] if len(st.rolls) > fills_before else None
         if filled is not None and self._actions is not None:
             self._push_action(filled)
         out["_roll_known"] = filled["known_at"] if filled is not None else math.nan
@@ -1554,22 +1548,48 @@ class LiveChain:
             return self._step(res, out, filled)
         return res
 
+    def _run_stage(self, t, parsed) -> tuple:
+        """The Python stage's row (None if it doesn't reach the program) and the roll it filled, if any."""
+        st = self.stage
+        backup, seq = st.backup(), self._oi_seq
+        try:  # a refused row changes nothing: the stage and the queue are restored, the rest kept once accepted
+            for k, known, v in self._row_oi(t, parsed):
+                self._queue_oi(known, k, v)
+            end = st.end(t)
+            visible = 0
+            for known, _, k, v in self._oi:
+                if known > end:
+                    break
+                st.open_interest(known, k, v)
+                visible += 1
+            fills_before = len(st.rolls)
+            out = st.update(t, {k: vals for k, (vals, _) in parsed.items()})
+        except BaseException:
+            st.restore(backup)
+            self._oi = [e for e in self._oi if e[1] < seq]
+            self._oi_seq = seq
+            raise
+        del self._oi[:visible]
+        return out, (st.rolls[-1] if len(st.rolls) > fills_before else None)
+
     def _update_rust(self, t, parsed):
         """One row on the Rust engine: the stage is `Stream::update_chain`'s, then the program's outputs go through
         the same Python live object as on the Python engine."""
         stream = self._inner._stream
-        own = self._row_oi(t, parsed)
-        if own:
-            self._room(len(own))
         pushed = 0
         try:
+            own = self._row_oi(t, parsed)
+            if own:
+                self._room(len(own))
             for k, known, v in own:
                 stream.open_interest(k, known, v)
                 pushed += 1
             ran, outs = stream.update_chain(t, [(k, vals) for k, (vals, _) in sorted(parsed.items())])
-        except BaseException:  # a refused row changes nothing: its own open interest is taken back
+        except BaseException as e:  # a refused row changes nothing: its own open interest is taken back
             if pushed:
                 stream.retract_open_interest(pushed)
+            if isinstance(e, ValueError):
+                raise self._python_refusal(t, parsed, e) from None
             raise
         self._accept(t, parsed)
         st = stream.chain_state()
@@ -1598,6 +1618,19 @@ class LiveChain:
         if self._strategy:
             return self._step(res, out, filled)
         return res
+
+    def _python_refusal(self, t, parsed, error) -> Exception:
+        """The Python engine's error for a row the Rust stream refused with ``error``: a backtest's exact message
+        (LUC-156), where Rust's own text has contracts by index and times in µs. As :func:`run_rust` does for a
+        backtest, the row is given to the Python stage, restored from this object's state; only a refusal pays
+        for it."""
+        twin = load_state(self.program, self.state_bytes(), "python", None, self._table)
+        try:
+            twin._check_times(t, parsed)
+            twin._run_stage(t, parsed)
+        except ValueError as e:
+            return e
+        return error
 
     def _row_oi(self, t, parsed) -> list:
         """The row's own open interest, ``(contract, known_at, value)``: a per-row column is known at ``published``
