@@ -20,12 +20,17 @@ instrument exactly what it gives on that instrument's own frame.
 
 from __future__ import annotations
 
+import decimal
+import math
+import numbers
+
 import numpy as np
 
 from . import clock
 from . import frames as frames_
 
 LONG, WIDE = "long", "wide"
+_NUMBERS = (numbers.Real, decimal.Decimal, np.bool_)
 
 
 def _pandas():
@@ -530,16 +535,48 @@ def from_engine(out: np.ndarray, cells) -> np.ndarray:
     return res
 
 
+LIVE_LABEL = ("live, a Category takes whole-number codes. A backtest numbers labels over the whole history, which live "
+              "can't know, so map the labels to fixed codes (e.g. sectors 0..10) for both")
+
+
+def category_error(name: str, row: int, value) -> ValueError:
+    return ValueError(f"Category input `{name}` must hold whole-number codes or labels; row {row} is "
+                      f"{np.float64(value)!r}")
+
+
+def plain_numbers(arr: np.ndarray, name: str) -> np.ndarray:
+    """An object column holding only numbers (``True`` and ``Decimal`` too, not text) and blanks as float64, the codes
+    live reads in the same values; any other column, one with a label in it included, unchanged. A number float64
+    would round is refused: two codes must not become one."""
+    if arr.dtype != object:
+        return arr
+    import pandas as pd
+    blank = np.asarray(pd.isna(arr), dtype=bool)
+    if not all(isinstance(v, _NUMBERS) and not isinstance(v, np.timedelta64) for v in arr[~blank]):
+        return arr
+    out = np.full(len(arr), np.nan)
+    for i in np.flatnonzero(~blank).tolist():
+        v = int(arr[i]) if isinstance(arr[i], numbers.Integral) else arr[i]
+        try:
+            x = float(v)
+        except OverflowError:
+            x = math.inf
+        if v != x and (math.isinf(x) or x == math.floor(x)):  # Python compares its own numbers exactly, not rounded
+            raise ValueError(f"Category input `{name}` has a number at row {i} that a float can't hold exactly, so it "
+                             "could be taken for another code: use smaller codes, or text labels")
+        out[i] = x
+    return out
+
+
 def category_codes(values, name: str) -> np.ndarray:
     """A `Category` input as float codes: whole numbers as given, or labels
     (strings and other objects) numbered in sorted order. Missing is NaN."""
-    arr = np.asarray(values.to_numpy() if hasattr(values, "to_numpy") else values)
+    arr = plain_numbers(np.asarray(values.to_numpy() if hasattr(values, "to_numpy") else values), name)
     if arr.dtype.kind in "biuf":
         out = arr.astype(np.float64)
         bad = np.flatnonzero(np.isfinite(out) & (out != np.round(out)) | np.isinf(out))
         if len(bad):
-            raise ValueError(f"Category input `{name}` must hold whole-number codes or labels; row {int(bad[0])} "
-                             f"is {out[bad[0]]!r}")
+            raise category_error(name, int(bad[0]), out[bad[0]])
         return out
     import pandas as pd
     try:
@@ -549,6 +586,21 @@ def category_codes(values, name: str) -> np.ndarray:
     out = codes.astype(np.float64)
     out[codes < 0] = np.nan
     return out
+
+
+def category_code(value, name: str, row: int) -> float:
+    """One live `Category` value as ``category_codes`` takes a column of codes, with its error for ``row``. A label
+    is refused: a backtest numbers labels over the whole history, which live can't know."""
+    if value.__class__ is float and value % 1.0 == 0.0:  # NaN for an infinite value
+        return value
+    if value is None:
+        return math.nan
+    if isinstance(value, (str, bytes)):
+        raise TypeError(f"Category input `{name}` is the label {value!r}: {LIVE_LABEL}")
+    x = float(value)
+    if x != x or (abs(x) < math.inf and x == math.floor(x)):
+        return x
+    raise category_error(name, row, x)
 
 
 # W0901: a long history in which no instrument ever delists is probably survivor-only data.

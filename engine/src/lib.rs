@@ -147,6 +147,55 @@
 #[doc = include_str!("../README.md")]
 pub struct ReadmeDoctests;
 
+// Design 0042, D3: what the crate returns can gain a field or a variant in 1.x, so code outside it can't name every
+// one. The first block compiles, so each of the others fails for its missing `..` or `_` alone.
+/// ```
+/// use weir_signals::*;
+/// fn overflows(v: Overflows) { let Overflows { count, first_row, .. } = v; }
+/// fn panel_overflows(v: PanelOverflows) { let PanelOverflows { count, first, .. } = v; }
+/// fn chain_run(v: ChainRun) { let ChainRun { rows, columns, rolls, pending, forced, deferred, carried, first_forced,
+///                                            first_deferred, first_carried, .. } = v; }
+/// fn chain_roll(v: ChainRoll) { let ChainRoll { from, to, factor, decided_row, decided, known_at, forced, reason,
+///                                               carried, filled_row, filled, .. } = v; }
+/// fn event_push(v: EventPush) { let EventPush { seq, late, .. } = v; }
+/// fn taken_event(v: TakenEvent) { let TakenEvent { e, seq, known_at, late_for_open, values, .. } = v; }
+/// fn roll_reason(v: RollReason) {
+///     match v { RollReason::Rule | RollReason::Backstop | RollReason::BackstopNoFactor => {} _ => {} }
+/// }
+/// ```
+/// ```compile_fail
+/// use weir_signals::Overflows;
+/// fn f(v: Overflows) { let Overflows { count, first_row } = v; }
+/// ```
+/// ```compile_fail
+/// use weir_signals::PanelOverflows;
+/// fn f(v: PanelOverflows) { let PanelOverflows { count, first } = v; }
+/// ```
+/// ```compile_fail
+/// use weir_signals::ChainRun;
+/// fn f(v: ChainRun) { let ChainRun { rows, columns, rolls, pending, forced, deferred, carried, first_forced,
+///                                first_deferred, first_carried } = v; }
+/// ```
+/// ```compile_fail
+/// use weir_signals::ChainRoll;
+/// fn f(v: ChainRoll) { let ChainRoll { from, to, factor, decided_row, decided, known_at, forced, reason, carried,
+///                                  filled_row, filled } = v; }
+/// ```
+/// ```compile_fail
+/// use weir_signals::EventPush;
+/// fn f(v: EventPush) { let EventPush { seq, late } = v; }
+/// ```
+/// ```compile_fail
+/// use weir_signals::TakenEvent;
+/// fn f(v: TakenEvent) { let TakenEvent { e, seq, known_at, late_for_open, values } = v; }
+/// ```
+/// ```compile_fail
+/// use weir_signals::RollReason;
+/// fn f(v: RollReason) { match v { RollReason::Rule | RollReason::Backstop | RollReason::BackstopNoFactor => {} } }
+/// ```
+#[cfg(doctest)]
+pub struct NonExhaustiveDoctests;
+
 mod batch;
 mod broker;
 mod calendar;
@@ -254,6 +303,7 @@ impl OutputSpec {
 /// Fixed-point results that fell outside ±2^53 ticks during a run. Each one
 /// is NaN in the output; the run itself succeeds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Overflows {
     /// How many results overflowed.
     pub count: u64,
@@ -264,6 +314,7 @@ pub struct Overflows {
 /// Fixed-point results that fell outside ±2^53 ticks during a panel run.
 /// Each one is NaN in the output; the run itself succeeds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PanelOverflows {
     /// How many results overflowed.
     pub count: u64,

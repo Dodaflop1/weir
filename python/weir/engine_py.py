@@ -7121,9 +7121,11 @@ class PyStream:
 
     def update(self, inputs) -> float:
         """One tick; the first output (the only one for most signals)."""
+        inputs = [float(v) for v in inputs]  # what isn't a number is refused here, before any node runs
         return _output(self._run(inputs, self._accept(inputs))[self.ir.outputs[0]])
 
     def update_all(self, inputs) -> list:
+        inputs = [float(v) for v in inputs]
         vals = self._run(inputs, self._accept(inputs))
         return [_output(vals[o]) for o in self.ir.outputs]
 

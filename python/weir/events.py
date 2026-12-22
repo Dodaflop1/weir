@@ -195,9 +195,9 @@ def resolve(name: str, decl: Events, inputs: list, loc) -> EventDecl | None:
            ['e.g. `bar="1h"` or `bar="session", calendar="XNYS"`'])
         ok = False
     delay = 0.0
-    if not _zero(decl.delay):
+    if decl.delay is not None:
         if _is_duration(decl.delay):
-            delay = _duration_us(decl.delay, "Events", loc, "delay")
+            delay = _duration_us(decl.delay, "Events", loc, "delay", zero=True)
         else:  # as `bar=`: a number isn't a duration (which unit?)
             _w("W0222", f"`delay=` of `{name}` must be a duration, found {decl.delay!r}", loc, "delay=",
                ['e.g. `delay="5min"`, `delay="250ms"` or `delay=minutes(5)`: a publication or processing lag, '
@@ -268,19 +268,6 @@ def resolve(name: str, decl: Events, inputs: list, loc) -> EventDecl | None:
         return None
     return EventDecl(name, tuple(fields), bar, table, decl.calendar, delay, decl.scope, bool(decl.period),
                      bool(decl.revision), decl.vintage, decl.dates, decl.tz, t_input, loc, real_midnights)
-
-
-def _zero(d) -> bool:
-    """A delay of zero, however it is written (`0`, `"0s"`, `"0us"`, a zero `timedelta`)."""
-    from .expr import _DURATION_RE
-    if d is None or (isinstance(d, (int, float)) and not isinstance(d, bool) and d == 0):
-        return True
-    if isinstance(d, _dt.timedelta):
-        return d == _dt.timedelta(0)
-    if isinstance(d, str):
-        m = _DURATION_RE.match(d)
-        return d.strip() == "0" or (m is not None and float(m.group(1)) == 0.0)
-    return False
 
 
 # --- the clock and the handle --------------------------------------------------------------------------------
@@ -684,7 +671,7 @@ def _category(values, label, order) -> np.ndarray:
     """A `Category` field's codes: whole numbers as given, or labels numbered in order of first appearance in
     event order, so an event's code never depends on a later event (a prefix of the events keeps its codes)."""
     from . import panel
-    arr = np.asarray(values.to_numpy() if hasattr(values, "to_numpy") else values)
+    arr = panel.plain_numbers(np.asarray(values.to_numpy() if hasattr(values, "to_numpy") else values), label)
     if arr.dtype.kind in "biuf":
         return panel.category_codes(arr, label)
     import pandas as pd
@@ -789,7 +776,7 @@ def prepare(decl: EventDecl, table, *, single: bool) -> EventTable:
         if "revision" not in cols:
             raise KeyError(f"event input `{name}` has `revision=True` but no `revision` column")
         rev = frames.as_float64(cols["revision"], "revision")
-        bad = np.flatnonzero(np.isnan(rev) | (rev != np.round(rev)))
+        bad = np.flatnonzero(~np.isfinite(rev) | (rev != np.round(rev)))
         if len(bad):
             raise ValueError(f"`revision` of `{name}` must be whole numbers; row {int(bad[0])} is {rev[bad[0]]!r}")
         last: dict = {}

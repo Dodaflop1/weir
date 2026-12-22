@@ -132,8 +132,8 @@ def assemble(pf, df, seed, engine, *, jitter, late_p, deadline, poll_every=0.25)
     return steps, live, asm
 
 
-ON_TIME = dict(jitter=0.3, late_p=0.0, deadline=0.5)
-LATE = dict(jitter=0.6, late_p=0.08, deadline=0.8)
+ON_TIME = dict(jitter=0.3, late_p=0.0, deadline="500ms")
+LATE = dict(jitter=0.6, late_p=0.08, deadline="800ms")
 
 
 # --- the independent reading of a backtest's bars -----------------------------------------
@@ -573,7 +573,7 @@ class HandCases(unittest.TestCase):
         pf = hand_portfolio(cash_buffer=0.0)
         clock = FakeClock()
         live = pf.live(universe=["A", "B"], engine=ENGINES[-1])
-        asm = live.assembler(deadline=1.0, clock=clock)
+        asm = live.assembler(deadline="1s", clock=clock)
         out = []
         out += asm.push("A", T(0), bar(10, 10, 0.5, 1))
         clock.now = 1.5
