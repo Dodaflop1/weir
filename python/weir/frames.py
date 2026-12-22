@@ -104,7 +104,21 @@ def as_float64(col, name: str) -> np.ndarray:
         except Exception as e:
             raise TypeError(f"input `{name}` has Arrow type {arr.type}, which is not numeric") from e
         return np.ascontiguousarray(arr.to_numpy(zero_copy_only=False), dtype=np.float64)  # nulls -> NaN
-    return np.ascontiguousarray(np.asarray(col, dtype=np.float64))
+    return np.ascontiguousarray(pandas_float64(col))
+
+
+def pandas_float64(values) -> np.ndarray:
+    """``values`` (a pandas Series, Index or DataFrame, or anything numpy takes) as float64, with a missing value of
+    a nullable column (``Float64``, ``Int64``, ``boolean``: ``pd.NA``) as NaN. pandas 3 reads it so by itself; before
+    that, pandas refuses to convert it (LUC-165)."""
+    dtypes = getattr(values, "dtypes", None)  # numpy arrays and lists have none
+    if dtypes is None:
+        return np.asarray(values, dtype=np.float64)
+    pd = sys.modules["pandas"]
+    if any(getattr(d, "na_value", None) is pd.NA and d.kind in "biuf"
+           for d in (dtypes if values.ndim == 2 else [dtypes])):
+        return values.to_numpy(dtype=np.float64, na_value=np.nan)
+    return values.to_numpy(dtype=np.float64) if values.ndim == 2 else np.asarray(values, dtype=np.float64)
 
 
 def source(data) -> tuple[dict, object]:

@@ -23,6 +23,7 @@ from __future__ import annotations
 import numpy as np
 
 from . import clock
+from . import frames as frames_
 
 LONG, WIDE = "long", "wide"
 
@@ -138,6 +139,29 @@ def from_long(df, cols: dict) -> Long:
                 codes=(tc, level_us, ic, np.asarray(idx.levels[1], dtype=object)))
 
 
+def _wide_times(given, g):
+    """The cells of ``g`` (``given``, a wide input's frame, on the panel's rows and instruments) as ``datetime64[us]``
+    in UTC, NaT where missing, when ``given`` holds datetimes; else None. Datetimes mustn't be read as plain numbers:
+    those count in the column's own unit (seconds, ..., nanoseconds), and Weir's in microseconds (LUC-165)."""
+    pd = _pandas()
+
+    def dated(dtype):
+        return isinstance(dtype, pd.DatetimeTZDtype) or getattr(dtype, "kind", "O") == "M"
+    if not any(dated(d) for d in given.dtypes):
+        return None
+    out = np.full(g.shape, np.datetime64("NaT"), dtype="datetime64[us]")
+    for j in range(g.shape[1]):
+        s = g.iloc[:, j]
+        if s.isna().all():
+            continue  # an instrument the input doesn't have, or has no time for
+        if not dated(s.dtype):
+            raise TypeError("datetimes beside other values")  # read as objects, one by one
+        if isinstance(s.dtype, pd.DatetimeTZDtype):
+            s = s.dt.tz_convert("UTC").dt.tz_localize(None)
+        out[:, j] = s.to_numpy().astype("datetime64[us]")
+    return out
+
+
 def from_wide(data, cols: dict) -> Long:
     pd = _pandas()
     src = dict(data) if isinstance(data, dict) else {}
@@ -174,7 +198,9 @@ def from_wide(data, cols: dict) -> Long:
     for name, f in frames.items():
         g = f.reindex(index=times, columns=insts)
         try:
-            arr = g.to_numpy(dtype=np.float64)
+            arr = _wide_times(f, g)
+            if arr is None:
+                arr = frames_.pandas_float64(g)
         except (TypeError, ValueError):
             arr = g.to_numpy(dtype=object)  # labels, e.g. a `Category` such as a sector name
         grids[name] = arr
@@ -188,7 +214,8 @@ def from_wide(data, cols: dict) -> Long:
                 raise KeyError(f"per-instrument input `{name}` has no value for instrument {missing[0]!r}")
             row = v.reindex(insts)
             try:
-                row = row.to_numpy(dtype=np.float64)
+                times_ = _wide_times(v.to_frame(), row.to_frame())
+                row = frames_.pandas_float64(row) if times_ is None else times_[:, 0]
             except (TypeError, ValueError):
                 row = row.to_numpy(dtype=object)  # labels, e.g. a `Category`
             grids[name] = np.broadcast_to(row, present.shape)

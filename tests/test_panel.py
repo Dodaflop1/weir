@@ -203,6 +203,56 @@ class LongAndWide(unittest.TestCase):
         with self.assertRaisesRegex(KeyError, "no value for instrument 'X'"):
             f.backtest(close=close, size=pd.Series({"Y": 2.0}))
 
+    def test_datetimes_in_any_unit_and_zone(self):
+        """A `Time` input beside the prices (an expiry): the answer doesn't depend on how pandas stores the column.
+        It was read as a plain number, in the column's own unit: nanoseconds (what pandas before 3 makes) were
+        refused, and seconds or milliseconds gave a wrong date without an error (LUC-165)."""
+        @weir.signal
+        def left(t: Time, close: Price, expiry: Time) -> Ratio:
+            return (expiry - t) / weir.days(1)
+
+        days = pd.date_range("2024-03-01", periods=3)
+        for tz in (None, "UTC", "America/New_York"):
+            for unit in ("s", "ms", "us", "ns"):
+                idx = days.tz_localize(tz).as_unit(unit)
+                close = pd.DataFrame(1.0, index=idx, columns=["X", "Y"])
+                expiry = pd.DataFrame({"X": idx + pd.Timedelta(days=2), "Y": idx + pd.Timedelta(days=5)}, index=idx)
+                expiry = expiry.astype(idx.dtype)
+                fixed = pd.Series([idx[2], idx[1]], index=["X", "Y"]).astype(idx.dtype)
+                for engine in ("python", "rust") if weir.engine() == "rust" else ("python",):
+                    with self.subTest(tz=tz, unit=unit, engine=engine):
+                        got = left.backtest(close=close, expiry=expiry, engine=engine)
+                        self.assertEqual(got.tolist(), [2.0, 5.0] * 3)
+                        got = left.backtest(close=close, expiry=fixed, engine=engine)
+                        self.assertEqual(got.tolist(), [2.0, 1.0, 1.0, 0.0, 0.0, -1.0])
+                missing = expiry.copy()
+                missing.iloc[1, 0] = pd.NaT
+                with self.subTest(tz=tz, unit=unit), self.assertRaisesRegex(ValueError, "`expiry` has missing values"):
+                    left.backtest(close=close, expiry=missing)
+                with self.subTest(tz=tz, unit=unit, absent="X on day 2"):  # no price either: X has no row that day
+                    got = left.backtest(close=close.where(missing.notna()), expiry=missing)
+                    self.assertEqual(got.tolist(), [2.0, 5.0, 5.0, 2.0, 5.0])
+
+    def test_nullable_columns_with_missing_values(self):
+        """pandas' nullable columns (``pd.NA``) give what NaN gives: one instrument, long and wide, and as a
+        constant. pandas before 3 won't turn them into floats by itself (LUC-165)."""
+        @weir.signal
+        def f(close: Price, size: Ratio) -> Price:
+            return weir.rolling_mean(close, 2) * size
+
+        idx = pd.date_range("2024-01-01", periods=4)
+        plain = pd.DataFrame({"close": [1.0, np.nan, 3.0, 4.0], "size": [1.0, 2.0, np.nan, 3.0]}, index=idx)
+        nullable = plain.astype({"close": "Float64", "size": "Int64"})
+        self.assertTrue(same(f.backtest(nullable), f.backtest(plain)))
+        long_ = [pd.concat({"X": d, "Y": d}, names=["sym", "t"]).swaplevel().sort_index(level=0, kind="stable")
+                 for d in (nullable, plain)]
+        self.assertTrue(same(f.backtest(long_[0]), f.backtest(long_[1])))
+        wide = [{c: d[c].unstack() for c in d} for d in long_]
+        self.assertTrue(same(f.backtest(wide[0]), f.backtest(wide[1])))
+        sizes = [pd.Series({"X": v, "Y": 2}, dtype=dt) for v, dt in ((pd.NA, "Int64"), (np.nan, "float64"))]
+        self.assertTrue(same(f.backtest(close=wide[0]["close"], size=sizes[0]),
+                             f.backtest(close=wide[1]["close"], size=sizes[1])))
+
 
 class Lanes(unittest.TestCase):
     def test_lane_order(self):
