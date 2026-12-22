@@ -1230,6 +1230,8 @@ def _cost_spec(prog) -> dict:
         node = next(n for n in prog.ir.nodes if n.op == "portfolio")
         p = node.params
         pv, adv, rate, unit, order, tick = 1.0, p[2], p[3], p[4], p[5], tuple(int(x) for x in p[13:15])
+        if tick == (0, 0):  # no tick grid: how a portfolio with a flag word writes it (`splits=True`, design 0020)
+            tick = ()
     else:
         c = engine_py.broker_costs(next(n for n in prog.ir.nodes if n.op == "broker").params)
         pv, adv, rate, unit, order, tick = c["pv"], c["adv"], c["rate"], c["unit"], c["order"], c["tick"]
