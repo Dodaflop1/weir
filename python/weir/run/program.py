@@ -5,9 +5,11 @@ from __future__ import annotations
 import importlib.util
 import os
 import sys
+import traceback
 
+from ..diagnostics import WeirError
 from ..snapshot import fingerprint as _fingerprint
-from .errors import Refused
+from .errors import Refused, StrategyError
 
 
 def is_portfolio(program) -> bool:
@@ -59,37 +61,58 @@ def bar_us(program, bar) -> int | None:
 
 
 def load(source: str):
-    """``(program, "path:name")`` from ``FILE.py`` or ``FILE.py:NAME``. Imports the file, as ``weir check`` does: its
-    top-level code runs."""
+    """``(program, path, name)`` from ``FILE.py`` or ``FILE.py:NAME``. Imports the file, as ``weir check`` does: its
+    top-level code runs. An error there is a ``StrategyError`` with the line; a strategy that doesn't compile raises
+    its own ``WeirError``."""
     path, name = source, None
     head, sep, tail = source.rpartition(":")
     if sep and tail.isidentifier() and head.endswith(".py"):
         path, name = head, tail
     path = os.path.abspath(path)
     if not os.path.isfile(path):
-        raise FileNotFoundError(f"file not found: {path}")
+        raise StrategyError(f"the strategy's file isn't there: {path}")
     parent = os.path.dirname(path)
     mod_name = f"_weir_run_{abs(hash(path))}"
     spec = importlib.util.spec_from_file_location(mod_name, path)
-    if spec is None or spec.loader is None:
-        raise ValueError(f"cannot load {path} as Python")
     module = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = module  # a dataclass, among others, looks its module up there
     sys.path.insert(0, parent)
     try:
         spec.loader.exec_module(module)
-    except SystemExit as e:
-        raise ValueError(f"{path} called sys.exit({e.code!r}) while being imported") from None
+    except WeirError:
+        raise
+    except (Exception, SystemExit) as e:  # noqa: BLE001 - whatever the user's own code raises
+        raise StrategyError(f"{path} can't be imported: {type(e).__name__}: {e}{_where(e, path)}") from e
     finally:
-        sys.path.remove(parent)
+        if parent in sys.path:
+            sys.path.remove(parent)
     from ..orders import Strategy
     found = {k: v for k, v in vars(module).items() if isinstance(v, Strategy) or is_portfolio(v)}
     if name is None:
         # the ones written in the file, not imported into it; one object under two names is one
         own = {id(v): k for k, v in reversed(list(found.items())) if os.path.abspath(v.fn.__code__.co_filename) == path}
         if len(own) != 1:
-            raise ValueError(f"{path} has {'no strategy or portfolio' if not own else 'several'}"
-                             + (f" ({', '.join(sorted(own.values()))}): name one, as FILE.py:NAME" if own else ""))
+            raise StrategyError(f"{path} has {'no strategy or portfolio' if not own else 'several'}"
+                                + (f" ({', '.join(sorted(own.values()))}): name one, as FILE.py:NAME" if own else ""))
         name = next(iter(own.values()))
     elif name not in vars(module):
-        raise ValueError(f"{path} has no `{name}`; its strategies and portfolios: {sorted(found)}")
-    return vars(module)[name], f"{path}:{name}"
+        raise StrategyError(f"{path} has no `{name}`; its strategies and portfolios: {sorted(found)}")
+    return vars(module)[name], path, name
+
+
+def _where(e, path) -> str:
+    """The line of the user's file an error came from."""
+    if isinstance(e, SyntaxError) and e.filename and os.path.abspath(e.filename) == path:
+        return f" ({os.path.basename(path)}, line {e.lineno})" if "line " not in str(e) else ""
+    lines = [f.lineno for f in traceback.extract_tb(e.__traceback__) if os.path.abspath(f.filename) == path]
+    return f" ({os.path.basename(path)}, line {lines[-1]})" if lines else ""
+
+
+def stored_source(path: str, name: str, run_dir: str) -> str:
+    """The strategy's file as ``run.toml`` names it: relative to the run directory, so it needn't hold a user's home;
+    absolute only when there is no relative path (another drive on Windows)."""
+    try:
+        path = os.path.relpath(path, run_dir)
+    except ValueError:
+        pass
+    return f"{path.replace(os.sep, '/')}:{name}"

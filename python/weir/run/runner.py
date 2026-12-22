@@ -18,14 +18,12 @@ from dataclasses import dataclass
 from ..live import Assembler, _name_order, _seconds
 from . import program as programs
 from .book import Book
-from .errors import DataError, Refused
-from .journal import FORMAT, MANIFEST, OURS, Journal, Lock, day_of
+from .errors import DataError, ParityError, Refused
+from .journal import FORMAT, MANIFEST, OURS, Journal, Lock, day_of, writing
 from .orders import number
 from .paper import PaperBroker
-from .replay import Check
-from .sources import CsvBars, iso
-
-DAY_US = 86_400_000_000
+from .replay import Check, feed
+from .sources import CsvBars, check_name, iso
 
 
 @dataclass
@@ -54,14 +52,18 @@ class Runner:
     frame); ``run_dir`` a new directory for the run's record. ``bar`` is the bars' length (``"1min"``): with it the
     runner knows when each bar ended, and refuses one said to have arrived before that. ``universe`` limits the
     instruments (all of the data's by default). ``deadline`` closes a cross-section that long after its first bar,
-    as ``live.assembler``'s. ``engine`` is ``"rust"`` or ``"python"``.
+    as ``live.assembler``'s. ``engine`` is ``"rust"`` or ``"python"``. ``instrument`` names the market of bars that
+    have no ``instrument`` column: it is part of every order's id, so without it two runs of one strategy on two markets
+    give their orders the same ids (the strategy's name stands in for it). ``source`` is ``weir run``'s: the strategy's
+    file and its name there.
 
     ``until_end()`` runs all of the data; ``step()`` one closed step at a time, then ``close()``. A bar said to have
     arrived early by at most ``clock_tolerance`` is held until its end; earlier than that the run stops
     (``DataError``). ``ledger``, ``equity`` and ``events`` read the record so far."""
 
     def __init__(self, strategy, *, bars, run_dir, broker=None, bar=None, universe=None, deadline=None,
-                 clock_tolerance="2s", engine: str | None = None, source: str | None = None):
+                 clock_tolerance="2s", engine: str | None = None, instrument: str | None = None,
+                 source: tuple | None = None):
         self.strategy = strategy
         programs.check(strategy)
         self.source = bars if isinstance(bars, CsvBars) else CsvBars(bars)
@@ -71,8 +73,10 @@ class Runner:
         self.bar_us = programs.bar_us(strategy, bar)
         self.tolerance = round(_seconds(clock_tolerance) * 1e6)
         self.now = -math.inf  # the runner's clock, in µs: when the last bar arrived
-        self._choose(universe)
+        self._choose(universe, instrument)
         self.inputs = self.source.given(strategy.inputs)
+        types = dict(strategy.inputs)
+        self._categories = [n for n in self.inputs if types[n].is_category]
         self.source.subscribe(strategy.inputs, self.universe if self.source.instrument is not None else None,
                               self.bar_us or 0, self.name)
         try:
@@ -92,7 +96,7 @@ class Runner:
         self._start(deadline, source)
 
     # --- the start -----------------------------------------------------------------------
-    def _choose(self, universe) -> None:
+    def _choose(self, universe, instrument) -> None:
         """One instrument or a panel, and which instruments."""
         s, found = self.strategy, self.source.instruments
         portfolio = programs.is_portfolio(s)
@@ -106,9 +110,15 @@ class Runner:
             if unknown:
                 raise DataError(f"the bars have no instrument {unknown[0]!r}; they have {found}")
             found = universe
-        if self.source.instrument is None:  # bars of one instrument, which don't name it: it is the program's
-            self.single, self.name, self.universe = not portfolio, s.name, [s.name]
+        if self.source.instrument is None:  # bars of one instrument, which don't name it
+            name = check_name(s.name if instrument is None else instrument)
+            if not name:
+                raise ValueError("`instrument=` is empty")
+            self.single, self.name, self.universe = not portfolio, name, [name]
             return
+        if instrument is not None:
+            raise ValueError("`instrument=` is for bars that don't name theirs; these already name them: `universe=` "
+                             "chooses among them")
         if not found:
             raise DataError("there are no bars")
         self.single = not portfolio and not s.sleeves
@@ -119,7 +129,8 @@ class Runner:
 
     def _start(self, deadline, source) -> None:
         d = self.run_dir
-        os.makedirs(d, exist_ok=True)
+        with writing(d):
+            os.makedirs(d, exist_ok=True)
         others = set(os.listdir(d)) - OURS
         if others and not os.path.exists(os.path.join(d, MANIFEST)):
             raise Refused(f"{d} has files that aren't a run's ({sorted(others)[0]}): give the run a directory of its "
@@ -134,7 +145,7 @@ class Runner:
             kind = "portfolio" if programs.is_portfolio(self.strategy) else "strategy"
             self._journal = Journal(d, {
                 "program": {"name": self.strategy.name, "kind": kind, "fingerprint": f"{self.fingerprint:016x}",
-                            "source": source},
+                            "source": None if source is None else programs.stored_source(*source, d)},
                 "run": {"format": FORMAT, "weir": __version__, "engine": self.engine, "bar_us": self.bar_us,
                         "deadline": None if deadline is None else str(deadline),
                         "clock_tolerance_us": self.tolerance, "universe": self.universe},
@@ -150,6 +161,7 @@ class Runner:
             self._lock.release()
             raise
         self._last: dict = {}      # instrument -> the start of its last bar taken
+        self._ended: dict = {}     # instrument -> that bar's end
         self._seen: dict = {}      # instrument -> {start: its values}, to tell a repeated bar from a late one
         self._held: list = []      # bars that came before their end: (end, order, bar)
         self._order = 0
@@ -158,6 +170,7 @@ class Runner:
         self._counts = dict.fromkeys(("late", "refused"), 0)
         self._equity: list = []
         self._ledger: list = []
+        self._days = 0
         self._closed_run = False
         self._event("start", detail=f"{self.strategy.name} on the {self.engine} engine, broker {self.broker.name}")
 
@@ -219,7 +232,7 @@ class Runner:
             self._take(b, end)
 
     def _arrive(self, b) -> None:
-        end = b.t_us + (self.bar_us or 0)
+        end = b.ends_us
         if b.arrived_us >= end:
             self._take(b, b.arrived_us)
         elif end - b.arrived_us <= self.tolerance:
@@ -252,18 +265,22 @@ class Runner:
             return
         last = self._last.get(b.instrument, -math.inf)
         if b.t_us > last:
-            slack = 3_600_000_000 if (self.bar_us or 0) >= DAY_US else 0  # a local day is an hour short in spring
-            if self.bar_us is not None and b.t_us - last < self.bar_us - slack:
+            slack = 3_600_000_000 if self.source.unsure else 0  # a local day is an hour short in spring
+            if b.t_us < self._ended.get(b.instrument, -math.inf) - slack:
                 self._event("rejected", b.t_us, b.instrument, "closer to the bar before than the bar's length")
                 raise DataError(f"the bars of {b.instrument!r} at {iso(last)} and {iso(b.t_us)} are closer than the "
                                 "run's `bar=`: the first hadn't closed when the second began")
+            problem = self._odd(b.values)
+            if problem:
+                self._event("rejected", b.t_us, b.instrument, problem)
+                raise DataError(f"the bar of {b.instrument!r} at {iso(b.t_us)} can't be used: {problem}")
         if self.single:
             if b.t_us < last:
                 self._late(b.instrument, b.t_us)
                 warnings.warn(f"W0903: late bar dropped: {b.instrument!r} at {iso(b.t_us)} arrived after a later one "
                               "was processed", _warning(), stacklevel=2)
                 return
-            seen[b.t_us], self._last[b.instrument] = values, b.t_us
+            seen[b.t_us], self._last[b.instrument], self._ended[b.instrument] = values, b.t_us, b.ends_us
             self._closed(b.t_us, {b.instrument: b.values})
             return
         if b.t_us > last and b.instrument not in self.live._universe:  # the Assembler may call it late, or not
@@ -278,7 +295,21 @@ class Runner:
         if len(self.assembler.late) > late:
             self._late(b.instrument, b.t_us)
             return
-        seen[b.t_us], self._last[b.instrument] = values, max(last, b.t_us)
+        seen[b.t_us], self._last[b.instrument], self._ended[b.instrument] = values, b.t_us, b.ends_us
+
+    def _odd(self, values) -> str | None:
+        """What is wrong with a value a backtest refuses (or reads another way) and ``live()`` lets through, so that
+        it stops the run before the strategy sees it."""
+        q, gone = values.get("_split", 1.0), values.get("_delist", 0.0)
+        if not (0.0 < q < math.inf):
+            return f"`_split` is {q}: it is the new shares per old, above 0, and 1 on a bar without a split"
+        if gone not in (0.0, 1.0):
+            return f"`_delist` is {gone}: it is 1 on an instrument's last bar and 0 on every other"
+        for n in self._categories:
+            x = values[n]
+            if math.isinf(x) or (not math.isnan(x) and x != round(x)):
+                return f"`{n}` is {x}: a Category is a whole-number code"
+        return None
 
     def _late(self, instrument, t) -> None:
         self._counts["late"] += 1
@@ -324,11 +355,7 @@ class Runner:
         return [i for i in lanes if i in rows] + _name_order([i for i in rows if i not in self.live._lane])
 
     def _update(self, t, rows):
-        if not self.single:
-            return self.live.update(t, rows)
-        values = rows[self.name]
-        named = {n: values[n] if n in values else t for n, _ in self.strategy.inputs}  # a Time input: the bar's start
-        return self.live.update(**named)
+        return feed(self.live, self.strategy, t, rows, self.single)
 
     def _as_booked(self, step):
         if self._book.portfolio:
@@ -347,25 +374,33 @@ class Runner:
         self._check.load(day, self._refused)
         n = {"steps": 0, "bars": 0, "trades": 0, "fills": 0}
         if len(self._check.t):
-            n = self._check.verify(day, self._check.backtest())
+            try:
+                n = self._check.verify(day, self._check.backtest())
+            except ParityError as e:
+                self._event("parity", detail=str(e))  # the last thing written: a replay of this run must fail
+                raise
+        self._days += 1
         equity, cash = self._equity[-1][1:] if self._equity else (None, None)
         self._journal.days.write([[day, str(n["steps"]), str(n["bars"]), str(n["fills"]), str(n["trades"]),
                                    str(self._counts["late"]), str(self._counts["refused"]), number(equity),
-                                   number(cash), "ok", *hashes]])
+                                   number(cash), "ok", *hashes,
+                                   *self._journal.closes.mark(), *self._journal.events.mark()]])
         self._counts = dict.fromkeys(self._counts, 0)
 
     def _finish(self, how: str) -> None:
         try:
             self._end_day()
-            self._event("stop", detail=how)
+            self._event("stop", detail=f"{self._days} days, {len(self._equity)} steps; {how}")
         finally:
             self._abandon()
 
     def _abandon(self) -> None:
         """Close the files as they are and free the lock."""
         self._closed_run = True
-        self._journal.close()
-        self._lock.release()
+        try:
+            self._journal.close()
+        finally:
+            self._lock.release()
 
     # --- reading it back ------------------------------------------------------------------
     @property

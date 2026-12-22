@@ -15,6 +15,7 @@ the same bits."""
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import datetime as _dt
 import hashlib
@@ -24,7 +25,7 @@ import os
 import tomllib
 
 from .book import STEP_COLUMNS, TRADE_COLUMNS
-from .errors import DataError, Locked, Refused
+from .errors import DataError, Locked, Refused, WriteError
 from .paper import FILL_COLUMNS
 
 FORMAT = 1
@@ -32,9 +33,10 @@ MANIFEST, BARS_VERSION, FILLS_VERSION = "run.toml", "# weir-bars 1", "# weir-fil
 CLOSE_COLUMNS = ("t", "kind", "reason", "at", "instrument", "missing")
 EVENT_COLUMNS = ("at", "event", "t", "instrument", "detail")
 DAY_COLUMNS = ("day", "steps", "bars", "fills", "trades", "late", "refused", "equity", "cash", "parity",
-               "sha256_bars", "sha256_steps", "sha256_outputs")
+               "sha256_bars", "sha256_steps", "sha256_outputs", "closes_bytes", "sha256_closes", "events_bytes",
+               "sha256_events")  # the last four: closes.csv and events.csv as far as they went when the day ended
 PER_DAY = ("bars", "steps", "outputs")
-OURS = {MANIFEST, ".lock", ".gitignore", "trades.csv", "fills.csv", "closes.csv", "events.csv", "days.csv", *PER_DAY}
+OURS = {".lock", ".gitignore"}  # all a directory without a manifest may hold
 
 
 def day_of(t_us: int) -> str:
@@ -75,11 +77,20 @@ def _toml(v) -> str:
     return json.dumps(v, ensure_ascii=False).replace("\x7f", "\\u007F")  # JSON's escapes are TOML's, but for DEL
 
 
+@contextlib.contextmanager
+def writing(path: str):
+    """An operating system's error while writing ``path``, as a ``WriteError``."""
+    try:
+        yield
+    except OSError as e:
+        raise WriteError(f"{path} can't be written: {e.strerror or e}") from e
+
+
 def write_manifest(path: str, tables: dict) -> None:
     lines = ["# A Weir run (design 0034). Written when the run starts and never changed. No secrets."]
     for name, table in tables.items():
         lines += ["", f"[{name}]"] + [f"{k} = {_toml(v)}" for k, v in table.items() if v is not None]
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
+    with writing(path), open(path, "x", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(lines) + "\n")
         f.flush()
         os.fsync(f.fileno())
@@ -106,24 +117,33 @@ class _File:
     """An append-only CSV file: each ``write`` is on disk when it returns."""
 
     def __init__(self, path: str, columns, version: str | None = None):
-        self.f = open(path, "x", encoding="utf-8", newline="")
+        self.path = path
+        with writing(path):
+            self.f = open(path, "x", encoding="utf-8", newline="")
         self.sha = hashlib.sha256()
-        self.rows = 0
+        self.bytes = 0
         self._put((version + "\n" if version else "") + _csv([columns]))
 
     def _put(self, text: str) -> None:
-        self.f.write(text)
-        self.f.flush()
-        os.fsync(self.f.fileno())
-        self.sha.update(text.encode("utf-8"))
+        with writing(self.path):
+            self.f.write(text)
+            self.f.flush()
+            os.fsync(self.f.fileno())
+        data = text.encode("utf-8")
+        self.sha.update(data)
+        self.bytes += len(data)
 
     def write(self, rows) -> None:
         if rows:
             self._put(_csv(rows))
-            self.rows += len(rows)
+
+    def mark(self) -> tuple:
+        """The file so far: its length and its hash."""
+        return str(self.bytes), self.sha.hexdigest()
 
     def close(self) -> str:
-        self.f.close()
+        with writing(self.path):
+            self.f.close()
         return self.sha.hexdigest()
 
 
@@ -139,11 +159,14 @@ class Journal:
     def __init__(self, run_dir: str, manifest: dict, inputs, outputs):
         self.dir = run_dir
         self.inputs, self.outputs = list(inputs), list(outputs)
-        with open(self._path(".gitignore"), "w", encoding="utf-8", newline="\n") as f:
-            f.write("*\n")
+        ignore = self._path(".gitignore")
+        if not os.path.exists(ignore):  # one that is there is the user's
+            with writing(ignore), open(ignore, "x", encoding="utf-8", newline="\n") as f:
+                f.write("*\n")
         write_manifest(self._path(MANIFEST), manifest)
         for name in PER_DAY:
-            os.makedirs(self._path(name), exist_ok=True)
+            with writing(self._path(name)):
+                os.makedirs(self._path(name), exist_ok=True)
         self.trades = _File(self._path("trades.csv"), TRADE_COLUMNS)
         self.fills = _File(self._path("fills.csv"), FILL_COLUMNS, FILLS_VERSION)
         self.closes = _File(self._path("closes.csv"), CLOSE_COLUMNS)
@@ -170,18 +193,26 @@ class Journal:
     def close(self) -> None:
         for f in (self.bars, self.steps, self.output, self.trades, self.fills, self.closes, self.events, self.days):
             if f is not None:
-                f.close()
+                with contextlib.suppress(WriteError):  # already reported by the write that failed
+                    f.close()
 
 
 # --- reading --------------------------------------------------------------------------
 class Reader:
     """A journal file read as text cells: ``read()`` gives the rows added since the last call. A last line cut short
-    (a killed run) is left out."""
+    (a killed run) is left out, and so is a header cut short: the file is then empty, ``header`` None."""
 
     def __init__(self, path: str, columns=None, version: str | None = None):
         self.path, self.columns, self.version = path, columns, version
         self.at = 0
         self.header = None
+
+    def _torn(self, data: bytes) -> bool:
+        """Whether the file stops inside its header."""
+        if self.columns is None:
+            return False
+        head = ((self.version + "\n" if self.version else "") + _csv([self.columns])).encode("utf-8")
+        return len(data) < len(head) and head.startswith(data)
 
     def read(self) -> list:
         path = self.path
@@ -189,17 +220,21 @@ class Reader:
             with open(path, "rb") as f:
                 f.seek(self.at)
                 data = f.read()
+            whole = data
             data = data[:data.rfind(b"\n") + 1]
             text = data.decode("utf-8")
         except FileNotFoundError:
             raise DataError(f"{path} is missing") from None
         except UnicodeDecodeError as e:
             raise DataError(f"{path} is damaged: {e}") from None
+        if self.header is None:
+            if self._torn(whole):
+                return []
+            if self.version is not None:
+                first, _, text = text.partition("\n")
+                if first != self.version:
+                    raise DataError(f"{path} doesn't start with `{self.version}`")
         self.at += len(data)
-        if self.header is None and self.version is not None:
-            first, _, text = text.partition("\n")
-            if first != self.version:
-                raise DataError(f"{path} doesn't start with `{self.version}`")
         rows = list(csv.reader(io.StringIO(text, newline="")))
         if self.header is None:
             if not rows or (self.columns is not None and tuple(rows[0]) != tuple(self.columns)):
@@ -211,9 +246,10 @@ class Reader:
         return rows
 
 
-def sha256(path: str) -> str:
+def sha256(path: str, length: int | None = None) -> str:
+    """The hash of a file, or of its first ``length`` bytes."""
     try:
         with open(path, "rb") as f:
-            return hashlib.sha256(f.read()).hexdigest()
+            return hashlib.sha256(f.read(length)).hexdigest()
     except FileNotFoundError:
         raise DataError(f"{path} is missing") from None

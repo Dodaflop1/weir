@@ -8,8 +8,9 @@ from ..diagnostics import WeirError
 
 BAD_ARGUMENT = 4
 EXIT_CODES = ("Exit codes: 0 done; 2 the backtest of the bars differs from the run (a Weir bug, or edited files); "
-              "3 the bars can't be used; 4 a bad argument; 5 refused (another program, or a directory that already "
-              "holds a run); 6 another process is writing the run.")
+              "3 the bars can't be used; 4 a bad argument, or a strategy file that can't be loaded; 5 refused (another "
+              "program, or a directory that already "
+              "holds a run); 6 another process is writing the run; 8 the run's files can't be written.")
 
 
 def add_parsers(sub) -> None:
@@ -26,6 +27,10 @@ def add_parsers(sub) -> None:
     run.add_argument("--run", required=True, metavar="DIR", help="The run's directory, a new one.")
     run.add_argument("--bar", metavar="LENGTH", help="The bars' length, e.g. 1min or 1D.")
     run.add_argument("--universe", metavar="A,B,...", help="The instruments to run (default: all in the file).")
+    run.add_argument("--instrument", metavar="NAME", help="The market of bars that don't name theirs. It is part of "
+                     "every order's id (default: the strategy's name).")
+    run.add_argument("--tz", metavar="ZONE", help="The time zone of times that name none, and of daily bars, e.g. "
+                     "America/New_York (default: UTC).")
     run.add_argument("--deadline", metavar="TIME", help="Close a cross-section this long after its first bar, e.g. 5s.")
     run.add_argument("--engine", choices=("rust", "python"), help="The engine (default: rust when it is built).")
     replay = sub.add_parser(
@@ -46,6 +51,9 @@ def add_parsers(sub) -> None:
 
 def _guarded(fn, args) -> int:
     from .errors import ParityError, RunError
+    for stream in (sys.stdout, sys.stderr):  # a path the console can't show must not fail a run that worked
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
     try:
         return fn(args)
     except ParityError as e:
@@ -74,10 +82,10 @@ def cmd_replay(args) -> int:
 def _run(args) -> int:
     from . import CsvBars, Runner
     from .program import load
-    program, source = load(args.strategy)
+    program, *source = load(args.strategy)
     universe = None if args.universe is None else [x.strip() for x in args.universe.split(",") if x.strip()]
-    run = Runner(program, bars=CsvBars(args.bars), run_dir=args.run, bar=args.bar, universe=universe,
-                 deadline=args.deadline, engine=args.engine, source=source).until_end()
+    run = Runner(program, bars=CsvBars(args.bars, tz=args.tz), run_dir=args.run, bar=args.bar, universe=universe,
+                 deadline=args.deadline, engine=args.engine, instrument=args.instrument, source=source).until_end()
     equity = run.equity
     print(f"{program.name}: {len(equity)} steps, {len(run.ledger)} closed trades"
           + (f", equity {equity.iloc[-1]:,.2f}" if len(equity) else ""))

@@ -648,16 +648,15 @@ class WrongBars(Runs):
         r = replay(run.run_dir, ticked)
         self.assertEqual((r.bars, [t for t, _ in r.refused]), (3, ["2024-01-01T00:03:00.000000Z"]))
         self.assertIn("left out: the bar at 2024-01-01T00:03:00.000000Z, which the run recorded as refused", str(r))
-        # without that exact record the bar is given to the backtest, which refuses it
+        # the record can't be changed, nor another bar named
         path = os.path.join(run.run_dir, "events.csv")
         with open(path, encoding="utf-8", newline="") as f:
             text = f.read()
-        for edit, exc, why in ((text.replace(",refused,", ",odd,"), ParityError, "refuses the bars"),
-                               (text.replace(f",refused,{T0 + 3 * MIN}", f",refused,{T0 + 9 * MIN}"), DataError,
-                                "no such bar")):
+        for edit in (text.replace(",refused,", ",odd,"),
+                     text.replace(f",refused,{T0 + 3 * MIN}", f",refused,{T0 + 9 * MIN}")):
             with open(path, "w", encoding="utf-8", newline="") as f:
                 f.write(edit)
-            with self.assertRaisesRegex(exc, why):
+            with self.assertRaisesRegex(DataError, "events.csv was changed"):
                 replay(run.run_dir, ticked)
 
     def test_a_bar_of_a_delisted_instrument(self):
@@ -723,7 +722,7 @@ class Source(Runs):
     def test_an_instrument_called_na_is_an_instrument(self):
         path = os.path.join(self.tmp, "na.csv")
         with open(path, "w") as f:
-            f.write("t,instrument,x\n1,NA,1\n1,nan,NA\n")
+            f.write("t,instrument,x\n2024-01-01,NA,1\n2024-01-01,nan,NA\n")
         s = CsvBars(path)
         self.assertEqual(s.instruments, ["NA", "nan"])
         self.assertTrue(math.isnan(s.columns([("x", False)])["x"][1]))
@@ -857,8 +856,8 @@ class Files(Runs):
         for steps in (1, 2, 50, 96, 97, 130):  # 96 bars a day
             run = self.killed(steps)
             r = replay(run.run_dir, cross)
-            self.assertEqual((r.steps, r.uncommitted), (steps - 1, ["2024-01-01" if steps <= 96 else "2024-01-02"]))
-            self.assertIn("2024-01-0", r.unchecked)
+            self.assertEqual((r.steps, r.uncommitted), (steps, ["2024-01-01" if steps <= 96 else "2024-01-02"]))
+            self.assertIsNone(r.unchecked)  # its last bar was written whole
 
     def test_half_a_step_and_half_a_line(self):
         run = self.killed(130)
@@ -925,6 +924,7 @@ class Files(Runs):
         with self.assertRaisesRegex(DataError, "damaged"):
             replay(run.run_dir, cross)
         for text in ('a "quoted" \\ name\n', "é\t\x7f\x00"):
+            os.remove(path)
             journal_module.write_manifest(path, {"x": {"y": text, "z": [text, 1, True]}})
             with open(path, "rb") as f:
                 self.assertEqual(tomllib.load(f), {"x": {"y": text, "z": [text, 1, True]}})
@@ -1197,7 +1197,7 @@ class PlantedBugs(Runs):
         with mock.patch.object(Runner, "_as_booked", off):
             self.caught(ParityError, run_dir=d)
         self.assertEqual(cells(os.path.join(d, "days.csv")), [])
-        self.assertEqual([r["event"] for r in cells(os.path.join(d, "events.csv"))], ["start"])
+        self.assertEqual([r["event"] for r in cells(os.path.join(d, "events.csv"))], ["start", "parity"])
         self.assertEqual(len(glob.glob(os.path.join(d, "bars", "*"))), 1)
         journal_module.Lock(d).release()  # and the lock is free
 

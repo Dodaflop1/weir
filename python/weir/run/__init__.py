@@ -13,7 +13,7 @@ runner checks that after every session; ``replay(run_dir)`` checks it again late
 ``weir run`` and ``weir replay`` are the same from a shell. Nothing here opens a socket or needs a key.
 """
 
-from .errors import DataError, Locked, ParityError, Refused, RunError
+from .errors import DataError, Locked, ParityError, Refused, RunError, StrategyError, WriteError
 from .orders import order_id
 from .paper import PaperBroker
 from .replay import Comparison, Replay, compare, replay
@@ -21,4 +21,5 @@ from .runner import RunStep, Runner
 from .sources import Bar, CsvBars
 
 __all__ = ["Runner", "RunStep", "CsvBars", "Bar", "PaperBroker", "replay", "Replay", "compare", "Comparison",
-           "order_id", "RunError", "ParityError", "DataError", "Refused", "Locked"]
+           "order_id", "RunError", "ParityError", "DataError", "Refused", "Locked",
+           "StrategyError", "WriteError"]

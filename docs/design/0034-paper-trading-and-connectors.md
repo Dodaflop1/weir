@@ -380,7 +380,7 @@ The owner approved three choices for phase 1:
 
 1. **Programs with event inputs, or `adjusted()` prices, are left out.** They are refused at the start with the reason, before any file is written (exit 5). Their events (0023, 0020) would have to be recorded to be replayed, and §10 leaves that feed to a later extension of `Bar`. A strategy whose broker splits (0020, phase 3) runs when the bars carry `_split`.
 2. **Futures (0038) are left out,** as a separate later step, and refused the same way. A chain's contract bars and its contract table are another journal.
-3. **A bar the model refuses is recorded and stops the run** (exit 3); the run doesn't skip it and carry on. The bar is already in the journal, since it is written first, so its refusal is an event with its time and the reason. A replay leaves out only the bars an event names, and says which.
+3. **A bar the model refuses is recorded and stops the run** (exit 3); the run doesn't skip it and carry on. The bar is already in the journal, since it is written first, so its refusal is an event with its time and the reason. A replay gives a bar an event names to the strategy again, which must refuse it for that reason; it is left out of the backtest, and the replay says so.
 
 The rest are technical choices made in the build, not owner decisions:
 
@@ -388,16 +388,19 @@ The rest are technical choices made in the build, not owner decisions:
 
    | Order | Anchor | Reason in the key |
    |---|---|---|
-   | an entry, and the closing half of a reversal (one order) | the bar it was first listed on, for as long as every bar lists it with the same side and type and it hasn't filled; a moved level is the same order amended | `entry` |
+   | a market entry, and the closing half of a reversal (one order) | the bar it is listed on, always: it is for the next open only, so an entry listed again is another order | `entry` |
+   | a resting entry (limit, stop, stop-limit) | the bar it was first listed on, for as long as every bar lists it with the same side and type and nothing of it has filled, been cut (0021) or been refused (0022, 0037, 0039); a moved level is the same order amended | `entry` |
    | a market exit | the bar it was first listed on | `exit` |
    | a stop, a target, a carried rest (0021), also one that fills on its entry's own bar (0036, D6) | the entry's anchor | `stop`, `target`, `rest` |
    | an account rule's level (0037) | the entry's anchor | `account_level` |
    | an account rule's flatten at the open | the bar it was first listed on | `account` |
-   | a market-on-close, the flat-by flatten, a delisting | the bar itself | `close`, `flat_time`, `delist` |
+   | a market-on-close, the flat-by flatten (also at the open after a gap), a delisting | the bar itself | `close`, `flat_time`, `delist` |
    | a strategy's liquidation (0022) | the bar before, whose close set its level | `liquidation` |
    | a portfolio's rebalance; its liquidation | the step; the step it was first listed on | `rebalance`; `liquidation` |
 
    `N` counts the instrument's bars from the anchor. For a portfolio it counts cross-sections, because a bust account's liquidation is listed again for an instrument with no bar. `account_level` has a word of its own because its orders are also called `account`, and a flatten decided on a bar could share the anchor of a trade whose entry was decided there. With it, no two orders of a run have the same key; only the 64-bit hash could collide.
+
+   **The instrument is part of the key, and bars don't always name theirs.** `instrument=` (`--instrument`) names it, and `run.toml` keeps it. Without it a paper run uses the program's name, and two runs of one program on two markets give their orders the same ids. That is harmless on paper. **A real connector (phases 3 and 4) must require it.**
 5. **`outputs/DAY.csv` is new.** §3.2's steps files hold the account, the orders and the fills, but D3 promises every output column, so a replay from disk needs them. It names the first column that differs.
 6. **The check at the end of a day is the backtest of the whole journal so far, compared over that day,** as D3 asks. Earlier days were compared when they ended, and an output can't depend on later bars.
 7. **`fills.csv` has a commission for portfolios only.** A strategy's broker doesn't give one per fill, and 0031 makes the column optional. Empty means not given, not zero.
@@ -406,6 +409,11 @@ Also:
 
 - **`_delist` comes from the bars.** A backtest of a panel closes an instrument on its last row; a run can't know which row that is. With the column in the data the two are equal.
 - **Bars closer together than `bar=` are refused** as overlapping. §3.7's full grid check needs the calendar, so it comes with phase 2.
+- **A run that finds a difference records it** (an event) as the last thing it writes, and every later replay fails. D3's "nothing more is written" is about the steps.
+- **A daily bar ends a calendar day after it starts,** in its own time zone: 23 or 25 hours when the clocks change. The zone is `tz=` (`--tz`), a frame's own, or UTC for times that name none. With an `arrived` column and a zone that can't be told, the run is refused instead of guessing.
+- **A `_split`, `_delist` or `Category` value the backtest refuses, or reads another way than `live()`, stops the run** before the model sees it (exit 3).
+- **Exit code 8** is new: the run's files can't be written.
+- **`days.csv` also has the length and hash of `closes.csv` and `events.csv`** when the day ended, so an edit to either shows.
 - **Without `bar=`** (and none declared by the program) a bar's end isn't known, so nothing checks that it had closed.
 
-**Left to phase 2, with restarts:** continuing a run directory (refused until then), the snapshot of §3.1 step 6, warm-up, calendars and expected bars (W0948), and `run.toml` as an input. Phase 1's days are UTC days. A killed run can be replayed up to the bar before its last.
+**Left to phase 2, with restarts:** continuing a run directory (refused until then), the snapshot of §3.1 step 6, warm-up, calendars and expected bars (W0948), and `run.toml` as an input. Phase 1's days are UTC days. A killed run can be replayed up to what its last bar had written.

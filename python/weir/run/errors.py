@@ -19,6 +19,16 @@ class DataError(RunError):
     code = 3
 
 
+class StrategyError(RunError):
+    """The strategy's file can't be loaded: the message says where in it."""
+    code = 4
+
+
+class WriteError(RunError):
+    """The run's files can't be written (a full disk, no permission). What was written before can be replayed."""
+    code = 8
+
+
 class Refused(RunError):
     """A run that may not start: a program this phase can't run, a directory that already holds a run, or a replay
     with another program."""

@@ -38,11 +38,15 @@ bars.to_csv("bars.csv", index_label="t")
 From a shell:
 
 ```bash
-weir run trend.py --paper --bars bars.csv --run runs/first --bar 5min
-weir replay runs/first
+weir run trend.py --paper --bars bars.csv --run runs/shell --bar 5min
+weir replay runs/shell
 ```
 
-The same from Python:
+Give `--bar` whenever you can. Without it, and with no `bar=` in the strategy, Weir doesn't know when a bar ends, and **nothing checks that a bar had closed before the strategy used it**.
+
+If the file has no `instrument` column, say which market it is with `--instrument EUR_USD`. The name is part of every order's id. Without it the strategy's own name is used, and two runs of one strategy on two markets give their orders the same ids.
+
+The same from Python, into a directory of its own:
 
 ```python
 import sys
@@ -70,7 +74,7 @@ The backtest's own broker does. An order decided at a bar's close fills on the n
 
 ## The record
 
-A run needs a directory of its own. The files are plain text, and nothing in them depends on when the run was made, so the same bars give the same files.
+A run needs a directory of its own. The files are plain text, and nothing in them depends on when the run was made: the same strategy on the same bars, with the same settings and the same Weir, gives the same files. Only the strategy's path in `run.toml` can differ. It is written relative to the run's directory, so it names your home folder only when the two are far apart. Move the run or the strategy, and you tell `weir replay` where it is with `--strategy`.
 
 | File | What it holds |
 |---|---|
@@ -84,13 +88,19 @@ A run needs a directory of its own. The files are plain text, and nothing in the
 | `events.csv` | the start, the stop, and bars that were repeated, early or refused |
 | `days.csv` | one row per finished day, with the hashes of its files |
 
-A day is the UTC date of its bars' starts. When it ends, the runner reads its files back and compares them with the backtest of all the bars so far: every output, order, fill, trade and account value. Only then does the day get its row in `days.csv`. If anything differs, the run stops with exit code 2 and writes no more. That would be a bug in Weir: please report it.
+A day is the UTC date of its bars' starts. When it ends, the runner reads its files back and compares them with the backtest of all the bars so far: every output, order, fill, trade and account value. Only then does the day get its row in `days.csv`. If anything differs, the run records that, stops with exit code 2 and writes no more, and `weir replay` fails on it from then on. That would be a bug in Weir: please report it.
 
 `weir replay` makes the same comparison later. `--engine python` replays a run of the Rust engine on the Python one, which checks the two against each other. `--against newer.csv` also lists the bars that a file downloaded again has differently.
 
 **Commission in `fills.csv`.** A portfolio gives each fill's commission. A strategy's broker charges its costs inside each trade's P&L and doesn't split them by fill, so the column is empty. The costs were charged all the same: `pnl` in `trades.csv` and the account are after costs, and `strategy.backtest(...).costs()` lists them by trade.
 
-Weir puts a `.gitignore` in the directory, so a `git add .` doesn't pick the record up.
+**What a replay checks, and what it can't.** Every file of a finished day is checked, and so are the counts and the account in `days.csv`. A run that was killed is checked as far as it got. The hashes are there to catch damage and slips, not cheating: someone who rewrites a run and all of its hashes makes a different run that is consistent. These aren't checked:
+
+- the settings in `run.toml`, except the program's fingerprint;
+- what is added to `closes.csv` or `events.csv` after the last finished day, such as the line for the stop;
+- whether the bars are true. `--against` is for that.
+
+Weir puts a `.gitignore` in the directory, unless there is one, so a `git add .` doesn't pick the record up.
 
 ## When a bar really arrived
 
@@ -101,11 +111,13 @@ Without more information, a bar arrives when it ends: its start plus `--bar`. If
 - A missing bar stays missing, as in a backtest of the same data.
 - A bar said to have arrived before its own end hadn't closed, so using it would be lookahead. Up to 2 seconds early, it waits for its end; earlier than that, the run stops.
 
+**Times and days.** Times are dates with a time, or whole microseconds since 1970; numbers that look like seconds, milliseconds or `20240101` are refused. `--tz America/New_York` says which zone the times without one are in. For daily bars it also says when a day ends, which matters when the clocks change and a day has 23 or 25 hours. If daily bars have an `arrived` column and the file can't say which zone its days are in, the run asks for `--tz` instead of guessing.
+
 ## Several instruments
 
 Add an `instrument` column. A strategy needs `sleeves=`; a portfolio takes it as it is. `--universe A,B` runs some of the instruments, and `--deadline 5s` closes a cross-section 5 seconds after its first bar when an instrument is late.
 
-In a run, as live, nobody knows which bar of an instrument is its last. A backtest does, and closes the position there. To do the same in a run, add a `_delist` column that is 1 on that bar.
+In a run, as live, nobody knows which bar of an instrument is its last. A backtest does, and closes the position there. To do the same in a run, add a `_delist` column that is 1 on that bar and 0 on the others.
 
 ## What a run refuses
 
@@ -116,9 +128,9 @@ It says so before it starts, and writes nothing:
 - a directory that already holds a run: continuing one comes with restarts;
 - a `--bar` that differs from the `bar=` the strategy declares.
 
-A bar the strategy itself refuses, such as a price off its tick grid, stops the run with exit code 3. The bar stays in the record with the reason in `events.csv`, and `weir replay` says it left that bar out.
+A bar the strategy itself refuses, such as a price off its tick grid, stops the run with exit code 3. The bar stays in the record with the reason in `events.csv`. `weir replay` gives it to the strategy again, which must refuse it for the same reason, and says so.
 
-A strategy whose broker applies splits (`splits=True`) needs a `_split` column in the bars.
+A strategy whose broker applies splits (`splits=True`) needs a `_split` column in the bars, 1 where there is no split. A `_split`, `_delist` or `Category` value that isn't one stops the run with exit code 3 before the strategy sees it.
 
 One detail when you compare a run with your own backtest of the same file: `pandas.read_csv` can be off in the last digit of a float by default, and `CsvBars` isn't. Read the file with `float_precision="round_trip"` and the two agree exactly.
 
@@ -129,6 +141,7 @@ One detail when you compare a run with your own backtest of the same file: `pand
 | 0 | done |
 | 2 | the backtest of the bars differs from the run: a bug in Weir, or files edited by hand |
 | 3 | the bars can't be used: a missing column, a bar the strategy refuses, a bar from before its end |
-| 4 | a bad argument, or a strategy that doesn't compile |
+| 4 | a bad argument, or a strategy file that can't be loaded: the message names the line |
 | 5 | refused: another program, or a directory that already holds a run |
 | 6 | another process is writing the run |
+| 8 | the run's files can't be written, such as on a full disk; what was written can still be replayed |
