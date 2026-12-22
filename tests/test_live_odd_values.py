@@ -23,6 +23,7 @@ import unittest
 import warnings
 from decimal import Decimal
 from fractions import Fraction
+from unittest import mock
 
 import numpy as np
 import pandas as pd
@@ -484,6 +485,55 @@ class Warmups(unittest.TestCase):
                             update(DAYS[3])
                     self.assertEqual(quiet(update, DAYS[4]), 2 * n)
                     self.assertEqual(live.log["_split"].tolist(), [1.0, 1.0, 1.0, 2.0, 1.0])
+
+    def test_an_interrupt_while_the_result_is_built(self):
+        """After every row was fed: still all or nothing."""
+        def interrupted(*args, **kw):
+            raise KeyboardInterrupt
+        many = {"universe": ["A"]}
+        bars, weigh = self.bars(splitting()[0]), splitting()[2]
+        long = pd.concat({"A": bars}).swaplevel()
+        table_ = self.actions((3, {"split": 2.0}))
+        named = table_.assign(instrument="A")
+        coded = pd.DataFrame({"close": [1.0], "cat": [1.0]}, index=pd.MultiIndex.from_tuples([(T0, "A")]))
+        cases = [(grouped, many, coded, {}, "pandas.Series"),
+                 (splitting()[0], {}, bars, {"actions": table_}, "weir.orders.Result"),
+                 (splitting()[0], many, long, {"actions": named}, "weir.orders.PanelResult"),
+                 (weigh, many, long[["open", "close"]], {"actions": named}, "weir.portfolio.PortfolioResult")]
+        for prog, universe, frame, kw, builds in cases:
+            for engine in ENGINES:
+                with self.subTest(program=prog.name, panel=bool(universe), engine=engine):
+                    live = prog.live(engine=engine, **universe)
+                    before = state(live)
+                    with mock.patch(builds, interrupted), self.assertRaises(KeyboardInterrupt):
+                        quiet(live.warmup, frame, **kw)
+                    self.assertEqual(before, state(live))
+
+    def test_a_refused_warmup_under_an_open_assembler(self):
+        """The assembler goes on with the timestamp it has open, on the live object as it was."""
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                outs = []
+                for warm in (False, True):
+                    live = ticked.live(universe=["A", "B"], engine=engine)
+                    asm = live.assembler()
+                    for i in range(3):
+                        for inst in "AB":
+                            asm.push(inst, STAMPS[i], close=100.0 + i, x=1.0)
+                    asm.push("A", STAMPS[3], close=104.0, x=1.0)
+                    if warm:
+                        before = state(live)
+                        rows = pd.MultiIndex.from_product([STAMPS[3:6], ["A", "B", "C"]])
+                        frame = pd.DataFrame({"close": [101.0] * 8 + [101.1], "x": 1.0}, index=rows)
+                        _, refused = refusal(live.warmup, frame)
+                        self.assertIn("off the tick grid", str(refused))
+                        self.assertEqual(before, state(live))
+                        self.assertEqual((asm.open, asm.expected), ((STAMPS[3], ["A"]), ["A", "B"]))
+                    closed = asm.push("B", STAMPS[3], close=99.0, x=1.0)
+                    closed += asm.push("A", STAMPS[4], close=98.0, x=1.0) + asm.flush()
+                    outs.append(([(c.t, c.reason, c.values, c.missing) for c in closed], live.state_bytes(),
+                                 live.log.to_dict("list")))
+                self.assertEqual(*outs)
 
     def test_the_room_reserved_for_actions_is_kept(self):
         prog = splitting()[0]

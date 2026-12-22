@@ -4113,8 +4113,8 @@ class LiveStrategy(LiveSignal):
                 cols = self._warmup_splits(data, cols)
             seed = _Seed.of(s, self._stream) if _keeps_prices(s) else None  # the state this warmup starts from
             out, index, arrays = self._feed(data, cols)
-        prices = kept_prices(s, dict(zip([n for n, _ in s.inputs], arrays)),
-                             lambda: _quietly(s._prepare_single, data, cols), _stream_engine(self._stream), seed,
-                             lambda: _replay_feed(s, arrays, cols))
-        split = dict(zip([n for n, _ in s.inputs], arrays)).get(Strategy.SPLIT_INPUT)
-        return Result(s._shape(out, index, native=False), s, prices=prices, split=split)
+            prices = kept_prices(s, dict(zip([n for n, _ in s.inputs], arrays)),
+                                 lambda: _quietly(s._prepare_single, data, cols), _stream_engine(self._stream), seed,
+                                 lambda: _replay_feed(s, arrays, cols))
+            split = dict(zip([n for n, _ in s.inputs], arrays)).get(Strategy.SPLIT_INPUT)
+            return Result(s._shape(out, index, native=False), s, prices=prices, split=split)

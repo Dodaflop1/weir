@@ -2487,10 +2487,11 @@ class LiveSignal(EventsMixin):
         those outputs (a DataFrame for a signal with several outputs). A signal with
         an event input takes each input's table by name, as ``backtest`` does: each
         event is pushed just before the first row whose end reaches it, the rest
-        after the last row."""
+        after the last row. A history it refuses leaves the live signal as it was: it
+        keeps a copy of the state while it runs, so feed one bar with ``update``."""
         with self._undone_if_refused():
             out, index, _ = self._feed(data, cols)
-        return out[0] if self.signal.output_names is None else self.signal._shape(out, index)
+            return out[0] if self.signal.output_names is None else self.signal._shape(out, index)
 
     @property
     def overflowed(self) -> int:

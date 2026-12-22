@@ -1032,14 +1032,15 @@ class LivePanel(EventsMixin):
         each input's table by name, as ``backtest`` does (``old.event_log``
         too): each event is pushed just before the first cross-section whose
         rows end at or after it, the rest after the last one. A frame or
-        table it refuses, at any row, leaves the live panel as it was."""
+        table it refuses, at any row, leaves the live panel as it was: it keeps
+        a copy of the state while it runs, so feed one bar with ``update``."""
         with self._undone_if_refused():
             res, long = self._feed(data, events)
-        pd = _pandas()
-        names = self.signal.output_names
-        if names is None:
-            return pd.Series(res[0], index=long.index, name=self.signal.name)
-        return pd.DataFrame(res.T, columns=list(names), index=long.index, copy=False)
+            pd = _pandas()
+            names = self.signal.output_names
+            if names is None:
+                return pd.Series(res[0], index=long.index, name=self.signal.name)
+            return pd.DataFrame(res.T, columns=list(names), index=long.index, copy=False)
 
     def _feed(self, data, events=None):
         from . import panel
@@ -1337,12 +1338,12 @@ class LivePanelStrategy(SplitsMixin, LivePanel):
         seed = _Seed.of(s, self._stream, self._lane, self._universe) if _keeps_prices(s) else None  # its start
         with self._undone_if_refused():
             res, long = self._feed(data, events)
-        pd = _pandas()
-        bars = pd.DataFrame(s._pad(res).T, columns=s.bar_columns, index=long.index, copy=False)
-        prices = long_prices(s, long, lambda: _quietly(s._prepare_panel, panel.LONG, data, dict(events)),
-                             _stream_engine(self._stream), seed, lambda: _replay_feed(s, data, events))
-        return PanelResult(bars, s, long, panel.grid(long), prices=prices,
-                           split=long.src.get(s.SPLIT_INPUT) if s.splits else None)
+            pd = _pandas()
+            bars = pd.DataFrame(s._pad(res).T, columns=s.bar_columns, index=long.index, copy=False)
+            prices = long_prices(s, long, lambda: _quietly(s._prepare_panel, panel.LONG, data, dict(events)),
+                                 _stream_engine(self._stream), seed, lambda: _replay_feed(s, data, events))
+            return PanelResult(bars, s, long, panel.grid(long), prices=prices,
+                               split=long.src.get(s.SPLIT_INPUT) if s.splits else None)
 
     def __repr__(self) -> str:
         return (f"<weir live panel strategy {self.signal.name}: {len(self._universe)} instruments in the universe, "
@@ -1482,11 +1483,11 @@ class LivePortfolio(SplitsMixin, LivePanel):
         from .portfolio import PortfolioResult
         with self._undone_if_refused():
             res, long = self._feed(data, events)
-        pd = _pandas()
-        g = panel.grid(long)
-        bars = pd.DataFrame(res.T, columns=list(self.signal.output_names), index=long.index, copy=False)
-        return PortfolioResult(bars, self.signal, g.t, g.lane, list(g.lanes), long.level0,
-                               **self.signal._split_inputs(long.src))
+            pd = _pandas()
+            g = panel.grid(long)
+            bars = pd.DataFrame(res.T, columns=list(self.signal.output_names), index=long.index, copy=False)
+            return PortfolioResult(bars, self.signal, g.t, g.lane, list(g.lanes), long.level0,
+                                   **self.signal._split_inputs(long.src))
 
     def _restored(self, instruments, t, listing=None) -> None:
         """As ``LivePanel._restored``, then the holdings and the pending
