@@ -53,6 +53,7 @@ META = ("fingerprint", "same_as", "error")
 _PORTFOLIO_COLUMNS = ("equity", "cash", "turnover", "rebalanced", "scaled", "clipped", "shortfalls", "weight",
                       "fill_qty", "fill_price", "fill_cost", "fill_reason", "delist_qty", "delist_price",
                       "delist_cost")
+_PORTFOLIO_SPLIT_COLUMNS = ("units", "mark")  # and, across a split (design 0020), what its lots left
 _LAYOUT_CAP = 4  # layouts kept per process: settings with their own columns each have one
 
 
@@ -457,21 +458,26 @@ _EXIT2_COLUMNS = ("exit2_price", "exit2_pnl", "exit2_reason")  # the reason: W09
 _CAPACITY_TRADE_COLUMNS = ("entry_qty", "exit_qty", "exit2_qty")
 
 
-def capacity_closed_trades(col, group=None) -> tuple:
+def capacity_closed_trades(col, group=None, split=None) -> tuple:
     """``closed_trades`` for a capacity broker (design 0021, §3.3): the same
     walk as ``Result.trades`` (``orders.walk_trades``), whose trades close
-    only when flat. ``col(name)`` gives a column."""
+    only when flat. ``col(name)`` gives a column; ``split``, for a broker
+    that rescales across splits (design 0020), each position's split."""
     from .orders import _summary, walk_trades
 
     cols = [np.asarray(col(n), dtype=float) for n in ("entry_price", "exit_price", "entry_qty", "exit_reason",
                                                       "trade_pnl", "exit2_price", "exit2_reason", "exit2_pnl",
                                                       "exit_qty", "exit2_qty")]
-    closed, _ = walk_trades(*cols, group=group)
+    closed, _ = walk_trades(*cols, group=group, split=split)
     rows = [_summary(tr, cols[2]) for tr in closed]
     e = np.array([r["entry_bar"] for r in rows], dtype=np.int64)
     x = np.array([r["exit_bar"] for r in rows], dtype=np.int64)
     p = np.array([r["pnl"] for r in rows], dtype=float)
     return e, x, p
+
+
+def _portfolio_columns(prog) -> tuple:
+    return _PORTFOLIO_COLUMNS + (_PORTFOLIO_SPLIT_COLUMNS if prog.splits else ())
 
 
 def _outputs(prog, layout: Layout):
@@ -485,7 +491,7 @@ def _outputs(prog, layout: Layout):
         return None
     pos = {n: j for j, n in enumerate(prog.output_names)}
     if isinstance(prog, Portfolio):
-        names = _PORTFOLIO_COLUMNS
+        names = _portfolio_columns(prog)
     elif isinstance(prog, Strategy):
         names = _PANEL_STRATEGY_COLUMNS + tuple(n for n in _EXIT2_COLUMNS if n in pos)
         if getattr(prog, "capacity", None) is not None:  # design 0021: partial exits (§3.3)
@@ -520,20 +526,23 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
 
     if isinstance(prog, Portfolio):
         pos = _positions(prog, outputs)
-        sel = [pos[n] for n in _PORTFOLIO_COLUMNS]
+        names = list(_portfolio_columns(prog))
+        sel = [pos[n] for n in names]
         if layout.kind is None:
             T = out.shape[1]
             times = _single_index(layout, T)
             mi = layout.cache.get("pf_index")
             if mi is None:
                 mi = layout.cache["pf_index"] = pd.MultiIndex.from_arrays([times, [prog.name] * T])
-            bars = pd.DataFrame(out[sel].T, columns=list(_PORTFOLIO_COLUMNS), index=mi, copy=False)
-            res = PortfolioResult(bars, prog, np.arange(T), np.zeros(T, dtype=np.int64), [prog.name], times)
+            bars = pd.DataFrame(out[sel].T, columns=names, index=mi, copy=False)
+            res = PortfolioResult(bars, prog, np.arange(T), np.zeros(T, dtype=np.int64), [prog.name], times,
+                                  **prog._split_inputs(dict(zip([n for n, _ in prog.inputs], layout.arrays))))
         else:
             g, long = layout.g, layout.long
-            bars = pd.DataFrame(out[sel].T, columns=list(_PORTFOLIO_COLUMNS), index=long.index,
+            bars = pd.DataFrame(out[sel].T, columns=names, index=long.index,
                                 copy=False)
-            res = PortfolioResult(bars, prog, g.t, g.lane, list(g.lanes), long.level0)
+            res = PortfolioResult(bars, prog, g.t, g.lane, list(g.lanes), long.level0,
+                                  **prog._split_inputs(long.src))
         equity = res.equity
         pnl = res.trades["pnl"].to_numpy(dtype=float)
         rows = res._times.get_indexer(pd.Index(res.trades["exit_time"])) if len(pnl) else np.zeros(0, np.int64)
@@ -568,6 +577,10 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
                 "exit_period": np.zeros(0, np.int32), "equity": None}
 
     pos = _positions(prog, outputs)
+    # what a capacity broker holds changes on a split's bar too (design 0020)
+    split = (np.asarray(layout.arrays[[n for n, _ in prog.inputs].index(prog.SPLIT_INPUT)] if layout.kind is None
+                        else layout.long.src[prog.SPLIT_INPUT], dtype=float)
+             if prog.splits and prog.capacity is not None else None)
     if layout.kind is None:
         T = out.shape[1]
 
@@ -580,7 +593,7 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
         checks.warn(checks.strategy_fills(col, layout.cache.get("checks"), prog.capacity,  # W0934
                                           exit2="exit2_price" in pos))
         if prog.capacity is not None:
-            _, x, pnl = capacity_closed_trades(col)
+            _, x, pnl = capacity_closed_trades(col, split=split)
         else:
             _, x, pnl = closed_trades(col("entry_price"), col("exit_price"), col("exit_reason"), col("trade_pnl"),
                                       col("exit2_price"), col("exit2_pnl"))
@@ -600,6 +613,8 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
         fill = ~(np.isnan(out[pos["entry_price"]]) & np.isnan(out[pos["exit_price"]]))
         if "exit2_price" in pos:
             fill |= ~np.isnan(out[pos["exit2_price"]])
+        if split is not None:
+            fill |= split != 1.0
         at = np.flatnonzero(fill)
         at = at[np.argsort(rank[at], kind="stable")]
         lane_lm, t_lm = g.lane[at], g.t[at]
@@ -611,7 +626,7 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
         checks.warn(checks.strategy_fills(col, layout.cache.get("checks"), prog.capacity, at,  # W0934
                                           exit2="exit2_price" in pos))
         if prog.capacity is not None:
-            e, x, pnl = capacity_closed_trades(col, group=lane_lm)
+            e, x, pnl = capacity_closed_trades(col, group=lane_lm, split=None if split is None else split[at])
         else:
             e, x, pnl = closed_trades(col("entry_price"), col("exit_price"), col("exit_reason"), col("trade_pnl"),
                                       col("exit2_price"), col("exit2_pnl"), group=lane_lm)

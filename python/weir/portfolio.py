@@ -33,6 +33,7 @@ import inspect
 import math
 import sys
 import warnings
+from typing import NamedTuple
 
 import numpy as np
 
@@ -355,6 +356,21 @@ class Portfolio(Signal):
         orders.check_split(self, layout)
         return layout
 
+    def _split_inputs(self, columns) -> dict:
+        """What a ``PortfolioResult`` reads of a run's inputs (``columns``: name -> values, in its rows' order): each
+        row's split and open, for a portfolio that splits; nothing for any other."""
+        if not self.splits:
+            return {}
+        return {"split": np.asarray(columns[self.SPLIT_INPUT], dtype=float),
+                "open_": np.asarray(columns["open"], dtype=float)}
+
+    @property
+    def _lots(self) -> bool:
+        """Whether orders are in whole lots (``Weights(lot=)``), so that a split may leave cash in lieu."""
+        node = next(n for n in self.ir.nodes if n.op == PORTFOLIO_OP)
+        lot = self.ir.nodes[node.args[5]]
+        return not (lot.op == "const" and math.isnan(lot.params[0]))
+
     def backtest(self, data=None, *, engine: str | None = None, **cols) -> "PortfolioResult":
         """Run over full history. ``data`` is a panel (a long frame indexed by
         (timestamp, instrument), or one wide frame per input, as for signals),
@@ -375,7 +391,7 @@ class Portfolio(Signal):
             import pandas as pd
             long, g = layout.long, layout.g
             bars = pd.DataFrame(res.T, columns=list(self.output_names), index=long.index, copy=False)
-            out = PortfolioResult(bars, self, g.t, g.lane, list(g.lanes), long.level0)
+            out = PortfolioResult(bars, self, g.t, g.lane, list(g.lanes), long.level0, **self._split_inputs(long.src))
         else:
             out, layout = self._backtest_one(data, cols, engine)
         out._events_later = self._event_rows_later(layout)
@@ -402,7 +418,8 @@ class Portfolio(Signal):
         times = index if index is not None and not isinstance(index, frames.Native) else pd.RangeIndex(T)
         bars = pd.DataFrame(out.T, columns=list(self.output_names),
                             index=pd.MultiIndex.from_arrays([times, [self.name] * T]), copy=False)
-        return PortfolioResult(bars, self, np.arange(T), np.zeros(T, dtype=np.int64), [self.name], times), layout
+        return PortfolioResult(bars, self, np.arange(T), np.zeros(T, dtype=np.int64), [self.name], times,
+                               **self._split_inputs(dict(zip([n for n, _ in self.inputs], layout.arrays)))), layout
 
     def live(self, *, universe=None, engine: str | None = None, clock=None):
         """Run live on many instruments (design 0015, D13): ``update(t,
@@ -529,6 +546,88 @@ def _length(data, cols) -> int:
 
 
 # --- results -------------------------------------------------------------------------------
+class Split(NamedTuple):
+    """An instrument's split on one bar, for ``Episodes.step``: ``q`` new shares per old. With ``Weights(lot=)`` the
+    engine rounds the holding to whole lots and pays the remainder in cash (design 0020, §6.3), which no output
+    reports: ``units``, the bar's ``units`` output (held after all its fills), says what was left, and ``price`` is
+    what the remainder was paid at: the bar's open or, without one, the last ``mark`` before the bar over ``q``.
+    Without a lot, leave both out."""
+    instrument: object
+    q: float
+    units: float | None = None
+    price: float = math.nan
+
+
+class Episodes:
+    """A portfolio's trades, from leaving flat to returning to flat, one cross-section at a time: what
+    ``PortfolioResult.trades`` and ``open_trades`` are made of.
+
+    ``open``: the episodes still open, by instrument: ``entry_time``, ``side``, ``entry_price``, ``units`` (held
+    now), ``pnl`` (cash in minus cash out so far, costs included), ``n_fills`` and ``split_ratio`` (the product of
+    the splits held across so far, as in a strategy's trades)."""
+
+    def __init__(self):
+        self.open: dict = {}
+
+    def step(self, time, fills, splits=()) -> list:
+        """One cross-section at ``time``: ``splits`` (``Split``), which the engine applies before anything trades,
+        then ``fills``, ``(instrument, fill)`` in the order they happened, a fill having ``qty``, ``price``,
+        ``cost`` and ``reason``. Returns the episodes that closed, in order: those of ``open`` with
+        ``instrument``, ``exit_time``, ``exit_price`` and ``reason``."""
+        closed = []
+        for s in splits:
+            if s.q != 1.0 and s.instrument in self.open:
+                self._split(time, s, [f.qty for name, f in fills if name == s.instrument], closed)
+        for name, f in fills:
+            self._fill(time, name, f, closed)
+        return closed
+
+    def _close(self, name, closed, **end) -> None:
+        closed.append({"instrument": name, **self.open.pop(name), **end})
+
+    def _split(self, time, s, traded, closed) -> None:
+        e = self.open[s.instrument]
+        u = held = e["units"] * s.q
+        e["split_ratio"] *= s.q
+        if s.units is not None:
+            # back from the bar's last holding through its fills to what the split left; each step is exact but the
+            # first fill's, so a holding the split didn't round is recognised by that fill leading on from it
+            after = s.units
+            for q in traded[:0:-1]:
+                after = after - q
+            if not traded:
+                held = after
+            elif u + traded[0] != after:
+                held = after - traded[0]
+        e["units"] = held
+        if held != u:
+            e["pnl"] += (u - held) * s.price
+        if held == 0.0:  # every share was paid in cash: closed without a fill
+            self._close(s.instrument, closed, exit_time=time, exit_price=s.price, reason="cash_in_lieu")
+
+    def _fill(self, time, name, f, closed) -> None:
+        """A fill that flips the side closes one episode and opens the next; its quantity and cost are split
+        between them in proportion."""
+        e = self.open.get(name)
+        q, px, cost = f.qty, f.price, f.cost
+        if e is not None and (e["units"] + q == 0.0 or (e["units"] > 0) != (e["units"] + q > 0)):
+            close_q = -e["units"]
+            part = close_q / q
+            e["pnl"] += -close_q * px - cost * part
+            e["n_fills"] += 1
+            self._close(name, closed, exit_time=time, exit_price=px, reason=f.reason)
+            q, cost = q - close_q, cost * (1.0 - part)
+            e = None
+            if q == 0.0:
+                return
+        if e is None:
+            e = self.open[name] = {"entry_time": time, "side": 1 if q > 0 else -1, "entry_price": px, "units": 0.0,
+                                   "pnl": 0.0, "n_fills": 0, "split_ratio": 1.0}
+        e["units"] += q
+        e["pnl"] += -q * px - cost
+        e["n_fills"] += 1
+
+
 class PortfolioResult(Tables):
     """A portfolio backtest (design 0015).
 
@@ -551,9 +650,17 @@ class PortfolioResult(Tables):
     costs were computed on over the equity before it. ``trades``: each
     instrument's closed *episodes*, from leaving flat to returning to flat,
     with their P&L (cash in minus cash out, costs included); ``open_trades``
-    the episodes still open. ``stats()``: the account's statistics."""
+    the episodes still open. A portfolio that splits (design 0020) gives both a
+    ``split_ratio``, as a strategy's trades have: the product of the splits
+    the episode was held across. Prices and quantities are in the shares
+    trading at each fill, and the cash paid for part of a lot after a split
+    is in the P&L; an episode it ends has the reason ``cash_in_lieu``.
+    ``stats()``: the account's statistics.
 
-    def __init__(self, bars, pf: Portfolio, t, lane, instruments, level0):
+    ``split`` and ``open_``: each row's ``_split`` and open, for a portfolio
+    that splits (``Portfolio._split_inputs``)."""
+
+    def __init__(self, bars, pf: Portfolio, t, lane, instruments, level0, split=None, open_=None):
         import pandas as pd
 
         self.portfolio = pf
@@ -583,7 +690,7 @@ class PortfolioResult(Tables):
             hit = np.flatnonzero(np.diff(np.concatenate([[0.0], series])) > 0)
             self._first_rows[k] = self._times[hit[0]] if len(hit) else None
         self.fills = self._fills()
-        self.trades, self.open_trades = self._episodes()
+        self.trades, self.open_trades = self._episodes(split, open_)
 
     def _fills(self):
         """One row per fill, ordered as they happened: by timestamp; at the open
@@ -595,6 +702,7 @@ class PortfolioResult(Tables):
         b = self.bars
         at_close = self.portfolio.fills == "close"
         rows = []
+        self._fill_t = np.zeros(0, dtype=np.int64)  # each fill's grid row
         for kind, (q, p, c) in (("order", ("fill_qty", "fill_price", "fill_cost")),
                                 ("delist", ("delist_qty", "delist_price", "delist_cost"))):
             qty = b[q].to_numpy()
@@ -616,46 +724,46 @@ class PortfolioResult(Tables):
         df = pd.concat(rows, ignore_index=True)
         # delistings and liquidations: the sell/buy split only orders the fills of one phase
         df = df.sort_values(["_t", "_phase", "_side", "_lane"], kind="stable")
+        self._fill_t = df["_t"].to_numpy()
         return df[cols].reset_index(drop=True)
 
-    def _episodes(self):
-        """Each instrument's episodes, from leaving flat to returning to flat.
-        A fill that flips the side closes one episode and opens the next; its
-        quantity and cost are split between them in proportion."""
+    def _episodes(self, split, open_):
+        """Each instrument's episodes (``Episodes``), from the fills in the order they happened and, for a portfolio
+        that splits, the splits of what it held."""
         import pandas as pd
 
-        rows, open_ = [], {}
-        cur: dict = {}
-        for f in self.fills.itertuples(index=False):
-            e = cur.get(f.instrument)
-            q, px, cost = f.qty, f.price, f.cost
-            if e is not None and (e["units"] + q == 0.0 or (e["units"] > 0) != (e["units"] + q > 0)):
-                close_q = -e["units"]
-                part = close_q / q
-                e["pnl"] += -close_q * px - cost * part
-                e.update(exit_time=f.time, exit_price=px, reason=f.reason, n_fills=e["n_fills"] + 1)
-                rows.append(e)
-                cur.pop(f.instrument)
-                q, cost = q - close_q, cost * (1.0 - part)
-                e = None
-                if q == 0.0:
-                    continue
-            if e is None:
-                e = cur[f.instrument] = {"instrument": f.instrument, "entry_time": f.time, "side": 1 if q > 0 else -1,
-                                         "entry_price": px, "units": 0.0, "pnl": 0.0, "n_fills": 0}
-            e["units"] += q
-            e["pnl"] += -q * px - cost
-            e["n_fills"] += 1
+        book = Episodes()
+        steps: dict = {}  # grid row -> (its splits, its fills)
+        if split is not None:
+            for r in np.flatnonzero(np.asarray(split, dtype=float) != 1.0):
+                steps.setdefault(int(self._t[r]), ([], []))[0].append(self._split_of(r, split, open_))
+        for t, f in zip(self._fill_t.tolist(), self.fills.itertuples(index=False)):
+            steps.setdefault(t, ([], []))[1].append((f.instrument, f))
+        rows = []
+        for t in sorted(steps):
+            splits, fills = steps[t]
+            rows += book.step(fills[0][1].time if fills else self._times[t], fills, splits)
         cols = ["instrument", "entry_time", "exit_time", "side", "entry_price", "exit_price", "reason", "n_fills",
-                "pnl"]
+                "pnl"] + (["split_ratio"] if split is not None else [])
         if rows:
             trades = pd.DataFrame([{c: r[c] for c in cols} for r in rows])
         else:
             trades = pd.DataFrame({c: pd.Series(dtype=object if c in ("instrument", "reason") else float)
                                    for c in cols})
-        for name, e in cur.items():
-            open_[name] = {k: e[k] for k in ("entry_time", "side", "entry_price", "units", "pnl", "n_fills")}
-        return trades, open_
+        keep = ["entry_time", "side", "entry_price", "units", "pnl", "n_fills"] + cols[9:]
+        return trades, {name: {k: e[k] for k in keep} for name, e in book.open.items()}
+
+    def _split_of(self, r, split, open_) -> "Split":
+        """The split on long row ``r``, as ``Episodes.step`` takes it."""
+        name, q = self.instruments[self._lane[r]], engine_py.split_ratio(float(split[r]))
+        if not self.portfolio._lots:
+            return Split(name, q)
+        price = float(open_[r])
+        if math.isnan(price):  # no open: the lane's last mark before this bar, in the new shares
+            before = np.flatnonzero((self._lane == self._lane[r]) & (self._t < self._t[r]))
+            if len(before):
+                price = float(self.bars["mark"].iat[before[np.argmax(self._t[before])]]) / q
+        return Split(name, q, float(self.bars["units"].iat[r]), price)
 
     def instrument(self, name):
         """One instrument's rows, indexed by timestamp."""
