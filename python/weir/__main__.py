@@ -1,4 +1,4 @@
-"""Command-line interface for Weir: ``python -m weir explain`` and ``check``."""
+"""Command-line interface for Weir: ``python -m weir explain``, ``check``, ``run`` and ``replay``."""
 
 from __future__ import annotations
 
@@ -94,6 +94,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_check.add_argument("files", nargs="+", metavar="FILE", help="Python file(s) to check.")
 
+    from .run.cli import add_parsers
+    add_parsers(sub)
     return parser
 
 
@@ -103,6 +105,9 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_explain(args.code)
     if args.cmd == "check":
         return _cmd_check(args.files)
+    if args.cmd in ("run", "replay"):
+        from .run import cli
+        return (cli.cmd_run if args.cmd == "run" else cli.cmd_replay)(args)
     return 2
 
 

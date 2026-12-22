@@ -1,0 +1,130 @@
+# Paper trading: run a strategy on replayed bars
+
+`weir run` feeds bars to a strategy or a portfolio one closed bar at a time, as a live process would, fills its orders on paper and keeps a record. Everything it writes can be checked: the backtest of the bars it recorded gives the same run again, bit for bit.
+
+So far the bars come from a file. Live feeds, continuing a run after a restart, limits and real brokers are later phases of [design 0034](../design/0034-paper-trading-and-connectors.md). Nothing here needs an account or a key, and nothing connects to a network.
+
+## A first run
+
+A strategy, in a file of its own, `trend.py`:
+
+```python
+from pathlib import Path
+
+Path("trend.py").write_text('''
+from weir import Orders, Price, crossover, crossunder, ema, from_entry, percent_of_equity, strategy, where
+
+@strategy(size=percent_of_equity(50), capital=10_000)
+def trend(open: Price, high: Price, low: Price, close: Price) -> Orders:
+    fast, slow = ema(close, 10), ema(close, 30)
+    return Orders(entry=where(crossover(fast, slow), 1.0, 0.0), exit=crossunder(fast, slow), stop=from_entry(-0.01))
+''')
+```
+
+And some bars, `bars.csv`: a time column (each bar's start, UTC unless it says otherwise) and a column for each input of the strategy. These are made up:
+
+```python
+import numpy as np
+import pandas as pd
+
+rng = np.random.default_rng(3)
+close = np.round(100 + np.cumsum(rng.integers(-10, 11, 2000)) * 0.01, 2)
+open_ = np.r_[close[:1], close[:-1]]
+bars = pd.DataFrame({"open": open_, "high": np.maximum(open_, close) + 0.02, "low": np.minimum(open_, close) - 0.02,
+                     "close": close}, index=pd.date_range("2026-01-05", periods=2000, freq="5min", tz="UTC"))
+bars.to_csv("bars.csv", index_label="t")
+```
+
+From a shell:
+
+```bash
+weir run trend.py --paper --bars bars.csv --run runs/first --bar 5min
+weir replay runs/first
+```
+
+The same from Python:
+
+```python
+import sys
+
+sys.path.insert(0, ".")   # where trend.py is
+
+from trend import trend
+from weir.run import CsvBars, Runner, replay
+
+run = Runner(trend, bars=CsvBars("bars.csv"), run_dir="runs/first", bar="5min").until_end()
+print(len(run.equity), "steps,", len(run.ledger), "closed trades")
+print(replay("runs/first", trend).days, "days, the same in the backtest bit for bit")
+```
+
+```text
+2000 steps, 35 closed trades
+7 days, the same in the backtest bit for bit
+```
+
+`run.ledger` is the closed trades and `run.equity` the account at every step. `run.step()` runs one closed bar at a time and gives back what the strategy's `live().update()` returned; call `run.close()` when you stop early.
+
+## What fills an order
+
+The backtest's own broker does. An order decided at a bar's close fills on the next bar, at the prices, costs, caps and margin the strategy declares. There is no second fill model, so a paper run and a backtest can't fill differently. It also means a paper run says nothing about how a real broker would have filled you.
+
+## The record
+
+A run needs a directory of its own. The files are plain text, and nothing in them depends on when the run was made, so the same bars give the same files.
+
+| File | What it holds |
+|---|---|
+| `run.toml` | the program's fingerprint, Weir's version, the engine and the run's settings |
+| `bars/DAY.csv` | every bar the strategy was given, written before it saw the bar |
+| `steps/DAY.csv` | per bar: the account, the fills on it, and the orders to have working for the next |
+| `outputs/DAY.csv` | per bar: every column of the backtest's `res.bars` |
+| `trades.csv` | one row per closed trade |
+| `fills.csv` | every fill |
+| `closes.csv` | when each cross-section of a panel closed and why, and the late bars |
+| `events.csv` | the start, the stop, and bars that were repeated, early or refused |
+| `days.csv` | one row per finished day, with the hashes of its files |
+
+A day is the UTC date of its bars' starts. When it ends, the runner reads its files back and compares them with the backtest of all the bars so far: every output, order, fill, trade and account value. Only then does the day get its row in `days.csv`. If anything differs, the run stops with exit code 2 and writes no more. That would be a bug in Weir: please report it.
+
+`weir replay` makes the same comparison later. `--engine python` replays a run of the Rust engine on the Python one, which checks the two against each other. `--against newer.csv` also lists the bars that a file downloaded again has differently.
+
+Weir puts a `.gitignore` in the directory, so a `git add .` doesn't pick the record up.
+
+## When a bar really arrived
+
+Without more information, a bar arrives when it ends: its start plus `--bar`. If you recorded when each one came, put it in a column `arrived`, and the replay has the same late bars:
+
+- A bar that arrives after a later one of its instrument, or after its cross-section has closed, is dropped and reported (W0903). It is never put back into the past.
+- A bar the strategy already has is ignored, and so is a corrected version of it. `events.csv` lists both.
+- A missing bar stays missing, as in a backtest of the same data.
+- A bar said to have arrived before its own end hadn't closed, so using it would be lookahead. Up to 2 seconds early, it waits for its end; earlier than that, the run stops.
+
+## Several instruments
+
+Add an `instrument` column. A strategy needs `sleeves=`; a portfolio takes it as it is. `--universe A,B` runs some of the instruments, and `--deadline 5s` closes a cross-section 5 seconds after its first bar when an instrument is late.
+
+In a run, as live, nobody knows which bar of an instrument is its last. A backtest does, and closes the position there. To do the same in a run, add a `_delist` column that is 1 on that bar.
+
+## What a run refuses
+
+It says so before it starts, and writes nothing:
+
+- a strategy that reads event inputs, including `adjusted()` prices, or trades a futures chain: a run doesn't record those yet;
+- what `live()` refuses, such as a portfolio with `fills="close"`;
+- a directory that already holds a run: continuing one comes with restarts;
+- a `--bar` that differs from the `bar=` the strategy declares.
+
+A strategy whose broker applies splits (`splits=True`) needs a `_split` column in the bars.
+
+One detail when you compare a run with your own backtest of the same file: `pandas.read_csv` can be off in the last digit of a float by default, and `CsvBars` isn't. Read the file with `float_precision="round_trip"` and the two agree exactly.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | done |
+| 2 | the backtest of the bars differs from the run: a bug in Weir, or files edited by hand |
+| 3 | the bars can't be used: a missing column, a bar the strategy refuses, a bar from before its end |
+| 4 | a bad argument, or a strategy that doesn't compile |
+| 5 | refused: another program, or a directory that already holds a run |
+| 6 | another process is writing the run |
