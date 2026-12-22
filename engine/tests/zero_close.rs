@@ -92,11 +92,12 @@ fn a_target_of_0_closes_at_a_close_of_0() {
 
 #[test]
 fn another_target_has_no_size_at_a_close_not_above_0() {
-    // A keeps its 50 units, worth what they are worth, held aside; B goes to half of its own 500
-    for close in [0.0, -0.0, -5.0, 5e-324] {
+    // A keeps its 50 units, worth what they are worth, held aside; B goes to half of its own 500,
+    // or of the equity where that is less (250 at -5)
+    for (close, b) in [(0.0, 25.0), (-0.0, 25.0), (-5.0, 12.5), (5e-324, 25.0)] {
         let (out, batch_overflows, live_overflows, _) = zero_close_run(close, 0.5);
-        assert_eq!(out[..6], [50.0, 0.0, 0.0, 50.0, -25.0, 0.0], "orders at {close}");
-        assert_eq!(out[6..12], [0.0, 50.0, 50.0, 0.0, 50.0, 25.0], "units at {close}");
+        assert_eq!(out[..6], [50.0, 0.0, 0.0, 50.0, b - 50.0, 0.0], "orders at {close}");
+        assert_eq!(out[6..12], [0.0, 50.0, 50.0, 0.0, 50.0, b], "units at {close}");
         assert_eq!((batch_overflows, live_overflows), (0, 0));
     }
 }
