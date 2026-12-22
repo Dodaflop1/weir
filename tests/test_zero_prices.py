@@ -1,5 +1,13 @@
 """LUC-173: prices at or below 0 in a portfolio.
 
+- A rebalance at a price that isn't above 0, or so small that the size overflows. Python raised
+  ``ZeroDivisionError`` at 0 (in live, after the state had changed); Rust skipped the whole rebalance, or gave a NaN
+  order for a close; below 0 both turned a long into a short. The rule, on both engines, backtest and live: a target
+  that isn't 0 has no size there, so the instrument gets no order and is held aside as an absent one is; a target of
+  0 closes it; the others rebalance as usual. Hand cases with exact numbers; random portfolios on panels with such
+  prices planted (Rust == Python, live == backtest, the account replayed from the fills, snapshots restored on the
+  other engine); and portfolios whose prices stay above 0 never take the new paths.
+
 - An account whose equity is exactly 0 while it holds units (a book whose only instrument closes at 0, or a gain and
   a loss that cancel): the drifted ``weight`` divides by it. Python raised ``ZeroDivisionError``, in a backtest and,
   after the portfolio's state had changed, in live; the Rust engine carries on. Both now carry on: the weight is what
@@ -10,6 +18,7 @@ import math
 import os
 import sys
 import unittest
+from unittest import mock
 
 import numpy as np
 import pandas as pd
@@ -20,8 +29,10 @@ sys.path.insert(0, HERE)
 
 import weir  # noqa: E402
 from test_guarantees import same  # noqa: E402
-from test_portfolio import quiet  # noqa: E402
-from weir import Price, Ratio, Weights, portfolio  # noqa: E402
+from test_portfolio import invariants, quiet, random_portfolio  # noqa: E402
+from test_portfolio_live import feed, first_universe, sections, step_mismatch  # noqa: E402
+from test_portfolio_lots import lot_portfolio  # noqa: E402
+from weir import Costs, Price, Ratio, Weights, engine_py, portfolio  # noqa: E402
 
 ENGINES = ["python", "rust"] if weir.engine() == "rust" else ["python"]
 DAYS = pd.date_range("2024-01-01", periods=5, freq="D")
@@ -48,11 +59,214 @@ def live(pf, df, engine, restore=None):
     lv = pf.live(universe=list(df.index.unique(1)), engine=engine)
     out = []
     for i, (t, g) in enumerate(df.groupby(level=0, sort=True)):
-        if restore is not None:
-            lv = weir.load_state(pf, lv.state_bytes(), engine=restore[i % len(restore)])
+        if restore is not None and i:
+            lv = weir.load_state(pf, lv.state_bytes(), universe=lv.universe, instruments=lv.instruments,
+                                engine=restore[i % len(restore)])
         step = quiet(lv.update, t, {name: dict(row) for (_, name), row in g.iterrows()})
         out.append({name: {**v, **step.account} for name, v in step.values.items()})
     return out
+
+
+NAN = float("nan")
+TINY = 5e-324
+SEEDS = range(40)
+
+
+class HandCases(unittest.TestCase):
+    """A and B at 10, half the account each: 5,000 units of each from day 2, when B closes at the odd price."""
+
+    def run_all(self, pf, df):
+        """The backtest's bars: the same on every engine, and live's, with and without restores."""
+        ref = None
+        for engine in ENGINES:
+            bars = quiet(pf.backtest, df, engine=engine).bars
+            ref = bars if ref is None else ref
+            for c in bars.columns:
+                self.assertTrue(same(bars[c].to_numpy(), ref[c].to_numpy()), (engine, c))
+            for restore in (None, ENGINES):
+                for t, step in zip(DAYS, live(pf, df, engine, restore)):
+                    for inst, values in step.items():
+                        for c, v in values.items():
+                            self.assertTrue(same(np.array([v]), ref.loc[(t, inst), [c]].to_numpy()), (t, inst, c))
+        return ref.xs("A", level=1), ref.xs("B", level=1)
+
+    def test_no_size_no_order_and_the_others_rebalance(self):
+        # A closes at 20 on day 2. B is held aside at its value; A goes to half of what is left (its own 100,000):
+        # 2,500 units
+        for price in (0.0, -0.0, -5.0, TINY):
+            with self.subTest(price=price):
+                a, b = self.run_all(book(), panel(A=([10, 20, 20], [.5] * 3, [10, 10, 20]),
+                                                  B=([10, price, 10], [.5] * 3)))
+                self.assertEqual(a["order"].iloc[1], -2_500.0)
+                self.assertEqual(a["units"].tolist(), [0.0, 5_000.0, 2_500.0])
+                self.assertEqual(b["order"].iloc[1], 0.0)
+                self.assertTrue(math.isnan(b["target"].iloc[1]))
+                self.assertEqual(b["units"].tolist(), [0.0, 5_000.0, 5_000.0])
+                self.assertEqual(b["missed"].tolist(), [0.0] * 3)
+                # 100,000 in A, then 50,000 of cash, 50,000 in A and 50,000 in B: back to half each
+                self.assertEqual(a["equity"].tolist(), [100_000.0, 100_000.0 + 5_000.0 * price, 150_000.0])
+                self.assertEqual((a["order"].iloc[2], b["order"].iloc[2]), (1_250.0, 2_500.0))
+
+    def test_a_target_of_zero_closes(self):
+        for price in (0.0, -5.0, TINY):
+            for lot in (None, 1.0):
+                for w in (0.0, NAN):
+                    with self.subTest(price=price, lot=lot, w=w):
+                        @portfolio(name="lots", capital=100_000.0, cash_buffer=0.0)
+                        def pf(open: Price, close: Price, w: Ratio) -> Weights:
+                            return Weights(w, lot=lot)
+                        a, b = self.run_all(pf, panel(A=([10, 10, 10], [.5] * 3), B=([10, price, 10], [.5, w, w])))
+                        self.assertEqual(b["order"].iloc[1], -5_000.0)
+                        self.assertEqual(b["target"].iloc[1], 0.0)
+                        self.assertEqual(b["units"].tolist(), [0.0, 5_000.0, 0.0])
+                        self.assertEqual(b["fill_price"].iloc[2], 10.0)
+                        self.assertEqual(b["fill_qty"].iloc[2], -5_000.0)
+
+    def test_the_cost_of_closing_is_per_unit(self):
+        """The solve sets aside what the close will cost, counted on its units: 5,000 at 1 each, at 0 and below."""
+        costs = Costs(commission_per_unit=1.0)
+        for price, equity in ((0.0, 45_000.0), (-5.0, 20_000.0)):
+            for basis in ("solve", "pre_trade"):
+                with self.subTest(price=price, basis=basis):
+                    pf = book(costs=costs, cost_basis=basis)
+                    df = panel(A=([10, 10, 10], [0, 0, 0]), B=([10, price, price], [.5, 0, 0], [10, 10, price]))
+                    a, b = self.run_all(pf, df)
+                    units = b["units"].iloc[1]
+                    self.assertEqual(b["order"].iloc[1], -units)
+                    self.assertEqual(b["fill_cost"].iloc[2], units)
+                    self.assertEqual(b["units"].iloc[2], 0.0)
+        # the others are sized on the equity left after that cost: A's target is all of it
+        pf = book(costs=Costs(commission_per_order=1_000.0))
+        a, b = self.run_all(pf, panel(A=([10, 10, 10], [0, 1, 1]), B=([10, 0, 0], [.5, 0, 0], [10, 10, 0])))
+        # day 2: 99,000 less B's 49,500 and its order's 1,000 is what A and B's close share
+        left = a["equity"].iloc[1] - 2_000.0
+        self.assertEqual(a["order"].iloc[1], left / 10.0)
+
+    def test_a_short_at_a_negative_price(self):
+        a, b = self.run_all(book(long_only=False), panel(A=([10, 10, 10], [.5] * 3),
+                                                         B=([10, -5, 10], [-.5, -.5, -.5])))
+        self.assertEqual(b["units"].tolist(), [0.0, -5_000.0, -5_000.0])
+        self.assertEqual(b["order"].iloc[1], 0.0)
+        a, b = self.run_all(book(long_only=False), panel(A=([10, 10, 10], [.5] * 3), B=([10, -5, 10], [-.5, 0, 0])))
+        self.assertEqual(b["units"].tolist(), [0.0, -5_000.0, 0.0])
+
+    def test_the_weights_of_the_others_are_not_scaled_for_it(self):
+        """Weights of 1 and 1 are above max_gross only while both can be sized."""
+        a, b = self.run_all(book(), panel(A=([10, 10, 10], [1] * 3), B=([10, 0, 10], [1] * 3)))
+        self.assertEqual(a["scaled"].tolist(), [1.0, 1.0, 2.0])
+        self.assertEqual(a["target"].tolist(), [0.5, 1.0, 0.5])
+
+    def test_fills_at_the_close_and_absent_at_the_last_close(self):
+        """The backtest-only settings: the rule is the same, and an absent lane is closed at a last close of 0."""
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                df = panel(A=([10, 20, 20], [.5] * 3), B=([10, 0, 10], [.5, .5, .5]))
+                b = quiet(book(fills="close").backtest, df, engine=engine).bars
+                self.assertEqual(b.xs("A", level=1)["units"].tolist(), [5_000.0, 2_500.0, 3_750.0])
+                self.assertEqual(b.xs("B", level=1)["units"].tolist(), [5_000.0, 5_000.0, 7_500.0])
+                df = panel(A=([10, 10, 10, 10], [.5] * 4), B=([10, 0, 10, 10], [.5] * 4))
+                df = df.drop((DAYS[2], "B"))
+                b = quiet(book(fills="close", absent="last_close").backtest, df, engine=engine).bars
+                # day 3, B absent: closed at its last close, 0; day 4: 50,000 left, half in each
+                self.assertEqual(b.xs("A", level=1)["units"].tolist(), [5_000.0, 2_500.0, 2_500.0, 2_500.0])
+                self.assertEqual(b.xs("B", level=1)["units"].tolist(), [5_000.0, 5_000.0, 2_500.0])
+
+
+# =====================================================================================================================
+def odd_panel(seed, odd=(0.0, -0.0, -0.25, -7.5, TINY), share=0.12):
+    """Up to 6 instruments on hourly bars, prices on a 0.25 grid from integer walks, with missing and NaN bars,
+    late listings and delistings; ``share`` of the opens and closes are one of ``odd``."""
+    rng = np.random.default_rng(seed + 173)
+    n, T = int(rng.integers(1, 7)), 70
+    times = pd.date_range("2024-01-02", periods=T, freq="1h")
+    rows, keys = [], []
+    for j in range(n):
+        a = 0 if j == 0 else int(rng.integers(0, 20))
+        b = T if rng.random() < 0.6 else int(rng.integers(40, T))
+        c = 200 + np.cumsum(rng.integers(-6, 7, T))
+        for i in range(a, b):
+            if i > a and rng.random() < 0.05:
+                continue
+            o, cl = float(c[i] + rng.integers(-3, 4)) * 0.25, float(c[i]) * 0.25
+            if rng.random() < share:
+                cl = float(odd[int(rng.integers(len(odd)))])
+            if rng.random() < share:
+                o = float(odd[int(rng.integers(len(odd)))])
+            if rng.random() < 0.02:
+                o = NAN
+            keys.append((times[i], f"X{j}"))
+            rows.append([o, cl, float(rng.integers(-8, 9)) * 0.25, float(rng.random() < 0.4),
+                         float([0.5, 1.0, 0.0][int(rng.integers(3))])])
+    df = pd.DataFrame(rows, index=pd.MultiIndex.from_tuples(keys, names=["time", "instrument"]),
+                      columns=["open", "close", "x", "flag", "lot"])
+    return df.sort_index()
+
+
+GRID = (0.0, -0.25, -7.5)  # a price on a tick grid can't be 5e-324
+
+
+def cases(**kw):
+    for seed in SEEDS:
+        yield seed, random_portfolio(seed, **kw), odd_panel(seed)
+        yield seed, lot_portfolio(seed, **kw), odd_panel(seed, GRID)
+
+
+class RandomPortfolios(unittest.TestCase):
+    def test_rust_equals_python(self):
+        if len(ENGINES) == 1:
+            self.skipTest("the Rust engine isn't built")
+        held = closed = 0
+        for seed, pf, df in cases():
+            with self.subTest(pf.name):
+                a, b = (quiet(pf.backtest, df, engine=e).bars for e in ENGINES)
+                for c in a.columns:
+                    self.assertTrue(same(a[c].to_numpy(), b[c].to_numpy()), c)
+                self.assertFalse(a["order"].isna().any())
+                low = (df["close"].reindex(a.index) <= 0.0) & (a["rebalanced"] == 1.0) & (a["units"] != 0.0)
+                self.assertTrue((a["order"][low & a["target"].isna()] == 0.0).all())
+                held += int((low & a["target"].isna()).sum())
+                closed += int((low & (a["order"] == -a["units"])).sum())
+        self.assertGreater(held, 50)
+        self.assertGreater(closed, 20)
+
+    def test_live_is_the_backtest(self):
+        for seed, pf, df in cases(fills="tradingview", absent="hold"):
+            secs = sections(df)
+            for engine in ENGINES:
+                with self.subTest(pf.name, engine=engine):
+                    lv = pf.live(universe=first_universe(secs), engine=engine)
+                    half = len(secs) // 2
+                    steps = quiet(feed, lv, secs[:half])
+                    back = weir.load_state(pf, lv.state_bytes(), universe=lv.universe, instruments=lv.instruments,
+                                           engine=ENGINES[ENGINES.index(engine) - 1])
+                    more = quiet(feed, lv, secs[half:])
+                    self.assertEqual(repr(quiet(feed, back, secs[half:])), repr(more))
+                    self.assertEqual(back.state_bytes(), lv.state_bytes())
+                    self.assertIsNone(step_mismatch(steps + more, quiet(pf.backtest, df, engine=engine)))
+
+    def test_the_account_is_its_fills(self):
+        """Cash, units and equity replayed from the fills alone. (A cash account's floor isn't checked: a long at a
+        negative price costs cash to hold and to close.)"""
+        for seed in SEEDS:
+            pf, df = random_portfolio(seed, max_gross=1.5, absent="hold"), odd_panel(seed)
+            with self.subTest(seed=seed):
+                self.assertIsNone(invariants(pf, df, quiet(pf.backtest, df, engine="python")))
+
+
+class PositivePrices(unittest.TestCase):
+    def test_the_new_paths_are_not_taken(self):
+        """With no price at or below 0, every weight can be sized and no close is counted on its units, so the
+        outputs are what they were."""
+        for seed in SEEDS:
+            for make, odd in ((random_portfolio, (1e-6, 1.0, 1e9)), (lot_portfolio, (0.25, 1.0, 1e9))):
+                pf, df = make(seed), odd_panel(seed, odd)
+                with self.subTest(pf.name):
+                    now = quiet(pf.backtest, df, engine="python").bars
+                    with mock.patch.object(engine_py.Portfolio, "_sizable", lambda *a: True), \
+                            mock.patch.object(engine_py.Portfolio, "_closing", side_effect=AssertionError):
+                        was = quiet(pf.backtest, df, engine="python").bars
+                    for c in now.columns:
+                        self.assertTrue(same(now[c].to_numpy(), was[c].to_numpy()), c)
 
 
 class EquityOfZero(unittest.TestCase):

@@ -497,24 +497,42 @@ impl Portfolio {
     /// commission at the fill price plus the adverse move on every unit.
     #[inline]
     fn cost(&self, i: usize, d: f64) -> f64 {
-        if d == 0.0 {
-            return 0.0;
-        }
         let px = self.px[i];
-        let q = d.abs() / self.price_of(px);
-        let side = if d > 0.0 { 1.0 } else { -1.0 };
+        let Some((q, side)) = self.trade(i, d) else { return 0.0 };
         self.comm_at(q, self.price_of(px + side * self.adv)) + self.money(q, self.adv)
     }
 
     /// The commission part of `cost` (the pre-trade basis books it on each fill).
     #[inline]
     fn commission(&self, i: usize, d: f64) -> f64 {
-        if d == 0.0 {
-            return 0.0;
-        }
         let px = self.px[i];
-        let side = if d > 0.0 { 1.0 } else { -1.0 };
-        self.comm_at(d.abs() / self.price_of(px), self.price_of(px + side * self.adv))
+        let Some((q, side)) = self.trade(i, d) else { return 0.0 };
+        self.comm_at(q, self.price_of(px + side * self.adv))
+    }
+
+    /// The units and the side of trading notional `d` in lane `i` at `px[i]`, or `None` for no trade. At a price at
+    /// or below 0 a notional gives no number of units, and the only order is the one that closes the lane
+    /// (LUC-173).
+    #[inline]
+    fn trade(&self, i: usize, d: f64) -> Option<(f64, f64)> {
+        let p = self.price_of(self.px[i]);
+        if p.is_nan() || p <= 0.0 {
+            let u = self.units[i];
+            return Some((u.abs(), if u < 0.0 { 1.0 } else { -1.0 }));
+        }
+        (d != 0.0).then(|| (d.abs() / p, if d > 0.0 { 1.0 } else { -1.0 }))
+    }
+
+    /// Whether weight `x` (not 0) can be turned into units of lane `i` at `px[i]` (LUC-173): the price is above 0,
+    /// and not so small that the units or their cost overflow (at most `max_gross` of the equity).
+    #[inline]
+    fn sizable(&self, i: usize, x: f64, equity: f64) -> bool {
+        let p = self.price_of(self.px[i]);
+        if p.is_nan() || p <= 0.0 {
+            return false;
+        }
+        let d = x.abs().min(self.max_gross) * equity;
+        !d.is_finite() || ((d / p).is_finite() && self.cost(i, d).is_finite())
     }
 
     /// cash + Σ units * mark over lanes holding units, in lane order (Neumaier).
@@ -723,6 +741,9 @@ impl Portfolio {
                     clipped = true;
                 }
                 self.px[j] = c[j];
+                if x != 0.0 && !self.sizable(j, x, equity) {
+                    continue; // LUC-173: no size at this price, so no order: held aside, as an absent lane
+                }
             } else if self.last_close && !self.mark[j].is_nan() {
                 x = 0.0;
                 self.px[j] = self.mark[j];
@@ -800,9 +821,10 @@ impl Portfolio {
             // D8: the target rounded toward zero to the lot; an order below the minimum notional at
             // this close is dropped (the lane keeps its units)
             let lot = self.lot[i];
-            let mut d = lot_units((self.w[i] * v_after) / self.price_of(self.px[i]), lot) - held;
-            // a lot in use that can't be applied: no order, counted. Without a lot, a NaN order (a close of 0)
-            // stays NaN, as before phase 3.
+            // (a lane at a price at or below 0 is here only to be closed: its target is 0 units)
+            let p = self.price_of(self.px[i]);
+            let mut d = if p > 0.0 { lot_units((self.w[i] * v_after) / p, lot) } else { 0.0 } - held;
+            // a lot in use that can't be applied: no order, counted. Without a lot a NaN order stays NaN.
             let lot_nan = d.is_nan() && !(lot.is_nan() || lot == 0.0);
             if lot_nan {
                 self.lot_failed(i, overflow, row);

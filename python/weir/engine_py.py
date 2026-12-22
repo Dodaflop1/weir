@@ -5967,20 +5967,42 @@ class Portfolio:
     def _cost(self, i, d) -> float:
         """The cost of trading notional ``d`` (signed) in lane ``i`` at ``_px[i]``:
         commission at the fill price plus the adverse move on every unit."""
-        if d == 0.0:
-            return 0.0
         px = self._px[i]
-        q = abs(d) / self._p(px)
-        side = 1.0 if d > 0.0 else -1.0
+        if not self._p(px) > 0.0:
+            q, side = self._closing(i)
+        elif d == 0.0:
+            return 0.0
+        else:
+            q = abs(d) / self._p(px)
+            side = 1.0 if d > 0.0 else -1.0
         return self._comm_at(q, self._p(px + side * self.adv)) + self._money(q, self.adv)
 
     def _commission(self, i, d) -> float:
         """The commission part of ``_cost`` (the pre-trade basis books it on each fill)."""
-        if d == 0.0:
-            return 0.0
         px = self._px[i]
-        side = 1.0 if d > 0.0 else -1.0
-        return self._comm_at(abs(d) / self._p(px), self._p(px + side * self.adv))
+        if not self._p(px) > 0.0:
+            q, side = self._closing(i)
+        elif d == 0.0:
+            return 0.0
+        else:
+            q = abs(d) / self._p(px)
+            side = 1.0 if d > 0.0 else -1.0
+        return self._comm_at(q, self._p(px + side * self.adv))
+
+    def _closing(self, i) -> tuple:
+        """The units and the side of closing lane ``i``: the only order at a price at or below 0 (LUC-173), where a
+        notional gives no number of units."""
+        u = self.units[i]
+        return abs(u), 1.0 if u < 0.0 else -1.0
+
+    def _sizable(self, i, x, equity) -> bool:
+        """Whether weight ``x`` (not 0) can be turned into units of lane ``i`` at ``_px[i]`` (LUC-173): the price is
+        above 0, and not so small that the units or their cost overflow (at most ``max_gross`` of the equity)."""
+        p = self._p(self._px[i])
+        if not p > 0.0:
+            return False
+        d = min(abs(x), self.max_gross) * equity
+        return not math.isfinite(d) or (math.isfinite(d / p) and math.isfinite(self._cost(i, d)))
 
     def _account(self) -> float:
         """cash + sum(units * mark) over lanes holding units, in lane order (Neumaier)."""
@@ -6257,6 +6279,8 @@ class Portfolio:
                 if self.long_only and x < 0.0:
                     x, clipped = 0.0, True
                 px[j] = c[j]
+                if x != 0.0 and not self._sizable(j, x, equity):
+                    continue  # LUC-173: no size at this price, so no order: held aside, as an absent lane
             elif self.last_close and not _isnan(self.mark[j]):
                 x, px[j] = 0.0, self.mark[j]
             else:
@@ -6311,7 +6335,9 @@ class Portfolio:
             traded.add(abs(ww[i] * x_cost - cv[i]))
             # D8: the target rounded toward zero to the lot; an order below the minimum notional
             # at this close is dropped (the lane keeps its units)
-            d = lot_units((ww[i] * v_after) / self._p(px[i]), lot[i]) - self.units[i]
+            # (a lane at a price at or below 0 is here only to be closed: its target is 0 units)
+            p = self._p(px[i])
+            d = (lot_units((ww[i] * v_after) / p, lot[i]) if p > 0.0 else 0.0) - self.units[i]
             # a lot in use that can't be applied: no order, counted; without a lot a NaN order stays NaN
             lot_nan = _isnan(d) and not (_isnan(lot[i]) or lot[i] == 0.0)
             if lot_nan:
