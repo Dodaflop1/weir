@@ -516,5 +516,28 @@ class CategoryColumns(unittest.TestCase):
                 np.testing.assert_array_equal(self.codes(code.backtest(bars, e=table_, engine=engine)), want)
 
 
+class Revisions(unittest.TestCase):
+    """An event's ``revision`` is a whole number: a backtest's table and a live push refuse the same ones."""
+
+    def test_what_is_refused(self):
+        @signal
+        def latest(t: Time, close: Price, e: Events(px=Price, bar="1h", period=True, revision=True, vintage="pit")):
+            return e.latest(e.px)
+        bars = pd.DataFrame({"close": [1.0] * 4}, index=pd.DatetimeIndex(STAMPS[:4]))
+        for engine in ENGINES:
+            for value, taken in ((0.0, True), (2.0, True), (-1.0, True), (0.5, False), (NAN, False), (INF, False),
+                                 (-INF, False)):
+                with self.subTest(engine=engine, value=value):
+                    event = {"known_at": STAMPS[1], "px": 1.0, "period": T0, "revision": value}
+                    _, refused = refusal(latest.backtest, bars, e=pd.DataFrame([event]), engine=engine)
+                    live = latest.live(engine=engine)
+                    before = live.state_bytes()
+                    _, live_refused = refusal(live.event, "e", **event)
+                    self.assertEqual((refused is None, live_refused is None), (taken, taken))
+                    if not taken:
+                        self.assertRegex(str(refused), "`revision` of `e` must be whole numbers; row 0 is")
+                        self.assertEqual(before, live.state_bytes())
+
+
 if __name__ == "__main__":
     unittest.main()

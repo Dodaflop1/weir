@@ -789,7 +789,7 @@ def prepare(decl: EventDecl, table, *, single: bool) -> EventTable:
         if "revision" not in cols:
             raise KeyError(f"event input `{name}` has `revision=True` but no `revision` column")
         rev = frames.as_float64(cols["revision"], "revision")
-        bad = np.flatnonzero(np.isnan(rev) | (rev != np.round(rev)))
+        bad = np.flatnonzero(~np.isfinite(rev) | (rev != np.round(rev)))
         if len(bad):
             raise ValueError(f"`revision` of `{name}` must be whole numbers; row {int(bad[0])} is {rev[bad[0]]!r}")
         last: dict = {}
