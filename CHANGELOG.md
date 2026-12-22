@@ -4,6 +4,10 @@ What changed in each release of Weir (`weir-signals` on PyPI and crates.io), wri
 
 ## Unreleased
 
+### New
+
+- **A warning when an old `exchange_calendars` closes the CME day late** (W0980). A strategy that uses the `CMES` calendar with a version older than 4.13.3 now says so, once per process, and gives the command that upgrades it. Results don't change.
+
 ### Fixed
 
 - **A date input in a wide panel is read correctly whatever unit pandas stores it in.** This is about an extra `Time` input, such as an expiry, passed as a wide DataFrame or as one date per instrument. Dates stored in seconds or milliseconds gave a wrong date without an error, and dates stored in nanoseconds, which pandas before 3 always makes, were refused. Long panels and single instruments were not affected.

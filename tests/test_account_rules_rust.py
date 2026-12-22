@@ -67,6 +67,7 @@ class Compatibility(unittest.TestCase):
         new.add("explain_W0977")  # design 0030's phase 2, merged since: a score's interval assumes independence
         new |= {"explain_W0923", "explain_W0924"}  # design 0026's fragility report (phase 1)
         new.add("explain_W0243")  # design 0038's phase 3: a chain that disagrees with the program's table
+        new.add("explain_W0980")  # LUC-165: an old exchange_calendars closes the CME day late
         self.assertEqual(sorted(set(now) ^ set(before)), sorted(new))
         now = {k: v for k, v in now.items() if k not in new}
         # and rewords W0217's (its warning now covers rolls only: the broker rescales across splits)

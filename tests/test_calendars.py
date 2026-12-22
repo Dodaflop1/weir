@@ -418,6 +418,53 @@ class ExchangeCalendars(unittest.TestCase):
         self.assertEqual(codes(g), ["W0212"])
 
 
+@needs_xc
+class LateCmeClose(unittest.TestCase):
+    """W0980: ``exchange_calendars`` before 4.13.3 ends the CME day at 17:00 Chicago time."""
+
+    def warned(self, version, *codes):
+        """The W0980 messages of resolving ``codes`` as a fresh process with ``version`` would."""
+        with mock.patch.object(xc, "__version__", version), mock.patch.object(calendars, "_late_cme_warned", False), \
+                mock.patch.dict(calendars._EXCHANGES, clear=True), warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            for code in codes:
+                calendars.resolve(code)
+        return [w for w in caught if "W0980" in str(w.message)]
+
+    def test_an_old_version_warns_with_its_number_and_the_command(self):
+        for version in ("4.5", "4.11.1", "4.13", "4.13.2"):
+            with self.subTest(version=version):
+                got = self.warned(version, "CMES")
+                self.assertEqual(len(got), 1)
+                self.assertIs(got[0].category, WeirWarning)
+                self.assertEqual(got[0].filename, __file__)          # points at the caller, not inside weir
+                self.assertIn(f"exchange_calendars {version} ends the CME day at 17:00", str(got[0].message))
+                self.assertIn('pip install -U "weir-signals[calendars]"', str(got[0].message))
+
+    def test_every_alias_warns_and_only_once_per_process(self):
+        for code in ("CME", "CBOT", "COMEX", "NYMEX"):
+            with self.subTest(code=code):
+                self.assertEqual(len(self.warned("4.13.2", code)), 1)
+        self.assertEqual(len(self.warned("4.13.2", "CMES", "CME", "CMES", "NYMEX")), 1)
+
+    def test_a_fixed_or_unreadable_version_does_not_warn(self):
+        for version in ("4.13.3", "4.13.4", "4.14", "5.0", "10.0.1", None, "unknown"):
+            with self.subTest(version=version):
+                self.assertEqual(self.warned(version, "CMES", "CME"), [])
+
+    def test_other_exchanges_do_not_warn(self):
+        self.assertEqual(self.warned("4.11.1", "XNYS", "XLON", "XHKG", "FX", "24/7"), [])
+
+    def test_the_program_is_the_same(self):
+        def f(t: Time, x: Ratio):
+            return timeframe("1D", calendar="CMES", bar="1h").last(x)
+        new = Signal(f).ir.to_text()
+        with mock.patch.object(xc, "__version__", "4.13.2"), mock.patch.object(calendars, "_late_cme_warned", False), \
+                mock.patch.dict(calendars._EXCHANGES, clear=True), self.assertWarnsRegex(WeirWarning, "W0980"):
+            old = Signal(f).ir.to_text()
+        self.assertEqual(old, new)
+
+
 class WithoutExchangeCalendars(unittest.TestCase):
     def test_the_missing_extra_is_named(self):
         with mock.patch.dict(sys.modules, {"exchange_calendars": None}):
