@@ -46,6 +46,7 @@ pub(crate) enum Kind {
 
 /// Why a roll was decided (`weir.futures`' `reason`): the rule, the backstop, or the backstop with no factor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RollReason {
     /// The rule fired.
     Rule,
@@ -390,6 +391,7 @@ impl fmt::Display for Refusal {
 
 /// A decided roll, waiting for its fill (§3.2), or the last one filled.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Roll {
     /// The held contract's index.
     pub from: usize,

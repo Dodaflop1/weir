@@ -47,6 +47,7 @@
  * here (C would otherwise convert the arguments silently). engine-capi's
  * tests/header.rs checks weir.h against lib.rs the same way from Rust. */
 #define ABI(f, T) _Static_assert(_Generic((f), T: 1, default: 0), #f " has the wrong type in weir.h")
+ABI(weir_version, const char * (*)(void));
 ABI(weir_last_error, const char * (*)(void));
 ABI(weir_program_from_ir, WeirProgram * (*)(const char *));
 ABI(weir_program_load, WeirProgram * (*)(const char *));
@@ -1277,6 +1278,12 @@ int main(int argc, char **argv) {
     dir = argv[1];
     CHECK(strcmp(weir_last_error(), "") == 0, "no failure yet, but: %s", weir_last_error());
 
+    {
+        int major, minor, patch, end = 0;
+        const char *v = weir_version();
+        CHECK(v != NULL && sscanf(v, "%d.%d.%d%n", &major, &minor, &patch, &end) == 3 && v[end] == '\0',
+              "the version: %s", v ? v : "NULL");
+    }
     load_errors();
     futures_chain();
 
