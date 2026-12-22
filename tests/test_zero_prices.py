@@ -3,7 +3,7 @@
 - A rebalance at a price that isn't above 0, or so small that the size overflows. Python raised
   ``ZeroDivisionError`` at 0 (in live, after the state had changed); Rust skipped the whole rebalance, or gave a NaN
   order for a close; below 0 both turned a long into a short. The rule, on both engines, backtest and live: a target
-  that isn't 0 has no size there, so the instrument gets no order and is held aside as an absent one is; a target of
+  that isn't 0 has no size there, so the instrument gets no order and is held aside, as an absent one is with ``absent="hold"``; a target of
   0 closes it; the others rebalance as usual. Hand cases with exact numbers; random portfolios on panels with such
   prices planted (Rust == Python, live == backtest, the account replayed from the fills, snapshots restored on the
   other engine); and portfolios whose prices stay above 0 never take the new paths.
@@ -149,6 +149,18 @@ class HandCases(unittest.TestCase):
         self.assertEqual(b["order"].iloc[1], 0.0)
         a, b = self.run_all(book(long_only=False), panel(A=([10, 10, 10], [.5] * 3), B=([10, -5, 10], [-.5, 0, 0])))
         self.assertEqual(b["units"].tolist(), [0.0, -5_000.0, 0.0])
+
+    def test_a_price_too_small_for_what_the_targets_are_sized_on(self):
+        """A at -9 is held aside, so B and C are sized on more than the equity of 43,000: on that, C's size at 1e-304
+        fits a float, on theirs it doesn't. C gets no order and B still trades."""
+        df = panel(A=([10, -9], [.3] * 2), B=([10, 10], [.3] * 2), C=([10, 1e-304], [0, .3]))
+        a, b = self.run_all(book(), df)
+        c = quiet(book().backtest, df).bars.xs("C", level=1)
+        self.assertEqual(b["equity"].iloc[1], 43_000.0)
+        self.assertTrue(math.isfinite(0.3 * 43_000.0 / 1e-304))
+        self.assertFalse(math.isfinite(0.3 * 70_000.0 / 1e-304))
+        self.assertEqual((a["order"].iloc[1], b["order"].iloc[1], c["order"].iloc[1]), (0.0, -900.0, 0.0))
+        self.assertTrue(math.isnan(c["target"].iloc[1]))
 
     def test_the_weights_of_the_others_are_not_scaled_for_it(self):
         """Weights of 1 and 1 are above max_gross only while both can be sized."""

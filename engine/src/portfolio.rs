@@ -524,14 +524,15 @@ impl Portfolio {
     }
 
     /// Whether weight `x` (not 0) can be turned into units of lane `i` at `px[i]` (LUC-173): the price is above 0,
-    /// and not so small that the units or their cost overflow (at most `max_gross` of the equity).
+    /// and not so small that the units or their cost overflow, for at most `max_gross` of `most`, which the equity to
+    /// size with never exceeds.
     #[inline]
-    fn sizable(&self, i: usize, x: f64, equity: f64) -> bool {
+    fn sizable(&self, i: usize, x: f64, most: f64) -> bool {
         let p = self.price_of(self.px[i]);
         if p.is_nan() || p <= 0.0 {
             return false;
         }
-        let d = x.abs().min(self.max_gross) * equity;
+        let d = x.abs().min(self.max_gross) * most;
         !d.is_finite() || ((d / p).is_finite() && self.cost(i, d).is_finite())
     }
 
@@ -725,6 +726,15 @@ impl Portfolio {
                              &args[WEIGHT * n..(WEIGHT + 1) * n], &args[DELIST * n..(DELIST + 1) * n]);
         let mut part = 0; // participating lanes, in lane order, go to idx[..part]
         let mut clipped = false;
+        // LUC-173: the equity plus every holding's size, at least what the targets are sized on
+        let mut most = Neumaier::default();
+        most.add(equity);
+        for j in 0..n {
+            if self.units[j] != 0.0 {
+                most.add(self.money(self.units[j], self.mark[j]).abs());
+            }
+        }
+        let most = most.value();
         let mut gross = Neumaier::default();
         for j in 0..n {
             self.q[j] = 0.0;
@@ -741,7 +751,7 @@ impl Portfolio {
                     clipped = true;
                 }
                 self.px[j] = c[j];
-                if x != 0.0 && !self.sizable(j, x, equity) {
+                if x != 0.0 && !self.sizable(j, x, most) {
                     continue; // LUC-173: no size at this price, so no order: held aside, as an absent lane
                 }
             } else if self.last_close && !self.mark[j].is_nan() {

@@ -1,8 +1,9 @@
 # Expected output of v11_portfolio_ticks.weir-ir on a panel, written once by Weir's Python reference engine.
 # Never regenerate it: a change to these bits is a change to what saved programs compute.
 # Changed once, on 22 December 2026, with the owner's approval (LUC-173): the expected outputs from row 31 on. A
-# close at or below 0 at a rebalance no longer turns a long target into a short (design 0015, section 12, "Zero and
-# negative prices"). The inputs, and every row before 31, are as first written.
+# close at or below 0 at a rebalance: closing a position there costs what its units cost, which changes how the others
+# are sized (from row 31), and a long target is no longer turned into a short (from row 34). Design 0015, section 12,
+# "Zero and negative prices". The inputs, and every row before 31, are as first written.
 # A cash account (no buffer) over 6 instruments on a 0.01 tick grid, one tick of slippage, a commission per
 # order: per-instrument lots (0.01 to 5, a NaN and a zero lot on some rows: fractional), a minimum notional of
 # 300, cash shortfalls after opening gaps (scaled buys rounded to lots, some dropped below the minimum), lots

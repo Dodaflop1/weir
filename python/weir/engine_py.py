@@ -5995,13 +5995,14 @@ class Portfolio:
         u = self.units[i]
         return abs(u), 1.0 if u < 0.0 else -1.0
 
-    def _sizable(self, i, x, equity) -> bool:
+    def _sizable(self, i, x, most) -> bool:
         """Whether weight ``x`` (not 0) can be turned into units of lane ``i`` at ``_px[i]`` (LUC-173): the price is
-        above 0, and not so small that the units or their cost overflow (at most ``max_gross`` of the equity)."""
+        above 0, and not so small that the units or their cost overflow, for at most ``max_gross`` of ``most``, which
+        the equity to size with never exceeds."""
         p = self._p(self._px[i])
         if not p > 0.0:
             return False
-        d = min(abs(x), self.max_gross) * equity
+        d = min(abs(x), self.max_gross) * most
         return not math.isfinite(d) or (math.isfinite(d / p) and math.isfinite(self._cost(i, d)))
 
     def _account(self) -> float:
@@ -6269,6 +6270,11 @@ class Portfolio:
         ww, cv, px, q, comm, idx = self._w, self._c, self._px, self._q, self._comm, self._idx
         part = 0  # participating lanes, in lane order, go to idx[:part]
         clipped = False
+        most = _Neumaier()  # LUC-173: the equity plus every holding's size, at least what the targets are sized on
+        most.add(equity)
+        for j in range(n):
+            if self.units[j] != 0.0:
+                most.add(abs(self._money(self.units[j], self.mark[j])))
         gross = _Neumaier()
         for j in range(n):
             q[j], comm[j], ww[j] = 0.0, NAN, 0.0
@@ -6279,7 +6285,7 @@ class Portfolio:
                 if self.long_only and x < 0.0:
                     x, clipped = 0.0, True
                 px[j] = c[j]
-                if x != 0.0 and not self._sizable(j, x, equity):
+                if x != 0.0 and not self._sizable(j, x, most.value()):
                     continue  # LUC-173: no size at this price, so no order: held aside, as an absent lane
             elif self.last_close and not _isnan(self.mark[j]):
                 x, px[j] = 0.0, self.mark[j]
