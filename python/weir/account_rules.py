@@ -172,6 +172,7 @@ def compile_rules(rules, capital, bar, sleeves) -> tuple:
     """``(params, diagnostics)``: the broker's account block (``engine_py.ACCOUNT_PARAMS``) for ``rules``, or
     None with the compile-time diagnostics of §4 (W0236-W0239)."""
     from . import calendars as cals
+    from . import durations
     from .orders import _duration_us
 
     out: list = []
@@ -294,12 +295,12 @@ def compile_rules(rules, capital, bar, sleeves) -> tuple:
     flat_kind, flat_value = 0.0, 0.0
     sample = _sample_sessions(table)
     if rules.flat_by is not None:
-        f = rules.flat_by
+        f, hint = rules.flat_by, []
         if isinstance(f, before_close):
             try:
-                flat_kind, flat_value = 2.0, float(_duration_us(f.duration, "before_close"))
-            except Exception:  # noqa: BLE001 -- reported below
-                flat_kind = -1.0
+                flat_kind, flat_value = 2.0, float(durations.parse(f.duration))
+            except durations.DurationError as e:  # reported below
+                flat_kind, hint = -1.0, [f"before_close's duration: {e.hint}"]
         elif isinstance(f, str):
             v = _tod_us(f)
             flat_kind, flat_value = (1.0, v) if v is not None else (-1.0, 0.0)
@@ -307,6 +308,7 @@ def compile_rules(rules, capital, bar, sleeves) -> tuple:
             flat_kind = -1.0
         if flat_kind < 0.0:
             out.append(_w("W0237", f"flat_by={f!r} is not a time", "flat_by",
+                          hint +
                           ['`flat_by="15:10"` (in the calendar\'s zone) or `flat_by=before_close("50min")` '
                            "(design 0037, D6)"]))
             flat_kind = 0.0

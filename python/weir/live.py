@@ -24,6 +24,7 @@ log.
 
 from __future__ import annotations
 
+import contextlib
 import datetime as _dt
 import math
 import time as _time
@@ -32,7 +33,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from . import clock, ticks
+from . import clock, durations, ticks
+from .panel import LIVE_LABEL
 from .snapshot import WrongProgramError
 
 NAN = float("nan")
@@ -85,11 +87,16 @@ def _number(v, inst, name) -> float:
         raise TypeError(f"input `{name}` of {inst!r} must be a number, not {v!r}") from e
 
 
+def _delisted(v, inst, name) -> bool:
+    """Whether a row's ``_delist`` takes its instrument out: any number but 0. A blank isn't a delisting, as for
+    the engines, which hold the position there."""
+    x = _number(v, inst, name)
+    return x != 0.0 and not math.isnan(x)
+
+
 def _category(v, inst, name) -> float:
     if isinstance(v, (str, bytes)):
-        raise TypeError(f"Category input `{name}` of {inst!r} is the label {v!r}: live, a Category takes whole-"
-                        "number codes. A backtest numbers labels over the whole history, which live can't know, "
-                        "so map the labels to fixed codes (e.g. sectors 0..10) for both")
+        raise TypeError(f"Category input `{name}` of {inst!r} is the label {v!r}: {LIVE_LABEL}")
     x = _number(v, inst, name)
     if not math.isnan(x) and (math.isinf(x) or x != round(x)):
         raise ValueError(f"Category input `{name}` of {inst!r} must be a whole-number code, not {x!r}")
@@ -233,6 +240,18 @@ class LiveEvents:
             raise ValueError(f"`revision` of `{label}` must be a whole number, not {value!r}")
         return rev
 
+    def saved(self) -> tuple:
+        return ([(ev, ev.e) for ev in self.late], dict(self._late), [len(rows) for rows in self._log], self.warned)
+
+    def put_back(self, saved) -> None:
+        late, self._late, lengths, self.warned = saved
+        for ev, e in late:
+            ev.e = e
+        self.late = [ev for ev, _ in late]
+        for rows, n in zip(self._log, lengths):
+            del rows[n:]
+        self._cache = None
+
     # --- after a push or an update ------------------------------------------------------
     def sync(self, stream, instrument_of) -> None:
         """Read what the engine did (``drain_events``): report the late events (W0917) and log the events taken,
@@ -359,6 +378,39 @@ class EventsMixin:
         if isinstance(n, bool) or not isinstance(n, (int, np.integer)) or n < 1:
             raise ValueError(f"`reserve_actions` takes a whole number of actions, at least 1, not {n!r}")
         self._stream.reserve_actions(int(n))
+        self._reserved = int(n)
+
+    # --- a warmup is all or nothing -----------------------------------------------------
+    _reserved = None  # `reserve_actions`' n, which a snapshot doesn't hold
+    _splits = None    # design 0020: a `LiveSplits`, made on first use
+
+    @contextlib.contextmanager
+    def _undone_if_refused(self):
+        """Around a warmup's feed: whatever it raises, a warning made an error included, the live object is then as
+        it was before."""
+        data = self._stream.snapshot()
+        logs, fields = self._warmup_state()
+        lengths = [(rows, len(rows)) for rows in logs]
+        events = self._events.saved() if self._events is not None else None
+        splits = self._splits.saved() if self._splits is not None else None
+        try:
+            yield
+        except BaseException:
+            program = getattr(self._stream, "program", None) or self._stream._program
+            self._stream = program.restore_panel(data) if self._panel else program.restore(data)
+            if self._reserved is not None:
+                self._stream.reserve_actions(self._reserved)
+            for rows, n in lengths:
+                del rows[n:]
+            for name, value in fields.items():
+                setattr(self, name, value)
+            if events is not None:
+                self._events.put_back(events)
+            if splits is None:
+                self._splits = None  # made again from the stream's memo
+            else:
+                self._splits.put_back(splits, self._stream)
+            raise
 
 
 def _iso_us(us) -> str:
@@ -431,12 +483,23 @@ class LiveSplits:
             raise CorruptSnapshotError(0, f"the splits memo isn't readable ({type(err).__name__}: {err})") from None
         self._n, self.pending, self.applied, self.prev = n, pending, applied, prev
 
+    def saved(self) -> tuple:
+        """What ``put_back`` returns to: a warmup that is refused leaves the splits as they were."""
+        return ({k: list(v) for k, v in self.pending.items()}, {k: list(v) for k, v in self.applied.items()},
+                dict(self.prev), self._n)
+
+    def put_back(self, saved, stream) -> None:
+        """Back to ``saved``, on ``stream``, restored from a snapshot of then (its memo with it)."""
+        self.pending, self.applied, self.prev, self._n = saved
+        self._stream = stream
+
     def duplicate(self, instrument, effective, split, label) -> bool:
         """Whether an action pushed now repeats a split already pending or already applied (the same instrument,
         effective time and q): warned W0219, and ignored, so a split pushed twice (again after a restore, or after
-        a warmup whose table had it) never applies twice. Values that don't parse are left to the push's checks."""
+        a warmup whose table had it) never applies twice. Values that don't parse are left to the push's checks,
+        but for text that isn't a time: refused here, before the action is queued anywhere."""
+        stamp = _pandas().Timestamp(effective) if isinstance(effective, str) else effective
         try:
-            stamp = _pandas().Timestamp(effective) if isinstance(effective, str) else effective
             eff = _event_value(stamp, _time_type(), label, "effective")
             q = _number(split, label, "split")
         except (TypeError, ValueError):
@@ -552,7 +615,11 @@ class _EventFeed:
         self.live = live
         self.tables, self.pos = [], []
         for name, decl in sig.event_inputs:
-            tb = events.prepare(decl, tables[name], single=False)
+            table = tables[name]
+            if decl.actions:  # design 0020: the actions table in either form, as a backtest takes it
+                from . import actions
+                table = actions.events(table)
+            tb = events.prepare(decl, table, single=False)
             if decl.scope != "global":
                 if tb.instruments is None:
                     raise KeyError(f"event input `{name}` is per instrument on a panel: its table needs an "
@@ -712,6 +779,14 @@ class LivePanel(EventsMixin):
             warnings.warn(f"W0918: the events pushed for {inst!r}, which never reported, are dropped with it: they "
                           "are never visible", _warning(), stacklevel=2)
 
+    def _warmup_state(self) -> tuple:
+        """What a refused warmup puts back beside the stream: the logs, which only grow, and the other fields."""
+        logs = [self._log_t, self._log_inst, *self._log_cols.values()]
+        return logs, {"_universe": dict(self._universe), "_ever": set(self._ever), "_lane": dict(self._lane),
+                      "_lanes": list(self._lanes), "_listed": list(self._listed), "_last_us": self._last_us,
+                      "_last_t": self._last_t, "_ticks": self._ticks, "_time_given": set(self._time_given),
+                      "_log_cache": None}
+
     # --- one cross-section --------------------------------------------------------
     def _row(self, inst, row, t_us) -> tuple[list, list]:
         """One instrument's row as input values (before tick conversion), and
@@ -746,6 +821,15 @@ class LivePanel(EventsMixin):
     def _default(self, name):
         """The value of an input a row may leave out (strategies: ``_delist``), or None."""
         return None
+
+    def _check_ticks(self, inst, values) -> None:
+        """One instrument's row (``_row``'s values): its prices must be on their tick grids."""
+        for v, (name, ty) in zip(values, self.signal.inputs):
+            if ty.tick is not None:
+                try:
+                    ticks.tick_count(v, ty.tick, f"{name}` of `{inst}")
+                except ValueError as e:
+                    raise ValueError(str(e).replace(" at row 0", "")) from None
 
     def _check_t(self, t) -> float:
         us = _us(t, "t")
@@ -791,11 +875,8 @@ class LivePanel(EventsMixin):
                 try:
                     cols[c] = ticks.tick_counts(cols[c], ty.tick, name)
                 except ValueError:
-                    for inst, v in zip(present, cols[c]):  # name the instrument
-                        try:
-                            ticks.tick_count(v, ty.tick, f"{name}` of `{inst}")
-                        except ValueError as e:
-                            raise ValueError(str(e).replace(" at row 0", "")) from None
+                    for inst in present:  # name the instrument
+                        self._check_ticks(inst, parsed[inst][0])
                     raise
         if self._derived:
             cols += self.signal._derived_columns(cols)
@@ -950,13 +1031,16 @@ class LivePanel(EventsMixin):
         bit for bit: a restart by replay. A signal with an event input takes
         each input's table by name, as ``backtest`` does (``old.event_log``
         too): each event is pushed just before the first cross-section whose
-        rows end at or after it, the rest after the last one."""
-        res, long = self._feed(data, events)
-        pd = _pandas()
-        names = self.signal.output_names
-        if names is None:
-            return pd.Series(res[0], index=long.index, name=self.signal.name)
-        return pd.DataFrame(res.T, columns=list(names), index=long.index, copy=False)
+        rows end at or after it, the rest after the last one. A frame or
+        table it refuses, at any row, leaves the live panel as it was: it keeps
+        a copy of the state while it runs, so feed one bar with ``update``."""
+        with self._undone_if_refused():
+            res, long = self._feed(data, events)
+            pd = _pandas()
+            names = self.signal.output_names
+            if names is None:
+                return pd.Series(res[0], index=long.index, name=self.signal.name)
+            return pd.DataFrame(res.T, columns=list(names), index=long.index, copy=False)
 
     def _feed(self, data, events=None):
         from . import panel
@@ -1115,34 +1199,69 @@ class SplitsMixin:
     actions pushed (``LiveSplits``) when a row leaves it out."""
 
     # --- design 0020, phase 3: each instrument's `_split`, derived when a row leaves it out ----------------------
+    _split_used = None  # while a warmup feeds: (the row's time, instrument) -> the `_split` derived for it
+
     def _row(self, inst, row, t_us) -> tuple:
-        from .orders import SPLIT_INPUT
+        from .orders import SPLIT_INPUT, split_error
         if self.signal.splits and hasattr(row, "keys") and SPLIT_INPUT not in row:
             row = {**row, SPLIT_INPUT: self._live_splits().peek(inst, t_us)}
-        return super()._row(inst, row, t_us)
+            if self._split_used is not None:
+                self._split_used[t_us, inst] = row[SPLIT_INPUT]
+        values, logged = super()._row(inst, row, t_us)
+        if self.signal.splits:
+            q = values[self._names.index(SPLIT_INPUT)]
+            if not 0.0 < q < math.inf:  # as `orders.check_split`, before anything changes
+                raise split_error(f" of `{inst}`", q)
+        return values, logged
 
     def _live_splits(self) -> "LiveSplits":
-        if getattr(self, "_splits", None) is None:
+        if self._splits is None:
             self._splits = LiveSplits(self._stream)  # a restored stream's memo, if any
         return self._splits
+
+    def _update(self, t, rows: dict) -> dict:
+        """``LivePanel._update``, then the rows' splits are applied and the delisted instruments leave the universe:
+        also when a warning made an error is raised after the engine has taken the rows."""
+        from .orders import Strategy
+        ticks_ = self._ticks
+        try:
+            return super()._update(t, rows)
+        finally:
+            if self._ticks != ticks_:
+                self._commit_splits(rows)  # design 0020
+                delist = Strategy.DELIST_INPUT  # a portfolio's too
+                for inst, row in rows.items():
+                    if delist in row and _delisted(row[delist], inst, delist) and inst in self._universe:
+                        self.remove(inst)  # its last bar has been sent
 
     def _feed(self, data, events=None):
         """``LivePanel._feed``; with splits and an actions table but no ``_split`` column, the table's actions are
         kept first (``LiveSplits.seed``), so each row's ``_split`` is the backtest's (``weir.actions.split_rows``),
-        and the ones after the last row stay pending; a strategy that doesn't adjust takes the table only for it."""
+        and the ones after the last row stay pending; a strategy that doesn't adjust takes the table only for it.
+        The ``_split`` derived for each row joins the long table's columns: the result's trades need it."""
         from .orders import SPLIT_INPUT, _quiet_events
         events = dict(events or {})
         if self.signal.splits and "actions" in events and SPLIT_INPUT not in getattr(data, "columns", ()):
             table = events["actions"] if self.signal.ir.adjusted else events.pop("actions")
             ev = _quiet_events(table)
-            eff = np.asarray(ev["effective"], dtype=np.float64)
+            from .actions import effective_us
+            eff = effective_us(ev)
             q = np.asarray(ev["split"], dtype=np.float64)
             insts = ev["instrument"].to_numpy() if "instrument" in ev else None
             sp = self._live_splits()
             for inst in ([None] if insts is None else _pandas().unique(insts)):
                 mine = np.ones(len(eff), dtype=bool) if insts is None else insts == inst
                 sp.seed(inst, eff[mine], q[mine])
-        return super()._feed(data, events)
+        if not self.signal.splits or SPLIT_INPUT in getattr(data, "columns", ()):
+            return super()._feed(data, events)
+        self._split_used = {}
+        try:
+            res, long = super()._feed(data, events)
+            long.src[SPLIT_INPUT] = np.array([self._split_used[float(t), inst] for t, inst in
+                                              zip(long.us, long.instruments)], dtype=float)
+        finally:
+            self._split_used = None
+        return res, long
 
     def event(self, name, instrument=None, /, *, known_at, period=None, revision=None, **fields) -> None:
         """``LivePanel.event``; for a strategy or portfolio whose broker splits (design 0020), an ``"actions"`` push is also kept
@@ -1208,16 +1327,6 @@ class LivePanelStrategy(SplitsMixin, LivePanel):
             steps[inst] = _step(self.signal, vals)
         return PanelStep(t, steps, equity, cash)
 
-    def _update(self, t, rows: dict) -> dict:
-        from .orders import Strategy
-        out = super()._update(t, rows)
-        self._commit_splits(rows)  # design 0020
-        delist = Strategy.DELIST_INPUT
-        for inst, row in rows.items():
-            if delist in row and _number(row[delist], inst, delist) and inst in self._universe:
-                self.remove(inst)  # delisted: its last bar has been sent
-        return out
-
     def warmup(self, data, **events):
         """Feed a long frame through ``update`` (as ``LivePanel.warmup``) and
         return the ``PanelResult`` a backtest of it gives. The frame must
@@ -1227,13 +1336,14 @@ class LivePanelStrategy(SplitsMixin, LivePanel):
         from .orders import PanelResult, _keeps_prices, _quietly, _Seed, _stream_engine, long_prices
         s = self.signal
         seed = _Seed.of(s, self._stream, self._lane, self._universe) if _keeps_prices(s) else None  # its start
-        res, long = self._feed(data, events)
-        pd = _pandas()
-        bars = pd.DataFrame(s._pad(res).T, columns=s.bar_columns, index=long.index, copy=False)
-        prices = long_prices(s, long, lambda: _quietly(s._prepare_panel, panel.LONG, data, dict(events)),
-                             _stream_engine(self._stream), seed, lambda: _replay_feed(s, data, events))
-        return PanelResult(bars, s, long, panel.grid(long), prices=prices,
-                           split=long.src.get(s.SPLIT_INPUT) if s.splits else None)
+        with self._undone_if_refused():
+            res, long = self._feed(data, events)
+            pd = _pandas()
+            bars = pd.DataFrame(s._pad(res).T, columns=s.bar_columns, index=long.index, copy=False)
+            prices = long_prices(s, long, lambda: _quietly(s._prepare_panel, panel.LONG, data, dict(events)),
+                                 _stream_engine(self._stream), seed, lambda: _replay_feed(s, data, events))
+            return PanelResult(bars, s, long, panel.grid(long), prices=prices,
+                               split=long.src.get(s.SPLIT_INPUT) if s.splits else None)
 
     def __repr__(self) -> str:
         return (f"<weir live panel strategy {self.signal.name}: {len(self._universe)} instruments in the universe, "
@@ -1332,16 +1442,6 @@ class LivePortfolio(SplitsMixin, LivePanel):
         from .portfolio import Portfolio
         return 0.0 if name == Portfolio.DELIST_INPUT else None
 
-    def _update(self, t, rows: dict) -> dict:
-        from .portfolio import Portfolio
-        out = super()._update(t, rows)
-        self._commit_splits(rows)  # design 0020
-        delist = Portfolio.DELIST_INPUT
-        for inst, row in rows.items():
-            if delist in row and _number(row[delist], inst, delist) and inst in self._universe:
-                self.remove(inst)  # delisted: its last bar has been sent
-        return out
-
     def update(self, t, rows: dict) -> PortfolioStep:
         """One cross-section of finished bars; returns a :class:`PortfolioStep`."""
         from .engine_py import FILL_REASONS, PORTFOLIO_ACCOUNT_OUTPUTS, PORTFOLIO_LANE_OUTPUTS
@@ -1381,11 +1481,13 @@ class LivePortfolio(SplitsMixin, LivePanel):
         portfolio's ``log`` does)."""
         from . import panel
         from .portfolio import PortfolioResult
-        res, long = self._feed(data, events)
-        pd = _pandas()
-        g = panel.grid(long)
-        bars = pd.DataFrame(res.T, columns=list(self.signal.output_names), index=long.index, copy=False)
-        return PortfolioResult(bars, self.signal, g.t, g.lane, list(g.lanes), long.level0)
+        with self._undone_if_refused():
+            res, long = self._feed(data, events)
+            pd = _pandas()
+            g = panel.grid(long)
+            bars = pd.DataFrame(res.T, columns=list(self.signal.output_names), index=long.index, copy=False)
+            return PortfolioResult(bars, self.signal, g.t, g.lane, list(g.lanes), long.level0,
+                                   **self.signal._split_inputs(long.src))
 
     def _restored(self, instruments, t, listing=None) -> None:
         """As ``LivePanel._restored``, then the holdings and the pending
@@ -1435,21 +1537,13 @@ class Closed:
 
 
 def _seconds(deadline) -> float | None:
+    """``deadline=`` in seconds, as the assembler's clock counts; ``"0s"`` waits for nobody."""
     if deadline is None:
         return None
-    if isinstance(deadline, bool):
-        raise TypeError("`deadline` must be seconds, a timedelta or a string such as \"2s\"")
-    if isinstance(deadline, (int, float, np.integer, np.floating)):
-        s = float(deadline)
-    elif isinstance(deadline, _dt.timedelta):
-        s = deadline.total_seconds()
-    elif isinstance(deadline, str):
-        s = _pandas().Timedelta(deadline).total_seconds()
-    else:
-        raise TypeError("`deadline` must be seconds, a timedelta or a string such as \"2s\"")
-    if not s >= 0.0 or math.isinf(s):
-        raise ValueError(f"`deadline` must be a finite, non-negative duration, not {deadline!r}")
-    return s
+    try:
+        return durations.parse(deadline, zero=True, number="s") / 1e6
+    except durations.DurationError as e:
+        raise ValueError(f"`deadline` must be a duration such as \"2s\", not {deadline!r}: {e.hint}") from None
 
 
 class _Open:
@@ -1468,7 +1562,7 @@ class Assembler:
 
     * **complete**: every expected instrument has reported *t*;
     * **watermark**: an instrument reports a later timestamp;
-    * **deadline**: ``deadline`` (seconds, a timedelta or ``"2s"``) has
+    * **deadline**: ``deadline`` (``"2s"`` or a ``timedelta``) has
       passed on ``clock`` since *t*'s first tick. ``poll(now)`` closes a
       timestamp whose deadline passed, and every ``push`` checks first.
     * ``flush()`` closes the open timestamp (the end of a feed).
@@ -1522,7 +1616,8 @@ class Assembler:
         expiring = self._open is not None and self._due(now)
         late = self._is_late(us) or (expiring and us == self._open.us)
         if not late:
-            self.live._row(inst, row, us)  # a malformed tick raises here, before anything changes
+            self.live._check_ticks(inst, self.live._row(inst, row, us)[0])  # a malformed tick raises here, before
+            # anything changes, and doesn't take the timestamp's other rows with it
         steps = self._expire(now)
         if late:
             self._drop(inst, t, row, now)

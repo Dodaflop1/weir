@@ -254,7 +254,7 @@ def rebuild_bars(base, bar_us, offset_us, origin, rules):
         raise ValueError("base= must be in time order with one row per timestamp")
     us = idx.as_unit("us").asi8
     step = _mode_step(idx)
-    o = pd.Timestamp(origin).as_unit("us").value + offset_us
+    o = int(pd.DatetimeIndex([origin]).as_unit("us").asi8[0]) + offset_us  # a Timestamp's `.value` is always in ns
     key = np.floor_divide(us - o, bar_us)
     starts = np.flatnonzero(np.r_[True, key[1:] != key[:-1]])
     counts = np.diff(np.r_[starts, len(us)])

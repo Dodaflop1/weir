@@ -49,6 +49,8 @@ import re
 
 import numpy as np
 
+from . import durations
+
 UTC = _dt.timezone.utc
 EPOCH = _dt.datetime(1970, 1, 1, tzinfo=UTC)
 EPOCH_DATE = _dt.date(1970, 1, 1)
@@ -490,23 +492,20 @@ class Calendar:
 
 
 # --- specs -------------------------------------------------------------------------------
-_PERIOD = re.compile(r"^\s*(\d+)\s*(min|h|s|ms)\s*$")
-
-
 def parse_spec(spec):
     """``"1D"`` / ``"1W"`` / ``"month"`` / a duration (``"1h"``, ``"15min"``, µs)."""
     if isinstance(spec, str):
-        s = spec.strip()
-        if s in ("1D", "1d", "D"):
+        if spec in ("1D", "1d"):
             return "1D", float(DAY_US)
-        if s in ("1W", "1w", "W"):
+        if spec in ("1W", "1w"):
             return "1W", 7.0 * DAY_US
-        if s == "month":
+        if spec == "month":
             return "month", 0.0
-        m = _PERIOD.match(s)
-        if m:
-            us = int(m.group(1)) * {"h": 3_600_000_000, "min": 60_000_000, "s": 1_000_000, "ms": 1_000}[m.group(2)]
-            return _fixed(us)
+        try:
+            return _fixed(durations.parse(spec))
+        except durations.DurationError as e:
+            raise CalendarError(f"timeframe spec {spec!r}: expected \"1D\", \"1W\", \"month\" or a duration such as "
+                                "\"1h\"", [e.hint]) from None
     if isinstance(spec, (int, float)) and not isinstance(spec, bool):
         return _fixed(spec)
     raise CalendarError(f"timeframe spec {spec!r}: expected \"1D\", \"1W\", \"month\" or a duration such as \"1h\"")
@@ -1474,7 +1473,7 @@ class TimeTable:
             ws.append(f"({_hhmm(s)!r}, {end!r}, {v!r}"
                       + ("" if len(wd) == 7 else ", " + repr(",".join(WEEKDAYS[d] for d in wd))) + ")")
         where = f"tz={self.tz!r}" if self.tz is not None else f"calendar={self.calendar.name!r}"
-        bar = f", bar={self.bar_us}" if self.bar_us else ""
+        bar = f", bar=\"{self.bar_us}us\"" if self.bar_us else ""
         return f"by_time([{', '.join(ws)}], default={self.default!r}, {where}{bar})"
 
     def lines(self, local_id: int) -> list:

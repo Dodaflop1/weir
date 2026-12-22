@@ -2348,6 +2348,14 @@ def _unit_token(ty: Type) -> str:
     return "".join(base.name.replace("\u00b7", "*").split())
 
 
+def _floats(values) -> list:
+    """One tick's values as floats; None is a blank, as in a backtest's column."""
+    try:
+        return list(map(float, values))
+    except TypeError:
+        return [math.nan if v is None else float(v) for v in values]
+
+
 class LiveSignal(EventsMixin):
     def __init__(self, signal: Signal, stream, clock=None):
         self.signal = signal
@@ -2355,13 +2363,20 @@ class LiveSignal(EventsMixin):
         self._names = [n for n, _ in signal.inputs]
         self._times = [i for i, (_, ty) in enumerate(signal.inputs) if ty.is_time]
         self._ticks = [(i, ty.tick) for i, (_, ty) in enumerate(signal.inputs) if ty.tick is not None]
+        # the inputs whose values a backtest checks beyond being a number: each value's check, as (value, name, row)
+        self._checked = [(i, panel.category_code) for i, (_, ty) in enumerate(signal.inputs) if ty.is_category]
+        if signal.ir.splits:
+            from .orders import SPLIT_INPUT, split_value
+            self._checked += [(i, split_value) for i, n in enumerate(self._names) if n == SPLIT_INPUT]
+        self._converts = bool(self._times or self._ticks or self._checked)
         self._row = 0
         self._events = None
         self._watch = signal.ir.adjusted  # design 0020: the runtime checks, on each row (W0217, W0218)
         if signal.event_inputs:  # design 0023, phase 2: events between updates, and a log that replays them
             from .live import LiveEvents
             self._events = LiveEvents(signal, clock)
-        if signal.event_inputs or signal.ir.splits:  # design 0020, phase 3: the `_split` each row used, replayable
+        self._logs = bool(signal.event_inputs or signal.ir.splits)
+        if self._logs:  # design 0020, phase 3: the `_split` each row used, replayable
             self._log = {n: [] for n in self._names}
 
     def update(self, *values, **named):
@@ -2374,41 +2389,53 @@ class LiveSignal(EventsMixin):
                 raise KeyError(f"missing input {e.args[0]!r}; `{self.signal.name}` needs {self._names}") from None
         elif len(values) != len(self._names):
             raise TypeError(f"`{self.signal.name}` needs {len(self._names)} values per tick: {self._names}")
-        if self._times or self._ticks:  # convert at the boundary; nothing has changed yet
+        if self._converts:  # convert at the boundary; nothing has changed yet
             values = list(values)
             for i in self._times:
                 values[i] = clock.scalar_us(values[i], self._names[i])
-            logged = list(values)
+            for i, check in self._checked:
+                values[i] = check(values[i], self._names[i], self._row)
+            logged = _floats(values) if self._logs else None  # what isn't a number is refused here
             for i, tick in self._ticks:
                 values[i] = ticks.tick_count(values[i], tick, self._names[i], row=self._row)
-        else:
-            logged = values
+        elif self._logs:
+            logged = _floats(values)
         if self.signal.ir.derived:
-            row = [np.array([float(v)]) for v in values]
+            row = [np.array([v]) for v in _floats(values)]
             values = list(values) + [float(c[0]) for c in self.signal._derived_columns(row)]
         now = self._events.now() if self._events is not None else None
         # The engine rejects a timestamp older than the last one before any kernel runs (#3).
         outs = self.signal.output_names
         r0 = self._stream.adjust_state().r if self._watch and self.signal.ir.splits else None
-        if outs is None:
-            out = self._stream.update(values)
-        else:
-            out = dict(zip(outs, self._stream.update_all(values)))
+        run = self._stream.update if outs is None else self._stream.update_all
+        try:
+            out = run(values)
+        except TypeError:  # a value the engine can't read, so nothing has changed; None is a blank, as in a column
+            if not any(v is None for v in values):
+                raise
+            values = [math.nan if v is None else v for v in values]
+            out = run(values)
+        if outs is not None:
+            out = dict(zip(outs, out))
+        self._row += 1
+        if self._logs:
+            for n, v in zip(self._names, logged):
+                self._log[n].append(v)
         if self._watch:
             st = self._stream.adjust_state()
             step = st.s if r0 is None else float(_actions().roll_steps(r0, st.r)[0])  # design 0020, phase 3
             self._watch_row(st, st.d, step, values, [out[self.signal.output_names[j]]
-                                                     for j in self.signal._exposed_outputs()])
-        self._row += 1
-        if hasattr(self, "_log"):  # a program with an event input, or one whose broker splits
-            for n, v in zip(self._names, logged):
-                self._log[n].append(float(v))
+                                                     for j in self.signal._exposed_outputs()], self._row - 1)
         if self._events is not None:
             self._sync()
             self._contract(now)
         return out
 
-    def _watch_row(self, state, cash, step, values, exposed) -> None:
+    def _warmup_state(self) -> tuple:
+        """What a refused warmup puts back beside the stream (``LivePanel._warmup_state``)."""
+        return list(self._log.values()) if self._logs else [], {"_row": self._row}
+
+    def _watch_row(self, state, cash, step, values, exposed, row) -> None:
         """Design 0020: W0218 for a dividend on this row that can't be applied, W0217 for a split or roll on a
         held position or a waiting order, as a backtest's checks find them (``actions.watch``, its memory in the
         lane's adjust kernel ``state``, which snapshots keep); one warning per row."""
@@ -2423,7 +2450,7 @@ class LiveSignal(EventsMixin):
         if not (bad or across):
             return
         t = [values[i] for i in self._times]
-        at = f"the row at {_iso_us(float(t[0]))}" if t else f"row {self._row}"
+        at = f"the row at {_iso_us(float(t[0]))}" if t else f"row {row}"
         if bad:
             warnings.warn(actions.dividend_warning(sig.name, f"the dividend on {at} was"), WeirWarning,
                           stacklevel=engine_py._user_stacklevel())
@@ -2460,9 +2487,11 @@ class LiveSignal(EventsMixin):
         those outputs (a DataFrame for a signal with several outputs). A signal with
         an event input takes each input's table by name, as ``backtest`` does: each
         event is pushed just before the first row whose end reaches it, the rest
-        after the last row."""
-        out, index, _ = self._feed(data, cols)
-        return out[0] if self.signal.output_names is None else self.signal._shape(out, index)
+        after the last row. A history it refuses leaves the live signal as it was: it
+        keeps a copy of the state while it runs, so feed one bar with ``update``."""
+        with self._undone_if_refused():
+            out, index, _ = self._feed(data, cols)
+            return out[0] if self.signal.output_names is None else self.signal._shape(out, index)
 
     @property
     def overflowed(self) -> int:
@@ -2493,6 +2522,9 @@ class LiveSignal(EventsMixin):
         if self._events is not None:
             cols, tables = self.signal._split_events(cols, single=True)
         arrays, index = self.signal._columns(data, cols)
+        if self.signal.ir.splits:
+            from .orders import check_split_column
+            check_split_column(self.signal, arrays)
         r0 = self._stream.adjust_state().r if self._watch and self.signal.ir.splits else None
         # the engine checks the timestamps continue from the last tick
         out = (self._stream.feed(arrays) if tables is None
@@ -2502,7 +2534,7 @@ class LiveSignal(EventsMixin):
             for r, (d, step, roll) in enumerate(self._stream.adjust_fed):
                 if r0 is not None:  # design 0020, phase 3: a broker that splits is exposed to the rolls alone
                     step, r0 = float(_actions().roll_steps(r0, roll)[0]), roll
-                self._watch_row(st, d, step, [c[r] for c in arrays], [out[j][r] for j in exposed])
+                self._watch_row(st, d, step, [c[r] for c in arrays], [out[j][r] for j in exposed], self._row)
         self._row += out.shape[1]
         if hasattr(self, "_log"):
             for (n, ty), arr in zip(self.signal.inputs, arrays):
