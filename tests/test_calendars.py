@@ -711,6 +711,17 @@ class CME(unittest.TestCase):
                 self.assertTrue(all(r.endswith("15:00") for r in closing_rows(out, t, CHI)))
                 self.assertEqual(len(closing_rows(out, t, CHI)), 10)
 
+    @needs_xc
+    def test_the_exchange_day_ends_at_1600_chicago(self):
+        """The reason for the `calendars` extra's minimum: exchange_calendars before 4.13.3 ends CMES's day at 17:00,
+        so a daily bar closed an hour late, and never on a day whose last bar is the 15:00 one."""
+        cal = calendars.resolve("CMES")
+        lo, hi = us("2024-03-04 00:00", CHI), us("2024-03-09 00:00", CHI)
+        _, ends, dates = cal.table("1D").arrays(lo, hi)
+        ends = {int(d): e for d, e in zip(dates, ends)}
+        for day in ("2024-03-04", "2024-03-05", "2024-03-06", "2024-03-07", "2024-03-08"):
+            self.assertEqual(ends[daynum(day)], us(f"{day} 16:00", CHI), day)
+
     def test_the_week_closes_on_friday_at_1600(self):
         for cal in self.calendars_to_test:
             with self.subTest(cal=str(cal)):

@@ -126,3 +126,10 @@ jobs:
       - *check_engine
       - *run_tests
       - *run_examples
+      - name: Daily CME bars on the oldest exchange_calendars the extra allows
+        # Last, because it replaces the newest version. That minimum is there for the CME day's 16:00 close.
+        if: ${{ !matrix.oldest }}
+        run: |
+          python -m pip install "$(python scripts/oldest_versions.py --extra calendars)"
+          python scripts/oldest_versions.py --extra calendars --check
+          python -m pytest tests/test_calendars.py -k CME -p no:cacheprovider -ra -q
