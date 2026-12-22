@@ -374,14 +374,36 @@ These were this document's questions for the owner. The owner accepted every rec
 
 `python/weir/run/` has the loop (`runner.py`), the run directory (`journal.py`), what a step is written as (`book.py`), `CsvBars` (`sources.py`), `PaperBroker` (`paper.py`), the order ids (`orders.py`), the check and `weir replay` (`replay.py`), the start checks (`program.py`) and the two commands (`cli.py`). Nothing in the engine, the C ABI, `live.py` or `orders.py` changed (D17). The guide is [Paper trading](../guides/paper-trading.md).
 
-**What the build found, and what it does:**
+### Amendment, 22 December 2026
 
-- **Programs a run can't record are refused at the start** (exit 5). A program with an event input (0023), so also one with `adjusted()` prices (0020), needs its events to be replayed, and §10 leaves their feed to a later extension of `Bar`. A futures program (0038) takes a chain's contract bars and its contract table, which are another journal. A strategy whose broker splits (0020, phase 3) runs when the bars carry `_split`.
-- **`outputs/DAY.csv` is new.** §3.2's steps files hold the account, the orders and the fills, but D3 promises every output column, so a replay from disk needs them. It names the first column that differs.
-- **A bar the model refuses is already in the journal,** since it is written first. The refusal is an event with the bar's time, readers of the journal leave that time out, and the run stops with exit 3.
-- **The check at the end of a day is the backtest of the whole journal so far, compared over that day.** Earlier days were compared when they ended, and an output can't depend on later bars.
-- **Order ids.** 0031 isn't built, so `weir.run.order_id` computes its ids. Its formula predates designs 0036 and 0037, and leaves four things to settle: the key's parts are joined with `|`, so they can't run into each other; the anchor is the bar's own timestamp (its start), the only time a log has; a resting entry (0036) keeps its anchor for as long as every bar lists it with the same side and type, and a moved level is the same order amended; and a stop or target that fills on its entry's own bar (0036, D6) has the entry's anchor, as if sent with it. An account level (0037) is anchored like a stop, an account flatten like a market exit, and a strategy's liquidation (0022) to the bar before, whose close set its level. The closing half of a reversal has the reversing entry's id: it is one order. A portfolio's N counts cross-sections instead of the instrument's bars, because a bust account's liquidation is listed again for an instrument with no bar.
-- **`fills.csv` has a commission for portfolios only.** A strategy's broker doesn't give one per fill, and 0031 makes the column optional.
+The owner approved three choices for phase 1:
+
+1. **Programs with event inputs, or `adjusted()` prices, are left out.** They are refused at the start with the reason, before any file is written (exit 5). Their events (0023, 0020) would have to be recorded to be replayed, and §10 leaves that feed to a later extension of `Bar`. A strategy whose broker splits (0020, phase 3) runs when the bars carry `_split`.
+2. **Futures (0038) are left out,** as a separate later step, and refused the same way. A chain's contract bars and its contract table are another journal.
+3. **A bar the model refuses is recorded and stops the run** (exit 3); the run doesn't skip it and carry on. The bar is already in the journal, since it is written first, so its refusal is an event with its time and the reason. A replay leaves out only the bars an event names, and says which.
+
+The rest are technical choices made in the build, not owner decisions:
+
+4. **Order ids.** 0031 isn't built, so `weir.run.order_id` computes its ids, and 0031 inherits this rule. The key is `fingerprint|anchor|instrument|reason`, joined with `|`. The anchor is a bar's own timestamp (its start), the only time a log has.
+
+   | Order | Anchor | Reason in the key |
+   |---|---|---|
+   | an entry, and the closing half of a reversal (one order) | the bar it was first listed on, for as long as every bar lists it with the same side and type and it hasn't filled; a moved level is the same order amended | `entry` |
+   | a market exit | the bar it was first listed on | `exit` |
+   | a stop, a target, a carried rest (0021), also one that fills on its entry's own bar (0036, D6) | the entry's anchor | `stop`, `target`, `rest` |
+   | an account rule's level (0037) | the entry's anchor | `account_level` |
+   | an account rule's flatten at the open | the bar it was first listed on | `account` |
+   | a market-on-close, the flat-by flatten, a delisting | the bar itself | `close`, `flat_time`, `delist` |
+   | a strategy's liquidation (0022) | the bar before, whose close set its level | `liquidation` |
+   | a portfolio's rebalance; its liquidation | the step; the step it was first listed on | `rebalance`; `liquidation` |
+
+   `N` counts the instrument's bars from the anchor. For a portfolio it counts cross-sections, because a bust account's liquidation is listed again for an instrument with no bar. `account_level` has a word of its own because its orders are also called `account`, and a flatten decided on a bar could share the anchor of a trade whose entry was decided there. With it, no two orders of a run have the same key; only the 64-bit hash could collide.
+5. **`outputs/DAY.csv` is new.** §3.2's steps files hold the account, the orders and the fills, but D3 promises every output column, so a replay from disk needs them. It names the first column that differs.
+6. **The check at the end of a day is the backtest of the whole journal so far, compared over that day,** as D3 asks. Earlier days were compared when they ended, and an output can't depend on later bars.
+7. **`fills.csv` has a commission for portfolios only.** A strategy's broker doesn't give one per fill, and 0031 makes the column optional. Empty means not given, not zero.
+
+Also:
+
 - **`_delist` comes from the bars.** A backtest of a panel closes an instrument on its last row; a run can't know which row that is. With the column in the data the two are equal.
 - **Bars closer together than `bar=` are refused** as overlapping. §3.7's full grid check needs the calendar, so it comes with phase 2.
 - **Without `bar=`** (and none declared by the program) a bar's end isn't known, so nothing checks that it had closed.

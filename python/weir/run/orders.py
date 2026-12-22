@@ -11,6 +11,11 @@ time a backtest of the log has:
 * a stop, a target, an account level, a carried rest (0021): the entry's anchor, so a stop can go out with its entry;
 * a market-on-close, a delisting: the bar itself;
 * a strategy's liquidation (0022): the bar before, whose close set the level.
+
+Two orders of a run can't have one key. An instrument has at most one entry, one market exit and one of each bracket at
+a time, each reason that can share an anchor with another is a different word (an account rule's level is
+``account_level``, its flatten ``account``), and an entry's anchor is never used by two trades: a fill ends the entry.
+The hash can still collide, with a chance of about n^2 / 2^65 for n orders.
 """
 
 from __future__ import annotations
@@ -39,6 +44,7 @@ def more(d: dict) -> str:
 
 INTENT_FIELDS = ("type", "side", "reason", "qty", "price", "limit")
 AT_CLOSE = ("close", "flat_time")
+LEVEL = "account_level"  # the id's reason for the account level: a flatten decided on its anchor bar is `account` too
 
 
 class StrategyOrders:
@@ -80,7 +86,8 @@ class StrategyOrders:
             sent = self.i - 1  # whatever fills on this bar was sent on the one before, but for a market-on-close
             if kind == "entry":
                 anchor, what = self.entry if self.entry is not None else (before, ("market", 0))
-                typ, self.trade, self.entry, self.resting = what[0], anchor, None, False
+                typ, self.trade, self.resting = what[0], anchor, False
+                self.entry = self.exit = None  # filled; and an exit listed from here on is the new trade's
             elif kind == "reverse":  # the reversing entry's own order closes the old position first
                 anchor, reason = (self.entry[0] if self.entry is not None else before), "entry"
             elif kind in ("stop", "target"):
@@ -90,7 +97,7 @@ class StrategyOrders:
             elif kind in AT_CLOSE:
                 anchor, typ, sent = now, "moc", self.i
             elif kind == "account" and not (self.exit is not None and self.exit[1] == "account"):
-                anchor, typ = self.trade or before, "stop"  # the account level, hit inside the bar
+                anchor, typ, reason = self.trade or before, "stop", LEVEL  # the account level, hit inside the bar
             elif kind in ("exit", "account"):
                 anchor = self.exit[0] if self.exit is not None else before
             else:  # a liquidation
@@ -117,7 +124,7 @@ class StrategyOrders:
                 anchor = self.exit[0] if self.exit is not None and self.exit[1] == reason else now
                 exit_ = (anchor, reason)
             else:  # a stop, a target, the account level
-                anchor = self.trade or now
+                anchor, reason = self.trade or now, LEVEL if reason == "account" else reason
             out.append({"id": self._id(anchor, reason, self.i), "reason": it["reason"], "type": typ,
                         "side": side(it["side"]), "qty": it.get("qty"), "price": it.get("price"),
                         "limit": it.get("limit"),

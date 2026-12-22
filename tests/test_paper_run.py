@@ -342,6 +342,109 @@ class OrdersAndFills(Runs):
                               "liquidation", "rebalance", "delist"}, reasons | {"exit"})
         self.assertGreater(at_once, 0)
 
+    def one_order_per_base(self, name, run_dir):
+        """A base id names one order: read from the files alone, every send and fill of it has one instrument, reason
+        and side, its N counts that instrument's bars, and it belongs to one trade (an entry: to the time between two
+        fills). Returns the bases seen."""
+        whose, at, trade, first = {}, {}, {}, {}
+        for t, inst, orders, fills in self.orders_and_fills(run_dir):
+            i = at[inst] = at.get(inst, -1) + 1
+            for k, r in [(i - 1, f) for f in fills] + [(i, o) for o in orders]:
+                base, n = r["id"].split(".")
+                why = "entry" if r["reason"] == "reverse" else r["reason"]
+                if why in ("close", "flat_time", "delist"):
+                    k = i
+                if why == "account" and r["type"] == "stop":
+                    why = "account level"
+                elif why == "rest":  # 0021's rest is listed as an exit and filled as a rest
+                    why = "exit"
+                order = (inst, why, trade.get(inst, 0))
+                self.assertEqual(whose.setdefault(base, order), order, (name, t, r["id"]))
+                self.assertEqual(first.setdefault(base, k - int(n)), k - int(n), (name, t, r["id"]))
+                if r["kind"] == "fill" and r["reason"] == "entry":
+                    trade[inst] = trade.get(inst, 0) + 1
+        return whose
+
+    def test_a_base_names_one_order(self):
+        for name, s, run in self.runs:
+            if isinstance(s, weir.Strategy):
+                self.one_order_per_base(name, run.run_dir)
+
+    def hand(self, go, out, **kw):
+        """A strategy of resting entries on hand-written bars: what it lists and fills, and the bases checked."""
+        size = kw.pop("sleeves", None)
+
+        @strategy(size=units(1), sleeves=size)
+        def hand(open: Price, high: Price, low: Price, close: Price, go: Ratio, at: Price, out: Bool,
+                 off: Bool) -> Orders:
+            return Orders(entry=go, entry_type=limit(at), exit=out, stop=weir.from_entry(-0.5), cancel=off)
+        n = len(go)
+        df = pd.DataFrame({"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "go": go, "at": 99.5, "out": out, "off": 0.0},
+                          index=pd.date_range("2024-01-01", periods=n, freq="1min", tz="UTC")).assign(**kw)
+        if size:
+            df = pd.concat([df.assign(instrument=x) for x in "AB"])
+        run = self.run_it(hand, df)
+        replay(run.run_dir, hand)  # the ids come out the same from the journal
+        self.one_order_per_base("hand", run.run_dir)
+        return run, self.orders_and_fills(run.run_dir)
+
+    def test_an_exit_and_the_next_trades_exit(self):
+        """An exit fills at the open, a resting entry fills inside that same bar, and the exit rule is still true:
+        the new trade's exit is another order."""
+        run, steps = self.hand([1.0] * 6, [1.0] * 6)
+        exits = [o["id"] for _, _, orders, _ in steps for o in orders if o["reason"] == "exit"]
+        self.assertGreaterEqual(len(exits), 3)
+        self.assertEqual(len({e.split(".")[0] for e in exits}), len(exits))
+
+    def test_an_entry_listed_again_after_a_gap(self):
+        run, steps = self.hand([1.0, 0.0, 1.0, 1.0, -1.0, 1.0], [0.0] * 6, at=[90.0, 90.0, 90.0, 90.0, 120.0, 90.0],
+                               off=[0.0, 1.0, 0.0, 0.0, 0.0, 0.0])
+        ids = [[o["id"] for o in orders if o["reason"] == "entry"] for _, _, orders, _ in steps]
+        bases = [i[0].split(".")[0] for i in ids if i]
+        # listed, not listed, twice in a row, the other side (which fills), and in a trade
+        self.assertEqual(bases, [order_id(run.fingerprint, T0 + i * MIN, "hand", "entry").split(".")[0]
+                                 for i in (0, 2, 2, 4, 5)])
+
+    def test_two_instruments_share_nothing(self):
+        run, steps = self.hand([1.0] * 6, [0.0, 0.0, 1.0] * 2, sleeves=2)
+        a, b = ({r["id"] for _, i, o, f in steps if i == inst for r in o + f} for inst in "AB")
+        self.assertTrue(a and b)
+        self.assertFalse(a & b)
+
+    def test_an_account_flatten_and_the_next_trades_account_level(self):
+        """Both have the reason `account`. A flatten decided on a bar and the level of a trade whose entry was decided
+        on that same bar would have one anchor, so the level has a kind of its own in the id."""
+        o = orders_module.StrategyOrders(1, "A")
+
+        class S:
+            values, expected_fills, unfilled, on_close = {"position": 1.0}, [], [], []
+            intents = [{"type": "market", "side": -1, "reason": "account"},
+                       {"type": "stop", "side": -1, "reason": "account", "price": 1.0, "qty": 1.0}]
+        orders, _ = o.step(T0, S)
+        self.assertNotEqual(orders[0]["id"], orders[1]["id"])
+
+    def test_an_exit_after_an_entry_filled_on_its_bar(self):
+        """No broker lists an entry and an exit together today; if one did, the new trade's exit is its own order."""
+        def bar(position, intents=(), fills=()):
+            return type("S", (), dict(values={"position": position}, intents=list(intents), unfilled=[], on_close=[],
+                                      expected_fills=list(fills)))
+        out = {"type": "market", "side": -1, "reason": "exit"}
+        o = orders_module.StrategyOrders(1, "A")
+        a = o.step(T0, bar(1.0, [out]))[0][0]["id"]
+        b = o.step(T0 + MIN, bar(1.0, [out], [{"kind": "exit", "price": 1.0}, {"kind": "entry", "price": 1.0,
+                                                                              "qty": 1.0}]))
+        self.assertEqual(b[1][0]["id"], a)
+        self.assertNotEqual(b[0][0]["id"].split(".")[0], a.split(".")[0])
+
+    def test_the_parts_of_a_key_cannot_be_read_two_ways(self):
+        """The first two parts are digits and the last a fixed word, so an instrument may even contain the separator."""
+        seen = {}
+        for t in (1, 11):
+            for inst in ("A", "1|A", "A|entry", "A|stop", "|", "||"):
+                for why in ("entry", "stop", "account", "account_level"):
+                    seen.setdefault(order_id(5, t, inst, why), []).append((t, inst, why))
+        self.assertTrue(all(len(v) == 1 for v in seen.values()), seen)
+
     def test_what_keeps_its_base(self):
         """A resting entry that moves keeps its base, a new side is a new order; a stop is anchored to its entry's
         decision; N counts the bars."""
@@ -542,7 +645,20 @@ class WrongBars(Runs):
             run.until_end()
         self.assertEqual(len(self.journal(run)), 4)
         self.assertEqual(self.events(run), ["start", "refused", "stop"])
-        self.assertEqual(replay(run.run_dir, ticked).bars, 3)
+        r = replay(run.run_dir, ticked)
+        self.assertEqual((r.bars, [t for t, _ in r.refused]), (3, ["2024-01-01T00:03:00.000000Z"]))
+        self.assertIn("left out: the bar at 2024-01-01T00:03:00.000000Z, which the run recorded as refused", str(r))
+        # without that exact record the bar is given to the backtest, which refuses it
+        path = os.path.join(run.run_dir, "events.csv")
+        with open(path, encoding="utf-8", newline="") as f:
+            text = f.read()
+        for edit, exc, why in ((text.replace(",refused,", ",odd,"), ParityError, "refuses the bars"),
+                               (text.replace(f",refused,{T0 + 3 * MIN}", f",refused,{T0 + 9 * MIN}"), DataError,
+                                "no such bar")):
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write(edit)
+            with self.assertRaisesRegex(exc, why):
+                replay(run.run_dir, ticked)
 
     def test_a_bar_of_a_delisted_instrument(self):
         s = strategy(size=units(1), sleeves=2, name="gone")(cross.fn)

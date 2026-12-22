@@ -79,7 +79,7 @@ A run needs a directory of its own. The files are plain text, and nothing in the
 | `steps/DAY.csv` | per bar: the account, the fills on it, and the orders to have working for the next |
 | `outputs/DAY.csv` | per bar: every column of the backtest's `res.bars` |
 | `trades.csv` | one row per closed trade |
-| `fills.csv` | every fill |
+| `fills.csv` | every fill; its `commission` is empty for a strategy, which means not given, not zero (below) |
 | `closes.csv` | when each cross-section of a panel closed and why, and the late bars |
 | `events.csv` | the start, the stop, and bars that were repeated, early or refused |
 | `days.csv` | one row per finished day, with the hashes of its files |
@@ -87,6 +87,8 @@ A run needs a directory of its own. The files are plain text, and nothing in the
 A day is the UTC date of its bars' starts. When it ends, the runner reads its files back and compares them with the backtest of all the bars so far: every output, order, fill, trade and account value. Only then does the day get its row in `days.csv`. If anything differs, the run stops with exit code 2 and writes no more. That would be a bug in Weir: please report it.
 
 `weir replay` makes the same comparison later. `--engine python` replays a run of the Rust engine on the Python one, which checks the two against each other. `--against newer.csv` also lists the bars that a file downloaded again has differently.
+
+**Commission in `fills.csv`.** A portfolio gives each fill's commission. A strategy's broker charges its costs inside each trade's P&L and doesn't split them by fill, so the column is empty. The costs were charged all the same: `pnl` in `trades.csv` and the account are after costs, and `strategy.backtest(...).costs()` lists them by trade.
 
 Weir puts a `.gitignore` in the directory, so a `git add .` doesn't pick the record up.
 
@@ -113,6 +115,8 @@ It says so before it starts, and writes nothing:
 - what `live()` refuses, such as a portfolio with `fills="close"`;
 - a directory that already holds a run: continuing one comes with restarts;
 - a `--bar` that differs from the `bar=` the strategy declares.
+
+A bar the strategy itself refuses, such as a price off its tick grid, stops the run with exit code 3. The bar stays in the record with the reason in `events.csv`, and `weir replay` says it left that bar out.
 
 A strategy whose broker applies splits (`splits=True`) needs a `_split` column in the bars.
 

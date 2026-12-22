@@ -30,6 +30,7 @@ class Check:
         self.t, self.labels = np.empty(0, dtype=np.int64), np.empty(0, dtype=object)
         self.values = np.empty((0, len(self.inputs)))
         self.checked = 0  # journal rows whose steps are checked
+        self.left_out: set = set()  # the refused bars found in the journal
         self.days = {}    # day -> the row its bars end at
         # name -> (its reader, the column of its times, rows read of days still to come)
         self.files = {"trades": (Reader(self._path("trades.csv"), TRADE_COLUMNS), 2, []),
@@ -55,7 +56,8 @@ class Check:
             values = np.array([[float(x) for x in r[2:]] for r in rows]).reshape(len(rows), len(self.inputs))
         except ValueError as e:
             raise DataError(f"{path} is damaged: {e}") from None
-        keep = ~np.isin(t, list(refused))
+        keep = ~np.isin(t, list(refused))  # only what an event says was refused, never what looks wrong
+        self.left_out |= set(t[~keep].tolist())
         if before is not None:
             keep &= t < before
         self.t = np.concatenate([self.t, t[keep]])
@@ -147,7 +149,9 @@ def _same(what, day, columns, got, want, whose="the backtest") -> None:
 @dataclass
 class Replay:
     """A run that its backtest reproduced, bit for bit: what was compared. ``uncommitted`` names the days a run that
-    was killed had not finished; ``unchecked`` is the last bar of such a run, whose step may be half written."""
+    was killed had not finished; ``unchecked`` is the last bar of such a run, whose step may be half written.
+    ``refused`` lists the bars the run recorded as refused by the strategy: ``(time, why)``. They are the only ones of
+    the journal the backtest is not given."""
     run_dir: str
     engine: str
     days: int
@@ -157,12 +161,15 @@ class Replay:
     trades: int
     uncommitted: list = field(default_factory=list)
     unchecked: str | None = None
+    refused: list = field(default_factory=list)
 
     def __str__(self) -> str:
         text = (f"{self.run_dir}: the backtest of the journal ({self.engine} engine) reproduces the run bit for bit: "
                 f"{self.days} days, {self.steps} steps, {self.bars} bars, {self.fills} fills, {self.trades} trades")
         if self.uncommitted:
             text += f"\nnot finished by the run: {', '.join(self.uncommitted)}"
+        for t, why in self.refused:
+            text += f"\nleft out: the bar at {t}, which the run recorded as refused: {why}"
         if self.unchecked:
             text += f"\nnot checked: the last bar, {self.unchecked}, on which the run was cut short"
         return text
@@ -199,7 +206,7 @@ def replay(run_dir, strategy=None, *, engine: str | None = None) -> Replay:
                       f"`{strategy.name}`'s is {fp}")
     engine = engine or m["run"]["engine"]
     events = [dict(zip(EVENT_COLUMNS, r)) for r in Reader(os.path.join(run_dir, "events.csv"), EVENT_COLUMNS).read()]
-    refused = {int(e["t"]) for e in events if e["event"] == "refused"}
+    refused = {int(e["t"]): e["detail"] for e in events if e["event"] == "refused"}
     committed = {r[0]: dict(zip(DAY_COLUMNS, r))
                  for r in Reader(os.path.join(run_dir, "days.csv"), DAY_COLUMNS).read()}
     on_disk = {n[:-4] for n in os.listdir(os.path.join(run_dir, "bars")) if n.endswith(".csv")}
@@ -219,6 +226,9 @@ def replay(run_dir, strategy=None, *, engine: str | None = None) -> Replay:
     days = [d for d in days if d in committed or before is not None]
     for day in days:
         check.load(day, refused, before)
+    if set(refused) - check.left_out:
+        raise DataError(f"events.csv says the bar at {iso(min(set(refused) - check.left_out))} was refused, and the "
+                        "journal has no such bar")
     total = dict.fromkeys(("steps", "bars", "fills", "trades"), 0)
     if len(check.t):
         res = check.backtest()
@@ -234,7 +244,8 @@ def replay(run_dir, strategy=None, *, engine: str | None = None) -> Replay:
             if left:
                 raise ParityError(f"{k}.csv has {len(left)} rows after the run's last bar")
     return Replay(run_dir, engine, len(days), **total, uncommitted=uncommitted,
-                  unchecked=None if before is None else iso(before))
+                  unchecked=None if before is None else iso(before),
+                  refused=[(iso(t), why) for t, why in sorted(refused.items())])
 
 
 # --- `weir replay --against` ------------------------------------------------------------
