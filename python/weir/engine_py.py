@@ -6223,7 +6223,7 @@ class Portfolio:
             oj = out[j]
             u = self.units[j]
             oj[0], oj[1] = u, self.mark[j]
-            oj[2] = 0.0 if u == 0.0 else self._money(u, self.mark[j]) / equity
+            oj[2] = 0.0 if u == 0.0 else _div(self._money(u, self.mark[j]), equity)  # equity 0: as IEEE (Rust)
             oj[4] = self.pending[j]
             oj[12] = self.missed[j]
             oj[nl:] = acct
