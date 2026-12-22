@@ -2,6 +2,13 @@
 
 What changed in each release of Weir (`weir-signals` on PyPI and crates.io), written for people who use it. Design numbers point to the documents in [`docs/design/`](docs/design/).
 
+## Unreleased
+
+### Fixed
+
+- **Futures live refuses a bar with the backtest's exact message**, on both engines: bars too close together, between two sessions, or off the tick grid. The Rust crate and the C ABI keep their own text.
+- **`first`, `latest` and `period_ago` no longer allocate as their first periods arrive** on the Rust engine, and a cloned stream keeps the room its original reserved for events, actions and open interest.
+
 ## 0.8.1 (December 2026)
 
 Speed-ups and a futures live fix from the 0.8.0 audit, merged since 0.8.0, up to 20 December 2026.

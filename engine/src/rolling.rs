@@ -26,7 +26,7 @@ use std::cmp::Ordering;
 use std::collections::VecDeque;
 
 use crate::cs::{planted, Bug};
-use crate::kernels::{check_ring, clone_deque, Slots, load_time_pairs, save_pairs, Loaded, Neumaier, MAX_COUNTER,
+use crate::kernels::{check_ring, clone_deque, clone_vec, Slots, load_time_pairs, save_pairs, Loaded, Neumaier, MAX_COUNTER,
                      NAN};
 use crate::snapshot::{Reader, Writer};
 
@@ -96,13 +96,6 @@ fn rebuild_sorted(s: &mut Vec<f64>, values: impl Iterator<Item = f64>) {
     s.clear();
     s.extend(values.filter(|v| !v.is_nan()));
     s.sort_unstable_by(f64::total_cmp);
-}
-
-/// A copy of `s` with room for `cap` values (at least its own length), as `clone_deque`.
-fn clone_vec(s: &[f64], cap: usize) -> Vec<f64> {
-    let mut c = Vec::with_capacity(cap.max(s.len()));
-    c.extend_from_slice(s);
-    c
 }
 
 /// The `q` quantile of the sorted values `s` (at least one): pandas'
@@ -182,7 +175,7 @@ pub(crate) struct Order {
 
 impl Clone for Order {
     fn clone(&self) -> Self {
-        Order { sorted: clone_vec(&self.sorted, self.sorted.capacity()), ..*self }
+        Order { sorted: clone_vec(&self.sorted), ..*self }
     }
 }
 
