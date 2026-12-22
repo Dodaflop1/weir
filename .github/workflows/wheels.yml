@@ -33,16 +33,67 @@ jobs:
   # whole matrix). The steps are shared through YAML anchors; job names are the
   # check names branch protection uses, so they must not change.
   #
-  # Every platform gets one full run of the suite on every PR, in parallel on
-  # all the runner's cores (scripts/run_installed_tests.py, pytest-xdist):
+  # The three macOS jobs run on every push to main, tag and manual run, but on a
+  # pull request only when it changes the packaging or the Rust code
+  # (macos-needed decides): GitHub gives this repository few macOS runners,
+  # arm64 ones above all, and cancels jobs that wait too long for one.
+  #
+  # Every platform whose wheel is built gets one full run of the suite, in
+  # parallel on all the runner's cores (scripts/run_installed_tests.py, pytest-xdist):
   # - the wheel job runs it inside cibuildwheel, with Python 3.11, always;
   # - the Python 3.14 job runs it on main and tags, but on pull requests only a
   #   smoke test (install the wheel, one backtest on each engine), since the
   #   wheel job has already run the suite on that platform.
+  macos-needed:
+    name: are the macOS wheels needed?
+    # Runs on tags too, where it always answers yes. A job that `needs` a
+    # skipped job is skipped by default, so skipping this one there would put the
+    # release at the mercy of every `if:` between here and publish.
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    outputs:
+      # "false" skips the macOS jobs. Anything else runs them, and so does no
+      # answer at all (this job failed).
+      answer: ${{ steps.decide.outputs.answer }}
+    steps:
+      # A pull request's checkout is GitHub's merge of it into its base branch.
+      # Depth 2 fetches that merge commit's parents too: the first is the base.
+      - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+      - name: Does this run change the packaging or the Rust code?
+        id: decide
+        shell: bash
+        run: |
+          answer() { echo "macOS wheels needed: $1 ($2)"; echo "answer=$1" >> "$GITHUB_OUTPUT"; exit 0; }
+          [ "$GITHUB_EVENT_NAME" = pull_request ] || answer true "not a pull request"
+          # What the wheels and the sdist are built from, and what builds and tests them.
+          # Left out: the package's Python code and the tests, which ci.yml runs on an Intel
+          # Mac on every ready pull request; README.md and LICENSE, which are only copied in; and
+          # the Rust that no wheel holds (engine/tests, engine/examples, engine/fuzz, ...).
+          paths=(
+            .github/workflows/wheels.yml
+            pyproject.toml setup.py setup.cfg MANIFEST.in    # build backend, cibuildwheel, sdist contents
+            scripts/build_engine.py                          # setup.py builds the engine with it
+            scripts/run_installed_tests.py                   # cibuildwheel's test-command
+            ':(glob)**/Cargo.toml' ':(glob)**/Cargo.lock'
+            ':(glob)**/rust-toolchain' ':(glob)**/rust-toolchain.toml' ':(glob)**/.cargo/**'
+            ':(glob)**/build.rs'
+            engine/src engine-capi/src engine-capi/include   # the engine, its C ABI and the C header
+            engine/benches/tick.rs                           # in the sdist: engine/Cargo.toml declares it
+          )
+          # --no-renames lists a moved file under its old path as well as its new one.
+          git rev-parse --verify --quiet 'HEAD^2' > /dev/null || answer true "can't tell: HEAD is not a merge commit"
+          files=$(git diff --name-only --no-renames 'HEAD^1' HEAD -- "${paths[@]}") || answer true "can't tell: git diff failed"
+          [ -z "$files" ] && answer false "no packaging or Rust file changed"
+          echo "$files"
+          answer true "the files above changed"
+
   wheel-linux-x86_64:
     name: wheel / linux-x86_64
-    # Draft PRs skip the wheels (three of their jobs need macOS runners); the
-    # full set runs when the PR is marked ready, and on main and tags.
+    # Draft PRs skip the wheels; they run when the PR is marked ready (the macOS
+    # ones only if macos-needed says so), and on main and tags.
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     env: { WHEEL: linux-x86_64, CIBW_ARCHS: x86_64 }
@@ -69,16 +120,24 @@ jobs:
 
   wheel-macos-arm64:
     name: wheel / macos-arm64
-    if: ${{ !github.event.pull_request.draft }}
+    needs: macos-needed
+    # Outside pull requests, always: `!cancelled()` replaces the default "every
+    # needed job succeeded", so a failure of macos-needed can't skip a macOS wheel.
+    if: >-
+      ${{ !cancelled() && (github.event_name != 'pull_request' ||
+      (!github.event.pull_request.draft && needs.macos-needed.outputs.answer != 'false')) }}
     runs-on: macos-latest
     env: { WHEEL: macos-arm64, CIBW_ARCHS: arm64 }
     steps: *wheel-steps
 
   # Cross-compiled on the arm64 runner; cibuildwheel tests it under Rosetta.
-  # It has no Python 3.14 job, so this is its full run, on pull requests too.
+  # It has no Python 3.14 job, so this is its only run of the suite.
   wheel-macos-x86_64:
     name: wheel / macos-x86_64
-    if: ${{ !github.event.pull_request.draft }}
+    needs: macos-needed
+    if: >-  # as wheel-macos-arm64
+      ${{ !cancelled() && (github.event_name != 'pull_request' ||
+      (!github.event.pull_request.draft && needs.macos-needed.outputs.answer != 'false')) }}
     runs-on: macos-latest
     env: { WHEEL: macos-x86_64, CIBW_ARCHS: x86_64 }
     steps: *wheel-steps
@@ -129,7 +188,9 @@ jobs:
 
   newest-python-macos-arm64:
     name: test / macos-arm64 / Python 3.14
-    if: ${{ !github.event.pull_request.draft }}
+    # Exactly when its wheel was built. Written out because the default condition
+    # also looks at the jobs its wheel needed, that is, at macos-needed.
+    if: ${{ !cancelled() && needs.wheel-macos-arm64.result == 'success' }}
     needs: wheel-macos-arm64
     runs-on: macos-latest
     env:
@@ -183,7 +244,13 @@ jobs:
             newest-python-windows-x86_64, sdist]
     # Gated: runs only for a v* tag AND once the owner has set the repository
     # variable PYPI_PUBLISH=true (after setting up trusted publishing on PyPI).
-    if: startsWith(github.ref, 'refs/tags/v') && vars.PYPI_PUBLISH == 'true'
+    # Every job in `needs` must have succeeded: a job's result is success, failure,
+    # cancelled or skipped, and any of the last three stops the release. Written out
+    # because the default condition would also stop it when only macos-needed failed.
+    if: >-
+      ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && vars.PYPI_PUBLISH == 'true' &&
+      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') &&
+      !contains(needs.*.result, 'skipped') }}
     runs-on: ubuntu-latest
     environment: pypi
     permissions:

@@ -5,7 +5,8 @@ name: C header
 # "C smoke test / ubuntu-latest" and "C smoke test / windows-latest" are
 # required checks (ruleset "main: require CI"). The macOS run is a step,
 # "C smoke test (compile and run smoke.c against weir.h)", of the tests
-# workflow's "macos-latest / Python 3.11" job (ci.yml).
+# workflow's "macos-latest / Python 3.11" job (ci.yml), which on pull requests
+# runs on an Intel Mac despite its name.
 
 on:
   push:
