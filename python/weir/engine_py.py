@@ -3912,7 +3912,7 @@ class Broker:
     def _rc_comm(self, q, px):
         _, rate, unit, order, _, _ = self.rc
         a = abs(q)
-        return ((a * self.pv) * self._price(px)) * rate + a * unit + order
+        return ((a * self.pv) * abs(self._price(px))) * rate + a * unit + order
 
     def _adv_money(self, q, a):
         """The money ``|q|`` units pay for an adverse move of ``a`` per unit (ticks on a grid)."""
@@ -4165,8 +4165,8 @@ class Broker:
         return (weight * (delta * p)) / denom
 
     def _comm(self, q, px):
-        a = abs(q)
-        return ((a * self.pv) * self._price(px)) * self.c_rate + a * self.c_unit + self.c_order
+        a = abs(q)  # LUC-175: a percent of the notional's size, so a cost at a negative price too
+        return ((a * self.pv) * abs(self._price(px))) * self.c_rate + a * self.c_unit + self.c_order
 
     def _size(self, side, px, stop):
         q = self._size_units(side, px, stop)
@@ -4216,7 +4216,7 @@ class Broker:
 
     def _impact(self, raw, W, u):
         """The impact of a fill that brings the bar's filled total to ``u``
-        (D8): ``price(raw) * (k * sqrt(p))`` with the participation ``p = u / W``,
+        (D8): ``|price(raw)| * (k * sqrt(p))`` with the participation ``p = u / W``,
         0 for ``W = +inf`` and 1 for a forced fill with no usable volume (D3),
         or one whose ``u / W`` overflows (LUC-108); ``k = 0`` is no impact at
         all. On a tick grid, a whole number of ticks rounded up (against the trader)
@@ -4231,9 +4231,8 @@ class Broker:
             part = 1.0
         if not math.isfinite(part):
             part = 1.0  # a forced fill on a volume so small that u / W overflows: D3's floor, as with no volume
-        # with percent costs, of |price(raw)| as a percent is (D2), so it is always a cost (§3.7); 0021's signed
-        # price otherwise, as before
-        impact = (abs(self._price(raw)) if self.costbits else self._price(raw)) * (self.k * math.sqrt(part))
+        # of |price(raw)|, so it is always a cost (0039 §3.7 with percent costs, LUC-175 without)
+        impact = abs(self._price(raw)) * (self.k * math.sqrt(part))
         if self.tick and not self.costbits:
             return self.overflow.checked(level_to_ticks(impact, self.tick[0], self.tick[1], True))
         return impact  # with percent costs, a tick grid rounds it with them, once (design 0039, D9)
@@ -4409,6 +4408,37 @@ class Broker:
             return n
         return level
 
+    def _liq_check(self, m_l, m_s):
+        """The level the price is checked against: ``_liq_level``'s, or below 0, where the requirement is on the
+        value's size (LUC-175), ``(u * avg - cash) / (u * (1 + m))`` for a long and ``(cash + s * avg) / (s * (1 - m))``
+        for a short. A fully funded long's is 0, a rounding residue on either side included. ``liq_price`` doesn't show a
+        long's level at or below 0. NaN: no level."""
+        if self.qty == 0.0:
+            return NAN
+        avg, long = self._price(self.avg), self.qty > 0.0
+        w = abs(self.qty) * self.pv
+        owed = w * avg - self.cash if long else self.cash + w * avg
+        if _isnan(owed):
+            return NAN
+        if long:
+            d = w * (1.0 - m_l)
+            if d > 0.0 and owed / d > max(NO_LONG_LEVEL * avg, 0.0):
+                return self._liq_level(m_l, m_s)
+            if owed > -NO_LONG_LEVEL * abs(w * avg):
+                owed = 0.0
+        elif not owed < 0.0:
+            return self._liq_level(m_l, m_s)
+        d = w * ((1.0 + m_l) if long else (1.0 - m_s))
+        if not d > 0.0:
+            return NAN
+        level = owed / d
+        if not level > -math.inf:
+            return NAN
+        if self.tick:
+            n = level_to_ticks(level, self.tick[0], self.tick[1], long)
+            return NAN if _isnan(n) or abs(n) > MAX_TICKS else n
+        return level
+
     def _rates(self, i_series, m_series, out):
         """The margin rates read at this close (§3.1, as the owner decided on LUC-106). For each side, a series
         value applies where it is given and not NaN, except that an explicit ``initial_short`` /
@@ -4418,6 +4448,8 @@ class Broker:
         valid initial from a series is below the side's constant maintenance, the constant initial applies too,
         so the pair always satisfies ``0 <= maintenance <= initial`` and ``maintenance < 1``."""
         bad = False
+        if self.roll and self.rc_per_contract:  # LUC-175: dollars over a negative close are still those dollars
+            i_series, m_series = abs(i_series), abs(m_series)
         rates = []
         for ci, cm, own_i, own_m in ((self.c_i, self.c_m, False, False),
                                      (self.c_is, self.c_ms, self.own_is, self.own_ms)):
@@ -4454,7 +4486,7 @@ class Broker:
         now for the time since the last stepped bar, each rounded once, taken from cash in that order."""
         g = (0.0 if _isnan(funding_in) else funding_in) + self.g_skip
         if self.f_rate != 0.0 and self.f_every > 0.0:
-            g = g + (self.f_rate * self._settlements(t)) * self._price(c)
+            g = g + (self.f_rate * self._settlements(t)) * abs(self._price(c))  # LUC-175: longs pay a positive rate
         funding = (u_open * self.pv) * g if u_open != 0.0 else 0.0
         borrow = carry = 0.0
         if self.qty != 0.0 and not _isnan(self.t_prev):
@@ -4462,7 +4494,7 @@ class Broker:
             notional = (self.qty * self.pv) * self._price(c)
             if self.qty < 0.0:
                 b = self.b_rate if _isnan(borrow_in) else borrow_in / 100.0
-                borrow = ((b * dt) / YEAR_US_BROKER) * -notional
+                borrow = ((b * dt) / YEAR_US_BROKER) * abs(notional)  # LUC-175: always a cost
             elif self.k_rate != 0.0:
                 equity = self.cash + self._money_move(self.qty, c)
                 owed = notional - equity
@@ -4588,7 +4620,7 @@ class Broker:
         gross = self._money_move(-q, px)
         pnl = gross - self._comm(q, px)
         if reason == LIQUIDATION:  # design 0022, D6: the fee, a fraction of the fill's notional
-            pnl = pnl - self.liq_fee * ((abs(q) * self.pv) * self._price(px))
+            pnl = pnl - self.liq_fee * ((abs(q) * self.pv) * abs(self._price(px)))
         self.cash = self.cash + pnl
         slot = 5 if self.exits == 0 else 15  # the first empty slot (design 0016, §3.1)
         # the entry commission is subtracted in the slot of the fill that brings the position to 0 (0021, §3.3),
@@ -4955,7 +4987,7 @@ class Broker:
             self._rates(args[ma], args[ma + 1], out)  # read at this close: the next bar's entries and level
             out[self.o_liq] = self._liq_level(self.m_l, self.m_s)
             m = self.m_l if self.qty > 0.0 else self.m_s
-            out[self.o_maint] = m * ((abs(self.qty) * self.pv) * self._price(c)) if self.qty != 0.0 else 0.0
+            out[self.o_maint] = m * ((abs(self.qty) * self.pv) * abs(self._price(c))) if self.qty != 0.0 else 0.0
         if self.financing:
             o_f = self.o_funding
             out[o_f], out[o_f + 1], out[o_f + 2] = self.cum_funding, self.cum_borrow, self.cum_carry
@@ -4993,7 +5025,7 @@ class Broker:
         fill = None
         if self.margin:
             stop, is_liq = self._with_level(side, self.stop)
-            liq = self._liq_level(self.m_l, self.m_s)
+            liq = self._liq_check(self.m_l, self.m_s)
             if not _isnan(liq):
                 f0, _ = tv_exit_fill(side, start, h, l, liq, NAN, ticked)
                 if f0 is not None and path_exit(side, path, seg, start, liq, NAN, hi)[0] is None:
@@ -5063,7 +5095,7 @@ class Broker:
     def _with_level(self, side, stop):
         """(the adverse level the path checks, whether it is the liquidation level ``L``): the bracket stop or
         ``L``, whichever the price reaches first; a stop exactly at ``L`` wins (the trader's own order, §3.2)."""
-        liq = self._liq_level(self.m_l, self.m_s)
+        liq = self._liq_check(self.m_l, self.m_s)
         if _isnan(liq):
             return stop, False
         if _isnan(stop):
@@ -5486,7 +5518,7 @@ class Broker:
             if why == TARGET:
                 level = self.target
             elif why == LIQUIDATION:
-                level = self._liq_level(self.m_l, self.m_s)
+                level = self._liq_check(self.m_l, self.m_s)
             else:
                 level = self._with_level(side, self.stop)[0] if self.margin else self.stop
         elif self.margin:
@@ -5962,7 +5994,7 @@ class Portfolio:
     def _comm_at(self, q, px) -> float:
         """0014's commission on ``q`` units filled at ``px`` (the broker's ``_comm``, point value 1)."""
         a = abs(q)
-        return ((a * 1.0) * px) * self.c_rate + a * self.c_unit + self.c_order
+        return ((a * 1.0) * abs(px)) * self.c_rate + a * self.c_unit + self.c_order
 
     def _cost(self, i, d) -> float:
         """The cost of trading notional ``d`` (signed) in lane ``i`` at ``_px[i]``:
@@ -6203,8 +6235,8 @@ class Portfolio:
                 short = _Neumaier()
                 for j in range(n):
                     v = self._money(self.units[j], self.mark[j]) if self.units[j] != 0.0 else 0.0
-                    if v < 0.0:
-                        short.add(-v)
+                    if self.units[j] < 0.0:  # LUC-175: shorts only, on the size of their value
+                        short.add(abs(v))
                 if self.cash < 0.0:
                     short.add(-self.cash)
                 interest = self.borrow_rate * ((tt - self.last_t) / YEAR_US) * short.value()

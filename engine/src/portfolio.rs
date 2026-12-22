@@ -1029,8 +1029,9 @@ pub(crate) fn portfolio_row(state: &mut Portfolio, present: &[bool], args: &[f64
             let mut short = Neumaier::default();
             for j in 0..n {
                 let v = if s.units[j] != 0.0 { s.money(s.units[j], s.mark[j]) } else { 0.0 };
-                if v < 0.0 {
-                    short.add(-v);
+                if s.units[j] < 0.0 {
+                    // LUC-175: shorts only, on the size of their value
+                    short.add(v.abs());
                 }
             }
             if s.cash < 0.0 {

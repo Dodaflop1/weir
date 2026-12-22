@@ -1479,7 +1479,7 @@ class _SwitchCost:
 
         def price(x, sgn, adv, pv, rate, unit, fee=0.0):
             q = x / pv
-            return np.where(x > 0.0, q * pv * (px + sgn * adv) * rate + q * unit + fee + q * pv * adv, fee)
+            return np.where(x > 0.0, q * pv * np.abs(px + sgn * adv) * rate + q * unit + fee + q * pv * adv, fee)
 
         (xo, so, ao, *po, fo), (xn, sn, an, *pn, fn) = legs
         fees = np.where(xo > 0.0, fo, 0.0) + np.where(xn > 0.0, fn, 0.0)
