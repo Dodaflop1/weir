@@ -24,6 +24,7 @@ import struct
 import sys
 import unittest
 import warnings
+from unittest import mock
 
 import numpy as np
 import pandas as pd
@@ -570,6 +571,200 @@ def _intraday_oi_case(bar, hour, published, rule="open_interest"):
 
 def _reseal(data: bytes) -> bytes:
     return data[:-8] + struct.pack("<Q", weir.snapshot.fnv1a(data[:-8]))
+
+
+class RefusalMessages(unittest.TestCase):
+    """LUC-156: a row live refuses raises the backtest's exact message, on both engines, and changes nothing. The
+    backtest is of the rows accepted and then the refused one."""
+    ENGINES = LiveAndSnapshots.ENGINES
+    H = 3_600_000_000
+
+    @staticmethod
+    def hold(fut):
+        @strategy(futures=fut, size=contracts(1), capital=100_000, bar=fut.bar)
+        def hold(open: P, high: P, low: P, close: P) -> Orders:
+            return Orders(entry=1.0)
+        return hold
+
+    @staticmethod
+    def backtest_of(s, tb, rows, engine="python"):
+        df = pd.DataFrame([{"t": pd.Timestamp(int(t), unit="us", tz="UTC"), "contract": c, **v}
+                           for t, b in rows for c, v in b.items()])
+        return quiet(s.backtest, wf.Chain(df, tb), engine=engine)
+
+    def assert_refused_alike(self, s, tb, rows, bad, restored=False):
+        """Live on each engine takes ``rows``, then refuses ``bad`` with a backtest's message: returns it."""
+        with self.assertRaises(ValueError) as batch:
+            self.backtest_of(s, tb, [*rows, bad])
+        want = str(batch.exception)
+        for eng in self.ENGINES:
+            with self.subTest(engine=eng, restored=restored):
+                lv = s.live(contracts=tb, engine=eng)
+                for t, b in rows:
+                    quiet(lv.update, t, bars=b)
+                before = lv.state_bytes()
+                if restored:
+                    lv = quiet(weir.load_state, s, before, engine=eng, contracts=tb)
+                seen = len(lv.chain.t)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error")   # a refusal warns of nothing
+                    with self.assertRaises(ValueError) as live:
+                        lv.update(bad[0], bars=bad[1])
+                self.assertEqual(str(live.exception), want)
+                self.assertEqual(lv.state_bytes(), before)
+                self.assertEqual(len(lv.chain.t), seen)
+        return want
+
+    def test_the_backtests_message(self):
+        daily, hourly = self.hold(nq(bar="1D")), self.hold(nq())
+        march, dec = table("2027-06", "2027-12"), table()
+        b, off = _bar(21000.0), {**_bar(21000.0), "low": 20999.1}
+        thu, fri = us("2027-03-24 17:00"), us("2027-03-25 17:00")   # Friday 26 March 2027: Good Friday
+        t0 = us("2026-12-01 10:00")
+        h = self.H
+        cases = {
+            "the held contract's bar on a holiday": (
+                daily, march, [(thu, {"NQM27": b, "NQU27": b})], (fri, {"NQM27": b}),
+                r"^chain bars of NQM27: the daily bar at 2027-03-25 22:00:00\+00:00 .* starts between two sessions"),
+            "two contracts' bars on a holiday, one its first": (
+                daily, march, [(thu, {"NQM27": b})], (fri, {"NQU27": b, "NQM27": b}),
+                "^chain bars of NQM27: the daily bar at .* starts between two sessions"),
+            "a contract's bars in one session": (
+                daily, march, [(thu, {"NQM27": b})], (thu + h, {"NQM27": b}),
+                "^chain bars of NQM27: the daily bars at .* are both in the session of trading date 2027-03-25"),
+            "rows in one session": (
+                daily, march, [(thu, {"NQM27": b})], (thu + h, {"NQU27": b}),
+                "^chain rows: the daily bars at .* are both in the session of trading date 2027-03-25"),
+            "a contract's bars too close": (
+                hourly, dec, [(t0, {"NQZ26": b})], (t0 + h // 2, {"NQZ26": b}),
+                "^chain bars of NQZ26: bars at .* are 30 minutes apart"),
+            "rows too close": (
+                hourly, dec, [(t0, {"NQZ26": b})], (t0 + h // 2, {"NQH27": b}),
+                "^chain rows: bars at .* are 30 minutes apart"),
+            "a price off the grid": (
+                hourly, dec, [(t0, {"NQZ26": b})], (t0 + h, {"NQZ26": off}),
+                r"^chain bars: the low of NQZ26 at 2026-12-01 17:00:00\+00:00 is 20999.1, off NQ's tick grid"),
+            "a price off the grid and bars too close": (
+                hourly, dec, [(t0, {"NQZ26": b})], (t0 + h // 2, {"NQZ26": b, "NQH27": off}),
+                "^chain bars: the low of NQH27 at .* is 20999.1, off NQ's tick grid"),
+            "no contract left to hold": (
+                hourly, dec, [], (us("2027-12-17 03:00"), {"NQZ27": b}), "^no contract of the table can be held at"),
+        }
+        for name, (s, tb, rows, bad, want) in cases.items():
+            for restored in (False, True):
+                with self.subTest(name):
+                    self.assertRegex(self.assert_refused_alike(s, tb, rows, bad, restored), want)
+            if RUST:
+                with self.subTest(name, backtest="rust"), self.assertRaisesRegex(ValueError, want):
+                    self.backtest_of(s, tb, [*rows, bad], "rust")
+
+    def test_random_rows(self):
+        """Random bad rows after random histories (several faults in one row among them): the message a backtest
+        gives, or a row both engines take."""
+        from test_futures import grid
+        progs = {(k, bar): self.hold(nq(getattr(wf.Roll, k)(), bar=bar))
+                 for k in ("before_expiry", "volume", "open_interest") for bar in ("1h", "1D")}
+        tables = {"1h": table("2026-12", "2027-12"), "1D": table("2027-06", "2027-12")}
+        friday = us("2027-03-25 17:00")
+        times = {"1h": grid("2026-12-01 00:00", "2026-12-03 00:00", self.H),
+                 "1D": np.sort(np.r_[grid("2027-03-15 00:00", "2027-04-09 00:00", wf._bar_us("1D")), friday])}
+        seen = {}
+        for seed in range(150):
+            rng = np.random.default_rng(15600 + seed)
+            kind, bar = list(progs)[seed % len(progs)]
+            s, tb = progs[kind, bar], tables[bar]
+            names = list(tb["contract"])
+
+            def row(off=0.0):
+                on = [c for c in names if rng.random() < 0.5] or [names[0]]
+                rng.shuffle(on)
+                out = {}
+                for c in on:
+                    b = _bar(20_000.0 + 0.25 * int(rng.integers(0, 400)), 500.0 if kind == "open_interest" else None)
+                    out[c] = {f: v + 0.1 if f in wf.PRICES and rng.random() < off else v for f, v in b.items()}
+                return out
+            ts = [int(t) for t in times[bar]]
+            i = int(rng.integers(6, len(ts))) if bar == "1h" or rng.random() < 0.5 else ts.index(friday)
+            rows = [(t, row()) for t in ts[i - int(rng.integers(1, 6)):i] if t != friday]
+            last = rows[-1][0] if rows else ts[i] - 24 * self.H
+            t = [ts[i], last + self.H // 2, last + self.H * int(rng.integers(1, 60))][int(rng.integers(3))]
+            bad = (t, row(0.3 if rng.random() < 0.3 else 0.0))
+            with self.subTest(seed=seed):
+                refused = []
+                for eng in self.ENGINES:
+                    lv = s.live(contracts=tb, engine=eng)
+                    for at, b in rows:
+                        quiet(lv.update, at, bars=b)
+                    try:
+                        quiet(lv.update, bad[0], bars=bad[1])
+                        refused.append(False)
+                    except ValueError:
+                        refused.append(True)
+                self.assertEqual(len(set(refused)), 1)
+                if refused[0]:
+                    want = self.assert_refused_alike(s, tb, rows, bad, bool(rng.random() < 0.3))
+                    key = " ".join(want.split(":")[0].split()[:2]) + (" off" if "off NQ" in want else "")
+                    seen[key] = seen.get(key, 0) + 1
+        self.assertEqual(set(seen), {"chain bars", "chain bars off", "chain rows"}, seen)
+        self.assertGreater(sum(seen.values()), 60)
+
+    def test_a_row_before_the_last_one_with_bars_too_close(self):
+        """A contract's bar too close to its own last one, in a row no later than the last row: both engines name
+        the contract's bars first, as a backtest of the same bars does."""
+        s, tb, t0, b = self.hold(nq()), table(), us("2026-12-01 10:00"), _bar(21000.0)
+        # NQM27 is neither held nor next, so the program doesn't see its row, and the two rows may be close
+        rows = [(t0, {"NQM27": b}), (t0 + self.H // 2, {"NQZ26": b})]
+        for minutes in (15, 30):
+            with self.subTest(minutes=minutes):
+                want = self.assert_refused_alike(s, tb, rows, (t0 + minutes * 60_000_000, {"NQM27": b}))
+                self.assertRegex(want, f"^chain bars of NQM27: bars at .* are {minutes} minutes apart")
+
+    def test_a_table_the_caller_changes_later(self):
+        """The contract table is the live object's own: changing the caller's afterwards changes no message."""
+        s, t0, b = self.hold(nq()), us("2026-12-01 10:00"), _bar(21000.0)
+        for eng in self.ENGINES:
+            with self.subTest(engine=eng):
+                tb = table()
+                lv = s.live(contracts=tb, engine=eng)
+                lv.update(t0, bars={"NQZ26": b})
+                tb.drop(tb.index[-1], inplace=True)
+                with self.assertRaisesRegex(ValueError, "^chain bars of NQZ26: bars at .* are 30 minutes apart"):
+                    lv.update(t0 + self.H // 2, bars={"NQZ26": b})
+                self.assertEqual(len(lv.chain.contracts), len(table()))
+
+    def test_rusts_error_when_the_python_stage_cant_be_rebuilt(self):
+        """Whatever goes wrong rebuilding the Python stage, the refusal is still reported, in Rust's words."""
+        if not RUST:
+            self.skipTest("the Rust engine isn't built")
+        t0, b = us("2026-12-01 10:00"), _bar(21000.0)
+        for error in (weir.snapshot.WrongProgramError(1, 2), RuntimeError("x"), KeyError("x")):
+            with self.subTest(error=type(error).__name__):
+                lv = self.hold(nq()).live(contracts=table(), engine="rust")
+                lv.update(t0, bars={"NQZ26": b})
+                before = lv.state_bytes()
+                with mock.patch.object(wf, "load_state", side_effect=error):
+                    with self.assertRaisesRegex(ValueError, "^bars at .* µs are closer than the chain's bar"):
+                        lv.update(t0 + self.H // 2, bars={"NQZ26": b})
+                self.assertEqual(lv.state_bytes(), before)
+
+    def test_a_price_no_tick_count_holds(self):
+        """An infinite price, or one past 2^53 ticks: the message names its bar, not the chain's first."""
+        s, tb, t0, b = self.hold(nq()), table(), us("2026-12-01 10:00"), _bar(21000.0)
+        for v in (math.inf, -math.inf, 1e300, 2.0 ** 60):
+            with self.subTest(price=v):
+                want = self.assert_refused_alike(s, tb, [(t0, {"NQZ26": b, "NQH27": b})],
+                                                 (t0 + self.H, {"NQZ26": b, "NQH27": {**b, "high": v}}))
+                self.assertEqual(want, f"chain bars: the high of NQH27 at 2026-12-01 17:00:00+00:00 is {v!r}, "
+                                       "off NQ's tick grid (0.25)")
+
+    def test_the_rust_stream_keeps_its_own_text(self):
+        if not RUST:
+            self.skipTest("the Rust engine isn't built")
+        lv = self.hold(nq(bar="1D")).live(contracts=table("2027-06", "2027-12"), engine="rust")
+        t, b = us("2027-03-24 17:00"), _bar(21000.0)
+        lv.update(t, bars={"NQM27": b})
+        with self.assertRaisesRegex(ValueError, rf"^the daily bars at {t} and {t + self.H} µs are in one session"):
+            lv._inner._stream.update_chain(t + self.H, [(1, tuple(b[f] for f in wf.RAW))])
 
 
 class OwnOpenInterest(unittest.TestCase):

@@ -60,8 +60,10 @@ def tick_counts(values: np.ndarray, tick: Fraction, name: str, *, start: int = 0
         row = int(bad[0])
         reason = ("outside ±2^53 ticks" if np.isfinite(values[row]) and out_of_range[row]
                   else "off the tick grid")
-        raise ValueError(f"input `{name}` at row {start + row}: {float(values[row])!r} is {reason} "
-                         f"for tick {tick_text(tick)}")
+        error = ValueError(f"input `{name}` at row {start + row}: {float(values[row])!r} is {reason} "
+                           f"for tick {tick_text(tick)}")
+        error.row = row  # for a caller that names the price in its own words (`futures.check_grid`)
+        raise error
     return counts
 
 
