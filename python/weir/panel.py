@@ -517,24 +517,34 @@ def category_error(name: str, row: int, value) -> ValueError:
                       f"{np.float64(value)!r}")
 
 
-def plain_numbers(arr: np.ndarray) -> np.ndarray:
+def plain_numbers(arr: np.ndarray, name: str) -> np.ndarray:
     """An object column holding only numbers (``True`` and ``Decimal`` too, not text) and blanks as float64, the codes
-    live reads in the same values; any other column, one with a label in it included, unchanged."""
+    live reads in the same values; any other column, one with a label in it included, unchanged. A number float64
+    would round is refused: two codes must not become one."""
     if arr.dtype != object:
         return arr
     import pandas as pd
     blank = np.asarray(pd.isna(arr), dtype=bool)
-    if not all(isinstance(v, _NUMBERS) for v in arr[~blank]):
+    if not all(isinstance(v, _NUMBERS) and not isinstance(v, np.timedelta64) for v in arr[~blank]):
         return arr
     out = np.full(len(arr), np.nan)
-    out[~blank] = [float(v) for v in arr[~blank]]
+    for i in np.flatnonzero(~blank).tolist():
+        v = int(arr[i]) if isinstance(arr[i], numbers.Integral) else arr[i]
+        try:
+            x = float(v)
+        except OverflowError:
+            x = math.inf
+        if v != x and (math.isinf(x) or x == math.floor(x)):  # Python compares its own numbers exactly, not rounded
+            raise ValueError(f"Category input `{name}` has a number at row {i} that a float can't hold exactly, so it "
+                             "could be taken for another code: use smaller codes, or text labels")
+        out[i] = x
     return out
 
 
 def category_codes(values, name: str) -> np.ndarray:
     """A `Category` input as float codes: whole numbers as given, or labels
     (strings and other objects) numbered in sorted order. Missing is NaN."""
-    arr = plain_numbers(np.asarray(values.to_numpy() if hasattr(values, "to_numpy") else values))
+    arr = plain_numbers(np.asarray(values.to_numpy() if hasattr(values, "to_numpy") else values), name)
     if arr.dtype.kind in "biuf":
         out = arr.astype(np.float64)
         bad = np.flatnonzero(np.isfinite(out) & (out != np.round(out)) | np.isinf(out))

@@ -684,7 +684,7 @@ def _category(values, label, order) -> np.ndarray:
     """A `Category` field's codes: whole numbers as given, or labels numbered in order of first appearance in
     event order, so an event's code never depends on a later event (a prefix of the events keeps its codes)."""
     from . import panel
-    arr = panel.plain_numbers(np.asarray(values.to_numpy() if hasattr(values, "to_numpy") else values))
+    arr = panel.plain_numbers(np.asarray(values.to_numpy() if hasattr(values, "to_numpy") else values), label)
     if arr.dtype.kind in "biuf":
         return panel.category_codes(arr, label)
     import pandas as pd
