@@ -20,8 +20,9 @@ PYPROJECT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "pypr
 
 
 def minimums(extra=None) -> tuple:
-    """(the oldest Python, {package: its oldest version}), of an optional extra when one is named. Every dependency must be a plain ``name>=version``: with
-    any other form the oldest version isn't known, so it is an error, not a guess."""
+    """(the oldest Python, {package: its oldest version}), of an optional extra when one is named. Every dependency
+    must be a plain ``name>=version``: with any other form the oldest version isn't known, so it is an error, not a
+    guess."""
     with open(PYPROJECT, "rb") as f:
         project = tomllib.load(f)["project"]
 
