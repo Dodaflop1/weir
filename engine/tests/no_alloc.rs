@@ -747,6 +747,157 @@ fn a_sparse_valuewhen_never_allocates() {
     assert_eq!(out[0], 19_900.0); // the capture 5,000 back of 5,200: tick 100 * (5,200 - 1 - 5,000)
 }
 
+fn golden_program(name: &str) -> Program {
+    Program::load(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/golden").join(name)).unwrap()
+}
+
+/// A clone taken before the first tick, and a stream restored from a snapshot of it, reserve what the stream they
+/// came from did: no kernel's room is lost on the way (`#[derive(Clone)]` on a `Vec` keeps only its length).
+#[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
+fn clones_and_restored_streams_do_not_allocate() {
+    const ROWS: usize = 600;
+    let mut rng = Rng::new(159);
+    for (name, program) in programs() {
+        let (n, k) = (program.inputs().len(), program.outputs().len());
+        let rows = random_rows(&mut rng, &program, ROWS, 1.7e15);
+        let mut stream = program.stream();
+        stream.reserve_time_windows(ROWS);
+        let mut restored = Stream::restore(&program, &stream.snapshot()).unwrap();
+        restored.reserve_time_windows(ROWS); // a restored stream keeps no reservation (docs/rust.md)
+        let mut out = vec![0.0; k];
+        for (what, mut s) in [("clone", stream.clone()), ("restored stream", restored)] {
+            let (res, allocs) = allocations(|| rows.chunks(n.max(1)).try_for_each(|row| s.update_into(row, &mut out)));
+            res.unwrap();
+            assert_eq!(allocs, 0, "{allocs} allocations in {ROWS} ticks of a {what} of {name}");
+        }
+    }
+    for (name, program) in panel_programs() {
+        let (n, k, lanes) = (program.inputs().len(), program.outputs().len(), 3);
+        let (values, presence) = panel_rows(&mut rng, &program, lanes, ROWS);
+        let mut panel = program.panel_stream();
+        panel.reserve_time_windows(ROWS);
+        for _ in 0..lanes {
+            panel.add_lane();
+        }
+        let mut restored = PanelStream::restore(&program, &panel.snapshot()).unwrap();
+        restored.reserve_time_windows(ROWS);
+        let mut out = vec![0.0; lanes * k];
+        for (what, mut p) in [("clone", panel.clone()), ("restored panel", restored)] {
+            let (res, allocs) = allocations(|| {
+                values.chunks(lanes * n).zip(presence.chunks(lanes)).try_for_each(|(v, on)| p.update(v, on, &mut out))
+            });
+            res.unwrap();
+            assert_eq!(allocs, 0, "{allocs} allocations in {ROWS} cross-sections of a {what} of {name}");
+        }
+    }
+}
+
+/// `first`, `latest` and `period_ago` reserve their ring of periods when the program loads, and every stream, lane
+/// and restored stream starts with that room (LUC-159): the first periods to arrive allocate nothing.
+#[test]
+fn the_first_periods_do_not_allocate() {
+    const H: f64 = 3_600_000_000.0;
+    let program = golden_program("v17_events.weir-ir");
+    let k = program.outputs().len();
+    let mut stream = program.stream();
+    stream.update_into(&[1.7e15, 1.0], &mut vec![0.0; k]).unwrap();
+    let mut panel = program.panel_stream();
+    panel.add_lane();
+    panel.add_lane();
+    panel.update(&[1.7e15, 1.0, 1.7e15, 1.0], &[true, true], &mut vec![0.0; 2 * k]).unwrap();
+    let streams = [("restored", Stream::restore(&program, &stream.snapshot()).unwrap()), ("cloned", stream.clone()),
+                   ("fresh", stream)];
+    let panels = [("restored", PanelStream::restore(&program, &panel.snapshot()).unwrap()), ("cloned", panel.clone()),
+                  ("fresh", panel)];
+    for (what, mut s) in streams {
+        s.reserve_time_windows(64);
+        let mut out = vec![0.0; k];
+        for i in 1..6 {
+            let t = 1.7e15 + H * f64::from(i);
+            // value, estimate, period, revision
+            let (r, allocs) = allocations(|| {
+                s.push_event(0, t + 1e8, &[1.0, 2.0, f64::from(i), 0.0])?;
+                s.update_into(&[t, 1.0], &mut out)
+            });
+            r.unwrap();
+            assert_eq!(allocs, 0, "period {i} of a {what} stream");
+        }
+        assert_eq!(out[13], 1.0); // `first`: the periods were seen
+    }
+    for (what, mut p) in panels {
+        p.reserve_time_windows(64);
+        let mut out = vec![0.0; 2 * k];
+        for i in 1..6 {
+            let t = 1.7e15 + H * f64::from(i);
+            let (r, allocs) = allocations(|| {
+                for lane in 0..2 {
+                    p.push_event(0, Some(lane), t + 1e8, &[1.0, 2.0, f64::from(i), 0.0])?;
+                }
+                p.update(&[t, 1.0, t, 1.0], &[true, true], &mut out)
+            });
+            r.unwrap();
+            assert_eq!(allocs, 0, "period {i} of a {what} panel");
+        }
+        assert_eq!((out[13], out[k + 13]), (1.0, 1.0));
+    }
+}
+
+/// A clone keeps the room its stream reserved, as the kernels' windows do: for queued events, the revisions and
+/// count windows of an event input, pending actions, and a chain's open interest.
+#[test]
+fn a_clone_keeps_the_room_reserved() {
+    const H: f64 = 3_600_000_000.0;
+    const N: usize = 200;
+    let t = 1.7e15;
+
+    let program = golden_program("v17_events.weir-ir");
+    let mut stream = program.stream();
+    stream.reserve_events(0, N).unwrap();
+    stream.reserve_time_windows(N);
+    let mut panel = program.panel_stream();
+    panel.reserve_events(0, N).unwrap();
+    panel.reserve_time_windows(N);
+    panel.add_lane();
+    let (mut stream, mut panel) = (stream.clone(), panel.clone());
+    let mut out = vec![0.0; program.outputs().len()];
+    let (r, allocs) = allocations(|| {
+        for i in 0..N {
+            let v = [1.0, 2.0, i as f64, 0.0];
+            stream.push_event(0, t + i as f64, &v)?;
+            panel.push_event(0, Some(0), t + i as f64, &v)?;
+        }
+        stream.update_into(&[t, 1.0], &mut out)?;
+        panel.update(&[t, 1.0], &[true], &mut out)
+    });
+    r.unwrap();
+    assert_eq!(allocs, 0, "events of a clone");
+    assert_eq!(stream.taken_events(0).count(), N);
+
+    let program = golden_program("v18_adjusted.weir-ir");
+    let mut stream = program.stream();
+    stream.reserve_events(0, N).unwrap();
+    stream.reserve_actions(N).unwrap();
+    let mut stream = stream.clone();
+    let mut out = vec![0.0; program.outputs().len()];
+    let (r, allocs) = allocations(|| {
+        for i in 0..N {
+            stream.push_event(0, t, &[t + H * (i + 1) as f64, 1.0, 0.0, 1.0])?;
+        }
+        stream.update_into(&[t, 1.0, 1.0, 1.0, 1.0], &mut out)
+    });
+    r.unwrap();
+    assert_eq!(allocs, 0, "actions of a clone");
+    assert_eq!(stream.adjust_state().unwrap()[7], N as f64);
+
+    let mut stream = golden_program("v26_futures_legs.weir-ir").stream();
+    stream.reserve_chain(4, N).unwrap();
+    let mut stream = stream.clone();
+    let (r, allocs) = allocations(|| (0..N).try_for_each(|i| stream.open_interest(0, t + i as f64, 1.0)));
+    r.unwrap();
+    assert_eq!(allocs, 0, "open interest of a clone");
+}
+
 #[test]
 fn loading_a_huge_window_reserves_no_gigabytes() {
     // the largest window a file may declare, for every count-window kernel

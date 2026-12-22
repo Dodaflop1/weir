@@ -27,7 +27,7 @@ use std::collections::VecDeque;
 use crate::calendar::Table;
 use crate::cs::{planted, Bug};
 use crate::ir::{load_ops, reserve_time_windows, save_ops, Op};
-use crate::kernels::{Loaded, Neumaier, Overflow, NAN};
+use crate::kernels::{clone_deque, clone_vec, Loaded, Neumaier, Overflow, NAN};
 use crate::snapshot::{Reader, SnapshotError, Writer};
 use crate::stream::run_row;
 
@@ -71,12 +71,19 @@ pub const DEFAULT_ACTION_CAPACITY: usize = 8;
 /// period between two in the ring is inserted in order; one older than a full ring is ignored. The output is
 /// the period `n` before the newest: its first print (`which` 0) or its latest revision (1); NaN while the ring
 /// has fewer periods. `PeriodState` in Python.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Periods {
     n: usize,
     which: usize,
     /// Reserved for `n + 2` entries: an insertion into a full ring comes before its oldest entry is dropped.
     ring: Vec<[f64; 3]>,
+}
+
+/// Keeps the ring's room: every stream and lane starts as a clone of the parsed program (LUC-159).
+impl Clone for Periods {
+    fn clone(&self) -> Self {
+        Periods { ring: clone_vec(&self.ring), ..*self }
+    }
 }
 
 impl Periods {
@@ -171,7 +178,7 @@ pub(crate) struct Need {
 /// The pending list holds at most `capacity` actions after a row (`Stream::reserve_actions`): a row that would
 /// leave more is refused before anything changes (`TickError::ActionsFull`), and a backtest refuses its table at the
 /// same row. It is reserved for `capacity` plus the actions one row can take, so it never allocates.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct Adjust {
     pub first: f64,
     pub q: f64,
@@ -184,6 +191,13 @@ pub(crate) struct Adjust {
     pub prev: f64,
     pub exposed: f64,
     pub capacity: usize,
+}
+
+/// Keeps the pending list's room.
+impl Clone for Adjust {
+    fn clone(&self) -> Self {
+        Adjust { pending: clone_vec(&self.pending), ..*self }
+    }
 }
 
 impl Adjust {
@@ -553,7 +567,7 @@ impl Arrivals {
 /// per-instrument input has a cursor per lane, read by that lane; a global input on a panel one cursor read by
 /// every lane (`shared`), which keeps the arrivals since the first event for lanes that list later (D7).
 /// `EventCursor` in Python; its reads agree with `Reads` bit for bit.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct Cursor {
     ops: Vec<Op>,
     vals: Vec<f64>,
@@ -566,6 +580,22 @@ struct Cursor {
     lanes: Vec<Arrivals>,
     /// The adjust kernel reading this cursor's events (design 0020).
     adjust: Option<Adjust>,
+}
+
+/// Keeps the count windows' room.
+impl Clone for Cursor {
+    fn clone(&self) -> Self {
+        Cursor {
+            ops: self.ops.clone(),
+            vals: self.vals.clone(),
+            sum_nodes: self.sum_nodes.clone(),
+            windows: self.windows.iter().map(|(w, dq)| (*w, clone_deque(dq, dq.capacity()))).collect(),
+            start: self.start.clone(),
+            lanes: self.lanes.clone(),
+            adjust: self.adjust.clone(),
+            ..*self
+        }
+    }
 }
 
 impl Cursor {
@@ -777,7 +807,7 @@ pub struct Taken {
 /// An event is late, and its `e` is the end of the row that takes it, when it was pushed after a row whose end
 /// had already reached it (`e` is NaN until then), or, for a program that reads `at_open`, when it was pushed
 /// after the row's open although known before it. A row takes its events in order of (`e`, sequence).
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct Source {
     delay: f64,
     period: bool,
@@ -798,6 +828,25 @@ pub(crate) struct Source {
     taken: Vec<Taken>,
     taken_vals: Vec<f64>,
     inputs: Vec<f64>,
+}
+
+/// Keeps the room reserved for `capacity` events and for the revisions: a clone takes the pushes its source would,
+/// without allocating.
+impl Clone for Source {
+    fn clone(&self) -> Self {
+        Source {
+            queue: clone_deque(&self.queue, self.queue.capacity()),
+            qvals: clone_deque(&self.qvals, self.qvals.capacity()),
+            opened: clone_deque(&self.opened, self.opened.capacity()),
+            ovals: clone_deque(&self.ovals, self.ovals.capacity()),
+            cursors: self.cursors.clone(),
+            revisions: clone_vec(&self.revisions),
+            taken: clone_vec(&self.taken),
+            taken_vals: clone_vec(&self.taken_vals),
+            inputs: self.inputs.clone(),
+            ..*self
+        }
+    }
 }
 
 impl Source {

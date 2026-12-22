@@ -483,8 +483,8 @@ class FuturesChainGrid(unittest.TestCase):
                     if old[0] == "ok":
                         self.assertEqual(got, "ok")
                     else:
-                        self.assertEqual(got, f"the close of 'NQZ26' at {wf._iso(t)} is {float(v)!r}, off NQ's "
-                                              f"tick grid ({float(spec.tick)})")
+                        self.assertEqual(got, f"chain bars: the close of NQZ26 at {wf._iso(t)} is {float(v)!r}, "
+                                              f"off NQ's tick grid ({float(spec.tick)})")
             self.assertEqual(lv.stage.row, -1)  # nothing was fed
 
 

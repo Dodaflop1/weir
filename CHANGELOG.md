@@ -8,6 +8,11 @@ What changed in each release of Weir (`weir-signals` on PyPI and crates.io), wri
 
 - **Paper trading on replayed bars** ([design 0034](docs/design/0034-paper-trading-and-connectors.md), phase 1). `weir run strategy.py --paper --bars bars.csv --run runs/demo` feeds a file's bars to a strategy or a portfolio one closed bar at a time, fills its orders as its backtest does, and keeps a record in plain text files. `weir replay runs/demo` checks that the backtest of the recorded bars gives the same run bit for bit, on either engine; the runner checks it itself after every day. From Python: `weir.run.Runner` and `weir.run.replay`. See the [paper trading guide](docs/guides/paper-trading.md). Restarts, live feeds, limits and real brokers are later phases.
 
+### Fixed
+
+- **Futures live refuses a bar with the backtest's exact message**, on both engines: bars too close together, between two sessions, or off the tick grid. The Rust crate and the C ABI keep their own text.
+- **`first`, `latest` and `period_ago` no longer allocate as their first periods arrive** on the Rust engine, and a cloned stream keeps the room its original reserved for events, actions and open interest.
+
 ## 0.8.1 (December 2026)
 
 Speed-ups and a futures live fix from the 0.8.0 audit, merged since 0.8.0, up to 20 December 2026.
