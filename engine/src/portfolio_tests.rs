@@ -854,3 +854,35 @@ fn a_portfolio_snapshot_with_the_wrong_lane_count_is_refused() {
     let e = crate::PanelStream::restore(&p, &bad).unwrap_err();
     assert!(e.to_string().contains("lane count"), "{e}");
 }
+
+/// Two instruments, each with its own split (design 0020, §6.3): half the account in each at row 1's opens (10 and
+/// 20), then lane 1 splits 2-for-1 on row 2 and lane 0 1-for-2 on row 3. Only the splitting lane's units and mark
+/// change, by exactly its ratio, and the equity never does. In both schedules.
+#[test]
+fn each_lane_of_a_portfolio_splits_by_its_own_ratio() {
+    let inputs = [("open", "Price"), ("close", "Price"), ("flag", "Bool"), ("_split", "Ratio")];
+    let slots: String = (1..N_OUT).map(|j| format!("slot 1 6 1 {j}.0\n")).collect();
+    let outs: String = (0..N_OUT).map(|j| format!(" {}", 6 + j)).collect();
+    let p = Program::from_ir(&format!(
+        "weir-ir 18\n{}inputs 4\nlanes 1\nnodes {}\ninput 0 1 0.0\ninput 0 1 1.0\ninput 0 1 2.0\ninput 0 1 3.0\n\
+         const 0 1 0.5\nconst 0 1 nan\n\
+         portfolio 8 0 1 4 2 5 5 5 3 16 1000.0 0.0 0.0 0.0 0.0 0.0 1.0 1.0 0.0 0.0 0.0 0.0 0.0 0 0 2\n\
+         {slots}outputs {N_OUT}{outs}\n", decls(&inputs, N_OUT), 6 + N_OUT)).unwrap();
+    let (lanes, rows) = (2, 4);
+    // by lane, then row; the open and the close are the same
+    let px = [10.0, 10.0, 10.0, 20.0, 20.0, 20.0, 10.0, 10.0];
+    let flag = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+    let split = [1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 2.0, 1.0];
+    let d = Panel { lanes, rows, cols: vec![px.to_vec(), px.to_vec(), flag.to_vec(), split.to_vec()],
+                    presence: vec![true; lanes * rows] };
+    let units = [[0.0, 50.0, 50.0, 25.0], [0.0, 25.0, 50.0, 50.0]];
+    let out = batch(&p, &d);
+    assert_same(&out, &live(&p, &d), "backtest and live");
+    let at = |j: usize, l: usize, r: usize| out[(j * lanes + l) * rows + r];
+    for (l, want) in units.iter().enumerate() {
+        for (r, &u) in want.iter().enumerate() {
+            assert_eq!((at(OUT_UNITS, l, r), at(OUT_MARK, l, r)), (u, px[l * rows + r]), "lane {l}, row {r}");
+            assert_eq!(at(OUT_EQUITY, l, r), 1000.0, "lane {l}, row {r}");
+        }
+    }
+}

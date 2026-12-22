@@ -137,7 +137,7 @@ From then on, every release is [Each release](#each-release) with `CRATES_PUBLIS
 
 ### Each release
 
-1. Set the same version in `pyproject.toml` (`version`), `engine/Cargo.toml` and `engine-capi/Cargo.toml` (`version`) and `python/weir/__init__.py` (`__version__`), then run `cargo build` at the repository root so `Cargo.lock` picks it up (the build uses `--locked`). Commit, open a PR, merge it to `main` with the `wheels` workflow green.
+1. Set the same version in `pyproject.toml` (`version`), `engine/Cargo.toml` and `engine-capi/Cargo.toml` (`version`) and `python/weir/__init__.py` (`__version__`), then run `cargo build` at the repository root so `Cargo.lock` picks it up (the build uses `--locked`), and `cargo metadata --format-version 1 --manifest-path engine/fuzz/Cargo.toml` so `engine/fuzz/Cargo.lock` does too (the `audit` workflow uses `--locked`). Commit, open a PR, merge it to `main` with the `wheels` workflow green.
 2. Tag the merge commit and push the tag:
 
    ```bash

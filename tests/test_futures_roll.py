@@ -179,6 +179,22 @@ class HandCases(unittest.TestCase):
         tr = res.open_trade
         self.assertEqual((tr["rolls"], tr["entry_contract"]), (1, "NQZ26"))
 
+    def test_risk_sizing_counts_the_point_value(self):
+        """``risk(amount)``: hitting the stop of the entry at 20,000, 400 points away, loses 400 · 20 = $8,000 an NQ and
+        400 · 2 = $800 an MNQ, so $20,000 buys 2 NQ (2.5, whole contracts) or 25 MNQ. On both engines."""
+        for spec, qty in ((wf.NQ, 2.0), (wf.MNQ, 25.0)):
+            @strategy(futures=nq(spec=spec), size=weir.risk(20_000), capital=1_000_000)
+            def hold(open: P, high: P, low: P, close: P) -> Orders:
+                return Orders(entry=1.0, stop=from_entry(-0.02))
+            names = {"NQZ26": spec.root + "Z26", "NQH27": spec.root + "H27"}
+            rows = [{names[k]: v for k, v in row.items()} for row in hand_case_rows()]
+            ch = hand_chain(rows, tb=table(spec=spec))
+            for engine in ("python", "rust") if weir.engine() == "rust" else ("python",):
+                with self.subTest(spec.root, engine=engine):
+                    res = quiet(hold.backtest, ch, engine=engine)
+                    self.assertEqual((col(res, "entry_price")[1], col(res, "stop")[1]), (20000.0, 19600.0))
+                    self.assertEqual(col(res, "position")[1], qty)
+
     @python_reference
     def test_the_hand_cases_planted_bug_is_caught(self):
         """``avg`` set to the new leg's fill: the next close's from_entry stop is 21,210 · 0.98 = 20,785.75 (on the
