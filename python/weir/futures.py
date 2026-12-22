@@ -933,11 +933,8 @@ def check_grid(chain: Chain, spec: Spec) -> None:
         v = chain.values[c]
         try:
             tick_counts(v, spec.tick, c)
-        except ValueError:
-            from .ticks import _scaled
-            s = _scaled(v, spec.tick)
-            bad = np.flatnonzero(np.isfinite(v) & (np.abs(s - np.rint(s)) > 1e-6))
-            j = int(bad[0]) if len(bad) else 0
+        except ValueError as e:
+            j = e.row
             raise _off_grid(c, chain.contracts[chain.k[j]], chain.t[j], float(v[j]), spec) from None
 
 
@@ -1407,6 +1404,7 @@ class LiveChain:
         table = live_table(program, contracts)
         if isinstance(table, dict):
             table = pd.DataFrame(table)
+        table = table.copy()  # the caller may change theirs later
         self._table = table
         names, last, first, root = _table(table)
         if root is not None and root != f.spec.root:
@@ -1623,8 +1621,11 @@ class LiveChain:
         """The Python engine's error for a row the Rust stream refused with ``error``: a backtest's exact message
         (LUC-156), where Rust's own text has contracts by index and times in µs. As :func:`run_rust` does for a
         backtest, the row is given to the Python stage, restored from this object's state; only a refusal pays
-        for it."""
-        twin = load_state(self.program, self.state_bytes(), "python", None, self._table)
+        for it. If the stage can't be rebuilt, ``error`` itself."""
+        try:
+            twin = load_state(self.program, self.state_bytes(), "python", None, self._table)
+        except Exception:
+            return error
         try:
             twin._check_times(t, parsed)
             twin._run_stage(t, parsed)

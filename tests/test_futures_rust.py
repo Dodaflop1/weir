@@ -24,6 +24,7 @@ import struct
 import sys
 import unittest
 import warnings
+from unittest import mock
 
 import numpy as np
 import pandas as pd
@@ -717,6 +718,44 @@ class RefusalMessages(unittest.TestCase):
             with self.subTest(minutes=minutes):
                 want = self.assert_refused_alike(s, tb, rows, (t0 + minutes * 60_000_000, {"NQM27": b}))
                 self.assertRegex(want, f"^chain bars of NQM27: bars at .* are {minutes} minutes apart")
+
+    def test_a_table_the_caller_changes_later(self):
+        """The contract table is the live object's own: changing the caller's afterwards changes no message."""
+        s, t0, b = self.hold(nq()), us("2026-12-01 10:00"), _bar(21000.0)
+        for eng in self.ENGINES:
+            with self.subTest(engine=eng):
+                tb = table()
+                lv = s.live(contracts=tb, engine=eng)
+                lv.update(t0, bars={"NQZ26": b})
+                tb.drop(tb.index[-1], inplace=True)
+                with self.assertRaisesRegex(ValueError, "^chain bars of NQZ26: bars at .* are 30 minutes apart"):
+                    lv.update(t0 + self.H // 2, bars={"NQZ26": b})
+                self.assertEqual(len(lv.chain.contracts), len(table()))
+
+    def test_rusts_error_when_the_python_stage_cant_be_rebuilt(self):
+        """Whatever goes wrong rebuilding the Python stage, the refusal is still reported, in Rust's words."""
+        if not RUST:
+            self.skipTest("the Rust engine isn't built")
+        t0, b = us("2026-12-01 10:00"), _bar(21000.0)
+        for error in (weir.snapshot.WrongProgramError(1, 2), RuntimeError("x"), KeyError("x")):
+            with self.subTest(error=type(error).__name__):
+                lv = self.hold(nq()).live(contracts=table(), engine="rust")
+                lv.update(t0, bars={"NQZ26": b})
+                before = lv.state_bytes()
+                with mock.patch.object(wf, "load_state", side_effect=error):
+                    with self.assertRaisesRegex(ValueError, "^bars at .* µs are closer than the chain's bar"):
+                        lv.update(t0 + self.H // 2, bars={"NQZ26": b})
+                self.assertEqual(lv.state_bytes(), before)
+
+    def test_a_price_no_tick_count_holds(self):
+        """An infinite price, or one past 2^53 ticks: the message names its bar, not the chain's first."""
+        s, tb, t0, b = self.hold(nq()), table(), us("2026-12-01 10:00"), _bar(21000.0)
+        for v in (math.inf, -math.inf, 1e300, 2.0 ** 60):
+            with self.subTest(price=v):
+                want = self.assert_refused_alike(s, tb, [(t0, {"NQZ26": b, "NQH27": b})],
+                                                 (t0 + self.H, {"NQZ26": b, "NQH27": {**b, "high": v}}))
+                self.assertEqual(want, f"chain bars: the high of NQH27 at 2026-12-01 17:00:00+00:00 is {v!r}, "
+                                       "off NQ's tick grid (0.25)")
 
     def test_the_rust_stream_keeps_its_own_text(self):
         if not RUST:
