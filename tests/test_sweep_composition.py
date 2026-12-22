@@ -524,30 +524,82 @@ def independent_runs(sw, rows, runs, seed, start=0):
 
 
 FORK_LOOP = """
-import os, sys, warnings, multiprocessing as mp
+import faulthandler, os, signal, sys, time, warnings, multiprocessing as mp
+faulthandler.register(signal.SIGUSR1)  # the workers inherit it: the test asks for every stack on a timeout
+began = time.monotonic()
+def progress(what):
+    print(f"{{time.monotonic() - began:.1f}} s: {{what}}", file=sys.stderr, flush=True)
 sys.path[:0] = [os.path.join({root!r}, "python"), os.path.join({root!r}, "tests")]
 warnings.simplefilter("ignore")
 import weir, sweep_factories as F
 sw = weir.sweep(F.orders_factory, F.single(T=300, seed=8), grid={{"seed": [0, 1, 2, 3, 4, 5]}}, workers=1,
                 periods=24 * 365, freq="h")
 controls = sweeps = 0
+progress("imported")
 for i in range(200):
+    if i % 20 == 0:
+        progress(f"{{i}} controls")
     try:
         sw.random_entry_control(runs=2, sample=None, start=10_000, workers=2, start_method="fork")
     except ValueError:
         controls += 1
 for i in range(20):
+    if i % 5 == 0:
+        progress(f"{{i}} sweeps")
     try:  # the last setting's factory raises once the pool is running: the sweep's own failure path
         weir.sweep(F.failing_factory, F.single(T=300, seed=8), grid={{"fast": [2, 3, 4, 5, 6, 7, 8, 9, 10, -1]}},
                    workers=2, start_method="fork", chunk=1, errors="raise", periods=24 * 365, freq="h")
     except ValueError:
         sweeps += 1
+progress("the working ones")
 c = sw.random_entry_control(runs=2, sample=None, workers=2, start_method="fork")
 ok = weir.sweep(F.orders_factory, F.single(T=300, seed=8), grid={{"seed": [0, 1, 2, 3]}}, workers=2,
                 start_method="fork", periods=24 * 365, freq="h")
 assert len(c["runs"]) == 2 and len(ok) == 4
 print("ok", controls, sweeps, flush=True)
 """
+
+
+def group_of(leader):
+    """The processes in ``leader``'s process group, the leader first (only the leader where there is no /proc)."""
+    pids = [leader]
+    for name in os.listdir("/proc") if os.path.isdir("/proc") else ():
+        try:
+            if name.isdigit() and int(name) != leader and os.getpgid(int(name)) == leader:
+                pids.append(int(name))
+        except (ProcessLookupError, PermissionError):  # it ended, or isn't ours
+            pass
+    return pids
+
+
+def run_or_dump(code, seconds):
+    """Run a script in a process group of its own: (return code, stdout, stderr). If it takes longer than
+    ``seconds``: (None, stdout, stderr), after SIGUSR1 to the script and its forked workers, which must have
+    registered faulthandler on it, so that stderr ends with their stacks. The group is then killed."""
+    import signal
+    import subprocess
+    p = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         start_new_session=True)
+    try:
+        try:
+            out, err = p.communicate(timeout=seconds)
+            return p.returncode, out, err
+        except subprocess.TimeoutExpired:
+            pass
+        for pid in group_of(p.pid):  # one at a time: they share stderr, and would write over each other
+            try:
+                os.kill(pid, signal.SIGUSR1)
+                p.communicate(timeout=2)  # time to write its stacks; the script is still stuck
+            except (subprocess.TimeoutExpired, ProcessLookupError):
+                pass
+        os.killpg(p.pid, signal.SIGKILL)
+        return (None, *p.communicate())
+    finally:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):  # nothing left (macOS says so with EPERM)
+            pass
+        p.wait()
 
 
 class watch_pools:
@@ -723,14 +775,90 @@ class Control(unittest.TestCase):
         process with a time limit, so a deadlock fails the test instead of stalling the suite. (About 5 s.
         With the management thread left running, 3 of 5 such loops hung; the deterministic check is
         test_a_failure_stops_the_workers.)"""
-        import subprocess
         code = FORK_LOOP.format(root=os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+        returncode, out, err = run_or_dump(code, 180)
+        if returncode is None:
+            self.fail("a forked control or sweep after failed ones hung (more than 180 s). How far it got (steady "
+                      f"progress means a slow machine), then the stacks of the script and its workers:\n{err}")
+        self.assertEqual(returncode, 0, err[-2000:])
+        self.assertIn("ok 200 20", out)
+
+    @unittest.skipUnless(HAS_FORK, "needs fork")
+    def test_a_stuck_script_shows_its_stacks(self):
+        """run_or_dump: a script that hangs with a forked child gives its output so far and both stacks."""
+        code = ("import faulthandler, os, signal, sys, time\nfaulthandler.register(signal.SIGUSR1)\n"
+                "def stuck_child(): time.sleep(600)\ndef stuck_parent(): time.sleep(600)\n"
+                "pid = os.fork()\nif pid == 0: stuck_child()\nprint('began', file=sys.stderr, flush=True)\nstuck_parent()")
+        returncode, _, err = run_or_dump(code, 10)
+        self.assertIsNone(returncode)
+        for text in ("began", "in stuck_parent") + (("in stuck_child",) if os.path.isdir("/proc") else ()):
+            self.assertIn(text, err)
+
+    @unittest.skipUnless(HAS_FORK, "needs fork")
+    def test_a_failure_while_a_result_is_being_sent(self):
+        """A worker ended halfway through sending its result leaves a partial message in the pipe. The management
+        thread must not wait for the rest: it stayed (the call took 30 s), and the program never exited. Here
+        every worker stops halfway through its first result, and only then does the failure come."""
+        import multiprocessing as mp
+        import threading
+        import time
+        from multiprocessing import connection
+        half_sent = mp.get_context("fork").Event()
+
+        def send_half(self, buf, write=None):
+            os.write(self.fileno(), bytes(buf)[:len(buf) // 2])
+            half_sent.set()
+            time.sleep(600)
+
+        init_worker = S._init_worker
+
+        def init(*a):  # inherited by the forked workers
+            connection.Connection._send = send_half
+            init_worker(*a)
+
+        def factory(fast):
+            if fast < 0:  # called here, in the parent, once the pool is running
+                self.assertTrue(half_sent.wait(60))
+                raise ValueError("planted failure")
+            return F.orders_factory(1, fast=fast)
+
+        threads = set(threading.enumerate())
+        with mock.patch.object(S, "_init_worker", init), watch_pools() as pools:
+            t0 = time.perf_counter()
+            with self.assertRaisesRegex(ValueError, "planted"):
+                run(factory, self.df, grid={"fast": [2, 3, 4, 5, 6, 7, 8, 9, 10, -1]}, workers=2, start_method="fork",
+                    chunk=1, errors="raise", periods=24 * 365, freq="h")
+            elapsed = time.perf_counter() - t0
+        self.assertEqual(len(pools), 1)
+        self.assertFalse(any(w.is_alive() for workers, _ in pools for w in workers))
+        self.assertEqual(set(threading.enumerate()) - threads, set())
+        self.assertLess(elapsed, 25.0)  # it was 30 s, the time the call waited for the thread
+
+    @unittest.skipUnless(HAS_FORK, "needs fork")
+    def test_a_worker_that_ignores_sigterm_is_killed(self):
+        """A forked worker inherits the program's SIGTERM handler, so ``terminate`` may not end it."""
+        import signal
+        import threading
+        import time
+        first = self.distinct()[0]
+
+        def runs(token, row, *a):
+            if row == first:
+                time.sleep(0.5)  # the other worker has a task by now
+                raise ValueError("planted failure")
+            time.sleep(600)
+
+        threads = set(threading.enumerate())
+        before = signal.signal(signal.SIGTERM, signal.SIG_IGN)
         try:
-            r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=180)
-        except subprocess.TimeoutExpired:
-            self.fail("a forked control or sweep after failed ones hung (more than 180 s)")
-        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
-        self.assertIn("ok 200 20", r.stdout)
+            with mock.patch.object(S, "_control_runs", runs), mock.patch.object(S, "_STOP_SECONDS", 0.5), \
+                    watch_pools() as pools, self.assertRaisesRegex(ValueError, "planted"):
+                quiet(self.sw.random_entry_control, runs=1, sample=None, workers=2, start_method="fork")
+        finally:
+            signal.signal(signal.SIGTERM, before)
+        self.assertEqual(len(pools), 1)
+        self.assertFalse(any(w.is_alive() for workers, _ in pools for w in workers))
+        self.assertEqual(set(threading.enumerate()) - threads, set())
 
     def test_a_failure_cancels_queued_tasks(self):
         """On one thread, the first sampled setting fails: the tasks still queued never start (at most the one
