@@ -92,6 +92,58 @@ class Excursions(unittest.TestCase):
                 got = [second_part(s, df, k, engine).excursions(df.iloc[k:])["stop_distance"].iloc[0] for k in (1, 2, 3)]
                 np.testing.assert_array_equal(got, want)
 
+    def test_every_entry_type_at_every_cut(self):
+        # resting entries of each type, with and without expire=, and a stop that changes from bar to bar: the backtest's
+        # stop distance, or a blank, never another one. Blank only for an entry that rested when the part began and
+        # filled on its first bar; with expire= the broker counts its age, so one placed at the last close is known
+        blank = first = known = 0
+        for seed in range(6):
+            df = random_bars(40 + seed, 45)
+            df["go"], df["out"] = (np.random.default_rng(seed).random((2, len(df))) < .3).astype(float)
+            for kind in ("market", "limit", "stop", "stop_limit"):
+                for expire in (None, 4) if kind != "market" else (None,):
+                    for keep in ({}, {"frozen": True}):
+                        @weir.strategy(capital=1000.0, size=units(1))
+                        def s(open: Price, high: Price, low: Price, close: Price, go: Bool,
+                              out: Bool) -> Orders:
+                            how = {"market": {}, "limit": {"entry_type": limit(close - 2.0)},
+                                   "stop": {"entry_type": weir.stop(close + 2.0)},
+                                   "stop_limit": {"entry_type": weir.stop_limit(close + 2.0, close + 3.0)}}[kind]
+                            more = {"expire": expire} if expire else {}
+                            return Orders(entry=where(go, 1.0, 0.0), exit=out, stop=rolling_mean(low, 3) - 5.0, **how,
+                                          **more, **keep)
+                        full = s.backtest(df).excursions(df)
+                        engine = ENGINES[seed % len(ENGINES)]
+                        for k in range(4, len(df), 1 if seed < 2 else 3):
+                            got = second_part(s, df, k, engine).excursions(df.iloc[k:])
+                            want = full[full["entry_bar"] >= k]
+                            a, b = got["stop_distance"].to_numpy(), want["stop_distance"].to_numpy()
+                            lost = np.isnan(a) & ~np.isnan(b)
+                            msg = (seed, kind, expire, keep, k)
+                            np.testing.assert_array_equal(a[~lost], b[~lost], err_msg=str(msg))
+                            on_first = got["entry_bar"].to_numpy() == 0
+                            self.assertTrue(on_first[lost].all(), msg)
+                            if kind == "market" or keep:
+                                self.assertFalse(lost.any(), msg)
+                            blank += int(lost.sum())
+                            first += int(on_first.sum())
+                            known += int((on_first & ~lost).sum()) if expire and not keep else 0
+        self.assertGreater(min(blank, first - blank, known), 10, (blank, first, known))
+
+    def test_a_stop_entry_whose_age_is_not_counted(self):
+        # the review's case: placed on bar 0, filled on bar 3, where the part begins. Its stop was read at bar 0 and the
+        # backtest's R is bar 2's: not the 10.0 the waiting order holds
+        df = day_bars([[100, 101, 99, 100], [101, 102, 100, 101], [102, 103, 101, 103], [104, 106, 103, 105],
+                       [105, 106, 90, 91]], go=[1., 0., 0., 0., 0.])
+        for how in (lambda c: weir.stop(c * 0 + 105.0), lambda c: weir.stop_limit(c * 0 + 105.0, c * 0 + 106.0)):
+            @weir.strategy(capital=1000.0, size=units(1))
+            def s(open: Price, high: Price, low: Price, close: Price, go: Bool) -> Orders:
+                return Orders(entry=where(go, 1.0, 0.0), entry_type=how(close), stop=close - 5.0)
+            self.assertEqual(s.backtest(df).excursions(df)["stop_distance"].tolist(), [7.0])
+            for engine in ENGINES:
+                x = second_part(s, df, 3, engine).excursions(df.iloc[3:]).iloc[0]
+                self.assertTrue(np.isnan(x[["stop_distance", "mae_r", "mfe_r"]].to_numpy(dtype=float)).all())
+
     def test_a_stop_from_an_indicator_at_every_cut(self):
         # the stop's average needs the bars before the part: read from the part alone, it is another stop or none
         @weir.strategy(capital=1000.0, size=units(1))
@@ -277,6 +329,22 @@ class CarriedIn(unittest.TestCase):
             self.assertEqual((two.open_trade, len(two.trades), len(three.trades)), (None, 0, 0))
             self.assertEqual(three.carried_in.values.tolist(), [[-5.0, 0, df.index[4], 12.0, "exit"]])
             self.assertEqual(len(live.warmup(df.iloc[4:] + 0.0).carried_in), 0)
+
+    def test_an_exit_that_began_before_the_part(self):
+        # capacity: 10 units sold 5 a bar, at 10 and at 20. Part 2 has the second fill alone, and only knows it as a rest
+        df = day_bars([[10, 10, 10, 10]] * 4 + [[20, 20, 20, 20]] * 2, e=[1., 0., 0., 0., 0., 0.],
+                      x=[0., 0., 1., 0., 0., 0.], volume=[100., 100., 50., 50., 50., 50.])
+
+        @weir.strategy(capital=1000.0, size=units(10), capacity=weir.Capacity(0.1))
+        def s(open: Price, high: Price, low: Price, close: Price, volume: weir.Volume, e: Bool, x: Bool) -> Orders:
+            return Orders(entry=where(e, 1.0, 0.0), exit=x)
+        t = s.backtest(df).trades.iloc[0]
+        self.assertEqual((t["reason"], t["exit_price"], t["exit_fills"]), ("exit", 15.0, 2))
+        for engine in ENGINES:
+            two = second_part(s, df, 4, engine)
+            self.assertEqual(two.carried_in.values.tolist(), [[5.0, 0, df.index[4], 20.0, "rest"]])
+            self.assertEqual(second_part(s, df, 3, engine).carried_in.values.tolist(),
+                             [[10.0, 1, df.index[4], 15.0, "exit"]])
 
     def test_an_instrument_without_a_row_in_the_part(self):
         # still held, and still listed: for a panel strategy and a portfolio

@@ -619,6 +619,10 @@ def margin_cases(seeds):
         yield seed, pf, df
 
 
+def _half_each(open: Price, close: Price) -> Weights:
+    return Weights(weir.where(open > 0.0, 0.5, 0.0))
+
+
 class AfterAWarmup(unittest.TestCase):
     """The first steps after a ``warmup``, or a restart, are those of a live object that got every row through
     ``update``: every order to send, a liquidation of an instrument without a row included, and what was missed."""
@@ -665,6 +669,55 @@ class AfterAWarmup(unittest.TestCase):
             for engine in ENGINES:
                 self.steps_match(pf, df, engine, count)
         self.assertGreater(min(seen.values()), 5, seen)
+
+    def bust_without_b(self, engine, held_first):
+        """The step on which A's rise ruins the account while B has no row. B is bought on day 1 by ``update`` and sold
+        in the warmup that follows (``held_first``), or bought in the warmup."""
+        @weir.portfolio(capital=1000.0, long_only=False, max_gross=3.0, cash_buffer=0.0)
+        def pf(open: Price, close: Price, w: Ratio, flag: Bool) -> Weights:
+            return Weights(w, rebalance=flag)
+        days = pd.date_range("2024-01-01", periods=6)
+
+        def day(i, a, b, flag, px=10.0):
+            rows = {"A": dict(open=px, close=px, w=a, flag=flag, _delist=0.0)}
+            if b is not None:
+                rows["B"] = dict(open=10.0, close=10.0, w=b, flag=flag, _delist=0.0)
+            return days[i], rows
+        first, then = (.19, 0.0) if held_first else (0.0, .19)
+        secs = [day(0, -.9, first, 1.0), day(1, 0.0, 0.0, 0.0), day(2, -.9, then, 1.0), day(3, 0.0, 0.0, 0.0),
+                day(4, 0.0, None, 0.0, px=40.0)]
+        live, twin = (pf.live(universe=["A", "B"], engine=engine) for _ in range(2))
+        for t, rows in secs[:4]:
+            twin.update(t, rows)
+        for t, rows in secs[:2]:
+            live.update(t, rows)
+        live.warmup(pd.DataFrame({(t, n): r for t, rows in secs[2:4] for n, r in rows.items()}).T)
+        got, want = live.update(*secs[4]), twin.update(*secs[4])
+        self.assertTrue(got.stopped)
+        self.assertEqual(repr(got), repr(want))
+        return got.intents
+
+    def test_no_order_for_a_position_the_warmup_sold(self):
+        # the review's case: 19 of B bought before the warmup and sold in it, then a phantom order to sell 19 again
+        for engine in ENGINES:
+            self.assertEqual({n: (i.qty, i.reason) for n, i in self.bust_without_b(engine, True).items()},
+                             {"A": (90.0, "liquidation")})
+
+    def test_the_order_for_a_position_the_warmup_bought(self):
+        for engine in ENGINES:
+            self.assertEqual({n: (i.qty, i.reason) for n, i in self.bust_without_b(engine, False).items()},
+                             {"A": (90.0, "liquidation"), "B": (-19.0, "liquidation")})
+
+    def test_an_ordinary_order_missed_after_a_warmup(self):
+        # B's order, decided at the warmup's last close, has no bar to fill on
+        for engine in ENGINES:
+            pf = weir.portfolio(capital=1000.0, cash_buffer=0.0)(_half_each)
+            days = pd.date_range("2024-01-01", periods=2)
+            live = pf.live(universe=["A", "B"], engine=engine)
+            live.warmup(pd.DataFrame(dict(open=10.0, close=10.0),
+                                     index=pd.MultiIndex.from_product([days[:1], ["A", "B"]])))
+            step = live.update(days[1], {"A": dict(open=10.0, close=10.0)})
+            self.assertEqual((list(step.expected_fills), step.missed), (["A"], ["B"]))
 
     def test_random_portfolios(self):
         for seed, pf, df in live_cases(range(30))[:6]:

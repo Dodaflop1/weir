@@ -191,6 +191,44 @@ class HandCases(unittest.TestCase):
             self.assertEqual(h.at(D[4])[1].tolist(), [0.0, 0.0])
 
 
+class SwitchCosts(unittest.TestCase):
+    def switched(self, df, engine, **kw):
+        """The switching cost of each window, the pick alternating between two settings that hold different units."""
+        def make(k):
+            @weir.portfolio(name="pf", capital=1000.0, cash_buffer=0.0, costs=Costs(commission_per_unit=0.001), **kw)
+            def pf(open: Price, close: Price, w: Ratio, r: Bool) -> Weights:
+                return Weights(w * k, rebalance=r)
+            return pf
+        sw = quiet(weir.sweep, make, df, grid={"k": [1.0, 0.5]}, workers=1, engine=engine, freq="D")
+        picks = iter([0, 1] * 10)
+        return quiet(sw.walk_forward, train=4, test=2, select=lambda frame: next(picks))["windows"]["switch_cost"].tolist()
+
+    def test_a_portfolio_that_splits(self):
+        # it writes a tick of 0/0 when it has no grid: a division by zero before
+        days = pd.date_range("2024-01-01", periods=12)
+        df = pd.DataFrame({"open": 10.0, "close": 10.0, "w": .5, "r": [1.0] + [0.0] * 11}, index=days)
+        for e in ENGINES:
+            want = self.switched(df, e)
+            self.assertGreater(sum(c > 0.0 for c in want), 1)
+            self.assertEqual(self.switched(df.assign(_split=1.0), e, splits=True), want)
+
+    def test_after_a_fill_without_a_row(self):
+        # B is sold on day 5, where it has no row: a switch after that trades A alone. Of 1,000: 250 against 125
+        # of A, so 125 is traded. Held instead, B is set aside when A is sized: 187.5 of A and 250 of B against 109.375
+        # and 125, so 203.125
+        days = pd.date_range("2024-01-01", periods=12)
+        rows = [(d, n, 10.0, 10.0, .25, float(i in (0, 4)), 0.0) for i, d in enumerate(days) for n in "AB"
+                if n == "A" or i < 4]
+        df = pd.DataFrame(rows, columns=["t", "i", "open", "close", "w", "r", "_delist"]).set_index(["t", "i"])
+        for e in ENGINES:
+            for kw in ({}, {"splits": True}):
+                d = df.assign(_split=1.0) if kw else df
+                hold = self.switched(d, e, **kw)
+                sold = self.switched(d, e, absent="last_close", **kw)
+                k = len(sold) - 1
+                self.assertAlmostEqual(sold[k] / hold[k], 125.0 / 203.125, delta=.001)
+
+
 class RandomPortfolios(unittest.TestCase):
     def check(self, pf, df, exact, msg):
         """Every fill of the kernel is in ``fills``, in its order, and they add up to its units and cash."""

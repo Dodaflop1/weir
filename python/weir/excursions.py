@@ -352,8 +352,8 @@ class _Walker:
     def _last_close(self, e):
         """The last close with prices before bar ``e``: ``BEFORE`` when only the state a warmup started from knows it
         and still holds the stop read there; None if none. A resting entry keeps the stop of the close that placed
-        it, which is the last close's at age 0 or when the stop is a constant; else it isn't known (a plain limit
-        keeps no age)."""
+        it, which is the last close's at age 0 or when the stop is a constant; else it isn't known (the broker counts
+        an entry's age only with ``expire=``)."""
         stepped = np.flatnonzero(self.stepped[:e])
         if len(stepped):
             return int(stepped[-1])

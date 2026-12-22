@@ -2206,7 +2206,8 @@ def carried_table(rows, times=None, bars=False, named=True):
     are not in ``trades`` or ``open_trades``. ``rows``: (instrument, ``units`` held at the start, short below 0, how it
     ended or None). A row per position: ``instrument`` (with ``named``), ``units``, then ``exit_bar`` (with ``bars``),
     ``exit_time`` (with ``times``, an index whose type it takes), ``exit_price`` and ``reason``, empty while it is
-    held. No rows for a backtest or a first warmup."""
+    held. With ``capacity=`` an exit can begin before the warmup and end in it: ``reason`` is then ``rest``, as why it
+    began isn't known, and ``exit_price`` the average of the fills in it. No rows for a backtest or a first warmup."""
     import pandas as pd
     ends = [end or {} for _, _, end in rows]
     out = {"instrument": pd.Series([r[0] for r in rows], dtype=object)} if named else {}
@@ -3064,8 +3065,8 @@ class _Seed:
     def row(self) -> dict:
         """The broker's state at the last close before the warmup, as ``_Impacts`` and ``excursions`` read a bar
         before the first: the position, average price, cash and resting levels (in the broker's units), the
-        liquidation level, the waiting entry's stop and target values and its age (None for a broker that keeps
-        none), the open reference latched at that close (with ``capacity``), and the margin rates read there."""
+        liquidation level, the waiting entry's stop and target values and its age (None without ``expire=``: the
+        broker doesn't count it), the open reference latched at that close (with ``capacity``), and the margin rates read there."""
         if self._row is None:
             s = self.strategy
             kernels = self.kernels()
@@ -3076,7 +3077,7 @@ class _Seed:
                    "entry_limit": br.pend_limit, "entry_stop": br.pend_trigger if br.entry_orders else math.nan,
                    "liq_price": br._liq_level(br.m_l, br.m_s) if br.margin else math.nan, "next_entry": br.pend,
                    "pend_stop": br.pend_stop, "pend_target": br.pend_target,
-                   "age": br.age if br.entry_orders else None,
+                   "age": br.age if br.expire != 0.0 else None,
                    "rates": (br.i_l, br.m_l, br.i_s, br.m_s) if br.margin else None}
             if "open_volume" not in s.output_names:
                 self._row = row
