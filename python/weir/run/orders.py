@@ -9,7 +9,8 @@ time a backtest of the log has:
   lets go of an entry when it tries to fill it, whether that fills all of it, part of it or nothing (0021, 0022): one
   listed after that is another order. A market entry is tried at the next bar with prices, so it lasts longer only over
   bars without any. A resting one lasts until its level is reached: a request that was refused, or that moves its level,
-  leaves it the same order, and so does a stop-limit whose stop was passed (it is a limit from then on);
+  leaves it the same order. A stop-limit whose stop was passed goes on as a limit, the same order; one asked for again
+  from then on, at that very close too, waits for its stop anew and is another. So is an entry on the other side;
 * a market exit, an account flatten, a portfolio's liquidation: the bar it was first listed on;
 * a rebalance: its step;
 * a stop, a target, an account level, a carried rest (0021): the entry's anchor, so a stop can go out with its entry;
@@ -87,7 +88,8 @@ class StrategyOrders:
     def _entry_over(self, step, bar, split) -> bool:
         """Whether the broker let go of the entry listed on the bar before, by trying to fill it on this one. Most tries
         show in the outputs. One whose size came to nothing doesn't (a ``risk()`` size without a stop, a percentage of
-        no equity), so the level is compared with the bar as the broker does."""
+        no equity), so the level is compared with the bar as the broker does. A stop-limit whose stop is passed is a
+        limit from here on (``self.entry``), so one listed as a stop-limit at this close was asked for anew."""
         o, h, l, c = (bar[k] for k in ("open", "high", "low", "close"))
         if math.isnan(o + h + l + c):
             return False  # a bar without prices is skipped whole
@@ -100,15 +102,19 @@ class StrategyOrders:
         # flat when the entry is looked at: before the bar, or once an account rule closed the position at its open
         flat = self.position == 0.0 or v.get("flat_gap", 0.0) != 0.0 or (
             self.exit is not None and self.exit[1] == "account")
-        if not flat or v.get("cost_stale", 0.0) != 0.0 or v.get("rule_refused", 0.0) != 0.0:
-            return False  # held back (0037, 0039): it keeps resting. A request refused on top of a try lists nothing
+        if not flat or v.get("cost_stale", 0.0) != 0.0:
+            return False  # not looked at (0039). A request refused for a stale cost lists nothing
         up = 1.0 if it["side"] > 0 else -1.0  # a sell is a buy upside down
         o, h, l = (o, h, l) if up > 0.0 else (-o, -l, -h)
         stop = up * it["price"] / split if it["type"] != "limit" else None
         cap = up * it.get("limit", it["price"]) / split if it["type"] != "stop" else math.inf
         if stop is not None and o <= cap:
-            return h >= stop
-        return l <= cap  # a limit, or a stop-limit whose open passed both: a limit from there
+            reached = h >= stop
+        else:  # a limit, or a stop-limit whose open passed both: a limit from there
+            reached = l <= cap
+            self.entry = (self.entry[0], {**it, "type": "limit"})
+        # reached, but refused by an account rule (0037): it keeps resting
+        return reached and v.get("rule_refused", 0.0) == 0.0
 
     def _fills(self, now, step, split) -> list:
         out = []

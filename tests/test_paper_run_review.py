@@ -567,24 +567,33 @@ class EntriesAsTheEngineHasThem(Runs):
     @staticmethod
     def spy():
         """The Python broker, logging after every bar the number of the entry it holds (None: none)."""
-        real_step, real_open = engine_py.Broker.step, engine_py.Broker._open
+        real_step, real_open, real_rest = (engine_py.Broker.step, engine_py.Broker._open,
+                                           engine_py.Broker._rest_fill)
         logs = {}
 
         def opened(b, *a, **k):
-            b.__dict__["_tried"] = True
+            b.__dict__["_spy_tried"] = True
             return real_open(b, *a, **k)
+
+        def rest_fill(b, o, h, l):
+            waiting = not math.isnan(b.pend_trigger)
+            raw = real_rest(b, o, h, l)
+            b.__dict__["_spy_passed"] = waiting and math.isnan(b.pend_trigger)
+            return raw
 
         def step(b, args):
             log = logs.setdefault(id(b), [])
             side, rests, trigger = b.pend, b._rests(), b.pend_trigger
-            b.__dict__["_tried"] = False
+            b.__dict__["_spy_tried"] = b.__dict__["_spy_passed"] = False
             out = real_step(b, args)
             skipped = any(math.isnan(args[i]) for i in range(4))
             n = log[-1][1] if log else 0
             if b.pend != 0.0:
-                fresh = math.isnan(trigger) and not math.isnan(b.pend_trigger) and not math.isnan(b.pend_limit)
-                if (side == 0.0 or b._tried or side != b.pend or (not rests and not skipped)
-                        or (rests and fresh)):  # a triggered stop-limit asked for again waits for its stop again
+                # a stop-limit whose stop was passed, before this bar or on it, and that waits for its stop again
+                waits = not math.isnan(b.pend_trigger) and not math.isnan(b.pend_limit)
+                fresh = waits and (math.isnan(trigger) or b._spy_passed)
+                if (side == 0.0 or b._spy_tried or side != b.pend or (not rests and not skipped)
+                        or (rests and fresh)):
                     n += 1
                 log.append((n, n))
             else:
@@ -592,7 +601,7 @@ class EntriesAsTheEngineHasThem(Runs):
             keep.append(b)
             return out
         keep = []  # so no id is used twice
-        return logs, mock.patch.multiple(engine_py.Broker, step=step, _open=opened)
+        return logs, mock.patch.multiple(engine_py.Broker, step=step, _open=opened, _rest_fill=rest_fill)
 
     def check(self, s, df, name=""):
         logs, patch = self.spy()
@@ -753,6 +762,25 @@ class EntriesAsTheEngineHasThem(Runs):
                                            "low": [100, 104, 104, 104.0],
                                            "close": [100, 105, 105, 105.0]})
         self.assertEqual(got, [oid(0, k) for k in range(4)])
+
+    def test_a_stop_limit_asked_for_again_as_its_stop_is_passed(self):
+        """At that same close or a later one, it is another order: it waits for its stop anew."""
+        wide = {"open": [100, 115, 115, 115.0], "high": [100, 116, 116, 116.0], "low": [100, 114, 114, 114.0],
+                "close": [100, 115, 115, 115.0], "cap": 1.0}
+        for again in (1, 2):
+            go, at = [1.0, 0, 0, 0], [110.0] * 4
+            go[again], at[again] = 1.0, 120.0
+            got, oid = self.one("stop_limit", {**wide, "go": go, "at": at})
+            self.assertEqual(got, [oid(0, k) for k in range(again)] + [oid(again, k) for k in range(4 - again)])
+        # the same level again is another order too, and a stop not passed yet is not
+        got, oid = self.one("stop_limit", {**wide, "go": [1.0, 1, 0, 0], "at": 110.0})
+        self.assertEqual(got, [oid(0, 0), oid(1, 0), oid(1, 1), oid(1, 2)])
+        got, oid = self.one("stop_limit", {**wide, "go": [1.0, 1, 1, 0], "at": [120.0, 121.0, 122.0, 122.0]})
+        self.assertEqual(got, [oid(0, k) for k in range(4)])
+
+    def test_the_other_side_is_another_order(self):
+        got, oid = self.one("limit", {"go": [1.0, 0, -1, 0], "at": [90.0, 90, 120, 120]})
+        self.assertEqual(got, [oid(0, 0), oid(0, 1), oid(2, 0), oid(2, 1)])
 
     def test_a_market_entry_waiting_for_a_price(self):
         nan = math.nan
