@@ -35,9 +35,8 @@ jobs:
   #
   # The three macOS jobs run on every push to main, tag and manual run, but on a
   # pull request only when it changes the packaging or the Rust code
-  # (macos-needed decides): GitHub gives this repository few macOS runners and
-  # cancels jobs that wait too long for one, and the required macOS jobs of the
-  # tests workflow (ci.yml) need them on every pull request.
+  # (macos-needed decides): GitHub gives this repository few macOS runners,
+  # arm64 ones above all, and cancels jobs that wait too long for one.
   #
   # Every platform whose wheel is built gets one full run of the suite, in
   # parallel on all the runner's cores (scripts/run_installed_tests.py, pytest-xdist):
@@ -70,8 +69,8 @@ jobs:
           answer() { echo "macOS wheels needed: $1 ($2)"; echo "answer=$1" >> "$GITHUB_OUTPUT"; exit 0; }
           [ "$GITHUB_EVENT_NAME" = pull_request ] || answer true "not a pull request"
           # What the wheels and the sdist are built from, and what builds and tests them.
-          # Left out: the package's Python code and the tests, which ci.yml runs on macOS
-          # on every pull request; README.md and LICENSE, which are only copied in; and
+          # Left out: the package's Python code and the tests, which ci.yml runs on an Intel
+          # Mac on every ready pull request; README.md and LICENSE, which are only copied in; and
           # the Rust that no wheel holds (engine/tests, engine/examples, engine/fuzz, ...).
           paths=(
             .github/workflows/wheels.yml
