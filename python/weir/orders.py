@@ -2925,38 +2925,46 @@ class _Kept:
 
 class _Seed:
     """The live state a warmup started from: a snapshot of the live stream (the same bytes from either engine),
-    read only when ``res.costs()`` needs it, on the Python engine (``row``). ``lanes``: a live panel's lane per
-    instrument; ``name``: this instrument's (None for one instrument)."""
+    read only when ``res.costs()`` or ``res.excursions()`` needs it, on the Python engine (``row``). ``lanes``: a
+    live panel's lane per instrument; ``name``: this instrument's (None for one instrument)."""
 
-    def __init__(self, strategy, data, lanes=None, name=None, universe=None, rust=False):
+    def __init__(self, strategy, data, lanes=None, name=None, universe=None, rust=False, listing=()):
         self.strategy, self.data, self.lanes, self.name = strategy, data, lanes, name
         self.universe, self.rust = universe, rust  # a live panel's universe; whether the live stream is Rust's
+        self.listing = listing  # a live panel's instruments with events queued before they reported
         self._row = None
 
     @staticmethod
-    def of(strategy, stream, lanes=None, universe=None):
+    def of(strategy, stream, lanes=None, universe=None, listing=()):
         """The state ``stream`` holds now, or None while it holds nothing (no tick yet)."""
         from . import snapshot
         data = stream.snapshot()
         if not snapshot.header_of(data)["ticks"]:
             return None
         return _Seed(strategy, data, dict(lanes) if lanes is not None else None, None,
-                     list(universe) if universe is not None else None, _stream_engine(stream) is not None)
+                     list(universe) if universe is not None else None, _stream_engine(stream) is not None,
+                     list(listing))
 
     def lane(self, name):
         if self.lanes is None or name not in self.lanes:
             return None  # an instrument the warmup listed: a fresh lane
-        return _Seed(self.strategy, self.data, self.lanes, name, self.universe, self.rust)
+        return _Seed(self.strategy, self.data, self.lanes, name, self.universe, self.rust, self.listing)
 
     def replay(self, feed):
-        """The broker's margin args (initial, maintenance) on each row a warmup fed, as the live stream computed
-        them: the program restored from this state on the Python engine, ``feed(live)`` feeding it the warmup's
-        rows the way the warmup did. One instrument: two arrays; a panel: instrument -> (initial, maintenance),
-        each in the instrument's time order."""
+        """The broker's margin args (initial, maintenance) on each row a warmup fed (``broker_args``). One instrument:
+        two arrays; a panel: instrument -> (initial, maintenance), each in the instrument's time order."""
+        a = _broker_blocks(self.strategy.ir)[engine_py.FLAG_MARGIN][1]
+        out = self.broker_args(feed, (a, a + 1))
+        return tuple(out) if self.lanes is None else {name: tuple(x) for name, x in out.items()}
+
+    def broker_args(self, feed, positions):
+        """The broker's args at ``positions`` on each row a warmup fed, as the live stream computed them: the program
+        restored from this state on the Python engine, ``feed(live)`` feeding it the warmup's rows the way the
+        warmup did. One instrument: an array with a row per position; a panel: instrument -> such an array, in the
+        instrument's time order."""
         s = self.strategy
         br = next(n for n in s.ir.nodes if n.op == "broker")
-        a = engine_py.broker_blocks(br.params)[engine_py.FLAG_MARGIN][1]
-        ia, im = br.args[a], br.args[a + 1]
+        at = [br.args[j] for j in positions]
         program = s._program(None)
         if self.lanes is None:
             live = s.live(engine="python")
@@ -2966,16 +2974,15 @@ class _Seed:
 
             def step(inputs, ends):
                 vals = run(inputs, ends)
-                got.append((vals[ia], vals[im]))
+                got.append([vals[i] for i in at])
                 return vals
             stream._run = step
             feed(live)
-            out = np.array(got, dtype=float).reshape(-1, 2)
-            return out[:, 0].copy(), out[:, 1].copy()
+            return np.array(got, dtype=float).reshape(-1, len(at)).T.copy()
         order = sorted(self.lanes, key=self.lanes.get)
-        live = s.live(universe=list(dict.fromkeys([*self.universe, *order])), engine="python")
+        live = s.live(universe=list(dict.fromkeys([*self.universe, *order, *self.listing])), engine="python")
         live._stream = stream = program.restore_panel(self.data)
-        live._restored(order, None)
+        live._restored(order, None, self.listing)
         got, update = {}, stream.update
 
         def cross_section(values, presence, listings=None):
@@ -2983,20 +2990,18 @@ class _Seed:
             for j, here in enumerate(presence):
                 if here:
                     v = stream._lanes[j].vals
-                    got.setdefault(j, []).append((v[ia], v[im]))
+                    got.setdefault(j, []).append([v[i] for i in at])
             return out
         stream.update = cross_section
         feed(live)
-        out = {}
-        for j, inst in enumerate(live._lanes):
-            x = np.array(got.get(j, []), dtype=float).reshape(-1, 2)
-            out[inst] = (x[:, 0].copy(), x[:, 1].copy())
-        return out
+        return {inst: np.array(got.get(j, []), dtype=float).reshape(-1, len(at)).T.copy()
+                for j, inst in enumerate(live._lanes)}
 
     def row(self) -> dict:
-        """The broker's state at the last close before the warmup, as ``_Impacts`` reads a bar before the first:
-        the position, average price, cash and resting levels (in the broker's units), the liquidation level, the
-        open reference latched at that close, and the margin rates read there."""
+        """The broker's state at the last close before the warmup, as ``_Impacts`` and ``excursions`` read a bar
+        before the first: the position, average price, cash and resting levels (in the broker's units), the
+        liquidation level, the waiting entry's stop and target values and its age (None for a broker that keeps
+        none), the open reference latched at that close (with ``capacity``), and the margin rates read there."""
         if self._row is None:
             s = self.strategy
             program = s._program(None)
@@ -3010,7 +3015,12 @@ class _Seed:
             row = {"position": br.qty, "avg_price": br.avg, "cash": br.cash, "stop": br.stop, "target": br.target,
                    "entry_limit": br.pend_limit, "entry_stop": br.pend_trigger if br.entry_orders else math.nan,
                    "liq_price": br._liq_level(br.m_l, br.m_s) if br.margin else math.nan, "next_entry": br.pend,
+                   "pend_stop": br.pend_stop, "pend_target": br.pend_target,
+                   "age": br.age if br.entry_orders else None,
                    "rates": (br.i_l, br.m_l, br.i_s, br.m_s) if br.margin else None}
+            if "open_volume" not in s.output_names:
+                self._row = row
+                return row
             # the open reference latched at the last close: `_open_reference`'s scan holds (NaN flag, value)
             latch = nodes[s.ir.outputs[list(s.output_names).index("open_volume")]]
             scans = [j if nodes[j].op == "scan" else nodes[j].args[0] for j in latch.args
@@ -3034,9 +3044,7 @@ def kept_prices(strategy, columns, layout=None, engine=None, seed=None, feed=Non
     if _margin_constants(strategy.ir) is not None or engine_py.FLAG_MARGIN not in _broker_blocks(strategy.ir):
         return _Kept(o, c, seed=seed)
     margin, sub = _margin_values(strategy.ir, layout() if callable(layout) else layout, engine)
-    stateful = sub is not None and any(n.gate is not None or hasattr(getattr(fn, "__self__", fn), "save")
-                                       for n, fn in zip(sub.nodes, engine_py._Rows(sub.nodes).fns) if fn is not None)
-    if seed is None or not stateful:
+    if seed is None or not _stateful(sub):
         return _Kept(o, c, margin, seed)
     # the live state's memory is what the args read: replay the warmup from it, unless the live stream was Rust's
     # and the args use exp, log or pow, whose libm results the Python engine may not reproduce bit for bit
@@ -3090,11 +3098,14 @@ def _quietly(fn, *args):
         return fn(*args)
 
 
-def _excursion_inputs(strategy, layout, bars) -> dict:
+def _excursion_inputs(strategy, layout, bars, seed=None, feed=None) -> dict:
     """What ``excursions.table`` reads of the data a result ran on, made again from ``layout``, in its rows' order:
     the open, high, low and close the broker read (``ohlc``, in its units), its order args (``excursions.ARGS``:
     the entry, the exit, the stop, the entry's limit and stop levels; NaN for one the broker hasn't), and with a
-    margin series its margin args (``margin``, else None). Refuses data whose rows aren't the result's ``bars``'."""
+    margin series its margin args (``margin``, else None). Refuses data whose rows aren't the result's ``bars``'.
+    For a live warmup that continues another, args computed from its rows alone aren't what the live broker read when
+    an operator with memory made them: ``seed`` is the state it started from and ``feed()`` gives the function that
+    feeds its rows to a live object (``_Seed.broker_args``)."""
     from . import excursions
     ir = strategy.ir
     blocks = _broker_blocks(ir)
@@ -3105,16 +3116,31 @@ def _excursion_inputs(strategy, layout, bars) -> dict:
     if series:
         a = blocks[engine_py.FLAG_MARGIN][1]
         positions += [a, a + 1]
-    cols, _ = _broker_arg_values(ir, layout, tuple(positions))
+    cols, sub = _broker_arg_values(ir, layout, tuple(positions))
     index = layout.index if layout.long is None else layout.long.index
     if cols.shape[1] != len(bars):
         raise ValueError(f"excursions need the data the backtest ran on: this data has {cols.shape[1]} rows, the "
                          f"result {len(bars)}")
     if index is not None and not index.equals(bars.index):
         raise ValueError("excursions need the data the backtest ran on: this data's index isn't the result's")
+    if seed is not None and _stateful(sub):
+        got = _quietly(seed.broker_args, feed(), positions)
+        if layout.long is None:
+            cols = got
+        else:
+            cols = np.empty_like(cols)
+            for j, name in enumerate(layout.g.lanes):
+                cols[:, layout.g.lane_rows(j)] = got[name]
     out = dict(zip(excursions.ARGS[:5], cols[4:9]), ohlc=cols[:4], margin=(cols[-2], cols[-1]) if series else None)
     out["stop_level"] = cols[9] if engine_py.FLAG_ENTRY_ORDERS in blocks else np.full(cols.shape[1], math.nan)
     return out
+
+
+def _stateful(sub) -> bool:
+    """Whether a sub-program (``_sub_ir``, or None) has an operator with memory: its value on a row depends on the
+    rows before."""
+    return sub is not None and any(n.gate is not None or hasattr(getattr(fn, "__self__", fn), "save")
+                                   for n, fn in zip(sub.nodes, engine_py._Rows(sub.nodes).fns) if fn is not None)
 
 
 def _broker_blocks(ir) -> dict:
@@ -3490,13 +3516,14 @@ def _point_in_time(strategy, out: dict) -> dict:
 class Result(Tables):
     """A backtest: ``bars`` (every broker column per bar), ``equity``, ``trades``."""
 
-    def __init__(self, bars, strategy: Strategy, capital: float | None = None, prices=None, split=None):
+    def __init__(self, bars, strategy: Strategy, capital: float | None = None, prices=None, split=None, seed=None):
         self.bars = bars
         self.strategy = strategy
         # design 0020: each bar's split (`_split`), for a broker that rescales across them; the trades' split_ratio
         self._split = None if split is None else np.asarray(split, dtype=float)
         self.capital = strategy.sleeve if capital is None else capital
         self._prices = prices  # what res.costs() needs of the inputs (``kept_prices``): None for most strategies
+        self._seed = seed  # the state a live warmup that continues another started from (``_Seed``)
         # the calls as before design 0020's phase 3 when nothing splits (tests patch `trades_from_bars`)
         if self._split is not None:
             self.trades, self.open_trade = trades_from_bars(bars, capacity=strategy.capacity is not None,
@@ -3561,9 +3588,16 @@ class Result(Tables):
         made wider with the same close, can't be caught."""
         from . import excursions
         layout = _quietly(self.strategy._prepare_single, data, cols)
-        inputs = _excursion_inputs(self.strategy, layout, self.bars)
+        inputs = _excursion_inputs(self.strategy, layout, self.bars, self._seed,
+                                   lambda: _replay_feed(self.strategy, self._fed(layout), cols))
         b = {k: self.bars[k].to_numpy() for k in self.bars.columns}
-        return excursions.table(b, inputs, self.strategy, self.trades, self._split)
+        return excursions.table(b, inputs, self.strategy, self.trades, self._split, self._seed)
+
+    def _fed(self, layout) -> list:
+        """The input columns of ``layout`` as this warmup fed them: with its own ``_split``, which may come from an
+        action pushed before it."""
+        return [self._split if n == SPLIT_INPUT and self._split is not None else a
+                for (n, _), a in zip(self.strategy.inputs, layout.arrays)]
 
     def excursion_summary(self, data=None, **cols):
         """The medians of ``excursions()`` for all trades, the winners and the losers (``weir.excursions.summary``):
@@ -3645,12 +3679,13 @@ class PanelResult(Tables):
     ``entry_bar`` / ``exit_bar`` count that instrument's own bars.
     ``open_trades``: the trades still open at the end, by instrument."""
 
-    def __init__(self, bars, strategy: Strategy, long, g, prices=None, split=None):
+    def __init__(self, bars, strategy: Strategy, long, g, prices=None, split=None, seed=None):
         import pandas as pd
 
         self.strategy = strategy
         self._split = None if split is None else np.asarray(split, dtype=float)  # per long row (design 0020)
         self._prices = prices  # ``kept_prices`` over the long rows, for res.costs()
+        self._seed = seed  # the state a live warmup that continues another started from (``_Seed``)
         self.capital = strategy.capital
         self.sleeve = strategy.sleeve
         self.instruments = list(g.lanes)
@@ -3702,7 +3737,8 @@ class PanelResult(Tables):
             bars.index = pd.Index(self._times[rows], name=self.equity.index.name)
             prices = None if self._prices is None else self._prices.take(rows, name)
             split = None if self._split is None else self._split[rows]
-            self._cache[name] = Result(bars, self.strategy, capital=self.sleeve, prices=prices, split=split)
+            self._cache[name] = Result(bars, self.strategy, capital=self.sleeve, prices=prices, split=split,
+                                       seed=None if self._seed is None else self._seed.lane(name))
         return self._cache[name]
 
     def __getitem__(self, name) -> Result:
@@ -3726,7 +3762,7 @@ class PanelResult(Tables):
         if kind is None:
             raise TypeError(f"`{s.name}`: a panel result's excursions need the panel the backtest ran on")
         layout = _quietly(s._prepare_panel, kind, data, cols)
-        inputs = _excursion_inputs(s, layout, self.bars)
+        inputs = _excursion_inputs(s, layout, self.bars, self._seed, lambda: self._feed_again(layout, data, cols))
         names = self.trades["instrument"].to_numpy()
         frames = []
         for name in self.instruments:
@@ -3735,8 +3771,25 @@ class PanelResult(Tables):
             lane = {k: None if v is None else (tuple(x[rows] for x in v) if k == "margin" else v[..., rows])
                     for k, v in inputs.items()}
             split = None if self._split is None else self._split[rows]
-            frames.append(excursions.table(b, lane, s, self.trades[names == name], split))
+            frames.append(excursions.table(b, lane, s, self.trades[names == name], split,
+                                           None if self._seed is None else self._seed.lane(name)))
         return pd.concat(frames).sort_index()  # every instrument's rows, back in the trade table's order
+
+    def _feed_again(self, layout, data, cols):
+        """What feeds this warmup's rows to a live panel again (``live._replay_feed``), from the data given to
+        ``excursions``: its inputs in long form, with the warmup's own ``_split`` and delisting flags."""
+        import pandas as pd
+
+        from .live import _replay_feed as again
+        s = self.strategy
+        src = {n: layout.long.src[n] for n, _ in s.inputs if n in layout.long.src}
+        if self._split is not None:
+            src[SPLIT_INPUT] = self._split
+        if not (_has_column(data, Strategy.DELIST_INPUT) or Strategy.DELIST_INPUT in cols):
+            src[Strategy.DELIST_INPUT] = np.zeros(len(layout.long.index))  # what a row without the flag is fed
+        names = {n for n, _ in s.inputs}
+        frame = pd.DataFrame({n: np.asarray(v) for n, v in src.items()}, index=layout.long.index)
+        return again(s, frame, {k: v for k, v in cols.items() if k not in names})
 
     def excursion_summary(self, data=None, **cols):
         """``Result.excursion_summary()`` over every instrument's trades."""
@@ -4113,10 +4166,10 @@ class LiveStrategy(LiveSignal):
         with self._undone_if_refused():
             if s.splits:  # design 0020: `_split` from `actions=`, as a backtest derives it, continuing this live object
                 cols = self._warmup_splits(data, cols)
-            seed = _Seed.of(s, self._stream) if _keeps_prices(s) else None  # the state this warmup starts from
+            seed = _Seed.of(s, self._stream)  # the state this warmup starts from
             out, index, arrays = self._feed(data, cols)
             prices = kept_prices(s, dict(zip([n for n, _ in s.inputs], arrays)),
                                  lambda: _quietly(s._prepare_single, data, cols), _stream_engine(self._stream), seed,
                                  lambda: _replay_feed(s, arrays, cols))
             split = dict(zip([n for n, _ in s.inputs], arrays)).get(Strategy.SPLIT_INPUT)
-            return Result(s._shape(out, index, native=False), s, prices=prices, split=split)
+            return Result(s._shape(out, index, native=False), s, prices=prices, split=split, seed=seed)

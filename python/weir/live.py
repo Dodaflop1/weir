@@ -1333,9 +1333,9 @@ class LivePanelStrategy(SplitsMixin, LivePanel):
         carry the ``_delist`` column where instruments delist (a live panel's
         ``log`` does)."""
         from . import panel
-        from .orders import PanelResult, _keeps_prices, _quietly, _Seed, _stream_engine, long_prices
+        from .orders import PanelResult, _quietly, _Seed, _stream_engine, long_prices
         s = self.signal
-        seed = _Seed.of(s, self._stream, self._lane, self._universe) if _keeps_prices(s) else None  # its start
+        seed = _Seed.of(s, self._stream, self._lane, self._universe, self._listed)  # the state it starts from
         with self._undone_if_refused():
             res, long = self._feed(data, events)
             pd = _pandas()
@@ -1343,7 +1343,7 @@ class LivePanelStrategy(SplitsMixin, LivePanel):
             prices = long_prices(s, long, lambda: _quietly(s._prepare_panel, panel.LONG, data, dict(events)),
                                  _stream_engine(self._stream), seed, lambda: _replay_feed(s, data, events))
             return PanelResult(bars, s, long, panel.grid(long), prices=prices,
-                               split=long.src.get(s.SPLIT_INPUT) if s.splits else None)
+                               split=long.src.get(s.SPLIT_INPUT) if s.splits else None, seed=seed)
 
     def __repr__(self) -> str:
         return (f"<weir live panel strategy {self.signal.name}: {len(self._universe)} instruments in the universe, "
