@@ -3880,12 +3880,20 @@ def fills(v: dict, capacity=False, adverse=False) -> list:
             exit2[0]["qty"] = v["exit2_qty"]
     out = (entry + exit_ if engine_py.after_entry(v["exit_reason"]) else exit_ + entry) + exit2
     if capacity:
-        pos = v["position"]
-        for f in reversed(out):  # the position before each fill, from the position after the bar
-            pos = pos - f["qty"]
+        for f, left in zip(out, _left(out, v["position"])):
             if f["kind"] != "entry":
-                f["requested"] = -pos
+                f["requested"] = f["qty"] - left
     return out
+
+
+def _left(fs, position) -> list:
+    """The position after each of a bar's fills ``fs`` (with ``qty``), from the position after the bar. An entry fills
+    only when flat, so it is exactly 0 before one: rounding never leaves a crumb of an exit that filled whole."""
+    out, pos = [], position
+    for f in reversed(fs):
+        out.append(pos)
+        pos = 0.0 if f["kind"] == "entry" else pos - f["qty"]
+    return out[::-1]
 
 
 def unfilled(v: dict) -> list:
@@ -3899,18 +3907,12 @@ def unfilled(v: dict) -> list:
     if not math.isnan(req) and req != 0.0 and abs(got) < abs(req):
         out.append({"kind": "entry", "requested": req, "filled": got, "cut": req - got})
     fs = fills(v, capacity=True)
-    pos = v["position"]
-    for f in fs:
-        pos = pos - f["qty"]
-    pos0 = pos  # the position at the start of the bar
-    for f in fs:
-        if f["kind"] == "entry":
-            pos = pos + f["qty"]
-            continue
-        if pos + f["qty"] != 0.0:
-            out.append({"kind": f["kind"], "requested": f["requested"], "filled": f["qty"],
-                        "cut": f["requested"] - f["qty"]})
-        pos = pos + f["qty"]
+    after = _left(fs, v["position"])
+    # the position at the start of the bar
+    pos0 = v["position"] if not fs else 0.0 if fs[0]["kind"] == "entry" else after[0] - fs[0]["qty"]
+    for f, left in zip(fs, after):
+        if f["kind"] != "entry" and left != 0.0:  # what the broker still holds after it, which it carries
+            out.append({"kind": f["kind"], "requested": f["requested"], "filled": f["qty"], "cut": -left})
     for px, why, q in ((v["exit_price"], v["exit_reason"], v["exit_qty"]),
                        (v["exit2_price"], v["exit2_reason"], v["exit2_qty"])):
         if q == 0.0 and math.isnan(px):  # due, but nothing filled

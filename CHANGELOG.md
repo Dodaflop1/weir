@@ -12,6 +12,7 @@ What changed in each release of Weir (`weir-signals` on PyPI and crates.io), wri
 
 - **Futures live refuses a bar with the backtest's exact message**, on both engines: bars too close together, between two sessions, or off the tick grid. The Rust crate and the C ABI keep their own text.
 - **`first`, `latest` and `period_ago` no longer allocate as their first periods arrive** on the Rust engine, and a cloned stream keeps the room its original reserved for events, actions and open interest.
+- **`step.unfilled` no longer lists an exit that filled whole.** On a live strategy with `capacity=`, float rounding could report a reversal or an exit as cut, with a `cut` of 0 or almost 0. The same rounding is gone from an exit's `requested` in `expected_fills`. Fills, positions and backtests were always right. **You are affected if** your live code acts on `step.unfilled` or `requested`.
 
 ## 0.8.1 (December 2026)
 

@@ -43,6 +43,26 @@ def edit(path, change):
         f.write(new)
 
 
+def fills_nobody_listed(run) -> list:
+    """The fills whose id is on no order of the bar before. Only these may be: what fills on the bar it is decided on (a
+    market-on-close, the flat-by flatten, a delisting), a strategy's liquidation, and a stop, a target or an account
+    level hit on its entry's own bar."""
+    orders, fills = {}, {}
+    for r in day_files(run.run_dir, "steps"):
+        if r["kind"] != "step":
+            (orders if r["kind"] == "order" else fills).setdefault((int(r["t"]), r["instrument"]), []).append(r)
+    before, out = {}, []
+    for t, inst in sorted((int(r["t"]), r["instrument"]) for r in day_files(run.run_dir, "outputs")):
+        mine = fills.get((t, inst), [])
+        entered = any(f["reason"] == "entry" for f in mine)
+        for f in mine:
+            if f["id"] not in before.get(inst, ()) and f["reason"] not in ("close", "flat_time", "delist", "liquidation") \
+                    and not (entered and f["reason"] in ("stop", "target", "account")):
+                out.append((t, inst, f["reason"], f["id"]))
+        before[inst] = {o["id"] for o in orders.get((t, inst), [])}
+    return out
+
+
 class ReplayDoesNotPass(Runs):
     def test_a_run_that_failed_its_own_check(self):
         """Item 1. The failing bar was always taken for the last bar of a killed run, and left out."""
@@ -137,6 +157,7 @@ class OneOrderPerBase(Runs):
         next open with a price came: an entry listed after that is another order, with another base."""
         run = self.run_it(s, df)
         replay(run.run_dir, s)
+        self.assertEqual(fills_nobody_listed(run), [], name)
         out = {(int(r["t"]), r["instrument"]): r for r in day_files(run.run_dir, "outputs")}
         no_price = {(int(r["t"]), r["instrument"]) for r in day_files(run.run_dir, "bars", "# weir-bars 1")
                     if "nan" in (r["open"], r["high"], r["low"], r["close"])}
@@ -607,6 +628,7 @@ class EntriesAsTheEngineHasThem(Runs):
         logs, patch = self.spy()
         with patch:
             run = self.run_it(s, df, engine="python")
+        self.assertEqual(fills_nobody_listed(run), [], name)
         log = next(iter(logs.values()))  # the live stream's broker: the first to step
         entry = {int(r["t"]): r["id"].split(".")[0] for r in day_files(run.run_dir, "steps")
                  if r["kind"] == "order" and r["reason"] == "entry"}
@@ -904,6 +926,85 @@ class SmallThings(CommandLine):
             g.write(f.read()[:90])
         with self.assertRaisesRegex(DataError, "stopped before its first bar"):
             replay(d, cross)
+
+
+# --- an exit that was filled whole, whatever the rounding ----------------------------------------------------
+class ExitsFilledWhole(Runs):
+    """``Step.unfilled`` lists an exit only when the broker really carries a rest of it (design 0021, D5, D12)."""
+
+    @staticmethod
+    def program(sleeves=None):
+        @strategy(size=weir.risk(100.0), capacity=Capacity(0.1), capital=10_000.0, sleeves=sleeves, name="turn")
+        def turn(open: Price, high: Price, low: Price, close: Price, volume: Volume, go: Ratio, out: weir.Bool,
+                 sl: Price) -> Orders:
+            return Orders(entry=go, exit=out, stop=sl, when_in_position="reverse")
+        return turn
+
+    @staticmethod
+    def frame(x, y, volume=1e5):
+        return pd.DataFrame({"open": 100.0, "high": 100.5, "low": 99.5, "close": 100.0, "volume": volume,
+                             "go": [1.0, 0, -1, 0, 0, 0, 0], "out": [0.0, 0, 0, 0, 1, 0, 0],
+                             "sl": [100.0 - x] * 2 + [100.0 + y] * 5},
+                            index=pd.date_range("2024-01-01", periods=7, freq="1min", tz="UTC"))
+
+    def test_a_full_reversal_is_not_cut(self):
+        """The quantities are 100/x and 100/y, whose difference and sum are rounded."""
+        s = self.program()
+        for engine in ("python", weir.engine()):
+            for x in np.arange(0.625, 7.5, 0.375):
+                for y in np.arange(0.625, 7.5, 0.375):
+                    live = s.live(engine=engine)
+                    for row in self.frame(x, y).to_dict("records"):
+                        step = live.update(**row)
+                        self.assertEqual(step.unfilled, [], (engine, x, y))
+                        for f in step.expected_fills:
+                            self.assertEqual(f["requested"], f["qty"], (engine, x, y))
+
+    def test_every_id_was_listed(self):
+        for sleeves in (None, 2):
+            s = self.program(sleeves)
+            for x, y in ((0.625, 0.75), (0.75, 1.125), (1.375, 0.875), (2.125, 6.375), (3.0, 0.875), (7.375, 1.625)):
+                df = self.frame(x, y)
+                run = self.run_it(s, df if sleeves is None else two(df))
+                self.assertEqual(fills_nobody_listed(run), [], (sleeves, x, y))
+
+    def test_unfilled_is_what_the_broker_carries(self):
+        """Random volumes, both engines, one instrument and a panel: an exit is listed exactly when it left a position,
+        and the last one listed was cut by exactly what is held."""
+        cut = whole = 0
+        for seed in range(30):
+            rng = np.random.default_rng(seed)
+            n = 80
+            c = 100.0 + np.cumsum(rng.integers(-8, 9, n)) / 8.0
+            o = np.r_[c[:1], c[:-1]]
+            go = rng.choice([-1.0, 0, 0, 1.0], n)
+            df = pd.DataFrame({"open": o, "high": np.maximum(o, c) + 0.25, "low": np.minimum(o, c) - 0.25, "close": c,
+                               "volume": rng.choice([0.0, 100.0, 300.0, 1e5, 1e5], n), "go": go,
+                               "out": (rng.random(n) < 0.2).astype(float),
+                               "sl": c - np.where(go < 0, -1.0, 1.0) * rng.integers(3, 50, n) / 8.0},
+                              index=pd.date_range("2024-01-01", periods=n, freq="1min", tz="UTC"))
+            sleeves = 2 if seed % 3 == 0 else None
+            s = self.program(sleeves)
+            live = s.live(engine=("python", weir.engine())[seed % 2], **({"universe": ["A"]} if sleeves else {}))
+            held = 0.0
+            for t, row in zip(df.index, df.to_dict("records")):
+                step = live.update(t, {"A": row}).steps["A"] if sleeves else live.update(**row)
+                now = step.values["position"]
+                exits = [u for u in step.unfilled if u["kind"] != "entry"]
+                entered = not math.isnan(step.values["entry_price"])
+                # forwards from the position before, as the broker went: at most one exit here, before any entry
+                left = 0.0 if entered or held == 0.0 else now
+                due = step.values["exit_reason"] != 0.0
+                self.assertEqual(len(exits), int(due and left != 0.0), (seed, t))
+                for u in exits:
+                    self.assertEqual((u["cut"], u["filled"] == 0.0 or u["filled"] * held < 0.0), (-left, True))
+                    self.assertEqual(step.values["next_exit"], 1.0)
+                    cut += 1
+                whole += due and left == 0.0
+                held = now
+            self.assertEqual(fills_nobody_listed(self.run_it(s, two(df) if sleeves else df)), [], seed)
+        self.assertGreater(cut, 100)
+        self.assertGreater(whole, 100)
 
 
 if __name__ == "__main__":
