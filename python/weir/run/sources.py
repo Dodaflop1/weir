@@ -1,4 +1,8 @@
-"""Where a run's bars come from (design 0034, D5). Phase 1 has one source, a file or a frame, replayed."""
+"""Where a run's bars come from (design 0034, D5). Phase 1 has one source, a file or a frame, replayed.
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release.
+Use ``from weir.run import ...``.
+"""
 
 from __future__ import annotations
 

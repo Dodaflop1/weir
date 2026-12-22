@@ -1,4 +1,8 @@
-"""Checking a run against the backtest of its journal (design 0034, D3)."""
+"""Checking a run against the backtest of its journal (design 0034, D3).
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release.
+Use ``from weir.run import ...``.
+"""
 
 from __future__ import annotations
 

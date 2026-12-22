@@ -1748,7 +1748,8 @@ def load_state(signal, state, *, universe=None, instruments=None, t=None, engine
 
     A futures program's state (design 0038, phase 3) restores as a
     ``weir.futures.LiveChain`` on ``contracts``, the contract table the saved
-    live object ran on (``live(contracts=)``; the program's own by default)."""
+    live object ran on (``live(contracts=)``; the program's own by default).
+    ``contracts`` is provisional, as ``futures=`` is."""
     from .compiler import _engine
     data = _read_state(state)
     if getattr(signal.ir, "futures", None) is not None:

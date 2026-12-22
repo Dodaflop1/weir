@@ -27,7 +27,7 @@ The table has one row per action::
   (CRSP's ``cfacpr``, Yahoo's ``adjclose / close``) into actions. Only its
   ratios are used, so it doesn't matter what date it is anchored to.
 
-**Public** (design 0042): ``events``, ``unadjust`` and ``from_factor``.
+**Public** (design 0042): ``events``, ``unadjust``, ``split_column`` and ``from_factor``.
 Everything else in this module is private and may change in any release.
 """
 
@@ -41,7 +41,7 @@ import numpy as np
 
 from .diagnostics import WeirWarning
 
-__all__ = ["events", "unadjust", "from_factor"]
+__all__ = ["events", "unadjust", "split_column", "from_factor"]
 
 KINDS = ("split", "dividend", "roll")
 # the event input's fields an action doesn't set (a split's cash, a dividend's split, ...): no change

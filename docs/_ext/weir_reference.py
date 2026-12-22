@@ -16,9 +16,9 @@ are not committed, so they can't go stale:
   export in no group, a name in two groups, or a group naming something that
   isn't exported fails the build. Each entry has a permanent anchor, its name
   (``/reference/operators/#ema``, D14).
-* **Submodules:** the public names of the seven public submodules
-  (``SUBMODULES``), and what is private (``PRIVATE_ATTRIBUTES`` and
-  ``UNDECIDED``; design 0042, D1 and D2). A name that is gone, a module whose
+* **Submodules:** the public names of the eight public submodules
+  (``SUBMODULES``), and what is private (``PRIVATE_ATTRIBUTES``; design
+  0042, D1 and D2). A name that is gone, a module whose
   ``__all__`` says otherwise, or a module of the package that is neither public
   nor marked private in its docstring fails the build.
 * **Command line:** the help of ``weir.__main__.build_parser()``.
@@ -116,10 +116,10 @@ GROUPS: list[tuple[str, str, list[str]]] = [
     ("Submodules", "Imported with the package: `from weir import ta`.", ["ta", "margin", "actions"]),
 ]
 
-PROVISIONAL = ("**Provisional.** The names below and `futures=` may change in a 1.x feature release, with a changelog entry. "
-               "Saved futures programs and their snapshots keep working, with the same outputs.")
+PROVISIONAL = "**Provisional.** "   # how a provisional submodule's intro starts
 
-# The seven public submodules (design 0042, Appendix A): (module, intro, public names). `None` means its `__all__`.
+# The eight public submodules (design 0042, Appendix A, and `run`, added later): (module, intro, public names).
+# `None` means its `__all__`.
 SUBMODULES: list[tuple[str, str, list[str] | None]] = [
     ("research", "Judging a signal or a backtest, outside `@signal`.",
      ["stats", "random_entry_control", "forward_returns", "information_coefficient", "fragility", "deflated_sharpe",
@@ -127,17 +127,19 @@ SUBMODULES: list[tuple[str, str, list[str] | None]] = [
       "loguniform"]),
     ("ta", "TradingView-style indicators.", None),
     ("margin", "Perpetual funding as a column of the bars.", ["funding_per_bar"]),
-    ("actions", "Splits, dividends and rolls for adjusted prices.", ["events", "unadjust", "from_factor"]),
+    ("actions", "Splits, dividends and rolls for adjusted prices.",
+     ["events", "unadjust", "split_column", "from_factor"]),
     ("account_rules", "A prop firm's evaluation rules, for `@strategy(account_rules=)`.",
      ["AccountRules", "DailyLoss", "MaxDrawdown", "before_close"]),
     ("calendars", "Daily bars put on a calendar's sessions. `Calendar` itself is in `weir`.", ["restamp_daily"]),
-    ("futures", PROVISIONAL,
+    ("futures", PROVISIONAL + "The names below, `futures=` and what needs it (`roll_costs=`, `roll_fill=`, "
+     "`contracts=`, `with_futures()`, `Margin.per_contract()`) may change in a 1.x feature release, with a changelog entry. Saved "
+     "futures programs and their snapshots keep working, with the same outputs.",
      ["Futures", "Spec", "Roll", "Chain", "Margin", "NQ", "MNQ", "ES", "MES", "cme_equity_index_expiry",
       "check_continuous"]),
+    ("run", PROVISIONAL + "Paper trading. The names below, `weir run` and `weir replay` may change in a 1.x feature "
+     "release, with a changelog entry.", None),
 ]
-
-# Documented modules that design 0042 doesn't place: neither public nor private until the owner decides.
-UNDECIDED = {"run": "paper trading, with the commands `weir run` and `weir replay`"}
 
 # How a private module's docstring says so.
 PRIVATE_MARK = "**Private** (design 0042, D2)"
@@ -148,7 +150,7 @@ ALL_BUT = "all but"
 PRIVATE_ATTRIBUTES: dict[str, tuple] = {
     "IR": (ALL_BUT, "to_text"),
     "Expr": ("op", "args", "params", "ty", "coef", "level", "dev", "gate", "in_step", "clocks", "loc", "out_types",
-             "restated"),
+             "restated", "scan"),
     "Strategy": ("DELIST_INPUT", "ENTRY_INPUT", "MARGIN_CLOSE", "ROLL_INPUTS", "SPLIT_INPUT", "TIME_INPUT"),
     "Portfolio": ("DELIST_INPUT", "SPLIT_INPUT", "TIME_INPUT"),
     "Calendar": (ALL_BUT, "session", "exchange"),   # its constructors, with Calendar(...) itself
@@ -359,7 +361,7 @@ def check_submodules(weir, submodules=SUBMODULES, attributes=None) -> None:
         problems += [f"weir.{mod}.{n} doesn't exist" for n in public_names(module, names) if not hasattr(module, n)]
     public = {mod for mod, _, _ in submodules}
     for mod in package_modules(weir):
-        if mod in public or mod.split(".")[0] in UNDECIDED:
+        if mod in public:
             continue
         if PRIVATE_MARK not in (importlib.import_module(f"weir.{mod}").__doc__ or ""):
             problems.append(f"weir.{mod} is not in SUBMODULES and its docstring doesn't say {PRIVATE_MARK!r}")
@@ -388,13 +390,13 @@ def private_section() -> list[str]:
         return "everything" + (" but " + ", ".join(f"`{n}`" for n in names[1:]) if len(names) > 1 else "")
 
     out = ["## What is private", "",
-           "The public API is the names on this page and on [Operators](operators.md), the attributes of those classes "
-           "and of the objects they return, the columns of result tables and the keys of `stats()`, and the "
+           "The public API is the names on this page and on [Operators](operators.md), `weir.__version__`, the attributes of "
+           "those classes and of the objects they return, the columns of result tables and the keys of `stats()`, and the "
            "[`weir` command](command-line.md). Tables may gain columns, so select them by name.", "",
            "Everything else is private, and may change in any release:", "",
            "- **Other modules**, such as `weir.orders` or `weir.engine_py`. Write `from weir import Costs`, not "
            "`from weir.orders import Costs`.",
-           "- **Other names in the seven submodules**, and any other name that starts with an underscore.",
+           "- **Other names in the eight submodules**, and any other name that starts with an underscore.",
            "- **The class of an object Weir returns, when `weir` doesn't export it** (`weir.live.LivePanel`, for one). "
            "The object's attributes are public.",
            "- **Text:** the wording of warnings and errors, `repr`, what `explain()` prints, and pickles.",
@@ -402,18 +404,16 @@ def private_section() -> list[str]:
     out += [f"| `{cls}` | {attributes(names)} |" for cls, names in PRIVATE_ATTRIBUTES.items()]
     out += ["", "A `Calendar` is made with `Calendar(...)`, `Calendar.session(...)` or `Calendar.exchange(...)`, and a "
             "`TimeTable` with `by_time(...)`.", ""]
-    for mod, what in UNDECIDED.items():
-        out += [f"**Not decided yet:** `weir.{mod}` ({what}). It is new and may still change.", ""]
     return out
 
 
 def submodules_page(weir) -> str:
     check_submodules(weir)
     out = ["# Submodules", "",
-           "`weir` exports most of what you need: see [Operators](operators.md). These seven submodules hold the rest "
+           "`weir` exports most of what you need: see [Operators](operators.md). These eight submodules hold the rest "
            "of the public API. Each public name is here with its signature and docstring, generated from the code when "
            "the site is built. An entry's address is permanent: `submodules/#research.stats`.", ""]
-    out += [f"- [`weir.{mod}`](#weir{mod})" + (" (provisional)" if intro is PROVISIONAL else "")
+    out += [f"- [`weir.{mod}`](#weir{mod})" + (" (provisional)" if intro.startswith(PROVISIONAL) else "")
             for mod, intro, _ in SUBMODULES]
     out += ["- [What is private](#what-is-private)", ""]
     for mod, intro, names in SUBMODULES:

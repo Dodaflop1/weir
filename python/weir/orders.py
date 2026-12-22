@@ -733,7 +733,7 @@ class Margin:
         ``maintenance`` dollars per contract, both sides. It compiles to 0022's rates, ``dollars / (close ·
         point_value)`` read at each decision close at the held contract's own close; at a roll's fill the broker
         divides them by the roll's factor, so they give the stated dollars on the new contract. Fixed amounts only
-        for now."""
+        for now. **Provisional:** it may change in a 1.x feature release."""
         return PerContractMargin(initial, maintenance, liquidation_fee_pct, deficit=deficit)
 
 
@@ -1771,7 +1771,8 @@ class Strategy(Signal):
     def with_futures(self, futures) -> "Strategy":
         """The same rules on another futures chain (design 0038, §5.1): ``momentum.with_futures(Futures(MNQ,
         bar="1h"))`` trades MNQ, with its point value in every size and P&L. A ``contracts(n)`` size keeps its
-        count; one that named a point value takes the new spec's."""
+        count; one that named a point value takes the new spec's. **Provisional:** it may change in a 1.x feature
+        release."""
         size = self.size if not self.size.named else Size(self.size.mode, self.size.value)
         return Strategy(self.fn, self.name, fills=self.fills, size=size, costs=self.costs,
                         capital=self.capital, sleeves=self.sleeves, capacity=self.capacity, margin=self.margin,
@@ -1916,8 +1917,8 @@ class Strategy(Signal):
 
         A futures strategy (design 0038) runs live on contract bars:
         ``live.update(t, bars={"NQZ26": {...}, "NQH27": {...}})``, with the
-        spec's contract table (``contracts=`` gives another); see
-        :class:`weir.futures.LiveChain`.
+        spec's contract table (``contracts=`` gives another; provisional, as
+        ``futures=`` is); see :class:`weir.futures.LiveChain`.
 
         With ``universe=[...]`` (a strategy with ``sleeves=``), a live panel:
         ``update(t, {instrument: bar})`` takes one cross-section of finished
@@ -2019,8 +2020,9 @@ def strategy(fn=None, *, name=None, fills="tradingview", size=None, costs=None, 
     for the roll's legs in place of ``costs`` (constant fields only).
     ``roll_fill="spread"`` fills both legs at the opens and charges one
     ``roll_costs`` for the pair, as a calendar-spread order (W0242 without
-    ``roll_costs``). **Provisional:** ``futures=`` may change in a 1.x feature
-    release; saved futures programs keep working."""
+    ``roll_costs``). **Provisional:** ``futures=``, ``roll_costs=`` and
+    ``roll_fill=`` may change in a 1.x feature release; saved futures programs
+    keep working."""
     def build(f, annotation_locals=None):
         if annotation_locals is None:
             annotation_locals = sys._getframe(1).f_locals

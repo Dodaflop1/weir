@@ -716,18 +716,20 @@ class Reference(unittest.TestCase):
     def test_the_public_submodules_and_what_is_private(self):
         wr.check_submodules(self.weir)
         page = wr.submodules_page(self.weir)
-        self.assertEqual(len(wr.SUBMODULES), 7)
-        for anchor in ("research.stats", "ta.rsi", "margin.funding_per_bar", "futures.NQ", "calendars.restamp_daily"):
+        self.assertEqual(len(wr.SUBMODULES), 8)
+        for anchor in ("research.stats", "ta.rsi", "margin.funding_per_bar", "futures.NQ", "calendars.restamp_daily",
+                       "actions.split_column", "run.Runner"):
             self.assertIn(f'<span id="{anchor}"></span>', page)
         self.assertIn("NQ = Spec('NQ'", page)
         self.assertIn("| `IR` | everything but `to_text` |", page)
-        self.assertEqual(page.count(wr.PROVISIONAL), 1)
+        self.assertEqual(page.count(wr.PROVISIONAL), 2)   # futures and run
 
     def test_a_stale_submodule_list_fails(self):
         def changed(mod, names):
             return [(m, i, names if m == mod else n) for m, i, n in wr.SUBMODULES]
         for submodules, attributes, message in (
-                (changed("actions", ["events", "unadjust"]), None, "weir.actions.__all__ and SUBMODULES differ: from_f"),
+                (changed("actions", ["events", "unadjust", "split_column"]), None,
+                 "weir.actions.__all__ and SUBMODULES differ: from_f"),
                 (changed("research", ["stats", "gone"]), None, "weir.research.gone doesn't exist"),
                 ([s for s in wr.SUBMODULES if s[0] != "margin"], None, "weir.margin is not in SUBMODULES"),
                 (wr.SUBMODULES, dict(wr.PRIVATE_ATTRIBUTES, Expr=("gone",)), "Expr.gone doesn't exist"),
@@ -740,7 +742,7 @@ class Reference(unittest.TestCase):
         for mod, names in {
                 "futures": "ChainStage LiveChain StageRun run",
                 "calendars": "Calendar CalendarError Table table fx continuous resolve TimeTable by_time",
-                "actions": "split_column validate", "orders": "BROKER_OUTPUTS Strategy Costs",
+                "actions": "validate split_rows", "orders": "BROKER_OUTPUTS Strategy Costs",
                 "diagnostics": "WeirWarning WeirError EXPLANATIONS"}.items():
             module = importlib.import_module(f"weir.{mod}")
             for n in names.split():

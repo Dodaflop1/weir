@@ -2,7 +2,11 @@
 
 ``Book.step`` takes one step and gives its rows for ``steps/``, ``outputs/``, ``trades.csv`` and ``fills.csv``. A run
 feeds it live steps; a check feeds it the same steps rebuilt from the backtest of the journal (``Rebuild``),
-and the two must write the same text."""
+and the two must write the same text.
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release.
+Use ``from weir.run import ...``.
+"""
 
 from __future__ import annotations
 

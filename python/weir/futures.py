@@ -41,8 +41,9 @@ Trading the roll in the broker (phase 2), the Rust engine and saved programs
 a roll keeps the old contract's levels against the new contract's prices, and
 W0217 says so.
 
-**Provisional** (design 0042, D5): the names in ``__all__`` are public, but they and ``futures=`` may change in a
-1.x feature release, with a changelog entry. Saved futures programs and their snapshots keep working, with the same
+**Provisional** (design 0042, D5): the names in ``__all__`` are public, but they, ``futures=`` and what needs it
+(``roll_costs=``, ``roll_fill=``, ``contracts=``, ``with_futures()``, ``Margin.per_contract()``) may change in a 1.x
+feature release, with a changelog entry. Saved futures programs and their snapshots keep working, with the same
 outputs. Everything else in this module is private and may change in any release.
 """
 
