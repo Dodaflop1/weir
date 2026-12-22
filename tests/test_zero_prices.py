@@ -4,7 +4,8 @@
   ``ZeroDivisionError`` at 0 (in live, after the state had changed); Rust skipped the whole rebalance, or gave a NaN
   order for a close; below 0 both turned a long into a short. The rule, on both engines, backtest and live: a target
   that isn't 0 has no size there, so the instrument gets no order and is held aside, as an absent one is with ``absent="hold"``; a target of
-  0 closes it; the others rebalance as usual. Hand cases with exact numbers; random portfolios on panels with such
+  0 closes it, even with nothing left to size the others with; the others rebalance as usual, sized on the account's
+  equity at most. Hand cases with exact numbers; random portfolios on panels with such
   prices planted (Rust == Python, live == backtest, the account replayed from the fills, snapshots restored on the
   other engine); and portfolios whose prices stay above 0 never take the new paths.
 
@@ -91,21 +92,22 @@ class HandCases(unittest.TestCase):
         return ref.xs("A", level=1), ref.xs("B", level=1)
 
     def test_no_size_no_order_and_the_others_rebalance(self):
-        # A closes at 20 on day 2. B is held aside at its value; A goes to half of what is left (its own 100,000):
-        # 2,500 units
+        # A closes at 20 on day 2. B is held aside at its value; A goes to half of what is left, its own
+        # 100,000, or of the equity where that is less (75,000 at -5)
         for price in (0.0, -0.0, -5.0, TINY):
+            left = 1_875.0 if price == -5.0 else 2_500.0
             with self.subTest(price=price):
                 a, b = self.run_all(book(), panel(A=([10, 20, 20], [.5] * 3, [10, 10, 20]),
                                                   B=([10, price, 10], [.5] * 3)))
-                self.assertEqual(a["order"].iloc[1], -2_500.0)
-                self.assertEqual(a["units"].tolist(), [0.0, 5_000.0, 2_500.0])
+                self.assertEqual(a["order"].iloc[1], left - 5_000.0)
+                self.assertEqual(a["units"].tolist(), [0.0, 5_000.0, left])
                 self.assertEqual(b["order"].iloc[1], 0.0)
                 self.assertTrue(math.isnan(b["target"].iloc[1]))
                 self.assertEqual(b["units"].tolist(), [0.0, 5_000.0, 5_000.0])
                 self.assertEqual(b["missed"].tolist(), [0.0] * 3)
-                # 100,000 in A, then 50,000 of cash, 50,000 in A and 50,000 in B: back to half each
+                # 100,000 in A, then 100,000 in A and cash and 50,000 in B: back to half each
                 self.assertEqual(a["equity"].tolist(), [100_000.0, 100_000.0 + 5_000.0 * price, 150_000.0])
-                self.assertEqual((a["order"].iloc[2], b["order"].iloc[2]), (1_250.0, 2_500.0))
+                self.assertEqual((a["order"].iloc[2], b["order"].iloc[2]), (3_750.0 - left, 2_500.0))
 
     def test_a_target_of_zero_closes(self):
         for price in (0.0, -5.0, TINY):
@@ -151,16 +153,66 @@ class HandCases(unittest.TestCase):
         self.assertEqual(b["units"].tolist(), [0.0, -5_000.0, 0.0])
 
     def test_a_price_too_small_for_what_the_targets_are_sized_on(self):
-        """A at -9 is held aside, so B and C are sized on more than the equity of 43,000: on that, C's size at 1e-304
-        fits a float, on theirs it doesn't. C gets no order and B still trades."""
+        """The check covers the equity plus every holding's size, the most a target can be sized on: C's size at 1e-304
+        fits a float on the equity of 43,000, but not on that. C gets no order and B still trades."""
         df = panel(A=([10, -9], [.3] * 2), B=([10, 10], [.3] * 2), C=([10, 1e-304], [0, .3]))
         a, b = self.run_all(book(), df)
         c = quiet(book().backtest, df).bars.xs("C", level=1)
         self.assertEqual(b["equity"].iloc[1], 43_000.0)
         self.assertTrue(math.isfinite(0.3 * 43_000.0 / 1e-304))
         self.assertFalse(math.isfinite(0.3 * 70_000.0 / 1e-304))
-        self.assertEqual((a["order"].iloc[1], b["order"].iloc[1], c["order"].iloc[1]), (0.0, -900.0, 0.0))
+        self.assertEqual((a["order"].iloc[1], b["order"].iloc[1], c["order"].iloc[1]), (0.0, 1_290.0 - 3_000.0, 0.0))
         self.assertTrue(math.isnan(c["target"].iloc[1]))
+
+    def test_nothing_left_to_size_with_still_closes(self):
+        """A short at -30 is worth 150,000 of an equity of 147,000: held aside, it leaves nothing for the others, but
+        B's target is 0, so B is closed. C's isn't, so it keeps its units."""
+        for fee in (None, Costs(commission_per_unit=0.01)):
+            for basis in ("solve", "pre_trade"):
+                with self.subTest(fee=fee, basis=basis):
+                    pf = book(long_only=False, max_gross=4.0, costs=fee, cost_basis=basis)
+                    a, b = self.run_all(pf, panel(A=([10, -30, 10], [-.5] * 3), B=([10, 4.9, 10], [3, 0, 0]),
+                                                  C=([10, 10, 10], [.1, .1, 0])))
+                    held = b["units"].iloc[1]
+                    self.assertGreater(held, 29_000.0)
+                    self.assertEqual((a["order"].iloc[1], b["order"].iloc[1]), (0.0, -held))
+                    self.assertEqual(b["units"].iloc[2], 0.0)
+                    self.assertEqual(b["turnover"].iloc[1], held * 4.9 / b["equity"].iloc[1])
+        c = quiet(pf.backtest, panel(A=([10, -30], [-.5] * 2), B=([10, 4.9], [3, 0]), C=([10, 10], [.1] * 2))).bars
+        self.assertEqual(c.xs("C", level=1)["order"].iloc[1], 0.0)
+
+    def test_the_others_are_never_sized_on_more_than_the_equity(self):
+        """A long at -9.9 is worth -49,500: the account is worth 500, so B, at 50,000, goes down to that."""
+        a, b = self.run_all(book(), panel(A=([10, -9.9, 10], [.5] * 3), B=([10, 10, 10], [.5, 1, 1])))
+        self.assertEqual(b["equity"].iloc[1], 500.0)
+        self.assertEqual((a["order"].iloc[1], b["order"].iloc[1]), (0.0, -4_950.0))
+        self.assertEqual(b["units"].tolist(), [0.0, 5_000.0, 50.0])
+
+    def test_a_last_close_below_zero_on_a_day_without_a_bar(self):
+        """A has no bar on day 3 and is still valued at -9.9: B isn't sized on more than the equity then either."""
+        df = panel(A=([10, -9.9, 10, 10], [.5] * 4), B=([10] * 4, [.5, .5, 1, 1])).drop((DAYS[2], "A"))
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                b = quiet(book().backtest, df, engine=engine).bars.xs("B", level=1)
+                self.assertEqual(b["order"].tolist()[:3], [5_000.0, 25.0 - 5_000.0, 25.0])
+
+    def test_ordinary_days_are_left_alone(self):
+        """Every price above 0: an absent short still adds to what the others are sized on, and an absent long worth
+        more than the equity still stops the rebalance (design 0015, D10), as before."""
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                pf = book(long_only=False, max_gross=4.0)
+                b = quiet(pf.backtest, panel(A=([10] * 4, [-1] * 4), B=([10] * 4, [.5, .5, 1, 1])).drop((DAYS[2], "A")),
+                          engine=engine).bars.xs("B", level=1)
+                self.assertEqual(b["order"].tolist(), [5_000.0, 0.0, 15_000.0, -10_000.0])
+                b = quiet(pf.backtest, panel(A=([10] * 4, [3] * 4), B=([10] * 4, [.5, .5, 0, 0])).drop((DAYS[2], "A")),
+                          engine=engine).bars.xs("B", level=1)
+                self.assertEqual(b["order"].tolist(), [5_000.0, 0.0, 0.0, -5_000.0])
+
+    def test_min_notional_keeps_a_worthless_position(self):
+        """With any `min_notional`, a position at a close of 0 is worth less than it, so a target of 0 leaves it."""
+        a, b = self.run_all(book(min_notional=1.0), panel(A=([10] * 3, [.5] * 3), B=([10, 0, 10], [.5, 0, 0])))
+        self.assertEqual(b["order"].tolist(), [5_000.0, 0.0, -5_000.0])
 
     def test_the_weights_of_the_others_are_not_scaled_for_it(self):
         """Weights of 1 and 1 are above max_gross only while both can be sized."""
@@ -227,7 +279,7 @@ class RandomPortfolios(unittest.TestCase):
     def test_rust_equals_python(self):
         if len(ENGINES) == 1:
             self.skipTest("the Rust engine isn't built")
-        held = closed = 0
+        held = closed = sized = 0
         for seed, pf, df in cases():
             with self.subTest(pf.name):
                 a, b = (quiet(pf.backtest, df, engine=e).bars for e in ENGINES)
@@ -238,6 +290,20 @@ class RandomPortfolios(unittest.TestCase):
                 self.assertTrue((a["order"][low & a["target"].isna()] == 0.0).all())
                 held += int((low & a["target"].isna()).sum())
                 closed += int((low & (a["order"] == -a["units"])).sum())
+                # on a row with a price at or below 0: a target of 0 is closed, others are sized on the equity at most
+                for t, g in a[a["rebalanced"] == 1.0].groupby(level=0):
+                    px = df.loc[t].reindex(g.index.get_level_values(1))
+                    if not ((px["close"] <= 0.0) & px["open"].notna()).any() or g["equity"].iloc[0] <= 0.0:
+                        continue
+                    zero = (g["target"] == 0.0) & (g["units"] != 0.0)
+                    if pf.min_notional == 0.0:
+                        self.assertTrue((g["order"][zero] == -g["units"][zero]).all(), t)
+                    other = (g["target"].fillna(0.0) != 0.0) & (g["order"] != 0.0) & (pf.fills == "tradingview")
+                    value = (g["units"] + g["order"]).abs() * g["mark"]
+                    top = g["target"].abs() * g["equity"] * (1 + 1e-9)
+                    self.assertTrue((value[other] <= top[other]).all(), t)
+                    sized += int(other.sum())
+        self.assertGreater(sized, 200)
         self.assertGreater(held, 50)
         self.assertGreater(closed, 20)
 

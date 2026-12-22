@@ -6263,6 +6263,29 @@ class Portfolio:
         """D2: the row rebalances when ``rebalance`` is true in any present lane."""
         return any(present[j] and not _isnan(reb[j]) and reb[j] != 0.0 for j in range(self.n))
 
+    def _only_closes(self, k, equity) -> float:
+        """The orders of a row with a price at or below 0 and nothing to size with (LUC-173): the lanes of
+        ``_idx[:k]`` whose target is 0 are closed, the others keep their units. Returns the turnover (NaN if no
+        lane is closed)."""
+        traded, closes = _Neumaier(), False
+        for m in range(k):
+            i = self._idx[m]
+            if self._w[i] != 0.0:
+                continue
+            d = -self.units[i]
+            closes = True
+            traded.add(abs(self._c[i]))
+            if self.min_notional > 0.0 and abs(self._money(d, self._px[i])) < self.min_notional:
+                d = 0.0
+            if self.pre_trade:
+                self._comm[i] = self._commission(i, -self._c[i])
+            if self.at_close:
+                self._q[i] = d
+            else:
+                self.pending[i] = d
+                self.pend_comm[i] = self._comm[i] if self.pre_trade else 0.0
+        return traded.value() / equity if closes else NAN
+
     def _decide(self, present, o, c, w, dl, lot, equity, out) -> float:
         """Step 5: set the orders (``_q`` and ``_comm``, or ``pending``), write
         each lane's ``target``, and return the turnover (NaN if no trade)."""
@@ -6275,6 +6298,7 @@ class Portfolio:
         for j in range(n):
             if self.units[j] != 0.0:
                 most.add(abs(self._money(self.units[j], self.mark[j])))
+        unpriced = False  # a price at or below 0, or too small to size at, on this row
         gross = _Neumaier()
         for j in range(n):
             q[j], comm[j], ww[j] = 0.0, NAN, 0.0
@@ -6286,11 +6310,14 @@ class Portfolio:
                     x, clipped = 0.0, True
                 px[j] = c[j]
                 if x != 0.0 and not self._sizable(j, x, most.value()):
+                    unpriced = True
                     continue  # LUC-173: no size at this price, so no order: held aside, as an absent lane
             elif self.last_close and not _isnan(self.mark[j]):
                 x, px[j] = 0.0, self.mark[j]
             else:
+                unpriced = unpriced or (self.units[j] != 0.0 and self.mark[j] <= 0.0)
                 continue
+            unpriced = unpriced or px[j] <= 0.0
             ww[j] = x
             idx[part] = j
             part += 1
@@ -6321,8 +6348,12 @@ class Portfolio:
             elif self.units[j] != 0.0:
                 held.add(self._money(self.units[j], self.mark[j]))
         T = equity - held.value()
-        if equity <= 0.0 or T <= 0.0:
+        if unpriced and T > equity:
+            T = equity  # LUC-173: a holding worth less than 0 doesn't add to what the others are sized on
+        if equity <= 0.0:
             return NAN  # a bust account doesn't rebalance (step 6 liquidates it)
+        if T <= 0.0:
+            return self._only_closes(k, equity) if unpriced else NAN
         if self.pre_trade:
             x_cost = T
             acc = _Neumaier()
@@ -6334,7 +6365,7 @@ class Portfolio:
             v_after = solve_equity(T, ww, cv, idx, k, self._cost)
             x_cost = v_after
         if not v_after > 0.0:
-            return NAN
+            return self._only_closes(k, equity) if unpriced else NAN
         traded = _Neumaier()
         for m in range(k):
             i = idx[m]

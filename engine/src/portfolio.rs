@@ -717,6 +717,35 @@ impl Portfolio {
         (0..self.n).any(|j| present[j] && !reb[j].is_nan() && reb[j] != 0.0)
     }
 
+    /// The orders of a row with a price at or below 0 and nothing to size with (LUC-173): the lanes of `idx[..k]`
+    /// whose target is 0 are closed, the others keep their units. Returns the turnover (NaN if no lane is closed).
+    fn only_closes(&mut self, k: usize, equity: f64) -> f64 {
+        let mut traded = Neumaier::default();
+        let mut closes = false;
+        for m in 0..k {
+            let i = self.idx[m];
+            if self.w[i] != 0.0 {
+                continue;
+            }
+            let mut d = -self.units[i];
+            closes = true;
+            traded.add(self.c[i].abs());
+            if self.min_notional > 0.0 && self.money(d, self.px[i]).abs() < self.min_notional {
+                d = 0.0;
+            }
+            if self.pre_trade {
+                self.q_comm[i] = self.commission(i, -self.c[i]);
+            }
+            if self.at_close {
+                self.q[i] = d;
+            } else {
+                self.pending[i] = d;
+                self.pend_comm[i] = if self.pre_trade { self.q_comm[i] } else { 0.0 };
+            }
+        }
+        if closes { traded.value() / equity } else { NAN }
+    }
+
     /// Step 5: set the orders (`q` and `q_comm`, or `pending`), write each
     /// lane's `target`, and return the turnover (NaN if no trade).
     fn decide(&mut self, present: &[bool], args: &[f64], equity: f64, out: &mut [f64], overflow: &mut Overflow,
@@ -735,6 +764,7 @@ impl Portfolio {
             }
         }
         let most = most.value();
+        let mut unpriced = false; // a price at or below 0, or too small to size at, on this row
         let mut gross = Neumaier::default();
         for j in 0..n {
             self.q[j] = 0.0;
@@ -752,14 +782,17 @@ impl Portfolio {
                 }
                 self.px[j] = c[j];
                 if x != 0.0 && !self.sizable(j, x, most) {
+                    unpriced = true;
                     continue; // LUC-173: no size at this price, so no order: held aside, as an absent lane
                 }
             } else if self.last_close && !self.mark[j].is_nan() {
                 x = 0.0;
                 self.px[j] = self.mark[j];
             } else {
+                unpriced = unpriced || (self.units[j] != 0.0 && self.mark[j] <= 0.0);
                 continue;
             }
+            unpriced = unpriced || self.px[j] <= 0.0;
             self.w[j] = x;
             self.idx[part] = j;
             part += 1;
@@ -797,9 +830,15 @@ impl Portfolio {
                 held.add(self.money(self.units[j], self.mark[j]));
             }
         }
-        let t_eq = equity - held.value();
-        if equity <= 0.0 || t_eq <= 0.0 {
+        let mut t_eq = equity - held.value();
+        if unpriced && t_eq > equity {
+            t_eq = equity; // LUC-173: a holding worth less than 0 doesn't add to what the others are sized on
+        }
+        if equity <= 0.0 {
             return NAN; // a bust account doesn't rebalance (step 6 liquidates it)
+        }
+        if t_eq <= 0.0 {
+            return if unpriced { self.only_closes(k, equity) } else { NAN };
         }
         let (x_cost, v_after);
         if self.pre_trade {
@@ -814,7 +853,7 @@ impl Portfolio {
             x_cost = v_after;
         }
         if v_after.is_nan() || v_after <= 0.0 {
-            return NAN;
+            return if unpriced { self.only_closes(k, equity) } else { NAN };
         }
         let mut traded = Neumaier::default();
         for m in 0..k {
