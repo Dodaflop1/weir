@@ -27,6 +27,7 @@ Speed-ups and a futures live fix from the 0.8.0 audit, merged since 0.8.0, up to
 ### Fixed
 
 - **Futures live checks a contract's first daily bar against the calendar, as a backtest does.** On a daily futures chain, live accepted a contract's first bar between sessions (on Good Friday, say) when that row had no bar of the held or next contract; a backtest refused it. Live now refuses that row with the backtest's message, on both engines and from Rust and C. A later valid row that this used to make live refuse is now accepted.
+- **`first`, `latest` and `period_ago` no longer allocate as their first periods arrive** on the Rust engine, and a cloned stream keeps the room its original reserved for events, actions and open interest.
 
 ## 0.8.0 (December 2026)
 

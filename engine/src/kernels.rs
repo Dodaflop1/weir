@@ -281,6 +281,13 @@ pub(crate) fn clone_deque<T: Copy>(d: &VecDeque<T>, cap: usize) -> VecDeque<T> {
     c
 }
 
+/// A copy of `v` with the room it reserved, as `clone_deque`.
+pub(crate) fn clone_vec<T: Copy>(v: &Vec<T>) -> Vec<T> {
+    let mut c = Vec::with_capacity(v.capacity());
+    c.extend_from_slice(v);
+    c
+}
+
 // ---------------------------------------------------------------- fixed point
 
 pub(crate) const MAX_TICKS: i64 = 1 << 53;

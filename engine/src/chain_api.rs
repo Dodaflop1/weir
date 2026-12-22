@@ -6,6 +6,7 @@
 use crate::chain::{ChainSpec, ContractBar, Core, Refusal, Roll, Stage, STAGE_COLUMNS};
 use crate::event_api::EventColumns;
 use crate::snapshot::{Reader, SnapshotError, Writer};
+use crate::kernels::clone_vec;
 use crate::{Overflows, Program, Stream, TickError};
 
 /// The most contract bars a live row may hold unless [`Stream::reserve_chain`] says otherwise (design 0038, §6.2).
@@ -339,7 +340,7 @@ impl Program {
 
 /// A stream's chain state (design 0038, phase 3): the stage, each contract's last bar, the open interest not yet
 /// known, and scratch space, all sized when the stream is made.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct ChainLive {
     stage: Stage,
     core_backup: Core,
@@ -366,6 +367,23 @@ pub(crate) struct ChainLive {
     /// A strategy's position after the last row that reached the program (NaN before it, or without a broker): what
     /// a live runner labels the next fill bar's roll legs with, so a snapshot carries it.
     position: f64,
+}
+
+/// Keeps the open-interest queue's room.
+impl Clone for ChainLive {
+    fn clone(&self) -> Self {
+        ChainLive {
+            stage: self.stage.clone(),
+            oi_backup: self.oi_backup.clone(),
+            known_backup: self.known_backup.clone(),
+            last_bar: self.last_bar.clone(),
+            queue: clone_vec(&self.queue),
+            inputs: self.inputs.clone(),
+            sources: self.sources.clone(),
+            action: self.action.clone(),
+            ..*self
+        }
+    }
 }
 
 impl ChainLive {
