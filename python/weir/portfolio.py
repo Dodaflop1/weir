@@ -535,7 +535,7 @@ def portfolio(fn=None, *, name=None, capital=100_000.0, costs=None, fills="tradi
 def snapshot_state(data: bytes, lanes: int) -> dict:
     """The portfolio's state in a live panel's snapshot (design 0015 §12): the
     last portfolio node's bytes, just before the checksum, for a stream of
-    ``lanes`` lanes. Returns ``units`` and ``pending`` per lane (lists), and
+    ``lanes`` lanes. Returns ``units``, ``mark`` and ``pending`` per lane (lists), and
     the ``stopped`` and ``liquidating`` flags. The snapshot is read as
     written, so check it (``load_state``) before calling this. The layout is
     ``engine_py.Portfolio.save``'s (and Rust's ``Portfolio::save``, the same
@@ -548,7 +548,7 @@ def snapshot_state(data: bytes, lanes: int) -> dict:
     if start < 0 or struct.unpack_from("<Q", data, start)[0] != lanes or data[flags] > 1 or data[flags + 1] > 1:
         raise ValueError("not a live portfolio's snapshot: the portfolio's state isn't at its end")
     per = [struct.unpack_from("<5d", data, start + 8 + 40 * j) for j in range(lanes)]
-    return {"units": [p[0] for p in per], "pending": [p[2] for p in per],
+    return {"units": [p[0] for p in per], "mark": [p[1] for p in per], "pending": [p[2] for p in per],
             "stopped": data[flags] == 1, "liquidating": data[flags + 1] == 1}
 
 
@@ -583,10 +583,25 @@ class Episodes:
 
     ``open``: the episodes still open, by instrument: ``entry_time``, ``side``, ``entry_price``, ``units`` (held
     now), ``pnl`` (cash in minus cash out so far, costs included), ``n_fills`` and ``split_ratio`` (the product of
-    the splits held across so far, as in a strategy's trades)."""
+    the splits held across so far, as in a strategy's trades).
 
-    def __init__(self):
+    ``held``: what was held before the first step (instrument -> units). How those positions were entered isn't
+    known, so they are no episodes (LUC-171): they are followed in ``carried`` until they end, and are then in
+    ``ended``: instrument -> ``exit_time``, ``exit_price`` and ``reason``. A fill that flips one opens an episode."""
+
+    def __init__(self, held=None):
         self.open: dict = {}
+        self.carried = {name: self._opened(None, u, math.nan, u) for name, u in (held or {}).items() if u != 0.0}
+        self.ended: dict = {}
+
+    @staticmethod
+    def _opened(time, q, price, units=0.0) -> dict:
+        return {"entry_time": time, "side": 1 if q > 0 else -1, "entry_price": price, "units": units, "pnl": 0.0,
+                "n_fills": 0, "split_ratio": 1.0}
+
+    def _held(self, name):
+        """The instrument's open episode, or the position it was carried in with, or None."""
+        return self.open.get(name) or self.carried.get(name)
 
     def step(self, time, fills, splits=()) -> list:
         """One cross-section at ``time``: ``splits`` (``Split``), which the engine applies before anything trades,
@@ -595,17 +610,20 @@ class Episodes:
         ``instrument``, ``exit_time``, ``exit_price`` and ``reason``."""
         closed = []
         for s in splits:
-            if s.q != 1.0 and s.instrument in self.open:
+            if s.q != 1.0 and self._held(s.instrument) is not None:
                 self._split(time, s, [f.qty for name, f in fills if name == s.instrument], closed)
         for name, f in fills:
             self._fill(time, name, f, closed)
         return closed
 
     def _close(self, name, closed, **end) -> None:
+        if self.carried.pop(name, None) is not None:
+            self.ended[name] = end
+            return
         closed.append({"instrument": name, **self.open.pop(name), **end})
 
     def _split(self, time, s, traded, closed) -> None:
-        e = self.open[s.instrument]
+        e = self._held(s.instrument)
         u = held = e["units"] * s.q
         e["split_ratio"] *= s.q
         if s.units is not None:
@@ -627,7 +645,7 @@ class Episodes:
     def _fill(self, time, name, f, closed) -> None:
         """A fill that flips the side closes one episode and opens the next; its quantity and cost are split
         between them in proportion."""
-        e = self.open.get(name)
+        e = self._held(name)
         q, px, cost = f.qty, f.price, f.cost
         if e is not None and (e["units"] + q == 0.0 or (e["units"] > 0) != (e["units"] + q > 0)):
             close_q = -e["units"]
@@ -640,8 +658,7 @@ class Episodes:
             if q == 0.0:
                 return
         if e is None:
-            e = self.open[name] = {"entry_time": time, "side": 1 if q > 0 else -1, "entry_price": px, "units": 0.0,
-                                   "pnl": 0.0, "n_fills": 0, "split_ratio": 1.0}
+            e = self.open[name] = self._opened(time, q, px)
         e["units"] += q
         e["pnl"] += -q * px - cost
         e["n_fills"] += 1
@@ -669,7 +686,9 @@ class PortfolioResult(Tables):
     costs were computed on over the equity before it. ``trades``: each
     instrument's closed *episodes*, from leaving flat to returning to flat,
     with their P&L (cash in minus cash out, costs included); ``open_trades``
-    the episodes still open. A portfolio that splits (design 0020) gives both a
+    the episodes still open. ``carried_in``: for a live ``warmup`` that
+    continues an earlier one, the positions it began with, which are in
+    neither (``orders.carried_table``). A portfolio that splits (design 0020) gives both a
     ``split_ratio``, as a strategy's trades have: the product of the splits
     the episode was held across. Prices and quantities are in the shares
     trading at each fill, and the cash paid for part of a lot after a split
@@ -678,9 +697,11 @@ class PortfolioResult(Tables):
 
     ``split`` and ``open_``: each row's ``_split`` and open, for a portfolio
     that splits (``Portfolio._split_inputs``). ``absent_fills``: the fills in
-    instruments without a row (``Portfolio._absent_fills``)."""
+    instruments without a row (``Portfolio._absent_fills``). ``held``: what a
+    live warmup began with, instrument -> (units, mark)."""
 
-    def __init__(self, bars, pf: Portfolio, t, lane, instruments, level0, split=None, open_=None, absent_fills=()):
+    def __init__(self, bars, pf: Portfolio, t, lane, instruments, level0, split=None, open_=None, absent_fills=(),
+                 held=None):
         import pandas as pd
 
         self.portfolio = pf
@@ -710,7 +731,8 @@ class PortfolioResult(Tables):
             hit = np.flatnonzero(np.diff(np.concatenate([[0.0], series])) > 0)
             self._first_rows[k] = self._times[hit[0]] if len(hit) else None
         self.fills = self._fills(absent_fills)
-        self.trades, self.open_trades = self._episodes(split, open_)
+        self._held = {name: v for name, v in (held or {}).items() if v[0] != 0.0}
+        self.trades, self.open_trades, self.carried_in = self._episodes(split, open_)
 
     def _fills(self, absent=()):
         """One row per fill, those of ``absent`` (instruments without a row) included, ordered as they happened: by
@@ -761,7 +783,7 @@ class PortfolioResult(Tables):
         that splits, the splits of what it held."""
         import pandas as pd
 
-        book = Episodes()
+        book = Episodes({name: units for name, (units, _) in self._held.items()})
         steps: dict = {}  # grid row -> (its splits, its fills)
         if split is not None:
             for r in np.flatnonzero(np.asarray(split, dtype=float) != 1.0):
@@ -780,7 +802,9 @@ class PortfolioResult(Tables):
             trades = pd.DataFrame({c: pd.Series(dtype=object if c in ("instrument", "reason") else float)
                                    for c in cols})
         keep = ["entry_time", "side", "entry_price", "units", "pnl", "n_fills"] + cols[9:]
-        return trades, {name: {k: e[k] for k in keep} for name, e in book.open.items()}
+        carried = orders.carried_table([(name, units, book.ended.get(name)) for name, (units, _) in self._held.items()],
+                                       times=self._times)
+        return trades, {name: {k: e[k] for k in keep} for name, e in book.open.items()}, carried
 
     def _split_of(self, r, split, open_) -> "Split":
         """The split on long row ``r``, as ``Episodes.step`` takes it."""
@@ -792,6 +816,8 @@ class PortfolioResult(Tables):
             before = np.flatnonzero((self._lane == self._lane[r]) & (self._t < self._t[r]))
             if len(before):
                 price = float(self.bars["mark"].iat[before[np.argmax(self._t[before])]]) / q
+            elif name in self._held:
+                price = self._held[name][1] / q
         return Split(name, q, float(self.bars["units"].iat[r]), price)
 
     def instrument(self, name):

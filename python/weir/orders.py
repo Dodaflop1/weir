@@ -2101,6 +2101,7 @@ def average_units(x, tick) -> float:
 _TRADE_COLUMNS = ("entry_price", "exit_price", "entry_qty", "exit_reason", "trade_pnl",
                   "exit2_price", "exit2_reason", "exit2_pnl")
 _EXIT_QTY_COLUMNS = ("exit_qty", "exit2_qty")
+BEFORE = -1  # the entry bar of a position held before the bars
 _EMPTY_EXIT2 = {"exit2_reason": 0.0}
 
 
@@ -2126,7 +2127,7 @@ def fill_events(entry_px, exit_px, reason, exit2_px, exit_qty=None, exit2_qty=No
 
 
 def walk_trades(entry_px, exit_px, qty, reason, pnl, exit2_px, reason2, pnl2, exit_qty, exit2_qty, group=None,
-                split=None):
+                split=None, held=None):
     """Design 0021's trade walk (§3.3), over ``fill_events``: an entry opens a
     trade; an exit adds its fill to the open trade, and closes it when the
     position after it is 0 (the entry quantity plus the exit quantities, in
@@ -2141,8 +2142,11 @@ def walk_trades(entry_px, exit_px, qty, reason, pnl, exit2_px, reason2, pnl2, ex
     nothing (so ``rest`` never names a trade); its P&L the sum of its fills'.
     With ``split`` (design 0020), the quantity left is in the shares of each
     fill: the splits since the trade's last event multiply it first, and their
-    product is the trade's ``ratio``."""
+    product is the trade's ``ratio``. ``held``: the units held before the first
+    bar, walked as a trade entered on bar ``BEFORE`` (one group only)."""
     closed, cur = [], None
+    if held is not None:
+        cur = {"entry_bar": BEFORE, "left": held, "fills": [], "first": None, "at": BEFORE, "ratio": 1.0}
     for t, slot in fill_events(entry_px, exit_px, reason, exit2_px, exit_qty, exit2_qty):
         if cur is not None and group is not None and group[t] != group[cur["entry_bar"]]:
             cur = None
@@ -2169,15 +2173,58 @@ def walk_trades(entry_px, exit_px, qty, reason, pnl, exit2_px, reason2, pnl2, ex
     return closed, cur
 
 
+def _exit_price(fills) -> float:
+    """The average of a trade's exit fills, weighted by their quantities (one fill: its own price)."""
+    if len(fills) == 1:
+        return fills[0][1]
+    num = den = 0.0
+    for _, px, _, _, q, _ in fills:
+        num, den = num + abs(q) * px, den + abs(q)
+    return num / den
+
+
+def carried_exit(columns, units, split=None):
+    """How a position of ``units`` held before the bars ended on them: ``exit_bar``, ``exit_price`` and ``reason`` as a
+    trade's, or None while it is held. ``columns``: name -> the bars' values."""
+    n = len(columns("entry_price"))
+    cols = [np.asarray(columns(c), dtype=float) if columns(c) is not None else np.full(n, _EMPTY_EXIT2.get(c, math.nan))
+            for c in _TRADE_COLUMNS + _EXIT_QTY_COLUMNS]
+    # the first exit comes before any entry: only the bars up to the next one matter
+    entered = np.flatnonzero(~np.isnan(cols[0]))
+    if len(entered):
+        cols = [c[:entered[0] + 1] for c in cols]
+    closed, _ = walk_trades(*cols, split=split, held=units)
+    if not closed or closed[0]["entry_bar"] != BEFORE:
+        return None
+    tr = closed[0]
+    return {"exit_bar": int(tr["fills"][-1][0]), "exit_price": _exit_price(tr["fills"]),
+            "reason": EXIT_REASONS.get(tr["first"], "?")}
+
+
+def carried_table(rows, times=None, bars=False, named=True):
+    """``carried_in``: the positions a live warmup began with (LUC-171). How they were entered isn't known, so they
+    are not in ``trades`` or ``open_trades``. ``rows``: (instrument, ``units`` held at the start, short below 0, how it
+    ended or None). A row per position: ``instrument`` (with ``named``), ``units``, then ``exit_bar`` (with ``bars``),
+    ``exit_time`` (with ``times``, an index whose type it takes), ``exit_price`` and ``reason``, empty while it is
+    held. No rows for a backtest or a first warmup."""
+    import pandas as pd
+    ends = [end or {} for _, _, end in rows]
+    out = {"instrument": pd.Series([r[0] for r in rows], dtype=object)} if named else {}
+    out["units"] = pd.Series([r[1] for r in rows], dtype=float)
+    if bars:
+        out["exit_bar"] = pd.Series([e.get("exit_bar") for e in ends], dtype="Int64")
+    if times is not None:
+        at = [e.get("exit_time") for e in ends]
+        dates = isinstance(times, pd.DatetimeIndex)
+        out["exit_time"] = pd.Series(at, dtype=times.dtype if dates else object)
+    out["exit_price"] = pd.Series([e.get("exit_price", math.nan) for e in ends], dtype=float)
+    out["reason"] = pd.Series([e.get("reason") for e in ends], dtype=object)
+    return pd.DataFrame(out)
+
+
 def _summary(trade, qty):
     fills = trade["fills"]
-    if len(fills) == 1:
-        price = fills[0][1]
-    else:
-        num = den = 0.0
-        for _, px, _, _, q, _ in fills:
-            num, den = num + abs(q) * px, den + abs(q)
-        price = num / den
+    price = _exit_price(fills)
     pnl = 0.0
     for f in fills:
         pnl = pnl + f[3]
@@ -2932,6 +2979,7 @@ class _Seed:
         self.strategy, self.data, self.lanes, self.name = strategy, data, lanes, name
         self.universe, self.rust = universe, rust  # a live panel's universe; whether the live stream is Rust's
         self.listing = listing  # a live panel's instruments with events queued before they reported
+        self._kernels = {}  # the restored kernels, by lane (None: one instrument), shared by a panel's lanes
         self._row = None
 
     @staticmethod
@@ -2948,7 +2996,23 @@ class _Seed:
     def lane(self, name):
         if self.lanes is None or name not in self.lanes:
             return None  # an instrument the warmup listed: a fresh lane
-        return _Seed(self.strategy, self.data, self.lanes, name, self.universe, self.rust, self.listing)
+        out = _Seed(self.strategy, self.data, self.lanes, name, self.universe, self.rust, self.listing)
+        out._kernels = self._kernels
+        return out
+
+    def kernels(self):
+        """This instrument's kernels in that state, one per node (the snapshot is read once for all lanes)."""
+        if not self._kernels:
+            program = self.strategy._program(None)
+            if self.lanes is None:
+                self._kernels[None] = program.restore(self.data).rows.fns
+            else:
+                self._kernels.update((j, lane.kernels) for j, lane in enumerate(program.restore_panel(self.data)._lanes))
+        return self._kernels[None if self.lanes is None else self.lanes[self.name]]
+
+    def held(self) -> float:
+        """The units this instrument held."""
+        return self.kernels()[next(i for i, n in enumerate(self.strategy.ir.nodes) if n.op == "broker")].qty
 
     def replay(self, feed):
         """The broker's margin args (initial, maintenance) on each row a warmup fed (``broker_args``). One instrument:
@@ -3004,11 +3068,7 @@ class _Seed:
         none), the open reference latched at that close (with ``capacity``), and the margin rates read there."""
         if self._row is None:
             s = self.strategy
-            program = s._program(None)
-            if self.lanes is None:
-                kernels = program.restore(self.data).rows.fns
-            else:
-                kernels = program.restore_panel(self.data)._lanes[self.lanes[self.name]].kernels
+            kernels = self.kernels()
             nodes = s.ir.nodes
             bi = next(i for i, n in enumerate(nodes) if n.op == "broker")
             br = kernels[bi]
@@ -3537,6 +3597,28 @@ class Result(Tables):
         return self.bars["equity"]
 
     @property
+    def carried_in(self):
+        """For a live ``warmup`` that continues an earlier one, the position it began with, which is in neither
+        ``trades`` nor ``open_trade`` (``carried_table``): ``units`` (short below 0) and, once it ended, ``exit_bar``,
+        ``exit_time``, ``exit_price`` and ``reason``. No rows when it began with none, as every backtest does."""
+        if not hasattr(self, "_carried_in"):
+            index = self.bars.index
+            times = None if index is None or type(index).__name__ == "RangeIndex" else index
+            end = self._carried_end()
+            self._carried_in = carried_table([] if end is None else [(None, *end)], times, bars=True, named=False)
+        return self._carried_in
+
+    def _carried_end(self):
+        """(The units held when a warmup began, how that position ended or None), or None without one."""
+        units = 0.0 if self._seed is None else self._seed.held()
+        if units == 0.0:
+            return None
+        end = carried_exit(lambda c: self.bars[c].to_numpy() if c in self.bars else None, units, self._split)
+        if end is not None:
+            end["exit_time"] = None if self.bars.index is None else self.bars.index[end["exit_bar"]]
+        return units, end
+
+    @property
     def capacity(self) -> dict | None:
         """Design 0021's summary for a strategy with ``capacity=``
         (``capacity_summary``), else None."""
@@ -3677,7 +3759,8 @@ class PanelResult(Tables):
     its bars indexed by timestamp, with its sleeve as capital. ``trades``:
     every instrument's closed trades, with an ``instrument`` column; their
     ``entry_bar`` / ``exit_bar`` count that instrument's own bars.
-    ``open_trades``: the trades still open at the end, by instrument."""
+    ``open_trades``: the trades still open at the end, by instrument.
+    ``carried_in``: the positions a live warmup began with, in neither."""
 
     def __init__(self, bars, strategy: Strategy, long, g, prices=None, split=None, seed=None):
         import pandas as pd
@@ -3725,6 +3808,24 @@ class PanelResult(Tables):
         else:
             self.trades = pd.DataFrame({c: pd.Series(dtype=object if c in ("instrument", "reason") else
                                                      np.int64 if c == "exit_fills" else float) for c in cols})
+
+    @property
+    def carried_in(self):
+        """``Result.carried_in`` for every instrument, with an ``instrument`` column: the positions a live ``warmup``
+        that continues an earlier one began with, in lane order, those without a row in it included. They are in
+        neither ``trades`` nor ``open_trades``."""
+        if not hasattr(self, "_carried_in"):
+            rows = []
+            for name in self._seed.lanes if self._seed is not None else ():
+                if name in self._rows:
+                    end = self.instrument(name)._carried_end()
+                else:
+                    units = self._seed.lane(name).held()
+                    end = (units, None) if units != 0.0 else None
+                if end is not None:
+                    rows.append((name, *end))
+            self._carried_in = carried_table(rows, self.equity.index, bars=True)
+        return self._carried_in
 
     def instrument(self, name) -> Result:
         """One instrument's sleeve: its bars (indexed by timestamp) and trades."""
@@ -4161,7 +4262,8 @@ class LiveStrategy(LiveSignal):
         return {**out, SPLIT_INPUT: q}
 
     def warmup(self, data=None, **cols) -> Result:
-        """Feed history bar by bar; returns the same ``Result`` a backtest would."""
+        """Feed history bar by bar; returns the same ``Result`` a backtest would. A position held when it begins (this
+        warmup continues another, or follows ``load_state``) isn't among its trades: ``carried_in`` lists it."""
         s = self.signal
         with self._undone_if_refused():
             if s.splits:  # design 0020: `_split` from `actions=`, as a backtest derives it, continuing this live object

@@ -1331,7 +1331,8 @@ class LivePanelStrategy(SplitsMixin, LivePanel):
         """Feed a long frame through ``update`` (as ``LivePanel.warmup``) and
         return the ``PanelResult`` a backtest of it gives. The frame must
         carry the ``_delist`` column where instruments delist (a live panel's
-        ``log`` does)."""
+        ``log`` does). A position held when it begins isn't among its trades:
+        ``carried_in`` lists it."""
         from . import panel
         from .orders import PanelResult, _quietly, _Seed, _stream_engine, long_prices
         s = self.signal
@@ -1478,15 +1479,20 @@ class LivePortfolio(SplitsMixin, LivePanel):
         """Feed a long frame through ``update`` (as ``LivePanel.warmup``) and
         return the ``PortfolioResult`` a backtest of it gives. The frame must
         carry the ``_delist`` column where instruments delist (a live
-        portfolio's ``log`` does)."""
+        portfolio's ``log`` does). A position held when it begins isn't among
+        its trades: ``carried_in`` lists it."""
         from . import panel
-        from .portfolio import PortfolioResult
+        from .portfolio import PortfolioResult, snapshot_state
+        held = None
+        if self._lanes:  # what this warmup begins with
+            st = snapshot_state(self._stream.snapshot(), len(self._lanes))
+            held = dict(zip(self._lanes, zip(st["units"], st["mark"])))
         with self._undone_if_refused():
             res, long = self._feed(data, events)
             pd = _pandas()
             g = panel.grid(long)
             bars = pd.DataFrame(res.T, columns=list(self.signal.output_names), index=long.index, copy=False)
-            return PortfolioResult(bars, self.signal, g.t, g.lane, list(g.lanes), long.level0,
+            return PortfolioResult(bars, self.signal, g.t, g.lane, list(g.lanes), long.level0, held=held,
                                    **self.signal._split_inputs(long.src))
 
     def _restored(self, instruments, t, listing=None) -> None:
