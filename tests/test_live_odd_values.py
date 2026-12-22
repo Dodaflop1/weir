@@ -21,6 +21,8 @@ import struct
 import sys
 import unittest
 import warnings
+from decimal import Decimal
+from fractions import Fraction
 
 import numpy as np
 import pandas as pd
@@ -28,9 +30,9 @@ import pandas as pd
 os.environ["NO_COLOR"] = "1"
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "python"))
 
-from weir import (Bool, Capacity, Category, Costs, Margin, Orders, Price, Ratio, Time, Volume, Weights,  # noqa: E402
-                  adjusted, clock, cs_rank, ema, engine_rust, hour, portfolio, rolling_mean, signal, strategy, where,
-                  zscore)
+from weir import (Bool, Capacity, Category, Costs, Events, Margin, Orders, Price, Ratio, Time, Volume,  # noqa: E402
+                  Weights, adjusted, clock, cs_rank, ema, engine_rust, hour, portfolio, rolling_mean, signal, strategy,
+                  where, zscore)
 
 ENGINES = ["python", "rust"] if engine_rust.available() else ["python"]
 NAN, INF = math.nan, math.inf
@@ -446,6 +448,72 @@ class Delisting(unittest.TestCase):
                         rows["B"]["_delist"] = value
                         live.update(T0, rows)
                         self.assertEqual(live.universe, ["A", "B"] if stays else ["A"])
+
+
+class CategoryColumns(unittest.TestCase):
+    """An object column of numbers and blanks holds those codes, as a float column, a wide panel and live read them."""
+
+    NUMBERS = {
+        "ints": [7, 1, None, 0], "floats": [7.0, 1.0, NAN, 0.0], "NA": [7, 1, pd.NA, 0], "NaT": [7, 1, pd.NaT, 0],
+        "bools": [True, False, None, True], "a bool among numbers": [7, True, None, 0.0],
+        "Decimal": [Decimal(7), Decimal(1), None, Decimal(0)], "Fraction": [Fraction(7), Fraction(1), None, 0],
+        "numpy scalars": [np.int64(7), np.float32(1), None, np.bool_(False)], "blanks": [None] * 4}
+    LABELS = {"numeric text": (["7", "1", None, "0"], [2, 1, NAN, 0]),
+              "a label among numbers": ([7, "tech", None, 1], [1, 2, NAN, 0])}
+
+    @staticmethod
+    def program():
+        @signal
+        def code(close: Price, cat: Category):
+            return {f"is_{k}": where(cat == k, 1.0, 0.0) for k in (0, 1, 2, 7)}
+        return code
+
+    def codes(self, out) -> list:
+        """The code of each row (NaN for a blank), from ``program``'s outputs."""
+        rows = [list(map(float, r)) for r in np.asarray(out)]
+        return [NAN if math.isnan(r[0]) else dict(zip(map(tuple, np.eye(4)), (0, 1, 2, 7)))[tuple(r)] for r in rows]
+
+    def backtests(self, values):
+        cat = np.empty(len(values), dtype=object)
+        cat[:] = values
+        close, days = [1.0] * len(values), pd.date_range("2024-01-01", periods=len(values))
+        long = pd.MultiIndex.from_product([days, ["A"]])
+        prog = self.program()
+        for engine in ENGINES:
+            yield prog.backtest(pd.DataFrame({"close": close, "cat": pd.Series(cat, dtype=object)}), engine=engine)
+            yield prog.backtest(pd.DataFrame({"close": close, "cat": cat}, index=long), engine=engine)
+
+    def test_numbers(self):
+        for what, values in self.NUMBERS.items():
+            with self.subTest(what):
+                want = [NAN if pd.isna(v) else float(v) for v in values]
+                for out in self.backtests(values):
+                    np.testing.assert_array_equal(self.codes(out), want)
+                live = self.program().live()
+                got = [list(live.update(1.0, None if pd.isna(v) else v).values()) for v in values]
+                np.testing.assert_array_equal(self.codes(got), want)
+
+    def test_labels_are_numbered_as_before(self):
+        for what, (values, want) in self.LABELS.items():
+            with self.subTest(what):
+                for out in self.backtests(values):
+                    np.testing.assert_array_equal(self.codes(out), want)
+
+    def test_a_number_that_is_not_a_code_is_refused(self):
+        for bad in (0.5, INF, Decimal("1.5")):
+            with self.subTest(bad), self.assertRaisesRegex(ValueError, "whole-number codes or labels; row 1 is"):
+                list(self.backtests([7, bad, None, 1]))
+
+    def test_an_event_field(self):
+        @signal
+        def code(t: Time, close: Price, e: Events(kind=Category, bar="1h")):
+            return {f"is_{k}": where(e.kind == k, 1.0, 0.0) for k in (0, 1, 2, 7)}
+        bars = pd.DataFrame({"close": [1.0] * 4}, index=pd.DatetimeIndex(STAMPS[:4]))
+        for values, want in (([7, 1, None, 0], [7, 1, NAN, 0]), (["b", "a", None, "b"], [0, 1, NAN, 0])):
+            table_ = pd.DataFrame({"known_at": [s + pd.Timedelta(minutes=30) for s in STAMPS[:4]],
+                                   "kind": pd.Series(values, dtype=object)})
+            for engine in ENGINES:
+                np.testing.assert_array_equal(self.codes(code.backtest(bars, e=table_, engine=engine)), want)
 
 
 if __name__ == "__main__":

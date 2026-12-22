@@ -20,13 +20,16 @@ instrument exactly what it gives on that instrument's own frame.
 
 from __future__ import annotations
 
+import decimal
 import math
+import numbers
 
 import numpy as np
 
 from . import clock
 
 LONG, WIDE = "long", "wide"
+_NUMBERS = (numbers.Real, decimal.Decimal, np.bool_)
 
 
 def _pandas():
@@ -514,10 +517,24 @@ def category_error(name: str, row: int, value) -> ValueError:
                       f"{np.float64(value)!r}")
 
 
+def plain_numbers(arr: np.ndarray) -> np.ndarray:
+    """An object column holding only numbers (``True`` and ``Decimal`` too, not text) and blanks as float64, the codes
+    live reads in the same values; any other column, one with a label in it included, unchanged."""
+    if arr.dtype != object:
+        return arr
+    import pandas as pd
+    blank = np.asarray(pd.isna(arr), dtype=bool)
+    if not all(isinstance(v, _NUMBERS) for v in arr[~blank]):
+        return arr
+    out = np.full(len(arr), np.nan)
+    out[~blank] = [float(v) for v in arr[~blank]]
+    return out
+
+
 def category_codes(values, name: str) -> np.ndarray:
     """A `Category` input as float codes: whole numbers as given, or labels
     (strings and other objects) numbered in sorted order. Missing is NaN."""
-    arr = np.asarray(values.to_numpy() if hasattr(values, "to_numpy") else values)
+    arr = plain_numbers(np.asarray(values.to_numpy() if hasattr(values, "to_numpy") else values))
     if arr.dtype.kind in "biuf":
         out = arr.astype(np.float64)
         bad = np.flatnonzero(np.isfinite(out) & (out != np.round(out)) | np.isinf(out))

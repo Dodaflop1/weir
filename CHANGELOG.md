@@ -12,6 +12,7 @@ What changed in each release of Weir (`weir-signals` on PyPI and crates.io), wri
 - **Single-instrument live takes `None` as a blank**, as a backtest and a live panel do.
 - **A backtest applies the splits of an actions table given with `known_at` and `effective` columns** whatever the unit of its times. It ignored them unless they were in microseconds.
 - **A live panel keeps an instrument whose `_delist` is blank.** The position stayed open, as in a backtest, but the instrument left the universe and its next bar was refused.
+- **A backtest reads a `Category` column of numbers with blanks as those numbers** when pandas stores it with the `object` type, such as `[5, 7, None]`, as live and wide panels do. It numbered them 0, 1, ... instead. This changes the results of a single-instrument or long-panel backtest, or one with a `Category` event field, that compares such a column with a code (`sector == 7`); grouping with `by=` gives the same groups. Such a column with a fractional or infinite number is now refused. Float and integer columns and text labels are not affected.
 
 ## 0.8.1 (December 2026)
 
