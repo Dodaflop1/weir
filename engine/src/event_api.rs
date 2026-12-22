@@ -133,6 +133,7 @@ impl EventInput {
 /// late (pushed after a row whose end had already reached it: it will be applied, at the end of the next row,
 /// which becomes its time; W0917).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct EventPush {
     /// The input's sequence number given to the event.
     pub seq: u64,
@@ -143,6 +144,7 @@ pub struct EventPush {
 /// An event the last row took (or cross-section, for one lane), in the order it was applied: what a live process
 /// logs so that a backtest of its log reproduces it.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct TakenEvent<'a> {
     /// The effective time it was applied at: `known_at + delay`, or the end of this row for a late event.
     pub e: f64,
@@ -1402,17 +1404,9 @@ impl Program {
         self.panel_long_events(inputs, row, lane, lanes, rows, events, None, DEFAULT_ACTION_CAPACITY, out)
     }
 
-    /// [`Program::backtest_panel_long_events`] storing only the outputs listed in `outputs`
-    /// ([`Program::backtest_panel_long_outputs`]).
-    #[allow(clippy::too_many_arguments)]
-    pub fn backtest_panel_long_events_outputs(&self, inputs: &[&[f64]], row: &[usize], lane: &[usize], lanes: usize,
-                                              rows: usize, events: &[EventColumns], outputs: &[usize],
-                                              out: &mut [f64]) -> Result<PanelOverflows, TickError> {
-        self.panel_long_events(inputs, row, lane, lanes, rows, events, Some(outputs), DEFAULT_ACTION_CAPACITY, out)
-    }
-
-    /// [`Program::backtest_panel_long_events_outputs`] with room for `actions` pending actions per lane
-    /// ([`Program::backtest_events_with_actions`]); `outputs` `None` stores every output.
+    /// [`Program::backtest_panel_long_events`] with room for `actions` pending actions per lane
+    /// ([`Program::backtest_events_with_actions`]), storing only the outputs listed in `outputs`
+    /// ([`Program::backtest_panel_long_outputs`]); `None` stores every output.
     #[allow(clippy::too_many_arguments)]
     pub fn backtest_panel_long_events_with_actions(&self, inputs: &[&[f64]], row: &[usize], lane: &[usize],
                                                    lanes: usize, rows: usize, events: &[EventColumns],

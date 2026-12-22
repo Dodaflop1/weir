@@ -13,6 +13,15 @@ fn last_error() -> String {
     unsafe { CStr::from_ptr(weir_last_error()) }.to_str().unwrap().to_string()
 }
 
+/// `weir_version` is this crate's version, set by hand beside `weir-signals`' at each release: they must agree.
+#[test]
+fn the_version_is_the_engines() {
+    let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/Cargo.toml")).unwrap();
+    let engine = manifest.lines().find_map(|l| l.strip_prefix("version = \"")?.strip_suffix('"'));
+    let version = unsafe { CStr::from_ptr(weir_version()) }.to_str().unwrap();
+    assert_eq!(Some(version), engine, "weir_version() against `version` in engine/Cargo.toml");
+}
+
 /// A rejected call: status 1 and "null pointer". The error before it is another one, so each call sets its own.
 fn refused(what: &str, call: impl FnOnce() -> i32) {
     set_last(Last::Static("an earlier error"));
