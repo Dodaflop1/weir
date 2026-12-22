@@ -555,17 +555,24 @@ class BarArgument(unittest.TestCase):
                 with self.subTest(bar=repr(bar), form=fn.__name__):
                     self.assertEqual(codes(fn), ["W0301"])
 
-    def test_numpy_timedelta_is_a_duration(self):
+    def test_numpy_timedelta_as_a_pandas_one(self):
+        """numpy's own is refused since design 0042 (D14): other arguments read it as a bare number. pandas'
+        ``Timedelta`` of it, which the message names, is the same bar."""
         idx = regular_hours(days=3)
         want = make(NY, "09:30", "16:00", "1h").backtest(t=idx)["close"].to_numpy()
 
-        @signal
-        def np_bar(t: Time) -> Ratio:
-            return where(session_close(t, "16:00", NY, bar=np.timedelta64(1, "h")), 1.0, 0.0)
+        def np_bar(bar):
+            def f(t: Time) -> Ratio:
+                return where(session_close(t, "16:00", NY, bar=bar), 1.0, 0.0)
+            return f
 
-        self.assertTrue((np.asarray(np_bar.backtest(t=idx)) == want).all())
-        self.assertEqual(list(calendar_close(ny_calendar(), bar=np.timedelta64(60, "m")).backtest(t=idx)["close"]),
-                         list(want))
+        got = signal(np_bar(pd.Timedelta(np.timedelta64(1, "h")))).backtest(t=idx)
+        self.assertTrue((np.asarray(got) == want).all())
+        close = calendar_close(ny_calendar(), bar=pd.Timedelta(np.timedelta64(60, "m"))).backtest(t=idx)["close"]
+        self.assertEqual(list(close), list(want))
+        self.assertEqual(codes(np_bar(np.timedelta64(1, "h"))), ["W0301"])
+        with self.assertRaisesRegex(weir.WeirError, "pd.Timedelta"):
+            calendar_close(ny_calendar(), bar=np.timedelta64(60, "m"))
 
 
 class Causality(unittest.TestCase):

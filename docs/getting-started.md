@@ -510,13 +510,13 @@ for day, today in panel.groupby(level="timestamp"):
     if day == days[89]:
         live.remove("CCC")                    # delisted after today's bar
 
-print(values["EEE"])                          # {output: value} per instrument
-print(out.loc[(days[-1], "EEE")].to_dict())   # the backtest's last row for EEE
+last = out.loc[(days[-1], "EEE")].to_dict()   # the backtest's last row for EEE
+assert values["EEE"] == last                  # identical, bit for bit
+print({name: round(v, 6) for name, v in values["EEE"].items()})   # {output: value} per instrument
 ```
 
 ```text
-{'z': 1.19061528186142, 'rank': 4.0, 'n': 4.0}
-{'z': 1.19061528186142, 'rank': 4.0, 'n': 4.0}
+{'z': 1.190615, 'rank': 4.0, 'n': 4.0}
 ```
 
 A real feed sends one tick per instrument, in any order, and some arrive late. The **Assembler** collects ticks into cross-sections. It closes a timestamp by an explicit rule: every expected instrument has reported (`"complete"`), an instrument reports a later timestamp (`"watermark"`), or `deadline` has passed since the timestamp's first tick (`"deadline"`). The deadline reads `clock=`, so a fake clock tests it without sleeping.

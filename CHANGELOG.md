@@ -4,8 +4,32 @@ What changed in each release of Weir (`weir-signals` on PyPI and crates.io), wri
 
 ## Unreleased
 
+### Breaking changes (Rust)
+
+Made now so that 1.x won't have to break anything ([design 0042](docs/design/0042-stability.md), D3). Python code, saved programs and snapshots are not affected.
+
+- **What the crate returns can now gain fields.** `Overflows`, `PanelOverflows`, `ChainRun`, `ChainRoll`, `EventPush`, `TakenEvent` and the enum `RollReason` are `#[non_exhaustive]`. Reading their fields works as before. If you take one apart with a pattern, end it with `..`; if you `match` on a `RollReason`, add a `_` arm; if you build one yourself (in a test, say), you no longer can: compare its fields instead, or start from `Overflows::default()` or `PanelOverflows::default()` and set them.
+- **`ChainRun::column_names()` is removed.** Use the constant `STAGE_COLUMNS`, the same 13 names.
+- **`Program::backtest_panel_long_events_outputs(..., events, outputs, out)` is removed.** Call `backtest_panel_long_events_with_actions(..., events, Some(outputs), 8, out)`, which gives the same results: 8 is the number of pending actions it allowed.
+
+### New
+
+- **`weir_version()` in the C interface** returns the version of the library loaded, such as `"0.9.0"`.
+
+### Changed
+
+- **`weir.h` has a private section.** The 13 functions that serve Weir's own Python package moved to the end of the header, and may change in any release: `weir_compile`, `weir_compile_with_time_inputs`, `weir_stream_update`, and, for `weir_stream_` and `weir_panel_stream_`, `push_event_raw`, `adjust_state`, `set_adjust_memo`, `split_memo` and `set_split_memo`. They still work, so nothing breaks today, but move off them: use `weir_program_from_ir` (its message is in `weir_last_error()`) instead of `weir_compile`, `weir_stream_update_checked` instead of `weir_stream_update`, and `weir_stream_push_event` or `weir_panel_stream_push_event` instead of the raw pushes. The others have no public replacement.
+- **Durations are written one way everywhere** (design 0042, D14). Every argument that takes a duration (`bar=`, `funding_every=`, `halflife=`, `deadline=`, time windows, walk-forward's `train=` and `test=`, and the rest) now reads `"5min"`, `"1.5h"`, `"1h30min"`, `"1D"` or `"1W"`, in the units us, ms, s, min, h, d and w, or a `timedelta`. `"1h30min"` and `"1W"` used to work in some arguments only. Results, saved programs and snapshots don't change. **Some forms that worked are now refused, and the error says what to write:**
+  - a bare number: `bar=300_000_000` is `bar="300000000us"` (or `"5min"`), and `deadline=2` is `deadline="2s"`. Counts of bars or periods, such as `rolling_mean(x, 20)` and `train=100`, are unchanged;
+  - `"5m"` (minutes or months?): write `"5min"`;
+  - spaces and words: `"5 min"`, `"2 days"`, `"1hour"`, `"30sec"`, `"500µs"`; write `"5min"`, `"2D"`, `"1h"`, `"30s"`, `"500us"`;
+  - `"08:00:00"` and `"P1D"`: write `"8h"` and `"1D"`;
+  - numpy's `timedelta64` and pandas offsets: write `pd.Timedelta(...)` of them. Some arguments read a `timedelta64` in nanoseconds as a number of microseconds or bars.
+
 ### Fixed
 
+- **A date input in a wide panel is read correctly whatever unit pandas stores it in.** This is about an extra `Time` input, such as an expiry, passed as a wide DataFrame or as one date per instrument. Dates stored in seconds or milliseconds gave a wrong date without an error, and dates stored in nanoseconds, which pandas before 3 always makes, were refused. Long panels and single instruments were not affected.
+- **Nullable pandas columns (`Float64`, `Int64`) with missing values work before pandas 3 too**, in backtests, `pbo` and `walk_forward`: a missing value is NaN, as it already was with pandas 3. They raised an error.
 - **Futures live refuses a bar with the backtest's exact message**, on both engines: bars too close together, between two sessions, or off the tick grid. The Rust crate and the C ABI keep their own text.
 - **`first`, `latest` and `period_ago` no longer allocate as their first periods arrive** on the Rust engine, and a cloned stream keeps the room its original reserved for events, actions and open interest.
 - **Live refuses the input values a backtest refuses**: a `_split` that is blank, 0, negative or infinite (single instruments, panels, portfolios and `warmup`), and, on a single instrument, a fractional or infinite `Category`. A bar refused for one of these values, or for one that isn't a number, leaves the live object as it was, on both engines.

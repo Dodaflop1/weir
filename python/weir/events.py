@@ -195,9 +195,9 @@ def resolve(name: str, decl: Events, inputs: list, loc) -> EventDecl | None:
            ['e.g. `bar="1h"` or `bar="session", calendar="XNYS"`'])
         ok = False
     delay = 0.0
-    if not _zero(decl.delay):
+    if decl.delay is not None:
         if _is_duration(decl.delay):
-            delay = _duration_us(decl.delay, "Events", loc, "delay")
+            delay = _duration_us(decl.delay, "Events", loc, "delay", zero=True)
         else:  # as `bar=`: a number isn't a duration (which unit?)
             _w("W0222", f"`delay=` of `{name}` must be a duration, found {decl.delay!r}", loc, "delay=",
                ['e.g. `delay="5min"`, `delay="250ms"` or `delay=minutes(5)`: a publication or processing lag, '
@@ -268,19 +268,6 @@ def resolve(name: str, decl: Events, inputs: list, loc) -> EventDecl | None:
         return None
     return EventDecl(name, tuple(fields), bar, table, decl.calendar, delay, decl.scope, bool(decl.period),
                      bool(decl.revision), decl.vintage, decl.dates, decl.tz, t_input, loc, real_midnights)
-
-
-def _zero(d) -> bool:
-    """A delay of zero, however it is written (`0`, `"0s"`, `"0us"`, a zero `timedelta`)."""
-    from .expr import _DURATION_RE
-    if d is None or (isinstance(d, (int, float)) and not isinstance(d, bool) and d == 0):
-        return True
-    if isinstance(d, _dt.timedelta):
-        return d == _dt.timedelta(0)
-    if isinstance(d, str):
-        m = _DURATION_RE.match(d)
-        return d.strip() == "0" or (m is not None and float(m.group(1)) == 0.0)
-    return False
 
 
 # --- the clock and the handle --------------------------------------------------------------------------------

@@ -113,8 +113,11 @@ def pandas_ref(op, x, t, w):
 
 
 def pandas_ema(x, t, h):
+    """pandas' ``ewm(halflife=, times=)`` mean. The times count from the first row: only their differences matter, and
+    pandas takes them as float64, which rounds nanoseconds since 1970 to 256 ns (pandas before 3 always counts in
+    nanoseconds)."""
     return pd.Series(x).ewm(halflife=pd.Timedelta(microseconds=h),
-                            times=pd.to_datetime(t.astype(np.int64), unit="us")).mean().to_numpy()
+                            times=pd.to_datetime((t - t[0]).astype(np.int64), unit="us")).mean().to_numpy()
 
 
 def close(a, b, scale, rtol=1e-9) -> bool:
@@ -322,7 +325,7 @@ def sub_mean(x, t, i):
 class Language(unittest.TestCase):
     def test_duration_spellings_compile_to_the_same_window(self):
         params = set()
-        for w in ["5min", "300s", "300000ms", " 5 MIN ", minutes(5), dt.timedelta(minutes=5), pd.Timedelta("5min")]:
+        for w in ["5min", "300s", "300000ms", "5MIN", minutes(5), dt.timedelta(minutes=5), pd.Timedelta("5min")]:
             @signal
             def f(t: Time, x: Price) -> Price:
                 return rolling_mean(x, w)
@@ -452,7 +455,7 @@ class Errors(unittest.TestCase):
                 return rolling_mean(x, w)
             return bad
 
-        for w in ("5 minutes", "5", "-5min", "0s", "0.5us", "5M", "", minutes(0), seconds(1) / 3.0, Price):
+        for w in ("5 minutes", " 5 MIN ", "5", "-5min", "0s", "0.5us", "5M", "", minutes(0), seconds(1) / 3.0, Price):
             with self.subTest(w=w):
                 self.assertEqual(codes(make(w)), ["W0301"])
 

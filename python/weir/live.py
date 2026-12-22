@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from . import clock, ticks
+from . import clock, durations, ticks
 from .panel import LIVE_LABEL
 from .snapshot import WrongProgramError
 
@@ -1521,21 +1521,13 @@ class Closed:
 
 
 def _seconds(deadline) -> float | None:
+    """``deadline=`` in seconds, as the assembler's clock counts; ``"0s"`` waits for nobody."""
     if deadline is None:
         return None
-    if isinstance(deadline, bool):
-        raise TypeError("`deadline` must be seconds, a timedelta or a string such as \"2s\"")
-    if isinstance(deadline, (int, float, np.integer, np.floating)):
-        s = float(deadline)
-    elif isinstance(deadline, _dt.timedelta):
-        s = deadline.total_seconds()
-    elif isinstance(deadline, str):
-        s = _pandas().Timedelta(deadline).total_seconds()
-    else:
-        raise TypeError("`deadline` must be seconds, a timedelta or a string such as \"2s\"")
-    if not s >= 0.0 or math.isinf(s):
-        raise ValueError(f"`deadline` must be a finite, non-negative duration, not {deadline!r}")
-    return s
+    try:
+        return durations.parse(deadline, zero=True, number="s") / 1e6
+    except durations.DurationError as e:
+        raise ValueError(f"`deadline` must be a duration such as \"2s\", not {deadline!r}: {e.hint}") from None
 
 
 class _Open:
@@ -1554,7 +1546,7 @@ class Assembler:
 
     * **complete**: every expected instrument has reported *t*;
     * **watermark**: an instrument reports a later timestamp;
-    * **deadline**: ``deadline`` (seconds, a timedelta or ``"2s"``) has
+    * **deadline**: ``deadline`` (``"2s"`` or a ``timedelta``) has
       passed on ``clock`` since *t*'s first tick. ``poll(now)`` closes a
       timestamp whose deadline passed, and every ``push`` checks first.
     * ``flush()`` closes the open timestamp (the end of a feed).
