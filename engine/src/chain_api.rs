@@ -466,8 +466,9 @@ fn written_nan(v: f64) -> bool {
     !v.is_nan() || v.to_bits() == f64::NAN.to_bits()
 }
 
-/// The most open-interest values a stream may hold waiting (as a snapshot may), and contract bars in a row.
+/// The most open-interest values a stream may hold waiting (as a snapshot may).
 const MAX_OPEN_INTEREST: usize = 1 << 20;
+/// The contract bars a row may be reserved whatever the program's table; a longer table may reserve its length.
 const MAX_CHAIN_BARS: usize = 64;
 
 /// The tag before a stream's chain state in a snapshot, after the splits memo (Python's `TAG_CHAIN`).
@@ -480,12 +481,14 @@ impl Stream {
         Ok((spec, live))
     }
 
-    /// Room for `bars` contract bars per row (4 until then, at most 64) and `open_interest` values waiting to
-    /// become known (64 until then, at most 2^20). Call it at start-up; it allocates.
+    /// Room for `bars` contract bars per row (4 until then; at most 64, or the number of contracts in the
+    /// program's table if that is more) and `open_interest` values waiting to become known (64 until then, at most
+    /// 2^20). Call it at start-up; it allocates.
     pub fn reserve_chain(&mut self, bars: usize, open_interest: usize) -> Result<(), TickError> {
-        let (_, live) = self.chain_live()?;
-        if bars > MAX_CHAIN_BARS {
-            return Err(refuse(None, f64::NAN, Refusal::TooManyBars { max: MAX_CHAIN_BARS }));
+        let (spec, live) = self.chain_live()?;
+        let most = MAX_CHAIN_BARS.max(spec.len());
+        if bars > most {
+            return Err(refuse(None, f64::NAN, Refusal::TooManyBars { max: most }));
         }
         if open_interest > MAX_OPEN_INTEREST {
             return Err(refuse(None, f64::NAN, Refusal::OpenInterestFull { capacity: MAX_OPEN_INTEREST }));

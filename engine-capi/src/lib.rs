@@ -19,8 +19,8 @@ use std::cell::RefCell;
 use std::ffi::{c_char, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use weir_signals::{ChainBars, ChainOpenInterest, ChainRefusal, ChainRoll, EventRowReason, GlobalEventReason, PanelStream,
-                   Program, RollReason, SnapshotError, Stream, TickError};
+use weir_signals::{ChainBars, ChainOpenInterest, ChainRefusal, ChainRoll, ContractBar, EventRowReason, GlobalEventReason,
+                   PanelStream, Program, RollReason, SnapshotError, Stream, TickError};
 
 /// The last failure on this thread, for `weir_last_error`. A rejected tick is
 /// kept as the `TickError` itself (numbers only), so rejecting a tick doesn't
@@ -51,6 +51,8 @@ fn set_last(last: Last) {
 pub struct CStream {
     stream: Stream,
     error: Option<TickError>,
+    /// Scratch for a chain row of more than `CHAIN_ROW` bars, sized by `weir_stream_reserve_chain`.
+    chain_row: Vec<ContractBar>,
 }
 
 /// Fixed-point overflows of one run, as `weir_batch_with_overflow` reports them.
@@ -547,7 +549,7 @@ pub unsafe extern "C" fn weir_stream_new(p: *const Program) -> *mut CStream {
         return std::ptr::null_mut();
     }
     match catch_unwind(|| unsafe { &*p }.stream()) {
-        Ok(stream) => Box::into_raw(Box::new(CStream { stream, error: None })),
+        Ok(stream) => Box::into_raw(Box::new(CStream { stream, error: None, chain_row: Vec::new() })),
         Err(_) => std::ptr::null_mut(),
     }
 }
@@ -1234,7 +1236,7 @@ pub unsafe extern "C" fn weir_stream_restore(p: *const Program, bytes: *const u8
             if !err.is_null() {
                 unsafe { err.write(WeirSnapshotError::default()) };
             }
-            Box::into_raw(Box::new(CStream { stream, error: None }))
+            Box::into_raw(Box::new(CStream { stream, error: None, chain_row: Vec::new() }))
         }
         Ok(Err(e)) => unsafe { restore_failed(Some(e), err) },
         Err(_) => {
@@ -2313,6 +2315,9 @@ pub unsafe extern "C" fn weir_chain_backtest(
     }
 }
 
+/// The contract bars a chain row holds on the stack; more use the stream's scratch.
+const CHAIN_ROW: usize = 64;
+
 /// Live: one row of a futures program (design 0038, `Stream::update_chain`): `n` contract bars, `contracts[i]` a
 /// contract's index and `bars[5 * i .. 5 * i + 5]` its open, high, low, close and volume. Writes every output to
 /// `out` (`n_out` values) and `*ran` 1 if the row reached the program, 0 if not (no held or next contract bar).
@@ -2329,17 +2334,19 @@ pub unsafe extern "C" fn weir_stream_update_chain(s: *mut CStream, t: f64, contr
             return null_pointer();
         }
         let cs = unsafe { &mut *s };
-        let mut row = [(0usize, [0.0f64; 5]); 64];
-        if n > row.len() {
-            let e = TickError::Chain { row: None, t, reason: ChainRefusal::TooManyBars { max: row.len() } };
+        let mut short = [(0usize, [0.0f64; 5]); CHAIN_ROW];
+        let room = CHAIN_ROW.max(cs.chain_row.len());
+        if n > room {
+            let e = TickError::Chain { row: None, t, reason: ChainRefusal::TooManyBars { max: room } };
             return status(cs, Err(e));
         }
+        let row = if n > CHAIN_ROW { &mut cs.chain_row[..n] } else { &mut short[..n] };
         let (ks, vs) = (unsafe { slice(contracts, n) }, unsafe { slice(bars, 5 * n) });
         for i in 0..n {
             row[i].0 = ks[i];
             row[i].1.copy_from_slice(&vs[5 * i..5 * i + 5]);
         }
-        let r = cs.stream.update_chain(t, &row[..n], unsafe { slice_mut(out, n_out) });
+        let r = cs.stream.update_chain(t, row, unsafe { slice_mut(out, n_out) });
         let r = r.map(|x| unsafe { ran.write(i32::from(x)) });
         status(cs, r)
     }));
@@ -2382,8 +2389,8 @@ pub unsafe extern "C" fn weir_stream_retract_open_interest(s: *mut CStream, n: u
     r.unwrap_or_else(|_| panicked())
 }
 
-/// Room for `bars` contract bars per row (at most 64) and `open_interest` waiting values (at most 2^20)
-/// (`Stream::reserve_chain`); WEIR_REJECTED above either. Allocates.
+/// Room for `bars` contract bars per row (at most 64, or the number of contracts in the program's table if
+/// that is more) and `open_interest` waiting values (at most 2^20) (`Stream::reserve_chain`); WEIR_REJECTED above either. Allocates.
 ///
 /// # Safety
 /// `s` must be null or a live stream handle from this library.
@@ -2395,6 +2402,9 @@ pub unsafe extern "C" fn weir_stream_reserve_chain(s: *mut CStream, bars: usize,
         }
         let cs = unsafe { &mut *s };
         let r = cs.stream.reserve_chain(bars, open_interest);
+        if r.is_ok() {
+            cs.chain_row = vec![(0, [0.0; 5]); if bars > CHAIN_ROW { bars } else { 0 }];
+        }
         status(cs, r)
     }));
     r.unwrap_or_else(|_| panicked())

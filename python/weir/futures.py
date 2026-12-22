@@ -1416,7 +1416,7 @@ class LiveChain:
         self.stage = ChainStage(f, names, last, first)  # on the Rust engine, only for its calendar's sessions
         self._rust = engine is not None
         self._n_rolls = 0
-        self._max_bars = max(4, min(64, len(names)))
+        self._max_bars = max(4, len(names))  # a row holds at most one bar per contract
         if self._rust:
             inner._stream.reserve_chain(self._max_bars, 1024)
         self._last_row = None        # the last row accepted, whether or not it reached the program
