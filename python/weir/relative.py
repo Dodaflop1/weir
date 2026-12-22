@@ -32,6 +32,8 @@ import warnings
 
 import numpy as np
 
+from .sums import dot
+
 Z = 1.96          # the two-sided 95% quantile stats() uses for every interval
 FLAT = 1e-9       # a spread below this fraction of the returns' size is rounding, not a spread
 MEASURES = ("beta", "beta_lo", "beta_hi", "alpha_pct", "alpha_pct_lo", "alpha_pct_hi", "correlation",
@@ -376,22 +378,23 @@ def measures(rp, rb, f, periods) -> dict:
     if n < 3:
         return dict.fromkeys(MEASURES, math.nan)
     nan = math.nan
-    floor = (FLAT * math.sqrt((rp @ rp + rb @ rb) / (2 * n))) ** 2 * n   # a sum of squares below this is rounding
+    # a sum of squares below this is rounding
+    floor = (FLAT * math.sqrt((dot(rp, rp) + dot(rb, rb)) / (2 * n))) ** 2 * n
     x, y = rb - f, rp - f
     mx, my = x.sum() / n, y.sum() / n
     dx, dy = x - mx, y - my
-    sxx, syy = (v if v > floor else 0.0 for v in (dx @ dx, dy @ dy))
-    sxy = dx @ dy if sxx and syy else 0.0        # signed: a covariance can be negative
+    sxx, syy = (v if v > floor else 0.0 for v in (dot(dx, dx), dot(dy, dy)))
+    sxy = dot(dx, dy) if sxx and syy else 0.0        # signed: a covariance can be negative
     beta = sxy / sxx if sxx else nan
     alpha = my - beta * mx
     se_b = se_a = nan
     if sxx:
         resid = y - alpha - beta * x
-        s = math.sqrt(resid @ resid / (n - 2))
+        s = math.sqrt(dot(resid, resid) / (n - 2))
         se_b, se_a = s / math.sqrt(sxx), s * math.sqrt(1.0 / n + mx * mx / sxx)
     a = rp - rb
     ma = a.sum() / n
-    ssa = (a - ma) @ (a - ma)
+    ssa = dot(a - ma, a - ma)
     sa = math.sqrt(ssa / (n - 1)) if ssa > floor else 0.0
     ir = ma / sa if sa else nan
     se_ir = math.sqrt((1 + 0.5 * ir * ir) / n)
