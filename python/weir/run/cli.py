@@ -11,7 +11,7 @@ import sys
 from ..diagnostics import WeirError
 
 BAD_ARGUMENT = 4
-PROVISIONAL = "Provisional: this command may change in a 1.x feature release."
+PROVISIONAL = "Provisional: this command may change in a 1.x feature release. So may the files a run writes."
 EXIT_CODES = ("Exit codes: 0 done; 2 the backtest of the bars differs from the run (a Weir bug, or edited files); "
               "3 the bars can't be used; 4 a bad argument, or a strategy file that can't be loaded; 5 refused (another "
               "program, or a directory that already "

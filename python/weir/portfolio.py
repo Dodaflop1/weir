@@ -119,8 +119,9 @@ def _number(name, value, *, low, low_ok=True, high=None) -> float:
 
 
 class Portfolio(Signal):
-    """A compiled portfolio. ``.backtest(panel)`` returns a ``PortfolioResult``. Its upper-case constants are
-    private."""
+    """A compiled portfolio. ``.backtest(panel)`` returns a ``PortfolioResult``.
+
+    ``fn``, ``event_inputs``, ``output_type`` and the upper-case constants are private."""
 
     _decorator = "@portfolio"  # how W0220 names the opt-in
     _fills_bars = True  # design 0028: W0930-W0933 on the open and close it fills on (and high, low if read)

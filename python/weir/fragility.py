@@ -360,7 +360,9 @@ class FragilityReport:
     (the change from the row's baseline Sharpe and the share of it kept), ``verdict`` and, with ``control=``,
     ``control_pct`` and ``control_median``. ``breaks``: the stresses whose Sharpe crosses zero. ``worst``: the row
     with the lowest Sharpe. ``best_share``: the best trade's and best three's share of net P&L.
-    ``result(name)``, ``program(name)``, ``curve(name)``, ``sweep``."""
+    ``result(name)``, ``program(name)``, ``curve(name)``, ``sweep``.
+
+    ``header()`` is private."""
 
     def __init__(self):
         raise TypeError("FragilityReport is made by weir.research.fragility(...)")

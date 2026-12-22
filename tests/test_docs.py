@@ -722,6 +722,8 @@ class Reference(unittest.TestCase):
             self.assertIn(f'<span id="{anchor}"></span>', page)
         self.assertIn("NQ = Spec('NQ'", page)
         self.assertIn("| `IR` | everything but `to_text` |", page)
+        self.assertIn("| `res.futures` | `names`, `oi_column`, ", page)
+        self.assertLessEqual(set(wr.SHOWN_AS), set(wr.PRIVATE_ATTRIBUTES))
         self.assertEqual(page.count(wr.PROVISIONAL), 2)   # futures and run
 
     def test_a_stale_submodule_list_fails(self):
@@ -733,6 +735,7 @@ class Reference(unittest.TestCase):
                 (changed("research", ["stats", "gone"]), None, "weir.research.gone doesn't exist"),
                 ([s for s in wr.SUBMODULES if s[0] != "margin"], None, "weir.margin is not in SUBMODULES"),
                 (wr.SUBMODULES, dict(wr.PRIVATE_ATTRIBUTES, Expr=("gone",)), "Expr.gone doesn't exist"),
+                (wr.SUBMODULES, {**wr.PRIVATE_ATTRIBUTES, "run.Runner": ("gone",)}, "run.Runner.gone doesn't exist"),
                 (wr.SUBMODULES, dict(wr.PRIVATE_ATTRIBUTES, Portfolio=("TIME_INPUT",)), "DELIST_INPUT, SPLIT_INPUT")):
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                 wr.check_submodules(self.weir, submodules, attributes)

@@ -111,7 +111,9 @@ class LateEvent:
     """An event pushed after a row whose end it had already reached (W0917). It is applied at the next row of
     its lane, after that row's on-time events with an earlier time, and ``e``, the time it is used at everywhere
     (its order, ``age``, ``count`` windows, ``known_at``, ``at_open``), is that row's end: NaN until then.
-    ``known_at`` is the time pushed, ``instrument`` None for a single instrument or a global input."""
+    ``known_at`` is the time pushed, ``instrument`` None for a single instrument or a global input.
+
+    ``seq`` is private."""
     name: str
     instrument: object
     seq: int
@@ -1578,7 +1580,9 @@ class Assembler:
     instrument is absent at that timestamp, for its own state too), added to
     ``late`` and to the next closed step's ``late``, passed to ``on_late``,
     and warned about as W0903. ``clock`` (default ``time.monotonic``) returns
-    seconds; pass a fake one in tests."""
+    seconds; pass a fake one in tests.
+
+    The attributes ``live``, ``clock`` and ``on_late`` are private."""
 
     def __init__(self, live: LivePanel, expect="universe", deadline=None, *, clock=None, on_late=None):
         self.live = live

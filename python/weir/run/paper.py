@@ -23,7 +23,9 @@ def decimal_text(x: float) -> str:
 
 class PaperBroker:
     """Fills a run's orders exactly as the backtest does: it writes down the model's own fills as executions, in
-    design 0031's record. ``commission`` is given where the model has it per fill (portfolios), else left empty."""
+    design 0031's record. ``commission`` is given where the model has it per fill (portfolios), else left empty.
+
+    ``book``, ``name`` and ``executions()`` are private."""
 
     name = book = "paper"
 

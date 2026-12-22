@@ -352,7 +352,9 @@ class EvaluationReport:
     trading day of the evaluation: its trading date, the balance at the start and end (equity, open trades
     included), the day's P&L, the lowest equity marked on its bars, the entries filled, the daily floor and the
     drawdown threshold at its end, the state at its end, and the flags: entries refused, entries cut, flat-by
-    flattens, ambiguous bars and bars where the bar's path missed a rule the other order reaches (W0961)."""
+    flattens, ambiguous bars and bars where the bar's path missed a rule the other order reaches (W0961).
+
+    ``strategy`` is private."""
 
     def __init__(self, bars, strategy, rules_params):
         self._bars = bars

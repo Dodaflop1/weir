@@ -80,7 +80,9 @@ class Events:
     * ``real_midnights``: ``True`` says a ``known_at`` whose times are all at
       midnight holds real times, published at midnight. Without it such a
       column is refused: it is usually dates read as 00:00 (LUC-134).
-    * ``t``: the name of the signal's ``Time`` input, when it has several."""
+    * ``t``: the name of the signal's ``Time`` input, when it has several.
+
+    ``real_midnights`` is private."""
 
     _is_event_decl = True
 

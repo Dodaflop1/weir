@@ -1711,7 +1711,9 @@ class SweepResult:
     ruin. ``result(i)``: setting *i* rerun alone,
     a full result. ``program(i)``: its compiled program. ``curve(i)``: the
     per-bar equity of a kept setting. ``best()``, ``report()``, and the
-    statistics of ``weir.research`` as methods."""
+    statistics of ``weir.research`` as methods.
+
+    ``kind``, ``freq``, ``periods``, ``horizon`` and ``overlap`` are private."""
 
     def __init__(self):
         raise TypeError("SweepResult is made by weir.sweep(...)")

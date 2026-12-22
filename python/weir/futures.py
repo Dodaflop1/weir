@@ -208,7 +208,9 @@ class Roll:
     - ``Roll.open_interest(confirm=1, published="08:30")``: the same with open interest, read only once
       published. A per-row ``open_interest`` column has no publication time: a value is read as known at
       ``published`` on the trading date after its own (W0965); an event table with ``known_at`` is read as
-      given."""
+      given.
+
+    ``KINDS``, ``at_us``, ``published_us`` and ``key()`` are private."""
 
     KINDS = ("before_expiry", "volume", "open_interest")
 
@@ -264,7 +266,9 @@ class Futures:
     """What a program trades (design 0038): ``@signal(futures=Futures(NQ, roll=..., bar="1h"))`` or
     ``@strategy(futures=...)``. ``spec`` sets the point value of every size and the tick of the raw prices (D6);
     ``roll`` is the rule (``Roll.before_expiry()`` by default); ``bar`` the bar length, which the rules need;
-    ``calendar`` overrides the spec's (``"CMES"``)."""
+    ``calendar`` overrides the spec's (``"CMES"``).
+
+    ``bar_us`` and ``resolved_calendar()`` are private."""
 
     def __init__(self, spec: Spec, roll: Roll | None = None, *, bar=None, calendar=None):
         if not isinstance(spec, Spec):
@@ -339,7 +343,10 @@ class Chain:
 
     Checked at load, each error naming the contract and the row: a duplicate ``(t, contract)``, a contract
     absent from the table, a bar starting at or after its contract's last trade. A contract that should be held
-    and has no bars at all, and a price off the spec's tick grid, are refused when the chain is run."""
+    and has no bars at all, and a price off the spec's tick grid, are refused when the chain is run.
+
+    ``k``, ``t``, ``times``, ``starts``, ``values``, ``source_row``, ``with_bars``, ``last_trade``,
+    ``first_notice``, ``oi_column`` and ``oi_events`` are private."""
 
     def __init__(self, bars, table, *, open_interest=None):
         import pandas as pd
@@ -912,7 +919,10 @@ class ChainStage:
 class StageRun:
     """A chain stepped through the stage: ``frame`` (the program's inputs and the stage's other outputs, indexed
     by bar start), ``actions`` (the rolls as 0020 ``roll`` actions, in the ``actions`` event input's form),
-    ``rolls`` (the schedule: one row per roll) and the warnings' counts."""
+    ``rolls`` (the schedule: one row per roll) and the warnings' counts.
+
+    ``names``, ``oi_column``, ``first_forced``, ``first_deferred``, ``first_carried`` and ``first_expired`` are
+    private."""
 
     def __init__(self, frame, actions, rolls, stage, oi_column):
         self.frame, self.actions, self.rolls = frame, actions, rolls
@@ -1401,7 +1411,9 @@ class LiveChain:
     output. ``chain`` is the contract bars received, as a ``Chain``, so ``weir.futures.run`` recomputes the
     log's columns. ``state_bytes()`` and ``save_state(file)`` take a snapshot (design 0038, phase 3), and
     ``weir.load_state(program, state, contracts=...)`` restores it on either engine; the log and the chain start
-    empty after a restore."""
+    empty after a restore.
+
+    ``stage`` and ``program`` are private."""
 
     def __init__(self, program, inner, contracts=None, engine=None):
         import pandas as pd

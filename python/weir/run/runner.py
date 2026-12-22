@@ -64,7 +64,10 @@ class Runner:
 
     ``until_end()`` runs all of the data; ``step()`` one closed step at a time, then ``close()``. A bar said to have
     arrived early by at most ``clock_tolerance`` is held until its end; earlier than that the run stops
-    (``DataError``). ``ledger``, ``equity`` and ``events`` read the record so far."""
+    (``DataError``). ``ledger``, ``equity`` and ``events`` read the record so far.
+
+    The attributes ``assembler``, ``bar_us``, ``broker``, ``fingerprint``, ``inputs``, ``live``, ``name``,
+    ``now``, ``single``, ``source`` and ``tolerance`` are private."""
 
     def __init__(self, strategy, *, bars, run_dir, broker=None, bar=None, universe=None, deadline=None,
                  clock_tolerance="2s", engine: str | None = None, instrument: str | None = None,

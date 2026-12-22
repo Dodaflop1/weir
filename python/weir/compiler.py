@@ -1043,7 +1043,9 @@ RESTATED = ("allow",)
 
 
 class Signal:
-    """A compiled signal. Use ``.backtest(...)`` on history and ``.live()`` per tick."""
+    """A compiled signal. Use ``.backtest(...)`` on history and ``.live()`` per tick.
+
+    ``fn``, ``event_inputs`` and ``output_type`` are private."""
 
     def __init__(self, fn, name=None, *, annotation_locals=None, restated=None, futures=None):
         if self._made_at is None:  # LUC-150: where the program was made, for an argument the source doesn't show

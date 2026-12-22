@@ -104,7 +104,9 @@ OHLC = ("open", "high", "low", "close")
 # --- what a strategy returns --------------------------------------------------
 @dataclass(frozen=True)
 class FromEntry:
-    """A bracket level relative to the fill price: ``fill * (1 + side * r)``."""
+    """A bracket level relative to the fill price: ``fill * (1 + side * r)``.
+
+    ``r`` is private."""
     r: object
 
 
@@ -347,6 +349,8 @@ class Orders:
 # --- sizing and costs -------------------------------------------------------------
 @dataclass(frozen=True)
 class Size:
+    """A position size, from ``units``, ``contracts``, ``notional``, ``percent_of_equity`` or ``risk``. ``mode``
+    and ``named`` are private."""
     mode: float       # see engine_py.Broker
     value: float
     point_value: float = 1.0
@@ -653,7 +657,9 @@ class Capacity:
 
     ``open_from="fill_bar"`` caps fills at the open by the fill bar's own
     volume instead: a lookahead inside the bar, for measuring how much it
-    flatters a strategy. Every backtest warns, and ``live()`` refuses it."""
+    flatters a strategy. Every backtest warns, and ``live()`` refuses it.
+
+    ``params()`` is private."""
     max_participation: float | None = 0.1
     impact: float = 0.0
     open_from: str = "decision"
@@ -701,7 +707,9 @@ class Margin:
 
     Requirements: ``0 < initial``, ``0 <= maintenance <= initial``,
     ``maintenance < 1``, for each side. Per-bar rates come from
-    ``Orders(initial_margin=, maintenance_margin=)``."""
+    ``Orders(initial_margin=, maintenance_margin=)``.
+
+    ``params()`` is private."""
     initial: float
     maintenance: float
     liquidation_fee_pct: float
@@ -741,7 +749,9 @@ class Margin:
 class PerContractMargin(Margin):
     """``Margin.per_contract(...)``: ``initial`` and ``maintenance`` are dollars per contract (design 0038, D7).
     Its constants are placeholders the broker never reads on a futures chain: the rates come from the series
-    ``dollars / (_margin_close · point_value)``, which every bar with prices has."""
+    ``dollars / (_margin_close · point_value)``, which every bar with prices has.
+
+    ``dollars()`` and ``params()`` are private."""
 
     def dollars(self) -> tuple:
         bad = [n for n, v in (("initial", self.initial), ("maintenance", self.maintenance))
@@ -1008,7 +1018,9 @@ def _cost_series(costs, price, loc, t, scale=1.0, costs_loc=None) -> dict | None
 
 class Strategy(Signal):
     """A compiled strategy. ``.backtest(...)`` returns a ``Result``; ``.live()``
-    gives per-bar intents and expected fills. Its upper-case constants are private."""
+    gives per-bar intents and expected fills.
+
+    ``fn``, ``event_inputs``, ``output_type``, ``costs_used`` and the upper-case constants are private."""
 
     # design 0020, W0217: a position, and an entry waiting for the next bar (market or resting), sized and priced
     # in the shares before a split or roll that takes effect on that bar
@@ -4029,6 +4041,7 @@ def _step(strategy, v: dict) -> "Step":
 
 
 class LiveStrategy(LiveSignal):
+    """A strategy running live. ``capped``, ``clamped`` and ``liquidations`` are private."""
     capped = 0     # design 0022: entries cut by initial margin on the bars fed so far (W0914)
     clamped = 0    # bars with a margin series value out of range (W0916)
     liquidations = 0

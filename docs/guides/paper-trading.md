@@ -4,7 +4,7 @@
 
 So far the bars come from a file. Live feeds, continuing a run after a restart, limits and real brokers are later phases of [design 0034](../design/0034-paper-trading-and-connectors.md). Nothing here needs an account or a key, and nothing connects to a network.
 
-**Paper trading is provisional.** `weir.run`, `weir run` and `weir replay` may still change in a 1.x feature release, with a changelog entry.
+**Paper trading is provisional.** `weir.run`, `weir run` and `weir replay` may still change in a 1.x feature release, with a changelog entry. So may the files a run writes.
 
 ## A first run
 

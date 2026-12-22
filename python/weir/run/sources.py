@@ -61,7 +61,10 @@ class CsvBars:
     ``tz`` is the time zone of times that name none, and the one whose days daily bars are. A daily bar ends when the
     next local day starts, 23 or 25 hours later when the clocks change (or at the same time of day, for bars that don't
     start at midnight). A frame's own zone is used when every bar starts a day in it. Daily bars with an ``arrived``
-    column whose zone can't be told for certain are refused without ``tz``: when such a bar ended would be a guess."""
+    column whose zone can't be told for certain are refused without ``tz``: when such a bar ended would be a guess.
+
+    The attributes ``arrived``, ``instrument``, ``name``, ``path``, ``t``, ``time``, ``time_given``, ``unsure``
+    and ``zone``, and ``columns()``, ``given()``, ``poll()`` and ``subscribe()``, are private."""
 
     name = "csv"
 

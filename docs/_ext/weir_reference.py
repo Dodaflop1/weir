@@ -33,6 +33,7 @@ Everything that writes text is a plain function, tested without Sphinx in
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
 import importlib
 import inspect
@@ -138,7 +139,7 @@ SUBMODULES: list[tuple[str, str, list[str] | None]] = [
      ["Futures", "Spec", "Roll", "Chain", "Margin", "NQ", "MNQ", "ES", "MES", "cme_equity_index_expiry",
       "check_continuous"]),
     ("run", PROVISIONAL + "Paper trading. The names below, `weir run` and `weir replay` may change in a 1.x feature "
-     "release, with a changelog entry.", None),
+     "release, with a changelog entry. So may the files a run writes.", None),
 ]
 
 # How a private module's docstring says so.
@@ -147,14 +148,53 @@ PRIVATE_MARK = "**Private** (design 0042, D2)"
 # The attributes without a leading underscore that are private all the same (design 0042, Appendix A), by class.
 # ALL_BUT: every one except these.
 ALL_BUT = "all but"
+# A class `weir` doesn't export is given with its module, and `SHOWN_AS` says how the page names it.
+_COMPILED = ("fn", "event_inputs", "output_type")
 PRIVATE_ATTRIBUTES: dict[str, tuple] = {
     "IR": (ALL_BUT, "to_text"),
     "Expr": ("op", "args", "params", "ty", "coef", "level", "dev", "gate", "in_step", "clocks", "loc", "out_types",
              "restated", "scan"),
-    "Strategy": ("DELIST_INPUT", "ENTRY_INPUT", "MARGIN_CLOSE", "ROLL_INPUTS", "SPLIT_INPUT", "TIME_INPUT"),
-    "Portfolio": ("DELIST_INPUT", "SPLIT_INPUT", "TIME_INPUT"),
+    "Signal": _COMPILED,
+    "Strategy": (*_COMPILED, "costs_used", "DELIST_INPUT", "ENTRY_INPUT", "MARGIN_CLOSE", "ROLL_INPUTS",
+                 "SPLIT_INPUT", "TIME_INPUT"),
+    "Portfolio": (*_COMPILED, "DELIST_INPUT", "SPLIT_INPUT", "TIME_INPUT"),
     "Calendar": (ALL_BUT, "session", "exchange"),   # its constructors, with Calendar(...) itself
     "TimeTable": (ALL_BUT,),                        # by_time(...) makes one
+    "Capacity": ("params",),
+    "Margin": ("params",),
+    "orders.PerContractMargin": ("dollars", "params"),
+    "orders.Size": ("mode", "named"),
+    "orders.FromEntry": ("r",),
+    "Events": ("real_midnights",),
+    "live.Assembler": ("live", "clock", "on_late"),
+    "live.LateEvent": ("seq",),
+    "orders.LiveStrategy": ("capped", "clamped", "liquidations"),
+    "SweepResult": ("kind", "freq", "periods", "horizon", "overlap"),
+    "fragility.FragilityReport": ("header",),
+    "account_rules.EvaluationReport": ("strategy",),
+    "futures.Roll": ("KINDS", "at_us", "published_us", "key"),
+    "futures.Futures": ("bar_us", "resolved_calendar"),
+    "futures.Chain": ("k", "t", "times", "starts", "values", "source_row", "with_bars", "last_trade", "first_notice",
+                      "oi_column", "oi_events"),
+    "futures.StageRun": ("names", "oi_column", "first_forced", "first_deferred", "first_carried", "first_expired"),
+    "futures.LiveChain": ("stage", "program"),
+    "run.Runner": ("assembler", "bar_us", "broker", "fingerprint", "inputs", "live", "name", "now", "single", "source",
+                   "tolerance"),
+    "run.CsvBars": ("arrived", "columns", "given", "instrument", "name", "path", "poll", "subscribe", "t", "time",
+                    "time_given", "unsure", "zone"),
+    "run.PaperBroker": ("book", "executions", "name"),
+}
+SHOWN_AS = {
+    "orders.PerContractMargin": "what `Margin.per_contract(...)` returns",
+    "orders.Size": "a position size, such as `units(1)`",
+    "orders.FromEntry": "what `from_entry(...)` returns",
+    "live.Assembler": "what `live.assembler(...)` returns",
+    "live.LateEvent": "an entry of `live.late_events`",
+    "orders.LiveStrategy": "a live strategy",
+    "fragility.FragilityReport": "what `weir.research.fragility(...)` returns",
+    "account_rules.EvaluationReport": "`res.evaluation`",
+    "futures.StageRun": "`res.futures`",
+    "futures.LiveChain": "a live futures program",
 }
 
 
@@ -345,6 +385,25 @@ def package_modules(weir) -> list[str]:
     return sorted(set(found) - {"__init__", "__main__"})
 
 
+def class_of(weir, path: str):
+    """``"Signal"`` in ``weir``, ``"live.Assembler"`` in ``weir.live``."""
+    mod, _, name = path.rpartition(".")
+    return getattr(importlib.import_module(f"weir.{mod}") if mod else weir, name)
+
+
+def has_attribute(cls, name: str) -> bool:
+    """On the class, or set on its objects (``x.name = ...`` or a field) in a module of the class or its bases."""
+    if hasattr(cls, name):
+        return True
+    for base in cls.__mro__[:-1]:
+        if name in vars(base).get("__annotations__", {}):
+            return True
+        for node in ast.walk(ast.parse(inspect.getsource(sys.modules[base.__module__]))):
+            if isinstance(node, ast.Attribute) and node.attr == name and isinstance(node.ctx, ast.Store):
+                return True
+    return False
+
+
 def check_submodules(weir, submodules=SUBMODULES, attributes=None) -> None:
     """The lists above against the code: every name exists, agrees with its module's ``__all__``, and every other
     module says it is private."""
@@ -367,12 +426,13 @@ def check_submodules(weir, submodules=SUBMODULES, attributes=None) -> None:
             problems.append(f"weir.{mod} is not in SUBMODULES and its docstring doesn't say {PRIVATE_MARK!r}")
     for cls, names in attributes.items():
         problems += [f"{cls}.{n} doesn't exist" for n in names
-                     if n != ALL_BUT and not hasattr(getattr(weir, cls), n)]
+                     if n != ALL_BUT and not has_attribute(class_of(weir, cls), n)]
     for cls in ("Strategy", "Portfolio"):
         constants = {n for n in dir(getattr(weir, cls)) if n.isupper() and not n.startswith("_")}
-        if constants != set(attributes[cls]):
+        listed = {n for n in attributes[cls] if n.isupper()}
+        if constants != listed:
             problems.append(f"{cls}'s upper-case constants and PRIVATE_ATTRIBUTES differ: "
-                            + ", ".join(sorted(constants ^ set(attributes[cls]))))
+                            + ", ".join(sorted(constants ^ listed)))
     if problems:
         raise ValueError("the submodule reference: " + "; ".join(problems))
 
@@ -401,7 +461,9 @@ def private_section() -> list[str]:
            "The object's attributes are public.",
            "- **Text:** the wording of warnings and errors, `repr`, what `explain()` prints, and pickles.",
            "- **These attributes:**", "", "| Class | Private |", "|---|---|"]
-    out += [f"| `{cls}` | {attributes(names)} |" for cls, names in PRIVATE_ATTRIBUTES.items()]
+    for cls, names in PRIVATE_ATTRIBUTES.items():
+        shown = SHOWN_AS.get(cls) or (f"`weir.{cls}`" if "." in cls else f"`{cls}`")
+        out.append(f"| {shown} | {attributes(names)} |")
     out += ["", "A `Calendar` is made with `Calendar(...)`, `Calendar.session(...)` or `Calendar.exchange(...)`, and a "
             "`TimeTable` with `by_time(...)`.", ""]
     return out
