@@ -2390,7 +2390,8 @@ pub unsafe extern "C" fn weir_stream_retract_open_interest(s: *mut CStream, n: u
 }
 
 /// Room for `bars` contract bars per row (at most 64, or the number of contracts in the program's table if
-/// that is more) and `open_interest` waiting values (at most 2^20) (`Stream::reserve_chain`); WEIR_REJECTED above either. Allocates.
+/// that is more) and `open_interest` waiting values (at most 2^20) (`Stream::reserve_chain`); WEIR_REJECTED above
+/// either. Allocates.
 ///
 /// # Safety
 /// `s` must be null or a live stream handle from this library.
