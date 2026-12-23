@@ -84,7 +84,8 @@ class Runner:
     file and its name there.
 
     A bar the strategy refuses stops the run, and it can't be continued until ``skip_refused=True`` says to leave that
-    bar out.
+    bar out. ``left_out`` says, in words, what of the bars wasn't used: those that end after the time on the computer's
+    clock, and a file's last line without a line ending.
 
     ``until_end()`` runs all of the data; ``step()`` one closed step at a time, then ``close()``. On ``FollowBars`` the
     run keeps the time of day: ``forever()`` runs until ``stop()``, and ``until_end()`` takes what the feed has now.
@@ -117,6 +118,7 @@ class Runner:
         self.broker = PaperBroker() if broker is None else broker
         if old is not None:
             self._agree("the bars' time zone", old["bars"].get("tz"), self.source.tz)
+            self._agree("the bars' time column (`time=`)", old["bars"].get("time"), self.source.time_given)
         if not isinstance(self.broker, PaperBroker):
             raise TypeError(f"the only broker so far is the paper one, not {type(self.broker).__name__}")
         self.bar_us = programs.bar_us(strategy, bar)
@@ -143,7 +145,7 @@ class Runner:
         types = dict(strategy.inputs)
         self._categories = [n for n in self.inputs if types[n].is_category]
         self.source.subscribe(strategy.inputs, self.universe if self.source.instrument is not None else None,
-                              self.bar_us or 0, self.name)
+                              self.bar_us or 0, self.name, now=_clock_us())
         try:
             self.live = strategy.live(engine=engine, **({} if self.single else {"universe": self.universe}))
         except ValueError as e:
@@ -228,7 +230,8 @@ class Runner:
         if others and not os.path.exists(os.path.join(d, MANIFEST)):
             raise Refused(f"{d} has files that aren't a run's ({sorted(others)[0]}): give the run a directory of its "
                           "own")
-        self._lock = Lock(d)
+        with writing(d):
+            self._lock = Lock(d)
         try:
             if self._holds_a_run() != (self._old is not None):
                 raise Locked(f"another process has just started a run in {d}")
@@ -259,15 +262,33 @@ class Runner:
             self._book = Book(self.strategy, self.fingerprint, self.broker)
             self._check = self._new_check()
             self._event("start", detail=f"{self.strategy.name} on the {self.engine} engine, broker {self.broker.name}")
+            self._say_left_out()
         except BaseException:
             self._abandon()
             raise
+
+    def _say_left_out(self) -> None:
+        """Record what of the source isn't used yet, so that a run never leaves out a bar in silence."""
+        if self.source.unfinished:
+            inst, t = self.source.unfinished[0]
+            n = len(self.source.unfinished)
+            self.left_out.append(f"{n} bar{'s' if n > 1 else ''} not used yet, the first of {inst!r} at {iso(t)}: "
+                                 f"{'they end' if n > 1 else 'it ends'} after the time on this computer's clock. The "
+                                 "next start takes what has ended by then")
+            self._event("unfinished", t, inst, self.left_out[-1])
+        if self.source.torn:
+            self.left_out.append("the file's last line, which has no line ending, so it may be half written. The next "
+                                 "start takes it once it has one; if the file is finished, add a line break at its "
+                                 "end")
+            self._event("unfinished", detail=self.left_out[-1])
 
     def _new_check(self) -> Check:
         return Check(self.strategy, self.run_dir, inputs=self.inputs, instrument=self.name if self.single else None,
                      engine=self.engine)
 
     def _reset(self) -> None:
+        self.left_out: list = []   # what of the source isn't used yet, in words
+        self._dropped: set = set()  # (instrument, start) of refused bars the run was told to go on without
         self._journal = None
         self._last: dict = {}      # instrument -> the start of its last bar taken
         self._ended: dict = {}     # instrument -> that bar's end
@@ -304,7 +325,7 @@ class Runner:
         if failed is not None:
             raise ParityError(f"the run in {d} was stopped by a difference from its backtest, so it can't be "
                               f"continued: {failed}")
-        left_out = {int(e["t"]) for e in events if e["event"] == "left_out"}
+        left_out = {int(e["t"]) for e in events if e["event"] == "left_out" and not e["instrument"]}
         refused = {int(e["t"]): e["detail"] for e in events if e["event"] == "refused"}
         waiting = [t for t in refused if t not in left_out]
         if waiting and not skip_refused:
@@ -312,6 +333,7 @@ class Runner:
                           f"({refused[waiting[0]]}). Say `skip_refused=True` (`--skip-refused`) to go on "
                           "without that bar")
         committed, open_day = committed_days(d)
+        state.check_bars(d)
         days = j.recorded_days()
         gone = [x for x in committed if x not in days]
         if gone:
@@ -360,6 +382,12 @@ class Runner:
                     + (f"; cut off an unfinished end of {', '.join(torn)}" if torn else ""))
         for t in waiting:
             self._event("left_out", t, "", "the run goes on without the bar the strategy refused")
+        self._dropped = {(e["instrument"], int(e["t"])) for e in events if e["event"] == "left_out" and e["instrument"]}
+        for inst, t in dict.fromkeys((e["instrument"], int(e["t"])) for e in events if e["event"] == "rejected"):
+            if skip_refused and (inst, t) not in self._dropped and t not in self._seen.get(inst, ()):
+                self._dropped.add((inst, t))
+                self._event("left_out", t, inst, "the run goes on without this bar")
+        self._say_left_out()
         if refusal is not None:
             self._finish(f"refused: {refusal}")
             raise refusal
@@ -475,7 +503,11 @@ class Runner:
                         done = (len(outputs), len(steps))
                         break
                     raise ParityError(f"the strategy refuses the bar at {iso(t)}, which the run traded on: {e}") from e
-                out = self._booked(t, rows, booked)
+                try:
+                    out = self._booked(t, rows, booked)
+                except (KeyError, IndexError) as e:
+                    raise DataError(f"the bars journal of {self.run_dir} doesn't have all the bars of {iso(t)} "
+                                    f"({e})") from e
                 n += t not in written
                 outputs += out.outputs
                 steps += out.steps
@@ -494,7 +526,8 @@ class Runner:
         if self._equity:
             state.write_day(self.run_dir, days[-1], self._day_start)
             self._day_start = None
-            state.write_step(self.run_dir, self._equity[-1][0], self.live, self.single)
+            state.write_step(self.run_dir, self._equity[-1][0], self.live, self.single,
+                             (days[-1], *self._journal.bars.mark()))
         return n, refusal
 
     def _held_units(self) -> dict:
@@ -533,12 +566,27 @@ class Runner:
 
     def _remember(self, events) -> None:
         """What to skip when the source gives bars the run has had, and where the Assembler was."""
+        self._know(events)
+        if self.assembler is not None and self._last:
+            self.assembler._last = max(self._last.values())
+
+    def _replaced(self) -> None:
+        """A feed's file was replaced by another, which is read from its beginning: it may have bars of the first."""
+        for path in self.source.replaced:
+            self._event("replaced", detail=f"{os.path.basename(path)} was replaced by another file, which is read from "
+                        "its beginning")
+        self.source.replaced.clear()
+        self._know(self.events)
+
+    def _know(self, events) -> None:
+        self._known = {}
+
         def known(inst, t) -> _Known:
             return self._known.setdefault((inst, int(t)), _Known())
         for inst, seen in self._seen.items():
             for t in seen:
                 known(inst, t).journal = True
-        for r in self._journal.closes.rows:
+        for r in Reader(self._journal.closes.path, self._journal.closes.columns).read():
             if r[1] == "late":
                 known(r[4], r[0]).late += 1
         for e in events:
@@ -546,8 +594,6 @@ class Runner:
                 k = known(e["instrument"], e["t"])
                 k.again += 1
                 k.revised |= e["event"] == "revised"
-        if self.assembler is not None and self._last:
-            self.assembler._last = max(self._last.values())
 
     def _skipped(self, b, values) -> bool:
         """Whether this bar is one the record already has, given again after a restart. The first time it comes, it is
@@ -614,6 +660,8 @@ class Runner:
             bars = self.source.poll(patience) if wait else []
             if _clock_us() - now <= patience * 1e6 + STALL_US:  # it looks all the time while it waits, unless the
                 looked = _clock_us()                            # whole computer was asleep
+        if self.source.replaced:
+            self._replaced()
         now = max(self.now, _clock_us())
         for b in bars:  # it came since the last look, and not before its end: a run that was busy doesn't make it late
             b.arrived_us = int(max(looked, min(now, b.ends_us)))
@@ -708,7 +756,7 @@ class Runner:
         self._tick(now)
         seen = self._seen.setdefault(b.instrument, {})
         values = tuple(b.values.values())
-        if self._known and self._skipped(b, values):
+        if self._known and self._skipped(b, values) or (b.instrument, b.t_us) in self._dropped:
             return
         if b.t_us in seen:  # §3.7: what the model used stays used
             what = "repeated" if all(map(_same_bits, seen[b.t_us], values)) else "revised"
@@ -718,13 +766,12 @@ class Runner:
         if b.t_us > last:
             slack = 3_600_000_000 if self.source.unsure else 0  # a local day is an hour short in spring
             if b.t_us < self._ended.get(b.instrument, -math.inf) - slack:
-                self._event("rejected", b.t_us, b.instrument, "closer to the bar before than the bar's length")
-                raise DataError(f"the bars of {b.instrument!r} at {iso(last)} and {iso(b.t_us)} are closer than the "
-                                "run's `bar=`: the first hadn't closed when the second began")
+                raise self._reject(b, "closer to the bar before than the bar's length", (
+                    f"the bars of {b.instrument!r} at {iso(last)} and {iso(b.t_us)} are closer than the run's `bar=`: "
+                    "the first hadn't closed when the second began"))
             problem = self._odd(b.values)
             if problem:
-                self._event("rejected", b.t_us, b.instrument, problem)
-                raise DataError(f"the bar of {b.instrument!r} at {iso(b.t_us)} can't be used: {problem}")
+                raise self._reject(b, problem, f"the bar of {b.instrument!r} at {iso(b.t_us)} can't be used: {problem}")
         if self.single:
             if b.t_us < last:
                 self._late(b.instrument, b.t_us)
@@ -735,14 +782,13 @@ class Runner:
             self._closed(b.t_us, {b.instrument: b.values})
             return
         if b.t_us > last and b.instrument not in self.live._universe:  # the Assembler may call it late, or not
-            self._event("rejected", b.t_us, b.instrument, "after its delisting")
-            raise DataError(f"a bar of {b.instrument!r} at {iso(b.t_us)}, after its last one (`_delist`)")
+            raise self._reject(b, "after its delisting", (
+                f"a bar of {b.instrument!r} at {iso(b.t_us)}, after its last one (`_delist`)"))
         late = len(self.assembler.late)
         try:
             self.assembler.push(b.instrument, b.t_us, b.values)
         except (KeyError, TypeError, ValueError) as e:  # not the model's refusal, which is a DataError already
-            self._event("rejected", b.t_us, b.instrument, str(e))
-            raise DataError(f"the bar of {b.instrument!r} at {iso(b.t_us)} was refused: {e}") from e
+            raise self._reject(b, str(e), f"the bar of {b.instrument!r} at {iso(b.t_us)} was refused: {e}") from e
         if len(self.assembler.late) > late:
             self._late(b.instrument, b.t_us)
             return
@@ -761,6 +807,12 @@ class Runner:
             if math.isinf(x) or (not math.isnan(x) and x != round(x)):
                 return f"`{n}` is {x}: a Category is a whole-number code"
         return None
+
+    def _reject(self, b, why, message) -> DataError:
+        """Record that a bar was refused before it reached the journal."""
+        self._event("rejected", b.t_us, b.instrument, why)
+        return DataError(f"{message}. Put the bar right in the data, or go on without it: `skip_refused=True` "
+                         "(`--skip-refused`)")
 
     def _late(self, instrument, t) -> None:
         self._counts["late"] += 1
@@ -796,7 +848,7 @@ class Runner:
         if self._day_start is not None:  # with the day's first step, so that it never names a day without one
             state.write_day(self.run_dir, day, self._day_start)
             self._day_start = None
-        state.write_step(self.run_dir, t, self.live, self.single)
+        state.write_step(self.run_dir, t, self.live, self.single, (day, *self._journal.bars.mark()))
         self._steps.append(RunStep(_timestamp(t), reason, step))
         return step
 

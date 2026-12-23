@@ -6,6 +6,7 @@ Use ``from weir.run import ...``.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -19,6 +20,8 @@ from .sources import DEFAULTS, MISSING, Bar, CsvBars
 
 KINDS = {".csv": "csv", ".jsonl": "jsonl", ".ndjson": "jsonl"}
 STEP_S = 0.1  # how often a file is looked at
+AWAY_S = 5.0  # how long a file may be missing before the run stops
+TAIL = 4096   # the bytes looked at again each time, to see that a file is still the same
 
 
 def _pause(seconds: float) -> None:
@@ -29,21 +32,52 @@ class _Lines:
     """One file, or standard input, by whole lines: a line without its end isn't there yet."""
 
     def __init__(self, path: str):
-        self.path, self.at, self.head = path, 0, None
+        self.path = path
+        self._again()
+        self.missing = None  # when it was first not there, on the monotonic clock
 
-    def read(self) -> str:
+    def _again(self) -> None:
+        self.at, self.head, self.file = 0, None, None
+        self.sha, self.tail = hashlib.sha256(), b""  # of what was read, and its last bytes
+
+    def read(self) -> tuple:
+        """The whole lines since the last call, and whether the file was replaced: they are then its first."""
         try:
             with open(self.path, "rb") as f:
-                size = f.seek(0, os.SEEK_END)
-                if size < self.at:
-                    raise DataError(f"{self.path} is shorter than it was: a feed's files may only grow")
+                replaced = not self._same(f)
+                if replaced:
+                    self._again()
+                about = os.fstat(f.fileno())
+                self.file = about.st_dev, about.st_ino
                 f.seek(self.at)
                 data = f.read()
-        except FileNotFoundError:
-            raise DataError(f"{self.path} was taken away while the run followed it") from None
+        except FileNotFoundError:  # a file may be away for a moment while another takes its place
+            self.missing = time.monotonic() if self.missing is None else self.missing
+            if time.monotonic() - self.missing > AWAY_S:
+                raise DataError(f"{self.path} was taken away while the run followed it") from None
+            return "", False
+        self.missing = None
         data = data[:data.rfind(b"\n") + 1]
         self.at += len(data)
-        return _text(data, self.path)
+        self.sha.update(data)
+        self.tail = (self.tail + data)[-TAIL:]
+        return _text(data, self.path), replaced
+
+    def _same(self, f) -> bool:
+        """Whether the open file is the one read so far, or begins with the same bytes: some programs write the whole
+        file anew each time. The next day's file in its place is neither, however long it is."""
+        about = os.fstat(f.fileno())
+        if about.st_size < self.at:
+            return False
+        if self.file == (about.st_dev, about.st_ino):
+            f.seek(self.at - len(self.tail))
+            return f.read(len(self.tail)) == self.tail
+        sha, left = hashlib.sha256(), self.at
+        while left:
+            data = f.read(min(left, 1 << 20))
+            left -= len(data)
+            sha.update(data)
+        return sha.digest() == self.sha.digest()
 
 
 class _Input(_Lines):
@@ -88,8 +122,8 @@ class _Input(_Lines):
                 out.append(line)
         return _text(b"".join(out), self.path)
 
-    def read(self) -> str:
-        return self.wait(0)
+    def read(self) -> tuple:
+        return self.wait(0), False
 
 
 def _text(data: bytes, path) -> str:
@@ -110,11 +144,13 @@ class FollowBars:
     The feed must have its first line when the run starts. It can't say which instruments will come: if its bars name
     theirs, the run needs ``universe=``. ``time=`` and ``tz=`` are ``CsvBars``'s.
 
-    The attributes ``ended``, ``files``, ``format``, ``instrument``, ``live``, ``name``, ``path``, ``time``,
-    ``time_given`` and ``unsure``, and ``given()``, ``poll()`` and ``subscribe()``, are private."""
+    The attributes ``ended``, ``files``, ``format``, ``instrument``, ``live``, ``name``, ``path``, ``replaced``,
+    ``time``, ``time_given``, ``torn``, ``unfinished`` and ``unsure``, and ``given()``, ``poll()`` and
+    ``subscribe()``, are private."""
 
     name, live = "follow", True
-    unsure = False
+    unsure = torn = False  # a line without its end is waited for
+    unfinished = ()        # and so is a bar without its own
 
     def __init__(self, path, *, format: str | None = None, time: str | None = None, tz: str | None = None,
                  _stream=None):
@@ -130,10 +166,11 @@ class FollowBars:
             self.files["-"] = self._input
         elif not os.path.exists(self.path):
             raise DataError(f"there is no {self.path} to follow: start the program that writes it first")
+        self.replaced: list = []  # the files replaced since the runner last looked
         self._waiting: list = []  # (file, text) read and not taken yet
         self._inputs = None       # until a run subscribes
         self._read(None)
-        first = next((x for x in self._waiting), None)
+        first = next((x for x in self._waiting if self._kind(x[0]) == "csv" or x[1].strip()), None)
         if first is None:
             raise DataError(f"{self.path} has nothing in it yet: it needs its first line (a header, or a bar in JSON) "
                             "before a run can follow it")
@@ -165,6 +202,7 @@ class FollowBars:
         if os.path.isdir(self.path):
             paths = [os.path.join(self.path, n) for n in sorted(os.listdir(self.path))
                      if os.path.splitext(n)[1].lower() in KINDS]
+            self.files = {p: f for p, f in self.files.items() if p in paths}  # an old day may be tidied away
         for p in paths:
             if p not in self.files:
                 self.files[p] = _Lines(p)
@@ -173,7 +211,9 @@ class FollowBars:
         self._find()
         for p in sorted(self.files):
             f = self.files[p]
-            text = f.wait(timeout) if f is self._input else f.read()
+            text, replaced = (f.wait(timeout), False) if f is self._input else f.read()
+            if replaced:
+                self.replaced.append(p)
             if self._kind(p) == "csv" and f.head is None and text:
                 f.head, _, rest = text.partition("\n")
                 f.head = f.head.lstrip("\ufeff").rstrip("\r")
@@ -184,7 +224,7 @@ class FollowBars:
     def _columns_of(self, path, text) -> list:
         if self._kind(path) == "csv":
             return list(self._pd.read_csv(io.StringIO(self.files[path].head + "\n"), nrows=0).columns)
-        return list(self._rows(path, text.partition("\n")[0])[0])
+        return list(self._rows(path, text.lstrip().partition("\n")[0])[0])
 
     def _first_frame(self, columns):
         """A frame of no bars with the feed's columns, which ``CsvBars`` checks the names of."""
@@ -248,7 +288,8 @@ class FollowBars:
     def given(self, inputs) -> list:
         return self._probe.given(inputs)
 
-    def subscribe(self, inputs, instruments=None, bar_us: int = 0, name: str | None = None) -> None:
+    def subscribe(self, inputs, instruments=None, bar_us: int = 0, name: str | None = None,
+                  now=None) -> None:
         if self._inputs is not None:  # another run on this same object: from the beginning, as a new object would
             if self._input is not None:
                 raise ValueError("standard input can't be read a second time: each run needs a `FollowBars` of its own")

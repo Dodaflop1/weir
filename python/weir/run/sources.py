@@ -7,6 +7,7 @@ Use ``from weir.run import ...``.
 from __future__ import annotations
 
 import datetime as _dt
+import io
 import math
 import os
 from dataclasses import dataclass
@@ -63,8 +64,11 @@ class CsvBars:
     start at midnight). A frame's own zone is used when every bar starts a day in it. Daily bars with an ``arrived``
     column whose zone can't be told for certain are refused without ``tz``: when such a bar ended would be a guess.
 
+    A bar whose end is still to come on the computer's clock isn't used, and neither is a file's last line without a
+    line ending, which may be half written: ``Runner.left_out`` says so.
+
     The attributes ``arrived``, ``ended``, ``instrument``, ``live``, ``name``, ``path``, ``t``, ``time``,
-    ``time_given``, ``unsure`` and ``zone``, and ``columns()``, ``given()``, ``poll()`` and
+    ``time_given``, ``torn``, ``unfinished``, ``unsure`` and ``zone``, and ``columns()``, ``given()``, ``poll()`` and
     ``subscribe()``, are private."""
 
     name, live = "csv", False  # not live: the bars say when they arrived
@@ -76,10 +80,10 @@ class CsvBars:
         if problem:
             raise ValueError(problem)
         self.tz, self.time_given = tz, time
-        self.path = None
+        self.path, self.torn = None, False
         if isinstance(data, (str, os.PathLike)):
             self.path = os.fspath(data)
-            data = self._read(self.path, pd)
+            data, self.torn = self._read(self.path, pd)
         elif not isinstance(data, pd.DataFrame):
             raise TypeError(f"CsvBars takes a path or a pandas DataFrame, not {type(data).__name__}")
         self._cols = {str(c): data[c] for c in data.columns}
@@ -118,11 +122,23 @@ class CsvBars:
 
     @staticmethod
     def _read(path, pd):
+        """The file as a frame, and whether its last line was left out for having no line ending."""
         try:
-            head = pd.read_csv(path, nrows=0)
+            torn = False
+            what = path  # a compressed file, which pandas opens: one cut short can't be read at all
+            if not path.lower().endswith((".gz", ".bz2", ".zip", ".xz", ".zst", ".tar")):
+                with open(path, "rb") as f:
+                    data = f.read()
+                end = max(data.rfind(b"\n"), data.rfind(b"\r")) + 1
+                if 0 < end < len(data):  # it may be half a line, whose last number isn't whole
+                    torn, data = bool(data[end:].strip()), data[:end]
+                what = io.BytesIO(data)
+            head = pd.read_csv(what, nrows=0)
+            if what is not path:
+                what.seek(0)
             other = {c: MISSING for c in head.columns if c != "instrument"}
-            return pd.read_csv(path, float_precision="round_trip", keep_default_na=False, na_values=other,
-                               dtype={"instrument": str} if "instrument" in head.columns else None)
+            return pd.read_csv(what, float_precision="round_trip", keep_default_na=False, na_values=other,
+                               dtype={"instrument": str} if "instrument" in head.columns else None), torn
         except FileNotFoundError:
             raise
         except (ValueError, OSError) as e:  # pandas' parser errors are ValueErrors
@@ -282,9 +298,11 @@ class CsvBars:
                                     "whole-number codes)") from None
         return columns
 
-    def subscribe(self, inputs, instruments=None, bar_us: int = 0, name: str | None = None) -> None:
+    def subscribe(self, inputs, instruments=None, bar_us: int = 0, name: str | None = None,
+                  now: int | None = None) -> None:
         """Lay out the replay: the ``inputs`` (``[(name, type)]``) of ``instruments`` (None: all), each bar arriving
-        ``bar_us`` after its start unless the data says when. ``name`` is the instrument of bars that name none."""
+        ``bar_us`` after its start unless the data says when. ``name`` is the instrument of bars that name none.
+        The bars that end after ``now`` are left out: they are still being made, or haven't begun."""
         n = len(self.t)
         types = dict(inputs)
         columns = self.columns([(c, types[c].is_time) for c in self.given(inputs)])
@@ -295,6 +313,11 @@ class CsvBars:
             keep = np.array([i for i in range(n) if labels[i] in wanted], dtype=np.int64)
         ends = self._ends(bar_us)
         arrived = ends if self.arrived is None else self.arrived
+        self.unfinished = []  # (instrument, start) of the bars left out, in the order of their starts
+        if now is not None:
+            ahead = keep[np.maximum(ends[keep], self.t[keep]) > now]
+            self.unfinished = [(labels[i], int(self.t[i])) for i in ahead[np.argsort(self.t[ahead], kind="stable")]]
+            keep = keep[np.maximum(ends[keep], self.t[keep]) <= now]
         if self.arrived is None:
             seen = set()
             for i in keep.tolist():
