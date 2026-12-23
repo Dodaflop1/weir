@@ -5,6 +5,8 @@ data. Every operator records a node in an expression graph *and* type-checks
 it on the spot: units, booleans, window sizes and lookahead. Errors are
 collected (rather than raised one at a time) so you see every problem in a
 signal at once, each pointing at the exact source that caused it.
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release. Use ``from weir import ...``.
 """
 
 from __future__ import annotations
@@ -46,7 +48,10 @@ def report(diag: Diagnostic) -> None:
 
 
 class Expr:
-    """A symbolic time series. Build these with operators and weir functions."""
+    """A symbolic time series. Build these with operators and weir functions.
+
+    Its methods are public. The fields of its node (``op``, ``args``, ``params``, ``ty`` and the others the
+    reference lists) are private."""
 
     __slots__ = ("op", "args", "params", "ty", "loc", "scan", "out_types", "clocks", "dev", "gate", "in_step",
                  "restated", "level", "coef")

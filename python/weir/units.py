@@ -25,6 +25,8 @@ adjustment factors since the data started, or on a vendor's series those of
 later events). A value with a non-zero adjustment exponent is not a price that
 traded: it may meet only values of the same type (W0214), never the broker
 (W0215).
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release. Use ``from weir import ...``.
 """
 
 from __future__ import annotations

@@ -17,6 +17,9 @@ Conventions shared by every function:
   ratio and are left out of N and V.
 - **Deterministic:** the multiplier draws come from ``numpy.random.default_rng(seed)``
   in fixed chunks, so a given seed gives the same draws on every run.
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release.
+Use ``from weir.research import ...``.
 """
 
 from __future__ import annotations

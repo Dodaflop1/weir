@@ -23,6 +23,8 @@
  * - Every failure records a message for weir_last_error(), per thread.
  * - Handles are not thread-safe: use a stream from one thread at a time. A
  *   program may be shared between threads for reading and making streams.
+ * - The functions of the "futures chains" section are provisional: they may
+ *   change in a 1.x feature release (design 0042, D5).
  * - The last section, "private", is for Weir's own Python package: its
  *   functions may change or go in any release. Don't call them.
  * - The tick functions (weir_stream_update*, weir_stream_update_panel) don't
@@ -552,6 +554,12 @@ int weir_panel_stream_reserve_actions(WeirPanelStream *s, size_t n);
 size_t weir_panel_stream_events_taken(const WeirPanelStream *s, size_t input, int64_t lane, WeirTakenEvent *evs,
                                       size_t cap, double *values, size_t values_cap);
 double weir_panel_stream_event_end(const WeirPanelStream *s);
+
+/* ------------------------------------------------- futures chains (design 0038)
+ *
+ * PROVISIONAL: the 10 functions from here to the private section may change in a
+ * 1.x feature release, with a changelog entry. Saved futures programs and their
+ * snapshots keep working, with the same outputs (design 0042, D5). */
 
 /* Futures chains (design 0038 phase 3, IR 26). A futures program's contract table: its count (0 without a
  * chain), contract k's name (as weir_program_input_name) and its last trade and first notice (NaN for none), µs. */

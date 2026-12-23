@@ -109,6 +109,12 @@
 //! its history. [`PanelStream`] has the same pair. Bytes of another program,
 //! changed or cut short are a [`SnapshotError`], never a panic.
 //!
+//! **Futures** (IR 26, design 0038) are **provisional**: the items that run a
+//! chain of contracts ([`Program::run_chain`], [`Program::backtest_chain`],
+//! [`Stream::update_chain`] and the others marked so) may change in a 1.x
+//! feature release, with a changelog entry. Saved futures programs and
+//! their snapshots keep working, with the same outputs.
+//!
 //! Inputs are positional slices of `f64`, in the order [`Program::inputs`]
 //! lists them. Timestamps are integer microseconds since the Unix epoch, held
 //! in an `f64`. A NaN *value* is data and flows through the kernels; a call
