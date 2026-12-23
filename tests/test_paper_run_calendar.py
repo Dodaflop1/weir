@@ -232,11 +232,16 @@ class OffTheGrid(Calendars):
                     self.assertEqual(len(run.forever().equity), 7)
 
     def test_a_feed_that_stops_is_told_when_the_session_is_over(self):
+        for gone, n in (([2, *range(9, 13)], 5), ([2], 1)):  # with the day's last four, and when its last bar came
+            with self.subTest(n=n):
+                self.told_live(gone, n)
+
+    def told_live(self, gone, count):
         df = session_bars(WEEK[:2]).reset_index()
         df["t"] = us(df["t"])
-        keep = df.drop(index=[2, *range(9, 13)])  # one in the middle, and the day's last four
+        keep = df.drop(index=gone)
         ends = [int(t) + 30 * MIN + SECOND for t in keep["t"]]
-        feed = Feed(os.path.join(self.tmp, "feed.csv"), *lines(keep), ends)
+        feed = Feed(os.path.join(self.tmp, f"feed{count}.csv"), *lines(keep), ends)
         when = []
         real = Runner._tell_missing
 
@@ -249,7 +254,7 @@ class OffTheGrid(Calendars):
             quiet(run.forever)
         (now, (_, n, first, _)), = when
         close = times("2024-03-08", "16:00")[0]
-        self.assertEqual((n, first), (5, int(df["t"][2])))
+        self.assertEqual((n, first), (count, int(df["t"][2])))
         self.assertTrue(close + 30 * MIN <= now < close + 180 * MIN, now - close)
 
 

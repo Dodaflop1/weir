@@ -22,6 +22,7 @@ from dataclasses import dataclass
 
 from .. import durations
 from ..live import Assembler, _name_order
+from . import follow as _follow
 from . import program as programs
 from . import state
 from .book import STEP_COLUMNS, Book, Rebuild
@@ -37,6 +38,7 @@ from .sources import CsvBars, check_name, iso
 
 
 PATIENCE_US = 200_000  # the longest wait for a bar before the runner looks up
+STALL_US = 1_000_000   # a wait longer than it was meant to be by this much: the computer was asleep
 
 
 @dataclass
@@ -297,6 +299,7 @@ class Runner:
         self._steps: deque = deque()
         self._inbox: deque = deque()  # bars the source gave that aren't taken yet
         self._stopping = False
+        self._looked = None  # when a live feed was last looked at
         self._counts = dict.fromkeys(("late", "refused"), 0)
         self._equity: list = []
         self._ledger: list = []
@@ -650,18 +653,29 @@ class Runner:
             self._inbox += self.source.poll()
             return bool(self._inbox) or self._flush()
         now = _clock_us()
-        self._release(now)
-        self._tick(now)
-        if self._steps:
-            return True
-        bars = self.source.poll(self._patience(now) if wait else 0.0)
+        looked = now if self._looked is None else self._looked
+        bars = self.source.poll()  # before any deadline is judged: they may have been there in time
+        if not bars:
+            self._release(now)
+            self._tick(now)
+            if self._steps:
+                self._looked = now
+                return True
+            looked, patience = now, self._patience(now)
+            bars = self.source.poll(patience) if wait else []
+            if _clock_us() - now <= patience * 1e6 + STALL_US:  # it looks all the time while it waits, unless the
+                looked = _clock_us()                            # whole computer was asleep
         if not bars and self._missing is not None and (self.assembler is None or self.assembler._open is None):
             slack = max(self.bar_us, 0 if self.assembler is None else self.assembler.deadline or 0)
-            self._tell_missing(self._missing.closed(int(now - slack)))
+            self._tell_missing(self._missing.closed(int(_clock_us() - slack)))
         now = max(self.now, _clock_us())
-        for b in bars:
-            b.arrived_us = int(now)
+        for b in bars:  # it came since the last look, and not before its end: a run that was busy doesn't make it late
+            b.arrived_us = int(max(looked, min(now, b.ends_us)))
+        self._looked = now
         self._inbox += bars
+        if self._held and self.source.ended and not bars:  # nothing would give it again
+            _follow._pause(self._patience(now))
+            return True
         # what is still open or held stays so: it isn't known to be whole, and is given again when the run goes on
         return bool(bars) or (wait and not self.source.ended)
 

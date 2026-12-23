@@ -105,6 +105,7 @@ def cmd_replay(args) -> int:
 
 def _run(args) -> int:
     from . import Runner
+    from .errors import Refused
     from .journal import begun, read_manifest
     from .program import load, recorded
     run_dir, bars, manifest = args.run, args.bars, None
@@ -113,6 +114,9 @@ def _run(args) -> int:
             raise ValueError("give the run to continue once: `weir run DIR`, without `--run`")
         run_dir = args.strategy
         manifest = read_manifest(run_dir)
+        if not begun(run_dir):  # what it was started with may not all be there
+            raise Refused(f"no run has begun in {run_dir}: it was stopped before its first bar. Give the whole command "
+                          "again, `weir run FILE.py --bars BARS --run DIR` and its other options")
         program, *source = recorded(run_dir, manifest)
         if bars is None:
             bars = manifest["bars"].get("path")

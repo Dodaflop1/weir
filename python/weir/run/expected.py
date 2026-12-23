@@ -184,7 +184,8 @@ class Missing:
             end = self.grid.session_end(bar[2])
             self._skip_to(end)
             out += self.report(before=bar[2] + 1)
-        return out
+        over = [d for d in self.counts if self.grid.session_end(d) <= now]  # one whose last bar did come
+        return out + self.report(before=max(over) + 1) if over else out
 
     def report(self, before=None) -> list:
         """``[(date, count, first start, first instrument)]`` of the sessions before a date (all without one) whose
