@@ -29,8 +29,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 from test_paper_run import CommandLine  # noqa: E402
-from test_paper_run import (ENGINES, PYTHON, Runs, arriving, bars, bits, cells, cross, feature_cases,  # noqa: E402
-                            panel_cases, quiet, random_cases, spacing, unsynced, us)
+from test_paper_run import (ENGINES, PYTHON, Runs, arriving, bars, bits, cells, cross, day_files,  # noqa: E402
+                            feature_cases, panel_cases, quiet, random_cases, spacing, unsynced, us)
 from test_paper_run_restarts import QUARTER, Killed, killed_at, pair, record, two  # noqa: E402
 import weir  # noqa: E402
 from weir.run import CsvBars, DataError, FollowBars, Refused, Runner, replay  # noqa: E402
@@ -258,6 +258,50 @@ class Clock(Live):
         self.assertEqual([r for r in cells(os.path.join(d, "closes.csv")) if r["kind"] == "late"], [])
         self.assertEqual(replay(d, pair).steps, 6)
 
+    def test_a_run_that_stalled_does_not_make_a_bar_late(self):
+        """B's bar was there a second after A's; the run was suspended until long after the deadline."""
+        data = self.data(2)
+        t0 = int(data["t"][0])
+        end = t0 + QUARTER
+        feed = self.feed(data, [end + SECOND, end + 2 * SECOND, end + QUARTER + SECOND, end + QUARTER + 2 * SECOND])
+        with feed.clock():
+            run = Runner(pair, bars=FollowBars(feed.path), run_dir=self.dir(), bar="15min", deadline="5s",
+                         universe=["A", "B"])
+            real, stalled = Runner._take, []
+
+            def take(self, b, now):
+                real(self, b, now)
+                if not stalled:
+                    stalled.append(feed.now)
+                    feed.now += 60 * SECOND
+                    feed.write()
+            with mock.patch.object(Runner, "_take", take):
+                run.step()
+            feed.on_end = run.stop
+            run.forever()
+        self.assertEqual([r["reason"] for r in cells(os.path.join(run.run_dir, "closes.csv"))], ["complete"] * 2)
+
+    def test_a_computer_that_slept_does_not_make_a_bar_late(self):
+        data = self.data(1)
+        end = int(data["t"][0]) + QUARTER
+        feed = self.feed(data, [end + SECOND, end + 2 * SECOND])
+        real, slept = feed.pause, []
+
+        def pause(seconds):
+            if not slept and feed.now >= end + SECOND:
+                slept.append(1)
+                feed.now += 300 * SECOND  # the lid was closed; B's bar was written a second later
+                feed.write()
+            else:
+                real(seconds)
+        with feed.clock(), mock.patch.object(follow_module, "_pause", pause):
+            run = Runner(pair, bars=FollowBars(feed.path), run_dir=self.dir(), bar="15min", deadline="5s",
+                         universe=["A", "B"])
+            feed.on_end = run.stop
+            run.forever()
+        self.assertEqual((slept, [r["reason"] for r in cells(os.path.join(run.run_dir, "closes.csv"))]),
+                         ([1], ["complete"]))
+
     def test_the_clock_never_goes_back(self):
         df = flat(bars(4))
         feed = self.feed(df, [t + QUARTER for t in df["t"]], now=int(df["t"].iloc[-1]) + 2 * QUARTER)
@@ -334,6 +378,52 @@ class Lines(Live):
         want = (1.0, 0.1, float("nan"), 0.30000000000000004)
         self.assertEqual([bits(x) for x in v.values()], [bits(x) for x in want])
 
+    def test_a_json_bar_without_a_price(self):
+        """Refused whether it is read alone or with others; null is a missing price, and a delisting may be left out."""
+        whole = '{"t": %d, "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "_delist": 0}\n'
+        for text, together in ((whole.replace(', "close": 1.0', ""), True), (whole.replace(', "close": 1.0', ""), False)):
+            path = self.path("feed.jsonl")
+            self.write(path, whole % 1_704_067_200_000_000)
+            source = FollowBars(path)
+            if not together:
+                self.polled(source)
+            self.write(path, text % (1_704_067_200_000_000 + QUARTER), "a")
+            with self.assertRaisesRegex(DataError, "a bar without `close`"):
+                self.polled(FollowBars(path)) if together else source.poll()
+        path = self.path("feed.jsonl")
+        self.write(path, whole % 1_704_067_200_000_000 + whole.replace(', "_delist": 0', "").replace(
+            '"close": 1.0', '"close": null') % (1_704_067_200_000_000 + QUARTER))
+        source = FollowBars(path)
+        source.subscribe(pair.inputs, None, QUARTER, "x")
+        a, b = source.poll()
+        self.assertEqual(b.values["_delist"], 0.0)
+        self.assertTrue(np.isnan(b.values["close"]))
+
+    def test_daily_bars_of_no_certain_zone(self):
+        path = self.path()
+        self.write(path, "t,open,high,low,close\n2026-11-01T00:00:00-04:00,1,1,1,1\n")  # a day of 25 hours
+        with self.assertRaisesRegex(DataError, "pass `tz=`"):
+            self.polled(FollowBars(path), 96 * QUARTER)
+        (_, t, _, end), = self.polled(FollowBars(path, tz="America/New_York"), 96 * QUARTER)
+        self.assertEqual(end - t, 100 * QUARTER)
+
+    def test_one_object_for_two_runs(self):
+        """The second reads the feed from its beginning: the step that was open is taken whole."""
+        data = two(bars(3))
+        header, rows = lines(data)
+        path, d = self.path(), self.dir()
+        self.write(path, header + "".join(rows[:3]))
+        source = FollowBars(path)
+        kw = dict(run_dir=d, bar="15min", universe=["A", "B"])
+        self.assertEqual(len(Runner(pair, bars=source, **kw).until_end().equity), 1)
+        self.write(path, "".join(rows[3:]), "a")
+        self.assertEqual(len(Runner(pair, bars=source, **kw).until_end().equity), 3)
+        self.assertEqual(len(day_files(d, "bars", "# weir-bars 1")), 6)
+        source = FollowBars("-", _stream=io.BytesIO((header + "".join(rows)).encode()))
+        self.polled(source)
+        with self.assertRaisesRegex(ValueError, "a second time"):
+            self.polled(source)
+
     def test_what_is_wrong_with_a_feed(self):
         header, rows = lines(flat(bars(3)))
         with self.assertRaisesRegex(DataError, "no .* to follow"):
@@ -405,6 +495,22 @@ class Stopping(Live):
         run = Runner(cross, bars=FollowBars("-", _stream=io.BytesIO((header + "".join(rows)).encode())),
                      run_dir=self.dir(), bar="15min").forever()
         self.assertEqual(len(run.equity), 30)
+
+
+    def test_an_early_bar_when_standard_input_ends(self):
+        """Nothing would give it again, so the run waits for its end."""
+        header, rows = lines(flat(bars(3)))
+        end = int(flat(bars(3))["t"].iloc[-1]) + QUARTER
+        feed = Feed(self.path(), header, [], [], now=end - SECOND)
+        with feed.clock():
+            for how in ("until_end", "forever"):
+                feed.now = end - SECOND
+                source = FollowBars("-", _stream=io.BytesIO((header + "".join(rows)).encode()))
+                while not source.ended:
+                    source._read(1.0)
+                run = getattr(Runner(cross, bars=source, run_dir=self.dir(), bar="15min"), how)()
+                self.assertEqual(len(run.equity), 3)
+                self.assertGreaterEqual(feed.now, end)
 
 
 class Interrupted(CommandLine):
@@ -502,6 +608,30 @@ def fast(open: Price, high: Price, low: Price, close: Price) -> Orders:
         self.assertEqual(got, written)
         r = subprocess.run([sys.executable, "-m", "weir", "replay", d], env=env, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
+
+
+    @unittest.skipIf(os.name == "nt", "a signal that can be handled can't be sent to a process there")
+    def test_standard_input_still_open_at_a_stop(self):
+        file = os.path.join(self.tmp, "fast.py")
+        with open(file, "w", encoding="utf-8") as f:
+            f.write(self.STRATEGY)
+        env = {**os.environ, "PYTHONPATH": PYTHON}
+        header, rows = lines(flat(bars(5)))
+        for how in (signal.SIGTERM, signal.SIGINT):
+            d = self.dir()
+            p = subprocess.Popen([sys.executable, "-m", "weir", "run", file, "--bars", "follow:-", "--bar", "15min", "--run",
+                                  d], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            p.stdin.write((header + "".join(rows)).encode())
+            p.stdin.flush()
+            path, limit = os.path.join(d, "outputs", "2024-01-01.csv"), time.monotonic() + 40
+            while not (os.path.exists(path) and len(cells(path)) == 5) and time.monotonic() < limit:
+                time.sleep(0.05)
+            p.send_signal(how)
+            code = p.wait(timeout=40)  # its input stays open
+            err = p.stderr.read().decode()
+            for f in (p.stdin, p.stdout, p.stderr):
+                f.close()
+            self.assertEqual((code, err), (0, "stopping after the step in hand\n"))
 
 
 class PlantedBugs(Live):
