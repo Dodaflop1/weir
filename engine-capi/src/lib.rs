@@ -19,8 +19,8 @@ use std::cell::RefCell;
 use std::ffi::{c_char, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use weir_signals::{ChainBars, ChainOpenInterest, ChainRefusal, ChainRoll, EventRowReason, GlobalEventReason, PanelStream,
-                   Program, RollReason, SnapshotError, Stream, TickError};
+use weir_signals::{ChainBars, ChainOpenInterest, ChainRefusal, ChainRoll, ContractBar, EventRowReason, GlobalEventReason,
+                   PanelStream, Program, RollReason, SnapshotError, Stream, TickError};
 
 /// The last failure on this thread, for `weir_last_error`. A rejected tick is
 /// kept as the `TickError` itself (numbers only), so rejecting a tick doesn't
@@ -51,6 +51,8 @@ fn set_last(last: Last) {
 pub struct CStream {
     stream: Stream,
     error: Option<TickError>,
+    /// Scratch for a chain row of more than `CHAIN_ROW` bars, sized by `weir_stream_reserve_chain`.
+    chain_row: Vec<ContractBar>,
 }
 
 /// Fixed-point overflows of one run, as `weir_batch_with_overflow` reports them.
@@ -547,7 +549,7 @@ pub unsafe extern "C" fn weir_stream_new(p: *const Program) -> *mut CStream {
         return std::ptr::null_mut();
     }
     match catch_unwind(|| unsafe { &*p }.stream()) {
-        Ok(stream) => Box::into_raw(Box::new(CStream { stream, error: None })),
+        Ok(stream) => Box::into_raw(Box::new(CStream { stream, error: None, chain_row: Vec::new() })),
         Err(_) => std::ptr::null_mut(),
     }
 }
@@ -1234,7 +1236,7 @@ pub unsafe extern "C" fn weir_stream_restore(p: *const Program, bytes: *const u8
             if !err.is_null() {
                 unsafe { err.write(WeirSnapshotError::default()) };
             }
-            Box::into_raw(Box::new(CStream { stream, error: None }))
+            Box::into_raw(Box::new(CStream { stream, error: None, chain_row: Vec::new() }))
         }
         Ok(Err(e)) => unsafe { restore_failed(Some(e), err) },
         Err(_) => {
@@ -1578,6 +1580,96 @@ pub unsafe extern "C" fn weir_panel_batch_long_events_actions(
     }));
     match r {
         Ok(Ok(report)) => {
+            if !overflow.is_null() {
+                let (first_row, first_lane) = report.first.unwrap_or((0, 0));
+                unsafe { overflow.write(WeirPanelOverflow { count: report.count, first_row, first_lane }) };
+            }
+            0
+        }
+        Ok(Err(e)) => {
+            write_err(err, err_len, &e);
+            set_last(Last::Message(e));
+            1
+        }
+        Err(_) => {
+            write_err(err, err_len, "panic during panel batch run");
+            set_last(Last::Static("panic during panel batch run"));
+            2
+        }
+    }
+}
+
+/// A fill in a lane without a cell on its grid row (`weir_panel_batch_long_absent_fills`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct WeirAbsentFill {
+    pub row: usize,
+    pub lane: usize,
+    pub qty: f64,
+    pub price: f64,
+    pub cost: f64,
+    pub reason: f64,
+}
+
+/// `weir_panel_batch_long_events_actions` (without tables for a program without event inputs), also reporting the
+/// fills a portfolio with `absent="last_close"` made in lanes without a cell on the row, which no output holds:
+/// up to `fills_cap` of them are written to `fills`, by grid row, then lane, and their number to `n_fills`, which
+/// is above `fills_cap` when some didn't fit.
+///
+/// # Safety
+/// Pointer arguments must be null or valid for the sizes given (handles must come from this library).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn weir_panel_batch_long_absent_fills(
+    p: *const Program,
+    cols: *const *const f64,
+    n_cols: usize,
+    row: *const usize,
+    lane: *const usize,
+    cells: usize,
+    lanes: usize,
+    rows: usize,
+    tables: *const WeirEventTable,
+    n_tables: usize,
+    outputs: *const usize,
+    n_outputs: usize,
+    actions: usize,
+    out: *mut f64,
+    fills: *mut WeirAbsentFill,
+    fills_cap: usize,
+    n_fills: *mut usize,
+    err: *mut c_char,
+    err_len: usize,
+    overflow: *mut WeirPanelOverflow,
+) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if p.is_null() || ((row.is_null() || lane.is_null()) && cells > 0) || n_fills.is_null()
+            || (fills.is_null() && fills_cap > 0) {
+            return Err("null pointer".to_string());
+        }
+        let prog = unsafe { &*p };
+        let k = if outputs.is_null() { prog.outputs().len() } else { n_outputs };
+        let n_out = cells.checked_mul(k).ok_or("the output size overflows")?;
+        if out.is_null() && n_out > 0 {
+            return Err("null pointer".to_string());
+        }
+        let inputs = unsafe { columns(cols, n_cols, cells) }.ok_or("null column")?;
+        let mut fields = Vec::new();
+        let events = unsafe { event_tables(tables, n_tables, &mut fields) }?;
+        let (row, lane) = unsafe { (slice(row, cells), slice(lane, cells)) };
+        let out = unsafe { slice_mut(out, n_out) };
+        let select = if outputs.is_null() { None } else { Some(unsafe { slice(outputs, n_outputs) }) };
+        prog.backtest_panel_long_absent_fills(&inputs, row, lane, lanes, rows, &events, select, actions, out)
+            .map_err(|e| e.to_string())
+    }));
+    match r {
+        Ok(Ok((report, made))) => {
+            for (i, f) in made.iter().take(fills_cap).enumerate() {
+                let f = WeirAbsentFill { row: f.row, lane: f.lane, qty: f.qty, price: f.price, cost: f.cost,
+                                         reason: f.reason };
+                unsafe { fills.add(i).write(f) };
+            }
+            unsafe { n_fills.write(made.len()) };
             if !overflow.is_null() {
                 let (first_row, first_lane) = report.first.unwrap_or((0, 0));
                 unsafe { overflow.write(WeirPanelOverflow { count: report.count, first_row, first_lane }) };
@@ -2313,6 +2405,9 @@ pub unsafe extern "C" fn weir_chain_backtest(
     }
 }
 
+/// The contract bars a chain row holds on the stack; more use the stream's scratch.
+const CHAIN_ROW: usize = 64;
+
 /// Live: one row of a futures program (design 0038, `Stream::update_chain`): `n` contract bars, `contracts[i]` a
 /// contract's index and `bars[5 * i .. 5 * i + 5]` its open, high, low, close and volume. Writes every output to
 /// `out` (`n_out` values) and `*ran` 1 if the row reached the program, 0 if not (no held or next contract bar).
@@ -2329,17 +2424,19 @@ pub unsafe extern "C" fn weir_stream_update_chain(s: *mut CStream, t: f64, contr
             return null_pointer();
         }
         let cs = unsafe { &mut *s };
-        let mut row = [(0usize, [0.0f64; 5]); 64];
-        if n > row.len() {
-            let e = TickError::Chain { row: None, t, reason: ChainRefusal::TooManyBars { max: row.len() } };
+        let mut short = [(0usize, [0.0f64; 5]); CHAIN_ROW];
+        let room = CHAIN_ROW.max(cs.chain_row.len());
+        if n > room {
+            let e = TickError::Chain { row: None, t, reason: ChainRefusal::TooManyBars { max: room } };
             return status(cs, Err(e));
         }
+        let row = if n > CHAIN_ROW { &mut cs.chain_row[..n] } else { &mut short[..n] };
         let (ks, vs) = (unsafe { slice(contracts, n) }, unsafe { slice(bars, 5 * n) });
         for i in 0..n {
             row[i].0 = ks[i];
             row[i].1.copy_from_slice(&vs[5 * i..5 * i + 5]);
         }
-        let r = cs.stream.update_chain(t, &row[..n], unsafe { slice_mut(out, n_out) });
+        let r = cs.stream.update_chain(t, row, unsafe { slice_mut(out, n_out) });
         let r = r.map(|x| unsafe { ran.write(i32::from(x)) });
         status(cs, r)
     }));
@@ -2382,8 +2479,9 @@ pub unsafe extern "C" fn weir_stream_retract_open_interest(s: *mut CStream, n: u
     r.unwrap_or_else(|_| panicked())
 }
 
-/// Room for `bars` contract bars per row (at most 64) and `open_interest` waiting values (at most 2^20)
-/// (`Stream::reserve_chain`); WEIR_REJECTED above either. Allocates.
+/// Room for `bars` contract bars per row (at most 64, or the number of contracts in the program's table if
+/// that is more) and `open_interest` waiting values (at most 2^20) (`Stream::reserve_chain`); WEIR_REJECTED above
+/// either. Allocates.
 ///
 /// # Safety
 /// `s` must be null or a live stream handle from this library.
@@ -2395,6 +2493,9 @@ pub unsafe extern "C" fn weir_stream_reserve_chain(s: *mut CStream, bars: usize,
         }
         let cs = unsafe { &mut *s };
         let r = cs.stream.reserve_chain(bars, open_interest);
+        if r.is_ok() {
+            cs.chain_row = vec![(0, [0.0; 5]); if bars > CHAIN_ROW { bars } else { 0 }];
+        }
         status(cs, r)
     }));
     r.unwrap_or_else(|_| panicked())

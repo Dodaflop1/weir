@@ -42,7 +42,7 @@ from weir.account_rules import AccountRules, DailyLoss  # noqa: E402
 from weir.snapshot import fingerprint  # noqa: E402
 
 from futures_roll_compat import CME, RULES, chain  # noqa: E402
-from test_futures import nq, table, us  # noqa: E402
+from test_futures import grid, nq, table, us  # noqa: E402
 from test_futures_roll import (DECIDE, FILL, chain_table, hand_case_rows, hand_chain, long_from_entry,  # noqa: E402
                                random_chain, random_strategy)
 
@@ -539,6 +539,55 @@ class LiveRows(unittest.TestCase):
                     back.open_interest(base.contracts[-1], known_at=us("2027-06-01 13:30") + k, value=float(k))
         if len(states) == 2:
             self.assertEqual(states["python"], states["rust"])
+
+
+def _wide_chain(hours=40):
+    """A chain of 71 monthly contracts, each with a bar on every row, over the first one's roll: (strategy, chain,
+    table). More bars a row than the 64 the Rust stream once held (LUC-160)."""
+    spec = wf.Spec("NQ", point_value=20.0, tick=0.25, months=wf.MONTH_CODES, expiry=wf.cme_equity_index_expiry)
+
+    @strategy(futures=wf.Futures(spec, bar="1h", calendar=CME), size=contracts(1), capital=1_000_000)
+    def wide(t: Time, open: P, high: P, low: P, close: P) -> Orders:
+        a = adjusted(close)
+        return Orders(entry=where(a > ema(a, 3), 1.0, 0.0))
+    tb = spec.listing("2024-01", "2029-11", calendar=CME)
+    rows = []
+    for i, t in enumerate(grid("2024-01-10 10:00", "2024-01-20 00:00", 3_600_000_000)[:hours]):
+        for k, name in enumerate(tb["contract"]):
+            if t < tb["last_trade"][k]:
+                p = 20_000.0 + 2.0 * (i * 7 % 11) + 5.0 * k
+                rows.append([pd.Timestamp(int(t), unit="us", tz="UTC"), name, p, p + 1, p - 1, p + 0.25, 100.0 + k])
+    df = pd.DataFrame(rows, columns=["t", "contract", "open", "high", "low", "close", "volume"])
+    return wide, wf.Chain(df, tb), tb
+
+
+class WideRows(unittest.TestCase):
+    """LUC-160: a live row may hold a bar of every contract in the table, on both engines, as a backtest's does."""
+    ENGINES = LiveAndSnapshots.ENGINES
+
+    def test_live_takes_a_bar_of_every_contract(self):
+        s, ch, tb = _wide_chain()
+        rows = list(rows_of(ch))
+        self.assertEqual({len(b) for _, b in rows}, {71})
+        runs = [quiet(s.backtest, ch, engine=e) for e in self.ENGINES]
+        self.assertEqual(len(runs[0].futures.rolls), 1)
+        for r in runs:
+            for c in runs[0].bars.columns:
+                self.assertTrue(same(r.bars[c], runs[0].bars[c]), c)
+        states = set()
+        for eng in self.ENGINES:
+            with self.subTest(engine=eng):
+                lv = s.live(contracts=tb, engine=eng)
+                steps = []
+                for i, (t, b) in enumerate(rows):
+                    if i == 20:  # the room comes back with a restore
+                        lv = quiet(weir.load_state, s, lv.state_bytes(), engine=eng, contracts=tb)
+                    steps.append(quiet(lv.update, t, bars=b).values)
+                for c in runs[0].bars.columns:
+                    if c in steps[0]:
+                        self.assertTrue(same([v[c] for v in steps], runs[0].bars[c]), c)
+                states.add(lv.state_bytes())
+        self.assertEqual(len(states), 1)
 
 
 def _intraday_oi_case(bar, hour, published, rule="open_interest"):

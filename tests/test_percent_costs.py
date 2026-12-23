@@ -1040,7 +1040,7 @@ def broker_and_costs_impacts(s, df):
 class NegativePrices(unittest.TestCase):
     def test_impact_is_a_cost_under_the_bit(self):
         """At a negative price, impact under the percent bit is of |price(raw)|, so a fill never moves in the
-        trader's favour (§3.7); without the bit, 0021's signed price, as on main."""
+        trader's favour (§3.7); without the bit too, since LUC-175 (0021 took the signed price)."""
         rows = [[-14, -13.5, -14.5, -14, -1], [-14, -13.5, -14.5, -14, 0], [-14, -13.5, -14.5, -14, 0]]
         cap = Capacity(None, impact=0.1)
         for tick in (None, 0.01):
@@ -1051,7 +1051,8 @@ class NegativePrices(unittest.TestCase):
             self.assertLess(px, -14.0)  # a short fills below its raw price
             self.assertGreater(b["impact"].iat[1], 0.0)
         _, b, _ = hand(rows, costs=Costs(slippage=0.01), size=units(10), capacity=cap, volume=np.full(3, 100.0))
-        self.assertLess(b["impact"].iat[1], 0.0)  # today's 0021, unchanged
+        self.assertGreater(b["impact"].iat[1], 0.0)
+        self.assertLess(b["entry_price"].iat[1], -14.01)
 
 
 class CostsValue(unittest.TestCase):

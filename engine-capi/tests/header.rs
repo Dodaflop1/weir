@@ -43,7 +43,7 @@ fn c_pointee(inner: &str, is_const: bool) -> String {
         "CStream" => "WeirStream".to_string(),
         "CPanelStream" => "WeirPanelStream".to_string(),
         "WeirOverflow" | "WeirPanelOverflow" | "WeirTickError" | "WeirSnapshotError" | "WeirEventInfo"
-        | "WeirEventTable" | "WeirTakenEvent" => inner.to_string(),
+        | "WeirEventTable" | "WeirTakenEvent" | "WeirAbsentFill" => inner.to_string(),
         p => c_type(p),
     };
     // as C spells it, without spaces: `const T *` for a const value, `T *const *` for a const pointer
@@ -163,9 +163,10 @@ fn the_header_declares_every_function_with_its_types() {
 
 /// Design 0042, Appendix C: the functions for Weir's own Python package. Every other one is public, and from 1.0
 /// can't be moved here.
-const PRIVATE: [&str; 13] = [
+const PRIVATE: [&str; 14] = [
     "weir_compile",
     "weir_compile_with_time_inputs",
+    "weir_panel_batch_long_absent_fills",
     "weir_panel_stream_adjust_state",
     "weir_panel_stream_push_event_raw",
     "weir_panel_stream_set_adjust_memo",

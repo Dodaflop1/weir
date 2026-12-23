@@ -52,12 +52,17 @@ def quiet(fn, *args, **kwargs):
         return fn(*args, **kwargs)
 
 
-def _via_grid(self, columns, t, lane, lanes, rows, cells=None):
+def _via_grid(self, columns, t, lane, lanes, rows, cells=None, absent_fills=None):
     """``batch_panel_long`` as it was done before LUC-57: the cells laid out
-    on the dense (T, N) grid, the dense engine call, gathered back."""
+    on the dense (T, N) grid, the dense engine call, gathered back. A
+    portfolio's fills in absent lanes (LUC-172) come from the Python engine's
+    dense run, on either engine: Rust's dense entry point doesn't give them."""
     g = panel.Grid(t, lane, [None] * lanes, np.zeros(rows))
     labels = g.rows if cells is None else np.where(g.rows >= 0, np.asarray(cells)[np.maximum(g.rows, 0)], -1)
     out = self.batch_panel([panel.lay_out(g, c) for c in columns], g.presence, labels)
+    if absent_fills is not None:
+        quiet(engine_py.PyProgram(self.ir).batch_panel, [panel.lay_out(g, c) for c in columns], g.presence, labels,
+              absent_fills)
     return panel.gather(g, out)
 
 
