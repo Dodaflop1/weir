@@ -12,7 +12,8 @@ The rules that keep the results the same bits on every system:
   system's maths library (``maths_library``, ``edge_values``);
 - calendars that start and end in the past: a program holds its calendar, and the time-zone database may still change
   what it says about the years to come (Weir's own default runs to 2099);
-- prices and fills above 0: what happens at 0 and below was changed on purpose after 0.8.1 (LUC-173, LUC-175).
+- prices and fills above 0, as in 0.8.1's programs: what happens at 0 and below was changed on purpose after it
+  (LUC-173, LUC-175, LUC-177). A program about those rules says so (``_add(..., any_price=True)``).
 """
 
 import warnings
@@ -54,7 +55,9 @@ CHICAGO_2024 = Calendar.session("America/Chicago", "17:00", "16:00", start="2024
 PROGRAMS = {}
 
 
-def _add(data):
+def _add(data, any_price=False):
+    data.any_price = any_price  # else ``fixtures.check_prices`` refuses a price at 0 or below
+
     def add(program):
         PROGRAMS[program.name] = (program, data)
         return program
@@ -1158,3 +1161,75 @@ def capped_across_splits(t: Time, open: Price, high: Price, low: Price, close: P
 @signal
 def windows_of_days(t: Time, close: Price):
     return {"max": rolling_max(close, days(5)), "mean": rolling_mean(close, "7d"), "gap": (t - lag(t)) / days(1)}
+
+
+# --- prices near 0 and below --------------------------------------------------------------------------------------
+def _through_zero(w, n, over, high, low, legs, step, wick, zeros=()) -> dict:
+    """Bars that go from ``high`` to ``low`` and back, ``legs`` times in all, in whole parts of ``1 / over``. Each of
+    the rows ``zeros`` closes at exactly 0."""
+    o, h, lo, c = [], [], [], []
+    last = high
+    for i in range(n):
+        at = i * legs % n / n
+        middle = high + (low - high) * at if i * legs // n % 2 == 0 else low + (high - low) * at
+        opened = last + w.one(-2, 2)
+        last = 0 if i in zeros else int(middle) + w.one(-step, step)
+        o.append(opened)
+        c.append(last)
+        h.append(max(opened, last) + w.one(0, wick))
+        lo.append(min(opened, last) - w.one(0, wick))
+    return {"open": _column(o, over), "high": _column(h, over), "low": _column(lo, over), "close": _column(c, over)}
+
+
+def _cheap_chain(seed):
+    """Two contracts whose price falls from about 70 to -20 and comes back. At 20 dollars a point, a contract is worth
+    800 dollars at 40."""
+    def data():
+        w = Whole(seed)
+        table = wf.NQ.listing("2025-12", "2026-03", calendar=CHICAGO)
+        hourly = [t for t in pd.date_range("2025-12-08 06:00", "2025-12-12 12:00", freq="1h", tz="UTC") if _open(t)]
+        rows = []
+        for j, name in enumerate(table["contract"]):
+            bars = _through_zero(w, len(hourly), 4, 280 + 12 * j, -80 + 12 * j, 2, 14, 10, zeros=(40, 41, 67))
+            for i, t in enumerate(hourly):
+                rows.append((t, name, *(bars[c][i] for c in ("open", "high", "low", "close")),
+                             600.0 if j == 0 else 1_200.0 * i / len(hourly) // 1))
+        return wf.Chain(pd.DataFrame(rows, columns=["t", "contract", "open", "high", "low", "close", "volume"]),
+                        table), {}
+    return data
+
+
+# The maintenance dollars are more than the contract is worth at a close of 40 or less, and no rate can be read at 0
+@_add(_cheap_chain(315), any_price=True)
+@strategy(futures=wf.Futures(wf.NQ, roll=wf.Roll.volume(), bar="1h", calendar=CHICAGO), size=contracts(1),
+          capital=1_700, costs=Costs(commission_per_unit=2.5, slippage_ticks=1),
+          margin=Margin.per_contract(initial=1_000, maintenance=800, liquidation_fee_pct=0.5))
+def margin_through_zero(t: Time, open: QUARTER, high: QUARTER, low: QUARTER, close: QUARTER) -> Orders:
+    return Orders(entry=where(close > open, 1.0, -1.0), exit=hour(t) % 8.0 < 1.0)
+
+
+def _around_zero(seed, n, more, **kw):
+    def data():
+        w = Whole(seed)
+        bars = _blank(_through_zero(w, n, **kw), (17, 18, 52))
+        return pd.DataFrame({**bars, **more(w, n, bars)}, index=_times(n)), {}
+    return data
+
+
+# A fraction of the entry's price, which is below 0 for half of the entries
+@_add(_around_zero(301, 160, lambda w, n, b: {"side": _sides(w, n, 3)}, over=8, high=240, low=-240, legs=3, step=12,
+                   wick=9), any_price=True)
+@strategy(size=units(20), costs=Costs(slippage=0.03125), capital=10_000.0)
+def levels_from_entries_below_zero(open: Price, high: Price, low: Price, close: Price, side: Ratio) -> Orders:
+    return Orders(entry=side, stop=from_entry(-0.125), target=from_entry(0.1875))
+
+
+@_add(_around_zero(302, 160, lambda w, n, b: {"side": _sides(w, n, 2),
+                                              "leave": _column([v == 1 for v in w.many(n, 1, 9)])},
+                   over=4, high=160, low=-200, legs=3, step=8, wick=6), any_price=True)
+@strategy(size=contracts(2, point_value=5), costs=Costs(slippage_ticks=1), capital=10_000.0)
+def trails_from_entries_below_zero(open: QUARTER, high: QUARTER, low: QUARTER, close: QUARTER, side: Ratio,
+                                   leave: Bool) -> Orders:
+    return Orders(entry=side, exit=leave, stop=trail(from_entry(0.125), activate=from_entry(0.0625)),
+                  breakeven=Breakeven(from_entry(0.09375), moves="stop", offset=from_entry(0.03125)),
+                  target=from_entry(0.3125))
