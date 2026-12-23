@@ -704,3 +704,18 @@ def futures_by_volume(t: Time, open: QUARTER, high: QUARTER, low: QUARTER, close
 def futures_by_open_interest(t: Time, close: QUARTER):
     a = adjusted(close)
     return {"return": a / lag(a, 1) - 1.0, "mean": as_traded(rolling_mean(a, 8)), "close": as_float(close)}
+
+
+# A stop or a target that the open's gap passes, filled only in part: 0.8.1 charges the rest no funding on that bar
+# (LUC-178)
+def _funding_columns(w, n, bars):
+    return {"side": _sides(w, n, 3), "volume": _column(w.many(n, 100, 500)),
+            "paid": _column([1 + w.one(0, 5) for _ in range(n)], 64)}
+
+
+@_add(_prices(39_200, n=110, gap=36, step=10, more=_funding_columns))
+@strategy(size=units(90), costs=Costs(slippage=0.03125), capital=50_000.0, capacity=Capacity(0.2, impact=0.02),
+          funding_pct=0.01, funding_every="8h", bar="1h")
+def funding_and_capped_stops(t: Time, open: Price, high: Price, low: Price, close: Price, volume: Volume,
+                             side: Ratio, paid: Price) -> Orders:
+    return Orders(entry=side, stop=from_entry(-0.02), target=from_entry(0.02), funding=paid)
