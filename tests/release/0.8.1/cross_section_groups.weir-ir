@@ -1,0 +1,60 @@
+weir-ir 7
+writer weir-signals 0.8.1
+signal cross_section_groups
+input 0 close Price
+input 1 volume Volume
+input 2 sector Category
+output 0 percent Ratio
+output 1 mean Ratio
+output 2 demean Ratio
+output 3 demean_big Ratio
+output 4 zscore Ratio
+output 5 zscore_big Ratio
+output 6 count Ratio
+output 7 sum Volume
+output 8 sum_big Volume
+output 9 top Ratio
+output 10 top_big Ratio
+output 11 bottom Ratio
+inputs 3
+lanes 1
+nodes 38
+input 0 1 0.0
+lag 1 0 1 2.0
+div 2 0 1 0
+const 0 1 1.0
+sub 2 2 3 0
+const 0 1 nan
+const 0 1 nan
+cs_rank 3 4 5 6 1 1.0
+input 0 1 2.0
+const 0 1 nan
+cs_mean 3 4 8 9 0
+const 0 1 nan
+cs_demean 3 4 8 11 0
+const 0 1 nan
+input 0 1 1.0
+const 0 1 350.0
+gt 2 14 15 0
+cs_demean 3 4 13 16 0
+const 0 1 nan
+cs_zscore 3 4 8 18 1 1.0
+const 0 1 nan
+cs_zscore 3 4 20 16 1 1.0
+const 0 1 nan
+cs_count 3 16 8 22 0
+const 0 1 nan
+cs_sum 3 14 8 24 0
+const 0 1 nan
+cs_sum 3 14 26 16 0
+const 0 1 nan
+cs_top 3 4 8 28 1 1.0
+const 0 1 0.0
+where 3 29 3 30 0
+const 0 1 nan
+cs_top 3 4 32 16 1 1.0
+where 3 33 3 30 0
+const 0 1 nan
+cs_bottom 3 4 8 35 1 1.0
+where 3 36 3 30 0
+outputs 12 7 10 12 17 19 21 23 25 27 31 34 37

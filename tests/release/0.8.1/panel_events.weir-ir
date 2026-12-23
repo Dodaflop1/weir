@@ -1,0 +1,36 @@
+weir-ir 17
+writer weir-signals 0.8.1
+signal panel_events
+input 0 t Time time
+input 1 close Price
+output 0 score Ratio
+output 1 new Ratio
+output 2 rate Ratio
+output 3 change Ratio
+output 4 rank Ratio
+output 5 close Price
+inputs 2
+lanes 1
+event 0 news scope instrument bar 3600000000.0 delay 0.0 period 0 revision 0 fields 1
+field 0 0 score Ratio
+evprog 0 1
+  input 0 1 0.0
+event 1 rates scope global bar 3600000000.0 delay 0.0 period 0 revision 0 fields 1
+field 1 0 rate Ratio
+evprog 1 3
+  input 0 1 0.0
+  lag 1 0 1 1.0
+  sub 2 0 1 0
+nodes 11
+ev 0 5 0.0 4.0 -1.0 0.0 0.0
+const 0 1 nan
+ev 0 5 0.0 1.0 -1.0 0.0 0.0
+const 0 1 43200000000.0
+lt 2 2 3 0
+ev 0 5 0.0 0.0 0.0 0.0 0.0
+cs_rank 3 5 1 4 1 0.0
+input 0 1 1.0
+rmean 1 7 1 3.0
+ev 0 5 1.0 0.0 0.0 0.0 0.0
+ev 0 5 1.0 0.0 2.0 0.0 0.0
+outputs 6 5 0 9 10 6 8

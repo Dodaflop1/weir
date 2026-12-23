@@ -41,6 +41,7 @@ sys.path.insert(0, HERE)
 
 import weir  # noqa: E402
 from weir import Ratio, Signal, Time, WeirWarning, load_state  # noqa: E402
+from weir.account_rules import AccountRules, DailyLoss  # noqa: E402
 from weir.clock import calendar_field  # noqa: E402
 from weir.compiler import CALENDAR_IR_VERSION  # noqa: E402
 from weir.snapshot import fingerprint  # noqa: E402
@@ -90,8 +91,9 @@ class Mirror:
         self.test.assertTrue(same(np.asarray(a), np.asarray(b)), what)
         return a
 
-    def batch(self, columns, events=None):
-        return self._check(self.ref.batch(columns, events), self.saved.batch(columns[:self.n], events), "batch")
+    def batch(self, columns, *args, **kw):
+        return self._check(self.ref.batch(columns, *args, **kw), self.saved.batch(columns[:self.n], *args, **kw),
+                           "batch")
 
     def batch_panel(self, columns, presence, rows=None):
         return self._check(self.ref.batch_panel(columns, presence, rows),
@@ -245,6 +247,69 @@ class SavedEqualsInProcess(unittest.TestCase):
                         got = quiet(again.warmup, df.iloc[k:])
                         if got is not None:
                             self.assertTrue(same(np.asarray(_values(got)), want[k:]))
+
+
+def other_inputs() -> list:
+    """Programs with calendar fields next to each other kind of input a program declares or the engine derives:
+    ``(name, program, data, keyword tables)``."""
+    n, rng = 600, np.random.default_rng(12)
+    index = pd.date_range("2024-02-26 00:00", periods=n, freq="1h", tz="UTC")
+    c = 400 + np.cumsum(rng.integers(-4, 5, n))
+    o = np.r_[c[:1], c[:-1]]
+    df = pd.DataFrame({"open": o, "high": np.maximum(o, c) + 2, "low": np.minimum(o, c) - 2, "close": c},
+                      index=index) * 0.25
+    ny, bars = "America/New_York", {"size": weir.units(10), "capital": 100_000}
+    at = index[20::90] + pd.Timedelta("7min")
+    news = pd.DataFrame({"known_at": at, "v": np.arange(len(at)) + 1.0})
+    splits = pd.DataFrame({"kind": ["split", "dividend"], "value": [2.0, 1.5], "known_at": index[[100, 300]],
+                           "effective": index[[120, 320]]})
+    P = weir.Price(tick=0.25)
+    day = weir.Calendar.session(ny, "09:30", "16:00", start="2024-01-01", end="2024-12-31", name="other inputs")
+
+    @weir.signal
+    def events(t: Time, close: P, ev: weir.Events(v=Ratio, bar="1h")) -> {"a": Ratio, "b": P}:
+        return {"a": ev.v * weir.hour(t, ny), "b": weir.where(weir.weekday(t, ny) < 3, close, close + 1.0)}
+
+    @weir.signal
+    def adjusted(t: Time, close: P) -> {"a": Ratio, "b": P}:
+        a = weir.adjusted(close)
+        return {"a": weir.where(weir.hour(t, ny) < 12, a / weir.ema(a, 5), weir.minute_of_day(t, ny) / 60.0),
+                "b": close}
+
+    @weir.signal
+    def timeframes(t: Time, close: P) -> {"a": P, "b": weir.Bool}:
+        d = weir.timeframe("1D", bar="1h")
+        return {"a": weir.where(weir.hour(t, ny) < 12, d.last(close), close), "b": weir.session_open(t, "09:30", ny)}
+
+    def rules(t: Time, open: P, high: P, low: P, close: P) -> weir.Orders:
+        return weir.Orders(entry=weir.where(weir.hour(t, ny) % 5 == 1, 1.0, 0.0), stop=weir.from_entry(-0.02),
+                           exit=weir.session_close(t, bar="1h", calendar=day))
+    timetable = weir.by_time([("09:30", "11:00", 0.5)], 0.25, tz=ny)
+    strategies = {
+        "timetable": {"costs": weir.Costs(slippage=timetable)},
+        "splits": {"splits": True},
+        "margin": {"margin": weir.Margin(initial=0.5, maintenance=0.25, liquidation_fee_pct=1.0), "borrow_pct": 3.0,
+                   "cash_pct": 5.0, "bar": "1h"},
+        "account rules": {"bar": "1h", "account_rules": AccountRules(calendar=day, daily_loss=DailyLoss(500.0))}}
+    out = [("events", events, df, {"ev": news}), ("adjusted", adjusted, df, {"actions": splits}),
+           ("timeframes", timeframes, df, {})]
+    for name, kw in strategies.items():
+        out.append((name, weir.strategy(**bars, **kw)(rules), df, {"actions": splits} if name == "splits" else {}))
+    return out
+
+
+@unittest.skipUnless(RUST, "the Rust engine isn't built")
+class WithOtherInputs(unittest.TestCase):
+    def test_backtests_and_live(self):
+        """The saved file gives the bits the program gives in Python, on a backtest and row by row."""
+        for name, s, df, tables in other_inputs():
+            with self.subTest(name):
+                self.assertGreater(len(s.ir.derived), 1)
+                want = np.asarray(_values(quiet(s.backtest, df, engine="python", **tables)))
+                m = mirrored(self, s)
+                self.assertTrue(same(np.asarray(_values(quiet(s.backtest, df, engine="rust", **tables))), want))
+                quiet(s.live(engine="rust").warmup, df, **tables)
+                self.assertGreater(m.calls, 1)
 
 
 def _row(s, df, i) -> dict:

@@ -1,0 +1,135 @@
+weir-ir 25
+writer weir-signals 0.8.1
+signal account_rules_and_margin
+input 0 t Time time
+input 1 open Price tick=1/4
+input 2 high Price tick=1/4
+input 3 low Price tick=1/4
+input 4 close Price tick=1/4
+input 5 side Ratio
+output 0 position Volume
+output 1 avg_price Price
+output 2 cash Notional
+output 3 equity Notional
+output 4 entry_price Price
+output 5 exit_price Price
+output 6 exit_reason Ratio
+output 7 trade_pnl Notional
+output 8 next_entry Ratio
+output 9 next_exit Bool
+output 10 stop Price
+output 11 target Price
+output 12 entry_qty Volume
+output 13 entry_limit Price
+output 14 on_close Bool
+output 15 liq_price Price
+output 16 maintenance Notional
+output 17 margin_capped Ratio
+output 18 margin_clamped Ratio
+output 19 forgiven Notional
+output 20 entry_stop Price
+output 21 entry_bars_left Ratio
+output 22 stop_limit_refused Ratio
+output 23 best_price Price
+output 24 stop_floor Price
+output 25 eval_state Ratio
+output 26 eval_day Ratio
+output 27 day_pnl Notional
+output 28 daily_floor Notional
+output 29 dd_threshold Notional
+output 30 rule_level Price
+output 31 rule_refused Ratio
+output 32 rule_cut Ratio
+output 33 rule_ambiguous Ratio
+output 34 flat_gap Ratio
+output 35 eval_event Ratio
+output 36 eval_low Notional
+output 37 rule_fill Price
+output 38 entry_blocked Ratio
+output 39 flat_at Ratio
+output 40 trades_left Ratio
+inputs 6
+calendar 0 1 4
+shape 1 0 82800000000
+group 10 604800000000 7 1
+run 5 1704063600000000 86400000000 19723 1 0
+group 34 604800000000 7 1
+run 5 1710108000000000 86400000000 19793 1 0
+group 8 604800000000 7 1
+run 5 1730674800000000 86400000000 20031 1 0
+run 2 1735513200000000 86400000000 20087 1 0
+nodes 73
+input 0 1 1.0
+input 0 1 2.0
+input 0 1 3.0
+input 0 1 4.0
+input 0 1 5.0
+const 0 1 0.0
+const 0 1 -0.02
+const 0 1 0.02
+const 0 1 nan
+const 0 1 nan
+const 0 1 nan
+const 0 1 nan
+t2p 1 3 2 1 4
+const 0 1 1.0
+const 0 1 256.0
+div 2 4 14 0
+add 2 13 15 0
+mul 2 12 16 0
+const 0 1 nan
+input 0 1 0.0
+broker 18 0 1 2 3 4 5 6 7 8 5 9 10 11 17 5 18 18 19 49 0.0 0.0 15.0 2.0 5000.0 1.0 0.0 0.25 0.0 2.0 2.0 0.0 0.0 0.0 0.0 1 4 2692 0.5 0.25 nan nan 0.005 0.0 1.0 0.0 1.0 0.0 0.0 0.0 0.0 -inf 0.0 2.0 7200000000.0 170.0 0.0 0.0 900.0 2.0 5000.0 1.0 60.0 1.0 0.75 0.0 inf 1.0 3600000000.0
+slot 1 20 1 1.0
+slot 1 20 1 2.0
+slot 1 20 1 3.0
+slot 1 20 1 4.0
+slot 1 20 1 5.0
+slot 1 20 1 6.0
+slot 1 20 1 7.0
+slot 1 20 1 8.0
+slot 1 20 1 9.0
+slot 1 20 1 10.0
+slot 1 20 1 11.0
+slot 1 20 1 12.0
+slot 1 20 1 13.0
+slot 1 20 1 14.0
+slot 1 20 1 15.0
+slot 1 20 1 16.0
+slot 1 20 1 17.0
+slot 1 20 1 18.0
+slot 1 20 1 19.0
+slot 1 20 1 20.0
+slot 1 20 1 21.0
+slot 1 20 1 22.0
+slot 1 20 1 23.0
+slot 1 20 1 24.0
+slot 1 20 1 25.0
+slot 1 20 1 26.0
+slot 1 20 1 27.0
+slot 1 20 1 28.0
+slot 1 20 1 29.0
+slot 1 20 1 30.0
+slot 1 20 1 31.0
+slot 1 20 1 32.0
+slot 1 20 1 33.0
+slot 1 20 1 34.0
+slot 1 20 1 35.0
+slot 1 20 1 36.0
+slot 1 20 1 37.0
+slot 1 20 1 38.0
+slot 1 20 1 39.0
+slot 1 20 1 40.0
+t2p 1 21 2 1 4
+t2p 1 24 2 1 4
+t2p 1 25 2 1 4
+t2p 1 30 2 1 4
+t2p 1 31 2 1 4
+t2p 1 33 2 1 4
+t2p 1 35 2 1 4
+t2p 1 40 2 1 4
+t2p 1 43 2 1 4
+t2p 1 44 2 1 4
+t2p 1 50 2 1 4
+t2p 1 57 2 1 4
+outputs 41 20 61 22 23 62 63 26 27 28 29 64 65 32 66 34 67 36 37 38 39 68 41 42 69 70 45 46 47 48 49 71 51 52 53 54 55 56 72 58 59 60

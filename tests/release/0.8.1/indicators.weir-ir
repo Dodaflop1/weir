@@ -1,0 +1,281 @@
+weir-ir 14
+writer weir-signals 0.8.1
+signal indicators
+input 0 high Price
+input 1 low Price
+input 2 close Price
+output 0 sma Price
+output 1 ema Price
+output 2 rma Price
+output 3 wma Price
+output 4 atr Price
+output 5 stdev Price
+output 6 rsi Ratio
+output 7 macd Price
+output 8 signal Price
+output 9 upper Price
+output 10 lower Price
+output 11 channel Price
+output 12 stoch Ratio
+output 13 k Ratio
+output 14 d Ratio
+output 15 cci Ratio
+output 16 plus Ratio
+output 17 minus Ratio
+output 18 adx Ratio
+output 19 percentile Price
+inputs 3
+nodes 156
+input 0 1 2.0
+rmean 1 0 1 5.0
+ema 1 0 1 6.0
+rmean 1 0 1 6.0
+ffill 1 3 0
+const 0 1 0.16666666666666666
+mul 2 5 0 0
+scan 2 4 6 2 0.0 0.0
+{
+  input 0 1 0.0
+  input 0 1 1.0
+  input 0 1 2.0
+  input 0 1 3.0
+  const 0 1 1.0
+  const 0 1 0.8333333333333334
+  mul 2 5 1 0
+  add 2 3 6 0
+  where 3 0 7 2 0
+  yield 2 4 8
+}
+slot 1 7 1 1.0
+rwsum 1 0 7 6.0 0.047619047619047616 0.09523809523809523 0.14285714285714285 0.19047619047619047 0.23809523809523808 0.2857142857142857
+lag 1 0 1 1.0
+isnan 1 10 0
+input 0 1 0.0
+input 0 1 1.0
+sub 2 12 13 0
+sub 2 12 10 0
+abs 1 15 0
+max2 2 14 16 0
+sub 2 13 10 0
+abs 1 18 0
+max2 2 17 19 0
+where 3 11 14 20 0
+rmean 1 21 1 7.0
+ffill 1 22 0
+const 0 1 0.14285714285714285
+mul 2 24 21 0
+scan 2 23 25 2 0.0 0.0
+{
+  input 0 1 0.0
+  input 0 1 1.0
+  input 0 1 2.0
+  input 0 1 3.0
+  const 0 1 1.0
+  const 0 1 0.8571428571428572
+  mul 2 5 1 0
+  add 2 3 6 0
+  where 3 0 7 2 0
+  yield 2 4 8
+}
+slot 1 26 1 1.0
+rmax 1 0 1 8.0
+rmean 1 0 1 8.0
+sub 2 28 29 0
+const 0 1 1e-10
+le 2 30 31 0
+rmin 1 0 1 8.0
+sub 2 29 33 0
+le 2 34 31 0
+and 2 32 35 0
+sub 2 0 0 0
+rstd 1 0 1 8.0
+const 0 1 0.9354143466934853
+mul 2 38 39 0
+where 3 36 37 40 0
+sub 2 10 0 0
+const 0 1 0.0
+max2 2 42 43 0
+rmean 1 44 1 7.0
+ffill 1 45 0
+mul 2 24 44 0
+scan 2 46 47 2 0.0 0.0
+{
+  input 0 1 0.0
+  input 0 1 1.0
+  input 0 1 2.0
+  input 0 1 3.0
+  const 0 1 1.0
+  const 0 1 0.8571428571428572
+  mul 2 5 1 0
+  add 2 3 6 0
+  where 3 0 7 2 0
+  yield 2 4 8
+}
+slot 1 48 1 1.0
+eq 2 49 43 0
+const 0 1 100.0
+sub 2 0 10 0
+max2 2 52 43 0
+rmean 1 53 1 7.0
+ffill 1 54 0
+mul 2 24 53 0
+scan 2 55 56 2 0.0 0.0
+{
+  input 0 1 0.0
+  input 0 1 1.0
+  input 0 1 2.0
+  input 0 1 3.0
+  const 0 1 1.0
+  const 0 1 0.8571428571428572
+  mul 2 5 1 0
+  add 2 3 6 0
+  where 3 0 7 2 0
+  yield 2 4 8
+}
+slot 1 57 1 1.0
+eq 2 58 43 0
+const 0 1 1.0
+div 2 58 49 0
+add 2 60 61 0
+div 2 51 62 0
+sub 2 51 63 0
+where 3 59 43 64 0
+where 3 50 51 65 0
+ema 1 0 1 5.0
+ema 1 0 1 9.0
+sub 2 67 68 0
+ema 1 69 1 4.0
+rmean 1 0 1 10.0
+const 0 1 2.0
+rmax 1 0 1 10.0
+sub 2 73 71 0
+le 2 74 31 0
+rmin 1 0 1 10.0
+sub 2 71 76 0
+le 2 77 31 0
+and 2 75 78 0
+rstd 1 0 1 10.0
+const 0 1 0.9486832980505138
+mul 2 80 81 0
+where 3 79 37 82 0
+mul 2 72 83 0
+add 2 71 84 0
+sub 2 71 84 0
+ema 1 0 1 10.0
+ema 1 20 1 10.0
+const 0 1 1.5
+mul 2 88 89 0
+add 2 87 90 0
+rmin 1 13 1 8.0
+sub 2 0 92 0
+mul 2 51 93 0
+rmax 1 12 1 8.0
+sub 2 95 92 0
+div 2 94 96 0
+rmean 1 97 1 3.0
+rmean 1 98 1 3.0
+rmean 1 0 1 9.0
+sub 2 0 100 0
+const 0 1 0.015
+rmdev 1 0 1 9.0
+mul 2 102 103 0
+div 2 101 104 0
+lag 1 12 1 1.0
+sub 2 12 106 0
+isnan 1 107 0
+lag 1 13 1 1.0
+sub 2 109 13 0
+gt 2 107 110 0
+gt 2 107 43 0
+and 2 111 112 0
+where 3 113 107 43 0
+where 3 108 107 114 0
+rmean 1 115 1 7.0
+ffill 1 116 0
+mul 2 24 115 0
+scan 2 117 118 2 0.0 0.0
+{
+  input 0 1 0.0
+  input 0 1 1.0
+  input 0 1 2.0
+  input 0 1 3.0
+  const 0 1 1.0
+  const 0 1 0.8571428571428572
+  mul 2 5 1 0
+  add 2 3 6 0
+  where 3 0 7 2 0
+  yield 2 4 8
+}
+slot 1 119 1 1.0
+mul 2 51 120 0
+rmean 1 20 1 7.0
+ffill 1 122 0
+mul 2 24 20 0
+scan 2 123 124 2 0.0 0.0
+{
+  input 0 1 0.0
+  input 0 1 1.0
+  input 0 1 2.0
+  input 0 1 3.0
+  const 0 1 1.0
+  const 0 1 0.8571428571428572
+  mul 2 5 1 0
+  add 2 3 6 0
+  where 3 0 7 2 0
+  yield 2 4 8
+}
+slot 1 125 1 1.0
+div 2 121 126 0
+ffill 1 127 0
+isnan 1 110 0
+gt 2 110 107 0
+gt 2 110 43 0
+and 2 130 131 0
+where 3 132 110 43 0
+where 3 129 110 133 0
+rmean 1 134 1 7.0
+ffill 1 135 0
+mul 2 24 134 0
+scan 2 136 137 2 0.0 0.0
+{
+  input 0 1 0.0
+  input 0 1 1.0
+  input 0 1 2.0
+  input 0 1 3.0
+  const 0 1 1.0
+  const 0 1 0.8571428571428572
+  mul 2 5 1 0
+  add 2 3 6 0
+  where 3 0 7 2 0
+  yield 2 4 8
+}
+slot 1 138 1 1.0
+mul 2 51 139 0
+div 2 140 126 0
+ffill 1 141 0
+sub 2 128 142 0
+abs 1 143 0
+add 2 128 142 0
+eq 2 145 43 0
+where 3 146 60 145 0
+div 2 144 147 0
+rmean 1 148 1 7.0
+ffill 1 149 0
+mul 2 24 148 0
+scan 2 150 151 2 0.0 0.0
+{
+  input 0 1 0.0
+  input 0 1 1.0
+  input 0 1 2.0
+  input 0 1 3.0
+  const 0 1 1.0
+  const 0 1 0.8571428571428572
+  mul 2 5 1 0
+  add 2 3 6 0
+  where 3 0 7 2 0
+  yield 2 4 8
+}
+slot 1 152 1 1.0
+mul 2 51 153 0
+rord 1 0 7 1.0 9.0 0.75 5.0 0.0 1.0 0.0
+outputs 20 1 2 8 9 27 41 66 69 70 85 86 91 97 98 99 105 128 142 154 155

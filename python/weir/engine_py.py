@@ -85,13 +85,16 @@ def _sqrt(x):
 
 
 def _pow(x, k):
+    """C's ``pow``, which Rust's ``powf`` calls: Python's raises where the answer is infinite. That infinity is
+    negative for a negative ``x`` (-0.0 too) and an odd whole ``k``, as ``-2.0 ** 3`` is."""
     try:
-        r = math.pow(x, k)
+        return math.pow(x, k)
     except (ValueError, ZeroDivisionError):
-        return NAN if not (x == 0.0 and k < 0) else math.inf
+        if not (x == 0.0 and k < 0):
+            return NAN
     except OverflowError:
-        return math.inf
-    return r
+        pass
+    return math.copysign(math.inf, x) if abs(math.fmod(k, 2.0)) == 1.0 else math.inf
 
 
 def _sign(x):
@@ -3178,6 +3181,7 @@ MAX_AGE_LIMIT = float(1 << 32)
 ACCOUNT_OUTPUT_NAMES = ("eval_state", "eval_day", "day_pnl", "daily_floor", "dd_threshold", "rule_level",
                         "rule_refused", "rule_cut", "rule_ambiguous", "flat_gap", "eval_event", "eval_low", "rule_fill",
                         "entry_blocked", "flat_at", "trades_left")
+RULE_LEVEL = ACCOUNT_OUTPUT_NAMES.index("rule_level")
 # design 0038, phase 2 (bit 12): a roll's legs on its fill bar (the old contract's fill, the new one's, the roll's
 # costs in money: commissions and adverse moves), NaN and 0 elsewhere, and an entry whose size rounded to 0 contracts
 ROLL_OUTPUT_NAMES = ("roll_old_price", "roll_new_price", "roll_cost", "zero_size")
@@ -4059,6 +4063,15 @@ class Broker:
                 self.expired = False
         out[0], out[1], out[2] = self.qty, self.avg, self.cash
         out[8], out[10], out[11], out[13] = self.pend, self.stop, self.target, self.pend_limit
+        if self._fill_bar_roll or expire:  # the levels in force from here on: the new contract's, or none once closed
+            if self.margin:
+                out[self.o_liq] = self._liq_shown(NAN)
+            if self.entry_orders:
+                out[self.o_entry_stop] = self.pend_trigger
+            if self.acct:
+                out[self.o_acct + RULE_LEVEL] = self._rule_level()
+            if self.management:
+                out[self.o_best], out[self.o_best + 1] = self.best, self.floor
 
     def _roll_check(self, o, out) -> None:
         """Design 0037 after a roll's two legs (0038 §9.2): equity at the new open against the thresholds; a breach
@@ -4524,10 +4537,13 @@ class Broker:
         if self.qty != 0.0:  # the open trade's: it holds the position after the open (or opened since)
             self.fin = self.fin + funding + borrow + carry
         elif funding != 0.0 and self.closed_slot >= 0:  # the trade that held it closed in this bar: its last slot
-            out[self.closed_slot + 2] = out[self.closed_slot + 2] - funding
+            shown = self.closed_slot == 5 or self.two_exits  # (`_close`)
+            if shown:
+                out[self.closed_slot + 2] = out[self.closed_slot + 2] - funding
             if self.liquidated and self.margin and self.forgive and self.cash < 0.0:
                 out[self.o_forgiven] = out[self.o_forgiven] - self.cash
-                out[self.closed_slot + 2] = out[self.closed_slot + 2] - self.cash
+                if shown:
+                    out[self.closed_slot + 2] = out[self.closed_slot + 2] - self.cash
                 self.cash = 0.0
         self.t_prev = t
         self.g_skip = 0.0
@@ -4650,17 +4666,22 @@ class Broker:
                 closing = closing + self.roll_cash
                 self.roll_cash = 0.0
             self.closed_slot = slot
-        out[slot], out[slot + 1], out[slot + 2] = px, reason, closing if left == 0.0 else pnl
+        # a futures position closed at a roll's open and the bar's new one closed too are two exits, whatever the
+        # broker: with one slot, the second is in no column (`Broker::settle` in Rust)
+        shown = slot == 5 or self.two_exits
+        if shown:
+            out[slot], out[slot + 1], out[slot + 2] = px, reason, closing if left == 0.0 else pnl
         if reason == LIQUIDATION and self.forgive and self.cash < 0.0:
             # deficit="forgive" (D8): the account is floored at 0 and the amount forgiven counted
             out[self.o_forgiven] = out[self.o_forgiven] - self.cash
-            out[slot + 2] = out[slot + 2] - self.cash
+            if shown:
+                out[slot + 2] = out[slot + 2] - self.cash
             self.cash = 0.0
         if self.capacity:
             out[19 if slot == 5 else 20] = q
         if self.acct:
             self._filled()
-        if self.costbits:
+        if self.costbits and shown:
             out[self.o_adverse + (1 if slot == 5 else 2)] = adverse
         if self.o_impact >= 0:
             out[self.o_impact + (1 if slot == 5 else 2)] = imp
@@ -5310,19 +5331,20 @@ class Broker:
             self.a_refused = 1.0
         return not refused
 
+    def _rule_level(self) -> float:
+        """The price at which the account would hit the nearer of its limits now (``rule_level``); NaN: none."""
+        return self._a_nearer(self._T())[0] if self._armed() and self.qty != 0.0 else NAN
+
     def _account_outputs(self, equity) -> list:
         """The account block's outputs (``ACCOUNT_OUTPUT_NAMES``) with the state now and the bar's ``equity`` at the
         close (NaN on a bar without prices)."""
         started = self._started()
-        level = NAN
-        if self._armed() and self.qty != 0.0:
-            level, _ = self._a_nearer(self._T())
         pnl = equity - self.day_start if started else NAN
         low = min(self.a_low, equity) if started and not _isnan(equity) else NAN
         flat_at = self.flat_at if started and self.flat_kind != 0.0 else NAN
         left = max(self.max_trades - self.trades, 0.0) if started and self.max_trades != 0.0 else NAN
         return [self.ev_state, self.ev_day, pnl, self._F(True) if started else NAN, self._T() if started else NAN,
-                level, self.a_refused, self.a_cut, self.a_amb, self.a_gap, self.a_event, low, self.a_fill,
+                self._rule_level(), self.a_refused, self.a_cut, self.a_amb, self.a_gap, self.a_event, low, self.a_fill,
                 1.0 if self._entry_blocked() else 0.0, flat_at, left]
 
     def _contract_cut(self, q):

@@ -1052,6 +1052,18 @@ def engine_program(program, engine, table):
         program._chain_table = None
 
 
+def live_program(program, engine, table):
+    """:func:`engine_program` for a live object. On the Rust engine the chain's rows go straight to the stream, so
+    a program with calendar fields (``hour(t, tz)``, ``session_end``) runs on its saved form, whose tables the engine
+    computes them from. Python can't feed them in there. Both forms have one fingerprint (LUC-119)."""
+    if engine is None or not program.ir.derived:
+        return engine_program(program, engine, table)
+    key = (engine.__name__, "live", table_key(table))
+    if key not in program._programs:
+        program._programs[key] = engine.RustProgram(program.ir, program._calendar_saved_text(table_arrays(table)))
+    return program._programs[key]
+
+
 def run_rust(futures: Futures, chain: Chain, program) -> "StageRun":
     """The Rust engine's chain stage over ``chain`` (``Program::run_chain``), as a ``StageRun``: the same columns,
     rolls and counts as :func:`run`, bit for bit."""
@@ -1265,24 +1277,49 @@ def _is_log(data) -> bool:
 def program_on(program, frame, actions, cols, eng=None, table=None):
     """Run ``program`` on the stage's rows (``frame``: the program's inputs and the stage's other outputs), taking
     every stage column as given: a backtest on a chain, and ``backtest(live.log)`` (design 0038, §3.2's log)."""
+    rows, args = _stage_args(program, frame, actions, cols)
+    program._on_chain = True
+    if eng is not None and table is not None:  # the engine program on the chain's own table (decision 2)
+        program._chain_table = table_arrays(table)
+    try:
+        return program.backtest(rows, engine="python" if eng is None else "rust", **args)
+    finally:
+        program._on_chain = False
+        program._chain_table = None
+
+
+def _takes_actions(program) -> bool:
+    """Whether ``program`` reads the rolls' actions: it calls ``adjusted()``, even if nothing uses the result."""
+    return any(decl.actions for _, decl in program.event_inputs)
+
+
+def _stage_args(program, frame, actions, cols) -> tuple:
+    """What ``program`` takes of the stage's rows: (the frame of its raw inputs, its other inputs by name)."""
     inputs = [n for n, _ in program.inputs]
     keep = [c for c in (*RAW, "chain_volume") if c in inputs]
     args = dict(cols)
-    if program.ir.adjusted:
+    if _takes_actions(program):
         args["actions"] = RollActions(actions)
     if getattr(program, "splits", False):  # design 0020's split broker (bit 1): a chain has no splits, q = 1
         args["_split"] = np.ones(len(frame))
     for c in STAGE_COLUMNS + ("_margin_close",):
         if c in inputs:
             args[c] = frame[c].to_numpy(dtype=np.float64)
+    return frame[keep], args
+
+
+def rows_layout(program, res, frame, cols):
+    """``program``'s layout on the stage's rows ``frame`` (``res.futures.frame``), for ``res.excursions(frame)``: the
+    stage's columns as :func:`program_on` passed them, and the rolls' actions of the run ``res`` is of."""
+    actions = getattr(getattr(res, "futures", None), "actions", None)
+    if actions is None and _takes_actions(program):
+        actions = _log_actions(frame)
+    rows, args = _stage_args(program, frame, actions, cols)
     program._on_chain = True
-    if eng is not None and table is not None:  # the engine program on the chain's own table (decision 2)
-        program._chain_table = table_arrays(table)
     try:
-        return program.backtest(frame[keep], engine="python" if eng is None else "rust", **args)
+        return program._prepare_single(rows, args)
     finally:
         program._on_chain = False
-        program._chain_table = None
 
 
 def sweep_layout(program, chain, cols, engine):
@@ -1300,7 +1337,7 @@ def sweep_layout(program, chain, cols, engine):
     inputs = [n for n, _ in program.inputs]
     keep = [c for c in (*RAW, "chain_volume") if c in inputs]
     args = dict(cols)
-    if program.ir.adjusted:
+    if _takes_actions(program):
         args["actions"] = RollActions(r.actions)
     if getattr(program, "splits", False):
         args["_split"] = np.ones(len(r.frame))
@@ -1746,6 +1783,7 @@ class LiveChain:
                 "legs": []}
 
     def _step(self, step, out, filled):
+        from .engine_py import after_entry
         held = self._names[int(out["_contract"])]
         roll = self.roll
         v = step.values
@@ -1774,6 +1812,14 @@ class LiveChain:
             intents = legs + intents
         fills = []
         before = self._prev_position or 0.0
+        expected = list(step.expected_fills)
+        # a position held into the bar, and an entry on it: its exit came first (``orders.roll_fills``)
+        first = (before != 0.0 and len(expected) > 1 and expected[0]["kind"] == "entry"
+                 and after_entry(v["exit_reason"]))
+        if first:
+            expected[:2] = expected[1], expected[0]
+            if q == 0.0 and len(expected) == 2:  # the new position closed too, in an exit that no output shows
+                expected.append({"kind": "unknown", "price": math.nan, "pnl": math.nan})
         rolled = filled is not None and not math.isnan(v["roll_old_price"])
         if rolled:  # §4.2: both legs, at the prices the broker filled them
             old, side = self._names[int(filled["from"])], (1 if before > 0 else -1)
@@ -1781,7 +1827,7 @@ class LiveChain:
                       {"kind": "roll", "contract": held, "price": v["roll_new_price"], "qty": side * abs(before)}]
         # on a fill bar where the position wasn't rolled, its exit at the open was the old contract's (§4.1)
         at_old = filled is not None and not rolled and before != 0.0
-        for f in step.expected_fills:
+        for f in expected:
             old = at_old and f["kind"] != "entry"
             fills.append({**f, "contract": self._names[int(filled["from"])] if old else held})
             at_old = at_old and not old
@@ -1847,6 +1893,15 @@ class LiveChain:
         if self._actions is not None and name == self.program.event_inputs[self._actions][0]:
             raise ValueError(f"`{self.program.name}`'s actions are the chain's rolls: the stage pushes them")
         return self._inner.event(name, **kw)
+
+    @property
+    def event_log(self) -> dict:
+        """``{input: DataFrame}``: the events of the program's own event inputs applied so far, so that
+        ``backtest(live.log, **live.event_log)`` reproduces every output. The rolls are in ``log``."""
+        own = self._inner.event_log
+        if self._actions is not None:
+            own.pop(self.program.event_inputs[self._actions][0], None)
+        return own
 
     def state_bytes(self) -> bytes:
         """The live state as bytes, a snapshot (design 0038, phase 3): the program's, then the chain stage's (its
@@ -2030,7 +2085,7 @@ def live(program, engine, clock, contracts):
     from .compiler import _engine
     eng = _engine(engine, program.ir)
     table = live_table(program, contracts)
-    prog = engine_program(program, eng, table)
+    prog = live_program(program, eng, table)
     return LiveChain(program, program._live_inner(clock, prog), table, eng)
 
 
@@ -2041,7 +2096,7 @@ def load_state(program, data, engine, clock, contracts):
     from .compiler import _engine
     eng = _engine(engine, program.ir)
     table = live_table(program, contracts)
-    prog = engine_program(program, eng, table)
+    prog = live_program(program, eng, table)
     lv = LiveChain(program, program._live_inner(clock, prog), table, eng)
     if eng is None:
         stream = engine_py.PyStream.restore(prog, data, chain=lv)
@@ -2058,13 +2113,7 @@ def load_state(program, data, engine, clock, contracts):
 def replay(program, frame, cols, eng=None):
     """``program.backtest(live.log)``: the stage's columns as given, the rolls' actions from them."""
     import pandas as pd
-    from .clock import to_us
-    t = np.asarray(to_us(frame.index, "log"), dtype=np.float64)
-    fill = fill_rows(frame)
-    actions = pd.DataFrame({
-        "known_at": frame["_roll_known"].to_numpy(dtype=np.float64)[fill].astype(np.int64),
-        "effective": t[fill], "split": np.ones(len(fill)), "cash": np.zeros(len(fill)),
-        "roll": frame["_roll"].to_numpy(dtype=np.float64)[fill]})
+    fill, actions = fill_rows(frame), _log_actions(frame)
     names = frame.attrs.get("contracts")
     out = program_on(program, frame, actions, cols, eng, _log_table(frame, program) if eng is not None else None)
     if hasattr(out, "bars") and names is not None:  # the trade table's roll columns, from the log's own columns
@@ -2074,6 +2123,18 @@ def replay(program, frame, cols, eng=None):
         finish(program, out, types.SimpleNamespace(frame=frame, rolls=rolls, names=list(names), fills=None,
                                                    zero_size=0, expired=0))
     return out
+
+
+def _log_actions(frame):
+    """The rolls' actions, from a live log's columns."""
+    import pandas as pd
+    from .clock import to_us
+    t = np.asarray(to_us(frame.index, "log"), dtype=np.float64)
+    fill = fill_rows(frame)
+    return pd.DataFrame({
+        "known_at": frame["_roll_known"].to_numpy(dtype=np.float64)[fill].astype(np.int64),
+        "effective": t[fill], "split": np.ones(len(fill)), "cash": np.zeros(len(fill)),
+        "roll": frame["_roll"].to_numpy(dtype=np.float64)[fill]})
 
 
 def _log_table(frame, program):
