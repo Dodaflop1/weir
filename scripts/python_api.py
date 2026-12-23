@@ -2,7 +2,8 @@
 
 One line per fact, ``name: what it is``: every public name, each argument of its signature with its default, every
 public attribute, every column of a result table, every key of a result's dict, what kind of object each function
-gives back, and every option of the ``weir`` command. The ``api`` workflow (.github/workflows/api.yml) compares the file with the code. Something new must be added to
+gives back, every option of the ``weir`` command and every setting of
+``weir run --config``'s file. The ``api`` workflow (.github/workflows/api.yml) compares the file with the code. Something new must be added to
 it; something removed or changed fails.
 
     python scripts/python_api.py              # compare: what is new, removed or changed
@@ -381,6 +382,10 @@ class Listing:
                 what += ", required" if a.required else "" if a.nargs == 0 else f", default {a.default!r}"
                 for spelling in a.option_strings or [f"argument {place}"]:
                     self.facts.put(f"weir {name} {spelling}", what)
+        from weir.run import config
+        kinds = {config.TEXT: "text", config.NAMES: "a list of names", config.FLAG: "true or false"}
+        for (table, key), (_, kind) in config.SETTINGS.items():
+            self.facts.put(f"weir run --config {f'{table}.' if table else ''}{key}", f"setting in the file, {kinds[kind]}")
 
     # --- what specimens show ----------------------------------------------------------
     def object(self, obj, **listed) -> str:
