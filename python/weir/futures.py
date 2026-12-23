@@ -1276,12 +1276,17 @@ def program_on(program, frame, actions, cols, eng=None, table=None):
         program._chain_table = None
 
 
+def _takes_actions(program) -> bool:
+    """Whether ``program`` reads the rolls' actions: it calls ``adjusted()``, even if nothing uses the result."""
+    return any(decl.actions for _, decl in program.event_inputs)
+
+
 def _stage_args(program, frame, actions, cols) -> tuple:
     """What ``program`` takes of the stage's rows: (the frame of its raw inputs, its other inputs by name)."""
     inputs = [n for n, _ in program.inputs]
     keep = [c for c in (*RAW, "chain_volume") if c in inputs]
     args = dict(cols)
-    if program.ir.adjusted:
+    if _takes_actions(program):
         args["actions"] = RollActions(actions)
     if getattr(program, "splits", False):  # design 0020's split broker (bit 1): a chain has no splits, q = 1
         args["_split"] = np.ones(len(frame))
@@ -1295,7 +1300,7 @@ def rows_layout(program, res, frame, cols):
     """``program``'s layout on the stage's rows ``frame`` (``res.futures.frame``), for ``res.excursions(frame)``: the
     stage's columns as :func:`program_on` passed them, and the rolls' actions of the run ``res`` is of."""
     actions = getattr(getattr(res, "futures", None), "actions", None)
-    if actions is None and program.ir.adjusted:
+    if actions is None and _takes_actions(program):
         actions = _log_actions(frame)
     rows, args = _stage_args(program, frame, actions, cols)
     program._on_chain = True
@@ -1320,7 +1325,7 @@ def sweep_layout(program, chain, cols, engine):
     inputs = [n for n, _ in program.inputs]
     keep = [c for c in (*RAW, "chain_volume") if c in inputs]
     args = dict(cols)
-    if program.ir.adjusted:
+    if _takes_actions(program):
         args["actions"] = RollActions(r.actions)
     if getattr(program, "splits", False):
         args["_split"] = np.ones(len(r.frame))
