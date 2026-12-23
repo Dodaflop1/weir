@@ -1,5 +1,5 @@
 """What a futures program can read besides prices, live on both engines (design 0038, §6.2): calendar functions,
-sessions, timeframes and costs by the time of day. On the Rust engine ``Stream::update_chain`` makes the
+sessions, timeframes, events and costs by the time of day. On the Rust engine ``Stream::update_chain`` makes the
 program's inputs from the contracts' bars, so nothing can be left for Python to feed in.
 
 Each program: the backtest, a live run on each engine, a live run restored on the other engine again and again, and a
@@ -22,7 +22,7 @@ import weir.futures as wf  # noqa: E402
 from test_futures import CME, nq  # noqa: E402
 from test_futures_roll import chain_table, quiet, random_chain  # noqa: E402
 from test_futures_rust import rows_of  # noqa: E402
-from weir import (Bool, Calendar, Costs, Orders, Price, Ratio, Time, adjusted, by_time, contracts,  # noqa: E402
+from weir import (Bool, Calendar, Costs, Events, Orders, Price, Ratio, Time, adjusted, by_time, contracts,  # noqa: E402
                   day_of_month, from_entry, hour, local_date, minute, minute_of_day, month, session_close, session_open,
                   signal, strategy, timeframe, weekday, where, year)
 from weir.account_rules import AccountRules, DailyLoss, before_close  # noqa: E402
@@ -78,6 +78,16 @@ def dear_mornings(t: Time, open: P, high: P, low: P, close: P) -> Orders:
           account_rules=AccountRules(calendar=CME, daily_loss=DailyLoss(2_000.0), flat_by=before_close("2h")))
 def evaluation(t: Time, open: P, high: P, low: P, close: P) -> Orders:
     return Orders(entry=where(weekday(t, CHI) < 3, 1.0, -1.0), exit=session_close(t, bar="1h", calendar=CME))
+
+
+@signal(futures=nq())
+def news(t: Time, close: P, ev: Events(v=Ratio, bar="1h")) -> {"v": Ratio, "h": Ratio}:
+    return {"v": ev.v, "h": hour(t, CHI)}
+
+
+@signal(futures=nq())
+def news_alone(t: Time, close: P, ev: Events(v=Ratio, bar="1h")) -> Ratio:
+    return ev.v
 
 
 def values(x):
@@ -190,6 +200,12 @@ class LiveInputs(unittest.TestCase):
             want = res.bars[list(program.output_names)] if hasattr(res, "bars") else res
             want = want.to_numpy(dtype=float).reshape(len(want), -1)
             np.testing.assert_array_equal(run_saved(program, ch), want, program.name)
+
+    def test_events(self):
+        self.check(news_alone, events=True)
+
+    def test_events_and_the_hour(self):
+        self.check(news, events=True)
 
 
 if __name__ == "__main__":

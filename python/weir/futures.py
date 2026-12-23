@@ -1821,6 +1821,15 @@ class LiveChain:
             raise ValueError(f"`{self.program.name}`'s actions are the chain's rolls: the stage pushes them")
         return self._inner.event(name, **kw)
 
+    @property
+    def event_log(self) -> dict:
+        """``{input: DataFrame}``: the events of the program's own event inputs applied so far, so that
+        ``backtest(live.log, **live.event_log)`` reproduces every output. The rolls are in ``log``."""
+        own = self._inner.event_log
+        if self._actions is not None:
+            own.pop(self.program.event_inputs[self._actions][0], None)
+        return own
+
     def state_bytes(self) -> bytes:
         """The live state as bytes, a snapshot (design 0038, phase 3): the program's, then the chain stage's (its
         state, each contract's last bar, the open interest not yet known). The same bytes from either engine;
