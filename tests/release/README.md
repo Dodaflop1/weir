@@ -2,12 +2,13 @@
 
 What each published version of Weir saved, for every later version to reproduce ([design 0042](../../docs/design/0042-stability.md), §4). They were made with the wheel from PyPI, never with a checkout.
 
-**Never edit, add or remove a file of a release's folder, and never make one again.** If a test fails on one, a program or a live state that people saved no longer behaves as it did: change the code. Only the owner approves an exception; the test then names it, with the reason, and the files stay.
+**Never edit, add or remove a file of a release's folder, and never make one again.** If a test fails on one, a program or a live state that people saved no longer behaves as it did: change the code. Only the owner approves an exception. It goes in `exceptions.py`, with the issue and the reason, and lets the program's source compile to another fingerprint. The files stay, and the saved program and its live state must still give the saved bits. An exception that is no longer needed fails the test.
 
 | Path | What it is |
 |---|---|
 | `programs.py` | The programs the **next** release will save, one per feature, with their data |
 | `fixtures.py` | How the files are written, read and checked |
+| `exceptions.py` | The programs whose source may compile to another fingerprint, and why (none so far) |
 | `0.8.1/programs.py` | The programs as that release saved them: the source that must still compile to the same fingerprint |
 | `0.8.1/NAME.weir-ir` | The saved program (`save()`) |
 | `0.8.1/NAME.data` | Its data and its outputs, bit for bit |

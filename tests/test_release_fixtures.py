@@ -121,6 +121,37 @@ class TheCheckNoticesChanges(unittest.TestCase):
             for found in self.problems(name):
                 self.assertTrue(any("the source compiles to fingerprint" in p for p in found), found)
 
+    def test_an_exception(self):
+        """It lets the source compile to another fingerprint, covers nothing else, and fails once it isn't needed."""
+        name, allowed = "count_windows", {("0.8.1", "count_windows"): ("LUC-0", "a test")}
+
+        def problems():
+            return {e: fixtures.problems(self.folder, e, only=[name], exceptions=allowed) for e in ENGINES}
+        for engine, found in problems().items():
+            self.assertEqual(len(found), 1, engine)
+            self.assertIn("take it out of exceptions.py", found[0])
+        with open(self.path("programs.py"), encoding="utf-8") as f:
+            source = f.read()
+        changed = source.replace("rolling_mean(close, 7)", "rolling_mean(close, 8)")
+        self.assertNotEqual(changed, source)
+        with open(self.path("programs.py"), "w", encoding="utf-8", newline="\n") as f:
+            f.write(changed)
+        self.assertEqual(problems(), {e: [] for e in ENGINES})
+        for found in self.problems(name):  # without the exception
+            self.assertIn("the source compiles to fingerprint", found[0])
+        with open(self.path(name + ".weir-state"), "r+b") as f:  # the saved file is still held to its state
+            f.seek(100)
+            f.write(b"\xff\xff")
+        self.assertEqual([len(found) for e, found in problems().items() if e == "saved"], [1] * (len(ENGINES) == 3))
+        wrong = fixtures.problems(self.folder, "python", exceptions={("0.8.1", "no_such"): ("LUC-0", "a test")})
+        self.assertIn("no such program", wrong[0])
+
+    def test_every_exception_says_why(self):
+        for (version, _), (issue, reason) in fixtures.EXCEPTIONS.items():
+            self.assertIn(version, fixtures.releases())
+            self.assertRegex(issue, r"^LUC-\d+$")
+            self.assertTrue(reason)
+
 
 if __name__ == "__main__":
     unittest.main()

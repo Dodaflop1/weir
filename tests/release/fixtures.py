@@ -17,6 +17,7 @@ import pandas as pd
 
 import weir
 import weir.futures
+from exceptions import EXCEPTIONS
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -399,39 +400,50 @@ def check_prices(name, run) -> None:
 
 
 # --- checking a release ---------------------------------------------------------------------------------------------
-def problems(folder, engine, only=None) -> list:
+def problems(folder, engine, only=None, exceptions=EXCEPTIONS) -> list:
     """What this Weir does differently from the release saved in ``folder``, on ``engine``: a line for each problem.
 
     ``engine`` is ``"python"`` or ``"rust"``, both from the source, or ``"saved"``: the saved file on the Rust engine,
     as ``Program::load`` runs it. A program with calendar fields is left out of the last one, because Weir's Python
-    package works those out itself; ``engine/tests/release_fixtures.rs`` runs its saved file."""
-    found = []
+    package works those out itself; ``engine/tests/release_fixtures.rs`` runs its saved file.
+
+    A program in ``exceptions`` (``exceptions.py``) must compile to another fingerprint; then only its saved file is
+    held to what was saved."""
+    release, found = os.path.basename(folder), []
     programs = load_programs(os.path.join(folder, "programs.py"))
+    if only is None:
+        found += [f"{name}: exceptions.py names it, but the release has no such program" for version, name in exceptions
+                  if version == release and name not in programs]
     for name, (program, data) in programs.items():
         if only is not None and name not in only or engine == "saved" and program.ir.derived:
             continue
         try:
-            for problem in _problems(os.path.join(folder, name), program, data, engine):
+            for problem in _problems(os.path.join(folder, name), program, data, engine,
+                                     (release, name) in exceptions):
                 found.append(f"{name}: {problem}")
         except Exception as e:  # it no longer runs, or its snapshot is refused
             found.append(f"{name}: {type(e).__name__}: {e}")
     return found
 
 
-def _problems(path, program, data, engine):
+def _problems(path, program, data, engine, excepted=False):
     with open(path + ".weir-ir", encoding="utf-8") as f:
         text = f.read()
     with open(path + ".data", encoding="utf-8") as f:
         want = read_data(f.read())
+    now, then = fingerprint(Run(program, data, "python").saved()), fingerprint(text)
+    if excepted and now == then:
+        yield "the source compiles to the saved fingerprint: take it out of exceptions.py"
+    if not excepted and now != then:
+        yield f"the source compiles to fingerprint {now}, not {then}"
+    if excepted and engine != "saved":
+        return
     if engine == "saved":
         program = copy.copy(program)
         program._programs = {}
         program.program_text = lambda: text
         program._chain_text = lambda table: text
     run = Run(program, data, "rust" if engine == "saved" else engine)
-    now, then = fingerprint(run.saved()), fingerprint(text)
-    if now != then:
-        yield f"the source compiles to fingerprint {now}, not {then}"
     if want["inputs"] is not None and not same(run.engine_inputs()["columns"], want["inputs"]):
         yield "the data isn't what was saved"
     if not same(run.outputs, want["outputs"]):
