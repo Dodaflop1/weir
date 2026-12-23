@@ -1,8 +1,8 @@
-# Paper trading: run a strategy on replayed bars
+# Paper trading: run a strategy on paper
 
 `weir run` feeds bars to a strategy or a portfolio one closed bar at a time, as a live process would, fills its orders on paper and keeps a record. Everything it writes can be checked: the backtest of the bars it recorded gives the same run again, bit for bit.
 
-So far the bars come from a file. A run can be stopped, or killed, and continued. Live feeds, limits and real brokers are later phases of [design 0034](../design/0034-paper-trading-and-connectors.md). Nothing here needs an account or a key, and nothing connects to a network.
+The bars come from a file, or from a feed that another program of yours writes. A run can be stopped, or killed, and continued. Limits and real brokers are later phases of [design 0034](../design/0034-paper-trading-and-connectors.md). Nothing here needs an account or a key, and nothing connects to a network.
 
 ## A first run
 
@@ -93,7 +93,24 @@ True 2000 steps so far
 - **A bar the run missed is late if a later one was already used** (W0903). It is reported and not used. A bar the run has, but with other values now, is noted in `events.csv` as revised and changes nothing.
 - **If the strategy refused a bar, the run stays stopped** until you add `--skip-refused` (`skip_refused=True`). It then goes on without that bar, and `weir replay` says so.
 - **A day you stop in the middle of is checked at the stop, and again when it is over.** It then has two rows in `days.csv`; the last one counts.
-- **When a file ends, its last step is closed with the instruments that are there.** Don't give a panel a file that stops halfway through a step: the instruments that come later would be late.
+- **When a file ends, its last step is closed with the instruments that are there.** Don't give a panel a file that stops halfway through a step: the instruments that come later would be late. A live feed (below) is different: a step that isn't complete stays open.
+
+## Follow a live feed
+
+Weir doesn't connect to a data vendor. If another program of yours writes each bar to a file as it closes, the run follows that file in real time:
+
+```bash
+weir run trend.py --bars follow:feed.csv --run runs/live --bar 5min
+```
+
+It runs until you stop it with Ctrl-C (or the system asks it to end): it finishes the bar in hand, checks the day against the backtest and exits. A second Ctrl-C stops at once, and the next start puts things right. The same command continues it. In Python: `Runner(trend, bars=FollowBars("feed.csv"), run_dir="runs/live", bar="5min").forever()`.
+
+- **The feed is one line per closed bar,** as in a bars file: CSV with a header, or JSON lines (`.jsonl`), one object per bar. It can be a file, a directory (one file per day, say, read in the order of their names), or standard input (`follow:-`). Files may only grow. A line counts once its end is written, so half a line is never used.
+- **`--bar` is required.** A bar is used only once it has ended on your computer's clock. One that comes up to 2 seconds early waits for its end; one that comes earlier than that was still being made, so the run stops.
+- **With several instruments, name them:** `--universe EUR_USD,GBP_USD`. A step closes when all of them have reported. With `--deadline 5s` it closes 5 seconds after its first bar, without the ones that are missing. Without a deadline it waits until the next bar comes.
+- **Bars already in the feed when the run starts are traded like any others,** in order.
+- **`--until-end` takes what the feed has now and exits,** for a job that runs once a day.
+- **A step that isn't complete when the run stops stays open.** Its bars are read again from the file at the next start. Standard input can't be read again: whoever writes to it must send them again, or they are missing.
 
 ## What fills an order
 
@@ -132,7 +149,7 @@ Weir puts a `.gitignore` in the directory, unless there is one, so a `git add .`
 
 ## When a bar really arrived
 
-Without more information, a bar arrives when it ends: its start plus `--bar`. If you recorded when each one came, put it in a column `arrived`, and the replay has the same late bars:
+On a live feed, a bar arrives when the run reads it. In a file, without more information, it arrives when it ends: its start plus `--bar`. If you recorded when each one came, put it in a column `arrived`, and the replay has the same late bars:
 
 - A bar that arrives after a later one of its instrument, or after its cross-section has closed, is dropped and reported (W0903). It is never put back into the past.
 - A bar the strategy already has is ignored, and so is a corrected version of it. `events.csv` lists both.

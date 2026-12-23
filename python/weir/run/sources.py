@@ -59,7 +59,8 @@ class CsvBars:
     start at midnight). A frame's own zone is used when every bar starts a day in it. Daily bars with an ``arrived``
     column whose zone can't be told for certain are refused without ``tz``: when such a bar ended would be a guess."""
 
-    name = "csv"
+    name, live = "csv", False  # not live: the bars say when they arrived
+    ended = True
 
     def __init__(self, data, *, time: str | None = None, tz: str | None = None):
         import pandas as pd

@@ -421,7 +421,7 @@ Also:
 
 ## 14. Phase 2 as built (LUC-179)
 
-Phase 2 is six pull requests: continuing a run by replaying its journal; snapshots; `FollowBars` and the real clock; the calendar, W0948 and the grid check; warm-up; the settings file. This section grows with them. **Built so far: the first two.**
+Phase 2 is six pull requests: continuing a run by replaying its journal; snapshots; `FollowBars` and the real clock; the calendar, W0948 and the grid check; warm-up; the settings file. This section grows with them. **Built so far: the first three.**
 
 ### Owner's decisions, 23 December 2026
 
@@ -465,3 +465,14 @@ Technical choices, not owner decisions:
 2. **What isn't the engine's state is rebuilt from the day's outputs.** The ids of working orders and the trades still open come from the outputs of earlier bars. `state-day.json` keeps them as the day began, and a restart brings them up to date from the day's outputs, without the engine. So a step writes a few kilobytes however long a trade has been open.
 3. **A snapshot is used only if everything goes with it:** its own hash, this version of Weir, the outputs up to its step, and `trades.csv` and `fills.csv` as they were when the day began. Otherwise the whole journal is run again, and the restart's event says why. With another version of Weir that is always so, which is how decision N finds a version that gives other numbers.
 4. **It isn't synced to disk.** After a power cut the file can be damaged; it is then refused, and the journal, which is synced, is run again.
+
+### Live feeds
+
+Technical choices, not owner decisions:
+
+1. **`FollowBars` is told the time by the runner, not by the file.** A bar arrives when it is read, on the computer's clock, which never goes back within a run. An `arrived` column isn't used.
+2. **A live run needs `bar=`,** given or declared by the program. Without it nothing could tell that a bar had closed.
+3. **The feed needs its first line before the run starts** (a header, or a bar in JSON), so that a missing column is refused before the directory is made.
+4. **The loop looks up at least five times a second,** for a deadline, a held bar or a stop. A file is looked at ten times a second. There is no thread, except one that passes on the lines of standard input, which can't be read with a time limit.
+5. **The end of standard input ends the run, and leaves an open step open,** as decision E has it for a feed: the program that wrote it may have died halfway through a step.
+6. **The day is checked when the next day's first bar comes, or at a stop.** The check is a backtest of the whole journal, so that bar waits for it.

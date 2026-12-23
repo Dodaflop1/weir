@@ -11,6 +11,7 @@ import heapq
 import json
 import math
 import os
+import time
 import warnings
 from collections import deque
 from dataclasses import dataclass
@@ -20,6 +21,7 @@ from ..live import Assembler, _name_order
 from . import program as programs
 from . import state
 from .book import STEP_COLUMNS, Book, Rebuild
+from .follow import FollowBars
 from .errors import DataError, ParityError, Refused
 from .journal import (BARS_VERSION, FORMAT, MANIFEST, OURS, Journal, Lock, Reader, begun, day_of, read_manifest,
                       writing)
@@ -27,6 +29,9 @@ from .orders import number
 from .paper import PaperBroker
 from .replay import Check, _same, committed_days, feed
 from .sources import CsvBars, check_name, iso
+
+
+PATIENCE_US = 200_000  # the longest wait for a bar before the runner looks up
 
 
 @dataclass
@@ -58,7 +63,7 @@ class _Known:
 
 
 class Runner:
-    """Paper trading on replayed bars.
+    """Paper trading, on replayed bars or in real time.
 
     ``strategy`` is a ``@strategy`` or a ``@portfolio``; ``bars`` a ``CsvBars`` (or what one takes: a path or a
     frame); ``run_dir`` the directory of the run's record. A new one starts a run; one that holds a run continues it,
@@ -75,7 +80,9 @@ class Runner:
     A bar the strategy refuses stops the run, and it can't be continued until ``skip_refused=True`` says to leave that
     bar out.
 
-    ``until_end()`` runs all of the data; ``step()`` one closed step at a time, then ``close()``. A bar said to have
+    ``until_end()`` runs all of the data; ``step()`` one closed step at a time, then ``close()``. On ``FollowBars`` the
+    run keeps the time of day: ``forever()`` runs until ``stop()``, and ``until_end()`` takes what the feed has now.
+    Bars that were there before the run started are traded like any others. A bar said to have
     arrived early by at most ``clock_tolerance`` is held until its end; earlier than that the run stops
     (``DataError``). ``ledger``, ``equity`` and ``events`` read the record so far."""
 
@@ -96,7 +103,7 @@ class Runner:
             if was != now:
                 raise Refused(f"{self.run_dir} ran another program: its fingerprint is {was}, `{strategy.name}`'s is "
                               f"{now}. A changed strategy needs a new directory")
-        self.source = bars if isinstance(bars, CsvBars) else CsvBars(
+        self.source = bars if isinstance(bars, (CsvBars, FollowBars)) else CsvBars(
             bars, **({} if old is None else {"tz": old["bars"].get("tz"), "time": old["bars"].get("time")}))
         self.broker = PaperBroker() if broker is None else broker
         if old is not None:
@@ -115,7 +122,11 @@ class Runner:
                     self._agree(f"`{name}`", was.get(key), value)
             self.bar_us, self.tolerance, due = was.get("bar_us"), was["clock_tolerance_us"], was.get("deadline_us")
             engine = was["engine"]
-        self.now = -math.inf  # the runner's clock, in µs: when the last bar arrived
+        if self.source.live and self.bar_us is None:
+            raise Refused("a run on a live feed needs `bar=` (`--bar`): without it nothing can tell that a bar has "
+                          "closed")
+        # the runner's clock, in µs: when the last bar arrived, or the time of day on a live feed
+        self.now = -math.inf
         self._choose(universe, instrument)
         self.inputs = self.source.given(strategy.inputs)
         if old is not None:
@@ -158,7 +169,7 @@ class Runner:
         if instrument is not None:
             self._agree("the instrument", self.name, instrument)
         self._agree("whether the bars name their instrument", was["bars"]["named"], self.source.instrument is not None)
-        new = [i for i in found if i not in self.universe]
+        new = [i for i in found or () if i not in self.universe]
         if new and universe is None:
             raise Refused(f"the bars have `{new[0]}`, which the run in {self.run_dir} doesn't trade: leave it out with "
                           "`universe=`, or start a new run")
@@ -169,6 +180,10 @@ class Runner:
             return self._continued(universe, instrument)
         s, found = self.strategy, self.source.instruments
         portfolio = programs.is_portfolio(s)
+        if found is None:  # a feed can't say
+            if self.source.instrument is not None and not universe:
+                raise Refused("a feed can't say which instruments will come: name them with `universe=` (`--universe`)")
+            found = [] if universe is None or isinstance(universe, str) else list(dict.fromkeys(universe))
         if universe is not None:
             if isinstance(universe, str):
                 raise TypeError("`universe` is a list of instruments")
@@ -222,7 +237,9 @@ class Runner:
                         "deadline_us": deadline,
                         "clock_tolerance_us": self.tolerance, "universe": self.universe},
                 "bars": {"source": self.source.name,
-                         "path": None if self.source.path is None else programs.relative(self.source.path, d),
+                         "path": (self.source.path if self.source.path in (None, "-")
+                                  else programs.relative(self.source.path, d)),
+                         "format": getattr(self.source, "format", None),
                          "inputs": self.inputs,
                          "time_inputs": [n for n in self.inputs if n in times],
                          "tz": self.source.tz, "time": self.source.time_given,
@@ -250,6 +267,8 @@ class Runner:
         self._order = 0
         self._refused: set = set()
         self._steps: deque = deque()
+        self._inbox: deque = deque()  # bars the source gave that aren't taken yet
+        self._stopping = False
         self._counts = dict.fromkeys(("late", "refused"), 0)
         self._equity: list = []
         self._ledger: list = []
@@ -543,15 +562,20 @@ class Runner:
 
     # --- the loop ------------------------------------------------------------------------
     def step(self) -> RunStep | None:
-        """Take bars until a step closes, and return it; None when the data has no more."""
+        """Take bars until a step closes, and return it. None when the data has no more or ``stop()`` was called. On a
+        live feed it waits for the next one."""
+        return self._step(wait=True)
+
+    def _step(self, wait: bool) -> RunStep | None:
         self._open()
         try:
             while not self._steps:
-                bars = self.source.poll()
-                if not bars:
-                    if not self._flush():
-                        return None
-                for b in bars:
+                if self._stopping:
+                    return None
+                if not self._inbox and not self._fetch(wait):
+                    return None
+                if self._inbox and not self._steps:
+                    b = self._inbox.popleft()
                     self._release(b.arrived_us)
                     self._arrive(b)
         except DataError as e:
@@ -562,12 +586,53 @@ class Runner:
             raise
         return self._steps.popleft()
 
+    def _fetch(self, wait: bool) -> bool:
+        """More bars from the source. False when there are none, and, unless ``wait``, when a live feed has none now."""
+        if not self.source.live:
+            self._inbox += self.source.poll()
+            return bool(self._inbox) or self._flush()
+        now = _clock_us()
+        self._release(now)
+        self._tick(now)
+        if self._steps:
+            return True
+        bars = self.source.poll(self._patience(now) if wait else 0.0)
+        now = max(self.now, _clock_us())
+        for b in bars:
+            b.arrived_us = int(now)
+        self._inbox += bars
+        # what is still open or held stays so: it isn't known to be whole, and is given again when the run goes on
+        return bool(bars) or (wait and not self.source.ended)
+
+    def _patience(self, now) -> float:
+        """How long to wait for a bar, in seconds: until something else is due, and never so long that a stop waits."""
+        due = [now + PATIENCE_US]
+        if self._held:
+            due.append(self._held[0][0])
+        a = self.assembler
+        if a is not None and a.deadline is not None and a._open is not None:
+            due.append(a._open.opened + a.deadline + 1)
+        return max(0.0, (min(due) - now) / 1e6)
+
     def until_end(self) -> "Runner":
-        """Run all of the data, then check and close the run."""
-        while self.step() is not None:
+        """Run all of the data, or what a live feed has now, then check and close the run."""
+        return self._run(wait=False)
+
+    def forever(self) -> "Runner":
+        """Run a live feed until ``stop()`` is called, or its writer closes standard input; then check and close the
+        run. On bars from a file, the same as ``until_end()``."""
+        return self._run(wait=True)
+
+    def _run(self, wait) -> "Runner":
+        while self._step(wait) is not None:
             pass
         self.close()
         return self
+
+    def stop(self) -> None:
+        """Ask a run in ``until_end()`` or ``forever()`` to end after the step in hand. For a signal handler or another
+        thread."""
+        self._stopping = True
 
     def close(self) -> None:
         """End the run here: check the open day and commit it."""
@@ -794,6 +859,15 @@ class Runner:
         return self._old is not None
 
     @property
+    def unfinished(self):
+        """The step a stopped run left open, not known to be whole: its time and the instruments it waits for; or None.
+        A run that is continued takes its bars again from the source."""
+        a = self.assembler
+        if a is None or a._open is None:
+            return None
+        return _timestamp(a._open.us), [i for i in a.expected if i not in a._open.rows]
+
+    @property
     def ledger(self):
         """The closed trades so far, in the order they closed, as a DataFrame."""
         import pandas as pd
@@ -822,6 +896,11 @@ class Runner:
     def __repr__(self) -> str:
         return (f"<weir run of {self.strategy.name} in {self.run_dir}: {len(self._equity)} steps, "
                 f"{len(self._ledger)} trades{', closed' if self._closed_run else ''}>")
+
+
+def _clock_us() -> int:
+    """The time of day, in µs since the epoch."""
+    return time.time_ns() // 1000
 
 
 def _same_bits(a, b) -> bool:
