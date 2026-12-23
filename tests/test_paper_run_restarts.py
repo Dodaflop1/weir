@@ -333,6 +333,28 @@ class Snapshots(Restarts):
                 self.assertSameRecord(whole, d, (name, why))
 
     @unsynced()
+    def test_one_that_cannot_be_written(self):
+        """An older one is kept, and the steps after it are run again; the run itself goes on."""
+        real, n = os.replace, [0]
+
+        def busy(src, dst):
+            n[0] += 1
+            if n[0] > 140 and dst.endswith("state.json"):
+                raise PermissionError(13, "in use")
+            return real(src, dst)
+        for name, s, df in self.programs():
+            whole, d = self.dir(), self.dir()
+            self.go(s, df, whole)
+            n[0] = 0
+            with mock.patch.object(state_module.os, "replace", busy):
+                self.stopped(s, df, d, 180)
+            said, given = self.restart(s, df, d)
+            self.assertIn(f"{given} steps run again", said)
+            self.assertNotIn("from the first bar", said)
+            self.assertTrue(35 < given < 45, given)
+            self.assertSameRecord(whole, d)
+
+    @unsynced()
     def test_one_from_the_other_engine(self):
         """The engine's part of the state is the same from both (0006, §10)."""
         if len(ENGINES) < 2:

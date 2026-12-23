@@ -6,7 +6,7 @@
 
 It only saves time: the journal is the record, and a snapshot that is missing, damaged, older than the journal or of
 another version of Weir is not used. The whole journal is then run again, and gives the same bytes. So a snapshot is
-replaced whole, by a rename, and never waited for on the disk.
+replaced whole, by a rename, and never waited for on the disk; one that can't be written is left out.
 
 **Private** (design 0042, D2): this path, and what is here, may change in any release.
 Use ``from weir.run import ...``.
@@ -15,13 +15,14 @@ Use ``from weir.run import ...``.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import os
 from dataclasses import dataclass
 
 from .book import Book, PortfolioTrades, StrategyTrades
-from .journal import sha256, writing
+from .journal import sha256
 from .orders import PortfolioOrders, StrategyOrders
 
 STEP, DAY = "state.json", "state-day.json"
@@ -74,7 +75,7 @@ def _write(path: str, content: dict) -> None:
     body = json.dumps({"state": VERSION, "weir": __version__, **content}, separators=(",", ":"))
     digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
     tmp = path + ".tmp"
-    with writing(path):
+    with contextlib.suppress(OSError):  # on Windows, another program may have the file open. The one before is kept
         with open(tmp, "w", encoding="utf-8", newline="\n") as f:
             f.write(f"{digest}\n{body}\n")
         os.replace(tmp, path)
