@@ -1904,18 +1904,22 @@ class Signal:
             raise
         return [[None, out[2][p], out[0][p], out[1][p]] for p in present]
 
-    def _run(self, layout: "Layout", eng, outputs=None) -> np.ndarray:
+    def _run(self, layout: "Layout", eng, outputs=None, absent_fills=None) -> np.ndarray:
         """``backtest``'s second step: the engine's raw outputs, (k, T) for one
         instrument, (k, R) for a panel (each long row's, in the long rows'
         order). ``eng`` is ``_engine(...)``'s module. ``outputs`` (output
         indices, design 0017 phase 5) keeps only those rows, in that order:
         a panel's are the only ones the engine stores (the long entry point's
-        output selection), one instrument's are taken from the full run."""
+        output selection), one instrument's are taken from the full run.
+        ``absent_fills``: for a portfolio, a list that gets a panel's fills in
+        instruments without a row (``Portfolio._absent_fills``)."""
         program = self._program(eng)
         ev = {} if layout.events is None else {"events": layout.events}  # design 0023: each event input's table
         if self.ir.adjusted and layout.events is not None:  # design 0020: the capacity, checked before running
             self._adjust_lanes(layout, rust=eng is not None and eng.__name__.endswith("engine_rust"))
             ev["actions"] = layout.cache.get("actions")
+        if absent_fills is not None and layout.kind is not None:
+            ev["absent_fills"] = absent_fills
         if layout.kind is None:
             out = program.batch(layout.arrays, **ev)
             return out if outputs is None else out[np.asarray(outputs, dtype=np.intp)]
@@ -1942,12 +1946,12 @@ class Signal:
     def _panel_defaults(self, long, g) -> None:
         """Inputs a panel may leave out, added to ``long.src`` (strategies: the delisting flags)."""
 
-    def _run_panel(self, kind, data, cols, engine):
+    def _run_panel(self, kind, data, cols, engine, absent_fills=None):
         """The panel backtest proper: ``(outputs (k, R) per long row, the layout)``."""
         eng = _engine(engine, self.ir)
         self._program(eng)
         layout = self._prepare_panel(kind, data, cols, warn_level=5)
-        out = self._run(layout, eng)  # (k, R): in the long rows' order
+        out = self._run(layout, eng, absent_fills=absent_fills)  # (k, R): in the long rows' order
         self._data_warnings(layout)
         self._adjust_warnings(layout, out)
         return out, layout

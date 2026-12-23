@@ -1599,6 +1599,96 @@ pub unsafe extern "C" fn weir_panel_batch_long_events_actions(
     }
 }
 
+/// A fill in a lane without a cell on its grid row (`weir_panel_batch_long_absent_fills`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct WeirAbsentFill {
+    pub row: usize,
+    pub lane: usize,
+    pub qty: f64,
+    pub price: f64,
+    pub cost: f64,
+    pub reason: f64,
+}
+
+/// `weir_panel_batch_long_events_actions` (without tables for a program without event inputs), also reporting the
+/// fills a portfolio with `absent="last_close"` made in lanes without a cell on the row, which no output holds:
+/// up to `fills_cap` of them are written to `fills`, by grid row, then lane, and their number to `n_fills`, which
+/// is above `fills_cap` when some didn't fit.
+///
+/// # Safety
+/// Pointer arguments must be null or valid for the sizes given (handles must come from this library).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn weir_panel_batch_long_absent_fills(
+    p: *const Program,
+    cols: *const *const f64,
+    n_cols: usize,
+    row: *const usize,
+    lane: *const usize,
+    cells: usize,
+    lanes: usize,
+    rows: usize,
+    tables: *const WeirEventTable,
+    n_tables: usize,
+    outputs: *const usize,
+    n_outputs: usize,
+    actions: usize,
+    out: *mut f64,
+    fills: *mut WeirAbsentFill,
+    fills_cap: usize,
+    n_fills: *mut usize,
+    err: *mut c_char,
+    err_len: usize,
+    overflow: *mut WeirPanelOverflow,
+) -> i32 {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if p.is_null() || ((row.is_null() || lane.is_null()) && cells > 0) || n_fills.is_null()
+            || (fills.is_null() && fills_cap > 0) {
+            return Err("null pointer".to_string());
+        }
+        let prog = unsafe { &*p };
+        let k = if outputs.is_null() { prog.outputs().len() } else { n_outputs };
+        let n_out = cells.checked_mul(k).ok_or("the output size overflows")?;
+        if out.is_null() && n_out > 0 {
+            return Err("null pointer".to_string());
+        }
+        let inputs = unsafe { columns(cols, n_cols, cells) }.ok_or("null column")?;
+        let mut fields = Vec::new();
+        let events = unsafe { event_tables(tables, n_tables, &mut fields) }?;
+        let (row, lane) = unsafe { (slice(row, cells), slice(lane, cells)) };
+        let out = unsafe { slice_mut(out, n_out) };
+        let select = if outputs.is_null() { None } else { Some(unsafe { slice(outputs, n_outputs) }) };
+        prog.backtest_panel_long_absent_fills(&inputs, row, lane, lanes, rows, &events, select, actions, out)
+            .map_err(|e| e.to_string())
+    }));
+    match r {
+        Ok(Ok((report, made))) => {
+            for (i, f) in made.iter().take(fills_cap).enumerate() {
+                let f = WeirAbsentFill { row: f.row, lane: f.lane, qty: f.qty, price: f.price, cost: f.cost,
+                                         reason: f.reason };
+                unsafe { fills.add(i).write(f) };
+            }
+            unsafe { n_fills.write(made.len()) };
+            if !overflow.is_null() {
+                let (first_row, first_lane) = report.first.unwrap_or((0, 0));
+                unsafe { overflow.write(WeirPanelOverflow { count: report.count, first_row, first_lane }) };
+            }
+            0
+        }
+        Ok(Err(e)) => {
+            write_err(err, err_len, &e);
+            set_last(Last::Message(e));
+            1
+        }
+        Err(_) => {
+            write_err(err, err_len, "panic during panel batch run");
+            set_last(Last::Static("panic during panel batch run"));
+            2
+        }
+    }
+}
+
 /// Write a push's outcome to `seq` and `late` (each may be null).
 ///
 /// # Safety

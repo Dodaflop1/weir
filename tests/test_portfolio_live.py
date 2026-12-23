@@ -45,7 +45,7 @@ import weir  # noqa: E402
 from test_live_panel import FakeClock, arrivals  # noqa: E402
 from test_guarantees import same  # noqa: E402
 from test_portfolio import hand_panel, hand_portfolio, random_panel, random_portfolio  # noqa: E402
-from weir import WeirWarning, engine_py  # noqa: E402
+from weir import Bool, Price, Ratio, Weights, WeirWarning, engine_py  # noqa: E402
 from weir.engine_py import FILL_REASONS, PORTFOLIO_ACCOUNT_OUTPUTS, PORTFOLIO_LANE_OUTPUTS  # noqa: E402
 from weir.live import Intent, LivePortfolio  # noqa: E402
 from weir.snapshot import WrongProgramError  # noqa: E402
@@ -595,6 +595,225 @@ class HandCases(unittest.TestCase):
 
 
 # --- planted bugs -------------------------------------------------------------------------
+def margin_cases(seeds):
+    """Leveraged long/short portfolios on short panels with missing rows and jumps: accounts go bust while an
+    instrument has no row."""
+    for seed in seeds:
+        rng = np.random.default_rng(7000 + seed)
+
+        @weir.portfolio(name=f"margin{seed}", capital=1000.0, long_only=False, max_gross=3.0, cash_buffer=0.0,
+                        splits=bool(seed % 2))
+        def pf(open: Price, close: Price, w: Ratio, flag: Bool) -> Weights:
+            return Weights(w, rebalance=flag)
+        rows = []
+        for j in range(4):
+            px = 100.0
+            for t in pd.date_range("2024-01-01", periods=22):
+                move = rng.choice([1.0, 0.9, 1.1, 0.5, 2.0], p=[.5, .2, .2, .05, .05])
+                px = float(max(np.round(px * move, 6), 1.0))
+                if rng.random() < .75:
+                    rows.append((t, f"I{j}", px, px, float(rng.integers(-3, 4)) / 3.0, float(rng.random() < .3)))
+        df = pd.DataFrame(rows, columns=["t", "i", "open", "close", "w", "flag"]).set_index(["t", "i"]).sort_index()
+        if seed % 2:
+            df["_split"] = np.where(rng.random(len(df)) < .05, 2.0, 1.0)
+        yield seed, pf, df
+
+
+def _as_given(open: Price, close: Price, w: Ratio, flag: Bool) -> Weights:
+    return Weights(w, rebalance=flag)
+
+
+def _half_each(open: Price, close: Price) -> Weights:
+    return Weights(weir.where(open > 0.0, 0.5, 0.0))
+
+
+class AfterAWarmup(unittest.TestCase):
+    """The first steps after a ``warmup``, or a restart, are those of a live object that got every row through
+    ``update``: every order to send, a liquidation of an instrument without a row included, and what was missed."""
+
+    def steps_match(self, prog, df, engine, count=None):
+        secs = sections(df)
+        names = sorted(set(df.index.get_level_values(1)))
+
+        def live():
+            return prog.live(universe=names, engine=engine)
+        whole = live()
+        want, states = [], []
+        for t, rows in secs:
+            want.append(repr(quiet(whole.update, t, rows)))
+            states.append((whole.state_bytes(), whole.instruments, sorted(whole.universe)))
+        times = df.index.get_level_values(0)
+        flags = {(t, inst): row["_delist"] for t, rows in secs for inst, row in rows.items()}
+        given = df.assign(_delist=[flags[key] for key in df.index])
+        for k in range(1, len(secs)):
+            warm, parts = live(), live()
+            quiet(warm.warmup, given[times <= secs[k - 1][0]])
+            for a in range(k):  # rows fed one way and the other
+                if a % 3 == 1:
+                    quiet(parts.update, *secs[a])
+                else:
+                    quiet(parts.warmup, given[times == secs[a][0]])
+            data, lanes, members = states[k - 1]
+            again = weir.load_state(prog, data, universe=members, instruments=lanes, engine=engine)
+            for how, obj in (("warmup", warm), ("parts", parts), ("restart", again)):
+                for j in range(k, min(k + 3, len(secs))):
+                    self.assertEqual(repr(quiet(obj.update, *secs[j])), want[j], (how, engine, secs[k][0], secs[j][0]))
+            if count is not None:
+                count(whole, want[k], secs[k][1])
+
+    def test_portfolios(self):
+        seen = {"absent liquidation": 0, "missed": 0}
+
+        def count(live, step, rows):
+            seen["missed"] += "missed=[]" not in step
+            sent = step.partition("intents=")[2].partition(", expected_fills")[0]
+            seen["absent liquidation"] += "liquidation" in sent and any(
+                f"'{n}': Intent" in sent for n in live.instruments if n not in rows)
+        for _, pf, df in margin_cases(range(12)):
+            for engine in ENGINES:
+                self.steps_match(pf, df, engine, count)
+        self.assertGreater(min(seen.values()), 5, seen)
+
+    def bust_without_b(self, engine, held_first):
+        """The step on which A's rise ruins the account while B has no row. B is bought on day 1 by ``update`` and sold
+        in the warmup that follows (``held_first``), or bought in the warmup."""
+        @weir.portfolio(capital=1000.0, long_only=False, max_gross=3.0, cash_buffer=0.0)
+        def pf(open: Price, close: Price, w: Ratio, flag: Bool) -> Weights:
+            return Weights(w, rebalance=flag)
+        days = pd.date_range("2024-01-01", periods=6)
+
+        def day(i, a, b, flag, px=10.0):
+            rows = {"A": dict(open=px, close=px, w=a, flag=flag, _delist=0.0)}
+            if b is not None:
+                rows["B"] = dict(open=10.0, close=10.0, w=b, flag=flag, _delist=0.0)
+            return days[i], rows
+        first, then = (.19, 0.0) if held_first else (0.0, .19)
+        secs = [day(0, -.9, first, 1.0), day(1, 0.0, 0.0, 0.0), day(2, -.9, then, 1.0), day(3, 0.0, 0.0, 0.0),
+                day(4, 0.0, None, 0.0, px=40.0)]
+        live, twin = (pf.live(universe=["A", "B"], engine=engine) for _ in range(2))
+        for t, rows in secs[:4]:
+            twin.update(t, rows)
+        for t, rows in secs[:2]:
+            live.update(t, rows)
+        live.warmup(pd.DataFrame({(t, n): r for t, rows in secs[2:4] for n, r in rows.items()}).T)
+        got, want = live.update(*secs[4]), twin.update(*secs[4])
+        self.assertTrue(got.stopped)
+        self.assertEqual(repr(got), repr(want))
+        return got.intents
+
+    def test_no_order_for_a_position_the_warmup_sold(self):
+        # the review's case: 19 of B bought before the warmup and sold in it, then a phantom order to sell 19 again
+        for engine in ENGINES:
+            self.assertEqual({n: (i.qty, i.reason) for n, i in self.bust_without_b(engine, True).items()},
+                             {"A": (90.0, "liquidation")})
+
+    def test_the_order_for_a_position_the_warmup_bought(self):
+        for engine in ENGINES:
+            self.assertEqual({n: (i.qty, i.reason) for n, i in self.bust_without_b(engine, False).items()},
+                             {"A": (90.0, "liquidation"), "B": (-19.0, "liquidation")})
+
+    def later_busts(self, engine, warm):
+        """The intents of each step after the first ``warm`` days went through ``warmup``, checked against a live object
+        that got every day through ``update``. B is bought on day 1, then has no row; A's rise ruins the account on
+        day 3."""
+        pf = weir.portfolio(capital=1000.0, long_only=False, max_gross=3.0, cash_buffer=0.0)(_as_given)
+        days = pd.date_range("2024-01-01", periods=5)
+        secs = [(days[i], {n: dict(open=px, close=px, w=w if i == 0 else 0.0, flag=float(i == 0), _delist=0.0)
+                           for n, px, w in (("A", a, -.9), ("B", 10.0, .19)) if n == "A" or i < 2})
+                for i, a in enumerate((10.0, 10.0, 10.0, 40.0, 40.0))]
+        live, twin = (pf.live(universe=["A", "B"], engine=engine) for _ in range(2))
+        live.warmup(pd.DataFrame({(t, n): r for t, rows in secs[:warm] for n, r in rows.items()}).T)
+        want = [twin.update(*sec) for sec in secs][warm:]
+        got = [live.update(*sec) for sec in secs[warm:]]
+        self.assertEqual([repr(x) for x in got], [repr(x) for x in want])
+        return [{n: (i.qty, i.reason) for n, i in step.intents.items()} for step in got]
+
+    def test_a_bust_on_a_later_update_while_b_is_still_absent(self):
+        for engine in ENGINES:
+            self.assertEqual(self.later_busts(engine, 2),
+                             [{}, {"A": (90.0, "liquidation"), "B": (-19.0, "liquidation")},
+                              {"B": (-19.0, "liquidation")}])
+
+    def test_a_bust_inside_the_warmup(self):
+        for engine in ENGINES:
+            self.assertEqual(self.later_busts(engine, 4), [{"B": (-19.0, "liquidation")}])
+
+    def test_an_ordinary_order_missed_after_a_warmup(self):
+        # B's order, decided at the warmup's last close, has no bar to fill on
+        for engine in ENGINES:
+            pf = weir.portfolio(capital=1000.0, cash_buffer=0.0)(_half_each)
+            days = pd.date_range("2024-01-01", periods=2)
+            live = pf.live(universe=["A", "B"], engine=engine)
+            live.warmup(pd.DataFrame(dict(open=10.0, close=10.0),
+                                     index=pd.MultiIndex.from_product([days[:1], ["A", "B"]])))
+            step = live.update(days[1], {"A": dict(open=10.0, close=10.0)})
+            self.assertEqual((list(step.expected_fills), step.missed), (["A"], ["B"]))
+
+    def test_random_portfolios(self):
+        for seed, pf, df in live_cases(range(30))[:6]:
+            t = df.index.get_level_values(0)
+            df = df[t <= t.unique().sort_values()[:20][-1]]
+            self.steps_match(pf, df, ENGINES[seed % len(ENGINES)])
+
+    def test_panel_strategies(self):
+        @weir.strategy(capital=1000.0, size=weir.units(1), sleeves=4)
+        def s(open: Price, high: Price, low: Price, close: Price, w: Ratio, flag: Bool) -> weir.Orders:
+            return weir.Orders(entry=w, exit=flag, stop=weir.from_entry(0.1), entry_type=weir.limit(close))
+        for _, _, df in margin_cases(range(0, 6, 2)):
+            for engine in ENGINES:
+                self.steps_match(s, df.assign(high=df["close"] + 1.0, low=df["close"] - 1.0), engine)
+
+    def test_a_strategy(self):
+        @weir.strategy(capital=1000.0, size=weir.units(1))
+        def s(open: Price, high: Price, low: Price, close: Price, w: Ratio, flag: Bool) -> weir.Orders:
+            return weir.Orders(entry=w, exit=flag, stop=weir.from_entry(0.1), entry_type=weir.limit(close))
+        for _, _, df in margin_cases(range(4)):
+            one = df.xs("I0", level=1).drop(columns="_split", errors="ignore")
+            one = one.assign(high=one["close"] + 1.0, low=one["close"] - 1.0)
+            rows = one.to_dict("records")
+            for engine in ENGINES:
+                whole, want, states = s.live(engine=engine), [], []
+                for r in rows:
+                    want.append(repr(whole.update(**r)))
+                    states.append(whole.state_bytes())
+                for k in range(1, len(rows)):
+                    warm = s.live(engine=engine)
+                    warm.warmup(one.iloc[:k])
+                    for obj in (warm, weir.load_state(s, states[k - 1], engine=engine)):
+                        self.assertEqual([repr(obj.update(**r)) for r in rows[k:]], want[k:])
+
+    def test_a_warmup_that_is_refused_changes_nothing(self):
+        for _, pf, df in margin_cases([1, 3]):
+            secs, live = sections(df), pf.live(universe=["I0", "I1", "I2", "I3"])
+            twin = pf.live(universe=["I0", "I1", "I2", "I3"])
+            for t, rows in secs[:8]:
+                quiet(live.update, t, rows), quiet(twin.update, t, rows)
+            bad = df[df.index.get_level_values(0) > secs[7][0]].copy()
+            bad.iloc[-1, bad.columns.get_loc("_split")] = -1.0
+            with self.assertRaises(ValueError):
+                quiet(live.warmup, bad)
+            for t, rows in secs[8:]:
+                self.assertEqual(repr(quiet(live.update, t, rows)), repr(quiet(twin.update, t, rows)))
+
+    def test_an_update_that_raises_after_the_bar_was_taken(self):
+        # an error raised once the engine has the bar: the next step still knows what is held and waiting
+        for _, pf, df in margin_cases([0, 1, 2]):
+            secs, names = sections(df), ["I0", "I1", "I2", "I3"]
+            for k in range(1, len(secs)):
+                live, twin = pf.live(universe=names), pf.live(universe=names)
+                for t, rows in secs[:k - 1]:
+                    quiet(live.update, t, rows), quiet(twin.update, t, rows)
+                quiet(twin.update, *secs[k - 1])
+                real = live._checked_update
+
+                def late(t, rows):
+                    real(t, rows)
+                    raise WeirWarning("made an error")
+                with mock.patch.object(live, "_checked_update", late), self.assertRaises(WeirWarning):
+                    quiet(live.update, *secs[k - 1])
+                self.assertEqual(repr(quiet(live.update, *secs[k])), repr(quiet(twin.update, *secs[k])))
+
+
 def _intents_from_post_fill_positions(self, values):
     """Planted: the order taken against the positions after this row's fills
     were applied again (the units output already holds them)."""

@@ -1331,11 +1331,12 @@ class LivePanelStrategy(SplitsMixin, LivePanel):
         """Feed a long frame through ``update`` (as ``LivePanel.warmup``) and
         return the ``PanelResult`` a backtest of it gives. The frame must
         carry the ``_delist`` column where instruments delist (a live panel's
-        ``log`` does)."""
+        ``log`` does). A position held when it begins isn't among its trades:
+        ``carried_in`` lists it."""
         from . import panel
-        from .orders import PanelResult, _keeps_prices, _quietly, _Seed, _stream_engine, long_prices
+        from .orders import PanelResult, _quietly, _Seed, _stream_engine, long_prices
         s = self.signal
-        seed = _Seed.of(s, self._stream, self._lane, self._universe) if _keeps_prices(s) else None  # its start
+        seed = _Seed.of(s, self._stream, self._lane, self._universe, self._listed)  # the state it starts from
         with self._undone_if_refused():
             res, long = self._feed(data, events)
             pd = _pandas()
@@ -1343,7 +1344,7 @@ class LivePanelStrategy(SplitsMixin, LivePanel):
             prices = long_prices(s, long, lambda: _quietly(s._prepare_panel, panel.LONG, data, dict(events)),
                                  _stream_engine(self._stream), seed, lambda: _replay_feed(s, data, events))
             return PanelResult(bars, s, long, panel.grid(long), prices=prices,
-                               split=long.src.get(s.SPLIT_INPUT) if s.splits else None)
+                               split=long.src.get(s.SPLIT_INPUT) if s.splits else None, seed=seed)
 
     def __repr__(self) -> str:
         return (f"<weir live panel strategy {self.signal.name}: {len(self._universe)} instruments in the universe, "
@@ -1445,7 +1446,13 @@ class LivePortfolio(SplitsMixin, LivePanel):
     def update(self, t, rows: dict) -> PortfolioStep:
         """One cross-section of finished bars; returns a :class:`PortfolioStep`."""
         from .engine_py import FILL_REASONS, PORTFOLIO_ACCOUNT_OUTPUTS, PORTFOLIO_LANE_OUTPUTS
-        out = self._checked_update(t, rows)
+        ticks_ = self._ticks
+        try:
+            out = self._checked_update(t, rows)
+        except BaseException:
+            if self._ticks != ticks_:  # a warning made an error, raised after the engine took the rows
+                self._read_state()
+            raise
         names = self.signal.output_names
         nl = len(PORTFOLIO_LANE_OUTPUTS)
         values, fills, delists = {}, {}, {}
@@ -1478,23 +1485,40 @@ class LivePortfolio(SplitsMixin, LivePanel):
         """Feed a long frame through ``update`` (as ``LivePanel.warmup``) and
         return the ``PortfolioResult`` a backtest of it gives. The frame must
         carry the ``_delist`` column where instruments delist (a live
-        portfolio's ``log`` does)."""
+        portfolio's ``log`` does). A position held when it begins isn't among
+        its trades: ``carried_in`` lists it."""
         from . import panel
-        from .portfolio import PortfolioResult
+        from .portfolio import PortfolioResult, snapshot_state
+        held = None
+        if self._lanes:  # what this warmup begins with
+            st = snapshot_state(self._stream.snapshot(), len(self._lanes))
+            held = dict(zip(self._lanes, zip(st["units"], st["mark"])))
         with self._undone_if_refused():
             res, long = self._feed(data, events)
             pd = _pandas()
             g = panel.grid(long)
             bars = pd.DataFrame(res.T, columns=list(self.signal.output_names), index=long.index, copy=False)
-            return PortfolioResult(bars, self.signal, g.t, g.lane, list(g.lanes), long.level0,
-                                   **self.signal._split_inputs(long.src))
+            result = PortfolioResult(bars, self.signal, g.t, g.lane, list(g.lanes), long.level0, held=held,
+                                     **self.signal._split_inputs(long.src))
+        self._read_state()
+        return result
 
     def _restored(self, instruments, t, listing=None) -> None:
         """As ``LivePanel._restored``, then the holdings and the pending
-        intents from the portfolio's state at the end of the snapshot (design
-        0015 §12), so the first update after a restart reports the fills of
-        the intents sent before it."""
+        intents (``_read_state``), so the first update after a restart reports
+        the fills of the intents sent before it."""
         super()._restored(instruments, t, listing)
+        self._read_state()
+
+    def _read_state(self) -> None:
+        """The holdings and the intents waiting to fill, from the portfolio's
+        state at the end of the stream's snapshot (design 0015 §12): what
+        ``update`` keeps from step to step, after rows it didn't return a step
+        for (a warmup's, or those before a restart). The next step needs them:
+        an instrument without a row then is in no output, but its liquidation
+        is an intent and its lost order is ``missed``."""
+        if not self._lanes:
+            return
         from .portfolio import snapshot_state
         st = snapshot_state(self._stream.snapshot(), len(self._lanes))
         self._held = dict(zip(self._lanes, st["units"]))

@@ -216,6 +216,8 @@ pub use chain::{ContractBar, Refusal as ChainRefusal, Roll as ChainRoll, RollRea
 pub use chain_api::{ChainBars, ChainOpenInterest, ChainRun, DEFAULT_CHAIN_BARS, DEFAULT_OPEN_INTEREST};
 pub use event_api::{EventColumns, EventField, EventInput, EventPush, EventRowReason, GlobalEventReason, TakenEvent};
 pub use events::DEFAULT_EVENT_CAPACITY;
+#[doc(hidden)]
+pub use panel::AbsentFill;
 pub use snapshot::SnapshotError;
 /// The bits every output NaN is written as (LUC-137): for the tests, not part of the API.
 #[doc(hidden)]
@@ -727,7 +729,7 @@ impl Program {
                   select: Option<&[usize]>, out: &mut [f64]) -> Result<PanelOverflows, TickError> {
         self.no_events()?;
         self.check_panel_long(inputs, row, lane, lanes, rows, select, out.len())?;
-        let o = panel::run_long(&self.inner.ir, inputs, row, lane, lanes, rows, select, out);
+        let o = panel::run_long(&self.inner.ir, inputs, row, lane, lanes, rows, select, out, None);
         Ok(PanelOverflows { count: o.count, first: o.first })
     }
 

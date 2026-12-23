@@ -245,6 +245,16 @@ fn null_batch_arguments_are_refused() {
             check(&format!("long outputs: {what}"), "null pointer", status);
         }
 
+        let mut made = 7usize;
+        for (missing, what) in ["program", "row", "lane", "out", "fills", "n_fills"].iter().enumerate() {
+            let status = weir_panel_batch_long_absent_fills(
+                unless(missing == 0, p), c, n_in, unless(missing == 1, at.as_ptr()), unless(missing == 2, at.as_ptr()), 1,
+                1, 1, null(), 0, null(), 0, 8, if missing == 3 { null_mut() } else { out }, null_mut(),
+                usize::from(missing == 4), if missing == 5 { null_mut() } else { &mut made }, err, 64, null_mut());
+            check(&format!("absent fills: {what}"), "null pointer", status);
+        }
+        assert_eq!(made, 7); // a rejected call writes no count
+
         let events = |p, tables, out| weir_batch_events(p, c, n_in, 1, tables, 1, out, err, 64, null_mut());
         let table = |known_at, fields| WeirEventTable { known_at, len: 1, fields, n_fields: 2, period: null(),
                                                       revision: null(), lane: null() };

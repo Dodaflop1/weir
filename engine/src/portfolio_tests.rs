@@ -215,6 +215,46 @@ fn the_long_layout_equals_the_dense_grid_on_portfolios() {
     }
 }
 
+/// LUC-172: with `absent="last_close"` a lane without a cell can trade. No output holds those fills, so
+/// `backtest_panel_long_absent_fills` returns them: with them, a lane's units at each of its cells are the units at
+/// its last one plus every fill since. The outputs are the ones every other entry point gives.
+#[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
+fn the_fills_in_absent_lanes_make_the_units_add_up() {
+    let (mut made, mut runs) = (0, 0);
+    for (s, p, _, last_close, d) in cases(0..200) {
+        let (n, t) = (d.lanes, d.rows);
+        let (row, lane, cols) = crate::panel_tests::long_cells(&d, s);
+        let refs: Vec<&[f64]> = cols.iter().map(Vec::as_slice).collect();
+        let k = p.outputs().len();
+        let (mut out, mut plain) = (vec![0.0; k * row.len()], vec![0.0; k * row.len()]);
+        let a = p.backtest_panel_long(&refs, &row, &lane, n, t, &mut plain).unwrap();
+        let (b, fills) = p.backtest_panel_long_absent_fills(&refs, &row, &lane, n, t, &[], None, 8, &mut out).unwrap();
+        assert_eq!(a, b);
+        assert!(out.iter().zip(&plain).all(|(x, y)| same(*x, *y)), "seed {s}");
+        assert!(fills.is_empty() || last_close, "seed {s}: an absent lane traded");
+        assert!(fills.windows(2).all(|w| (w[0].row, w[0].lane) < (w[1].row, w[1].lane)), "seed {s}: order");
+        for f in &fills {
+            assert!(!d.presence[f.lane * t + f.row], "seed {s}: a cell's fill is in its outputs");
+        }
+        made += fills.len();
+        runs += usize::from(!fills.is_empty());
+        let cell = |r: usize, l: usize| row.iter().zip(&lane).position(|(&x, &y)| (x, y) == (r, l));
+        let at = |m: usize, i: usize| out[m * row.len() + i];
+        for l in 0..n {
+            let mut units = 0.0;
+            for r in 0..t {
+                units += fills.iter().filter(|f| (f.row, f.lane) == (r, l)).map(|f| f.qty).sum::<f64>();
+                let Some(i) = cell(r, l) else { continue };
+                units += [5, 9].iter().map(|&m| at(m, i)).filter(|q| !q.is_nan()).sum::<f64>();
+                let got = at(OUT_UNITS, i);
+                assert!((units - got).abs() <= 1e-9 * (1.0 + got.abs()), "seed {s}, lane {l}, row {r}: {units} {got}");
+            }
+        }
+    }
+    assert!(runs > 10 && made > 50, "{runs} runs, {made} fills");
+}
+
 /// LUC-71: the same at 100%, 92%, 50% and 15% of the cells present, and
 /// with a lane absent mid-history (rows 12..25 of lane 1, on a panel cut to 3 x 40).
 fn presence_mismatch(seeds: std::ops::Range<u64>) -> Option<String> {
