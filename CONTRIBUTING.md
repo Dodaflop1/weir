@@ -96,7 +96,7 @@ python -m venv /tmp/w && /tmp/w/bin/pip install dist/*.whl
 
 ## Docs
 
-The docs site (design 0035) is built with Sphinx from `docs/`, by the `docs` workflow on every pull request; the built site is an artifact of the run. To build it yourself:
+The docs site (design 0035) is built with Sphinx from `docs/`, by the `docs` workflow on every pull request; the built site is an artifact of the run. The `pages` workflow publishes it at <https://dodaflop1.github.io/weir/>. To build it yourself:
 
 ```bash
 python -m pip install -r docs/requirements.txt -c docs/constraints.txt
@@ -110,6 +110,7 @@ python -m sphinx -W --keep-going -b dirhtml docs docs/_build/html   # then open 
 - **The reference is generated** when the site is built (`docs/_ext/weir_reference.py`), and not committed: one entry per name in `weir.__all__`, one page per diagnostic code, and the command line's help. A new export must be added to a group in that file's `GROUPS`, and a new diagnostic code needs an example, `docs/reference/diagnostics/<code>.py`: a short program that raises exactly that code (or warns with it). The build fails without either. `python docs/_ext/weir_reference.py W0101` runs an example and prints its report.
 - **Every page's examples run**, on both engines, in the `docs` workflow's "Doc examples" job: each document's ```` ```python ```` blocks are joined into one script, and a ```` ```text ```` block right after one (in the same section) must appear in its output. A block that reads the reader's own data gets it from the document's setup in `PRELUDE` in `tests/test_docs.py`; a block that can't run goes in `SKIP` there, by a hash of its text, with the reason. To run them locally: `WEIR_DOC_EXAMPLES=1 python -m pytest tests/test_docs.py`.
 - **Design docs in `docs/design/` are built in place** under Internals; a new one appears there by itself. Their code blocks are proposals and don't run.
+- **The published site is built by `python scripts/build_site.py docs/_build/site`**, in one piece, because a deploy replaces everything that was there: the newest release's docs at the root, built from its tag; `main`'s at `/dev/`; and the replay demo at `/lookahead-replay/`, copied from `case-studies/lookahead-replay/site/`. The script fails if the demo isn't there byte for byte, if a link inside the site leads nowhere, or if a page loads anything from another host. `docs/_publish/` holds what it adds to each version's docs: the version label, the site's address and the 404 page. Only `pages.yml` may deploy to Pages: a second workflow that did would delete these pages. It runs on `main` when the docs, the package or the case studies change, and from the Actions tab (*pages → Run workflow*). If anything fails, the site stays as it was.
 - **Versions are pinned twice:** `docs/requirements.txt` names the packages the site needs (Sphinx, MyST and the theme, and numpy and pandas, because the reference is generated from the package); `docs/constraints.txt` pins everything they install. To move a pin, change `requirements.txt`, install it in a fresh Python 3.13 venv, and replace the list in `constraints.txt` with that venv's `pip freeze`.
 
 ## Releasing
@@ -170,7 +171,7 @@ From then on, every release is [Each release](#each-release) with `CRATES_PUBLIS
 
 3. The `wheels` workflow runs on the tag: it builds and tests the sdist and every wheel except the macOS arm64 one, which it takes from `main`'s run for the same commit, where it was tested on an Apple-chip Mac. It checks the tag matches both version fields, then (after your approval, if you set a reviewer) uploads everything to PyPI.
 4. Once `CRATES_PUBLISH` is `true`, the `crates` workflow also runs on the tag: it checks the docs, the tests, the package and the oldest supported Rust, checks the tag matches the version in `engine/Cargo.toml`, then waits for your approval of the `crates-io` environment, gets a short-lived token by trusted publishing and runs `cargo publish -p weir-signals`. Approve it once the PyPI upload has succeeded, so the two registries stay in lockstep. If crates.io refuses the token, check the trusted publisher's settings against the workflow file name and environment (setup step 1), then re-run the failed job.
-5. Check the PyPI page, then `pip install weir-signals==0.2.0` in a fresh environment; check the crates.io page and that [docs.rs](https://docs.rs/weir-signals) built the docs. Optionally create a GitHub release from the tag.
+5. Check the PyPI page, then `pip install weir-signals==0.2.0` in a fresh environment; check the crates.io page and that [docs.rs](https://docs.rs/weir-signals) built the docs. Optionally create a GitHub release from the tag. The docs site moves to the new release when step 6 is merged, or at once with *Actions → pages → Run workflow* on `main`.
 6. Save the release's fixtures with the wheel that PyPI now has, and check them, on Linux:
 
    ```bash
