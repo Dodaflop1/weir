@@ -79,8 +79,7 @@ class Specimens:
         for table in ("bars", "trades", "fills", "carried_in"):
             if hasattr(res, table):
                 ls.columns(f"{name}.{table}", getattr(res, table), note)
-        days = res.equity.index.normalize().nunique()
-        for table in ("by_year", "by_month") if days > 1 else ():   # bars of a single day make them raise a ValueError
+        for table in ("by_year", "by_month"):
             ls.columns(f"{name}.{table}()", getattr(res, table)(), note, index=True)
         ls.keys(f"{name}.stats()", res.stats(), note)
         if hasattr(res, "costs"):
