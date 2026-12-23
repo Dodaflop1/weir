@@ -41,18 +41,25 @@ def main() -> None:
         sys.exit(f"{out} exists: a release's fixtures are saved once and never written again")
     with tempfile.TemporaryDirectory() as tmp:
         pip = [sys.executable, "-m", "pip", "--isolated", "--disable-pip-version-check"]
-        subprocess.run([*pip, "download", "--quiet", "--no-deps", "--only-binary", ":all:", "--index-url", PYPI,
-                        "--dest", os.path.join(tmp, "wheel"), f"weir-signals=={args.version}"], check=True)
+        got = subprocess.run([*pip, "download", "--quiet", "--no-deps", "--only-binary", ":all:", "--index-url", PYPI,
+                              "--dest", os.path.join(tmp, "wheel"), f"weir-signals=={args.version}"])
+        if got.returncode:
+            sys.exit(f"no wheel of weir-signals {args.version} for this machine could be downloaded from PyPI (pip's "
+                     "message is above): is the version published?")
         name, = os.listdir(os.path.join(tmp, "wheel"))
         wheel = os.path.join(tmp, "wheel", name)
         env = os.path.join(tmp, "env")
         venv.create(env, with_pip=False)
         python = os.path.join(env, "Scripts" if os.name == "nt" else "bin", "python")
-        subprocess.run([*pip, "--python", python, "install", "--quiet", "--index-url", PYPI, wheel], check=True)
+        installed = subprocess.run([*pip, "--python", python, "install", "--quiet", "--index-url", PYPI, wheel])
+        if installed.returncode:
+            sys.exit("the wheel could not be installed (pip's message is above)")
         # -I: neither this checkout nor PYTHONPATH can stand in for the wheel
         clean = {k: v for k, v in os.environ.items() if not k.startswith("WEIR_")}
-        subprocess.run([python, "-I", os.path.abspath(__file__), args.version, "--out", out,
-                        "--programs", os.path.abspath(args.programs), "--in-wheel", wheel], cwd=tmp, env=clean, check=True)
+        ran = subprocess.run([python, "-I", os.path.abspath(__file__), args.version, "--out", out,
+                        "--programs", os.path.abspath(args.programs), "--in-wheel", wheel], cwd=tmp, env=clean)
+        if ran.returncode:
+            sys.exit(ran.returncode)
     print(f"saved {out}")
 
 

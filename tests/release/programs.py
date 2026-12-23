@@ -8,8 +8,8 @@ The rules that keep the results the same bits on every system:
 - only Weir's public API, so that every later version can still compile the source;
 - data from whole numbers over a power of two or a hundred (``Whole``, in plain Python integers), never from numpy's
   random numbers, whose stream may change;
-- ``log``, ``exp`` and powers only where the exact answer is a whole number, since they call the system's maths
-  library (``maths_library``);
+- ``log``, ``exp`` and powers only where a float holds the exact answer (8, 0.5, infinity), since they call the
+  system's maths library (``maths_library``, ``edge_values``);
 - calendars that start and end in the past: a program holds its calendar, and the time-zone database may still change
   what it says about the years to come (Weir's own default runs to 2099);
 - prices and fills above 0: what happens at 0 and below was changed on purpose after 0.8.1 (LUC-173, LUC-175).
@@ -27,11 +27,11 @@ from weir import (Bool, Breakeven, Calendar, Capacity, Category, Costs, Events, 
                   bars_since_lowest, both, by_time, ceil, clip, contracts, crossover, crossunder, cs_bottom, cs_count,
                   cs_demean, cs_mean, cs_rank, cs_sum, cs_top, cs_zscore, cummax, cummin, cumprod, cumsum,
                   day_of_month, diff, either, ema, exp, expanding_mean, expanding_std, ffill, fillna, floor,
-                  from_entry, highest, hour, hours, isnan, lag, limit, local_date, log, lowest, maximum, minimum,
-                  minute, minute_of_day, month, notional, pct_change, percent_of_equity, portfolio, retick, risk,
+                  from_entry, highest, hour, hours, isnan, lag, limit, local_date, log, log_return, lowest, maximum, microseconds,
+                  milliseconds, minimum, minute, minute_of_day, month, notional, pct_change, percent_of_equity, portfolio, retick, risk,
                   rolling_corr, rolling_count, rolling_cov, rolling_kurt, rolling_max, rolling_mean, rolling_meandev,
                   rolling_median, rolling_min, rolling_quantile, rolling_rank, rolling_regression, rolling_skew,
-                  rolling_std, rolling_sum, rolling_var, rolling_vwap, rolling_weighted, scan,
+                  rolling_std, rolling_sum, rolling_var, rolling_vwap, rolling_weighted, scan, seconds,
                   session_close, session_open, sign, signal, sqrt, stop, stop_limit, strategy, ta, timeframe, trail,
                   units, valuewhen, vwap, weekday, where, year, zscore)
 from weir.account_rules import AccountRules, DailyLoss, MaxDrawdown, before_close
@@ -49,7 +49,9 @@ MIDNIGHTS = Calendar("America/New_York", start="2024-01-01", end="2024-12-31", n
 CHICAGO_2024 = Calendar.session("America/Chicago", "17:00", "16:00", start="2024-01-01", end="2024-12-31",
                                 name="Chicago")
 
-PROGRAMS = {}  # name -> (the program, its data: a function giving (data, {event input: table}))
+# name -> (the program, its data: a function giving (data, {event input: table}) and, where live gets the events
+# later than the table says, [(the step before which it gets one, its input, its values)])
+PROGRAMS = {}
 
 
 def _add(data):
@@ -647,7 +649,7 @@ def adjusted_momentum(t: Time, open: Price, close: Price) -> Weights:
 
 
 # --- futures ------------------------------------------------------------------------------------------------------
-def _chain(seed, first, last, freq_hours, open_interest=False):
+def _chain(seed, first, last, freq_hours, open_interest=False, next_until=None):
     def data():
         w = Whole(seed)
         table = wf.NQ.listing("2025-12", "2026-03", calendar=CHICAGO)
@@ -657,6 +659,8 @@ def _chain(seed, first, last, freq_hours, open_interest=False):
             bars = _bars(w, len(hourly), 4, level=84_000 + 1_140 * j, step=60, gap=8, wick=30)
             traded = w.many(len(hourly), 400, 900)  # the next contract's grows past it two thirds of the way
             for i, t in enumerate(hourly):
+                if j and next_until is not None and t > pd.Timestamp(next_until, tz="UTC"):
+                    continue
                 if i and w.one(1, 25) == 1:
                     continue
                 rows.append((t, name, *(bars[c][i] for c in ("open", "high", "low", "close")),
@@ -693,7 +697,8 @@ def futures_by_expiry(t: Time, open: QUARTER, high: QUARTER, low: QUARTER, close
 @_add(_chain(83_191, "2025-12-02 06:00", "2025-12-12 12:00", 2))
 @strategy(futures=wf.Futures(wf.NQ, roll=wf.Roll.volume(), bar="1h", calendar=CHICAGO), size=percent_of_equity(80),
           capital=900_000, costs=Costs(commission_per_unit=2.5, slippage_ticks=1),
-          roll_costs=Costs(commission_per_unit=1.0, slippage_ticks=2), roll_fill="spread",
+          roll_costs=Costs(commission_per_unit=1.0, commission_per_order=3.0, slippage_ticks=2),
+          roll_fill="spread",
           margin=Margin.per_contract(initial=60_000, maintenance=50_000))
 def futures_by_volume(t: Time, open: QUARTER, high: QUARTER, low: QUARTER, close: QUARTER) -> Orders:
     return Orders(entry=1.0, stop=as_traded(ema(adjusted(close), 12)) * 0.984375, target=from_entry(0.012))
@@ -719,3 +724,431 @@ def _funding_columns(w, n, bars):
 def funding_and_capped_stops(t: Time, open: Price, high: Price, low: Price, close: Price, volume: Volume,
                              side: Ratio, paid: Price) -> Orders:
     return Orders(entry=side, stop=from_entry(-0.02), target=from_entry(0.02), funding=paid)
+
+
+# --- options of what is above -------------------------------------------------------------------------------------
+def _ties():
+    w = Whole(210)
+    x, y = _column(w.many(90, 0, 6), 4), _column(w.many(90, 200, 212), 4)
+    x[[22, 23]] = np.nan
+    y[50] = np.nan
+    return pd.DataFrame({"x": x, "y": y}, index=_times(90, freq="1min", w=w, missing=5)), {}
+
+
+@_add(_ties)
+@signal
+def order_statistics(t: Time, x: Ratio, y: Price):
+    by_time_ = rolling_regression(y, "9min", x=x)
+    return {**{f"quantile_{how}": rolling_quantile(y, 8, 0.3, interpolation=how)
+               for how in ("linear", "lower", "higher", "nearest", "midpoint")},
+            "quantile_time": rolling_quantile(y, "9min", 0.35), "rank_min": rolling_rank(y, 8, method="min"),
+            "rank_down": rolling_rank(y, 8, ascending=False), "rank_max": rolling_rank(x, 6, "max", False, True),
+            "rank_time": rolling_rank(y, "9min", ascending=False), "cov_time": rolling_cov(x, y, "9min"),
+            "slope": by_time_.slope, "residual": by_time_.residual, "r2": by_time_.r2,
+            "trend_time": rolling_regression(y, "9min").fitted}
+
+
+@_add(_prices(211, blank=(17, 18), more=lambda w, n, b: {"one": np.ones(n)}))
+@signal
+def other_operators(t: Time, high: Price, low: Price, close: Price, one: Price):
+    h4 = timeframe("4h", bar="1h")
+    last = h4.last(close)
+    return {"log_return": log_return(one, 2), "change": pct_change(close, 3), "tr": ta.tr(high, low, close),
+            "tr_first": ta.tr(high, low, close, True), "sample": ta.stdev(close, 6, biased=False),
+            "band": ta.bb(close, 6, 2.0, ma="rma").upper, "band_wma": ta.bb(close, 6, 2.0, ma="wma").mid,
+            "channel": ta.kc(high, low, close, 6, 1.5, use_true_range=False, series=low).lower,
+            "method": close.shift(1).rolling(4).median(), "ewm": close.ewm(span=7, adjust=False).mean(),
+            "summed": scan(0.0, lambda s: s * 0.5 + fillna(last, 1.0), unit=Price, on=h4),
+            "seconds": rolling_max(close, seconds(9_000)), "gap": (t - lag(t)) / milliseconds(500),
+            "small": (t - lag(t)) / microseconds(250)}
+
+
+@_add(_universe)
+@signal
+def cross_section_groups(close: Price, volume: Volume, sector: Category):
+    r = close / lag(close, 2) - 1.0
+    big = volume > 350.0
+    return {"percent": cs_rank(r, pct=True), "mean": cs_mean(r, by=sector), "demean": cs_demean(r, by=sector),
+            "demean_big": cs_demean(r, among=big), "zscore": cs_zscore(r, by=sector),
+            "zscore_big": cs_zscore(r, among=big), "count": cs_count(big, by=sector), "sum": cs_sum(volume, by=sector),
+            "sum_big": cs_sum(volume, among=big), "top": where(cs_top(r, 1, by=sector), 1.0, 0.0),
+            "top_big": where(cs_top(r, 1, among=big), 1.0, 0.0), "bottom": where(cs_bottom(r, 1, by=sector), 1.0, 0.0)}
+
+
+LONDON = Calendar.session("Europe/London", "08:00", "16:30", breaks=("12:00", "13:00"), extended=("07:00", "18:00"),
+                          late_opens={"2024-03-12": "10:00"}, start="2024-01-01", end="2024-12-31", name="London")
+
+
+@_add(_prices(212, n=120, freq="30min", start="2024-03-11 06:00"))
+@signal
+def session_hours(t: Time, high: Price, close: Price):
+    regular, extended = (timeframe("1D", bar="30min", calendar=LONDON, hours=h) for h in ("regular", "extended"))
+    h2 = timeframe("2h", bar="30min", calendar=LONDON)
+    return {"close": regular.last(close), "count": regular.so_far.count(close), "high": extended.so_far.max(high),
+            "two_hours": h2.last(close), "ends": where(session_close(t, bar="30min", calendar=LONDON), 1.0, 0.0)}
+
+
+@_add(_adjusted_bars)
+@signal
+def dividend_adjusted(t: Time, close: Price) -> Ratio:
+    a = adjusted(close, dividends=True)
+    return a / lag(a, 1) - 1.0
+
+
+def _two_clocks():
+    w = Whole(213)
+    times = _times(60)
+    first = int(_us(times)[0])
+    known = sorted(first + w.one(0, 58 * 60) * 60_000_000 for _ in range(20))
+    news = pd.DataFrame({"known_at": known, "due": [k + w.one(1, 30) * HOUR for k in known],
+                         "kind": _column(w.many(20, 1, 3))})
+    expiry = times + pd.Timedelta("90h")
+    return pd.DataFrame({"expiry": expiry, "x": _column(w.many(60, 1, 9))}, index=times), {"news": news}
+
+
+@_add(_two_clocks)
+@signal
+def event_field_types(t: Time, expiry: Time, x: Ratio, news: Events(due=Time, kind=Category, bar="1h", t="t")):
+    return {"left": (expiry - t) / hours(1), "due": (news.due - t) / hours(1), "second": where(news.kind == 2, x, 0.0)}
+
+
+def _late():
+    """Two reports in three reach the live program late: after a bar whose end had passed ``known_at``. They count
+    from the bar they arrive in, so the backtest's table has them known at its end."""
+    w = Whole(214)
+    times = _times(60)
+    ends = [int(t) + HOUR for t in _us(times)]
+    delay = 300_000_000
+    pushes, table = [], []
+    for step in range(3, 57, 3):
+        late = w.one(1, 3) > 1
+        known = ends[step] - delay - (w.one(2, 5) * HOUR // 2 if late else w.one(1, 50) * 60_000_000)
+        score = w.one(-16, 16) / 8
+        pushes.append((step, "news", {"known_at": known, "score": score}))
+        table.append((ends[step] - delay if late and known + delay <= ends[step - 1] else known, score))
+    return (pd.DataFrame({"x": _column(w.many(60, 1, 9))}, index=times),
+            {"news": pd.DataFrame(table, columns=["known_at", "score"])}, pushes)
+
+
+@_add(_late)
+@signal
+def late_events(t: Time, x: Ratio, news: Events(score=Ratio, bar="1h", delay="5min")):
+    return {"score": news.score * x, "count": news.count("6h"), "sum": news.new_sum(news.score),
+            "age": news.age / hours(1), "mean": rolling_mean(news.score, 3)}
+
+
+def _unlisted_reports():
+    times = _times(40)
+    w = Whole(215)
+    frames = {name: pd.DataFrame(_bars(w, 40 - first, level=600), index=times[first:])
+              for name, first in (("A", 0), ("B", 0), ("C", 30))}
+    first = int(_us(times)[0])
+    known = sorted(first + w.one(-120, 38 * 60) * 60_000_000 for _ in range(24))
+    news = pd.DataFrame({"known_at": known, "instrument": ["ABC"[w.one(0, 2)] for _ in range(24)],
+                         "score": _column(w.many(24, -16, 16), 8)})
+    return _panel(frames)[["close"]], {"news": news}
+
+
+@_add(_unlisted_reports)
+@signal
+def reports_before_listing(t: Time, close: Price, news: Events(score=Ratio, bar="1h")):
+    return {"count": news.count(), "score": news.score, "before": lag(news.score, 1), "close": lag(close, 1)}
+
+
+# --- options of the broker ----------------------------------------------------------------------------------------
+@_add(_prices(220, n=120, freq="1h", start="2024-03-11 08:00", more=_with_side))
+@strategy(size=units(10), costs=Costs(commission_pct=0.02), capital=20_000.0)
+def higher_timeframe_entries(t: Time, open: Price, high: Price, low: Price, close: Price, side: Ratio) -> Orders:
+    h4 = timeframe("4h", bar="1h")
+    trend = ema(h4.last(close), 3, on=h4)
+    return Orders(entry=where(h4.fresh & (close > trend), 1.0, side), stop=trend * 0.96875, target=from_entry(0.03),
+                  exit_on_close=session_close(t, bar="1h", calendar=NEW_YORK))
+
+
+def _traded_reports():
+    w = Whole(221)
+    times = _times(110)
+    first = int(_us(times)[0])
+    known = sorted(first + w.one(0, 108 * 60) * 60_000_000 for _ in range(40))
+    news = pd.DataFrame({"known_at": known, "score": _column(w.many(40, -16, 16), 8)})
+    return pd.DataFrame(_bars(w, 110), index=times), {"news": news}
+
+
+@_add(_traded_reports)
+@strategy(size=notional(5_000), costs=Costs(slippage=0.03125), capital=20_000.0)
+def trades_on_events(t: Time, open: Price, high: Price, low: Price, close: Price,
+                     news: Events(score=Ratio, bar="1h")) -> Orders:
+    return Orders(entry=where(news.arrived, sign(news.score), 0.0), exit=news.age > hours(5), stop=from_entry(-0.02),
+                  when_in_position="reverse")
+
+
+@_add(_prices(222, n=110, over=4, level=1_600, step=12, more=lambda w, n, b: {
+    "side": _sides(w, n, 3), "volume": _column(w.many(n, 50, 900))}))
+@strategy(size=units(150), costs=Costs(slippage_ticks=1), capital=200_000.0, capacity=Capacity(0.25, impact=0.05))
+def impact_in_ticks(open: QUARTER, high: QUARTER, low: QUARTER, close: QUARTER, volume: Volume,
+                    side: Ratio) -> Orders:
+    return Orders(entry=side, entry_type=limit(as_float(close) * (1.0 - side / 256.0)), stop=from_entry(-0.01),
+                  target=from_entry(0.01))
+
+
+def _crash(w, n, bars):
+    """Every fifteenth bar opens a quarter lower or higher, which no stop can save."""
+    for row in range(9, n, 15):
+        up = w.one(0, 1)
+        for c in ("open", "high", "low", "close"):
+            bars[c][row:] *= 1.375 if up else 0.625
+    return {"side": _sides(w, n, 3)}
+
+
+@_add(_prices(66223, n=100, level=2_000, more=_crash))
+@strategy(size=percent_of_equity(800), costs=Costs(commission_pct=0.02), capital=10_000.0,
+          margin=Margin(0.125, 0.0625, 0.5, deficit="forgive"))
+def deficit_forgiven(open: Price, high: Price, low: Price, close: Price, side: Ratio) -> Orders:
+    return Orders(entry=side)
+
+
+@_add(_prices(9224, n=150, over=4, level=1_600))
+@strategy(size=contracts(3, point_value=2), costs=Costs(slippage_ticks=1), capital=5_000.0, bar="1h",
+          account_rules=AccountRules(CHICAGO_2024, daily_loss=DailyLoss(90, fails=True),
+                                     max_drawdown=MaxDrawdown(150, trail="eod"), target=45, on_pass="stop"))
+def account_rules_end(t: Time, open: QUARTER, high: QUARTER, low: QUARTER, close: QUARTER) -> Orders:
+    return Orders(entry=where(close > lag(close, 2), 1.0, -1.0), stop=from_entry(-0.0125), when_in_position="reverse")
+
+
+def _splits_while_waiting(seed, columns):
+    """Six splits, two for one and back, about one every fifteen bars: some while an order rests, some while a
+    trade is held. ``_split`` gives them, as a column of the data may."""
+    def data():
+        w = Whole(seed)
+        rows = [(15 * k + w.one(5, 14), 2.0 if k % 2 == 0 else 0.5) for k in range(6)]
+        bars = _split_prices(_bars(w, 110, level=1_600), rows)
+        split = np.ones(110)
+        for row, value in rows:
+            split[row] = value
+        return pd.DataFrame({**bars, **columns(w, 110, bars), "_split": split}, index=_times(110)), {}
+    return data
+
+
+def _split_columns(w, n, bars):
+    spread = bars["close"] / 512
+    spread[w.many(60, 0, n - 1)] = np.nan  # the last value is used again, across a split too
+    return {"side": _sides(w, n, 3), "spread": spread, "volume": _column(w.many(n, 50, 300))}
+
+
+@_add(_splits_while_waiting(1225, _split_columns))
+@strategy(size=units(20), capital=50_000.0, splits=True)
+def stop_entry_across_splits(open: Price, high: Price, low: Price, close: Price, side: Ratio,
+                             spread: Price) -> Orders:
+    return Orders(entry=side, entry_type=stop(close * (1.0 + side / 64.0)), expire=8,
+                  stop=trail(rolling_mean(high - low, 3) * 4.0), frozen=True,
+                  target=from_entry(0.05),
+                  costs=Costs(commission_per_unit=0.015625, half_spread=spread))
+
+
+@_add(_splits_while_waiting(1226, _split_columns))
+@strategy(size=units(60), costs=Costs(slippage=0.03125), capital=50_000.0, capacity=Capacity(0.2), splits=True,
+          borrow_pct=5.0, bar="1h", margin=Margin(0.5, 0.25, 0.5))
+def orders_across_splits(t: Time, open: Price, high: Price, low: Price, close: Price, side: Ratio,
+                         volume: Volume) -> Orders:
+    trigger = close * (1.0 + side / 128.0)
+    return Orders(entry=side, entry_type=stop_limit(trigger, trigger * (1.0 + side / 256.0)), frozen=True,
+                  stop=close * (1.0 - side / 24.0), target=close * (1.0 + side / 16.0),
+                  breakeven=Breakeven(from_entry(0.0125), moves="stop"))
+
+
+@_add(_chain(227, "2025-12-15 06:00", "2025-12-19 14:00", 1, next_until="2025-12-15 12:00"))
+@strategy(futures=wf.Futures(wf.NQ, roll=wf.Roll.before_expiry(days=2, at="session_end"), bar="1h", calendar=CHICAGO),
+          size=contracts(1), capital=1_000_000, costs=Costs(commission_per_unit=2.5))
+def futures_held_to_expiry(t: Time, open: QUARTER, high: QUARTER, low: QUARTER, close: QUARTER) -> Orders:
+    return Orders(entry=1.0)
+
+
+# --- options of portfolios ----------------------------------------------------------------------------------------
+def _rising(seed):
+    def data():
+        df = _lanes(seed, 40, lambda w, b, n: {}, freq="1D")
+        for name, rows in df.groupby(level=1):
+            grown = np.array([1.0 + max(0, i - 8) / 8 for i in range(len(rows))])
+            here = df.index.get_level_values(1) == name
+            for c in ("open", "high", "low", "close"):
+                df.loc[here, c] = np.floor(df.loc[here, c].to_numpy() * grown * 8) / 8
+        return df, {}
+    return data
+
+
+@_add(_rising(15_230))
+@portfolio(capital=50_000.0, long_only=False, max_gross=3.0, costs=Costs(commission_pct=0.05), borrow_pct=4.0)
+def bust_portfolio(open: Price, close: Price) -> Weights:
+    return Weights(where(rolling_count(close > 0.0, 2) > 0.0, -0.75, 0.0), rebalance=lag(close, 6) > lag(close, 7))
+
+
+@_add(_rising(231))
+@portfolio(capital=50_000.0, long_only=False, max_gross=3.0, fills="close")
+def bust_at_the_close(open: Price, close: Price) -> Weights:
+    return Weights(where(rolling_count(close > 0.0, 2) > 0.0, -0.75, 0.0), rebalance=lag(close, 6) > lag(close, 7))
+
+
+def _ending():
+    return _lanes(9232, 50, lambda w, b, n: {"ends": _column([w.one(1, 25) == 1 for _ in range(n)])}, freq="1D"), {}
+
+
+@_add(_ending)
+@portfolio(capital=40_000.0, absent="last_close", costs=Costs(half_spread=0.03125))
+def priced_at_last_close(open: Price, close: Price, ends: Ratio) -> Weights:
+    return Weights(where(cs_top(close / lag(close, 2), 2), 0.5, 0.0), delist=ends > 0.5)
+
+
+def _portfolio_reports():
+    df, tables = _panel_reports()
+    w = Whole(29_233)
+    split = np.ones(len(df))
+    split[w.many(4, 40, len(df) - 1)] = 2.0
+    bars = {c: df["close"].to_numpy().copy() for c in ("open", "close")}
+    for name in "ABCD":
+        here = np.flatnonzero(df.index.get_level_values(1) == name)
+        for c in bars:
+            bars[c][here] /= np.cumprod(split[here])
+    return pd.DataFrame({**bars, "_split": split}, index=df.index), {"news": tables["news"]}
+
+
+@_add(_portfolio_reports)
+@portfolio(capital=30_000.0, long_only=False, costs=Costs(commission_pct=0.05), splits=True)
+def weights_from_events(t: Time, open: Price, close: Price, news: Events(score=Ratio, bar="1h")) -> Weights:
+    fresh = news.age < hours(12)
+    return Weights(where(fresh, news.score / 4.0, 0.0), rebalance=news.arrived, lot=3.0)
+
+
+# --- values at the edges ------------------------------------------------------------------------------------------
+def _edges():
+    """Nothing, infinities, zeros and runs of one value, between ordinary ones."""
+    w = Whole(240)
+    a, b = _column(w.many(90, -24, 24), 8), _column(w.many(90, -24, 24), 8)
+    a[[12, 40]], a[[25, 60]], a[70:82] = np.inf, -np.inf, 1.5
+    b[[33, 41]], b[[60]], b[64:74] = np.inf, -np.inf, 0.0
+    a[[5, 50]], b[[6, 50]] = np.nan, np.nan
+    return pd.DataFrame({"a": a, "b": b}, index=_times(90, freq="1min", w=w, missing=5)), {}
+
+
+@_add(_edges)
+@signal
+def edge_values(a: Ratio, b: Ratio):
+    whole = floor(b)
+    return {"quotient": a / b, "remainder": a % b, "log": log(where(a > 0.0, 0.0, -1.0)), "exp": exp(whole * 4096.0),
+            "power": abs(whole * 0.0) ** -1, "root": sqrt(a), "sum": cumsum(a), "product": cumprod(b), "max": cummax(a),
+            "std": expanding_std(b), "rounded": round(a / 3.0, 1), "larger": maximum(a, b), "sign": sign(b)}
+
+
+@_add(_edges)
+@signal
+def edge_windows(t: Time, a: Ratio, b: Ratio):
+    return {"mean": rolling_mean(a, 5), "std": rolling_std(a, 5), "std_time": rolling_std(a, "6min"),
+            "sum_time": rolling_sum(a, "6min"), "corr": rolling_corr(a, b, 6), "corr_time": rolling_corr(a, b, "7min"),
+            "cov": rolling_cov(b, a, 6), "r2": rolling_regression(b, 6, x=a).r2, "skew": rolling_skew(a, 6),
+            "kurt": rolling_kurt(b, 6), "quantile": rolling_quantile(a, 5, 0.6), "ema": ema(a, 4),
+            "ema_time": ema(b, halflife="3min"), "zscore": zscore(b, 5), "meandev": rolling_meandev(b, 5)}
+
+
+def _huge():
+    w = Whole(241)
+    x = [2 ** 51 + 4 * v if i % 7 == 3 else v for i, v in enumerate(w.many(50, 1, 900))]
+    return pd.DataFrame({"x": _column(x, 4)}), {}
+
+
+@_add(_huge)
+@signal
+def ticks_overflow(x: QUARTER):
+    return {"double": x * 5, "sum": rolling_sum(x, 4), "total": cumsum(x), "both": x + lag(x, 7)}
+
+
+# --- several options of the broker at once ------------------------------------------------------------------------
+def _busy_columns(w, n, bars):
+    low_rate = w.many(n, 1, 24)
+    return {"side": _sides(w, n, 3), "volume": _column(w.many(n, 0, 900)),
+            "spread": _column([-1 if v == 0 else v for v in w.many(n, 0, 5)], 4),
+            "rate": _column([90 if v == 24 else 2 * v for v in low_rate], 64),
+            "leave": _column([v == 1 for v in w.many(n, 1, 9)])}
+
+
+@_add(_prices(250, n=140, over=4, level=1_600, step=16, gap=10, wick=14, more=_busy_columns))
+@strategy(size=percent_of_equity(900), costs=Costs(commission_pct=0.01, slippage_pct=0.02, slippage_ticks=1),
+          capital=60_000.0, margin=Margin(0.125, 0.0625, 0.25))
+def fill_bar_in_ticks(open: QUARTER, high: QUARTER, low: QUARTER, close: QUARTER, side: Ratio) -> Orders:
+    return Orders(entry=side, entry_type=limit(as_float(close) * (1.0 - side / 512.0)), exits_on_fill_bar=True,
+                  stop=trail(rolling_mean(high - low, 4) * 2.0, activate=from_entry(0.0025)),
+                  target=from_entry(0.0225), breakeven=Breakeven(from_entry(0.005), moves="stop", offset=-0.5))
+
+
+@_add(_prices(36_251, n=140, over=4, level=1_600, step=16, gap=10, wick=14, more=_busy_columns))
+@strategy(size=units(140), capital=90_000.0, capacity=Capacity(0.3, impact=0.03))
+def series_costs_in_ticks(open: QUARTER, high: QUARTER, low: QUARTER, close: QUARTER, volume: Volume, side: Ratio,
+                          spread: Ratio, leave: Bool) -> Orders:
+    return Orders(entry=side, stop=from_entry(-0.0125), when_in_position="reverse", exit_on_close=lag(leave, 1),
+                  costs=Costs(commission_per_order=1.0, slippage=as_float(close) * spread / 1024.0,
+                              half_spread_pct=spread / 64.0))
+
+
+@_add(_prices(131252, n=140, over=4, level=1_600, step=30, gap=30, wick=20, more=_busy_columns))
+@strategy(size=percent_of_equity(700), costs=Costs(slippage_ticks=1), capital=60_000.0,
+          margin=Margin(0.25, 0.125, 0.5), borrow_pct=12.0, cash_pct=6.0, bar="1h")
+def margin_in_ticks(t: Time, open: QUARTER, high: QUARTER, low: QUARTER, close: QUARTER, side: Ratio,
+                    rate: Ratio, leave: Bool) -> Orders:
+    return Orders(entry=side, exit=leave, target=from_entry(0.05), when_in_position="reverse",
+                  initial_margin=rate, maintenance_margin=rate * where(leave, 2.0, 0.5))
+
+
+def _even_splits(w, n, bars):
+    """Prices in half ticks doubled, so that they stay on the grid after a two-for-one split."""
+    rows = [(15 * k + w.one(5, 14), 2.0 if k % 2 == 0 else 0.5) for k in range(n // 15 - 1)]
+    split = np.ones(n)
+    for row, value in rows:
+        split[row] = value
+        for c in ("open", "high", "low", "close"):
+            bars[c][row:] /= value
+    return {"_split": split, "side": _sides(w, n, 3), "spread": _column(w.many(n, 0, 3), 4)}
+
+
+@_add(_prices(253, n=140, over=2, level=800, more=_even_splits))
+@strategy(size=units(20), capital=90_000.0, splits=True)
+def ticks_across_splits(open: QUARTER, high: QUARTER, low: QUARTER, close: QUARTER, side: Ratio,
+                        spread: QUARTER) -> Orders:
+    return Orders(entry=side, entry_type=stop(as_float(close) * (1.0 + side / 96.0)),
+                  stop=trail(rolling_mean(high - low, 3) * 4.0), frozen=True,
+                  target=from_entry(0.05),
+                  costs=Costs(commission_per_unit=0.015625, half_spread=spread))
+
+
+@_add(_prices(21_254, n=170, over=4, level=1_600, step=20, gap=12, wick=30, more=_busy_columns))
+@strategy(size=contracts(15, point_value=2), costs=Costs(commission_per_unit=0.25, slippage_ticks=1),
+          capital=5_000.0, bar="1h", margin=Margin(0.5, 0.25, 0.5), account_rules=AccountRules(
+              CHICAGO_2024, daily_loss=DailyLoss(170), max_drawdown=MaxDrawdown(900, trail="intraday"), target=60,
+              min_days=1, max_day_share=0.75, on_pass="continue", path="worst", flat_by=before_close("2h")))
+def account_rules_and_margin(t: Time, open: QUARTER, high: QUARTER, low: QUARTER, close: QUARTER,
+                             side: Ratio) -> Orders:
+    return Orders(entry=side, entry_type=stop(as_float(close) * (1.0 + side / 256.0)), stop=from_entry(-0.02),
+                  target=from_entry(0.02), exits_on_fill_bar=True)
+
+
+@_add(_chain(28255, "2025-12-08 06:00", "2025-12-12 12:00", 1))
+@strategy(futures=wf.Futures(wf.NQ, roll=wf.Roll.volume(confirm=2, exit_before=5), bar="1h", calendar=CHICAGO),
+          size=risk(9_000), capital=1_000_000, costs=Costs(commission_pct=0.001, slippage_pct=0.002),
+          roll_costs=Costs(half_spread_ticks=1, commission_per_order=3.0))
+def futures_resting_orders(t: Time, open: QUARTER, high: QUARTER, low: QUARTER, close: QUARTER) -> Orders:
+    up = where(adjusted(close) > lag(adjusted(close), 3), 1.0, -1.0)
+    return Orders(entry=up, entry_type=stop(as_float(close) * (1.0 + up / 2_048.0)),
+                  stop=trail(rolling_mean(high - low, 5) * 3.0), target=from_entry(0.01))
+
+
+def _skipped_before_a_split(w, n, bars):
+    """No price on the bar before a split, one time in two: its funding is charged after the split."""
+    rows = [i for i in range(1, n) if bars["close"][i] < bars["close"][i - 1] * 0.75
+            or bars["close"][i] > bars["close"][i - 1] * 1.5]
+    _blank(bars, [i - 1 for i in rows if w.one(0, 1)])
+    return {"side": _sides(w, n, 2), "volume": _column(w.many(n, 100, 900)), "paid": _column(w.many(n, 1, 6), 64)}
+
+
+@_add(_splits_while_waiting(260, _skipped_before_a_split))
+@strategy(size=units(150), costs=Costs(slippage=0.03125), capital=90_000.0, capacity=Capacity(0.2), splits=True,
+          funding_pct=0.01, funding_every="8h", bar="1h")
+def capped_across_splits(t: Time, open: Price, high: Price, low: Price, close: Price, volume: Volume, side: Ratio,
+                         paid: Price) -> Orders:
+    return Orders(entry=side, stop=from_entry(-0.03), when_in_position="reverse", funding=paid)

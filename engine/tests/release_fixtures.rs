@@ -43,6 +43,10 @@ struct Fixture {
     /// How many steps ran before the snapshot, and the snapshot; none for a program that only backtests.
     snapshot: Option<(usize, Vec<u8>)>,
     events: Vec<Event>,
+    /// Where live gets the events later than the table says: the step before which it gets one, and the event.
+    pushes: Option<Vec<(usize, Event)>>,
+    /// The lanes, once they have a row, of the instruments whose events the snapshot holds for it.
+    listing: Vec<usize>,
     inputs: Vec<Vec<f64>>,
     cells: Vec<(usize, usize)>,
     bars: Vec<(usize, Vec<f64>)>,
@@ -79,6 +83,13 @@ fn read(path: &Path) -> Fixture {
             let tok: Vec<&str> = l.split_whitespace().collect();
             (tok[0].parse().unwrap(), tok[1].parse().ok(), tok[2..].iter().map(|s| float(s)).collect())
         }).collect(),
+        pushes: sections.get("pushes").map(|lines| lines.iter().map(|l| {
+            let tok: Vec<&str> = l.split_whitespace().collect();
+            (tok[0].parse().unwrap(), (tok[1].parse().unwrap(), None, tok[2..].iter().map(|s| float(s)).collect()))
+        }).collect()),
+        listing: keys.get("listing-lanes").map_or(Vec::new(), |v| {
+            v.split_whitespace().map(|l| l.parse().unwrap()).collect()
+        }),
         inputs: rows(&section("inputs")),
         cells: section("cells").iter().map(two).collect(),
         bars: section("bars").iter().map(|l| {
@@ -138,6 +149,16 @@ impl Fixture {
         }).collect()
     }
 
+    /// Give `stream` the events that arrive before step `step`.
+    fn push(&self, stream: &mut Stream, step: usize) {
+        let all = self.events.iter().map(|e| (0, e));
+        let events: Vec<(usize, &Event)> = self.pushes.as_ref()
+            .map_or_else(|| all.collect(), |p| p.iter().map(|(s, e)| (*s, e)).collect());
+        for (_, (input, _, values)) in events.into_iter().filter(|e| e.0 == step) {
+            stream.push_event(*input, values[0], &values[1..]).unwrap_or_else(|e| panic!("{}: {e}", self.name));
+        }
+    }
+
     fn single(&self) {
         let (p, k) = (&self.program, self.program.outputs().len());
         let columns = self.columns();
@@ -156,18 +177,21 @@ impl Fixture {
         let run = |what: &str, stream: &mut Stream, from: usize| {
             let mut out = vec![0.0; k];
             for i in from..self.rows {
+                if i > from {
+                    self.push(stream, i); // the snapshot already has those of its own step
+                }
                 stream.update_into(&self.inputs[i], &mut out).unwrap_or_else(|e| panic!("{}: {what}: {e}", self.name));
                 self.check(what, i, &out);
             }
         };
         let mut live = p.stream();
-        for (input, _, values) in &self.events {
-            live.reserve_events(*input, self.events.len()).unwrap();
-            live.push_event(*input, values[0], &values[1..]).unwrap();
+        for input in 0..p.event_inputs().len() {
+            live.reserve_events(input, self.events.len()).unwrap();
         }
+        self.push(&mut live, 0);
         run("live", &mut live, 0);
         if let Some((k, state)) = &self.snapshot {
-            // the snapshot holds the events still to come
+            // the snapshot holds the events already pushed
             let mut live = Stream::restore(p, state).unwrap_or_else(|e| panic!("{}: {e}", self.name));
             run("restored", &mut live, *k);
         }
@@ -234,9 +258,8 @@ impl Fixture {
         }
         run("live", &mut live, 0, listed);
         if let Some((k, state)) = &self.snapshot {
-            // by the snapshot every instrument has listed
             let mut live = PanelStream::restore(p, state).unwrap_or_else(|e| panic!("{}: {e}", self.name));
-            run("restored", &mut live, *k, Vec::new());
+            run("restored", &mut live, *k, self.listing.clone());
         }
     }
 
@@ -312,7 +335,7 @@ impl Table {
 #[cfg_attr(miri, ignore = "replays every release's programs: too slow under Miri")]
 fn every_release_still_loads_runs_and_restores() {
     let all = fixtures();
-    assert!(all.len() >= 42, "release fixtures missing: {} programs", all.len());
+    assert!(all.len() >= 72, "release fixtures missing: {} programs", all.len());
     for f in &all {
         if !f.bars.is_empty() {
             f.chain();

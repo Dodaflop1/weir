@@ -2,10 +2,11 @@
 published wheel, and ``tests/test_release_fixtures.py``, which checks that this version still reproduces them.
 ``engine/tests/release_fixtures.rs`` reads the same files in Rust. The format is in ``tests/release/README.md``."""
 
+import ast
 import contextlib
-import copy
 import hashlib
 import importlib.util
+import inspect
 import json
 import math
 import os
@@ -57,15 +58,18 @@ class Run:
     """One program on its data, on one engine. ``outputs`` is the backtest, one row per output row; ``rows`` the
     names of its columns."""
 
-    def __init__(self, program, data, engine):
+    def __init__(self, program, data, engine, backtest=True):
         self.program, self.engine = program, engine
-        self.data, self.events = data()
+        self.data, self.events, *late = data()
+        self.pushes = late[0] if late else None  # None: every event before the first step
         self.chain = isinstance(self.data, weir.futures.Chain)
         # a futures program's contract table is part of it: the chain's own, for every step
         self.table_of = {} if not self.chain else {"contracts": pd.DataFrame(
             {"contract": self.data.contracts, "last_trade": self.data.last_trade.astype(np.int64),
              "first_notice": self.data.first_notice})}
         self.panel = not self.chain and self.data.index.nlevels == 2
+        if not backtest:
+            return
         with quiet():
             res = program.backtest(self.data, engine=engine, **self.events)
         table = getattr(res, "bars", res)
@@ -80,8 +84,9 @@ class Run:
         return self.program.saved_ir(**self.table_of)
 
     def runs_live(self) -> bool:
-        """Not a portfolio filled at the close its weights read, which only a backtest can do."""
-        return getattr(self.program, "fills", None) != "close"
+        """Not a portfolio filled at the close its weights read, or at an absent instrument's last close: only a
+        backtest can do those."""
+        return getattr(self.program, "fills", None) != "close" and getattr(self.program, "absent", None) != "last_close"
 
     # the rows a live object takes one at a time: a bar, a panel's cross-section or a chain's bars at one time
     def steps(self) -> list:
@@ -128,6 +133,8 @@ class Run:
         """How many steps run before the snapshot: in the middle third, after the row that leaves the most waiting
         (a position, a resting order, a level), so the state has something in it."""
         steps = self.steps()
+        if self.pushes:  # with an event that arrived late, not used yet
+            return min((step for step, _, _ in self.pushes), key=lambda s: abs(s - len(steps) // 2))
         busy = np.sum(~np.isnan(self.outputs) & (self.outputs != 0.0), axis=1)
         if self.chain:  # the last output row is the last step's; the few steps that give none come before it
             rows = [[self.n - len(steps) + i] for i in range(len(steps))]
@@ -147,12 +154,19 @@ class Run:
             else:
                 live = p.live(engine=self.engine, clock=_long_ago, **self.table_of)
             self._push(live)
-            for step in steps[:k]:
+            for i, step in enumerate(steps[:k]):
+                self._push(live, i)
                 self._update(live, step)
+            self._push(live, k)
         extra = {"instruments": list(live.instruments), "listing": list(live.listing)} if self.panel else {}
         return live.state_bytes(), extra
 
-    def _push(self, live) -> None:
+    def _push(self, live, step=None) -> None:
+        """The events a live object gets before its step ``step``; without one, those it gets at the start."""
+        if step is not None or self.pushes is not None:
+            for _, name, row in [p for p in self.pushes or [] if p[0] == step]:
+                live.event(name, **row)
+            return
         if self.chain:
             for known, k, value in self._open_interest():
                 live.open_interest(self.data.contracts[k], known_at=known, value=value)
@@ -185,7 +199,11 @@ class Run:
             else:
                 live = weir.load_state(p, state, engine=self.engine, clock=_long_ago, **self.table_of)
             row = self.n - 1
-            results = [self._update(live, step) for step in steps[k:]]
+            results = []
+            for i, step in enumerate(steps[k:], k):
+                if i > k:
+                    self._push(live, i)
+                results.append(self._update(live, step))
         if self.chain:  # a row the chain's stage leaves out gives nothing: count from the last output row
             for r in reversed([r for r in results if r is not None]):
                 out.insert(0, (row, self._values(r)))
@@ -222,7 +240,12 @@ class Run:
         out = {"columns": np.column_stack([np.asarray(a, dtype=np.float64) for a in layout.arrays[:own]])}
         if self.panel:
             row, lane = layout.engine[0], layout.engine[1]
+            out["lanes"] = list(layout.g.lanes)
             out["cells"] = [(int(r), int(c)) for r, c in zip(row, lane)]
+        out["pushes"] = []
+        for step, name, row in self.pushes or []:
+            k = [n for n, _ in p.event_inputs].index(name)
+            out["pushes"].append((step, k, [row["known_at"], *[row[f] for f, _ in p.event_inputs[k][1].fields]]))
         out["events"] = []
         for k, ((_, decl), (how, table)) in enumerate(zip(p.event_inputs, layout.events or [])):
             for lane, tb in (enumerate(table) if how != "global" else [(None, table)]):
@@ -272,13 +295,16 @@ def write_data(run, k, extra) -> str:
     if k is not None:
         lines.append(f"snapshot-after {k}")
     if run.panel and k is not None:
-        if extra["listing"]:
-            raise SystemExit(f"{run.program.name}: an instrument hasn't listed by the snapshot; the Rust test needs "
-                             "every instrument to have")
         lines.append("lanes " + " ".join(extra["instruments"]))
+        if extra["listing"]:  # with events waiting for its first row; the lanes it and the others then get
+            lines.append("listing " + " ".join(extra["listing"]))
+            lines.append("listing-lanes " + " ".join(str(inputs["lanes"].index(n)) for n in extra["listing"]))
     if inputs.get("events"):
         lines.append(f"[events {len(inputs['events'])}]")
         lines += [f"{i} {'-' if lane is None else lane} " + " ".join(map(_hex, v)) for i, lane, v in inputs["events"]]
+    if inputs.get("pushes"):
+        lines.append(f"[pushes {len(inputs['pushes'])}]")
+        lines += [f"{step} {i} " + " ".join(map(_hex, v)) for step, i, v in inputs["pushes"]]
     if run.chain:
         lines.append(f"[bars {len(inputs['bars'])}]")
         lines += [f"{_hex(t)} {c} " + " ".join(map(_hex, v)) for t, c, *v in inputs["bars"]]
@@ -304,6 +330,7 @@ def read_data(text) -> dict:
             out[key] = value
     k = out.get("snapshot-after")
     return {"n": int(out["rows"]), "k": None if k is None else int(k), "instruments": out.get("lanes", "").split(),
+            "listing": out.get("listing", "").split(),
             "inputs": _read_rows(out["inputs"]) if "inputs" in out else None, "outputs": _read_rows(out["outputs"]),
             "text": out}
 
@@ -324,13 +351,24 @@ def digest(path) -> str:
         return hashlib.sha256(f.read()).hexdigest()
 
 
-def missing_operators(programs) -> list:
-    """The operators of this Weir that no program uses."""
+REFUSED = {"lead", "bfill", "has_next", "is_last_bar", "will_delist"}  # these exist to give an error
+
+
+def missing_operators(path) -> list:
+    """What no program of the file ``path`` uses: a public operator of ``weir`` or an indicator of ``weir.ta`` (its
+    name isn't in the source), or an operation of the compiler."""
     from weir.compiler import ARITY
+    with open(path, encoding="utf-8") as f:
+        tree = ast.parse(f.read())
+    names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+    names |= {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+    public = {n for n in weir.__all__ if getattr(getattr(weir, n), "__module__", "") == "weir.expr"
+              and inspect.isfunction(getattr(weir, n))} - REFUSED
+    public |= {f"ta.{n}" for n in weir.ta.__all__ if inspect.isfunction(getattr(weir.ta, n))}
+    programs = load_programs(path)
     used = {n.op for p, _ in programs.values() for n in p.ir.walk()}
     used |= {n.op for p, _ in programs.values() for e in p.ir.events for n in e.nodes}
-    return sorted(set(ARITY) - used)
-
+    return sorted(n for n in public if n.split(".")[-1] not in names) + sorted(set(ARITY) - used)
 
 def measure(name, program, data) -> dict:
     """What a program gives: its files, by extension. Stops if the two engines, or live and the backtest, disagree,
@@ -368,7 +406,7 @@ def record(programs_file, out, about) -> None:
     if weir.engine() != "rust":
         raise SystemExit("this Weir has no Rust engine")
     programs = load_programs(programs_file)
-    left = missing_operators(programs)
+    left = missing_operators(programs_file)
     if left:
         raise SystemExit(f"no program in {programs_file} uses {', '.join(left)}: add one first")
     files = {}
@@ -403,9 +441,8 @@ def check_prices(name, run) -> None:
 def problems(folder, engine, only=None, exceptions=EXCEPTIONS) -> list:
     """What this Weir does differently from the release saved in ``folder``, on ``engine``: a line for each problem.
 
-    ``engine`` is ``"python"`` or ``"rust"``, both from the source, or ``"saved"``: the saved file on the Rust engine,
-    as ``Program::load`` runs it. A program with calendar fields is left out of the last one, because Weir's Python
-    package works those out itself; ``engine/tests/release_fixtures.rs`` runs its saved file.
+    ``engine`` is ``"python"`` or ``"rust"``, both from the source, or ``"saved"``: the saved file alone, live on the
+    Rust engine, as a C program runs it. ``engine/tests/release_fixtures.rs`` also runs it as a backtest.
 
     A program in ``exceptions`` (``exceptions.py``) must compile to another fingerprint; then only its saved file is
     held to what was saved."""
@@ -415,7 +452,7 @@ def problems(folder, engine, only=None, exceptions=EXCEPTIONS) -> list:
         found += [f"{name}: exceptions.py names it, but the release has no such program" for version, name in exceptions
                   if version == release and name not in programs]
     for name, (program, data) in programs.items():
-        if only is not None and name not in only or engine == "saved" and program.ir.derived:
+        if only is not None and name not in only:
             continue
         try:
             for problem in _problems(os.path.join(folder, name), program, data, engine,
@@ -431,28 +468,143 @@ def _problems(path, program, data, engine, excepted=False):
         text = f.read()
     with open(path + ".data", encoding="utf-8") as f:
         want = read_data(f.read())
-    now, then = fingerprint(Run(program, data, "python").saved()), fingerprint(text)
-    if excepted and now == then:
-        yield "the source compiles to the saved fingerprint: take it out of exceptions.py"
-    if not excepted and now != then:
-        yield f"the source compiles to fingerprint {now}, not {then}"
-    if excepted and engine != "saved":
-        return
+    state = None
+    if want["k"] is not None:
+        with open(path + ".weir-state", "rb") as f:
+            state = f.read()
     if engine == "saved":
-        program = copy.copy(program)
-        program._programs = {}
-        program.program_text = lambda: text
-        program._chain_text = lambda table: text
-    run = Run(program, data, "rust" if engine == "saved" else engine)
+        yield from _saved_problems(text, want, state)
+        return
+    run = Run(program, data, engine, backtest=False)
+    now, then = fingerprint(run.saved()), fingerprint(text)
+    if excepted:
+        if now == then:
+            yield "the source compiles to the saved fingerprint: take it out of exceptions.py"
+        return
+    if now != then:
+        yield f"the source compiles to fingerprint {now}, not {then}"
+    run = Run(program, data, engine)
     if want["inputs"] is not None and not same(run.engine_inputs()["columns"], want["inputs"]):
         yield "the data isn't what was saved"
     if not same(run.outputs, want["outputs"]):
         row = first_difference(want["outputs"], enumerate(run.outputs)) if run.n == want["n"] else "the end"
         yield f"the backtest's outputs differ from row {row}"
-    if want["k"] is not None:
-        with open(path + ".weir-state", "rb") as f:
-            state = f.read()
-        got = run.resumed(state, {"instruments": want["instruments"], "listing": []}, want["k"])
+    if state is not None:
+        got = run.resumed(state, {"instruments": want["instruments"], "listing": want["listing"]}, want["k"])
         row = first_difference(want["outputs"], got)
         if row is not None or not got:
             yield f"the restored snapshot's outputs differ from row {row}"
+
+
+# --- a saved file on its own ----------------------------------------------------------------------------------------
+class Saved:
+    """A saved program and its data, run live on the Rust engine with nothing from the source."""
+
+    def __init__(self, text, want):
+        from types import SimpleNamespace as Record
+
+        from weir import engine_rust
+        self.want, self.sections = want, want["text"]
+        lines = [line.split() for line in text.splitlines() if line.strip()]
+        head = lines[:[f[0] for f in lines].index("inputs")]  # the declarations; nodes come after, some named `input`
+        inputs = [(f[2], Record(is_time="time" in f[4:], tick=None)) for f in head if f[0] == "input"]
+        derived = sum(f[0] == "derived" for f in head)
+        events = [Record(decl=Record(fields=[None] * int(f[f.index("fields") + 1]), scope=f[4],
+                                     period=f[f.index("period") + 1] == "1", revision=f[f.index("revision") + 1] == "1"))
+                  for f in lines if f[0] == "event"]
+        self.events, self.chain = events, "bars" in self.sections
+        ir = Record(inputs=inputs[:len(inputs) - derived], events=events, ticked=False, lots=False)
+        self.program = engine_rust.RustProgram(ir, text)
+        self.cells = [tuple(map(int, line.split())) for line in self.sections.get("cells", [])]
+        self.steps = self._steps()
+
+    def _steps(self) -> list:
+        """What each step takes: ``(values, output rows)``, for a chain ``(time, bars)``."""
+        if self.chain:
+            steps = {}
+            for line in self.sections["bars"]:
+                t, contract, *bar = line.split()
+                steps.setdefault(_float(t), []).append((int(contract), tuple(map(_float, bar))))
+            return sorted(steps.items())
+        inputs = self.want["inputs"]
+        if not self.cells:
+            return [(row, [i]) for i, row in enumerate(inputs)]
+        steps = [([], []) for _ in range(self.cells[-1][0] + 1)]
+        for i, (step, lane) in enumerate(self.cells):
+            steps[step][0].append((lane, inputs[i]))
+            steps[step][1].append(i)
+        return steps
+
+    def _pushes(self) -> dict:
+        """The events by the step before which they arrive: ``(input, lane, values)``."""
+        out = {}
+        if "pushes" in self.sections:
+            for line in self.sections["pushes"]:
+                step, k, *values = line.split()
+                out.setdefault(int(step), []).append((int(k), None, list(map(_float, values))))
+        else:
+            for line in self.sections.get("events", []):
+                k, lane, *values = line.split()
+                out.setdefault(0, []).append((int(k), None if lane == "-" else int(lane), list(map(_float, values))))
+        return out
+
+    def _push(self, stream, waiting, events) -> None:
+        for k, lane, (known, *values) in events:
+            if self.chain:
+                stream.open_interest(lane, known, values[0])
+                continue
+            decl = self.events[k].decl
+            n = len(decl.fields)
+            period = values[n] if decl.period else math.nan
+            revision = values[n + decl.period] if decl.revision else math.nan
+            args = (known, [*values[:n], period, revision, known, _long_ago()])
+            if not self.cells:
+                stream.push_event(k, *args)
+            elif lane is None:
+                stream.push_event(k, None, *args)
+            else:
+                if lane not in waiting:
+                    waiting.append(lane)
+                stream.push_listing(waiting.index(lane), k, *args)
+
+    def run(self, state=None) -> list:
+        """Every step from the start, or those after the snapshot ``state``: ``[(output row, values)]``."""
+        first, pushes, out = 0 if state is None else self.want["k"], self._pushes(), []
+        if state is None:
+            stream, waiting = self.program.panel_stream() if self.cells else self.program.stream(), []
+            if self.chain:
+                stream.reserve_chain(4, 1024)
+        else:
+            stream = self.program.restore_panel(state) if self.cells else self.program.restore(state)
+            waiting = [int(lane) for lane in self.sections.get("listing-lanes", "").split()]
+        for i, step in enumerate(self.steps[first:], first):
+            if state is None or i > first:
+                self._push(stream, waiting, pushes.get(i, []))
+            if self.chain:
+                ran, values = stream.update_chain(*step)
+                out += [values] if ran else []
+            elif not self.cells:
+                out.append((step[1][0], stream.update_all(list(step[0]))))
+            else:
+                before = stream.lanes
+                lanes = max([before] + [lane + 1 for lane, _ in step[0]])
+                values, present = np.full((lanes, self.want["inputs"].shape[1]), np.nan), np.zeros(lanes, dtype=bool)
+                for lane, row in step[0]:
+                    values[lane], present[lane] = row, True
+                new = {lane: waiting.index(lane) for lane in range(before, lanes) if lane in waiting}
+                got = stream.update(values, present, new)
+                waiting = [lane for lane in waiting if lane not in new]
+                out += [(row, got[lane]) for (lane, _), row in zip(step[0], step[1])]
+        if self.chain:  # some steps give no row: count from the last
+            return list(zip(range(self.want["n"] - len(out), self.want["n"]), out))
+        return out
+
+
+def _saved_problems(text, want, state):
+    saved = Saved(text, want)
+    for what, start in (("live", None), ("the restored snapshot", state)):
+        if what == "live" or start is not None:
+            got = saved.run(start)
+            row = first_difference(want["outputs"], got)
+            if row is not None or not got or start is None and len(got) != want["n"]:
+                yield f"{what}'s outputs differ from row {row}"

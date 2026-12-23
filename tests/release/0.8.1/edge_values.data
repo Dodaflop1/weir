@@ -1,0 +1,184 @@
+rows 90
+snapshot-after 31
+[inputs 90]
+3ffe bfe
+= c008
+4 bfe
+3ffc bfe8
+3ff6 3ff2
+7ff8 4002
+4005 7ff8
+3fd8 bff8
+3ff2 3ff
+4007 c006
+c 3ffa
+4004 bfec
+7ff bffc
+bfe4 3ffe
+4006 3fe
+bffa 3ff
+c005 bfd8
+bff bff
+3fd bfec
+bfe8 bfd8
+3fe 3ffe
+3ff8 c
+3fc c008
+3ff4 3ff2
+bfc 0
+fff bfc
+4004 4004
+3fe8 bfd
+4 4007
+4008 4006
+4 3fe8
+bfe c005
+4005 3ff4
+c 7ff
+bff8 c
+4008 0
+3fd 4
+3ff2 bffe
+c006 bff4
+c007 3ffe
+7ff 4002
+3fe4 7ff
+3fd8 bff2
+3ffc bff
+c006 c002
+4007 3ff8
+3ffa c006
+3fd c003
+bfe4 4006
+3ff2 c008
+7ff8 7ff8
+bff8 c007
+3ffa bfec
+c 3fe
+3fe8 4001
+bfe4 3ffe
+bffa c008
+4003 3fe8
+3ffe 3fe4
+bfe4 3ff6
+fff fff
+3ff bff2
+bff6 c
+4007 4007
+c007 0
+c003 =
+bffe =
+3fd8 =
+bff6 =
+bffc =
+3ff8 =
+= =
+= =
+= =
+= c003
+= 3ff2
+= bff2
+= bfc
+= =
+= 3ffe
+= 3ffa
+= bff8
+4008 bffa
+4004 0
+4003 c002
+bff6 bff8
+3ff6 bff4
+c 3ffc
+0 bffa
+3ff8 bff4
+[outputs 90]
+c00e bfc fff 0 7ff 3ff5e8add236a58f 3ffe bfe 3ffe 7ff8 3fe3333333333333 3ffe bff
+bfe4 bff2 = = = = 400e 3ff8 = 3ffc48c6001f0ac = = =
+c01 8 = = = 3ff6a09e667f3bcd 4017 bfe8 4 3ff7181116f43fe3 3fe6666666666666 4 =
+c002aaaaaaaaaaab bfe = = = 3ff52a7fa9d2f8ea 401e 3fe2 = 3ff36cd15e617842 3fe3333333333333 3ffc =
+3ff38e38e38e38e4 3fd = 7ff = 3ff2c2fc595456a7 4021c 3fe44 = 3ff798bb6d98a832 3fe 3ff6 3ff
+7ff8 7ff8 7ff8 = = 7ff8 7ff8 3ff6c8 7ff8 3ffcb06b611dad69 7ff8 7ff8 =
+= = fff 7ff8 7ff8 3ff9ec474a261264 4027 7ff8 4005 7ff8 3feccccccccccccd = 7ff8
+bfd bff2 = 0 7ff 3fe3988e1409212e 4027c c00116 = 3ffb4b3783264152 3fb999999999999a 3fd8 bff
+3ff2 3fc = 7ff = 3ff0f876ccdf6cd9 402a = = 3ffa7fd3d6746342 3fd999999999999a 3ff2 3ff
+bff0ba2e8ba2e8ba c005 = 0 = 3ffb211b1c70d023 402fc 40177e4 4007 3ffc2f968b5ecf49 3ff 4007 bff
+bff3b13b13b13b14 3ff4 7ff8 7ff = 7ff8 402bc 40231694 = 3ffcb1692dc39f6c bfe6666666666666 3ffa 3ff
+c006db6db6db6db7 bfc fff 0 = 3ff94c583ada5b53 40306 c020b3c18 = 3ffb5c8eb1659b11 3fe999999999999a 4004 bff
+fff 7ff8 = = = 7ff 7ff8 402d3a92a 7ff 3ffae008a8db6cd7 7ff 7ff =
+bfd5555555555555 3ff4 7ff8 7ff = 7ff8 = 403b66e976 = 3ffbc0e4f5dd4fac bfc999999999999a 3ffe 3ff
+4016 3fd fff 3ff = 3ffa887293fd6f34 = 402b66e976 = 3ffae083adaaf2aa 3feccccccccccccd 4006 =
+bffa 3fd8 7ff8 7ff = 7ff8 = = = 3ffa6511eb746554 bfe 3ff =
+401c 8 = 0 = = = c0148d2f188 = 3ff98403b31edd9a bfeccccccccccccd bfd8 bff
+3ff = = = = = = 40148d2f188 = 3ff8eae1ffb9f771 bfd3333333333333 bff =
+bfd2492492492492 bfe4 fff = = 3fe = c011fb89357 = 3ff84d5143373eac 3fb999999999999a 3fd =
+4 8 7ff8 = = 7ff8 = 3ffaf94dd028 = 3ff79f2cb736d7b1 bfc999999999999a bfd8 =
+3fd1111111111111 3fe fff 7ff = 3fe6a09e667f3bcd = 400949b8f3258 = 3ff83938a462c1f1 3fc999999999999a 3ffe 3ff
+bfe8 bfe = 0 = 3ff3988e1409212e = c01949b8f3258 = 3ff87a500bba6cf4 3fe 3ff8 bff
+bfa5555555555555 c007 = = = 3fd6a09e667f3bcd = 4032f74ab65c2 = 3ff9adbd1f03713b 0 3fc =
+3ff1c71c71c71c72 3fc = 7ff = 3ff1e3779b97f4a8 = 403556340d27a4 = 3ff9933b4fefa349 3fd999999999999a 3ff4 3ff
+fff 7ff8 7ff8 3ff = 7ff8 = 0 = 3ff90831b56da43b 8 0 0
+7ff = = 0 = = = 8 = 3ff882a9f6ed7ef fff bfc bff
+3ff 0 fff 7ff = 3ff94c583ada5b53 = = = 3ff98ce929b074ae 3fe999999999999a 4004 3ff
+c008 8 = 0 = 3febb67ae8584caa = 0 = 3ff90e2d66844e68 3fc999999999999a 3fe8 bff
+3fe642c8590b2164 4 = 7ff = 3ff6a09e667f3bcd = = = 3ffa42bd33f2e357 3fe6666666666666 4007 3ff
+3ff1745d1745d174 3fd = = = 3ffbb67ae8584caa = = = 3ffb1c9870ffd508 3ff 4008 =
+4005555555555555 3fe = 3ff = 3ff6a09e667f3bcd = = = 3ffab91785d221e8 3fe6666666666666 4 =
+3fc8618618618618 bfe 7ff8 0 = 7ff8 = 8 = 3ffb60f04f571d42 bfc999999999999a bfe bff
+4000cccccccccccd 3fc fff 7ff = 3ff9ec474a261264 = = = 3ffb2d31f4490581 3feccccccccccccd 4005 3ff
+8 7ff 7ff8 = 7ff8 7ff8 = 7ff8 = 7ff8 bfe6666666666666 7ff =
+3fe8 bff8 = 0 7ff = = = = = bfe bff8 bff
+7ff 7ff8 fff 3ff = 3ffbb67ae8584caa = = = = 3ff 4008 0
+3fc 3fd = 7ff = 3fe = = = = 3fb999999999999a 4 3ff
+bfe3333333333333 bfe8 = 0 = 3ff0f876ccdf6cd9 = = = = 3fd999999999999a 3ff2 bff
+400199999999999a bfd 7ff8 = = 7ff8 = = = = bfeccccccccccccd bff4 =
+bff8888888888889 3fec = 7ff = = = = = = bff 3ffe 3ff
+7ff 7ff8 fff = = 7ff = = = = 7ff 7ff =
+0 3fe4 = = 7ff8 3fe94c583ada5b53 = = = = 3fc999999999999a = =
+bfd5555555555555 bfe8 = 0 7ff 3fe3988e1409212e = = = = 3fb999999999999a 3fd8 bff
+bffc bfd = = = 3ff52a7fa9d2f8ea = = = = 3fe3333333333333 3ffc =
+3ff38e38e38e38e4 bfe 7ff8 = = 7ff8 = = = = bfeccccccccccccd c002 =
+3ffeaaaaaaaaaaab 3ff6 fff 7ff = 3ffb211b1c70d023 = = = = 3ff 4007 3ff
+bfe2e8ba2e8ba2e9 bff2 = 0 = 3ff465655f122ff6 = = = = 3fe 3ffa bff
+bfbaf286bca1af28 c001 = = = 3fe = = = = 3fb999999999999a 3fd =
+bfcd1745d1745d17 4001 7ff8 7ff = 7ff8 = = = = bfc999999999999a 4006 3ff
+bfd8 bffe fff 0 = 3ff0f876ccdf6cd9 = = = = 3fd999999999999a 3ff2 bff
+7ff8 7ff8 7ff8 7ff8 7ff8 7ff8 = = 7ff8 = 7ff8 7ff8 7ff8
+3fe0b21642c8590b bff8 = 0 7ff = = = 7ff = bfe bff8 bff
+bffdb6db6db6db6e bfc fff = = 3ff465655f122ff6 = = = = 3fe 3ffa =
+c01 0 7ff8 3ff = 7ff8 = = = = bfe6666666666666 3fe 3ff
+3fd6969696969697 3fe8 fff 7ff = 3febb67ae8584caa = = = = 3fc999999999999a 4001 =
+bfd5555555555555 3ff4 7ff8 = = 7ff8 = = = = bfc999999999999a 3ffe =
+3fe1555555555555 bffa = 0 = = = = = = bfe bffa bff
+4009555555555555 3fc fff 3ff = 3ff8a85c24f70659 = = = = 3fe999999999999a 4003 3ff
+4008 0 = = = 3ff5e8add236a58f = = = = 3fe3333333333333 3ffe =
+bfdd1745d1745d17 3fe8 7ff8 7ff = 7ff8 = = = = bfc999999999999a 3ff6 =
+7ff8 7ff8 = 0 7ff8 = = = = = fff fff bff
+bfec71c71c71c71c bfc fff = 7ff 3ff = = = = 3fd3333333333333 3ff =
+3fe6 bff6 7ff8 = = 7ff8 = = = = bfe bff6 =
+3ff 0 fff 7ff = 3ffb211b1c70d023 = = = = 3ff 4007 3ff
+fff 7ff8 7ff8 3ff = 7ff8 = = = = bff 0 0
+= = = = = = = = = = bfe999999999999a = =
+= = = = = = = = = = bfe3333333333333 = =
+7ff = fff = = 3fe3988e1409212e = = = = 3fb999999999999a 3fd8 =
+fff = 7ff8 = = 7ff8 = = = = bfe 0 =
+= = = = = = = = = = bfe3333333333333 = =
+7ff = fff = = 3ff3988e1409212e = = = = 3fe 3ff8 =
+= = = = = = = = = = = = =
+= = = = = = = = = = = = =
+= = = = = = = = = = = = =
+bfe435e50d79435e bfec = 0 = = = = = = = = bff
+3ff5555555555555 3fd8 = 7ff = = = = = = = = 3ff
+bff5555555555555 bfe8 = 0 = = = = = = = = bff
+c028 8 = = = = = = = = = = =
+= = = = = = = = = = = = =
+3fe999999999999a 3ff8 = 7ff = = = = = = = 3ffe 3ff
+3fed89d89d89d89e = = = = = = = = = = 3ffa =
+bff 8 = 0 = = = = = = = 3ff8 bff
+bffd89d89d89d89e bfd = = = 3ffbb67ae8584caa = = = = 3ff 4008 =
+7ff 7ff8 = 3ff = 3ff94c583ada5b53 = = = = 3fe999999999999a 4004 0
+bff0e38e38e38e39 c001 = 0 = 3ff8a85c24f70659 = = = = = 4003 bff
+3fed555555555555 bff6 7ff8 = = 7ff8 = = = = bfe bff6 =
+bff199999999999a bff2 fff = = 3ff2c2fc595456a7 = = = = 3fe 3ff6 =
+bff2492492492492 3ff8 7ff8 7ff = 7ff8 = = = = bfe6666666666666 3ffc 3ff
+8 8 = 0 = 0 = = = = 0 0 bff
+bff3333333333333 bff fff = = 3ff3988e1409212e = = = = 3fe 3ff8 =
