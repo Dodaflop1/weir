@@ -97,15 +97,14 @@ fn first(v: i64) -> Option<u64> {
     u64::try_from(v).ok()
 }
 
-/// Where each program input comes from on a chain: a stage column, a constant 1 (`_split`: a chain has no
-/// splits), or nothing the program reads (a saved file's calendar field, computed by the engine).
+/// Where each program input comes from on a chain: a stage column, or a constant 1 (`_split`: a chain has
+/// no splits).
 #[derive(Clone, Copy, Debug)]
 enum Src {
     Col(usize),
     /// A stage column given to a price input on a tick grid `(p, q)`: its tick count.
     Ticks(usize, f64, f64),
     One,
-    Unread,
 }
 
 impl Program {
@@ -166,15 +165,11 @@ impl Program {
     /// Each input's source on a chain.
     fn chain_sources(&self) -> Result<Vec<Src>, TickError> {
         let inner = &self.inner;
-        // a saved file's calendar fields (IR 24) are the last inputs, computed by the engine from a timestamp
-        let derived = inner.ir.decls.as_ref().map_or(0, |d| d.derived.len());
-        let first_derived = inner.inputs.len().saturating_sub(derived);
+        // a saved file's calendar fields (IR 24) are no inputs any more: loading made each a node of the program
         let mut out = Vec::with_capacity(inner.inputs.len());
         for (i, spec) in inner.inputs.iter().enumerate() {
             let src = if spec.is_time {
                 Src::Col(0)
-            } else if i >= first_derived {
-                Src::Unread
             } else if let Some(j) = STAGE_COLUMNS.iter().position(|c| *c == spec.name && *c != "t") {
                 match spec.tick {
                     Some((p, q)) => Src::Ticks(j, p as f64, q as f64),
@@ -316,7 +311,6 @@ impl Program {
             return Err(TickError::OutputCount { expected: rows * k, got: out.len() });
         }
         let ones = vec![1.0; rows];
-        let nans = vec![f64::NAN; rows];
         let ticked: Vec<Vec<f64>> = sources.iter().map(|s| match *s {
             Src::Ticks(j, p, q) => run.columns[j * rows..(j + 1) * rows].iter().map(|&v| tick_count(v, p, q)).collect(),
             _ => Vec::new(),
@@ -325,7 +319,6 @@ impl Program {
             Src::Col(j) => &run.columns[j * rows..(j + 1) * rows],
             Src::Ticks(..) => &tc[..],
             Src::One => &ones[..],
-            Src::Unread => &nans[..],
         }).collect();
         let ir = &self.inner.ir;
         let out = &mut out[..rows * k];
@@ -645,7 +638,6 @@ impl Stream {
                 Src::Col(j) => row[j],
                 Src::Ticks(j, p, q) => tick_count(row[j], p, q),
                 Src::One => 1.0,
-                Src::Unread => f64::NAN,
             };
         }
         let filled = if live.stage.core.filled_now { live.stage.core.last_fill } else { None };

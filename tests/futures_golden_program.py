@@ -8,6 +8,9 @@ themselves were written once by the Python engine (``write``) and are never rege
   roll in two legs at the strategy's costs.
 - ``v26_futures_spread``: the same chain; a long strategy with ``from_entry`` brackets, sized at a percentage of
   equity in whole contracts, ``Margin.per_contract`` and ``roll_fill="spread"`` with ``roll_costs``.
+- ``v26_futures_calendar``: the same chain; a strategy with six calendar fields (``hour``, ``weekday``,
+  ``session_open`` and ``session_close`` on the calendar), ``Margin.per_contract`` and ``adjusted()``. The saved file's
+  engine computes the fields, so the ``.golden`` has the other inputs alone.
 
 Each has three files: ``NAME.weir-ir`` (the saved program, IR 26, on the chain's contract table), ``NAME.golden``
 (the program's inputs, the chain stage's outputs, and its outputs, with the rolls in ``NAME.events``) and
@@ -30,7 +33,8 @@ sys.path.insert(0, HERE)
 
 import weir.futures as wf  # noqa: E402
 from weir import (Calendar, Costs, Margin, Orders, Price, Time, WeirWarning, adjusted, as_traded, contracts,  # noqa: E402
-                  ema, from_entry, percent_of_equity, rolling_min, strategy, where)
+                  ema, from_entry, hour, percent_of_equity, rolling_min, session_close, session_open, strategy, weekday,
+                  where)
 
 from margin_golden_program import HEADER, _hex  # noqa: E402
 
@@ -87,22 +91,38 @@ def spread():
     return v26_futures_spread
 
 
-GOLDENS = {"v26_futures_legs": legs, "v26_futures_spread": spread}
+# covers 2024 too, where the robustness tests' rows run (``engine/tests/no_alloc.rs``)
+CLOSES = Calendar.session(CHI, "17:00", "16:00", holidays=["2026-11-26", "2026-12-25", "2027-01-01"],
+                          start="2023-06-01", end="2027-06-30", name="CME golden closes")
 
 
-def write(golden_dir):  # pragma: no cover - run once, by hand
+def calendar():
+    @strategy(futures=FUT, size=contracts(1), capital=60_000, costs=Costs(commission_per_unit=2.5, slippage_ticks=1),
+              margin=Margin.per_contract(initial=20_000.0, maintenance=18_000.0))
+    def v26_futures_calendar(t: Time, open: P, high: P, low: P, close: P) -> Orders:
+        a = adjusted(close)
+        long = (a > ema(a, 12)) | (weekday(t, CHI) == 3)
+        return Orders(entry=where(long & ~session_open(t, "08:30", CHI), 1.0, -1.0), stop=from_entry(-0.002),
+                      exit=session_close(t, bar="1h", calendar=CLOSES) | (hour(t, CHI) % 7 == 5))
+    return v26_futures_calendar
+
+
+GOLDENS = {"v26_futures_legs": legs, "v26_futures_spread": spread, "v26_futures_calendar": calendar}
+
+
+def write(golden_dir, names=tuple(GOLDENS)):  # pragma: no cover - run once per program, by hand
     """Write the files with the Python engine."""
     ch = chain()
     tb = pd.DataFrame({"contract": ch.contracts, "last_trade": ch.last_trade.astype(np.int64),
                        "first_notice": ch.first_notice})
-    for name, make in GOLDENS.items():
-        s = make()
+    for name in names:
+        s = GOLDENS[name]()
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", WeirWarning)
             res = s.backtest(ch, engine="python")
         run = res.futures
         layout = wf.sweep_layout(s, ch, {}, "python")
-        cols = [np.asarray(c, dtype=np.float64) for c in layout.arrays]
+        cols = [np.asarray(c, dtype=np.float64) for c in layout.arrays[:len(s.ir.inputs) - len(s.ir.derived)]]
         text = s.saved_ir(contracts=tb)
         path = os.path.join(golden_dir, name)
         with open(path + ".weir-ir", "w", newline="\n") as f:
@@ -147,4 +167,4 @@ def write(golden_dir):  # pragma: no cover - run once, by hand
 
 
 if __name__ == "__main__":  # pragma: no cover
-    write(sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "golden"))
+    write(os.path.join(HERE, "golden"), sys.argv[1:])
