@@ -188,7 +188,7 @@ It can be `24/7`, `FX`, or an exchange such as `XNYS` (this needs `pip install "
 - **Bars that never came are counted and reported once per trading session** (W0948), when the session is over or the run stops, with the first one. `events.csv` has the same. The strategy went on without them, as a backtest of the same data would.
 - **A bar outside the calendar's hours, or not on its grid, stops the run.** For pre-market bars, take them out of the data or use a calendar that has those hours.
 - **A session's last bar ends at the close,** even if it is shorter than the others: 15:30 to 16:00 with 1-hour bars.
-- **Daily bars** may be stamped with their date or with the session's open.
+- **Daily bars** may be stamped with their date or with the session's open. On a live feed of an exchange's daily bars, give the calendar: without it a daily bar ends at midnight, so one that comes right after the close looks unfinished and stops the run.
 
 Without a calendar nothing tells the run that a bar is missing, and `run.toml` says so.
 
