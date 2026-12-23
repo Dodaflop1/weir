@@ -97,6 +97,11 @@ def returns(t: Time, close: P) -> Ratio:
 
 
 @signal(futures=nq())
+def f_closes(t: Time, close: P) -> Bool:
+    return session_close(t, bar="1h", calendar=SHORT)
+
+
+@signal(futures=nq())
 def f_daily(t: Time, close: P) -> Ratio:
     return adjusted(close) / timeframe("1D", bar="1h", calendar=SHORT).last(adjusted(close))
 
@@ -190,7 +195,8 @@ class Refused(unittest.TestCase):
 
         def row(t=t, **odd):
             return t, {**bars, z: {**bars[z], **odd}}
-        for p, dated in ((returns, False), (f_daily, True), (f_one, False), (f_judged, True), (f_costs, True)):
+        for p, dated in ((returns, False), (f_closes, True), (f_daily, True), (f_one, False), (f_judged, True),
+                         (f_costs, True)):
             bads = {"off the grid": (row(close=21000.1), True), "text": (row(close="x"), True),
                     "infinite": (row(close=inf), True), "late": (row(t=good[2][0]), True),
                     "no time": (row(t=self.NO_TIME), True), "too close": (row(t=good[-2][0] + 60_000_000), True),
