@@ -4493,8 +4493,8 @@ class Broker:
         valid initial from a series is below the side's constant maintenance, the constant initial applies too,
         so the pair always satisfies ``0 <= maintenance <= initial`` and ``maintenance < 1``.
 
-        With ``Margin.per_contract`` the series is dollars over the close ``c``'s value. Where the dollars are more than
-        the contract is worth, no rate below 1 gives them, so both margins are kept as the dollars themselves
+        With ``Margin.per_contract`` the series is dollars over the close ``c``'s value. Where the dollars are at
+        least what the contract is worth, no rate below 1 gives them, so both margins are kept as the dollars themselves
         (LUC-177): minus their points of price, ``-(dollars / point value)``, for both sides (a rate is never below 0).
         At a close of 0, which no rate can be read from, they are the points in force before it."""
         bad = False

@@ -2217,8 +2217,8 @@ impl Broker {
     /// treated as missing on that bar (the side's constant applies) and counted (W0916). If a valid initial
     /// from a series is below the side's constant maintenance, the constant initial applies too.
     ///
-    /// With `Margin.per_contract` the series is dollars over the close `c`'s value. Where the dollars are more than the
-    /// contract is worth, both margins are kept as the dollars themselves (LUC-177): minus their points of price, for
+    /// With `Margin.per_contract` the series is dollars over the close `c`'s value. Where the dollars are at least what
+    /// the contract is worth, both margins are kept as the dollars themselves (LUC-177): minus their points of price, for
     /// both sides (a rate is never below 0); at a close of 0, the points in force before it.
     #[allow(clippy::too_many_arguments)]
     fn rates(&mut self, m: &Margin, i_series: f64, m_series: f64, c: f64, overflow: &mut Overflow, row: usize) {

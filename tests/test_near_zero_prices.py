@@ -1,7 +1,7 @@
 """Near and below a price of 0: ``Margin.per_contract`` keeps its dollars (LUC-177), and ``from_entry`` is a fraction of
 the fill price's size (LUC-175's rule for costs, applied to levels).
 
-- Where the maintenance dollars are more than the contract is worth, no rate below 1 gives them. The engines fell back
+- Where the maintenance dollars are at least what the contract is worth, no rate below 1 gives them. The engines fell back
   to 50% of the value; now the requirement, the initial margin and the liquidation level use the dollars.
 - ``from_entry(-0.1)`` on a long bought at -10 gave a stop of -9, above the entry, so the next bar closed it. It is
   -11: 10% of 10 against the trade. Stops, targets, trails and breakevens, long and short.
@@ -41,7 +41,7 @@ def bars_same(a, b):
 
 
 class PerContract(unittest.TestCase):
-    """One NQ-like contract, 20 dollars a point, 1,000 initial and 800 maintenance: more than it is worth below 40."""
+    """One NQ-like contract, 20 dollars a point, 1,000 initial and 800 maintenance: at 40 it is worth the 800."""
 
     def run_all(self, prices, side, capital, rows=None, initial=1_000, **kw):
         @strategy(futures=nq(), size=contracts(1), capital=capital,
@@ -56,6 +56,12 @@ class PerContract(unittest.TestCase):
     def test_the_requirement_is_the_dollars(self):
         b = self.run_all([100, 100, 41, 39.25, 39, 10, 1], 1.0, 100_000)
         np.testing.assert_allclose(b["maintenance"].iloc[1:], 800.0, rtol=1e-12)
+        self.assertEqual(b["margin_clamped"].sum(), 0.0)
+
+    def test_at_exactly_the_dollars_worth(self):
+        """At 40 the rate is 1, which 0022 refuses, so the dollars apply there too."""
+        b = self.run_all([40] * 6, 1.0, 5_000)
+        self.assertEqual(b["maintenance"].iloc[1:].tolist(), [800.0] * 5)
         self.assertEqual(b["margin_clamped"].sum(), 0.0)
 
     def test_a_long_is_liquidated_at_the_dollars(self):
@@ -80,8 +86,8 @@ class PerContract(unittest.TestCase):
         self.assertEqual(b["margin_capped"].sum(), 0.0)
 
     def test_exactly_the_initial_dollars_are_enough(self):
-        """At every price below 40, though the dollars are read back from a rate; a dollar less is refused."""
-        for k in range(1, 160):
+        """At every price up to 40, though the dollars are read back from a rate; a dollar less is refused."""
+        for k in range(1, 161):
             for side in (1.0, -1.0):
                 b = self.run_all([k * 0.25] * 6, side, 1_000)
                 self.assertEqual((b["position"].iloc[-1], b["margin_capped"].sum()), (side, 0.0), k * 0.25)
