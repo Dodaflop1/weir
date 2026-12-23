@@ -366,13 +366,13 @@ class Runner:
         if source.unfinished:
             inst, t = source.unfinished[0]
             n = len(source.unfinished)
-            self.left_out.append(f"{n} bar{'s' if n > 1 else ''}{of} not used, the first of {inst!r} at {iso(t)}: "
+            self.left_out.append(f"{n} bar{'s' if n > 1 else ''}{of} not used{'' if whose else ' yet'}, the first of {inst!r} at {iso(t)}: "
                                  f"{'they end' if n > 1 else 'it ends'} after the time on this computer's clock. "
                                  + ("The run takes it from its own bars once it has ended" if whose else
                                     "The next start takes what has ended by then"))
             self._event("unfinished", t, inst, self.left_out[-1])
         if source.torn:
-            self.left_out.append(f"the last line{of or ' of the file'}, which has no line ending, so it may be half "
+            self.left_out.append(f"{whose or 'the file'}'s last line, which has no line ending, so it may be half "
                                  "written. " + ("Add a line break at its end if the file is finished" if whose else
                                  "It isn't lost: the next start takes it once it has one. If the file is finished, "
                                  "add a line break at its end"))
