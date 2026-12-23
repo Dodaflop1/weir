@@ -421,7 +421,7 @@ Also:
 
 ## 14. Phase 2 as built (LUC-179)
 
-Phase 2 is six pull requests: continuing a run by replaying its journal; snapshots; `FollowBars` and the real clock; the calendar, W0948 and the grid check; warm-up; the settings file. All six are built.
+Phase 2 has six parts: continuing a run by replaying its journal; snapshots; `FollowBars` and the real clock; the calendar, W0948 and the grid check; warm-up; the settings file. All six are built.
 
 ### Owner's decisions, 23 December 2026
 
