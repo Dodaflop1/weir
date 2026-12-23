@@ -150,7 +150,7 @@
   "percent_costs.weir-state": "1b6de440934c5dc4ea6d2818d34b4ac28a4ea417a62483b30d6cc980e23a7a24",
   "priced_at_last_close.data": "014cb47c2b314fcf25738f2dce2a922e380cda7ba8d27aa7e6fdcf5eeadd6c67",
   "priced_at_last_close.weir-ir": "7bbfdcbf734b8429d559d87516a79c243f1567f145cde8111b29e1e20d48a926",
-  "programs.py": "ad866c38ca29e913aaaf8e48e7ab8aaafdff2d6c554ed009939b87beea8b12da",
+  "programs.py": "29795cd6058ef25bf0d4e3b68a1f6ef1365946822ecec01f1508beec167bf198",
   "reports_before_listing.data": "fc6877f19cf61cdc4a3f402ffed9d65814e397b52060189f8023c45bf4cb7241",
   "reports_before_listing.weir-ir": "380d7a5074e748dbe329495c30a359a3c14ffe281a38f54fb944e39777b6746b",
   "reports_before_listing.weir-state": "cb1ccbe9b4a7a8825aa504fe38bd6f95f7b503e496f16579cd6c146a5ab8269d",
@@ -219,6 +219,9 @@
   "trailing_stop.weir-state": "61ba423e3955412f99af635da3a631b09ba668259529f187909fc61e7f42fa69",
   "weights_from_events.data": "73e56b496547389be3b0d1279cd7e964a25dfd2fc8e1577a21cf10eba7d3e66d",
   "weights_from_events.weir-ir": "cf0c0cc6ba787bed2ad89daa4eeda18f8259b30258df803ea258b5f44a6d471a",
-  "weights_from_events.weir-state": "83d91d2288961964772984eaf9bff36ac24162321e2e57cc07090f7d1740c840"
+  "weights_from_events.weir-state": "83d91d2288961964772984eaf9bff36ac24162321e2e57cc07090f7d1740c840",
+  "windows_of_days.data": "b9048c62c94ff70d20da32c5fde72211de01ea3f169c8bc54fae99cfe04553c1",
+  "windows_of_days.weir-ir": "3c19c31b332d583b0ad303b1a241ccd891b4a91f47446e0e99c44a196eb27d88",
+  "windows_of_days.weir-state": "8c50d8f8bffc71053bb727854e6294f6988e8b678402b9312b40974ed777260d"
  }
 }

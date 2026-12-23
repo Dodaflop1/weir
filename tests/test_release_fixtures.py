@@ -58,6 +58,22 @@ class ReleaseFixtures(unittest.TestCase):
             with self.subTest(program=name):
                 fixtures.measure(name, *programs[name])
 
+    @unittest.skipIf(weir.engine() != "rust", "needs the Rust engine")
+    def test_an_unused_operator_is_noticed(self):
+        """Without the programs that call it, each of these is missed, whatever else has its name: ``np.cumprod``, a
+        timestamp's ``hour``, ``ema`` beside ``ta.ema``, ``rolling_kurt``, which compiles to ``rolling_skew``'s
+        operation."""
+        path = os.path.join(RELEASES, "programs.py")
+        with open(path, encoding="utf-8") as f:
+            source = f.read()
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("cumprod", "hour", "weekday", "days", "ta.ema", "rolling_skew"):
+                with self.subTest(operator=name):
+                    out = os.path.join(tmp, f"without_{name}.py".replace("ta.", "ta_"))
+                    with open(out, "w", encoding="utf-8") as f:
+                        f.write(fixtures.without_operator(source, name))
+                    self.assertIn(name, fixtures.missing_operators(out))
+
 
 class TheCheckNoticesChanges(unittest.TestCase):
     """The check fails on a changed output, snapshot or fingerprint: tried on altered copies."""
@@ -157,7 +173,7 @@ class TheCheckNoticesChanges(unittest.TestCase):
         for (version, _), (issue, reason) in fixtures.EXCEPTIONS.items():
             self.assertIn(version, fixtures.releases())
             self.assertRegex(issue, r"^LUC-\d+$")
-            self.assertTrue(reason)
+            self.assertTrue(reason.strip())
 
 
 if __name__ == "__main__":

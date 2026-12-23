@@ -4,6 +4,7 @@ published wheel, and ``tests/test_release_fixtures.py``, which checks that this 
 
 import ast
 import contextlib
+import functools
 import hashlib
 import importlib.util
 import inspect
@@ -354,21 +355,58 @@ def digest(path) -> str:
 REFUSED = {"lead", "bfill", "has_next", "is_last_bar", "will_delist"}  # these exist to give an error
 
 
+def public_operators() -> dict:
+    """The operators and indicators people call, by name, as ``(module, attribute)``."""
+    return {**{n: (weir, n) for n in weir.__all__ if inspect.isfunction(getattr(weir, n))
+               and getattr(weir, n).__module__ == "weir.expr" and n not in REFUSED},
+            **{f"ta.{n}": (weir.ta, n) for n in weir.ta.__all__ if inspect.isfunction(getattr(weir.ta, n))}}
+
+
+def called_operators(path) -> tuple:
+    """The programs of the file ``path``, and which public operators it calls itself while they compile: not those
+    that an indicator calls, nor another function with the same name, such as ``np.cumprod``."""
+    called, operators = set(), public_operators()
+    kept = {name: getattr(module, attribute) for name, (module, attribute) in operators.items()}
+
+    def watched(name, function):
+        @functools.wraps(function)
+        def call(*args, **kwargs):
+            called.add(name)
+            return function(*args, **kwargs)
+        return call
+    try:
+        for name, (module, attribute) in operators.items():
+            setattr(module, attribute, watched(name, kept[name]))
+        return load_programs(path), called
+    finally:
+        for name, (module, attribute) in operators.items():
+            setattr(module, attribute, kept[name])
+
+
+def without_operator(source, name) -> str:
+    """The programs file ``source`` without the programs that call the public operator ``name``."""
+    module, _, attribute = name.rpartition(".")
+
+    def calls(node) -> bool:
+        f = node.func if isinstance(node, ast.Call) else None
+        if isinstance(f, ast.Attribute):
+            return f.attr == attribute and getattr(f.value, "id", None) == (module or "weir")
+        return isinstance(f, ast.Name) and not module and f.id == attribute
+    tree = ast.parse(source)
+    tree.body = [n for n in tree.body if not (isinstance(n, ast.FunctionDef) and n.decorator_list
+                                              and any(map(calls, ast.walk(n))))]
+    return ast.unparse(tree)
+
+
 def missing_operators(path) -> list:
-    """What no program of the file ``path`` uses: a public operator of ``weir`` or an indicator of ``weir.ta`` (its
-    name isn't in the source), or an operation of the compiler."""
+    """What no program of the file ``path`` uses: a public operator of ``weir``, an indicator of ``weir.ta`` or an
+    operation of the compiler."""
     from weir.compiler import ARITY
-    with open(path, encoding="utf-8") as f:
-        tree = ast.parse(f.read())
-    names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
-    names |= {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
-    public = {n for n in weir.__all__ if getattr(getattr(weir, n), "__module__", "") == "weir.expr"
-              and inspect.isfunction(getattr(weir, n))} - REFUSED
-    public |= {f"ta.{n}" for n in weir.ta.__all__ if inspect.isfunction(getattr(weir.ta, n))}
-    programs = load_programs(path)
+    programs, called = called_operators(path)
     used = {n.op for p, _ in programs.values() for n in p.ir.walk()}
     used |= {n.op for p, _ in programs.values() for e in p.ir.events for n in e.nodes}
-    return sorted(n for n in public if n.split(".")[-1] not in names) + sorted(set(ARITY) - used)
+    return sorted(public_operators().keys() - called) + sorted(set(ARITY) - used)
+
 
 def measure(name, program, data) -> dict:
     """What a program gives: its files, by extension. Stops if the two engines, or live and the backtest, disagree,

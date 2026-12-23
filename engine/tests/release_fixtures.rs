@@ -335,7 +335,7 @@ impl Table {
 #[cfg_attr(miri, ignore = "replays every release's programs: too slow under Miri")]
 fn every_release_still_loads_runs_and_restores() {
     let all = fixtures();
-    assert!(all.len() >= 72, "release fixtures missing: {} programs", all.len());
+    assert!(all.len() >= 73, "release fixtures missing: {} programs", all.len());
     for f in &all {
         if !f.bars.is_empty() {
             f.chain();

@@ -26,7 +26,7 @@ from weir import (Bool, Breakeven, Calendar, Capacity, Category, Costs, Events, 
                   Volume, Weights, actions, adjusted, as_float, as_traded, bars_since, bars_since_highest,
                   bars_since_lowest, both, by_time, ceil, clip, contracts, crossover, crossunder, cs_bottom, cs_count,
                   cs_demean, cs_mean, cs_rank, cs_sum, cs_top, cs_zscore, cummax, cummin, cumprod, cumsum,
-                  day_of_month, diff, either, ema, exp, expanding_mean, expanding_std, ffill, fillna, floor,
+                  day_of_month, days, diff, either, ema, exp, expanding_mean, expanding_std, ffill, fillna, floor,
                   from_entry, highest, hour, hours, isnan, lag, limit, local_date, log, log_return, lowest, maximum, microseconds,
                   milliseconds, minimum, minute, minute_of_day, month, notional, pct_change, percent_of_equity, portfolio, retick, risk,
                   rolling_corr, rolling_count, rolling_cov, rolling_kurt, rolling_max, rolling_mean, rolling_meandev,
@@ -668,9 +668,9 @@ def _chain(seed, first, last, freq_hours, open_interest=False, next_until=None):
         frame = pd.DataFrame(rows, columns=["t", "contract", "open", "high", "low", "close", "volume"])
         interest = None
         if open_interest:  # published each day at 14:30 UTC: the next contract's passes the held one's on the fifth
-            days = pd.date_range(first, last, freq="1D", tz="UTC").normalize() + pd.Timedelta("14h30min")
+            daily = pd.date_range(first, last, freq="1D", tz="UTC").normalize() + pd.Timedelta("14h30min")
             interest = pd.DataFrame([(name, t, 1_000.0 * (5 + (i if j else 8 - i)) + w.one(0, 400))
-                                     for i, t in enumerate(days) for j, name in enumerate(table["contract"])],
+                                     for i, t in enumerate(daily) for j, name in enumerate(table["contract"])],
                                     columns=["contract", "known_at", "open_interest"])
         return wf.Chain(frame, table, open_interest=interest), {}
     return data
@@ -1152,3 +1152,9 @@ def _skipped_before_a_split(w, n, bars):
 def capped_across_splits(t: Time, open: Price, high: Price, low: Price, close: Price, volume: Volume, side: Ratio,
                          paid: Price) -> Orders:
     return Orders(entry=side, stop=from_entry(-0.03), when_in_position="reverse", funding=paid)
+
+
+@_add(_prices(261, n=60, freq="1D", missing=3))
+@signal
+def windows_of_days(t: Time, close: Price):
+    return {"max": rolling_max(close, days(5)), "mean": rolling_mean(close, "7d"), "gap": (t - lag(t)) / days(1)}
