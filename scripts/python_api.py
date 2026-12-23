@@ -92,10 +92,8 @@ RETURNED = {
     "events.EventInput": "weir.Events(...) in a program",
 }
 
-# Public by design 0042's rule or close to it, but not listed: each is a question for the owner, not a decision.
-NOT_LISTED = {
-    "units.Type": "the attributes of a unit annotation (Price.tick, Price.dims, ...), which are the compiler's",
-}
+# The class of Price, Volume and the other units: listed as names, not as objects with attributes.
+UNIT = "units.Type"
 
 # What is provisional (design 0042, D5): these names, and everything under them.
 _PROVISIONAL = re.compile(
@@ -199,7 +197,7 @@ class Listing:
         self.held: dict = {}     # (name, attribute) -> whether a table or dict found there has been listed
         for path, name in RETURNED.items():
             self.of_class[wr.class_of(self.weir, path)] = name
-        self.left_out = {wr.class_of(self.weir, path) for path in NOT_LISTED}
+        self.unit = wr.class_of(self.weir, UNIT)
 
     # --- names and signatures ---------------------------------------------------------
     def names(self) -> None:
@@ -228,7 +226,7 @@ class Listing:
             self.facts.put(name, ("exception" if error else "class") + bases(self.weir, obj))
             if short not in MADE_BY_WEIR and not error:
                 add_arguments(self.facts, name, inspect.signature(obj))
-        elif type(obj) in self.left_out:
+        elif type(obj) is self.unit:
             self.facts.put(name, "unit")
             with contextlib.suppress(Exception):   # only a price's unit takes a tick
                 obj(tick=0.25)
@@ -301,8 +299,6 @@ class Listing:
         """An object of Weir's: its attributes. A table or a dict among them must be listed too, or be named in
         ``listed`` as holding the user's own names."""
         cls = type(obj)
-        if cls in self.left_out:
-            return ""
         if cls not in self.of_class:
             raise LookupError(f"a public object has the class {cls.__module__}.{cls.__name__}, which isn't exported and "
                               "isn't in RETURNED (scripts/python_api.py)")
@@ -323,7 +319,7 @@ class Listing:
                 self.held[full] |= attr in listed
             within = value.values() if isinstance(value, dict) else value if isinstance(value, (list, tuple)) else [value]
             for v in within:
-                if type(v).__module__.split(".")[0] == "weir" and type(v) not in (*self.seen, *self.left_out) \
+                if type(v).__module__.split(".")[0] == "weir" and type(v) not in (*self.seen, self.unit) \
                         and not callable(v):
                     self.object(v)
         return name

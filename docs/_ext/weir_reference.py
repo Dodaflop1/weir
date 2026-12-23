@@ -166,6 +166,8 @@ PRIVATE_ATTRIBUTES: dict[str, tuple] = {
     "orders.Size": ("mode", "named"),
     "orders.FromEntry": ("r",),
     "Events": ("real_midnights",),
+    "units.Type": (ALL_BUT,),                       # Price, Volume, ...: an annotation, not an object to read
+    "expr.Rolling": ("x", "window", "t", "loc"),
     "live.Assembler": ("live", "clock", "on_late"),
     "live.LateEvent": ("seq",),
     "orders.LiveStrategy": ("capped", "clamped", "liquidations"),
@@ -175,9 +177,9 @@ PRIVATE_ATTRIBUTES: dict[str, tuple] = {
     "futures.Roll": ("KINDS", "at_us", "published_us", "key"),
     "futures.Futures": ("bar_us", "resolved_calendar"),
     "futures.Chain": ("k", "t", "times", "starts", "values", "source_row", "with_bars", "last_trade", "first_notice",
-                      "oi_column", "oi_events"),
+                      "oi_column", "oi_events", "row"),
     "futures.StageRun": ("names", "oi_column", "first_forced", "first_deferred", "first_carried", "first_expired"),
-    "futures.LiveChain": ("stage", "program"),
+    "futures.LiveChain": ("stage", "program", "save_chain", "load_chain"),
     "run.Runner": ("assembler", "bar_us", "broker", "fingerprint", "inputs", "live", "name", "now", "single", "source",
                    "tolerance"),
     "run.CsvBars": ("arrived", "columns", "given", "instrument", "name", "path", "poll", "subscribe", "t", "time",
@@ -185,6 +187,8 @@ PRIVATE_ATTRIBUTES: dict[str, tuple] = {
     "run.PaperBroker": ("book", "executions", "name"),
 }
 SHOWN_AS = {
+    "units.Type": "a unit, such as `Price` or `Price(tick=0.01)`",
+    "expr.Rolling": "what `x.rolling(...)` returns",
     "orders.PerContractMargin": "what `Margin.per_contract(...)` returns",
     "orders.Size": "a position size, such as `units(1)`",
     "orders.FromEntry": "what `from_entry(...)` returns",

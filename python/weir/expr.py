@@ -298,7 +298,9 @@ class Expr:
 
 
 class Rolling:
-    """``x.rolling(n).mean()`` etc., for people coming from pandas."""
+    """``x.rolling(n).mean()`` etc., for people coming from pandas.
+
+    ``x``, ``window``, ``t`` and ``loc`` are private."""
 
     def __init__(self, x, window, center, loc, t=None, min_periods=None):
         self.x, self.window, self.loc, self.t = x, window, loc, t

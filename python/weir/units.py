@@ -63,7 +63,9 @@ def tick_text(tick: Fraction) -> str:
 
 
 class Type:
-    """The static type of a series: a unit, ``bool``, or the internal error type."""
+    """The static type of a series: a unit, ``bool``, or the internal error type.
+
+    Everything on it is private; ``Price(tick=...)`` makes one with a tick."""
 
     __slots__ = ("kind", "dims", "tick")
 

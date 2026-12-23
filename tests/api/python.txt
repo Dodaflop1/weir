@@ -210,7 +210,6 @@ weir.Expr.rolling().corr(other): argument 1, required
 weir.Expr.rolling().cov: method
 weir.Expr.rolling().cov(other): argument 1, required
 weir.Expr.rolling().kurt: method
-weir.Expr.rolling().loc: attribute
 weir.Expr.rolling().max: method
 weir.Expr.rolling().mean: method
 weir.Expr.rolling().median: method
@@ -225,10 +224,7 @@ weir.Expr.rolling().rank(pct): argument 3, default False
 weir.Expr.rolling().skew: method
 weir.Expr.rolling().std: method
 weir.Expr.rolling().sum: method
-weir.Expr.rolling().t: attribute
 weir.Expr.rolling().var: method
-weir.Expr.rolling().window: attribute
-weir.Expr.rolling().x: attribute
 weir.Expr.rolling(center): argument 2, default False
 weir.Expr.rolling(min_periods): argument 3, default None
 weir.Expr.rolling(t): argument 4, default None
@@ -1439,8 +1435,6 @@ weir.Strategy.live(contracts=...).chain: attribute [provisional]
 weir.Strategy.live(contracts=...).event: method [provisional]
 weir.Strategy.live(contracts=...).event(**kw): any more keywords [provisional]
 weir.Strategy.live(contracts=...).event(name): argument 1, by place only, required [provisional]
-weir.Strategy.live(contracts=...).load_chain: method [provisional]
-weir.Strategy.live(contracts=...).load_chain(r): argument 1, required [provisional]
 weir.Strategy.live(contracts=...).log: attribute [provisional]
 weir.Strategy.live(contracts=...).log[chain_volume]: column [provisional]
 weir.Strategy.live(contracts=...).log[close]: column [provisional]
@@ -1459,8 +1453,6 @@ weir.Strategy.live(contracts=...).roll[forced]: key [provisional]
 weir.Strategy.live(contracts=...).roll[from]: key [provisional]
 weir.Strategy.live(contracts=...).roll[legs]: key [provisional]
 weir.Strategy.live(contracts=...).roll[to]: key [provisional]
-weir.Strategy.live(contracts=...).save_chain: method [provisional]
-weir.Strategy.live(contracts=...).save_chain(w): argument 1, required [provisional]
 weir.Strategy.live(contracts=...).save_state: method [provisional]
 weir.Strategy.live(contracts=...).save_state(file): argument 1, required [provisional]
 weir.Strategy.live(contracts=...).state_bytes: method [provisional]
@@ -2091,8 +2083,6 @@ weir.futures.Chain.from_frames(frames): argument 1, required [provisional]
 weir.futures.Chain.from_frames(open_interest): keyword, default None [provisional]
 weir.futures.Chain.from_frames(table): argument 2, required [provisional]
 weir.futures.Chain.root: attribute [provisional]
-weir.futures.Chain.row: method [provisional]
-weir.futures.Chain.row(i): argument 1, required [provisional]
 weir.futures.ES: a weir.futures.Spec [provisional]
 weir.futures.ES.calendar: = 'CMES' [provisional]
 weir.futures.ES.months: = 'HMUZ' [provisional]
