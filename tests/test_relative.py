@@ -602,6 +602,59 @@ class Annualisation(unittest.TestCase):
 
 
 class Partial(unittest.TestCase):
+    def test_intraday_bars_of_a_single_day(self):
+        # one day is never a whole month: not the first of one, not the last, and in the bars' own time zone (the last
+        # is two days in UTC). They raised a ValueError.
+        for start, tz in (("2024-03-13 09:30", None), ("2024-03-01 09:30", None), ("2024-12-31 09:30", None),
+                          ("2024-01-01 00:00", "UTC"), ("2024-03-13 18:30", "America/New_York")):
+            index = pd.date_range(start, periods=100, freq="1min", tz=tz)
+            eq = pd.Series(np.linspace(10_100.0, 11_000.0, 100), index=index)
+            for table, label in ((Account(eq).by_year(), index[0].year),
+                                 (Account(eq).by_month(), (index[0].year, index[0].month))):
+                self.assertEqual(list(table.index), [label], start)
+                self.assertEqual(list(table["partial"]), [True], start)
+                np.testing.assert_allclose(table["return_pct"], [10.0])
+                self.assertEqual(list(table["periods"]), [1])
+
+    def test_a_day_with_no_local_midnight(self):
+        # on 4 November 2018 the clocks in São Paulo went from 23:59:59 to 01:00. pandas can't start a grid there:
+        # bars from that day raised, and so did a week starting on it. Each day's equity is its own number, so every
+        # period's last bar is known.
+        for first, n_days in (("2018-11-04", 1), ("2018-11-04", 10), ("2018-11-01", 6), ("2018-10-29", 14)):
+            hours = 24 * (n_days - 1) + 9      # from 10:00 on the first day to the evening of the last
+            index = pd.date_range(pd.Timestamp(first + " 10:00", tz="America/Sao_Paulo"), periods=hours, freq="1h")
+            days = index.tz_localize(None).normalize()
+            self.assertEqual(len(days.unique()), n_days)
+            eq = pd.Series(10_000.0 + 100.0 * (days - days[0]).days, index=index)
+            in_november = sum(d.month == 11 for d in days.unique())
+            for freq in ("B", "D", "W"):
+                years, months = Account(eq).by_year(freq=freq), Account(eq).by_month(freq=freq)
+                np.testing.assert_allclose(years["return_pct"], [float(n_days - 1)])
+                for table in (years, months):
+                    self.assertTrue(table["partial"].all(), (first, n_days, freq))
+                if freq == "D":
+                    self.assertEqual((list(years["periods"]), months["periods"].iloc[-1]), ([n_days], in_november))
+                if n_days > 1:
+                    vs = Account(eq).by_month(benchmark=eq / 2.0, freq=freq)     # half the account: the same returns
+                    np.testing.assert_allclose(vs["excess_pct"].dropna(), 0.0, atol=1e-9)
+                    self.assertEqual(len(vs), len(months))
+
+    def test_a_day_with_two_local_midnights(self):
+        # in Havana the clocks went from 01:00 back to 00:00 that day: comparing with a benchmark raised
+        index = pd.date_range("2018-11-02 10:00", periods=80, freq="1h", tz="America/Havana")
+        eq = walk(10_000.0, index, 5)
+        vs = Account(eq).by_month(benchmark=eq / 2.0)
+        np.testing.assert_allclose(vs["excess_pct"], 0.0, atol=1e-9)
+
+    def test_a_few_days_of_bars_are_partial(self):
+        # whichever days they are, and on both sides of a month's or a year's end
+        for first in pd.date_range("2023-12-20", "2024-03-05", freq="D"):
+            for n in (1, 2, 3, 5):
+                index = pd.date_range(first + pd.Timedelta(hours=10), periods=n * 24, freq="1h")[:-10]
+                acct = Account(walk(10_000.0, index, 5))
+                for table in (acct.by_year(), acct.by_month()):
+                    self.assertTrue(table["partial"].all(), (first, n))
+
     def test_partial_on_a_sunday_session(self):
         # FX and CME: hourly bars from Sunday 17:00 to Friday 16:00 New York, every week of 2022
         hours = pd.date_range("2022-01-02 17:00", "2022-12-30 16:00", freq="h", tz="America/New_York")

@@ -128,6 +128,8 @@ const O_COSTS: usize = 42;
 const O_COST_COUNTS: usize = 46;
 /// Account rules' (design 0037): `eval_state` to `trades_left` (`engine_py.ACCOUNT_OUTPUT_NAMES`).
 const O_ACCOUNT: usize = 49;
+/// `rule_level`, the sixth of them.
+const O_RULE_LEVEL: usize = O_ACCOUNT + 5;
 /// The futures roll block's (design 0038): `roll_old_price`, `roll_new_price`, `roll_cost`, `zero_size`.
 const O_ROLL: usize = 65;
 
@@ -1640,6 +1642,19 @@ impl Broker {
         self.out[10] = self.stop;
         self.out[11] = self.target;
         self.out[13] = self.pend_limit;
+        if self.fill_bar_roll || expire {
+            // the levels in force from here on, the new contract's, or none once closed at an expiry: liq_price,
+            // entry_stop, best_price, stop_floor, rule_level
+            if self.margin.is_some() {
+                self.out[O_LIQ] = self.liq_shown(NAN);
+            }
+            self.out[O_ENTRY_ORDERS] = self.pend_trigger;
+            self.out[O_MANAGEMENT] = self.best;
+            self.out[O_MANAGEMENT + 1] = self.floor;
+            if self.acct.is_some() {
+                self.out[O_RULE_LEVEL] = self.rule_level();
+            }
+        }
     }
 
     /// The average price as a level (a breakeven floor, a target pinned at the entry): itself, but on a tick grid

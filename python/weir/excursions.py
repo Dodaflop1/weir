@@ -93,12 +93,15 @@ def table(b, inputs, strategy, trades, split=None, seed=None):
     n = len(o)
     col = (lambda k: np.asarray(b[k], dtype=float) if k in b else np.full(n, math.nan))  # noqa: E731
     walk = [col(k) for k in orders._TRADE_COLUMNS + orders._EXIT_QTY_COLUMNS]
-    closed, _ = orders.walk_trades(*walk, split=split)
+    rolls, first = orders.roll_fills(lambda k: b[k] if k in b else None), None
+    if rolls is not None:  # a futures strategy's bars with an exit at the old contract's open, then an entry
+        walk[5:8], first = rolls.exit2, rolls.first
+    closed, _ = orders.walk_trades(*walk, split=split, first=first)
     got = [(tr["entry_bar"], tr["fills"][-1][0]) for tr in closed]
     want = list(zip(trades["entry_bar"].to_numpy().tolist(), trades["exit_bar"].to_numpy().tolist()))
     if got != want:
         raise ValueError("excursions: the bars' fills don't make the result's trades; this is a bug in Weir")
-    events = orders.fill_events(walk[0], walk[1], walk[3], walk[5], walk[8], walk[9])
+    events = orders.fill_events(walk[0], walk[1], walk[3], walk[5], walk[8], walk[9], first)
     walker = _Walker(params, tick, col, (o, h, l, c), inputs, events, strategy, split, seed)
     walker.check_marks()
     rows = [walker.trade(tr) for tr in closed]
@@ -119,6 +122,22 @@ def table(b, inputs, strategy, trades, split=None, seed=None):
     out["mae_bar"] = np.array([r[4] for r in rows], dtype=np.int64)
     out["mfe_bar"] = np.array([r[5] for r in rows], dtype=np.int64)
     return out
+
+
+class _Rolls:
+    """A futures strategy's rolls (design 0038), per bar: ``r`` the factor (NaN: none), ``old_open`` the old
+    contract's open in the broker's units, ``expires`` whether the bar's open closes a contract that can't be
+    rolled, ``fills`` whether a roll fills there, and ``held`` whether a position was rolled."""
+
+    def __init__(self, columns, roll_old_price):
+        self.r, self.old_open, expire = (np.asarray(x, dtype=float) for x in columns)
+        self.expires = expire == 1.0
+        self.fills = (self.r != 1.0) | ~np.isnan(self.old_open) | (expire == 2.0)  # as ``Broker.step`` reads them
+        self.held = ~np.isnan(roll_old_price)
+
+    def ratio(self, t) -> float:
+        """What the broker multiplies its levels by on bar ``t``: the factor, or 1 without one."""
+        return 1.0 if self.r[t] != self.r[t] else self.r[t]
 
 
 class _Walker:
@@ -144,6 +163,7 @@ class _Walker:
         self.worst = self.br.acct and self.br.worst
         broker = next(n for n in strategy.ir.nodes if n.op == "broker")
         self.same_stop = strategy.ir.nodes[broker.args[6]].op == "const"  # every close reads the same stop value
+        self.roll = None if inputs.get("roll") is None else _Rolls(inputs["roll"], col("roll_old_price"))
         self.prior = None if seed is None else seed.row()  # the broker's state at the last close before the bars
 
     def units(self, x):
@@ -172,21 +192,34 @@ class _Walker:
             lv = [self.units(v[t - 1]) for v in self.lv]
         else:
             lv = [math.nan if p is None else p[k] for k in LEVELS]
-        if self.split is not None and self.split[t] != 1.0 and (t > 0 or p is not None):
+        split = self.split is not None and self.split[t] != 1.0
+        rolls = self.roll is not None and self.roll.fills[t]
+        if (split or rolls) and (t > 0 or p is not None):
             br = engine_py.Broker(self.params, overflow=engine_py._Overflow())
             qty, avg, pend = ((self.col("position")[t - 1], self.average(t - 1), self.col("next_entry")[t - 1])
                               if t > 0 else (p["position"], p["avg_price"], p["next_entry"]))
+        if rolls and (t > 0 or p is not None):  # a futures roll at the bar's open (design 0038, §4.1)
+            br.qty, br.avg, br.pend = qty, avg, pend
+            br.stop, br.target, br.pend_limit, br.pend_trigger = lv[:4]
+            br._rescale(self.roll.ratio(t), bool(self.roll.held[t]))
+            lv[:4] = br.stop, br.target, br.pend_limit, br.pend_trigger
+            if self.br.margin and self.roll.held[t]:
+                lv[4] = self._rebuilt_liq(t, [])
+        if split and (t > 0 or p is not None):
             lv[:4] = orders.split_levels(br, self.split[t], qty, avg, pend, lv)
             if self.br.margin:
                 lv[4] = self._rebuilt_liq(t, [])
         return lv
 
-    def _split_arg(self, v, mode, j, e, up):
+    def _split_arg(self, v, mode, j, e, up, trail=False):
         """A level the rules gave at bar ``j``'s close as the broker applies it on bar ``e``, across the splits
-        between (``Broker._split_arg``)."""
+        between (``Broker._split_arg``) and the futures rolls (``Broker._roll_arg``; a trail's distance is kept)."""
         from . import orders
         for q in orders.splits_after(self.split, j, e):
             v = self.br._split_arg(v, mode, q, up)
+        if self.roll is not None and not trail:
+            for t in np.flatnonzero(self.roll.fills[j + 1:e + 1]) + (j + 1):
+                v = self.br._roll_arg(v, mode, self.roll.ratio(t), up)
         return v
 
     def path(self, t):
@@ -209,8 +242,8 @@ class _Walker:
         if self.ticked:
             p, q = self.tick
             mark = cash + (w * ((self.c - np.round(avg * q / p)) * p)) / q
-            if engine_py.broker_split(self.params):
-                # a split, maybe one before these bars (a live warmup's), can leave the average between two ticks; the
+            if engine_py.broker_split(self.params) or self.roll is not None:
+                # a split or a futures roll, maybe one before these bars (a live warmup's), can leave the average between two ticks; the
                 # bars give it as a price, rounded, so the mark is the result's within a few roundings of its terms
                 a = avg * q / p
                 near = cash + (w * ((self.c - a) * p)) / q
@@ -239,8 +272,11 @@ class _Walker:
         x, slot, why = last[0], last[5], last[2]
         side = 1.0 if self.qty[e] > 0.0 else -1.0
         fill = raw = orders._raw_price(1, math.nan, side, self.o[e], self.c[e], self.levels(e))
-        self.check_fill(e, raw)
-        path = self.path(e)
+        if self.stepped[e]:
+            self.check_fill(e, raw)
+        if last[1] == math.inf:  # an exit no column shows (``orders.roll_fills``): how far the trade went isn't known
+            return self.price(fill), math.nan, math.nan, self.price(self._decision_stop(e, side, fill)), e, e
+        path = self.path(e) if self.stepped[e] else (raw,) * 4  # else a reversal at a roll with no other price
         seg = path_segment(path, raw)  # 0 for a fill at the open: the whole bar
         if x == e:  # an exit on the fill bar: the path from the fill, up to the exit
             path, seg = self._until((raw,) + path[seg + 1:], x, slot, why, side), 0
@@ -248,6 +284,9 @@ class _Walker:
         parts = [(path_best(1.0, path, seg, raw), e, path_best(-1.0, path, seg, raw), e)]
         # what one share entered is on each bar from `e` to `x` (design 0020): prices there are put back into its own
         held_as = None if self.split is None else np.cumprod(np.r_[1.0, self.split[e + 1:x + 1]])
+        if self.roll is not None and x > e and self.roll.fills[e + 1:x + 1].any():
+            parts += self._across_rolls(e, x, slot, why, side, held_as)
+            return self._extremes(parts, e, side, fill)
         stepped = np.flatnonzero(self.stepped[e + 1:x]) + (e + 1)
         if len(stepped):
             hs, ls = self.h[stepped], self.l[stepped]
@@ -256,9 +295,14 @@ class _Walker:
             i, j = int(np.argmax(hs)), int(np.argmin(ls))  # the first bar of each extreme
             parts.append((hs[i], int(stepped[i]), ls[j], int(stepped[j])))
         if x > e:
-            held = self._until(self.path(x), x, slot, why, side)
+            expired = self._expiry(x) if why == engine_py.EXPIRY else None
+            held = (expired,) if expired is not None else self._until(self.path(x), x, slot, why, side)
             k = 1.0 if held_as is None else held_as[-1]
             parts.append((path_best(1.0, held, 0, held[0]) * k, x, path_best(-1.0, held, 0, held[0]) * k, x))
+        return self._extremes(parts, e, side, fill)
+
+    def _extremes(self, parts, e, side, fill) -> tuple:
+        """What ``trade`` returns, from the trade's parts in time order: each (highest, its bar, lowest, its bar)."""
         hi, hi_bar, lo, lo_bar = parts[0]
         for p_hi, p_hi_bar, p_lo, p_lo_bar in parts[1:]:  # a later part counts only where it goes strictly beyond
             if p_hi > hi:
@@ -270,6 +314,51 @@ class _Walker:
         if side > 0.0:
             return fill, self.price(lo), self.price(hi), stop, lo_bar, hi_bar
         return fill, self.price(hi), self.price(lo), stop, hi_bar, lo_bar
+
+    def _expiry(self, t) -> float:
+        """The price an expiry closed the position at (design 0038, §3.3): the bar's open, or the last close when the
+        bar hasn't all its prices."""
+        return self.o[t] if self.stepped[t] else self.c[np.flatnonzero(self.stepped[:t])[-1]]
+
+    def _across_rolls(self, e, x, slot, why, side, held_as) -> list:
+        """``trade``'s parts after its fill bar ``e``, for a trade that a futures roll falls in (design 0038): one per
+        bar with a price, each in the contract the trade was entered in. On a roll's bar the old contract's open is
+        the last price held in it. The position then is either rolled (the new contract's path follows, its prices
+        put back by the roll: divided by its factor, as across a split; with no factor, less the gap between the two
+        opens, since a ratio of prices that aren't both above 0 means nothing), or closed there and then, at that
+        open, and never held the new contract."""
+        rolls, parts = self.roll, []
+        a, b = 1.0, 0.0  # a price here is ``a * price + b`` in the contract entered
+        for t in range(e + 1, x + 1):
+            k = 1.0 if held_as is None else held_as[t - e]
+            pts = []
+            if rolls.fills[t]:
+                old = rolls.old_open[t]
+                if old == old:
+                    pts.append(a * (old * k) + b)
+                if rolls.held[t]:
+                    r = rolls.r[t]
+                    a, b = (a / r, b) if r == r else (a, b - a * ((self.o[t] - old) * k))
+                    if not self.stepped[t]:
+                        pts.append(a * (self.o[t] * k) + b)
+                elif t == x and slot == 0 and not rolls.expires[t]:  # closed in the old contract
+                    if old != old:  # which had no bar here: at its last close
+                        old = self.c[np.flatnonzero(self.stepped[:t])[-1]]
+                        pts.append(a * (old * k) + b)
+                    if side * (self.units(self.exit_px[t]) - old) > 0.0:
+                        raise ValueError(f"the data doesn't match the result: the exit at {float(self.exit_px[t])!r} is "
+                                         f"better than the old contract's open on bar {t} ({float(self.price(old))!r})")
+                    parts.append((max(pts), t, min(pts), t))
+                    return parts
+            if t == x:
+                held = ((self._expiry(t),) if why == engine_py.EXPIRY
+                        else self._until(self.path(t), t, slot, why, side))
+                pts += [a * (p * k) + b for p in (path_best(1.0, held, 0, held[0]), path_best(-1.0, held, 0, held[0]))]
+            elif self.stepped[t]:
+                pts += [a * (self.h[t] * k) + b, a * (self.l[t] * k) + b]
+            if pts:
+                parts.append((max(pts), t, min(pts), t))
+        return parts
 
     def _until(self, points, t, slot, why, side):
         """The part of bar ``t``'s path ``points`` (from its open, or from the fill on the fill bar) the trade
@@ -335,7 +424,7 @@ class _Walker:
         first bar, the one the broker keeps with the waiting entry."""
         br = self.br
         stop = self.args["stop"][j] if j >= 0 else self.prior["pend_stop"]
-        return self._split_arg(stop, br.stop_mode, j, e, True if br.trail else br._stop_up(side))
+        return self._split_arg(stop, br.stop_mode, j, e, True if br.trail else br._stop_up(side), br.trail)
 
     def _decision_stop(self, e, side, raw) -> float:
         """The stop the broker applies to the trade that filled at bar ``e`` (``raw`` before costs), as known at its
@@ -433,6 +522,15 @@ class _Walker:
             br.qty, br.avg, br.cash = 0.0, math.nan, 0.0
         if self.split is not None and self.split[t] != 1.0:
             br._split(self.split[t])
+        if self.roll is not None:
+            stepped = np.flatnonzero(self.stepped[:t])
+            since = stepped[-1] + 1 if len(stepped) else 0  # the rates are the last close's: every roll since moved them
+            br.last_c = self.c[stepped[-1]] if len(stepped) else math.nan
+            for i in np.flatnonzero(self.roll.fills[since:t + 1]) + since:
+                r = self.roll.r[i]
+                br._roll_rates(br._no_factor_ratio(self.o[i]) if r != r else r)
+            if self.roll.fills[t] and self.roll.held[t]:
+                br._roll_legs(self.roll.ratio(t), self.roll.old_open[t], self.o[t], scratch)
         for s, q, px in earlier:
             if s != 1 and q != q:  # an exit without a quantity closes the whole position
                 q = -br.qty

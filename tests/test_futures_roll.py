@@ -715,6 +715,32 @@ class BatchLiveReplay(unittest.TestCase):
         np.testing.assert_array_equal(got, np.asarray(batch, dtype=np.float64))
         np.testing.assert_array_equal(np.asarray(ret.backtest(lv.log), dtype=np.float64), got)
 
+    def test_an_adjusted_price_nothing_uses(self):
+        """The strategy runs as it does without the line: a backtest, live, its log, a sweep, and a signal."""
+        def rules(unused):
+            @strategy(futures=nq(), size=contracts(1), capital=1_000_000)
+            def s(t: Time, open: P, high: P, low: P, close: P) -> Orders:
+                if unused:
+                    adjusted(close)
+                return Orders(entry=where(close > open, 1.0, -1.0), stop=from_entry(-0.002))
+            return s
+
+        @signal(futures=nq())
+        def sig(t: Time, close: P) -> P:
+            adjusted(close)
+            return close
+        with_it, without = rules(True), rules(False)
+        for seed in (3, 8):
+            ch = random_chain(seed)
+            want = quiet(without.backtest, ch).bars
+            lv, _ = quiet(feed_live, with_it, ch)
+            for got in (quiet(with_it.backtest, ch), quiet(with_it.backtest, ch, engine="python"),
+                        quiet(with_it.backtest, lv.log)):
+                pd.testing.assert_frame_equal(got.bars, want, check_exact=True)
+            rows = [quiet(weir.sweep, lambda k, s=s: s, ch, grid={"k": [1]}, workers=1) for s in (with_it, without)]
+            pd.testing.assert_frame_equal(*(r.table.drop(columns="fingerprint") for r in rows), check_exact=True)
+            self.assertEqual(len(quiet(sig.backtest, ch)), len(want))
+
     def test_mnq_is_one_tenth_of_nq(self):
         ch = random_chain(21, names_n=3)
         df = pd.DataFrame({"t": pd.to_datetime(ch.t.astype(np.int64), unit="us", utc=True),
