@@ -506,8 +506,10 @@ def portfolio(fn=None, *, name=None, capital=100_000.0, costs=None, fills="tradi
     ``absent``: ``"hold"`` (default): an instrument with no bar at a
     decision or fill doesn't trade. A holding of it is kept, and the others
     are sized on the whole account; together they get at most ``max_gross``
-    less the size of what is kept, and a target of 0 always closes
-    (LUC-176); ``"last_close"``: it trades at its last
+    less the size of what is kept, and a target of 0 closes unless
+    ``min_notional`` skips it (LUC-176). At a rebalance where a price in use
+    is 0 or below, the kept holding's value comes off the account first, as
+    before. ``"last_close"``: it trades at its last
     close, as a forward-filled frame does (backtests only). Such a fill is
     in the result's ``fills`` and trades, though ``bars`` has no row for it.
     ``min_notional`` (default 0): an order whose notional at the decision's

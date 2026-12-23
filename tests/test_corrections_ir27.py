@@ -113,6 +113,36 @@ class PortfolioHand(unittest.TestCase):
         self.assertEqual(b.loc[(DAYS[2], "B"), "equity"], 2000.0)
         self.assertEqual(b["units"].unstack().iloc[-1].to_dict(), {"A": 100.0, "B": 0.0})
 
+    def test_when_the_sizes_are_as_before(self):
+        """Long-only, `max_gross=1` and present weights that add up to 1: with A's 1/4 kept, B and C share the other
+        3/4 as before. Each condition is needed."""
+        def sizes(a, b1, b, **kw):
+            df = missing(A=[a] * 4, B=[b1, b1, b, b], C=[b1, b1, b, b])
+            with before_ir27():
+                was = book(**kw)
+            return [quiet(pf.backtest, df).bars["units"].unstack().iloc[-1].to_dict() for pf in (was, book(**kw))]
+        cash = {"long_only": True, "max_gross": 1.0}
+        for want, args, kw in (((37.5, 37.5), (0.25, 0.375, 0.5), cash),
+                               ((37.5, 50.0), (0.25, 0.375, 0.5), {**cash, "max_gross": 2.0}),
+                               ((22.5, 20.0), (0.1, 0.2, 0.5), {**cash, "max_gross": 0.5}),
+                               ((22.5, 30.0), (0.25, 0.3, 0.3), cash),
+                               ((62.5, 37.5), (-0.25, 0.375, 0.5), {"max_gross": 1.0})):
+            with self.subTest(args=args, kw=kw):
+                for units_, got in zip(want, sizes(*args, **kw)):
+                    self.assertAlmostEqual(got["B"], units_, 9)
+                    self.assertAlmostEqual(got["C"], units_, 9)
+
+    def test_min_notional_still_skips_a_close(self):
+        """B is worth 150 at day 3's close, below 200: its order to close is skipped (D8), before and after."""
+        df = missing(A=[0.5] * 4, B=[0.25, 0.25, 0.0, 0.0], prices={"B": [10.0, 10.0, 6.0, 6.0]})
+        self.assertEqual(self.units(book(min_notional=200.0), df), {"A": 50.0, "B": 25.0})
+        self.assertEqual(self.units(book(min_notional=100.0), df), {"A": 50.0, "B": 0.0})
+
+    def test_a_price_below_zero_keeps_the_old_sizing(self):
+        """C, not held, closes at -1: B is cut to a quarter, as before LUC-176."""
+        df = missing(A=[0.5] * 4, B=[0.5] * 4, C=[0.0] * 4, prices={"C": [-1.0] * 4})
+        self.assertEqual(self.units(book(), df), {"A": 50.0, "B": 25.0, "C": 0.0})
+
     def test_the_limit_holds_after_costs(self):
         """The room is what `max_gross` leaves of the equity after this rebalance's costs, so that a cash account can
         pay for its buys: A 500 of 1,000, and B's buy costs 1%, B + 1% of B = 500."""
@@ -266,6 +296,19 @@ class FundingHand(unittest.TestCase):
         self.assertEqual(b["exit_reason"].iloc[2], 2.0)
         self.assertEqual(b["funding"].tolist(), [0.0, -1000.0, -1600.0, -1600.0])
 
+    def test_a_breakeven_alone(self):
+        """No stop or target: the low of 94 goes past the trigger at 95, so the target is pinned at the entry, 100. The
+        next open is past it and 400 fill: the 600 left pay 600."""
+        def rules(open: Price, high: Price, low: Price, close: Price, volume: Volume, sig: Ratio, fund: Price) -> Orders:
+            return Orders(entry=sig, breakeven=from_entry(-0.05), funding=fund)
+        s = Strategy(rules, "be", size=units(1000), capital=1_000_000.0, bar="1D", capacity=Capacity(0.1))
+        rows = [(100, 100, 100, 100, BIG, 1, 0, 0, 0), (100, 100, 94, 98, 4000, 0, 0, 0, 1),
+                (110, 110, 110, 110, BIG, 0, 0, 0, 1), (110, 110, 110, 110, BIG, 0, 0, 0, 1)]
+        b = self.run_all(s, rest_frame(rows).drop(columns=["stp", "tgt"]))
+        self.assertEqual(b["position"].tolist(), [0.0, 1000.0, 600.0, 0.0])
+        self.assertEqual(b["exit_reason"].iloc[2], 2.0)
+        self.assertEqual(b["funding"].tolist(), [0.0, 1000.0, 1600.0, 1600.0])
+
     def test_nothing_fills(self):
         """No volume: the whole position stays, and pays."""
         rows = [(100, 100, 100, 100, BIG, 1, 90, HIGH, 0), (100, 100, 100, 100, 0, 0, 90, HIGH, 1),
@@ -391,6 +434,7 @@ class Marks(unittest.TestCase):
         stop = {"stop": from_entry(-0.1)}
         for want, fields, kw in ((27, {**stop, "funding": "fund"}, cap),
                                  (27, {"target": from_entry(0.1), "funding": "fund"}, cap),
+                                 (27, {"breakeven": from_entry(0.1), "funding": "fund"}, cap),
                                  (27, stop, {**cap, "funding_pct": 0.01, "funding_every": "8h"}),
                                  (16, {"funding": "fund"}, cap),                          # nothing fills in part
                                  (16, stop, {**cap, "borrow_pct": 5.0}),                  # no funding
