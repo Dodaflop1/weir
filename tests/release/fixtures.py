@@ -410,13 +410,14 @@ def missing_operators(path) -> list:
 
 def measure(name, program, data) -> dict:
     """What a program gives: its files, by extension. Stops if the two engines, or live and the backtest, disagree,
-    or if anything is at a price of 0 or below."""
+    or if anything is at a price of 0 or below in a program that isn't about such prices."""
     def stop(why):
         raise SystemExit(f"{name}: {why}")
     py, rust = Run(program, data, "python"), Run(program, data, "rust")
     if not same(py.outputs, rust.outputs):
         stop("the engines disagree")
-    check_prices(name, py)
+    if not getattr(data, "any_price", False):
+        check_prices(name, py)
     files, k, extra = {".weir-ir": py.saved().encode()}, None, {}
     if py.runs_live():
         k = py.split_at()
