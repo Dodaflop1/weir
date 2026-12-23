@@ -988,12 +988,14 @@ class FromAShell(_CommandLine):
 
 
     def test_it_says_what_it_left_out(self):
-        with open(self.bars, "rb+") as f:
-            f.truncate(os.path.getsize(self.bars) - 1)
-        code, out, err = self.weir("run", self.file, "--bars", self.bars, "--bar", "15min", "--run", self.dir())
-        self.assertEqual((code, err), (0, ""))
-        self.assertRegex(out, "left out: the file's last line, which has no line ending")
-        self.assertIn("cross: 149 steps", out)
+        text = open_bytes(self.bars)
+        for ending in (b"\n", b"\r\n"):  # Windows' has two characters, and either alone would end the line
+            with open(self.bars, "wb") as f:
+                f.write(text.rstrip(b"\r\n").replace(b"\r\n", b"\n").replace(b"\n", ending))
+            code, out, err = self.weir("run", self.file, "--bars", self.bars, "--bar", "15min", "--run", self.dir())
+            self.assertEqual((code, err), (0, ""))
+            self.assertRegex(out, "left out: the file's last line, which has no line ending")
+            self.assertIn("cross: 149 steps", out)
 
 
 class PlantedBugs(Restarts):
