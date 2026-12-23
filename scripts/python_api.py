@@ -15,8 +15,8 @@ read from real objects: ``Specimens`` runs a small backtest, a live run or a rep
 attributes are set from outside their class (``res.futures``) and some columns exist only with an option. An
 attribute that a class sets on ``self`` is listed too, even if no specimen has it. What a function gives back
 (``weir.Result.stats(): gives a dict``) and the kind of a result's attribute are what the specimens saw, so a function that
-no specimen calls has no such line. **Not checked:** the types of arguments, a column's dtype, the values, and which
-strings an argument accepts.
+no specimen calls has no such line. **Not checked:** the types of arguments, a column's dtype, what is inside a tuple or a list, the values,
+and which strings an argument accepts.
 
 **A class that ``weir`` doesn't export** (what ``strategy.live()`` returns, say) is listed by how one gets it
 (``RETURNED``), since its own name is private.
@@ -203,7 +203,8 @@ class Listing:
         self.seen: dict = {}     # class -> the attributes its specimens have
         self.kinds: dict = {}    # (class, attribute) -> the kinds of object its specimens hold there
         self.unnamed: set = set()   # classes a public function gives back that RETURNED doesn't name
-        self.met: dict = {}      # a list of dicts, and their kind -> (option, keys) of each one seen
+        self.met: dict = {}      # a list of dicts, and their kind -> each different (option, keys) seen
+        self.held_there: dict = {}   # a key -> the kinds of object found under it
         self.given: dict = {}    # a public function's code -> the kinds of object it gave back
         self.held: dict = {}     # (name, attribute) -> whether a table or dict found there has been listed
         for path, name in RETURNED.items():
@@ -424,12 +425,19 @@ class Listing:
 
     def keys(self, name: str, d, note: str = "") -> None:
         self._entries(name, [str(k) for k in (d.index if hasattr(d, "iloc") else d)], "key", note)
+        self.values_of(name, d)
+
+    def values_of(self, name: str, d) -> None:
+        """What a dict (or a Series of named values) holds under each key; a list of names holds nothing."""
+        for k, v in d.items() if hasattr(d, "items") else ():
+            self.held_there.setdefault(f"{name}[{k}]", set()).add(self.kind(v))
 
     def rows(self, name: str, dicts, note: str = "", by=("kind", "type", "reason")) -> None:
         """A list of dicts whose keys depend on what each one is: the keys of each kind, by its own word for it."""
         for d in dicts:
             kind = " ".join(str(d[k]) for k in by if k in d)
-            self.met.setdefault(f"{name[:-2]}[{kind}]", []).append((note, tuple(d)))
+            self.met.setdefault(f"{name[:-2]}[{kind}]", {}).setdefault((note, tuple(d)))
+            self.values_of(f"{name[:-2]}[{kind}]", d)
 
     def rows_met(self) -> None:
         """What ``rows`` saw: a key every dict of the kind has, or the option that first gave it."""
@@ -439,6 +447,12 @@ class Listing:
                 always = len(notes) == len(dicts)
                 self.facts.put(f"{name}[{k}]", "key" if always else f"key, {notes[0] or 'sometimes'}",
                                all(note == "with futures=" for note, _ in dicts))
+        for name, kinds in self.held_there.items():
+            kinds = " or ".join(sorted(kinds - {"None"}))
+            if kinds:   # ``key: number``; None alone says nothing about what it is otherwise
+                what = self.facts[name]
+                mark = PROVISIONAL if what.endswith(PROVISIONAL) else ""
+                self.facts[name] = f"{what.removesuffix(PROVISIONAL)}: {kinds}{mark}"
 
     def _entries(self, name, entries, what, note) -> None:
         self.held[name] = True

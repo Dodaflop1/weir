@@ -5,8 +5,8 @@
     python scripts/rust_api.py --accept   # accept every change found: writes both files in tests/api/
 
 **The listing**, ``tests/api/rust.txt``: every public item of ``weir-signals`` with its types, one per line: a method's
-arguments and what it returns, a field's type, a constant's type (and its value when it is written as a plain number), an
-enum's variants, the traits a type implements, ``#[non_exhaustive]``. It is read from rustdoc's own JSON, so nothing is
+arguments and what it returns, a field's type, a constant's type and value, an enum's variants (with their numbers, when
+none holds anything), the traits a type implements, ``#[non_exhaustive]``. It is read from rustdoc's own JSON, so nothing is
 missed, and ``#[doc(hidden)]`` items aren't in it. An argument's name isn't part of it.
 
 **cargo-semver-checks** compares with the newest version on crates.io. It knows rules of Rust the listing can't
@@ -40,6 +40,7 @@ LISTING_HEADER = """\
 #   python scripts/rust_api.py --add      add what is new
 #   python scripts/rust_api.py --accept   accept every change, to this file and to rust_accepted.txt
 """
+RENAMED: dict = {}   # an item's id -> its public name, where a `pub use ... as` gives it another
 FORMAT = 57   # of rustdoc's JSON, which Rust 1.97 writes
 COMMAND = ["cargo", "semver-checks", "--package", "weir-signals", "--release-type", "minor", "--color", "never"]
 HEADER = """\
@@ -78,7 +79,7 @@ def type_text(t) -> str:
     if what in ("primitive", "generic"):
         return v
     if what == "resolved_path":
-        return v["path"] + generics(v["args"])
+        return RENAMED.get(v["id"], v["path"]) + generics(v["args"])
     if what == "borrowed_ref":
         lives = v["lifetime"] + " " if v["lifetime"] else ""
         return "&" + lives + ("mut " if v["is_mutable"] else "") + type_text(v["type"])
@@ -100,15 +101,36 @@ def type_text(t) -> str:
     raise ValueError(f"scripts/rust_api.py can't write this type yet: {t}")
 
 
+def parameters(given) -> str:
+    """``<'a, T: Copy>``, of a function or a type."""
+    if given["where_predicates"]:
+        raise ValueError(f"scripts/rust_api.py can't write a `where` yet: {given['where_predicates']}")
+    out = []
+    for p in given["params"]:
+        (what, v), = p["kind"].items()
+        if what == "lifetime":
+            out.append(p["name"] + (f": {' + '.join(v['outlives'])}" if v["outlives"] else ""))
+        elif what == "const":
+            out.append(f"const {p['name']}: {type_text(v['type'])}")
+        elif not v["is_synthetic"]:   # not `impl AsRef<Path>`, which its argument shows
+            out.append(p["name"] + (f": {bounds(v['bounds'])}" if v["bounds"] else ""))
+    return f"<{', '.join(out)}>" if out else ""
+
+
+def written(it) -> str:
+    """A constant's value as the source has it, where rustdoc only says ``_``: an array of names, say."""
+    at = it["span"]
+    if not at:
+        return ""
+    with open(os.path.join(ROOT, at["filename"]), encoding="utf-8") as f:
+        lines = f.read().split("\n")[at["begin"][0] - 1:at["end"][0]]
+    return " ".join(" ".join(lines).partition(" =")[2].strip().rstrip(";").split())
+
+
 def function_text(fn) -> str:
     sig, how = fn["sig"], fn["header"]
     words = "".join(f"{w} " for w in ("const", "async", "unsafe") if how[f"is_{w}"])
-    limits = [f"{p['name']}: {bounds(p['kind']['type']['bounds'])}" for p in fn["generics"]["params"]
-              if "type" in p["kind"] and not p["kind"]["type"]["is_synthetic"]]
-    if fn["generics"]["where_predicates"]:
-        raise ValueError(f"scripts/rust_api.py can't write a `where` yet: {fn['generics']['where_predicates']}")
-    lives = [p["name"] for p in fn["generics"]["params"] if "lifetime" in p["kind"]]
-    given = f"<{', '.join(lives + limits)}>" if lives + limits else ""
+    given = parameters(fn["generics"])
     args = ", ".join(type_text(t).replace("Self", "self") if name == "self" else type_text(t) for name, t in sig["inputs"])
     return f"{words}fn{given}({args})" + ("" if sig["output"] is None else f" -> {type_text(sig['output'])}")
 
@@ -119,6 +141,9 @@ def listing(doc: dict) -> dict:
         raise ValueError(f"this Rust writes rustdoc's JSON in format {doc['format_version']}; the script reads {FORMAT}: "
                          "run it with RUSTUP_TOOLCHAIN=1.97.0")
     index = doc["index"]
+    uses = [it["inner"]["use"] for it in index.values() if "use" in it["inner"]]
+    RENAMED.clear()
+    RENAMED.update({u["id"]: u["name"] for u in uses if u["source"].split("::")[-1] != u["name"]})
     facts = python_api.Facts()
 
     def item(i):
@@ -134,26 +159,28 @@ def listing(doc: dict) -> dict:
             if f is not None:   # a private field of a tuple
                 add(f"{name}.{f['name']}", f, type_text(f["inner"]["struct_field"]), provisional)
 
-    def visit(it, path, provisional=False):
+    def visit(it, path, provisional=False, renamed=None):
         (what, v), = it["inner"].items()
         if what == "use":
-            visit(item(v["id"]), path)
+            if v["is_glob"]:
+                raise ValueError(f"scripts/rust_api.py can't list `pub use {v['source']}::*` yet")
+            visit(item(v["id"]), path, renamed=v["name"])   # `pub use chain::Roll as ChainRoll`
             return
-        name = f"{path}::{it['name']}"
+        name = f"{path}::{renamed or it['name']}"
         provisional = provisional or "**Provisional**" in (it["docs"] or "")
         if what == "module":
             for i in v["items"]:
                 visit(item(i), name if path else it["name"])
         elif what == "constant" or what == "assoc_const":
             value = v["const"]["value"] if what == "constant" else v["value"]
+            value = value or written(it)
             add(name, it, f"const {type_text(v['type'])}" + (f" = {value}" if value else ""), provisional)
         elif what == "type_alias":
             add(name, it, f"type = {type_text(v['type'])}", provisional)
         elif what == "function":
             add(name, it, function_text(v), provisional)
         elif what in ("struct", "enum"):
-            lives = [p["name"] for p in v["generics"]["params"]]
-            add(name, it, what + (f"<{', '.join(lives)}>" if lives else ""), provisional)
+            add(name, it, what + parameters(v["generics"]), provisional)
             if what == "struct":
                 (kind, inside), = v["kind"].items() if isinstance(v["kind"], dict) else (("unit", None),)
                 ids = inside["fields"] if kind == "plain" else [i for i in inside or () if i is not None]
@@ -161,10 +188,13 @@ def listing(doc: dict) -> dict:
                 if kind == "plain" and not inside["has_stripped_fields"]:
                     facts.put(f"{name} {{}}", "every field is public", provisional)
             else:
-                for variant in map(item, v["variants"]):
-                    kind = variant["inner"]["variant"]["kind"]
+                number, variants = -1, [item(i) for i in v["variants"]]
+                plain = all(x["inner"]["variant"]["kind"] == "plain" for x in variants)
+                for variant in variants:
+                    kind, given = variant["inner"]["variant"]["kind"], variant["inner"]["variant"]["discriminant"]
+                    number = int(given["value"]) if given else number + 1
                     of = f"{name}::{variant['name']}"
-                    add(of, variant, "variant", provisional)
+                    add(of, variant, f"variant, {number} as a number" if plain else "variant", provisional)
                     if isinstance(kind, dict):
                         (_, inside), = kind.items()
                         fields(of, inside["fields"] if isinstance(inside, dict) else inside, provisional)
@@ -172,11 +202,17 @@ def listing(doc: dict) -> dict:
                 body = impl["inner"]["impl"]
                 if body["is_synthetic"] or body["blanket_impl"]:
                     continue   # every type's: `Send`, `Into`; cargo-semver-checks watches the auto traits
+                parameters(body["generics"])   # an error if it has a bound this script can't write
                 if body["trait"] is None:
                     for i in body["items"]:
                         visit(item(i), name, provisional)
                 elif body["trait"]["path"] != "StructuralPartialEq":
-                    facts.put(f"{name} as {body['trait']['path']}{generics(body['trait']['args'])}", "impl", provisional)
+                    of = f"{name} as {body['trait']['path']}{generics(body['trait']['args'])}"
+                    facts.put(of, "impl", provisional)
+                    for kind in map(item, body["items"]):   # `type Item = f64;`
+                        if "assoc_type" in kind["inner"]:
+                            facts.put(f"{of}::{kind['name']}", f"type = {type_text(kind['inner']['assoc_type']['type'])}",
+                                      provisional)
         else:
             raise ValueError(f"scripts/rust_api.py can't list a {what} yet: {name}")
 
@@ -270,7 +306,11 @@ def main(argv=None) -> int:
     what.add_argument("--add", action="store_true", help="add what is new to the listing")
     what.add_argument("--accept", action="store_true", help="accept every change found")
     args = parser.parse_args(argv)
-    said = [text for text in (compare_release(args.accept), compare_listing(args.add, args.accept)) if text]
+    try:
+        said = [text for text in (compare_release(args.accept), compare_listing(args.add, args.accept)) if text]
+    except (ValueError, OSError, subprocess.CalledProcessError) as e:   # another Rust, a tool not installed, ...
+        print(f"scripts/rust_api.py: {e}", file=sys.stderr)
+        return 1
     if said:
         print("\n".join(said) + "\nFrom 1.0 on, undo what breaks users' code. Before 1.0, or for a provisional item "
               "(futures), a change needs a changelog entry; then accept it with\n  python scripts/rust_api.py --accept",

@@ -156,10 +156,28 @@ class PlantedInPython(unittest.TestCase):
             return trades.assign(money=trades["pnl"]), opened
 
         def fewer(*args, **kw):
-            return {k: v for k, v in real_stats(*args, **kw).items() if k != "profit_factor"}
+            return {k: str(v) if k == "halves" else v for k, v in real_stats(*args, **kw).items() if k != "profit_factor"}
 
         def unfilled(v):   # one kind of row loses a key that the others keep
             return [{k: x for k, x in row.items() if k != "cut" or row["kind"] != "entry"} for row in real_unfilled(v)]
+
+        def intents(v, cap=None):   # an order under another name for its level; one without its size
+            out = real_intents(v, cap)
+            for o in out:
+                if (o["type"], o["reason"]) == ("stop", "entry"):
+                    o["level"] = o.pop("price")
+                if (o["type"], o["reason"]) == ("market", "account"):
+                    del o["qty"]
+            return out
+
+        def fills(v, capacity=False, adverse=False):
+            out = real_fills(v, capacity, adverse)
+            for f in out:
+                if f["kind"] == "exit":
+                    f.pop("adverse", None)
+            return out
+
+        real_intents, real_fills = orders.intents, orders.fills
 
         def warmup(self, data=None, **cols):   # another kind of object
             return real_warmup(self, data, **cols).equity
@@ -185,20 +203,30 @@ class PlantedInPython(unittest.TestCase):
                           mock.patch.object(orders, "trades_from_bars", more),
                           mock.patch.object(research, "_stats", fewer),
                           mock.patch.object(orders, "unfilled", unfilled),
+                          mock.patch.object(orders, "intents", intents),
+                          mock.patch.object(orders, "fills", fills),
                           mock.patch.object(orders.LiveStrategy, "warmup", warmup),
                           mock.patch.object(checks, "_single_view", single_view),
                           mock.patch.object(command, "build_parser", parser)):
                 stack.enter_context(patch)
             after = python_api.build()
         broken, new = python_api.compare(before, after)
-        self.assertEqual({b.split(" (")[0].split(": was")[0] for b in broken if "profit_factor" not in b}, {
+        self.assertEqual({b.split(" (")[0].split(": was")[0] for b in broken if "profit_factor" not in b and "halves" not in b}, {
             "changed: weir.ema(span)", "removed: weir.vwap", "removed: weir.vwap(price)", "removed: weir.vwap(volume)",
             "changed: weir.Costs.describe", "removed: weir.Costs.describe()", "new, and must be given: weir.bfill(how)",
             "removed: weir replay --against",
             "removed: weir.vwap()", "removed: weir.Strategy.live().update().unfilled[entry][cut]",
+            "removed: weir.Strategy.live().update().intents[stop entry][price]",
+            "removed: weir.Strategy.live(contracts=...).update().intents[stop entry][price]",
+            "removed: weir.Strategy.live().update().intents[market account][qty]",
+            "removed: weir.Strategy.live().update().expected_fills[exit][adverse]",
             "removed: weir.CheckReport.facts[missing_times]", "changed: weir.Strategy.live().warmup()"})
-        self.assertIn("removed: weir.Result.stats()[profit_factor] (key)", broken)
-        self.assertEqual(new, ["new: weir.Result.trades[money] (column)"])
+        self.assertIn("removed: weir.Result.stats()[profit_factor] (key: number)", broken)
+        self.assertIn("changed: weir.Result.stats()[halves]: was 'key: tuple', is 'key: str'", broken)
+        self.assertEqual(new, ["new: weir.Result.trades[money] (column)",
+                               "new: weir.Strategy.live().update().intents[stop entry][level] (key: number)",
+                               "new: weir.Strategy.live(contracts=...).update().intents[stop entry][level] "
+                               "(key: number [provisional])"])
 
 
 SEMVER = """\
@@ -271,34 +299,47 @@ def crate(**changes):
     """rustdoc's JSON of a crate with a struct, its method, a non-exhaustive enum and a constant."""
     number, text = {"primitive": "u32"}, {"borrowed_ref": {"lifetime": None, "is_mutable": False,
                                                            "type": {"primitive": "str"}}}
-    path = lambda name, *args: {"resolved_path": {"path": name, "args": {"angle_bracketed": {   # noqa: E731
+    path = lambda name, *args: {"resolved_path": {"path": name, "id": 99, "args": {"angle_bracketed": {   # noqa: E731
         "args": [{"type": a} for a in args], "constraints": []}} if args else None}}
     me = {"borrowed_ref": {"lifetime": None, "is_mutable": True, "type": {"generic": "Self"}}}
     given = {"argument": text, "output": path("Option", {"primitive": "usize"}), "field": number, "value": "7u32",
-             "variant": number, "attrs": ["non_exhaustive"], **changes}
+             "variant": number, "attrs": ["non_exhaustive"], "renamed": "Bar", "number": None, "bound": None, "item": number,
+             **changes}
+    bound = [{"trait_bound": {"trait": {"path": given["bound"], "args": None}}}] if given["bound"] else []
+    typed = {"params": [{"name": "T", "kind": {"type": {"is_synthetic": False, "bounds": bound}}}], "where_predicates": []}
     none = {"params": [], "where_predicates": []}
     inner = [
-        ("krate", {"module": {"items": [1, 5, 8]}}, []),
-        ("Bar", {"struct": {"kind": {"plain": {"fields": [2], "has_stripped_fields": True}}, "generics": none,
-                            "impls": [3]}}, []),
+        ("krate", {"module": {"items": [9, 5, 8, 10]}}, []),
+        ("Bar", {"struct": {"kind": {"plain": {"fields": [2], "has_stripped_fields": True}}, "generics": typed,
+                            "impls": [3, 13]}}, []),
         ("size", {"struct_field": given["field"]}, []),
-        (None, {"impl": {"is_synthetic": False, "blanket_impl": None, "trait": None, "items": [4]}}, []),
+        (None, {"impl": {"is_synthetic": False, "blanket_impl": None, "trait": None, "items": [4],
+                        "generics": none}}, []),
         ("find", {"function": {"sig": {"inputs": [["self", me], ["name", given["argument"]]], "output": given["output"]},
                                "generics": none, "header": {"is_const": False, "is_async": False, "is_unsafe": False}}}, []),
         ("Why", {"enum": {"generics": none, "variants": [6], "impls": []}}, given["attrs"]),
-        ("Late", {"variant": {"kind": {"struct": {"fields": [7]}}}}, []),
+        ("Late", {"variant": {"kind": {"struct": {"fields": [7]}}, "discriminant": None}}, []),
         ("by", {"struct_field": given["variant"]}, []),
-        ("MOST", {"constant": {"type": number, "const": {"value": given["value"]}}}, [])]
+        ("MOST", {"constant": {"type": number, "const": {"value": given["value"]}}}, []),
+        (None, {"use": {"source": "inside::Bar", "name": given["renamed"], "id": 1, "is_glob": False}}, []),
+        ("Side", {"enum": {"generics": none, "variants": [11, 12], "impls": []}}, []),
+        ("Buy", {"variant": {"kind": "plain", "discriminant": None}}, []),
+        ("Sell", {"variant": {"kind": "plain", "discriminant": given["number"] and {"value": given["number"]}}}, []),
+        (None, {"impl": {"is_synthetic": False, "blanket_impl": None, "trait": {"path": "Iterator", "args": None},
+                         "items": [14], "generics": none}}, []),
+        ("Item", {"assoc_type": {"type": given["item"]}}, [])]
     return {"format_version": rust_api.FORMAT, "root": 0, "index": {str(i): {
         "name": n, "inner": x, "attrs": a, "docs": "**Provisional**, with futures." if n == "MOST" else None,
-        "deprecation": None} for i, (n, x, a) in enumerate(inner)}}
+        "deprecation": None, "span": None} for i, (n, x, a) in enumerate(inner)}}
 
 
 @unittest.skipUnless(PRESENT, "scripts/ is not here")
 class RustListing(unittest.TestCase):
     def test_every_item_is_listed_with_its_types(self):
         self.assertEqual(rust_api.listing(crate()), {
-            "krate::Bar": "struct", "krate::Bar.size": "u32", "krate::Bar::find": "fn(&mut self, &str) -> Option<usize>",
+            "krate::Bar": "struct<T>", "krate::Bar as Iterator": "impl", "krate::Bar as Iterator::Item": "type = u32",
+            "krate::Side": "enum", "krate::Side::Buy": "variant, 0 as a number", "krate::Side::Sell": "variant, 1 as a number",
+            "krate::Bar.size": "u32", "krate::Bar::find": "fn(&mut self, &str) -> Option<usize>",
             "krate::Why": "enum #[non_exhaustive]", "krate::Why::Late": "variant", "krate::Why::Late.by": "u32",
             "krate::MOST": "const u32 = 7u32 [provisional]"})
 
@@ -308,10 +349,33 @@ class RustListing(unittest.TestCase):
                               ({"argument": {"primitive": "u8"}}, "krate::Bar::find"),
                               ({"field": {"primitive": "u64"}}, "krate::Bar.size"),
                               ({"variant": {"primitive": "f64"}}, "krate::Why::Late.by"),
-                              ({"attrs": []}, "krate::Why"), ({"value": "8u32"}, "krate::MOST")):
+                              ({"attrs": []}, "krate::Why"), ({"value": "8u32"}, "krate::MOST"),
+                              ({"number": "7"}, "krate::Side::Sell"), ({"bound": "Copy"}, "krate::Bar"),
+                              ({"item": {"primitive": "u8"}}, "krate::Bar as Iterator::Item")):
             broken, new = python_api.compare(before, rust_api.listing(crate(**changed)))
             self.assertEqual((len(broken), new), (1, []), changed)
             self.assertIn(f"changed: {name}: was", broken[0])
+
+    def test_a_type_goes_by_its_public_name(self):
+        before = rust_api.listing(crate())
+        now = rust_api.listing(crate(renamed="Rebar", output={"resolved_path": {"path": "Bar", "id": 1, "args": None}}))
+        self.assertEqual(now["krate::Rebar::find"], "fn(&mut self, &str) -> Rebar")
+        broken, new = python_api.compare(before, now)
+        self.assertEqual((len(broken), len(new)), (5, 5))   # the type, its field, its method and its trait with a type
+        self.assertTrue(all("krate::Bar" in b for b in broken), broken)
+
+    def test_a_constant_that_is_not_a_number_is_read_from_the_source(self):
+        span = {"filename": "engine/src/chain.rs", "begin": [38, 1], "end": [39, 114]}
+        with mock.patch("builtins.open", mock.mock_open(read_data="\n" * 37 + 'pub const NAMES: [&str; 2] =\n    ["t",  "x"];\n')):
+            self.assertEqual(rust_api.written({"span": span}), '["t", "x"]')
+
+    def test_another_rust_is_a_message_not_a_traceback(self):
+        for error in (ValueError("format 60"), rust_api.subprocess.CalledProcessError(101, ["cargo", "doc"]),
+                      FileNotFoundError("cargo")):
+            with mock.patch.object(rust_api, "compare_release", side_effect=error):
+                code, text = said(rust_api.main)
+            self.assertEqual(code, 1)
+            self.assertTrue(text.startswith("scripts/rust_api.py: "), text)
 
     def test_what_it_cannot_write_is_an_error(self):
         for changed in ({"field": {"function_pointer": {}}}, {"output": {"pat": {}}}):

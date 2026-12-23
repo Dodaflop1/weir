@@ -330,6 +330,51 @@ class Specimens:
                                                                     slippage_pct=slippage, half_spread_pct=spread))
         self.result(every_cost.backtest(long), "weir.PanelResult", "with costs given over time", data=long)
 
+        self.every_order()
+
+    def orders_of(self, step, name, note):
+        for part in ("intents", "expected_fills", "on_close", "unfilled"):
+            self.list.rows(f"{name}.{part}[]", getattr(step, part), note)
+
+    def every_order(self):
+        """Every kind of order and fill (``orders.intents``, ``fills``, ``on_close`` and ``unfilled``), with each
+        option that adds keys to them: random signals, against each kind of entry, margin and account rules."""
+        rules = weir.account_rules
+        entries = {"market": lambda c: "market", "limit": lambda c: limit(c - 0.5), "stop": lambda c: stop(c + 0.5),
+                   "stop_limit": lambda c: stop_limit(c + 0.5, c + 3.0)}
+        percent = {"costs": weir.Costs(slippage_pct=0.01)}
+        options = {"": {}, "with capacity=": {"capacity": weir.Capacity(0.2, impact=0.01)}, "with percent costs": percent}
+        broker = {"plain": {"size": units(10)},
+                  "margin": {"size": weir.percent_of_equity(1500), "margin": weir.Margin(0.05, 0.045, 1.0)},
+                  "rules": {"size": units(10), "bar": "1h", "borrow_pct": 20_000.0,   # a cost that breaks a rule at a close
+                            "account_rules": rules.AccountRules("24/7", daily_loss=rules.DailyLoss(150), flat_by="21:00")}}
+        n, rng = 400, np.random.default_rng(5)
+        close = np.maximum(400 + np.cumsum(rng.integers(-16, 17, n)) / 4, 50)
+        open = np.r_[close[:1], close[:-1]] + rng.integers(-4, 5, n) / 4
+        df = pd.DataFrame({
+            "open": open, "high": np.maximum(open, close) + rng.integers(0, 12, n) / 4,
+            "low": np.minimum(open, close) - rng.integers(0, 12, n) / 4, "close": close,
+            "volume": rng.integers(0, 60, n) * 1.0, "leave": (rng.random(n) < 0.08) * 1.0,
+            "sig": np.where(rng.random(n) < 0.25, rng.choice([-1.0, 1.0], n), 0.0),
+            "on_close": (rng.random(n) < 0.08) * 1.0}, index=pd.date_range("2024-01-01", periods=n, freq="1h", tz="UTC"))
+        for case, given in broker.items():
+            data = df.assign(volume=df["volume"] * 100) if case == "margin" else df
+            for note, option in options.items():
+                if case == "rules" and "capacity" in option:   # W0405: not together
+                    continue
+                for kind, entry in entries.items():
+                    @strategy(capital=10_000.0, **given, **option)
+                    def rules_of(open: Price, high: Price, low: Price, close: Price, volume: Volume, sig: Ratio,
+                                 leave: Bool, on_close: Bool) -> Orders:
+                        return Orders(entry=sig if kind in ("market", "limit") else weir.maximum(sig, 0.0),
+                                      entry_type=entry(close), expire=None if kind == "market" else 5, exit=leave,
+                                      exit_on_close=lag(on_close, 1), target=from_entry(0.02),
+                                      stop=from_entry(-0.5 if case == "margin" else -0.02),
+                                      when_in_position="reverse" if kind == "market" else "ignore")
+                    live = rules_of.live()
+                    for row in res_rows(rules_of, data):
+                        self.orders_of(live.update(**row), "weir.Strategy.live().update()", note)
+
     def feature(self, s, df, name, option):
         """One option's result, and its live bars."""
         res = s.backtest(df)
@@ -415,8 +460,49 @@ class Specimens:
             def hold(open: tick, high: tick, low: tick, close: tick) -> Orders:
                 return Orders(entry=1.0, stop=from_entry(-0.0005))
             self.chain(hold, data, table, times, frames)
+        self.every_futures_order(chain, table)
         joined = pd.concat([frames[0].iloc[:60], frames[1].iloc[60:]]).set_index("t")["close"]
         ls.columns("weir.futures.check_continuous()", wf.check_continuous(joined, wf.NQ, calendar=cal))
+
+    def every_futures_order(self, chain, table):
+        """The same on a chain: each entry, a reversal in place of a roll, each exit, account rules, a liquidation, an
+        expiry."""
+        rules = weir.account_rules
+        tick = Price(tick=0.25)
+        times = pd.date_range("2026-12-07 00:00", "2026-12-18 20:00", freq="1h", tz="America/Chicago")
+        times = times[(times.hour != 16) & (times.dayofweek < 5)].tz_convert("UTC")
+        last = table.loc[table["contract"] == "NQZ26"]
+        entries = {"market": lambda c: "market", "limit": lambda c: limit(c), "stop": lambda c: stop(c + 2.0),
+                   "stop_limit": lambda c: stop_limit(c + 2.0, c + 30.0)}
+        evaluation = {"bar": "1h", "account_rules": rules.AccountRules(chain.calendar, daily_loss=rules.DailyLoss(1500),
+                                                                       flat_by="14:00")}
+        thin = {"capital": 21_000, "margin": weir.Margin(0.05, 0.049, 1.0)}   # one contract, and little to spare
+        for contracts, given, kind, seed in [(table, {}, k, 1) for k in entries] + [
+                (table, {}, "market", s) for s in range(2, 12)] + [(table, evaluation, "market", 2), (table, {}, "limit", 2), (table, {}, "limit", 4), (table, {}, "stop", 4), *((table, thin, "stop", s) for s in (4, 6, 8)),
+                (last, {}, "market", 1)]:
+            rng = np.random.default_rng(seed)
+            close = (80_000 + np.cumsum(rng.integers(-60, 61, len(times)))) * 0.25
+            open = np.r_[close[:1], close[:-1]]
+
+            @strategy(name="rolls", futures=chain, size=weir.contracts(1),
+                      costs=weir.Costs(commission_per_unit=1.0), **{"capital": 100_000, **given})
+            def rules_of(t: Time, open: tick, high: tick, low: tick, close: tick) -> Orders:
+                x = weir.adjusted(close)
+                up, down = x > lag(x, 3), x < lag(x, 3)
+                return Orders(entry=weir.where(up, 1.0, weir.where(down, -1.0, 0.0)) if kind in ("market", "limit")
+                              else weir.where(up, 1.0, 0.0), entry_type=entries[kind](close), stop=from_entry(-0.02 if given else -0.004),
+                              target=from_entry(0.004), exit=x > lag(x, 7) if seed % 2 else None,
+                              exit_on_close=lag(x < lag(x, 7), 1) if seed % 3 == 0 else None,
+                              when_in_position="reverse" if kind == "market" else "ignore")
+            live = rules_of.live(contracts=contracts)
+            for i, t in enumerate(times):
+                bars = {name: {"open": open[i] + up, "high": max(open[i], close[i]) + 5.0 + up,
+                               "low": min(open[i], close[i]) - 5.0 + up, "close": close[i] + up, "volume": 1000.0}
+                        for name, up in (("NQZ26", 0.0), ("NQH27", 275.0)) if name in set(contracts["contract"])
+                        and not (name == "NQZ26" and t >= pd.Timestamp("2026-12-18 14:30", tz="UTC"))}
+                step = live.update(t, bars=bars) if bars else None
+                if step is not None:
+                    self.orders_of(step, "weir.Strategy.live(contracts=...).update()", "with futures=")
 
     def chain(self, hold, data, table, times, frames):
         """A strategy on a chain that rolls while a position is held, backtested and live."""
