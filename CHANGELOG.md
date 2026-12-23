@@ -55,7 +55,7 @@ Made now so that 1.x won't have to break anything ([design 0042](docs/design/004
   - `funding_pct` keeps its direction: with a positive rate, longs pay and shorts receive. It had flipped;
   - a portfolio's `borrow_pct` is charged on shorts, not on longs;
   - a long with `margin=` is liquidated when the account's equity falls to the maintenance amount. Often it wasn't, even with less than nothing in the account. A fully paid long is closed when the price reaches 0. `liq_price` stays blank for such a long, and strategies without `margin=` are still never liquidated;
-  - `Margin.per_contract` keeps its dollars per contract, through a roll too, except on the bar of a roll from a close so near 0 that the dollars were more than the contract was worth;
+  - `Margin.per_contract` keeps its dollars per contract, through a roll too. The exception is a close so near 0 that the dollars are more than the contract is worth: a fixed rate applies there, as at a positive price;
   - `liq_price` shows a short's real liquidation level.
 
   **Who is affected:** strategies and portfolios that traded or held a position at a negative price, or a fully paid long with `margin=` whose price reached 0. A fill can be below 0 when the price isn't, if the slippage is larger than the price. Saved programs get the fix too, so their results change on such data ([design 0042](docs/design/0042-stability.md) records the exception). Results don't change where every price and every fill is above 0, and no fingerprint changes.
