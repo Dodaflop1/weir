@@ -1052,6 +1052,18 @@ def engine_program(program, engine, table):
         program._chain_table = None
 
 
+def live_program(program, engine, table):
+    """:func:`engine_program` for a live object. On the Rust engine the chain's rows go straight to the stream, so
+    a program with calendar fields (``hour(t, tz)``, ``session_end``) runs on its saved form, whose tables the engine
+    computes them from. Python can't feed them in there. Both forms have one fingerprint (LUC-119)."""
+    if engine is None or not program.ir.derived:
+        return engine_program(program, engine, table)
+    key = (engine.__name__, "live", table_key(table))
+    if key not in program._programs:
+        program._programs[key] = engine.RustProgram(program.ir, program._calendar_saved_text(table_arrays(table)))
+    return program._programs[key]
+
+
 def run_rust(futures: Futures, chain: Chain, program) -> "StageRun":
     """The Rust engine's chain stage over ``chain`` (``Program::run_chain``), as a ``StageRun``: the same columns,
     rolls and counts as :func:`run`, bit for bit."""
@@ -1970,7 +1982,7 @@ def live(program, engine, clock, contracts):
     from .compiler import _engine
     eng = _engine(engine, program.ir)
     table = live_table(program, contracts)
-    prog = engine_program(program, eng, table)
+    prog = live_program(program, eng, table)
     return LiveChain(program, program._live_inner(clock, prog), table, eng)
 
 
@@ -1981,7 +1993,7 @@ def load_state(program, data, engine, clock, contracts):
     from .compiler import _engine
     eng = _engine(engine, program.ir)
     table = live_table(program, contracts)
-    prog = engine_program(program, eng, table)
+    prog = live_program(program, eng, table)
     lv = LiveChain(program, program._live_inner(clock, prog), table, eng)
     if eng is None:
         stream = engine_py.PyStream.restore(prog, data, chain=lv)
