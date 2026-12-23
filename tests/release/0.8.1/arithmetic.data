@@ -1,0 +1,124 @@
+rows 60
+snapshot-after 22
+[inputs 60]
+bffe c008
+4001 40128
+bfd 400a
+3ff6 c00f
+c00d =
+= c005
+c00f 400f
+c0118 4014
+400d c
+7ff8 7ff8
+40138 c001
+3ffa 4002
+4004 400d
+3ff2 3fe
+c014 c002
+bff4 4005
+3fe 400c
+3fe8 bffa
+c008 4004
+40108 bffc
+c0108 c0108
+3ffe bfe8
+bfd8 400f
+c005 c00b
+4012 bfec
+4005 4009
+3fe8 c004
+c005 c00c
+bff4 400f
+bffc 40118
+7ff8 c00c
+3fc 4003
+4005 400c
+c0128 bfc
+4005 c013
+40128 c007
+bfd 3ff2
+4006 4013
+bfec 40118
+400a 4007
+3ffe =
+c002 7ff8
+bff4 3ff
+3ff6 3ff8
+c00f bfe8
+4008 bff8
+c00a 4003
+c001 c001
+c01 c003
+3fd 4007
+3fe4 40128
+bfec 400f
+bffc 4002
+4005 c00f
+3ffe 3ffc
+3fec c00a
+401 c00c
+4014 bfe8
+c005 4007
+c001 3ff
+[outputs 60]
+c0138 3ff2 40168 3fe4 3ffe 3ffe bff 7ff8 c008 bffe 3ff 3ff 0 0 0 3ff c008 0 bffe bff8 400c2
+401b c004 4023a8 3fdd67c8a60dd67d c001 4001 3ff 3ff752e50db3a3a2 4001 40128 0 0 3ff 3ff = = 4001 = 4001 4001 40121
+4008 c00c bfea bfb3b13b13b13b14 3fd 3fd bff 7ff8 bfd 400a = = = = = = 400a = bfd bfd 3fb
+c004 4015 c0155 bfd6b5ad6b5ad6b6 bff6 3ff6 3ff 3ff2c2fc595456a7 c00f 3ff6 3ff 3ff 0 0 = = c00f = 3ff6 3ff6 3ffe4
+c01e 3fd 402c18 3fedef7bdef7bdef 400d 400d bff 7ff8 = c00d = = = = = = c00d = c00d bff8 402a48
+c019 bff 402308 3ff6186186186186 = = = = c00d c005 0 0 3ff 3ff = = = = = = =
+0 c01f c02e08 bff 400f 400f = = c00f 400f = = = = = = c00f = c00f = 402e08
+3fe4 c022c c035e bfec 40118 40118 = = c0118 4014 = = = = = = c0118 = c0118 = 403324
+3ffa 40168 c01d bffd c00d 400d 3ff 3ffe768d399dc47 c 400d 3ff 3ff 0 0 = = c = 400d 4004 402a48
+7ff8 7ff8 7ff8 7ff8 7ff8 7ff8 7ff8 7ff8 7ff8 7ff8 7ff8 7ff8 7ff8 7ff8 7ff8 7ff8 7ff8 3ff 3fe 7ff8 7ff8
+4006 401c c024b8 c0025a5a5a5a5a5a c0138 40138 3ff 4001a9dc8f6df104 c001 40138 3ff 3ff 0 0 0 3ff c001 0 40138 4004 4037c4
+400f bfe4 400d4 3fe71c71c71c71c7 bffa 3ffa = 3ff465655f122ff6 3ffa 4002 0 0 3ff 3ff = = 3ffa = 3ffa 3ffa 40052
+40188 bff2 40222 3fe611a7b9611a7c c004 4004 = 3ff94c583ada5b53 4004 400d = = = = = = 4004 = 4004 4004 4019
+3ffa 3fe4 3fe2 4002 bff2 3ff2 = 3ff0f876ccdf6cd9 3fe 3ff2 3ff 3ff 0 0 = = 3ff2 = 3ff2 3ff2 3ff44
+c01d c006 40268 4001c71c71c71c72 4014 4014 bff 7ff8 c014 c002 0 0 3ff 3ff = = c014 = c014 bff8 4039
+3ff6 c00f c00a4 bfde79e79e79e79e 3ff4 3ff4 = = bff4 4005 = = = = = = 4005 = bff4 bff4 3ff9
+401 c008 3ffc 3fc2492492492492 bfe 3fe 3ff 3fe6a09e667f3bcd 3fe 400c = = = = = = 3fe = 3fe 3fe 3fd
+bfec 4003 bff38 bfdd89d89d89d89e bfe8 3fe8 = 3febb67ae8584caa bffa 3fe8 3ff 3ff 0 0 = = bffa = 3fe8 3fe8 3fe2
+bfe c016 c01e bff3333333333333 4008 4008 bff 7ff8 c008 4004 0 0 3ff 3ff = = c008 = c008 bff8 4022
+4003 40178 c01ce c002db6db6db6db7 c0108 40108 3ff 40003f81f636b80c bffc 40108 3ff 3ff 0 0 = = bffc = 40108 4004 403104
+c0208 0 403104 3ff 40108 = bff 7ff8 c0108 c0108 0 = = 3ff 3ff 0 c0108 = c0108 bff8 =
+3ff2 4005 bff68 c004 bffe 3ffe 3ff 3ff5e8add236a58f bfe8 3ffe 3ff = = 0 0 3ff bfe8 = 3ffe 3ffe 400c2
+400c c011 bff74 bfb8c6318c6318c6 3fd8 3fd8 bff 7ff8 bfd8 400f 0 0 3ff 3ff = = 400f = bfd8 bfd8 3fc2
+c018 3fe8 4021b8 3fe8e38e38e38e39 4005 4005 = = c00b c005 3ff 3ff 0 0 = = c005 = c005 bff8 401b9
+400d 40158 c00f8 c014924924924925 c012 4012 3ff 4000f876ccdf6cd9 bfec 4012 = = = = = = bfec = 4012 4004 40344
+4017 bfe 402068 3feae147ae147ae1 c005 4005 = 3ff9ec474a261264 4005 4009 0 0 3ff 3ff = = 4005 = 4005 = 401b9
+bffc 400a bffe bfd3333333333333 bfe8 3fe8 = 3febb67ae8584caa c004 3fe8 3ff 3ff 0 0 = = c004 = 3fe8 3fe8 3fe2
+c0188 3fec 40226 3fe8 4005 4005 bff 7ff8 c00c c005 = = = = = = c005 = c005 bff8 401b9
+4005 c0148 c0136 bfd4a5294a5294a5 3ff4 3ff4 = = bff4 400f 0 0 3ff 3ff = = 400f = bff4 bff4 3ff9
+= c0188 c01ea bfd999999999999a 3ffc 3ffc = = bffc 40118 = = = = = = 40118 = bffc bff8 40088
+7ff8 7ff8 7ff8 7ff8 7ff8 7ff8 7ff8 = 7ff8 7ff8 7ff8 7ff8 7ff8 7ff8 7ff8 7ff8 7ff8 3ff 3fe 7ff8 7ff8
+4004 c002 3fd3 3faaf286bca1af28 bfc 3fc 3ff 3fd6a09e667f3bcd 3fc 4003 0 0 3ff 3ff 0 3ff 3fc 0 3fc 3fc 3f9
+40188 bfec 40226 3fe8 c005 4005 = 3ff9ec474a261264 4005 400c = = = = = = 4005 = 4005 4004 401b9
+c013 c012 3fe28 40428 40128 40128 bff 7ff8 c0128 bfc = = = = = = c0128 = c0128 bff8 403564
+c001 401d8 c028f bfe1af286bca1af3 c005 4005 3ff 3ff9ec474a261264 c013 4005 3ff 3ff 0 0 = = c013 = 4005 4004 401b9
+3ffc 401e c02a98 bff9bd37a6f4de9c c0128 40128 = 40013463fa37014e c007 40128 = = = = = = c007 = 40128 = 403564
+3fec bff6 bfd2 bfcc71c71c71c71c 3fd 3fd bff 7ff8 bfd 3ff2 0 0 3ff 3ff = = 3ff2 = bfd bfd 3fb
+401e c 402a2 3fe286bca1af286c c006 4006 3ff 3ffa887293fd6f34 4006 4013 = = = = = = 4006 = 4006 4004 401e4
+400c c015 c00ea bfc999999999999a 3fec 3fec bff 7ff8 bfec 40118 = = = = = = 40118 = bfec bfec 3fe88
+40188 3fd8 4022b 3ff21642c8590b21 c00a 400a 3ff 3ffcd82b446159f3 4007 400a 3ff 3ff 0 0 = = 400a = 400a 4004 40252
+4013 bff 40159 3fe4de9bd37a6f4e bffe 3ffe = 3ff5e8add236a58f 3ffe 4007 0 0 3ff 3ff = = 3ffe = 3ffe 3ffe 400c2
+7ff8 7ff8 7ff8 7ff8 4002 4002 bff 7ff8 7ff8 7ff8 7ff8 7ff8 7ff8 7ff8 7ff8 7ff8 7ff8 = c002 bff8 40144
+bfd c002 bff4 bff4 3ff4 3ff4 = = bff4 3ff 0 0 3ff 3ff 0 3ff 3ff = bff4 bff4 3ff9
+4007 bfc 40008 3fed555555555555 bff6 3ff6 3ff 3ff2c2fc595456a7 3ff6 3ff8 = = = = = = 3ff6 = 3ff6 3ff6 3ffe4
+c0128 c009 40074 4014aaaaaaaaaaab 400f 400f bff 7ff8 c00f bfe8 = = = = = = c00f = c00f bff8 402e08
+3ff8 4012 c012 c c008 4008 3ff 3ffbb67ae8584caa bff8 4008 3ff 3ff 0 0 = = bff8 = 4008 4004 4022
+bfec c0168 c01ee bff5e50d79435e51 400a 400a bff 7ff8 c00a 4003 0 0 3ff 3ff = = c00a = c00a bff8 40252
+c011 0 40121 3ff 4001 4001 = = c001 c001 = 3ff 0 = 3ff 0 c001 = c001 = 40121
+c0198 bffa 4023 3ffaf286bca1af28 401 401 = = c01 c003 = 0 3ff = 0 3ff c01 = c01 = 403
+4009 c005 3fe7 3fb642c8590b2164 bfd 3fd 3ff 3fe 3fd 4007 = = = = = = 3fd = 3fd 3fd 3fb
+4015 c01 40072 3fc14c1bacf914c2 bfe4 3fe4 = 3fe94c583ada5b53 3fe4 40128 = = = = = = 3fe4 = 3fe4 3fe4 3fd9
+4008 c013 c00b2 bfcce739ce739ce7 3fec 3fec bff 7ff8 bfec 400f = = = = = = 400f = bfec bfec 3fe88
+3fe c01 c00f8 bfe8e38e38e38e39 3ffc 3ffc = = bffc 4002 = = = = = = 4002 = bffc bff8 40088
+bff4 401a c02458 bfe5ad6b5ad6b5ad c005 4005 3ff 3ff9ec474a261264 c00f 4005 3ff 3ff 0 0 = = c00f = 4005 4004 401b9
+400d 3fc 400a4 3ff1249249249249 bffe 3ffe = 3ff5e8add236a58f 3ffc 3ffe = = = = = = 3ffe = 3ffe 3ffe 400c2
+c003 40108 c006c bfd13b13b13b13b1 bfec 3fec = 3fedeeea11683f49 c00a 3fec = = = = = = c00a = 3fec 3fec 3fe88
+3fe 401e c02c bff2492492492492 c01 401 = 4 c00c 401 = = = = = = c00c = 401 4004 403
+4011 4017 c00e c01aaaaaaaaaaaab c014 4014 = 4001e3779b97f4a8 bfe8 4014 = = = = = = bfe8 = 4014 = 4039
+3fd c016 c01e3 bfed37a6f4de9bd3 4005 4005 bff 7ff8 c005 4007 0 0 3ff 3ff = = c005 = c005 bff8 401b9
+bff2 c009 c001 c001 4001 4001 = = c001 3ff = = = = = = c001 = c001 = 40121

@@ -134,6 +134,13 @@ def _tf_error(ir, detail, row):
         for i, tab in tf_tables(ir):
             if i == detail.input and not tab.contains(detail.got):
                 return range_error(name, row, detail.got, tab)
+        from .clock import calendar_field
+        for field, key, src in getattr(ir, "derived", ()):  # `session_close(..., calendar=)`, computed in Rust
+            if src == detail.input:
+                try:
+                    calendar_field(field, key, np.array([detail.got]))
+                except ValueError as e:
+                    return e
     return None
 _bptr = ctypes.POINTER(ctypes.c_uint8)
 

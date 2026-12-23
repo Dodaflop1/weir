@@ -1,0 +1,45 @@
+weir-ir 17
+writer weir-signals 0.8.1
+signal session_events
+input 0 t Time time
+input 1 close Price
+output 0 score Ratio
+output 1 count Ratio
+output 2 beat Ratio
+output 3 move Price
+inputs 2
+calendar 0 2 9
+shape 1 0 23400000000
+shape 1 0 12600000000
+group 10 604800000000 7 1
+run 5 1704119400000000 86400000000 19723 1 0
+run 2 1710163800000000 86400000000 19793 1 0
+run 1 1710336600000000 0 19795 0 1
+run 2 1710423000000000 86400000000 19796 1 0
+run 5 1710768600000000 86400000000 19800 1 0
+run 4 1711373400000000 86400000000 19807 1 0
+group 31 604800000000 7 1
+run 5 1711978200000000 86400000000 19814 1 0
+group 8 604800000000 7 1
+run 5 1730730600000000 86400000000 20031 1 0
+run 2 1735569000000000 86400000000 20087 1 0
+event 0 news scope instrument bar session calendar 0 delay 0.0 period 0 revision 0 fields 2
+field 0 0 score Ratio
+field 0 1 beat Bool
+evprog 0 5
+  input 0 1 0.0
+  input 0 1 1.0
+  const 0 1 1.0
+  const 0 1 0.0
+  where 3 1 2 3 0
+nodes 9
+ev 0 5 0.0 2.0 -1.0 0.0 0.0
+ev 0 5 0.0 3.0 -1.0 0.0 0.0
+input 0 1 1.0
+lag 1 2 1 1.0
+sub 2 2 3 0
+const 0 1 0.0
+where 3 1 4 5 0
+ev 0 5 0.0 0.0 0.0 0.0 0.0
+ev 0 5 0.0 0.0 4.0 0.0 0.0
+outputs 4 7 0 8 6

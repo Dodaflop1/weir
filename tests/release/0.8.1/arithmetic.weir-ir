@@ -1,0 +1,72 @@
+weir-ir 7
+writer weir-signals 0.8.1
+signal arithmetic
+input 0 a Ratio
+input 1 b Ratio
+output 0 sum Ratio
+output 1 difference Ratio
+output 2 product Ratio
+output 3 quotient Ratio
+output 4 negative Ratio
+output 5 size Ratio
+output 6 sign Ratio
+output 7 root Ratio
+output 8 smaller Ratio
+output 9 larger Ratio
+output 10 above Ratio
+output 11 at_least Ratio
+output 12 below Ratio
+output 13 at_most Ratio
+output 14 equal Ratio
+output 15 other Ratio
+output 16 logic Ratio
+output 17 missing Ratio
+output 18 filled Ratio
+output 19 clipped Ratio
+output 20 square Ratio
+inputs 2
+nodes 43
+input 0 1 0.0
+input 0 1 1.0
+add 2 0 1 0
+sub 2 0 1 0
+mul 2 0 1 0
+div 2 0 1 0
+neg 1 0 0
+abs 1 0 0
+sign 1 0 0
+sqrt 1 0 0
+min2 2 0 1 0
+max2 2 0 1 0
+gt 2 0 1 0
+const 0 1 1.0
+const 0 1 0.0
+where 3 12 13 14 0
+ge 2 0 1 0
+where 3 16 13 14 0
+lt 2 0 1 0
+where 3 18 13 14 0
+le 2 0 1 0
+where 3 20 13 14 0
+eq 2 0 1 0
+where 3 22 13 14 0
+ne 2 0 1 0
+where 3 24 13 14 0
+gt 2 0 14 0
+gt 2 1 14 0
+and 2 26 27 0
+const 0 1 -2.0
+gt 2 0 29 0
+not 1 30 0
+or 2 28 31 0
+where 3 32 0 1 0
+isnan 1 0 0
+where 3 34 13 14 0
+const 0 1 0.5
+where 3 34 36 0 0
+const 0 1 -1.5
+max2 2 0 38 0
+const 0 1 2.5
+min2 2 39 40 0
+mul 2 0 0 0
+outputs 21 2 3 4 5 6 7 8 9 10 11 15 17 19 21 23 25 33 35 37 41 42

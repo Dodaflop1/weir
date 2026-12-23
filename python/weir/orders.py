@@ -2059,7 +2059,8 @@ def trades_from_bars(bars, capacity=False, split=None) -> tuple:
     split (a broker with design 0020's flag bit 1), the table has a
     ``split_ratio`` column: the product of the splits a trade was held across,
     those after its entry bar up to its exit bar (a split applies before the
-    bar's fills), so ``qty * split_ratio`` is the quantity it exited."""
+    bar's fills), so ``qty * split_ratio`` is the quantity it exited. A futures
+    strategy's rolls (design 0038): ``roll_fills``."""
     import pandas as pd
 
     index = bars.index
@@ -2070,7 +2071,48 @@ def trades_from_bars(bars, capacity=False, split=None) -> tuple:
     if capacity:
         exit_qty = [bars[c].to_numpy() if c in bars else np.full(n, math.nan) for c in _EXIT_QTY_COLUMNS]
         return _capacity_trade_table(*cols, *exit_qty, at, split=split)
-    return _trade_table(*cols, at, split=split)
+    rolls = roll_fills(lambda c: bars[c].to_numpy() if c in bars else None)
+    if rolls is None:
+        return _trade_table(*cols, at, split=split)
+    cols[5:8] = rolls.exit2
+    df, open_trade = _trade_table(*cols, at, split=split, first=rolls.first)
+    unknown = np.isinf(df["exit_price"].to_numpy(dtype=float))
+    df.loc[unknown, "exit_price"], df.loc[unknown, "reason"] = math.nan, "unknown"
+    return df, open_trade
+
+
+class roll_fills:
+    """A futures strategy's bars whose fills aren't in the usual order (design 0038, §4.1), from its columns
+    (``col(name)``: an array, or None); None when it has none, as every strategy without rolls.
+
+    On an entry's bar a stop, a target or a liquidation is normally the new position's, so it comes after the entry. But
+    a position held into a roll's bar can be closed by one at the old contract's open, and a waiting entry then fill in
+    the new contract. ``first``: the bars where the exit in the first slot came before the entry, those a position was
+    held into. If the new position closed on such a bar too, a broker with one exit slot has no column for that exit:
+    ``exit2`` (the second slot's price, reason and P&L) then holds a price of infinity, a mark for "not known", and the
+    P&L the cash shows."""
+
+    def __new__(cls, col):
+        if col("roll_old_price") is None:
+            return None
+        entry, x1, position = (np.asarray(col(c), dtype=float) for c in ("entry_price", "exit_price", "position"))
+        n = len(entry)
+        held = np.r_[False, position[:-1] != 0.0] if n else np.zeros(0, dtype=bool)
+        first = held & ~np.isnan(entry) & ~np.isnan(x1) & engine_py.after_entry_mask(col("exit_reason"))
+        if not first.any():
+            return None
+        self = super().__new__(cls)
+        self.first = first
+        px, why, pnl = (np.full(n, _EMPTY_EXIT2.get(c, math.nan)) if col(c) is None else np.array(col(c), dtype=float)
+                        for c in ("exit2_price", "exit2_reason", "exit2_pnl"))
+        cash, booked = np.asarray(col("cash"), dtype=float), np.asarray(col("trade_pnl"), dtype=float)
+        for t in np.flatnonzero(first & (position == 0.0) & np.isnan(px)):
+            # flat now and on the last flat bar before: the cash moved by the P&L of the trades closed between
+            flat = int(np.flatnonzero(position[:t] == 0.0)[-1])
+            known = np.nansum(booked[flat + 1:t + 1]) + np.nansum(pnl[flat + 1:t + 1])
+            px[t], pnl[t] = math.inf, (cash[t] - cash[flat]) - known
+        self.exit2 = (px, why, pnl)
+        return self
 
 
 def held_ratio(split, e, x) -> float:
@@ -2122,19 +2164,20 @@ BEFORE = -1  # the entry bar of a position held before the bars
 _EMPTY_EXIT2 = {"exit2_reason": 0.0}
 
 
-def fill_events(entry_px, exit_px, reason, exit2_px, exit_qty=None, exit2_qty=None):
+def fill_events(entry_px, exit_px, reason, exit2_px, exit_qty=None, exit2_qty=None, first=None):
     """Each bar's fills in time order (design 0016, §3.3): ``(bar, slot)`` with
     slot 0 the first exit slot, 1 the entry, 2 the second exit slot. The first
     exit slot comes before the entry unless it is a market-on-close (which
     fills at the close, after any entry of the bar). With the exit
     quantities (design 0021), an exit that was due but filled nothing (a
-    quantity of 0, no price) is an event too."""
+    quantity of 0, no price) is an event too. ``first``: ``roll_fills.first``."""
     x1 = ~np.isnan(exit_px) if exit_qty is None else ~np.isnan(exit_px) | (np.asarray(exit_qty) == 0.0)
     x2 = ~np.isnan(exit2_px) if exit2_qty is None else ~np.isnan(exit2_px) | (np.asarray(exit2_qty) == 0.0)
     out = []
     for t in np.flatnonzero(~np.isnan(entry_px) | x1 | x2):
         has_entry, has_exit = not math.isnan(entry_px[t]), bool(x1[t])
-        if has_exit and has_entry and engine_py.after_entry(reason[t]):  # a close or a liquidation (0022, §3.2)
+        late = engine_py.after_entry(reason[t]) and (first is None or not first[t])
+        if has_exit and has_entry and late:  # a close or a liquidation (0022, §3.2)
             out += [(t, 1), (t, 0)]
         else:
             out += ([(t, 0)] if has_exit else []) + ([(t, 1)] if has_entry else [])
@@ -2144,7 +2187,7 @@ def fill_events(entry_px, exit_px, reason, exit2_px, exit_qty=None, exit2_qty=No
 
 
 def walk_trades(entry_px, exit_px, qty, reason, pnl, exit2_px, reason2, pnl2, exit_qty, exit2_qty, group=None,
-                split=None, held=None):
+                split=None, held=None, first=None):
     """Design 0021's trade walk (§3.3), over ``fill_events``: an entry opens a
     trade; an exit adds its fill to the open trade, and closes it when the
     position after it is 0 (the entry quantity plus the exit quantities, in
@@ -2160,11 +2203,12 @@ def walk_trades(entry_px, exit_px, qty, reason, pnl, exit2_px, reason2, pnl2, ex
     With ``split`` (design 0020), the quantity left is in the shares of each
     fill: the splits since the trade's last event multiply it first, and their
     product is the trade's ``ratio``. ``held``: the units held before the first
-    bar, walked as a trade entered on bar ``BEFORE`` (one group only)."""
+    bar, walked as a trade entered on bar ``BEFORE`` (one group only).
+    ``first``: ``roll_fills.first``."""
     closed, cur = [], None
     if held is not None:
         cur = {"entry_bar": BEFORE, "left": held, "fills": [], "first": None, "at": BEFORE, "ratio": 1.0}
-    for t, slot in fill_events(entry_px, exit_px, reason, exit2_px, exit_qty, exit2_qty):
+    for t, slot in fill_events(entry_px, exit_px, reason, exit2_px, exit_qty, exit2_qty, first):
         if cur is not None and group is not None and group[t] != group[cur["entry_bar"]]:
             cur = None
         if slot == 1:
@@ -2289,7 +2333,8 @@ def _capacity_trade_table(entry_px, exit_px, qty, reason, pnl, exit2_px, reason2
     return df, open_trade
 
 
-def _trade_table(entry_px, exit_px, qty, reason, pnl, exit2_px, reason2, pnl2, at=None, split=None) -> tuple:
+def _trade_table(entry_px, exit_px, qty, reason, pnl, exit2_px, reason2, pnl2, at=None, split=None,
+                 first=None) -> tuple:
     """``trades_from_bars`` on the columns themselves; ``at(positions)`` gives the
     times of bar positions (None: no time columns).
 
@@ -2299,7 +2344,7 @@ def _trade_table(entry_px, exit_px, qty, reason, pnl, exit2_px, reason2, pnl2, a
     market-on-close after a reversal). An exit closes the open trade, if any; an
     entry opens a new one (replacing any still open). So an entry's trade closes
     at the next event if that event is an exit, and is the open trade if it is
-    the last event."""
+    the last event. ``first``: ``roll_fills.first``."""
     import pandas as pd
 
     entry_px = np.asarray(entry_px, dtype=float)
@@ -2310,6 +2355,8 @@ def _trade_table(entry_px, exit_px, qty, reason, pnl, exit2_px, reason2, pnl2, a
     has_entry = ~np.isnan(entry_px[fill])
     # a market-on-close or a liquidation in slot 1 comes after the bar's entry (designs 0016 and 0022, §3.2)
     on_close = engine_py.after_entry_mask(np.asarray(reason, dtype=float)[fill])
+    if first is not None:
+        on_close &= ~first[fill]
     # (fill bar, slot) in row-major order is the event order; slot 1 is the entry, slot 3 the second exit
     present = np.stack([~np.isnan(exit_px[fill]) & ~(on_close & has_entry), has_entry, has_entry & on_close,
                         has_exit2[fill]], axis=1)
@@ -2766,14 +2813,17 @@ class _Impacts:
         return out
 
 
-def _cost_events(f) -> tuple:
+def _cost_events(f, first=None) -> tuple:
     """Every fill of one instrument's bars, in time order (``fill_events``' order, built with numpy): its bar, its
     slot (0 the first exit slot, 1 the entry, 2 the second exit slot) and its trade (each entry opens one; a
     position is never open twice, so every exit belongs to the latest entry before it; -1 for an exit before
-    any entry, of a position a live warmup started with). Exits due that filled nothing are left out."""
+    any entry, of a position a live warmup started with). Exits due that filled nothing are left out. ``first``:
+    ``roll_fills.first``."""
     n = len(f["entry_price"])
     entry, x1, x2 = (~np.isnan(f[k]) for k in ("entry_price", "exit_price", "exit2_price"))
     late = engine_py.after_entry_mask(f["exit_reason"])
+    if first is not None:
+        late &= ~first
     # per bar, four places in time order: an exit at the open or intrabar, the entry, a late exit, the second exit
     present = np.stack([x1 & ~(late & entry), entry, x1 & late & entry, x2], axis=1)
     bars = np.broadcast_to(np.arange(n)[:, None], present.shape)[present]
@@ -2793,7 +2843,8 @@ def cost_table(b, strategy, prices=None, exact=False, times=None, split=None):
     margin args (``_Impacts``). With cost series (design 0039, phase 2) each fill's series and timetable values are
     the bar's ``cost_*`` columns, scaled; a market-on-close priced at its bar's end by a timetable with ``bar=``
     reads the timetable at ``times`` (the bars' starts, µs) instead. ``exact=True`` computes in Fractions, whose
-    parts sum exactly, one fill at a time (slow on long runs); otherwise in floats, with numpy. ``split``: each
+    parts sum exactly, one fill at a time (slow on long runs); otherwise in floats, with numpy. A trade whose exit
+    no column shows (``roll_fills``) has blank costs. ``split``: each
     bar's split, for a broker that rescales across them (design 0020): an exit pays on the shares it closed, those
     after the splits. 0022's liquidation fee is not a cost here: ``res.margin`` reports it."""
     import pandas as pd
@@ -2811,7 +2862,15 @@ def cost_table(b, strategy, prices=None, exact=False, times=None, split=None):
     n = len(b["entry_price"])
     f = {k: np.asarray(b[k], dtype=float) if k in b else np.full(n, math.nan)
          for k in _TRADE_COLUMNS + _EXIT_QTY_COLUMNS + PERCENT_COLUMNS}
-    t, slot, trade = _cost_events(f)
+    rolls = roll_fills(lambda c: b[c] if c in b else None)
+    if rolls is not None:
+        f["exit2_price"], f["exit2_reason"], f["exit2_pnl"] = rolls.exit2
+    t, slot, trade = _cost_events(f, None if rolls is None else rolls.first)
+    unknown = np.zeros(0, dtype=np.int64)
+    if rolls is not None:  # an exit no column shows: its trade's costs aren't known
+        seen = ~((slot == 2) & np.isinf(f["exit2_price"][t]))
+        unknown, unknown_at = trade[~seen], t[~seen]
+        t, slot, trade = t[seen], slot[seen], trade[seen]
     pick = {0: "exit", 1: "entry", 2: "exit2"}
     col = lambda name: np.select([slot == k for k in pick], [f[f"{v}_{name}"][t] for v in pick.values()])  # noqa
     px, q, a_col, i_col = col("price"), col("qty"), col("adverse"), col("impact")
@@ -2867,6 +2926,8 @@ def cost_table(b, strategy, prices=None, exact=False, times=None, split=None):
         for i in mine:
             left, at = held_units(left, split, at, int(t[i])) + q[i], int(t[i])
         is_open[-1] = not len(mine) or (cap and left != 0.0)
+    if len(unknown):
+        last_exit[unknown], is_open[unknown] = unknown_at, False
     order = np.r_[np.flatnonzero(~is_open), np.flatnonzero(is_open)]
     if exact:
         rows = [dict.fromkeys(COST_PARTS, Fraction(0)) for _ in range(n_tr)]
@@ -2917,6 +2978,8 @@ def cost_table(b, strategy, prices=None, exact=False, times=None, split=None):
                         "open": is_open[order]})
     for k in COST_PARTS + ("total",):
         out[k] = values[k]
+    if len(unknown):
+        out.loc[np.isin(order, unknown), [*COST_PARTS, "total"]] = math.nan
     return out
 
 
@@ -3180,8 +3243,9 @@ def _quietly(fn, *args):
 def _excursion_inputs(strategy, layout, bars, seed=None, feed=None) -> dict:
     """What ``excursions.table`` reads of the data a result ran on, made again from ``layout``, in its rows' order:
     the open, high, low and close the broker read (``ohlc``, in its units), its order args (``excursions.ARGS``:
-    the entry, the exit, the stop, the entry's limit and stop levels; NaN for one the broker hasn't), and with a
-    margin series its margin args (``margin``, else None). Refuses data whose rows aren't the result's ``bars``'.
+    the entry, the exit, the stop, the entry's limit and stop levels; NaN for one the broker hasn't), with a
+    margin series its margin args (``margin``, else None), and for a futures strategy the chain stage's columns the
+    broker rolls by (``roll``, else None). Refuses data whose rows aren't the result's ``bars``'.
     For a live warmup that continues another, args computed from its rows alone aren't what the live broker read when
     an operator with memory made them: ``seed`` is the state it started from and ``feed()`` gives the function that
     feeds its rows to a live object (``_Seed.broker_args``)."""
@@ -3195,6 +3259,10 @@ def _excursion_inputs(strategy, layout, bars, seed=None, feed=None) -> dict:
     if series:
         a = blocks[engine_py.FLAG_MARGIN][1]
         positions += [a, a + 1]
+    n_own = len(positions)
+    if engine_py.FLAG_ROLL in blocks:  # design 0038: the roll's factor, the old contract's open, the expiry flag
+        a = blocks[engine_py.FLAG_ROLL][1]
+        positions += [a, a + 1, a + 2]
     cols, sub = _broker_arg_values(ir, layout, tuple(positions))
     index = layout.index if layout.long is None else layout.long.index
     if cols.shape[1] != len(bars):
@@ -3210,7 +3278,9 @@ def _excursion_inputs(strategy, layout, bars, seed=None, feed=None) -> dict:
             cols = np.empty_like(cols)
             for j, name in enumerate(layout.g.lanes):
                 cols[:, layout.g.lane_rows(j)] = got[name]
-    out = dict(zip(excursions.ARGS[:5], cols[4:9]), ohlc=cols[:4], margin=(cols[-2], cols[-1]) if series else None)
+    out = dict(zip(excursions.ARGS[:5], cols[4:9]), ohlc=cols[:4],
+               margin=(cols[n_own - 2], cols[n_own - 1]) if series else None,
+               roll=tuple(cols[n_own:]) if engine_py.FLAG_ROLL in blocks else None)
     out["stop_level"] = cols[9] if engine_py.FLAG_ENTRY_ORDERS in blocks else np.full(cols.shape[1], math.nan)
     return out
 
@@ -3682,13 +3752,25 @@ class Result(Tables):
         the level for a stop, target or liquidation, the whole bar for a market-on-close; a liquidation on the fill
         bar that fired on an extreme from before the fill adds its level). A short's worst is its highest price.
         Across a split (design 0020) they are in the shares the trade was entered in, as ``entry_price`` is: a
-        price after a split of ``q`` counts as ``q`` times itself.
+        price after a split of ``q`` counts as ``q`` times itself. Across a futures roll (design 0038) they are in the
+        contract the trade was entered in: a price of the next contract is divided by the roll's factor or, at a roll
+        with none (no closes above 0 to compare), moved by the gap between the two contracts' opens; what closes the
+        position at the roll's open does so at the old contract's. Give it ``res.futures.frame``, the rows it read.
+        A trade with the reason ``unknown`` (``roll_fills``) has no ``mae`` or ``mfe``.
         ``data`` (and ``**cols``) is the data the backtest ran on, since a result keeps no highs or lows. Data that
         clearly doesn't match the result (its closes don't mark the positions at the result's equity, a bar it
         traded has no prices, or a fill falls outside its bar) is refused; other differences, such as a held bar
         made wider with the same close, can't be caught."""
         from . import excursions
-        layout = _quietly(self.strategy._prepare_single, data, cols)
+        if self.strategy.futures is not None:
+            from .futures import Chain, rows_layout
+            if isinstance(data, Chain):
+                raise TypeError(f"`{self.strategy.name}`: pass `res.futures.frame`, the rows the strategy traded, not "
+                                "the chain: `res.excursions(res.futures.frame)`")
+        if self.strategy.futures is not None and _has_column(data, "_roll_old_open"):
+            layout = _quietly(rows_layout, self.strategy, self, data, cols)
+        else:
+            layout = _quietly(self.strategy._prepare_single, data, cols)
         inputs = _excursion_inputs(self.strategy, layout, self.bars, self._seed,
                                    lambda: _replay_feed(self.strategy, self._fed(layout), cols))
         b = {k: self.bars[k].to_numpy() for k in self.bars.columns}

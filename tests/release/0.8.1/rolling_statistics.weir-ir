@@ -1,0 +1,47 @@
+weir-ir 14
+writer weir-signals 0.8.1
+signal rolling_statistics
+input 0 t Time time
+input 1 x Ratio
+input 2 y Price
+output 0 median Price
+output 1 quantile Price
+output 2 nearest Price
+output 3 rank Ratio
+output 4 percent Ratio
+output 5 cov Price
+output 6 corr Ratio
+output 7 slope Price
+output 8 intercept Price
+output 9 r2 Ratio
+output 10 trend Price
+output 11 fitted Price
+output 12 meandev Price
+output 13 weighted Price
+output 14 median_time Price
+output 15 rank_time Ratio
+output 16 corr_time Ratio
+inputs 3
+nodes 21
+input 0 1 2.0
+rord 1 0 7 0.0 7.0 0.0 0.0 0.0 1.0 0.0
+rord 1 0 7 1.0 9.0 0.25 0.0 0.0 1.0 0.0
+rord 1 0 7 1.0 9.0 0.9 5.0 0.0 1.0 0.0
+rord 1 0 7 2.0 8.0 0.0 0.0 0.0 1.0 0.0
+rord 1 0 7 2.0 8.0 0.0 0.0 2.0 1.0 1.0
+input 0 1 1.0
+rco 2 0 6 3 0.0 8.0 1.0
+rco 2 0 6 3 1.0 8.0 1.0
+rco 2 0 6 3 2.0 8.0 1.0
+rco 2 0 6 3 3.0 8.0 1.0
+rco 2 0 6 3 6.0 8.0 1.0
+const 0 1 nan
+rco 2 0 12 3 2.0 7.0 0.0
+rco 2 0 12 3 4.0 7.0 0.0
+rmdev 1 0 1 6.0
+rwsum 1 0 4 3.0 0.125 0.25 0.625
+input 0 1 0.0
+trord 2 0 17 7 0.0 480000000.0 0.0 0.0 0.0 1.0 0.0
+trord 2 0 17 7 2.0 480000000.0 0.0 0.0 0.0 1.0 0.0
+trco 3 0 6 17 3 1.0 720000000.0 1.0
+outputs 17 1 2 3 4 5 7 8 9 10 11 13 14 15 16 18 19 20

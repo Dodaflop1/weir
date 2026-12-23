@@ -1,0 +1,32 @@
+weir-ir 17
+writer weir-signals 0.8.1
+signal event_field_types
+input 0 t Time time
+input 1 expiry Time time
+input 2 x Ratio
+output 0 left Ratio
+output 1 due Ratio
+output 2 second Ratio
+inputs 3
+event 0 news scope instrument bar 3600000000.0 delay 0.0 period 0 revision 0 fields 2 t 0
+field 0 0 due Time time
+field 0 1 kind Category
+evprog 0 4
+  input 0 1 0.0
+  input 0 1 1.0
+  const 0 1 2.0
+  eq 2 1 2 0
+nodes 12
+input 0 1 1.0
+input 0 1 0.0
+sub 2 0 1 0
+const 0 1 3600000000.0
+div 2 2 3 0
+ev 0 5 0.0 0.0 0.0 0.0 0.0
+sub 2 5 1 0
+div 2 6 3 0
+input 0 1 2.0
+const 0 1 0.0
+ev 0 5 0.0 0.0 3.0 0.0 0.0
+where 3 10 8 9 0
+outputs 3 4 7 11

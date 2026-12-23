@@ -475,13 +475,18 @@ impl Broker {
         !refused
     }
 
+    /// The price at which the account would hit the nearer of its limits now (`rule_level`); NaN: none.
+    pub(super) fn rule_level(&self) -> f64 {
+        if self.armed() && self.qty != 0.0 { self.a_nearer(self.threshold(self.ev.peak)).0 } else { NAN }
+    }
+
     /// The account block's outputs at their fixed positions, with the state now and the bar's `equity` at the
     /// close (NaN on a bar without prices).
     pub(super) fn account_outputs(&mut self, equity: f64) {
         let Some(r) = self.rules() else { return };
         let (flat_kind, max_trades) = (r.flat_kind, r.max_trades);
         let started = self.started();
-        let level = if self.armed() && self.qty != 0.0 { self.a_nearer(self.threshold(self.ev.peak)).0 } else { NAN };
+        let level = self.rule_level();
         let ev = &self.ev;
         let pnl = if started { equity - ev.day_start } else { NAN };
         let low = if started && !equity.is_nan() { py_min(ev.low, equity) } else { NAN };
