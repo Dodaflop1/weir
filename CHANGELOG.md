@@ -69,6 +69,8 @@ Made now so that 1.x won't have to break anything ([design 0042](docs/design/004
   - `liq_price` shows a short's real liquidation level.
 
   **Who is affected:** strategies and portfolios that traded or held a position at a negative price, or a fully paid long with `margin=` whose price reached 0. A fill can be below 0 when the price isn't, if the slippage is larger than the price. Saved programs get the fix too, so their results change on such data ([design 0042](docs/design/0042-stability.md) records the exception). Results don't change where every price and every fill is above 0, and no fingerprint changes.
+- **Futures live on the Python engine can take a corrected row after refusing a bad one.** When a strategy or signal refused a row, for example one outside the range of a calendar it uses, the live object had already moved on: the corrected row was refused because it "doesn't come after the last one". A refused row now leaves it as it was, as the Rust engine, which is the default, always did. Signals, strategies, panels and portfolios that don't trade futures were right on both engines.
+- **`live.log` of a futures program keeps a row whose `update` raised after taking it.** If you turn Weir's warnings into errors, `update()` can raise once the program has the row. That row was missing from `live.log`, on both engines, so `backtest(live.log)` could give other results.
 
 ## 0.8.1 (December 2026)
 
