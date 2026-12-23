@@ -1,5 +1,8 @@
 """True range, ATR, standard deviation and bands: ``tr``, ``atr``, ``stdev``,
-``bb`` and ``kc`` (design 0019, §3.6)."""
+``bb`` and ``kc`` (design 0019, §3.6).
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release. Use ``from weir import ta``.
+"""
 
 from __future__ import annotations
 

@@ -5,6 +5,8 @@ Unix epoch, held in an ``f64`` (exact up to 2^53 us, i.e. until 2255), so both
 engines subtract and compare timestamps exactly. Time zones never reach the
 engines: calendar fields (``hour(t, tz)``, ``weekday(t, tz)``, ...) are computed
 here, by one function for both schedules, and fed in as extra input columns.
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release. Use ``from weir import ...``.
 """
 
 from __future__ import annotations

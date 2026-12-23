@@ -4,6 +4,8 @@
 of them (Apple's Accelerate on an Intel Mac, for one) group the additions by
 the arrays' addresses. The same data then gives a last digit that changes
 from one call to the next. Weir's statistics use these two functions instead.
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release. Use ``from weir import ...``.
 """
 
 from __future__ import annotations

@@ -1,5 +1,8 @@
 """ctypes binding to the Rust engine's C ABI (``engine-capi/``, over the ``weir-signals``
-crate in ``engine/``), built by ``scripts/build_engine.py``."""
+crate in ``engine/``), built by ``scripts/build_engine.py``.
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release. Use ``from weir import ...``.
+"""
 
 from __future__ import annotations
 

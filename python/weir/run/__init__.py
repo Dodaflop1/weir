@@ -11,6 +11,10 @@ runner checks that after every session; ``replay(run_dir)`` checks it again late
     replay("runs/demo", strategy)
 
 ``weir run`` and ``weir replay`` are the same from a shell. Nothing here opens a socket or needs a key.
+
+**Provisional** (design 0042): the names in ``__all__`` are public, but they, ``weir run`` and ``weir replay`` may
+change in a 1.x feature release, with a changelog entry. So may the files a run writes. Everything else in this
+package is private and may change in any release.
 """
 
 from .errors import DataError, Locked, ParityError, Refused, RunError, StrategyError, WriteError

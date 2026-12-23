@@ -6,7 +6,10 @@ constant built with ``minutes(5)`` and its siblings. It must be a whole number o
 exactly: a value is never rounded to fit.
 
 Everything else is refused, and the refusal names what to write instead. ``timeframe()``'s ``"1D"``, ``"1W"`` and
-``"month"`` are calendar periods, which it reads before it asks for a duration."""
+``"month"`` are calendar periods, which it reads before it asks for a duration.
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release. Use ``from weir import ...``.
+"""
 
 from __future__ import annotations
 
