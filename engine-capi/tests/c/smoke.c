@@ -33,6 +33,12 @@
  * action with an invalid field (WEIR_TICK_ACTION_VALUE), on a stream and on a
  * panel.
  * Exits 0 on success; prints the first failure and exits 1 otherwise.
+ *
+ * With WEIR_SMOKE_KEPT defined it leaves out what a 1.x release may change:
+ * the private and the provisional functions, the wording of messages, and
+ * the IR version this one is too old for. tests/api/smoke.c is a copy, which
+ * CI compiles so and runs against later versions (design 0042, section 4;
+ * scripts/c_api.py).
  */
 #include <math.h>
 #include <stdint.h>
@@ -47,12 +53,17 @@
  * here (C would otherwise convert the arguments silently). engine-capi's
  * tests/header.rs checks weir.h against lib.rs the same way from Rust. */
 #define ABI(f, T) _Static_assert(_Generic((f), T: 1, default: 0), #f " has the wrong type in weir.h")
+#ifndef WEIR_SMOKE_KEPT
+#define ABI_NOT_KEPT ABI
+#else
+#define ABI_NOT_KEPT(f, T) _Static_assert(1, "")
+#endif
 ABI(weir_version, const char * (*)(void));
 ABI(weir_last_error, const char * (*)(void));
 ABI(weir_program_from_ir, WeirProgram * (*)(const char *));
 ABI(weir_program_load, WeirProgram * (*)(const char *));
-ABI(weir_compile, WeirProgram * (*)(const char *, char *, size_t));
-ABI(weir_compile_with_time_inputs, WeirProgram * (*)(const char *, const size_t *, size_t, char *, size_t));
+ABI_NOT_KEPT(weir_compile, WeirProgram * (*)(const char *, char *, size_t));
+ABI_NOT_KEPT(weir_compile_with_time_inputs, WeirProgram * (*)(const char *, const size_t *, size_t, char *, size_t));
 ABI(weir_program_free, void (*)(WeirProgram *));
 ABI(weir_program_inputs, size_t (*)(const WeirProgram *));
 ABI(weir_program_outputs, size_t (*)(const WeirProgram *));
@@ -66,7 +77,7 @@ ABI(weir_batch_with_overflow, int (*)(const WeirProgram *, const double *const *
 ABI(weir_stream_new, WeirStream * (*)(const WeirProgram *));
 ABI(weir_stream_free, void (*)(WeirStream *));
 ABI(weir_stream_update_checked, int (*)(WeirStream *, const double *, size_t, double *));
-ABI(weir_stream_update, double (*)(WeirStream *, const double *, size_t));
+ABI_NOT_KEPT(weir_stream_update, double (*)(WeirStream *, const double *, size_t));
 ABI(weir_stream_update_into, int (*)(WeirStream *, const double *, size_t, double *, size_t));
 ABI(weir_stream_warmup, int (*)(WeirStream *, const double *const *, size_t, size_t));
 ABI(weir_stream_feed, int (*)(WeirStream *, const double *const *, size_t, size_t, double *));
@@ -95,12 +106,12 @@ ABI(weir_program_event_info, int (*)(const WeirProgram *, size_t, WeirEventInfo 
 ABI(weir_batch_events, int (*)(const WeirProgram *, const double *const *, size_t, size_t, const WeirEventTable *, size_t, double *, char *, size_t, WeirOverflow *));
 ABI(weir_panel_batch_long_events, int (*)(const WeirProgram *, const double *const *, size_t, const size_t *, const size_t *, size_t, size_t, size_t, const WeirEventTable *, size_t, const size_t *, size_t, double *, char *, size_t, WeirPanelOverflow *));
 ABI(weir_stream_push_event, int (*)(WeirStream *, size_t, double, const double *, size_t, double, uint64_t *, int *));
-ABI(weir_stream_push_event_raw, int (*)(WeirStream *, size_t, double, const double *, size_t, int, uint64_t *, int *));
+ABI_NOT_KEPT(weir_stream_push_event_raw, int (*)(WeirStream *, size_t, double, const double *, size_t, int, uint64_t *, int *));
 ABI(weir_stream_reserve_events, int (*)(WeirStream *, size_t, size_t));
 ABI(weir_stream_events_taken, size_t (*)(const WeirStream *, size_t, WeirTakenEvent *, size_t, double *, size_t));
 ABI(weir_stream_event_end, double (*)(const WeirStream *));
 ABI(weir_panel_stream_push_event, int (*)(WeirPanelStream *, size_t, int64_t, double, const double *, size_t, double, uint64_t *, int *));
-ABI(weir_panel_stream_push_event_raw, int (*)(WeirPanelStream *, size_t, int64_t, double, const double *, size_t, int, uint64_t *, int *));
+ABI_NOT_KEPT(weir_panel_stream_push_event_raw, int (*)(WeirPanelStream *, size_t, int64_t, double, const double *, size_t, int, uint64_t *, int *));
 ABI(weir_panel_stream_push_listing, int (*)(WeirPanelStream *, size_t, size_t, double, const double *, size_t, int, int, uint64_t *, int *));
 ABI(weir_panel_stream_drop_listing, int (*)(WeirPanelStream *, size_t));
 ABI(weir_panel_stream_listings, size_t (*)(const WeirPanelStream *));
@@ -110,22 +121,22 @@ ABI(weir_panel_stream_events_taken, size_t (*)(const WeirPanelStream *, size_t, 
 ABI(weir_panel_stream_event_end, double (*)(const WeirPanelStream *));
 ABI(weir_batch_events_actions, int (*)(const WeirProgram *, const double *const *, size_t, size_t, const WeirEventTable *, size_t, size_t, double *, char *, size_t, WeirOverflow *));
 ABI(weir_panel_batch_long_events_actions, int (*)(const WeirProgram *, const double *const *, size_t, const size_t *, const size_t *, size_t, size_t, size_t, const WeirEventTable *, size_t, const size_t *, size_t, size_t, double *, char *, size_t, WeirPanelOverflow *));
-ABI(weir_program_contracts, size_t (*)(const WeirProgram *));
-ABI(weir_program_contract_name, size_t (*)(const WeirProgram *, size_t, char *, size_t));
-ABI(weir_program_contract_dates, int (*)(const WeirProgram *, size_t, double *));
-ABI(weir_chain_run, int (*)(const WeirProgram *, const double *, const size_t *, const double *const *, size_t, const double *, const size_t *, const double *, size_t, double *, double *, double *, size_t *, size_t *, int *, WeirTickError *));
-ABI(weir_chain_backtest, int (*)(const WeirProgram *, const double *, const size_t *, const double *const *, size_t, const double *, const size_t *, const double *, size_t, double *, size_t *, WeirTickError *));
-ABI(weir_stream_update_chain, int (*)(WeirStream *, double, const size_t *, const double *, size_t, double *, size_t, int *));
-ABI(weir_stream_open_interest, int (*)(WeirStream *, size_t, double, double));
-ABI(weir_stream_retract_open_interest, int (*)(WeirStream *, size_t));
-ABI(weir_stream_reserve_chain, int (*)(WeirStream *, size_t, size_t));
-ABI(weir_stream_chain_state, int (*)(const WeirStream *, double *, double *, double *, double *));
+ABI_NOT_KEPT(weir_program_contracts, size_t (*)(const WeirProgram *));
+ABI_NOT_KEPT(weir_program_contract_name, size_t (*)(const WeirProgram *, size_t, char *, size_t));
+ABI_NOT_KEPT(weir_program_contract_dates, int (*)(const WeirProgram *, size_t, double *));
+ABI_NOT_KEPT(weir_chain_run, int (*)(const WeirProgram *, const double *, const size_t *, const double *const *, size_t, const double *, const size_t *, const double *, size_t, double *, double *, double *, size_t *, size_t *, int *, WeirTickError *));
+ABI_NOT_KEPT(weir_chain_backtest, int (*)(const WeirProgram *, const double *, const size_t *, const double *const *, size_t, const double *, const size_t *, const double *, size_t, double *, size_t *, WeirTickError *));
+ABI_NOT_KEPT(weir_stream_update_chain, int (*)(WeirStream *, double, const size_t *, const double *, size_t, double *, size_t, int *));
+ABI_NOT_KEPT(weir_stream_open_interest, int (*)(WeirStream *, size_t, double, double));
+ABI_NOT_KEPT(weir_stream_retract_open_interest, int (*)(WeirStream *, size_t));
+ABI_NOT_KEPT(weir_stream_reserve_chain, int (*)(WeirStream *, size_t, size_t));
+ABI_NOT_KEPT(weir_stream_chain_state, int (*)(const WeirStream *, double *, double *, double *, double *));
 ABI(weir_stream_reserve_actions, int (*)(WeirStream *, size_t));
-ABI(weir_stream_adjust_state, int (*)(const WeirStream *, double *, size_t));
-ABI(weir_stream_set_adjust_memo, int (*)(WeirStream *, double, double));
+ABI_NOT_KEPT(weir_stream_adjust_state, int (*)(const WeirStream *, double *, size_t));
+ABI_NOT_KEPT(weir_stream_set_adjust_memo, int (*)(WeirStream *, double, double));
 ABI(weir_panel_stream_reserve_actions, int (*)(WeirPanelStream *, size_t));
-ABI(weir_panel_stream_adjust_state, int (*)(const WeirPanelStream *, size_t, double *, size_t));
-ABI(weir_panel_stream_set_adjust_memo, int (*)(WeirPanelStream *, size_t, double, double));
+ABI_NOT_KEPT(weir_panel_stream_adjust_state, int (*)(const WeirPanelStream *, size_t, double *, size_t));
+ABI_NOT_KEPT(weir_panel_stream_set_adjust_memo, int (*)(WeirPanelStream *, size_t, double, double));
 
 static int failures = 0;
 
@@ -138,6 +149,13 @@ static int failures = 0;
             failures++;                                                    \
         }                                                                  \
     } while (0)
+
+/* A check left out of the kept copy. */
+#ifndef WEIR_SMOKE_KEPT
+#define CHECK_NOT_KEPT CHECK
+#else
+#define CHECK_NOT_KEPT(cond, ...) do { } while (0)
+#endif
 
 static const char *dir;
 
@@ -165,7 +183,11 @@ static int same(double a, double b) {
 }
 
 static int contains(const char *haystack, const char *needle) {
+#ifdef WEIR_SMOKE_KEPT
+    return needle != NULL && haystack[0] != '\0'; /* there is a message; its wording may change */
+#else
     return strstr(haystack, needle) != NULL;
+#endif
 }
 
 #define MAX_ROWS 4096
@@ -229,11 +251,10 @@ static void check_panel_error(const WeirPanelStream *s, uint32_t kind, int64_t l
 
 /* Load errors: every way a program can fail to load says why. */
 static void load_errors(void) {
-    char buf[64];
     CHECK(weir_program_load(path_of("no-such-file.weir-ir")) == NULL, "a missing file loaded");
     CHECK(contains(weir_last_error(), "cannot read"), "missing file");
-    CHECK(weir_program_load(path_of("v27_future.weir-ir")) == NULL, "IR 27 loaded");
-    CHECK(contains(weir_last_error(), "unsupported IR version 27"), "future version");
+    CHECK_NOT_KEPT(weir_program_load(path_of("v27_future.weir-ir")) == NULL, "IR 27 loaded");
+    CHECK_NOT_KEPT(contains(weir_last_error(), "unsupported IR version 27"), "future version");
     CHECK(weir_program_load(path_of("v17_adjust_too_early.weir-ir")) == NULL, "adjusted prices in IR 17 loaded");
     CHECK(contains(weir_last_error(), "line"), "adjusted prices need IR 18");
     CHECK(weir_program_load(path_of("v7_derived.weir-ir")) == NULL, "a calendar field loaded");
@@ -242,8 +263,13 @@ static void load_errors(void) {
     CHECK(contains(weir_last_error(), "line"), "parse error with a line");
     CHECK(weir_program_from_ir(NULL) == NULL, "NULL text loaded");
     CHECK(contains(weir_last_error(), "null pointer"), "null text");
-    CHECK(weir_compile("weir-ir 99\n", buf, sizeof buf) == NULL && contains(buf, "unsupported"),
-          "weir_compile's message: %s", buf);
+#ifndef WEIR_SMOKE_KEPT
+    {
+        char buf[64];
+        CHECK(weir_compile("weir-ir 99\n", buf, sizeof buf) == NULL && contains(buf, "unsupported"),
+              "weir_compile's message: %s", buf);
+    }
+#endif
 }
 
 /* Take a stream's snapshot in the two calls weir.h describes; NULL on failure. */
@@ -350,14 +376,15 @@ static void splits(void) {
     for (r = 0; r < rows; r++) {
         if (r == rows / 2) {
             /* the splits memo (opaque bytes a live process keeps) travels with the snapshot */
-            CHECK(weir_stream_set_split_memo(s, (const uint8_t *)"{\"n\":0}", 7) == 0, "v18_splits: set the memo");
+            CHECK_NOT_KEPT(weir_stream_set_split_memo(s, (const uint8_t *)"{\"n\":0}", 7) == 0, "v18_splits: set the memo");
             snap = take_snapshot(s, &len);
             CHECK(snap != NULL, "v18_splits: a snapshot");
             if (snap) {
                 uint8_t memo[16];
+                (void)memo; /* unused in the kept copy */
                 c = weir_stream_restore(p, snap, len, NULL);
                 CHECK(c != NULL, "v18_splits: restore: %s", weir_last_error());
-                CHECK(c == NULL || (weir_stream_split_memo(c, memo, sizeof memo) == 7 && memcmp(memo, "{\"n\":0}", 7) == 0),
+                CHECK_NOT_KEPT(c == NULL || (weir_stream_split_memo(c, memo, sizeof memo) == 7 && memcmp(memo, "{\"n\":0}", 7) == 0),
                       "v18_splits: the restored memo");
                 free(snap);
             }
@@ -998,6 +1025,7 @@ static void adjusted(void) {
     size_t rows, r, j, e, next = 0, n_out, len, after_len;
     uint8_t *snap, *after;
 
+    (void)st; /* unused in the kept copy */
     CHECK(p != NULL, "the IR 18 golden didn't load: %s", weir_last_error());
     if (!p) {
         return;
@@ -1036,7 +1064,7 @@ static void adjusted(void) {
 
     /* live: each action pushed before the first row that can see it; a snapshot part way, with the memory */
     s = weir_stream_new(p);
-    CHECK(weir_stream_adjust_state(s, st, 8) == 1 && st[1] == 1.0 && isnan(st[0]), "a fresh kernel");
+    CHECK_NOT_KEPT(weir_stream_adjust_state(s, st, 8) == 1 && st[1] == 1.0 && isnan(st[0]), "a fresh kernel");
     for (r = 0; r < rows; r++) {
         for (j = 0; j < 5; j++) {
             row[j] = g_in[j][r];
@@ -1047,21 +1075,21 @@ static void adjusted(void) {
             next++;
         }
         if (r == rows / 2) {
-            CHECK(weir_stream_set_adjust_memo(s, 12.5, 1.0) == 1, "set the memory");
+            CHECK_NOT_KEPT(weir_stream_set_adjust_memo(s, 12.5, 1.0) == 1, "set the memory");
             snap = take_snapshot(s, &len);
             c = weir_stream_restore(p, snap, len, NULL);
             CHECK(c != NULL, "the adjusted stream didn't restore: %s", weir_last_error());
             weir_stream_free(s);
             s = c;
             free(snap);
-            CHECK(weir_stream_adjust_state(s, st, 8) == 1 && st[5] == 12.5 && st[6] == 1.0, "the memory restored");
+            CHECK_NOT_KEPT(weir_stream_adjust_state(s, st, 8) == 1 && st[5] == 12.5 && st[6] == 1.0, "the memory restored");
         }
         CHECK(weir_stream_update_into(s, row, 5, out, n_out) == WEIR_OK, "row %zu: %s", r, weir_last_error());
         for (j = 0; j < n_out; j++) {
             CHECK(same(out[j], g_out[j][r]), "live output %zu at row %zu", j, r);
         }
     }
-    CHECK(weir_stream_adjust_state(s, st, 8) == 1 && st[0] == g_in[0][0], "the first row's start");
+    CHECK_NOT_KEPT(weir_stream_adjust_state(s, st, 8) == 1 && st[0] == g_in[0][0], "the first row's start");
     weir_stream_free(s);
 
     /* the capacity: nine actions not yet effective; refused, unchanged, then reserved */
@@ -1087,7 +1115,7 @@ static void adjusted(void) {
     check_tick_error(s, WEIR_TICK_ACTION_CAPACITY, "at least 1");
     CHECK(weir_stream_reserve_actions(s, 9) == WEIR_OK, "reserve nine");
     CHECK(weir_stream_update_into(s, row, 5, out, n_out) == WEIR_OK, "%s", weir_last_error());
-    CHECK(weir_stream_adjust_state(s, st, 8) == 1 && st[7] == 9.0, "nine pending");
+    CHECK_NOT_KEPT(weir_stream_adjust_state(s, st, 8) == 1 && st[7] == 9.0, "nine pending");
     {
         double bad[4] = {2.1e15, 0.0, 0.0, 1.0};
         CHECK(weir_stream_push_event(s, 0, 1.95e15, bad, 4, NAN, NULL, NULL) == WEIR_REJECTED, "a split of 0");
@@ -1112,16 +1140,17 @@ static void adjusted(void) {
             CHECK(weir_panel_stream_update_listings(ps, cs, 10, present, 2, &lane1, &id0, 1, pout, 2 * n_out) == WEIR_OK,
                   "%s", weir_last_error());
         }
-        CHECK(weir_panel_stream_adjust_state(ps, 1, st, 8) == 1 && st[7] == 12.0, "lane 1: twelve pending");
-        CHECK(weir_panel_stream_adjust_state(ps, 0, st, 8) == 1 && st[7] == 0.0, "lane 0: none");
-        CHECK(weir_panel_stream_adjust_state(ps, 2, st, 8) == 0, "no lane 2");
-        CHECK(weir_panel_stream_set_adjust_memo(ps, 1, 10.0, 0.0) == 1, "lane 1's memory");
+        CHECK_NOT_KEPT(weir_panel_stream_adjust_state(ps, 1, st, 8) == 1 && st[7] == 12.0, "lane 1: twelve pending");
+        CHECK_NOT_KEPT(weir_panel_stream_adjust_state(ps, 0, st, 8) == 1 && st[7] == 0.0, "lane 0: none");
+        CHECK_NOT_KEPT(weir_panel_stream_adjust_state(ps, 2, st, 8) == 0, "no lane 2");
+        CHECK_NOT_KEPT(weir_panel_stream_set_adjust_memo(ps, 1, 10.0, 0.0) == 1, "lane 1's memory");
     }
     weir_panel_stream_free(ps);
     weir_program_free(p);
 }
 
 /* ------------------------------------------------ design 0038: a futures program on its chain */
+#ifndef WEIR_SMOKE_KEPT
 #define CH_BARS 512
 #define CH_OUT 40
 static double ch_t[CH_BARS], ch_v[5][CH_BARS], ch_stage[CH_BARS][13], ch_out[CH_BARS][CH_OUT];
@@ -1259,6 +1288,7 @@ static void futures_chain(void) {
           && weir_stream_reserve_chain(s, 65, 64) == WEIR_REJECTED, "a reserve too large");
     weir_stream_free(s);
 }
+#endif
 
 int main(int argc, char **argv) {
     WeirProgram *p;
@@ -1285,7 +1315,9 @@ int main(int argc, char **argv) {
               "the version: %s", v ? v : "NULL");
     }
     load_errors();
+#ifndef WEIR_SMOKE_KEPT
     futures_chain();
+#endif
 
     /* ------------------------------------------------ a program and its bits */
     p = weir_program_load(path_of("v7_mean_rev.weir-ir"));
@@ -1335,14 +1367,22 @@ int main(int argc, char **argv) {
     row[0] = 101.0;
     row[1] = g_in[1][rows - 1] + 1e6;
     CHECK(weir_stream_update_checked(s, row, 2, &outs[0]) == WEIR_OK, "tick after the golden rows");
+#ifndef WEIR_SMOKE_KEPT
     outs[1] = weir_stream_update(w, row, 2);
+#else
+    CHECK(weir_stream_update_checked(w, row, 2, &outs[1]) == WEIR_OK, "tick after warm-up");
+#endif
     CHECK(weir_stream_last_error(w, NULL, NULL, 0) == 0, "tick after warm-up");
     CHECK(bits(outs[0]) == bits(outs[1]), "warm-up differs: %.17g vs %.17g", outs[0], outs[1]);
 
     /* ------------------------------------- every tick error, nothing changed */
     CHECK(weir_stream_update_checked(s, row, 1, &out) == WEIR_REJECTED, "one input of two");
     check_tick_error(s, WEIR_TICK_INPUT_COUNT, "expected 2 inputs, got 1");
+#ifndef WEIR_SMOKE_KEPT
     CHECK(isnan(weir_stream_update(s, row, 3)), "three inputs: NaN");
+#else
+    CHECK(weir_stream_update_checked(s, row, 3, &out) == WEIR_REJECTED, "three inputs");
+#endif
     check_tick_error(s, WEIR_TICK_INPUT_COUNT, "got 3");
     CHECK(weir_stream_update_into(s, row, 2, outs, 2) == WEIR_REJECTED, "two outputs of one");
     check_tick_error(s, WEIR_TICK_OUTPUT_COUNT, "must hold 1");

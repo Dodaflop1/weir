@@ -1,0 +1,329 @@
+"""The tools that hold the public API still (design 0042, §4): ``scripts/python_api.py``, ``rust_api.py`` and
+``c_api.py``.
+
+What runs here with the whole suite tests the tools themselves, on small inputs. **Whether the API agrees with its
+records in ``tests/api/`` is not tested here:** the ``api`` workflow does that, in jobs of its own, so that it doesn't
+become part of a required check (that is the owner's decision).
+
+``PlantedInPython`` changes Weir as a careless edit would (a name gone, a default changed, a column renamed...) and checks
+that each one is reported and nothing else is. It builds the whole listing twice, so it runs only with
+``WEIR_API_LISTING=1``, in that workflow.
+
+The tests skip when ``scripts/`` isn't here (``scripts/run_installed_tests.py``).
+"""
+
+import contextlib
+import io
+import os
+import re
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPTS = os.path.join(os.path.dirname(HERE), "scripts")
+PRESENT = os.path.exists(os.path.join(SCRIPTS, "python_api.py"))
+if PRESENT:
+    sys.path.insert(0, SCRIPTS)
+    import c_api
+    import python_api
+    import rust_api
+
+sys.path.insert(0, os.path.join(HERE, "..", "python"))
+
+
+def said(main, *args):
+    """(exit code, what it printed)."""
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        code = main(list(args))
+    return code, out.getvalue()
+
+
+@unittest.skipUnless(PRESENT, "scripts/ is not here")
+class PythonListing(unittest.TestCase):
+    OLD = {"weir.ema": "function", "weir.ema(x)": "argument 1, required", "weir.ema(span)": "argument 2, default None",
+           "weir.Result.trades[pnl]": "column", "weir run": "command [provisional]",
+           "weir run --bar": "option, default None [provisional]"}
+
+    def compare(self, **changes):
+        now = {**self.OLD, **{k: v for k, v in changes.pop("now", {}).items()}}
+        for gone in changes.pop("gone", ()):
+            del now[gone]
+        return python_api.compare(self.OLD, now)
+
+    def test_no_change(self):
+        self.assertEqual(self.compare(), ([], []))
+
+    def test_a_removal_and_a_change_break(self):
+        broken, new = self.compare(gone=["weir.Result.trades[pnl]", "weir run --bar"],
+                                   now={"weir.ema(span)": "argument 2, default 14"})
+        self.assertEqual(broken, ["removed: weir.Result.trades[pnl] (column)",
+                                  "changed: weir.ema(span): was 'argument 2, default None', "
+                                  "is 'argument 2, default 14'",
+                                  "removed: weir run --bar (option, default None [provisional])"])
+        self.assertEqual(new, [])
+
+    def test_an_addition_does_not(self):
+        added = {"weir.ema(adjust)": "keyword, default True", "weir.hma": "function", "weir.hma(x)": "argument 1, required",
+                 "weir.Result.trades[r]": "column", "weir run --live": "option, no value [provisional]",
+                 "weir serve": "command", "weir serve --port": "option, required"}
+        broken, new = self.compare(now=added)
+        self.assertEqual((broken, len(new)), ([], len(added)))
+
+    def test_a_new_argument_that_must_be_given_breaks_every_call(self):
+        for name, what in (("weir.ema(adjust)", "keyword, required"),
+                           ("weir run --live", "option, required [provisional]")):
+            broken, new = self.compare(now={name: what})
+            self.assertEqual((broken, new), ([f"new, and must be given: {name} ({what})"], []))
+
+    def test_the_commands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "python.txt")
+            python_api.write(self.OLD, path)
+            self.assertEqual(python_api.read(path), self.OLD)
+
+            def run(now, *args):
+                with mock.patch.object(python_api, "build", lambda: now):
+                    return said(python_api.main, "--file", path, *args)
+            self.assertEqual(run(self.OLD)[0], 0)
+            # an addition is refused until it is added, and adding it changes no other line
+            more = {**self.OLD, "weir.hma": "function"}
+            code, text = run(more)
+            self.assertEqual(code, 1)
+            self.assertIn("new: weir.hma (function)", text)
+            self.assertIn("--add", text)
+            self.assertEqual(run(more, "--add")[0], 0)
+            self.assertEqual((python_api.read(path), run(more)[0]), (more, 0))
+            # `--add` neither hides nor records a change
+            less = {k: v for k, v in more.items() if not k.startswith("weir.ema")}
+            for args in ((), ("--add",)):
+                code, text = run(less, *args)
+                self.assertEqual(code, 1, args)
+                self.assertIn("removed: weir.ema(span)", text)
+                self.assertIn("--rerecord", text)
+                self.assertEqual(python_api.read(path), more)
+            # `--rerecord` takes the named change, with what is under it, and no other
+            less.pop("weir.hma")
+            code, text = run(less, "--rerecord", "weir.ema")
+            self.assertEqual(code, 1)
+            self.assertIn("removed: weir.hma", text)
+            self.assertNotIn("weir.ema", text)
+            self.assertEqual(run(less, "--rerecord", "weir.hma")[0], 0)
+            self.assertEqual(python_api.read(path), less)
+            with self.assertRaises(SystemExit):
+                run(less, "--rerecord", "weir.nothing")
+
+    def test_a_line_that_would_differ_between_versions_is_refused(self):
+        facts = python_api.Facts()
+        with self.assertRaisesRegex(ValueError, "not a line"):
+            facts.put("weir.f(x)", f"keyword, default {object()!r}")
+        facts.put("weir.f(x)", "keyword, default 1")
+        with self.assertRaisesRegex(ValueError, "both"):
+            facts.put("weir.f(x)", "keyword, default 2")
+
+    def test_what_is_provisional(self):
+        facts = python_api.Facts()
+        for name, provisional in (("weir.futures.Roll", True), ("weir run --bars", True), ("weir.run.Runner", True),
+                                  ("weir.strategy(roll_costs)", True), ("weir.Signal.live(contracts)", True),
+                                  ("weir.Margin.per_contract", True), ("weir.Strategy.futures", True),
+                                  ("weir.contracts", False), ("weir.contracts(n)", False), ("weir check", False),
+                                  ("weir.account_rules.AccountRules(max_contracts)", False),
+                                  ("weir.Result.trades[pnl]", False)):
+            facts.put(name, "x")
+            self.assertEqual(facts[name].endswith("[provisional]"), provisional, name)
+
+
+@unittest.skipUnless(PRESENT and os.environ.get("WEIR_API_LISTING") == "1", "set WEIR_API_LISTING=1 (slow)")
+class PlantedInPython(unittest.TestCase):
+    def test_each_planted_change_is_reported_and_nothing_else(self):
+        import weir
+        from weir import __main__ as command, orders, research
+        before = python_api.build()
+
+        def ema(x, *, span=None, t=None, halflife=None):
+            return real_ema(x, span, t=t, halflife=halflife)
+
+        real_ema, real_table, real_stats, real_parser = (weir.ema, orders.trades_from_bars, research._stats,
+                                                         command.build_parser)
+
+        def clip(x, lo, hi, how):
+            raise NotImplementedError
+
+        def more(*args, **kw):
+            trades, opened = real_table(*args, **kw)
+            return trades.assign(money=trades["pnl"]), opened
+
+        def fewer(*args, **kw):
+            return {k: v for k, v in real_stats(*args, **kw).items() if k != "profit_factor"}
+
+        def parser():
+            p = real_parser()
+            replay = p._subparsers._group_actions[0].choices["replay"]
+            replay._actions = [a for a in replay._actions if "--against" not in a.option_strings]
+            return p
+
+        with contextlib.ExitStack() as stack:   # each line is one careless edit
+            for patch in (mock.patch.object(weir, "ema", ema),
+                          mock.patch.object(weir, "__all__", [n for n in weir.__all__ if n != "vwap"]),
+                          mock.patch.object(weir, "clip", clip),
+                          mock.patch.object(weir.Costs, "describe", None),
+                          mock.patch.object(orders, "trades_from_bars", more),
+                          mock.patch.object(research, "_stats", fewer),
+                          mock.patch.object(command, "build_parser", parser)):
+                stack.enter_context(patch)
+            after = python_api.build()
+        broken, new = python_api.compare(before, after)
+        self.assertEqual({b.split(" (")[0].split(": was")[0] for b in broken if "profit_factor" not in b}, {
+            "changed: weir.ema(span)", "removed: weir.vwap", "removed: weir.vwap(price)", "removed: weir.vwap(volume)",
+            "changed: weir.Costs.describe", "new, and must be given: weir.clip(how)",
+            "removed: weir replay --against"})
+        self.assertIn("removed: weir.Result.stats()[profit_factor] (key)", broken)
+        self.assertEqual(new, ["new: weir.Result.trades[money] (column)"])
+
+
+SEMVER = """\
+    Checking weir-signals v0.9.0 -> v0.9.1 (assume minor change)
+     Checked [   0.018s] 208 checks: 206 pass, 2 fail, 0 warn, 71 skip
+
+--- failure enum_marked_non_exhaustive: enum marked #[non_exhaustive] ---
+
+Description:
+A public enum has been marked #[non_exhaustive].
+        ref: https://doc.rust-lang.org/cargo/reference/semver.html
+       impl: https://github.com/obi1kenobi/cargo-semver-checks/tree/v0.52.0/src/lints/x.ron
+
+Failed in:
+  enum RollReason in /home/user/weir/engine/src/chain.rs:54
+
+--- failure inherent_method_missing: pub method removed or renamed ---
+
+Failed in:
+  weir_signals::Program::load, previously in file /root/registry/weir-signals-0.9.0/src/lib.rs:75
+  weir_signals::Program::name, previously in file C:\\registry\\weir-signals-0.9.0\\src\\lib.rs:80
+
+     Summary semver requires new major version: 2 major and 0 minor checks failed
+"""
+
+
+@unittest.skipUnless(PRESENT, "scripts/ is not here")
+class RustReport(unittest.TestCase):
+    FOUND = ["enum_marked_non_exhaustive: enum RollReason", "inherent_method_missing: weir_signals::Program::load",
+             "inherent_method_missing: weir_signals::Program::name"]
+
+    def test_the_report_is_read(self):
+        self.assertEqual(rust_api.parse(SEMVER), ("0.9.0", self.FOUND))
+
+    def test_a_report_it_cannot_read_is_an_error(self):
+        for text in ("error: could not find weir-signals", SEMVER.replace("--- failure", "=== failure"),
+                     SEMVER.replace("Failed in:", "Found in:")):
+            with self.assertRaises(ValueError):
+                rust_api.parse(text)
+
+    def test_only_what_is_accepted_since_that_release_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "accepted.txt")
+
+            def run(accepted, *args, text=SEMVER, returncode=100):
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write("".join(f"{line}\n" for line in accepted))
+                done = mock.Mock(stdout=text, returncode=returncode)
+                with mock.patch.object(rust_api.subprocess, "run", return_value=done), \
+                        mock.patch.object(rust_api, "FILE", path), \
+                        mock.patch.object(rust_api.read, "__defaults__", (path,)):
+                    return said(rust_api.main, *args)
+            every = [f"0.9.0 {f}" for f in self.FOUND]
+            self.assertEqual(run(every)[0], 0)
+            code, text = run(every[:-1])
+            self.assertEqual(code, 1)
+            self.assertIn("1 change(s) since 0.9.0", text)
+            self.assertIn("weir_signals::Program::name", text.split("1 change(s)")[1])
+            self.assertEqual(run([f.replace("0.9.0", "0.8.1") for f in every])[0], 1)   # accepted for another release
+            self.assertEqual(run([], "--accept")[0], 0)
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual([line.strip() for line in f if not line.startswith("#")], every)
+            clean = SEMVER.split("\n\n")[0].replace("206 pass, 2 fail", "208 pass, 0 fail")
+            self.assertEqual(run([], text=clean, returncode=0)[0], 0)
+            self.assertEqual(run([], text=clean, returncode=101)[0], 1)   # it stopped for another reason
+
+
+@unittest.skipUnless(PRESENT, "scripts/ is not here")
+class CHeader(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.header = c_api.public_part(c_api.text_of(c_api.HEADER))
+        cls.now = c_api.declarations(cls.header)
+
+    def edited(self, *edits):
+        text = self.header
+        for old, new in edits:
+            self.assertEqual(text.count(old), 1, old)
+            text = text.replace(old, new)
+        return c_api.compare(self.now, c_api.declarations(text))
+
+    def test_every_public_declaration_is_read_and_no_private_one(self):
+        def named(header):
+            return set(re.findall(r"\b(weir_\w+)\(", re.sub(r"/\*.*?\*/", "", header, flags=re.S)))
+        full = c_api.text_of(c_api.HEADER)
+        private = named(full[full.index(c_api.PRIVATE):])
+        self.assertIn("weir_compile", private)   # engine-capi/tests/header.rs has the whole list
+        self.assertEqual({n[:-2] for n in self.now if n.endswith("()")}, named(full) - private)
+        futures = {n for n, (_, provisional) in self.now.items() if provisional}
+        self.assertIn("weir_chain_run()", futures)
+        self.assertNotIn("weir_batch()", futures)
+
+    def test_each_kind_of_change_breaks(self):
+        for edit, message, provisional in (
+                (("double weir_stream_event_end(const WeirStream *s);", ""), "removed: weir_stream_event_end()", False),
+                (("uint64_t weir_stream_ticks(", "uint32_t weir_stream_ticks("), "changed: weir_stream_ticks()", False),
+                (("void weir_stream_free(WeirStream *s);", "void weir_stream_free(WeirStream *s, int now);"),
+                 "changed: weir_stream_free()", False),
+                (("#define WEIR_REJECTED 1", "#define WEIR_REJECTED 3"), "changed: WEIR_REJECTED", False),
+                (("    size_t first_lane;\n", ""), "changed: struct WeirPanelOverflow", False),
+                (("    size_t first_lane;\n", "    size_t first_lane;\n    double at;\n"),
+                 "changed: struct WeirPanelOverflow", False),
+                (("#define WEIR_ROLL_FIELDS 11", "#define WEIR_ROLL_FIELDS 12"), "changed: WEIR_ROLL_FIELDS", True)):
+            broken, new = self.edited(edit)
+            self.assertEqual((len(broken), new), (1, []), edit)
+            self.assertTrue(broken[0][0].startswith(message), broken)
+            self.assertEqual(broken[0][1], provisional)
+
+    def test_what_breaks_nobody(self):
+        self.assertEqual(self.edited(("void weir_stream_free(WeirStream *s);",
+                                      "void  weir_stream_free( WeirStream* stream );")), ([], []))
+        broken, new = self.edited(("void weir_stream_free(WeirStream *s);",
+                                   "void weir_stream_free(WeirStream *s);\nint weir_stream_reset(WeirStream *s);"))
+        self.assertEqual((broken, new), ([], ["new: weir_stream_reset(): int (WeirStream *)"]))
+
+    def test_from_1_0_only_a_provisional_change_can_be_recorded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            header, smoke, kept = (os.path.join(tmp, n) for n in ("weir.h", "smoke.c", "kept.c"))
+            private = c_api.PRIVATE + "\n */\n"
+
+            def run(version, edit, *args):
+                text = self.header.replace(*edit)
+                at = text.rindex("#ifdef __cplusplus")
+                self.write(header, text[:at] + private + text[at:])
+                self.write(smoke, version)
+                with mock.patch.multiple(c_api, HEADER=header, SMOKE=smoke, FROZEN_SMOKE=kept, version=lambda: version,
+                                         FROZEN_HEADER=os.path.join(tmp, "include", "weir.h")):
+                    return said(c_api.main, *args)[0]
+            same, real = ("", ""), ("#define WEIR_REJECTED 1", "#define WEIR_REJECTED 3")
+            futures = ("#define WEIR_ROLL_FIELDS 11", "#define WEIR_ROLL_FIELDS 12")
+            self.assertEqual(run("0.9.0", same, "--rerecord"), 0)
+            self.assertEqual(c_api.text_of(kept), "0.9.0")
+            self.assertEqual([run("0.9.0", real), run("0.9.0", real, "--add"), run("0.9.0", real, "--rerecord"),
+                              run("0.9.0", real)], [1, 1, 0, 0])
+            self.assertEqual(run("0.9.0", same, "--rerecord"), 0)
+            self.assertEqual([run("1.0.0", real, "--rerecord"), run("1.2.0", futures),
+                              run("1.2.0", futures, "--rerecord"), run("1.2.0", futures)], [1, 1, 0, 0])
+            self.assertEqual(c_api.text_of(kept), "0.9.0")   # 1.x never replaces the kept smoke.c
+
+    def write(self, path, text):
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+
+
+if __name__ == "__main__":
+    unittest.main()
