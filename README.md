@@ -1025,7 +1025,7 @@ and load it with the [`weir-signals`](https://crates.io/crates/weir-signals) cra
 
 ```toml
 [dependencies]
-weir-signals = "0.8"
+weir-signals = "0.9"
 ```
 
 ```rust
@@ -1064,7 +1064,7 @@ Tests save random programs and strategies, run them through `weir-run` and requi
 
 **Upgrading:** before 1.0, a new release may change how things are written or what a strategy computes. [Upgrading Weir](docs/explanation/compatibility.md) says what holds today and what is promised from 1.0.
 
-Weir 0.8 is a working core, not a finished product. The priorities below come from porting real strategies (the [TradingView case study](case-studies/tradingview-strategies/) and an audit of a forex bot). Weir's guarantees held every time, but the same missing pieces blocked strategy after strategy. Speed never did.
+Weir 0.9 is a working core, not a finished product. The priorities below come from porting real strategies (the [TradingView case study](case-studies/tradingview-strategies/) and an audit of a forex bot). Weir's guarantees held every time, but the same missing pieces blocked strategy after strategy. Speed never did.
 
 **Done**
 - [x] **Recursive state**, `scan` ([#13](https://github.com/Dodaflop1/weir/issues/13)): latches, trend states and trailing stops (UT Bot). It was the most common blocker.
@@ -1073,7 +1073,7 @@ Weir 0.8 is a working core, not a finished product. The priorities below come fr
 - [x] **Polars and Arrow input** ([#7](https://github.com/Dodaflop1/weir/issues/7)): zero-copy for float64 columns without nulls, timestamps in any unit and time zone, results in the input's own library (see [Input data](#input-data-pandas-polars-arrow)).
 - [x] **Timestamps and session logic** ([#3](https://github.com/Dodaflop1/weir/issues/3), [design](docs/design/0003-timestamps.md)): the `Time` type, time-zone-aware calendar fields, time windows (`rolling_mean(x, "5min")`) and clock-based sessions (`session_open`, `session_close`).
 - [x] **Fixed-point prices** ([#2](https://github.com/Dodaflop1/weir/issues/2), [design](docs/design/0002-fixed-point-prices.md)): `Price(tick=0.01)`, so price arithmetic and the broker's levels are exact on both engines.
-- [x] **Wheels on PyPI** as [`weir-signals`](https://pypi.org/project/weir-signals/), with prebuilt engines for Linux, macOS and Windows: 0.1.0, 0.2.0, 0.3.0, 0.4.0, 0.5.0, 0.6.0, 0.7.0, 0.8.0, then 0.8.1.
+- [x] **Wheels on PyPI** as [`weir-signals`](https://pypi.org/project/weir-signals/), with prebuilt engines for Linux, macOS and Windows: 0.1.0, 0.2.0, 0.3.0, 0.4.0, 0.5.0, 0.6.0, 0.7.0, 0.8.0, 0.8.1, then 0.9.0.
 - [x] **Many instruments at once**, released in 0.2.0 ([#4](https://github.com/Dodaflop1/weir/issues/4), [design](docs/design/0004-cross-sectional.md)): panel backtests and the `cs_*` operators run on both engines, and from Rust (see [Many instruments](#many-instruments-panels-and-cross-sections)).
 - [x] **A native Rust API**, released in 0.2.0 ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)): `signal.save()`, `weir_signals::Program::load` and the `weir-run` example binary (see [Running a signal from Rust](#running-a-signal-from-rust)).
 - [x] **Strategies on many instruments**, released in 0.3.0: `@strategy(sleeves=n)` gives each instrument its own broker and sleeve (see [Strategies on many instruments](#strategies-on-many-instruments)).
@@ -1128,6 +1128,8 @@ Weir 0.8 is a working core, not a finished product. The priorities below come fr
 - [x] **Calendar fields in Rust and C**, released in 0.8.0 ([design 0003 §8](docs/design/0003-timestamps.md)): a signal or strategy that reads `hour(t, tz)`, `weekday`, `local_date` or another calendar field, or `session_open` or `session_close`, saves as IR 24 instead of failing with W0501, and runs from Rust and C with no Python, bit for bit the same as Python. The file carries each time zone's UTC offsets for 1970 to 2099 and each calendar's sessions, so the engine needs no time-zone database; Rust refuses a row outside that range (`TickError::CalendarRange`). The saved file keeps the program's fingerprint, so live snapshots move between Python and Rust.
 - [x] **Futures: rolling a position, phases 1 to 3**, released in 0.8.0 ([design 0038](docs/design/0038-futures-rolls.md)): a strategy declared with `futures=` runs on a chain of contracts, and when the roll rule switches contracts the broker rolls the position at the next open, with `roll_costs=` and `roll_fill="spread"`, its stop, target and resting orders moved by the roll's factor, whole contracts and `Margin.per_contract`; a trade spans its rolls, and `res.futures.fills` lists every leg (see [Futures](#futures-rolling-a-position)). Programs declared with `futures=` save as IR 26 with their contract table and run on the Rust engine by default, in backtests, live (`Stream::update_chain` from Rust and C) and across snapshots on either engine, with the same results as the Python engine; `weir.sweep` takes a chain.
 - [x] **The broker across splits**, phase 3 of [design 0020](docs/design/0020-adjusted-prices.md), released in 0.8.0: on the bar where a split of q new shares per old takes effect, the broker holds q times the shares, with its average price, stop, target and resting entry divided by q, and a portfolio's instruments likewise (rounded to `Weights(lot=)`, the remainder paid in cash); cash and equity don't change, so a 2-for-1 split no longer shows as a 50% loss or fills a stop set the bar before. It is on for every strategy and portfolio that uses `adjusted()`, and `splits=True` turns it on for others; trades get a `split_ratio` column. Both engines, live, on panels and in saved programs (IR 18), bit for bit the same in each.
+
+- [x] **Paper trading, phases 1 and 2**, released in 0.9.0 ([design 0034](docs/design/0034-paper-trading-and-connectors.md)): `weir run` feeds a strategy or a portfolio one closed bar at a time, from a file or a live feed, fills its orders on paper and keeps a record; a run can be stopped and continued, and `weir replay` checks that the backtest of its bars gives the same run, bit for bit. It is provisional (see [the guide](docs/guides/paper-trading.md)).
 
 **Later**
 - [ ] **Parameter sweeps'** last phase ([design 0017](docs/design/0017-parameter-sweeps.md), phase 6): shared parameter-invariant work, if a profile shows it matters.

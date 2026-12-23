@@ -1,14 +1,14 @@
 # Upgrading Weir: what keeps working
 
-**From version 1.0, Weir promises that a strategy that works keeps working on every later 1.x release, with the same results.** The few exceptions are listed below. **1.0 isn't out yet.** Today's release is 0.8.1, and the promise doesn't cover it.
+**From version 1.0, Weir promises that a strategy that works keeps working on every later 1.x release, with the same results.** The few exceptions are listed below. **1.0 isn't out yet.** Today's release is 0.9.0, a trial of 1.0. The promise doesn't cover it yet, except that 1.x will load live state saved by 0.9 (point 2 below).
 
 ## Today, before 1.0
 
-- **Any new release may change how things are written, or what a strategy computes.** The [changelog](../../CHANGELOG.md) lists what breaks and who is affected. Read it before you upgrade.
-- **To stay on one version,** name it when you install: `pip install "weir-signals==0.8.1"`.
+- **Any new release may change how things are written, or what a strategy computes.** The [changelog](../../CHANGELOG.md) lists what breaks and who is affected. Read it before you upgrade. If you come from 0.8.1, start with "Upgrading from 0.8.1", under 0.9.0.
+- **To stay on one version,** name it when you install: `pip install "weir-signals==0.9.0"`.
 - **Saved strategies** (files written by `save()`): Weir still reads every version of the file it has ever written. That is how things stand today, not yet a promise.
-- **Saved live state** (files written by `save_state()`): it usually loads after an upgrade, but not always. For example, 0.7.0 and later refuse state saved by 0.6.0 if the strategy reads the hour, the weekday or another calendar field. When state is refused, Weir says so, and you start again from past bars with `warmup()`.
-- **0.9 will be a trial of 1.0.** It is planned to run for at least eight weeks. A change that breaks something, or a bug that gives a wrong result, starts the eight weeks again.
+- **Saved live state** (files written by `save_state()`): it usually loads after an upgrade, but not always. For example, 0.9.0 refuses older state of most portfolios, and 0.7.0 and later refuse state saved by 0.6.0 if the strategy reads the hour, the weekday or another calendar field. When state is refused, Weir says so, and you start again from past bars with `warmup()`.
+- **0.9 is a trial of 1.0.** It lasts at least eight weeks from the release of 0.9.0, and until the shadow run, a daily check of one strategy against its backtest, has ended (4 March 2027 at the earliest). A change that breaks something, or a bug that gives a wrong result, starts the eight weeks again.
 
 ## From 1.0
 
