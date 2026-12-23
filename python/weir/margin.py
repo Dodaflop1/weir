@@ -29,7 +29,9 @@ a strategy whose funding comes as a plain column:
   skipped, and a bar with no product is 0.
 
 Rates are fractions (Binance publishes 0.0001 for 0.01%), positive when longs
-pay. Without a ``mark`` column (Binance's monthly archive has none), each
+pay. The result is exactly rate times mark, so at a mark below 0 a positive
+rate pays longs; give ``abs(mark)`` as the mark if longs should still pay there.
+Without a ``mark`` column (Binance's monthly archive has none), each
 settlement's mark is the close of the bar it becomes visible on, the only
 price bar data has at or after it (exact for a settlement on the bar's end);
 on a bar whose close is NaN, it is charged on the next bar with a close, at

@@ -1575,15 +1575,33 @@ class LiveChain:
         if self._rust:
             return self._update_rust(t, parsed)
         self._check_times(t, parsed)
+        put_back = self._undo()
         out, filled = self._run_stage(t, parsed)
         self._accept(t, parsed)
         if out is None:
             self.roll = self._roll_view(carried_only=True)
             return None
-        if filled is not None and self._actions is not None:
-            self._push_action(filled)
-        out["_roll_known"] = filled["known_at"] if filled is not None else math.nan
-        self._stage_row = [float(out[c]) for c in STAGE_OUTPUTS]
+        seen = _Seen(self._inner._stream)
+        try:
+            if filled is not None and self._actions is not None:
+                self._push_action(filled)
+            out["_roll_known"] = filled["known_at"] if filled is not None else math.nan
+            self._stage_row = [float(out[c]) for c in STAGE_OUTPUTS]
+            res = self._through(seen, self._program_row(t, out))
+        except BaseException:
+            if seen.outs is None:  # the program refused the row (a calendar's range, say): nothing took it
+                put_back()
+            else:
+                self._took(out, seen.outs)
+            raise
+        self._rows.append(out)
+        self.roll = self._roll_view()
+        if self._strategy:
+            return self._step(res, out, filled)
+        return res
+
+    def _program_row(self, t, out) -> dict:
+        """The program's inputs for a row, by name, from the stage's columns ``out``."""
         named = {}
         for n in self._inputs:
             if n in self._times:
@@ -1594,12 +1612,38 @@ class LiveChain:
                 named[n] = 1.0
             else:
                 raise KeyError(f"`{self.program.name}` has an input `{n}`, which a futures chain doesn't give")
-        res = self._inner.update(**named)
+        return named
+
+    def _undo(self):
+        """What puts this object back as it is now, on the Python engine, when the program refuses a row that the
+        stage took (``Stream::update_chain`` does it on the Rust engine). The program's own stream refuses a row
+        before it changes; only the roll pushed to it is taken back."""
+        stage, oi, seq = self.stage.backup(), list(self._oi), self._oi_seq
+        kept = {n: getattr(self, n) for n in ("_last_row", "_stage_row", "roll")}
+        last_bar, n_bars = dict(self._last_bar), len(self._bars)
+        events = None
+        if self._actions is not None:
+            src, ev, k = self._inner._stream.sources[self._actions], self._inner._stream.events, self._actions
+            events = (src, ev, k, len(src.queue), src.last_known, ev.next_seq[k])
+
+        def put_back():
+            self.stage.restore(stage)
+            self._oi, self._oi_seq, self._last_bar = oi, seq, last_bar
+            del self._bars[n_bars:]
+            for n, v in kept.items():
+                setattr(self, n, v)
+            if events is not None:
+                src, ev, k, n, src.last_known, ev.next_seq[k] = events
+                del src.queue[n:]
+        return put_back
+
+    def _took(self, out, outs) -> None:
+        """A row the program took, but whose update raises after it (a warning turned into an error): it is in the
+        log, and the next step starts from it."""
         self._rows.append(out)
         self.roll = self._roll_view()
         if self._strategy:
-            return self._step(res, out, filled)
-        return res
+            self._prev_position = float(outs[0])
 
     def _run_stage(self, t, parsed) -> tuple:
         """The Python stage's row (None if it doesn't reach the program) and the roll it filled, if any."""
@@ -1656,17 +1700,11 @@ class LiveChain:
             v = st["last"]
             filled = {"from": int(v[0]), "to": int(v[1]), "r": v[2], "known_at": v[5]}
             self._n_rolls += 1
-        named = {}
-        for n in self._inputs:
-            if n in self._times:
-                named[n] = t
-            elif n in out:
-                named[n] = out[n]
-            elif n == "_split":
-                named[n] = 1.0
-            else:
-                raise KeyError(f"`{self.program.name}` has an input `{n}`, which a futures chain doesn't give")
-        res = self._replay(outs, named)
+        try:
+            res = self._through(_Given(outs, stream), self._program_row(t, out))
+        except BaseException:
+            self._took(out, outs)
+            raise
         self._rows.append(out)
         if self._strategy:
             return self._step(res, out, filled)
@@ -1708,11 +1746,12 @@ class LiveChain:
                                "open_interest": math.nan if oi is None else oi})
         self._last_row = t
 
-    def _replay(self, outs, named):
-        """The Python live object's update with the outputs the Rust stream already gave for this row."""
+    def _through(self, stream, named):
+        """The Python live object's update of one row with ``stream`` in place of its stream: ``_Given``, the outputs
+        the Rust stream already gave, or ``_Seen``, which keeps those the Python stream gives."""
         inner = self._inner
         real = inner._stream
-        inner._stream = _Given(outs, real)
+        inner._stream = stream
         try:
             return inner.update(**named)
         finally:
@@ -1973,6 +2012,27 @@ class _Given:
 
     def __getattr__(self, name):
         return getattr(self._real, name)
+
+
+class _Seen(_Given):
+    """A stream stand-in that keeps what the real stream's update returned (``outs``; None if it refused the row)."""
+
+    def __init__(self, real):
+        super().__init__(None, real)
+
+    @property
+    def outs(self):
+        return self._outs
+
+    def update(self, values):
+        out = self._real.update(values)
+        object.__setattr__(self, "_outs", [out])
+        return out
+
+    def update_all(self, values):
+        out = self._real.update_all(values)
+        object.__setattr__(self, "_outs", out)
+        return out
 
 
 def _roll_dict(names, v, carried_only=False):

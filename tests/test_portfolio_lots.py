@@ -334,14 +334,14 @@ class RustEqualsPython(unittest.TestCase):
                 self.assertIsNone(row_schedule_mismatch(pf, cap, pf._program(weir.engine_rust).panel_stream()))
 
     def test_saved_files_run_the_same(self):
-        """A saved portfolio with lots is IR 9, on a tick grid IR 11; Rust loads
+        """A saved portfolio with lots is IR 9, on a tick grid IR 11, with ``absent="hold"`` IR 27; Rust loads
         the file and gives the bits Python's engine gives."""
         import tempfile
         for seed, pf, df in CASES[:6]:
             text = pf.saved_ir() if not _has_calendar(pf) else None
             if text is None:
                 continue
-            self.assertTrue(text.startswith(f"weir-ir {11 if pf._ticked else 9}\n"), seed)
+            self.assertTrue(text.startswith(f"weir-ir {27 if pf.absent == 'hold' else 11 if pf._ticked else 9}\n"), seed)
             with tempfile.TemporaryDirectory() as d:
                 path = os.path.join(d, "p.weir-ir")
                 pf.save(path)

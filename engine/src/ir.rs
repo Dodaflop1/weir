@@ -74,9 +74,12 @@ use crate::stream::run_row;
 /// (design 0038, phase 3, `CHAIN_VERSION`): a `chain` section after the
 /// flat-by tables (`chain::ChainSpec`) and bit 12 of the flag word, the
 /// roll block: nine params, three args (`_roll`, `_roll_old_open`,
-/// `_expire`) and four outputs.
+/// `_expire`) and four outputs. IR 27 marks two corrections, so that a
+/// program saved before keeps its results (design 0042, D9): a portfolio's
+/// absent rule 2 (LUC-176, `portfolio::HOLD_WHOLE_VERSION`) and bit 13 of the
+/// broker's flag word (LUC-178, `broker::REST_FUNDING_VERSION`).
 pub(crate) const MIN_VERSION: u32 = 1;
-pub(crate) const MAX_VERSION: u32 = 26;
+pub(crate) const MAX_VERSION: u32 = 27;
 
 /// The first version with futures chains (design 0038, phase 3): the `chain` section and the broker's roll block
 /// (bit 12 of its flag word, `broker::ROLL_VERSION`).
@@ -868,6 +871,9 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, versio
                 return Err(perr(ln, format!("input column {c} out of range")));
             }
         }
+        if let Op::Portfolio(p) = &op {
+            p.check_version(version).map_err(|e| perr(ln, e))?;
+        }
         // IR 12: `on <node>` gates a stateful node (design 0018); earlier versions ignore trailing tokens, as they did
         let op = if version >= TIMEFRAMES_VERSION {
             match tok.next() {
@@ -1637,6 +1643,7 @@ fn make_flagged_broker(args: &[usize], tokens: &[&str], version: u32, ln: usize,
         let (mine, _) = rest.split_at(broker::ROLL_PARAMS);
         blocks.roll = Some(broker::RollBlock::new(mine).map_err(|e| perr(ln, e))?);
     }
+    blocks.rest_funding = flags & broker::FLAG_REST_FUNDING != 0; // LUC-178: no params, args or outputs
     let b = Broker::with_blocks(args, &params, scale, blocks).map_err(|e| perr(ln, e))?;
     b.check_version(version).map_err(|e| perr(ln, e))?;
     Ok(Op::Broker(Box::new(b)))
