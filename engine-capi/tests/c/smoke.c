@@ -233,8 +233,8 @@ static void load_errors(void) {
     char buf[64];
     CHECK(weir_program_load(path_of("no-such-file.weir-ir")) == NULL, "a missing file loaded");
     CHECK(contains(weir_last_error(), "cannot read"), "missing file");
-    CHECK(weir_program_load(path_of("v27_future.weir-ir")) == NULL, "IR 27 loaded");
-    CHECK(contains(weir_last_error(), "unsupported IR version 27"), "future version");
+    CHECK(weir_program_load(path_of("v28_future.weir-ir")) == NULL, "IR 28 loaded");
+    CHECK(contains(weir_last_error(), "unsupported IR version 28"), "future version");
     CHECK(weir_program_load(path_of("v17_adjust_too_early.weir-ir")) == NULL, "adjusted prices in IR 17 loaded");
     CHECK(contains(weir_last_error(), "line"), "adjusted prices need IR 18");
     CHECK(weir_program_load(path_of("v7_derived.weir-ir")) == NULL, "a calendar field loaded");

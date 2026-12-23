@@ -893,9 +893,12 @@ class Api(unittest.TestCase):
             c = quiet(pf.backtest, df, engine="rust")
             self.assertTrue(same(c.bars.to_numpy(), b.bars.to_numpy()))
         self.assertEqual(type(pf.live(universe=["A"])).__name__, "LivePortfolio")  # phase 4 (test_portfolio_live.py)
-        text = pf.saved_ir()  # IR 9 (phase 2)
-        self.assertTrue(text.startswith("weir-ir 9\n"))
-        self.assertTrue(pf.ir.to_text().startswith("weir-ir 9\n"))
+        text = pf.saved_ir()  # IR 9 (phase 2), and IR 27 with `absent="hold"` (LUC-176)
+        self.assertTrue(text.startswith("weir-ir 27\n"))
+        self.assertTrue(pf.ir.to_text().startswith("weir-ir 27\n"))
+        other = hand_portfolio(absent="last_close")
+        self.assertTrue(other.saved_ir().startswith("weir-ir 9\n"))
+        self.assertTrue(other.ir.to_text().startswith("weir-ir 9\n"))
 
     def test_compile_errors(self):
         def needs(fn, code, **kw):

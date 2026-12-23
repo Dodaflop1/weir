@@ -99,6 +99,17 @@ class Compatibility(unittest.TestCase):
         before = {k: v for k, v in before.items() if not k.startswith(other)}
         self.assertEqual(sorted(set(now) - set(before)), sorted(self.NEW))
         self.assertEqual(sorted(set(before) - set(now)), [])
+        # LUC-176: a portfolio with `absent="hold"` compiles to IR 27 since; what it was saved as before must still
+        # give every digest, so those are compared as they were compiled then
+        from before_ir27 import before_ir27
+        with before_ir27(), warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            saved = json.loads(json.dumps(broker_splits_compat._portfolio_digests()))
+        marked = {k for k in saved if now[k] != saved[k]}
+        for k in marked:
+            self.assertIn(now[k]["version"], ("weir-ir 27", None), k)
+            now[k] = saved[k]
+        self.assertGreater(len(marked), 8)
         for k, d in before.items():
             if now[k] == d:
                 continue
@@ -972,9 +983,10 @@ class Goldens(unittest.TestCase):
             self.assertTrue(same(np.array([_unhex(x) for x in outs.split()]), cube[:, r, lane]))
 
     def test_the_goldens(self):
-        import splits_golden_program as g
+        from before_ir27 import module_before_ir27
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
+            g = module_before_ir27("splits_golden_program")  # IR 18, as it was saved (LUC-176)
             s, cols = g.columns()
             self.assertEqual(s.ir.to_text().split("\n", 1)[0], "weir-ir 18")
             self.check_one("v18_splits", s, cols)
@@ -1015,7 +1027,7 @@ UNCHANGED = {
     "f_every", "bar_us", "stop_type", "expire", "fsum", "off", "fill_bar", "trail", "be_stop", "act_mode",
     "off_mode", "kinds", "k_scale", "max_age", "tables", "s_arg", "t_arg", "overflow", "n_out", "two_exits",
     "o_liq", "o_maint", "o_capped", "o_clamped", "o_forgiven", "o_funding", "o_entry_stop", "o_adverse", "o_impact",
-    "o_cost", "o_held", "o_best", "acct", "o_acct",
+    "o_cost", "o_held", "o_best", "acct", "o_acct", "rest_funding",
     # per step: the values each bar's fills read, rewritten before they are read
     "v_bar", "v_close", "v_fill",
     # design 0037's account rules (bit 11): money, times, counts and flags; its levels are recomputed each bar
@@ -1065,7 +1077,7 @@ PF_RESCALED = {"units": "times q, rounded toward zero to the lot (cash in lieu)"
 PF_UNCHANGED = {
     "cash", "costs", "borrowed", "pend_comm", "missed", "scaled", "clipped", "shortfalls", "stopped", "liquidating",
     "last_t", "n", "adv", "at_close", "borrow_rate", "buffer", "c_order", "c_rate", "c_unit", "cash_account",
-    "last_close", "long_only", "max_gross", "min_notional", "pre_trade", "tick", "split", "overflow", "row_of",
+    "last_close", "whole", "long_only", "max_gross", "min_notional", "pre_trade", "tick", "split", "overflow", "row_of",
     # per-row scratch, rewritten before it is read
     "_c", "_comm", "_idx", "_lot", "_px", "_q", "_w",
 }

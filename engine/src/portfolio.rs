@@ -169,6 +169,8 @@ pub(crate) struct Portfolio {
     borrow_rate: f64,
     pre_trade: bool,
     last_close: bool,
+    /// `absent="hold"` sizes on the whole account (LUC-176; IR 27).
+    whole: bool,
     cash_account: bool,
     min_notional: f64,
     /// Open and close on a tick grid (phase 3): tick counts in, `adv` in ticks.
@@ -206,6 +208,12 @@ pub(crate) struct Portfolio {
     clipped: u64,
     shortfalls: u64,
 }
+
+/// `absent="hold"` since IR 27 (LUC-176): sized on the whole account. 0 is the rule of a program saved before: sized on
+/// the equity less what is held aside.
+const HOLD_WHOLE: f64 = 2.0;
+/// The first IR version with it.
+pub(crate) const HOLD_WHOLE_VERSION: u32 = 27;
 
 /// The parameters' checks: `Ok(v)` for a flag of 0 or 1 (as `bool`).
 fn flag(v: f64, what: &str) -> Result<bool, String> {
@@ -275,7 +283,12 @@ impl Portfolio {
             buffer: *buffer,
             borrow_rate: *borrow,
             pre_trade: flag(*cost_basis, "cost basis")?,
-            last_close: flag(*absent, "absent rule")?,
+            last_close: *absent == 1.0,
+            whole: match *absent {
+                a if a == HOLD_WHOLE => true,
+                a if a == 0.0 || a == 1.0 => false,
+                a => return Err(format!("`portfolio`: invalid absent rule {a} (0, 1 or 2)")),
+            },
             cash_account: long_only && *max_gross <= 1.0,
             min_notional: *min_notional,
             tick,
@@ -303,6 +316,33 @@ impl Portfolio {
             clipped: 0,
             shortfalls: 0,
         })
+    }
+
+    /// Refuses a file whose version is older than what the node uses.
+    pub(crate) fn check_version(&self, version: u32) -> Result<(), String> {
+        if self.whole && version < HOLD_WHOLE_VERSION {
+            return Err(format!("`portfolio`: absent rule 2 (LUC-176) needs IR {HOLD_WHOLE_VERSION} or later (this \
+                                file is IR {version})"));
+        }
+        Ok(())
+    }
+
+    /// What the weights apply to when holdings of size `aside` are held aside (LUC-176): the equity `x`, but no more
+    /// than leaves the exposure within `max_gross`, `gross * base + aside <= max_gross * x`, and at least 0. `gross`
+    /// is the weights' size after `max_gross`; `aside` 0 is a row with nothing held aside. Mirrors `Portfolio._base`.
+    #[inline]
+    fn base(&self, x: f64, gross: f64, aside: f64) -> f64 {
+        if aside.is_nan() || aside <= 0.0 || gross == 0.0 {
+            return x;
+        }
+        let b = (self.max_gross * x - aside) / gross;
+        if b >= x {
+            x
+        } else if b > 0.0 {
+            b
+        } else {
+            0.0
+        }
     }
 
     /// Whether open and close are on a tick grid (IR 11).
@@ -730,8 +770,9 @@ impl Portfolio {
         (0..self.n).any(|j| present[j] && !reb[j].is_nan() && reb[j] != 0.0)
     }
 
-    /// The orders of a row with a price at or below 0 and nothing to size with (LUC-173): the lanes of `idx[..k]`
-    /// whose target is 0 are closed, the others keep their units. Returns the turnover (NaN if no lane is closed).
+    /// The orders of a row with nothing to size with, and a price at or below 0 (LUC-173) or a holding held aside
+    /// (LUC-176): the lanes of `idx[..k]` whose target is 0 are closed, the others keep their units.
+    /// Returns the turnover (NaN if no lane is closed).
     fn only_closes(&mut self, k: usize, equity: f64) -> f64 {
         let mut traded = Neumaier::default();
         let mut closes = false;
@@ -824,6 +865,7 @@ impl Portfolio {
         }
         let keep = 1.0 - self.buffer;
         let mut held = Neumaier::default(); // the value of lanes that don't take part (absent), held aside
+        let mut aside = Neumaier::default(); // and its size (LUC-176)
         let mut m = 0;
         let mut k = 0;
         for j in 0..n {
@@ -841,32 +883,52 @@ impl Portfolio {
                 }
             } else if self.units[j] != 0.0 {
                 let v = self.money(self.units[j], self.mark[j]);
+                aside.add(v.abs());
                 if !(unpriced && v < 0.0) {
                     held.add(v); // LUC-173: a holding worth less than 0 adds nothing to size with
                 }
             }
         }
-        let t_eq = equity - held.value();
         if equity <= 0.0 {
             return NAN; // a bust account doesn't rebalance (step 6 liquidates it)
         }
-        if t_eq <= 0.0 {
-            return if unpriced { self.only_closes(k, equity) } else { NAN };
+        let mut t_eq = equity - held.value();
+        let (g, mut size) = (if g > self.max_gross { self.max_gross } else { g }, 0.0);
+        let mut closes = unpriced; // with nothing to size with, the targets of 0 still close
+        if self.whole && !unpriced {
+            // LUC-176; a row with a price at or below 0 keeps LUC-173's rule
+            t_eq = equity;
+            size = aside.value();
+            closes = size > 0.0;
         }
-        let (x_cost, v_after);
+        if t_eq <= 0.0 {
+            return if closes { self.only_closes(k, equity) } else { NAN };
+        }
+        let (mut x_cost, mut v_after);
         if self.pre_trade {
-            x_cost = t_eq;
+            x_cost = self.base(t_eq, g, size);
             let mut acc = Neumaier::default();
             for &i in &self.idx[..k] {
-                acc.add(self.cost(i, self.w[i] * t_eq - self.c[i]));
+                acc.add(self.cost(i, self.w[i] * x_cost - self.c[i]));
             }
             v_after = t_eq - acc.value();
         } else {
-            v_after = solve_equity(t_eq, &self.idx[..k], |i, x| self.cost(i, self.w[i] * x - self.c[i]));
+            v_after = solve_equity(t_eq, &self.idx[..k], |i, x| self.cost(i, self.w[i] * self.base(x, g, size) - self.c[i]));
             x_cost = v_after;
         }
         if v_after.is_nan() || v_after <= 0.0 {
-            return if unpriced { self.only_closes(k, equity) } else { NAN };
+            return if closes { self.only_closes(k, equity) } else { NAN };
+        }
+        // what the weights apply to; each lane's `target` is its share of the account
+        let left = v_after;
+        v_after = self.base(left, g, size);
+        if !self.pre_trade {
+            x_cost = v_after;
+        }
+        if v_after != left {
+            for &i in &self.idx[..k] {
+                out[i * N_OUT + 3] = (self.w[i] * v_after) / left;
+            }
         }
         let mut traded = Neumaier::default();
         for m in 0..k {
@@ -895,7 +957,7 @@ impl Portfolio {
                 d = 0.0;
             }
             if self.pre_trade {
-                self.q_comm[i] = self.commission(i, self.w[i] * t_eq - self.c[i]);
+                self.q_comm[i] = self.commission(i, self.w[i] * x_cost - self.c[i]);
             }
             if self.at_close {
                 self.q[i] = d;
