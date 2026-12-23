@@ -1707,6 +1707,7 @@ class LiveChain:
                 "legs": []}
 
     def _step(self, step, out, filled):
+        from .engine_py import after_entry
         held = self._names[int(out["_contract"])]
         roll = self.roll
         v = step.values
@@ -1735,6 +1736,14 @@ class LiveChain:
             intents = legs + intents
         fills = []
         before = self._prev_position or 0.0
+        expected = list(step.expected_fills)
+        # a position held into the bar, and an entry on it: its exit came first (``orders.roll_fills``)
+        first = (before != 0.0 and len(expected) > 1 and expected[0]["kind"] == "entry"
+                 and after_entry(v["exit_reason"]))
+        if first:
+            expected[:2] = expected[1], expected[0]
+            if q == 0.0 and len(expected) == 2:  # the new position closed too, in an exit that no output shows
+                expected.append({"kind": "unknown", "price": math.nan, "pnl": math.nan})
         rolled = filled is not None and not math.isnan(v["roll_old_price"])
         if rolled:  # §4.2: both legs, at the prices the broker filled them
             old, side = self._names[int(filled["from"])], (1 if before > 0 else -1)
@@ -1742,7 +1751,7 @@ class LiveChain:
                       {"kind": "roll", "contract": held, "price": v["roll_new_price"], "qty": side * abs(before)}]
         # on a fill bar where the position wasn't rolled, its exit at the open was the old contract's (§4.1)
         at_old = filled is not None and not rolled and before != 0.0
-        for f in step.expected_fills:
+        for f in expected:
             old = at_old and f["kind"] != "entry"
             fills.append({**f, "contract": self._names[int(filled["from"])] if old else held})
             at_old = at_old and not old

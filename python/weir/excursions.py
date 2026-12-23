@@ -93,12 +93,15 @@ def table(b, inputs, strategy, trades, split=None, seed=None):
     n = len(o)
     col = (lambda k: np.asarray(b[k], dtype=float) if k in b else np.full(n, math.nan))  # noqa: E731
     walk = [col(k) for k in orders._TRADE_COLUMNS + orders._EXIT_QTY_COLUMNS]
-    closed, _ = orders.walk_trades(*walk, split=split)
+    rolls, first = orders.roll_fills(lambda k: b[k] if k in b else None), None
+    if rolls is not None:  # a futures strategy's bars with an exit at the old contract's open, then an entry
+        walk[5:8], first = rolls.exit2, rolls.first
+    closed, _ = orders.walk_trades(*walk, split=split, first=first)
     got = [(tr["entry_bar"], tr["fills"][-1][0]) for tr in closed]
     want = list(zip(trades["entry_bar"].to_numpy().tolist(), trades["exit_bar"].to_numpy().tolist()))
     if got != want:
         raise ValueError("excursions: the bars' fills don't make the result's trades; this is a bug in Weir")
-    events = orders.fill_events(walk[0], walk[1], walk[3], walk[5], walk[8], walk[9])
+    events = orders.fill_events(walk[0], walk[1], walk[3], walk[5], walk[8], walk[9], first)
     walker = _Walker(params, tick, col, (o, h, l, c), inputs, events, strategy, split, seed)
     walker.check_marks()
     rows = [walker.trade(tr) for tr in closed]
@@ -240,6 +243,8 @@ class _Walker:
         side = 1.0 if self.qty[e] > 0.0 else -1.0
         fill = raw = orders._raw_price(1, math.nan, side, self.o[e], self.c[e], self.levels(e))
         self.check_fill(e, raw)
+        if last[1] == math.inf:  # an exit no column shows (``orders.roll_fills``): how far the trade went isn't known
+            return self.price(fill), math.nan, math.nan, self.price(self._decision_stop(e, side, fill)), e, e
         path = self.path(e)
         seg = path_segment(path, raw)  # 0 for a fill at the open: the whole bar
         if x == e:  # an exit on the fill bar: the path from the fill, up to the exit

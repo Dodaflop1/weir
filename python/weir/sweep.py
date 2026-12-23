@@ -44,7 +44,7 @@ import numpy as np
 from . import checks, engine_py, frames
 from .compiler import Layout, Signal, _engine
 from .diagnostics import WeirWarning
-from .orders import EXIT2_EMPTY, Strategy
+from .orders import EXIT2_EMPTY, Strategy, roll_fills
 from .portfolio import Portfolio, PortfolioResult
 from .snapshot import fingerprint as _ir_fingerprint
 
@@ -210,13 +210,14 @@ def _forget(token) -> None:
 
 
 # ----------------------------------------------------------------------------- the reduction
-def closed_trades(entry_px, exit_px, reason, pnl, exit2_px, pnl2, group=None) -> tuple:
+def closed_trades(entry_px, exit_px, reason, pnl, exit2_px, pnl2, group=None, first=None) -> tuple:
     """(entry positions, exit positions, P&L) of the closed trades, in the
     order ``trades_from_bars`` lists them: the same events, paired the same
     way (an entry's trade closes at the next event if that is an exit), from
     the raw columns. ``group`` (one label per position) keeps events of
     different instruments apart: the columns are then every instrument's rows
-    one after the other, and a trade closes only within its instrument."""
+    one after the other, and a trade closes only within its instrument.
+    ``first``: ``orders.roll_fills.first``."""
     entry_px = np.asarray(entry_px, dtype=float)
     exit_px = np.asarray(exit_px, dtype=float)
     exit2_px = np.asarray(exit2_px, dtype=float)
@@ -225,6 +226,8 @@ def closed_trades(entry_px, exit_px, reason, pnl, exit2_px, pnl2, group=None) ->
     has_entry = ~np.isnan(entry_px[fill])
     # a market-on-close or a liquidation in slot 1 comes after the bar's entry (designs 0016 and 0022, §3.2)
     on_close = engine_py.after_entry_mask(np.asarray(reason, dtype=float)[fill])
+    if first is not None:
+        on_close &= ~first[fill]
     present = np.stack([~np.isnan(exit_px[fill]) & ~(on_close & has_entry), has_entry, has_entry & on_close,
                         has_exit2[fill]], axis=1)
     slot = np.broadcast_to(np.arange(4), present.shape)[present]
@@ -599,8 +602,10 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
         if prog.capacity is not None:
             _, x, pnl = capacity_closed_trades(col, split=split)
         else:
+            rolls = roll_fills(lambda n: out[pos[n]] if n in pos else None)  # a futures strategy's (design 0038)
+            exit2 = (col("exit2_price"), col("exit2_pnl")) if rolls is None else rolls.exit2[::2]
             _, x, pnl = closed_trades(col("entry_price"), col("exit_price"), col("exit_reason"), col("trade_pnl"),
-                                      col("exit2_price"), col("exit2_pnl"))
+                                      *exit2, first=None if rolls is None else rolls.first)
         capital = prog.sleeve
         rows = x
     else:
