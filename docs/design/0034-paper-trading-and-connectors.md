@@ -1,6 +1,6 @@
 # Design: paper trading and a broker connector interface (`weir run`)
 
-Status: **Approved** (owner, 11 Dec 2026): every recommended answer of §12 accepted, with one change, no Alpaca paper account (§12, decision 3). Proposed in LUC-97 (8 December 2026; revised 9 December after review: real brokers take only entries whose quantity is known at the decision, brackets go out linked and reduce-only and follow the book, executions are de-duplicated before the book is computed, the halt command works on a hung runner, a tolerance on the bar clock, stated rules for re-sending after a restart, 0031's W0946 and send suffix, OANDA as the reference connector, and §12's questions for the owner). Docs only: nothing is built yet. It builds on the live paper mirror of the order layer ([0014](0014-order-layer.md) D2) and of the portfolio broker ([0015](0015-portfolio-broker.md) D13, §13), the Assembler ([0004](0004-cross-sectional.md) D6, §11) and snapshots ([0006](0006-rust-api.md) D7, §10, §11). Its paper fills are whatever the broker model fills, so they include the approved capacity model ([0021](0021-capacity.md)) and margin model ([0022](0022-margin.md)) once those are built. Its fill record is the one the fill-reconciliation design reads ([0031](https://github.com/Dodaflop1/weir/pull/125), LUC-92, proposed, not on `main` yet). **It needs no engine change:** no new op, no IR version, no kernel state, no snapshot format change (D17). Warning codes **W0947** and **W0948** are this design's; W0949 was allocated to it and is handed back unused (§9).
+Status: **Approved** (owner, 11 Dec 2026): every recommended answer of §12 accepted, with one change, no Alpaca paper account (§12, decision 3). Proposed in LUC-97 (8 December 2026; revised 9 December after review: real brokers take only entries whose quantity is known at the decision, brackets go out linked and reduce-only and follow the book, executions are de-duplicated before the book is computed, the halt command works on a hung runner, a tolerance on the bar clock, stated rules for re-sending after a restart, 0031's W0946 and send suffix, OANDA as the reference connector, and §12's questions for the owner). **Phase 1 built** (the runner on replayed bars; LUC-167, §13). It builds on the live paper mirror of the order layer ([0014](0014-order-layer.md) D2) and of the portfolio broker ([0015](0015-portfolio-broker.md) D13, §13), the Assembler ([0004](0004-cross-sectional.md) D6, §11) and snapshots ([0006](0006-rust-api.md) D7, §10, §11). Its paper fills are whatever the broker model fills, so they include the approved capacity model ([0021](0021-capacity.md)) and margin model ([0022](0022-margin.md)) once those are built. Its fill record is the one the fill-reconciliation design reads ([0031](https://github.com/Dodaflop1/weir/pull/125), LUC-92, proposed, not on `main` yet). **It needs no engine change:** no new op, no IR version, no kernel state, no snapshot format change (D17). Warning codes **W0947** and **W0948** are this design's; W0949 was allocated to it and is handed back unused (§9).
 
 ## 1. Problem
 
@@ -369,3 +369,52 @@ These were this document's questions for the owner. The owner accepted every rec
 3. **D14: OANDA's practice account first, and no Alpaca paper account.** The recommendation was OANDA, then Alpaca's paper account. The owner has declined to provide Alpaca keys, so the validation of phase 6 runs on an OANDA practice account only, and the Alpaca paper step is dropped. The account and its keys are needed only when phase 6 is built, on the owner's machine. D14 is unchanged: building and testing a connector needs no keys.
 4. **Sizing at the decision, with lots, is its own engine design, before any stock connector and not before OANDA.** An opt-in that sizes an entry from the decision close and rounds toward zero to a lot, as the portfolio broker already does. It takes the next free IR version when it is built. Until then real brokers take `units` and `contracts` strategies and portfolios, and everything runs in paper. The runner does not round or re-size.
 5. **All four changes asked of 0031 (§10) are accepted:** a `sync` reason, so the runner's corrective orders are reported as what they are; W0946 raised during a run as well as in the report, so one condition keeps one code; an id form for a second send within a bar; and "no credentials in `weir-signals`" in place of "in Weir", since connector packages must hold a key to work.
+
+## 13. Phase 1 as built (LUC-167)
+
+`python/weir/run/` has the loop (`runner.py`), the run directory (`journal.py`), what a step is written as (`book.py`), `CsvBars` (`sources.py`), `PaperBroker` (`paper.py`), the order ids (`orders.py`), the check and `weir replay` (`replay.py`), the start checks (`program.py`) and the two commands (`cli.py`). Nothing in the engine, the C ABI or `live.py` changed (D17). `orders.py` has one fix: `Step.unfilled` could list an exit that had filled whole. The guide is [Paper trading](../guides/paper-trading.md).
+
+### Amendment, 22 December 2026
+
+The owner approved three choices for phase 1:
+
+1. **Programs with event inputs, or `adjusted()` prices, are left out.** They are refused at the start with the reason, before any file is written (exit 5). Their events (0023, 0020) would have to be recorded to be replayed, and §10 leaves that feed to a later extension of `Bar`. A strategy whose broker splits (0020, phase 3) runs when the bars carry `_split`.
+2. **Futures (0038) are left out,** as a separate later step, and refused the same way. A chain's contract bars and its contract table are another journal.
+3. **A bar the model refuses is recorded and stops the run** (exit 3); the run doesn't skip it and carry on. The bar is already in the journal, since it is written first, so its refusal is an event with its time and the reason. A replay gives a bar an event names to the strategy again, which must refuse it for that reason; it is left out of the backtest, and the replay says so.
+
+The rest are technical choices made in the build, not owner decisions:
+
+4. **Order ids.** 0031 isn't built, so `weir.run.order_id` computes its ids, and 0031 inherits this rule. The key is `fingerprint|anchor|instrument|reason`, joined with `|`. The anchor is a bar's own timestamp (its start), the only time a log has.
+
+   | Order | Anchor | Reason in the key |
+   |---|---|---|
+   | an entry, and the closing half of a reversal (one order) | the bar it was first listed on, for as long as every bar lists it and the broker holds it | `entry` |
+   | a market exit | the bar it was first listed on | `exit` |
+   | a stop, a target, a carried rest (0021), also one that fills on its entry's own bar (0036, D6) | the entry's anchor | `stop`, `target`, `rest` |
+   | an account rule's level (0037), also one that fills on its entry's own bar | the entry's anchor | `account_level` |
+   | an account rule's flatten at the open | the bar it was first listed on | `account` |
+   | a market-on-close, the flat-by flatten (also at the open after a gap), a delisting | the bar itself | `close`, `flat_time`, `delist` |
+   | a strategy's liquidation (0022) | the bar before, whose close set its level | `liquidation` |
+   | a portfolio's rebalance; its liquidation | the step; the step it was first listed on | `rebalance`; `liquidation` |
+
+   **When an entry is over.** The broker lets go of an entry when it tries to fill it, whether that fills all of it, part of it or nothing (0021's cap, 0022's margin, a size that comes to nothing). An entry listed after that is another order, with another base. So a market entry lasts one bar, or longer only over bars without prices. A resting entry lasts until its level is reached. Until then it is one order: when another request moves its level or changes its stop and target settings (its `expire` count then starts again), when another request is refused (0022's missing borrow rate, W0955's stop-limit, 0037, 0039), while account rules or stale costs (0037, 0039) hold it back but it stays listed, and when a stop-limit's stop is passed and it goes on as a limit. An entry that isn't listed for a bar, because it was cancelled, expired or blocked by an account rule, comes back as another order. So does a stop-limit asked for again once its stop was passed, at that same close or later: it waits for its stop anew. An entry on the other side is always another order. One cancelled or expired and asked for again at the same close never left the list, and is the same order amended.
+
+   `N` counts the instrument's bars from the anchor. For a portfolio it counts cross-sections, because a bust account's liquidation is listed again for an instrument with no bar. `account_level` has a word of its own because its orders are also called `account`, and a flatten decided on a bar could share the anchor of a trade whose entry was decided there. With it, no two orders of a run have the same key; only the 64-bit hash could collide.
+
+   **The instrument is part of the key, and bars don't always name theirs.** `instrument=` (`--instrument`) names it, and `run.toml` keeps it. Without it a paper run uses the program's name, and two runs of one program on two markets give their orders the same ids. That is harmless on paper. **A real connector (phases 3 and 4) must require it.**
+5. **`outputs/DAY.csv` is new.** §3.2's steps files hold the account, the orders and the fills, but D3 promises every output column, so a replay from disk needs them. It names the first column that differs.
+6. **The check at the end of a day is the backtest of the whole journal so far, compared over that day,** as D3 asks. Earlier days were compared when they ended, and an output can't depend on later bars.
+7. **`fills.csv` has a commission for portfolios only.** A strategy's broker doesn't give one per fill, and 0031 makes the column optional. Empty means not given, not zero.
+
+Also:
+
+- **`_delist` comes from the bars.** A backtest of a panel closes an instrument on its last row; a run can't know which row that is. With the column in the data the two are equal.
+- **Bars closer together than `bar=` are refused** as overlapping. §3.7's full grid check needs the calendar, so it comes with phase 2.
+- **A run that finds a difference records it** (an event) as the last thing it writes, and every later replay fails. D3's "nothing more is written" is about the steps.
+- **A daily bar ends a calendar day after it starts,** in its own time zone: 23 or 25 hours when the clocks change. The zone is `tz=` (`--tz`); or a frame's own, when every bar starts a day in it; or UTC for times that name none. A day ends at the first instant of the next one, so a midnight the clocks skip or repeat is no special case. With an `arrived` column and a zone that can't be told for certain, the run is refused instead of guessing.
+- **A `_split`, `_delist` or `Category` value the backtest refuses, or reads another way than `live()`, stops the run** before the model sees it (exit 3).
+- **Exit code 8** is new: the run's files can't be written.
+- **`days.csv` also has the length and hash of `closes.csv` and `events.csv`** when the day ended, so an edit to either shows.
+- **Without `bar=`** (and none declared by the program) a bar's end isn't known, so nothing checks that it had closed.
+
+**Left to phase 2, with restarts:** continuing a run directory (refused until then), the snapshot of §3.1 step 6, warm-up, calendars and expected bars (W0948), and `run.toml` as an input. Phase 1's days are UTC days. A killed run can be replayed up to what its last bar had written.

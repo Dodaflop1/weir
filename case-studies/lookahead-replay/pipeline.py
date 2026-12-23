@@ -74,7 +74,7 @@ def change_the_future(prices, cutoff, rng):
 def daily_table(prices):
     """One closing price per local day: the price recorded at the midnight that ends it."""
     close = prices.resample("1D", closed="right", label="left").last()
-    return pd.DataFrame({"date": close.index.tz_localize(None), "close": close.to_numpy()})
+    return from_day_before(prices, pd.DataFrame({"date": close.index.tz_localize(None), "close": close.to_numpy()}))
 
 
 def known_at_flawed(dates, tz):
@@ -213,3 +213,12 @@ def compile_attempts():
     except WeirError as e:
         out["centred"] = str(e).strip()
     return out
+
+
+def from_day_before(prices, daily):
+    """The daily table, starting with the empty day before the first price: pandas 3 puts it there, older versions
+    leave it out. (At the end of the file because the study's report prints line numbers of the code above.)"""
+    day_before = prices.index[0].tz_localize(None).normalize() - pd.Timedelta(days=1)
+    if daily["date"].iloc[0] == day_before:
+        return daily
+    return pd.concat([pd.DataFrame({"date": [day_before], "close": [np.nan]}), daily], ignore_index=True)

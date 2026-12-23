@@ -9,6 +9,7 @@ events
 scan
 many-instruments
 strategies
+paper-trading
 research
 rust-signal
 /rust

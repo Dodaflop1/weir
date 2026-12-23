@@ -925,6 +925,22 @@ out-of-sample series is that short. A score function of your own can set
 design 0025 uses that.)"""
 
 
+EXPLANATIONS["W0980"] = """Runtime warning: an old `exchange_calendars` ends the CME day an hour late.
+
+A `CMES` calendar (or `CME`, `CBOT`, `COMEX` or `NYMEX`, which are the same
+one) comes from the `exchange_calendars` package. Before version 4.13.3 that
+package ends the CME day at 17:00 Chicago time. The market closes at 16:00.
+So a daily bar doesn't close on the day's last bar: its close appears one bar
+late, on the first bar of the next session. Weeks and months close late too.
+Results are what they were before this warning existed; it only tells you.
+
+Upgrade with `pip install -U "weir-signals[calendars]"`. Upgrading Weir
+without `[calendars]` leaves the old package in place. The new one needs
+numpy 1.26.4 or later. The calendar is part of a program's identity, so live
+state saved before the upgrade is refused after it: restart those streams by
+replaying their history. The warning is given once per process."""
+
+
 EXPLANATIONS["W0940"] = """Runtime warning: the benchmark doesn't cover the whole strategy.
 
 `stats(benchmark=)`, `by_year(benchmark=)` and `by_month(benchmark=)` compare

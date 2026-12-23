@@ -29,15 +29,15 @@ dev = ["pytest>=8", "pytest-xdist>=3.6"]
 polars = ["polars>=1.0"]
 arrow = ["pyarrow>=14"]
 # Exchange calendars for higher timeframes (design 0018): `timeframe(..., calendar="XNYS")`.
-# Imported only when an exchange code is used.
-calendars = ["exchange_calendars>=4.5"]
+# Imported only when an exchange code is used. Before 4.13.3 its CME day ends at 17:00 Chicago time, not 16:00.
+calendars = ["exchange_calendars>=4.13.3"]
 # TA-Lib as a reference for `weir.ta`'s tests (design 0019, D11); the tests skip without it.
 # Pinned: 0.8.4 has wheels for every platform CI tests; a release without one would build from source.
 ta-test = ["TA-Lib==0.8.4"]
 
 [tool.setuptools]
 package-dir = { "" = "python" }
-packages = ["weir", "weir.ta"]
+packages = ["weir", "weir.run", "weir.ta"]
 # The engine library is built and copied into weir/_lib/ by setup.py.
 
 # Wheels: see .github/workflows/wheels.yml. The engine is loaded through ctypes,

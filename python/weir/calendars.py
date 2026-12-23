@@ -67,6 +67,7 @@ EXCHANGE_START = _dt.date(2000, 1, 1)
 EXCHANGE_END = _dt.date(2035, 12, 31)
 KINDS = ("fixed", "1D", "1W", "month")
 EXTRA = "weir-signals[calendars]"
+CME_FIXED = (4, 13, 3)  # the first `exchange_calendars` whose CME day ends at 16:00 Chicago time, not 17:00
 
 
 class CalendarError(ValueError):
@@ -371,6 +372,8 @@ class Calendar:
         self.start = sched.index[0].date()
         self.end = sched.index[-1].date()
         self.name = code
+        if getattr(xcal, "name", None) == "CMES":  # or an alias of it: CME, CBOT, COMEX, NYMEX
+            _warn_late_cme(getattr(xc, "__version__", None))
         self._source = (labels, us_of("open"), us_of("close"), us_of("break_start"), us_of("break_end"))
         return self
 
@@ -1103,6 +1106,26 @@ def _last_month_ending_by(d):
 # --- built-ins and the registry -------------------------------------------------------
 _TABLES: list = []
 _TABLE_IDS: dict = {}
+_late_cme_warned = False
+
+
+def _warn_late_cme(version) -> None:
+    """W0980, once per process: the installed ``exchange_calendars`` ends the CME day an hour late. A version that
+    can't be read doesn't warn."""
+    global _late_cme_warned
+    numbers = re.match(r"(\d+)\.(\d+)(?:\.(\d+))?", str(version))
+    if _late_cme_warned or numbers is None or tuple(int(n or 0) for n in numbers.groups()) >= CME_FIXED:
+        return
+    _late_cme_warned = True
+    import warnings
+
+    from .diagnostics import WeirWarning
+    from .engine_py import _user_stacklevel
+    warnings.warn(f"W0980: exchange_calendars {version} ends the CME day at 17:00 Chicago time instead of 16:00, so "
+                  f"daily bars close late. Run `pip install -U \"{EXTRA}\"`. Live state saved with this calendar "
+                  "must then be replayed.", WeirWarning, stacklevel=_user_stacklevel())
+
+
 _EXCHANGES: dict = {}
 _CONTINUOUS: dict = {}
 

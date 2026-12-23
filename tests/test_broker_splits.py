@@ -82,6 +82,7 @@ class Compatibility(unittest.TestCase):
     NEW.add("p2_p1_explain_W0977")  # design 0030's phase 2, merged since: a score's interval assumes independence
     NEW |= {"p2_p1_explain_W0923", "p2_p1_explain_W0924"}  # design 0026's fragility report (phase 1)
     NEW.add("p2_p1_explain_W0243")  # design 0038's phase 3: a chain that disagrees with the program's table
+    NEW.add("p2_p1_explain_W0980")  # LUC-165: an old exchange_calendars closes the CME day late
 
     def test_programs_without_the_bit_are_unchanged(self):
         """Every digest recorded on main before phase 3 (``broker_splits_compat.py``): IR versions, saved texts,
