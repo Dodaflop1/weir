@@ -129,6 +129,34 @@ It runs until you stop it with Ctrl-C (or the system asks it to end): it finishe
 - **`--until-end` takes what the feed has now and exits,** for a job that runs once a day.
 - **A step that isn't complete when the run stops stays open.** Its bars are read again from the file at the next start. Standard input can't be read again: whoever writes to it must send them again, or they are missing.
 
+## Keep the settings in a file
+
+Instead of a long command, write the settings down once, in `live.toml`:
+
+```toml
+strategy = "trend.py:trend"
+run = "runs/live"
+bar = "5min"
+calendar = "FX"
+universe = ["EUR_USD", "GBP_USD"]
+
+[bars]
+source = "follow"        # or "csv", a finished file
+path = "feed.csv"
+
+[assembler]
+deadline = "5s"
+
+[warmup]
+path = "last_month.csv"
+```
+
+`weir run --config live.toml` starts the run, and later continues it. Paths are relative to the file. An option on the command line wins over the file: `weir run --config live.toml --until-end`.
+
+The file can also have `instrument`, `engine`, `clock_tolerance` (how early a bar may come, 2 seconds unless you say otherwise) and `until_end`, and in `[bars]` `format`, `time` (the name of the time column) and `tz`. Anything else is an error, so a misspelt setting can't be missed. Limits and real brokers aren't built yet, and their settings are refused.
+
+This is not the `run.toml` in a run's directory. That one is the run's record, and Weir writes it.
+
 ## What fills an order
 
 The backtest's own broker does. An order decided at a bar's close fills on the next bar, at the prices, costs, caps and margin the strategy declares. There is no second fill model, so a paper run and a backtest can't fill differently. It also means a paper run says nothing about how a real broker would have filled you.

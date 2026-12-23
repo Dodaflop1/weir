@@ -29,8 +29,10 @@ def add_parsers(sub) -> None:
                      "record is checked against the backtest of the bars. The same command again continues the run, "
                      "however it ended: the bars it has are skipped. FILE.py is imported, so its top-level code runs: "
                      "only run files you trust. " + PROVISIONAL), epilog=EXIT_CODES)
-    run.add_argument("strategy", metavar="FILE.py[:NAME] | DIR", help="The strategy; NAME when the file has several. "
-                     "Or the directory of a run to continue, with its own strategy and settings.")
+    run.add_argument("strategy", nargs="?", metavar="FILE.py[:NAME] | DIR", help="The strategy; NAME when the file "
+                     "has several. Or the directory of a run to continue, with its own strategy and settings.")
+    run.add_argument("--config", metavar="FILE", help="A TOML file with the run's settings. An option given here wins "
+                     "over the file.")
     run.add_argument("--paper", action="store_true", help="Fill on paper. The default, and the only broker so far.")
     run.add_argument("--bars", metavar="CSV", help="The bars to replay: a time column, a column per "
                      "input, and `instrument` when there are several (default when continuing DIR: the run's file). "
@@ -109,7 +111,10 @@ def _run(args) -> int:
     from . import Runner
     from .journal import begun, read_manifest
     from .program import load, recorded
+    given = _with_config(args)
     run_dir, bars, manifest = args.run, args.bars, None
+    if args.strategy is None:
+        raise ValueError("say what to run: `weir run FILE.py --bars BARS --run DIR`, or `weir run --config FILE`")
     if os.path.isdir(args.strategy):
         if run_dir is not None:
             raise ValueError("give the run to continue once: `weir run DIR`, without `--run`")
@@ -128,13 +133,15 @@ def _run(args) -> int:
         raise ValueError("`weir run FILE.py` needs `--bars` and `--run`")
     else:
         program, *source = load(args.strategy)
-    universe = None if args.universe is None else [x.strip() for x in args.universe.split(",") if x.strip()]
+    universe = args.universe
+    if isinstance(universe, str):
+        universe = [x.strip() for x in universe.split(",") if x.strip()]
     if manifest is None and os.path.isfile(os.path.join(run_dir, "run.toml")) and begun(run_dir):
         manifest = read_manifest(run_dir)
-    run = Runner(program, bars=_source(bars, args, manifest), run_dir=run_dir, bar=args.bar,
+    run = Runner(program, bars=_source(bars, args, manifest, given.get("time")), run_dir=run_dir, bar=args.bar,
                  universe=universe, deadline=args.deadline, engine=args.engine, instrument=args.instrument,
                  source=source, skip_refused=args.skip_refused, calendar=args.calendar,
-                 warmup=args.warmup)
+                 warmup=args.warmup, clock_tolerance=given.get("clock_tolerance"))
     before = run.equity
     print(_start_line(run, before), flush=True)  # a mistyped directory shows at once
     with _stopped_by_signals(run):
@@ -153,16 +160,31 @@ def _run(args) -> int:
     return 0
 
 
-def _source(bars, args, manifest):
+def _with_config(args) -> dict:
+    """Fill the options that weren't given from ``--config``'s file, and return all that the file has."""
+    if args.config is None:
+        return {}
+    from . import config
+    given = config.read(args.config)
+    if args.bars is not None:  # other bars: the file's format may not be theirs
+        given.pop("format", None)
+    for name, value in given.items():
+        if getattr(args, name, None) in (None, False):
+            setattr(args, name, value)
+    return given
+
+
+def _source(bars, args, manifest, time):
     """The source ``--bars`` names. A continued run's time zone and format are its own unless they are given."""
     from . import CsvBars, FollowBars
     was = {} if manifest is None else manifest["bars"]
     tz = was.get("tz") if args.tz is None else args.tz
+    time = was.get("time") if time is None else time
     if bars.startswith("follow:"):
-        return FollowBars(bars[len("follow:"):], tz=tz, time=was.get("time"), format=args.format or was.get("format"))
+        return FollowBars(bars[len("follow:"):], tz=tz, time=time, format=args.format or was.get("format"))
     if args.format is not None:
         raise ValueError("`--format` is for a feed: `--bars follow:PATH`")
-    return CsvBars(bars, tz=tz, time=was.get("time"))
+    return CsvBars(bars, tz=tz, time=time)
 
 
 @contextlib.contextmanager

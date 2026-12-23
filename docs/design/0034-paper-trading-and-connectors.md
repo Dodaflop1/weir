@@ -1,6 +1,6 @@
 # Design: paper trading and a broker connector interface (`weir run`)
 
-Status: **Approved** (owner, 11 Dec 2026): every recommended answer of §12 accepted, with one change, no Alpaca paper account (§12, decision 3). Proposed in LUC-97 (8 December 2026; revised 9 December after review: real brokers take only entries whose quantity is known at the decision, brackets go out linked and reduce-only and follow the book, executions are de-duplicated before the book is computed, the halt command works on a hung runner, a tolerance on the bar clock, stated rules for re-sending after a restart, 0031's W0946 and send suffix, OANDA as the reference connector, and §12's questions for the owner). **Phase 1 built** (the runner on replayed bars; LUC-167, §13). **Phase 2 in progress** (LUC-179, §14). It builds on the live paper mirror of the order layer ([0014](0014-order-layer.md) D2) and of the portfolio broker ([0015](0015-portfolio-broker.md) D13, §13), the Assembler ([0004](0004-cross-sectional.md) D6, §11) and snapshots ([0006](0006-rust-api.md) D7, §10, §11). Its paper fills are whatever the broker model fills, so they include the approved capacity model ([0021](0021-capacity.md)) and margin model ([0022](0022-margin.md)) once those are built. Its fill record is the one the fill-reconciliation design reads ([0031](https://github.com/Dodaflop1/weir/pull/125), LUC-92, proposed, not on `main` yet). **It needs no engine change:** no new op, no IR version, no kernel state, no snapshot format change (D17). Warning codes **W0947** and **W0948** are this design's; W0949 was allocated to it and is handed back unused (§9).
+Status: **Approved** (owner, 11 Dec 2026): every recommended answer of §12 accepted, with one change, no Alpaca paper account (§12, decision 3). Proposed in LUC-97 (8 December 2026; revised 9 December after review: real brokers take only entries whose quantity is known at the decision, brackets go out linked and reduce-only and follow the book, executions are de-duplicated before the book is computed, the halt command works on a hung runner, a tolerance on the bar clock, stated rules for re-sending after a restart, 0031's W0946 and send suffix, OANDA as the reference connector, and §12's questions for the owner). **Phase 1 built** (the runner on replayed bars; LUC-167, §13). **Phase 2 built** (restarts and live feeds; LUC-179, §14). It builds on the live paper mirror of the order layer ([0014](0014-order-layer.md) D2) and of the portfolio broker ([0015](0015-portfolio-broker.md) D13, §13), the Assembler ([0004](0004-cross-sectional.md) D6, §11) and snapshots ([0006](0006-rust-api.md) D7, §10, §11). Its paper fills are whatever the broker model fills, so they include the approved capacity model ([0021](0021-capacity.md)) and margin model ([0022](0022-margin.md)) once those are built. Its fill record is the one the fill-reconciliation design reads ([0031](https://github.com/Dodaflop1/weir/pull/125), LUC-92, proposed, not on `main` yet). **It needs no engine change:** no new op, no IR version, no kernel state, no snapshot format change (D17). Warning codes **W0947** and **W0948** are this design's; W0949 was allocated to it and is handed back unused (§9).
 
 ## 1. Problem
 
@@ -421,7 +421,7 @@ Also:
 
 ## 14. Phase 2 as built (LUC-179)
 
-Phase 2 is six pull requests: continuing a run by replaying its journal; snapshots; `FollowBars` and the real clock; the calendar, W0948 and the grid check; warm-up; the settings file. This section grows with them. **Built so far: the first five.**
+Phase 2 is six pull requests: continuing a run by replaying its journal; snapshots; `FollowBars` and the real clock; the calendar, W0948 and the grid check; warm-up; the settings file. All six are built.
 
 ### Owner's decisions, 23 December 2026
 
@@ -494,3 +494,13 @@ Technical choices, not owner decisions:
 1. **Warm-up bars go through the same loop and into the same journal,** and an event, `warm`, marks the last one. `steps/` and `outputs/` have them too, so a replay checks the warm-up like the rest. Only `trades.csv` and `fills.csv` begin after it.
 2. **A run killed in its warm-up starts over.** Until the `warm` event is written, the directory counts as one where no run has begun. So the warm-up's writes needn't wait for the disk one by one; all of them are there before the event is.
 3. **The instruments of a new run are those of its bars and its warm-up's together,** unless `universe=` names them: one may have been delisted during the warm-up.
+
+### The settings file
+
+Technical choices, not owner decisions:
+
+1. **It isn't called `run.toml`.** §4.1 uses that name for the input and for the manifest that a run writes. The user names the file; a run's own `run.toml` given as `--config` is refused, with the command that continues that run.
+2. **`run` names the run's directory,** which §4.1's sketch left out, so one short command starts and continues a run.
+3. **`[bars] path`, not `[bars] source = "..."` alone,** says where a file or a feed is. `source` is `"csv"` or `"follow"`.
+4. **`--skip-refused` can't be set in the file.** Decision B makes it an explicit act each time.
+5. **`universe_from = "bars"` is left out:** a run on a file already takes the instruments of its bars.

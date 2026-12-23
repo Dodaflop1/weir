@@ -19,6 +19,7 @@ Made now so that 1.x won't have to break anything ([design 0042](docs/design/004
 - **Paper trading in real time** (design 0034, phase 2). `weir run strategy.py --bars follow:feed.csv --run runs/live --bar 5min` follows a file, a directory or standard input to which another program writes each bar as it closes, as CSV or JSON lines, until Ctrl-C. From Python: `weir.run.FollowBars` and `Runner.forever()`. Weir still opens no network connection.
 - **A paper run can report the bars that never came** (design 0034, phase 2). With `--calendar` (`24/7`, `FX`, or an exchange such as `XNYS`), each session's missing bars are counted and reported once, as the new warning W0948, and a bar outside the market's hours stops the run.
 - **A paper run can warm up on earlier bars** (design 0034, phase 2). `--warmup last_month.csv` runs the strategy on them first, so its averages are ready when the run begins. The ledger and the result start after them.
+- **A paper run's settings can be kept in a file** (design 0034, phase 2): `weir run --config live.toml`. A command-line option wins over the file, and a name it doesn't know is an error.
 - **`weir_version()` in the C interface** returns the version of the library loaded, such as `"0.9.0"`.
 - **A warning when an old `exchange_calendars` closes the CME day late** (W0980). A strategy that uses the `CMES` calendar with a version older than 4.13.3 now says so, once per process, and gives the command that upgrades it. Results don't change.
 
