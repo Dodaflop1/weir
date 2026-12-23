@@ -46,6 +46,9 @@ builds: ``ta.rsi(day.last(close), 14)`` is a daily RSI (design 0018).
 
 Functions whose high, low and close Pine reads from the chart (``tr``, ``atr``,
 ``kc``, ``dmi``) take them as arguments here, in that order.
+
+**Public** (design 0042): the names in ``__all__``. Everything else in this package is
+private and may change in any release.
 """
 
 from ._core import CONVENTIONS, DEFAULT, SUPERSEDED

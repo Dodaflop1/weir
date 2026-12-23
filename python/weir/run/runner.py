@@ -3,7 +3,11 @@
 For each closed step (a bar of one instrument, or a cross-section the Assembler closed): the bars go to the journal,
 the model runs, the step is written, and the paper broker writes the model's fills. The model never sees anything but
 the bars, so ``strategy.backtest`` of the journal gives the run again; that is checked when a day ends, and only then
-is the day committed."""
+is the day committed.
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release.
+Use ``from weir.run import ...``.
+"""
 
 from __future__ import annotations
 
@@ -77,7 +81,10 @@ class Runner:
 
     ``until_end()`` runs all of the data; ``step()`` one closed step at a time, then ``close()``. A bar said to have
     arrived early by at most ``clock_tolerance`` is held until its end; earlier than that the run stops
-    (``DataError``). ``ledger``, ``equity`` and ``events`` read the record so far."""
+    (``DataError``). ``ledger``, ``equity`` and ``events`` read the record so far.
+
+    The attributes ``assembler``, ``bar_us``, ``broker``, ``fingerprint``, ``inputs``, ``live``, ``name``,
+    ``now``, ``single``, ``source`` and ``tolerance`` are private."""
 
     def __init__(self, strategy, *, bars, run_dir, broker=None, bar=None, universe=None, deadline=None,
                  clock_tolerance=None, engine: str | None = None, instrument: str | None = None,

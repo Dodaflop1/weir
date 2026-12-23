@@ -348,7 +348,7 @@ pip install weir-signals    # then: import weir
 | macOS | arm64 (Apple silicon), x86_64 (Intel) |
 | Windows | x86_64 |
 
-Each wheel works on every Python ≥ 3.11. On any other platform pip falls back to the source distribution and compiles the engine, which needs a Rust toolchain ([rustup.rs](https://rustup.rs)). To install without Rust, set `WEIR_BUILD_ENGINE=0`: Weir then uses the pure-Python reference engine, which is correct but slow.
+Each wheel works on every Python ≥ 3.11. On any other platform pip falls back to the source distribution and compiles the engine, which needs a Rust toolchain with Cargo 1.78 or newer ([rustup.rs](https://rustup.rs) installs the newest; `cargo --version` shows yours). The same goes for installing from GitHub or from a checkout. To install without Rust, set `WEIR_BUILD_ENGINE=0`: Weir then uses the pure-Python reference engine, which is correct but slow.
 
 Check which engine you got:
 
@@ -357,6 +357,8 @@ python -c "import weir; print(weir.engine())"   # "rust", or "python" for the re
 ```
 
 Set `WEIR_ENGINE=python` to force the reference engine. If the Rust engine is missing or fails to load, Weir warns once (a `weir.EngineWarning` saying why) and runs on the reference engine; `WEIR_ENGINE=python` chooses it without the warning.
+
+Before you upgrade, see [what an upgrade may change](docs/explanation/compatibility.md).
 
 ### From a checkout
 
@@ -904,6 +906,8 @@ res.evaluation.days             # one row per trading day
 
 ### Futures: rolling a position
 
+**Futures are provisional.** `weir.futures`, `futures=` and what needs it (`roll_costs=`, `roll_fill=`, `contracts=`, `with_futures()`, `Margin.per_contract()`) may still change in a 1.x feature release, with a changelog entry. Saved futures strategies and their snapshots keep working, with the same results.
+
 A strategy declared with `futures=weir.futures.Futures(weir.futures.NQ, bar="1h")` runs on a chain of contracts (`backtest(weir.futures.Chain(bars, weir.futures.NQ.listing(start, end)))`, [design 0038](docs/design/0038-futures-rolls.md)). When the roll rule switches contracts, the broker rolls the position at the next open: it sells the old contract at its open and buys the same number of the next one at its open (or the reverse for a short). Each leg pays the strategy's `costs`, or `roll_costs=Costs(...)` if given; `roll_fill="spread"` charges one `roll_costs` for the pair, as a calendar-spread order. The stop, the target and resting orders move with the position, multiplied by the roll's factor and put back on the tick grid, and the average price is carried the same way, so `from_entry` levels stay the same trade's. A trade spans its rolls: `res.trades` gains `rolls`, `roll_costs`, `entry_contract` and `exit_contract`, and `res.futures.fills` lists every leg. Sizes are whole contracts, rounded down, and `weir.futures.Margin.per_contract(initial=..., maintenance=...)` gives margin in dollars per contract. A position that can't be rolled before its contract stops trading is closed at expiry (W0967). Live, `live.update(t, bars={"NQZ26": {...}, "NQH27": {...}})` takes each contract's bar; `step.roll` and the intents name the two legs and their contracts, and `backtest(live.log)` reproduces the live run. With account rules, a roll counts as one event: its costs count toward the loss limits, and a contract limit never cuts it. Futures programs save (IR 26, with their contract table) and run on the Rust engine, live and in snapshots, with the same results as the Python engine; `weir.sweep` takes a chain.
 
 ### Against a benchmark
@@ -1056,6 +1060,8 @@ Tests save random programs and strategies, run them through `weir-run` and requi
 | ATR Trend strategy (the broker) | 6 | 70 | 213 ns | 460 ns | 1.5 µs |
 
 ## Limitations and roadmap
+
+**Upgrading:** before 1.0, a new release may change how things are written or what a strategy computes. [Upgrading Weir](docs/explanation/compatibility.md) says what holds today and what is promised from 1.0.
 
 Weir 0.8 is a working core, not a finished product. The priorities below come from porting real strategies (the [TradingView case study](case-studies/tradingview-strategies/) and an audit of a forex bot). Weir's guarantees held every time, but the same missing pieces blocked strategy after strategy. Speed never did.
 

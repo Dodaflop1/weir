@@ -9,6 +9,8 @@ engines read:
 * anything else is converted, with nulls becoming NaN;
 * a timestamp column (any unit, any time zone) becomes ``datetime64`` in UTC,
   with nulls as NaT, and then goes through the same validation as pandas.
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release. Use ``from weir import ...``.
 """
 
 from __future__ import annotations

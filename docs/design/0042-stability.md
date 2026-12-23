@@ -1,6 +1,6 @@
 # Design: the path to 1.0 — a frozen API and a compatibility promise (LUC-99)
 
-Status: **Approved** (22 December 2026): the owner accepted all six recommended answers (D5, D9, D10, D11, D15, D16), and with them the technical choices, D1–D16. Proposed in LUC-99 the same day, from `main` at `dee3b98`. Docs only: nothing is built yet. It takes up the three "decide before 1.0" items of the [0.8.0 audit](../audit-0.8.md) and extends the version policy of [0006](0006-rust-api.md) §5.2. New codes, IR versions and method names here are placeholders until they are built.
+Status: **Approved** (22 December 2026): the owner accepted all six recommended answers (D5, D9, D10, D11, D15, D16), and with them the technical choices, D1–D16. Proposed in LUC-99 the same day, from `main` at `dee3b98`. **Built since, from the list in §5:** items 1 (one duration parser), 2 and 3 (the Rust and C clean-up), 7 (tests on the oldest supported versions), 8 (the promise as a docs page, [Upgrading Weir](../explanation/compatibility.md)) and 9 (paper trading, phase 1). They are to ship with 0.9.0. The rest of this document describes 22 December 2026, before they were built. It takes up the three "decide before 1.0" items of the [0.8.0 audit](../audit-0.8.md) and extends the version policy of [0006](0006-rust-api.md) §5.2. New codes, IR versions and method names here are placeholders until they are built.
 
 ## Plain-language summary
 
@@ -56,6 +56,8 @@ This is the text to publish as a docs page (§5, item 8).
 > 4. **Versions.** 1.x.y fixes bugs. 1.x adds features. Only 2.0 may remove anything from the public API.
 >
 > **Limits.** "Bit for bit" means the same inputs on the same machine. It also holds between machines, except for programs that use `log`, `exp` or a power: those call the operating system's maths library, which may differ in the last digit. The promise runs forward only: an older Weir refuses a newer file and says to upgrade. A feature release may refuse source that sees the future (D11), and may stop supporting an old Python or Rust (D12, D13). The exceptions for bugs are in D9.
+
+**One more limit, accepted by the owner on 22 December 2026.** Live state restored on the same Python source is refused if `exchange_calendars` was upgraded and the exchange's calendar changed: the calendar is part of the program. A saved program carries its calendar, so it isn't affected.
 
 The maths-library limit is a fact of the code: the Linux library imports `exp`, `log` and `pow` from the system (`engine/src/kernels.rs:177`, `:180`, `:196`), and the README already makes the same exception between the two engines.
 
@@ -170,6 +172,13 @@ Sizes: **S** is one small PR, **M** one full PR, **L** several PRs.
 **Attributes.** The attributes without a leading underscore of the classes above, and of the objects they return: live signals, strategies, panels, portfolios and chains; steps, intents, fills and late ticks; the assembler; and reports. The class names and locations of returned objects that aren't exported (`weir.live.LivePanel`, for one) are private. **Except these, which are private:** everything on `IR` but `to_text()`; the node fields of `Expr` (`op`, `args`, `params`, `ty`, `coef`, `level`, `dev`, `gate`, `in_step`, `clocks`, `loc`, `out_types`, `restated`); the upper-case constants of `Strategy` and `Portfolio`; and everything on `Calendar` and `TimeTable` but their constructors.
 
 **The command line:** `weir explain CODE` and `weir check FILE...`, with their exit codes.
+
+**Decided by the owner on 22 December 2026, after this list was approved:**
+
+- **Paper trading is public but provisional, like futures:** the names in `weir.run.__all__`, and the commands `weir run` and `weir replay`.
+- **Also public:** `weir.actions.split_column` and `weir.__version__`.
+- **Also private:** `Expr.scan`, and the other attributes that the reference's Submodules page lists as private.
+- **Also provisional, with futures (D5):** `roll_costs=`, `roll_fill=`, `contracts=` (a futures contract table), `with_futures()` and `Margin.per_contract()`.
 
 ## Appendix B: the public Rust API
 

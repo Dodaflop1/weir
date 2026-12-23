@@ -23,6 +23,9 @@ a time, each reason that can share an anchor with another is a different word (a
 ``account_level``, its flatten ``account``), and an entry's anchor is never used twice, because the broker's
 attempt to fill an entry ends it.
 The hash can still collide, with a chance of about n^2 / 2^65 for n orders.
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release.
+Use ``from weir.run import ...``.
 """
 
 from __future__ import annotations
