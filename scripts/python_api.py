@@ -1,8 +1,8 @@
 """The listing of Weir's public Python API, ``tests/api/python.txt`` (design 0042, §4).
 
 One line per fact, ``name: what it is``: every public name, each argument of its signature with its default, every
-public attribute, every column of a result table, every key of a result's dict, and every option of the ``weir``
-command. The ``api`` workflow (.github/workflows/api.yml) compares the file with the code. Something new must be added to
+public attribute, every column of a result table, every key of a result's dict, what kind of object each function
+gives back, and every option of the ``weir`` command. The ``api`` workflow (.github/workflows/api.yml) compares the file with the code. Something new must be added to
 it; something removed or changed fails.
 
     python scripts/python_api.py              # compare: what is new, removed or changed
@@ -13,7 +13,10 @@ it; something removed or changed fails.
 and ``PRIVATE_ATTRIBUTES``), never here. Names and signatures are read from the code. Attributes, columns and keys are
 read from real objects: ``Specimens`` runs a small backtest, a live run or a report for each feature, because some
 attributes are set from outside their class (``res.futures``) and some columns exist only with an option. An
-attribute that a class sets on ``self`` is listed too, even if no specimen has it.
+attribute that a class sets on ``self`` is listed too, even if no specimen has it. What a function gives back
+(``weir.Result.stats(): gives a dict``) and the kind of a result's attribute are what the specimens saw, so a function that
+no specimen calls has no such line. **Not checked:** the types of arguments, a column's dtype, the values, and which
+strings an argument accepts.
 
 **A class that ``weir`` doesn't export** (what ``strategy.live()`` returns, say) is listed by how one gets it
 (``RETURNED``), since its own name is private.
@@ -88,9 +91,13 @@ RETURNED = {
     "diagnostics.Diagnostic": "weir.WeirError.diagnostics[]",
     "diagnostics.Loc": "weir.WeirError.diagnostics[].loc",
     "expr.Rolling": "weir.Expr.rolling()",
+    "expr._Ewm": "weir.Expr.ewm()",
     "timeframes.SoFar": "weir.Timeframe.so_far",
     "events.EventInput": "weir.Events(...) in a program",
 }
+
+# Among RETURNED, what holds the values the user gave: of any kind.
+SETTINGS = {"units()", "from_entry()", "limit()", "stop()", "stop_limit()", "trail()", "Margin.per_contract()"}
 
 # The class of Price, Volume and the other units: listed as names, not as objects with attributes.
 UNIT = "units.Type"
@@ -194,9 +201,14 @@ class Listing:
         self.first: dict = {}    # a table's name -> its columns in the first specimen that had one
         self.of_class = {}       # class -> its name in the listing
         self.seen: dict = {}     # class -> the attributes its specimens have
+        self.kinds: dict = {}    # (class, attribute) -> the kinds of object its specimens hold there
+        self.unnamed: set = set()   # classes a public function gives back that RETURNED doesn't name
+        self.met: dict = {}      # a list of dicts, and their kind -> (option, keys) of each one seen
+        self.given: dict = {}    # a public function's code -> the kinds of object it gave back
         self.held: dict = {}     # (name, attribute) -> whether a table or dict found there has been listed
         for path, name in RETURNED.items():
             self.of_class[wr.class_of(self.weir, path)] = name
+        self.returned = set(self.of_class)
         self.unit = wr.class_of(self.weir, UNIT)
 
     # --- names and signatures ---------------------------------------------------------
@@ -259,6 +271,77 @@ class Listing:
             for place, field in enumerate(getattr(cls, "_fields", ()), 1):   # `slope, intercept, ... = reg`
                 self.facts[f"{name}.{field}"] = f"attribute, item {place}"
 
+    # --- what functions give back -----------------------------------------------------
+    def functions(self) -> dict:
+        """code object -> the listing's names of the public functions and methods that run it."""
+        found: dict = {}
+        def add(name, fn):
+            fn = inspect.unwrap(fn)
+            code = getattr(getattr(fn, "__func__", fn), "__code__", None)
+            if code is not None and name in self.facts:
+                found.setdefault(code, []).append((name, None))
+        for name in [n for n, what in self.facts.items() if what.startswith("function")]:
+            obj = self.weir
+            for part in name.split(".")[1:]:
+                obj = getattr(obj, part)
+            add(name, obj)
+        for cls, name in self.of_class.items():
+            for attr in {n for c in ours(cls) for n in vars(c)}:
+                raw = inspect.getattr_static(cls, attr)
+                if isinstance(raw, (staticmethod, classmethod)) or inspect.isfunction(raw):
+                    if not is_private(self.weir, self.wr, cls, attr):
+                        fn = inspect.unwrap(getattr(cls, attr))
+                        found.setdefault(getattr(fn, "__func__", fn).__code__, []).append((f"{name}.{attr}", cls))
+        return found
+
+    @contextlib.contextmanager
+    def watched(self):
+        """While the specimens run, note what every public function returns (an exception's None included, so None is
+        only believed when nothing else was seen)."""
+        functions = self.functions()
+
+        def look(frame, event, value):
+            if event == "return" and frame.f_code in functions:
+                mine = frame.f_locals.get("self", frame.f_locals.get("cls"))
+                kind = self.kind(value)
+                for name, cls in functions[frame.f_code]:
+                    # an inherited method belongs to the class it was called on
+                    if cls is None or mine is None or type(mine) is cls or mine is cls:
+                        self.given.setdefault(name, set()).add(kind)
+        before = sys.getprofile()
+        sys.setprofile(look)
+        try:
+            yield
+        finally:
+            sys.setprofile(before)
+
+    def kind(self, value) -> str:
+        """What sort of object: the same word whatever numpy or pandas calls it."""
+        cls = type(value)
+        if value is None:
+            return "None"
+        if cls in self.of_class:
+            return self.of_class[cls]
+        if cls is self.unit:
+            return "a unit"
+        if cls.__module__.split(".")[0] == "weir":
+            self.unnamed.add(f"{cls.__module__}.{cls.__name__}")
+            return "an object"
+        for word, kinds in (("bool", (bool, "bool", "bool_")), ("number", (int, float, "number", "Number"))):
+            if any(c in kinds or c.__name__ in kinds for c in cls.__mro__):
+                return word
+        for word in ("DataFrame", "Series", "DatetimeIndex", "Index", "Timestamp", "ndarray", "dict", "list", "tuple", "str",
+                     "bytes"):
+            if any(c.__name__ == word for c in cls.__mro__):
+                return word
+        return "function" if callable(value) else cls.__name__
+
+    def gives(self) -> None:
+        for name, kinds in self.given.items():
+            kinds = sorted(kinds - {"None"}) or ["nothing"]
+            if name in self.facts:   # not a private class's method
+                self.facts.put(f"{name}()", f"gives {' or '.join(kinds)}")
+
     def operator(self, cls, name: str, attr: str) -> None:
         fn = getattr(cls, attr)
         # not a dataclass's generated `==`
@@ -272,8 +355,10 @@ class Listing:
             self.facts.put(full, "method")
             add_arguments(self.facts, full, inspect.signature(getattr(cls, attr)), skip=int(inspect.isfunction(raw)))
         else:
+            kinds = self.kinds.get((cls, attr), set()) - {"None"}
             fixed = issubclass(cls, BaseException) and isinstance(raw, int)   # an error's exit code
-            self.facts.put(full, f"attribute = {raw}" if fixed else "attribute")
+            self.facts.put(full, f"attribute = {raw}" if fixed else "attribute" + (f", {' or '.join(sorted(kinds))}" if kinds
+                                                                                     else ""))
 
     # --- the command line -------------------------------------------------------------
     def command(self) -> None:
@@ -314,6 +399,8 @@ class Listing:
             except (TypeError, ValueError, AttributeError):   # `live.event_log` without an event input
                 continue
             full = f"{name}.{attr}"
+            if self.made_by_weir(cls):   # else it holds what the user gave, of any kind
+                self.kinds.setdefault((cls, attr), set()).add(self.kind(value))
             if hasattr(value, "columns") or isinstance(value, dict) and value:
                 self.held.setdefault(full, attr in listed)
                 self.held[full] |= attr in listed
@@ -323,6 +410,10 @@ class Listing:
                         and not callable(v):
                     self.object(v)
         return name
+
+    def made_by_weir(self, cls) -> bool:
+        name = self.of_class[cls].removeprefix("weir.")
+        return name in MADE_BY_WEIR or cls in self.returned and name not in SETTINGS
 
     def columns(self, name: str, table, note: str = "", index: bool = False) -> None:
         """A result table's columns. ``note`` is the option that gives the ones the first table didn't have."""
@@ -334,11 +425,20 @@ class Listing:
     def keys(self, name: str, d, note: str = "") -> None:
         self._entries(name, [str(k) for k in (d.index if hasattr(d, "iloc") else d)], "key", note)
 
-    def rows(self, name: str, dicts) -> None:
-        """A list of dicts whose keys vary with what each one is: the keys of all of them."""
+    def rows(self, name: str, dicts, note: str = "", by=("kind", "type", "reason")) -> None:
+        """A list of dicts whose keys depend on what each one is: the keys of each kind, by its own word for it."""
         for d in dicts:
-            for k in d:
-                self.facts.put(f"{name}[{k}]", "key")
+            kind = " ".join(str(d[k]) for k in by if k in d)
+            self.met.setdefault(f"{name[:-2]}[{kind}]", []).append((note, tuple(d)))
+
+    def rows_met(self) -> None:
+        """What ``rows`` saw: a key every dict of the kind has, or the option that first gave it."""
+        for name, dicts in self.met.items():
+            for k in dict.fromkeys(k for _, d in dicts for k in d):
+                notes = [note for note, d in dicts if k in d]
+                always = len(notes) == len(dicts)
+                self.facts.put(f"{name}[{k}]", "key" if always else f"key, {notes[0] or 'sometimes'}",
+                               all(note == "with futures=" for note, _ in dicts))
 
     def _entries(self, name, entries, what, note) -> None:
         self.held[name] = True
@@ -363,12 +463,18 @@ def build() -> dict:
     listing.command()
     with warnings.catch_warnings(), tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
         warnings.simplefilter("ignore")
-        Specimens(listing).run()
+        specimens = Specimens(listing)
+        with listing.watched():
+            specimens.run()
+    listing.rows_met()
     listing.classes()
+    listing.gives()
     unseen = sorted(n for c, n in listing.of_class.items() if c not in listing.seen and ours(c)
                     and not issubclass(c, BaseException))
     problems = [f"no specimen of {n}: make one in tests/api_specimens.py" for n in unseen]
     problems += [f"nothing lists the columns or keys of {n}: do it in tests/api_specimens.py" for n in listing.missed()]
+    problems += [f"a public function gives back a {c}, which isn't exported: name it in RETURNED" for c in
+                 sorted(listing.unnamed)]
     if problems:
         raise LookupError("; ".join(problems))
     return dict(listing.facts)
@@ -381,9 +487,9 @@ def order(name: str) -> str:
     return name.translate(str.maketrans("([.", "\x01\x02\x03"))
 
 
-def write(facts: dict, path: str = FILE) -> None:
+def write(facts: dict, path: str = FILE, header: str = HEADER) -> None:
     with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write(HEADER + "".join(f"{name}: {facts[name]}\n" for name in sorted(facts, key=order)))
+        f.write(header + "".join(f"{name}: {facts[name]}\n" for name in sorted(facts, key=order)))
 
 
 def read(path: str = FILE) -> dict:

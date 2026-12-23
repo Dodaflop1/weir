@@ -395,7 +395,9 @@ class _Ewm:
     computes compiles to the same program; the other is refused.
 
     **A positional argument is refused** (LUC-127): ``x.ewm(10)`` is ``com=10``
-    in pandas, but Weir read it as ``span=10``, so ``span=`` must be written."""
+    in pandas, but Weir read it as ``span=10``, so ``span=`` must be written.
+
+    Its attributes are private; ``mean()`` is public."""
 
     def __init__(self, x, span, halflife, times, loc, adjust=None, kw=None, args=()):
         self.x, self.span, self.halflife, self.times, self.loc = x, span, halflife, times, loc

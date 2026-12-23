@@ -15,7 +15,7 @@ import pandas as pd
 
 import weir
 import weir.futures as wf
-from weir import (Calendar, Events, Orders, Price, Ratio, Time, Weights, actions, from_entry, lag, limit,
+from weir import (Bool, Calendar, Events, Orders, Price, Ratio, Time, Volume, Weights, actions, from_entry, lag, limit,
                   portfolio, research, signal, stop, stop_limit, strategy, timeframe, trail, units)
 
 # option -> the golden program that uses it (tests/*_golden_program.py)
@@ -112,7 +112,7 @@ class Specimens:
         name = ls.object(step)
         ls.keys(f"{name}.values", step.values, note)
         for part in ("intents", "expected_fills", "on_close", "unfilled"):
-            ls.rows(f"{name}.{part}[]", getattr(step, part))
+            ls.rows(f"{name}.{part}[]", getattr(step, part), note)
         for part in ("margin", "evaluation"):
             if getattr(step, part):
                 ls.keys(f"{name}.{part}", getattr(step, part))
@@ -127,18 +127,67 @@ class Specimens:
                   eps: Events(actual=Ratio, bar="1D", period=True, vintage="pit")) -> Ratio:
             day = timeframe("1W", bar="1D")
             fit = weir.rolling_regression(close, 5)
-            found.update(expr=close, rolling=close.rolling(5), day=day, so_far=day.so_far, fit=fit, eps=eps,
+            found.update(expr=close, rolling=close.rolling(5), ewm=close.ewm(span=5, adjust=False),
+                         day=day, so_far=day.so_far, fit=fit, eps=eps,
                          bands=weir.ta.bb(close, 5), macd=weir.ta.macd(close), kd=weir.ta.stoch_kd(high, low, close),
                          dmi=weir.ta.dmi(high, low, close), ohlc=day.ohlc(open, high, low, close),
                          sizes=[limit(close), stop(close), stop_limit(close, close), trail(close)])
             return close / day.last(close) + eps.latest(eps.actual)
-        for key in ("expr", "rolling", "day", "so_far", "fit", "eps", "bands", "macd", "kd", "dmi"):
+        for key in ("expr", "rolling", "ewm", "day", "so_far", "fit", "eps", "bands", "macd", "kd", "dmi"):
             ls.object(found[key])
         for order_type in found["sizes"]:
             ls.object(order_type)
         for name in ("weir.Timeframe", "weir.Timeframe.so_far"):
             ls.keys(f"{name}.ohlc()", found["ohlc"])
         ls.object(reads.ir)
+        reads.ir.to_text()
+        self.operators()
+        importlib.import_module("ta_golden_programs")._programs()   # one program per function of `weir.ta`
+
+    def operators(self):
+        """Every operator, and every method of a series, a rolling window, a timeframe and an event input: called once,
+        for what it gives back. An operator of your own is one more call here. (A series' pandas-like methods that are
+        always refused, such as ``close.mean()``, give nothing back.)"""
+        w = weir
+
+        try:
+            @signal
+            def calls(t: Time, high: Price, low: Price, close: Price(tick=0.25), volume: Volume, _delist: Bool,
+                      eps: Events(actual=Ratio, bar="1D", period=True, vintage="pit")):
+                raw = w.as_float(close)
+                x, up = raw / lag(raw, 1), raw > lag(raw, 1)
+                day, five = timeframe("1W", bar="1D"), raw.rolling(5)
+                both = day, day.so_far
+                series = [
+                    w.lag(x), w.diff(x), w.pct_change(raw), w.log_return(raw), w.rolling_sum(x, 5), w.rolling_mean(x, 5),
+                    w.rolling_var(x, 5), w.rolling_std(x, 5), w.rolling_min(x, 5), w.rolling_max(x, 5), w.zscore(x, 5),
+                    w.rolling_count(up, 5), w.highest(x, 5), w.lowest(x, 5), w.bars_since_highest(x, 5),
+                    w.bars_since_lowest(x, 5), w.rolling_skew(x, 5), w.rolling_kurt(x, 5), w.rolling_median(x, 5),
+                    w.rolling_quantile(x, 5, 0.5), w.rolling_rank(x, 5), w.rolling_cov(x, raw, 5), w.rolling_corr(x, raw, 5),
+                    w.rolling_regression(x, 5).slope, w.rolling_meandev(x, 5), w.rolling_weighted(x, [1.0, 2.0]),
+                    w.rolling_vwap(raw, volume, 5), w.ema(x, 5), w.cumsum(x), w.cumprod(x), w.cummax(x), w.cummin(x),
+                    w.expanding_mean(x), w.expanding_std(x), w.vwap(raw, volume), w.bars_since(up), w.crossover(x, 1.0),
+                    w.crossunder(x, 1.0), w.either(up, x > 1.0), w.both(up, x > 1.0), w.valuewhen(up, x), w.where(up, x, 0.0),
+                    w.ffill(x), w.fillna(x, 0.0), w.isnan(x), w.minimum(x, 1.0), w.maximum(x, 1.0), w.clip(x, 0.0, 2.0),
+                    w.log(x), w.exp(x), w.sqrt(x), w.sign(x), w.floor(x), w.ceil(x), w.retick(raw, 0.5, "up"), w.year(t),
+                    w.month(t), w.day_of_month(t), w.weekday(t), w.hour(t), w.minute(t), w.minute_of_day(t), w.local_date(t),
+                    w.session_open(t, "09:30"), w.session_close(t, "16:00", bar="1h"),
+                    w.cs_rank(x), w.cs_mean(x), w.cs_demean(x), w.cs_zscore(x), w.cs_count(up), w.cs_sum(x), w.cs_top(x, 1),
+                    w.cs_bottom(x, 1), w.has_next(), w.is_last_bar(), w.will_delist(1),
+                    x.diff(), raw.pct_change(), x.ewm(span=5, adjust=False).mean(), x.ffill(), x.fillna(0.0), x.isna(),
+                    x.notna(), x.lag(), x.shift(1), x.round(), x.where(up),
+                    five.corr(x), five.cov(x), five.kurt(), five.max(), five.mean(), five.median(), five.min(),
+                    five.quantile(0.5), five.rank(), five.skew(), five.std(), five.sum(), five.var(),
+                    *(f(raw) for clock in both for f in (clock.first, clock.last, clock.max, clock.min, clock.sum)),
+                    *(clock.count(up) for clock in both), *day.so_far.ohlc(raw, high, low, raw).values(),
+                    eps.count(), eps.first(eps.actual), eps.latest(eps.actual), eps.new_sum(eps.actual),
+                    eps.period_ago(eps.actual, 1), w.scan(0.0, lambda last: last + x),
+                    w.as_traded(w.adjusted(raw) / w.adjusted(raw) * raw)]
+                for unit in (w.days, w.hours, w.minutes, w.seconds, w.milliseconds, w.microseconds):
+                    unit(1)
+                return {f"y{i}": v for i, v in enumerate(series)}
+        except weir.WeirError:   # `has_next` and others are always an error, reported when the program ends
+            pass
 
     def values(self):
         """What is given to a program: the attributes are the settings as they were written."""
@@ -162,9 +211,12 @@ class Specimens:
         s = momentum()
         df = panel(30)[["close"]]
         ls.object(s)
+        s.backtest(bars(20)[["close"]]), s.explain(), s.event_rows(bars(20)[["close"]]), s.save("momentum.weir-ir")
         live = s.live()
         live.warmup(bars(20)[["close"]])
         live.update(close=100.0)
+        self.saved(live)
+        weir.load_state(s, live.state_bytes())
         ls.object(live, log=True)   # the signal's own inputs
         many = s.live(universe=["A", "B", "C"])
         gate = many.assembler(deadline="1s", clock=lambda: 0.0)
@@ -174,10 +226,18 @@ class Specimens:
             for name in ("A", "B", "C"):
                 closed += gate.push(name, t, rows[name])
         gate.push("A", steps[0][0], steps[0][1]["A"])   # late
+        gate.poll(), gate.flush()
+        again = s.live(universe=["A"])
+        again.warmup(df), again.remove("C"), again.add("D")
+        self.saved(again)
         ls.object(many, log=True)
         ls.object(gate)
         ls.object(closed[0], values=True)
         ls.object(gate.late[0], row=True)
+
+    def saved(self, live):
+        """What every live object gives for a restart."""
+        live.state_bytes(), live.save_state("state")
 
     def events(self):
         ls = self.list
@@ -198,6 +258,16 @@ class Specimens:
         fields = {"actual", "estimate"}
         ls.keys("weir.LiveSignal.event_log[]", [c for c in live.event_log[names[0]].columns if c not in fields])
         ls.object(live.late_events[0])
+        df, eps, cpi = g.panel()
+        s = g.v17_events_panel
+        names = [n for n, _ in s.event_inputs]
+        many = s.live(universe=["L0", "L1", "L2", "L3"], clock=lambda: 4e9)
+        many.warmup(df, **dict(zip(names, (eps, cpi))))
+        for name, log in many.event_log.items():   # one is per instrument, one for all
+            for cls in ("Signal", "Strategy", "Portfolio"):
+                if "instrument" in log.columns:
+                    ls.keys(f"weir.{cls}.live(universe=...).event_log[]", [c for c in log.columns if c not in fields])
+        many.event(names[1], known_at=float(4e15), v=1.0)
 
         for sleeves, data, name in ((None, bars(40), "Result"), (3, panel(40), "PanelResult")):
             @strategy(name="reads_events", sleeves=sleeves, restated="allow")
@@ -213,6 +283,15 @@ class Specimens:
             ls.object(res, events=True)   # by event input
             ls.columns(f"weir.{name}.events[]", res.events["eps"])
             ls.keys(f"weir.{name}.stats()", res.stats(), "with restated events")
+
+        @portfolio(name="weights_from_events", restated="allow")
+        def pf(t: Time, open: Price, close: Price,
+               eps: Events(actual=Ratio, bar="1D", period=True, vintage="restated")) -> Weights:
+            return Weights(weir.where(eps.actual > 0.5, 0.3, 0.0))
+        res = pf.backtest(data[["t", "open", "close"]], eps=table)
+        ls.object(res, events=True)
+        ls.columns("weir.PortfolioResult.events[]", res.events["eps"])
+        ls.keys("weir.PortfolioResult.stats()", res.stats(), "with restated events")
 
     # --- strategies --------------------------------------------------------------------------
     def strategies(self):
@@ -233,6 +312,9 @@ class Specimens:
         ls.object(live, log=True)
         for row in df.iloc[:60].to_dict("records"):
             self.step(live.update(**{k: row[k] for k in ("open", "high", "low", "close")}))
+        s.live().warmup(df), self.saved(live), s.explain(), s.save("simple.weir-ir"), s.event_rows(df)
+        again = strategy(crossing, sleeves=4).live(universe=["A", "B", "C"])
+        again.warmup(long), self.saved(again), again.remove("C"), again.add("D"), again.assembler()
         everyone = many.live(universe=["A", "B", "C"])
         for t, rows in cross_sections(long.drop(columns="volume"))[:3]:
             step = everyone.update(t, rows)
@@ -294,6 +376,9 @@ class Specimens:
             ls.keys(f"{name}.values[]", step.values["A"])
             ls.keys(f"{name}.account", step.account)
         ls.object(live, log=True)
+        again = pf.live(universe=["A", "B", "C"])
+        again.warmup(long), self.saved(again), again.remove("C"), again.add("D"), again.assembler()
+        pf.explain(), pf.save("equal.weir-ir"), pf.event_rows(long)
         g = importlib.import_module("splits_golden_program")
         self.result(g.pf.backtest(g.portfolio_frame()), "weir.PortfolioResult", "with splits=True")
 
@@ -318,6 +403,11 @@ class Specimens:
         data = wf.Chain(pd.concat(frames, ignore_index=True), table)
         ls.object(chain)
         ls.object(data)
+        by_contract = {f["contract"].iloc[0]: f.drop(columns="contract") for f in frames}
+        for k, f in by_contract.items():
+            f.to_csv(f"{k}.csv", index=False)
+        wf.Chain.from_frames(by_contract, table), wf.Chain.from_csv([f"{k}.csv" for k in by_contract], table)
+        wf.Roll.volume(), wf.Roll.open_interest()
 
         tick = Price(tick=0.25)
         for roll_fill in ("legs", "spread"):
@@ -348,10 +438,11 @@ class Specimens:
                 self.step(step, "with futures=")
                 if step.roll:
                     ls.keys(f"{name}.update().roll", step.roll)
-                    ls.rows(f"{name}.update().roll[legs][]", step.roll["legs"])
+                    ls.rows(f"{name}.update().roll[legs][]", step.roll["legs"], "with futures=")
                     ls.object(live)
                     ls.keys(f"{name}.roll", live.roll)
         ls.object(live)
+        self.saved(live), hold.live(contracts=table).warmup(data), hold.with_futures(hold.futures)
         ls.columns(f"{name}.log", public_columns(live.log))
 
     # --- research --------------------------------------------------------------------------------
@@ -362,6 +453,10 @@ class Specimens:
         ls.keys("weir.research.stats()", research.stats(res.equity, res.trades["pnl"], res.capital))
         ls.keys("weir.research.random_entry_control()", research.random_entry_control(simple(), df, runs=3))
         rng = np.random.default_rng(0)
+        prices = df["close"].to_numpy()
+        research.information_coefficient(prices, research.forward_returns(prices, 5))
+        research.random_settings({"a": research.choice([1, 2]), "b": research.integers(1, 5),
+                                  "c": research.uniform(0.0, 1.0), "d": research.loguniform(0.1, 1.0)}, 3)
         returns = pd.DataFrame(rng.normal(0.001, 0.01, (240, 4)), index=df.index[:240])
         ls.keys("weir.research.deflated_sharpe()", research.deflated_sharpe(returns, draws=50))
         ls.keys("weir.research.effective_trials()", research.effective_trials(returns, draws=50))
@@ -381,6 +476,7 @@ class Specimens:
         ls.columns(f"{name}.table", frail.table, index=True)
         ls.keys(f"{name}.best_share", frail.best_share)
         ls.keys(f"{name}.worst", frail.worst)
+        frail.program("costs_x2"), frail.result("costs_x2"), frail.curve("costs_x2")
         for part in ("not_run", "control"):   # by the stress's name
             ls.held[f"{name}.{part}"] = True
 
@@ -391,6 +487,7 @@ class Specimens:
         name = ls.object(sw, returns=True, settings=True)
         ls.columns(f"{name}.table", sw.table.drop(columns="n"), index=True)
         ls.keys(f"{name}.best()", sw.best().drop("n"))
+        sw.curve(0), sw.program(0), sw.result(0), sw.trade_counts(), sw.percentile(0)
         ls.keys(f"{name}.deflated_sharpe()", sw.deflated_sharpe(draws=50))
         ls.keys(f"{name}.pbo()", sw.pbo(blocks=4))
         walk = sw.walk_forward(train=100, test=40)
@@ -426,11 +523,20 @@ class Specimens:
         bad = df.assign(high=df["low"] - 1.0)
         report = weir.check_data(bad)
         name = ls.object(report)
+        report.rows(report.codes[0]), weir.explain_error("W0101"), weir.round_to_tick(df, {"close": 0.01})
+        weir.Costs().describe(), weir.Returns(pd.Series([np.nan, 0.01])).values()
         ls.keys(f"{name}.facts", report.facts)
         ls.keys(f"{name}.facts", weir.check_data(panel(30)).facts)
+        gap = df.set_axis(df.index.where(np.arange(len(df)) != 4))
+        ls.keys(f"{name}.facts", weir.check_data(gap).facts, "when a row has no timestamp")
         splits = pd.DataFrame({"effective": [df.index[10]], "kind": ["split"], "value": [2.0]})
         ls.columns("weir.actions.events()", actions.events(splits))
         ls.columns("weir.actions.events()", actions.events(splits.assign(instrument="A")), "with an instrument")
+        actions.unadjust(df, splits, df.index[-1]), actions.split_column(df, splits)
+        funding = pd.DataFrame({"known_at": [df.index[5]], "rate": [0.0001]})
+        weir.margin.funding_per_bar(funding, df, bar="1D")
+        dates = df.set_axis(pd.bdate_range("2023-10-02", periods=len(df)))
+        weir.calendars.restamp_daily(dates, Calendar.session("America/New_York", "09:30", "16:00"))
         factor = pd.Series(np.r_[np.full(10, 0.5), np.ones(20)], index=df.index)
         ls.columns("weir.actions.from_factor()", actions.from_factor(factor))
         ls.columns("weir.actions.from_factor()", actions.from_factor(pd.concat({"A": factor}).swaplevel()),
@@ -448,7 +554,8 @@ class Specimens:
         runner.until_end()
         name = ls.object(runner)
         ls.columns(f"{name}.ledger", runner.ledger)
-        ls.rows(f"{name}.events[]", runner.events)
+        for event in runner.events:
+            ls.keys(f"{name}.events[]", event)
         for obj in (step, source, broker, run.replay("one", simple()), run.compare("one", df),
                     run.Bar("A", 0, {}, 0, 0)):
             ls.object(obj, values=True)

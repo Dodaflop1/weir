@@ -1,0 +1,524 @@
+# The public Rust API of weir-signals, one item per line with its types (design 0042, section 4). The api workflow
+# compares it with the code. Don't edit it by hand:
+#   python scripts/rust_api.py --add      add what is new
+#   python scripts/rust_api.py --accept   accept every change, to this file and to rust_accepted.txt
+weir_signals::ChainBars: struct<'a> [provisional]
+weir_signals::ChainBars.close: &'a [f64] [provisional]
+weir_signals::ChainBars.contract: &'a [usize] [provisional]
+weir_signals::ChainBars.high: &'a [f64] [provisional]
+weir_signals::ChainBars.low: &'a [f64] [provisional]
+weir_signals::ChainBars.open: &'a [f64] [provisional]
+weir_signals::ChainBars.t: &'a [f64] [provisional]
+weir_signals::ChainBars.volume: &'a [f64] [provisional]
+weir_signals::ChainBars as Clone: impl [provisional]
+weir_signals::ChainBars as Copy: impl [provisional]
+weir_signals::ChainBars as Debug: impl [provisional]
+weir_signals::ChainBars {}: every field is public [provisional]
+weir_signals::ChainOpenInterest: struct<'a> [provisional]
+weir_signals::ChainOpenInterest.contract: &'a [usize] [provisional]
+weir_signals::ChainOpenInterest.known_at: &'a [f64] [provisional]
+weir_signals::ChainOpenInterest.value: &'a [f64] [provisional]
+weir_signals::ChainOpenInterest as Clone: impl [provisional]
+weir_signals::ChainOpenInterest as Copy: impl [provisional]
+weir_signals::ChainOpenInterest as Debug: impl [provisional]
+weir_signals::ChainOpenInterest {}: every field is public [provisional]
+weir_signals::ChainRun: struct #[non_exhaustive] [provisional]
+weir_signals::ChainRun.carried: u64 [provisional]
+weir_signals::ChainRun.columns: Vec<f64> [provisional]
+weir_signals::ChainRun.deferred: u64 [provisional]
+weir_signals::ChainRun.first_carried: Option<u64> [provisional]
+weir_signals::ChainRun.first_deferred: Option<u64> [provisional]
+weir_signals::ChainRun.first_forced: Option<u64> [provisional]
+weir_signals::ChainRun.forced: u64 [provisional]
+weir_signals::ChainRun.pending: Option<crate::chain::Roll> [provisional]
+weir_signals::ChainRun.rolls: Vec<crate::chain::Roll> [provisional]
+weir_signals::ChainRun.rows: usize [provisional]
+weir_signals::ChainRun as Clone: impl [provisional]
+weir_signals::ChainRun as Debug: impl [provisional]
+weir_signals::ChainRun as PartialEq: impl [provisional]
+weir_signals::ChainRun {}: every field is public [provisional]
+weir_signals::ContractBar: type = (usize, [f64; 5]) [provisional]
+weir_signals::DEFAULT_CHAIN_BARS: const usize = 4usize [provisional]
+weir_signals::DEFAULT_EVENT_CAPACITY: const usize = 64usize
+weir_signals::DEFAULT_OPEN_INTEREST: const usize = 64usize [provisional]
+weir_signals::EventColumns: struct<'a>
+weir_signals::EventColumns.fields: &'a [&'a [f64]]
+weir_signals::EventColumns.known_at: &'a [f64]
+weir_signals::EventColumns.lane: Option<&'a [usize]>
+weir_signals::EventColumns.period: Option<&'a [f64]>
+weir_signals::EventColumns.revision: Option<&'a [f64]>
+weir_signals::EventColumns as Clone: impl
+weir_signals::EventColumns as Copy: impl
+weir_signals::EventColumns as Debug: impl
+weir_signals::EventColumns {}: every field is public
+weir_signals::EventField: struct
+weir_signals::EventField as Clone: impl
+weir_signals::EventField as Debug: impl
+weir_signals::EventField as Eq: impl
+weir_signals::EventField as PartialEq: impl
+weir_signals::EventField::is_time: fn(&self) -> bool
+weir_signals::EventField::name: fn(&self) -> &str
+weir_signals::EventField::tick: fn(&self) -> Option<(u64, u64)>
+weir_signals::EventField::unit: fn(&self) -> &str
+weir_signals::EventInput: struct
+weir_signals::EventInput as Clone: impl
+weir_signals::EventInput as Debug: impl
+weir_signals::EventInput as PartialEq: impl
+weir_signals::EventInput::bar: fn(&self) -> Option<f64>
+weir_signals::EventInput::delay: fn(&self) -> f64
+weir_signals::EventInput::fields: fn(&self) -> &[EventField]
+weir_signals::EventInput::has_period: fn(&self) -> bool
+weir_signals::EventInput::has_revision: fn(&self) -> bool
+weir_signals::EventInput::is_global: fn(&self) -> bool
+weir_signals::EventInput::name: fn(&self) -> &str
+weir_signals::EventInput::time_input: fn(&self) -> usize
+weir_signals::EventInput::values: fn(&self) -> usize
+weir_signals::EventPush: struct #[non_exhaustive]
+weir_signals::EventPush.late: bool
+weir_signals::EventPush.seq: u64
+weir_signals::EventPush as Clone: impl
+weir_signals::EventPush as Copy: impl
+weir_signals::EventPush as Debug: impl
+weir_signals::EventPush as Eq: impl
+weir_signals::EventPush as PartialEq: impl
+weir_signals::EventPush {}: every field is public
+weir_signals::EventRowReason: enum #[non_exhaustive]
+weir_signals::EventRowReason as Clone: impl
+weir_signals::EventRowReason as Copy: impl
+weir_signals::EventRowReason as Debug: impl
+weir_signals::EventRowReason as PartialEq: impl
+weir_signals::EventRowReason::CalendarRange: variant
+weir_signals::EventRowReason::CalendarRange.hi: f64
+weir_signals::EventRowReason::CalendarRange.lo: f64
+weir_signals::EventRowReason::OutsideSession: variant
+weir_signals::EventRowReason::SameSession: variant
+weir_signals::EventRowReason::TooClose: variant
+weir_signals::EventRowReason::TooClose.bar: f64
+weir_signals::GlobalEventReason: enum #[non_exhaustive]
+weir_signals::GlobalEventReason as Clone: impl
+weir_signals::GlobalEventReason as Copy: impl
+weir_signals::GlobalEventReason as Debug: impl
+weir_signals::GlobalEventReason as Eq: impl
+weir_signals::GlobalEventReason as PartialEq: impl
+weir_signals::GlobalEventReason::EndsDiffer: variant
+weir_signals::GlobalEventReason::NotAfter: variant
+weir_signals::GlobalEventReason::StartsDiffer: variant
+weir_signals::InputSpec: struct
+weir_signals::InputSpec as Clone: impl
+weir_signals::InputSpec as Debug: impl
+weir_signals::InputSpec as Eq: impl
+weir_signals::InputSpec as PartialEq: impl
+weir_signals::InputSpec::is_time: fn(&self) -> bool
+weir_signals::InputSpec::name: fn(&self) -> &str
+weir_signals::InputSpec::tick: fn(&self) -> Option<(u64, u64)>
+weir_signals::InputSpec::unit: fn(&self) -> &str
+weir_signals::LoadError: enum #[non_exhaustive]
+weir_signals::LoadError as Debug: impl
+weir_signals::LoadError as Display: impl
+weir_signals::LoadError as Error: impl
+weir_signals::LoadError::Io: variant
+weir_signals::LoadError::Io.0: std::io::Error
+weir_signals::LoadError::NeedsPython: variant
+weir_signals::LoadError::NeedsPython.feature: String
+weir_signals::LoadError::NeedsPython.line: usize
+weir_signals::LoadError::NoSuchInput: variant
+weir_signals::LoadError::NoSuchInput.index: usize
+weir_signals::LoadError::NoSuchInput.inputs: usize
+weir_signals::LoadError::Parse: variant
+weir_signals::LoadError::Parse.line: usize
+weir_signals::LoadError::Parse.message: String
+weir_signals::LoadError::Unsupported: variant
+weir_signals::LoadError::Unsupported.line: usize
+weir_signals::LoadError::Unsupported.op: String
+weir_signals::LoadError::UnsupportedVersion: variant
+weir_signals::LoadError::UnsupportedVersion.found: u32
+weir_signals::LoadError::UnsupportedVersion.max: u32
+weir_signals::LoadError::UnsupportedVersion.min: u32
+weir_signals::LoadError::UnsupportedVersion.writer: Option<String>
+weir_signals::OutputSpec: struct
+weir_signals::OutputSpec as Clone: impl
+weir_signals::OutputSpec as Debug: impl
+weir_signals::OutputSpec as Eq: impl
+weir_signals::OutputSpec as PartialEq: impl
+weir_signals::OutputSpec::is_time: fn(&self) -> bool
+weir_signals::OutputSpec::name: fn(&self) -> &str
+weir_signals::OutputSpec::unit: fn(&self) -> &str
+weir_signals::Overflows: struct #[non_exhaustive]
+weir_signals::Overflows.count: u64
+weir_signals::Overflows.first_row: Option<usize>
+weir_signals::Overflows as Clone: impl
+weir_signals::Overflows as Copy: impl
+weir_signals::Overflows as Debug: impl
+weir_signals::Overflows as Default: impl
+weir_signals::Overflows as Eq: impl
+weir_signals::Overflows as PartialEq: impl
+weir_signals::Overflows {}: every field is public
+weir_signals::PanelOverflows: struct #[non_exhaustive]
+weir_signals::PanelOverflows.count: u64
+weir_signals::PanelOverflows.first: Option<(usize, usize)>
+weir_signals::PanelOverflows as Clone: impl
+weir_signals::PanelOverflows as Copy: impl
+weir_signals::PanelOverflows as Debug: impl
+weir_signals::PanelOverflows as Default: impl
+weir_signals::PanelOverflows as Eq: impl
+weir_signals::PanelOverflows as PartialEq: impl
+weir_signals::PanelOverflows {}: every field is public
+weir_signals::PanelStream: struct
+weir_signals::PanelStream as Clone: impl
+weir_signals::PanelStream as Debug: impl
+weir_signals::PanelStream::add_lane: fn(&mut self) -> usize
+weir_signals::PanelStream::drop_listing: fn(&mut self, usize) -> Result<(), TickError>
+weir_signals::PanelStream::event_end: fn(&self) -> f64
+weir_signals::PanelStream::lanes: fn(&self) -> usize
+weir_signals::PanelStream::listings: fn(&self) -> usize
+weir_signals::PanelStream::overflowed: fn(&self) -> u64
+weir_signals::PanelStream::portfolio_orders: fn(&self, &mut [f64]) -> Result<bool, TickError>
+weir_signals::PanelStream::program: fn(&self) -> &Program
+weir_signals::PanelStream::push_event: fn(&mut self, usize, Option<usize>, f64, &[f64]) -> Result<EventPush, TickError>
+weir_signals::PanelStream::push_event_at: fn(&mut self, usize, Option<usize>, f64, &[f64], f64) -> Result<EventPush, TickError>
+weir_signals::PanelStream::push_listing: fn(&mut self, usize, usize, f64, &[f64]) -> Result<EventPush, TickError>
+weir_signals::PanelStream::reserve_actions: fn(&mut self, usize) -> Result<(), TickError>
+weir_signals::PanelStream::reserve_events: fn(&mut self, usize, usize) -> Result<(), TickError>
+weir_signals::PanelStream::reserve_lanes: fn(&mut self, usize)
+weir_signals::PanelStream::reserve_time_windows: fn(&mut self, usize)
+weir_signals::PanelStream::restore: fn(&Program, &[u8]) -> Result<PanelStream, SnapshotError>
+weir_signals::PanelStream::snapshot: fn(&self) -> Vec<u8>
+weir_signals::PanelStream::snapshot_into: fn(&self, &mut [u8]) -> Result<usize, SnapshotError>
+weir_signals::PanelStream::snapshot_len: fn(&self) -> usize
+weir_signals::PanelStream::taken_events: fn(&self, usize, Option<usize>) -> impl Iterator<Item = TakenEvent<'_>> + '_
+weir_signals::PanelStream::ticks: fn(&self) -> u64
+weir_signals::PanelStream::update: fn(&mut self, &[f64], &[bool], &mut [f64]) -> Result<(), TickError>
+weir_signals::PanelStream::update_listings: fn(&mut self, &[f64], &[bool], &[(usize, usize)], &mut [f64]) -> Result<(), TickError>
+weir_signals::Program: struct
+weir_signals::Program as Clone: impl
+weir_signals::Program as Debug: impl
+weir_signals::Program::backtest: fn(&self, &[&[f64]], &mut [f64]) -> Result<Overflows, TickError>
+weir_signals::Program::backtest_chain: fn(&self, &ChainBars<'_>, Option<&ChainOpenInterest<'_>>, &mut [f64]) -> Result<(ChainRun, Overflows), TickError> [provisional]
+weir_signals::Program::backtest_events: fn(&self, &[&[f64]], &[EventColumns<'_>], &mut [f64]) -> Result<Overflows, TickError>
+weir_signals::Program::backtest_events_with_actions: fn(&self, &[&[f64]], &[EventColumns<'_>], usize, &mut [f64]) -> Result<Overflows, TickError>
+weir_signals::Program::backtest_panel: fn(&self, &[&[f64]], &[bool], usize, usize, &mut [f64]) -> Result<PanelOverflows, TickError>
+weir_signals::Program::backtest_panel_long: fn(&self, &[&[f64]], &[usize], &[usize], usize, usize, &mut [f64]) -> Result<PanelOverflows, TickError>
+weir_signals::Program::backtest_panel_long_events: fn(&self, &[&[f64]], &[usize], &[usize], usize, usize, &[EventColumns<'_>], &mut [f64]) -> Result<PanelOverflows, TickError>
+weir_signals::Program::backtest_panel_long_events_with_actions: fn(&self, &[&[f64]], &[usize], &[usize], usize, usize, &[EventColumns<'_>], Option<&[usize]>, usize, &mut [f64]) -> Result<PanelOverflows, TickError>
+weir_signals::Program::backtest_panel_long_outputs: fn(&self, &[&[f64]], &[usize], &[usize], usize, usize, &[usize], &mut [f64]) -> Result<PanelOverflows, TickError>
+weir_signals::Program::contract_dates: fn(&self, usize) -> Option<(f64, f64)> [provisional]
+weir_signals::Program::contract_index: fn(&self, &str) -> Option<usize> [provisional]
+weir_signals::Program::contracts: fn(&self) -> Option<&[Box<str>]> [provisional]
+weir_signals::Program::event_input: fn(&self, &str) -> Option<usize>
+weir_signals::Program::event_inputs: fn(&self) -> &[EventInput]
+weir_signals::Program::fingerprint: fn(&self) -> u64
+weir_signals::Program::from_bytes: fn(&[u8]) -> Result<Program, LoadError>
+weir_signals::Program::from_ir: fn(&str) -> Result<Program, LoadError>
+weir_signals::Program::input_index: fn(&self, &str) -> Option<usize>
+weir_signals::Program::inputs: fn(&self) -> &[InputSpec]
+weir_signals::Program::ir_version: fn(&self) -> u32
+weir_signals::Program::is_panel: fn(&self) -> bool
+weir_signals::Program::load: fn(impl AsRef<Path>) -> Result<Program, LoadError>
+weir_signals::Program::name: fn(&self) -> Option<&str>
+weir_signals::Program::output_index: fn(&self, &str) -> Option<usize>
+weir_signals::Program::outputs: fn(&self) -> &[OutputSpec]
+weir_signals::Program::panel_stream: fn(&self) -> PanelStream
+weir_signals::Program::reads_ir_version: fn(u32) -> bool
+weir_signals::Program::run_chain: fn(&self, &ChainBars<'_>, Option<&ChainOpenInterest<'_>>) -> Result<ChainRun, TickError> [provisional]
+weir_signals::Program::stream: fn(&self) -> Stream
+weir_signals::Program::supported_ir_versions: fn() -> (u32, u32)
+weir_signals::Program::with_time_inputs: fn(&self, &[usize]) -> Result<Program, LoadError>
+weir_signals::Program::writer: fn(&self) -> Option<&str>
+weir_signals::Refusal: enum #[non_exhaustive] [provisional]
+weir_signals::Refusal as Clone: impl [provisional]
+weir_signals::Refusal as Copy: impl [provisional]
+weir_signals::Refusal as Debug: impl [provisional]
+weir_signals::Refusal as Display: impl [provisional]
+weir_signals::Refusal as PartialEq: impl [provisional]
+weir_signals::Refusal::AfterLastTrade: variant [provisional]
+weir_signals::Refusal::AfterLastTrade.contract: usize [provisional]
+weir_signals::Refusal::AfterLastTrade.last_trade: f64 [provisional]
+weir_signals::Refusal::BetweenSessions: variant [provisional]
+weir_signals::Refusal::BetweenSessions.open: f64 [provisional]
+weir_signals::Refusal::BetweenSessions.t: f64 [provisional]
+weir_signals::Refusal::Duplicate: variant [provisional]
+weir_signals::Refusal::Duplicate.contract: usize [provisional]
+weir_signals::Refusal::Gap: variant [provisional]
+weir_signals::Refusal::Gap.contract: usize [provisional]
+weir_signals::Refusal::Gap.t: f64 [provisional]
+weir_signals::Refusal::KnownAfterFill: variant [provisional]
+weir_signals::Refusal::KnownAfterFill.decided: f64 [provisional]
+weir_signals::Refusal::KnownAfterFill.known_at: f64 [provisional]
+weir_signals::Refusal::KnownAfterFill.t: f64 [provisional]
+weir_signals::Refusal::NoChain: variant [provisional]
+weir_signals::Refusal::NoCutoff: variant [provisional]
+weir_signals::Refusal::NoCutoff.contract: usize [provisional]
+weir_signals::Refusal::NoInitial: variant [provisional]
+weir_signals::Refusal::NoInitial.t: f64 [provisional]
+weir_signals::Refusal::NoRollDate: variant [provisional]
+weir_signals::Refusal::NoRollDate.contract: usize [provisional]
+weir_signals::Refusal::NoSession: variant [provisional]
+weir_signals::Refusal::NoSession.after: f64 [provisional]
+weir_signals::Refusal::NotAContract: variant [provisional]
+weir_signals::Refusal::NotAContract.contract: usize [provisional]
+weir_signals::Refusal::NotAfterLast: variant [provisional]
+weir_signals::Refusal::NotAfterLast.last: f64 [provisional]
+weir_signals::Refusal::NotAfterLast.t: f64 [provisional]
+weir_signals::Refusal::OffGrid: variant [provisional]
+weir_signals::Refusal::OffGrid.contract: usize [provisional]
+weir_signals::Refusal::OffGrid.field: usize [provisional]
+weir_signals::Refusal::OffGrid.value: f64 [provisional]
+weir_signals::Refusal::OpenInterestFull: variant [provisional]
+weir_signals::Refusal::OpenInterestFull.capacity: usize [provisional]
+weir_signals::Refusal::Retract: variant [provisional]
+weir_signals::Refusal::Retract.pushed: usize [provisional]
+weir_signals::Refusal::SameSession: variant [provisional]
+weir_signals::Refusal::SameSession.prev: f64 [provisional]
+weir_signals::Refusal::SameSession.t: f64 [provisional]
+weir_signals::Refusal::TooClose: variant [provisional]
+weir_signals::Refusal::TooClose.prev: f64 [provisional]
+weir_signals::Refusal::TooClose.t: f64 [provisional]
+weir_signals::Refusal::TooManyBars: variant [provisional]
+weir_signals::Refusal::TooManyBars.max: usize [provisional]
+weir_signals::Roll: struct #[non_exhaustive] [provisional]
+weir_signals::Roll.carried: u64 [provisional]
+weir_signals::Roll.decided: f64 [provisional]
+weir_signals::Roll.decided_row: u64 [provisional]
+weir_signals::Roll.factor: f64 [provisional]
+weir_signals::Roll.filled: f64 [provisional]
+weir_signals::Roll.filled_row: u64 [provisional]
+weir_signals::Roll.forced: bool [provisional]
+weir_signals::Roll.from: usize [provisional]
+weir_signals::Roll.known_at: f64 [provisional]
+weir_signals::Roll.reason: RollReason [provisional]
+weir_signals::Roll.to: usize [provisional]
+weir_signals::Roll as Clone: impl [provisional]
+weir_signals::Roll as Copy: impl [provisional]
+weir_signals::Roll as Debug: impl [provisional]
+weir_signals::Roll as PartialEq: impl [provisional]
+weir_signals::Roll {}: every field is public [provisional]
+weir_signals::RollReason: enum #[non_exhaustive] [provisional]
+weir_signals::RollReason as Clone: impl [provisional]
+weir_signals::RollReason as Copy: impl [provisional]
+weir_signals::RollReason as Debug: impl [provisional]
+weir_signals::RollReason as Eq: impl [provisional]
+weir_signals::RollReason as PartialEq: impl [provisional]
+weir_signals::RollReason::Backstop: variant [provisional]
+weir_signals::RollReason::BackstopNoFactor: variant [provisional]
+weir_signals::RollReason::Rule: variant [provisional]
+weir_signals::STAGE_COLUMNS: const [&str; 13] [provisional]
+weir_signals::SnapshotError: enum #[non_exhaustive]
+weir_signals::SnapshotError as Clone: impl
+weir_signals::SnapshotError as Debug: impl
+weir_signals::SnapshotError as Display: impl
+weir_signals::SnapshotError as Eq: impl
+weir_signals::SnapshotError as Error: impl
+weir_signals::SnapshotError as PartialEq: impl
+weir_signals::SnapshotError::BufferTooSmall: variant
+weir_signals::SnapshotError::BufferTooSmall.got: usize
+weir_signals::SnapshotError::BufferTooSmall.needed: usize
+weir_signals::SnapshotError::Corrupt: variant
+weir_signals::SnapshotError::Corrupt.offset: usize
+weir_signals::SnapshotError::Corrupt.reason: &'static str
+weir_signals::SnapshotError::Truncated: variant
+weir_signals::SnapshotError::Truncated.got: usize
+weir_signals::SnapshotError::Truncated.needed: usize
+weir_signals::SnapshotError::UnsupportedVersion: variant
+weir_signals::SnapshotError::UnsupportedVersion.found: u32
+weir_signals::SnapshotError::UnsupportedVersion.max: u32
+weir_signals::SnapshotError::UnsupportedVersion.min: u32
+weir_signals::SnapshotError::WrongKind: variant
+weir_signals::SnapshotError::WrongKind.panel: bool
+weir_signals::SnapshotError::WrongProgram: variant
+weir_signals::SnapshotError::WrongProgram.expected: u64
+weir_signals::SnapshotError::WrongProgram.found: u64
+weir_signals::Stream: struct
+weir_signals::Stream as Clone: impl
+weir_signals::Stream as Debug: impl
+weir_signals::Stream::chain_counts: fn(&self) -> Option<[u64; 3]> [provisional]
+weir_signals::Stream::chain_live_state: fn(&self) -> Option<[f64; 4]> [provisional]
+weir_signals::Stream::chain_row: fn(&self) -> Option<&[f64; 13]> [provisional]
+weir_signals::Stream::event_end: fn(&self) -> f64
+weir_signals::Stream::held_contract: fn(&self) -> Option<usize> [provisional]
+weir_signals::Stream::last_roll: fn(&self) -> Option<(Roll, bool)> [provisional]
+weir_signals::Stream::open_interest: fn(&mut self, usize, f64, f64) -> Result<(), TickError> [provisional]
+weir_signals::Stream::overflowed: fn(&self) -> u64
+weir_signals::Stream::pending_roll: fn(&self) -> Option<Roll> [provisional]
+weir_signals::Stream::program: fn(&self) -> &Program
+weir_signals::Stream::push_event: fn(&mut self, usize, f64, &[f64]) -> Result<EventPush, TickError>
+weir_signals::Stream::push_event_at: fn(&mut self, usize, f64, &[f64], f64) -> Result<EventPush, TickError>
+weir_signals::Stream::queued_events: fn(&self, usize) -> usize
+weir_signals::Stream::reserve_actions: fn(&mut self, usize) -> Result<(), TickError>
+weir_signals::Stream::reserve_chain: fn(&mut self, usize, usize) -> Result<(), TickError> [provisional]
+weir_signals::Stream::reserve_events: fn(&mut self, usize, usize) -> Result<(), TickError>
+weir_signals::Stream::reserve_time_windows: fn(&mut self, usize)
+weir_signals::Stream::restore: fn(&Program, &[u8]) -> Result<Stream, SnapshotError>
+weir_signals::Stream::retract_open_interest: fn(&mut self, usize) -> Result<(), TickError> [provisional]
+weir_signals::Stream::snapshot: fn(&self) -> Vec<u8>
+weir_signals::Stream::snapshot_into: fn(&self, &mut [u8]) -> Result<usize, SnapshotError>
+weir_signals::Stream::snapshot_len: fn(&self) -> usize
+weir_signals::Stream::taken_events: fn(&self, usize) -> impl Iterator<Item = TakenEvent<'_>> + '_
+weir_signals::Stream::ticks: fn(&self) -> u64
+weir_signals::Stream::update: fn(&mut self, &[f64]) -> Result<f64, TickError>
+weir_signals::Stream::update_chain: fn(&mut self, f64, &[ContractBar], &mut [f64]) -> Result<bool, TickError> [provisional]
+weir_signals::Stream::update_into: fn(&mut self, &[f64], &mut [f64]) -> Result<(), TickError>
+weir_signals::Stream::warmup: fn(&mut self, &[&[f64]]) -> Result<(), TickError>
+weir_signals::Stream::warmup_into: fn(&mut self, &[&[f64]], &mut [f64]) -> Result<(), TickError>
+weir_signals::TakenEvent: struct<'a> #[non_exhaustive]
+weir_signals::TakenEvent.e: f64
+weir_signals::TakenEvent.known_at: f64
+weir_signals::TakenEvent.late_for_open: bool
+weir_signals::TakenEvent.seq: u64
+weir_signals::TakenEvent.values: &'a [f64]
+weir_signals::TakenEvent as Clone: impl
+weir_signals::TakenEvent as Copy: impl
+weir_signals::TakenEvent as Debug: impl
+weir_signals::TakenEvent {}: every field is public
+weir_signals::TickError: enum #[non_exhaustive]
+weir_signals::TickError as Clone: impl
+weir_signals::TickError as Debug: impl
+weir_signals::TickError as Display: impl
+weir_signals::TickError as Error: impl
+weir_signals::TickError as PartialEq: impl
+weir_signals::TickError::ActionCapacity: variant
+weir_signals::TickError::ActionCapacity.capacity: usize
+weir_signals::TickError::ActionValue: variant
+weir_signals::TickError::ActionValue.field: usize
+weir_signals::TickError::ActionValue.input: usize
+weir_signals::TickError::ActionValue.row: Option<usize>
+weir_signals::TickError::ActionValue.value: f64
+weir_signals::TickError::ActionsFull: variant
+weir_signals::TickError::ActionsFull.capacity: usize
+weir_signals::TickError::ActionsFull.event: usize
+weir_signals::TickError::ActionsFull.lane: Option<usize>
+weir_signals::TickError::ActionsFull.row: Option<usize>
+weir_signals::TickError::BadListing: variant
+weir_signals::TickError::BadListing.lane: usize
+weir_signals::TickError::BadListing.listing: usize
+weir_signals::TickError::CalendarRange: variant
+weir_signals::TickError::CalendarRange.got: f64
+weir_signals::TickError::CalendarRange.hi: f64
+weir_signals::TickError::CalendarRange.input: usize
+weir_signals::TickError::CalendarRange.lane: Option<usize>
+weir_signals::TickError::CalendarRange.lo: f64
+weir_signals::TickError::CalendarRange.row: Option<usize>
+weir_signals::TickError::CellOutOfRange: variant
+weir_signals::TickError::CellOutOfRange.cell: usize
+weir_signals::TickError::CellOutOfRange.lane: usize
+weir_signals::TickError::CellOutOfRange.lanes: usize
+weir_signals::TickError::CellOutOfRange.row: usize
+weir_signals::TickError::CellOutOfRange.rows: usize
+weir_signals::TickError::CellsLength: variant
+weir_signals::TickError::CellsLength.expected: usize
+weir_signals::TickError::CellsLength.got: usize
+weir_signals::TickError::CellsOutOfOrder: variant
+weir_signals::TickError::CellsOutOfOrder.cell: usize
+weir_signals::TickError::CellsOutOfOrder.previous: usize
+weir_signals::TickError::CellsOutOfOrder.row: usize
+weir_signals::TickError::Chain: variant
+weir_signals::TickError::Chain.reason: chain::Refusal
+weir_signals::TickError::Chain.row: Option<usize>
+weir_signals::TickError::Chain.t: f64
+weir_signals::TickError::ChainInput: variant
+weir_signals::TickError::ChainInput.input: usize
+weir_signals::TickError::ColumnLength: variant
+weir_signals::TickError::ColumnLength.expected: usize
+weir_signals::TickError::ColumnLength.got: usize
+weir_signals::TickError::ColumnLength.input: usize
+weir_signals::TickError::DuplicateCell: variant
+weir_signals::TickError::DuplicateCell.cell: usize
+weir_signals::TickError::DuplicateCell.lane: usize
+weir_signals::TickError::DuplicateCell.row: usize
+weir_signals::TickError::EventColumnLength: variant
+weir_signals::TickError::EventColumnLength.column: usize
+weir_signals::TickError::EventColumnLength.event: usize
+weir_signals::TickError::EventColumnLength.expected: usize
+weir_signals::TickError::EventColumnLength.got: usize
+weir_signals::TickError::EventLane: variant
+weir_signals::TickError::EventLane.input: usize
+weir_signals::TickError::EventLane.lane: Option<usize>
+weir_signals::TickError::EventLane.lanes: usize
+weir_signals::TickError::EventPeriod: variant
+weir_signals::TickError::EventPeriod.event: usize
+weir_signals::TickError::EventPeriod.row: Option<usize>
+weir_signals::TickError::EventQueueFull: variant
+weir_signals::TickError::EventQueueFull.capacity: usize
+weir_signals::TickError::EventQueueFull.input: usize
+weir_signals::TickError::EventRevision: variant
+weir_signals::TickError::EventRevision.got: f64
+weir_signals::TickError::EventRevision.input: usize
+weir_signals::TickError::EventRevision.last: f64
+weir_signals::TickError::EventRevision.period: f64
+weir_signals::TickError::EventRevision.row: Option<usize>
+weir_signals::TickError::EventRow: variant
+weir_signals::TickError::EventRow.event: usize
+weir_signals::TickError::EventRow.got: f64
+weir_signals::TickError::EventRow.input: usize
+weir_signals::TickError::EventRow.lane: Option<usize>
+weir_signals::TickError::EventRow.last: f64
+weir_signals::TickError::EventRow.reason: EventRowReason
+weir_signals::TickError::EventRow.row: Option<usize>
+weir_signals::TickError::EventTableLane: variant
+weir_signals::TickError::EventTableLane.event: usize
+weir_signals::TickError::EventTableLane.lane: usize
+weir_signals::TickError::EventTableLane.lanes: usize
+weir_signals::TickError::EventTableLane.row: usize
+weir_signals::TickError::EventTables: variant
+weir_signals::TickError::EventTables.expected: usize
+weir_signals::TickError::EventTables.got: usize
+weir_signals::TickError::EventTime: variant
+weir_signals::TickError::EventTime.input: usize
+weir_signals::TickError::EventTime.known_at: f64
+weir_signals::TickError::EventTime.row: Option<usize>
+weir_signals::TickError::EventTimeWentBack: variant
+weir_signals::TickError::EventTimeWentBack.got: f64
+weir_signals::TickError::EventTimeWentBack.input: usize
+weir_signals::TickError::EventTimeWentBack.last: f64
+weir_signals::TickError::EventValues: variant
+weir_signals::TickError::EventValues.expected: usize
+weir_signals::TickError::EventValues.got: usize
+weir_signals::TickError::EventValues.input: usize
+weir_signals::TickError::GlobalEventRows: variant
+weir_signals::TickError::GlobalEventRows.event: usize
+weir_signals::TickError::GlobalEventRows.reason: GlobalEventReason
+weir_signals::TickError::InputCount: variant
+weir_signals::TickError::InputCount.expected: usize
+weir_signals::TickError::InputCount.got: usize
+weir_signals::TickError::LaneCount: variant
+weir_signals::TickError::LaneCount.got: usize
+weir_signals::TickError::LaneCount.lanes: usize
+weir_signals::TickError::LaneTimeIsNan: variant
+weir_signals::TickError::LaneTimeIsNan.input: usize
+weir_signals::TickError::LaneTimeIsNan.lane: usize
+weir_signals::TickError::LaneTimeIsNan.row: Option<usize>
+weir_signals::TickError::LaneTimeWentBack: variant
+weir_signals::TickError::LaneTimeWentBack.got: f64
+weir_signals::TickError::LaneTimeWentBack.input: usize
+weir_signals::TickError::LaneTimeWentBack.lane: usize
+weir_signals::TickError::LaneTimeWentBack.last: f64
+weir_signals::TickError::LaneTimeWentBack.row: Option<usize>
+weir_signals::TickError::NoEventInput: variant
+weir_signals::TickError::NoEventInput.input: usize
+weir_signals::TickError::NoEventInput.inputs: usize
+weir_signals::TickError::NoListing: variant
+weir_signals::TickError::NoListing.listing: usize
+weir_signals::TickError::NoListing.listings: usize
+weir_signals::TickError::OutputCount: variant
+weir_signals::TickError::OutputCount.expected: usize
+weir_signals::TickError::OutputCount.got: usize
+weir_signals::TickError::OutputIndex: variant
+weir_signals::TickError::OutputIndex.index: usize
+weir_signals::TickError::OutputIndex.outputs: usize
+weir_signals::TickError::PresenceLength: variant
+weir_signals::TickError::PresenceLength.expected: usize
+weir_signals::TickError::PresenceLength.got: usize
+weir_signals::TickError::TimeIsNan: variant
+weir_signals::TickError::TimeIsNan.input: usize
+weir_signals::TickError::TimeIsNan.row: Option<usize>
+weir_signals::TickError::TimeWentBack: variant
+weir_signals::TickError::TimeWentBack.got: f64
+weir_signals::TickError::TimeWentBack.input: usize
+weir_signals::TickError::TimeWentBack.last: f64
+weir_signals::TickError::TimeWentBack.row: Option<usize>
+weir_signals::TickError::TooClose: variant
+weir_signals::TickError::TooClose.bar: f64
+weir_signals::TickError::TooClose.got: f64
+weir_signals::TickError::TooClose.input: usize
+weir_signals::TickError::TooClose.lane: Option<usize>
+weir_signals::TickError::TooClose.last: f64
+weir_signals::TickError::TooClose.row: Option<usize>

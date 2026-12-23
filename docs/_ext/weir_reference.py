@@ -168,6 +168,7 @@ PRIVATE_ATTRIBUTES: dict[str, tuple] = {
     "Events": ("real_midnights",),
     "units.Type": (ALL_BUT,),                       # Price, Volume, ...: an annotation, not an object to read
     "expr.Rolling": ("x", "window", "t", "loc"),
+    "expr._Ewm": ("x", "span", "halflife", "times", "loc", "refused"),
     "live.Assembler": ("live", "clock", "on_late"),
     "live.LateEvent": ("seq",),
     "orders.LiveStrategy": ("capped", "clamped", "liquidations"),
@@ -189,6 +190,7 @@ PRIVATE_ATTRIBUTES: dict[str, tuple] = {
 SHOWN_AS = {
     "units.Type": "a unit, such as `Price` or `Price(tick=0.01)`",
     "expr.Rolling": "what `x.rolling(...)` returns",
+    "expr._Ewm": "what `x.ewm(...)` returns",
     "orders.PerContractMargin": "what `Margin.per_contract(...)` returns",
     "orders.Size": "a position size, such as `units(1)`",
     "orders.FromEntry": "what `from_entry(...)` returns",

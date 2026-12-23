@@ -139,16 +139,16 @@ class PythonListing(unittest.TestCase):
 class PlantedInPython(unittest.TestCase):
     def test_each_planted_change_is_reported_and_nothing_else(self):
         import weir
-        from weir import __main__ as command, orders, research
+        from weir import __main__ as command, checks, orders, research
         before = python_api.build()
 
-        def ema(x, *, span=None, t=None, halflife=None):
+        def ema(x, span=14, *, t=None, halflife=None):
             return real_ema(x, span, t=t, halflife=halflife)
 
         real_ema, real_table, real_stats, real_parser = (weir.ema, orders.trades_from_bars, research._stats,
                                                          command.build_parser)
 
-        def clip(x, lo, hi, how):
+        def bfill(x, how):
             raise NotImplementedError
 
         def more(*args, **kw):
@@ -157,6 +157,19 @@ class PlantedInPython(unittest.TestCase):
 
         def fewer(*args, **kw):
             return {k: v for k, v in real_stats(*args, **kw).items() if k != "profit_factor"}
+
+        def unfilled(v):   # one kind of row loses a key that the others keep
+            return [{k: x for k, x in row.items() if k != "cut" or row["kind"] != "entry"} for row in real_unfilled(v)]
+
+        def warmup(self, data=None, **cols):   # another kind of object
+            return real_warmup(self, data, **cols).equity
+
+        def single_view(*args, **kw):   # a key that only some data brings
+            view = real_view(*args, **kw)
+            view.facts.pop("missing_times", None)
+            return view
+
+        real_unfilled, real_warmup, real_view = orders.unfilled, orders.LiveStrategy.warmup, checks._single_view
 
         def parser():
             p = real_parser()
@@ -167,18 +180,23 @@ class PlantedInPython(unittest.TestCase):
         with contextlib.ExitStack() as stack:   # each line is one careless edit
             for patch in (mock.patch.object(weir, "ema", ema),
                           mock.patch.object(weir, "__all__", [n for n in weir.__all__ if n != "vwap"]),
-                          mock.patch.object(weir, "clip", clip),
-                          mock.patch.object(weir.Costs, "describe", None),
+                          mock.patch.object(weir, "bfill", bfill),
+                          mock.patch.object(weir.Costs, "describe", property(lambda self: str)),
                           mock.patch.object(orders, "trades_from_bars", more),
                           mock.patch.object(research, "_stats", fewer),
+                          mock.patch.object(orders, "unfilled", unfilled),
+                          mock.patch.object(orders.LiveStrategy, "warmup", warmup),
+                          mock.patch.object(checks, "_single_view", single_view),
                           mock.patch.object(command, "build_parser", parser)):
                 stack.enter_context(patch)
             after = python_api.build()
         broken, new = python_api.compare(before, after)
         self.assertEqual({b.split(" (")[0].split(": was")[0] for b in broken if "profit_factor" not in b}, {
             "changed: weir.ema(span)", "removed: weir.vwap", "removed: weir.vwap(price)", "removed: weir.vwap(volume)",
-            "changed: weir.Costs.describe", "new, and must be given: weir.clip(how)",
-            "removed: weir replay --against"})
+            "changed: weir.Costs.describe", "removed: weir.Costs.describe()", "new, and must be given: weir.bfill(how)",
+            "removed: weir replay --against",
+            "removed: weir.vwap()", "removed: weir.Strategy.live().update().unfilled[entry][cut]",
+            "removed: weir.CheckReport.facts[missing_times]", "changed: weir.Strategy.live().warmup()"})
         self.assertIn("removed: weir.Result.stats()[profit_factor] (key)", broken)
         self.assertEqual(new, ["new: weir.Result.trades[money] (column)"])
 
@@ -230,6 +248,7 @@ class RustReport(unittest.TestCase):
                     f.write("".join(f"{line}\n" for line in accepted))
                 done = mock.Mock(stdout=text, returncode=returncode)
                 with mock.patch.object(rust_api.subprocess, "run", return_value=done), \
+                        mock.patch.object(rust_api, "compare_listing", lambda add, accept: ""), \
                         mock.patch.object(rust_api, "FILE", path), \
                         mock.patch.object(rust_api.read, "__defaults__", (path,)):
                     return said(rust_api.main, *args)
@@ -246,6 +265,60 @@ class RustReport(unittest.TestCase):
             clean = SEMVER.split("\n\n")[0].replace("206 pass, 2 fail", "208 pass, 0 fail")
             self.assertEqual(run([], text=clean, returncode=0)[0], 0)
             self.assertEqual(run([], text=clean, returncode=101)[0], 1)   # it stopped for another reason
+
+
+def crate(**changes):
+    """rustdoc's JSON of a crate with a struct, its method, a non-exhaustive enum and a constant."""
+    number, text = {"primitive": "u32"}, {"borrowed_ref": {"lifetime": None, "is_mutable": False,
+                                                           "type": {"primitive": "str"}}}
+    path = lambda name, *args: {"resolved_path": {"path": name, "args": {"angle_bracketed": {   # noqa: E731
+        "args": [{"type": a} for a in args], "constraints": []}} if args else None}}
+    me = {"borrowed_ref": {"lifetime": None, "is_mutable": True, "type": {"generic": "Self"}}}
+    given = {"argument": text, "output": path("Option", {"primitive": "usize"}), "field": number, "value": "7u32",
+             "variant": number, "attrs": ["non_exhaustive"], **changes}
+    none = {"params": [], "where_predicates": []}
+    inner = [
+        ("krate", {"module": {"items": [1, 5, 8]}}, []),
+        ("Bar", {"struct": {"kind": {"plain": {"fields": [2], "has_stripped_fields": True}}, "generics": none,
+                            "impls": [3]}}, []),
+        ("size", {"struct_field": given["field"]}, []),
+        (None, {"impl": {"is_synthetic": False, "blanket_impl": None, "trait": None, "items": [4]}}, []),
+        ("find", {"function": {"sig": {"inputs": [["self", me], ["name", given["argument"]]], "output": given["output"]},
+                               "generics": none, "header": {"is_const": False, "is_async": False, "is_unsafe": False}}}, []),
+        ("Why", {"enum": {"generics": none, "variants": [6], "impls": []}}, given["attrs"]),
+        ("Late", {"variant": {"kind": {"struct": {"fields": [7]}}}}, []),
+        ("by", {"struct_field": given["variant"]}, []),
+        ("MOST", {"constant": {"type": number, "const": {"value": given["value"]}}}, [])]
+    return {"format_version": rust_api.FORMAT, "root": 0, "index": {str(i): {
+        "name": n, "inner": x, "attrs": a, "docs": "**Provisional**, with futures." if n == "MOST" else None,
+        "deprecation": None} for i, (n, x, a) in enumerate(inner)}}
+
+
+@unittest.skipUnless(PRESENT, "scripts/ is not here")
+class RustListing(unittest.TestCase):
+    def test_every_item_is_listed_with_its_types(self):
+        self.assertEqual(rust_api.listing(crate()), {
+            "krate::Bar": "struct", "krate::Bar.size": "u32", "krate::Bar::find": "fn(&mut self, &str) -> Option<usize>",
+            "krate::Why": "enum #[non_exhaustive]", "krate::Why::Late": "variant", "krate::Why::Late.by": "u32",
+            "krate::MOST": "const u32 = 7u32 [provisional]"})
+
+    def test_a_change_of_a_type_breaks(self):
+        before = rust_api.listing(crate())
+        for changed, name in (({"output": {"primitive": "f64"}}, "krate::Bar::find"), ({"output": None}, "krate::Bar::find"),
+                              ({"argument": {"primitive": "u8"}}, "krate::Bar::find"),
+                              ({"field": {"primitive": "u64"}}, "krate::Bar.size"),
+                              ({"variant": {"primitive": "f64"}}, "krate::Why::Late.by"),
+                              ({"attrs": []}, "krate::Why"), ({"value": "8u32"}, "krate::MOST")):
+            broken, new = python_api.compare(before, rust_api.listing(crate(**changed)))
+            self.assertEqual((len(broken), new), (1, []), changed)
+            self.assertIn(f"changed: {name}: was", broken[0])
+
+    def test_what_it_cannot_write_is_an_error(self):
+        for changed in ({"field": {"function_pointer": {}}}, {"output": {"pat": {}}}):
+            with self.assertRaisesRegex(ValueError, "can't write"):
+                rust_api.listing(crate(**changed))
+        with self.assertRaisesRegex(ValueError, "RUSTUP_TOOLCHAIN"):
+            rust_api.listing({**crate(), "format_version": 1})
 
 
 @unittest.skipUnless(PRESENT, "scripts/ is not here")

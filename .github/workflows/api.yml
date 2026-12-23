@@ -66,17 +66,20 @@ jobs:
           WEIR_ENGINE: ${{ matrix.oldest && 'python' || '' }}
 
   rust:
-    name: Rust API (cargo-semver-checks)
+    name: Rust API (types, cargo-semver-checks)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      # Both pinned, and moved together: a cargo-semver-checks reads the rustdoc output of a few Rust versions only.
-      - name: Install the Rust that cargo-semver-checks reads
+      # Both pinned, and moved together: cargo-semver-checks and scripts/rust_api.py read rustdoc's JSON,
+      # which changes between Rust versions.
+      - name: Install the pinned Rust
         run: rustup toolchain install 1.97.0 --profile minimal
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-semver-checks@0.52.0
-      - name: Nothing breaks the last release on crates.io, but what tests/api/rust_accepted.txt lists
+      # The types from rustdoc (tests/api/rust.txt), and cargo-semver-checks against the last release on crates.io
+      # (tests/api/rust_accepted.txt has the breaking changes that are meant).
+      - name: No public item is gone or has other types, and nothing breaks the last release
         run: python3 scripts/rust_api.py
         env:
           RUSTUP_TOOLCHAIN: 1.97.0
