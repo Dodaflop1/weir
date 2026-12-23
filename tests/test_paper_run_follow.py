@@ -447,12 +447,19 @@ class Lines(Live):
             self.write(path, header + rows[0])
         source = FollowBars(path)
         self.polled(source)
-        self.write(path, header)
-        with self.assertRaisesRegex(DataError, "shorter than it was"):
-            source.poll()
         os.remove(path)
-        with self.assertRaisesRegex(DataError, "taken away"):
-            source.poll()
+        clock = [100.0]
+        with mock.patch.object(follow_module.time, "monotonic", lambda: clock[0]):
+            self.assertEqual(source.poll(), [])  # it may be back in a moment
+            clock[0] += 6.0
+            with self.assertRaisesRegex(DataError, "taken away"):
+                source.poll()
+        path = self.path("feed.jsonl")
+        self.write(path, "\n \n")
+        with self.assertRaisesRegex(DataError, "nothing in it yet"):
+            FollowBars(path)
+        self.write(path, "\n" + lines(flat(bars(2)), "jsonl")[1][0], "a")
+        self.assertEqual(len(self.polled(FollowBars(path))), 1)
         path = self.path("feed.jsonl")
         for text, why in (("[1]\n", "each line is one bar"), ("{oops\n", "isn't JSON")):
             self.write(path, text)
@@ -467,6 +474,81 @@ class Lines(Live):
         self.write(path, "".join(lines(two(bars(2)))[0]))
         with self.assertRaisesRegex(Refused, "can't say which instruments"):
             Runner(pair, bars=FollowBars(path), run_dir=self.dir(), bar="15min")
+
+
+class Replaced(Live):
+    def write(self, path, text, how):
+        """In place, or as another file put where the first was."""
+        with open(path if how == "in place" else path + ".new", "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+        if how != "in place":
+            os.replace(path + ".new", path)
+
+    def test_the_next_days_file_under_the_same_name(self):
+        """Longer than the first, with lines of one width: by its length alone it would pass for the first, grown."""
+        df = flat(bars(193))
+        for c in ("open", "high", "low", "close"):
+            df[c] = 10.0 + np.arange(len(df)) % 7 * 0.25
+        header, rows = lines(df)
+        rows = [r.replace(".0,", ".00,").replace(".5,", ".50,").replace(".0\n", ".00\n").replace(".5\n", ".50\n")
+                for r in rows]
+        self.assertEqual(len({len(r) for r in rows}), 1)
+        end = int(df["t"].iloc[-1]) + 2 * QUARTER
+        for how in ("in place", "another"):
+            for again in (0, 5):  # with some of the first day's bars in it too
+                feed = Feed(self.path(), header, [], [], now=end)
+                self.write(feed.path, header + "".join(rows[:96]), "in place")
+                with feed.clock():
+                    run = Runner(cross, bars=FollowBars(feed.path), run_dir=self.dir(), bar="15min")
+                    for _ in range(96):
+                        run.step()
+                    self.write(feed.path, header + "".join(rows[96 - again:]), how)
+                    run.until_end()
+                self.assertEqual(len(run.equity), 193, (how, again))
+                self.assertEqual(self.events(run), ["start", "replaced", "stop"])
+                self.assertEqual(replay(run.run_dir, cross).steps, 193)
+
+    def test_a_file_written_anew_with_more(self):
+        """The same feed: nothing is given twice, and nothing is noted."""
+        header, rows = lines(flat(bars(40)))
+        for how in ("in place", "another"):
+            path = self.path()
+            self.write(path, header + "".join(rows[:10]), "in place")
+            run = Runner(cross, bars=FollowBars(path), run_dir=self.dir(), bar="15min")
+            for n in (10, 11, 25, 40):
+                self.write(path, header + "".join(rows[:n]), how)
+                while len(run.equity) < n:
+                    run.step()
+            run.until_end()
+            self.assertEqual((len(run.equity), self.events(run)), (40, ["start", "stop"]))
+
+    def test_a_panel_with_a_step_open(self):
+        """Its first bar is in the old file and again in the new one."""
+        data = two(bars(8))
+        header, rows = lines(data)
+        path = self.path()
+        self.write(path, header + "".join(rows[:3]), "in place")
+        run = Runner(pair, bars=FollowBars(path), run_dir=self.dir(), bar="15min", universe=["A", "B"])
+        run.step()
+        self.assertIsNone(run._step(wait=False))
+        self.write(path, header + "".join(rows[2:]), "another")
+        run.until_end()
+        self.assertEqual(len(run.equity), 8)
+        self.assertEqual(len(day_files(run.run_dir, "bars", "# weir-bars 1")), 15)
+        self.assertEqual(self.events(run), ["start", "replaced", "stop"])
+
+    def test_an_old_day_tidied_away(self):
+        folder = self.path("feed")
+        os.makedirs(folder)
+        header, rows = lines(flat(bars(20)))
+        first = os.path.join(folder, "1.csv")
+        self.write(first, header + "".join(rows[:10]), "in place")
+        run = Runner(cross, bars=FollowBars(folder), run_dir=self.dir(), bar="15min")
+        for _ in range(10):
+            run.step()
+        self.write(os.path.join(folder, "2.csv"), header + "".join(rows[10:]), "in place")
+        os.remove(first)
+        self.assertEqual(len(run.until_end().equity), 20)
 
 
 class Stopping(Live):
@@ -530,6 +612,26 @@ class Interrupted(CommandLine):
         code, out, err = self.weir("run", self.file, "--bars", self.bars, "--bar", "15min", "--run", d)
         self.assertEqual((code, err), (0, ""))
         self.assertIn("30 steps so far", out)  # that bar was in the journal already
+        self.assertEqual(self.weir("replay", d)[0], 0)
+
+    def test_the_first_one_before_the_first_new_bar(self):
+        """While the record is read again: nothing is lost, so it is a clean stop."""
+        d = self.dir()
+        args = ("run", self.file, "--bars", self.bars, "--bar", "15min", "--run", d)
+        self.assertEqual(self.weir(*args)[0], 0)
+        os.remove(os.path.join(d, "state.json"))
+        real, n = Runner._update, [0]
+
+        def update(run, t, rows):
+            n[0] += 1
+            if n[0] == 20:
+                signal.raise_signal(signal.SIGINT)
+            return real(run, t, rows)
+        with mock.patch.object(Runner, "_update", update):
+            code, _, err = self.weir(*args)
+        self.assertEqual((code, err), (0, "stopped before the first new bar; the next start begins here again\n"))
+        self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+        self.assertEqual(self.weir(*args)[0], 0)
         self.assertEqual(self.weir("replay", d)[0], 0)
 
     def test_killed_while_it_wrote_its_settings(self):
@@ -663,7 +765,7 @@ class PlantedBugs(Live):
                 f.seek(self.at)
                 data = f.read()
             self.at += len(data)
-            return data.decode()
+            return data.decode(), False
         header, rows = lines(flat(bars(3)))
         path = self.path()
         with mock.patch.object(follow_module._Lines, "read", greedy):

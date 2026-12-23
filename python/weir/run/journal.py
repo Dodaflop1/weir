@@ -129,9 +129,10 @@ def read_manifest(run_dir: str) -> dict:
 # --- writing --------------------------------------------------------------------------
 class _File:
     """An append-only CSV file: each ``write`` is on disk when it returns. ``again`` opens one that may be there: a
-    last line cut short is taken off (``cut``, its bytes) and ``rows`` are the others."""
+    last line cut short is taken off (``cut``, its bytes) and ``rows`` are the others. ``must``: it has to be there."""
 
-    def __init__(self, path: str, columns, version: str | None = None, again: bool = False):
+    def __init__(self, path: str, columns, version: str | None = None, again: bool = False,
+                 must: bool = True):
         self.path, self.columns = path, tuple(columns)
         self.head = (version + "\n" if version else "") + _csv([columns])
         self.rows: list = []
@@ -139,6 +140,8 @@ class _File:
         self.sha = hashlib.sha256()
         self.bytes = 0
         self.synced = True  # False: on disk only once it is closed (a warm-up, which a crash starts over)
+        if again and must and not os.path.exists(path):
+            raise DataError(f"{path} is missing")
         if again and os.path.exists(path):
             reader = Reader(path, columns, version)
             self.rows = reader.read()
@@ -319,11 +322,12 @@ class Journal:
 
     def open_day(self, day: str, again: bool = False) -> None:
         self.day = day
-        self.bars = _File(self.path("bars", f"{day}.csv"), ("t", "instrument", *self.inputs), BARS_VERSION, again)
+        self.bars = _File(self.path("bars", f"{day}.csv"), ("t", "instrument", *self.inputs), BARS_VERSION, again,
+                          must=False)
         self.bars.synced = self.synced
-        self.steps = _File(self.path("steps", f"{day}.csv"), STEP_COLUMNS, again=again)
+        self.steps = _File(self.path("steps", f"{day}.csv"), STEP_COLUMNS, again=again, must=False)
         self.steps.synced = self.synced
-        self.output = _File(self.path("outputs", f"{day}.csv"), self.output_columns, again=again)
+        self.output = _File(self.path("outputs", f"{day}.csv"), self.output_columns, again=again, must=False)
         self.output.synced = self.synced
 
     def close_day(self) -> tuple:
@@ -411,11 +415,13 @@ def begun(run_dir) -> bool:
     started over after that."""
     if os.path.exists(os.path.join(run_dir, OVER)):
         return False
-    there = [os.path.exists(os.path.join(run_dir, n)) for n in FIRST_FILES]
+    if not os.path.exists(os.path.join(run_dir, MANIFEST)):  # nothing yet, or no run's directory
+        return not os.path.isdir(run_dir) or set(os.listdir(run_dir)) - {".lock"} != {".gitignore"}
+    there = [os.path.exists(os.path.join(run_dir, n)) for n in FIRST_FILES[1:]]  # the first may be taken away
     if all(there):
         return not in_warmup(run_dir) or any(r[1] == "warm" for r in Reader(os.path.join(run_dir, "events.csv"),
                                                                  EVENT_COLUMNS).read())
-    if any(there[there.index(False):]) or not there[0]:
+    if any(there[there.index(False):]):
         return True  # something else is wrong with it
     bars = os.path.join(run_dir, "bars")
     return os.path.isdir(bars) and bool(os.listdir(bars))

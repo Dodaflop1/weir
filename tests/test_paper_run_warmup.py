@@ -9,6 +9,7 @@
 
 import contextlib
 import os
+import signal
 import sys
 import unittest
 from unittest import mock
@@ -190,6 +191,23 @@ class KilledTwice(Warm):
         self.assertGreater(done, 25)
 
 
+    @unsynced()
+    def test_without_the_gitignore(self):
+        """Which is the user's to take away: it says nothing about how far the run got."""
+        df = bars(140)
+        before, after = df.iloc[:100], df.iloc[100:]
+        whole = self.dir()
+        self.go(cross, after, whole, warmup=before, bar="15min")
+        for n in (15, 60, 200, 300):
+            d = self.dir()
+            with killed_at(n, 1.0), self.assertRaises(Killed):
+                self.go(cross, after, d, warmup=before, bar="15min")
+            os.remove(os.path.join(d, ".gitignore"))
+            run = self.go(cross, after, d, warmup=before, bar="15min")
+            self.assertEqual((run.continued, run.warmed_up), (False, 100))
+            self.assertSameRecord(whole, d)
+
+
 class TheBars(Warm):
     @unsynced()
     def test_the_runs_file_may_have_them_too(self):
@@ -219,13 +237,22 @@ class TheBars(Warm):
         feed = Feed(os.path.join(self.tmp, "feed.csv"), *lines(data.iloc[39:]),
                     [int(t) + QUARTER + 1000 for t in data["t"].iloc[39:]], now=now)
         with feed.clock():
-            d = self.dir()
-            with self.assertRaisesRegex(DataError, "still being made"):
-                Runner(cross, bars=FollowBars(feed.path), run_dir=d, bar="15min", warmup=df.iloc[:40])
-            self.assertEqual(set(os.listdir(d)), {".lock"})
-            run = Runner(cross, bars=FollowBars(feed.path), run_dir=d, bar="15min", warmup=df.iloc[:39])
+            half = df.iloc[:40].copy()
+            half.iloc[39, 3] = half.iloc[39, 2]  # its price so far
+            run = Runner(cross, bars=FollowBars(feed.path), run_dir=self.dir(), bar="15min", warmup=half)
+            self.assertEqual(run.warmed_up, 39)
+            self.assertIn("of the warm-up not used", run.left_out[0])
             feed.on_end = run.stop
-            self.assertEqual(len(run.forever().equity), 21)
+            run.forever()
+            self.assertEqual([bits(x) for x in run.equity], [bits(x) for x in cross.backtest(df).equity.iloc[39:]])
+            for data in (df.iloc[39:], df):  # and before a plain file
+                feed.now, late = now, int(us(df.index)[-1]) + QUARTER
+                d = self.dir()
+                self.assertEqual(Runner(cross, bars=CsvBars(data), run_dir=d, bar="15min",
+                                        warmup=half).until_end().equity.size, 0)
+                feed.now = late
+                run = Runner(cross, bars=CsvBars(data), run_dir=d).until_end()
+                self.assertEqual([bits(x) for x in run.equity], [bits(x) for x in cross.backtest(df).equity.iloc[39:]])
 
     def test_the_disk_has_it_all_before_the_run_begins(self):
         waiting, real = {}, journal_module.os.fsync
@@ -263,6 +290,15 @@ class Refusals(Warm):
         self.go(cross, after.iloc[:10], d)
         with self.assertRaisesRegex(Refused, "began without a warm-up"):
             self.go(cross, after, d, warmup=before)
+        d = self.dir()
+        old, other = os.path.join(self.tmp, "old.csv"), os.path.join(self.tmp, "other.csv")
+        before.to_csv(old, index_label="t")
+        kw = dict(run_dir=d, bar="15min")
+        Runner(cross, bars=after, warmup=old, **kw).until_end()
+        os.remove(old)  # it is in the record, so it isn't read again
+        Runner(cross, bars=after, warmup=old, **kw).until_end()
+        with self.assertRaisesRegex(Refused, "the warm-up's file was '../old.csv' and is now '../other.csv'"):
+            Runner(cross, bars=after, warmup=other, **kw)
         d = self.dir()
         os.makedirs(d)
         with self.assertRaises(FileNotFoundError):
@@ -303,6 +339,25 @@ class FromAShell(_CommandLine):
         code, _, err = self.weir("run", d)
         self.assertEqual(code, 5)
         self.assertIn("in its warm-up", err)
+
+    def test_ctrl_c_in_it(self):
+        old = os.path.join(self.tmp, "old.csv")
+        bars(150).iloc[:100].to_csv(old, index_label="t")
+        d = self.dir()
+        args = ("run", self.file, "--bars", self.bars, "--bar", "15min", "--run", d, "--warmup", old)
+        real, n = Runner._update, [0]
+
+        def update(run, t, rows):
+            n[0] += 1
+            if n[0] == 50:
+                signal.raise_signal(signal.SIGINT)
+            return real(run, t, rows)
+        with mock.patch.object(Runner, "_update", update):
+            code, _, err = self.weir(*args)
+        self.assertEqual((code, err), (0, "stopped before the first new bar; the next start begins here again\n"))
+        code, out, err = self.weir(*args)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("after a warm-up of 100 steps", out)
 
 
 for _name in [n for n in dir(_CommandLine) if n.startswith("test_")]:

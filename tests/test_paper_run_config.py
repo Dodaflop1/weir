@@ -5,6 +5,8 @@ file's; and whatever the file has that isn't a setting, is of another kind or is
 anything is written."""
 
 import os
+import re
+import shlex
 import sys
 import unittest
 
@@ -117,7 +119,36 @@ class Config(_CommandLine):
             text = f.read().partition("```toml\n")[2].partition("```")[0]
         got = config.read(self.write(text))
         self.assertEqual(got["bars"], "follow:" + os.path.join(self.tmp, "feed.csv"))
-        self.assertEqual((got["universe"], got["deadline"]), (["EUR_USD", "GBP_USD"], "5s"))
+        self.assertEqual((got["instrument"], got["calendar"]), ("EUR_USD", "FX"))
+
+    def test_the_guides_commands_one_after_another(self):
+        """Every `weir` command of the guide's shell blocks, in its order, in one folder with the files it names. A feed
+        has no writer here, so what it has is taken and the command ends."""
+        guide = os.path.join(HERE, "..", "docs", "guides", "paper-trading.md")
+        if not os.path.exists(guide):
+            self.skipTest("the docs aren't here")
+        with open(guide, encoding="utf-8") as f:
+            text = f.read()
+        commands = [c for block in re.findall(r"```bash\n(.*?)```", text, re.S) for c in block.splitlines()
+                    if c.startswith("weir ")]
+        commands += ["weir run runs/shell", "weir run --config live.toml", "weir run --config live.toml --until-end"]
+        self.assertGreaterEqual(len(commands), 9)
+        scope = {}
+        old = os.getcwd()
+        self.addCleanup(os.chdir, old)
+        os.chdir(self.tmp)
+        for block in re.findall(r"```python\n(.*?)```", text, re.S)[:2]:  # trend.py and bars.csv
+            exec(compile(block, "guide", "exec"), scope)
+        self.write(text.partition("```toml\n")[2].partition("```")[0])
+        scope["bars"].iloc[:400].to_csv("last_month.csv", index_label="t")  # Monday and Tuesday
+        scope["bars"].iloc[400:1000].to_csv("feed.csv", index_label="t")
+        for c in commands:
+            args = shlex.split(c)[1:]
+            if ("follow:" in c or "live.toml" in c) and "--until-end" not in c:
+                args.append("--until-end")
+            with self.subTest(command=c):
+                code, out, err = self.weir(*args)
+                self.assertEqual((code, err), (0, ""), out)
 
     def test_what_is_wrong_with_a_file(self):
         for text, why in (

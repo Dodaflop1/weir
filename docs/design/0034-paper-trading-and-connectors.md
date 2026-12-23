@@ -456,7 +456,9 @@ Technical choices, not owner decisions:
 5. **`days.csv` has the length of each of the day's files beside its hash.** With it, a day that went on after it was checked can be told from a file that was edited. This is format 2 of the run directory. `weir replay` still reads format 1, which phase 1 wrote; such a run can't be continued.
 6. **A row's `late` and `refused` count from the row before it,** in the same day or not. So each line of `closes.csv` and `events.csv` is counted once.
 7. **The check at the end of a day starts from the state at that day's start,** so a day that is checked twice is checked whole.
-8. **A run stopped by a difference (exit 2) can't be continued.**
+8. **A bar of a file or a frame is used only if it has ended on the computer's clock,** as on a live feed. Otherwise a download that includes the bar still being made would be traded at a price that isn't final, and the finished bar would then be ignored as revised. A file's last line without a line ending is left out too, because nothing tells a whole line from half of one. Both are said, in the output and in `events.csv`, and the next start takes them.
+9. **A bar refused before it reaches the journal** (off the tick grid in a panel, overlapping, an impossible `_split`) is tried again at the next start, since the data may have been put right. `--skip-refused` leaves that instrument's bar out, by its own event.
+10. **A run stopped by a difference (exit 2) can't be continued.**
 
 ### Snapshots
 
@@ -476,7 +478,8 @@ Technical choices, not owner decisions:
 3. **The feed needs its first line before the run starts** (a header, or a bar in JSON), so that a missing column is refused before the directory is made.
 4. **The loop looks up at least five times a second,** for a deadline, a held bar or a stop. A file is looked at ten times a second. There is no thread, except one that passes on the lines of standard input, which can't be read with a time limit.
 5. **The end of standard input ends the run, once a bar that came a little early has ended, and leaves an open step open,** as decision E has it for a feed: the program that wrote it may have died halfway through a step.
-6. **The day is checked when the next day's first bar comes, or at a stop.** The check is a backtest of the whole journal, so that bar waits for it.
+6. **A replaced file is noticed by its identity and by what was read of it.** One with another identity but the same beginning is the same feed, written anew. Any other is read from its beginning, against the record as after a restart. A file may be missing for 5 seconds while another takes its place.
+7. **The day is checked when the next day's first bar comes, or at a stop.** The check is a backtest of the whole journal, so that bar waits for it.
 
 ### The calendar
 
@@ -495,7 +498,7 @@ Technical choices, not owner decisions:
 1. **Warm-up bars go through the same loop and into the same journal,** and an event, `warm`, marks the last one. `steps/` and `outputs/` have them too, so a replay checks the warm-up like the rest. Only `trades.csv` and `fills.csv` begin after it.
 2. **A run killed in its warm-up starts over.** Until the `warm` event is written, the directory counts as one where no run has begun. So the warm-up's writes needn't wait for the disk one by one; all of them are there before the event is. While the old files are cleared away, `.starting-over` marks the directory, so that a second kill there can't leave half a warm-up that passes for a run. The warm-up must be given again.
 3. **The instruments of a new run are those of its bars and its warm-up's together,** unless `universe=` names them: one may have been delisted during the warm-up.
-4. **On a live feed, a warm-up bar that hasn't ended on the computer's clock is refused** before anything is written.
+4. **A warm-up bar that hasn't ended on the computer's clock is left out,** like one of the run's own file, and the run says so.
 
 ### The settings file
 
