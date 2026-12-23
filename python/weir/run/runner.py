@@ -277,9 +277,9 @@ class Runner:
                                  "next start takes what has ended by then")
             self._event("unfinished", t, inst, self.left_out[-1])
         if self.source.torn:
-            self.left_out.append("the file's last line, which has no line ending, so it may be half written. The next "
-                                 "start takes it once it has one; if the file is finished, add a line break at its "
-                                 "end")
+            self.left_out.append("the file's last line, which has no line ending, so it may be half written. It isn't "
+                                 "lost: the next start takes it once it has one. If the file is finished, add a line "
+                                 "break at its end")
             self._event("unfinished", detail=self.left_out[-1])
 
     def _new_check(self) -> Check:
