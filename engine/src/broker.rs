@@ -206,6 +206,8 @@ pub(crate) const COST_SERIES_VERSION: u32 = 23;
 pub(crate) const ACCOUNT_RULES_VERSION: u32 = 25;
 /// The first IR version with the futures roll block (design 0038, phase 3): bit 12 of the flag word.
 pub(crate) const ROLL_VERSION: u32 = 26;
+/// The first IR version with funding on a part-filled exit's rest (LUC-178): bit 13 of the flag word.
+pub(crate) const REST_FUNDING_VERSION: u32 = 27;
 
 /// Bit 0 of the broker flag word (design 0022, §5.1): capacity (design 0021).
 pub(crate) const FLAG_CAPACITY: u64 = 1;
@@ -227,9 +229,12 @@ pub(crate) const FLAG_COST_SERIES: u64 = 1024;
 pub(crate) const FLAG_ACCOUNT: u64 = 2048;
 /// Bit 12: the futures roll block (design 0038): nine params, three args, four outputs.
 pub(crate) const FLAG_ROLL: u64 = 4096;
+/// Bit 13: the rest of a stop or target part-filled at the open pays the bar's funding (LUC-178): no params, args or
+/// outputs. A program saved before IR 27 doesn't have it, and charges the rest nothing on that bar.
+pub(crate) const FLAG_REST_FUNDING: u64 = 8192;
 /// The bits this engine runs.
 const FLAG_RUN: u64 = FLAG_CAPACITY | FLAG_SPLIT | FLAG_MARGIN | FLAG_FINANCING | FLAG_ENTRY_ORDERS
-    | FLAG_PERCENT_COSTS | FLAG_MANAGEMENT | FLAG_COST_SERIES | FLAG_ACCOUNT | FLAG_ROLL;
+    | FLAG_PERCENT_COSTS | FLAG_MANAGEMENT | FLAG_COST_SERIES | FLAG_ACCOUNT | FLAG_ROLL | FLAG_REST_FUNDING;
 
 /// The params each block this engine runs adds, in bit order (design 0022, §5.1).
 pub(crate) const CAPACITY_PARAMS: usize = 3;
@@ -280,8 +285,8 @@ impl RollBlock {
 /// §5.1; design 0026 claims bits 5 and 6, design 0036 bits 7 and 9, design
 /// 0039 bits 8 and 10, design 0037 bit 11, design 0038 bit 12), each with its
 /// block's name and the first IR version that has it (`None`: not yet
-/// assigned). Bits 13 to 52 are reserved and must be 0.
-pub(crate) const FLAG_BITS: [(u32, &str, Option<u32>); 13] = [
+/// assigned; LUC-178 has bit 13). Bits 14 to 52 are reserved and must be 0.
+pub(crate) const FLAG_BITS: [(u32, &str, Option<u32>); 14] = [
     (0, "capacity (design 0021)", Some(CAPACITY_VERSION)),
     (1, "split adjustment (design 0020)", Some(SPLIT_VERSION)),
     (2, "margin (design 0022)", Some(MARGIN_VERSION)),
@@ -295,6 +300,7 @@ pub(crate) const FLAG_BITS: [(u32, &str, Option<u32>); 13] = [
     (10, "cost series (design 0039)", Some(COST_SERIES_VERSION)),
     (11, "account rules (design 0037)", Some(ACCOUNT_RULES_VERSION)),
     (12, "futures rolls (design 0038)", Some(ROLL_VERSION)),
+    (13, "funding on a part-filled exit's rest (LUC-178)", Some(REST_FUNDING_VERSION)),
 ];
 
 /// A flag word is a whole number below 2^53 (design 0022, §5.1).
@@ -330,7 +336,7 @@ pub(crate) fn parse_flag_word(token: &str, version: u32) -> Result<u64, String> 
         }
     }
     if rest != 0 {
-        return Err(format!("`broker`: flag word {word} sets reserved bits ({rest:#x}): bits 13 to 52 must be 0"));
+        return Err(format!("`broker`: flag word {word} sets reserved bits ({rest:#x}): bits 14 to 52 must be 0"));
     }
     Ok(word)
 }
@@ -661,6 +667,8 @@ pub(crate) struct Blocks {
     pub account: Option<AccountRules>,
     /// Design 0038, phase 3: bit 12, the futures roll block.
     pub roll: Option<RollBlock>,
+    /// LUC-178: bit 13, funding on a part-filled exit's rest (no params).
+    pub rest_funding: bool,
 }
 
 /// The split a bar's `_split` arg gives the broker: `q` when finite and above 0, else 1 (no split). A NaN is a bar
@@ -678,6 +686,8 @@ const MAX_MAINTENANCE: f64 = 1.0 - 1e-6;
 /// A long's liquidation level at most this fraction of its average price is no level (§12: an unlevered
 /// long can't be liquidated, and rounding leaves a fully funded long's exact 0 a few ulps above it).
 const NO_LONG_LEVEL: f64 = 1e-9;
+/// LUC-177: a relative allowance on the entry cut where the initial margin is dollars per contract.
+const POINTS_SNAP: f64 = 1e-12;
 
 #[derive(Clone, Debug)]
 pub struct Broker {
@@ -739,6 +749,8 @@ pub struct Broker {
     /// Design 0039: percent costs. `fsum` is the fractions' sum (§3.2), `off` the off-grid constants'
     /// (`A_s + A_h`, on a tick grid only).
     percent: bool,
+    /// The rest of an exit part-filled at the open pays the bar's funding (LUC-178, flag bit 13).
+    rest_funding: bool,
     fsum: f64,
     off: f64,
     /// Design 0036, phase 2: trade management, and its block's params (all off without it).
@@ -800,6 +812,9 @@ pub struct Broker {
     i_l: f64,
     i_s: f64,
     m_l: f64,
+    /// Per step: the per-contract initial and maintenance dollars in force before this close, as points of price
+    /// (LUC-177).
+    points: (f64, f64),
     m_s: f64,
     // design 0022's financing state (saved only with financing): the open trade's financing so far, the last
     // stepped bar's time, the funding per unit of bars skipped since, and the cumulative totals
@@ -1003,10 +1018,14 @@ impl Broker {
         let no_blocks = blocks.capacity.is_none() && !blocks.split && blocks.margin.is_none()
             && blocks.financing.is_none() && blocks.entry_orders.is_none() && blocks.percent_costs.is_none()
             && blocks.management.is_none() && blocks.cost_series.is_none() && blocks.account.is_none()
-            && blocks.roll.is_none();
+            && blocks.roll.is_none() && !blocks.rest_funding;
         let Blocks { capacity, split, margin, financing, entry_orders, percent_costs, management, cost_series,
-                     account, roll } =
+                     account, roll, rest_funding } =
             blocks;
+        if rest_funding && (capacity.is_none() || financing.is_none()) {
+            return Err("`broker`: flag bit 13 (funding on a part-filled exit's rest) needs capacity and financing"
+                .into());
+        }
         let mut arg_pos = [0u8; N_ARGS_MAX];
         let mut n_args = 0;
         for (on, first, count) in [(true, 0, N_ARGS), (capacity.is_some(), A_CAPACITY, 3), (split, A_SPLIT, 1),
@@ -1203,6 +1222,7 @@ impl Broker {
             stop_type,
             expire,
             percent: percent_costs.is_some(),
+            rest_funding,
             fsum,
             off,
             management: management.is_some(),
@@ -1245,6 +1265,7 @@ impl Broker {
             i_l,
             i_s,
             m_l,
+            points: (NAN, NAN),
             m_s,
             fin: 0.0,
             t_prev: NAN,
@@ -1292,6 +1313,10 @@ impl Broker {
     /// (the flag word's parser refuses them earlier, and this keeps a broker
     /// built otherwise honest).
     pub(crate) fn check_version(&self, version: u32) -> Result<(), String> {
+        if self.rest_funding && version < REST_FUNDING_VERSION {
+            return Err(format!("`broker`: a broker that charges funding on a part-filled exit's rest (LUC-178) needs \
+                                IR {REST_FUNDING_VERSION} or later (this file is IR {version})"));
+        }
         if self.roll.is_some() && version < ROLL_VERSION {
             return Err(format!("`broker`: a broker that rolls futures (design 0038) needs IR {ROLL_VERSION} or later \
                                 (this file is IR {version})"));
@@ -1571,6 +1596,9 @@ impl Broker {
     /// divided by `r`, so they give the stated dollars on the new contract until the next close reads its own.
     fn roll_rates(&mut self, rb: &RollBlock, r: f64) {
         if self.margin.is_some() && rb.per_contract && r != 1.0 {
+            if self.m_l < 0.0 {
+                return; // the dollars themselves (`rates`, LUC-177), the same on any contract
+            }
             self.i_l /= r;
             self.m_l /= r;
             self.i_s /= r;
@@ -1681,7 +1709,9 @@ impl Broker {
         } else if mode == 1.0 {
             self.round_level(v, up, overflow, row)
         } else if mode == 2.0 {
-            self.round_level(self.price(px) * (1.0 + side * v), up, overflow, row)
+            let p = self.price(px);
+            // LUC-175's rule for `from_entry`: a fraction of the fill price's size, so below 0 the sign turns
+            self.round_level(p * if p < 0.0 { 1.0 - side * v } else { 1.0 + side * v }, up, overflow, row)
         } else {
             NAN
         }
@@ -1700,7 +1730,7 @@ impl Broker {
         if self.stop_mode == 3.0 {
             return overflow.checked(ticks(best) - ticks(side * d), row);
         }
-        let dist = if self.stop_mode == 1.0 { d } else { self.price(refp) * d };
+        let dist = if self.stop_mode == 1.0 { d } else { self.price(refp).abs() * d };
         self.round_level(self.price(best) - side * dist, stop_up(side), overflow, row)
     }
 
@@ -1765,7 +1795,14 @@ impl Broker {
         } else {
             self.close(fill, why, w, false, overflow, row);
         }
-        if at_open { 0.0 } else { u_open }
+        if at_open { self.held_after_open() } else { u_open }
+    }
+
+    /// The position held across the bar after a stop, target or liquidation filled at its open (design 0022, D10):
+    /// what is left, since capacity can cut the fill (LUC-178). Mirrors `Broker._held_after_open`.
+    #[inline]
+    fn held_after_open(&self) -> f64 {
+        if self.rest_funding { self.qty } else { 0.0 }
     }
 
     /// `fill_bar_exits`' choice, `(fill, reason)`, without filling it. Mirrors `Broker._fill_bar_decide`.
@@ -2040,19 +2077,26 @@ impl Broker {
         if q == 0.0 {
             return q;
         }
-        let denom = notional * (i + self.comm.rate) + self.comm.unit;
+        // LUC-177: below 0, the initial margin is dollars per contract, whatever the price
+        let denom = if i < 0.0 { notional * self.comm.rate - i * self.pv } else { notional * (i + self.comm.rate) }
+            + self.comm.unit;
         if !(notional > 0.0 && denom > 0.0) && !planted(Bug::NonPositivePriceTraded) {
             // no initial margin is defined at a price at or below 0 (or a notional that underflows to 0): nothing
             // placed, counted
             self.out[O_CAPPED] = 1.0;
             return 0.0;
         }
-        let q_max = (e - self.comm.order) / denom;
+        let mut q_max = (e - self.comm.order) / denom;
+        if i < 0.0 {
+            // the dollars were read back from a rate, so exactly the stated ones can come out a few ulps short
+            q_max *= 1.0 + POINTS_SNAP;
+        }
         let q_max = if q_max > 0.0 { q_max } else { 0.0 };
         if q.abs() <= q_max {
             return q;
         }
-        if i * (q.abs() * notional) > e || planted(Bug::CommissionOnlyCutCounted) {
+        let need = if i < 0.0 { -i * (q.abs() * self.pv) } else { i * (q.abs() * notional) };
+        if need > e || planted(Bug::CommissionOnlyCutCounted) {
             // not only the commission's room
             self.out[O_CAPPED] = 1.0;
         }
@@ -2072,7 +2116,14 @@ impl Broker {
             return NAN;
         }
         let avg = self.price(self.avg);
-        let level = if self.qty > 0.0 {
+        let level = if (if self.qty > 0.0 { self.m_l } else { self.m_s }) < 0.0 {
+            // LUC-177: dollars per contract
+            let level = self.points_level();
+            if self.qty > 0.0 && (level.is_nan() || level <= NO_LONG_LEVEL * avg) {
+                return NAN;
+            }
+            level
+        } else if self.qty > 0.0 {
             let w = self.qty * self.pv;
             let d = w * (1.0 - self.m_l);
             if d.is_nan() || d <= 0.0 {
@@ -2120,6 +2171,18 @@ impl Broker {
         }
     }
 
+    /// The price at which equity meets a maintenance in dollars per contract, `D` points of price (`-m`, `rates`):
+    /// `avg + D - cash / u` for a long, `avg + cash / s - D` for a short (LUC-177). Mirrors `Broker._points_level`.
+    fn points_level(&self) -> f64 {
+        let avg = self.price(self.avg);
+        if self.qty > 0.0 {
+            let w = self.qty * self.pv;
+            return if w > 0.0 { avg - self.m_l - self.cash / w } else { NAN };
+        }
+        let w = -self.qty * self.pv;
+        if w > 0.0 { avg + self.cash / w + self.m_s } else { NAN }
+    }
+
     /// `liq_price`: `liq_level`, a short's below 0 on the value's size only where a price in use, the close `c` or the
     /// average, is below 0: above 0 the column keeps its old bits, though charges can leave an account with a level
     /// below 0 there (it is past it either way).
@@ -2136,23 +2199,32 @@ impl Broker {
         }
         let avg = self.price(self.avg);
         let w = self.qty * self.pv;
-        let mut owed = w * avg - self.cash;
-        if owed.is_nan() {
-            return NAN;
-        }
-        let d = w * (1.0 - self.m_l);
         let floor = if planted(Bug::RoundingResidueLevel) { 0.0 } else { (NO_LONG_LEVEL * avg).max(0.0) };
-        if d > 0.0 && owed / d > floor {
-            return self.liq_level(false);
-        }
-        if owed > -NO_LONG_LEVEL * (w * avg).abs() {
-            owed = 0.0;
-        }
-        let d = w * (1.0 + self.m_l);
-        if d.is_nan() || d <= 0.0 {
-            return NAN;
-        }
-        let level = owed / d;
+        let level = if self.m_l < 0.0 {
+            // LUC-177: dollars per contract
+            let level = self.points_level();
+            if level > floor {
+                return self.liq_level(false);
+            }
+            level
+        } else {
+            let mut owed = w * avg - self.cash;
+            if owed.is_nan() {
+                return NAN;
+            }
+            let d = w * (1.0 - self.m_l);
+            if d > 0.0 && owed / d > floor {
+                return self.liq_level(false);
+            }
+            if owed > -NO_LONG_LEVEL * (w * avg).abs() {
+                owed = 0.0;
+            }
+            let d = w * (1.0 + self.m_l);
+            if d.is_nan() || d <= 0.0 {
+                return NAN;
+            }
+            owed / d
+        };
         if level.is_nan() || level == f64::NEG_INFINITY {
             return NAN;
         }
@@ -2185,10 +2257,29 @@ impl Broker {
     /// (`initial` below 1e-6, `maintenance` negative, at or above 1 - 1e-6, or above the side's initial) is
     /// treated as missing on that bar (the side's constant applies) and counted (W0916). If a valid initial
     /// from a series is below the side's constant maintenance, the constant initial applies too.
-    fn rates(&mut self, m: &Margin, i_series: f64, m_series: f64, overflow: &mut Overflow, row: usize) {
+    ///
+    /// With `Margin.per_contract` the series is dollars over the close `c`'s value. Where the dollars are at least what
+    /// the contract is worth, both margins are kept as the dollars themselves (LUC-177): minus their points of price, for
+    /// both sides (a rate is never below 0); at a close of 0, the points in force before it.
+    #[allow(clippy::too_many_arguments)]
+    fn rates(&mut self, m: &Margin, i_series: f64, m_series: f64, c: f64, overflow: &mut Overflow, row: usize) {
         // LUC-175: dollars per contract over a negative close are still those dollars
         let dollars = self.roll.as_ref().map_or(false, |rb| rb.per_contract);
         let (i_series, m_series) = if dollars { (i_series.abs(), m_series.abs()) } else { (i_series, m_series) };
+        if dollars && m_series > MAX_MAINTENANCE {
+            let px = self.price(c).abs();
+            let (mut i, mut mm) = (i_series * px, m_series * px);
+            if i.is_nan() || i == f64::INFINITY {
+                (i, mm) = self.points;
+            }
+            if 0.0 < mm && mm <= i && i < f64::INFINITY {
+                self.i_l = -i;
+                self.i_s = -i;
+                self.m_l = -mm;
+                self.m_s = -mm;
+                return;
+            }
+        }
         let mut bad = false;
         let mut rates = [0.0; 4];
         let short_wins = !planted(Bug::SeriesOverShortConstants);
@@ -2898,6 +2989,11 @@ impl Broker {
         // design 0038, §4.1: on a roll's fill bar, a position still held is the old contract's, so what closes it at
         // this open (a pending exit, a reversal's closing leg, an account rule's flatten) fills at the old open
         let rolling = self.roll.is_some() && self.fill_bar_roll;
+        if self.margin.is_some() && self.roll.as_ref().map_or(false, |rb| rb.per_contract) {
+            // LUC-177: the dollars in force, as points of price
+            let k = if self.m_l < 0.0 { -1.0 } else { self.price(self.last_c).abs() };
+            self.points = (self.i_l * k, self.m_l * k);
+        }
         let o_close = if rolling && self.qty != 0.0 && !old_open.is_nan() { old_open } else { o };
         if acct {
             // design 0037, §3.2 step 0: the evaluation's start or a new day, then a forced flatten
@@ -3004,15 +3100,15 @@ impl Broker {
             };
             if let Some((fill, why)) = tv_exit_fill(side, o, h, l, stop, self.target, ticked) {
                 let why = if why == STOP && is_liq { LIQUIDATION } else { why };
-                if fill == o {
-                    u_open = 0.0; // closed at the open: it held nothing across the bar (D10)
-                }
                 // a gap through the level fills at the open; a level crossed inside the bar, at the level
                 let w = if fill == o { w_open } else { w_bar };
                 if why == LIQUIDATION {
                     self.liquidate(fill, w, overflow, row);
                 } else {
                     self.close(fill, why, w, false, overflow, row);
+                }
+                if fill == o {
+                    u_open = self.held_after_open();
                 }
             }
         }
@@ -3255,10 +3351,17 @@ impl Broker {
         self.out[14] = if moc { 1.0 } else { 0.0 };
         if let Some(m) = self.margin {
             // read at this close: the next bar's entries and level
-            self.rates(&m, i_series, m_series, overflow, row);
+            self.rates(&m, i_series, m_series, c, overflow, row);
             self.out[O_LIQ] = self.liq_shown(c);
             let mm = if self.qty > 0.0 { self.m_l } else { self.m_s };
-            self.out[O_MAINT] = if self.qty != 0.0 { mm * ((self.qty.abs() * self.pv) * self.price(c).abs()) } else { 0.0 };
+            let held = self.qty.abs() * self.pv;
+            self.out[O_MAINT] = if self.qty == 0.0 {
+                0.0
+            } else if mm < 0.0 {
+                -mm * held
+            } else {
+                mm * (held * self.price(c).abs())
+            };
         }
         if self.financing.is_some() {
             self.out[O_FINANCING] = self.cum_funding;
@@ -4030,7 +4133,9 @@ mod tests {
             .contains("bit 10, cost series (design 0039), needs IR 23 or later (this file is IR 22)"));
         assert!(err("2049", 24)
             .contains("bit 11, account rules (design 0037), needs IR 25 or later (this file is IR 24)"));
-        assert!(err("8193", 26).contains("reserved bits (0x2000)"));
+        assert!(err("8193", 26).contains(
+            "bit 13, funding on a part-filled exit's rest (LUC-178), needs IR 27 or later (this file is IR 26)"));
+        assert!(err("16385", 27).contains("reserved bits (0x4000)"));
         assert!(err(&format!("{}", (1u64 << 52) + 1), 15).contains("reserved"));
         for bad in ["0", "-1", "0.5", "9007199254740992", "1e300", "inf", "nan", "", "one"] {
             assert!(err(bad, 15).contains("flag word"), "{bad}");
@@ -4527,7 +4632,7 @@ mod tests {
                                                            &[]).ok(),
                               // account rules refuse capacity (design 0037, §13): their outputs follow, tested apart
                               // and so do futures rolls (design 0038): theirs follow the account rules'
-                              account: None, roll: None };
+                              account: None, roll: None, rest_funding: false };
         let all = Broker::with_blocks(&[0; N_ARGS_MAX - 5], &p, None, blocks).unwrap();
         assert_eq!((all.n_out(), all.in_place), (N_OUT - ACCOUNT_OUTPUTS - 4, true));
     }
@@ -4572,7 +4677,8 @@ mod tests {
         assert!(err("524", 16).contains("bit 9, trade management (design 0036), needs IR 22"));
         assert!(err("1036", 16).contains("bit 10, cost series (design 0039), needs IR 23"));
         assert!(err("2060", 16).contains("bit 11, account rules (design 0037), needs IR 25"));
-        assert!(err("8204", 16).contains("reserved bits (0x2000)"));
+        assert!(err("8204", 16).contains("bit 13, funding on a part-filled exit's rest (LUC-178), needs IR 27"));
+        assert!(err("16396", 16).contains("reserved bits (0x4000)"));
         assert_eq!(flagged_params(1), N_PARAMS_CAPACITY);
         assert_eq!((flagged_params(4), flagged_params(8), flagged_params(13)), (24, 23, 32));
     }
@@ -5223,7 +5329,7 @@ mod tests {
         assert!(parse_flag_word("512", 21).unwrap_err().contains("needs IR 22"));
         assert!(parse_flag_word("1024", 22).unwrap_err().contains("needs IR 23"));
         assert!(parse_flag_word("2048", 23).unwrap_err().contains("needs IR 25"));
-        assert!(parse_flag_word("8192", 26).unwrap_err().contains("bits 13 to 52"));
+        assert!(parse_flag_word("16384", 27).unwrap_err().contains("bits 14 to 52"));
         assert!(parse_flag_word("4096", 25).unwrap_err().contains("needs IR 26"));
         assert_eq!(flagged_params(256), N_PARAMS + 3 + 4);
     }
@@ -5231,7 +5337,9 @@ mod tests {
     #[test]
     fn the_flag_word_at_ir_23() {
         // IR 24: calendar fields, no broker bit; IR 25: account rules, bit 11
-        assert_eq!(crate::ir::MAX_VERSION, ROLL_VERSION); // IR 26: design 0038's roll block, bit 12
+        assert_eq!(crate::ir::MAX_VERSION, REST_FUNDING_VERSION); // IR 27: LUC-178, bit 13; IR 26: rolls, bit 12
+        assert_eq!(parse_flag_word("8201", 27), Ok(8201));
+        assert_eq!(flagged_params(8201), flagged_params(9)); // the bit adds no params
         assert_eq!(parse_flag_word("4096", 26), Ok(4096));
         assert_eq!(flagged_params(4096), N_PARAMS + 3 + ROLL_PARAMS);
         assert_eq!(ACCOUNT_RULES_VERSION, COST_SERIES_VERSION + 2);

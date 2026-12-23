@@ -170,6 +170,12 @@ ACCOUNT_RULES_IR_VERSION = 25
 # as phase 2 built it). The program's raw inputs are the chain stage's outputs. A futures program is IR 26 by
 # `save()` and `to_text()` alike, whatever else it has; every other program keeps its version and its text.
 FUTURES_IR_VERSION = 26
+# IR 27 marks two corrections, so that a program saved before keeps its results (design 0042, D9): a portfolio with
+# `absent="hold"` has an absent rule of 2 and sizes on the whole account when a held instrument has no row (LUC-176),
+# and a broker with capacity, funding and a stop, target or breakeven has bit 13 of its flag word, no params: the rest
+# of an exit part-filled at the open pays the bar's funding (LUC-178). Such a program is IR 27 by `save()` and
+# `to_text()` alike, whatever else it has; every other program keeps its version and its text.
+CORRECTED_IR_VERSION = 27
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
@@ -402,8 +408,13 @@ class IR:
         (design 0038, phase 3) IR 26, with its ``chain`` section: its rule,
         the calendar table it reads and ``table`` (``(names, last_trade,
         first_notice)``; the program's own table,
-        ``weir.futures.program_table``, by default)."""
-        if self.futures is not None:  # design 0038, phase 3: a futures program is IR 26, whatever else it has
+        ``weir.futures.program_table``, by default). A portfolio with
+        ``absent="hold"`` (LUC-176) and a strategy with capacity, funding and
+        a stop, target or breakeven (LUC-178) are IR 27, whatever else they
+        have."""
+        if self.corrected:  # LUC-176, LUC-178
+            lines = [f"weir-ir {CORRECTED_IR_VERSION}", *self.declarations()]
+        elif self.futures is not None:  # design 0038, phase 3: a futures program is IR 26, whatever else it has
             lines = [f"weir-ir {FUTURES_IR_VERSION}", *self.declarations()]
         elif self.account_rules:
             lines = [f"weir-ir {ACCOUNT_RULES_IR_VERSION}", *self.declarations()]
@@ -659,6 +670,13 @@ class IR:
     def account_rules(self) -> bool:
         """Whether the program has a broker with account rules (design 0037; IR 25 since its phase 2)."""
         return any(n.op == "broker" and engine_py.broker_account(n.params) for n in self.walk())
+
+    @cached_property
+    def corrected(self) -> bool:
+        """Whether the program carries one of IR 27's marks: a portfolio that sizes on the whole account (LUC-176), or
+        a broker whose part-filled exits leave the rest paying funding (LUC-178)."""
+        return any((n.op == "portfolio" and n.params[12] == engine_py.HOLD_WHOLE)
+                   or (n.op == "broker" and engine_py.broker_rest_funding(n.params)) for n in self.walk())
 
     @cached_property
     def two_exits(self) -> bool:
@@ -2088,12 +2106,15 @@ class Signal:
         0038, phase 3) is IR 26, with its contract table: ``contracts``
         (a contract table, as ``live(contracts=)`` takes it; provisional, as
         ``futures=`` is), or the spec's listing from 2000 to 2035 on its
-        calendar."""
+        calendar. A portfolio with ``absent="hold"`` (LUC-176) and a strategy
+        with capacity, funding and a stop, target or breakeven (LUC-178) are
+        IR 27, whatever else they have."""
         self._check_saveable()
         table = self._saved_table(contracts)
         if self.ir.derived:
             return self._calendar_saved_text(table)
-        version = (FUTURES_IR_VERSION if self.ir.futures is not None
+        version = (CORRECTED_IR_VERSION if self.ir.corrected
+                   else FUTURES_IR_VERSION if self.ir.futures is not None
                    else ACCOUNT_RULES_IR_VERSION if self.ir.account_rules
                    else COST_SERIES_IR_VERSION if self.ir.cost_series
                    else MANAGEMENT_IR_VERSION if self.ir.management
@@ -2150,7 +2171,8 @@ class Signal:
         ``derived``) among the declarations, where the fingerprint doesn't read them."""
         from . import __version__
         from . import calendars as cals
-        version = (FUTURES_IR_VERSION if self.ir.futures is not None  # design 0038: IR 26
+        version = (CORRECTED_IR_VERSION if self.ir.corrected  # LUC-176, LUC-178: IR 27
+                   else FUTURES_IR_VERSION if self.ir.futures is not None  # design 0038: IR 26
                    else ACCOUNT_RULES_IR_VERSION if self.ir.account_rules else CALENDAR_IR_VERSION)  # 0037: IR 25
         lines = [f"weir-ir {version}", f"writer weir-signals {__version__}",
                  f"signal {'_'.join(self.name.split()) or 'signal'}", *self.ir.declarations()]

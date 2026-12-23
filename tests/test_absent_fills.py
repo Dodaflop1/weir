@@ -214,8 +214,8 @@ class SwitchCosts(unittest.TestCase):
 
     def test_after_a_fill_without_a_row(self):
         # B is sold on day 5, where it has no row: a switch after that trades A alone. Of 1,000: 250 against 125
-        # of A, so 125 is traded. Held instead, B is set aside when A is sized: 187.5 of A and 250 of B against 109.375
-        # and 125, so 203.125
+        # of A, so 125 is traded. Held instead, B stays at 250 against 125, and A is sized on the whole account (LUC-176),
+        # so 250 is traded
         days = pd.date_range("2024-01-01", periods=12)
         rows = [(d, n, 10.0, 10.0, .25, float(i in (0, 4)), 0.0) for i, d in enumerate(days) for n in "AB"
                 if n == "A" or i < 4]
@@ -226,7 +226,7 @@ class SwitchCosts(unittest.TestCase):
                 hold = self.switched(d, e, **kw)
                 sold = self.switched(d, e, absent="last_close", **kw)
                 k = len(sold) - 1
-                self.assertAlmostEqual(sold[k] / hold[k], 125.0 / 203.125, delta=.001)
+                self.assertAlmostEqual(sold[k] / hold[k], 125.0 / 250.0, delta=.001)
 
 
 class RandomPortfolios(unittest.TestCase):

@@ -497,6 +497,15 @@ class _Walker:
                     out.append((s, q, px))
         return out
 
+    def _points_before_zero(self, br, stepped) -> tuple:
+        """LUC-177: the per-contract initial and maintenance dollars in force at a close of 0, as points of price: those
+        of the last close that isn't 0, NaN without one (``stepped``: the bars with prices so far)."""
+        known = stepped[self.c[stepped] != 0.0]
+        if not len(known):
+            return math.nan, math.nan
+        px = abs(br._price(self.c[known[-1]]))
+        return abs(self.margin[0][known[-1]]) * px, abs(self.margin[1][known[-1]]) * px
+
     def _rebuilt_liq(self, t, earlier) -> float:
         """The liquidation level after bar ``t``'s earlier fills, as ``_Impacts.bar`` rebuilds it: the position,
         average and cash of the last close, the earlier fills replayed, at the margin rates read at the last close
@@ -510,7 +519,9 @@ class _Walker:
         else:
             j = np.flatnonzero(self.stepped[:t])
             if len(j):
-                br._rates(self.margin[0][j[-1]], self.margin[1][j[-1]], scratch)
+                if br.rc_per_contract and self.c[j[-1]] == 0.0:
+                    br.points = self._points_before_zero(br, j)
+                br._rates(self.margin[0][j[-1]], self.margin[1][j[-1]], scratch, self.c[j[-1]])
             elif self.prior is not None:
                 br.i_l, br.m_l, br.i_s, br.m_s = self.prior["rates"]
         p = t - 1

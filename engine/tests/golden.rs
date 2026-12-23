@@ -347,10 +347,10 @@ fn refused_golden_files_give_their_error() {
         };
         assert_eq!(got, want.join(" "), "{name}: {err}");
     }
-    let future = Program::load(golden_dir().join("v27_future.weir-ir")).unwrap_err();
+    let future = Program::load(golden_dir().join("v28_future.weir-ir")).unwrap_err();
     assert_eq!(
         future.to_string(),
-        "unsupported IR version 27: this engine reads IR 1 to 26; the file was written by weir-signals 27.0.0; \
+        "unsupported IR version 28: this engine reads IR 1 to 27; the file was written by weir-signals 28.0.0; \
          upgrade weir-signals"
     );
 }

@@ -215,7 +215,8 @@ class Breakeven:
 def from_entry(r) -> FromEntry:
     """A stop or target relative to the entry fill, signed by side: for a long,
     ``from_entry(-0.02)`` is 2% below the fill, ``from_entry(0.03)`` 3% above;
-    for a short the signs flip, so the same rule works both ways."""
+    for a short the signs flip, so the same rule works both ways. Below 0 it is
+    a fraction of the price's size: 10% below a fill at -10 is -11."""
     return FromEntry(r)
 
 
@@ -741,7 +742,9 @@ class Margin:
         ``maintenance`` dollars per contract, both sides. It compiles to 0022's rates, ``dollars / (close ·
         point_value)`` read at each decision close at the held contract's own close; at a roll's fill the broker
         divides them by the roll's factor, so they give the stated dollars on the new contract. Fixed amounts only
-        for now. **Provisional:** it may change in a 1.x feature release."""
+        for now. **Provisional:** it may change in a 1.x feature release. At a close
+        so low that the maintenance dollars are at least what the contract is worth, the broker uses the dollars
+        themselves (LUC-177)."""
         return PerContractMargin(initial, maintenance, liquidation_fee_pct, deficit=deficit)
 
 
@@ -1502,6 +1505,9 @@ class Strategy(Signal):
                  | (engine_py.FLAG_COST_SERIES if series else 0)
                  | (engine_py.FLAG_ACCOUNT if account is not None else 0)
                  | (engine_py.FLAG_ROLL if roll_block else 0))
+        if self.capacity is not None and self._charges_funding(o) and (stop_mode != 0.0 or target_mode != 0.0
+                                                                       or be_mode != 0.0):
+            flags |= engine_py.FLAG_REST_FUNDING  # LUC-178: only where a bracket can fill in part and funding is charged
         if flags:
             # design 0021 (D13) and 0022 (§5.1): the tick pair always (0 0 off a grid), the flag word, then each
             # set bit's params in bit order: capacity (max participation, k, the open reference), margin
@@ -1557,6 +1563,10 @@ class Strategy(Signal):
             for name, src in ACCOUNT_OUTPUTS.items():
                 out[name] = Expr("cs_account", (out[src], *nan), (float(self.sleeves), self.sleeve), Notional, None)
         return out
+
+    def _charges_funding(self, o: Orders) -> bool:
+        """Whether the broker can charge funding: a series (``Orders(funding=)``) or the constant ``funding_pct``."""
+        return self._financing_params is not None and (o.funding is not None or self._financing_params[2] != 0.0)
 
     def _roll_block(self, price) -> tuple | None:
         """Design 0038 phase 2's roll block: whether `roll_costs` is given, its adverse move, commission rate, per

@@ -81,7 +81,7 @@ step.expected_fills  # what the backtest would have filled on this bar
 | `entry` | +1, -1 or 0. A request to be long or short from the next bar. |
 | `entry_type` | `"market"` (default): next open. `limit=price` or `stop=price`: resting until filled or cancelled. |
 | `exit` | Bool. Close the position at the next open. |
-| `stop`, `target` | Bracket levels: an absolute price series, or `from_entry(r)` (fill price × (1 + side·r)). Re-read every bar while in a position, so trailing stops work, e.g. a `scan` from #13. `frozen=True` keeps the levels decided at entry. |
+| `stop`, `target` | Bracket levels: an absolute price series, or `from_entry(r)` (fill price × (1 + side·r), or below 0 × (1 − side·r), LUC-177). Re-read every bar while in a position, so trailing stops work, e.g. a `scan` from #13. `frozen=True` keeps the levels decided at entry. |
 | `when_in_position` | `"ignore"`: entries are ignored while in a position (ATR Trend, Momentum). `"reverse"`: an opposite entry closes and reopens at the same open (EWO). |
 
 ### Sizing and costs

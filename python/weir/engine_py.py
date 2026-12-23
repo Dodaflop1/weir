@@ -3125,17 +3125,22 @@ SPLIT_VERSION = 18  # the first IR with bit 1 (design 0020, §6.1 and §6.3)
 # are divided by the roll's factor at its fill, so they keep the stated dollars on the new contract). Its args:
 # `_roll`, `_roll_old_open`, `_expire`.
 FLAG_ROLL = 4096
+# bit 13: a stop or target that fills only in part at the open leaves the rest paying the bar's funding (LUC-178, IR
+# 27). No params, args or outputs. Without it (a program saved before) that bar charges the rest nothing.
+FLAG_REST_FUNDING = 8192
 FLAG_KNOWN = (FLAG_CAPACITY | FLAG_SPLIT | FLAG_MARGIN | FLAG_FINANCING | FLAG_ENTRY_ORDERS | FLAG_PERCENT_COSTS
-              | FLAG_MANAGEMENT | FLAG_COST_SERIES | FLAG_ACCOUNT | FLAG_ROLL)
-FLAG_RESERVED = ~((1 << 13) - 1)  # bits 13 and up must be 0 (bit 4 belongs to design 0020, 5 and 6 to 0026)
+              | FLAG_MANAGEMENT | FLAG_COST_SERIES | FLAG_ACCOUNT | FLAG_ROLL | FLAG_REST_FUNDING)
+FLAG_RESERVED = ~((1 << 14) - 1)  # bits 14 and up must be 0 (bit 4 belongs to design 0020, 5 and 6 to 0026)
 FLAG_ORDER = (FLAG_CAPACITY, FLAG_SPLIT, FLAG_MARGIN, FLAG_FINANCING, FLAG_ENTRY_ORDERS, FLAG_PERCENT_COSTS,
-              FLAG_MANAGEMENT, FLAG_COST_SERIES, FLAG_ACCOUNT, FLAG_ROLL)
+              FLAG_MANAGEMENT, FLAG_COST_SERIES, FLAG_ACCOUNT, FLAG_ROLL, FLAG_REST_FUNDING)
 CAPACITY_PARAMS = 21             # 15 + the tick pair + the flag word + 3
 # design 0022 (§5.1): each set bit's params, args and outputs follow in bit order
 BLOCK_PARAMS = {FLAG_CAPACITY: 3, FLAG_SPLIT: 0, FLAG_MARGIN: 6, FLAG_FINANCING: 5, FLAG_ENTRY_ORDERS: 2,
-                FLAG_PERCENT_COSTS: 4, FLAG_MANAGEMENT: 5, FLAG_COST_SERIES: 10, FLAG_ACCOUNT: 18, FLAG_ROLL: 9}
+                FLAG_PERCENT_COSTS: 4, FLAG_MANAGEMENT: 5, FLAG_COST_SERIES: 10, FLAG_ACCOUNT: 18, FLAG_ROLL: 9,
+                FLAG_REST_FUNDING: 0}
 BLOCK_ARGS = {FLAG_CAPACITY: 3, FLAG_SPLIT: 1, FLAG_MARGIN: 2, FLAG_FINANCING: 3, FLAG_ENTRY_ORDERS: 2,
-              FLAG_PERCENT_COSTS: 0, FLAG_MANAGEMENT: 2, FLAG_ACCOUNT: 1, FLAG_ROLL: 3}
+              FLAG_PERCENT_COSTS: 0, FLAG_MANAGEMENT: 2, FLAG_ACCOUNT: 1, FLAG_ROLL: 3,
+              FLAG_REST_FUNDING: 0}
 CAPACITY_OUTPUT_NAMES = BROKER_OUTPUTS[18:22]
 # margin (bit 2): the level for the next bar, the requirement at the close, and per-bar counts: an entry cut by
 # initial margin (W0914), a margin series value clamped (W0916), the deficit forgiven (deficit="forgive")
@@ -3204,6 +3209,8 @@ MAX_MAINTENANCE = 1.0 - 1e-6
 # a long's liquidation level at most this fraction of its average price is no level (§3.2: an unlevered long
 # can't be liquidated): rounding leaves a fully funded long's exact 0 a few ulps above it (LUC-106's review)
 NO_LONG_LEVEL = 1e-9
+# LUC-177: a relative allowance on the entry cut where the initial margin is dollars per contract
+POINTS_SNAP = 1e-12
 
 
 def broker_flags(params) -> int:
@@ -3266,6 +3273,11 @@ def broker_account(params) -> bool:
 def broker_roll(params) -> bool:
     """Whether a broker trades futures rolls (design 0038, phase 2: flag bit 12)."""
     return bool(broker_flags(params) & FLAG_ROLL)
+
+
+def broker_rest_funding(params) -> bool:
+    """Whether the rest of a stop or target part-filled at the open pays the bar's funding (LUC-178: flag bit 13)."""
+    return bool(broker_flags(params) & FLAG_REST_FUNDING)
 
 
 def broker_fill_bar(params) -> bool:
@@ -3605,8 +3617,11 @@ class Broker:
             raise ValueError(f"broker flag word {flags}: only bits 0 (capacity, design 0021), 1 (splits, design "
                              "0020), 2 (margin) and 3 (financing, design 0022), 7 (entry orders, design 0036), 8 "
                              "(percent costs, design 0039), 9 (trade management, design 0036), 10 (cost series, "
-                             "design 0039), 11 (account rules, design 0037) and 12 (futures rolls, design 0038) are "
-                             "supported")
+                             "design 0039), 11 (account rules, design 0037), 12 (futures rolls, design 0038) and 13 (funding "
+                             "on a part-filled exit's rest, LUC-178) are supported")
+        self.rest_funding = bool(flags & FLAG_REST_FUNDING)
+        if self.rest_funding and not (flags & FLAG_CAPACITY and flags & FLAG_FINANCING):
+            raise ValueError("broker flag bit 13 (funding on a part-filled exit's rest) needs capacity and financing")
         self.capacity = bool(flags & FLAG_CAPACITY)
         # design 0020, phase 3: the bar's split, read before anything else on the row (§6.3)
         self.split = bool(flags & FLAG_SPLIT)
@@ -3793,6 +3808,7 @@ class Broker:
         self.last_c = NAN        # the last stepped close (an expiry with no bar fills there, §3.3)
         self._fill_bar_roll = False
         self.rc_per_contract = False
+        self.points = (NAN, NAN)  # per step: the initial and maintenance dollars in force before this close, as points
         if self.roll:
             at, self.r_arg = self.blocks[FLAG_ROLL]
             given, adv, rate, unit, order, fsum, off, mode, per_contract = (float(x) for x in params[at:at + 9])
@@ -4014,6 +4030,8 @@ class Broker:
         contract's open on, they are divided by ``r``, the ratio of the two decision closes, so they give the stated
         dollars on the new contract until the next close reads its own."""
         if self.margin and self.rc_per_contract and r != 1.0:
+            if self.m_l < 0.0:  # the dollars themselves (`_rates`, LUC-177), the same on any contract
+                return
             self.i_l, self.m_l = self.i_l / r, self.m_l / r
             self.i_s, self.m_s = self.i_s / r, self.m_s / r
 
@@ -4102,7 +4120,9 @@ class Broker:
         if mode == 1.0:
             return self._round_level(v, up)
         if mode == 2.0:
-            return self._round_level(self._price(px) * (1.0 + side * v), up)
+            p = self._price(px)
+            # LUC-175's rule for `from_entry`: a fraction of the fill price's size, so below 0 the sign turns
+            return self._round_level(p * (1.0 - side * v) if p < 0.0 else p * (1.0 + side * v), up)
         return NAN
 
     # --- design 0036, phase 2: the trail's and the breakeven floor's levels ---------------
@@ -4115,7 +4135,7 @@ class Broker:
         m, up = self.stop_mode, self._stop_up(side)
         if m == 3.0:
             return self.overflow.checked(int(best) - int(side * d))
-        dist = d if m == 1.0 else self._price(ref) * d
+        dist = d if m == 1.0 else abs(self._price(ref)) * d
         return self._round_level(self._price(best) - side * dist, up)
 
     def _entry_stop(self, v, side, px, raw):
@@ -4380,18 +4400,21 @@ class Broker:
             return 0.0
         if q == 0.0:
             return q
-        denom = notional * (i + self.c_rate) + self.c_unit
+        # LUC-177: below 0, the initial margin is dollars per contract, whatever the price
+        denom = (notional * (i + self.c_rate) if not i < 0.0 else notional * self.c_rate - i * self.pv) + self.c_unit
         if not (notional > 0.0 and denom > 0.0):
             # no initial margin is defined at a price at or below 0 (or a notional that underflows to 0): nothing
             # placed, counted
             out[self.o_capped] = 1.0
             return 0.0
         q_max = (E - self.c_order) / denom
+        if i < 0.0:  # the dollars were read back from a rate, so exactly the stated ones can come out a few ulps short
+            q_max *= 1.0 + POINTS_SNAP
         if not q_max > 0.0:
             q_max = 0.0
         if abs(q) <= q_max:
             return q
-        if i * (abs(q) * notional) > E:  # not only the commission's room
+        if (i * (abs(q) * notional) if not i < 0.0 else -i * (abs(q) * self.pv)) > E:  # not only the commission's room
             out[self.o_capped] = 1.0
         return math.copysign(q_max, q)
 
@@ -4409,7 +4432,11 @@ class Broker:
         if self.qty == 0.0:
             return NAN
         avg = self._price(self.avg)
-        if self.qty > 0.0:
+        if (m_l if self.qty > 0.0 else m_s) < 0.0:  # LUC-177: dollars per contract
+            level = self._points_level(m_l, m_s)
+            if self.qty > 0.0 and not level > NO_LONG_LEVEL * avg:
+                return NAN
+        elif self.qty > 0.0:
             w = self.qty * self.pv
             d = w * (1.0 - m_l)
             if not d > 0.0:  # a subnormal position (times its point value) can round the divisor to 0: no level
@@ -4434,6 +4461,16 @@ class Broker:
             return n
         return level
 
+    def _points_level(self, m_l, m_s):
+        """The price at which equity meets a maintenance in dollars per contract, ``D`` points of price (``-m``,
+        ``_rates``): ``avg + D - cash / u`` for a long, ``avg + cash / s - D`` for a short (LUC-177)."""
+        avg = self._price(self.avg)
+        if self.qty > 0.0:
+            w = self.qty * self.pv
+            return avg - m_l - self.cash / w if w > 0.0 else NAN
+        w = -self.qty * self.pv
+        return avg + self.cash / w + m_s if w > 0.0 else NAN
+
     def _liq_shown(self, c):
         """``liq_price``: ``_liq_level``, a short's below 0 on the value's size only where a price in use, the close
         ``c`` or the average, is below 0: above 0 the column keeps its old bits, though charges can leave an account
@@ -4449,18 +4486,23 @@ class Broker:
             return self._liq_level(m_l, m_s, True)
         avg = self._price(self.avg)
         w = self.qty * self.pv
-        owed = w * avg - self.cash
-        if _isnan(owed):
-            return NAN
-        d = w * (1.0 - m_l)
-        if d > 0.0 and owed / d > max(NO_LONG_LEVEL * avg, 0.0):
-            return self._liq_level(m_l, m_s)
-        if owed > -NO_LONG_LEVEL * abs(w * avg):
-            owed = 0.0
-        d = w * (1.0 + m_l)
-        if not d > 0.0:
-            return NAN
-        level = owed / d
+        if m_l < 0.0:  # LUC-177: dollars per contract
+            level = self._points_level(m_l, m_s)
+            if level > max(NO_LONG_LEVEL * avg, 0.0):
+                return self._liq_level(m_l, m_s)
+        else:
+            owed = w * avg - self.cash
+            if _isnan(owed):
+                return NAN
+            d = w * (1.0 - m_l)
+            if d > 0.0 and owed / d > max(NO_LONG_LEVEL * avg, 0.0):
+                return self._liq_level(m_l, m_s)
+            if owed > -NO_LONG_LEVEL * abs(w * avg):
+                owed = 0.0
+            d = w * (1.0 + m_l)
+            if not d > 0.0:
+                return NAN
+            level = owed / d
         if not level > -math.inf:
             return NAN
         if self.tick:
@@ -4468,17 +4510,31 @@ class Broker:
             return NAN if _isnan(n) or abs(n) > MAX_TICKS else n
         return level
 
-    def _rates(self, i_series, m_series, out):
+    def _rates(self, i_series, m_series, out, c=NAN):
         """The margin rates read at this close (§3.1, as the owner decided on LUC-106). For each side, a series
         value applies where it is given and not NaN, except that an explicit ``initial_short`` /
         ``maintenance_short`` wins for shorts; otherwise the side's constant. A series value out of range
         (``initial`` below 1e-6, ``maintenance`` negative, at or above 1 - 1e-6, or above the side's
         initial) is treated as missing on that bar (the side's constant applies) and counted (W0916). If a
         valid initial from a series is below the side's constant maintenance, the constant initial applies too,
-        so the pair always satisfies ``0 <= maintenance <= initial`` and ``maintenance < 1``."""
+        so the pair always satisfies ``0 <= maintenance <= initial`` and ``maintenance < 1``.
+
+        With ``Margin.per_contract`` the series is dollars over the close ``c``'s value. Where the dollars are at
+        least what the contract is worth, no rate below 1 gives them, so both margins are kept as the dollars themselves
+        (LUC-177): minus their points of price, ``-(dollars / point value)``, for both sides (a rate is never below 0).
+        At a close of 0, which no rate can be read from, they are the points in force before it."""
         bad = False
         if self.roll and self.rc_per_contract:  # LUC-175: dollars over a negative close are still those dollars
             i_series, m_series = abs(i_series), abs(m_series)
+            if m_series > MAX_MAINTENANCE:
+                px = abs(self._price(c))
+                i, m = i_series * px, m_series * px
+                if not i < math.inf:
+                    i, m = self.points
+                if 0.0 < m <= i < math.inf:
+                    self.i_l = self.i_s = -i
+                    self.m_l = self.m_s = -m
+                    return
         rates = []
         for ci, cm, own_i, own_m in ((self.c_i, self.c_m, False, False),
                                      (self.c_is, self.c_ms, self.own_is, self.own_ms)):
@@ -4775,6 +4831,9 @@ class Broker:
         # design 0038, §4.1: on a roll's fill bar, a position still held is the old contract's, so what closes it at
         # this open (a pending exit, a reversal's closing leg, an account rule's flatten) fills at the old open
         rolling = self.roll and self._fill_bar_roll
+        if self.rc_per_contract and self.margin:  # LUC-177: the dollars in force, as points of price
+            k = -1.0 if self.m_l < 0.0 else abs(self._price(self.last_c))
+            self.points = (self.i_l * k, self.m_l * k)
         o_close = old_open if rolling and self.qty != 0.0 and not _isnan(old_open) else o
         if self.acct:  # design 0037, §3.2 step 0: the evaluation's start or a new day, then a forced flatten
             t_acct = args[self.a_arg]
@@ -4854,13 +4913,13 @@ class Broker:
             if fill is not None:
                 if why == STOP and is_liq:
                     why = LIQUIDATION
-                if fill == o:
-                    u_open = 0.0  # closed at the open: it held nothing across the bar (D10)
                 if why == LIQUIDATION:
                     self._liquidate(fill, out, w_open if fill == o else w_bar)
                 else:
                     # a gap through the level fills at the open; a level crossed inside the bar, at the level
                     self._close(fill, why, out, *self._w(w_open if fill == o else w_bar))
+                if fill == o:
+                    u_open = self._held_after_open()
         if self.acct:
             if not brackets and self.qty != 0.0:  # D2: the account level acts on the fill bar too
                 # with `path="worst"` the walk may take the other order: the rest of the bar (the best price since
@@ -5021,10 +5080,11 @@ class Broker:
         out[13], out[14] = self.pend_limit, 1.0 if moc else 0.0
         if self.margin:
             ma = self.blocks[FLAG_MARGIN][1]
-            self._rates(args[ma], args[ma + 1], out)  # read at this close: the next bar's entries and level
+            self._rates(args[ma], args[ma + 1], out, c)  # read at this close: the next bar's entries and level
             out[self.o_liq] = self._liq_shown(c)
             m = self.m_l if self.qty > 0.0 else self.m_s
-            out[self.o_maint] = m * ((abs(self.qty) * self.pv) * abs(self._price(c))) if self.qty != 0.0 else 0.0
+            held = abs(self.qty) * self.pv
+            out[self.o_maint] = 0.0 if self.qty == 0.0 else -m * held if m < 0.0 else m * (held * abs(self._price(c)))
         if self.financing:
             o_f = self.o_funding
             out[o_f], out[o_f + 1], out[o_f + 2] = self.cum_funding, self.cum_borrow, self.cum_carry
@@ -5051,7 +5111,13 @@ class Broker:
             self._liquidate(fill, out, w)
         else:
             self._close(fill, why, out, *self._w(w))
-        return 0.0 if at_open else u_open
+        return self._held_after_open() if at_open else u_open
+
+    def _held_after_open(self) -> float:
+        """The position held across the bar after a stop, target or liquidation filled at its open (design 0022,
+        D10): what is left, since capacity can cut the fill (LUC-178). A program without flag bit 13, saved before
+        IR 27, counts nothing, as it did."""
+        return self.qty if self.rest_funding else 0.0
 
     def _fill_bar_decide(self, path, seg, start, h, l):
         """``_fill_bar_exits``' choice, ``(fill, reason)`` or ``(None, 0.0)``, without filling it."""
@@ -5786,6 +5852,7 @@ class Broker:
 # number of ticks, and `mark`, `fill_price` and `delist_price` are tick counts
 # (the program converts them at its outputs, as for the broker).
 PORTFOLIO = "portfolio"
+HOLD_WHOLE = 2.0  # `absent="hold"` since IR 27 (LUC-176): sized on the whole account; 0 before, less what is held aside
 PORTFOLIO_FLAG_WORD = 15  # design 0020, phase 3: after the 13 params and the tick pair (0 0 off a grid)
 
 
@@ -5854,10 +5921,12 @@ def lot_units(u, lot):
     return ticks_to_price(n, scale[0], scale[1])
 
 
-def solve_equity(T, w, c, idx, k, cost) -> float:
+def solve_equity(T, w, c, idx, k, cost, base=None) -> float:
     """The equity left after a rebalance's costs (design 0015, §5.3): the fixed
     point of ``f(x) = T - sum_i cost(i, w_i * x - c_i)`` over the lanes
-    ``idx[:k]``, summed in lane order with Neumaier compensation. Iterates
+    ``idx[:k]`` (``w_i * base(x)`` with ``base``, the size the weights apply to
+    when a holding is held aside, LUC-176), summed in lane order with Neumaier
+    compensation. Iterates
     ``x0 = T, x_{n+1} = f(x_n)`` and stops when ``x_{n+1} == x_n``; on a
     two-cycle of adjacent floats (``x_{n+1} == x_{n-1}``) it takes
     ``min(x_n, x_{n+1})``; after ``SOLVE_MAX_STEPS`` steps the minimum of the
@@ -5865,9 +5934,10 @@ def solve_equity(T, w, c, idx, k, cost) -> float:
     schedule gets the same bits."""
     def f(x):
         acc = _Neumaier()
+        b = x if base is None else base(x)
         for m in range(k):
             i = idx[m]
-            acc.add(cost(i, w[i] * x - c[i]))
+            acc.add(cost(i, w[i] * b - c[i]))
         return T - acc.value()
 
     prev, x = NAN, T
@@ -5914,7 +5984,8 @@ class Portfolio:
          else, if ``rebalance`` is true in any present lane, the targets:
          weights (NaN is 0; clipped at 0 when long only, W0905), scaled down
          to ``max_gross`` (W0904), times ``1 - cash_buffer``; the absent
-         lanes' value is held aside; the equity after costs is solved for
+         lanes' holdings are kept, and the others share what ``max_gross``
+         leaves (LUC-176); the equity after costs is solved for
          (``solve_equity``); orders are ``w * V' / close - units``. They wait
          for the next open, or fill now at the close with ``fills="close"``;
       6. equity at or below zero flags a liquidation and stops the portfolio.
@@ -5943,6 +6014,7 @@ class Portfolio:
         self.long_only = long_only != 0.0
         self.pre_trade = cost_basis == 1.0
         self.last_close = absent == 1.0
+        self.whole = absent == HOLD_WHOLE  # LUC-176: sized on the whole account (IR 27); 0: a program saved before
         self.cash_account = self.long_only and self.max_gross <= 1.0
         self.n = 0
         # per-lane state
@@ -6334,9 +6406,9 @@ class Portfolio:
         return any(present[j] and not _isnan(reb[j]) and reb[j] != 0.0 for j in range(self.n))
 
     def _only_closes(self, k, equity) -> float:
-        """The orders of a row with a price at or below 0 and nothing to size with (LUC-173): the lanes of
-        ``_idx[:k]`` whose target is 0 are closed, the others keep their units. Returns the turnover (NaN if no
-        lane is closed)."""
+        """The orders of a row with nothing to size with, and a price at or below 0 (LUC-173) or a holding held
+        aside (LUC-176): the lanes of ``_idx[:k]`` whose target is 0 are closed, the others keep their units.
+        Returns the turnover (NaN if no lane is closed)."""
         traded, closes = _Neumaier(), False
         for m in range(k):
             i = self._idx[m]
@@ -6355,6 +6427,19 @@ class Portfolio:
                 self.pending[i] = d
                 self.pend_comm[i] = self._comm[i] if self.pre_trade else 0.0
         return traded.value() / equity if closes else NAN
+
+    def _base(self, gross, aside):
+        """What the weights apply to when holdings of size ``aside`` are held aside (LUC-176): the equity ``x``, but
+        no more than leaves the exposure within ``max_gross``, ``gross * base + aside <= max_gross * x``, and at
+        least 0. ``gross`` is the weights' size after ``max_gross``."""
+        most = self.max_gross
+
+        def base(x):
+            if gross == 0.0:
+                return x
+            b = (most * x - aside) / gross
+            return x if b >= x else (b if b > 0.0 else 0.0)
+        return base
 
     def _decide(self, present, o, c, w, dl, lot, equity, out) -> float:
         """Step 5: set the orders (``_q`` and ``_comm``, or ``pending``), write
@@ -6402,6 +6487,7 @@ class Portfolio:
             self.scaled += 1
         keep = 1.0 - self.buffer
         held = _Neumaier()  # the value of lanes that don't take part (absent), held aside
+        aside = _Neumaier()  # and its size (LUC-176)
         m = 0
         k = 0
         for j in range(n):
@@ -6417,25 +6503,40 @@ class Portfolio:
                     k += 1
             elif self.units[j] != 0.0:
                 v = self._money(self.units[j], self.mark[j])
+                aside.add(abs(v))
                 if not (unpriced and v < 0.0):  # LUC-173: a holding worth less than 0 adds nothing to size with
                     held.add(v)
-        T = equity - held.value()
         if equity <= 0.0:
             return NAN  # a bust account doesn't rebalance (step 6 liquidates it)
+        T, base = equity - held.value(), None
+        closes = unpriced  # with nothing to size with, the targets of 0 still close
+        if self.whole and not unpriced:  # LUC-176; a row with a price at or below 0 keeps LUC-173's rule
+            T = equity
+            if aside.value() > 0.0:
+                closes = True
+                base = self._base(min(g, self.max_gross), aside.value())
         if T <= 0.0:
-            return self._only_closes(k, equity) if unpriced else NAN
+            return self._only_closes(k, equity) if closes else NAN
         if self.pre_trade:
-            x_cost = T
+            x_cost = T if base is None else base(T)
             acc = _Neumaier()
             for m in range(k):
                 i = idx[m]
-                acc.add(self._cost(i, ww[i] * T - cv[i]))
+                acc.add(self._cost(i, ww[i] * x_cost - cv[i]))
             v_after = T - acc.value()
         else:
-            v_after = solve_equity(T, ww, cv, idx, k, self._cost)
+            v_after = (solve_equity(T, ww, cv, idx, k, self._cost) if base is None else
+                       solve_equity(T, ww, cv, idx, k, self._cost, base))
             x_cost = v_after
         if not v_after > 0.0:
-            return self._only_closes(k, equity) if unpriced else NAN
+            return self._only_closes(k, equity) if closes else NAN
+        if base is not None:  # what the weights apply to; each lane's `target` is its share of the account
+            left, v_after = v_after, base(v_after)
+            if not self.pre_trade:
+                x_cost = v_after
+            if v_after != left:
+                for m in range(k):
+                    out[idx[m]][3] = (ww[idx[m]] * v_after) / left
         traded = _Neumaier()
         for m in range(k):
             i = idx[m]
@@ -6453,7 +6554,7 @@ class Portfolio:
                              and abs(self._money(d, px[i])) < self.min_notional):
                 d = 0.0
             if self.pre_trade:
-                comm[i] = self._commission(i, ww[i] * T - cv[i])
+                comm[i] = self._commission(i, ww[i] * x_cost - cv[i])
             if self.at_close:
                 q[i] = d
             else:
