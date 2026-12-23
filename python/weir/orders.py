@@ -2582,7 +2582,7 @@ class _Impacts:
     """Design 0021's impact of each fill of a capacity broker without percent costs, whose bars hold only each
     bar's total (``impact``). For each bar, in the broker's order: each fill's price before costs
     (``_raw_price``; a liquidation's level read from ``liq_price`` at the last close when it is the bar's first
-    fill, else rebuilt by the broker's ``_liq_level`` from the position, average and cash after replaying the
+    fill, else rebuilt by the broker's ``_liq_check`` from the position, average and cash after replaying the
     bar's earlier fills, at the margin rates the broker read at its last stepped close), the reference volume it
     reads (``_at_open``), the units the bar filled so far, and the broker's own ``_impact``. Each fill is checked by
     giving its price bit for bit (``_impact_price``), and the bar's impacts, summed as the broker sums them,
@@ -2657,7 +2657,7 @@ class _Impacts:
             if br.margin:
                 if self.by_series:
                     self._rates(t)
-                lv[4] = br._liq_level(br.m_l, br.m_s)
+                lv[4] = br._liq_check(br.m_l, br.m_s)
         if self.split is not None and br.open_from != 1.0:  # the open reference: in the shares of its own close
             last = t - 1
             while last >= 0 and (self.o[last] != self.o[last] or self.c[last] != self.c[last]):
@@ -2672,10 +2672,11 @@ class _Impacts:
                 # fill, which no column holds
                 raise ValueError(FILL_BAR_COSTS)
             liq = reason == engine_py.LIQUIDATION and slot != 1
-            if k and liq:  # the level after the bar's earlier fills
+            # the level after the bar's earlier fills, or one `liq_price` leaves blank (a long's at or below 0)
+            if liq and (k or lv[4] != lv[4]):
                 if self.by_series:
                     self._rates(t)
-                lv[4] = br._liq_level(br.m_l, br.m_s)
+                lv[4] = br._liq_check(br.m_l, br.m_s)
             u = u + abs(q)
             raw = _raw_price(slot, reason, side, start if liq else o, c, lv)
             money = None
@@ -2808,7 +2809,7 @@ def cost_table(b, strategy, prices=None, exact=False, times=None, split=None):
         for i in range(len(t)):
             aq = abs(q[i])
             w = Fraction(aq) * pv
-            comm = Fraction(((aq * bc["pv"]) * px[i]) * bc["rate"] + aq * bc["unit"] + bc["order"])
+            comm = Fraction(((aq * bc["pv"]) * abs(px[i])) * bc["rate"] + aq * bc["unit"] + bc["order"])
             if pct:
                 imp = w * Fraction(i_col[i]) if cap else Fraction(0)
                 paid, rr = w * Fraction(a_col[i]), Fraction(r[i])
@@ -2830,7 +2831,7 @@ def cost_table(b, strategy, prices=None, exact=False, times=None, split=None):
     else:
         aq = np.abs(q)
         w = aq * bc["pv"]
-        comm = ((aq * bc["pv"]) * px) * bc["rate"] + aq * bc["unit"] + bc["order"]  # the broker's float
+        comm = ((aq * bc["pv"]) * np.abs(px)) * bc["rate"] + aq * bc["unit"] + bc["order"]  # the broker's float
         if pct:
             imp = w * i_col if cap else np.zeros(len(t))
             paid = w * a_col
@@ -3009,7 +3010,7 @@ class _Seed:
             br = kernels[bi]
             row = {"position": br.qty, "avg_price": br.avg, "cash": br.cash, "stop": br.stop, "target": br.target,
                    "entry_limit": br.pend_limit, "entry_stop": br.pend_trigger if br.entry_orders else math.nan,
-                   "liq_price": br._liq_level(br.m_l, br.m_s) if br.margin else math.nan, "next_entry": br.pend,
+                   "liq_price": br._liq_check(br.m_l, br.m_s) if br.margin else math.nan, "next_entry": br.pend,
                    "rates": (br.i_l, br.m_l, br.i_s, br.m_s) if br.margin else None}
             # the open reference latched at the last close: `_open_reference`'s scan holds (NaN flag, value)
             latch = nodes[s.ir.outputs[list(s.output_names).index("open_volume")]]

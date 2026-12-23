@@ -1515,7 +1515,8 @@ impl Broker {
     /// §4.1 on a roll's fill bar, at the open (`engine_py.Broker._roll_open`).
     fn roll_open(&mut self, r: f64, old_open: f64, o: f64, overflow: &mut Overflow, row: usize) {
         let Some(rb) = self.roll else { return };
-        let r = if r.is_nan() { 1.0 } else { r };
+        let no_factor = r.is_nan();
+        let r = if no_factor { 1.0 } else { r };
         if self.qty != 0.0 && old_open.is_nan() && !self.last_c.is_nan() {
             let c = self.last_c;
             self.close(c, EXPIRY, NAN, false, overflow, row); // nothing to roll from: the old contract's last close
@@ -1542,7 +1543,7 @@ impl Broker {
                 }
             }
         }
-        self.roll_rates(&rb, r);
+        self.roll_rates(&rb, r, if no_factor { o } else { NAN });
         if roll && self.roll_legs(&rb, r, old_open, o, overflow, row) {
             self.expired = false;
             if self.acct.is_some() {
@@ -1556,7 +1557,12 @@ impl Broker {
 
     /// Per-contract margin (D7, §4.3): from the new contract's open on, the rates read at the decision close are
     /// divided by `r`, so they give the stated dollars on the new contract until the next close reads its own.
-    fn roll_rates(&mut self, rb: &RollBlock, r: f64) {
+    /// A roll with no factor (`o`, the new contract's open, given) where a price is at or below 0 takes the size of
+    /// the new open over the old contract's last close instead (LUC-175); 0 itself gives no ratio.
+    fn roll_rates(&mut self, rb: &RollBlock, r: f64, o: f64) {
+        let c = self.last_c;
+        let below = !o.is_nan() && (o < 0.0 || c < 0.0) && o != 0.0 && c != 0.0 && !c.is_nan();
+        let r = if below { (o / c).abs() } else { r };
         if self.margin.is_some() && rb.per_contract && r != 1.0 {
             self.i_l /= r;
             self.m_l /= r;
@@ -2036,7 +2042,8 @@ impl Broker {
     /// §3.2 step 2: the price at which equity meets the maintenance
     /// requirement, with the position, average and cash now. A long's level
     /// `(u * avg - cash) / (u * (1 - m))` (none when at most `NO_LONG_LEVEL`
-    /// times its average price), a short's `(cash + s * avg) / (s * (1 + m))`;
+    /// times its average price), a short's `(cash + s * avg) / (s * (1 + m))`
+    /// (over `s * (1 - m)` when that is below 0);
     /// on a tick grid rounded against the trader (up for a long, down for a
     /// short), a level beyond ±2^53 ticks "always reached" for a long and
     /// "none" for a short, never a tick overflow. NaN: no level.
@@ -2064,14 +2071,16 @@ impl Broker {
             level
         } else {
             let w = -self.qty * self.pv;
-            let d = w * (1.0 + self.m_s);
+            let have = self.cash + w * avg;
+            // below 0 the requirement is on the value's size (LUC-175)
+            let d = w * if have < 0.0 { 1.0 - self.m_s } else { 1.0 + self.m_s };
             if d.is_nan() || d <= 0.0 {
                 return NAN;
             }
             if planted(Bug::LevelOnEntryPrice) {
                 (self.cash + w * avg - self.m_s * (w * avg)) / w
             } else {
-                (self.cash + w * avg) / d
+                have / d
             }
         };
         if !(level > f64::NEG_INFINITY && level < f64::INFINITY) {
@@ -2092,34 +2101,28 @@ impl Broker {
         }
     }
 
-    /// The level the price is checked against: `liq_level`'s, or below 0, where the requirement is on the value's
-    /// size (LUC-175), `(u * avg - cash) / (u * (1 + m))` for a long and `(cash + s * avg) / (s * (1 - m))` for a
-    /// short. A fully funded long's is 0, a rounding residue on either side included. `liq_price` doesn't show a long's
-    /// level at or below 0. NaN: no level.
+    /// The level the price is checked against: `liq_level`'s, or for a long whose level is at or below 0, which
+    /// `liq_price` doesn't show, `(u * avg - cash) / (u * (1 + m))`: there the requirement is on the value's size
+    /// (LUC-175). A fully funded long's is 0, a rounding residue on either side included. NaN: no level.
     fn liq_check(&self) -> f64 {
-        if self.qty == 0.0 {
-            return NAN;
+        if self.qty.is_nan() || self.qty <= 0.0 {
+            return self.liq_level();
         }
         let avg = self.price(self.avg);
-        let long = self.qty > 0.0;
-        let w = self.qty.abs() * self.pv;
-        let mut owed = if long { w * avg - self.cash } else { self.cash + w * avg };
+        let w = self.qty * self.pv;
+        let mut owed = w * avg - self.cash;
         if owed.is_nan() {
             return NAN;
         }
-        if long {
-            let d = w * (1.0 - self.m_l);
-            let floor = if planted(Bug::RoundingResidueLevel) { 0.0 } else { (NO_LONG_LEVEL * avg).max(0.0) };
-            if d > 0.0 && owed / d > floor {
-                return self.liq_level();
-            }
-            if owed > -NO_LONG_LEVEL * (w * avg).abs() {
-                owed = 0.0;
-            }
-        } else if owed >= 0.0 {
+        let d = w * (1.0 - self.m_l);
+        let floor = if planted(Bug::RoundingResidueLevel) { 0.0 } else { (NO_LONG_LEVEL * avg).max(0.0) };
+        if d > 0.0 && owed / d > floor {
             return self.liq_level();
         }
-        let d = w * if long { 1.0 + self.m_l } else { 1.0 - self.m_s };
+        if owed > -NO_LONG_LEVEL * (w * avg).abs() {
+            owed = 0.0;
+        }
+        let d = w * (1.0 + self.m_l);
         if d.is_nan() || d <= 0.0 {
             return NAN;
         }
@@ -2129,7 +2132,7 @@ impl Broker {
         }
         match &self.tick {
             Some(tick) => {
-                let n = tick.level_ticks_raw(level, long);
+                let n = tick.level_ticks_raw(level, true);
                 if n.is_nan() || n.abs() > MAX_TICKS as f64 { NAN } else { n }
             }
             None => level,

@@ -1438,10 +1438,10 @@ class _SwitchCost:
         else:
             adv = _switch_adverse(spec, px) if spec["fsum"] else spec["adv"]
             fill = px + sgn * adv
-            money = np.where(trade, q * spec["pv"] * fill * spec["rate"] + q * spec["unit"] + orders * spec["order"]
+            money = np.where(trade, q * spec["pv"] * np.abs(fill) * spec["rate"] + q * spec["unit"] + orders * spec["order"]
                              + q * spec["pv"] * adv, 0.0)
         cost = float(money.sum()) / acct
-        self.log[k] = {"traded": float(np.where(trade, q * spec["pv"] * px, 0.0).sum()) / acct,
+        self.log[k] = {"traded": float(np.where(trade, q * spec["pv"] * np.abs(px), 0.0).sum()) / acct,
                        "orders": int(orders.sum())}
         return cost
 

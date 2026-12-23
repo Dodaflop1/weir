@@ -24,14 +24,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "python"))
 sys.path.insert(0, HERE)
 
+import sweep_factories as SF  # noqa: E402
 import test_capacity as tc  # noqa: E402
 import test_margin as tm  # noqa: E402
 import weir  # noqa: E402
-from test_futures import nq  # noqa: E402
+from test_futures import grid, nq, table, us  # noqa: E402
 from test_futures_roll import flat, hand_case_rows, hand_chain, two  # noqa: E402
 from test_guarantees import same  # noqa: E402
 from weir import (Costs, Margin, Orders, Price, Ratio, Strategy, Weights, contracts, portfolio, strategy,  # noqa: E402
-                  units)
+                  units, where)
 
 ENGINES = ["python", "rust"] if weir.engine() == "rust" else ["python"]
 bar, quiet, M = tm.bar, tm.quiet, tm.M
@@ -170,6 +171,124 @@ class MarginBelowZero(Base):
             self.assertEqual(b["margin_clamped"].sum(), 0.0)
 
 
+class Reports(Base):
+    def test_costs_shows_what_was_paid(self):
+        """10 units bought and sold at -2 at 1%: 0.4, as a float and exactly."""
+        s, df, _ = tm.hand([bar(-2, sig=1), bar(-2, ex=1), bar(-2), bar(-2)], size=units(10),
+                           costs=Costs(commission_pct=1.0))
+        for engine in ENGINES:
+            res = quiet(s.backtest, df, engine=engine)
+            self.assertAlmostEqual(res.equity.iloc[-1], 10_000.0 - 0.4, places=10)
+            for exact in (False, True):
+                got = res.costs(exact=True) if exact else res.costs()
+                self.assertAlmostEqual(float(got["commission"].sum()), 0.4, places=12)
+                self.assertAlmostEqual(float(got["total"].sum()), 0.4, places=12)
+
+    def test_reports_after_a_liquidation_at_or_below_zero(self):
+        # initial 0.9, maintenance 0.5: 10 units at 1 on 1,000 are lost at -99 / 1.5; and a fully paid long at 0
+        rows = [bar(1, sig=1), bar(1), bar(1), bar(-60, lo=-80, c=-70), bar(5)]
+        paid = [bar(100, sig=1), bar(100), bar(50), bar(5, lo=-3, c=2), bar(5)]
+        gap = [bar(100, sig=1), bar(100), bar(50), bar(-60), bar(5)]
+        fill_bar = [bar(100, sig=1), bar(100, lo=-3, c=2), bar(5)]
+        for rows, kw, level in ((rows, {"size": units(10), "capital": 1_000.0}, -66.0), (paid, {}, 0.0),
+                                (gap, {}, -60.0), (fill_bar, {}, 0.0)):
+            for cap in (None, weir.Capacity(None, impact=0.0)):
+                kw["margin"] = M(0.9, 0.5, 1.0)
+                s, df, _ = tm.hand(rows, capacity=cap, **kw)
+                for engine in ENGINES:
+                    with self.subTest(level=level, engine=engine, capacity=cap is not None):
+                        res = quiet(s.backtest, df, engine=engine)
+                        self.assertAlmostEqual(float(res.trades["exit_price"].iloc[0]), level, places=9)
+                        self.assertEqual(res.trades["reason"].iloc[0], "liquidation")
+                        self.assertEqual(float(res.costs()["total"].sum()), 0.0)
+                        self.assertAlmostEqual(float(res.excursions(df)["mae"].iloc[0]), level, places=9)
+
+    def test_a_switch_between_settings_always_costs(self):
+        """A long to a short of 1 unit near -100, 1% commission: 2 units of about 100, 2.0 of the account."""
+        def make(side=1.0):
+            def rules(open: Price, high: Price, low: Price, close: Price) -> Orders:
+                return Orders(entry=where(close < 0.0, side, 0.0))
+            return Strategy(rules, "hold", size=units(1), costs=Costs(commission_pct=1.0), capital=10_000.0)
+        df = SF.hand_data()
+        df[["open", "high", "low", "close"]] -= 220.0  # from -120 up
+        for engine in ENGINES:
+            sw = quiet(weir.sweep, make, df, settings=[{"side": 1.0}, {"side": -1.0}], workers=1, periods=365,
+                       freq="D", engine=engine)
+            picks = iter([0, 1] * 20)
+            wf = quiet(sw.walk_forward, train=5, test=5, select=lambda frame: next(picks))
+            w = wf["windows"]
+            for k in range(1, 6):
+                b = df.index.get_loc(w["test_start"].iloc[k]) - 1
+                old, new = ((0, 1), (1, 0))[(k - 1) % 2]
+                e = [sw.result(i).equity.iloc[b] for i in (old, new)]
+                q, px = 1.0 + e[0] / e[1], -float(df["close"].iloc[b])
+                self.assertAlmostEqual(w["switch_cost"].iloc[k], q * px * 0.01 / e[0], places=12)
+                self.assertAlmostEqual(w["switch_traded"].iloc[k], q * px / e[0], places=12)
+
+    def test_a_portfolios_switch_always_costs(self):
+        def make(w=0.1):
+            @portfolio(name="hold", capital=10_000.0, long_only=False, cash_buffer=0.0, costs=Costs(commission_pct=1.0))
+            def p(open: Price, close: Price, go: Ratio) -> Weights:
+                return Weights(close * 0.0 / close + w, rebalance=go > 0.0)
+            return p
+        df = SF.hand_data(step=-4.0)[["open", "close"]]  # 100 down through 0
+        df["go"] = [1.0] + [0.0] * (len(df) - 1)
+        df = pd.concat({"A": df}, names=["instrument", "time"]).swaplevel()
+        for engine in ENGINES:
+            sw = quiet(weir.sweep, make, df, settings=[{"w": 0.1}, {"w": -0.1}], workers=1, periods=365, freq="D",
+                       engine=engine)
+            picks = iter([0, 1] * 20)
+            w = quiet(sw.walk_forward, train=5, test=5, select=lambda frame: next(picks))["windows"]
+            late = w.iloc[6:10]
+            self.assertTrue((late["switch_cost"] > 0.0).all(), late["switch_cost"].tolist())
+            self.assertTrue((late["switch_traded"] > 0.0).all())
+
+
+class RollsWithNoFactor(unittest.TestCase):
+    """NQZ26 at 100, then -50 from 16 December; NQH27 at ``new``, below 0, so the roll waits for the backstop on 17
+    December and has no factor."""
+    def chain(self, new, late=None):
+        drop, end = us("2026-12-16 09:00"), us("2026-12-18 03:00")
+        rows = []
+        for t in grid("2026-12-15 09:00", "2026-12-18 08:00", 3_600_000_000):
+            z = 100.0 if t < drop else -50.0
+            h = late if late is not None and t >= end else new
+            for name, p in (("NQZ26", z), ("NQH27", h)):
+                rows.append([pd.Timestamp(int(t), unit="us", tz="UTC"), name, p, p, p, p, 1000.0])
+        return weir.futures.Chain(pd.DataFrame(rows, columns=["t", "contract", "open", "high", "low", "close",
+                                                              "volume"]), table())
+
+    def hold(self, side, capital):
+        @strategy(futures=nq(), size=contracts(1), capital=capital,
+                  margin=Margin.per_contract(initial=1_000, maintenance=800))
+        def hold(open: Price(tick=0.25), high: Price(tick=0.25), low: Price(tick=0.25),
+                 close: Price(tick=0.25)) -> Orders:
+            return Orders(entry=where(close > 0.0, side, 0.0))
+        return hold
+
+    def run_all(self, s, ch):
+        out = [quiet(s.backtest, ch, engine=e) for e in ENGINES]
+        for res in out:
+            for c in res.bars.columns:
+                self.assertTrue(same(res.bars[c].to_numpy(), out[0].bars[c].to_numpy()), c)
+        self.assertTrue(np.isnan(out[0].futures.rolls["factor"].iloc[0]))
+        return out[0].bars
+
+    def test_the_dollars_hold_on_the_rolls_own_bar(self):
+        """2,600 left at -50: at the old contract's rate the requirement at -200 would be 3,200."""
+        b = self.run_all(self.hold(1.0, 5_600.0), self.chain(-200.0))
+        held = b[b["position"] != 0.0]
+        self.assertEqual(held["maintenance"].round(6).unique().tolist(), [800.0])
+        self.assertEqual((b["position"].iloc[-1], b["equity"].iloc[-1]), (1.0, 2_600.0))
+
+    def test_liq_price_of_a_short_below_zero_is_where_it_is_liquidated(self):
+        """4,000 at -50, rolled to -400: 20 a point, the equity meets 10% of the value at -4,000 / 18."""
+        b = self.run_all(self.hold(-1.0, 1_000.0), self.chain(-400.0, late=-200.0))
+        at = int(np.flatnonzero(b["exit_reason"] == tm.LIQ)[0])
+        self.assertEqual(b["liq_price"].iloc[at - 1], -222.25)  # -222.2 recurring, down to the grid
+        self.assertEqual(b["exit_price"].iloc[at], -200.0)      # it opened past it
+
+
 class PortfolioCosts(unittest.TestCase):
     def run_all(self, lanes, **kw):
         @portfolio(name="p", capital=10_000.0, long_only=False, cash_buffer=0.0, max_gross=2.0, **kw)
@@ -240,6 +359,9 @@ class Corpora(Base):
                     room = 1e-9 * (b["equity"].abs() + b["maintenance"] + 1.0) + (0.0 if sp["tick"] is None else
                                                                                   b["position"].abs() * sp["pv"] * 0.5)
                     self.assertTrue((short[held] >= -room[held]).all())
+                res = quiet(s.backtest, df, engine="python")
+                self.assertTrue((res.costs()["commission"] >= 0.0).all())
+                self.assertEqual(len(res.excursions(df)), len(res.trades))
         self.assertGreater(below, 100)
         self.assertGreater(liquidated, 5)
 
@@ -251,6 +373,10 @@ class Corpora(Base):
                 b = self.bars(s, df)
                 below += int((b["entry_price"] < 0.0).sum())
                 self.assertTrue((b["impact"].dropna() >= 0.0).all())
+                res = quiet(s.backtest, df, engine="python")
+                got = res.costs()
+                self.assertTrue(((got["commission"] >= 0.0) & (got["impact"] >= 0.0)).all())
+                self.assertEqual(len(res.excursions(df)), len(res.trades))
         self.assertGreater(below, 50)
 
 

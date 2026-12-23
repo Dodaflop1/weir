@@ -3963,7 +3963,8 @@ class Broker:
         against the old contract's open (step 0: a gap fills there, and nothing is rolled); a pending exit or
         reversal replaces the roll (the step's open closes the old contract at its open); else the two legs. The
         pending entry's levels are rescaled either way (with no factor, ``r`` is taken as 1: §3.4)."""
-        r = 1.0 if _isnan(r) else r
+        no_factor = _isnan(r)
+        r = 1.0 if no_factor else r
         if self.qty != 0.0 and _isnan(old_open) and not _isnan(self.last_c):
             self._close(self.last_c, EXPIRY, out)  # nothing to roll from (the old contract is gone): its last close
         roll = False
@@ -3984,7 +3985,7 @@ class Broker:
                         self._post_fill(fill)
                 else:
                     roll = True
-        self._roll_rates(r)
+        self._roll_rates(r, o if no_factor else NAN)
         if roll and self._roll_legs(r, old_open, o, out):
             self.expired = False
             if self.acct:  # D10: the roll is indivisible; its costs count, checked after both legs
@@ -3993,11 +3994,17 @@ class Broker:
         self._rescale(r, False)
         self.expired = False
 
-    def _roll_rates(self, r) -> None:
+    def _roll_rates(self, r, o) -> None:
         """Per-contract margin (D7, §4.3, as the owner decided on LUC-145): the rates read at the decision close
         are the old contract's (``dollars / (close · pv)`` at its own close), which step 0 used; from here, the new
         contract's open on, they are divided by ``r``, the ratio of the two decision closes, so they give the stated
-        dollars on the new contract until the next close reads its own."""
+        dollars on the new contract until the next close reads its own. A roll with no factor (``o``, the new
+        contract's open, given) where a price is at or below 0 takes the size of the new open over the old
+        contract's last close instead (LUC-175); 0 itself gives no ratio, so the rates stay."""
+        if not _isnan(o) and (o < 0.0 or self.last_c < 0.0) and o != 0.0 and self.last_c != 0.0:
+            r = abs(o / self.last_c)
+            if _isnan(r):
+                r = 1.0
         if self.margin and self.rc_per_contract and r != 1.0:
             self.i_l, self.m_l = self.i_l / r, self.m_l / r
             self.i_s, self.m_s = self.i_s / r, self.m_s / r
@@ -4378,7 +4385,8 @@ class Broker:
         ``NO_LONG_LEVEL`` times its average price: a fully funded long, whose
         exact level is 0 or below, can come out a few ulps above 0, which a tick
         grid would round up to a whole tick), a short's
-        ``(cash + s * avg) / (s * (1 + m))``; on a tick grid rounded against the
+        ``(cash + s * avg) / (s * (1 + m))``, or over ``s * (1 - m)`` when that is below 0, where the requirement
+        is on the value's size (LUC-175); on a tick grid rounded against the
         trader (up for a long, down for a short). NaN: no level, also when the
         divisor isn't above 0 (a subnormal position rounds it to 0)."""
         if self.qty == 0.0:
@@ -4394,10 +4402,11 @@ class Broker:
                 return NAN
         else:
             w = -self.qty * self.pv
-            d = w * (1.0 + m_s)
+            have = self.cash + w * avg
+            d = w * ((1.0 - m_s) if have < 0.0 else (1.0 + m_s))
             if not d > 0.0:
                 return NAN
-            level = (self.cash + w * avg) / d
+            level = have / d
         if not (level > -math.inf and level < math.inf):
             return NAN
         if self.tick:
@@ -4409,33 +4418,30 @@ class Broker:
         return level
 
     def _liq_check(self, m_l, m_s):
-        """The level the price is checked against: ``_liq_level``'s, or below 0, where the requirement is on the
-        value's size (LUC-175), ``(u * avg - cash) / (u * (1 + m))`` for a long and ``(cash + s * avg) / (s * (1 - m))``
-        for a short. A fully funded long's is 0, a rounding residue on either side included. ``liq_price`` doesn't show a
-        long's level at or below 0. NaN: no level."""
-        if self.qty == 0.0:
-            return NAN
-        avg, long = self._price(self.avg), self.qty > 0.0
-        w = abs(self.qty) * self.pv
-        owed = w * avg - self.cash if long else self.cash + w * avg
+        """The level the price is checked against: ``_liq_level``'s, or for a long whose level is at or below 0,
+        which ``liq_price`` doesn't show, ``(u * avg - cash) / (u * (1 + m))``: there the requirement is on the
+        value's size (LUC-175). A fully funded long's is 0, a rounding residue on either side included. NaN: no
+        level."""
+        if not self.qty > 0.0:
+            return self._liq_level(m_l, m_s)
+        avg = self._price(self.avg)
+        w = self.qty * self.pv
+        owed = w * avg - self.cash
         if _isnan(owed):
             return NAN
-        if long:
-            d = w * (1.0 - m_l)
-            if d > 0.0 and owed / d > max(NO_LONG_LEVEL * avg, 0.0):
-                return self._liq_level(m_l, m_s)
-            if owed > -NO_LONG_LEVEL * abs(w * avg):
-                owed = 0.0
-        elif not owed < 0.0:
+        d = w * (1.0 - m_l)
+        if d > 0.0 and owed / d > max(NO_LONG_LEVEL * avg, 0.0):
             return self._liq_level(m_l, m_s)
-        d = w * ((1.0 + m_l) if long else (1.0 - m_s))
+        if owed > -NO_LONG_LEVEL * abs(w * avg):
+            owed = 0.0
+        d = w * (1.0 + m_l)
         if not d > 0.0:
             return NAN
         level = owed / d
         if not level > -math.inf:
             return NAN
         if self.tick:
-            n = level_to_ticks(level, self.tick[0], self.tick[1], long)
+            n = level_to_ticks(level, self.tick[0], self.tick[1], True)
             return NAN if _isnan(n) or abs(n) > MAX_TICKS else n
         return level
 
