@@ -405,6 +405,9 @@ class Specimens:
         long = panel()
         wide = long["close"].unstack()
         ic = research.ic_series(wide.shift(-5) / wide - 1.0, horizon=5)
+        for attr in vars(ic):   # a function; one of the user's own can set these too (`weir explain W0977`)
+            if not attr.startswith("_"):
+                ls.facts.put(f"weir.research.ic_series().{attr}", "attribute")
         # a signal is scored: other columns than a strategy's
         scored = weir.sweep(momentum, long[["close"]], grid={"n": [3, 5, 8]}, score=ic, workers=1)
         for c in scored.table.columns.difference([*sw.table.columns, "n"]):

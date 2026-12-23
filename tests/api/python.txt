@@ -2393,6 +2393,8 @@ weir.research.fragility(strategy): argument 1, required
 weir.research.fragility(workers): keyword, default None
 weir.research.fragility(worst_fill): keyword, default True
 weir.research.ic_series: function
+weir.research.ic_series().horizon: attribute
+weir.research.ic_series().overlap: attribute
 weir.research.ic_series(fwd): argument 1, required
 weir.research.ic_series(horizon): keyword, default None
 weir.research.ic_series(method): argument 2, default 'spearman'
