@@ -616,6 +616,36 @@ class Partial(unittest.TestCase):
                 np.testing.assert_allclose(table["return_pct"], [10.0])
                 self.assertEqual(list(table["periods"]), [1])
 
+    def test_a_day_with_no_local_midnight(self):
+        # on 4 November 2018 the clocks in São Paulo went from 23:59:59 to 01:00. pandas can't start a grid there:
+        # bars from that day raised, and so did a week starting on it. Each day's equity is its own number, so every
+        # period's last bar is known.
+        for first, n_days in (("2018-11-04", 1), ("2018-11-04", 10), ("2018-11-01", 6), ("2018-10-29", 14)):
+            hours = 24 * (n_days - 1) + 9      # from 10:00 on the first day to the evening of the last
+            index = pd.date_range(pd.Timestamp(first + " 10:00", tz="America/Sao_Paulo"), periods=hours, freq="1h")
+            days = index.tz_localize(None).normalize()
+            self.assertEqual(len(days.unique()), n_days)
+            eq = pd.Series(10_000.0 + 100.0 * (days - days[0]).days, index=index)
+            in_november = sum(d.month == 11 for d in days.unique())
+            for freq in ("B", "D", "W"):
+                years, months = Account(eq).by_year(freq=freq), Account(eq).by_month(freq=freq)
+                np.testing.assert_allclose(years["return_pct"], [float(n_days - 1)])
+                for table in (years, months):
+                    self.assertTrue(table["partial"].all(), (first, n_days, freq))
+                if freq == "D":
+                    self.assertEqual((list(years["periods"]), months["periods"].iloc[-1]), ([n_days], in_november))
+                if n_days > 1:
+                    vs = Account(eq).by_month(benchmark=eq / 2.0, freq=freq)     # half the account: the same returns
+                    np.testing.assert_allclose(vs["excess_pct"].dropna(), 0.0, atol=1e-9)
+                    self.assertEqual(len(vs), len(months))
+
+    def test_a_day_with_two_local_midnights(self):
+        # in Havana the clocks went from 01:00 back to 00:00 that day: comparing with a benchmark raised
+        index = pd.date_range("2018-11-02 10:00", periods=80, freq="1h", tz="America/Havana")
+        eq = walk(10_000.0, index, 5)
+        vs = Account(eq).by_month(benchmark=eq / 2.0)
+        np.testing.assert_allclose(vs["excess_pct"], 0.0, atol=1e-9)
+
     def test_a_few_days_of_bars_are_partial(self):
         # whichever days they are, and on both sides of a month's or a year's end
         for first in pd.date_range("2023-12-20", "2024-03-05", freq="D"):

@@ -157,11 +157,42 @@ def _counted(equity, ruined=...):
     return live, ruined
 
 
+def _resample(s, freq):
+    """``s.resample(freq)``, also where pandas can't start its grid: at a midnight the clocks skip (São Paulo,
+    4 November 2018). There the bins are made on the local clock, each time at least the one before (a repeated hour
+    stays in its day), and the labels are pandas' own: a skipped one moves to the first instant that exists."""
+    try:
+        return s.resample(freq)
+    except Exception as e:     # a ValueError, or pytz's NonExistentTimeError before pandas 3, which isn't one
+        if s.index.tz is None or "nonexistent" not in f"{type(e).__name__} {e}".lower():
+            raise
+    import pandas as pd
+    local = pd.DatetimeIndex(np.maximum.accumulate(s.index.tz_localize(None).to_numpy()), name=s.index.name)
+    return s.set_axis(local).resample(freq)
+
+
+def _relabel(binned, tz):
+    """A result of ``_resample``'s with its labels in ``tz``, as ``s.resample(freq)`` gives them."""
+    if binned.index.tz is None and tz is not None:
+        binned = binned.set_axis(binned.index.tz_localize(tz, ambiguous=True, nonexistent="shift_forward"))
+    return binned
+
+
+def _at_midnight(index) -> np.ndarray:
+    """Which of ``index``'s times are their local day's first instant: midnight, or what follows a skipped one."""
+    if index.tz is None:
+        return np.asarray(index == index.normalize())
+    local = index.tz_localize(None)
+    day = local.normalize()
+    first = day.tz_localize(index.tz, ambiguous=np.ones(len(day), dtype=bool), nonexistent="shift_forward")
+    return np.asarray((local == day) | (index == first))
+
+
 def _grid(e, freq):
     """``stats()``'s periods: ``e`` resampled to ``freq`` with ``.last()`` (with a DatetimeIndex), forward-filled."""
     import pandas as pd
     if isinstance(e.index, pd.DatetimeIndex) and freq:
-        e = e.resample(freq).last()
+        e = _relabel(_resample(e, freq).last(), e.index.tz)
     return e.ffill().dropna()
 
 
@@ -194,7 +225,7 @@ def _asof(s, at, what):
 def _bins(index, freq):
     """Each timestamp's period label under ``freq`` (``index`` sorted)."""
     import pandas as pd
-    counts = pd.Series(1, index=index).resample(freq).count()
+    counts = _relabel(_resample(pd.Series(1, index=index), freq).count(), index.tz)
     return pd.DatetimeIndex(np.repeat(counts.index, counts.to_numpy()))
 
 
@@ -227,7 +258,7 @@ def _prints(equity, e, b, freq):
     rows = rows.assign(bar=_bins(e.index, freq)[np.maximum(pos, 0)], printed=printed,
                        period=np.r_[0, np.cumsum(printed[1:] != printed[:-1])])
     rows["label"] = rows["bar"]
-    real, grid = e.resample(freq).last().dropna(), _grid(e, freq).index
+    real, grid = _relabel(_resample(e, freq).last(), e.index.tz).dropna(), _grid(e, freq).index
     # a print may come at most in the period after the strategy's last one (its last bar's close, say)
     limit = pd.date_range(real.index[-1], periods=2, freq=freq)[-1] if len(real) else None
     return rows, real, grid, limit
@@ -268,7 +299,7 @@ def _align(equity, ruined, b, freq):
     used, period = pair["period"].to_numpy(), rows["period"].to_numpy()
     inside = np.unique(period[(period > used[0]) & (period < used[-1])])
     _report(real, pair.set_index("label"), b, len(np.setdiff1d(inside, used)), dated and not freq)
-    if dated and (b.index == b.index.normalize()).all() and (e.index != e.index.normalize()).any():
+    if dated and _at_midnight(b.index).all() and not _at_midnight(e.index).all():
         _warn("W0943: every benchmark print is stamped at midnight, and the strategy has bars later in the day: "
               "daily closes stamped with their date are compared with the strategy's value at the start of that "
               "day. Stamp the benchmark at the time it was taken (its close)")
@@ -310,7 +341,7 @@ def _have(n) -> str:
 
 def _when(t) -> str:
     import pandas as pd
-    if isinstance(t, pd.Timestamp) and t == t.normalize():
+    if isinstance(t, pd.Timestamp) and _at_midnight(pd.DatetimeIndex([t]))[0]:
         return t.strftime("%Y-%m-%d")
     return str(t)
 

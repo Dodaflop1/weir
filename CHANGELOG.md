@@ -69,7 +69,7 @@ Made now so that 1.x won't have to break anything ([design 0042](docs/design/004
   - `liq_price` shows a short's real liquidation level.
 
   **Who is affected:** strategies and portfolios that traded or held a position at a negative price, or a fully paid long with `margin=` whose price reached 0. A fill can be below 0 when the price isn't, if the slippage is larger than the price. Saved programs get the fix too, so their results change on such data ([design 0042](docs/design/0042-stability.md) records the exception). Results don't change where every price and every fill is above 0, and no fingerprint changes.
-- **`by_year()` and `by_month()` work on bars of a single day.** They raised `ValueError: cannot convert float NaN to integer`. The one row they give is marked `partial`.
+- **`by_year()` and `by_month()` work on bars of a single day.** They raised `ValueError: cannot convert float NaN to integer`. The one row they give is marked `partial`. They also work where a clock change skips or repeats midnight, as in São Paulo and Havana on 4 November 2018: bars that start on such a day, and some with `benchmark=`, raised an error about a nonexistent or ambiguous time.
 
 ## 0.8.1 (December 2026)
 
