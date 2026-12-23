@@ -229,6 +229,7 @@ class Specimens:
         again = s.live(universe=["A"])
         again.warmup(df), again.remove("C"), again.add("D")
         self.saved(again)
+        weir.load_state(s, many.state_bytes(), universe=["A", "B", "C"], instruments=many.instruments)
         ls.object(many, log=True)
         ls.object(gate)
         ls.object(closed[0], values=True)
@@ -311,12 +312,14 @@ class Specimens:
         ls.object(live, log=True)
         for row in df.iloc[:60].to_dict("records"):
             self.step(live.update(**{k: row[k] for k in ("open", "high", "low", "close")}))
+        weir.load_state(s, live.state_bytes())
         s.live().warmup(df), self.saved(live), s.explain(), s.save("simple.weir-ir"), s.event_rows(df)
         again = strategy(crossing, sleeves=4).live(universe=["A", "B", "C"])
         again.warmup(long), self.saved(again), again.remove("C"), again.add("D"), again.assembler()
         everyone = many.live(universe=["A", "B", "C"])
         for t, rows in cross_sections(long.drop(columns="volume"))[:3]:
             step = everyone.update(t, rows)
+        weir.load_state(many, everyone.state_bytes(), universe=["A", "B", "C"], instruments=everyone.instruments)
         ls.object(everyone, log=True)
         ls.object(step, **USER(("steps", "values", "intents", "expected_fills", "on_close"), True))   # by instrument
         for option, module in FEATURES.items():
@@ -420,6 +423,7 @@ class Specimens:
             ls.keys(f"{name}.values[]", step.values["A"])
             ls.keys(f"{name}.account", step.account)
         ls.object(live, log=True)
+        weir.load_state(pf, live.state_bytes(), universe=["A", "B", "C"], instruments=live.instruments)
         again = pf.live(universe=["A", "B", "C"])
         again.warmup(long), self.saved(again), again.remove("C"), again.add("D"), again.assembler()
         pf.explain(), pf.save("equal.weir-ir"), pf.event_rows(long)
@@ -545,6 +549,7 @@ class Specimens:
                     ls.object(live)
                     ls.keys(f"{name}.roll", live.roll)
         ls.object(live)
+        weir.load_state(hold, live.state_bytes(), contracts=table)
         self.saved(live), hold.live(contracts=table).warmup(data), hold.with_futures(hold.futures)
         ls.columns(f"{name}.log", public_columns(live.log))
 
@@ -662,6 +667,17 @@ class Specimens:
         for obj in (step, source, broker, run.replay("one", simple()), run.compare("one", df),
                     run.Bar("A", 0, {}, 0, 0)):
             ls.object(obj, values=True)
+        df.to_csv("feed.csv", index_label="time")
+        feed = run.FollowBars("feed.csv", tz="UTC")
+        ls.object(feed, values=True)
+        # what a run has once it is warmed up, on a calendar, on a feed and continued
+        settings = {"run_dir": "two", "bar": "1D", "calendar": "24/7"}
+        run.Runner(simple(), bars=feed, warmup=bars(40, start="2023-09-01"), **settings).until_end().close()
+        runner = run.Runner(simple(), bars=run.FollowBars("feed.csv", tz="UTC"), **settings)
+        ls.object(runner)
+        for event in runner.events:
+            ls.keys(f"{name}.events[]", event)
+        runner.close()
 
     def errors(self):
         ls = self.list

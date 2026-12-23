@@ -160,6 +160,8 @@ def add_arguments(facts: Facts, name: str, signature, skip: int = 0) -> None:
     P = inspect.Parameter
     place = 0
     for p in list(signature.parameters.values())[skip:]:
+        if p.name.startswith("_"):   # private, as an attribute would be
+            continue
         if p.kind is P.VAR_POSITIONAL:
             facts.put(f"{name}(*{p.name})", "any more arguments")
             continue
