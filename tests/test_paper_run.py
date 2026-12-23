@@ -136,6 +136,12 @@ def feature_cases():
     return [(name, s, utc(df)) for name, s, df in out]
 
 
+def unsynced():
+    """No waiting for the disk after each write. For the tests over many programs, which read a run's files as this
+    process sees them; ``Durable`` checks that every write is synced."""
+    return mock.patch.object(journal_module.os, "fsync", lambda fd: None)
+
+
 @strategy(size=units(10))
 def cross(open: Price, high: Price, low: Price, close: Price) -> Orders:
     up = close > weir.rolling_mean(close, 3)
@@ -202,6 +208,7 @@ class RunIsBacktest(Runs):
             self.assertEqual(rows(led, led["instrument"]), rows(want, who), name)
         return d, len(want)
 
+    @unsynced()
     def check_all(self, programs, trades):
         traded = 0
         for name, s, df in programs:
@@ -284,9 +291,14 @@ class OrdersAndFills(Runs):
     def setUpClass(cls):
         cls.shared = tempfile.mkdtemp(prefix="weir-runs-")
         cls.addClassCleanup(shutil.rmtree, cls.shared, ignore_errors=True)
-        cls.runs = [(name, s, quiet(lambda s=s, df=df, i=i: Runner(s, bars=CsvBars(df), run_dir=os.path.join(
-            cls.shared, str(i))).until_end())) for i, (name, s, df) in enumerate(random_cases() + panel_cases()
-                                                                                + feature_cases())]
+        # these very runs are checked against the backtest by RandomStrategies, RandomPanels and BrokerFeatures: here
+        # only what they wrote is read
+        nothing = {"steps": 0, "bars": 0, "trades": 0, "fills": 0}
+        with unsynced(), mock.patch.multiple(runner_module.Check, backtest=lambda self: None,
+                                             verify=lambda self, day, res: nothing):
+            cls.runs = [(name, s, quiet(lambda s=s, df=df, i=i: Runner(s, bars=CsvBars(df), run_dir=os.path.join(
+                cls.shared, str(i))).until_end())) for i, (name, s, df) in enumerate(random_cases() + panel_cases()
+                                                                                    + feature_cases())]
 
     def test_the_formula(self):
         """FNV-1a 64 and Crockford's base 32, written again here."""
@@ -841,6 +853,41 @@ class Refusals(Runs):
 
 def volume_rules(open: Price, high: Price, low: Price, close: Price, volume: weir.Volume) -> Orders:
     return Orders(entry=weir.where(close > open, 1.0, 0.0))
+
+
+class Durable(Runs):
+    def test_every_write_is_on_disk_before_the_next_step_of_the_loop(self):
+        """§3.1: the bars before the model runs, and the step's rows before the next bar."""
+        real, pending = journal_module.os.fsync, {}
+
+        class Watched:
+            def __init__(self, f):
+                self.f = f
+
+            def write(self, text):
+                pending[self.f.fileno()] = self.f.name
+                return self.f.write(text)
+
+            def __getattr__(self, name):
+                return getattr(self.f, name)
+
+        def fsync(fd):
+            pending.pop(fd, None)
+            return real(fd)
+        put, update, seen = journal_module._File._put, Runner._update, []
+
+        def watched_put(file, text):
+            if not isinstance(file.f, Watched):
+                file.f = Watched(file.f)
+            return put(file, text)
+
+        def watched_update(run, t, rows):
+            seen.append(dict(pending))
+            return update(run, t, rows)
+        with mock.patch.object(journal_module.os, "fsync", fsync), mock.patch.object(Runner, "_update", watched_update), \
+                mock.patch.object(journal_module._File, "_put", watched_put):
+            self.run_it(cross, bars(120))
+        self.assertEqual((len(seen), [x for x in seen if x], pending), (120, [], {}))
 
 
 # --- the files after a crash, a tear or an edit ----------------------------------------------

@@ -35,8 +35,15 @@ jobs:
         run: cargo test --workspace --release
 
   test:
+    # On pull requests "macos-latest" is only the check's name: the job runs on an
+    # Intel Mac (macos-26-intel). GitHub's arm64 Macs, which macos-latest means, are
+    # so scarce that jobs waiting for one were cancelled; Intel ones usually start much
+    # sooner. The name stays because the ruleset "main: require CI" requires it.
+    # Pushes to main and manual runs test on macos-latest itself (arm64), so a bug
+    # that only shows on Apple chips can turn up after the merge. GitHub has said it
+    # will drop Intel Macs in August 2027 (actions/runner-images#13045).
     name: ${{ matrix.os }} / Python ${{ matrix.python }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ github.event_name == 'pull_request' && matrix.os == 'macos-latest' && 'macos-26-intel' || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
