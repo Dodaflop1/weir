@@ -141,6 +141,7 @@ class _File:
         else:
             with writing(path):
                 self.f = open(path, "x", encoding="utf-8", newline="")
+                _sync_folder(os.path.dirname(path))
         self._put((version + "\n" if version else "") + _csv([columns]))
 
     def _keep(self, size: int) -> None:
@@ -190,6 +191,17 @@ class _File:
     def close(self) -> None:
         with writing(self.path):
             self.f.close()
+
+
+def _sync_folder(path: str) -> None:
+    """A new file's name on disk too: some file systems don't keep it with the file's own bytes."""
+    if os.name == "nt":  # a folder can't be opened there, and needn't be
+        return
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def _csv(rows) -> str:

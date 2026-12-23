@@ -547,6 +547,24 @@ class FromAShell(_CommandLine):
         self.assertEqual(self.weir("run", d)[0], 4)
 
 
+    def test_by_its_directory_before_the_first_bar(self):
+        """What it was started with isn't guessed from what there is."""
+        d = self.dir()
+        real = journal_module._File.__init__
+
+        def dies(file, path, *args, **kw):
+            if path.endswith("trades.csv"):
+                raise Killed
+            return real(file, path, *args, **kw)
+        with mock.patch.object(journal_module._File, "__init__", dies), self.assertRaises(Killed):
+            self.weir("run", self.file, "--bars", self.bars, "--bar", "15min", "--instrument", "EURUSD", "--run", d)
+        code, _, err = self.weir("run", d)
+        self.assertEqual(code, 5)
+        self.assertIn("no run has begun", err)
+        code, out, _ = self.weir("run", self.file, "--bars", self.bars, "--bar", "15min", "--run", d)
+        self.assertEqual((code, out.splitlines()[0]), (0, f"new run of cross in {d}"))
+
+
 class PlantedBugs(Restarts):
     """Each bug is planted, must be caught, and is reverted when the patch ends."""
 

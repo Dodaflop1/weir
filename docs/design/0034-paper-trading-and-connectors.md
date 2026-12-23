@@ -454,5 +454,6 @@ Technical choices, not owner decisions:
 3. **A line that a crash cut short is cut off**, and the restart's event names the file. Nothing else in the record is ever removed.
 4. **Bars given again are counted against the record:** the first copy of a bar is the one in the journal, and further copies are the ones already noted as late, repeated or revised. So a file replayed from its beginning adds nothing, and the cross-section that was open at the crash is rebuilt with the same arrival times.
 5. **`days.csv` has the length of each of the day's files beside its hash.** With it, a day that went on after it was checked can be told from a file that was edited. This is format 2 of the run directory. `weir replay` still reads format 1, which phase 1 wrote; such a run can't be continued.
-6. **The check at the end of a day starts from the state at that day's start,** so a day that is checked twice is checked whole.
-7. **A run stopped by a difference (exit 2) can't be continued.**
+6. **A row's `late` and `refused` count from the row before it,** in the same day or not. So each line of `closes.csv` and `events.csv` is counted once.
+7. **The check at the end of a day starts from the state at that day's start,** so a day that is checked twice is checked whole.
+8. **A run stopped by a difference (exit 2) can't be continued.**
