@@ -1415,6 +1415,7 @@ weir.Strategy.ir: attribute, weir.IR
 weir.Strategy.live: method
 weir.Strategy.live(): gives weir.Strategy.live() or weir.Strategy.live(contracts=...) or weir.Strategy.live(universe=...)
 weir.Strategy.live().event: method
+weir.Strategy.live().event(): gives nothing
 weir.Strategy.live().event(**fields): any more keywords
 weir.Strategy.live().event(known_at): keyword, required
 weir.Strategy.live().event(name): argument 1, by place only, required
@@ -1667,8 +1668,13 @@ weir.Strategy.live(clock): keyword, default None
 weir.Strategy.live(contracts): keyword, default None [provisional]
 weir.Strategy.live(contracts=...).chain: attribute, weir.futures.Chain [provisional]
 weir.Strategy.live(contracts=...).event: method [provisional]
+weir.Strategy.live(contracts=...).event(): gives nothing [provisional]
 weir.Strategy.live(contracts=...).event(**kw): any more keywords [provisional]
 weir.Strategy.live(contracts=...).event(name): argument 1, by place only, required [provisional]
+weir.Strategy.live(contracts=...).event_log: attribute, dict [provisional]
+weir.Strategy.live(contracts=...).event_log[][known_at]: key [provisional]
+weir.Strategy.live(contracts=...).event_log[][reported_known_at]: key [provisional]
+weir.Strategy.live(contracts=...).event_log[][seq]: key [provisional]
 weir.Strategy.live(contracts=...).log: attribute, DataFrame [provisional]
 weir.Strategy.live(contracts=...).log[chain_volume]: column [provisional]
 weir.Strategy.live(contracts=...).log[close]: column [provisional]

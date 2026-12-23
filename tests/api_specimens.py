@@ -461,8 +461,26 @@ class Specimens:
                 return Orders(entry=1.0, stop=from_entry(-0.0005))
             self.chain(hold, data, table, times, frames)
         self.every_futures_order(chain, table)
+        self.futures_events(chain, table, times, frames)
         joined = pd.concat([frames[0].iloc[:60], frames[1].iloc[60:]]).set_index("t")["close"]
         ls.columns("weir.futures.check_continuous()", wf.check_continuous(joined, wf.NQ, calendar=cal))
+
+    def futures_events(self, chain, table, times, frames):
+        """A futures program with an event input of its own."""
+        tick = Price(tick=0.25)
+
+        @strategy(name="reads_news", futures=chain, size=weir.contracts(1), capital=100_000)
+        def reads(t: Time, open: tick, high: tick, low: tick, close: tick, news: Events(v=Ratio, bar="1h")) -> Orders:
+            return Orders(entry=weir.where(news.v > 0.0, 1.0, 0.0))
+        live = reads.live(contracts=table)
+        for i in range(3):
+            if i == 1:
+                live.event("news", known_at=times[0] + pd.Timedelta("90min"), v=1.0)
+            live.update(times[i], bars={f["contract"].iloc[0]: f.iloc[i][["open", "high", "low", "close", "volume"]].to_dict()
+                                        for f in frames})
+        name = self.list.object(live, event_log=True)
+        self.list.keys(f"{name}.event_log[]", [c for c in live.event_log["news"].columns if c != "v"])
+        assert len(live.event_log["news"]) == 1
 
     def every_futures_order(self, chain, table):
         """The same on a chain: each entry, a reversal in place of a roll, each exit, account rules, a liquidation, an
