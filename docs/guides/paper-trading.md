@@ -78,7 +78,7 @@ Give the same command again. If the directory holds a run, the run goes on from 
 weir run trend.py --bars bars.csv --run runs/shell --bar 5min
 ```
 
-The first line it prints says whether this is a new run or a continued one, and where it stands, so a mistyped directory shows at once. `weir run runs/shell` also works: it takes the strategy, the settings and the file from the run. In Python, `Runner(...)` on the same `run_dir` does the same, and `run.continued` tells you which it was.
+The first line it prints says whether this is a new run or a continued one, and where it stands, so a mistyped directory shows at once. `weir run runs/shell` also works, once the run has its first bar: it takes the strategy, the settings and the file from the run. In Python, `Runner(...)` on the same `run_dir` does the same, and `run.continued` tells you which it was.
 
 ```python
 again = Runner(trend, bars="bars.csv", run_dir="runs/first")
@@ -94,7 +94,7 @@ True 2000 steps so far
 - **The strategy and the settings must be the ones the run started with.** Otherwise it refuses with exit code 5 and says which one differs. A setting you leave out is the run's own. Only the bars file may change.
 - **A bar the run missed is late if a later one was already used** (W0903). It is reported and not used. A bar the run has, but with other values now, is noted in `events.csv` as revised and changes nothing.
 - **If the strategy refused a bar, the run stays stopped** until you add `--skip-refused` (`skip_refused=True`). It then goes on without that bar, and `weir replay` says so.
-- **A day you stop in the middle of is checked at the stop, and again when it is over.** It then has two rows in `days.csv`; the last one counts.
+- **A day you stop in the middle of is checked at the stop, and again when it is over.** It then has two rows in `days.csv`; the last one counts. Its `late` and `refused` are those since the row before.
 - **When a file ends, its last step is closed with the instruments that are there.** Don't give a panel a file that stops halfway through a step: the instruments that come later would be late. A live feed (below) is different: a step that isn't complete stays open.
 
 ## Warm up on earlier bars
@@ -110,7 +110,8 @@ The strategy really trades over those bars, exactly as a backtest of them does. 
 - **The ledger starts when the warm-up ends.** `trades.csv`, `fills.csv`, `run.ledger` and `run.equity` hold only what happens after it. A trade opened in the warm-up and closed after it is listed.
 - **The result counts from there too:** the last line gives the equity and how much of it came since the warm-up. In Python that is `run.equity.iloc[-1] - run.start_equity`.
 - **The warm-up's bars are in the record,** so a replay checks them too. Bars that are also in the run's own file are skipped.
-- **To continue the run, give the same command,** or leave `--warmup` out. The warm-up isn't run a second time, unless the run was killed in the middle of it: then it starts over.
+- **To continue the run, give the same command,** or leave `--warmup` out. The warm-up isn't run a second time. If the run was killed in the middle of it, it starts over, and needs the whole command again.
+- **Before a live feed, every warm-up bar must have ended.** Many downloads include the bar that is still being made; the run refuses to start until you leave it out.
 
 ## Follow a live feed
 
@@ -122,11 +123,11 @@ weir run trend.py --bars follow:feed.csv --run runs/live --bar 5min
 
 It runs until you stop it with Ctrl-C (or the system asks it to end): it finishes the bar in hand, checks the day against the backtest and exits. A second Ctrl-C stops at once, and the next start puts things right. The same command continues it. In Python: `Runner(trend, bars=FollowBars("feed.csv"), run_dir="runs/live", bar="5min").forever()`.
 
-- **The feed is one line per closed bar,** as in a bars file: CSV with a header, or JSON lines (`.jsonl`), one object per bar. It can be a file, a directory (one file per day, say, read in the order of their names), or standard input (`follow:-`). Files may only grow. A line counts once its end is written, so half a line is never used.
+- **The feed is one line per closed bar,** as in a bars file: CSV with a header, or JSON lines (`.jsonl`), one object per bar. It can be a file, a directory with one file per day (read one after another, in the order of their names, so don't give each instrument a file of its own), or standard input (`follow:-`). Files may only grow. A line counts once its end is written, so half a line is never used.
 - **`--bar` is required.** A bar is used only once it has ended on your computer's clock. One that comes up to 2 seconds early waits for its end; one that comes earlier than that was still being made, so the run stops.
 - **With several instruments, name them:** `--universe EUR_USD,GBP_USD`. A step closes when all of them have reported. With `--deadline 5s` it closes 5 seconds after its first bar, without the ones that are missing. Without a deadline it waits until the next bar comes.
 - **Bars already in the feed when the run starts are traded like any others,** in order.
-- **`--until-end` takes what the feed has now and exits,** for a job that runs once a day.
+- **`--until-end` takes what the feed has now and exits,** for a job that runs once a day. It's for files: on standard input, what hasn't been sent yet is left out.
 - **A step that isn't complete when the run stops stays open.** Its bars are read again from the file at the next start. Standard input can't be read again: whoever writes to it must send them again, or they are missing.
 
 ## Keep the settings in a file

@@ -22,14 +22,15 @@ from dataclasses import dataclass
 
 from .. import durations
 from ..live import Assembler, _name_order
+from . import follow as _follow
 from . import program as programs
 from . import state
 from .book import STEP_COLUMNS, Book, Rebuild
 from .expected import Grid, Missing, day_name, name_of
 from .follow import FollowBars
 from .errors import DataError, ParityError, Refused
-from .journal import (BARS_VERSION, FORMAT, MANIFEST, OURS, Journal, Lock, Reader, begun, day_of, read_manifest,
-                      writing)
+from .journal import (BARS_VERSION, FORMAT, MANIFEST, OURS, OVER, Journal, Lock, Reader, begun, day_of, in_warmup,
+                      read_manifest, writing)
 from .orders import number
 from .paper import PaperBroker
 from .replay import Check, _same, committed_days, feed
@@ -37,6 +38,7 @@ from .sources import CsvBars, check_name, iso
 
 
 PATIENCE_US = 200_000  # the longest wait for a bar before the runner looks up
+STALL_US = 1_000_000   # a wait longer than it was meant to be by this much: the computer was asleep
 
 
 @dataclass
@@ -256,7 +258,7 @@ class Runner:
         with writing(d):
             os.makedirs(d, exist_ok=True)
         others = set(os.listdir(d)) - OURS
-        if others and not os.path.exists(os.path.join(d, MANIFEST)):
+        if others and not {MANIFEST, OVER} & others:
             raise Refused(f"{d} has files that aren't a run's ({sorted(others)[0]}): give the run a directory of its "
                           "own")
         self._lock = Lock(d)
@@ -268,6 +270,9 @@ class Runner:
                 self._resume(skip_refused)
                 return
             history = self._history
+            if history is None and in_warmup(d):
+                raise Refused(f"the run in {d} was stopped in its warm-up, so it starts over: give its warm-up again, "
+                              "`warmup=` (`--warmup`)")
             if history is not None:  # refused, if it must be, before the first file is written
                 self._warm_from(history)
             from .. import __version__
@@ -312,6 +317,10 @@ class Runner:
         history.grid = self.grid
         history.subscribe(self.strategy.inputs, self.universe if history.instrument is not None else None,
                           self.bar_us or 0, self.name)
+        last = history.last_end()
+        if self.source.live and last is not None and last > _clock_us() + self.tolerance:
+            raise DataError(f"the warm-up has a bar that ends at {iso(last)}, which is still to come: it is still "
+                            "being made. Leave it out")
 
     def _warm_up(self, history) -> None:
         """Run the strategy on the bars before the run's own. They are recorded like any others, but ``trades.csv`` and
@@ -361,6 +370,7 @@ class Runner:
         self._steps: deque = deque()
         self._inbox: deque = deque()  # bars the source gave that aren't taken yet
         self._stopping = False
+        self._looked = None  # when a live feed was last looked at
         self._counts = dict.fromkeys(("late", "refused"), 0)
         self._equity: list = []
         self._ledger: list = []
@@ -720,18 +730,29 @@ class Runner:
             self._inbox += self.source.poll()
             return bool(self._inbox) or self._flush()
         now = _clock_us()
-        self._release(now)
-        self._tick(now)
-        if self._steps:
-            return True
-        bars = self.source.poll(self._patience(now) if wait else 0.0)
+        looked = now if self._looked is None else self._looked
+        bars = self.source.poll()  # before any deadline is judged: they may have been there in time
+        if not bars:
+            self._release(now)
+            self._tick(now)
+            if self._steps:
+                self._looked = now
+                return True
+            looked, patience = now, self._patience(now)
+            bars = self.source.poll(patience) if wait else []
+            if _clock_us() - now <= patience * 1e6 + STALL_US:  # it looks all the time while it waits, unless the
+                looked = _clock_us()                            # whole computer was asleep
         if not bars and self._missing is not None and (self.assembler is None or self.assembler._open is None):
             slack = max(self.bar_us, 0 if self.assembler is None else self.assembler.deadline or 0)
-            self._tell_missing(self._missing.closed(int(now - slack)))
+            self._tell_missing(self._missing.closed(int(_clock_us() - slack)))
         now = max(self.now, _clock_us())
-        for b in bars:
-            b.arrived_us = int(now)
+        for b in bars:  # it came since the last look, and not before its end: a run that was busy doesn't make it late
+            b.arrived_us = int(max(looked, min(now, b.ends_us)))
+        self._looked = now
         self._inbox += bars
+        if self._held and self.source.ended and not bars:  # nothing would give it again
+            _follow._pause(self._patience(now))
+            return True
         # what is still open or held stays so: it isn't known to be whole, and is given again when the run goes on
         return bool(bars) or (wait and not self.source.ended)
 
