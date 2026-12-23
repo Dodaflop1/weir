@@ -374,8 +374,8 @@ class Runner:
         if source.torn:
             self.left_out.append(f"the last line{of or ' of the file'}, which has no line ending, so it may be half "
                                  "written. " + ("Add a line break at its end if the file is finished" if whose else
-                                 "The next start takes it once it has one; if the file is finished, add a line break "
-                                 "at its end"))
+                                 "It isn't lost: the next start takes it once it has one. If the file is finished, "
+                                 "add a line break at its end"))
             self._event("unfinished", detail=self.left_out[-1])
 
     def _new_check(self) -> Check:
