@@ -181,7 +181,7 @@ PRIVATE_ATTRIBUTES: dict[str, tuple] = {
     "run.Runner": ("assembler", "bar_us", "broker", "fingerprint", "inputs", "live", "name", "now", "single", "source",
                    "tolerance"),
     "run.CsvBars": ("arrived", "columns", "given", "instrument", "name", "path", "poll", "subscribe", "t", "time",
-                    "time_given", "unsure", "zone"),
+                    "time_given", "torn", "unfinished", "unsure", "zone"),
     "run.PaperBroker": ("book", "executions", "name"),
 }
 SHOWN_AS = {
