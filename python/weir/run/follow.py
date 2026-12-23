@@ -15,7 +15,7 @@ import threading
 import time
 
 from .errors import DataError
-from .sources import MISSING, Bar, CsvBars
+from .sources import DEFAULTS, MISSING, Bar, CsvBars
 
 KINDS = {".csv": "csv", ".jsonl": "jsonl", ".ndjson": "jsonl"}
 STEP_S = 0.1  # how often a file is looked at
@@ -47,7 +47,8 @@ class _Lines:
 
 
 class _Input(_Lines):
-    """Standard input. A thread reads it, because a read can't be given a time limit; it only passes lines on."""
+    """Standard input. A thread reads it, because a read can't be given a time limit; it only passes lines on. It reads
+    under Python's own buffer, whose lock a thread still waiting at the program's end would keep: Python then aborts."""
 
     def __init__(self, stream):
         super().__init__("standard input")
@@ -56,9 +57,22 @@ class _Input(_Lines):
         threading.Thread(target=self._pass_on, args=(stream,), daemon=True).start()
 
     def _pass_on(self, stream) -> None:
-        for line in iter(stream.readline, b""):
-            self.lines.put(line)
-        self.lines.put(None)
+        try:
+            fd = stream.fileno()
+        except OSError:  # not a real file
+            fd = None
+        rest = b""
+        while True:
+            try:
+                data = stream.read(65536) if fd is None else os.read(fd, 65536)
+            except OSError:  # the other end is gone
+                break
+            if not data:
+                break
+            whole, end, rest = (rest + data).rpartition(b"\n")
+            if end:
+                self.lines.put(whole + end)
+        self.lines.put(None)  # and a last line cut short isn't a bar
 
     def wait(self, timeout) -> str:
         """The lines there are; waits up to ``timeout`` seconds (None: as long as it takes) for the first."""
@@ -70,7 +84,7 @@ class _Input(_Lines):
                 break
             if line is None:
                 self.ended = True
-            elif line.endswith(b"\n"):  # a last line cut short isn't a bar
+            else:
                 out.append(line)
         return _text(b"".join(out), self.path)
 
@@ -117,7 +131,7 @@ class FollowBars:
         elif not os.path.exists(self.path):
             raise DataError(f"there is no {self.path} to follow: start the program that writes it first")
         self._waiting: list = []  # (file, text) read and not taken yet
-        self._inputs = None
+        self._inputs = None       # until a run subscribes
         self._read(None)
         first = next((x for x in self._waiting), None)
         if first is None:
@@ -199,6 +213,14 @@ class FollowBars:
             rows = self._rows(path, text)
             if not rows:
                 return None
+            needed = [c for c, _ in self._inputs] + [self.time] + ["instrument"] * (self.instrument is not None)
+            for r in rows:
+                for c in needed:
+                    if c not in r:
+                        if c not in DEFAULTS:
+                            raise DataError(f"{path} has a bar without `{c}`: {json.dumps(r)[:120]}. Write a price "
+                                            "that is missing as null")
+                        r[c] = DEFAULTS[c]
             frame = pd.DataFrame(rows, columns=list(dict.fromkeys(c for r in rows for c in r)))
             for c in frame.columns:
                 if c != "instrument" and frame[c].isna().any() and frame[c].dtype == object:
@@ -227,6 +249,10 @@ class FollowBars:
         return self._probe.given(inputs)
 
     def subscribe(self, inputs, instruments=None, bar_us: int = 0, name: str | None = None) -> None:
+        if self._inputs is not None:  # another run on this same object: from the beginning, as a new object would
+            if self._input is not None:
+                raise ValueError("standard input can't be read a second time: each run needs a `FollowBars` of its own")
+            self.files, self._waiting = {}, []
         types = dict(inputs)
         self._inputs = [(c, types[c].is_time) for c in self.given(inputs)]
         self._wanted, self._bar_us, self._name = None if instruments is None else set(instruments), bar_us, name
@@ -255,7 +281,10 @@ class FollowBars:
         part = CsvBars(frame, time=self.time_given, tz=self.tz)
         columns = part.columns(self._inputs)
         ends = part._ends(self._bar_us)
-        self.unsure |= part.unsure
+        if part.unsure:
+            raise DataError("the bars are daily, and the feed doesn't say for certain in which time zone their days "
+                            "are, so when each one ends can't be told: pass `tz=` (`--tz`), such as "
+                            "America/New_York, or UTC")
         labels = part.instrument if part.instrument is not None else [self._name] * len(part)
         names, values = list(columns), [columns[c].tolist() for c in columns]
         return [Bar(labels[i], int(part.t[i]), {c: v[i] for c, v in zip(names, values)}, -1, int(ends[i]))

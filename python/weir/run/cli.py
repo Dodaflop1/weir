@@ -27,8 +27,8 @@ def add_parsers(sub) -> None:
         description=("Feed bars, from a file or as they are written, to a strategy or a portfolio one closed bar at a "
                      "time, fill its orders as its backtest does, and keep a record in a directory. Each day of the "
                      "record is checked against the backtest of the bars. The same command again continues the run, "
-                     "however it ended: the bars it has are skipped. FILE.py is imported, so its top-level code runs: only run files you "
-                     "trust. " + PROVISIONAL), epilog=EXIT_CODES)
+                     "however it ended: the bars it has are skipped. FILE.py is imported, so its top-level code runs: "
+                     "only run files you trust. " + PROVISIONAL), epilog=EXIT_CODES)
     run.add_argument("strategy", metavar="FILE.py[:NAME] | DIR", help="The strategy; NAME when the file has several. "
                      "Or the directory of a run to continue, with its own strategy and settings.")
     run.add_argument("--paper", action="store_true", help="Fill on paper. The default, and the only broker so far.")
@@ -103,6 +103,7 @@ def cmd_replay(args) -> int:
 
 def _run(args) -> int:
     from . import Runner
+    from .errors import Refused
     from .journal import begun, read_manifest
     from .program import load, recorded
     run_dir, bars, manifest = args.run, args.bars, None
@@ -111,6 +112,9 @@ def _run(args) -> int:
             raise ValueError("give the run to continue once: `weir run DIR`, without `--run`")
         run_dir = args.strategy
         manifest = read_manifest(run_dir)
+        if not begun(run_dir):  # what it was started with may not all be there
+            raise Refused(f"no run has begun in {run_dir}: it was stopped before its first bar. Give the whole command "
+                          "again, `weir run FILE.py --bars BARS --run DIR` and its other options")
         program, *source = recorded(run_dir, manifest)
         if bars is None:
             bars = manifest["bars"].get("path")
