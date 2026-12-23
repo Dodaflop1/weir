@@ -28,6 +28,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import tomllib
 
 from .book import STEP_COLUMNS, TRADE_COLUMNS
@@ -44,6 +45,7 @@ DAY_COLUMNS = ("day", "steps", "bars", "fills", "trades", "late", "refused", "eq
                "closes_bytes", "sha256_closes", "events_bytes", "sha256_events")  # each file as far as it went then
 DAY_COLUMNS_1 = tuple(c for c in DAY_COLUMNS if c not in ("bars_bytes", "steps_bytes", "outputs_bytes"))  # format 1
 PER_DAY = ("bars", "steps", "outputs")
+_DAY = re.compile(r"\d{4}-\d\d-\d\d\.csv")
 # what a run makes before its first bar, in this order
 FIRST_FILES = (".gitignore", MANIFEST, *PER_DAY, "trades.csv", "fills.csv", "closes.csv", "events.csv", "days.csv")
 OURS = {".lock", ".gitignore"}  # all a directory without a manifest may hold
@@ -134,6 +136,7 @@ class _File:
         self.cut = 0
         self.sha = hashlib.sha256()
         self.bytes = 0
+        self.synced = True  # False: on disk only once it is closed (a warm-up, which a crash starts over)
         if again and os.path.exists(path):
             reader = Reader(path, columns, version)
             self.rows = reader.read()
@@ -169,7 +172,8 @@ class _File:
         with writing(self.path):
             self.f.write(text)
             self.f.flush()
-            os.fsync(self.f.fileno())
+            if self.synced:
+                os.fsync(self.f.fileno())
         data = text.encode("utf-8")
         self.sha.update(data)
         self.bytes += len(data)
@@ -194,7 +198,16 @@ class _File:
         data = (self.head + _csv(self.rows[:n])).encode("utf-8")
         return str(len(data)), hashlib.sha256(data).hexdigest()
 
+    def sync(self) -> None:
+        """On disk now, and after every write from here on."""
+        self.synced = True
+        with writing(self.path):
+            self.f.flush()
+            os.fsync(self.f.fileno())
+
     def close(self) -> None:
+        if not self.synced:
+            self.sync()
         with writing(self.path):
             self.f.close()
 
@@ -230,14 +243,27 @@ class Journal:
         self.days = _File(self.path("days.csv"), DAY_COLUMNS, again=again)
         self.day = None
         self.bars = self.steps = self.output = None
+        self.synced = True
+
+    def sync(self, on: bool) -> None:
+        """Whether each write waits for the disk. Turned on again, what was written before is there first."""
+        self.synced = on
+        for f in self.files():
+            if on:
+                f.sync()
+            else:
+                f.synced = False
 
     def _clear(self) -> None:
-        """Take away what a run killed before its first bar had made (``begun``): files with nothing in them."""
+        """Take away what a run killed before its first bar, or in its warm-up, had made (``begun``)."""
         for name in reversed(FIRST_FILES[1:]):
             path = self.path(name)
             with writing(path):
                 if name in PER_DAY:
                     with contextlib.suppress(FileNotFoundError):
+                        for day in os.listdir(path):
+                            if _DAY.fullmatch(day):
+                                os.remove(os.path.join(path, day))
                         os.rmdir(path)
                 elif os.path.exists(path):
                     os.remove(path)
@@ -266,8 +292,11 @@ class Journal:
     def open_day(self, day: str, again: bool = False) -> None:
         self.day = day
         self.bars = _File(self.path("bars", f"{day}.csv"), ("t", "instrument", *self.inputs), BARS_VERSION, again)
+        self.bars.synced = self.synced
         self.steps = _File(self.path("steps", f"{day}.csv"), STEP_COLUMNS, again=again)
+        self.steps.synced = self.synced
         self.output = _File(self.path("outputs", f"{day}.csv"), self.output_columns, again=again)
+        self.output.synced = self.synced
 
     def close_day(self) -> tuple:
         """The day's files, finished: the length and the hash of each."""
@@ -279,6 +308,7 @@ class Journal:
 
     def close(self) -> None:
         for f in self.files():
+            f.synced = True  # what wasn't is of no use
             with contextlib.suppress(WriteError):  # already reported by the write that failed
                 f.close()
 
@@ -339,10 +369,14 @@ class Reader:
 
 def begun(run_dir) -> bool:
     """False for a directory a run was killed in while it made its first files: they are missing in the order they are
-    made, or the manifest is cut short, and there are no bars."""
+    made, or the manifest is cut short, and there are no bars. And for one killed in its warm-up, which is started
+    over."""
     there = [os.path.exists(os.path.join(run_dir, n)) for n in FIRST_FILES]
     if all(there):
-        return True
+        with open(os.path.join(run_dir, MANIFEST), encoding="utf-8", errors="replace") as f:
+            warming = "\n[warmup]\n" in f.read()
+        return not warming or any(r[1] == "warm" for r in Reader(os.path.join(run_dir, "events.csv"),
+                                                                 EVENT_COLUMNS).read())
     if any(there[there.index(False):]) or not there[0]:
         return True  # something else is wrong with it
     bars = os.path.join(run_dir, "bars")

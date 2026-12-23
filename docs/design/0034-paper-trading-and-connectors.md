@@ -421,7 +421,7 @@ Also:
 
 ## 14. Phase 2 as built (LUC-179)
 
-Phase 2 is six pull requests: continuing a run by replaying its journal; snapshots; `FollowBars` and the real clock; the calendar, W0948 and the grid check; warm-up; the settings file. This section grows with them. **Built so far: the first four.**
+Phase 2 is six pull requests: continuing a run by replaying its journal; snapshots; `FollowBars` and the real clock; the calendar, W0948 and the grid check; warm-up; the settings file. This section grows with them. **Built so far: the first five.**
 
 ### Owner's decisions, 23 December 2026
 
@@ -486,3 +486,11 @@ Technical choices, not owner decisions:
 3. **The count is in instruments and bars:** a step that nobody reported counts once for each instrument. An instrument after its last bar (`_delist`) isn't expected.
 4. **A run stopped inside a session tells the count so far.** Continued, it tells the whole session's count at the end, if there were more.
 5. **An exchange's calendar is known by its name.** `exchange_calendars` revises its schedules, so a digest would refuse a run after each update. A `Calendar` of the user's own has a digest in `run.toml`, and must be given again when the run is continued.
+
+### Warm-up
+
+Technical choices, not owner decisions:
+
+1. **Warm-up bars go through the same loop and into the same journal,** and an event, `warm`, marks the last one. `steps/` and `outputs/` have them too, so a replay checks the warm-up like the rest. Only `trades.csv` and `fills.csv` begin after it.
+2. **A run killed in its warm-up starts over.** Until the `warm` event is written, the directory counts as one where no run has begun. So the warm-up's writes needn't wait for the disk one by one; all of them are there before the event is.
+3. **The instruments of a new run are those of its bars and its warm-up's together,** unless `universe=` names them: one may have been delisted during the warm-up.

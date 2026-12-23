@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import csv
 import io
+import math
 import os
 import warnings
 from dataclasses import dataclass, field
@@ -45,6 +46,7 @@ class Check:
         self.t, self.labels = np.empty(0, dtype=np.int64), np.empty(0, dtype=object)
         self.values = np.empty((0, len(self.inputs)))
         self.account = {"equity": "", "cash": ""}  # at the last step checked
+        self.warm = -math.inf  # the last step of the warm-up: trades.csv and fills.csv begin after it
         self.checked = 0  # journal rows whose steps are checked
         self.left_out: dict = {}  # the refused bars found in the journal: time -> {instrument: values}
         self.days = {}    # day -> the row its bars end at
@@ -147,6 +149,8 @@ class Check:
                 at += 1
             rows = self.book.step(t, step, given)
             n_steps += 1
+            if t <= self.warm:
+                rows.trades, rows.fills = [], []
             for k in want:
                 want[k] += getattr(rows, k)
         outputs = ("t", "instrument", *self.book.columns)
@@ -181,6 +185,8 @@ class Check:
             import pandas as pd
             lo = pd.Timestamp(int(self.t[start]), unit="us", tz="UTC")
             hi = pd.Timestamp(int(self.t[stop - 1]), unit="us", tz="UTC")
+            if self.warm >= int(self.t[start]):  # the ledger begins after the warm-up
+                lo = pd.Timestamp(int(min(self.warm, self.t[stop - 1])) + 1, unit="us", tz="UTC")
             table = table[(table["exit_time"] >= lo) & (table["exit_time"] <= hi)]
             if partial:  # the last bar's trades may not have been written
                 table, got = table[table["exit_time"] < hi], [r for r in got if r[2] != iso(self.t[stop - 1])]
@@ -239,8 +245,8 @@ class Replay:
 def _open(run_dir):
     run_dir = os.fspath(run_dir)
     if not begun(run_dir):
-        raise DataError(f"{run_dir}: the run was stopped before its first bar, so there is nothing to replay. Start it "
-                        "again")
+        raise DataError(f"{run_dir}: the run was stopped before its first bar or in its warm-up, so there is "
+                        "nothing to replay. Start it again")
     manifest = read_manifest(run_dir)
     try:
         Lock(run_dir).release()  # nobody is writing it
@@ -277,6 +283,7 @@ def replay(run_dir, strategy=None, *, engine: str | None = None) -> Replay:
     days = sorted({n[:-4] for n in os.listdir(os.path.join(run_dir, "bars")) if n.endswith(".csv")} | set(committed))
     uncommitted = [d for d in days if d not in committed]
     check = Check(strategy, run_dir, inputs=m["bars"]["inputs"], instrument=m["bars"].get("instrument"), engine=engine)
+    check.warm = next((int(e["t"]) for e in events if e["event"] == "warm"), -math.inf)
     before = None  # a killed run's last bar, when the strategy may not have seen it
     if uncommitted:
         last = _last_bar(run_dir, uncommitted[-1], ("t", "instrument", *check.inputs), check.book.columns)

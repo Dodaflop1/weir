@@ -51,6 +51,8 @@ def add_parsers(sub) -> None:
                      "every order's id (default: the strategy's name).")
     run.add_argument("--tz", metavar="ZONE", help="The time zone of times that name none, and of daily bars, e.g. "
                      "America/New_York (default: UTC).")
+    run.add_argument("--warmup", metavar="CSV", help="Earlier bars to run the strategy on before the run begins. Its "
+                     "trades in them aren't in the run's ledger.")
     run.add_argument("--deadline", metavar="TIME", help="Close a cross-section this long after its first bar, e.g. 5s.")
     run.add_argument("--engine", choices=("rust", "python"), help="The engine (default: rust when it is built).")
     replay = sub.add_parser(
@@ -128,7 +130,8 @@ def _run(args) -> int:
         manifest = read_manifest(run_dir)
     run = Runner(program, bars=_source(bars, args, manifest), run_dir=run_dir, bar=args.bar,
                  universe=universe, deadline=args.deadline, engine=args.engine, instrument=args.instrument,
-                 source=source, skip_refused=args.skip_refused, calendar=args.calendar)
+                 source=source, skip_refused=args.skip_refused, calendar=args.calendar,
+                 warmup=args.warmup)
     before = run.equity
     print(_start_line(run, before), flush=True)  # a mistyped directory shows at once
     with _stopped_by_signals(run):
@@ -136,7 +139,9 @@ def _run(args) -> int:
     equity = run.equity
     print(f"{program.name}: {len(equity)} steps" + (f" ({len(equity) - len(before)} new)" if run.continued else "")
           + f", {len(run.ledger)} closed trades"
-          + (f", equity {equity.iloc[-1]:,.2f}" if len(equity) else ""))
+          + (f", equity {equity.iloc[-1]:,.2f}" if len(equity) else "")
+          + (f" ({equity.iloc[-1] - run.start_equity:+,.2f} since the warm-up)" if len(equity) and run.warmed_up
+             else ""))
     if run.unfinished is not None:
         t, waiting = run.unfinished
         print(f"left open: the step at {t:%Y-%m-%d %H:%M:%S} UTC, which has no bar of {', '.join(waiting)} yet. The "
@@ -184,7 +189,10 @@ def _stopped_by_signals(run):
 def _start_line(run, equity) -> str:
     """Whether the run is new or continued, and where it stands."""
     if not run.continued:
-        return f"new run of {run.strategy.name} in {run.run_dir}"
+        line = f"new run of {run.strategy.name} in {run.run_dir}"
+        if run.warmed_up:
+            line += f", after a warm-up of {run.warmed_up} steps: equity {run.start_equity:,.2f}"
+        return line
     line = f"continuing the run of {run.strategy.name} in {run.run_dir}: "
     if not len(equity):
         return line + "no steps so far"

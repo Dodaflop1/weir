@@ -64,7 +64,8 @@ class CsvBars:
     column whose zone can't be told for certain are refused without ``tz``: when such a bar ended would be a guess.
 
     The attributes ``arrived``, ``ended``, ``grid``, ``instrument``, ``live``, ``name``, ``path``, ``t``,
-    ``time``, ``time_given``, ``unsure`` and ``zone``, and ``columns()``, ``given()``, ``poll()`` and ``subscribe()``, are private."""
+    ``time``, ``time_given``, ``unsure`` and ``zone``, and ``columns()``, ``given()``, ``poll()`` and
+    ``subscribe()``, are private."""
 
     name, live = "csv", False  # not live: the bars say when they arrived
     ended = True

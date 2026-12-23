@@ -97,6 +97,21 @@ True 2000 steps so far
 - **A day you stop in the middle of is checked at the stop, and again when it is over.** It then has two rows in `days.csv`; the last one counts.
 - **When a file ends, its last step is closed with the instruments that are there.** Don't give a panel a file that stops halfway through a step: the instruments that come later would be late. A live feed (below) is different: a step that isn't complete stays open.
 
+## Warm up on earlier bars
+
+A new run starts with empty averages: a 30-bar average says nothing for 30 bars. Give it earlier bars to start from:
+
+```bash
+weir run trend.py --bars follow:feed.csv --run runs/live --bar 5min --warmup last_month.csv
+```
+
+The strategy really trades over those bars, exactly as a backtest of them does. So the run may begin with a profit or a loss, or in the middle of a trade.
+
+- **The ledger starts when the warm-up ends.** `trades.csv`, `fills.csv`, `run.ledger` and `run.equity` hold only what happens after it. A trade opened in the warm-up and closed after it is listed.
+- **The result counts from there too:** the last line gives the equity and how much of it came since the warm-up. In Python that is `run.equity.iloc[-1] - run.start_equity`.
+- **The warm-up's bars are in the record,** so a replay checks them too. Bars that are also in the run's own file are skipped.
+- **To continue the run, give the same command,** or leave `--warmup` out. The warm-up isn't run a second time, unless the run was killed in the middle of it: then it starts over.
+
 ## Follow a live feed
 
 Weir doesn't connect to a data vendor. If another program of yours writes each bar to a file as it closes, the run follows that file in real time:
@@ -128,10 +143,10 @@ A run needs a directory of its own. The files are plain text, and nothing in the
 | `bars/DAY.csv` | every bar the strategy was given, written before it saw the bar |
 | `steps/DAY.csv` | per bar: the account, the fills on it, and the orders to have working for the next |
 | `outputs/DAY.csv` | per bar: every column of the backtest's `res.bars` |
-| `trades.csv` | one row per closed trade |
+| `trades.csv` | one row per closed trade, from the end of the warm-up on |
 | `fills.csv` | every fill; its `commission` is empty for a strategy, which means not given, not zero (below) |
 | `closes.csv` | when each cross-section of a panel closed and why, and the late bars |
-| `events.csv` | the starts, restarts and stops, and bars that were missing, repeated, revised, early or refused |
+| `events.csv` | the starts, restarts and stops, the end of the warm-up, and bars that were missing, repeated, revised, early or refused |
 | `days.csv` | one row per finished day, with the lengths and hashes of its files |
 | `state.json`, `state-day.json` | what a restart goes on from; only there to save time |
 

@@ -86,6 +86,10 @@ class Runner:
     One that isn't on its grid stops the run, a session's last bar ends at the close, and the bars that never came are
     counted and reported once per session (W0948).
 
+    ``warmup`` (a path, a frame or a ``CsvBars``) is earlier bars. The strategy runs on them before the run begins, so
+    its averages are ready, and it may begin with a profit, a loss or an open position (``start_equity``). The ledger
+    and the equity begin after them.
+
     A bar the strategy refuses stops the run, and it can't be continued until ``skip_refused=True`` says to leave that
     bar out.
 
@@ -100,7 +104,7 @@ class Runner:
 
     def __init__(self, strategy, *, bars, run_dir, broker=None, bar=None, universe=None, deadline=None,
                  clock_tolerance=None, engine: str | None = None, instrument: str | None = None,
-                 source: tuple | None = None, skip_refused: bool = False, calendar=None):
+                 source: tuple | None = None, skip_refused: bool = False, calendar=None, warmup=None):
         self.strategy = strategy
         programs.check(strategy)
         self.fingerprint = programs.fingerprint(strategy)
@@ -142,6 +146,9 @@ class Runner:
                               "own: pass it again as `calendar=`")
             else:
                 calendar = own
+        if old is not None and warmup is not None and "warmup" not in old:
+            raise Refused(f"{self.run_dir} holds a run that began without a warm-up: continue it without one, or give "
+                          "this run a new directory")
         self.grid = None
         if calendar is not None:
             if self.bar_us is None:
@@ -152,6 +159,12 @@ class Runner:
                           "closed")
         # the runner's clock, in µs: when the last bar arrived, or the time of day on a live feed
         self.now = -math.inf
+        self._history = None  # the warm-up's bars, for a new run
+        if warmup is not None and old is None:
+            self._history = warmup if isinstance(warmup, CsvBars) else CsvBars(warmup, tz=self.source.tz,
+                                                                               time=self.source.time_given)
+            if (self._history.instrument is None) != (self.source.instrument is None):
+                raise DataError("the warm-up's bars and the run's must both name their instruments, or neither")
         self._choose(universe, instrument)
         self.inputs = self.source.given(strategy.inputs)
         if old is not None:
@@ -205,6 +218,8 @@ class Runner:
             return self._continued(universe, instrument)
         s, found = self.strategy, self.source.instruments
         portfolio = programs.is_portfolio(s)
+        if found is not None and self._history is not None:
+            found = sorted({*found, *self._history.instruments})
         if found is None:  # a feed can't say
             if self.source.instrument is not None and not universe:
                 raise Refused("a feed can't say which instruments will come: name them with `universe=` (`--universe`)")
@@ -252,6 +267,9 @@ class Runner:
             if self._old is not None:
                 self._resume(skip_refused)
                 return
+            history = self._history
+            if history is not None:  # refused, if it must be, before the first file is written
+                self._warm_from(history)
             from .. import __version__
             times = {n for n, ty in self.strategy.inputs if ty.is_time}
             kind = "portfolio" if programs.is_portfolio(self.strategy) else "strategy"
@@ -273,13 +291,59 @@ class Runner:
                          "named": self.source.instrument is not None,
                          "instrument": self.name if self.single else None},
                 "broker": {"name": self.broker.name},
+                **({} if history is None else {"warmup": {
+                    "bars": history.name,
+                    "path": None if history.path is None else programs.relative(history.path, d)}}),
             }, self.inputs, Book(self.strategy, self.fingerprint).columns)
             self._book = Book(self.strategy, self.fingerprint, self.broker)
             self._check = self._new_check()
             self._event("start", detail=f"{self.strategy.name} on the {self.engine} engine, broker {self.broker.name}")
+            if history is not None:
+                self._warm_up(history)
         except BaseException:
             self._abandon()
             raise
+
+    def _warm_from(self, history) -> None:
+        """Lay out the warm-up's bars, checking that they are this run's kind."""
+        given = history.given(self.strategy.inputs)
+        if given != self.inputs:
+            raise DataError(f"the warm-up's bars have the inputs {given}, and the run's {self.inputs}")
+        history.grid = self.grid
+        history.subscribe(self.strategy.inputs, self.universe if history.instrument is not None else None,
+                          self.bar_us or 0, self.name)
+
+    def _warm_up(self, history) -> None:
+        """Run the strategy on the bars before the run's own. They are recorded like any others, but ``trades.csv`` and
+        ``fills.csv``, the ledger and the equity begin after them."""
+        self._warm = math.inf
+        self._check.warm = math.inf
+        self._journal.sync(False)
+        while bars := history.poll():
+            for b in bars:
+                self._release(b.arrived_us)
+                self._arrive(b)
+        self._release(math.inf)
+        if self.assembler is not None and self.assembler.open is not None:
+            self.assembler.flush(self.now)
+        if self._account is None:
+            raise DataError("the warm-up has no bars")
+        t, equity, _ = self._account
+        self._warm = self._check.warm = t
+        n = self._warm_steps
+        self._steps.clear()
+        self._journal.sync(True)
+        self._save(self._journal.day, t)
+        self._event("warm", t, "", f"{n} steps of warm-up, equity {number(equity)}")
+        self._remember([])
+        self.now, self._history = -math.inf, None
+
+    def _save(self, day, t) -> None:
+        """The snapshot after the step at ``t``."""
+        if self._day_start is not None:  # with the day's first step, so that it never names a day without one
+            state.write_day(self.run_dir, day, self._day_start)
+            self._day_start = None
+        state.write_step(self.run_dir, t, self.live, self.single)
 
     def _new_check(self) -> Check:
         return Check(self.strategy, self.run_dir, inputs=self.inputs, instrument=self.name if self.single else None,
@@ -300,6 +364,10 @@ class Runner:
         self._counts = dict.fromkeys(("late", "refused"), 0)
         self._equity: list = []
         self._ledger: list = []
+        self._account = None       # (t, equity, cash) of the last step
+        self._warm = -math.inf     # the last step of the warm-up: infinity while it runs
+        self._warm_account = None  # the account then
+        self._warm_steps = 0
         self._days: set = set()
         self._day_start = None   # the book as the open day began, until the day's first step is written
         self._unchecked = False  # a step written since the open day was last checked
@@ -339,6 +407,9 @@ class Runner:
         self._refused = set(refused)
         self._check = self._new_check()
         self._book = Book(self.strategy, self.fingerprint, self.broker)
+        warm = next((e for e in events if e["event"] == "warm"), None)
+        if warm is not None:
+            self._warm = self._check.warm = int(warm["t"])
         torn = []
         if days:
             j.open_day(days[-1], again=True)
@@ -473,8 +544,9 @@ class Runner:
             if snapshot is not None and day < snapshot.day:
                 for _ in self._cross_sections(bars):
                     pass
-                self._equity += [(int(r[0]), float(r[10]), float(r[11])) for r in Reader(
-                    j.path("steps", f"{day}.csv"), STEP_COLUMNS).read() if r[1] == "step"]
+                for r in Reader(j.path("steps", f"{day}.csv"), STEP_COLUMNS).read():
+                    if r[1] == "step":
+                        self._stepped(int(r[0]), float(r[10]), float(r[11]))
                 continue
             held, written = before.get(day, ({}, {}))
             if last_day:  # the live object may be past the day's start already
@@ -509,10 +581,8 @@ class Runner:
         self._complete(j.trades, "", trades, whole[0])
         self._complete(j.fills, "", fills, whole[1])
         self._check.resume(days[:-1], self._refused, *start)
-        if self._equity:
-            state.write_day(self.run_dir, days[-1], self._day_start)
-            self._day_start = None
-            state.write_step(self.run_dir, self._equity[-1][0], self.live, self.single)
+        if self._account is not None:
+            self._save(days[-1], self._account[0])
         return n, refusal
 
     def _held_units(self) -> dict:
@@ -577,7 +647,7 @@ class Runner:
             if e["event"] == "missing":
                 told[self.grid.bar(int(e["t"]))[2]] = int(e["detail"].partition(" ")[0])
         self._missing = Missing(self.grid, self.universe, told)
-        times = sorted({t for t, _, _ in self._equity} | self._refused)
+        times = sorted({t for seen in self._seen.values() for t in seen})
         session, i = self.grid.bar(times[-1])[2], len(times) - 1
         while i > 0 and self.grid.bar(times[i])[2] == session:
             i -= 1
@@ -835,18 +905,26 @@ class Runner:
         self._journal.steps.write(out.steps)
         self._journal.trades.write(out.trades)
         self._journal.fills.write(out.fills)
-        if self._day_start is not None:  # with the day's first step, so that it never names a day without one
-            state.write_day(self.run_dir, day, self._day_start)
-            self._day_start = None
-        state.write_step(self.run_dir, t, self.live, self.single)
+        if self._warm < t:
+            self._save(day, t)
         self._steps.append(RunStep(_timestamp(t), reason, step))
         return step
 
     def _booked(self, t, rows, booked):
         out = self._book.step(t, booked, rows)
-        self._equity.append((t, out.equity, out.cash))
+        if t <= self._warm:
+            out.trades, out.fills = [], []
+        self._stepped(t, out.equity, out.cash)
         self._ledger += out.trades
         return out
+
+    def _stepped(self, t, equity, cash) -> None:
+        self._account = (t, equity, cash)
+        if t > self._warm:
+            self._equity.append(self._account)
+        else:
+            self._warm_steps += 1
+            self._warm_account = self._account
 
     def _refuse(self, t, e) -> DataError:
         """Record that the strategy refused a bar. Its bars are in the journal: this is what readers skip them by."""
@@ -892,7 +970,7 @@ class Runner:
                 self._event("parity", detail=str(e))  # the last thing written: a replay of this run must fail
                 raise
         self._days.add(day)
-        equity, cash = self._equity[-1][1:] if self._equity else (None, None)
+        equity, cash = self._account[1:] if self._account is not None else (None, None)
         self._journal.days.write([[day, str(n["steps"]), str(n["bars"]), str(n["fills"]), str(n["trades"]),
                                    str(self._counts["late"]), str(self._counts["refused"]), number(equity),
                                    number(cash), "ok", *marks,
@@ -931,6 +1009,16 @@ class Runner:
         if a is None or a._open is None:
             return None
         return _timestamp(a._open.us), [i for i in a.expected if i not in a._open.rows]
+
+    @property
+    def warmed_up(self) -> int:
+        """The steps of the warm-up; 0 without one."""
+        return self._warm_steps
+
+    @property
+    def start_equity(self) -> float:
+        """The account's equity when the run began: at the end of its warm-up, or the capital without one."""
+        return float(self.strategy.capital) if self._warm_account is None else self._warm_account[1]
 
     @property
     def ledger(self):
