@@ -45,6 +45,7 @@
 use crate::broker::{any_nan, fill_price, split_ratio, Commission};
 use crate::cs::{planted, Bug};
 use crate::kernels::{fractional, gcd, Neumaier, Overflow, TickScale, MAX_TICKS, NAN};
+use crate::panel::AbsentFill;
 use crate::snapshot::{Reader, SnapshotError, Writer};
 
 /// Per-lane outputs: `units`, `mark`, `weight`, `target`, `order`,
@@ -220,6 +221,18 @@ impl Portfolio {
     /// IR's order, `engine_py.Portfolio`'s too).
     pub(crate) fn new(args: &[usize], p: &[f64]) -> Result<Portfolio, String> {
         Portfolio::with_ticks(args, p, None)
+    }
+
+    /// After a row: the fills it made in absent lanes, in lane order, pushed to `fills`. Every lane's fill slot is
+    /// then cleared, so that none is read again on a later row.
+    pub(crate) fn take_absent_fills(&self, present: &[bool], out: &mut [f64], row: usize, fills: &mut Vec<AbsentFill>) {
+        for (lane, (o, &here)) in out.chunks_exact_mut(N_OUT).zip(present).enumerate() {
+            if !here && !o[FILL].is_nan() {
+                fills.push(AbsentFill { row, lane, qty: o[FILL], price: self.price_of(o[FILL + 1]), cost: o[FILL + 2],
+                                        reason: o[REASON] });
+            }
+            o[FILL] = NAN;
+        }
     }
 
     /// `new` with open and close on the tick grid `tick` (IR 11), or none.
@@ -497,24 +510,43 @@ impl Portfolio {
     /// commission at the fill price plus the adverse move on every unit.
     #[inline]
     fn cost(&self, i: usize, d: f64) -> f64 {
-        if d == 0.0 {
-            return 0.0;
-        }
         let px = self.px[i];
-        let q = d.abs() / self.price_of(px);
-        let side = if d > 0.0 { 1.0 } else { -1.0 };
+        let Some((q, side)) = self.trade(i, d) else { return 0.0 };
         self.comm_at(q, self.price_of(px + side * self.adv)) + self.money(q, self.adv)
     }
 
     /// The commission part of `cost` (the pre-trade basis books it on each fill).
     #[inline]
     fn commission(&self, i: usize, d: f64) -> f64 {
-        if d == 0.0 {
-            return 0.0;
-        }
         let px = self.px[i];
-        let side = if d > 0.0 { 1.0 } else { -1.0 };
-        self.comm_at(d.abs() / self.price_of(px), self.price_of(px + side * self.adv))
+        let Some((q, side)) = self.trade(i, d) else { return 0.0 };
+        self.comm_at(q, self.price_of(px + side * self.adv))
+    }
+
+    /// The units and the side of trading notional `d` in lane `i` at `px[i]`, or `None` for no trade. At a price at
+    /// or below 0 a notional gives no number of units, and the only order is the one that closes the lane
+    /// (LUC-173).
+    #[inline]
+    fn trade(&self, i: usize, d: f64) -> Option<(f64, f64)> {
+        let p = self.price_of(self.px[i]);
+        if p.is_nan() || p <= 0.0 {
+            let u = self.units[i];
+            return Some((u.abs(), if u < 0.0 { 1.0 } else { -1.0 }));
+        }
+        (d != 0.0).then(|| (d.abs() / p, if d > 0.0 { 1.0 } else { -1.0 }))
+    }
+
+    /// Whether weight `x` (not 0) can be turned into units of lane `i` at `px[i]` (LUC-173): the price is above 0,
+    /// and not so small that the units or their cost overflow, for at most `max_gross` of `most`, which the equity to
+    /// size with never exceeds.
+    #[inline]
+    fn sizable(&self, i: usize, x: f64, most: f64) -> bool {
+        let p = self.price_of(self.px[i]);
+        if p.is_nan() || p <= 0.0 {
+            return false;
+        }
+        let d = x.abs().min(self.max_gross) * most;
+        !d.is_finite() || ((d / p).is_finite() && self.cost(i, d).is_finite())
     }
 
     /// cash + Σ units * mark over lanes holding units, in lane order (Neumaier).
@@ -698,6 +730,35 @@ impl Portfolio {
         (0..self.n).any(|j| present[j] && !reb[j].is_nan() && reb[j] != 0.0)
     }
 
+    /// The orders of a row with a price at or below 0 and nothing to size with (LUC-173): the lanes of `idx[..k]`
+    /// whose target is 0 are closed, the others keep their units. Returns the turnover (NaN if no lane is closed).
+    fn only_closes(&mut self, k: usize, equity: f64) -> f64 {
+        let mut traded = Neumaier::default();
+        let mut closes = false;
+        for m in 0..k {
+            let i = self.idx[m];
+            if self.w[i] != 0.0 {
+                continue;
+            }
+            let mut d = -self.units[i];
+            closes = true;
+            traded.add(self.c[i].abs());
+            if self.min_notional > 0.0 && self.money(d, self.px[i]).abs() < self.min_notional {
+                d = 0.0;
+            }
+            if self.pre_trade {
+                self.q_comm[i] = self.commission(i, -self.c[i]);
+            }
+            if self.at_close {
+                self.q[i] = d;
+            } else {
+                self.pending[i] = d;
+                self.pend_comm[i] = if self.pre_trade { self.q_comm[i] } else { 0.0 };
+            }
+        }
+        if closes { traded.value() / equity } else { NAN }
+    }
+
     /// Step 5: set the orders (`q` and `q_comm`, or `pending`), write each
     /// lane's `target`, and return the turnover (NaN if no trade).
     fn decide(&mut self, present: &[bool], args: &[f64], equity: f64, out: &mut [f64], overflow: &mut Overflow,
@@ -707,6 +768,16 @@ impl Portfolio {
                              &args[WEIGHT * n..(WEIGHT + 1) * n], &args[DELIST * n..(DELIST + 1) * n]);
         let mut part = 0; // participating lanes, in lane order, go to idx[..part]
         let mut clipped = false;
+        // LUC-173: the equity plus every holding's size, at least what the targets are sized on
+        let mut most = Neumaier::default();
+        most.add(equity);
+        for j in 0..n {
+            if self.units[j] != 0.0 {
+                most.add(self.money(self.units[j], self.mark[j]).abs());
+            }
+        }
+        let most = most.value();
+        let mut unpriced = false; // a price at or below 0, or too small to size at, on this row
         let mut gross = Neumaier::default();
         for j in 0..n {
             self.q[j] = 0.0;
@@ -723,12 +794,18 @@ impl Portfolio {
                     clipped = true;
                 }
                 self.px[j] = c[j];
+                if x != 0.0 && !self.sizable(j, x, most) {
+                    unpriced = true;
+                    continue; // LUC-173: no size at this price, so no order: held aside, as an absent lane
+                }
             } else if self.last_close && !self.mark[j].is_nan() {
                 x = 0.0;
                 self.px[j] = self.mark[j];
             } else {
+                unpriced = unpriced || (self.units[j] != 0.0 && self.mark[j] <= 0.0);
                 continue;
             }
+            unpriced = unpriced || self.px[j] <= 0.0;
             self.w[j] = x;
             self.idx[part] = j;
             part += 1;
@@ -763,12 +840,18 @@ impl Portfolio {
                     k += 1;
                 }
             } else if self.units[j] != 0.0 {
-                held.add(self.money(self.units[j], self.mark[j]));
+                let v = self.money(self.units[j], self.mark[j]);
+                if !(unpriced && v < 0.0) {
+                    held.add(v); // LUC-173: a holding worth less than 0 adds nothing to size with
+                }
             }
         }
         let t_eq = equity - held.value();
-        if equity <= 0.0 || t_eq <= 0.0 {
+        if equity <= 0.0 {
             return NAN; // a bust account doesn't rebalance (step 6 liquidates it)
+        }
+        if t_eq <= 0.0 {
+            return if unpriced { self.only_closes(k, equity) } else { NAN };
         }
         let (x_cost, v_after);
         if self.pre_trade {
@@ -783,7 +866,7 @@ impl Portfolio {
             x_cost = v_after;
         }
         if v_after.is_nan() || v_after <= 0.0 {
-            return NAN;
+            return if unpriced { self.only_closes(k, equity) } else { NAN };
         }
         let mut traded = Neumaier::default();
         for m in 0..k {
@@ -800,9 +883,10 @@ impl Portfolio {
             // D8: the target rounded toward zero to the lot; an order below the minimum notional at
             // this close is dropped (the lane keeps its units)
             let lot = self.lot[i];
-            let mut d = lot_units((self.w[i] * v_after) / self.price_of(self.px[i]), lot) - held;
-            // a lot in use that can't be applied: no order, counted. Without a lot, a NaN order (a close of 0)
-            // stays NaN, as before phase 3.
+            // (a lane at a price at or below 0 is here only to be closed: its target is 0 units)
+            let p = self.price_of(self.px[i]);
+            let mut d = if p > 0.0 { lot_units((self.w[i] * v_after) / p, lot) } else { 0.0 } - held;
+            // a lot in use that can't be applied: no order, counted. Without a lot a NaN order stays NaN.
             let lot_nan = d.is_nan() && !(lot.is_nan() || lot == 0.0);
             if lot_nan {
                 self.lot_failed(i, overflow, row);
@@ -958,8 +1042,9 @@ pub(crate) fn portfolio_row(state: &mut Portfolio, present: &[bool], args: &[f64
             let mut short = Neumaier::default();
             for j in 0..n {
                 let v = if s.units[j] != 0.0 { s.money(s.units[j], s.mark[j]) } else { 0.0 };
-                if v < 0.0 {
-                    short.add(-v);
+                if s.units[j] < 0.0 {
+                    // LUC-175: shorts only, on the size of their value
+                    short.add(v.abs());
                 }
             }
             if s.cash < 0.0 {

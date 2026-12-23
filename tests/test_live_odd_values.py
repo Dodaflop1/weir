@@ -260,8 +260,6 @@ class Sweep(unittest.TestCase):
                         for value in times(i) if ty.is_time else VALUES:
                             if col == "_delist" and not single and value is not None and value and value == value:
                                 continue
-                            if name == "weights" and col in ("open", "close") and value is not None and abs(value) < 1:
-                                continue  # a price of 0: the Python portfolio divides by it, in both schedules
                             if name == "ticks_and_splits" and col == "_split" and value == 5e-324:
                                 continue  # a tick count over it overflows the Python broker, in both schedules
                             with self.subTest(program=name, engine=engine, input=col, bar=i, value=value):
