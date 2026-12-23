@@ -219,10 +219,12 @@ class HandCases(unittest.TestCase):
                 self.assertEqual(b["order"].tolist()[:3], [5_000.0, 25.0 - 5_000.0, 25.0])
 
     def test_ordinary_days_are_left_alone(self):
-        """Every price above 0: an absent short still adds to what the others are sized on, and an absent long worth
-        more than the equity still stops the rebalance (design 0015, D10), as before."""
+        """Every price above 0, in a portfolio saved before IR 27: an absent short still adds to what the others are
+        sized on, and an absent long worth more than the equity still stops the rebalance (design 0015, D10), as
+        before. (What a portfolio compiled since does there: LUC-176, ``test_corrections_ir27.py``.)"""
+        from before_ir27 import before_ir27
         for engine in ENGINES:
-            with self.subTest(engine=engine):
+            with self.subTest(engine=engine), before_ir27():
                 pf = book(long_only=False, max_gross=4.0)
                 b = quiet(pf.backtest, panel(A=([10] * 4, [-1] * 4), B=([10] * 4, [.5, .5, 1, 1])).drop((DAYS[2], "A")),
                           engine=engine).bars.xs("B", level=1)

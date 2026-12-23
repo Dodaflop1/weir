@@ -309,7 +309,9 @@ class FlagWord(unittest.TestCase):
             with self.subTest(word=word):
                 self.assertIn(needs, self.refused(self.edited(17, word)))
         self.assertIn("bit 11, account rules (design 0037), needs IR 25", self.refused(self.edited(17, "2060")))
-        self.assertIn("reserved bits (0x2000)", self.refused(self.edited(17, "8204")))
+        self.assertIn("bit 13, funding on a part-filled exit's rest (LUC-178), needs IR 27",
+                      self.refused(self.edited(17, "8204")))
+        self.assertIn("reserved bits (0x4000)", self.refused(self.edited(17, "16396")))
 
     def test_counts_follow_the_word(self):
         # the word says margin and financing (11 more params): margin alone would need 6, so the line is wrong
@@ -393,7 +395,9 @@ class Goldens(unittest.TestCase):
 
     def test_panel(self):
         import margin_golden_program as g
-        s, grids, presence = g.panel_columns()
+        from before_ir27 import before_ir27
+        with before_ir27():  # IR 16, as it was saved (LUC-178)
+            s, grids, presence = g.panel_columns()
         with open(os.path.join(HERE, "golden", "v16_margin_panel.weir-ir"), encoding="utf-8") as f:
             self.assertEqual(self.strip(f.read()), self.strip(s.saved_ir()))
         cube = np.asarray(quiet(s._program(None).batch_panel, grids, presence))

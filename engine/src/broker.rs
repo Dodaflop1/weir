@@ -204,6 +204,8 @@ pub(crate) const COST_SERIES_VERSION: u32 = 23;
 pub(crate) const ACCOUNT_RULES_VERSION: u32 = 25;
 /// The first IR version with the futures roll block (design 0038, phase 3): bit 12 of the flag word.
 pub(crate) const ROLL_VERSION: u32 = 26;
+/// The first IR version with funding on a part-filled exit's rest (LUC-178): bit 13 of the flag word.
+pub(crate) const REST_FUNDING_VERSION: u32 = 27;
 
 /// Bit 0 of the broker flag word (design 0022, §5.1): capacity (design 0021).
 pub(crate) const FLAG_CAPACITY: u64 = 1;
@@ -225,9 +227,12 @@ pub(crate) const FLAG_COST_SERIES: u64 = 1024;
 pub(crate) const FLAG_ACCOUNT: u64 = 2048;
 /// Bit 12: the futures roll block (design 0038): nine params, three args, four outputs.
 pub(crate) const FLAG_ROLL: u64 = 4096;
+/// Bit 13: the rest of a stop or target part-filled at the open pays the bar's funding (LUC-178): no params, args or
+/// outputs. A program saved before IR 27 doesn't have it, and charges the rest nothing on that bar.
+pub(crate) const FLAG_REST_FUNDING: u64 = 8192;
 /// The bits this engine runs.
 const FLAG_RUN: u64 = FLAG_CAPACITY | FLAG_SPLIT | FLAG_MARGIN | FLAG_FINANCING | FLAG_ENTRY_ORDERS
-    | FLAG_PERCENT_COSTS | FLAG_MANAGEMENT | FLAG_COST_SERIES | FLAG_ACCOUNT | FLAG_ROLL;
+    | FLAG_PERCENT_COSTS | FLAG_MANAGEMENT | FLAG_COST_SERIES | FLAG_ACCOUNT | FLAG_ROLL | FLAG_REST_FUNDING;
 
 /// The params each block this engine runs adds, in bit order (design 0022, §5.1).
 pub(crate) const CAPACITY_PARAMS: usize = 3;
@@ -278,8 +283,8 @@ impl RollBlock {
 /// §5.1; design 0026 claims bits 5 and 6, design 0036 bits 7 and 9, design
 /// 0039 bits 8 and 10, design 0037 bit 11, design 0038 bit 12), each with its
 /// block's name and the first IR version that has it (`None`: not yet
-/// assigned). Bits 13 to 52 are reserved and must be 0.
-pub(crate) const FLAG_BITS: [(u32, &str, Option<u32>); 13] = [
+/// assigned; LUC-178 has bit 13). Bits 14 to 52 are reserved and must be 0.
+pub(crate) const FLAG_BITS: [(u32, &str, Option<u32>); 14] = [
     (0, "capacity (design 0021)", Some(CAPACITY_VERSION)),
     (1, "split adjustment (design 0020)", Some(SPLIT_VERSION)),
     (2, "margin (design 0022)", Some(MARGIN_VERSION)),
@@ -293,6 +298,7 @@ pub(crate) const FLAG_BITS: [(u32, &str, Option<u32>); 13] = [
     (10, "cost series (design 0039)", Some(COST_SERIES_VERSION)),
     (11, "account rules (design 0037)", Some(ACCOUNT_RULES_VERSION)),
     (12, "futures rolls (design 0038)", Some(ROLL_VERSION)),
+    (13, "funding on a part-filled exit's rest (LUC-178)", Some(REST_FUNDING_VERSION)),
 ];
 
 /// A flag word is a whole number below 2^53 (design 0022, §5.1).
@@ -328,7 +334,7 @@ pub(crate) fn parse_flag_word(token: &str, version: u32) -> Result<u64, String> 
         }
     }
     if rest != 0 {
-        return Err(format!("`broker`: flag word {word} sets reserved bits ({rest:#x}): bits 13 to 52 must be 0"));
+        return Err(format!("`broker`: flag word {word} sets reserved bits ({rest:#x}): bits 14 to 52 must be 0"));
     }
     Ok(word)
 }
@@ -659,6 +665,8 @@ pub(crate) struct Blocks {
     pub account: Option<AccountRules>,
     /// Design 0038, phase 3: bit 12, the futures roll block.
     pub roll: Option<RollBlock>,
+    /// LUC-178: bit 13, funding on a part-filled exit's rest (no params).
+    pub rest_funding: bool,
 }
 
 /// The split a bar's `_split` arg gives the broker: `q` when finite and above 0, else 1 (no split). A NaN is a bar
@@ -737,6 +745,8 @@ pub struct Broker {
     /// Design 0039: percent costs. `fsum` is the fractions' sum (§3.2), `off` the off-grid constants'
     /// (`A_s + A_h`, on a tick grid only).
     percent: bool,
+    /// The rest of an exit part-filled at the open pays the bar's funding (LUC-178, flag bit 13).
+    rest_funding: bool,
     fsum: f64,
     off: f64,
     /// Design 0036, phase 2: trade management, and its block's params (all off without it).
@@ -1001,10 +1011,14 @@ impl Broker {
         let no_blocks = blocks.capacity.is_none() && !blocks.split && blocks.margin.is_none()
             && blocks.financing.is_none() && blocks.entry_orders.is_none() && blocks.percent_costs.is_none()
             && blocks.management.is_none() && blocks.cost_series.is_none() && blocks.account.is_none()
-            && blocks.roll.is_none();
+            && blocks.roll.is_none() && !blocks.rest_funding;
         let Blocks { capacity, split, margin, financing, entry_orders, percent_costs, management, cost_series,
-                     account, roll } =
+                     account, roll, rest_funding } =
             blocks;
+        if rest_funding && (capacity.is_none() || financing.is_none()) {
+            return Err("`broker`: flag bit 13 (funding on a part-filled exit's rest) needs capacity and financing"
+                .into());
+        }
         let mut arg_pos = [0u8; N_ARGS_MAX];
         let mut n_args = 0;
         for (on, first, count) in [(true, 0, N_ARGS), (capacity.is_some(), A_CAPACITY, 3), (split, A_SPLIT, 1),
@@ -1201,6 +1215,7 @@ impl Broker {
             stop_type,
             expire,
             percent: percent_costs.is_some(),
+            rest_funding,
             fsum,
             off,
             management: management.is_some(),
@@ -1290,6 +1305,10 @@ impl Broker {
     /// (the flag word's parser refuses them earlier, and this keeps a broker
     /// built otherwise honest).
     pub(crate) fn check_version(&self, version: u32) -> Result<(), String> {
+        if self.rest_funding && version < REST_FUNDING_VERSION {
+            return Err(format!("`broker`: a broker that charges funding on a part-filled exit's rest (LUC-178) needs \
+                                IR {REST_FUNDING_VERSION} or later (this file is IR {version})"));
+        }
         if self.roll.is_some() && version < ROLL_VERSION {
             return Err(format!("`broker`: a broker that rolls futures (design 0038) needs IR {ROLL_VERSION} or later \
                                 (this file is IR {version})"));
@@ -1750,7 +1769,14 @@ impl Broker {
         } else {
             self.close(fill, why, w, false, overflow, row);
         }
-        if at_open { 0.0 } else { u_open }
+        if at_open { self.held_after_open() } else { u_open }
+    }
+
+    /// The position held across the bar after a stop, target or liquidation filled at its open (design 0022, D10):
+    /// what is left, since capacity can cut the fill (LUC-178). Mirrors `Broker._held_after_open`.
+    #[inline]
+    fn held_after_open(&self) -> f64 {
+        if self.rest_funding { self.qty } else { 0.0 }
     }
 
     /// `fill_bar_exits`' choice, `(fill, reason)`, without filling it. Mirrors `Broker._fill_bar_decide`.
@@ -2989,15 +3015,15 @@ impl Broker {
             };
             if let Some((fill, why)) = tv_exit_fill(side, o, h, l, stop, self.target, ticked) {
                 let why = if why == STOP && is_liq { LIQUIDATION } else { why };
-                if fill == o {
-                    u_open = 0.0; // closed at the open: it held nothing across the bar (D10)
-                }
                 // a gap through the level fills at the open; a level crossed inside the bar, at the level
                 let w = if fill == o { w_open } else { w_bar };
                 if why == LIQUIDATION {
                     self.liquidate(fill, w, overflow, row);
                 } else {
                     self.close(fill, why, w, false, overflow, row);
+                }
+                if fill == o {
+                    u_open = self.held_after_open();
                 }
             }
         }
@@ -4015,7 +4041,9 @@ mod tests {
             .contains("bit 10, cost series (design 0039), needs IR 23 or later (this file is IR 22)"));
         assert!(err("2049", 24)
             .contains("bit 11, account rules (design 0037), needs IR 25 or later (this file is IR 24)"));
-        assert!(err("8193", 26).contains("reserved bits (0x2000)"));
+        assert!(err("8193", 26).contains(
+            "bit 13, funding on a part-filled exit's rest (LUC-178), needs IR 27 or later (this file is IR 26)"));
+        assert!(err("16385", 27).contains("reserved bits (0x4000)"));
         assert!(err(&format!("{}", (1u64 << 52) + 1), 15).contains("reserved"));
         for bad in ["0", "-1", "0.5", "9007199254740992", "1e300", "inf", "nan", "", "one"] {
             assert!(err(bad, 15).contains("flag word"), "{bad}");
@@ -4512,7 +4540,7 @@ mod tests {
                                                            &[]).ok(),
                               // account rules refuse capacity (design 0037, §13): their outputs follow, tested apart
                               // and so do futures rolls (design 0038): theirs follow the account rules'
-                              account: None, roll: None };
+                              account: None, roll: None, rest_funding: false };
         let all = Broker::with_blocks(&[0; N_ARGS_MAX - 5], &p, None, blocks).unwrap();
         assert_eq!((all.n_out(), all.in_place), (N_OUT - ACCOUNT_OUTPUTS - 4, true));
     }
@@ -4557,7 +4585,8 @@ mod tests {
         assert!(err("524", 16).contains("bit 9, trade management (design 0036), needs IR 22"));
         assert!(err("1036", 16).contains("bit 10, cost series (design 0039), needs IR 23"));
         assert!(err("2060", 16).contains("bit 11, account rules (design 0037), needs IR 25"));
-        assert!(err("8204", 16).contains("reserved bits (0x2000)"));
+        assert!(err("8204", 16).contains("bit 13, funding on a part-filled exit's rest (LUC-178), needs IR 27"));
+        assert!(err("16396", 16).contains("reserved bits (0x4000)"));
         assert_eq!(flagged_params(1), N_PARAMS_CAPACITY);
         assert_eq!((flagged_params(4), flagged_params(8), flagged_params(13)), (24, 23, 32));
     }
@@ -5208,7 +5237,7 @@ mod tests {
         assert!(parse_flag_word("512", 21).unwrap_err().contains("needs IR 22"));
         assert!(parse_flag_word("1024", 22).unwrap_err().contains("needs IR 23"));
         assert!(parse_flag_word("2048", 23).unwrap_err().contains("needs IR 25"));
-        assert!(parse_flag_word("8192", 26).unwrap_err().contains("bits 13 to 52"));
+        assert!(parse_flag_word("16384", 27).unwrap_err().contains("bits 14 to 52"));
         assert!(parse_flag_word("4096", 25).unwrap_err().contains("needs IR 26"));
         assert_eq!(flagged_params(256), N_PARAMS + 3 + 4);
     }
@@ -5216,7 +5245,9 @@ mod tests {
     #[test]
     fn the_flag_word_at_ir_23() {
         // IR 24: calendar fields, no broker bit; IR 25: account rules, bit 11
-        assert_eq!(crate::ir::MAX_VERSION, ROLL_VERSION); // IR 26: design 0038's roll block, bit 12
+        assert_eq!(crate::ir::MAX_VERSION, REST_FUNDING_VERSION); // IR 27: LUC-178, bit 13; IR 26: rolls, bit 12
+        assert_eq!(parse_flag_word("8201", 27), Ok(8201));
+        assert_eq!(flagged_params(8201), flagged_params(9)); // the bit adds no params
         assert_eq!(parse_flag_word("4096", 26), Ok(4096));
         assert_eq!(flagged_params(4096), N_PARAMS + 3 + ROLL_PARAMS);
         assert_eq!(ACCOUNT_RULES_VERSION, COST_SERIES_VERSION + 2);

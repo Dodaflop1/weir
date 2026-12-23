@@ -1502,6 +1502,9 @@ class Strategy(Signal):
                  | (engine_py.FLAG_COST_SERIES if series else 0)
                  | (engine_py.FLAG_ACCOUNT if account is not None else 0)
                  | (engine_py.FLAG_ROLL if roll_block else 0))
+        if self.capacity is not None and self._charges_funding(o) and (stop_mode != 0.0 or target_mode != 0.0
+                                                                       or be_mode != 0.0):
+            flags |= engine_py.FLAG_REST_FUNDING  # LUC-178: only where a bracket can fill in part and funding is charged
         if flags:
             # design 0021 (D13) and 0022 (§5.1): the tick pair always (0 0 off a grid), the flag word, then each
             # set bit's params in bit order: capacity (max participation, k, the open reference), margin
@@ -1557,6 +1560,10 @@ class Strategy(Signal):
             for name, src in ACCOUNT_OUTPUTS.items():
                 out[name] = Expr("cs_account", (out[src], *nan), (float(self.sleeves), self.sleeve), Notional, None)
         return out
+
+    def _charges_funding(self, o: Orders) -> bool:
+        """Whether the broker can charge funding: a series (``Orders(funding=)``) or the constant ``funding_pct``."""
+        return self._financing_params is not None and (o.funding is not None or self._financing_params[2] != 0.0)
 
     def _roll_block(self, price) -> tuple | None:
         """Design 0038 phase 2's roll block: whether `roll_costs` is given, its adverse move, commission rate, per

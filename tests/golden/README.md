@@ -384,6 +384,16 @@ contract open high low close volume`), then each row that reaches the program
 snapshot every seventh row) must reproduce every bit from the bars alone.
 `v26_future` became `v27_future`.
 
+`v27_portfolio_missing` and `v27_rest_funding` hold IR 27's two corrections
+(LUC-176, LUC-178), written by `tests/corrections_golden_program.py`. The first
+is a long/short portfolio of six instruments with a fifth of their rows
+missing, so that rebalances often find a held instrument without a row
+(`.panel-golden`), and the same program on one instrument (`.golden`). The
+second is a strategy with capacity and a funding series whose stops and targets
+gap at the open on thin bars, so that a part of the position stays and pays.
+The portfolio and capacity files of earlier versions keep the results they had.
+`v27_future` became `v28_future`.
+
 `snapshots/rolling_phase1.weir-state` was written by the Python engine of
 design 0019's phase 1 (main before LUC-103, when only Python ran these ops)
 after 230 rows of `v14_rolling`'s data; `rolling_phase1.ticks` holds the rows

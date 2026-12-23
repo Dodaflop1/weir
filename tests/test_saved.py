@@ -32,8 +32,8 @@ sys.path.insert(0, os.path.join(ROOT, "python"))
 import weir  # noqa: E402
 from weir import (Bool, Category, Orders, Price, Ratio, Time, WeirError, cs_demean, cs_rank, cs_zscore,  # noqa: E402
                   ema, hour, lag, minutes, panel, rolling_mean, rolling_std, session_open, signal, strategy, units)
-from weir.compiler import (ACCOUNT_IR_VERSION, ACCOUNT_RULES_IR_VERSION, CALENDAR_IR_VERSION, FUTURES_IR_VERSION,  # noqa: E402
-                           COST_SERIES_IR_VERSION, CS_OPS, MANAGEMENT_IR_VERSION, OPERATORS_IR_VERSION,
+from weir.compiler import (ACCOUNT_IR_VERSION, ACCOUNT_RULES_IR_VERSION, CALENDAR_IR_VERSION, CORRECTED_IR_VERSION,  # noqa: E402
+                           COST_SERIES_IR_VERSION, CS_OPS, FUTURES_IR_VERSION, MANAGEMENT_IR_VERSION, OPERATORS_IR_VERSION,
                            PERCENT_COSTS_IR_VERSION, SAVED_IR_VERSION)
 from weir.orders import Strategy, delist_flags  # noqa: E402
 
@@ -376,7 +376,8 @@ class PortfolioParity(_Saved):
             fed = grids + [panel.lay_out(g, a) for a in fields]
             path = self.save(pf)
             with open(path, encoding="utf-8") as f:
-                self.assertTrue(f.read().startswith(f"weir-ir {CALENDAR_IR_VERSION if pf.ir.derived else 9}\n"))
+                self.assertTrue(f.read().startswith(
+                    f"weir-ir {27 if pf.absent == 'hold' else CALENDAR_IR_VERSION if pf.ir.derived else 9}\n"))
             derived_seen += bool(pf.ir.derived)
             k = len(pf.ir.outputs)
             live = run_panel(path, k, g.presence, grids)
@@ -456,10 +457,12 @@ class Format(_Saved):
         out = subprocess.run([weir_run_path(), "--version"], capture_output=True, text=True, check=True).stdout
         # IR 20 adds design 0040's operators, IR 21 percent costs (0039), IR 22 trade management (0036, phase 2),
         # IR 23 cost series (0039, phase 2), IR 24 calendar fields (LUC-119), IR 25 account rules (0037, phase 2)
-        # and IR 26 futures chains (0038, phase 3);
+        # and IR 26 futures chains (0038, phase 3), IR 27 the two corrections (LUC-176, LUC-178);
         # IR 17 is design 0023's event inputs and IR 18 design 0020's adjusted prices (phase 2), so every version in
         # the range is read
-        self.assertIn(f"reads IR 1 to {FUTURES_IR_VERSION}\n", out)
+        self.assertIn(f"reads IR 1 to {CORRECTED_IR_VERSION}\n", out)
+        self.assertEqual(CORRECTED_IR_VERSION, 27)
+        self.assertEqual(FUTURES_IR_VERSION, 26)
         self.assertEqual(CALENDAR_IR_VERSION, 24)
         self.assertEqual(COST_SERIES_IR_VERSION, 23)
         self.assertEqual(PERCENT_COSTS_IR_VERSION, 21)

@@ -60,7 +60,7 @@ MULTI_OUT[PORTFOLIO_OP] = len(OUTPUTS)
 _STATE[PORTFOLIO_OP] = lambda params: 11
 FILLS = {"tradingview": 0.0, "close": 1.0}
 COST_BASIS = {"solve": 0.0, "pre_trade": 1.0}
-ABSENT = {"hold": 0.0, "last_close": 1.0}
+ABSENT = {"hold": engine_py.HOLD_WHOLE, "last_close": 1.0}
 
 
 class Weights:
@@ -504,7 +504,10 @@ def portfolio(fn=None, *, name=None, capital=100_000.0, costs=None, fills="tradi
     left after this rebalance's own costs; ``"pre_trade"``: the costs are
     estimated on the pre-trade equity (the crypto study's rule).
     ``absent``: ``"hold"`` (default): an instrument with no bar at a
-    decision or fill doesn't trade; ``"last_close"``: it trades at its last
+    decision or fill doesn't trade. A holding of it is kept, and the others
+    are sized on the whole account; together they get at most ``max_gross``
+    less the size of what is kept, and a target of 0 always closes
+    (LUC-176); ``"last_close"``: it trades at its last
     close, as a forward-filled frame does (backtests only). Such a fill is
     in the result's ``fills`` and trades, though ``bars`` has no row for it.
     ``min_notional`` (default 0): an order whose notional at the decision's
