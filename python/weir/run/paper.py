@@ -1,5 +1,9 @@
 """The paper broker (design 0034, D1): it fills nothing itself. The model's expected fills are the paper account's
-executions, so a paper run and the backtest can't fill differently."""
+executions, so a paper run and the backtest can't fill differently.
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release.
+Use ``from weir.run import ...``.
+"""
 
 from __future__ import annotations
 
@@ -19,7 +23,9 @@ def decimal_text(x: float) -> str:
 
 class PaperBroker:
     """Fills a run's orders exactly as the backtest does: it writes down the model's own fills as executions, in
-    design 0031's record. ``commission`` is given where the model has it per fill (portfolios), else left empty."""
+    design 0031's record. ``commission`` is given where the model has it per fill (portfolios), else left empty.
+
+    ``book``, ``name`` and ``executions()`` are private."""
 
     name = book = "paper"
 

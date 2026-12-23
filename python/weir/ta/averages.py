@@ -1,4 +1,7 @@
-"""Moving averages: ``sma``, ``ema``, ``rma`` and ``wma`` (design 0019, §3.5)."""
+"""Moving averages: ``sma``, ``ema``, ``rma`` and ``wma`` (design 0019, §3.5).
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release. Use ``from weir import ta``.
+"""
 
 from __future__ import annotations
 

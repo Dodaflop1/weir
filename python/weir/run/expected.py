@@ -1,4 +1,8 @@
-"""Which bars a run should get (design 0034, §3.7): the grid of its ``bar=`` on a calendar (design 0018)."""
+"""Which bars a run should get (design 0034, §3.7): the grid of its ``bar=`` on a calendar (design 0018).
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release.
+Use ``from weir.run import ...``.
+"""
 
 from __future__ import annotations
 

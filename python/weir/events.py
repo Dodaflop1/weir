@@ -17,6 +17,8 @@ panels, per-instrument and global tables. Phase 2 (LUC-123): live, with
 ``live.event(...)``, late events and the event log (``weir.live``). Phase 3
 (LUC-135): the Rust engine and the IR (IR 17): ``engine="auto"`` runs event
 programs on Rust, and ``save()`` writes them.
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release. Use ``from weir import ...``.
 """
 
 from __future__ import annotations
@@ -78,7 +80,9 @@ class Events:
     * ``real_midnights``: ``True`` says a ``known_at`` whose times are all at
       midnight holds real times, published at midnight. Without it such a
       column is refused: it is usually dates read as 00:00 (LUC-134).
-    * ``t``: the name of the signal's ``Time`` input, when it has several."""
+    * ``t``: the name of the signal's ``Time`` input, when it has several.
+
+    ``real_midnights`` is private."""
 
     _is_event_decl = True
 

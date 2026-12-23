@@ -21,6 +21,8 @@ the commonest case, daily closes stamped at midnight).
 
 **Ruin.** A ruined strategy counts up to its ruin, with -100% there, as in
 ``stats()``. A benchmark at or below zero is refused.
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release. Use ``from weir import ...``.
 """
 
 from __future__ import annotations

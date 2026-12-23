@@ -4,6 +4,8 @@ Every error has a stable code (``W0101`` ...), a one-line message, the exact
 span of Python source that caused it (underlined with carets), a short label,
 and ``help`` lines that say how to fix it.  Run ``weir.explain_error("W0101")``
 for the long-form explanation of any code.
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release. Use ``from weir import ...``.
 """
 
 from __future__ import annotations

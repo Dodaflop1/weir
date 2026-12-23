@@ -36,6 +36,9 @@ on a bar whose close is NaN, it is charged on the next bar with a close, at
 that close.
 
 This module is not ``weir.research``, which the bull-flag shadow run hashes.
+
+**Public** (design 0042): ``funding_per_bar``.
+Everything else in this module is private and may change in any release.
 """
 
 from __future__ import annotations

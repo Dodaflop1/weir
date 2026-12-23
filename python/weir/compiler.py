@@ -7,6 +7,8 @@
    Identical sub-expressions are merged (CSE) and constant expressions folded.
 4. **Run.** The same IR drives both schedules of the same kernels:
    ``.backtest()`` (column at a time) and ``.live()`` (one tick at a time).
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release. Use ``from weir import ...``.
 """
 
 from __future__ import annotations
@@ -337,6 +339,8 @@ def _event_lines(k, spec, tables, times=1) -> list:
 
 @dataclass
 class IR:
+    """The program a signal compiles to (``signal.ir``). Only ``to_text()`` is public; everything else here is
+    private."""
     inputs: list   # [(name, Type)]: the signal's inputs, then one per derived calendar column
     nodes: list    # [Node], topologically sorted
     outputs: list  # node indices, one per signal output
@@ -1039,7 +1043,9 @@ RESTATED = ("allow",)
 
 
 class Signal:
-    """A compiled signal. Use ``.backtest(...)`` on history and ``.live()`` per tick."""
+    """A compiled signal. Use ``.backtest(...)`` on history and ``.live()`` per tick.
+
+    ``fn``, ``event_inputs`` and ``output_type`` are private."""
 
     def __init__(self, fn, name=None, *, annotation_locals=None, restated=None, futures=None):
         if self._made_at is None:  # LUC-150: where the program was made, for an argument the source doesn't show
@@ -1597,7 +1603,8 @@ class Signal:
 
     def with_futures(self, futures):
         """The same rules on another futures chain (design 0038, §5.1): ``momentum.with_futures(Futures(MNQ,
-        bar="1h"))`` recompiles with that spec, so every size and P&L uses its point value."""
+        bar="1h"))`` recompiles with that spec, so every size and P&L uses its point value.
+        **Provisional:** it may change in a 1.x feature release."""
         return type(self)(self.fn, self.name, annotation_locals=self._annotation_locals,
                           restated=self._restated_arg if hasattr(self, "_restated_arg") else
                           ("allow" if self._restated_allowed else None), futures=futures)
@@ -2011,8 +2018,8 @@ class Signal:
 
         A futures program (design 0038) runs live on contract bars:
         ``live.update(t, bars={"NQZ26": {...}, "NQH27": {...}})``, with the
-        spec's contract table (``contracts=`` gives another); see
-        :class:`weir.futures.LiveChain`.
+        spec's contract table (``contracts=`` gives another; provisional, as
+        ``futures=`` is); see :class:`weir.futures.LiveChain`.
 
         With ``universe=[...]``, a live panel on many instruments (design
         0004, D6): ``update(t, {instrument: row})`` takes one cross-section,
@@ -2075,8 +2082,9 @@ class Signal:
         engine computes the fields from them, and the file's fingerprint is
         the program's here. A program that trades a futures chain (design
         0038, phase 3) is IR 26, with its contract table: ``contracts``
-        (a contract table, as ``live(contracts=)`` takes it), or the spec's
-        listing from 2000 to 2035 on its calendar."""
+        (a contract table, as ``live(contracts=)`` takes it; provisional, as
+        ``futures=`` is), or the spec's listing from 2000 to 2035 on its
+        calendar."""
         self._check_saveable()
         table = self._saved_table(contracts)
         if self.ir.derived:
@@ -2165,7 +2173,8 @@ class Signal:
         for the Rust engine: ``weir_signals::Program::load(path)`` runs it with no
         Python in the process, bit for bit the same as ``backtest`` and ``live``
         here. See :meth:`saved_ir` for the format and what can't be saved;
-        ``contracts`` is a futures program's contract table."""
+        ``contracts`` is a futures program's contract table (provisional, as
+        ``futures=`` is)."""
         text = self.saved_ir(contracts)
         with open(path, "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
@@ -2558,7 +2567,8 @@ def signal(fn=None, *, name: str | None = None, futures=None):
 
     ``futures``: a ``weir.futures.Futures`` (design 0038): the signal runs on
     a futures chain (``backtest(chain)``), whose stage gives the held
-    contract's bars and its rolls to ``adjusted()``.
+    contract's bars and its rolls to ``adjusted()``. **Provisional:** it may
+    change in a 1.x feature release; saved futures programs keep working.
     """
     def build(f, annotation_locals=None):
         if annotation_locals is None:

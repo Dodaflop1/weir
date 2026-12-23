@@ -1,4 +1,7 @@
-"""Oscillators: ``rsi``, ``macd``, ``stoch``, ``stoch_kd`` and ``cci`` (design 0019, §3.6)."""
+"""Oscillators: ``rsi``, ``macd``, ``stoch``, ``stoch_kd`` and ``cci`` (design 0019, §3.6).
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release. Use ``from weir import ta``.
+"""
 
 from __future__ import annotations
 
