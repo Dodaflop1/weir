@@ -16,7 +16,7 @@ import threading
 import time
 
 from .errors import DataError
-from .sources import DEFAULTS, MISSING, Bar, CsvBars
+from .sources import DEFAULTS, MISSING, Bar, CsvBars, exactly
 
 KINDS = {".csv": "csv", ".jsonl": "jsonl", ".ndjson": "jsonl"}
 STEP_S = 0.1  # how often a file is looked at
@@ -325,7 +325,7 @@ class FollowBars:
                 raise DataError(f"{path} has a line with {wrong.count(',') + 1} cells, and {head.count(',') + 1} "
                                 f"columns: {wrong[:80]!r}")
             try:
-                frame = pd.read_csv(io.StringIO(head + text), float_precision="round_trip", keep_default_na=False,
+                frame = pd.read_csv(io.StringIO(head + text), **exactly(pd), keep_default_na=False,
                                     na_values={c: MISSING for c in names if c != "instrument"},
                                     dtype={"instrument": str} if "instrument" in names else None)
             except ValueError as e:

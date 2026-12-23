@@ -37,6 +37,12 @@ class Bar:
     ends_us: int
 
 
+def exactly(pd) -> dict:
+    """What makes ``read_csv`` read every number to its last digit: pandas does so by itself from 3.1, which deprecates
+    the argument."""
+    return {} if tuple(map(int, pd.__version__.split(".")[:2])) >= (3, 1) else {"float_precision": "round_trip"}
+
+
 def check_name(name: str) -> str:
     """An instrument's name, on one line of a file."""
     if any(ord(c) < 32 or ord(c) in (127, 0x85, 0x2028, 0x2029) for c in name):
@@ -55,7 +61,7 @@ class CsvBars:
     One row per bar: its start (a column ``t``, ``time``, ``timestamp``, ``datetime`` or ``date``, or the one named by
     ``time=``; or a frame's DatetimeIndex), a column per input of the strategy, and ``instrument`` when there are
     several (or a frame indexed by (timestamp, instrument)). Times without a zone are UTC; whole numbers are µs since
-    the epoch. Numbers are read exactly (pandas' own default can be off in the last digit).
+    the epoch. Numbers are read exactly (before pandas 3.1, its own default can be off in the last digit).
 
     A bar arrives when it ends, its start plus the run's ``bar=``, unless a column ``arrived`` says when it really
     came: then late bars are late in the replay too. Without ``arrived`` the rows may be in any order, and two rows of
@@ -141,7 +147,7 @@ class CsvBars:
             if what is not path:
                 what.seek(0)
             other = {c: MISSING for c in head.columns if c != "instrument"}
-            return pd.read_csv(what, float_precision="round_trip", keep_default_na=False, na_values=other,
+            return pd.read_csv(what, **exactly(pd), keep_default_na=False, na_values=other,
                                dtype={"instrument": str} if "instrument" in head.columns else None), torn
         except FileNotFoundError:
             raise

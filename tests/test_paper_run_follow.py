@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 import unittest
+import warnings
 from unittest import mock
 
 import numpy as np
@@ -377,6 +378,20 @@ class Lines(Live):
         self.assertEqual((t, end), (1_704_205_800_000_000, 1_704_205_800_000_000 + QUARTER))
         want = (1.0, 0.1, float("nan"), 0.30000000000000004)
         self.assertEqual([bits(x) for x in v.values()], [bits(x) for x in want])
+
+    def test_every_digit_and_no_warning(self):
+        """Each way of reading a file, whatever pandas calls exact."""
+        x = np.random.default_rng(5).random((3000, 4)) * 10.0 ** np.arange(-4, 4).repeat(375)[:, None]
+        df = pd.DataFrame(x, columns=["open", "high", "low", "close"], index=bars(3000).index)
+        path = self.path()
+        self.write(path, "".join([lines(flat(df))[0], *lines(flat(df))[1]]))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            read, fed = CsvBars(path), self.polled(FollowBars(path))
+            columns = read.columns([(c, False) for c in df])
+        for c in df:
+            self.assertEqual([bits(v) for v in columns[c]], [bits(v) for v in df[c]])
+            self.assertEqual([bits(b[2][c]) for b in fed], [bits(v) for v in df[c]])
 
     def test_a_json_bar_without_a_price(self):
         """Refused whether it is read alone or with others; null is a missing price, and a delisting may be left out."""
