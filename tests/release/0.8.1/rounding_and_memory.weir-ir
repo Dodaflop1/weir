@@ -1,0 +1,86 @@
+weir-ir 20
+writer weir-signals 0.8.1
+signal rounding_and_memory
+input 0 open Price
+input 1 high Price
+input 2 low Price
+input 3 close Price
+output 0 remainder Price
+output 1 floor Price
+output 2 ceil Price
+output 3 round Price
+output 4 tens Price
+output 5 product Ratio
+output 6 skew Ratio
+output 7 kurt Ratio
+output 8 highest Price
+output 9 lowest Price
+output 10 since_high Ratio
+output 11 since_low Ratio
+output 12 value Price
+output 13 before Price
+output 14 both Ratio
+output 15 either Ratio
+inputs 4
+nodes 60
+input 0 1 3.0
+const 0 1 3.0
+mod 2 0 1 0
+const 0 1 7.0
+div 2 0 3 0
+lag 1 0 1 1.0
+div 2 4 5 0
+mul 2 6 5 0
+const 0 1 1.0
+div 2 7 8 0
+floor 1 9 0
+ceil 1 7 0
+round 1 7 1 2.0
+round 1 7 1 -1.0
+input 0 1 0.0
+div 2 0 14 0
+isnan 1 15 0
+where 3 16 8 15 0
+cumprod 1 17 0
+rmom 1 0 2 8.0 0.0
+rmom 1 0 2 8.0 1.0
+input 0 1 1.0
+rmax 1 21 1 6.0
+input 0 1 2.0
+rmin 1 23 1 6.0
+rargext 1 21 2 6.0 1.0
+rargext 1 23 2 6.0 0.0
+rmean 1 0 1 3.0
+rmean 1 0 1 8.0
+gt 2 27 28 0
+isnan 1 29 0
+lag 1 27 1 1.0
+lag 1 28 1 1.0
+le 2 31 32 0
+const 0 1 nan
+const 0 1 0.0
+where 3 33 34 35 0
+where 3 29 33 35 0
+where 3 30 36 37 0
+valuewhen 2 38 0 1 0.0
+lt 2 27 28 0
+isnan 1 40 0
+ge 2 31 32 0
+const 0 1 nan
+where 3 42 43 35 0
+where 3 40 42 35 0
+where 3 41 44 45 0
+valuewhen 2 46 0 1 1.0
+gt 2 0 14 0
+isnan 1 48 0
+const 0 1 nan
+where 3 29 50 35 0
+where 3 48 29 35 0
+where 3 49 51 52 0
+where 3 53 8 35 0
+const 0 1 nan
+where 3 29 8 55 0
+where 3 48 8 29 0
+where 3 49 56 57 0
+where 3 58 8 35 0
+outputs 16 2 10 11 12 13 18 19 20 22 24 25 26 39 47 54 59

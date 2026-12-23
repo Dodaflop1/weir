@@ -1,0 +1,90 @@
+weir-ir 26
+writer weir-signals 0.8.1
+signal futures_held_to_expiry
+input 0 t Time time
+input 1 open Price tick=1/4
+input 2 high Price tick=1/4
+input 3 low Price tick=1/4
+input 4 close Price tick=1/4
+input 5 _roll Ratio
+input 6 _roll_old_open Price tick=1/4
+input 7 _expire Ratio
+output 0 position Volume
+output 1 avg_price Price
+output 2 cash Notional
+output 3 equity Notional
+output 4 entry_price Price
+output 5 exit_price Price
+output 6 exit_reason Ratio
+output 7 trade_pnl Notional
+output 8 next_entry Ratio
+output 9 next_exit Bool
+output 10 stop Price
+output 11 target Price
+output 12 entry_qty Volume
+output 13 entry_limit Price
+output 14 on_close Bool
+output 15 roll_old_price Price
+output 16 roll_new_price Price
+output 17 roll_cost Notional
+output 18 zero_size Ratio
+inputs 8
+calendar 0 1 8
+shape 1 0 82800000000
+group 22 604800000000 7 1
+run 5 1748815200000000 86400000000 20241 1 0
+group 7 604800000000 7 1
+run 5 1762124400000000 86400000000 20395 1 0
+run 3 1766358000000000 86400000000 20444 1 0
+run 2 1766703600000000 259200000000 20448 3 0
+run 4 1767049200000000 86400000000 20452 1 0
+group 9 604800000000 7 1
+run 5 1767567600000000 86400000000 20458 1 0
+group 16 604800000000 7 1
+run 5 1773007200000000 86400000000 20521 1 0
+run 2 1782684000000000 86400000000 20633 1 0
+chain 0 3600000000 0 1 1 30600000000 1 4 2
+contract 0 NQZ25 1766154600000000 nan 1766095200000000 1766008800000000
+contract 1 NQH26 1774013400000000 nan 1773954000000000 1773867600000000
+nodes 40
+input 0 1 1.0
+input 0 1 2.0
+input 0 1 3.0
+input 0 1 4.0
+const 0 1 1.0
+const 0 1 0.0
+const 0 1 nan
+const 0 1 nan
+const 0 1 nan
+const 0 1 nan
+input 0 1 5.0
+input 0 1 6.0
+input 0 1 7.0
+broker 14 0 1 2 3 4 5 6 7 8 5 9 10 11 12 27 0.0 0.0 1.0 20.0 1000000.0 0.0 0.0 2.5 0.0 0.0 0.0 0.0 0.0 0.0 0.0 1 4 4096 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+slot 1 13 1 1.0
+slot 1 13 1 2.0
+slot 1 13 1 3.0
+slot 1 13 1 4.0
+slot 1 13 1 5.0
+slot 1 13 1 6.0
+slot 1 13 1 7.0
+slot 1 13 1 8.0
+slot 1 13 1 9.0
+slot 1 13 1 10.0
+slot 1 13 1 11.0
+slot 1 13 1 12.0
+slot 1 13 1 13.0
+slot 1 13 1 14.0
+slot 1 13 1 15.0
+slot 1 13 1 16.0
+slot 1 13 1 17.0
+slot 1 13 1 18.0
+t2p 1 14 2 1 4
+t2p 1 17 2 1 4
+t2p 1 18 2 1 4
+t2p 1 23 2 1 4
+t2p 1 24 2 1 4
+t2p 1 26 2 1 4
+t2p 1 28 2 1 4
+t2p 1 29 2 1 4
+outputs 19 13 32 15 16 33 34 19 20 21 22 35 36 25 37 27 38 39 30 31
