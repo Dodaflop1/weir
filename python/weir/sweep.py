@@ -32,6 +32,7 @@ import os
 import pickle
 import sys
 import threading
+import time
 import uuid
 import warnings
 from collections import OrderedDict
@@ -976,6 +977,9 @@ def _remove_file(path) -> None:
         pass
 
 
+_STOP_SECONDS = 10.0  # how long a pool's ended workers have to go before they are killed
+
+
 def _stop_pool(pool) -> None:
     """Stop a process pool after a failure without waiting for its queued
     tasks: cancel them, end the live workers, then wait for the workers and
@@ -987,11 +991,20 @@ def _stop_pool(pool) -> None:
     leaves the workers to be reaped by that thread, so they can still be
     listed as alive when the call returns. The thread is taken before the
     shutdown, which forgets it. The workers are dead, so the joins are quick;
-    their timeouts only bound a worker that ignores ``terminate`` (a worker
-    that died while starting can leave ``shutdown(wait=True)`` waiting for
-    ever on Windows, which is why the pool isn't shut down waiting)."""
+    their timeouts only bound a worker that ignores ``terminate``, which is
+    then killed (a worker that died while starting can leave
+    ``shutdown(wait=True)`` waiting for ever on Windows, which is why the pool
+    isn't shut down waiting).
+
+    A worker ended while it was sending a result leaves part of a message in
+    the results pipe, and the management thread waits for the rest. This
+    process holds the pipe's sending end too, so that read would never end:
+    the thread would stay, and Python joins it at exit, so the program would
+    never exit. Closing our sending end once the workers are gone ends the
+    read; only workers send on it."""
     processes = list((getattr(pool, "_processes", None) or {}).values())
     thread = getattr(pool, "_executor_manager_thread", None)
+    sender = getattr(getattr(pool, "_result_queue", None), "_writer", None)
     pool.shutdown(wait=False, cancel_futures=True)
     for p in processes:
         try:
@@ -999,10 +1012,19 @@ def _stop_pool(pool) -> None:
                 p.terminate()
         except Exception:  # noqa: BLE001 - already gone
             pass
+    deadline = time.monotonic() + _STOP_SECONDS  # for all of them together
     for p in processes:
         try:
-            p.join(timeout=10)
+            p.join(timeout=max(0.0, deadline - time.monotonic()))
+            if p.is_alive():  # it handles or ignores SIGTERM (a handler inherited by fork)
+                p.kill()
+                p.join(timeout=10)
         except Exception:  # noqa: BLE001 - already gone
+            pass
+    if sender is not None:
+        try:
+            sender.close()
+        except OSError:  # already closed
             pass
     if thread is not None:
         thread.join(timeout=30)

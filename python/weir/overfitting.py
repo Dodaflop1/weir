@@ -34,6 +34,7 @@ import numpy as np
 
 from . import durations
 from .frames import pandas_float64
+from .sums import aligned, dot, matmul
 
 __all__ = [
     "choice",
@@ -208,10 +209,10 @@ def _overlap_ratio(x, horizon: int) -> tuple[float, str]:
     if horizon <= 1 or n < 2:
         return 1.0, "hansen_hodrick"
     d = np.where(ok, x - x[ok].mean(), 0.0)  # a missing period adds nothing to any lag's sum
-    g0 = float(d @ d) / n
+    g0 = dot(d, d) / n
     if not g0 > 0:
         return 1.0, "hansen_hodrick"
-    g = [float(d[j:] @ d[:len(d) - j]) / n if j < len(d) else 0.0 for j in range(1, horizon + 1)]
+    g = [dot(d[j:], d[:len(d) - j]) / n if j < len(d) else 0.0 for j in range(1, horizon + 1)]
     hh = g0 + 2.0 * sum(g[:horizon - 1])
     if hh > 0:
         return hh / g0, "hansen_hodrick"
@@ -347,16 +348,18 @@ def _multiplier_sums(R, *, draws: int, block: int, seed: int, moments=None):
         raise ValueError("need at least two periods")
     mean, sd = _moments(R) if moments is None else moments
     scale = 1.0 / (sd * math.sqrt(T * (T - 1)))
-    Z = np.empty(R.shape, dtype=np.float32)  # float32: the draws' noise dwarfs its rounding
+    Z = aligned(R.shape, np.float32)  # float32: the draws' noise dwarfs its rounding
     step = max(1, (1 << 20) // max(1, N))
     for a in range(0, T, step):
         Z[a:a + step] = (R[a:a + step] - mean) * scale
     if block > 1:
-        Z = np.add.reduceat(Z, np.arange(0, T, block), axis=0)  # block sums: one multiplier each
+        starts = np.arange(0, T, block)  # block sums: one multiplier each
+        Z = np.add.reduceat(Z, starts, axis=0, out=aligned((len(starts), N), np.float32))
     rng = np.random.default_rng(seed)
     for start in range(0, draws, _CHUNK):
-        g = rng.standard_normal((min(_CHUNK, draws - start), Z.shape[0]), dtype=np.float32)
-        yield g @ Z
+        g = aligned((min(_CHUNK, draws - start), Z.shape[0]), np.float32)
+        rng.standard_normal(dtype=np.float32, out=g)
+        yield matmul(g, Z)
 
 
 def _null_maxima(R, *, draws: int, block: int, seed: int, moments=None) -> np.ndarray:
@@ -489,12 +492,12 @@ def deflated_sharpe(returns, *, draws: int = 10_000, block: int = 1, seed: int =
 
 def _split_stats(C, s1, s2, cnt, metric):
     """Per split (rows of C) and setting: the metric over the blocks C selects."""
-    n = (C @ cnt)[:, None]
-    mean = C @ s1
+    n = (C * cnt).sum(axis=1)[:, None]
+    mean = matmul(C, s1)
     mean /= n
     if metric == "mean":
         return mean
-    var = C @ s2
+    var = matmul(C, s2)
     var -= n * mean * mean
     var /= n - 1
     flat = ~(var > 1e-300)
@@ -586,8 +589,11 @@ def pbo(returns, *, blocks: int = 16, metric: str = "sharpe", horizon=None) -> d
         B = _split_stats(Call[Q], s1, s2, cnt, metric)
         logits[P], is_best[P], oos_best[P] = _rank_winner(A, B, N)
         logits[Q], is_best[Q], oos_best[Q] = _rank_winner(B, A, N)
-    if np.ptp(is_best) > 0:
-        slope, intercept = np.polyfit(is_best, oos_best, 1)
+    dx = is_best - is_best.mean()
+    sxx = dot(dx, dx)
+    if np.ptp(is_best) > 0 and sxx > 0:  # least squares
+        slope = dot(dx, oos_best - oos_best.mean()) / sxx
+        intercept = oos_best.mean() - slope * is_best.mean()
     else:
         slope, intercept = math.nan, float(oos_best.mean())
     return {"pbo": float(np.mean(logits <= 0)), "logits": logits,

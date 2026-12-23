@@ -24,7 +24,7 @@ sys.path.insert(0, HERE)
 import weir  # noqa: E402
 from weir import engine_py  # noqa: E402
 from test_paper_run import (MIN, PYTHON, STRATEGY, T0, CommandLine, Runs, bars, bits, cells, cross,  # noqa: E402
-                            day_files, quiet, random_cases, us, utc)
+                            day_files, quiet, random_cases, unsynced, us, utc)
 from weir import (Capacity, Category, Orders, Price, Ratio, Volume, Weights, portfolio, strategy, units,  # noqa: E402
                   where)
 from weir.account_rules import AccountRules  # noqa: E402
@@ -198,6 +198,7 @@ class OneOrderPerBase(Runs):
         self.assertEqual([f["id"] for f in fills][1:3], [order_id(run.fingerprint, T0 + i * MIN, "flip", "entry")
                                                           for i in (2, 3)])
 
+    @unsynced()
     def test_random_programs_with_cuts_and_refusals(self):
         """Capacity limits, missing borrow rates and account margin over both policies and every entry type."""
         cut = 0
@@ -237,6 +238,7 @@ class OneOrderPerBase(Runs):
             with self.assertRaises(AssertionError):
                 self.test_a_reversal_cut_by_capacity_and_asked_for_again()
 
+    @unsynced()
     def test_the_repos_own_programs(self):
         from test_paper_run import feature_cases
         for name, s, df in random_cases() + feature_cases():
@@ -734,6 +736,7 @@ class EntriesAsTheEngineHasThem(Runs):
                           when_in_position="reverse" if reverse else "ignore", **more)
         return rules
 
+    @unsynced()
     def test_random_programs_both_ways(self):
         kept = orders = 0
         for seed in range(144):
@@ -742,6 +745,7 @@ class EntriesAsTheEngineHasThem(Runs):
         self.assertGreater(kept, 1500)
         self.assertGreater(orders, 2000)
 
+    @unsynced()
     def test_planted(self):
         """The random programs reach every branch of the rule: each of these is caught."""
         from weir.run.orders import StrategyOrders
