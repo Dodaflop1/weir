@@ -1,8 +1,9 @@
 """A futures roll on a row whose new contract lacks a high, low or close (design 0038, §4.1).
 
 The roll happens at the opens, so from that row on the levels in force are the new contract's: ``entry_stop`` (a waiting
-stop or stop-limit entry), ``rule_level`` (the account rules' protective stop) and ``liq_price``. Both engines must
-write them on the row itself, since live orders are made from them.
+stop or stop-limit entry), ``rule_level`` (the account rules' protective stop), ``liq_price``, ``best_price`` and
+``stop_floor``. Both engines must write them on the row itself, since live orders are made from them. On a row where a
+contract expires instead, the position is closed, so it has no level.
 
 And a bar with two exits on a broker with one exit slot, which only a roll makes (the old contract closed at its open by
 a level, then an entry that closes too): the second exit is in no column, and no other column holds a part of it.
@@ -26,14 +27,14 @@ from test_futures import CME, US_H, grid, last_of, make_bars, nq, table  # noqa:
 from test_futures_roll import (CHI_TZ, FILL, chain_table, feed_live, flat, hand_case_rows, hand_chain, quiet,  # noqa: E402
                                two)
 from test_futures_rust import _step_key, rows_of  # noqa: E402
-from weir import (Costs, Margin, Orders, Price, Time, adjusted, contracts, ema, from_entry, limit, stop,  # noqa: E402
-                  stop_limit, strategy, where)
+from weir import (Breakeven, Costs, Margin, Orders, Price, Time, adjusted, contracts, ema, from_entry, limit, stop,  # noqa: E402
+                  stop_limit, strategy, trail, where)
 from weir.account_rules import AccountRules, DailyLoss, MaxDrawdown  # noqa: E402
 
 ENGINES = ["python"] + (["rust"] if weir.engine() == "rust" else [])
 P = Price(tick=0.25)
 nan = math.nan
-LEVELS = ("entry_stop", "rule_level", "liq_price")
+LEVELS = ("entry_stop", "rule_level", "liq_price", "best_price", "stop_floor")
 
 
 def same(a, b, msg=""):
@@ -94,6 +95,35 @@ class Hand(unittest.TestCase):
         for _, step in self.check("liq_price", 19801.5, 20012.0, hold, capital=20_000, margin=m):
             self.assertEqual(step.values["liq_price"], 20012.0)
 
+    def test_the_best_price_and_the_stop_floor(self):
+        def trailing(open: P, high: P, low: P, close: P) -> Orders:
+            return Orders(entry=1.0, stop=trail(300.0), breakeven=Breakeven(from_entry(0.01)))
+        for column, before, after in (("best_price", 21000.0, 21210.0), ("stop_floor", 20000.0, 20200.0)):
+            for _ in self.check(column, before, after, trailing):
+                pass
+
+    def test_an_expiry_on_a_row_without_all_its_prices(self):
+        """The position is closed there, so none of its levels is left."""
+        tb = table().iloc[[1]].reset_index(drop=True)
+        times = grid("2026-12-17 12:30", "2026-12-18 07:30", US_H)
+        bars = [(pd.Timestamp(int(t), unit="us", tz="UTC"), "NQZ26", o, o + 5.0, o - 5.0, o, 1.0)
+                for t, o in zip(times, 20000.0 + 10.0 * np.arange(len(times)))]
+        df = pd.DataFrame(bars, columns=["t", "contract", "open", "high", "low", "close", "volume"])
+        df.loc[len(df) - 1, "high"] = nan
+        margin = {"margin": Margin.per_contract(initial=18_000, maintenance=17_000)}
+        rules = {"bar": "1h", "account_rules": AccountRules(calendar=CME, daily_loss=DailyLoss(3000.0))}
+
+        def trailing(open: P, high: P, low: P, close: P) -> Orders:
+            return Orders(entry=1.0, stop=trail(300.0), breakeven=Breakeven(from_entry(0.0001)))
+        for column, program, kw in (("liq_price", hold, margin), ("rule_level", hold, rules),
+                                    ("best_price", trailing, {}), ("stop_floor", trailing, {})):
+            for engine in ENGINES:
+                s = strategy(futures=nq(), size=contracts(1), capital=20_000, **kw)(program)
+                res = quiet(s.backtest, wf.Chain(df, tb), engine=engine)
+                self.assertEqual((res.bars["position"].iloc[-1], res.futures.frame["_expire"].iloc[-1]), (0.0, 1.0))
+                self.assertFalse(math.isnan(res.bars[column].iloc[-2]))
+                self.assertTrue(math.isnan(res.bars[column].iloc[-1]), (column, engine))
+
     def test_two_exits_on_one_bar(self):
         """Long Z26 from 20,500, stopped at its open, 19,500; a limit fills in H27 at 21,000 and closes on that bar too,
         by its stop or at the close. The second exit is in the cash alone."""
@@ -151,6 +181,7 @@ def gapped_chain(seed, base):
 def drawn(seed):
     rng = np.random.default_rng(700 + seed)
     kind = ["stop", "stop_limit", "hold", "limit"][seed % 4]
+    managed = seed % 8 == 2  # a trailing stop and a breakeven floor
     k, d = int(rng.integers(3, 15)), float(rng.choice([5.0, 30.0, 200.0]))
     kw = {"capital": 1_000_000, "costs": Costs(commission_per_unit=2.5, slippage_ticks=int(rng.integers(0, 3)))}
     if seed // 4 % 3 == 0:
@@ -166,7 +197,8 @@ def drawn(seed):
         up = adjusted(close) > ema(adjusted(close), k)
         side = where(up, 1.0, -1.0)
         if kind == "hold":
-            return Orders(entry=side)
+            return Orders(entry=side, stop=trail(4 * d) if managed else None,
+                          breakeven=Breakeven(from_entry(0.0005)) if managed else None)
         ahead, further, behind = (where(up, close + x, close - x) for x in (d, 2 * d, -d))
         how = {"stop": stop(ahead), "stop_limit": stop_limit(ahead, further), "limit": limit(behind)}[kind]
         return Orders(entry=side, entry_type=how, stop=where(up, close - 3 * d, close + 3 * d),
@@ -192,7 +224,7 @@ def then_a_blank_row(log, row):
 
 
 class RandomChains(unittest.TestCase):
-    CASES = [(seed, [20000.0, 20000.0, 30.0, -15.0][seed % 7 % 4]) for seed in range(72)]
+    CASES = [(seed, [20000.0, 20000.0, 30.0, -15.0][seed % 7 % 4]) for seed in range(120)]
 
     def test_the_levels_are_the_state_after_the_roll(self):
         """The engines agree bit for bit, a live run's log too, and each level on such a row is the one in force after it."""

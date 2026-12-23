@@ -1633,12 +1633,15 @@ impl Broker {
         self.out[10] = self.stop;
         self.out[11] = self.target;
         self.out[13] = self.pend_limit;
-        if self.fill_bar_roll && !expire {
-            // the levels in force from the roll on, in the new contract: liq_price, entry_stop, rule_level
+        if self.fill_bar_roll || expire {
+            // the levels in force from here on, the new contract's, or none once closed at an expiry: liq_price,
+            // entry_stop, best_price, stop_floor, rule_level
             if self.margin.is_some() {
                 self.out[O_LIQ] = self.liq_shown(NAN);
             }
             self.out[O_ENTRY_ORDERS] = self.pend_trigger;
+            self.out[O_MANAGEMENT] = self.best;
+            self.out[O_MANAGEMENT + 1] = self.floor;
             if self.acct.is_some() {
                 self.out[O_RULE_LEVEL] = self.rule_level();
             }

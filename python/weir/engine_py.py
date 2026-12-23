@@ -4060,13 +4060,15 @@ class Broker:
                 self.expired = False
         out[0], out[1], out[2] = self.qty, self.avg, self.cash
         out[8], out[10], out[11], out[13] = self.pend, self.stop, self.target, self.pend_limit
-        if self._fill_bar_roll and not expire:  # the levels in force from the roll on, in the new contract
+        if self._fill_bar_roll or expire:  # the levels in force from here on: the new contract's, or none once closed
             if self.margin:
                 out[self.o_liq] = self._liq_shown(NAN)
             if self.entry_orders:
                 out[self.o_entry_stop] = self.pend_trigger
             if self.acct:
                 out[self.o_acct + RULE_LEVEL] = self._rule_level()
+            if self.management:
+                out[self.o_best], out[self.o_best + 1] = self.best, self.floor
 
     def _roll_check(self, o, out) -> None:
         """Design 0037 after a roll's two legs (0038 §9.2): equity at the new open against the thresholds; a breach
