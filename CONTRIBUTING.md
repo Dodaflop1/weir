@@ -29,7 +29,7 @@
    An op with several outputs (like `scan`) is followed in the IR by one `slot` node per extra output. Give it `Node.n_out` and `make_multi` in Python and `Op::n_outputs` in Rust; both schedules then write all its outputs in one step.
 3. **Reference kernel** (`engine_py.py`): write the clearest correct version. For a stateful op, write a class with `step(x) -> y`.
 4. **Rust kernel** (`kernels.rs` + `program.rs`): mirror the Python kernel **operation for operation**, in the same order. The test suite checks the two engines agree bit for bit.
-5. **Tests**: add a pandas comparison to `tests/test_kernels.py`, add the op to the random program generator in `tests/test_guarantees.py`, and add error-code tests to `tests/test_compiler.py`.
+5. **Tests**: add a pandas comparison to `tests/test_kernels.py`, add the op to the random program generator in `tests/test_guarantees.py`, and add error-code tests to `tests/test_compiler.py`. Use the op in a program at the end of `tests/release/programs.py`, so that the next release saves it ([`tests/release/README.md`](tests/release/README.md)).
 
 ## Public or private
 
@@ -171,6 +171,18 @@ From then on, every release is [Each release](#each-release) with `CRATES_PUBLIS
 3. The `wheels` workflow runs on the tag: it builds and tests every wheel and the sdist, checks the tag matches both version fields, then (after your approval, if you set a reviewer) uploads everything to PyPI.
 4. Once `CRATES_PUBLISH` is `true`, the `crates` workflow also runs on the tag: it checks the docs, the tests, the package and the oldest supported Rust, checks the tag matches the version in `engine/Cargo.toml`, then waits for your approval of the `crates-io` environment, gets a short-lived token by trusted publishing and runs `cargo publish -p weir-signals`. Approve it once the PyPI upload has succeeded, so the two registries stay in lockstep. If crates.io refuses the token, check the trusted publisher's settings against the workflow file name and environment (setup step 1), then re-run the failed job.
 5. Check the PyPI page, then `pip install weir-signals==0.2.0` in a fresh environment; check the crates.io page and that [docs.rs](https://docs.rs/weir-signals) built the docs. Optionally create a GitHub release from the tag.
+6. Save the release's fixtures with the wheel that PyPI now has, and check them, on Linux:
+
+   ```bash
+   git checkout main && git pull && git checkout -b test/release-fixtures-0.2.0
+   python scripts/release_fixtures.py 0.2.0       # writes tests/release/0.2.0/
+   python scripts/build_engine.py
+   python -m pytest tests/test_release_fixtures.py
+   cargo test --release -p weir-signals --test release_fixtures
+   git add tests/release/0.2.0
+   ```
+
+   Commit them, open a PR and merge it before any other change to the engine or the compiler. Every later version must reproduce these files, so they are never edited or made again ([`tests/release/README.md`](tests/release/README.md)). If the script stops because an operator has no program, or a feature of the release has none, add one to `tests/release/programs.py` in the same PR first.
 
 Neither PyPI nor crates.io accepts the same version twice. If a release is broken, fix it and release the next version (on crates.io, also `cargo yank` the broken one).
 

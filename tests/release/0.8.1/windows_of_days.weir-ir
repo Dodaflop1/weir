@@ -1,0 +1,19 @@
+weir-ir 7
+writer weir-signals 0.8.1
+signal windows_of_days
+input 0 t Time time
+input 1 close Price
+output 0 max Price
+output 1 mean Price
+output 2 gap Ratio
+inputs 2
+nodes 8
+input 0 1 1.0
+input 0 1 0.0
+trmax 2 0 1 1 432000000000.0
+trmean 2 0 1 1 604800000000.0
+lag 1 1 1 1.0
+sub 2 1 4 0
+const 0 1 86400000000.0
+div 2 5 6 0
+outputs 3 2 3 7

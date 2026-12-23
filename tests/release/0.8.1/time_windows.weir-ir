@@ -1,0 +1,29 @@
+weir-ir 7
+writer weir-signals 0.8.1
+signal time_windows
+input 0 t Time time
+input 1 close Price
+output 0 sum Price
+output 1 mean Price
+output 2 var price^2
+output 3 std Price
+output 4 min Price
+output 5 max Price
+output 6 ema Price
+output 7 gap Ratio
+inputs 2
+nodes 13
+input 0 1 1.0
+input 0 1 0.0
+trsum 2 0 1 1 300000000.0
+trmean 2 0 1 1 420000000.0
+trvar 2 0 1 1 540000000.0
+trstd 2 0 1 1 540000000.0
+trmin 2 0 1 1 360000000.0
+trmax 2 0 1 1 360000000.0
+tema 2 0 1 1 240000000.0
+lag 1 1 1 1.0
+sub 2 1 9 0
+const 0 1 60000000.0
+div 2 10 11 0
+outputs 8 2 3 4 5 6 7 8 12

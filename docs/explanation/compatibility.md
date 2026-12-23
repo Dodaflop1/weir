@@ -37,6 +37,7 @@ These hold for every 1.x release. "The same" means the same to the last digit.
 - **On another computer, the last digit may differ** if a strategy uses `log`, `exp` or a power, or something built on them, such as `log_return`. Those come from the operating system's maths library. Everything else is the same on every computer.
 - **An older Weir can't read a newer file.** It refuses the file and tells you to upgrade.
 - **Market calendars come from another package.** A strategy that uses an exchange's calendar, such as `calendar="XHKG"` for Hong Kong, takes its holidays and hours from `exchange_calendars`. If you upgrade that package and the calendar has changed, the same Python source is a different strategy to Weir: its results can change, and its old live state is refused. A saved strategy carries its calendar with it, so it isn't affected.
+- **Clock changes come from the time-zone database.** If a country changes its clock rules and you update that database, the same Python source with daily bars or a calendar in that time zone can become a different strategy to Weir, and its old live state is refused; a saved strategy isn't affected. `hour()`, `session_open()` and the other calendar fields simply follow the new rules from then on: results can change, but the old live state still works.
 
 ## What is public
 

@@ -1,0 +1,47 @@
+weir-ir 26
+writer weir-signals 0.8.1
+signal futures_by_open_interest
+input 0 t Time time
+input 1 close Price tick=1/4
+output 0 return Ratio
+output 1 mean Price
+output 2 close Price
+inputs 2
+calendar 0 1 8
+shape 1 0 82800000000
+group 22 604800000000 7 1
+run 5 1748815200000000 86400000000 20241 1 0
+group 7 604800000000 7 1
+run 5 1762124400000000 86400000000 20395 1 0
+run 3 1766358000000000 86400000000 20444 1 0
+run 2 1766703600000000 259200000000 20448 3 0
+run 4 1767049200000000 86400000000 20452 1 0
+group 9 604800000000 7 1
+run 5 1767567600000000 86400000000 20458 1 0
+group 16 604800000000 7 1
+run 5 1773007200000000 86400000000 20521 1 0
+run 2 1782684000000000 86400000000 20633 1 0
+chain 2 3600000000 0 1 1 30600000000 1 4 2
+contract 0 NQZ25 1766154600000000 nan 1766095200000000 nan
+contract 1 NQH26 1774013400000000 nan 1773954000000000 nan
+event 0 actions scope instrument bar 0.0 delay 0.0 period 0 revision 0 fields 4
+field 0 0 effective Time time
+field 0 1 split Ratio
+field 0 2 cash Price
+field 0 3 roll Ratio
+evprog 0 0
+nodes 13
+input 0 1 1.0
+t2p 1 0 2 1 4
+adjust 0 2 0.0 0.0
+mul 2 1 2 0
+adjust 0 2 0.0 1.0
+div 2 3 4 0
+lag 1 5 1 1.0
+div 2 5 6 0
+const 0 1 1.0
+sub 2 7 8 0
+rmean 1 5 1 8.0
+div 2 10 2 0
+mul 2 11 4 0
+outputs 3 9 12 1

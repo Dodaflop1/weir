@@ -102,5 +102,30 @@ class NumericalStability(unittest.TestCase):
         np.testing.assert_allclose(got[n - 1:], exact, rtol=0, atol=1e-6 * np.abs(x).max())
 
 
+class InfinitePowers(unittest.TestCase):
+    """A power whose answer is infinite has IEEE's sign on both engines, in a backtest and live: negative for a
+    negative base, -0.0 too, with an odd whole exponent. The Python engine gave +inf there."""
+
+    def test_the_sign_of_an_infinite_power(self):
+        inf, nan = np.inf, np.nan
+        x = [-0.0, 0.0, -1e200, 1e200, -5e-324, -2.0, nan]
+        expected = {-1.0: [-inf, inf, -1e-200, 1e-200, -inf, -0.5, nan],
+                    -3.0: [-inf, inf, -0.0, 0.0, -inf, -0.125, nan],
+                    -2.0: [inf, inf, 0.0, 0.0, inf, 0.25, nan],
+                    -0.5: [inf, inf, nan, 1e-100, nan, nan, nan],
+                    3.0: [-0.0, 0.0, -inf, inf, -0.0, -8.0, nan],
+                    4.0: [0.0, 0.0, inf, inf, 0.0, 16.0, nan],
+                    1.5: [0.0, 0.0, nan, 1e300, nan, nan, nan]}
+        for k, want in expected.items():
+            sig = unary_signal(lambda s, k=k: s ** k, "power")
+            for engine in ENGINES:
+                live = sig.live(engine=engine)
+                for how, got in (("backtest", sig.backtest(x=np.array(x), engine=engine)),
+                                 ("live", [live.update(v) for v in x])):
+                    with self.subTest(exponent=k, engine=engine, how=how):
+                        np.testing.assert_allclose(got, want, rtol=1e-12)  # finite answers are the maths library's
+                        np.testing.assert_array_equal(np.signbit(got)[:-1], np.signbit(want)[:-1])
+
+
 if __name__ == "__main__":
     unittest.main()

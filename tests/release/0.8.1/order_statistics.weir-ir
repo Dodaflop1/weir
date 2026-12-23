@@ -1,0 +1,43 @@
+weir-ir 14
+writer weir-signals 0.8.1
+signal order_statistics
+input 0 t Time time
+input 1 x Ratio
+input 2 y Price
+output 0 quantile_linear Price
+output 1 quantile_lower Price
+output 2 quantile_higher Price
+output 3 quantile_nearest Price
+output 4 quantile_midpoint Price
+output 5 quantile_time Price
+output 6 rank_min Ratio
+output 7 rank_down Ratio
+output 8 rank_max Ratio
+output 9 rank_time Ratio
+output 10 cov_time Price
+output 11 slope Price
+output 12 residual Price
+output 13 r2 Ratio
+output 14 trend_time Price
+inputs 3
+nodes 19
+input 0 1 2.0
+rord 1 0 7 1.0 8.0 0.3 0.0 0.0 1.0 0.0
+rord 1 0 7 1.0 8.0 0.3 1.0 0.0 1.0 0.0
+rord 1 0 7 1.0 8.0 0.3 2.0 0.0 1.0 0.0
+rord 1 0 7 1.0 8.0 0.3 3.0 0.0 1.0 0.0
+rord 1 0 7 1.0 8.0 0.3 4.0 0.0 1.0 0.0
+input 0 1 0.0
+trord 2 0 6 7 1.0 540000000.0 0.35 0.0 0.0 1.0 0.0
+rord 1 0 7 2.0 8.0 0.0 0.0 1.0 1.0 0.0
+rord 1 0 7 2.0 8.0 0.0 0.0 0.0 0.0 0.0
+input 0 1 1.0
+rord 1 10 7 2.0 6.0 0.0 0.0 2.0 0.0 1.0
+trord 2 0 6 7 2.0 540000000.0 0.0 0.0 0.0 0.0 0.0
+trco 3 0 10 6 3 0.0 540000000.0 1.0
+trco 3 0 10 6 3 2.0 540000000.0 1.0
+trco 3 0 10 6 3 5.0 540000000.0 1.0
+trco 3 0 10 6 3 6.0 540000000.0 1.0
+const 0 1 nan
+trco 3 0 17 6 3 4.0 540000000.0 0.0
+outputs 15 1 2 3 4 5 7 8 9 11 12 13 14 15 16 18

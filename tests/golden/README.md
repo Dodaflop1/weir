@@ -382,6 +382,8 @@ contract open high low close volume`), then each row that reaches the program
 (`row`, the stage's 13 columns `->` the outputs). `Program::run_chain`,
 `Program::backtest_chain` and `Stream::update_chain` (restored from a
 snapshot every seventh row) must reproduce every bit from the bars alone.
+`v26_futures_calendar` is one more, with calendar fields that the engine
+computes, so its `.golden` holds the other inputs alone.
 `v26_future` became `v27_future`.
 
 `snapshots/rolling_phase1.weir-state` was written by the Python engine of
