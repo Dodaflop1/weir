@@ -353,8 +353,8 @@ def run_captured(pf, df):
     real = prog.batch_panel_long
     cap = {}
 
-    def spy(columns, t, lane, lanes, rows, cells=None):
-        out = real(columns, t, lane, lanes, rows, cells)
+    def spy(columns, t, lane, lanes, rows, cells=None, **kw):
+        out = real(columns, t, lane, lanes, rows, cells, **kw)
         grids = []
         for c in columns:
             grid = np.full((rows, lanes), np.nan)
