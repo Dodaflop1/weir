@@ -29,7 +29,7 @@ from test_futures_roll import chain_table, flat, hand_chain, two  # noqa: E402
 from test_guarantees import same  # noqa: E402
 from test_margin import LIQ, live_rows, quiet  # noqa: E402
 from weir import (Breakeven, Costs, Margin, Orders, Price, Ratio, Strategy, contracts, engine_py,  # noqa: E402
-                  from_entry, risk, strategy, trail, units)
+                  from_entry, risk, strategy, trail, units, where)
 
 ENGINES = ["python", "rust"] if weir.engine() == "rust" else ["python"]
 P = Price(tick=0.25)
@@ -188,6 +188,44 @@ class PerContract(unittest.TestCase):
                         values = quiet(lv.update, float(chain.times[i]), bars=bars).values
                         got.append([values[c] for c in s.bar_columns])
                     self.assertTrue(same(np.array(got), ref))
+
+    def entry_after_a_low_close(self, capital=900.0):
+        @strategy(futures=nq(), size=contracts(1), capital=capital,
+                  margin=Margin.per_contract(initial=850, maintenance=800))
+        def dip(open: P, high: P, low: P, close: P) -> Orders:
+            return Orders(entry=where(close <= 5.0, 1.0, 0.0))
+        return dip
+
+    def test_excursions_after_a_close_of_zero(self):
+        """The entry at 10 follows a close of 0, and the same bar liquidates it at 5: 900 less 20 a point leave 800.
+        `res.excursions()` rebuilds that level, from the dollars of the last close that isn't 0."""
+        rows = [two(flat(p), flat(p)) for p in (30, 30, 0)] + [two((10, 10, 2, 4), flat(4))] + [two(flat(20), flat(20))] * 3
+        chain, s = hand_chain(rows), self.entry_after_a_low_close()
+        for engine in ENGINES:
+            res = quiet(s.backtest, chain, engine=engine)
+            self.assertEqual((res.bars["exit_price"].iloc[3], res.bars["exit_reason"].iloc[3]), (5.0, LIQ))
+            first = quiet(res.excursions, res.futures.frame).iloc[0]
+            self.assertEqual(first["mae"], 5.0)
+
+    def test_excursions_near_zero(self):
+        """Random chains with closes of exactly 0: each rebuilt level gives the fill the broker made, or
+        `res.excursions()` raises."""
+        after_zero = 0
+        for seed in range(80):
+            rng = np.random.default_rng(277_000 + seed)
+            c = rng.choice([0.0, 0.0, 0.0, -2.0, 3.0, 30.0, 45.0], 7)
+            rows = []
+            for k in range(7):
+                o = float(rng.choice([4.0, 10.0, 25.0]))
+                hi, lo = max(o, c[k]) + rng.integers(0, 40) * 0.25, min(o, c[k]) - rng.integers(0, 60) * 0.25
+                rows.append(two((o, hi, lo, c[k]), (o, hi, lo, c[k])))
+            res = quiet(self.entry_after_a_low_close(float(rng.integers(860, 1_100))).backtest, hand_chain(rows))
+            with self.subTest(seed=seed):
+                quiet(res.excursions, res.futures.frame)
+            b = res.bars
+            same_bar = (b["exit_reason"].to_numpy() == LIQ) & ~np.isnan(b["entry_price"].to_numpy())
+            after_zero += int((same_bar[1:] & (c[:-1] == 0.0)).sum())
+        self.assertGreater(after_zero, 10)
 
     def test_ordinary_prices_keep_their_bits(self):
         """Where the dollars are less than the contract is worth, the new paths are never taken."""
