@@ -1,6 +1,6 @@
 # Changelog
 
-What changed in each release of Weir (`weir-signals` on PyPI and crates.io), written for people who use it. Design numbers point to the documents in [`docs/design/`](docs/design/).
+What changed in each release of Weir (`weir-signals` on PyPI and crates.io), written for people who use it. Design numbers point to the documents in [`docs/design/`](docs/design/). What an upgrade may change, today and from 1.0, is in [Upgrading Weir](docs/explanation/compatibility.md).
 
 ## Unreleased
 

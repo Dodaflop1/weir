@@ -348,7 +348,7 @@ pip install weir-signals    # then: import weir
 | macOS | arm64 (Apple silicon), x86_64 (Intel) |
 | Windows | x86_64 |
 
-Each wheel works on every Python ≥ 3.11. On any other platform pip falls back to the source distribution and compiles the engine, which needs a Rust toolchain ([rustup.rs](https://rustup.rs)). To install without Rust, set `WEIR_BUILD_ENGINE=0`: Weir then uses the pure-Python reference engine, which is correct but slow.
+Each wheel works on every Python ≥ 3.11. On any other platform pip falls back to the source distribution and compiles the engine, which needs a Rust toolchain with Cargo 1.78 or newer ([rustup.rs](https://rustup.rs) installs the newest; `cargo --version` shows yours). The same goes for installing from GitHub or from a checkout. To install without Rust, set `WEIR_BUILD_ENGINE=0`: Weir then uses the pure-Python reference engine, which is correct but slow.
 
 Check which engine you got:
 
@@ -357,6 +357,8 @@ python -c "import weir; print(weir.engine())"   # "rust", or "python" for the re
 ```
 
 Set `WEIR_ENGINE=python` to force the reference engine. If the Rust engine is missing or fails to load, Weir warns once (a `weir.EngineWarning` saying why) and runs on the reference engine; `WEIR_ENGINE=python` chooses it without the warning.
+
+Before you upgrade, see [what an upgrade may change](docs/explanation/compatibility.md).
 
 ### From a checkout
 
@@ -1058,6 +1060,8 @@ Tests save random programs and strategies, run them through `weir-run` and requi
 | ATR Trend strategy (the broker) | 6 | 70 | 213 ns | 460 ns | 1.5 µs |
 
 ## Limitations and roadmap
+
+**Upgrading:** before 1.0, a new release may change how things are written or what a strategy computes. [Upgrading Weir](docs/explanation/compatibility.md) says what holds today and what is promised from 1.0.
 
 Weir 0.8 is a working core, not a finished product. The priorities below come from porting real strategies (the [TradingView case study](case-studies/tradingview-strategies/) and an audit of a forex bot). Weir's guarantees held every time, but the same missing pieces blocked strategy after strategy. Speed never did.
 
