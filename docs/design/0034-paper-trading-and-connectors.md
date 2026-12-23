@@ -1,6 +1,6 @@
 # Design: paper trading and a broker connector interface (`weir run`)
 
-Status: **Approved** (owner, 11 Dec 2026): every recommended answer of §12 accepted, with one change, no Alpaca paper account (§12, decision 3). Proposed in LUC-97 (8 December 2026; revised 9 December after review: real brokers take only entries whose quantity is known at the decision, brackets go out linked and reduce-only and follow the book, executions are de-duplicated before the book is computed, the halt command works on a hung runner, a tolerance on the bar clock, stated rules for re-sending after a restart, 0031's W0946 and send suffix, OANDA as the reference connector, and §12's questions for the owner). **Phase 1 built** (the runner on replayed bars; LUC-167, §13). It builds on the live paper mirror of the order layer ([0014](0014-order-layer.md) D2) and of the portfolio broker ([0015](0015-portfolio-broker.md) D13, §13), the Assembler ([0004](0004-cross-sectional.md) D6, §11) and snapshots ([0006](0006-rust-api.md) D7, §10, §11). Its paper fills are whatever the broker model fills, so they include the approved capacity model ([0021](0021-capacity.md)) and margin model ([0022](0022-margin.md)) once those are built. Its fill record is the one the fill-reconciliation design reads ([0031](https://github.com/Dodaflop1/weir/pull/125), LUC-92, proposed, not on `main` yet). **It needs no engine change:** no new op, no IR version, no kernel state, no snapshot format change (D17). Warning codes **W0947** and **W0948** are this design's; W0949 was allocated to it and is handed back unused (§9).
+Status: **Approved** (owner, 11 Dec 2026): every recommended answer of §12 accepted, with one change, no Alpaca paper account (§12, decision 3). Proposed in LUC-97 (8 December 2026; revised 9 December after review: real brokers take only entries whose quantity is known at the decision, brackets go out linked and reduce-only and follow the book, executions are de-duplicated before the book is computed, the halt command works on a hung runner, a tolerance on the bar clock, stated rules for re-sending after a restart, 0031's W0946 and send suffix, OANDA as the reference connector, and §12's questions for the owner). **Phase 1 built** (the runner on replayed bars; LUC-167, §13). **Phase 2 in progress** (LUC-179, §14). It builds on the live paper mirror of the order layer ([0014](0014-order-layer.md) D2) and of the portfolio broker ([0015](0015-portfolio-broker.md) D13, §13), the Assembler ([0004](0004-cross-sectional.md) D6, §11) and snapshots ([0006](0006-rust-api.md) D7, §10, §11). Its paper fills are whatever the broker model fills, so they include the approved capacity model ([0021](0021-capacity.md)) and margin model ([0022](0022-margin.md)) once those are built. Its fill record is the one the fill-reconciliation design reads ([0031](https://github.com/Dodaflop1/weir/pull/125), LUC-92, proposed, not on `main` yet). **It needs no engine change:** no new op, no IR version, no kernel state, no snapshot format change (D17). Warning codes **W0947** and **W0948** are this design's; W0949 was allocated to it and is handed back unused (§9).
 
 ## 1. Problem
 
@@ -418,3 +418,41 @@ Also:
 - **Without `bar=`** (and none declared by the program) a bar's end isn't known, so nothing checks that it had closed.
 
 **Left to phase 2, with restarts:** continuing a run directory (refused until then), the snapshot of §3.1 step 6, warm-up, calendars and expected bars (W0948), and `run.toml` as an input. Phase 1's days are UTC days. A killed run can be replayed up to what its last bar had written.
+
+## 14. Phase 2 as built (LUC-179)
+
+Phase 2 is six pull requests: continuing a run by replaying its journal; snapshots; `FollowBars` and the real clock; the calendar, W0948 and the grid check; warm-up; the settings file. This section grows with them. **Built so far: the first.**
+
+### Owner's decisions, 23 December 2026
+
+The owner approved the plan and these choices, which the design had left open:
+
+| | Question | Decision |
+|---|---|---|
+| A | How is a run continued? | The same command with the same directory: the first time it starts, later it continues. Another strategy or setting is refused, naming it; only the bars may come from another file. `weir run DIR` works too. Every start says whether the run is new or continued, and where it stands. |
+| B | The strategy refused a bar and the run stopped. What does a restart do? | It stays stopped until `--skip-refused` says to leave that bar out. The skip is recorded, and a replay reports it. |
+| C | A run is stopped in the middle of a day and continued. | The day is checked at the stop and again when it is over. `days.csv` then has two rows for it, and the last one counts. |
+| D | The source gives bars the run has already used. | They are skipped, and noted if their values changed. A bar missed while the run was down, older than the last one used, is late. |
+| E | The bars end while a cross-section waits for an instrument. | A finished file closes it with what is there. A feed that is still being written leaves it open for the next start. |
+| F | When is W0948 raised? | Once per trading session, when the session is over or the run stops, with the count and the first missing bar. |
+| G | What is a day of the record? | A UTC day, with a calendar too. Only W0948's count follows sessions. |
+| H | Bars outside the calendar's hours. | They stop the run. With a calendar, a session's last bar ends at the close even if it is shorter than the others. Daily bars may be stamped with the date or with the session's open. |
+| I | No calendar. | Only bars closer together than `bar=` are refused, and missing bars can't be counted. `run.toml` says so. |
+| J | Where do warm-up bars come from? | From a file of earlier bars. §4.1's `history = "60d"` waits for sources that serve history, with the connectors. |
+| K | What does a warm-up do to the account? | The strategy really runs over it, so the run can start with a profit, a loss or an open position. `trades.csv` and `fills.csv` list only what happens after it; a trade opened in it and closed after it is listed. The summary gives the result since it ended. |
+| L | A new run on a feed that already holds old bars. | They are traded as normal bars, in order. |
+| M | Ctrl-C, or a stop signal. | The bar in hand is finished, the day is checked, exit code 0. A second one stops at once. |
+| N | A restart on a newer Weir. | Allowed, and the version is recorded. If a bar run again gives other numbers, the run stops (exit 2) and the message says that the version changed. |
+| O | The settings file. | A command-line option wins over it. Paths are relative to it. An unknown name is an error, and limits, `send_cutoff` and connectors are refused as not built yet. |
+
+### Continuing a run
+
+Technical choices, not owner decisions:
+
+1. **The restart gives the whole journal to a new live object, one step at a time,** which is §3.3's fallback without a snapshot. Every step is compared with the files. Only the last one may be missing or cut short, and what it lacks is written.
+2. **A cross-section's close is written to `closes.csv` before the model sees it, not after.** A crash while its bars are written leaves some of them, which look like a cross-section with instruments missing. Bars without a close are taken off the journal: the model never saw them, and the source gives them again.
+3. **A line that a crash cut short is cut off**, and the restart's event names the file. Nothing else in the record is ever removed.
+4. **Bars given again are counted against the record:** the first copy of a bar is the one in the journal, and further copies are the ones already noted as late, repeated or revised. So a file replayed from its beginning adds nothing, and the cross-section that was open at the crash is rebuilt with the same arrival times.
+5. **`days.csv` has the length of each of the day's files beside its hash.** With it, a day that went on after it was checked can be told from a file that was edited. This is format 2 of the run directory. `weir replay` still reads format 1, which phase 1 wrote; such a run can't be continued.
+6. **The check at the end of a day starts from the state at that day's start,** so a day that is checked twice is checked whole.
+7. **A run stopped by a difference (exit 2) can't be continued.**

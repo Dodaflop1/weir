@@ -6,6 +6,7 @@ and the two must write the same text."""
 
 from __future__ import annotations
 
+import copy
 import math
 
 import numpy as np
@@ -103,6 +104,10 @@ class Book:
         self.columns = list(program.output_names if self.portfolio else program.bar_columns)
         self._orders = PortfolioOrders(fingerprint) if self.portfolio else {}
         self._trades = PortfolioTrades(program) if self.portfolio else {}
+
+    def copy(self) -> "Book":
+        """This book as it stands, to go on from separately."""
+        return copy.deepcopy(self, {id(self.program): self.program, id(self.broker): self.broker})
 
     def step(self, t: int, step, bars: dict) -> Rows:
         """``step`` is a ``PortfolioStep``, or a strategy's ``({instrument: Step}, equity, cash)``; ``bars`` each

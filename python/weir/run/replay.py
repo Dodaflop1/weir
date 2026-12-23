@@ -12,9 +12,9 @@ import numpy as np
 
 from . import program as programs
 from .book import STEP_COLUMNS, TRADE_COLUMNS, Book, Rebuild
-from .errors import DataError, ParityError, Refused, StrategyError
-from .journal import (BARS_VERSION, DAY_COLUMNS, EVENT_COLUMNS, FILLS_VERSION, FIRST_FILES, Lock, Reader,
-                      read_manifest, sha256)
+from .errors import DataError, ParityError, Refused
+from .journal import (BARS_VERSION, DAY_COLUMNS, DAY_COLUMNS_1, EVENT_COLUMNS, FILLS_VERSION, FORMAT, Lock, Reader,
+                      begun, read_manifest, sha256)
 from .orders import number
 from .paper import FILL_COLUMNS
 from .sources import CsvBars, iso
@@ -78,18 +78,28 @@ class Check:
         self.values = np.concatenate([self.values, values[keep]])
         self.days[day] = len(self.t)
 
-    def confirm(self, t: int, why: str, universe, same_engine: bool) -> None:
+    def resume(self, days, refused, book, held) -> None:
+        """Go on after ``days``, checked before: ``book`` and ``held`` (a portfolio's units) are as they were at the end
+        of them."""
+        for day in days:
+            self.load(day, refused)
+            for name in self.files:
+                self._rows_of(name, day)
+        self.checked, self.book, self.rebuild.held = len(self.t), book, dict(held)
+
+    def confirm(self, t: int, why: str, universe, same_engine: bool, left_out: bool) -> None:
         """The strategy must refuse the bar the run recorded as refused, in the same words on the same engine: it is
-        given every bar before it, and then that one."""
+        given every bar before it, and then that one. ``left_out``: the run was continued without it."""
         at = iso(t)
-        if len(self.t) and self.t[-1] >= t:
+        before = int(np.searchsorted(self.t, t))
+        if before < len(self.t) and not left_out:
             raise DataError(f"events.csv says the bar at {at} was refused, and the journal goes on after it")
         single = self.instrument is not None
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             live = self.program.live(engine=self.engine, **({} if single else {"universe": universe}))
-            if len(self.t):
-                live.warmup(self.frame())
+            if before:
+                live.warmup(self.frame().iloc[:before])
             try:
                 feed(live, self.program, t, self.left_out[t], single)
             except (KeyError, TypeError, ValueError) as e:
@@ -224,27 +234,15 @@ class Replay:
 
 def _open(run_dir):
     run_dir = os.fspath(run_dir)
-    if not _begun(run_dir):
+    if not begun(run_dir):
         raise DataError(f"{run_dir}: the run was stopped before its first bar, so there is nothing to replay. Start it "
-                        "again in a new directory")
+                        "again")
     manifest = read_manifest(run_dir)
     try:
         Lock(run_dir).release()  # nobody is writing it
     except OSError:
         pass  # a copy that can't be written has no writer
     return run_dir, manifest
-
-
-def _begun(run_dir) -> bool:
-    """False for a directory a run was killed in while it made its first files: they are missing in the order they are
-    made, or the manifest is cut short, and there are no bars."""
-    there = [os.path.exists(os.path.join(run_dir, n)) for n in FIRST_FILES]
-    if all(there):
-        return True
-    if any(there[there.index(False):]) or not there[0]:
-        return True  # something else is wrong with it
-    bars = os.path.join(run_dir, "bars")
-    return os.path.isdir(bars) and bool(os.listdir(bars))
 
 
 def replay(run_dir, strategy=None, *, engine: str | None = None) -> Replay:
@@ -258,16 +256,7 @@ def replay(run_dir, strategy=None, *, engine: str | None = None) -> Replay:
     finished."""
     run_dir, m = _open(run_dir)
     if strategy is None:
-        source = m["program"].get("source")
-        if source is None:
-            raise ValueError("this run was started from Python, so it doesn't know its strategy's file: pass the "
-                             "strategy, `replay(run_dir, strategy)`")
-        head, _, name = source.rpartition(":")
-        path = os.path.normpath(os.path.join(run_dir, head))
-        if not os.path.isfile(path):
-            raise StrategyError(f"the strategy's file isn't at {path}, where the run left it: say where it is now "
-                                "(`--strategy FILE.py:NAME`, or `replay(run_dir, strategy)`)")
-        strategy = programs.load(f"{path}:{name}")[0]
+        strategy = programs.recorded(run_dir, m)[0]
     programs.check(strategy)
     fp = f"{programs.fingerprint(strategy):016x}"
     if fp != m["program"]["fingerprint"]:
@@ -277,7 +266,10 @@ def replay(run_dir, strategy=None, *, engine: str | None = None) -> Replay:
     events = [dict(zip(EVENT_COLUMNS, r)) for r in Reader(os.path.join(run_dir, "events.csv"), EVENT_COLUMNS).read()]
     refused = {int(e["t"]): e["detail"] for e in events if e["event"] == "refused"}
     failed = next((e["detail"] for e in events if e["event"] == "parity"), None)
-    committed = _committed(run_dir, next((e["detail"] for e in events if e["event"] == "stop"), None))
+    left_out = {int(e["t"]) for e in events if e["event"] == "left_out"}
+    committed, open_day = committed_days(run_dir, events[-1]["detail"] if events and events[-1]["event"] == "stop"
+                                         else None, m["run"]["format"])
+    committed.pop(open_day, None)  # it is checked again when the run finishes it again
     days = sorted({n[:-4] for n in os.listdir(os.path.join(run_dir, "bars")) if n.endswith(".csv")} | set(committed))
     uncommitted = [d for d in days if d not in committed]
     check = Check(strategy, run_dir, inputs=m["bars"]["inputs"], instrument=m["bars"].get("instrument"), engine=engine)
@@ -293,7 +285,7 @@ def replay(run_dir, strategy=None, *, engine: str | None = None) -> Replay:
     for t, why in refused.items():
         if t not in check.left_out:
             raise DataError(f"events.csv says the bar at {iso(t)} was refused, and the journal has no such bar")
-        check.confirm(t, why, m["run"]["universe"], engine == m["run"]["engine"])
+        check.confirm(t, why, m["run"]["universe"], engine == m["run"]["engine"], t in left_out)
     total = dict.fromkeys(("steps", "bars", "fills", "trades"), 0)
     partial = False
     res = check.backtest() if len(check.t) else None
@@ -317,39 +309,64 @@ def replay(run_dir, strategy=None, *, engine: str | None = None) -> Replay:
                   refused=[(iso(t), why) for t, why in sorted(refused.items())])
 
 
-def _committed(run_dir, stopped) -> dict:
-    """``days.csv``'s rows by day, checked against everything they say of the other files but what the backtest
-    checks: the hashes, and the late and refused bars. ``stopped`` is the detail of the run's stop, if it has one."""
-    rows = Reader(os.path.join(run_dir, "days.csv"), DAY_COLUMNS).read()
-    days = [r[0] for r in rows]
-    if days != sorted(set(days)):
-        raise DataError("days.csv was edited: its days repeat or are out of order")
-    out = {r[0]: dict(zip(DAY_COLUMNS, r)) for r in rows}
-    if any(row["parity"] != "ok" for row in out.values()):
+def committed_days(run_dir, stopped=None, version=FORMAT) -> tuple:
+    """``days.csv``'s rows by day (the last one of a day that has several), checked against everything they say of the
+    other files but what the backtest checks: the hashes, and the late and refused bars. ``stopped`` is the detail of
+    the run's stop, if that is how it ended. And the day the run was continued in and hasn't finished again, or None:
+    its files go on after what its row says."""
+    columns = DAY_COLUMNS_1 if version == 1 else DAY_COLUMNS
+    rows = [dict(zip(columns, r)) for r in Reader(os.path.join(run_dir, "days.csv"), columns).read()]
+    days = [r["day"] for r in rows]
+    if days != sorted(days):
+        raise DataError("days.csv was edited: its days are out of order")
+    if any(row["parity"] != "ok" for row in rows):
         raise DataError("days.csv was edited: `parity` is `ok` on every day a run finishes")
-    seen = {"closes": 0, "events": 0}
-    for day, row in out.items():
+
+    def length(row, name) -> int:
+        if f"{name}_bytes" not in row:  # format 1: a run was never continued, so all of it
+            path = os.path.join(run_dir, name, f"{row['day']}.csv")
+            return os.path.getsize(path) if os.path.exists(path) else 0
+        return int(row[f"{name}_bytes"]) if row[f"{name}_bytes"].isdigit() else -1
+
+    def since(name, start, stop=None) -> list:
+        """The rows of ``closes.csv`` or ``events.csv`` between two lengths of it."""
+        with open(os.path.join(run_dir, f"{name}.csv"), "rb") as f:
+            f.seek(start)
+            data = f.read(-1 if stop is None else stop - start)
+        data = data[:data.rfind(b"\n") + 1].decode("utf-8")
+        return list(csv.reader(io.StringIO(data, newline="")))
+
+    def restarted(part) -> bool:
+        return any(r[1:2] == ["restart"] for r in part)
+
+    seen, open_day = {"closes": 0, "events": 0}, None
+    for k, row in enumerate(rows):
+        day = row["day"]
         for name in ("bars", "steps", "outputs"):
             path = os.path.join(run_dir, name, f"{day}.csv")
-            if sha256(path) != row[f"sha256_{name}"]:
+            if sha256(path, max(length(row, name), 0)) != row[f"sha256_{name}"]:
                 raise DataError(f"{path} was changed after its day was finished")
-        for name, count, kind, i in (("closes", "late", "late", 1), ("events", "refused", "refused", 1)):
+            if (k == len(rows) - 1 or days[k + 1] != day) and os.path.getsize(path) != length(row, name):
+                if k < len(rows) - 1 or not restarted(since("events", length(row, "events"))):
+                    raise DataError(f"{path} was changed after its day was finished")
+                open_day = day
+        for name, count, kind in (("closes", "late", "late"), ("events", "refused", "refused")):
             path = os.path.join(run_dir, f"{name}.csv")
-            size = int(row[f"{name}_bytes"]) if row[f"{name}_bytes"].isdigit() else -1
+            size = length(row, name)
             if size < seen[name] or sha256(path, size) != row[f"sha256_{name}"]:
                 raise DataError(f"{path} was changed after {day} was finished")
-            with open(path, "rb") as f:
-                f.seek(seen[name])
-                part = f.read(size - seen[name]).decode("utf-8")
-            n = sum(len(r) > i and r[i] == kind for r in csv.reader(io.StringIO(part, newline="")))
+            part = since(name, seen[name], size)
+            n = sum(len(r) > 1 and r[1] == kind for r in part)
             if row[count] != str(n):
                 raise DataError(f"days.csv says {count} is {row[count]} on {day}, and {name}.csv has {n}")
+            if name == "events" and k and days[k - 1] == day and not restarted(part):
+                raise DataError(f"days.csv was edited: {day} is there twice, and the run wasn't continued in it")
             seen[name] = size
     if stopped is not None:
         n = stopped.partition(" days")[0]
-        if n != str(len(out)):
-            raise DataError(f"the run stopped after {n} days, and days.csv has {len(out)}")
-    return out
+        if n != str(len(set(days))):
+            raise DataError(f"the run stopped after {n} days, and days.csv has {len(set(days))}")
+    return {r["day"]: r for r in rows}, open_day
 
 
 def _last_bar(run_dir, day, bars, outputs):

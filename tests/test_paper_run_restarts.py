@@ -1,0 +1,610 @@
+"""Continuing a paper run after a stop or a crash (``weir.run``; design 0034, §3.3, phase 2).
+
+* **Kills**: a run killed at every write to its files, with none, half or all of that write on disk, then continued,
+  equals the run that was never killed: every file, on both engines, for a strategy, a panel strategy and a portfolio.
+  Then random programs of every broker feature, each killed several times, with bars that come late and twice.
+* **A real kill**: a process killed by the system while it writes.
+* **Daily batches**: a session per start gives the same files as one run of all of them, and both are the backtest.
+* **What is given again** is skipped; what was missed is late; what was revised is noted.
+* **Refusals**: other settings, a refused bar, a found difference, damaged files.
+* **Planted bugs**, each caught and then reverted.
+"""
+
+import contextlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import unittest
+from unittest import mock
+
+import numpy as np
+import pandas as pd
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+from test_paper_run import CommandLine as _CommandLine  # noqa: E402
+from test_paper_run import (ENGINES, MIN, PYTHON, T0, Runs, arriving, bars, bits, cells, cross,  # noqa: E402
+                            feature_cases, panel_cases, quiet, random_cases, spacing, unsynced, us)
+import weir  # noqa: E402
+from weir import Orders, Price, Weights, portfolio, strategy, units  # noqa: E402
+from weir.run import CsvBars, DataError, ParityError, Refused, Runner, replay  # noqa: E402
+from weir.run import journal as journal_module  # noqa: E402
+from weir.run import runner as runner_module  # noqa: E402
+
+QUARTER = 15 * MIN
+
+
+class Killed(BaseException):
+    """The process dies here."""
+
+
+@contextlib.contextmanager
+def killed_at(n, part):
+    """Kill the run at its ``n``-th write, with ``part`` (0 to 1) of that write's bytes on disk. Yields the count of
+    writes so far."""
+    real, seen = journal_module._File._put, [0]
+
+    def put(file, text):
+        seen[0] += 1
+        if seen[0] == n:
+            data = text.encode("utf-8")
+            file.f.flush()
+            with open(file.path, "ab") as f:
+                f.write(data[:int(len(data) * part)])
+            raise Killed
+        return real(file, text)
+    with mock.patch.object(journal_module._File, "_put", put):
+        yield seen
+
+
+def record(run_dir) -> dict:
+    """Everything a run directory says that a restart must not change, by file: all but the lines of the starts and the
+    stops, and where they put ``events.csv``'s end in ``days.csv``."""
+    out = {}
+    for name in ("bars", "steps", "outputs"):
+        out[name] = {}
+        for day in sorted(os.listdir(os.path.join(run_dir, name))):
+            with open(os.path.join(run_dir, name, day), "rb") as f:
+                out[name][day] = f.read()
+    for name in ("trades.csv", "fills.csv", "closes.csv"):
+        with open(os.path.join(run_dir, name), "rb") as f:
+            out[name] = f.read()
+    out["events"] = [tuple(e.values()) for e in cells(os.path.join(run_dir, "events.csv"))
+                     if e["event"] not in ("start", "restart", "stop")]
+    days = {r["day"]: r for r in cells(os.path.join(run_dir, "days.csv"))}
+    out["days"] = [{k: v for k, v in r.items() if k not in ("events_bytes", "sha256_events")} for r in days.values()]
+    return out
+
+
+class Restarts(Runs):
+    def assertSameRecord(self, a, b, msg=None):
+        a, b = record(a), record(b)
+        for k in a:
+            self.assertEqual(a[k], b[k], f"{msg} {k}")
+
+    def go(self, s, data, d, **kw):
+        return quiet(lambda: Runner(s, bars=CsvBars(data), run_dir=d, **kw).until_end())
+
+
+@strategy(size=units(3), sleeves=2)
+def pair(open: Price, high: Price, low: Price, close: Price) -> Orders:
+    return Orders(entry=weir.where(close > weir.lag(close, 1), 1.0, -1.0), stop=weir.from_entry(-0.001))
+
+
+@portfolio(capital=1000.0, costs=weir.Costs(commission_pct=0.1), long_only=False)
+def tilt(open: Price, close: Price) -> Weights:
+    return Weights(weir.where(close > weir.lag(close, 1), 0.4, -0.2))
+
+
+def two(df, late=()):
+    """The bars of ``df`` for two instruments, with B's bar missing on row 3; the rows of B in ``late`` arrive after
+    their cross-section's deadline of 5 seconds."""
+    rows = []
+    for i, (t, r) in enumerate(zip(us(df.index), df.to_dict("records"))):
+        for j, inst in enumerate("AB"):
+            if (i, inst) != (3, "B"):
+                x = {k: round(v + j * (1 + i % 3) * 0.25, 6) for k, v in r.items()}
+                wait = 6_000_000 if inst == "B" and i in late else j * 1_000_000
+                rows.append({"t": t, "instrument": inst, "arrived": t + QUARTER + wait, **x})
+    return pd.DataFrame(rows)
+
+
+def short_days(n=9):
+    """``n`` bars, the last ones of one day and the first ones of the next."""
+    df = bars(96 + n // 2)
+    return df.iloc[96 - (n - n // 2):]
+
+
+class KilledAtEveryWrite(Restarts):
+    def every_write(self, s, data, engine, **kw):
+        """Kill at each write of the run, and at each of a restart's; every time the end is the same."""
+        whole = self.dir()
+        with killed_at(0, 0) as seen:
+            self.go(s, data, whole, engine=engine, **kw)
+        writes = seen[0]
+        self.assertGreater(writes, 30)
+        want = record(whole)
+        for n in range(1, writes + 1):
+            for part in (0.0, 0.6, 1.0):
+                d = self.dir()
+                with killed_at(n, part), self.assertRaises(Killed):
+                    self.go(s, data, d, engine=engine, **kw)
+                if n % 5 == 0:  # and again, soon after it starts again
+                    with killed_at(1 + n // 5 % 4, part), contextlib.suppress(Killed):
+                        self.go(s, data, d, **kw)
+                if n % 3 == 0 and part == 0.6 and journal_module.begun(d):  # what a killed run left can be replayed
+                    with contextlib.suppress(DataError):  # before its first bar there is nothing to
+                        quiet(replay, d, s)
+                run = self.go(s, data, d, **kw)
+                got = record(d)
+                for k in want:
+                    self.assertEqual(got[k], want[k], (n, part, k))
+                self.assertEqual(run._closed_run, True)
+                if n % 4 == 0:
+                    self.assertEqual(quiet(replay, d, s).uncommitted, [])
+                shutil.rmtree(d)
+        return writes
+
+    @unsynced()
+    def test_a_strategy(self):
+        for engine in ENGINES:
+            self.every_write(cross, short_days(), engine, bar="15min")
+
+    @unsynced()
+    def test_a_panel_strategy(self):
+        for engine in ENGINES:
+            self.every_write(pair, two(short_days(8), late=(1, 5)), engine, bar="15min", deadline="5s")
+
+    @unsynced()
+    def test_a_portfolio(self):
+        for engine in ENGINES:
+            self.every_write(tilt, two(short_days(8), late=(6,)), engine, bar="15min", deadline="5s")
+
+    def test_before_the_first_bar(self):
+        """While the manifest is written, and between the first directories."""
+        real, made = journal_module.write_manifest, os.makedirs
+        df = bars(5)
+        want = self.dir()
+        self.go(cross, df, want)
+
+        def half(path, tables):
+            real(path, tables)
+            with open(path, "rb+") as f:
+                f.truncate(60)
+            raise Killed
+
+        def dies(name):
+            def makedirs(path, **kw):
+                made(path, **kw)
+                if path.endswith(name):
+                    raise Killed
+            return makedirs
+        for patch in (mock.patch.object(journal_module, "write_manifest", half),
+                      *(mock.patch.object(journal_module.os, "makedirs", dies(x)) for x in ("bars", "outputs"))):
+            d = self.dir()
+            with patch, self.assertRaises(Killed):
+                self.go(cross, df, d)
+            self.go(cross, df, d)
+            self.assertSameRecord(want, d)
+            self.assertEqual([e["event"] for e in cells(os.path.join(d, "events.csv"))], ["start", "stop"])
+
+
+class KilledAtRandom(Restarts):
+    """Programs of every kind, each killed several times at random writes. The run they equal is the backtest: that is
+    ``tests/test_paper_run.py``'s check, repeated here on the equity and the trades."""
+
+    @unsynced()
+    def check_all(self, programs, seed, **kw):
+        rng = np.random.default_rng(seed)
+        for name, s, df in programs:
+            engine = ENGINES[int(rng.integers(len(ENGINES)))]
+            with self.subTest(name=name, engine=engine):
+                whole, d = self.dir(), self.dir()
+                with killed_at(0, 0) as seen:
+                    a = self.go(s, df, whole, engine=engine, **kw)
+                for n in np.sort(rng.integers(1, seen[0], 3)).tolist():
+                    with killed_at(max(1, n // 2), float(rng.choice([0.0, 0.3, 0.9, 1.0]))), \
+                            contextlib.suppress(Killed):
+                        self.go(s, df, d, engine=engine, **kw)
+                b = self.go(s, df, d, engine=engine, **kw)
+                self.assertSameRecord(whole, d, name)
+                res = quiet(s.backtest, df.drop(columns="arrived", errors="ignore"), engine=engine)
+                if "arrived" not in df:
+                    self.assertEqual([bits(x) for x in b.equity], [bits(x) for x in res.equity])
+                    self.assertEqual(len(b.ledger), len(res.trades))
+                self.assertTrue(a.ledger.equals(b.ledger))
+                self.assertTrue(a.equity.equals(b.equity))
+                other = ENGINES[ENGINES.index(engine) - 1]
+                self.assertEqual(quiet(replay, d, s, engine=other).uncommitted, [])
+
+    def test_strategies(self):
+        self.check_all(random_cases()[:6], 1)
+
+    def test_panels(self):
+        self.check_all(panel_cases()[::2], 2)
+
+    def test_broker_features(self):
+        self.check_all(feature_cases(), 3)
+
+    def test_bars_that_come_late(self):
+        for k, (name, s, df) in enumerate(panel_cases()[1::4]):
+            step = spacing(df)
+            self.check_all([(name, s, arriving(df, k, 0.08, step))], 4 + k, bar=f"{step}us",
+                           deadline=f"{step * 4 // 5}us")
+
+
+class ARealKill(_CommandLine):
+    def test_a_process_killed_while_it_runs(self):
+        bars(3000).to_csv(self.bars, index_label="t")
+        whole, d = self.dir(), self.dir()
+        env = {**os.environ, "PYTHONPATH": PYTHON}
+        command = [sys.executable, "-m", "weir", "run", self.file, "--bars", self.bars, "--bar", "15min", "--run"]
+        self.assertEqual(self.weir("run", self.file, "--bars", self.bars, "--bar", "15min", "--run", whole)[0], 0)
+        kills = 0
+        for days in (2, 6, 12):
+            p = subprocess.Popen([*command, d], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            deadline = time.monotonic() + 60
+            while p.poll() is None and time.monotonic() < deadline:
+                folder = os.path.join(d, "bars")
+                if os.path.isdir(folder) and len(os.listdir(folder)) > days:
+                    p.kill()
+                    kills += 1
+                    break
+                time.sleep(0.002)
+            p.communicate()
+        self.assertGreater(kills, 0)
+        r = subprocess.run([*command, d], env=env, capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        for k, v in record(whole).items():
+            self.assertEqual(v, record(d)[k], k)
+
+
+# the inherited tests of the command line run in tests/test_paper_run.py
+for _name in [n for n in dir(_CommandLine) if n.startswith("test_")]:
+    setattr(ARealKill, _name, None)
+
+
+class DailyBatches(Restarts):
+    def batches(self, df):
+        t = df.index.get_level_values(0) if isinstance(df.index, pd.MultiIndex) else df.index
+        day = t.floor("D")
+        return [df[day == x] for x in day.unique()]
+
+    @unsynced()
+    def test_a_session_per_start_is_one_run(self):
+        for name, s, df in random_cases()[:3] + panel_cases()[::5] + feature_cases()[::4]:
+            universe = None if not isinstance(df.index, pd.MultiIndex) else sorted(set(df.index.get_level_values(1)))
+            with self.subTest(name=name):
+                whole, d = self.dir(), self.dir()
+                self.go(s, df, whole)
+                parts = self.batches(df)
+                self.assertGreater(len(parts), 1)
+                for i, part in enumerate(parts):
+                    if i == 0 and universe is not None and set(part.index.get_level_values(1)) != set(universe):
+                        part = pd.concat(parts[:2])  # a new run knows its instruments from its first bars
+                        if set(part.index.get_level_values(1)) != set(universe):
+                            part = df
+                    run = self.go(s, part, d)
+                self.assertEqual([bits(x) for x in run.equity], [bits(x) for x in quiet(s.backtest, df).equity])
+                a, b = record(whole), record(d)
+                # the last step of a batch is closed by its end, and in one run by the next day's first bar
+                a.pop("closes.csv"), b.pop("closes.csv")
+                for r in a["days"] + b["days"]:
+                    r.pop("closes_bytes"), r.pop("sha256_closes")
+                self.assertEqual(a, b)
+                quiet(replay, d, s)
+
+    def test_a_growing_file(self):
+        """The same file with more in it each time, cut inside days too."""
+        df = bars(250)
+        whole, d = self.dir(), self.dir()
+        self.go(cross, df, whole)
+        for n in (30, 30, 70, 96, 97, 200, 250, 250):
+            run = self.go(cross, df.iloc[:n], d)
+            self.assertEqual(len(run.equity), n)
+            self.assertEqual(replay(d, cross).steps, n)
+        self.assertSameRecord(whole, d)
+        rows = [r["day"] for r in cells(os.path.join(d, "days.csv"))]
+        self.assertEqual(rows, ["2024-01-01"] * 3 + ["2024-01-02"] * 2 + ["2024-01-03"] * 2)
+        self.assertEqual(self.events(run).count("restart"), 7)
+        self.assertEqual(self.events(run).count("repeated"), 0)
+
+    def test_two_rows_for_a_day_need_a_restart(self):
+        d = self.dir()
+        self.go(cross, bars(50), d)
+        path = os.path.join(d, "days.csv")
+        with open(path, encoding="utf-8") as f:
+            last = f.read().splitlines()[-1]
+        with open(path, "a", encoding="utf-8", newline="") as f:
+            f.write(last + "\n")
+        for what in (lambda: replay(d, cross), lambda: self.go(cross, bars(60), d)):
+            with self.assertRaisesRegex(DataError, "is there twice"):
+                what()
+
+
+class GivenAgain(Restarts):
+    def test_missed_and_revised_bars(self):
+        df = bars(20)
+        d = self.dir()
+        self.go(cross, df.drop(df.index[[5, 11]]).iloc[:15], d)
+        again = df.copy()
+        again.iloc[7, 3] += 0.01
+        with self.assertWarnsRegex(weir.WeirWarning, "W0903"):
+            Runner(cross, bars=CsvBars(again), run_dir=d).until_end()
+        t = us(df.index)
+        late = [int(r["t"]) for r in cells(os.path.join(d, "closes.csv")) if r["kind"] == "late"]
+        self.assertEqual(late, [t[5], t[11]])
+        noted = [(e["event"], int(e["t"])) for e in cells(os.path.join(d, "events.csv")) if e["t"]]
+        self.assertEqual(noted, [("revised", t[7])])
+        self.go(cross, again, d)  # and each is said once
+        self.assertEqual([r for r in cells(os.path.join(d, "closes.csv")) if r["kind"] == "late"], cells(
+            os.path.join(d, "closes.csv")))
+        self.assertEqual(len(cells(os.path.join(d, "closes.csv"))), 2)
+        self.assertEqual([e["event"] for e in cells(os.path.join(d, "events.csv")) if e["t"]], ["revised"])
+        self.assertEqual(replay(d, cross).steps, 18)
+
+    def test_a_repeated_bar_of_the_open_cross_section(self):
+        """Repeated before its step closed, then the run died: the first is used again and the second is skipped."""
+        row = dict(open=1.0, high=1.0, low=1.0, close=1.0)
+        rows = [("A", 0, 0), ("B", 0, 1), ("A", 1, 0), ("A", 1, 1), ("B", 1, 2), ("A", 2, 0), ("B", 2, 1)]
+        df = pd.DataFrame([dict(t=T0 + i * MIN, instrument=inst, arrived=T0 + (i + 1) * MIN + s * 1_000_000, **row)
+                           for inst, i, s in rows])
+        whole, d = self.dir(), self.dir()
+        run = self.go(pair, df, whole, bar="1min")
+        self.assertEqual(self.events(run).count("repeated"), 1)
+        run = quiet(Runner, pair, bars=CsvBars(df), run_dir=d, bar="1min")
+        run.step()
+        with mock.patch.object(run._journal.bars, "write", side_effect=Killed), self.assertRaises(Killed):
+            run.step()
+        self.assertEqual([e["event"] for e in cells(os.path.join(d, "events.csv"))], ["start", "repeated"])
+        self.go(pair, df, d)
+        self.assertSameRecord(whole, d)
+
+
+class CannotContinue(Restarts):
+    def test_other_settings(self):
+        df = bars(40)
+        d = self.dir()
+        self.go(cross, df, d, bar="15min", instrument="EURUSD", engine="python", clock_tolerance="1s")
+        before = record(d)
+        for kw, what in ((dict(bar="5min"), "`bar`"), (dict(instrument="GBPUSD"), "instrument"),
+                         (dict(clock_tolerance="2s"), "`clock_tolerance`"), (dict(engine="rust"), "`engine`")):
+            if kw != dict(engine="rust") or "rust" in ENGINES:
+                with self.assertRaisesRegex(Refused, what):
+                    self.go(cross, df, d, **kw)
+        with self.assertRaisesRegex(Refused, "time zone"):
+            Runner(cross, bars=CsvBars(df, tz="America/New_York"), run_dir=d)
+        with self.assertRaisesRegex(Refused, "name their instrument"):
+            self.go(cross, df.assign(instrument="EURUSD"), d)
+        self.assertEqual(record(d), before)
+        run = self.go(cross, bars(60), d)  # and none of them need be said again
+        self.assertEqual((run.bar_us, run.name, run.engine, run.tolerance), (QUARTER, "EURUSD", "python", 1_000_000))
+        self.assertEqual(replay(d, cross).steps, 60)
+
+    def test_other_instruments(self):
+        data = two(bars(10))
+        d = self.dir()
+        self.go(pair, data[data["t"] < us(bars(10).index)[6]], d, bar="15min", deadline="5s")
+        with self.assertRaisesRegex(Refused, "`C`, which the run"):
+            self.go(pair, data.replace({"instrument": {"B": "C"}}), d)
+        with self.assertRaisesRegex(Refused, "`deadline`"):
+            self.go(pair, data, d, deadline="6s")
+        run = self.go(pair, data[data["instrument"] == "A"], d)  # one that has no bars today is absent
+        self.assertEqual(len(run.equity), 10)
+        self.assertEqual(run.universe, ["A", "B"])
+
+    def test_a_refused_bar(self):
+        @strategy(size=units(1))
+        def ticked(open: Price(tick=0.25), high: Price(tick=0.25), low: Price(tick=0.25),
+                   close: Price(tick=0.25)) -> Orders:
+            return Orders(entry=weir.where(close > open, 1.0, -1.0))
+
+        df = pd.DataFrame({k: [1.0, 1.25, 1.5, 1.3, 1.5, 1.25] for k in ("open", "high", "low", "close")},
+                          index=bars(6).index)
+        for kill in (False, True):  # before it could say that the bar was refused
+            d = self.dir()
+            if kill:
+                with mock.patch.object(Runner, "_refuse", side_effect=Killed), self.assertRaises(Killed):
+                    self.go(ticked, df, d)
+                self.assertEqual(self.waiting(d), [])
+            with self.assertRaisesRegex(DataError, "refused the bar"):
+                self.go(ticked, df, d)
+            self.assertEqual(len(self.waiting(d)), 1)
+            self.assertEqual(cells(os.path.join(d, "events.csv"))[-1]["event"], "stop")
+            with self.assertRaisesRegex(Refused, "skip_refused"):
+                self.go(ticked, df, d)
+            self.assertEqual(len(replay(d, ticked).refused), 1)
+            run = self.go(ticked, df, d, skip_refused=True)
+            self.assertEqual(len(run.equity), 5)
+            self.assertEqual([bits(x) for x in run.equity], [
+                bits(x) for x in ticked.backtest(df.drop(df.index[3])).equity])
+            r = replay(d, ticked)
+            self.assertEqual((r.steps, len(r.refused)), (5, 1))
+            self.assertEqual(len(self.go(ticked, df, d).equity), 5)  # said once
+
+    def waiting(self, d):
+        return [e for e in cells(os.path.join(d, "events.csv")) if e["event"] == "refused"]
+
+    def test_a_difference_the_run_found(self):
+        d = self.dir()
+        real = Runner._as_booked
+
+        def off(run, step):
+            steps, equity, cash = real(run, step)
+            return steps, equity + 1.0, cash
+        with mock.patch.object(Runner, "_as_booked", off), self.assertRaises(ParityError):
+            self.go(cross, bars(20), d)
+        with self.assertRaisesRegex(ParityError, "can't be continued"):
+            self.go(cross, bars(30), d)
+
+    def test_another_version_that_gives_other_numbers(self):
+        d = self.dir()
+        self.go(cross, bars(20), d)
+        real = Runner._as_booked
+
+        def off(run, step):
+            steps, equity, cash = real(run, step)
+            return steps, equity + 1.0, cash
+        for version, says in ((weir.__version__, False), ("9.9.9", True)):
+            with mock.patch.object(Runner, "_as_booked", off), mock.patch.object(weir, "__version__", version), \
+                    self.assertRaises(ParityError) as e:
+                self.go(cross, bars(30), d)
+            self.assertEqual("this is Weir 9.9.9" in str(e.exception), says)
+        with mock.patch.object(weir, "__version__", "9.9.9"):  # one that gives the same goes on, and is recorded
+            self.assertEqual(len(self.go(cross, bars(30), d).equity), 30)
+        self.assertIn("Weir 9.9.9", [e for e in cells(os.path.join(d, "events.csv")) if e["event"] == "restart"][-1][
+            "detail"])
+
+    def test_files_changed_since(self):
+        def damage(d, name, change):
+            path = os.path.join(d, *name.split("/"))
+            with open(path, encoding="utf-8", newline="") as f:
+                text = f.read()
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write(change(text))
+        lines = lambda f: lambda text: "".join(f(text.splitlines(keepends=True)))  # noqa: E731
+        for name, change, why in (
+                ("bars/2024-01-01.csv", lines(lambda x: x[:-1]), "changed after its day"),
+                ("steps/2024-01-02.csv", lines(lambda x: x[:1] + x[2:]), "steps of 2024-01-02"),
+                ("outputs/2024-01-02.csv", lines(lambda x: x[:-3]), "outputs of 2024-01-02"),
+                ("trades.csv", lines(lambda x: x[:4] + x[5:]), "trades of"),
+                ("fills.csv", lines(lambda x: x[:-4]), "fills of"),
+                ("days.csv", lines(lambda x: x[:1]), "lost a day"),
+                ("closes.csv", lambda text: text + "x,late\n", "cells")):
+            d = self.dir()
+            run = quiet(Runner, cross, bars=CsvBars(bars(200)), run_dir=d)
+            for _ in range(200 - 6):
+                run.step()
+            run._abandon()
+            if name == "days.csv":
+                self.assertEqual(len(cells(os.path.join(d, name))), 2)
+            else:
+                name = name.replace("2024-01-02", "2024-01-03") if name[0] in "so" else name
+                why = why.replace("2024-01-02", "2024-01-03")
+            damage(d, name, change)
+            with self.subTest(name=name), self.assertRaisesRegex((DataError, ParityError), why):
+                self.go(cross, bars(200), d)
+            journal_module.Lock(d).release()  # it isn't left locked
+
+
+class Phase1Directories(Restarts):
+    """``tests/fixtures/paper_run_format1``: directories that phase 1's own code wrote (commit e0b1b0f), without their
+    ``.gitignore``."""
+
+    def test_they_replay_and_are_not_continued(self):
+        for name, s, steps, uncommitted in (("finished", cross, 24, []), ("killed", pair, 9, ["2024-01-02"])):
+            d = self.dir()
+            shutil.copytree(os.path.join(HERE, "fixtures", "paper_run_format1", name), d)
+            for engine in ENGINES:
+                r = replay(d, s, engine=engine)
+                self.assertEqual((r.steps, r.uncommitted), (steps, uncommitted))
+            with self.assertRaisesRegex(Refused, "replayed but not continued"):
+                self.go(s, short_days(24), d)
+            path = os.path.join(d, "steps", "2024-01-01.csv")
+            with open(path, "a", encoding="utf-8", newline="") as f:
+                f.write("x\n")
+            with self.assertRaisesRegex(DataError, "changed after its day"):
+                replay(d, s)
+
+
+class FromAShell(_CommandLine):
+    def test_the_same_command_continues(self):
+        d = self.dir()
+        part = os.path.join(self.tmp, "part.csv")
+        bars(100).to_csv(part, index_label="t")
+        code, out, err = self.weir("run", self.file, "--bars", part, "--bar", "15min", "--run", d)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out.splitlines()[0], f"new run of cross in {d}")
+        res = cross.backtest(bars(100))
+        code, out, err = self.weir("run", self.file, "--bars", self.bars, "--bar", "15min", "--run", d)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out.splitlines()[0], f"continuing the run of cross in {d}: 100 steps so far, the last bar at "
+                         f"2024-01-02 00:45:00 UTC, {len(res.trades)} closed trades, equity {res.equity.iloc[-1]:,.2f}")
+        self.assertIn("cross: 150 steps (50 new)", out)
+
+    def test_by_its_directory(self):
+        d = self.dir()
+        with open(self.bars, encoding="utf-8") as f:
+            full = f.read()
+        with open(self.bars, "w", encoding="utf-8") as f:
+            f.write("".join(full.splitlines(keepends=True)[:61]))
+        self.assertEqual(self.weir("run", self.file, "--bars", self.bars, "--bar", "15min", "--run", d)[0], 0)
+        with open(self.bars, "w", encoding="utf-8") as f:
+            f.write(full)
+        code, out, err = self.weir("run", d)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("cross: 150 steps (90 new)", out)
+        self.assertEqual(self.weir("replay", d)[0], 0)
+        for args in (("run", d, "--run", d), ("run", self.file), ("run", self.file, "--run", d), ("run", self.tmp)):
+            self.assertIn(self.weir(*args)[0], (4, 5))
+        code, _, err = self.weir("run", d, "--bar", "5min")
+        self.assertEqual(code, 5)
+        os.remove(self.file)
+        self.assertEqual(self.weir("run", d)[0], 4)
+
+
+class PlantedBugs(Restarts):
+    """Each bug is planted, must be caught, and is reverted when the patch ends."""
+
+    def differs(self, s, data, n, part=1.0, **kw):
+        """Whether a run killed at write ``n`` and continued differs from the whole one, or fails."""
+        whole, d = self.dir(), self.dir()
+        self.go(s, data, whole, **kw)
+        with killed_at(n, part), contextlib.suppress(Killed):
+            self.go(s, data, d, **kw)
+        try:
+            self.go(s, data, d, **kw)
+        except (ParityError, DataError):
+            return True
+        return record(whole) != record(d)
+
+    def some(self, s, data, **kw):
+        with unsynced():
+            return [self.differs(s, data, n, part, **kw) for n in range(8, 40) for part in (0.6, 1.0)]
+
+    def test_half_a_cross_section_taken_for_a_whole_one(self):
+        data, kw = two(short_days(6)), dict(bar="15min", deadline="5s")
+        self.assertFalse(any(self.some(tilt, data, **kw)))
+        with mock.patch.object(Runner, "_unclosed", lambda self: 0):
+            self.assertTrue(any(self.some(tilt, data, **kw)))
+
+    def test_an_unfinished_line_kept(self):
+        def keep(file, size):
+            file.f = open(file.path, "a", encoding="utf-8", newline="")
+            with open(file.path, "rb") as f:
+                data = f.read()
+            file.sha, file.bytes = journal_module.hashlib.sha256(data), len(data)
+        with mock.patch.object(journal_module._File, "_keep", keep):
+            self.assertTrue(any(self.some(cross, short_days(6))))
+        self.assertFalse(any(self.some(cross, short_days(6))))
+
+    def test_the_last_step_not_finished(self):
+        with mock.patch.object(Runner, "_complete", lambda self, file, day, want, whole: None):
+            self.assertTrue(any(self.some(cross, short_days(6))))
+
+    def test_the_book_started_anew(self):
+        """The ids of the orders working at the restart would change."""
+        real = Runner._run_again
+
+        def forget(self, days):
+            out = real(self, days)
+            self._book = runner_module.Book(self.strategy, self.fingerprint, self.broker)
+            return out
+        with mock.patch.object(Runner, "_run_again", forget):
+            self.assertTrue(any(self.some(cross, short_days(6))))
+
+    def test_bars_given_again_used_again(self):
+        with mock.patch.object(Runner, "_skipped", lambda self, b, values: False):
+            self.assertTrue(any(self.some(cross, short_days(6))))
+
+
+for _name in [n for n in dir(_CommandLine) if n.startswith("test_")]:
+    setattr(FromAShell, _name, None)
+del _CommandLine
+
+if __name__ == "__main__":
+    unittest.main()

@@ -18,12 +18,13 @@ from dataclasses import dataclass
 from .. import durations
 from ..live import Assembler, _name_order
 from . import program as programs
-from .book import Book
+from .book import STEP_COLUMNS, Book
 from .errors import DataError, ParityError, Refused
-from .journal import FORMAT, MANIFEST, OURS, Journal, Lock, day_of, writing
+from .journal import (BARS_VERSION, FORMAT, MANIFEST, OURS, Journal, Lock, Reader, begun, day_of, read_manifest,
+                      writing)
 from .orders import number
 from .paper import PaperBroker
-from .replay import Check, feed
+from .replay import Check, _same, committed_days, feed
 from .sources import CsvBars, check_name, iso
 
 
@@ -46,36 +47,78 @@ class _Journaled:
         return getattr(self._live, name)
 
 
+@dataclass
+class _Known:
+    """What the record already has of one bar, while the source gives the same bars again after a restart."""
+    journal: bool = False
+    revised: bool = False
+    late: int = 0
+    again: int = 0  # the times it was ignored as repeated or revised
+
+
 class Runner:
     """Paper trading on replayed bars.
 
     ``strategy`` is a ``@strategy`` or a ``@portfolio``; ``bars`` a ``CsvBars`` (or what one takes: a path or a
-    frame); ``run_dir`` a new directory for the run's record. ``bar`` is the bars' length (``"1min"``): with it the
-    runner knows when each bar ended, and refuses one said to have arrived before that. ``universe`` limits the
+    frame); ``run_dir`` the directory of the run's record. A new one starts a run; one that holds a run continues it,
+    however it ended (``continued`` says which), with the strategy and the settings it started with (``Refused``
+    otherwise; a setting left out is the run's). The bars may then come from another file, and those the run has are
+    skipped. ``bar`` is the bars' length (``"1min"``): with it the runner knows when each bar ended, and
+    refuses one said to have arrived before that. ``universe`` limits the
     instruments (all of the data's by default). ``deadline`` closes a cross-section that long after its first bar,
     as ``live.assembler``'s. ``engine`` is ``"rust"`` or ``"python"``. ``instrument`` names the market of bars that
     have no ``instrument`` column: it is part of every order's id, so without it two runs of one strategy on two markets
     give their orders the same ids (the strategy's name stands in for it). ``source`` is ``weir run``'s: the strategy's
     file and its name there.
 
+    A bar the strategy refuses stops the run, and it can't be continued until ``skip_refused=True`` says to leave that
+    bar out.
+
     ``until_end()`` runs all of the data; ``step()`` one closed step at a time, then ``close()``. A bar said to have
     arrived early by at most ``clock_tolerance`` is held until its end; earlier than that the run stops
     (``DataError``). ``ledger``, ``equity`` and ``events`` read the record so far."""
 
     def __init__(self, strategy, *, bars, run_dir, broker=None, bar=None, universe=None, deadline=None,
-                 clock_tolerance="2s", engine: str | None = None, instrument: str | None = None,
-                 source: tuple | None = None):
+                 clock_tolerance=None, engine: str | None = None, instrument: str | None = None,
+                 source: tuple | None = None, skip_refused: bool = False):
         self.strategy = strategy
         programs.check(strategy)
-        self.source = bars if isinstance(bars, CsvBars) else CsvBars(bars)
+        self.fingerprint = programs.fingerprint(strategy)
+        self.run_dir = os.fspath(run_dir)
+        # the manifest of the run to continue, or None for a new one (also where one was killed before its first bar)
+        old = self._old = read_manifest(self.run_dir) if self._holds_a_run() else None
+        if old is not None:
+            if old["run"]["format"] != FORMAT:
+                raise Refused(f"{self.run_dir} holds a run of an earlier Weir, which can be replayed but not "
+                              "continued: give this run a new directory")
+            was, now = old["program"]["fingerprint"], f"{self.fingerprint:016x}"
+            if was != now:
+                raise Refused(f"{self.run_dir} ran another program: its fingerprint is {was}, `{strategy.name}`'s is "
+                              f"{now}. A changed strategy needs a new directory")
+        self.source = bars if isinstance(bars, CsvBars) else CsvBars(
+            bars, **({} if old is None else {"tz": old["bars"].get("tz"), "time": old["bars"].get("time")}))
         self.broker = PaperBroker() if broker is None else broker
+        if old is not None:
+            self._agree("the bars' time zone", old["bars"].get("tz"), self.source.tz)
         if not isinstance(self.broker, PaperBroker):
             raise TypeError(f"the only broker so far is the paper one, not {type(self.broker).__name__}")
         self.bar_us = programs.bar_us(strategy, bar)
-        self.tolerance = durations.parse(clock_tolerance, zero=True)
+        self.tolerance = durations.parse("2s" if clock_tolerance is None else clock_tolerance, zero=True)
+        due = None if deadline is None else durations.parse(deadline, zero=True)
+        if old is not None:
+            was = old["run"]
+            for name, given, value in (("bar", bar, self.bar_us), ("clock_tolerance", clock_tolerance, self.tolerance),
+                                       ("deadline", deadline, due), ("engine", engine, engine)):
+                key = name if name == "engine" else f"{name}_us"
+                if given is not None:
+                    self._agree(f"`{name}`", was.get(key), value)
+            self.bar_us, self.tolerance, due = was.get("bar_us"), was["clock_tolerance_us"], was.get("deadline_us")
+            engine = was["engine"]
         self.now = -math.inf  # the runner's clock, in µs: when the last bar arrived
         self._choose(universe, instrument)
         self.inputs = self.source.given(strategy.inputs)
+        if old is not None:
+            self._agree("the bars' inputs", old["bars"]["inputs"], self.inputs)
         types = dict(strategy.inputs)
         self._categories = [n for n in self.inputs if types[n].is_category]
         self.source.subscribe(strategy.inputs, self.universe if self.source.instrument is not None else None,
@@ -85,20 +128,44 @@ class Runner:
         except ValueError as e:
             raise Refused(str(e)) from None
         self.engine = engine or _default_engine()
-        self.fingerprint = programs.fingerprint(strategy)
         self.assembler = None
         if not self.single:
             self.assembler = Assembler(_Journaled(self.live, self._closed), clock=lambda: self.now)
-            if deadline is not None:  # the Assembler compares it with its clock: both in µs here, so exactly
-                self.assembler.deadline = float(durations.parse(deadline, zero=True))
-        elif deadline is not None:
+            if due is not None:  # the Assembler compares it with its clock: both in µs here, so exactly
+                self.assembler.deadline = float(due)
+        elif due is not None:
             raise TypeError("`deadline=` closes a cross-section of several instruments; this run has one")
-        self.run_dir = os.fspath(run_dir)
-        self._start(deadline, source)
+        self._start(due, source, skip_refused)
 
     # --- the start -----------------------------------------------------------------------
+    def _holds_a_run(self) -> bool:
+        return os.path.exists(os.path.join(self.run_dir, MANIFEST)) and begun(self.run_dir)
+
+    def _agree(self, name, was, now) -> None:
+        """Refuse to continue a run with another setting than its own."""
+        if was != now:
+            raise Refused(f"{self.run_dir} holds a run with other settings: {name} was {was!r} and is now {now!r}. "
+                          "Continue it with its own settings, or give this run a new directory")
+
+    def _continued(self, universe, instrument) -> None:
+        """``_choose`` for a run that is continued: its own instruments. The bars may lack some of them."""
+        was, found = self._old, self.source.instruments
+        self.single, self.universe = was["bars"].get("instrument") is not None, was["run"]["universe"]
+        self.name = was["bars"]["instrument"] if self.single else self.universe[0]
+        if universe is not None:
+            self._agree("the universe", sorted(self.universe), sorted(universe))
+        if instrument is not None:
+            self._agree("the instrument", self.name, instrument)
+        self._agree("whether the bars name their instrument", was["bars"]["named"], self.source.instrument is not None)
+        new = [i for i in found if i not in self.universe]
+        if new and universe is None:
+            raise Refused(f"the bars have `{new[0]}`, which the run in {self.run_dir} doesn't trade: leave it out with "
+                          "`universe=`, or start a new run")
+
     def _choose(self, universe, instrument) -> None:
         """One instrument or a panel, and which instruments."""
+        if self._old is not None:
+            return self._continued(universe, instrument)
         s, found = self.strategy, self.source.instruments
         portfolio = programs.is_portfolio(s)
         if universe is not None:
@@ -128,7 +195,7 @@ class Runner:
             raise Refused(f"`{s.name}` trades one instrument and the bars have {len(found)}: give it "
                           f"`sleeves={len(found)}`, or choose one with `universe=`")
 
-    def _start(self, deadline, source) -> None:
+    def _start(self, deadline, source, skip_refused) -> None:
         d = self.run_dir
         with writing(d):
             os.makedirs(d, exist_ok=True)
@@ -138,9 +205,12 @@ class Runner:
                           "own")
         self._lock = Lock(d)
         try:
-            if os.path.exists(os.path.join(d, MANIFEST)):
-                raise Refused(f"{d} already holds a run, and continuing one isn't built yet (design 0034, phase 2): "
-                              "give this one a new directory")
+            if self._holds_a_run() != (self._old is not None):
+                raise Locked(f"another process has just started a run in {d}")
+            self._reset()
+            if self._old is not None:
+                self._resume(skip_refused)
+                return
             from .. import __version__
             times = {n for n, ty in self.strategy.inputs if ty.is_time}
             kind = "portfolio" if programs.is_portfolio(self.strategy) else "strategy"
@@ -148,20 +218,30 @@ class Runner:
                 "program": {"name": self.strategy.name, "kind": kind, "fingerprint": f"{self.fingerprint:016x}",
                             "source": None if source is None else programs.stored_source(*source, d)},
                 "run": {"format": FORMAT, "weir": __version__, "engine": self.engine, "bar_us": self.bar_us,
-                        "deadline": None if deadline is None else str(deadline),
+                        "deadline_us": deadline,
                         "clock_tolerance_us": self.tolerance, "universe": self.universe},
-                "bars": {"source": self.source.name, "inputs": self.inputs,
+                "bars": {"source": self.source.name,
+                         "path": None if self.source.path is None else programs.relative(self.source.path, d),
+                         "inputs": self.inputs,
                          "time_inputs": [n for n in self.inputs if n in times],
                          "tz": self.source.tz, "time": self.source.time_given,
+                         "named": self.source.instrument is not None,
                          "instrument": self.name if self.single else None},
                 "broker": {"name": self.broker.name},
             }, self.inputs, Book(self.strategy, self.fingerprint).columns)
             self._book = Book(self.strategy, self.fingerprint, self.broker)
-            self._check = Check(self.strategy, d, inputs=self.inputs, instrument=self.name if self.single else None,
-                                engine=self.engine)
+            self._check = self._new_check()
+            self._event("start", detail=f"{self.strategy.name} on the {self.engine} engine, broker {self.broker.name}")
         except BaseException:
-            self._lock.release()
+            self._abandon()
             raise
+
+    def _new_check(self) -> Check:
+        return Check(self.strategy, self.run_dir, inputs=self.inputs, instrument=self.name if self.single else None,
+                     engine=self.engine)
+
+    def _reset(self) -> None:
+        self._journal = None
         self._last: dict = {}      # instrument -> the start of its last bar taken
         self._ended: dict = {}     # instrument -> that bar's end
         self._seen: dict = {}      # instrument -> {start: its values}, to tell a repeated bar from a late one
@@ -172,13 +252,208 @@ class Runner:
         self._counts = dict.fromkeys(("late", "refused"), 0)
         self._equity: list = []
         self._ledger: list = []
-        self._days = 0
+        self._days: set = set()
+        self._unchecked = False  # a step written since the open day was last checked
+        self._known: dict = {}     # (instrument, start) -> what the record had of it when the run was continued
         self._closed_run = False
-        self._event("start", detail=f"{self.strategy.name} on the {self.engine} engine, broker {self.broker.name}")
 
     def _event(self, event, t=None, instrument="", detail="") -> None:
         self._journal.events.write([["" if self.now == -math.inf else str(int(self.now)), event,
                                      "" if t is None else str(t), instrument, detail]])
+
+    # --- continuing a run -----------------------------------------------------------------
+    def _resume(self, skip_refused) -> None:
+        """§3.3: put the files right, then give the strategy every bar of the journal again. Each step must be what the
+        run wrote; the last one is finished if the run was cut short in it."""
+        d = self.run_dir
+        self._journal = j = Journal(d, None, self.inputs, Book(self.strategy, self.fingerprint).columns)
+        events = [dict(zip(("at", "event", "t", "instrument", "detail"), r)) for r in j.events.rows]
+        failed = next((e["detail"] for e in events if e["event"] == "parity"), None)
+        if failed is not None:
+            raise ParityError(f"the run in {d} was stopped by a difference from its backtest, so it can't be "
+                              f"continued: {failed}")
+        left_out = {int(e["t"]) for e in events if e["event"] == "left_out"}
+        refused = {int(e["t"]): e["detail"] for e in events if e["event"] == "refused"}
+        waiting = [t for t in refused if t not in left_out]
+        if waiting and not skip_refused:
+            raise Refused(f"the strategy refused the bar at {iso(waiting[0])} and the run stopped "
+                          f"({refused[waiting[0]]}). Say `skip_refused=True` (`--skip-refused`) to go on "
+                          "without that bar")
+        committed, open_day = committed_days(d)
+        days = j.recorded_days()
+        gone = [x for x in committed if x not in days]
+        if gone:
+            raise DataError(f"{d} has no bars of {gone[0]}, which days.csv has as finished")
+        if any(x not in committed for x in days[:-1]):
+            raise DataError(f"days.csv of {d} has lost a day: {[x for x in days if x not in committed][0]}")
+        self._refused = set(refused)
+        self._check = self._new_check()
+        self._book = Book(self.strategy, self.fingerprint, self.broker)
+        torn = []
+        if days:
+            j.open_day(days[-1], again=True)
+            cut = 0 if self.single else self._unclosed()
+            if cut:
+                j.bars.drop(cut)
+                torn = [f"bars/{days[-1]}.csv"]
+            if not j.bars.rows:
+                j.remove_day(days.pop())
+                if days:
+                    j.open_day(days[-1], again=True)
+        torn = sorted({*torn, *(os.path.relpath(f.path, d).replace(os.sep, "/") for f in j.files() if f.cut)})
+        from .. import __version__
+        version = next((e["detail"].partition(",")[0] for e in reversed(events) if e["event"] == "restart"),
+                       f"Weir {self._old['run']['weir']}")
+        try:
+            steps, refusal = self._run_again(days)
+        except ParityError as e:
+            if version != f"Weir {__version__}":
+                raise ParityError(f"{e}. The run was made with {version} and this is Weir {__version__}: go on with "
+                                  "the version it was made with, or start a new run") from e
+            raise
+        self._days = set(committed)
+        self._unchecked = bool(days) and (days[-1] not in committed or days[-1] == open_day)
+        marks = list(committed.values())[-1] if committed else {"closes_bytes": "0", "events_bytes": "0"}
+        self._counts = {"late": j.closes.count("late", int(marks["closes_bytes"])),
+                        "refused": j.events.count("refused", int(marks["events_bytes"]))}
+        self._remember(events)
+        self._event("restart", detail=f"Weir {__version__}, {steps} steps run again"
+                    + (f"; cut off an unfinished end of {', '.join(torn)}" if torn else ""))
+        for t in waiting:
+            self._event("left_out", t, "", "the run goes on without the bar the strategy refused")
+        if refusal is not None:
+            self._finish(f"refused: {refusal}")
+            raise refusal
+
+    def _unclosed(self) -> int:
+        """The rows at the journal's end of a cross-section that isn't known to be whole: the Assembler's close is
+        written after its bars and before the model runs, so the model never saw them."""
+        rows, closes = self._journal.bars.rows, self._journal.closes.rows
+        last = next((r[0] for r in reversed(closes) if r[1] == "close"), None)
+        n = 0
+        while n < len(rows) and rows[len(rows) - 1 - n][0] != last:
+            n += 1
+            if last is not None and int(rows[len(rows) - n][0]) < int(last):
+                raise DataError(f"{self.run_dir}: closes.csv has a cross-section that the bars journal doesn't")
+        return n
+
+    def _run_again(self, days) -> tuple:
+        """Every step of the journal, through the model and against the files: how many, and the error of a last bar the
+        strategy refuses, when the run was killed before it could say so."""
+        j, n, refusal = self._journal, 0, None
+        # the last day is checked as a whole when it ends, from the state the days before it left
+        start = (self._book.copy(), {})
+        trades, fills, whole = [], [], (0, 0)
+        for day in days:
+            last_day = day == days[-1]
+            if last_day:
+                start = (self._book.copy(), self._held_units())
+                bars = j.bars.rows
+            else:
+                bars = Reader(j.path("bars", f"{day}.csv"), ("t", "instrument", *self.inputs), BARS_VERSION).read()
+            outputs, steps, done = [], [], (0, 0)
+            for t, rows in self._cross_sections(bars):
+                if t in self._refused:
+                    continue
+                done, whole = (len(outputs), len(steps)), (len(trades), len(fills))
+                try:
+                    step = self._update(t, rows)
+                except (KeyError, TypeError, ValueError) as e:
+                    if last_day and int(bars[-1][0]) == t and len(j.output.rows) == len(outputs):
+                        refusal, whole = self._refuse(t, e), (len(trades), len(fills))
+                        done = (len(outputs), len(steps))
+                        break
+                    raise ParityError(f"the strategy refuses the bar at {iso(t)}, which the run traded on: {e}") from e
+                out = self._booked(t, rows, step)
+                n += 1
+                outputs += out.outputs
+                steps += out.steps
+                trades += out.trades
+                fills += out.fills
+            if last_day:
+                self._complete(j.output, day, outputs, done[0])
+                self._complete(j.steps, day, steps, done[1])
+            else:
+                _same("outputs", day, j.output_columns,
+                          Reader(j.path("outputs", f"{day}.csv"), j.output_columns).read(), outputs)
+                _same("steps", day, STEP_COLUMNS, Reader(j.path("steps", f"{day}.csv"), STEP_COLUMNS).read(), steps)
+        self._complete(j.trades, "", trades, whole[0])
+        self._complete(j.fills, "", fills, whole[1])
+        self._check.resume(days[:-1], self._refused, *start)
+        return n, refusal
+
+    def _held_units(self) -> dict:
+        """A portfolio's units by instrument, which a check goes on from."""
+        return dict(self.live._held) if self._book.portfolio else {}
+
+    def _complete(self, file, day, want, whole) -> None:
+        """Compare a file with the steps run again, and write what the last step had not. ``whole``: the rows of the
+        steps before it, which must all be there."""
+        got = file.rows
+        what = os.path.basename(os.path.dirname(file.path)) if day else os.path.basename(file.path)[:-4]
+        _same(what, day or "the run", file.columns, got, want[:max(len(got), whole)])
+        file.write(want[len(got):])
+
+    def _cross_sections(self, bars):
+        """``(t, {instrument: values})`` of the journal's rows."""
+        # a day may be an hour shorter; the source knows better if it gives the last bar again
+        length = self.bar_us or 0
+        length -= 3_600_000_000 if length >= 86_400_000_000 else 0
+        i = 0
+        while i < len(bars):
+            t, rows = bars[i][0], {}
+            while i < len(bars) and bars[i][0] == t:
+                try:
+                    values = dict(zip(self.inputs, map(float, bars[i][2:])))
+                except ValueError as e:
+                    raise DataError(f"the bars journal of {self.run_dir} is damaged: {e}") from None
+                rows[bars[i][1]] = values
+                i += 1
+            t = int(t)
+            for inst, values in rows.items():
+                self._seen.setdefault(inst, {})[t] = tuple(values.values())
+                self._last[inst] = t
+                self._ended[inst] = t + length
+            yield t, rows
+
+    def _remember(self, events) -> None:
+        """What to skip when the source gives bars the run has had, and where the Assembler was."""
+        def known(inst, t) -> _Known:
+            return self._known.setdefault((inst, int(t)), _Known())
+        for inst, seen in self._seen.items():
+            for t in seen:
+                known(inst, t).journal = True
+        for r in self._journal.closes.rows:
+            if r[1] == "late":
+                known(r[4], r[0]).late += 1
+        for e in events:
+            if e["event"] in ("repeated", "revised"):
+                k = known(e["instrument"], e["t"])
+                k.again += 1
+                k.revised |= e["event"] == "revised"
+        if self.assembler is not None and self._last:
+            self.assembler._last = max(self._last.values())
+
+    def _skipped(self, b, values) -> bool:
+        """Whether this bar is one the record already has, given again after a restart. The first time it comes, it is
+        the one in the journal; then each one the run called late, repeated or revised."""
+        k = self._known.get((b.instrument, b.t_us))
+        if k is None:
+            return False
+        if k.journal:
+            k.journal = False
+            if b.t_us == self._last.get(b.instrument):
+                self._ended[b.instrument] = b.ends_us
+            if not k.revised and not all(map(_same_bits, self._seen[b.instrument][b.t_us], values)):
+                self._event("revised", b.t_us, b.instrument, "ignored: the run already has this bar")
+            return True
+        if k.late:
+            k.late -= 1
+            return True
+        if k.again and b.t_us in self._seen.get(b.instrument, ()):
+            k.again -= 1
+            return True
+        return False
 
     # --- the loop ------------------------------------------------------------------------
     def step(self) -> RunStep | None:
@@ -261,6 +536,8 @@ class Runner:
         self._tick(now)
         seen = self._seen.setdefault(b.instrument, {})
         values = tuple(b.values.values())
+        if self._known and self._skipped(b, values):
+            return
         if b.t_us in seen:  # §3.7: what the model used stays used
             what = "repeated" if all(map(_same_bits, seen[b.t_us], values)) else "revised"
             self._event(what, b.t_us, b.instrument, "ignored: the run already has this bar")
@@ -320,34 +597,44 @@ class Runner:
     # --- one closed step ----------------------------------------------------------------
     def _closed(self, t: int, rows: dict):
         """§3.1, in its order: the journal, the model, the step, the fills. For a panel this is the Assembler's
-        ``live.update``."""
+        ``live.update``, and its close is written before the model runs: it says that the cross-section is whole."""
         day = day_of(t)
         if day != self._journal.day:
             self._end_day()
             self._journal.open_day(day)
         self._journal.bars.write([[str(t), inst, *(number(rows[inst][n]) for n in self.inputs)]
                                   for inst in self._in_lane_order(rows)])
-        try:
-            step = self._update(t, rows)
-        except (KeyError, TypeError, ValueError) as e:
-            self._refused.add(t)
-            self._counts["refused"] += 1
-            self._event("refused", t, "", str(e))  # its bars are in the journal: this is what readers skip them by
-            raise DataError(f"the strategy refused the bar at {iso(t)}: {e}") from e
         reason = "bar"
         if self.assembler is not None:
             _, reason, at, missing = self.assembler.closes[-1]
             self._journal.closes.write([[str(t), "close", reason, str(int(at)), "", json.dumps(missing)
                                          if missing else ""]])
-        out = self._book.step(t, self._as_booked(step), rows)
+        try:
+            step = self._update(t, rows)
+        except (KeyError, TypeError, ValueError) as e:
+            raise self._refuse(t, e) from e
+        out = self._booked(t, rows, step)
+        self._unchecked = True
         self._journal.output.write(out.outputs)
         self._journal.steps.write(out.steps)
         self._journal.trades.write(out.trades)
         self._journal.fills.write(out.fills)
-        self._equity.append((t, out.equity, out.cash))
-        self._ledger += out.trades
         self._steps.append(RunStep(_timestamp(t), reason, step))
         return step
+
+    def _booked(self, t, rows, step):
+        out = self._book.step(t, self._as_booked(step), rows)
+        self._equity.append((t, out.equity, out.cash))
+        self._ledger += out.trades
+        return out
+
+    def _refuse(self, t, e) -> DataError:
+        """Record that the strategy refused a bar. Its bars are in the journal: this is what readers skip them by."""
+        self._refused.add(t)
+        self._counts["refused"] += 1
+        self._unchecked = True
+        self._event("refused", t, "", str(e))
+        return DataError(f"the strategy refused the bar at {iso(t)}: {e}")
 
     def _in_lane_order(self, rows) -> list:
         if self.single:
@@ -371,7 +658,11 @@ class Runner:
         day = self._journal.day
         if day is None:
             return
-        hashes = self._journal.close_day()
+        marks = self._journal.close_day()
+        if not self._unchecked:  # checked when the run was stopped in it, and continued without another bar of it
+            self._check.resume([day], self._refused, self._book.copy(), self._held_units())
+            return
+        self._unchecked = False
         self._check.load(day, self._refused)
         n = {"steps": 0, "bars": 0, "trades": 0, "fills": 0}
         if len(self._check.t):
@@ -380,18 +671,18 @@ class Runner:
             except ParityError as e:
                 self._event("parity", detail=str(e))  # the last thing written: a replay of this run must fail
                 raise
-        self._days += 1
+        self._days.add(day)
         equity, cash = self._equity[-1][1:] if self._equity else (None, None)
         self._journal.days.write([[day, str(n["steps"]), str(n["bars"]), str(n["fills"]), str(n["trades"]),
                                    str(self._counts["late"]), str(self._counts["refused"]), number(equity),
-                                   number(cash), "ok", *hashes,
+                                   number(cash), "ok", *marks,
                                    *self._journal.closes.mark(), *self._journal.events.mark()]])
         self._counts = dict.fromkeys(self._counts, 0)
 
     def _finish(self, how: str) -> None:
         try:
             self._end_day()
-            self._event("stop", detail=f"{self._days} days, {len(self._equity)} steps; {how}")
+            self._event("stop", detail=f"{len(self._days)} days, {len(self._equity)} steps; {how}")
         finally:
             self._abandon()
 
@@ -399,11 +690,17 @@ class Runner:
         """Close the files as they are and free the lock."""
         self._closed_run = True
         try:
-            self._journal.close()
+            if self._journal is not None:
+                self._journal.close()
         finally:
             self._lock.release()
 
     # --- reading it back ------------------------------------------------------------------
+    @property
+    def continued(self) -> bool:
+        """Whether the directory already held this run."""
+        return self._old is not None
+
     @property
     def ledger(self):
         """The closed trades so far, in the order they closed, as a DataFrame."""

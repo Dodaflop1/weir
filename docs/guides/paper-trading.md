@@ -2,7 +2,7 @@
 
 `weir run` feeds bars to a strategy or a portfolio one closed bar at a time, as a live process would, fills its orders on paper and keeps a record. Everything it writes can be checked: the backtest of the bars it recorded gives the same run again, bit for bit.
 
-So far the bars come from a file. Live feeds, continuing a run after a restart, limits and real brokers are later phases of [design 0034](../design/0034-paper-trading-and-connectors.md). Nothing here needs an account or a key, and nothing connects to a network.
+So far the bars come from a file. A run can be stopped, or killed, and continued. Live feeds, limits and real brokers are later phases of [design 0034](../design/0034-paper-trading-and-connectors.md). Nothing here needs an account or a key, and nothing connects to a network.
 
 ## A first run
 
@@ -68,13 +68,40 @@ print(replay("runs/first", trend).days, "days, the same in the backtest bit for 
 
 `run.ledger` is the closed trades and `run.equity` the account at every step. `run.step()` runs one closed bar at a time and gives back what the strategy's `live().update()` returned; call `run.close()` when you stop early.
 
+## Continue a run
+
+Give the same command again. If the directory holds a run, the run goes on from where it was, whether it was stopped or killed. The bars it already has are skipped, so the file can be the same one with more in it, or only the new bars. A daily job is one command:
+
+```bash
+weir run trend.py --bars bars.csv --run runs/shell --bar 5min
+```
+
+The first line it prints says whether this is a new run or a continued one, and where it stands, so a mistyped directory shows at once. `weir run runs/shell` also works: it takes the strategy, the settings and the file from the run. In Python, `Runner(...)` on the same `run_dir` does the same, and `run.continued` tells you which it was.
+
+```python
+again = Runner(trend, bars="bars.csv", run_dir="runs/first")
+print(again.continued, len(again.equity), "steps so far")
+again.close()
+```
+
+```text
+True 2000 steps so far
+```
+
+- **The result is the same as if the run had never stopped,** to the last bit. On a restart the strategy is given every recorded bar again, and each step must match what the run wrote. If a crash cut the last step short, it is finished.
+- **The strategy and the settings must be the ones the run started with.** Otherwise it refuses with exit code 5 and says which one differs. A setting you leave out is the run's own. Only the bars file may change.
+- **A bar the run missed is late if a later one was already used** (W0903). It is reported and not used. A bar the run has, but with other values now, is noted in `events.csv` as revised and changes nothing.
+- **If the strategy refused a bar, the run stays stopped** until you add `--skip-refused` (`skip_refused=True`). It then goes on without that bar, and `weir replay` says so.
+- **A day you stop in the middle of is checked at the stop, and again when it is over.** It then has two rows in `days.csv`; the last one counts.
+- **When a file ends, its last step is closed with the instruments that are there.** Don't give a panel a file that stops halfway through a step: the instruments that come later would be late.
+
 ## What fills an order
 
 The backtest's own broker does. An order decided at a bar's close fills on the next bar, at the prices, costs, caps and margin the strategy declares. There is no second fill model, so a paper run and a backtest can't fill differently. It also means a paper run says nothing about how a real broker would have filled you.
 
 ## The record
 
-A run needs a directory of its own. The files are plain text, and nothing in them depends on when the run was made: the same strategy on the same bars, with the same settings and the same Weir, gives the same files. Only the strategy's path in `run.toml` can differ. It is written relative to the run's directory, so it names your home folder only when the two are far apart. Move the run or the strategy, and you tell `weir replay` where it is with `--strategy`.
+A run needs a directory of its own. The files are plain text, and nothing in them depends on when the run was made: the same strategy on the same bars, with the same settings and the same Weir, gives the same files. Only the paths of the strategy and the bars in `run.toml` can differ, and, for a run that was continued, the lines about its restarts. The paths are written relative to the run's directory, so they name your home folder only when the two are far apart. Move the run or the strategy, and you tell `weir replay` where it is with `--strategy`.
 
 | File | What it holds |
 |---|---|
@@ -85,8 +112,8 @@ A run needs a directory of its own. The files are plain text, and nothing in the
 | `trades.csv` | one row per closed trade |
 | `fills.csv` | every fill; its `commission` is empty for a strategy, which means not given, not zero (below) |
 | `closes.csv` | when each cross-section of a panel closed and why, and the late bars |
-| `events.csv` | the start, the stop, and bars that were repeated, early or refused |
-| `days.csv` | one row per finished day, with the hashes of its files |
+| `events.csv` | the starts, restarts and stops, and bars that were repeated, revised, early or refused |
+| `days.csv` | one row per finished day, with the lengths and hashes of its files |
 
 A day is the UTC date of its bars' starts. When it ends, the runner reads its files back and compares them with the backtest of all the bars so far: every output, order, fill, trade and account value. Only then does the day get its row in `days.csv`. If anything differs, the run records that, stops with exit code 2 and writes no more, and `weir replay` fails on it from then on. That would be a bug in Weir: please report it.
 
@@ -125,7 +152,7 @@ It says so before it starts, and writes nothing:
 
 - a strategy that reads event inputs, including `adjusted()` prices, or trades a futures chain: a run doesn't record those yet;
 - what `live()` refuses, such as a portfolio with `fills="close"`;
-- a directory that already holds a run: continuing one comes with restarts;
+- a directory that holds a run of another strategy, or with other settings;
 - a `--bar` that differs from the `bar=` the strategy declares.
 
 A bar the strategy itself refuses, such as a price off its tick grid, stops the run with exit code 3. The bar stays in the record with the reason in `events.csv`. `weir replay` gives it to the strategy again, which must refuse it for the same reason, and says so.
@@ -142,6 +169,6 @@ One detail when you compare a run with your own backtest of the same file: `pand
 | 2 | the backtest of the bars differs from the run: a bug in Weir, or files edited by hand |
 | 3 | the bars can't be used: a missing column, a bar the strategy refuses, a bar from before its end |
 | 4 | a bad argument, or a strategy file that can't be loaded: the message names the line |
-| 5 | refused: another program, or a directory that already holds a run |
+| 5 | refused: another strategy or other settings than the run's, or a run that stopped at a bar the strategy refused |
 | 6 | another process is writing the run |
 | 8 | the run's files can't be written, such as on a full disk; what was written can still be replayed |

@@ -700,6 +700,9 @@ class Source(Runs):
             for d in dirs:
                 with open(os.path.join(d, n), "rb") as f:
                     data.append(f.read())
+            if n == "run.toml":  # it names the file, and nothing else is different
+                self.assertIn(b'path = "../bars.csv"\n', data[2])
+                data[2] = data[2].replace(b'path = "../bars.csv"\n', b"")
             self.assertEqual(data[0], data[1], n)
             self.assertEqual(data[0], data[2], n)
             self.assertNotIn(b"\r", data[0], n)
@@ -811,8 +814,8 @@ class Refusals(Runs):
     def test_directories(self):
         run = self.run_it(cross, bars(5))
         before = day_files(run.run_dir, "steps")
-        with self.assertRaisesRegex(Refused, "already holds a run"):
-            Runner(cross, bars=CsvBars(bars(5)), run_dir=run.run_dir)
+        with self.assertRaisesRegex(Refused, "ran another program"):
+            Runner(strategy(size=units(11), name="cross")(cross.fn), bars=CsvBars(bars(5)), run_dir=run.run_dir)
         self.assertEqual(day_files(run.run_dir, "steps"), before)
         other = self.dir()
         os.makedirs(other)
@@ -965,10 +968,10 @@ class Files(Runs):
             m = tomllib.load(f)
         self.assertEqual(m["program"], {"name": "cross", "kind": "strategy", "fingerprint": f"{run.fingerprint:016x}"})
         self.assertEqual((m["run"]["bar_us"], m["run"]["engine"], m["broker"]["name"]), (15 * MIN, weir.engine(), "paper"))
-        self.edit(path, "format = 1", "format = 2")
-        with self.assertRaisesRegex(Refused, "format 2"):
+        self.edit(path, "format = 2", "format = 3")
+        with self.assertRaisesRegex(Refused, "format 3"):
             replay(run.run_dir, cross)
-        self.edit(path, "format = 2", "format = ")
+        self.edit(path, "format = 3", "format = ")
         with self.assertRaisesRegex(DataError, "damaged"):
             replay(run.run_dir, cross)
         for text in ('a "quoted" \\ name\n', "é\t\x7f\x00"):
@@ -1035,9 +1038,12 @@ class CommandLine(Runs):
         code, out, _ = self.weir("replay", d, "--against", self.bars)
         self.assertEqual(code, 0)
         self.assertIn("150 bars compared: 0 values differ", out)
-        code, _, err = self.weir("run", self.file, "--bars", self.bars, "--run", d)
+        code, out, err = self.weir("run", self.file, "--bars", self.bars, "--run", d)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("cross: 150 steps (0 new)", out)
+        code, _, err = self.weir("run", self.file, "--bars", self.bars, "--run", d, "--bar", "5min")
         self.assertEqual(code, 5)
-        self.assertIn("already holds a run", err)
+        self.assertIn("holds a run with other settings: `bar` was", err)
 
     def test_as_a_process(self):
         d = self.dir()
