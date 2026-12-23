@@ -1079,6 +1079,24 @@ data's most common spacing puts settlements on the wrong bars. Give the
 strategy the length of its bars (`bar="1h"`, `bar="1D"`)."""
 
 
+EXPLANATIONS["W0948"] = """Runtime warning: a paper run went on without bars that never came.
+
+With `bar=` and `calendar=`, a run (`weir run`, `weir.run.Runner`; design 0034,
+§3.7) knows which bars to expect. This session had fewer: the warning gives how
+many never came, and the first one. It is raised once per session, when the
+session is over or the run stops, and `events.csv` has it too.
+
+Nothing was made up for them. The strategy didn't step on a bar that wasn't
+there, exactly as in a backtest of data with the same gap, so the run still
+equals its backtest. An order that was waiting for a missing bar filled on the
+next one that came; a portfolio's order is dropped instead.
+
+Thin stocks have minutes without a trade, and many vendors send no bar for
+them: then there is nothing to do. Otherwise look at the feed, or at the
+calendar if whole hours or days are missing. A bar that comes after a later one
+was used is late, not missing twice: it is dropped, with W0903."""
+
+
 EXPLANATIONS["W0950"] = """Runtime warning: fills at the open capped by the fill bar's own volume.
 
 `Capacity(open_from="fill_bar")` caps a fill at the open by the volume of the

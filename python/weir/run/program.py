@@ -115,8 +115,27 @@ def _where(e, path) -> str:
 def stored_source(path: str, name: str, run_dir: str) -> str:
     """The strategy's file as ``run.toml`` names it: relative to the run directory, so it needn't hold a user's home;
     absolute only when there is no relative path (another drive on Windows)."""
+    return f"{relative(path, run_dir)}:{name}"
+
+
+def relative(path: str, run_dir: str) -> str:
     try:
         path = os.path.relpath(path, run_dir)
     except ValueError:
-        pass
-    return f"{path.replace(os.sep, '/')}:{name}"
+        path = os.path.abspath(path)
+    return path.replace(os.sep, "/")
+
+
+def recorded(run_dir: str, manifest: dict):
+    """``load``'s ``(program, path, name)`` for the strategy a run was started with by ``weir run``."""
+    source = manifest["program"].get("source")
+    if source is None:
+        raise ValueError("this run was started from Python, so it doesn't know its strategy's file: pass the strategy "
+                         "(`replay(run_dir, strategy)`, `weir replay DIR --strategy FILE.py:NAME`, "
+                         "`weir run FILE.py:NAME --run DIR`)")
+    head, _, name = source.rpartition(":")
+    path = os.path.normpath(os.path.join(run_dir, head))
+    if not os.path.isfile(path):
+        raise StrategyError(f"the strategy's file isn't at {path}, where the run left it: say where it is now "
+                            "(`weir replay DIR --strategy FILE.py:NAME`, `weir run FILE.py:NAME --run DIR`)")
+    return load(f"{path}:{name}")

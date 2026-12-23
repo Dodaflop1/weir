@@ -181,10 +181,12 @@ PRIVATE_ATTRIBUTES: dict[str, tuple] = {
                       "oi_column", "oi_events", "row"),
     "futures.StageRun": ("names", "oi_column", "first_forced", "first_deferred", "first_carried", "first_expired"),
     "futures.LiveChain": ("stage", "program", "save_chain", "load_chain"),
-    "run.Runner": ("assembler", "bar_us", "broker", "fingerprint", "inputs", "live", "name", "now", "single", "source",
-                   "tolerance"),
-    "run.CsvBars": ("arrived", "columns", "given", "instrument", "name", "path", "poll", "subscribe", "t", "time",
-                    "time_given", "unsure", "zone"),
+    "run.Runner": ("assembler", "bar_us", "broker", "fingerprint", "grid", "inputs", "live", "name", "now", "single",
+                   "source", "tolerance"),
+    "run.CsvBars": ("arrived", "columns", "ended", "given", "grid", "instrument", "live", "name", "path", "poll",
+                    "subscribe", "t", "time", "time_given", "torn", "unfinished", "unsure", "waits", "zone"),
+    "run.FollowBars": ("ended", "files", "format", "given", "grid", "instrument", "live", "name", "path", "poll",
+                       "replaced", "subscribe", "time", "time_given", "torn", "unfinished", "unsure"),
     "run.PaperBroker": ("book", "executions", "name"),
 }
 SHOWN_AS = {

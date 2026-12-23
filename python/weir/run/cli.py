@@ -6,36 +6,55 @@ Use ``from weir.run import ...``.
 
 from __future__ import annotations
 
+import contextlib
+import os
+import signal
 import sys
 
 from ..diagnostics import WeirError
 
-BAD_ARGUMENT = 4
+BAD_ARGUMENT, INTERRUPTED = 4, 130
 PROVISIONAL = "Provisional: this command may change in a 1.x feature release. So may the files a run writes."
 EXIT_CODES = ("Exit codes: 0 done; 2 the backtest of the bars differs from the run (a Weir bug, or edited files); "
               "3 the bars can't be used; 4 a bad argument, or a strategy file that can't be loaded; 5 refused (another "
-              "program, or a directory that already "
-              "holds a run); 6 another process is writing the run; 8 the run's files can't be written.")
+              "program or other settings than the run's, or a bar the strategy refused); 6 another process is writing "
+               "the run; 8 the run's files can't be written; 130 stopped at once by a second Ctrl-C.")
 
 
 def add_parsers(sub) -> None:
     run = sub.add_parser(
-        "run", help="Run a strategy on paper, on replayed bars.",
-        description=("Feed a file's bars to a strategy or a portfolio one closed bar at a time, fill its orders as its "
-                     "backtest does, and keep a record in a new directory. Each day of the record is checked against "
-                     "the backtest of the bars. FILE.py is imported, so its top-level code runs: only run files you "
-                     "trust. " + PROVISIONAL), epilog=EXIT_CODES)
-    run.add_argument("strategy", metavar="FILE.py[:NAME]", help="The strategy; NAME when the file has several.")
+        "run", help="Run a strategy on paper, on replayed bars or a live feed.",
+        description=("Feed bars, from a file or as they are written, to a strategy or a portfolio one closed bar at a "
+                     "time, fill its orders as its backtest does, and keep a record in a directory. Each day of the "
+                     "record is checked against the backtest of the bars. The same command again continues the run, "
+                     "however it ended: the bars it has are skipped. FILE.py is imported, so its top-level code runs: "
+                     "only run files you trust. " + PROVISIONAL), epilog=EXIT_CODES)
+    run.add_argument("strategy", nargs="?", metavar="FILE.py[:NAME] | DIR", help="The strategy; NAME when the file "
+                     "has several. Or the directory of a run to continue, with its own strategy and settings.")
+    run.add_argument("--config", metavar="FILE", help="A TOML file with the run's settings. An option given here wins "
+                     "over the file.")
     run.add_argument("--paper", action="store_true", help="Fill on paper. The default, and the only broker so far.")
-    run.add_argument("--bars", required=True, metavar="CSV", help="The bars to replay: a time column, a column per "
-                     "input, and `instrument` when there are several.")
-    run.add_argument("--run", required=True, metavar="DIR", help="The run's directory, a new one.")
+    run.add_argument("--bars", metavar="CSV", help="The bars to replay: a time column, a column per "
+                     "input, and `instrument` when there are several (default when continuing DIR: the run's file). "
+                     "follow:PATH follows a file or a directory that another program adds bars to, in real time, and "
+                     "follow:- standard input.")
+    run.add_argument("--format", choices=("csv", "jsonl"), help="The format of a feed, if its file's name doesn't say "
+                     "(default: jsonl for .jsonl and .ndjson, else csv).")
+    run.add_argument("--until-end", action="store_true", help="On a feed: take the bars it has now, then exit. The "
+                     "default for a file. Without it a feed is followed until Ctrl-C.")
+    run.add_argument("--run", metavar="DIR", help="The run's directory: a new one, or a run to continue.")
+    run.add_argument("--skip-refused", action="store_true", help="Continue a run that stopped at a bar the strategy "
+                     "refused, without that bar.")
     run.add_argument("--bar", metavar="LENGTH", help="The bars' length, e.g. 1min or 1D.")
+    run.add_argument("--calendar", metavar="NAME", help="The market's calendar: 24/7, FX, or an exchange such as XNYS. "
+                     "With it, missing bars are reported, and a bar outside its hours stops the run.")
     run.add_argument("--universe", metavar="A,B,...", help="The instruments to run (default: all in the file).")
     run.add_argument("--instrument", metavar="NAME", help="The market of bars that don't name theirs. It is part of "
                      "every order's id (default: the strategy's name).")
     run.add_argument("--tz", metavar="ZONE", help="The time zone of times that name none, and of daily bars, e.g. "
                      "America/New_York (default: UTC).")
+    run.add_argument("--warmup", metavar="CSV", help="Earlier bars to run the strategy on before the run begins. Its "
+                     "trades in them aren't in the run's ledger.")
     run.add_argument("--deadline", metavar="TIME", help="Close a cross-section this long after its first bar, e.g. 5s.")
     run.add_argument("--engine", choices=("rust", "python"), help="The engine (default: rust when it is built).")
     replay = sub.add_parser(
@@ -75,28 +94,154 @@ def _guarded(fn, args) -> int:
     except (ValueError, TypeError, OSError) as e:
         print(f"weir: {e}", file=sys.stderr)
         return BAD_ARGUMENT
+    except _Early:
+        print("stopped before the first new bar; the next start begins here again", file=sys.stderr)
+        return 0
+    except KeyboardInterrupt:  # a second Ctrl-C
+        print("weir: stopped at once; the next start puts the record right", file=sys.stderr)
+        return INTERRUPTED
 
 
 def cmd_run(args) -> int:
-    return _guarded(_run, args)
+    with _stopped_by_signals() as stopping:
+        return _guarded(lambda args: _run(args, stopping), args)
 
 
 def cmd_replay(args) -> int:
     return _guarded(_replay, args)
 
 
-def _run(args) -> int:
-    from . import CsvBars, Runner
-    from .program import load
-    program, *source = load(args.strategy)
-    universe = None if args.universe is None else [x.strip() for x in args.universe.split(",") if x.strip()]
-    run = Runner(program, bars=CsvBars(args.bars, tz=args.tz), run_dir=args.run, bar=args.bar, universe=universe,
-                 deadline=args.deadline, engine=args.engine, instrument=args.instrument, source=source).until_end()
+def _run(args, stopping) -> int:
+    from . import Runner
+    from .errors import Refused
+    from .journal import begun, read_manifest
+    from .program import load, recorded
+    given = _with_config(args)
+    run_dir, bars, manifest = args.run, args.bars, None
+    if args.strategy is None:
+        raise ValueError("say what to run: `weir run FILE.py --bars BARS --run DIR`, or `weir run --config FILE`")
+    if os.path.isdir(args.strategy):
+        if run_dir is not None:
+            raise ValueError("give the run to continue once: `weir run DIR`, without `--run`")
+        run_dir = args.strategy
+        manifest = read_manifest(run_dir)
+        if not begun(run_dir):  # what it was started with may not all be there
+            raise Refused(f"no run has begun in {run_dir}: it was stopped before its first bar or in its "
+                          "warm-up. Give the whole command again, `weir run FILE.py --bars BARS --run DIR` and its other "
+                          "options")
+        program, *source = recorded(run_dir, manifest)
+        if bars is None:
+            bars = manifest["bars"].get("path")
+            if bars is None:
+                raise ValueError("this run's bars didn't come from a file: say where they are now, with `--bars`")
+            if bars != "-":
+                bars = os.path.normpath(os.path.join(run_dir, bars))
+            if manifest["bars"]["source"] == "follow":
+                bars = f"follow:{bars}"
+    elif bars is None or run_dir is None:
+        raise ValueError("`weir run FILE.py` needs `--bars` and `--run`")
+    else:
+        program, *source = load(args.strategy)
+    universe = args.universe
+    if isinstance(universe, str):
+        universe = [x.strip() for x in universe.split(",") if x.strip()]
+    if manifest is None and os.path.isfile(os.path.join(run_dir, "run.toml")) and begun(run_dir):
+        manifest = read_manifest(run_dir)
+    run = Runner(program, bars=_source(bars, args, manifest, given.get("time")), run_dir=run_dir, bar=args.bar,
+                 universe=universe, deadline=args.deadline, engine=args.engine, instrument=args.instrument,
+                 source=source, skip_refused=args.skip_refused, calendar=args.calendar,
+                 warmup=args.warmup, clock_tolerance=given.get("clock_tolerance"))
+    stopping.append(run)
+    before = run.equity
+    print(_start_line(run, before), flush=True)  # a mistyped directory shows at once
+    for what in run.left_out:
+        print(f"left out: {what}")
+    run.until_end() if args.until_end else run.forever()
     equity = run.equity
-    print(f"{program.name}: {len(equity)} steps, {len(run.ledger)} closed trades"
-          + (f", equity {equity.iloc[-1]:,.2f}" if len(equity) else ""))
-    print(f"the backtest of the recorded bars reproduces the run bit for bit; the record is in {args.run}")
+    print(f"{program.name}: {len(equity)} steps" + (f" ({len(equity) - len(before)} new)" if run.continued else "")
+          + f", {len(run.ledger)} closed trades"
+          + (f", equity {equity.iloc[-1]:,.2f}" if len(equity) else "")
+          + (f" ({equity.iloc[-1] - run.start_equity:+,.2f} since the warm-up)" if len(equity) and run.warmed_up
+             else ""))
+    if run.unfinished is not None:
+        t, waiting = run.unfinished
+        print(f"left open: the step at {t:%Y-%m-%d %H:%M:%S} UTC, which has no bar of {', '.join(waiting)} yet. The "
+              "next start takes it up again")
+    print(f"the backtest of the recorded bars reproduces the run bit for bit; the record is in {run_dir}")
     return 0
+
+
+def _with_config(args) -> dict:
+    """Fill the options that weren't given from ``--config``'s file, and return all that the file has."""
+    if args.config is None:
+        return {}
+    from . import config
+    given = config.read(args.config)
+    if args.bars is not None:  # other bars: the file's format may not be theirs
+        given.pop("format", None)
+    for name, value in given.items():
+        if getattr(args, name, None) in (None, False):
+            setattr(args, name, value)
+    return given
+
+
+def _source(bars, args, manifest, time):
+    """The source ``--bars`` names. A continued run's time zone and format are its own unless they are given."""
+    from . import CsvBars, FollowBars
+    was = {} if manifest is None else manifest["bars"]
+    tz = was.get("tz") if args.tz is None else args.tz
+    time = was.get("time") if time is None else time
+    if bars.startswith("follow:"):
+        return FollowBars(bars[len("follow:"):], tz=tz, time=time, format=args.format or was.get("format"))
+    if args.format is not None:
+        raise ValueError("`--format` is for a feed: `--bars follow:PATH`")
+    return CsvBars(bars, tz=tz, time=time)
+
+
+class _Early(BaseException):
+    """Asked to stop before the run took its first new bar."""
+
+
+@contextlib.contextmanager
+def _stopped_by_signals():
+    """Ctrl-C, or the system's request to end, stops the run after the step in hand. A second one ends it at once.
+    Yields a list for the run, once there is one: until then, while it reads its record or warms up, the first ends it
+    at once too, and nothing is lost."""
+    before, run = {}, []
+
+    def stop(number, frame):
+        restore()
+        if not run:
+            raise _Early
+        print("stopping after the step in hand", file=sys.stderr, flush=True)
+        run[0].stop()
+
+    def restore():
+        while before:
+            signal.signal(*before.popitem())
+    try:
+        for s in (signal.SIGINT, signal.SIGTERM):
+            before[s] = signal.signal(s, stop)
+    except ValueError:  # not in the main thread: whoever runs this there stops it
+        restore()
+    try:
+        yield run
+    finally:
+        restore()
+
+
+def _start_line(run, equity) -> str:
+    """Whether the run is new or continued, and where it stands."""
+    if not run.continued:
+        line = f"new run of {run.strategy.name} in {run.run_dir}"
+        if run.warmed_up:
+            line += f", after a warm-up of {run.warmed_up} steps: equity {run.start_equity:,.2f}"
+        return line
+    line = f"continuing the run of {run.strategy.name} in {run.run_dir}: "
+    if not len(equity):
+        return line + "no steps so far"
+    return line + (f"{len(equity)} steps so far, the last bar at {equity.index[-1]:%Y-%m-%d %H:%M:%S} UTC, "
+                   f"{len(run.ledger)} closed trades, equity {equity.iloc[-1]:,.2f}")
 
 
 def _replay(args) -> int:
