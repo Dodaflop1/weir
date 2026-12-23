@@ -3985,7 +3985,7 @@ class Broker:
                         self._post_fill(fill)
                 else:
                     roll = True
-        self._roll_rates(r, o if no_factor else NAN)
+        self._roll_rates(self._no_factor_ratio(o) if no_factor else r)
         if roll and self._roll_legs(r, old_open, o, out):
             self.expired = False
             if self.acct:  # D10: the roll is indivisible; its costs count, checked after both legs
@@ -3994,17 +3994,19 @@ class Broker:
         self._rescale(r, False)
         self.expired = False
 
-    def _roll_rates(self, r, o) -> None:
+    def _no_factor_ratio(self, o) -> float:
+        """What a roll with no factor divides per-contract rates by (LUC-175): where a price is below 0, the size of
+        the new contract's open ``o`` over the old one's last close, else 1, as when either is 0 or missing."""
+        c = self.last_c
+        if _isnan(o) or _isnan(c) or o == 0.0 or c == 0.0 or not (o < 0.0 or c < 0.0):
+            return 1.0
+        return abs(o / c)
+
+    def _roll_rates(self, r) -> None:
         """Per-contract margin (D7, §4.3, as the owner decided on LUC-145): the rates read at the decision close
         are the old contract's (``dollars / (close · pv)`` at its own close), which step 0 used; from here, the new
         contract's open on, they are divided by ``r``, the ratio of the two decision closes, so they give the stated
-        dollars on the new contract until the next close reads its own. A roll with no factor (``o``, the new
-        contract's open, given) where a price is at or below 0 takes the size of the new open over the old
-        contract's last close instead (LUC-175); 0 itself gives no ratio, so the rates stay."""
-        if not _isnan(o) and (o < 0.0 or self.last_c < 0.0) and o != 0.0 and self.last_c != 0.0:
-            r = abs(o / self.last_c)
-            if _isnan(r):
-                r = 1.0
+        dollars on the new contract until the next close reads its own."""
         if self.margin and self.rc_per_contract and r != 1.0:
             self.i_l, self.m_l = self.i_l / r, self.m_l / r
             self.i_s, self.m_s = self.i_s / r, self.m_s / r

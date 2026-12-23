@@ -209,7 +209,7 @@ class Reports(Base):
             def rules(open: Price, high: Price, low: Price, close: Price) -> Orders:
                 return Orders(entry=where(close < 0.0, side, 0.0))
             return Strategy(rules, "hold", size=units(1), costs=Costs(commission_pct=1.0), capital=10_000.0)
-        df = SF.hand_data()
+        df = SF.hand_data().copy()  # it is cached, and other tests read it
         df[["open", "high", "low", "close"]] -= 220.0  # from -120 up
         for engine in ENGINES:
             sw = quiet(weir.sweep, make, df, settings=[{"side": 1.0}, {"side": -1.0}], workers=1, periods=365,

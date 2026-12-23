@@ -1543,7 +1543,7 @@ impl Broker {
                 }
             }
         }
-        self.roll_rates(&rb, r, if no_factor { o } else { NAN });
+        self.roll_rates(&rb, if no_factor { self.no_factor_ratio(o) } else { r });
         if roll && self.roll_legs(&rb, r, old_open, o, overflow, row) {
             self.expired = false;
             if self.acct.is_some() {
@@ -1555,14 +1555,19 @@ impl Broker {
         self.expired = false;
     }
 
+    /// What a roll with no factor divides per-contract rates by (LUC-175): where a price is below 0, the size of the
+    /// new contract's open `o` over the old one's last close, else 1, as when either is 0 or missing.
+    fn no_factor_ratio(&self, o: f64) -> f64 {
+        let c = self.last_c;
+        if o.is_nan() || c.is_nan() || o == 0.0 || c == 0.0 || !(o < 0.0 || c < 0.0) {
+            return 1.0;
+        }
+        (o / c).abs()
+    }
+
     /// Per-contract margin (D7, §4.3): from the new contract's open on, the rates read at the decision close are
     /// divided by `r`, so they give the stated dollars on the new contract until the next close reads its own.
-    /// A roll with no factor (`o`, the new contract's open, given) where a price is at or below 0 takes the size of
-    /// the new open over the old contract's last close instead (LUC-175); 0 itself gives no ratio.
-    fn roll_rates(&mut self, rb: &RollBlock, r: f64, o: f64) {
-        let c = self.last_c;
-        let below = !o.is_nan() && (o < 0.0 || c < 0.0) && o != 0.0 && c != 0.0 && !c.is_nan();
-        let r = if below { (o / c).abs() } else { r };
+    fn roll_rates(&mut self, rb: &RollBlock, r: f64) {
         if self.margin.is_some() && rb.per_contract && r != 1.0 {
             self.i_l /= r;
             self.m_l /= r;
