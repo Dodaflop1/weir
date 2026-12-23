@@ -96,7 +96,7 @@ True 2000 steps so far
 - **If the strategy refused a bar, the run stays stopped** until you add `--skip-refused` (`skip_refused=True`). It then goes on without that bar, and `weir replay` says so. If the bar was wrong in the file, you can also put it right there. With several instruments, only the refused instrument's bar is left out when its price is off the tick grid.
 - **A day you stop in the middle of is checked at the stop, and again when it is over.** It then has two rows in `days.csv`; the last one counts. Its `late` and `refused` are those since the row before.
 - **A bar that hasn't ended yet isn't used.** Many downloads include the bar that is still being made. If a bar's end is later than your computer's clock, the run leaves it out and says so, and the next start takes the finished one. So for daily bars, a job that runs right after the market closes gets that day's bar only after midnight UTC, or midnight in `--tz`'s zone.
-- **A file's last line must end with a line break,** as nearly every program writes it. Without one the line may be half written (`98` of `98.23`), so the run leaves it out and says so. The next start takes it once it is whole.
+- **A file's last line must end with a line break,** as nearly every program writes it. Without one the line may be half written (`98` of `98.23`), so the run leaves it out and says so. The bar isn't lost: the next start takes it once the line is whole.
 - **When a file ends, its last step is closed with the instruments that are there.** Don't give a panel a file that stops halfway through a step: the instruments that come later would be late.
 
 ## What fills an order
