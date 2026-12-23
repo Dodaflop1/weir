@@ -52,6 +52,21 @@ impl PanelOverflow {
     }
 }
 
+/// A fill the portfolio made in a lane with no cell on that grid row (`absent="last_close"`): no output holds it,
+/// though the lane's units and the account's cash do (LUC-172). `price` is a price, on a tick grid too.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct AbsentFill {
+    pub row: usize,
+    pub lane: usize,
+    pub qty: f64,
+    pub price: f64,
+    pub cost: f64,
+    /// The `fill_reason` code.
+    pub reason: f64,
+}
+
 /// Scratch space for one `cs` row over N lanes.
 #[derive(Clone, Debug, Default)]
 struct Scratch {
@@ -187,7 +202,7 @@ pub(crate) fn run(ir: &Ir, inputs: &[&[f64]], presence: &[bool], lanes: usize, r
             v
         })
         .collect();
-    let (bufs, slot, overflow) = execute(ir, &layout, &compact, n, t);
+    let (bufs, slot, overflow) = execute(ir, &layout, &compact, n, t, None);
     for (j, &o) in ir.outputs.iter().enumerate() {
         let src = column(ir, o, &compact, &bufs, &slot);
         for l in 0..n {
@@ -211,10 +226,12 @@ pub(crate) fn run(ir: &Ir, inputs: &[&[f64]], presence: &[bool], lanes: usize, r
 /// every node runs on the same buffers, and only the scatter below reads
 /// it, so a stored output has the same bits. Memory is proportional to the
 /// cells, never to `lanes * rows`. The caller has checked the shapes, the
-/// cells, the timestamps and the selection.
+/// cells, the timestamps and the selection. `absent`, if given, gets the
+/// portfolio's fills in absent lanes, by grid row, then lane.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_long(ir: &Ir, inputs: &[&[f64]], row: &[usize], lane: &[usize], lanes: usize, rows: usize,
-                       select: Option<&[usize]>, out: &mut [f64]) -> PanelOverflow {
+                       select: Option<&[usize]>, out: &mut [f64], absent: Option<&mut Vec<AbsentFill>>)
+                       -> PanelOverflow {
     let (n, t, cells) = (lanes, rows, row.len());
     let (layout, pos) = Layout::long(row, lane, n, t);
     // input columns gathered lane after lane, in cell order (NaN where a lane steps while absent)
@@ -228,7 +245,7 @@ pub(crate) fn run_long(ir: &Ir, inputs: &[&[f64]], row: &[usize], lane: &[usize]
             v
         })
         .collect();
-    let (bufs, slot, overflow) = execute(ir, &layout, &compact, n, t);
+    let (bufs, slot, overflow) = execute(ir, &layout, &compact, n, t, absent);
     let all: Vec<usize>;
     let select = match select {
         Some(sel) => sel,
@@ -266,8 +283,8 @@ fn column<'a>(ir: &Ir, o: usize, compact: &'a [Vec<f64>], bufs: &'a [Vec<f64>], 
 /// The batch schedule proper, node by node over the layout's steps: the
 /// node buffers (lane after lane, like `compact`), the buffer of each node,
 /// and the overflows.
-fn execute(ir: &Ir, layout: &Layout, compact: &[Vec<f64>], n: usize, t: usize)
-           -> (Vec<Vec<f64>>, Vec<usize>, PanelOverflow) {
+fn execute(ir: &Ir, layout: &Layout, compact: &[Vec<f64>], n: usize, t: usize,
+           mut absent: Option<&mut Vec<AbsentFill>>) -> (Vec<Vec<f64>>, Vec<usize>, PanelOverflow) {
     let (steps, off) = (&layout.steps[..], &layout.off[..]);
     let (slot, n_bufs) = plan(ir);
     let mut bufs: Vec<Vec<f64>> = (0..n_bufs).map(|_| vec![0.0f64; steps.len()]).collect();
@@ -301,7 +318,7 @@ fn execute(ir: &Ir, layout: &Layout, compact: &[Vec<f64>], n: usize, t: usize)
                     let args: Vec<&[f64]> = p.args().iter().map(|&a| col(a)).collect();
                     let mut state = (**p).clone(); // fresh state for this run
                     state.add_lanes(n);
-                    run_portfolio(&mut state, &args, &mut mine, layout, t, &mut overflow);
+                    run_portfolio(&mut state, &args, &mut mine, layout, t, &mut overflow, absent.as_deref_mut());
                 }
                 for (j, o) in mine.into_iter().enumerate() {
                     bufs[slot[i + j]] = o;
@@ -342,9 +359,10 @@ fn execute(ir: &Ir, layout: &Layout, compact: &[Vec<f64>], n: usize, t: usize)
 /// a time, reading and writing each lane's slice in order, so the gather and
 /// the scatter stay in cache however many lanes there are.
 /// Overflows (a tick, or a lot the node can't apply, design 0015 §14) go to
-/// `panel_overflow` with the `(row, lane)` they happened at.
+/// `panel_overflow` with the `(row, lane)` they happened at, and fills in
+/// absent lanes, which have no cell to scatter to, to `absent`.
 fn run_portfolio(state: &mut Portfolio, args: &[&[f64]], mine: &mut [Vec<f64>], layout: &Layout, t: usize,
-                 panel_overflow: &mut PanelOverflow) {
+                 panel_overflow: &mut PanelOverflow, mut absent: Option<&mut Vec<AbsentFill>>) {
     const B: usize = PORTFOLIO_BLOCK_ROWS;
     let (steps, off) = (&layout.steps[..], &layout.off[..]);
     let (n, n_args, n_out) = (state.lanes(), state.args().len(), portfolio::N_OUT);
@@ -398,6 +416,9 @@ fn run_portfolio(state: &mut Portfolio, args: &[&[f64]], mine: &mut [Vec<f64>], 
                         block_out[(m * n + l) * B + rr] = out[l * n_out + m];
                     }
                 }
+            }
+            if let Some(fills) = absent.as_deref_mut() {
+                state.take_absent_fills(&present, &mut out, r0 + rr, fills);
             }
         }
         // scatter: output by output, lane by lane, in order

@@ -832,7 +832,7 @@ impl Broker {
             let level = if why == TARGET {
                 self.target
             } else if why == LIQUIDATION {
-                self.liq_level()
+                self.liq_check()
             } else if self.margin.is_some() {
                 self.with_level(side, self.stop).0
             } else {

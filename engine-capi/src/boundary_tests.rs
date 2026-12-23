@@ -245,6 +245,16 @@ fn null_batch_arguments_are_refused() {
             check(&format!("long outputs: {what}"), "null pointer", status);
         }
 
+        let mut made = 7usize;
+        for (missing, what) in ["program", "row", "lane", "out", "fills", "n_fills"].iter().enumerate() {
+            let status = weir_panel_batch_long_absent_fills(
+                unless(missing == 0, p), c, n_in, unless(missing == 1, at.as_ptr()), unless(missing == 2, at.as_ptr()), 1,
+                1, 1, null(), 0, null(), 0, 8, if missing == 3 { null_mut() } else { out }, null_mut(),
+                usize::from(missing == 4), if missing == 5 { null_mut() } else { &mut made }, err, 64, null_mut());
+            check(&format!("absent fills: {what}"), "null pointer", status);
+        }
+        assert_eq!(made, 7); // a rejected call writes no count
+
         let events = |p, tables, out| weir_batch_events(p, c, n_in, 1, tables, 1, out, err, 64, null_mut());
         let table = |known_at, fields| WeirEventTable { known_at, len: 1, fields, n_fields: 2, period: null(),
                                                       revision: null(), lane: null() };
@@ -370,6 +380,49 @@ fn a_panic_is_status_2() {
         assert_eq!((weir_stream_ticks(s), weir_panel_stream_lanes(ps)), (1, 0));
         weir_stream_free(s);
         weir_panel_stream_free(ps);
+        weir_program_free(p);
+    }
+}
+
+/// LUC-160: a table of more than 64 contracts may reserve room for a bar of each, and the call takes such a row.
+#[test]
+fn a_chain_row_of_more_than_64_bars() {
+    const N: usize = 100;
+    let path = format!("{}/../tests/golden/v26_futures_legs.weir-ir", env!("CARGO_MANIFEST_DIR"));
+    let mut wide = String::new();
+    for line in std::fs::read_to_string(path).unwrap().lines() {
+        match line.strip_prefix("chain ").and_then(|l| l.rsplit_once(' ')) {
+            Some((head, _)) => wide.push_str(&format!("chain {head} {N}\n")),
+            None => wide.push_str(&format!("{line}\n")),
+        }
+        if line.starts_with("contract 1 ") {
+            for k in 2..N as u64 {
+                let at = 1_805_463_000_000_000 + k * 3_600_000_000;
+                wide.push_str(&format!("contract {k} X{k} {at} nan {} {}\n", at - 72_000_000_000, at - 720_000_000_000));
+            }
+        }
+    }
+    unsafe {
+        let p = weir_program_from_ir(CString::new(wide).unwrap().as_ptr());
+        assert!(!p.is_null(), "{}", last_error());
+        let s = weir_stream_new(p);
+        let ks: Vec<usize> = (0..N).collect();
+        let bars: Vec<f64> = (0..N).flat_map(|_| [21_000.0, 21_001.0, 20_999.0, 21_000.0, 1.0]).collect();
+        let mut out = vec![0.0; weir_program_outputs(p)];
+        let mut ran = 7;
+        let t = 1_796_000_000_000_000.0;
+        let mut row = |t, n| {
+            let status = weir_stream_update_chain(s, t, ks.as_ptr(), bars.as_ptr(), n, out.as_mut_ptr(), out.len(), &mut ran);
+            (status, ran)
+        };
+        assert_eq!(row(t, N), (1, 7), "before the room is reserved");
+        assert_eq!(weir_stream_reserve_chain(s, N + 1, 64), 1, "more bars than contracts");
+        assert_eq!(weir_stream_reserve_chain(s, N, 64), 0);
+        assert_eq!(row(t, N), (0, 1));
+        assert_eq!(weir_stream_reserve_chain(s, 64, 64), 0);
+        assert_eq!(row(t + 3_600_000_000.0, N), (1, 1), "after the room is given back");
+        assert_eq!(row(t + 3_600_000_000.0, 64), (0, 1));
+        weir_stream_free(s);
         weir_program_free(p);
     }
 }
