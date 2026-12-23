@@ -20,6 +20,9 @@ account block, flag bit 11), next to margin and liquidation:
 A day is a session of the rule set's calendar (design 0018's tables), labelled by its trading date. Every check is
 the broker's, on the same path the brackets use, so a backtest and a live run give the same verdict on the same bars.
 Phase 1 runs on the Python engine only (``engine="auto"`` picks it); the Rust broker and the IR are phase 2.
+
+**Public** (design 0042): ``AccountRules``, ``DailyLoss``, ``MaxDrawdown`` and ``before_close``.
+Everything else in this module is private and may change in any release.
 """
 
 from __future__ import annotations
@@ -31,6 +34,8 @@ import numpy as np
 from . import engine_py
 from .diagnostics import Diagnostic
 from .engine_py import EV_DAILY, EV_DRAWDOWN, EV_PASS, FLAT_TIME
+
+__all__ = ["AccountRules", "DailyLoss", "MaxDrawdown", "before_close"]
 
 TRAILS = {"none": 0.0, "eod": 1.0, "intraday": 2.0}
 PATHS = {"tradingview": 0.0, "worst": 1.0}
@@ -347,7 +352,9 @@ class EvaluationReport:
     trading day of the evaluation: its trading date, the balance at the start and end (equity, open trades
     included), the day's P&L, the lowest equity marked on its bars, the entries filled, the daily floor and the
     drawdown threshold at its end, the state at its end, and the flags: entries refused, entries cut, flat-by
-    flattens, ambiguous bars and bars where the bar's path missed a rule the other order reaches (W0961)."""
+    flattens, ambiguous bars and bars where the bar's path missed a rule the other order reaches (W0961).
+
+    ``strategy`` is private."""
 
     def __init__(self, bars, strategy, rules_params):
         self._bars = bars

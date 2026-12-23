@@ -20,6 +20,8 @@ that arrives after its timestamp closed is *late*: it is dropped, so its
 instrument is absent at that timestamp for its own state too, and reported.
 The engine never sees arrival times: its outputs are a pure function of the
 log.
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release. Use ``from weir import ...``.
 """
 
 from __future__ import annotations
@@ -109,7 +111,9 @@ class LateEvent:
     """An event pushed after a row whose end it had already reached (W0917). It is applied at the next row of
     its lane, after that row's on-time events with an earlier time, and ``e``, the time it is used at everywhere
     (its order, ``age``, ``count`` windows, ``known_at``, ``at_open``), is that row's end: NaN until then.
-    ``known_at`` is the time pushed, ``instrument`` None for a single instrument or a global input."""
+    ``known_at`` is the time pushed, ``instrument`` None for a single instrument or a global input.
+
+    ``seq`` is private."""
     name: str
     instrument: object
     seq: int
@@ -1600,7 +1604,9 @@ class Assembler:
     instrument is absent at that timestamp, for its own state too), added to
     ``late`` and to the next closed step's ``late``, passed to ``on_late``,
     and warned about as W0903. ``clock`` (default ``time.monotonic``) returns
-    seconds; pass a fake one in tests."""
+    seconds; pass a fake one in tests.
+
+    The attributes ``live``, ``clock`` and ``on_late`` are private."""
 
     def __init__(self, live: LivePanel, expect="universe", deadline=None, *, clock=None, on_late=None):
         self.live = live
@@ -1770,7 +1776,8 @@ def load_state(signal, state, *, universe=None, instruments=None, t=None, engine
 
     A futures program's state (design 0038, phase 3) restores as a
     ``weir.futures.LiveChain`` on ``contracts``, the contract table the saved
-    live object ran on (``live(contracts=)``; the program's own by default)."""
+    live object ran on (``live(contracts=)``; the program's own by default).
+    ``contracts`` is provisional, as ``futures=`` is."""
     from .compiler import _engine
     data = _read_state(state)
     if getattr(signal.ir, "futures", None) is not None:

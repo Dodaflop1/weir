@@ -10,12 +10,18 @@ use crate::kernels::clone_vec;
 use crate::{Overflows, Program, Stream, TickError};
 
 /// The most contract bars a live row may hold unless [`Stream::reserve_chain`] says otherwise (design 0038, §6.2).
+///
+/// **Provisional**, with futures: may change in a 1.x feature release.
 pub const DEFAULT_CHAIN_BARS: usize = 4;
 /// The most open-interest values a live stream holds before they become known, unless reserved.
+///
+/// **Provisional**, with futures: may change in a 1.x feature release.
 pub const DEFAULT_OPEN_INTEREST: usize = 64;
 
 /// A chain's contract bars in long format (design 0038, §5.2): one bar per `(t, contract)`, sorted by `t` (a row's
 /// bars together), `contract` an index into the program's contract table ([`Program::contracts`]).
+///
+/// **Provisional**, with futures: may change in a 1.x feature release.
 #[derive(Clone, Copy, Debug)]
 pub struct ChainBars<'a> {
     /// Each bar's start, µs.
@@ -35,6 +41,8 @@ pub struct ChainBars<'a> {
 }
 
 /// Open-interest values with the instant each became known (`Roll.open_interest`), in any order.
+///
+/// **Provisional**, with futures: may change in a 1.x feature release.
 #[derive(Clone, Copy, Debug)]
 pub struct ChainOpenInterest<'a> {
     /// When each value became known, µs.
@@ -47,6 +55,8 @@ pub struct ChainOpenInterest<'a> {
 
 /// What the chain stage made of a chain: the program's rows and the stage's other columns, the roll schedule and
 /// the warnings' counts.
+///
+/// **Provisional**, with futures: may change in a 1.x feature release.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct ChainRun {
@@ -101,6 +111,8 @@ enum Src {
 impl Program {
     /// The contract table of a program that trades a futures chain (design 0038): its contracts' names, in order;
     /// `None` for any other program.
+    ///
+    /// **Provisional**, with futures: may change in a 1.x feature release.
     pub fn contracts(&self) -> Option<&[Box<str>]> {
         self.inner.ir.chain.as_ref().map(|c| &c.names[..])
     }
@@ -133,11 +145,15 @@ impl Program {
     /// assert_eq!((run.rows, out[0]), (1, 21_000.25));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
+    ///
+    /// **Provisional**, with futures: may change in a 1.x feature release.
     pub fn contract_index(&self, name: &str) -> Option<usize> {
         self.contracts()?.iter().position(|n| &**n == name)
     }
 
     /// Each contract's last trade and first notice (NaN for none), in µs, as the IR gives them.
+    ///
+    /// **Provisional**, with futures: may change in a 1.x feature release.
     pub fn contract_dates(&self, k: usize) -> Option<(f64, f64)> {
         let c = self.inner.ir.chain.as_ref()?;
         Some((*c.last_trade.get(k)?, *c.first_notice.get(k)?))
@@ -179,6 +195,8 @@ impl Program {
     /// `weir.futures.run` gives them. The bars are checked first (each contract in the table, no bar at or after
     /// its last trade, prices on the tick grid, each contract's bars at least `bar` apart, rows in order); a
     /// contract the chain must hold with no bars at all is a gap. Errors name the bar's index.
+    ///
+    /// **Provisional**, with futures: may change in a 1.x feature release.
     pub fn run_chain(&self, bars: &ChainBars, oi: Option<&ChainOpenInterest>) -> Result<ChainRun, TickError> {
         let spec = self.chain_spec()?;
         let n = bars.t.len();
@@ -286,6 +304,8 @@ impl Program {
     /// on the stage's rows, its rolls into the adjust kernel as design 0020's actions. `out` holds at least
     /// `rows * outputs` values (`bars.t.len() * outputs` always suffices); output `j` at row `i` is
     /// `out[j * rows + i]`. A program with event inputs of its own besides the rolls' isn't run here.
+    ///
+    /// **Provisional**, with futures: may change in a 1.x feature release.
     pub fn backtest_chain(&self, bars: &ChainBars, oi: Option<&ChainOpenInterest>, out: &mut [f64])
                           -> Result<(ChainRun, Overflows), TickError> {
         let run = self.run_chain(bars, oi)?;
@@ -484,6 +504,8 @@ impl Stream {
     /// Room for `bars` contract bars per row (4 until then; at most 64, or the number of contracts in the
     /// program's table if that is more) and `open_interest` values waiting to become known (64 until then, at most
     /// 2^20). Call it at start-up; it allocates.
+    ///
+    /// **Provisional**, with futures: may change in a 1.x feature release.
     pub fn reserve_chain(&mut self, bars: usize, open_interest: usize) -> Result<(), TickError> {
         let (spec, live) = self.chain_live()?;
         let most = MAX_CHAIN_BARS.max(spec.len());
@@ -501,6 +523,8 @@ impl Stream {
 
     /// An open-interest value of contract `contract` that becomes known at `known_at` (µs), for
     /// `Roll.open_interest`: the stage reads it from the first row whose end reaches `known_at`.
+    ///
+    /// **Provisional**, with futures: may change in a 1.x feature release.
     pub fn open_interest(&mut self, contract: usize, known_at: f64, value: f64) -> Result<(), TickError> {
         let (spec, live) = self.chain_live()?;
         if contract >= spec.len() {
@@ -523,6 +547,8 @@ impl Stream {
     /// Take back the last `n` open-interest values pushed since the last row accepted: a live runner pushes a row's
     /// own values before [`Stream::update_chain`] (a row reads them when they're published before it ends), and
     /// takes them back if the row is refused, so a refused row leaves the stream as it was.
+    ///
+    /// **Provisional**, with futures: may change in a 1.x feature release.
     pub fn retract_open_interest(&mut self, n: usize) -> Result<(), TickError> {
         let (_, live) = self.chain_live()?;
         if n > live.pushed {
@@ -543,6 +569,8 @@ impl Stream {
     /// The row is checked first (at most the reserved number of bars, each contract in the table and once, no bar
     /// at or after its last trade, prices on the tick grid, each contract's bars at least `bar` apart and, on a
     /// daily chain, its first bar inside a session, after the last row): a [`TickError`] leaves the stream exactly as it was. Allocates nothing.
+    ///
+    /// **Provisional**, with futures: may change in a 1.x feature release.
     pub fn update_chain(&mut self, t: f64, bars: &[ContractBar], out: &mut [f64]) -> Result<bool, TickError> {
         let k_out = self.program.inner.ir.outputs.len();
         if out.len() != k_out {
@@ -681,28 +709,38 @@ impl Stream {
 
     /// The stage's columns for the last row that reached the program ([`STAGE_COLUMNS`]); `None` before
     /// the first, or for a program without a chain.
+    ///
+    /// **Provisional**, with futures: may change in a 1.x feature release.
     pub fn chain_row(&self) -> Option<&[f64; 13]> {
         let l = self.chain.as_deref()?;
         (!l.row[0].is_nan()).then_some(&l.row)
     }
 
     /// The roll decided and waiting for its fill, if any (`step.roll`).
+    ///
+    /// **Provisional**, with futures: may change in a 1.x feature release.
     pub fn pending_roll(&self) -> Option<Roll> {
         self.chain.as_deref()?.stage.pending()
     }
 
     /// The last roll filled, and whether it filled on the last row.
+    ///
+    /// **Provisional**, with futures: may change in a 1.x feature release.
     pub fn last_roll(&self) -> Option<(Roll, bool)> {
         let l = self.chain.as_deref()?;
         l.stage.core.last_fill.map(|p| (p, l.stage.core.filled_now && l.ran))
     }
 
     /// The contract held, after the last row (None before the first).
+    ///
+    /// **Provisional**, with futures: may change in a 1.x feature release.
     pub fn held_contract(&self) -> Option<usize> {
         self.chain.as_deref()?.stage.held()
     }
 
     /// The stage's warning counts so far: rolls forced, bars a decision waited, bars a fill waited.
+    ///
+    /// **Provisional**, with futures: may change in a 1.x feature release.
     pub fn chain_counts(&self) -> Option<[u64; 3]> {
         let c = &self.chain.as_deref()?.stage.core;
         Some([c.forced, c.deferred, c.carried])
@@ -710,6 +748,8 @@ impl Stream {
 
     /// The live chain's bookkeeping: the last row accepted (NaN before the first), a strategy's position after the
     /// last row that reached the program (NaN otherwise), the open-interest values waiting and the room for them.
+    ///
+    /// **Provisional**, with futures: may change in a 1.x feature release.
     pub fn chain_live_state(&self) -> Option<[f64; 4]> {
         let l = self.chain.as_deref()?;
         Some([l.last_row, l.position, l.queue.len() as f64, l.capacity as f64])

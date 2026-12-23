@@ -11,7 +11,11 @@
     days.csv            one row per finished day, written last: its counts, its files' hashes, the check's result
 
 DAY is the UTC date of the bars' starts. Floats are written as their shortest exact decimal, so a file read back gives
-the same bits."""
+the same bits.
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release.
+Use ``from weir.run import ...``.
+"""
 
 from __future__ import annotations
 

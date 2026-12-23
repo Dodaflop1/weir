@@ -17,6 +17,7 @@ tests/fixtures/ta/tradingview_reference.csv
 docs/_build/
 # the generated reference (design 0035, §3.3): written by docs/_ext/weir_reference.py at each build
 docs/reference/operators.md
+docs/reference/submodules.md
 docs/reference/command-line.md
 docs/reference/diagnostics/*.md
 # cargo mutants (.github/workflows/mutation.yml) writes its results here

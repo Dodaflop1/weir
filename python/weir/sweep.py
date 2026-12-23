@@ -18,6 +18,8 @@ platform's safe default (Linux), spawned elsewhere (Windows, macOS), where
 ``make`` and ``score`` must be importable functions. ``workers="threads:n"``
 runs threads instead, for small sweeps and the Python engine's tests;
 ``workers=1`` runs in this process.
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release. Use ``from weir import ...``.
 """
 
 from __future__ import annotations
@@ -1741,7 +1743,9 @@ class SweepResult:
     ruin. ``result(i)``: setting *i* rerun alone,
     a full result. ``program(i)``: its compiled program. ``curve(i)``: the
     per-bar equity of a kept setting. ``best()``, ``report()``, and the
-    statistics of ``weir.research`` as methods."""
+    statistics of ``weir.research`` as methods.
+
+    ``kind``, ``freq``, ``periods``, ``horizon`` and ``overlap`` are private."""
 
     def __init__(self):
         raise TypeError("SweepResult is made by weir.sweep(...)")

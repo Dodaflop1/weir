@@ -16,6 +16,8 @@ rows, not timestamps x instruments. Lanes are ordered by first timestamp, then
 by name, the order live trading will use. The engine steps each lane only on
 its present rows (D2), so a signal without ``cs_*`` ops gives each
 instrument exactly what it gives on that instrument's own frame.
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release. Use ``from weir import ...``.
 """
 
 from __future__ import annotations

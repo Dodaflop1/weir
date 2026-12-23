@@ -1,4 +1,8 @@
-"""``weir run`` and ``weir replay``, thin over the library (design 0034, §4.1)."""
+"""``weir run`` and ``weir replay``, thin over the library (design 0034, §4.1).
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release.
+Use ``from weir.run import ...``.
+"""
 
 from __future__ import annotations
 
@@ -7,6 +11,7 @@ import sys
 from ..diagnostics import WeirError
 
 BAD_ARGUMENT = 4
+PROVISIONAL = "Provisional: this command may change in a 1.x feature release. So may the files a run writes."
 EXIT_CODES = ("Exit codes: 0 done; 2 the backtest of the bars differs from the run (a Weir bug, or edited files); "
               "3 the bars can't be used; 4 a bad argument, or a strategy file that can't be loaded; 5 refused (another "
               "program, or a directory that already "
@@ -19,7 +24,7 @@ def add_parsers(sub) -> None:
         description=("Feed a file's bars to a strategy or a portfolio one closed bar at a time, fill its orders as its "
                      "backtest does, and keep a record in a new directory. Each day of the record is checked against "
                      "the backtest of the bars. FILE.py is imported, so its top-level code runs: only run files you "
-                     "trust."), epilog=EXIT_CODES)
+                     "trust. " + PROVISIONAL), epilog=EXIT_CODES)
     run.add_argument("strategy", metavar="FILE.py[:NAME]", help="The strategy; NAME when the file has several.")
     run.add_argument("--paper", action="store_true", help="Fill on paper. The default, and the only broker so far.")
     run.add_argument("--bars", required=True, metavar="CSV", help="The bars to replay: a time column, a column per "
@@ -36,7 +41,8 @@ def add_parsers(sub) -> None:
     replay = sub.add_parser(
         "replay", help="Check a run against the backtest of its bars.",
         description=("Backtest the bars a run recorded and compare every output, order, fill and trade with what the "
-                     "run wrote, bit for bit. The strategy's file is imported again, so its top-level code runs."),
+                     "run wrote, bit for bit. The strategy's file is imported again, so its top-level code runs. "
+                     + PROVISIONAL),
         epilog=EXIT_CODES)
     replay.add_argument("run", metavar="DIR", help="The run's directory.")
     replay.add_argument("--strategy", metavar="FILE.py[:NAME]", help="The strategy, if its file has moved or the run "
