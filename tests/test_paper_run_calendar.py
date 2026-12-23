@@ -258,6 +258,40 @@ class OffTheGrid(Calendars):
         self.assertTrue(close + 30 * MIN <= now < close + 180 * MIN, now - close)
 
 
+    def test_a_bar_held_over_a_sleep_is_not_missing(self):
+        """The last bar came a second early and is held; then the computer slept past the session's end."""
+        df = session_bars(WEEK[:1]).reset_index()
+        df["t"] = us(df["t"])
+        close = times("2024-03-08", "16:00")[0]
+        ends = [int(t) + 30 * MIN + SECOND for t in df["t"][:-1]] + [close - SECOND]
+        feed = Feed(os.path.join(self.tmp, "feed.csv"), *lines(df), ends)
+        real, slept = feed.pause, []
+
+        def pause(seconds):
+            if feed.now >= close - SECOND and not slept:
+                slept.append(feed.now)
+                feed.now += 7200 * SECOND
+            else:
+                real(seconds)
+        with feed.clock(), mock.patch("weir.run.follow._pause", pause):
+            run = Runner(cross, bars=FollowBars(feed.path), run_dir=self.dir(), bar="30min", calendar=STOCKS)
+            feed.on_end = run.stop
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                run.forever()
+        self.assertEqual((len(slept), len(run.equity), self.told(run.run_dir)), (1, 13, []))
+
+    def test_a_daily_bar_right_after_the_close(self):
+        """A job at 16:05 has the day's bar with the calendar, and only after midnight without it."""
+        days = pd.DatetimeIndex(["2024-03-07", "2024-03-08"], tz="UTC")
+        df = pd.DataFrame({c: [20.0, 21.0] for c in ("open", "high", "low", "close")}, index=days)
+        now = times("2024-03-08", "16:05")[0]
+        with mock.patch("weir.run.runner._clock_us", lambda: now):
+            for calendar, n in ((STOCKS, 2), (None, 1)):
+                run = Runner(cross, bars=CsvBars(df), run_dir=self.dir(), bar="1D", calendar=calendar).until_end()
+                self.assertEqual((len(run.equity), len(run.left_out)), (n, 2 - n))
+
+
 class Restarts(Calendars):
     @unsynced()
     def test_killed_at_every_write(self):
