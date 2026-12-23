@@ -750,6 +750,96 @@ class NotFinishedYet(Restarts):
                 f.write(text.replace("\n", ending))
             self.assertEqual(len(quiet(lambda: Runner(cross, bars=path, run_dir=self.dir()).until_end()).equity), 20)
 
+    def layouts(self):
+        """A file of two instruments' bars, by the order of its rows and columns: ``(name, frame, options)``."""
+        df = two(bars(14), late=(6, 11))
+        plain = df.drop(columns="arrived")
+        yield "by time", plain, {}
+        yield "the time last", plain[[c for c in plain if c != "t"] + ["t"]], {}
+        yield "by instrument", plain.sort_values(["instrument", "t"], kind="stable"), {}
+        yield "newest first", plain.iloc[::-1], {}
+        yield "as they arrived", df.sort_values("arrived", kind="stable"), {"deadline": "5s"}
+        yield "arrived last", df[[c for c in df if c != "arrived"] + ["arrived"]].sort_values(
+            "arrived", kind="stable"), {"deadline": "5s"}
+
+    def unlike(self, s, df, kw, cuts=None) -> list:
+        """Where a file can be cut in a line so that the run, given the whole file later, isn't the uninterrupted one."""
+        path, begun, whole = os.path.join(self.tmp, "cut.csv"), self.dir(), self.dir()
+        kw = dict(bar="15min", universe=["A", "B"], **kw)
+        first = df[df["t"] < df["t"].min() + 3 * QUARTER]
+        text, out = df.to_csv(index=False, lineterminator="\n"), []
+        with unsynced():
+            self.go(s, df, whole, **kw)
+            self.go(s, first, begun, **kw)
+            want = record(whole)
+            size, last = len(text), len(text.splitlines()[-1]) + 1
+            for at in cuts or [*range(size - last + 1, size, 3), size - 1, size - 2 * last + 9]:
+                if text[at - 1] == "\n":
+                    continue
+                d = self.dir()
+                shutil.copytree(begun, d)
+                with open(path, "w", encoding="utf-8", newline="") as f:
+                    f.write(text[:at])
+                run = self.go(s, path, d, **kw)
+                self.assertRegex(run.left_out[0], r"No step from \S+ on is taken without it, so that its bar isn't late")
+                self.go(s, df, d, **kw)
+                got = record(d)
+                got["events"] = [e for e in got["events"] if e[1] != "unfinished"]
+                for x in got["days"], want["days"]:  # a stop counts the late bars before it in a row of its own
+                    x[-1].pop("late", None)
+                if got != want:
+                    out.append((at, [k for k in want if want[k] != got[k]]))
+        return out
+
+    def test_half_a_last_line_of_several_instruments(self):
+        """Its step waits for it, wherever the line is cut and whatever the file's order: the others' bars don't close
+        it, so that its own isn't late."""
+        for s in (pair, tilt):
+            for name, df, kw in self.layouts():
+                with self.subTest(program=s.name, file=name):
+                    self.assertEqual(self.unlike(s, df, kw), [])
+
+    def test_the_others_closing_its_step(self):
+        """The bug this was: planted again, it is seen."""
+        name, df, kw = next(self.layouts())
+        real = Runner._flush
+
+        def flush(run):
+            with mock.patch.object(run.source, "torn", ""):
+                return real(run)
+        with mock.patch.object(CsvBars, "_before_torn", lambda self, keep, alone, whole: keep), \
+                mock.patch.object(Runner, "_flush", flush), \
+                mock.patch.object(NotFinishedYet, "assertRegex", lambda *a: None):
+            self.assertTrue(self.unlike(pair, df, kw))
+
+    def test_a_step_that_waits_is_said(self):
+        df = two(bars(8)).drop(columns="arrived")
+        path, d = os.path.join(self.tmp, "bars.csv"), self.dir()
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write(df.to_csv(index=False, lineterminator="\n")[:-1])
+        run = self.go(pair, path, d, bar="15min")
+        self.assertEqual((len(run.equity), run.unfinished[1]), (7, ["B"]))
+        self.assertEqual(run.left_out, [
+            "the file's last line, which has no line ending, so it may be half written. No step from "
+            "2024-01-01T01:45:00.000000Z on is taken without it, so that its bar isn't late. It isn't lost: the next "
+            "start takes it once it has one. If the file is finished, add a line break at its end"])
+
+    def test_a_daily_bar_whose_day_may_have_25_hours(self):
+        """1 November 2026 in New York, by offsets alone: its day ends an hour later than 24 hours tell."""
+        rows = ["2026-10-30T00:00:00-04:00", "2026-10-31T00:00:00-04:00", "2026-11-01T00:00:00-04:00"]
+        path = os.path.join(self.tmp, "daily.csv")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("t,open,high,low,close\n" + "".join(f"{t},1.0,1.5,0.5,1.25\n" for t in rows))
+        end = int(pd.Timestamp("2026-11-02T00:00:00-05:00").value // 1000)
+        for tz in (None, "America/New_York"):
+            for now, n in ((end - 1, 2), (end, 3)):
+                with self.at(now):
+                    run = quiet(lambda: Runner(cross, bars=CsvBars(path, tz=tz), run_dir=self.dir(),
+                                               bar="1d").until_end())
+                self.assertEqual((len(run.equity), len(run.left_out)), (n, 3 - n), (tz, now))
+                if n == 2:
+                    self.assertEqual("`--tz`" in run.left_out[0], tz is None)
+
 
 class SkipRefused(Restarts):
     def test_a_price_off_the_grid_in_a_panel(self):
@@ -796,6 +886,31 @@ class SkipRefused(Restarts):
             self.go(pair, bad, d)
         self.go(pair, bad.assign(_delist=0.0), d)
         self.assertEqual(quiet(replay, d, pair).rejected, [])
+        # one instrument: the same, for a bar that didn't reach the record
+        df, d = bars(10), self.dir()
+        bad = df.set_axis([*df.index[:6], df.index[6] - pd.Timedelta("5min"), *df.index[7:]])
+        with self.assertRaisesRegex(DataError, "Put the bar right in the data, or go on without it"):
+            self.go(cross, bad, d, bar="15min")
+        self.assertEqual(len(self.go(cross, df, d).equity), 10)
+
+    def test_one_that_is_in_the_record(self):
+        """The strategy itself refused it: another bar in the data doesn't change what the run was given."""
+        cent = Price(tick=0.25)
+
+        def rules(open: cent, high: cent, low: cent, close: cent) -> Orders:
+            return Orders(entry=weir.where(close > weir.lag(close, 1), 1.0, -1.0))
+        rules.__annotations__ = {**dict.fromkeys(("open", "high", "low", "close"), cent), "return": Orders}
+        s = strategy(size=units(1), name="rules")(rules)
+        x = 20.0 + np.arange(8) % 3 * 0.25
+        good = pd.DataFrame({"open": x, "high": x, "low": x, "close": x}, index=bars(8).index)
+        bad, d = good.copy(), self.dir()
+        bad.iloc[5, 1] = 20.63
+        with self.assertRaisesRegex(DataError, "the strategy refused the bar") as e:
+            self.go(s, bad, d)
+        self.assertNotIn("right in the data", str(e.exception))
+        with self.assertRaisesRegex(Refused, "--skip-refused"):
+            self.go(s, good, d)
+        self.assertEqual(len(self.go(s, good, d, skip_refused=True).equity), 7)
 
 
 class Phase1Directories(Restarts):

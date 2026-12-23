@@ -22,6 +22,8 @@ KINDS = {".csv": "csv", ".jsonl": "jsonl", ".ndjson": "jsonl"}
 STEP_S = 0.1  # how often a file is looked at
 AWAY_S = 5.0  # how long a file may be missing before the run stops
 TAIL = 4096   # the bytes looked at again each time, to see that a file is still the same
+HELD = 8      # of a directory, the files kept open: the last ones, which are the ones that grow
+CAN_HOLD = os.name != "nt"  # Windows doesn't let a file be replaced while another program has it open
 
 
 def _pause(seconds: float) -> None:
@@ -29,10 +31,12 @@ def _pause(seconds: float) -> None:
 
 
 class _Lines:
-    """One file, or standard input, by whole lines: a line without its end isn't there yet."""
+    """One file, or standard input, by whole lines: a line without its end isn't there yet. The file is kept open, so
+    that one that is replaced, or removed, can still be read to its end."""
 
-    def __init__(self, path: str):
-        self.path = path
+    def __init__(self, path: str, csv: bool):
+        self.path, self.csv = path, csv
+        self.held = None  # the file read so far, still open
         self._again()
         self.missing = None  # when it was first not there, on the monotonic clock
 
@@ -40,28 +44,70 @@ class _Lines:
         self.at, self.head, self.file = 0, None, None
         self.sha, self.tail = hashlib.sha256(), b""  # of what was read, and its last bytes
 
-    def read(self) -> tuple:
-        """The whole lines since the last call, and whether the file was replaced: they are then its first."""
+    def close(self) -> None:
+        if self.held is not None:
+            self.held.close()
+            self.held = None
+
+    __del__ = close
+
+    def read(self, hold=True) -> list:
+        """What was written since the last call, in whole lines: ``[(header, text)]``. ``replaced`` is None, or, when
+        another file has taken this one's place, whether the first was read to its end: its last lines then come
+        first. ``hold``: keep the file open."""
+        self.replaced, out = None, []
         try:
-            with open(self.path, "rb") as f:
-                replaced = not self._same(f)
-                if replaced:
-                    self._again()
-                about = os.fstat(f.fileno())
-                self.file = about.st_dev, about.st_ino
-                f.seek(self.at)
-                data = f.read()
+            f = open(self.path, "rb")
         except FileNotFoundError:  # a file may be away for a moment while another takes its place
             self.missing = time.monotonic() if self.missing is None else self.missing
-            if time.monotonic() - self.missing > AWAY_S:
-                raise DataError(f"{self.path} was taken away while the run followed it") from None
-            return "", False
+            return self.rest()
         self.missing = None
+        about = os.fstat(f.fileno())
+        file = about.st_dev, about.st_ino
+        try:
+            other = self.held is not None and file != self.file
+            if other:  # what the first got since the last look; the second may be the same feed written anew, with it
+                out = self.rest()
+                self.close()
+            if not self._same(f):
+                self.replaced = other
+                self._again()
+            self.file = file
+            out += self._lines(f)
+            if hold and CAN_HOLD and self.held is None:
+                self.held, f = f, None
+            elif not hold:
+                self.close()
+        finally:
+            if f is not None:
+                f.close()
+        return out
+
+    def rest(self) -> list:
+        """The lines not read yet of the file kept open, which is no longer at its path."""
+        return [] if self.held is None else self._lines(self.held)
+
+    def _lines(self, f) -> list:
+        f.seek(self.at)
+        data = f.read()
         data = data[:data.rfind(b"\n") + 1]
         self.at += len(data)
         self.sha.update(data)
         self.tail = (self.tail + data)[-TAIL:]
-        return _text(data, self.path), replaced
+        return self._headed(_text(data, self.path))
+
+    def _headed(self, text) -> list:
+        """``text`` with the header it goes with, which is a CSV file's first line."""
+        if not text:
+            return []
+        if self.csv and self.head is None:
+            self.head, _, text = text.partition("\n")
+            self.head = self.head.lstrip("\ufeff").rstrip("\r")
+        return [(self.head, text)]
+
+    def away(self) -> bool:
+        """Whether the file has been gone for longer than it takes to replace one."""
+        return self.missing is not None and time.monotonic() - self.missing > AWAY_S
 
     def _same(self, f) -> bool:
         """Whether the open file is the one read so far, or begins with the same bytes: some programs write the whole
@@ -84,8 +130,8 @@ class _Input(_Lines):
     """Standard input. A thread reads it, because a read can't be given a time limit; it only passes lines on. It reads
     under Python's own buffer, whose lock a thread still waiting at the program's end would keep: Python then aborts."""
 
-    def __init__(self, stream):
-        super().__init__("standard input")
+    def __init__(self, stream, csv):
+        super().__init__("standard input", csv)
         self.lines: queue.Queue = queue.Queue()
         self.ended = False
         threading.Thread(target=self._pass_on, args=(stream,), daemon=True).start()
@@ -108,8 +154,8 @@ class _Input(_Lines):
                 self.lines.put(whole + end)
         self.lines.put(None)  # and a last line cut short isn't a bar
 
-    def wait(self, timeout) -> str:
-        """The lines there are; waits up to ``timeout`` seconds (None: as long as it takes) for the first."""
+    def wait(self, timeout) -> list:
+        """The lines there are, as ``read``; waits up to ``timeout`` seconds (None: as long as it takes) for the first."""
         out = []
         while not self.ended:
             try:
@@ -120,10 +166,7 @@ class _Input(_Lines):
                 self.ended = True
             else:
                 out.append(line)
-        return _text(b"".join(out), self.path)
-
-    def read(self) -> tuple:
-        return self.wait(0), False
+        return self._headed(_text(b"".join(out), self.path))
 
 
 def _text(data: bytes, path) -> str:
@@ -163,18 +206,19 @@ class FollowBars:
         self.files: dict = {}
         self._input = None
         if self.path == "-":
-            self._input = _Input(sys.stdin.buffer if _stream is None else _stream)
+            self._input = _Input(sys.stdin.buffer if _stream is None else _stream, self._kind("-") == "csv")
             self.files["-"] = self._input
         elif not os.path.exists(self.path):
             raise DataError(f"there is no {self.path} to follow: start the program that writes it first")
-        self.replaced: list = []  # the files replaced since the runner last looked
-        self._waiting: list = []  # (file, text) read and not taken yet
+        self.replaced: list = []  # (file, whether it was read to its end) replaced since the runner last looked
+        self._waiting: list = []  # (file, its header, text) read and not taken yet
         self._inputs = None       # until a run subscribes
         self._read(None)
-        first = next((x for x in self._waiting if self._kind(x[0]) == "csv" or x[1].strip()), None)
+        first = next((x for x in self._waiting if self._kind(x[0]) == "csv" or x[2].strip()), None)
         if first is None:
             raise DataError(f"{self.path} has nothing in it yet: it needs its first line (a header, or a bar in JSON) "
                             "before a run can follow it")
+        self._waiting = [x for x in self._waiting if x[2].strip()]
         columns = self._columns_of(*first)
         self._cols = columns
         self._probe = CsvBars(self._first_frame(columns), time=time, tz=tz)
@@ -195,36 +239,39 @@ class FollowBars:
     def _kind(self, path) -> str:
         return self.format or KINDS.get(os.path.splitext(path)[1].lower(), "csv")
 
-    def _find(self) -> None:
-        """The files there are now."""
+    def _find(self) -> list:
+        """The files there are now. One that has gone is remembered: it may come back."""
         if self._input is not None:
-            return
+            return ["-"]
         paths = [self.path]
         if os.path.isdir(self.path):
             paths = [os.path.join(self.path, n) for n in sorted(os.listdir(self.path))
                      if os.path.splitext(n)[1].lower() in KINDS]
-            self.files = {p: f for p, f in self.files.items() if p in paths}  # an old day may be tidied away
+            self.files.pop(self.path, None)  # from when the directory itself was away
         for p in paths:
             if p not in self.files:
-                self.files[p] = _Lines(p)
+                self.files[p] = _Lines(p, self._kind(p) == "csv")
+        return paths
 
     def _read(self, timeout) -> None:
-        self._find()
+        there = self._find()
+        if self._input is not None:
+            self._waiting += [("-", *x) for x in self._input.wait(timeout)]
+            return
         for p in sorted(self.files):
             f = self.files[p]
-            text, replaced = (f.wait(timeout), False) if f is self._input else f.read()
-            if replaced:
-                self.replaced.append(p)
-            if self._kind(p) == "csv" and f.head is None and text:
-                f.head, _, rest = text.partition("\n")
-                f.head = f.head.lstrip("\ufeff").rstrip("\r")
-                self._waiting.append((p, rest))
-            elif text:
-                self._waiting.append((p, text))
+            if p in there or f.held is not None:
+                self._waiting += [(p, *x) for x in f.read(p in there[-HELD:] or p not in there)]
+                if f.replaced is not None:
+                    self.replaced.append((p, f.replaced))
+                if f.away():
+                    if self.path == p:
+                        raise DataError(f"{p} was taken away while the run followed it")
+                    f.close()  # an old day of a directory may be tidied away
 
-    def _columns_of(self, path, text) -> list:
+    def _columns_of(self, path, head, text) -> list:
         if self._kind(path) == "csv":
-            return list(self._pd.read_csv(io.StringIO(self.files[path].head + "\n"), nrows=0).columns)
+            return list(self._pd.read_csv(io.StringIO(head + "\n"), nrows=0).columns)
         return list(self._rows(path, text.lstrip().partition("\n")[0])[0])
 
     def _first_frame(self, columns):
@@ -247,7 +294,7 @@ class FollowBars:
             rows.append(row)
         return rows
 
-    def _frame(self, path, text):
+    def _frame(self, path, head, text):
         """The bars of some lines, as ``CsvBars`` reads a file's."""
         pd = self._pd
         if self._kind(path) == "jsonl":
@@ -268,7 +315,7 @@ class FollowBars:
                     frame[c] = frame[c].astype("float64") if frame[c].dropna().map(
                         lambda v: isinstance(v, (int, float))).all() else frame[c]
         else:
-            head = self.files[path].head + "\n"
+            head += "\n"
             if not text.strip():
                 return None
             names = pd.read_csv(io.StringIO(head), nrows=0).columns
@@ -307,15 +354,15 @@ class FollowBars:
             if not self._waiting and not self.ended:
                 self._read(timeout)
             bars = []
-            for path, text in self._waiting:
-                bars += self._bars(path, text)
+            for x in self._waiting:
+                bars += self._bars(*x)
             self._waiting = []
             if bars or self.ended or self._input is not None or time.monotonic() >= end:
                 return bars
             _pause(min(STEP_S, max(0.0, end - time.monotonic())))
 
-    def _bars(self, path, text) -> list:
-        frame = self._frame(path, text)
+    def _bars(self, path, head, text) -> list:
+        frame = self._frame(path, head, text)
         if frame is None or not len(frame):
             return []
         if ("instrument" in frame) != (self.instrument is not None):

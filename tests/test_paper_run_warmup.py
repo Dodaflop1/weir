@@ -28,6 +28,7 @@ from test_paper_run_restarts import (Killed, QUARTER, Restarts, killed_at, open_
                                      short_days, tilt, two)
 from weir.run import CsvBars, DataError, FollowBars, ParityError, Refused, Runner, replay  # noqa: E402
 from weir.run import journal as journal_module  # noqa: E402
+from weir.run.sources import iso  # noqa: E402
 
 
 def split(df, at=0.5):
@@ -276,6 +277,40 @@ class TheBars(Warm):
                 mock.patch.object(journal_module.os, "fsync", fsync), mock.patch.object(Runner, "_event", noted):
             self.go(cross, bars(200).iloc[150:], self.dir(), warmup=bars(200).iloc[:150])
         self.assertEqual((seen, waiting), ([{}], {}))
+
+
+    def test_a_last_line_without_its_end(self):
+        """Its step isn't in the warm-up at all, so the run's own bars can give it whole."""
+        path = os.path.join(self.tmp, "warm.csv")
+        data = two(bars(30)).drop(columns="arrived")
+        before, times = data[data["t"] <= data["t"].iloc[30]], sorted(set(data["t"]))
+        t = times.index(before["t"].iloc[-1])
+        text = before.to_csv(index=False, lineterminator="\n")
+        index = pd.MultiIndex.from_arrays([pd.to_datetime(data["t"], unit="us", utc=True), data["instrument"]])
+        own, frame = data[data["t"] >= times[t - 1]], data.drop(columns=["t", "instrument"]).set_axis(index)
+        for s in (pair, tilt):
+            want = quiet(s.backtest, frame).equity
+            a, b = (len(x) for x in text.splitlines()[-2:])
+            for cut, n in ((1, t), (4, t), (b - 5, t), (a + b - 4, t - 1)):  # the last two in the line's time
+                with open(path, "w", encoding="utf-8", newline="") as f:
+                    f.write(text[:-cut])
+                run = self.go(s, own, self.dir(), warmup=path, bar="15min")
+                self.assertEqual(run.warmed_up, n)
+                self.assertIn(f"The warm-up ends before {iso(times[n])}", run.left_out[0])
+                self.assertEqual([bits(x) for x in run.equity], [bits(x) for x in want.iloc[n:]])
+                self.assertEqual(self.events(run).count("late"), 0)
+
+    def test_a_bad_bar(self):
+        """The warm-up starts over each time, so going on without the bar isn't offered: it wouldn't work."""
+        data = two(bars(20)).drop(columns="arrived").assign(_delist=0.0)
+        bad = data.copy()
+        bad.loc[8, "_delist"] = 0.5
+        d = self.dir()
+        for skip in (False, True):
+            with self.assertRaisesRegex(DataError, "a bar of the warm-up.*put it right there, or take it out") as e:
+                self.go(pair, data.iloc[19:], d, warmup=bad.iloc[:19], bar="15min", skip_refused=skip)
+            self.assertNotIn("skip", str(e.exception))
+        self.assertEqual(self.go(pair, data.iloc[19:], d, warmup=data.iloc[:19], bar="15min").warmed_up, 10)
 
 
 class Refusals(Warm):

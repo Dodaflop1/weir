@@ -550,6 +550,79 @@ class Replaced(Live):
         os.remove(first)
         self.assertEqual(len(run.until_end().equity), 20)
 
+    def details(self, run) -> list:
+        return [e["detail"] for e in run.events if e["event"] == "replaced"]
+
+    def test_what_the_first_file_got_while_the_run_was_busy(self):
+        """It is read to its end where the system lets a file be replaced while it is open; where it can't be, the
+        record says what may be missing."""
+        header, rows = lines(flat(bars(60)))
+        for start, seen in ((10, 10), (0, 0)):  # also when only its header was read
+            for how in ("in place", "another"):
+                path = self.path()
+                self.write(path, header + "".join(rows[:start]), "in place")
+                run = Runner(cross, bars=FollowBars(path), run_dir=self.dir(), bar="15min")
+                for _ in range(seen):
+                    run.step()
+                with open(path, "a", encoding="utf-8", newline="") as f:
+                    f.write("".join(rows[start:33]))
+                self.write(path, header + "".join(rows[33:]), how)
+                run.until_end()
+                kept = how == "another" and follow_module.CAN_HOLD
+                self.assertEqual(len(run.equity), 60 if kept else 27 + seen, (start, how))
+                if seen or kept:
+                    detail, = self.details(run)
+                    self.assertEqual("may not have been read" in detail, not kept)
+                self.assertEqual(replay(run.run_dir, cross).steps, len(run.equity))
+
+    def test_without_the_first_file_open(self):
+        """As on Windows."""
+        header, rows = lines(flat(bars(40)))
+        path = self.path()
+        self.write(path, header + "".join(rows[:10]), "in place")
+        with mock.patch.object(follow_module, "CAN_HOLD", False):
+            run = Runner(cross, bars=FollowBars(path), run_dir=self.dir(), bar="15min")
+            for _ in range(10):
+                run.step()
+            with open(path, "a", encoding="utf-8", newline="") as f:
+                f.write("".join(rows[10:20]))
+            self.write(path, header + "".join(rows[20:]), "another")
+            run.until_end()
+        self.assertEqual(len(run.equity), 30)
+        self.assertRegex(self.details(run)[0], r"Lines added to the first one after \S+Z may not have been read$")
+
+    def test_a_day_file_that_is_away_for_a_moment(self):
+        """The same one when it comes back: nothing is given twice, or noted."""
+        folder = self.path("feed")
+        os.makedirs(folder)
+        header, rows = lines(flat(bars(30)))
+        first, second = os.path.join(folder, "1.csv"), os.path.join(folder, "2.csv")
+        self.write(first, header + "".join(rows[:10]), "in place")
+        self.write(second, header + "".join(rows[10:20]), "in place")
+        run = Runner(cross, bars=FollowBars(folder), run_dir=self.dir(), bar="15min")
+        for _ in range(20):
+            run.step()
+        for name in (first, second):
+            os.replace(name, name + ".away")
+        self.assertIsNone(run._step(wait=False))
+        self.write(first, header + "".join(rows[:10]), "in place")
+        self.write(second, header + "".join(rows[10:]), "in place")
+        run.until_end()
+        self.assertEqual((len(run.equity), self.events(run)), (30, ["start", "stop"]))
+
+    def test_many_day_files(self):
+        """Only the last ones are kept open: a year of them would be more than a process may have."""
+        folder = self.path("feed")
+        os.makedirs(folder)
+        header, rows = lines(flat(bars(30)))
+        for i, row in enumerate(rows):
+            self.write(os.path.join(folder, f"{i:03}.csv"), header + row, "in place")
+        source = FollowBars(folder)
+        run = Runner(cross, bars=source, run_dir=self.dir(), bar="15min").until_end()
+        self.assertEqual(len(run.equity), 30)
+        self.assertEqual(sum(f.held is not None for f in source.files.values()),
+                         follow_module.HELD if follow_module.CAN_HOLD else 0)
+
 
 class Stopping(Live):
     def test_stop_from_another_thread_or_a_step(self):
@@ -760,12 +833,13 @@ class PlantedBugs(Live):
             self.assertEqual(go(), 1)
 
     def test_a_line_read_before_its_end(self):
-        def greedy(self):
+        def greedy(self, hold=True):
             with open(self.path, "rb") as f:
                 f.seek(self.at)
                 data = f.read()
             self.at += len(data)
-            return data.decode(), False
+            self.replaced = None
+            return self._headed(data.decode())
         header, rows = lines(flat(bars(3)))
         path = self.path()
         with mock.patch.object(follow_module._Lines, "read", greedy):

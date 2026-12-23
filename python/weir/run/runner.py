@@ -39,6 +39,7 @@ from .sources import CsvBars, check_name, iso
 
 PATIENCE_US = 200_000  # the longest wait for a bar before the runner looks up
 STALL_US = 1_000_000   # a wait longer than it was meant to be by this much: the computer was asleep
+IN_WARMUP = "It is a bar of the warm-up, which starts over each time: put it right there, or take it out"
 
 
 @dataclass
@@ -326,7 +327,7 @@ class Runner:
             raise DataError(f"the warm-up's bars have the inputs {given}, and the run's {self.inputs}")
         history.grid = self.grid
         history.subscribe(self.strategy.inputs, self.universe if history.instrument is not None else None,
-                          self.bar_us or 0, self.name, now=_clock_us())
+                          self.bar_us or 0, self.name, now=_clock_us(), whole=True)
 
     def _warm_up(self, history) -> None:
         """Run the strategy on the bars before the run's own. They are recorded like any others, but ``trades.csv`` and
@@ -369,13 +370,19 @@ class Runner:
             self.left_out.append(f"{n} bar{'s' if n > 1 else ''}{of} not used{'' if whose else ' yet'}, the first of {inst!r} at {iso(t)}: "
                                  f"{'they end' if n > 1 else 'it ends'} after the time on this computer's clock. "
                                  + ("The run takes it from its own bars once it has ended" if whose else
-                                    "The next start takes what has ended by then"))
+                                    "The next start takes what has ended by then")
+                                 + (". Nothing says for certain in which time zone the bars' days are, and a day can "
+                                    "have 25 hours, so an hour was added: `tz=` (`--tz`) names the zone"
+                                    if source.unsure else ""))
             self._event("unfinished", t, inst, self.left_out[-1])
         if source.torn:
+            waits = "" if source.waits is None else (
+                f" The warm-up ends before {iso(source.waits)}, the first step that may lack its bar." if whose else
+                f" No step from {iso(source.waits)} on is taken without it, so that its bar isn't late.")
             self.left_out.append(f"{whose or 'the file'}'s last line, which has no line ending, so it may be half "
-                                 "written. " + ("Add a line break at its end if the file is finished" if whose else
-                                 "It isn't lost: the next start takes it once it has one. If the file is finished, "
-                                 "add a line break at its end"))
+                                 f"written.{waits} " + ("Add a line break at its end if the file is finished" if whose
+                                 else "It isn't lost: the next start takes it once it has one. If the file is "
+                                 "finished, add a line break at its end"))
             self._event("unfinished", detail=self.left_out[-1])
 
     def _new_check(self) -> Check:
@@ -677,9 +684,11 @@ class Runner:
 
     def _replaced(self) -> None:
         """A feed's file was replaced by another, which is read from its beginning: it may have bars of the first."""
-        for path in self.source.replaced:
+        for path, read in self.source.replaced:
+            since = "" if self._looked is None else f" after {iso(self._looked)}"
             self._event("replaced", detail=f"{os.path.basename(path)} was replaced by another file, which is read from "
-                        "its beginning")
+                        "its beginning" + ("" if read else f". Lines added to the first one{since} may not have been "
+                                           "read"))
         self.source.replaced.clear()
         self._know(self.events)
 
@@ -849,7 +858,10 @@ class Runner:
             raise ValueError("this run is closed")
 
     def _flush(self) -> bool:
-        """The data's end: the held bars, then the open cross-section. False when nothing was left."""
+        """The data's end: the held bars, then the open cross-section. False when nothing was left. What waits for a
+        file's last line, which has no end yet, stays open: the next start takes it up again."""
+        if self.source.torn:
+            return False
         if self._held:
             self._release(math.inf)
             return True
@@ -947,8 +959,8 @@ class Runner:
     def _reject(self, b, why, message) -> DataError:
         """Record that a bar was refused before it reached the journal."""
         self._event("rejected", b.t_us, b.instrument, why)
-        return DataError(f"{message}. Put the bar right in the data, or go on without it: `skip_refused=True` "
-                         "(`--skip-refused`)")
+        return DataError(f"{message}. " + (IN_WARMUP if self._warm == math.inf else
+                         "Put the bar right in the data, or go on without it: `skip_refused=True` (`--skip-refused`)"))
 
     def _late(self, instrument, t) -> None:
         self._counts["late"] += 1
@@ -1010,7 +1022,8 @@ class Runner:
         self._counts["refused"] += 1
         self._unchecked = True
         self._event("refused", t, "", str(e))
-        return DataError(f"the strategy refused the bar at {iso(t)}: {e}")
+        return DataError(f"the strategy refused the bar at {iso(t)}: {e}"
+                         + (f". {IN_WARMUP}" if self._warm == math.inf else ""))
 
     def _in_lane_order(self, rows) -> list:
         if self.single:
