@@ -429,9 +429,17 @@ class DamagedFiles(Runs):
         for name in ("bars", "steps", "outputs"):
             for keep in (0, 5, 14):
                 run = Runner(cross, bars=CsvBars(bars(97)), run_dir=self.dir())
-                for _ in range(97):
+                for _ in range(96):
                     run.step()
+                snapshots = {}  # as they are when the new day opens: they are replaced only after its first step
+                for snapshot in ("state.json", "state-day.json"):
+                    with open(os.path.join(run.run_dir, snapshot), "rb") as f:
+                        snapshots[snapshot] = f.read()
+                run.step()
                 run._abandon()
+                for snapshot, content in snapshots.items():
+                    with open(os.path.join(run.run_dir, snapshot), "wb") as f:
+                        f.write(content)
                 first = os.path.join(run.run_dir, "bars", "2024-01-02.csv")
                 with open(first, "rb+") as f:  # the three files are opened before any row is written
                     f.truncate(len("# weir-bars 1\nt,instrument,open,high,low,close\n"))
