@@ -224,3 +224,4 @@ One detail when you compare a run with your own backtest of the same file: `pand
 | 5 | refused: another strategy or other settings than the run's, or a run that stopped at a bar the strategy refused |
 | 6 | another process is writing the run |
 | 8 | the run's files can't be written, such as on a full disk; what was written can still be replayed |
+| 130 | stopped at once by a second Ctrl-C |

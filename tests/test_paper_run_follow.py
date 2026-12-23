@@ -28,6 +28,7 @@ import pandas as pd
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
+from test_paper_run import CommandLine  # noqa: E402
 from test_paper_run import (ENGINES, PYTHON, Runs, arriving, bars, bits, cells, cross, feature_cases,  # noqa: E402
                             panel_cases, quiet, random_cases, spacing, unsynced, us)
 from test_paper_run_restarts import QUARTER, Killed, killed_at, pair, record, two  # noqa: E402
@@ -404,6 +405,41 @@ class Stopping(Live):
         run = Runner(cross, bars=FollowBars("-", _stream=io.BytesIO((header + "".join(rows)).encode())),
                      run_dir=self.dir(), bar="15min").forever()
         self.assertEqual(len(run.equity), 30)
+
+
+class Interrupted(CommandLine):
+    def test_a_second_one_ends_it_at_once(self):
+        d = self.dir()
+        n = [0]
+        real = Runner._update
+
+        def update(run, t, rows):
+            n[0] += 1
+            if n[0] == 30:
+                raise KeyboardInterrupt
+            return real(run, t, rows)
+        with mock.patch.object(Runner, "_update", update):
+            code, _, err = self.weir("run", self.file, "--bars", self.bars, "--bar", "15min", "--run", d)
+        self.assertEqual((code, err), (130, "weir: stopped at once; the next start puts the record right\n"))
+        code, out, err = self.weir("run", self.file, "--bars", self.bars, "--bar", "15min", "--run", d)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("29 steps so far", out)
+        self.assertEqual(self.weir("replay", d)[0], 0)
+
+    def test_killed_while_it_wrote_its_settings(self):
+        d = self.dir()
+        os.makedirs(d)
+        for name, text in ((".gitignore", "*\n"), ("run.toml", "[program\nna")):
+            with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+                f.write(text)
+        code, out, err = self.weir("run", self.file, "--bars", self.bars, "--bar", "15min", "--run", d)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("new run of cross", out)
+
+
+for _name in [n for n in dir(CommandLine) if n.startswith("test_")]:
+    setattr(Interrupted, _name, None)
+del CommandLine
 
 
 class Processes(Live):
