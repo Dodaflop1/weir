@@ -502,7 +502,7 @@ Phase 3 builds §10's item 3: futures programs in the IR and on the Rust engine,
    Bit 12 enters IR 26 as phase 2 built it.
 2. `backtest(chain)` runs on the chain's own table. `save()`, the fingerprint, sweeps' keys and live use the program's table: the spec's listing, or the table given with `contracts=`. A chain that disagrees with the table a program runs on is W0243.
 3. Rust runs its own chain stage. `engine=None` runs futures programs on Rust when it is built.
-4. The Rust live API is `Stream::update_chain`, `Stream::open_interest` (with an explicit `known_at`) and `Stream::reserve_chain` (4 bars a row and 64 waiting values by default), plus the roll and row accessors. The C ABI mirrors it.
+4. The Rust live API is `Stream::update_chain`, `Stream::open_interest` (with an explicit `known_at`) and `Stream::reserve_chain` (4 bars a row and 64 waiting values by default; a row may be given room for a bar of every contract in the table, LUC-160), plus the roll and row accessors. The C ABI mirrors it.
 5. Snapshots carry the stage's state, are the same bytes on both engines, and restore on either. `live.log` and `live.chain` start empty after a restore.
 6. `weir.sweep` takes a chain. `fragility()` still refuses futures strategies, with a reason that no longer names a phase.
 7. Account rules on futures run in Rust, mirroring phase 2.
