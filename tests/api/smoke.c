@@ -121,6 +121,7 @@ ABI(weir_panel_stream_events_taken, size_t (*)(const WeirPanelStream *, size_t, 
 ABI(weir_panel_stream_event_end, double (*)(const WeirPanelStream *));
 ABI(weir_batch_events_actions, int (*)(const WeirProgram *, const double *const *, size_t, size_t, const WeirEventTable *, size_t, size_t, double *, char *, size_t, WeirOverflow *));
 ABI(weir_panel_batch_long_events_actions, int (*)(const WeirProgram *, const double *const *, size_t, const size_t *, const size_t *, size_t, size_t, size_t, const WeirEventTable *, size_t, const size_t *, size_t, size_t, double *, char *, size_t, WeirPanelOverflow *));
+ABI_NOT_KEPT(weir_panel_batch_long_absent_fills, int (*)(const WeirProgram *, const double *const *, size_t, const size_t *, const size_t *, size_t, size_t, size_t, const WeirEventTable *, size_t, const size_t *, size_t, size_t, double *, WeirAbsentFill *, size_t, size_t *, char *, size_t, WeirPanelOverflow *));
 ABI_NOT_KEPT(weir_program_contracts, size_t (*)(const WeirProgram *));
 ABI_NOT_KEPT(weir_program_contract_name, size_t (*)(const WeirProgram *, size_t, char *, size_t));
 ABI_NOT_KEPT(weir_program_contract_dates, int (*)(const WeirProgram *, size_t, double *));

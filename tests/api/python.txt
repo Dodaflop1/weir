@@ -446,6 +446,13 @@ weir.PanelResult.capacity[participation_max]: key
 weir.PanelResult.capacity[participation_mean]: key
 weir.PanelResult.capacity[starved]: key
 weir.PanelResult.capital: attribute
+weir.PanelResult.carried_in: attribute
+weir.PanelResult.carried_in[exit_bar]: column
+weir.PanelResult.carried_in[exit_price]: column
+weir.PanelResult.carried_in[exit_time]: column
+weir.PanelResult.carried_in[instrument]: column
+weir.PanelResult.carried_in[reason]: column
+weir.PanelResult.carried_in[units]: column
 weir.PanelResult.cash: attribute
 weir.PanelResult.costs: method
 weir.PanelResult.costs()[commission]: column
@@ -755,6 +762,12 @@ weir.PortfolioResult.by_year(benchmark): argument 1, default None
 weir.PortfolioResult.by_year(freq): argument 3, default 'B'
 weir.PortfolioResult.by_year(periods): argument 2, default 252
 weir.PortfolioResult.capital: attribute
+weir.PortfolioResult.carried_in: attribute
+weir.PortfolioResult.carried_in[exit_price]: column
+weir.PortfolioResult.carried_in[exit_time]: column
+weir.PortfolioResult.carried_in[instrument]: column
+weir.PortfolioResult.carried_in[reason]: column
+weir.PortfolioResult.carried_in[units]: column
 weir.PortfolioResult.cash: attribute
 weir.PortfolioResult.counts: attribute
 weir.PortfolioResult.counts[clipped]: key
@@ -974,6 +987,12 @@ weir.Result.capacity[participation_max]: key
 weir.Result.capacity[participation_mean]: key
 weir.Result.capacity[starved]: key
 weir.Result.capital: attribute
+weir.Result.carried_in: attribute
+weir.Result.carried_in[exit_bar]: column
+weir.Result.carried_in[exit_price]: column
+weir.Result.carried_in[exit_time]: column
+weir.Result.carried_in[reason]: column
+weir.Result.carried_in[units]: column
 weir.Result.costs: method
 weir.Result.costs()[commission]: column
 weir.Result.costs()[entry_bar]: column

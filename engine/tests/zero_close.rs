@@ -1,8 +1,7 @@
-//! A portfolio with no lots meets a close of exactly 0 at a rebalance
-//! (design 0015, §14): its target is 0 / 0, a NaN order, which phase 3 must
-//! not count as a lot it can't apply. The expected bits, overflow counts and
-//! snapshot hash were taken from main before phase 3 (`0e31e83`), so this
-//! pins phase 2's results for an existing IR 9 program.
+//! A portfolio with no lots meets a close that isn't above 0 at a rebalance (LUC-173, design 0015 §12), on an
+//! existing IR 9 program: a target of 0 closes the instrument, another gives no order and holds it aside, and the
+//! other instrument rebalances. Before LUC-173 the first gave a NaN order (`0 / 0`), which this file pinned from
+//! before phase 3 (`0e31e83`); it was changed in place, saved programs included, with the owner's approval.
 
 // Not in the published crate, so not bound by its `rust-version` (Cargo.toml).
 #![allow(clippy::incompatible_msrv)]
@@ -31,15 +30,17 @@ const 0 1 0.0
 portfolio 7 0 1 2 3 5 4 4 13 1000.0 0.0 0.0 0.0 0.0 0.0 1.0 1.0 0.0 0.0 0.0 0.0 0.0
 ";
 
-fn zero_close_run() -> (Vec<u64>, u64, u64, u64) {
+/// The outputs (order, units and equity, each A's three rows, then B's), checked to be the row schedule's too, the
+/// overflows of both schedules and the live snapshot's hash. A closes at `close` on row 1, with weight `w`.
+fn zero_close_run(close: f64, w: f64) -> (Vec<f64>, u64, u64, u64) {
     let mut text = ZERO_CLOSE_IR.to_string();
     for j in 1..25 {
         text.push_str(&format!("slot 1 6 1 {j}.0\n"));
     }
     text.push_str("outputs 3 10 6 19\n"); // order, units, equity
     let p = Program::from_ir(&text).unwrap();
-    // lane-major rows of [open, close, w, reb]: A's close is 0 at the rebalance of row 1 (weight 0: 0 / 0)
-    let a = [[10.0, 10.0, 0.5, 1.0], [10.0, 0.0, 0.0, 1.0], [10.0, 10.0, 0.5, 0.0]];
+    // lane-major rows of [open, close, w, reb]: A's close is the odd one, at the rebalance of row 1
+    let a = [[10.0, 10.0, 0.5, 1.0], [10.0, close, w, 1.0], [10.0, 10.0, 0.5, 0.0]];
     let b = [[10.0, 10.0, 0.5, 1.0], [10.0, 10.0, 0.5, 1.0], [10.0, 10.0, 0.5, 0.0]];
     let (n, t) = (2, 3);
     let mut cols = vec![vec![0.0; n * t]; 4];
@@ -58,30 +59,45 @@ fn zero_close_run() -> (Vec<u64>, u64, u64, u64) {
     for r in 0..t {
         let vals: Vec<f64> = (0..n).flat_map(|l| (0..4).map(move |c| (l, c))).map(|(l, c)| cols[c][l * t + r]).collect();
         s.update(&vals, &[true, true], &mut o).unwrap();
+        for l in 0..n {
+            for k in 0..3 {
+                assert_eq!(o[l * 3 + k].to_bits(), out[(k * n + l) * t + r].to_bits(), "row {r} lane {l} output {k}");
+            }
+        }
     }
     let snap = s.snapshot();
     let mut h: u64 = 0xcbf2_9ce4_8422_2325; // FNV-1a over the snapshot
     for b in snap {
         h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
     }
-    (out.iter().map(|v| v.to_bits()).collect(), ov.count, s.overflowed(), h)
+    (out, ov.count, s.overflowed(), h)
 }
 
 #[test]
-fn a_zero_close_without_lots_keeps_phase_2s_results() {
-    let (bits, batch_overflows, live_overflows, hash) = zero_close_run();
-    // Lane A's order at the zero close is NaN: main gave x86's `0 / 0`, the
-    // negative NaN (`0xfff8000000000000`); since LUC-137 every output NaN is
-    // the positive quiet NaN, on every platform. The state keeps its own NaN:
-    // the snapshot's hash below is main's.
-    let want: [u64; 18] = [
-        0x4049000000000000, 0x7ff8000000000000, 0, 0x4049000000000000, 0xc039000000000000, 0, // order
-        0, 0x4049000000000000, 0x4049000000000000, 0, 0x4049000000000000, 0x4039000000000000, // units
-        0x408f400000000000, 0x407f400000000000, 0x408f400000000000, 0x408f400000000000, 0x407f400000000000,
-        0x408f400000000000, // equity
+fn a_target_of_0_closes_at_a_close_of_0() {
+    let (out, batch_overflows, live_overflows, hash) = zero_close_run(0.0, 0.0);
+    let want = [
+        50.0, -50.0, 0.0, 50.0, -25.0, 0.0, // order
+        0.0, 50.0, 0.0, 0.0, 50.0, 25.0, // units
+        1000.0, 500.0, 1000.0, 1000.0, 500.0, 1000.0, // equity
     ];
-    assert_eq!(bits, want, "the outputs differ from main's");
-    assert!(f64::from_bits(bits[1]).is_nan(), "lane A's order at the zero close is NaN, as before phase 3");
-    assert_eq!((batch_overflows, live_overflows), (0, 0), "a NaN order without a lot is not an overflow");
-    assert_eq!(hash, 0xfd78_65fb_09aa_e41a, "the snapshot's bytes differ from main's");
+    assert_eq!(out, want);
+    assert_eq!((batch_overflows, live_overflows), (0, 0));
+    assert_eq!(hash, 0x0167_3e69_02d8_1e4e, "the snapshot's bytes");
+    // at -5: 250 left, and B's 500 worth goes to half of it
+    let (out, ..) = zero_close_run(-5.0, 0.0);
+    assert_eq!(out[..6], [50.0, -50.0, 0.0, 50.0, -37.5, 0.0]);
+    assert_eq!(out[6..12], [0.0, 50.0, 0.0, 0.0, 50.0, 12.5]);
+}
+
+#[test]
+fn another_target_has_no_size_at_a_close_not_above_0() {
+    // A keeps its 50 units, worth what they are worth, held aside; B goes to half of its own 500,
+    // or of the equity where that is less (250 at -5)
+    for (close, b) in [(0.0, 25.0), (-0.0, 25.0), (-5.0, 12.5), (5e-324, 25.0)] {
+        let (out, batch_overflows, live_overflows, _) = zero_close_run(close, 0.5);
+        assert_eq!(out[..6], [50.0, 0.0, 0.0, 50.0, b - 50.0, 0.0], "orders at {close}");
+        assert_eq!(out[6..12], [0.0, 50.0, 50.0, 0.0, 50.0, b], "units at {close}");
+        assert_eq!((batch_overflows, live_overflows), (0, 0));
+    }
 }

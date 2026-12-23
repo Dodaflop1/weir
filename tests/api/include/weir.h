@@ -597,8 +597,9 @@ int weir_stream_open_interest(WeirStream *s, size_t contract, double known_at, d
 /* Take back the last `n` open-interest values pushed since the last row accepted (a row's own values, pushed
  * before weir_stream_update_chain, when it refuses the row). */
 int weir_stream_retract_open_interest(WeirStream *s, size_t n);
-/* Room for `bars` contract bars per row (4 until then, at most 64) and `open_interest` waiting values (64 until
- * then, at most 2^20); above either, WEIR_REJECTED. */
+/* Room for `bars` contract bars per row (4 until then; at most 64, or the number of contracts in the
+ * program's table if that is more) and `open_interest` waiting values (64 until then, at most 2^20); above either,
+ * WEIR_REJECTED. */
 int weir_stream_reserve_chain(WeirStream *s, size_t bars, size_t open_interest);
 /* After the last row: the stage's 13 columns of the last row that reached the program, the pending roll, the last
  * roll filled, and 8 counts: forced, deferred, carried, the contract held, the last row accepted (µs), a strategy's
