@@ -10,6 +10,7 @@ use crate::kernels::{Overflow, NAN};
 use crate::snapshot::{Reader, SnapshotError, Writer};
 use crate::stream::run_row;
 use crate::cs::{planted, Bug};
+use crate::panel::AbsentFill;
 use crate::{batch, panel, Overflows, PanelOverflows, PanelStream, Program, Stream, TickError};
 
 // ------------------------------------------------------------ declarations
@@ -1401,7 +1402,7 @@ impl Program {
     pub fn backtest_panel_long_events(&self, inputs: &[&[f64]], row: &[usize], lane: &[usize], lanes: usize,
                                       rows: usize, events: &[EventColumns], out: &mut [f64])
                                       -> Result<PanelOverflows, TickError> {
-        self.panel_long_events(inputs, row, lane, lanes, rows, events, None, DEFAULT_ACTION_CAPACITY, out)
+        self.panel_long_events(inputs, row, lane, lanes, rows, events, None, DEFAULT_ACTION_CAPACITY, out, None)
     }
 
     /// [`Program::backtest_panel_long_events`] with room for `actions` pending actions per lane
@@ -1413,13 +1414,29 @@ impl Program {
                                                    outputs: Option<&[usize]>, actions: usize, out: &mut [f64])
                                                    -> Result<PanelOverflows, TickError> {
         action_capacity(actions)?;
-        self.panel_long_events(inputs, row, lane, lanes, rows, events, outputs, actions, out)
+        self.panel_long_events(inputs, row, lane, lanes, rows, events, outputs, actions, out, None)
+    }
+
+    /// `backtest_panel_long_events_with_actions` (`events` empty for a program without event inputs), with the fills
+    /// a portfolio with `absent="last_close"` made in lanes without a cell on the row (LUC-172), by grid row, then
+    /// lane. For Weir's Python package.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn backtest_panel_long_absent_fills(&self, inputs: &[&[f64]], row: &[usize], lane: &[usize], lanes: usize,
+                                            rows: usize, events: &[EventColumns], outputs: Option<&[usize]>,
+                                            actions: usize, out: &mut [f64])
+                                            -> Result<(PanelOverflows, Vec<AbsentFill>), TickError> {
+        action_capacity(actions)?;
+        let mut fills = Vec::new();
+        let o = self.panel_long_events(inputs, row, lane, lanes, rows, events, outputs, actions, out,
+                                       Some(&mut fills))?;
+        Ok((o, fills))
     }
 
     #[allow(clippy::too_many_arguments)]
     fn panel_long_events(&self, inputs: &[&[f64]], row: &[usize], lane: &[usize], lanes: usize, rows: usize,
-                         events: &[EventColumns], select: Option<&[usize]>, actions: usize, out: &mut [f64])
-                         -> Result<PanelOverflows, TickError> {
+                         events: &[EventColumns], select: Option<&[usize]>, actions: usize, out: &mut [f64],
+                         absent: Option<&mut Vec<AbsentFill>>) -> Result<PanelOverflows, TickError> {
         let ir = &self.inner.ir;
         self.check_panel_long(inputs, row, lane, lanes, rows, select, out.len())?;
         if events.len() != ir.events.len() {
@@ -1450,7 +1467,7 @@ impl Program {
         }
         let mut widened: Vec<&[f64]> = inputs.to_vec();
         widened.extend(ev_cols.iter().map(|c| &c[..]));
-        let o = panel::run_long(ir, &widened, row, lane, lanes, rows, select, out);
+        let o = panel::run_long(ir, &widened, row, lane, lanes, rows, select, out, absent);
         Ok(PanelOverflows { count: o.count, first: o.first })
     }
 }

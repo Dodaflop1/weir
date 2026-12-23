@@ -854,12 +854,13 @@ pub(crate) struct Commission {
 
 impl Commission {
     /// The commission on `q` units (either sign) of point value `pv` filled at
-    /// `price` (a price, not ticks): `((|q| * pv) * price) * rate + |q| * unit
-    /// + order`, in that order of operations (the Python engine's).
+    /// `price` (a price, not ticks), in this order of operations (the Python engine's):
+    /// `((|q| * pv) * |price|) * rate + |q| * unit + order`. The percent is of the notional's size, so it is a cost at
+    /// a negative price too (LUC-175).
     #[inline]
     pub(crate) fn on(&self, q: f64, pv: f64, price: f64) -> f64 {
         let a = q.abs();
-        ((a * pv) * price) * self.rate + a * self.unit + self.order
+        ((a * pv) * price.abs()) * self.rate + a * self.unit + self.order
     }
 }
 
@@ -1514,7 +1515,8 @@ impl Broker {
     /// §4.1 on a roll's fill bar, at the open (`engine_py.Broker._roll_open`).
     fn roll_open(&mut self, r: f64, old_open: f64, o: f64, overflow: &mut Overflow, row: usize) {
         let Some(rb) = self.roll else { return };
-        let r = if r.is_nan() { 1.0 } else { r };
+        let no_factor = r.is_nan();
+        let r = if no_factor { 1.0 } else { r };
         if self.qty != 0.0 && old_open.is_nan() && !self.last_c.is_nan() {
             let c = self.last_c;
             self.close(c, EXPIRY, NAN, false, overflow, row); // nothing to roll from: the old contract's last close
@@ -1541,7 +1543,7 @@ impl Broker {
                 }
             }
         }
-        self.roll_rates(&rb, r);
+        self.roll_rates(&rb, if no_factor { self.no_factor_ratio(o) } else { r });
         if roll && self.roll_legs(&rb, r, old_open, o, overflow, row) {
             self.expired = false;
             if self.acct.is_some() {
@@ -1551,6 +1553,16 @@ impl Broker {
         }
         self.rescale(r, false, overflow, row);
         self.expired = false;
+    }
+
+    /// What a roll with no factor divides per-contract rates by (LUC-175): where a price is below 0, the size of the
+    /// new contract's open `o` over the old one's last close, else 1, as when either is 0 or missing.
+    fn no_factor_ratio(&self, o: f64) -> f64 {
+        let c = self.last_c;
+        if o.is_nan() || c.is_nan() || o == 0.0 || c == 0.0 || !(o < 0.0 || c < 0.0) {
+            return 1.0;
+        }
+        (o / c).abs()
     }
 
     /// Per-contract margin (D7, §4.3): from the new contract's open on, the rates read at the decision close are
@@ -1749,7 +1761,7 @@ impl Broker {
         let (mut stop, mut is_liq) = (self.stop, false);
         if self.margin.is_some() {
             (stop, is_liq) = self.with_level(side, self.stop);
-            let liq = self.liq_level();
+            let liq = self.liq_check();
             if !liq.is_nan() {
                 if let Some((f0, _)) = tv_exit_fill(side, start, h, l, liq, NAN, ticked) {
                     if path_exit(side, path, seg, start, liq, NAN, hi).is_none() {
@@ -1942,10 +1954,8 @@ impl Broker {
         // a forced fill on a volume so small that u / W overflows: D3's floor, as with no volume
         let part = if part.is_finite() { part } else { 1.0 };
         let part = if planted(Bug::NanImpactWithoutVolume) && (w.is_nan() || w <= 0.0) { NAN } else { part };
-        // with percent costs, of |price(raw)| as a percent is (design 0039, D2), so it is always a cost (§3.7);
-        // 0021's signed price otherwise, as before
-        let price = if self.costbits { self.price(raw).abs() } else { self.price(raw) };
-        let impact = price * (cap.k * part.sqrt());
+        // of |price(raw)|, so it is always a cost (design 0039 §3.7 with percent costs, LUC-175 without)
+        let impact = self.price(raw).abs() * (cap.k * part.sqrt());
         match &self.tick {
             // with percent costs, a tick grid rounds the impact with them, once (design 0039, D9)
             Some(_) if self.costbits && !planted(Bug::CostRoundedApart) => impact,
@@ -2037,11 +2047,12 @@ impl Broker {
     /// §3.2 step 2: the price at which equity meets the maintenance
     /// requirement, with the position, average and cash now. A long's level
     /// `(u * avg - cash) / (u * (1 - m))` (none when at most `NO_LONG_LEVEL`
-    /// times its average price), a short's `(cash + s * avg) / (s * (1 + m))`;
+    /// times its average price), a short's `(cash + s * avg) / (s * (1 + m))`
+    /// (with `below`, over `s * (1 - m)` when that is below 0, LUC-175);
     /// on a tick grid rounded against the trader (up for a long, down for a
     /// short), a level beyond ±2^53 ticks "always reached" for a long and
     /// "none" for a short, never a tick overflow. NaN: no level.
-    fn liq_level(&self) -> f64 {
+    fn liq_level(&self, below: bool) -> f64 {
         if self.qty == 0.0 {
             return NAN;
         }
@@ -2065,14 +2076,15 @@ impl Broker {
             level
         } else {
             let w = -self.qty * self.pv;
-            let d = w * (1.0 + self.m_s);
+            let have = self.cash + w * avg;
+            let d = w * if below && have < 0.0 { 1.0 - self.m_s } else { 1.0 + self.m_s };
             if d.is_nan() || d <= 0.0 {
                 return NAN;
             }
             if planted(Bug::LevelOnEntryPrice) {
                 (self.cash + w * avg - self.m_s * (w * avg)) / w
             } else {
-                (self.cash + w * avg) / d
+                have / d
             }
         };
         if !(level > f64::NEG_INFINITY && level < f64::INFINITY) {
@@ -2093,10 +2105,55 @@ impl Broker {
         }
     }
 
+    /// `liq_price`: `liq_level`, a short's below 0 on the value's size only where a price in use, the close `c` or the
+    /// average, is below 0: above 0 the column keeps its old bits, though charges can leave an account with a level
+    /// below 0 there (it is past it either way).
+    fn liq_shown(&self, c: f64) -> f64 {
+        self.liq_level(self.price(c) < 0.0 || self.price(self.avg) < 0.0)
+    }
+
+    /// The level the price is checked against: `liq_level`'s, or for a long whose level is at or below 0, which
+    /// `liq_price` doesn't show, `(u * avg - cash) / (u * (1 + m))`: there the requirement is on the value's size
+    /// (LUC-175). A fully funded long's is 0, a rounding residue on either side included. NaN: no level.
+    fn liq_check(&self) -> f64 {
+        if self.qty.is_nan() || self.qty <= 0.0 {
+            return self.liq_level(true);
+        }
+        let avg = self.price(self.avg);
+        let w = self.qty * self.pv;
+        let mut owed = w * avg - self.cash;
+        if owed.is_nan() {
+            return NAN;
+        }
+        let d = w * (1.0 - self.m_l);
+        let floor = if planted(Bug::RoundingResidueLevel) { 0.0 } else { (NO_LONG_LEVEL * avg).max(0.0) };
+        if d > 0.0 && owed / d > floor {
+            return self.liq_level(false);
+        }
+        if owed > -NO_LONG_LEVEL * (w * avg).abs() {
+            owed = 0.0;
+        }
+        let d = w * (1.0 + self.m_l);
+        if d.is_nan() || d <= 0.0 {
+            return NAN;
+        }
+        let level = owed / d;
+        if level.is_nan() || level == f64::NEG_INFINITY {
+            return NAN;
+        }
+        match &self.tick {
+            Some(tick) => {
+                let n = tick.level_ticks_raw(level, true);
+                if n.is_nan() || n.abs() > MAX_TICKS as f64 { NAN } else { n }
+            }
+            None => level,
+        }
+    }
+
     /// (the adverse level the path checks, whether it is the liquidation level `L`): the bracket stop or `L`,
     /// whichever the price reaches first; a stop exactly at `L` wins (the trader's own order, §3.2).
     fn with_level(&self, side: f64, stop: f64) -> (f64, bool) {
-        let liq = self.liq_level();
+        let liq = self.liq_check();
         if liq.is_nan() {
             return (stop, false);
         }
@@ -2114,6 +2171,9 @@ impl Broker {
     /// treated as missing on that bar (the side's constant applies) and counted (W0916). If a valid initial
     /// from a series is below the side's constant maintenance, the constant initial applies too.
     fn rates(&mut self, m: &Margin, i_series: f64, m_series: f64, overflow: &mut Overflow, row: usize) {
+        // LUC-175: dollars per contract over a negative close are still those dollars
+        let dollars = self.roll.as_ref().map_or(false, |rb| rb.per_contract);
+        let (i_series, m_series) = if dollars { (i_series.abs(), m_series.abs()) } else { (i_series, m_series) };
         let mut bad = false;
         let mut rates = [0.0; 4];
         let short_wins = !planted(Bug::SeriesOverShortConstants);
@@ -2183,7 +2243,7 @@ impl Broker {
         let funding_in = if funding_in.is_nan() && !planted(Bug::NanFundingPropagated) { 0.0 } else { funding_in };
         let mut g = funding_in + self.g_skip;
         if f.funding != 0.0 && f.every > 0.0 {
-            g += (f.funding * self.settlements(f, t)) * self.price(c);
+            g += (f.funding * self.settlements(f, t)) * self.price(c).abs(); // LUC-175: longs pay a positive rate
         }
         let g = if planted(Bug::FundingSignFlipped) { -g } else { g };
         let (g, deferred) = if planted(Bug::FundingAfterNextOpen) { (self.g_skip, g - self.g_skip) } else { (g, 0.0) };
@@ -2195,10 +2255,7 @@ impl Broker {
             let notional = (self.qty * self.pv) * self.price(c);
             if self.qty < 0.0 || planted(Bug::BorrowOnLongs) {
                 let b = if borrow_in.is_nan() { f.borrow } else { borrow_in / 100.0 };
-                borrow = ((b * dt) / YEAR_US) * -notional;
-                if planted(Bug::BorrowOnLongs) {
-                    borrow = borrow.abs();
-                }
+                borrow = ((b * dt) / YEAR_US) * notional.abs(); // LUC-175: always a cost
             } else if f.carry != 0.0 {
                 let equity = self.cash + self.money_move(self.qty, c);
                 let owed = notional - equity;
@@ -2472,7 +2529,7 @@ impl Broker {
         let fee = if reason == LIQUIDATION { self.margin.map_or(0.0, |m| m.liq_fee) } else { 0.0 };
         if reason == LIQUIDATION {
             // design 0022, D6: the fee, a fraction of the fill's notional
-            pnl -= fee * ((q.abs() * self.pv) * self.price(px));
+            pnl -= fee * ((q.abs() * self.pv) * self.price(px).abs());
         }
         self.cash += pnl;
         let slot = self.slot();
@@ -2738,7 +2795,7 @@ impl Broker {
         let [o, h, l, c, entry, exit, stop_in, target_in, limit_in, on_close, be_in, open_ref, volume, delisting,
              i_series, m_series, t, borrow_in, funding_in, trigger_in, cancel_in, act_in, off_in, s0, s1, s2, s3,
              t_cost, _, t_acct, roll_r, old_open, expire_in] = *a;
-        let liq = if self.margin.is_some() { self.liq_level() } else { NAN };
+        let liq = if self.margin.is_some() { self.liq_shown(NAN) } else { NAN };
         #[rustfmt::skip]
         let out = [self.qty, self.avg, self.cash, NAN, NAN, NAN, 0.0, NAN, self.pend, 0.0, self.stop, self.target,
                    NAN, self.pend_limit, 0.0, NAN, 0.0, NAN, NAN, NAN, NAN, 0.0,
@@ -3184,9 +3241,9 @@ impl Broker {
         if let Some(m) = self.margin {
             // read at this close: the next bar's entries and level
             self.rates(&m, i_series, m_series, overflow, row);
-            self.out[O_LIQ] = self.liq_level();
+            self.out[O_LIQ] = self.liq_shown(c);
             let mm = if self.qty > 0.0 { self.m_l } else { self.m_s };
-            self.out[O_MAINT] = if self.qty != 0.0 { mm * ((self.qty.abs() * self.pv) * self.price(c)) } else { 0.0 };
+            self.out[O_MAINT] = if self.qty != 0.0 { mm * ((self.qty.abs() * self.pv) * self.price(c).abs()) } else { 0.0 };
         }
         if self.financing.is_some() {
             self.out[O_FINANCING] = self.cum_funding;

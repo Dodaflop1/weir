@@ -3914,7 +3914,7 @@ class Broker:
     def _rc_comm(self, q, px):
         _, rate, unit, order, _, _ = self.rc
         a = abs(q)
-        return ((a * self.pv) * self._price(px)) * rate + a * unit + order
+        return ((a * self.pv) * abs(self._price(px))) * rate + a * unit + order
 
     def _adv_money(self, q, a):
         """The money ``|q|`` units pay for an adverse move of ``a`` per unit (ticks on a grid)."""
@@ -3965,7 +3965,8 @@ class Broker:
         against the old contract's open (step 0: a gap fills there, and nothing is rolled); a pending exit or
         reversal replaces the roll (the step's open closes the old contract at its open); else the two legs. The
         pending entry's levels are rescaled either way (with no factor, ``r`` is taken as 1: §3.4)."""
-        r = 1.0 if _isnan(r) else r
+        no_factor = _isnan(r)
+        r = 1.0 if no_factor else r
         if self.qty != 0.0 and _isnan(old_open) and not _isnan(self.last_c):
             self._close(self.last_c, EXPIRY, out)  # nothing to roll from (the old contract is gone): its last close
         roll = False
@@ -3986,7 +3987,7 @@ class Broker:
                         self._post_fill(fill)
                 else:
                     roll = True
-        self._roll_rates(r)
+        self._roll_rates(self._no_factor_ratio(o) if no_factor else r)
         if roll and self._roll_legs(r, old_open, o, out):
             self.expired = False
             if self.acct:  # D10: the roll is indivisible; its costs count, checked after both legs
@@ -3994,6 +3995,14 @@ class Broker:
             return
         self._rescale(r, False)
         self.expired = False
+
+    def _no_factor_ratio(self, o) -> float:
+        """What a roll with no factor divides per-contract rates by (LUC-175): where a price is below 0, the size of
+        the new contract's open ``o`` over the old one's last close, else 1, as when either is 0 or missing."""
+        c = self.last_c
+        if _isnan(o) or _isnan(c) or o == 0.0 or c == 0.0 or not (o < 0.0 or c < 0.0):
+            return 1.0
+        return abs(o / c)
 
     def _roll_rates(self, r) -> None:
         """Per-contract margin (D7, §4.3, as the owner decided on LUC-145): the rates read at the decision close
@@ -4167,8 +4176,8 @@ class Broker:
         return (weight * (delta * p)) / denom
 
     def _comm(self, q, px):
-        a = abs(q)
-        return ((a * self.pv) * self._price(px)) * self.c_rate + a * self.c_unit + self.c_order
+        a = abs(q)  # LUC-175: a percent of the notional's size, so a cost at a negative price too
+        return ((a * self.pv) * abs(self._price(px))) * self.c_rate + a * self.c_unit + self.c_order
 
     def _size(self, side, px, stop):
         q = self._size_units(side, px, stop)
@@ -4218,7 +4227,7 @@ class Broker:
 
     def _impact(self, raw, W, u):
         """The impact of a fill that brings the bar's filled total to ``u``
-        (D8): ``price(raw) * (k * sqrt(p))`` with the participation ``p = u / W``,
+        (D8): ``|price(raw)| * (k * sqrt(p))`` with the participation ``p = u / W``,
         0 for ``W = +inf`` and 1 for a forced fill with no usable volume (D3),
         or one whose ``u / W`` overflows (LUC-108); ``k = 0`` is no impact at
         all. On a tick grid, a whole number of ticks rounded up (against the trader)
@@ -4233,9 +4242,8 @@ class Broker:
             part = 1.0
         if not math.isfinite(part):
             part = 1.0  # a forced fill on a volume so small that u / W overflows: D3's floor, as with no volume
-        # with percent costs, of |price(raw)| as a percent is (D2), so it is always a cost (§3.7); 0021's signed
-        # price otherwise, as before
-        impact = (abs(self._price(raw)) if self.costbits else self._price(raw)) * (self.k * math.sqrt(part))
+        # of |price(raw)|, so it is always a cost (0039 §3.7 with percent costs, LUC-175 without)
+        impact = abs(self._price(raw)) * (self.k * math.sqrt(part))
         if self.tick and not self.costbits:
             return self.overflow.checked(level_to_ticks(impact, self.tick[0], self.tick[1], True))
         return impact  # with percent costs, a tick grid rounds it with them, once (design 0039, D9)
@@ -4374,14 +4382,15 @@ class Broker:
             out[self.o_capped] = 1.0
         return math.copysign(q_max, q)
 
-    def _liq_level(self, m_l, m_s):
+    def _liq_level(self, m_l, m_s, below=False):
         """§3.2 step 2: the price at which equity meets the maintenance
         requirement, with the position, average and cash now. A long's level
         ``(u * avg - cash) / (u * (1 - m))`` (none when at most
         ``NO_LONG_LEVEL`` times its average price: a fully funded long, whose
         exact level is 0 or below, can come out a few ulps above 0, which a tick
         grid would round up to a whole tick), a short's
-        ``(cash + s * avg) / (s * (1 + m))``; on a tick grid rounded against the
+        ``(cash + s * avg) / (s * (1 + m))``, or with ``below`` over ``s * (1 - m)`` when that is below 0, where
+        the requirement is on the value's size (LUC-175); on a tick grid rounded against the
         trader (up for a long, down for a short). NaN: no level, also when the
         divisor isn't above 0 (a subnormal position rounds it to 0)."""
         if self.qty == 0.0:
@@ -4397,10 +4406,11 @@ class Broker:
                 return NAN
         else:
             w = -self.qty * self.pv
-            d = w * (1.0 + m_s)
+            have = self.cash + w * avg
+            d = w * ((1.0 - m_s) if below and have < 0.0 else (1.0 + m_s))
             if not d > 0.0:
                 return NAN
-            level = (self.cash + w * avg) / d
+            level = have / d
         if not (level > -math.inf and level < math.inf):
             return NAN
         if self.tick:
@@ -4409,6 +4419,40 @@ class Broker:
             if _isnan(n) or abs(n) > MAX_TICKS:  # beyond the grid: a long's level is always reached, a short's never
                 return float(MAX_TICKS) if up and not _isnan(n) else NAN
             return n
+        return level
+
+    def _liq_shown(self, c):
+        """``liq_price``: ``_liq_level``, a short's below 0 on the value's size only where a price in use, the close
+        ``c`` or the average, is below 0: above 0 the column keeps its old bits, though charges can leave an account
+        with a level below 0 there (it is past it either way)."""
+        return self._liq_level(self.m_l, self.m_s, self._price(c) < 0.0 or self._price(self.avg) < 0.0)
+
+    def _liq_check(self, m_l, m_s):
+        """The level the price is checked against: ``_liq_level``'s, or for a long whose level is at or below 0,
+        which ``liq_price`` doesn't show, ``(u * avg - cash) / (u * (1 + m))``: there the requirement is on the
+        value's size (LUC-175). A fully funded long's is 0, a rounding residue on either side included. NaN: no
+        level."""
+        if not self.qty > 0.0:
+            return self._liq_level(m_l, m_s, True)
+        avg = self._price(self.avg)
+        w = self.qty * self.pv
+        owed = w * avg - self.cash
+        if _isnan(owed):
+            return NAN
+        d = w * (1.0 - m_l)
+        if d > 0.0 and owed / d > max(NO_LONG_LEVEL * avg, 0.0):
+            return self._liq_level(m_l, m_s)
+        if owed > -NO_LONG_LEVEL * abs(w * avg):
+            owed = 0.0
+        d = w * (1.0 + m_l)
+        if not d > 0.0:
+            return NAN
+        level = owed / d
+        if not level > -math.inf:
+            return NAN
+        if self.tick:
+            n = level_to_ticks(level, self.tick[0], self.tick[1], True)
+            return NAN if _isnan(n) or abs(n) > MAX_TICKS else n
         return level
 
     def _rates(self, i_series, m_series, out):
@@ -4420,6 +4464,8 @@ class Broker:
         valid initial from a series is below the side's constant maintenance, the constant initial applies too,
         so the pair always satisfies ``0 <= maintenance <= initial`` and ``maintenance < 1``."""
         bad = False
+        if self.roll and self.rc_per_contract:  # LUC-175: dollars over a negative close are still those dollars
+            i_series, m_series = abs(i_series), abs(m_series)
         rates = []
         for ci, cm, own_i, own_m in ((self.c_i, self.c_m, False, False),
                                      (self.c_is, self.c_ms, self.own_is, self.own_ms)):
@@ -4456,7 +4502,7 @@ class Broker:
         now for the time since the last stepped bar, each rounded once, taken from cash in that order."""
         g = (0.0 if _isnan(funding_in) else funding_in) + self.g_skip
         if self.f_rate != 0.0 and self.f_every > 0.0:
-            g = g + (self.f_rate * self._settlements(t)) * self._price(c)
+            g = g + (self.f_rate * self._settlements(t)) * abs(self._price(c))  # LUC-175: longs pay a positive rate
         funding = (u_open * self.pv) * g if u_open != 0.0 else 0.0
         borrow = carry = 0.0
         if self.qty != 0.0 and not _isnan(self.t_prev):
@@ -4464,7 +4510,7 @@ class Broker:
             notional = (self.qty * self.pv) * self._price(c)
             if self.qty < 0.0:
                 b = self.b_rate if _isnan(borrow_in) else borrow_in / 100.0
-                borrow = ((b * dt) / YEAR_US_BROKER) * -notional
+                borrow = ((b * dt) / YEAR_US_BROKER) * abs(notional)  # LUC-175: always a cost
             elif self.k_rate != 0.0:
                 equity = self.cash + self._money_move(self.qty, c)
                 owed = notional - equity
@@ -4590,7 +4636,7 @@ class Broker:
         gross = self._money_move(-q, px)
         pnl = gross - self._comm(q, px)
         if reason == LIQUIDATION:  # design 0022, D6: the fee, a fraction of the fill's notional
-            pnl = pnl - self.liq_fee * ((abs(q) * self.pv) * self._price(px))
+            pnl = pnl - self.liq_fee * ((abs(q) * self.pv) * abs(self._price(px)))
         self.cash = self.cash + pnl
         slot = 5 if self.exits == 0 else 15  # the first empty slot (design 0016, §3.1)
         # the entry commission is subtracted in the slot of the fill that brings the position to 0 (0021, §3.3),
@@ -4644,7 +4690,7 @@ class Broker:
             out += [NAN, NAN, NAN, 0.0]  # entry_req, exit_qty, exit2_qty, impact
         if self.margin:
             # liq_price (the level for the next bar), maintenance, and this bar's counts (design 0022)
-            out += [self._liq_level(self.m_l, self.m_s), NAN, 0.0, 0.0, 0.0]
+            out += [self._liq_shown(NAN), NAN, 0.0, 0.0, 0.0]
         if self.financing:
             out += [self.cum_funding, self.cum_borrow, self.cum_carry, 0.0]
         if self.entry_orders:
@@ -4955,9 +5001,9 @@ class Broker:
         if self.margin:
             ma = self.blocks[FLAG_MARGIN][1]
             self._rates(args[ma], args[ma + 1], out)  # read at this close: the next bar's entries and level
-            out[self.o_liq] = self._liq_level(self.m_l, self.m_s)
+            out[self.o_liq] = self._liq_shown(c)
             m = self.m_l if self.qty > 0.0 else self.m_s
-            out[self.o_maint] = m * ((abs(self.qty) * self.pv) * self._price(c)) if self.qty != 0.0 else 0.0
+            out[self.o_maint] = m * ((abs(self.qty) * self.pv) * abs(self._price(c))) if self.qty != 0.0 else 0.0
         if self.financing:
             o_f = self.o_funding
             out[o_f], out[o_f + 1], out[o_f + 2] = self.cum_funding, self.cum_borrow, self.cum_carry
@@ -4995,7 +5041,7 @@ class Broker:
         fill = None
         if self.margin:
             stop, is_liq = self._with_level(side, self.stop)
-            liq = self._liq_level(self.m_l, self.m_s)
+            liq = self._liq_check(self.m_l, self.m_s)
             if not _isnan(liq):
                 f0, _ = tv_exit_fill(side, start, h, l, liq, NAN, ticked)
                 if f0 is not None and path_exit(side, path, seg, start, liq, NAN, hi)[0] is None:
@@ -5065,7 +5111,7 @@ class Broker:
     def _with_level(self, side, stop):
         """(the adverse level the path checks, whether it is the liquidation level ``L``): the bracket stop or
         ``L``, whichever the price reaches first; a stop exactly at ``L`` wins (the trader's own order, §3.2)."""
-        liq = self._liq_level(self.m_l, self.m_s)
+        liq = self._liq_check(self.m_l, self.m_s)
         if _isnan(liq):
             return stop, False
         if _isnan(stop):
@@ -5488,7 +5534,7 @@ class Broker:
             if why == TARGET:
                 level = self.target
             elif why == LIQUIDATION:
-                level = self._liq_level(self.m_l, self.m_s)
+                level = self._liq_check(self.m_l, self.m_s)
             else:
                 level = self._with_level(side, self.stop)[0] if self.margin else self.stop
         elif self.margin:
@@ -5964,25 +6010,48 @@ class Portfolio:
     def _comm_at(self, q, px) -> float:
         """0014's commission on ``q`` units filled at ``px`` (the broker's ``_comm``, point value 1)."""
         a = abs(q)
-        return ((a * 1.0) * px) * self.c_rate + a * self.c_unit + self.c_order
+        return ((a * 1.0) * abs(px)) * self.c_rate + a * self.c_unit + self.c_order
 
     def _cost(self, i, d) -> float:
         """The cost of trading notional ``d`` (signed) in lane ``i`` at ``_px[i]``:
         commission at the fill price plus the adverse move on every unit."""
-        if d == 0.0:
-            return 0.0
         px = self._px[i]
-        q = abs(d) / self._p(px)
-        side = 1.0 if d > 0.0 else -1.0
+        if not self._p(px) > 0.0:
+            q, side = self._closing(i)
+        elif d == 0.0:
+            return 0.0
+        else:
+            q = abs(d) / self._p(px)
+            side = 1.0 if d > 0.0 else -1.0
         return self._comm_at(q, self._p(px + side * self.adv)) + self._money(q, self.adv)
 
     def _commission(self, i, d) -> float:
         """The commission part of ``_cost`` (the pre-trade basis books it on each fill)."""
-        if d == 0.0:
-            return 0.0
         px = self._px[i]
-        side = 1.0 if d > 0.0 else -1.0
-        return self._comm_at(abs(d) / self._p(px), self._p(px + side * self.adv))
+        if not self._p(px) > 0.0:
+            q, side = self._closing(i)
+        elif d == 0.0:
+            return 0.0
+        else:
+            q = abs(d) / self._p(px)
+            side = 1.0 if d > 0.0 else -1.0
+        return self._comm_at(q, self._p(px + side * self.adv))
+
+    def _closing(self, i) -> tuple:
+        """The units and the side of closing lane ``i``: the only order at a price at or below 0 (LUC-173), where a
+        notional gives no number of units."""
+        u = self.units[i]
+        return abs(u), 1.0 if u < 0.0 else -1.0
+
+    def _sizable(self, i, x, most) -> bool:
+        """Whether weight ``x`` (not 0) can be turned into units of lane ``i`` at ``_px[i]`` (LUC-173): the price is
+        above 0, and not so small that the units or their cost overflow, for at most ``max_gross`` of ``most``, which
+        the equity to size with never exceeds."""
+        p = self._p(self._px[i])
+        if not p > 0.0:
+            return False
+        d = min(abs(x), self.max_gross) * most
+        return not math.isfinite(d) or (math.isfinite(d / p) and math.isfinite(self._cost(i, d)))
 
     def _account(self) -> float:
         """cash + sum(units * mark) over lanes holding units, in lane order (Neumaier)."""
@@ -6182,8 +6251,8 @@ class Portfolio:
                 short = _Neumaier()
                 for j in range(n):
                     v = self._money(self.units[j], self.mark[j]) if self.units[j] != 0.0 else 0.0
-                    if v < 0.0:
-                        short.add(-v)
+                    if self.units[j] < 0.0:  # LUC-175: shorts only, on the size of their value
+                        short.add(abs(v))
                 if self.cash < 0.0:
                     short.add(-self.cash)
                 interest = self.borrow_rate * ((tt - self.last_t) / YEAR_US) * short.value()
@@ -6225,7 +6294,7 @@ class Portfolio:
             oj = out[j]
             u = self.units[j]
             oj[0], oj[1] = u, self.mark[j]
-            oj[2] = 0.0 if u == 0.0 else self._money(u, self.mark[j]) / equity
+            oj[2] = 0.0 if u == 0.0 else _div(self._money(u, self.mark[j]), equity)  # equity 0: as IEEE (Rust)
             oj[4] = self.pending[j]
             oj[12] = self.missed[j]
             oj[nl:] = acct
@@ -6242,6 +6311,29 @@ class Portfolio:
         """D2: the row rebalances when ``rebalance`` is true in any present lane."""
         return any(present[j] and not _isnan(reb[j]) and reb[j] != 0.0 for j in range(self.n))
 
+    def _only_closes(self, k, equity) -> float:
+        """The orders of a row with a price at or below 0 and nothing to size with (LUC-173): the lanes of
+        ``_idx[:k]`` whose target is 0 are closed, the others keep their units. Returns the turnover (NaN if no
+        lane is closed)."""
+        traded, closes = _Neumaier(), False
+        for m in range(k):
+            i = self._idx[m]
+            if self._w[i] != 0.0:
+                continue
+            d = -self.units[i]
+            closes = True
+            traded.add(abs(self._c[i]))
+            if self.min_notional > 0.0 and abs(self._money(d, self._px[i])) < self.min_notional:
+                d = 0.0
+            if self.pre_trade:
+                self._comm[i] = self._commission(i, -self._c[i])
+            if self.at_close:
+                self._q[i] = d
+            else:
+                self.pending[i] = d
+                self.pend_comm[i] = self._comm[i] if self.pre_trade else 0.0
+        return traded.value() / equity if closes else NAN
+
     def _decide(self, present, o, c, w, dl, lot, equity, out) -> float:
         """Step 5: set the orders (``_q`` and ``_comm``, or ``pending``), write
         each lane's ``target``, and return the turnover (NaN if no trade)."""
@@ -6249,6 +6341,12 @@ class Portfolio:
         ww, cv, px, q, comm, idx = self._w, self._c, self._px, self._q, self._comm, self._idx
         part = 0  # participating lanes, in lane order, go to idx[:part]
         clipped = False
+        most = _Neumaier()  # LUC-173: the equity plus every holding's size, at least what the targets are sized on
+        most.add(equity)
+        for j in range(n):
+            if self.units[j] != 0.0:
+                most.add(abs(self._money(self.units[j], self.mark[j])))
+        unpriced = False  # a price at or below 0, or too small to size at, on this row
         gross = _Neumaier()
         for j in range(n):
             q[j], comm[j], ww[j] = 0.0, NAN, 0.0
@@ -6259,10 +6357,15 @@ class Portfolio:
                 if self.long_only and x < 0.0:
                     x, clipped = 0.0, True
                 px[j] = c[j]
+                if x != 0.0 and not self._sizable(j, x, most.value()):
+                    unpriced = True
+                    continue  # LUC-173: no size at this price, so no order: held aside, as an absent lane
             elif self.last_close and not _isnan(self.mark[j]):
                 x, px[j] = 0.0, self.mark[j]
             else:
+                unpriced = unpriced or (self.units[j] != 0.0 and self.mark[j] <= 0.0)
                 continue
+            unpriced = unpriced or px[j] <= 0.0
             ww[j] = x
             idx[part] = j
             part += 1
@@ -6291,10 +6394,14 @@ class Portfolio:
                     idx[k] = j  # the solve's lanes: idx[:k] (k <= m, so participants not yet read stay intact)
                     k += 1
             elif self.units[j] != 0.0:
-                held.add(self._money(self.units[j], self.mark[j]))
+                v = self._money(self.units[j], self.mark[j])
+                if not (unpriced and v < 0.0):  # LUC-173: a holding worth less than 0 adds nothing to size with
+                    held.add(v)
         T = equity - held.value()
-        if equity <= 0.0 or T <= 0.0:
+        if equity <= 0.0:
             return NAN  # a bust account doesn't rebalance (step 6 liquidates it)
+        if T <= 0.0:
+            return self._only_closes(k, equity) if unpriced else NAN
         if self.pre_trade:
             x_cost = T
             acc = _Neumaier()
@@ -6306,14 +6413,16 @@ class Portfolio:
             v_after = solve_equity(T, ww, cv, idx, k, self._cost)
             x_cost = v_after
         if not v_after > 0.0:
-            return NAN
+            return self._only_closes(k, equity) if unpriced else NAN
         traded = _Neumaier()
         for m in range(k):
             i = idx[m]
             traded.add(abs(ww[i] * x_cost - cv[i]))
             # D8: the target rounded toward zero to the lot; an order below the minimum notional
             # at this close is dropped (the lane keeps its units)
-            d = lot_units((ww[i] * v_after) / self._p(px[i]), lot[i]) - self.units[i]
+            # (a lane at a price at or below 0 is here only to be closed: its target is 0 units)
+            p = self._p(px[i])
+            d = (lot_units((ww[i] * v_after) / p, lot[i]) if p > 0.0 else 0.0) - self.units[i]
             # a lot in use that can't be applied: no order, counted; without a lot a NaN order stays NaN
             lot_nan = _isnan(d) and not (_isnan(lot[i]) or lot[i] == 0.0)
             if lot_nan:
@@ -6721,7 +6830,8 @@ class PyProgram:
             warn_overflow(overflow.count, overflow.first, self.ir.lots)
         return out
 
-    def batch_panel(self, columns: list[np.ndarray], presence: np.ndarray, rows: np.ndarray | None = None):
+    def batch_panel(self, columns: list[np.ndarray], presence: np.ndarray, rows: np.ndarray | None = None,
+                    absent_fills: list | None = None):
         """Column schedule over a panel (design 0004).
 
         ``columns`` are (T, N) grids, one per input: a row per distinct
@@ -6732,8 +6842,8 @@ class PyProgram:
         a single instrument. A ``cs_*`` node runs row by row over the grid,
         reading each present lane's value at that row (D3). An absent cell's
         output is NaN and the lane's state is untouched there. ``rows`` (T, N),
-        if given, labels each cell for overflow warnings.
-        Returns (n_outputs, T, N)."""
+        if given, labels each cell for overflow warnings; ``absent_fills`` is
+        as in ``batch_panel_long``. Returns (n_outputs, T, N)."""
         presence = np.asarray(presence, dtype=bool)
         T, N = presence.shape
         overflow = _Overflow() if self.ir.counts_overflow else None
@@ -6746,7 +6856,8 @@ class PyProgram:
         if self.ir.lanes:
             pos = np.cumsum(presence, axis=0) - 1  # position of each present cell within its lane
             row_lanes = [[(int(j), int(pos[t, j])) for j in np.flatnonzero(presence[t])] for t in range(T)]
-        outs = self._run(lane_cols, [len(p) for p in present], labels, overflow, row_lanes)
+        outs = self._run(lane_cols, [len(p) for p in present], labels, overflow, row_lanes,
+                         absent_fills=absent_fills)
         out = np.full((len(self.ir.outputs), T, N), OUTPUT_NAN)
         for lane, p in enumerate(present):
             out[:, p, lane] = outs[lane]
@@ -6755,7 +6866,7 @@ class PyProgram:
         return out
 
     def batch_panel_long(self, columns: list[np.ndarray], t, lane, lanes: int, rows: int, cells=None,
-                         outputs=None, events=None, actions=None):
+                         outputs=None, events=None, actions=None, absent_fills=None):
         """Column schedule over a panel given as its present cells (LUC-57):
         ``columns`` (R,) each, one per input, ``t`` / ``lane`` (R,) each
         cell's grid row and lane, timestamp-major (``t`` never decreases);
@@ -6766,7 +6877,10 @@ class PyProgram:
         overflow warnings (else the cell's own index). Returns
         (n_outputs, R); with ``outputs`` (output indices, design 0017 phase
         5), (len(outputs), R), row m being output ``outputs[m]``: every
-        output is computed, only those are returned."""
+        output is computed, only those are returned. ``absent_fills``: a list
+        that gets the fills a portfolio with ``absent="last_close"`` made in
+        lanes without a cell on the row, which no output holds (LUC-172):
+        ``(grid row, lane, qty, price, cost, reason)``, by row, then lane."""
         sel = output_selection(outputs, len(self.ir.outputs))
         t = np.asarray(t, dtype=np.intp)
         lane = np.asarray(lane, dtype=np.intp)
@@ -6778,7 +6892,8 @@ class PyProgram:
         label = np.arange(R) if cells is None else np.asarray(cells)
         labels = [[int(r) for r in label[p]] for p in present]
         row_lanes = row_cells(t, lane, present, T) if self.ir.lanes else None
-        outs = self._run(lane_cols, [len(p) for p in present], labels, overflow, row_lanes, events, actions)
+        outs = self._run(lane_cols, [len(p) for p in present], labels, overflow, row_lanes, events, actions,
+                         absent_fills)
         out = np.full((len(self.ir.outputs) if sel is None else len(sel), R), OUTPUT_NAN)
         for j, p in enumerate(present):
             out[:, p] = outs[j] if sel is None else outs[j][sel]
@@ -6786,7 +6901,8 @@ class PyProgram:
             warn_overflow(overflow.count, overflow.first, self.ir.lots)
         return out
 
-    def _run(self, lane_cols, Ts, labels, overflow, row_lanes, events=None, actions=None) -> list:
+    def _run(self, lane_cols, Ts, labels, overflow, row_lanes, events=None, actions=None,
+             absent_fills=None) -> list:
         """The column schedule proper, node by node over every lane.
         ``lane_cols[l]`` are lane l's input columns (its present rows only),
         ``Ts[l]`` their length, ``labels[l]`` maps a position to the row
@@ -6810,7 +6926,7 @@ class PyProgram:
                 self._cs_column(i, node, cols, Ts, row_lanes)
                 continue
             if node.op == PORTFOLIO:
-                self._portfolio_column(i, node, cols, Ts, row_lanes, overflow, labels)
+                self._portfolio_column(i, node, cols, Ts, row_lanes, overflow, labels, absent_fills)
                 continue
             for lane in range(N):
                 self._column(i, node, cols[lane], lane_cols[lane], Ts[lane], overflow, labels[lane])
@@ -6844,10 +6960,11 @@ class PyProgram:
         for lane in range(N):
             cols[lane][i] = res[lane]
 
-    def _portfolio_column(self, i, node, cols, Ts, row_lanes, overflow, labels) -> None:
+    def _portfolio_column(self, i, node, cols, Ts, row_lanes, overflow, labels, absent_fills=None) -> None:
         """The portfolio node (design 0015): every grid row runs ``Portfolio.row``
         over all lanes, reading the present lanes' args, and scatters each
-        present lane's outputs into the node and its slots."""
+        present lane's outputs into the node and its slots; a fill in an
+        absent lane goes to ``absent_fills``, if given."""
         N = len(cols)
         k = Portfolio(node.params, overflow)
         k.add_lanes(N)
@@ -6858,7 +6975,7 @@ class PyProgram:
         out = [[NAN] * n_out for _ in range(N)]
         pos = [0] * N  # each present lane's position on this row: an overflow's label
         k.row_of = lambda j: pos[j] if labels[j] is None else labels[j][pos[j]]
-        for pairs in row_lanes:
+        for at, pairs in enumerate(row_lanes):
             for j, p in pairs:
                 c = cols[j]
                 present[j] = True
@@ -6870,6 +6987,12 @@ class PyProgram:
                 r, oj = res[j], out[j]
                 for m in range(n_out):
                     r[m][p] = oj[m]
+            if absent_fills is not None:
+                for j, oj in enumerate(out):
+                    if not present[j] and not _isnan(oj[5]):
+                        absent_fills.append((at, j, oj[5], k._p(oj[6]), oj[7], oj[8]))
+                    oj[5] = NAN  # so that no later row reads it again
+            for j, _ in pairs:
                 present[j] = False
         for lane in range(N):
             cols[lane][i:i + n_out] = res[lane]
