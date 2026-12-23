@@ -1,0 +1,22 @@
+weir-ir 17
+writer weir-signals 0.8.1
+signal reports_before_listing
+input 0 t Time time
+input 1 close Price
+output 0 count Ratio
+output 1 score Ratio
+output 2 before Ratio
+output 3 close Price
+inputs 2
+event 0 news scope instrument bar 3600000000.0 delay 0.0 period 0 revision 0 fields 1
+field 0 0 score Ratio
+evprog 0 2
+  input 0 1 0.0
+  lag 1 0 1 1.0
+nodes 5
+ev 0 5 0.0 2.0 -1.0 0.0 0.0
+input 0 1 1.0
+lag 1 1 1 1.0
+ev 0 5 0.0 0.0 0.0 0.0 0.0
+ev 0 5 0.0 0.0 1.0 0.0 0.0
+outputs 4 0 3 4 2

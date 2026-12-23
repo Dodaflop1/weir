@@ -1,0 +1,137 @@
+weir-ir 23
+writer weir-signals 0.8.1
+signal series_costs_in_ticks
+input 0 open Price tick=1/4
+input 1 high Price tick=1/4
+input 2 low Price tick=1/4
+input 3 close Price tick=1/4
+input 4 volume Volume
+input 5 side Ratio
+input 6 spread Ratio
+input 7 leave Bool
+output 0 position Volume
+output 1 avg_price Price
+output 2 cash Notional
+output 3 equity Notional
+output 4 entry_price Price
+output 5 exit_price Price
+output 6 exit_reason Ratio
+output 7 trade_pnl Notional
+output 8 next_entry Ratio
+output 9 next_exit Bool
+output 10 stop Price
+output 11 target Price
+output 12 entry_qty Volume
+output 13 entry_limit Price
+output 14 on_close Bool
+output 15 exit2_price Price
+output 16 exit2_reason Ratio
+output 17 exit2_pnl Notional
+output 18 entry_req Volume
+output 19 exit_qty Volume
+output 20 exit2_qty Volume
+output 21 impact Notional
+output 22 entry_adverse Price
+output 23 exit_adverse Price
+output 24 exit2_adverse Price
+output 25 entry_impact Price
+output 26 exit_impact Price
+output 27 exit2_impact Price
+output 28 cost_slippage Price
+output 29 cost_half_spread_pct Ratio
+output 30 cost_held Ratio
+output 31 cost_unseen Ratio
+output 32 cost_stale Ratio
+output 33 volume Volume
+output 34 open_volume Volume
+inputs 8
+nodes 78
+input 0 1 0.0
+input 0 1 1.0
+input 0 1 2.0
+input 0 1 3.0
+input 0 1 5.0
+const 0 1 0.0
+const 0 1 -0.0125
+const 0 1 nan
+const 0 1 nan
+input 0 1 7.0
+lag 1 9 1 1.0
+const 0 1 nan
+isnan 1 0 0
+isnan 1 1 0
+or 2 12 13 0
+isnan 1 2 0
+or 2 14 15 0
+isnan 1 3 0
+or 2 16 17 0
+not 1 18 0
+input 0 1 4.0
+isnan 1 20 0
+where 3 21 5 20 0
+scan 3 19 22 21 2 1.0 0.0
+{
+  input 0 1 0.0
+  input 0 1 1.0
+  input 0 1 2.0
+  input 0 1 3.0
+  input 0 1 4.0
+  where 3 2 4 0 0
+  where 3 2 3 1 0
+  yield 2 5 6
+}
+slot 1 23 1 1.0
+const 0 1 nan
+where 3 23 25 24 0
+lag 1 26 1 1.0
+t2p 1 3 2 1 4
+input 0 1 6.0
+mul 2 28 29 0
+const 0 1 1024.0
+div 2 30 31 0
+const 0 1 64.0
+div 2 29 33 0
+broker 16 0 1 2 3 4 5 6 7 8 10 11 27 20 5 32 34 31 1.0 0.0 140.0 1.0 90000.0 0.0 0.0 0.0 1.0 2.0 0.0 0.0 0.0 0.0 1.0 1 4 1025 0.3 0.03 0.0 1.0 0.0 1.0 -1.0 0.0 -1.0 0.0 -1.0 1.0 -1.0
+slot 1 35 1 1.0
+slot 1 35 1 2.0
+slot 1 35 1 3.0
+slot 1 35 1 4.0
+slot 1 35 1 5.0
+slot 1 35 1 6.0
+slot 1 35 1 7.0
+slot 1 35 1 8.0
+slot 1 35 1 9.0
+slot 1 35 1 10.0
+slot 1 35 1 11.0
+slot 1 35 1 12.0
+slot 1 35 1 13.0
+slot 1 35 1 14.0
+slot 1 35 1 15.0
+slot 1 35 1 16.0
+slot 1 35 1 17.0
+slot 1 35 1 18.0
+slot 1 35 1 19.0
+slot 1 35 1 20.0
+slot 1 35 1 21.0
+slot 1 35 1 22.0
+slot 1 35 1 23.0
+slot 1 35 1 24.0
+slot 1 35 1 25.0
+slot 1 35 1 26.0
+slot 1 35 1 27.0
+slot 1 35 1 28.0
+slot 1 35 1 29.0
+slot 1 35 1 30.0
+slot 1 35 1 31.0
+slot 1 35 1 32.0
+t2p 1 36 2 1 4
+t2p 1 39 2 1 4
+t2p 1 40 2 1 4
+t2p 1 45 2 1 4
+t2p 1 46 2 1 4
+t2p 1 48 2 1 4
+t2p 1 50 2 1 4
+t2p 1 57 2 1 4
+t2p 1 58 2 1 4
+t2p 1 59 2 1 4
+outputs 35 35 68 37 38 69 70 41 42 43 44 71 72 47 73 49 74 51 52 53 54 55 56 75 76 77 60 61 62 63 64 65 66 67 20 26

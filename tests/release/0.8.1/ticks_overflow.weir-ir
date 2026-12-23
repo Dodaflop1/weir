@@ -1,0 +1,21 @@
+weir-ir 7
+writer weir-signals 0.8.1
+signal ticks_overflow
+input 0 x Price tick=1/4
+output 0 double Price
+output 1 sum Price
+output 2 total Price
+output 3 both Price
+inputs 1
+nodes 10
+input 0 1 0.0
+imul 1 0 1 5
+t2p 1 1 2 1 4
+irsum 1 0 1 4.0
+t2p 1 3 2 1 4
+icumsum 1 0 0
+t2p 1 5 2 1 4
+lag 1 0 1 7.0
+iadd 2 0 7 0
+t2p 1 8 2 1 4
+outputs 4 2 4 6 9
