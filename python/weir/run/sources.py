@@ -61,6 +61,7 @@ class CsvBars:
 
     name, live = "csv", False  # not live: the bars say when they arrived
     ended = True
+    grid = None  # the runner's calendar (``expected.Grid``), which says when each bar ends
 
     def __init__(self, data, *, time: str | None = None, tz: str | None = None):
         import pandas as pd
@@ -189,6 +190,8 @@ class CsvBars:
     def _ends(self, bar_us: int) -> np.ndarray:
         """When each bar ends. ``self.unsure`` is set for daily bars of a zone that can't be told."""
         self.unsure = False
+        if self.grid is not None:
+            return self.grid.ends(self.t)
         if bar_us < DAY_US or bar_us % DAY_US or not len(self.t):
             return self.t + bar_us
         ends = self._calendar_ends(bar_us // DAY_US)

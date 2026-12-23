@@ -421,7 +421,7 @@ Also:
 
 ## 14. Phase 2 as built (LUC-179)
 
-Phase 2 is six pull requests: continuing a run by replaying its journal; snapshots; `FollowBars` and the real clock; the calendar, W0948 and the grid check; warm-up; the settings file. This section grows with them. **Built so far: the first three.**
+Phase 2 is six pull requests: continuing a run by replaying its journal; snapshots; `FollowBars` and the real clock; the calendar, W0948 and the grid check; warm-up; the settings file. This section grows with them. **Built so far: the first four.**
 
 ### Owner's decisions, 23 December 2026
 
@@ -476,3 +476,13 @@ Technical choices, not owner decisions:
 4. **The loop looks up at least five times a second,** for a deadline, a held bar or a stop. A file is looked at ten times a second. There is no thread, except one that passes on the lines of standard input, which can't be read with a time limit.
 5. **The end of standard input ends the run, and leaves an open step open,** as decision E has it for a feed: the program that wrote it may have died halfway through a step.
 6. **The day is checked when the next day's first bar comes, or at a stop.** The check is a backtest of the whole journal, so that bar waits for it.
+
+### The calendar
+
+Technical choices, not owner decisions:
+
+1. **The grid is 0018's table of `bar=` buckets on the calendar.** Bars follow one another from the session's open, and again from the end of its break; the last one is cut at the close. So `calendar=` needs bars that divide a day, or daily ones. Other lengths run without a calendar.
+2. **A bar is missing once the run has gone past it.** The count is a function of the bars journal and of `closes.csv`, so a restart finds the same one. On a live feed a session is also over one bar's length after its close (or the deadline, if that is longer), even if nothing more comes.
+3. **The count is in instruments and bars:** a step that nobody reported counts once for each instrument. An instrument after its last bar (`_delist`) isn't expected.
+4. **A run stopped inside a session tells the count so far.** Continued, it tells the whole session's count at the end, if there were more.
+5. **An exchange's calendar is known by its name.** `exchange_calendars` revises its schedules, so a digest would refuse a run after each update. A `Calendar` of the user's own has a digest in `run.toml`, and must be given again when the run is continued.

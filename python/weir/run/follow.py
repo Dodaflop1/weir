@@ -94,6 +94,7 @@ class FollowBars:
 
     name, live = "follow", True
     unsure = False
+    grid = None  # the runner's calendar, which says when each bar ends
 
     def __init__(self, path, *, format: str | None = None, time: str | None = None, tz: str | None = None,
                  _stream=None):
@@ -246,6 +247,7 @@ class FollowBars:
         if ("instrument" in frame) != (self.instrument is not None):
             raise DataError(f"{path}: some bars name their instrument and some don't")
         part = CsvBars(frame, time=self.time_given, tz=self.tz)
+        part.grid = self.grid
         columns = part.columns(self._inputs)
         ends = part._ends(self._bar_us)
         self.unsure |= part.unsure

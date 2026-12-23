@@ -22,8 +22,8 @@ def add_parsers(sub) -> None:
         description=("Feed bars, from a file or as they are written, to a strategy or a portfolio one closed bar at a "
                      "time, fill its orders as its backtest does, and keep a record in a directory. Each day of the "
                      "record is checked against the backtest of the bars. The same command again continues the run, "
-                     "however it ended: the bars it has are skipped. FILE.py is imported, so its top-level code runs: only run files you "
-                     "trust."), epilog=EXIT_CODES)
+                     "however it ended: the bars it has are skipped. FILE.py is imported, so its top-level code runs: "
+                     "only run files you trust."), epilog=EXIT_CODES)
     run.add_argument("strategy", metavar="FILE.py[:NAME] | DIR", help="The strategy; NAME when the file has several. "
                      "Or the directory of a run to continue, with its own strategy and settings.")
     run.add_argument("--paper", action="store_true", help="Fill on paper. The default, and the only broker so far.")
@@ -39,6 +39,8 @@ def add_parsers(sub) -> None:
     run.add_argument("--skip-refused", action="store_true", help="Continue a run that stopped at a bar the strategy "
                      "refused, without that bar.")
     run.add_argument("--bar", metavar="LENGTH", help="The bars' length, e.g. 1min or 1D.")
+    run.add_argument("--calendar", metavar="NAME", help="The market's calendar: 24/7, FX, or an exchange such as XNYS. "
+                     "With it, missing bars are reported, and a bar outside its hours stops the run.")
     run.add_argument("--universe", metavar="A,B,...", help="The instruments to run (default: all in the file).")
     run.add_argument("--instrument", metavar="NAME", help="The market of bars that don't name theirs. It is part of "
                      "every order's id (default: the strategy's name).")
@@ -120,7 +122,7 @@ def _run(args) -> int:
         manifest = read_manifest(run_dir)
     run = Runner(program, bars=_source(bars, args, manifest), run_dir=run_dir, bar=args.bar,
                  universe=universe, deadline=args.deadline, engine=args.engine, instrument=args.instrument,
-                 source=source, skip_refused=args.skip_refused)
+                 source=source, skip_refused=args.skip_refused, calendar=args.calendar)
     before = run.equity
     print(_start_line(run, before), flush=True)  # a mistyped directory shows at once
     with _stopped_by_signals(run):

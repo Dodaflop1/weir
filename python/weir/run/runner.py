@@ -21,6 +21,7 @@ from ..live import Assembler, _name_order
 from . import program as programs
 from . import state
 from .book import STEP_COLUMNS, Book, Rebuild
+from .expected import Grid, Missing, day_name, name_of
 from .follow import FollowBars
 from .errors import DataError, ParityError, Refused
 from .journal import (BARS_VERSION, FORMAT, MANIFEST, OURS, Journal, Lock, Reader, begun, day_of, read_manifest,
@@ -77,6 +78,10 @@ class Runner:
     give their orders the same ids (the strategy's name stands in for it). ``source`` is ``weir run``'s: the strategy's
     file and its name there.
 
+    ``calendar`` (``"24/7"``, ``"FX"``, an exchange such as ``"XNYS"``, or a ``Calendar``) says which bars to expect.
+    One that isn't on its grid stops the run, a session's last bar ends at the close, and the bars that never came are
+    counted and reported once per session (W0948).
+
     A bar the strategy refuses stops the run, and it can't be continued until ``skip_refused=True`` says to leave that
     bar out.
 
@@ -88,7 +93,7 @@ class Runner:
 
     def __init__(self, strategy, *, bars, run_dir, broker=None, bar=None, universe=None, deadline=None,
                  clock_tolerance=None, engine: str | None = None, instrument: str | None = None,
-                 source: tuple | None = None, skip_refused: bool = False):
+                 source: tuple | None = None, skip_refused: bool = False, calendar=None):
         self.strategy = strategy
         programs.check(strategy)
         self.fingerprint = programs.fingerprint(strategy)
@@ -122,6 +127,19 @@ class Runner:
                     self._agree(f"`{name}`", was.get(key), value)
             self.bar_us, self.tolerance, due = was.get("bar_us"), was["clock_tolerance_us"], was.get("deadline_us")
             engine = was["engine"]
+            own = was.get("calendar")
+            if calendar is not None:
+                self._agree("`calendar`", own, name_of(calendar))
+            elif own is not None and "@" in own:
+                raise Refused(f"{self.run_dir} runs on the calendar {own.partition('@')[0]!r}, a `Calendar` of your "
+                              "own: pass it again as `calendar=`")
+            else:
+                calendar = own
+        self.grid = None
+        if calendar is not None:
+            if self.bar_us is None:
+                raise ValueError("`calendar=` says which bars to expect, which needs their length: `bar=`")
+            self.grid = self.source.grid = Grid(calendar, self.bar_us)
         if self.source.live and self.bar_us is None:
             raise Refused("a run on a live feed needs `bar=` (`--bar`): without it nothing can tell that a bar has "
                           "closed")
@@ -235,7 +253,9 @@ class Runner:
                             "source": None if source is None else programs.stored_source(*source, d)},
                 "run": {"format": FORMAT, "weir": __version__, "engine": self.engine, "bar_us": self.bar_us,
                         "deadline_us": deadline,
-                        "clock_tolerance_us": self.tolerance, "universe": self.universe},
+                        "clock_tolerance_us": self.tolerance, "universe": self.universe,
+                        "calendar": None if self.grid is None else self.grid.name,
+                        "missing_bars": "not counted: the run has no calendar" if self.grid is None else "counted"},
                 "bars": {"source": self.source.name,
                          "path": (self.source.path if self.source.path in (None, "-")
                                   else programs.relative(self.source.path, d)),
@@ -259,6 +279,7 @@ class Runner:
                      engine=self.engine)
 
     def _reset(self) -> None:
+        self._missing = None if self.grid is None else Missing(self.grid, self.universe)
         self._journal = None
         self._last: dict = {}      # instrument -> the start of its last bar taken
         self._ended: dict = {}     # instrument -> that bar's end
@@ -538,6 +559,36 @@ class Runner:
                 k.revised |= e["event"] == "revised"
         if self.assembler is not None and self._last:
             self.assembler._last = max(self._last.values())
+        if self.grid is not None and self._last:
+            self._ended = {inst: self.grid.bar(t)[1] for inst, t in self._last.items()}
+            self._count_again(events)
+
+    def _count_again(self, events) -> None:
+        """The missing bars of the session the journal ends in, as the run had counted them."""
+        told = {}
+        for e in events:
+            if e["event"] == "missing":
+                told[self.grid.bar(int(e["t"]))[2]] = int(e["detail"].partition(" ")[0])
+        self._missing = Missing(self.grid, self.universe, told)
+        times = sorted({t for t, _, _ in self._equity} | self._refused)
+        session, i = self.grid.bar(times[-1])[2], len(times) - 1
+        while i > 0 and self.grid.bar(times[i])[2] == session:
+            i -= 1
+        if "_delist" in self.inputs:
+            k = self.inputs.index("_delist")
+            for inst, t in self._last.items():
+                if self._seen[inst][t][k] == 1.0:
+                    self._missing.gone[inst] = self.grid.bar(t)[0]
+        for t in times[i:]:
+            self._missing.step(t, [inst for inst in self.universe if t in self._seen.get(inst, ())])
+        self._missing.report(before=session)  # told when the session began
+
+    def _tell_missing(self, sessions) -> None:
+        for date, n, start, inst in sessions:
+            bars = f"{n} expected bar{'s' if n > 1 else ''} of the session of {day_name(date)} never came"
+            self._event("missing", start, inst, f"{bars[bars.index(' ') - len(str(n)):]}; this is the first")
+            warnings.warn(f"W0948: {bars}, the first {inst!r} at {iso(start)}: the strategy went on without them, as a "
+                          "backtest of the same data would", _warning(), stacklevel=2)
 
     def _skipped(self, b, values) -> bool:
         """Whether this bar is one the record already has, given again after a restart. The first time it comes, it is
@@ -597,6 +648,9 @@ class Runner:
         if self._steps:
             return True
         bars = self.source.poll(self._patience(now) if wait else 0.0)
+        if not bars and self._missing is not None and (self.assembler is None or self.assembler._open is None):
+            slack = max(self.bar_us, 0 if self.assembler is None else self.assembler.deadline or 0)
+            self._tell_missing(self._missing.closed(int(now - slack)))
         now = max(self.now, _clock_us())
         for b in bars:
             b.arrived_us = int(now)
@@ -700,7 +754,7 @@ class Runner:
                 self._event("rejected", b.t_us, b.instrument, "closer to the bar before than the bar's length")
                 raise DataError(f"the bars of {b.instrument!r} at {iso(last)} and {iso(b.t_us)} are closer than the "
                                 "run's `bar=`: the first hadn't closed when the second began")
-            problem = self._odd(b.values)
+            problem = (None if self.grid is None else self.grid.problem(b.t_us)) or self._odd(b.values)
             if problem:
                 self._event("rejected", b.t_us, b.instrument, problem)
                 raise DataError(f"the bar of {b.instrument!r} at {iso(b.t_us)} can't be used: {problem}")
@@ -750,6 +804,8 @@ class Runner:
         """§3.1, in its order: the journal, the model, the step, the fills. For a panel this is the Assembler's
         ``live.update``, and its close is written before the model runs: it says that the cross-section is whole."""
         day = day_of(t)
+        if self._missing is not None:
+            self._tell_missing(self._missing.step(t, rows, [i for i, v in rows.items() if v.get("_delist") == 1.0]))
         if day != self._journal.day:
             self._end_day()
             self._day_start = state.day_start(self._book, self._held_units(), self._journal.trades.mark(),
@@ -838,6 +894,8 @@ class Runner:
 
     def _finish(self, how: str) -> None:
         try:
+            if self._missing is not None:
+                self._tell_missing(self._missing.report())
             self._end_day()
             self._event("stop", detail=f"{len(self._days)} days, {len(self._equity)} steps; {how}")
         finally:

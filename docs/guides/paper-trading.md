@@ -129,7 +129,7 @@ A run needs a directory of its own. The files are plain text, and nothing in the
 | `trades.csv` | one row per closed trade |
 | `fills.csv` | every fill; its `commission` is empty for a strategy, which means not given, not zero (below) |
 | `closes.csv` | when each cross-section of a panel closed and why, and the late bars |
-| `events.csv` | the starts, restarts and stops, and bars that were repeated, revised, early or refused |
+| `events.csv` | the starts, restarts and stops, and bars that were missing, repeated, revised, early or refused |
 | `days.csv` | one row per finished day, with the lengths and hashes of its files |
 | `state.json`, `state-day.json` | what a restart goes on from; only there to save time |
 
@@ -157,6 +157,23 @@ On a live feed, a bar arrives when the run reads it. In a file, without more inf
 - A bar said to have arrived before its own end hadn't closed, so using it would be lookahead. Up to 2 seconds early, it waits for its end; earlier than that, the run stops.
 
 **Times and days.** Times are dates with a time, or whole microseconds since 1970; numbers that look like seconds, milliseconds or `20240101` are refused, and so are microseconds within 49 days of 1970, which look the same: write those as dates. `--tz America/New_York` says which zone the times without one are in. For daily bars it also says when a day ends, which matters when the clocks change and a day has 23 or 25 hours. If daily bars have an `arrived` column and the file can't say which zone its days are in, the run asks for `--tz` instead of guessing.
+
+## Missing bars
+
+Name the market's calendar and the run knows which bars to expect:
+
+```bash
+weir run trend.py --bars follow:feed.csv --run runs/live --bar 5min --calendar FX
+```
+
+It can be `24/7`, `FX`, or an exchange such as `XNYS` (this needs `pip install "weir-signals[calendars]"`). In Python, `calendar=` also takes a `Calendar` of your own.
+
+- **Bars that never came are counted and reported once per trading session** (W0948), when the session is over or the run stops, with the first one. `events.csv` has the same. The strategy went on without them, as a backtest of the same data would.
+- **A bar outside the calendar's hours, or not on its grid, stops the run.** For pre-market bars, take them out of the data or use a calendar that has those hours.
+- **A session's last bar ends at the close,** even if it is shorter than the others: 15:30 to 16:00 with 1-hour bars.
+- **Daily bars** may be stamped with their date or with the session's open.
+
+Without a calendar nothing tells the run that a bar is missing, and `run.toml` says so.
 
 ## Several instruments
 
