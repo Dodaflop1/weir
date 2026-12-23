@@ -50,7 +50,15 @@ def _link_demo(app, pagename, templatename, context, doctree):
         context["body"] = context["body"][:start] + _demo + context["body"][start:]
 
 
+def _unsearched(app, doctree):
+    """Search leaves out the design documents and audits: they are long, and came before every guide."""
+    name = app.env.docname
+    if name.startswith(("design/", "audit-")):
+        app.env.metadata[name]["nosearch"] = "true"
+
+
 def setup(app):
     if _tree_setup:
         _tree_setup(app)
+    app.connect("doctree-read", _unsearched)
     app.connect("html-page-context", _link_demo)
