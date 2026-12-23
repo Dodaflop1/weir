@@ -1,0 +1,20 @@
+weir-ir 7
+writer weir-signals 0.8.1
+signal maths_library
+input 0 zero_or_one Ratio
+input 1 power Ratio
+output 0 log Ratio
+output 1 exp Ratio
+output 2 cube Ratio
+output 3 inverse Ratio
+inputs 2
+nodes 8
+input 0 1 0.0
+log 1 0 0
+const 0 1 0.0
+mul 2 0 2 0
+exp 1 3 0
+input 0 1 1.0
+pow 1 5 1 3.0
+pow 1 5 1 -1.0
+outputs 4 1 4 6 7

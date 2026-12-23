@@ -1,0 +1,126 @@
+"""Every later version reproduces what a published version saved (design 0042, §4; ``tests/release/README.md``).
+
+For each release with fixtures and each of its programs, on both engines: the source compiles to the saved file's
+fingerprint, the backtest gives the saved bits, and the snapshot restores and continues with them.
+``engine/tests/release_fixtures.rs`` checks the saved files in Rust, without Python.
+
+A failure means that a program or a snapshot that users saved no longer behaves as it did. The files are never edited
+or made again: change the code, or ask the owner for an exception."""
+
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "python"))
+sys.path.insert(0, os.path.join(HERE, "release"))
+
+import weir  # noqa: E402
+import fixtures  # noqa: E402
+
+ENGINES = ["python", "rust", "saved"] if weir.engine() == "rust" else ["python"]
+RELEASES = os.path.join(HERE, "release")
+
+
+class ReleaseFixtures(unittest.TestCase):
+    def test_every_release_is_reproduced(self):
+        self.assertIn("0.8.1", fixtures.releases())
+        for version in fixtures.releases():
+            for engine in ENGINES:
+                with self.subTest(release=version, engine=engine):
+                    found = fixtures.problems(os.path.join(RELEASES, version), engine)
+                    self.assertEqual(found, [], "\n".join(["", *found]))
+
+    def test_the_files_are_as_they_were_saved(self):
+        for version in fixtures.releases():
+            with self.subTest(release=version):
+                folder = os.path.join(RELEASES, version)
+                with open(os.path.join(folder, "release.json"), encoding="utf-8") as f:
+                    about = json.load(f)
+                self.assertEqual(about["version"], version)
+                self.assertIn(f"weir_signals-{version}-", about["wheel"])
+                now = {n: fixtures.digest(os.path.join(folder, n)) for n in sorted(os.listdir(folder))
+                       if n not in ("release.json", "__pycache__")}
+                self.assertEqual(now, about["files"], "never edit, add or remove a release's files")
+
+    @unittest.skipIf(weir.engine() != "rust", "needs the Rust engine")
+    def test_the_programs_for_the_next_release(self):
+        """``programs.py`` has a program for every operator, and those added since the last release can be saved."""
+        programs = fixtures.load_programs(os.path.join(RELEASES, "programs.py"))
+        self.assertEqual(fixtures.missing_operators(programs), [],
+                         "add a program that uses them at the end of tests/release/programs.py")
+        saved = fixtures.load_programs(os.path.join(RELEASES, fixtures.releases()[-1], "programs.py"))
+        for name in programs.keys() - saved.keys():
+            with self.subTest(program=name):
+                fixtures.measure(name, *programs[name])
+
+
+class TheCheckNoticesChanges(unittest.TestCase):
+    """The check fails on a changed output, snapshot or fingerprint: tried on altered copies."""
+
+    PROGRAMS = ["count_windows", "sleeves", "futures_by_volume"]  # a signal, several instruments, a futures chain
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.folder = os.path.join(self.tmp.name, "0.8.1")
+        shutil.copytree(os.path.join(RELEASES, "0.8.1"), self.folder, ignore=shutil.ignore_patterns("__pycache__"))
+
+    def path(self, name):
+        return os.path.join(self.folder, name)
+
+    def problems(self, name):
+        return [fixtures.problems(self.folder, engine, only=[name]) for engine in ENGINES]
+
+    def each(self):
+        for name in self.PROGRAMS:
+            with self.subTest(program=name):
+                self.assertEqual(self.problems(name), [[]] * len(ENGINES))
+                yield name
+
+    def test_one_bit_of_one_output(self):
+        for name in self.each():
+            with open(self.path(name + ".data"), encoding="utf-8") as f:
+                lines = f.read().split("\n")
+            last = lines[-2].split()  # the last row of the outputs
+            j = next(j for j, x in enumerate(last) if x not in ("=", "0", "7ff8"))
+            bits = int(last[j].ljust(16, "0"), 16) ^ 1
+            lines[-2] = " ".join([*last[:j], f"{bits:016x}", *last[j + 1:]])
+            with open(self.path(name + ".data"), "w", encoding="utf-8", newline="\n") as f:
+                f.write("\n".join(lines))
+            for found in self.problems(name):
+                self.assertTrue(any("the backtest's outputs differ" in p for p in found), found)
+                self.assertTrue(any("the restored snapshot's outputs differ" in p for p in found), found)
+
+    def test_another_snapshot(self):
+        """A good snapshot of the same program, one step earlier; then a damaged one."""
+        programs = fixtures.load_programs(self.path("programs.py"))
+        for name in self.each():
+            run = fixtures.Run(*programs[name], "python")
+            with open(self.path(name + ".weir-state"), "rb") as f:
+                state = f.read()
+            with open(self.path(name + ".data"), encoding="utf-8") as f:
+                k = fixtures.read_data(f.read())["k"]
+            for changed, message in ((run.snapshot(k - 1)[0], "the restored snapshot's outputs differ"),
+                                     (state[:-1] + bytes([state[-1] ^ 1]), "CorruptSnapshotError")):
+                with open(self.path(name + ".weir-state"), "wb") as f:
+                    f.write(changed)
+                for found in self.problems(name):
+                    self.assertEqual(len(found), 1, found)
+                    self.assertIn(message, found[0])
+
+    def test_another_fingerprint(self):
+        for name in self.each():
+            with open(self.path(name + ".weir-ir"), encoding="utf-8") as f:
+                text = f.read()
+            with open(self.path(name + ".weir-ir"), "w", encoding="utf-8", newline="\n") as f:
+                f.write(text.replace("\noutput 0 ", "\noutput 0 another_", 1))
+            for found in self.problems(name):
+                self.assertTrue(any("the source compiles to fingerprint" in p for p in found), found)
+
+
+if __name__ == "__main__":
+    unittest.main()

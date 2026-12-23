@@ -1,0 +1,38 @@
+weir-ir 7
+writer weir-signals 0.8.1
+signal loop_state
+input 0 close Price
+input 1 low Price
+output 0 level Price
+output 1 count Ratio
+output 2 mean Price
+inputs 2
+nodes 9
+input 0 1 0.0
+input 0 1 1.0
+const 0 1 0.25
+mul 2 1 2 0
+const 0 1 1.0
+mul 2 1 4 0
+scan 3 0 3 5 2 0.0 0.0
+{
+  input 0 1 0.0
+  input 0 1 1.0
+  input 0 1 2.0
+  input 0 1 3.0
+  input 0 1 4.0
+  gt 2 2 0 0
+  max2 2 0 4 0
+  const 0 1 0.75
+  mul 2 0 7 0
+  add 2 8 3 0
+  where 3 5 6 9 0
+  const 0 1 1.0
+  add 2 1 11 0
+  const 0 1 0.0
+  where 3 5 12 13 0
+  yield 2 10 14
+}
+slot 1 6 1 1.0
+rmean 1 6 1 4.0
+outputs 3 6 7 8
