@@ -85,13 +85,16 @@ def _sqrt(x):
 
 
 def _pow(x, k):
+    """C's ``pow``, which Rust's ``powf`` calls: Python's raises where the answer is infinite. That infinity is
+    negative for a negative ``x`` (-0.0 too) and an odd whole ``k``, as ``-2.0 ** 3`` is."""
     try:
-        r = math.pow(x, k)
+        return math.pow(x, k)
     except (ValueError, ZeroDivisionError):
-        return NAN if not (x == 0.0 and k < 0) else math.inf
+        if not (x == 0.0 and k < 0):
+            return NAN
     except OverflowError:
-        return math.inf
-    return r
+        pass
+    return math.copysign(math.inf, x) if abs(math.fmod(k, 2.0)) == 1.0 else math.inf
 
 
 def _sign(x):
