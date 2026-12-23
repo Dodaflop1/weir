@@ -37,6 +37,7 @@ import weir  # noqa: E402
 from weir.run import CsvBars, DataError, FollowBars, Refused, Runner, replay  # noqa: E402
 from weir.run import follow as follow_module  # noqa: E402
 from weir.run import runner as runner_module  # noqa: E402
+from weir.run.sources import iso  # noqa: E402
 
 SECOND = 1_000_000
 
@@ -606,6 +607,26 @@ class Replaced(Live):
         self.assertEqual(len(run.equity), 30)
         self.assertRegex(self.details(run)[0], r"Lines added to the first one after \S+Z may not have been read$")
 
+    def test_the_time_from_which_lines_may_be_missing(self):
+        """Never too late: they were added as the run started, and it looked again only after the file was emptied."""
+        header, rows = lines(flat(bars(40)))
+        path, clock = self.path(), [1_700_000_000 * SECOND]
+        with mock.patch.object(follow_module, "_now", lambda: clock[0]):
+            self.write(path, header + "".join(rows[:10]), "in place")
+            source, read = FollowBars(path), clock[0]
+            clock[0] += SECOND
+            with open(path, "a", encoding="utf-8", newline="") as f:
+                f.write("".join(rows[10:20]))
+            run = Runner(cross, bars=source, run_dir=self.dir(), bar="15min")
+            for _ in range(10):
+                clock[0] += SECOND
+                run.step()
+            self.write(path, header + "".join(rows[20:]), "in place")
+            clock[0] += SECOND
+            run.until_end()
+        self.assertEqual(len(run.equity), 30)
+        self.assertIn(f"after {iso(read)} may not have been read", self.details(run)[0])
+
     def test_a_day_file_that_is_away_for_a_moment(self):
         """The same one when it comes back: nothing is given twice, or noted."""
         folder = self.path("feed")
@@ -853,7 +874,7 @@ class PlantedBugs(Live):
                 f.seek(self.at)
                 data = f.read()
             self.at += len(data)
-            self.replaced = None
+            self.replaced = False
             return self._headed(data.decode())
         header, rows = lines(flat(bars(3)))
         path = self.path()

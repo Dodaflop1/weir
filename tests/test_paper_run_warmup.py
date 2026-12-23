@@ -300,6 +300,19 @@ class TheBars(Warm):
                 self.assertEqual([bits(x) for x in run.equity], [bits(x) for x in want.iloc[n:]])
                 self.assertEqual(self.events(run).count("late"), 0)
 
+    def test_one_with_the_newest_bar_first(self):
+        """Without its last line's end no other bar is sure to come first: the error says what to do."""
+        path = os.path.join(self.tmp, "warm.csv")
+        text = flat(bars(20)).iloc[::-1].to_csv(index=False, lineterminator="\n")
+        for cut in (1, 60):
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write(text[:-cut])
+            with self.assertRaisesRegex(DataError, "no line ending.*Add a line break at its end"):
+                self.go(cross, bars(30).iloc[20:], self.dir(), warmup=path, bar="15min")
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+        self.assertEqual(self.go(cross, bars(30).iloc[20:], self.dir(), warmup=path, bar="15min").warmed_up, 20)
+
     def test_a_bad_bar(self):
         """The warm-up starts over each time, so going on without the bar isn't offered: it wouldn't work."""
         data = two(bars(20)).drop(columns="arrived").assign(_delist=0.0)

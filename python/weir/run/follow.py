@@ -30,6 +30,11 @@ def _pause(seconds: float) -> None:
     time.sleep(seconds)
 
 
+def _now() -> int:
+    """The time of day, in µs since the epoch."""
+    return time.time_ns() // 1000
+
+
 class _Lines:
     """One file, or standard input, by whole lines: a line without its end isn't there yet. The file is kept open, so
     that one that is replaced, or removed, can still be read to its end."""
@@ -37,6 +42,7 @@ class _Lines:
     def __init__(self, path: str, csv: bool):
         self.path, self.csv = path, csv
         self.held = None  # the file read so far, still open
+        self.whole = None  # when it was last read to its end: a time before that reading
         self._again()
         self.missing = None  # when it was first not there, on the monotonic clock
 
@@ -52,10 +58,10 @@ class _Lines:
     __del__ = close
 
     def read(self, hold=True) -> list:
-        """What was written since the last call, in whole lines: ``[(header, text)]``. ``replaced`` is None, or, when
-        another file has taken this one's place, whether the first was read to its end: its last lines then come
-        first. ``hold``: keep the file open."""
-        self.replaced, out = None, []
+        """What was written since the last call, in whole lines: ``[(header, text)]``. ``replaced``: whether
+        another file has taken this one's place. The first one's last lines then come first; where they couldn't be
+        read, ``since`` is when it was last read to its end. ``hold``: keep the file open."""
+        self.replaced, self.since, out, now = False, None, [], _now()
         try:
             f = open(self.path, "rb")
         except FileNotFoundError:  # a file may be away for a moment while another takes its place
@@ -70,10 +76,11 @@ class _Lines:
                 out = self.rest()
                 self.close()
             if not self._same(f):
-                self.replaced = other
+                self.replaced, self.since = True, None if other else self.whole
                 self._again()
             self.file = file
             out += self._lines(f)
+            self.whole = now
             if hold and CAN_HOLD and self.held is None:
                 self.held, f = f, None
             elif not hold:
@@ -210,7 +217,7 @@ class FollowBars:
             self.files["-"] = self._input
         elif not os.path.exists(self.path):
             raise DataError(f"there is no {self.path} to follow: start the program that writes it first")
-        self.replaced: list = []  # (file, whether it was read to its end) replaced since the runner last looked
+        self.replaced: list = []  # (file, its ``since``) replaced since the runner last looked
         self._waiting: list = []  # (file, its header, text) read and not taken yet
         self._inputs = None       # until a run subscribes
         self._read(None)
@@ -262,8 +269,8 @@ class FollowBars:
             f = self.files[p]
             if p in there or f.held is not None:
                 self._waiting += [(p, *x) for x in f.read(p in there[-HELD:] or p not in there)]
-                if f.replaced is not None:
-                    self.replaced.append((p, f.replaced))
+                if f.replaced:
+                    self.replaced.append((p, f.since))
                 if f.away():
                     if self.path == p:
                         raise DataError(f"{p} was taken away while the run followed it")

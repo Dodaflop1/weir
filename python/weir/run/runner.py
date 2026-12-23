@@ -343,7 +343,9 @@ class Runner:
         if self.assembler is not None and self.assembler.open is not None:
             self.assembler.flush(self.now)
         if self._account is None:
-            raise DataError("the warm-up has no bars")
+            raise DataError("the warm-up has no bars" + ("" if not history.torn else
+                            " that can be used: its last line has no line ending, so it may be half written, and no "
+                            "other bar is sure to come before it. Add a line break at its end if the file is finished"))
         t, equity, _ = self._account
         self._warm = self._check.warm = t
         n = self._warm_steps
@@ -684,11 +686,11 @@ class Runner:
 
     def _replaced(self) -> None:
         """A feed's file was replaced by another, which is read from its beginning: it may have bars of the first."""
-        for path, read in self.source.replaced:
-            since = "" if self._looked is None else f" after {iso(self._looked)}"
+        for path, since in self.source.replaced:
+            lost = "" if since is None else (f". Lines added to the first one after {iso(since)} may not have been "
+                                             "read")
             self._event("replaced", detail=f"{os.path.basename(path)} was replaced by another file, which is read from "
-                        "its beginning" + ("" if read else f". Lines added to the first one{since} may not have been "
-                                           "read"))
+                        f"its beginning{lost}")
         self.source.replaced.clear()
         self._know(self.events)
 
