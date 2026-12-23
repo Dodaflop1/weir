@@ -76,7 +76,7 @@ class Specimens:
         """Everything a strategy's or a portfolio's result gives, under ``name``."""
         ls = self.list
         ls.object(res)
-        for table in ("bars", "trades", "fills"):
+        for table in ("bars", "trades", "fills", "carried_in"):
             if hasattr(res, table):
                 ls.columns(f"{name}.{table}", getattr(res, table), note)
         days = res.equity.index.normalize().nunique()
