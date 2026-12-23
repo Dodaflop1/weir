@@ -120,6 +120,8 @@ def _run(args) -> int:
                  source=source, skip_refused=args.skip_refused)
     before = run.equity
     print(_start_line(run, before), flush=True)  # a mistyped directory shows at once
+    for what in run.left_out:
+        print(f"left out: {what}")
     equity = run.until_end().equity
     print(f"{program.name}: {len(equity)} steps" + (f" ({len(equity) - len(before)} new)" if run.continued else "")
           + f", {len(run.ledger)} closed trades"

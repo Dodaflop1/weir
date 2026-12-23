@@ -93,8 +93,10 @@ True 2000 steps so far
 - **The result is the same as if the run had never stopped,** to the last bit. On a restart the strategy is given every recorded bar again, and each step must match what the run wrote. If a crash cut the last step short, it is finished.
 - **The strategy and the settings must be the ones the run started with.** Otherwise it refuses with exit code 5 and says which one differs. A setting you leave out is the run's own. Only the bars file may change.
 - **A bar the run missed is late if a later one was already used** (W0903). It is reported and not used. A bar the run has, but with other values now, is noted in `events.csv` as revised and changes nothing.
-- **If the strategy refused a bar, the run stays stopped** until you add `--skip-refused` (`skip_refused=True`). It then goes on without that bar, and `weir replay` says so.
+- **If the strategy refused a bar, the run stays stopped** until you add `--skip-refused` (`skip_refused=True`). It then goes on without that bar, and `weir replay` says so. If the bar was wrong in the file, you can also put it right there. With several instruments, only the refused instrument's bar is left out when its price is off the tick grid.
 - **A day you stop in the middle of is checked at the stop, and again when it is over.** It then has two rows in `days.csv`; the last one counts. Its `late` and `refused` are those since the row before.
+- **A bar that hasn't ended yet isn't used.** Many downloads include the bar that is still being made. If a bar's end is later than your computer's clock, the run leaves it out and says so, and the next start takes the finished one. So for daily bars, a job that runs right after the market closes gets that day's bar only after midnight UTC, or midnight in `--tz`'s zone.
+- **A file's last line must end with a line break,** as nearly every program writes it. Without one the line may be half written (`98` of `98.23`), so the run leaves it out and says so. The next start takes it once it is whole.
 - **When a file ends, its last step is closed with the instruments that are there.** Don't give a panel a file that stops halfway through a step: the instruments that come later would be late.
 
 ## What fills an order
@@ -169,7 +171,7 @@ One detail when you compare a run with your own backtest of the same file: `pand
 |---|---|
 | 0 | done |
 | 2 | the backtest of the bars differs from the run: a bug in Weir, or files edited by hand |
-| 3 | the bars can't be used: a missing column, a bar the strategy refuses, a bar from before its end |
+| 3 | the bars can't be used: a missing column, a bar the strategy refuses, a bar said to have arrived before its end |
 | 4 | a bad argument, or a strategy file that can't be loaded: the message names the line |
 | 5 | refused: another strategy or other settings than the run's, or a run that stopped at a bar the strategy refused |
 | 6 | another process is writing the run |

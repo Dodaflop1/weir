@@ -16,7 +16,7 @@ import numpy as np
 
 from . import program as programs
 from .book import STEP_COLUMNS, TRADE_COLUMNS, Book, Rebuild
-from .errors import DataError, ParityError, Refused
+from .errors import DataError, ParityError, Refused, WriteError
 from .journal import (BARS_VERSION, DAY_COLUMNS, DAY_COLUMNS_1, EVENT_COLUMNS, FILLS_VERSION, FORMAT, Lock, Reader,
                       begun, read_manifest, sha256)
 from .orders import number
@@ -212,7 +212,8 @@ class Replay:
     """A run that its backtest reproduced, bit for bit: what was compared. ``uncommitted`` names the days a run that
     was killed had not finished; ``unchecked`` is the last bar of such a run, whose step may be half written.
     ``refused`` lists the bars the run recorded as refused by the strategy: ``(time, why)``. They are the only ones of
-    the journal the backtest is not given."""
+    the journal the backtest is not given. ``rejected`` lists the bars refused before they reached the strategy, which
+    are in the record's events only: ``(time, instrument, why)``."""
     run_dir: str
     engine: str
     days: int
@@ -223,12 +224,15 @@ class Replay:
     uncommitted: list = field(default_factory=list)
     unchecked: str | None = None
     refused: list = field(default_factory=list)
+    rejected: list = field(default_factory=list)
 
     def __str__(self) -> str:
         text = (f"{self.run_dir}: the backtest of the journal ({self.engine} engine) reproduces the run bit for bit: "
                 f"{self.days} days, {self.steps} steps, {self.bars} bars, {self.fills} fills, {self.trades} trades")
         if self.uncommitted:
             text += f"\nnot finished by the run: {', '.join(self.uncommitted)}"
+        for t, inst, why in self.rejected:
+            text += f"\nnot used: the bar of {inst} at {t}, which was refused before the strategy's step: {why}"
         for t, why in self.refused:
             text += f"\nleft out: the bar at {t}, which the run recorded as refused: {why}"
         if self.unchecked:
@@ -244,7 +248,7 @@ def _open(run_dir):
     manifest = read_manifest(run_dir)
     try:
         Lock(run_dir).release()  # nobody is writing it
-    except OSError:
+    except (OSError, WriteError):
         pass  # a copy that can't be written has no writer
     return run_dir, manifest
 
@@ -270,7 +274,7 @@ def replay(run_dir, strategy=None, *, engine: str | None = None) -> Replay:
     events = [dict(zip(EVENT_COLUMNS, r)) for r in Reader(os.path.join(run_dir, "events.csv"), EVENT_COLUMNS).read()]
     refused = {int(e["t"]): e["detail"] for e in events if e["event"] == "refused"}
     failed = next((e["detail"] for e in events if e["event"] == "parity"), None)
-    left_out = {int(e["t"]) for e in events if e["event"] == "left_out"}
+    left_out = {int(e["t"]) for e in events if e["event"] == "left_out" and not e["instrument"]}
     committed, open_day = committed_days(run_dir, events[-1]["detail"] if events and events[-1]["event"] == "stop"
                                          else None, m["run"]["format"])
     committed.pop(open_day, None)  # it is checked again when the run finishes it again
@@ -307,10 +311,14 @@ def replay(run_dir, strategy=None, *, engine: str | None = None) -> Replay:
             raise ParityError(f"{k}.csv has rows after the run's last bar")
     if failed is not None:
         raise ParityError(f"the run found a difference itself, which its files don't show now: {failed}")
+    used = set(zip(check.t.tolist(), check.labels.tolist()))
+    rejected = {(int(e["t"]), e["instrument"]): e["detail"] for e in events if e["event"] == "rejected"}
+    rejected = {k: why for k, why in rejected.items() if k not in used}  # one put right in the data since was used
     unchecked = before if before is not None else int(check.t[-1]) if partial else None
     return Replay(run_dir, engine, len(days), **total, uncommitted=uncommitted,
                   unchecked=None if unchecked is None else iso(unchecked),
-                  refused=[(iso(t), why) for t, why in sorted(refused.items())])
+                  refused=[(iso(t), why) for t, why in sorted(refused.items())],
+                  rejected=[(iso(t), inst, why) for (t, inst), why in sorted(rejected.items())])
 
 
 def committed_days(run_dir, stopped=None, version=FORMAT) -> tuple:

@@ -124,14 +124,17 @@ def read_manifest(run_dir: str) -> dict:
 # --- writing --------------------------------------------------------------------------
 class _File:
     """An append-only CSV file: each ``write`` is on disk when it returns. ``again`` opens one that may be there: a
-    last line cut short is taken off (``cut``, its bytes) and ``rows`` are the others."""
+    last line cut short is taken off (``cut``, its bytes) and ``rows`` are the others. ``must``: it has to be there."""
 
-    def __init__(self, path: str, columns, version: str | None = None, again: bool = False):
+    def __init__(self, path: str, columns, version: str | None = None, again: bool = False,
+                 must: bool = True):
         self.path, self.columns = path, tuple(columns)
         self.rows: list = []
         self.cut = 0
         self.sha = hashlib.sha256()
         self.bytes = 0
+        if again and must and not os.path.exists(path):
+            raise DataError(f"{path} is missing")
         if again and os.path.exists(path):
             reader = Reader(path, columns, version)
             self.rows = reader.read()
@@ -270,9 +273,10 @@ class Journal:
 
     def open_day(self, day: str, again: bool = False) -> None:
         self.day = day
-        self.bars = _File(self.path("bars", f"{day}.csv"), ("t", "instrument", *self.inputs), BARS_VERSION, again)
-        self.steps = _File(self.path("steps", f"{day}.csv"), STEP_COLUMNS, again=again)
-        self.output = _File(self.path("outputs", f"{day}.csv"), self.output_columns, again=again)
+        self.bars = _File(self.path("bars", f"{day}.csv"), ("t", "instrument", *self.inputs), BARS_VERSION, again,
+                          must=False)
+        self.steps = _File(self.path("steps", f"{day}.csv"), STEP_COLUMNS, again=again, must=False)
+        self.output = _File(self.path("outputs", f"{day}.csv"), self.output_columns, again=again, must=False)
 
     def close_day(self) -> tuple:
         """The day's files, finished: the length and the hash of each."""
@@ -345,11 +349,11 @@ class Reader:
 def begun(run_dir) -> bool:
     """False for a directory a run was killed in while it made its first files: they are missing in the order they are
     made, or the manifest is cut short, and there are no bars."""
-    there = [os.path.exists(os.path.join(run_dir, n)) for n in FIRST_FILES]
-    if all(there):
-        return True
-    if any(there[there.index(False):]) or not there[0]:
-        return True  # something else is wrong with it
+    if not os.path.exists(os.path.join(run_dir, MANIFEST)):  # nothing yet, or no run's directory
+        return not os.path.isdir(run_dir) or set(os.listdir(run_dir)) - {".lock"} != {".gitignore"}
+    there = [os.path.exists(os.path.join(run_dir, n)) for n in FIRST_FILES[1:]]  # the first may be taken away
+    if all(there) or any(there[there.index(False):]):
+        return True  # begun, or something else is wrong with it
     bars = os.path.join(run_dir, "bars")
     return os.path.isdir(bars) and bool(os.listdir(bars))
 

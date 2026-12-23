@@ -456,4 +456,6 @@ Technical choices, not owner decisions:
 5. **`days.csv` has the length of each of the day's files beside its hash.** With it, a day that went on after it was checked can be told from a file that was edited. This is format 2 of the run directory. `weir replay` still reads format 1, which phase 1 wrote; such a run can't be continued.
 6. **A row's `late` and `refused` count from the row before it,** in the same day or not. So each line of `closes.csv` and `events.csv` is counted once.
 7. **The check at the end of a day starts from the state at that day's start,** so a day that is checked twice is checked whole.
-8. **A run stopped by a difference (exit 2) can't be continued.**
+8. **A bar of a file or a frame is used only if it has ended on the computer's clock,** as on a live feed. Otherwise a download that includes the bar still being made would be traded at a price that isn't final, and the finished bar would then be ignored as revised. A file's last line without a line ending is left out too, because nothing tells a whole line from half of one. Both are said, in the output and in `events.csv`, and the next start takes them.
+9. **A bar refused before it reaches the journal** (off the tick grid in a panel, overlapping, an impossible `_split`) is tried again at the next start, since the data may have been put right. `--skip-refused` leaves that instrument's bar out, by its own event.
+10. **A run stopped by a difference (exit 2) can't be continued.**
