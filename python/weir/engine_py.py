@@ -4380,15 +4380,15 @@ class Broker:
             out[self.o_capped] = 1.0
         return math.copysign(q_max, q)
 
-    def _liq_level(self, m_l, m_s):
+    def _liq_level(self, m_l, m_s, below=False):
         """§3.2 step 2: the price at which equity meets the maintenance
         requirement, with the position, average and cash now. A long's level
         ``(u * avg - cash) / (u * (1 - m))`` (none when at most
         ``NO_LONG_LEVEL`` times its average price: a fully funded long, whose
         exact level is 0 or below, can come out a few ulps above 0, which a tick
         grid would round up to a whole tick), a short's
-        ``(cash + s * avg) / (s * (1 + m))``, or over ``s * (1 - m)`` when that is below 0, where the requirement
-        is on the value's size (LUC-175); on a tick grid rounded against the
+        ``(cash + s * avg) / (s * (1 + m))``, or with ``below`` over ``s * (1 - m)`` when that is below 0, where
+        the requirement is on the value's size (LUC-175); on a tick grid rounded against the
         trader (up for a long, down for a short). NaN: no level, also when the
         divisor isn't above 0 (a subnormal position rounds it to 0)."""
         if self.qty == 0.0:
@@ -4405,7 +4405,7 @@ class Broker:
         else:
             w = -self.qty * self.pv
             have = self.cash + w * avg
-            d = w * ((1.0 - m_s) if have < 0.0 else (1.0 + m_s))
+            d = w * ((1.0 - m_s) if below and have < 0.0 else (1.0 + m_s))
             if not d > 0.0:
                 return NAN
             level = have / d
@@ -4419,13 +4419,19 @@ class Broker:
             return n
         return level
 
+    def _liq_shown(self, c):
+        """``liq_price``: ``_liq_level``, a short's below 0 on the value's size only where a price in use, the close
+        ``c`` or the average, is below 0: above 0 the column keeps its old bits, though charges can leave an account
+        with a level below 0 there (it is past it either way)."""
+        return self._liq_level(self.m_l, self.m_s, self._price(c) < 0.0 or self._price(self.avg) < 0.0)
+
     def _liq_check(self, m_l, m_s):
         """The level the price is checked against: ``_liq_level``'s, or for a long whose level is at or below 0,
         which ``liq_price`` doesn't show, ``(u * avg - cash) / (u * (1 + m))``: there the requirement is on the
         value's size (LUC-175). A fully funded long's is 0, a rounding residue on either side included. NaN: no
         level."""
         if not self.qty > 0.0:
-            return self._liq_level(m_l, m_s)
+            return self._liq_level(m_l, m_s, True)
         avg = self._price(self.avg)
         w = self.qty * self.pv
         owed = w * avg - self.cash
@@ -4682,7 +4688,7 @@ class Broker:
             out += [NAN, NAN, NAN, 0.0]  # entry_req, exit_qty, exit2_qty, impact
         if self.margin:
             # liq_price (the level for the next bar), maintenance, and this bar's counts (design 0022)
-            out += [self._liq_level(self.m_l, self.m_s), NAN, 0.0, 0.0, 0.0]
+            out += [self._liq_shown(NAN), NAN, 0.0, 0.0, 0.0]
         if self.financing:
             out += [self.cum_funding, self.cum_borrow, self.cum_carry, 0.0]
         if self.entry_orders:
@@ -4993,7 +4999,7 @@ class Broker:
         if self.margin:
             ma = self.blocks[FLAG_MARGIN][1]
             self._rates(args[ma], args[ma + 1], out)  # read at this close: the next bar's entries and level
-            out[self.o_liq] = self._liq_level(self.m_l, self.m_s)
+            out[self.o_liq] = self._liq_shown(c)
             m = self.m_l if self.qty > 0.0 else self.m_s
             out[self.o_maint] = m * ((abs(self.qty) * self.pv) * abs(self._price(c))) if self.qty != 0.0 else 0.0
         if self.financing:

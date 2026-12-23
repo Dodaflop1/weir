@@ -2672,8 +2672,8 @@ class _Impacts:
                 # fill, which no column holds
                 raise ValueError(FILL_BAR_COSTS)
             liq = reason == engine_py.LIQUIDATION and slot != 1
-            # the level after the bar's earlier fills, or one `liq_price` leaves blank (a long's at or below 0)
-            if liq and (k or lv[4] != lv[4]):
+            # the level after the bar's earlier fills, or one at or below 0, which `liq_price` may not show
+            if liq and (k or not lv[4] > 0.0):
                 if self.by_series:
                     self._rates(t)
                 lv[4] = br._liq_check(br.m_l, br.m_s)

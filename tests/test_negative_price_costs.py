@@ -289,6 +289,75 @@ class RollsWithNoFactor(unittest.TestCase):
         self.assertEqual(b["exit_price"].iloc[at], -200.0)      # it opened past it
 
 
+class AccountRulesBelowZero(Base):
+    def test_a_loss_limit_before_a_level_at_or_below_zero(self):
+        """A fully paid long of 100 at 100 is liquidated at 0, but a daily loss of 5,000 stops it at 50 on the way,
+        on its entry's bar and on a later one, with and without exits on the fill bar."""
+        from weir.account_rules import AccountRules, DailyLoss
+        for later in (False, True):
+            for on_fill in (False, True):
+                def rules(open: Price, high: Price, low: Price, close: Price, sig: Ratio) -> Orders:
+                    return Orders(entry=sig, exits_on_fill_bar=on_fill)
+                s = Strategy(rules, "limit", size=units(100), capital=10_000.0, margin=M(1.0, 0.5, 1.0), bar="1h",
+                             account_rules=AccountRules(calendar="24/7", daily_loss=DailyLoss(5_000)))
+                fall = {"open": 100.0, "high": 100.0, "low": -3.0, "close": 2.0}
+                flat_ = {k: 100.0 for k in fall}
+                rows = [flat_, *([flat_] if later else []), fall, flat_]
+                df = pd.DataFrame(rows, index=pd.date_range("2024-01-02 10:00", periods=len(rows), freq="1h", tz="UTC"))
+                df["sig"] = [1.0] + [0.0] * (len(rows) - 1)
+                with self.subTest(later=later, on_fill=on_fill):
+                    b = self.bars(s, df)
+                    at = len(rows) - 2
+                    self.assertEqual(b["exit_price"].iloc[at], 50.0)
+                    self.assertNotEqual(b["exit_reason"].iloc[at], tm.LIQ)
+
+    def test_random_strategies_with_every_feature(self):
+        """test_account_rules' strategies, rules that bind and rules that don't, on their data moved down through 0."""
+        import test_account_rules as ta
+        below = 0
+        for seed in range(24):
+            for tight in (True, False):
+                s, df = ta.wide(seed, tight)
+                df = lowered(df)
+                with self.subTest(seed=seed, tight=tight):
+                    out = [quiet(s.backtest, df, engine=e).bars for e in ENGINES]
+                    cols = list(s.output_names)
+                    self.assertTrue(same(out[0][cols].to_numpy(dtype=float), out[-1][cols].to_numpy(dtype=float)))
+                    below += int((out[0]["entry_price"] < 0.0).sum())
+        self.assertGreater(below, 20)
+
+
+class LiqPriceAboveZero(Base):
+    def test_a_short_left_below_zero_by_charges(self):
+        """Every price is 10; a charge of 25 a unit leaves the short at -150, so 100 - 250 + 100 over 10 * 1.5 is the
+        column's level, as before LUC-175. The next bar liquidates it at its open."""
+        s, df, _ = tm.hand([bar(10, sig=-1), bar(10), bar(10, fund_=-25.0), bar(10), bar(10)], size=units(10),
+                           capital=100.0, margin=M(1.0, 0.5, 0.0), bar="1D")
+        b = self.bars(s, df)
+        self.assertEqual(b["liq_price"].iloc[2], -50.0 / 15.0)
+        self.assertEqual((b["exit_price"].iloc[3], b["cash"].iloc[3]), (10.0, -150.0))
+
+    def test_and_by_borrow_over_a_gap_in_the_data(self):
+        s, df, _ = tm.hand([bar(10, sig=-1), bar(10), bar(10), bar(10)], size=units(10), capital=100.0,
+                           margin=M(1.0, 0.5, 0.0), borrow_pct=150.0)
+        df.index = pd.to_datetime(["2024-01-01", "2024-01-02", "2027-01-02", "2027-01-03"])
+        b = self.bars(s, df)
+        level = b["liq_price"].iloc[2]
+        self.assertLess(level, 0.0)
+        self.assertEqual(level, (b["cash"].iloc[2] + 100.0) / 15.0)
+
+    def test_the_reports_use_the_real_level(self):
+        """The same charge, then an open at -6: past the real level of -10, not the column's -3.33."""
+        for cap in (None, weir.Capacity(None, impact=0.0)):
+            s, df, _ = tm.hand([bar(10, sig=-1), bar(10), bar(10, fund_=-25.0), bar(-6), bar(-6)], size=units(10),
+                               capital=100.0, margin=M(1.0, 0.5, 0.0), bar="1D", capacity=cap)
+            for engine in ENGINES:
+                res = quiet(s.backtest, df, engine=engine)
+                self.assertEqual(res.trades["exit_price"].tolist(), [-6.0])
+                self.assertEqual(len(res.excursions(df)), 1)
+                self.assertEqual(float(res.costs()["total"].sum()), 0.0)
+
+
 class PortfolioCosts(unittest.TestCase):
     def run_all(self, lanes, **kw):
         @portfolio(name="p", capital=10_000.0, long_only=False, cash_buffer=0.0, max_gross=2.0, **kw)

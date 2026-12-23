@@ -54,8 +54,8 @@ Made now so that 1.x won't have to break anything ([design 0042](docs/design/004
 - **Costs always charge at a negative price.** Percent commission, capacity impact, a strategy's short borrow and the liquidation fee were worked out on the signed price, so below 0 they paid the account. They are now worked out on the size of the value, in the engines, in `res.costs()` and in the cost of switching settings in `walk_forward`. Also below 0:
   - `funding_pct` keeps its direction: with a positive rate, longs pay and shorts receive. It had flipped;
   - a portfolio's `borrow_pct` is charged on shorts, not on longs;
-  - a long with `margin=` is liquidated when the account's equity falls to the maintenance amount. It never was, even with less than nothing in the account. A fully paid long is closed when the price reaches 0. `liq_price` stays blank for such a long, and strategies without `margin=` are still never liquidated;
-  - `Margin.per_contract` keeps its dollars per contract, through a roll too;
+  - a long with `margin=` is liquidated when the account's equity falls to the maintenance amount. Often it wasn't, even with less than nothing in the account. A fully paid long is closed when the price reaches 0. `liq_price` stays blank for such a long, and strategies without `margin=` are still never liquidated;
+  - `Margin.per_contract` keeps its dollars per contract, through a roll too, except on the bar of a roll from a close so near 0 that the dollars were more than the contract was worth;
   - `liq_price` shows a short's real liquidation level.
 
   **Who is affected:** strategies and portfolios that traded or held a position at a negative price, or a fully paid long with `margin=` whose price reached 0. A fill can be below 0 when the price isn't, if the slippage is larger than the price. Saved programs get the fix too, so their results change on such data ([design 0042](docs/design/0042-stability.md) records the exception). Results don't change where every price and every fill is above 0, and no fingerprint changes.

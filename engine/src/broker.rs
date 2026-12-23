@@ -2048,11 +2048,11 @@ impl Broker {
     /// requirement, with the position, average and cash now. A long's level
     /// `(u * avg - cash) / (u * (1 - m))` (none when at most `NO_LONG_LEVEL`
     /// times its average price), a short's `(cash + s * avg) / (s * (1 + m))`
-    /// (over `s * (1 - m)` when that is below 0);
+    /// (with `below`, over `s * (1 - m)` when that is below 0, LUC-175);
     /// on a tick grid rounded against the trader (up for a long, down for a
     /// short), a level beyond ±2^53 ticks "always reached" for a long and
     /// "none" for a short, never a tick overflow. NaN: no level.
-    fn liq_level(&self) -> f64 {
+    fn liq_level(&self, below: bool) -> f64 {
         if self.qty == 0.0 {
             return NAN;
         }
@@ -2077,8 +2077,7 @@ impl Broker {
         } else {
             let w = -self.qty * self.pv;
             let have = self.cash + w * avg;
-            // below 0 the requirement is on the value's size (LUC-175)
-            let d = w * if have < 0.0 { 1.0 - self.m_s } else { 1.0 + self.m_s };
+            let d = w * if below && have < 0.0 { 1.0 - self.m_s } else { 1.0 + self.m_s };
             if d.is_nan() || d <= 0.0 {
                 return NAN;
             }
@@ -2106,12 +2105,19 @@ impl Broker {
         }
     }
 
+    /// `liq_price`: `liq_level`, a short's below 0 on the value's size only where a price in use, the close `c` or the
+    /// average, is below 0: above 0 the column keeps its old bits, though charges can leave an account with a level
+    /// below 0 there (it is past it either way).
+    fn liq_shown(&self, c: f64) -> f64 {
+        self.liq_level(self.price(c) < 0.0 || self.price(self.avg) < 0.0)
+    }
+
     /// The level the price is checked against: `liq_level`'s, or for a long whose level is at or below 0, which
     /// `liq_price` doesn't show, `(u * avg - cash) / (u * (1 + m))`: there the requirement is on the value's size
     /// (LUC-175). A fully funded long's is 0, a rounding residue on either side included. NaN: no level.
     fn liq_check(&self) -> f64 {
         if self.qty.is_nan() || self.qty <= 0.0 {
-            return self.liq_level();
+            return self.liq_level(true);
         }
         let avg = self.price(self.avg);
         let w = self.qty * self.pv;
@@ -2122,7 +2128,7 @@ impl Broker {
         let d = w * (1.0 - self.m_l);
         let floor = if planted(Bug::RoundingResidueLevel) { 0.0 } else { (NO_LONG_LEVEL * avg).max(0.0) };
         if d > 0.0 && owed / d > floor {
-            return self.liq_level();
+            return self.liq_level(false);
         }
         if owed > -NO_LONG_LEVEL * (w * avg).abs() {
             owed = 0.0;
@@ -2789,7 +2795,7 @@ impl Broker {
         let [o, h, l, c, entry, exit, stop_in, target_in, limit_in, on_close, be_in, open_ref, volume, delisting,
              i_series, m_series, t, borrow_in, funding_in, trigger_in, cancel_in, act_in, off_in, s0, s1, s2, s3,
              t_cost, _, t_acct, roll_r, old_open, expire_in] = *a;
-        let liq = if self.margin.is_some() { self.liq_level() } else { NAN };
+        let liq = if self.margin.is_some() { self.liq_shown(NAN) } else { NAN };
         #[rustfmt::skip]
         let out = [self.qty, self.avg, self.cash, NAN, NAN, NAN, 0.0, NAN, self.pend, 0.0, self.stop, self.target,
                    NAN, self.pend_limit, 0.0, NAN, 0.0, NAN, NAN, NAN, NAN, 0.0,
@@ -3235,7 +3241,7 @@ impl Broker {
         if let Some(m) = self.margin {
             // read at this close: the next bar's entries and level
             self.rates(&m, i_series, m_series, overflow, row);
-            self.out[O_LIQ] = self.liq_level();
+            self.out[O_LIQ] = self.liq_shown(c);
             let mm = if self.qty > 0.0 { self.m_l } else { self.m_s };
             self.out[O_MAINT] = if self.qty != 0.0 { mm * ((self.qty.abs() * self.pv) * self.price(c).abs()) } else { 0.0 };
         }

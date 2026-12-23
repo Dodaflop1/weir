@@ -276,7 +276,7 @@ class _Walker:
             return self._account_until(points, t, side)
         lv = self.levels(t)
         earlier = self._earlier_fills(t, slot)
-        if why == engine_py.LIQUIDATION and (earlier or lv[4] != lv[4]):  # `liq_price` leaves a long's below 0 blank
+        if why == engine_py.LIQUIDATION and (earlier or not lv[4] > 0.0):  # `liq_price` may not show one at or below 0
             lv[4] = self._rebuilt_liq(t, earlier)
         elif why in (engine_py.STOP, engine_py.TARGET) and earlier:
             # design 0036, D6: a bracket on its entry's bar acts at the levels decided with the entry, priced from
