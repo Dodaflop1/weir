@@ -421,7 +421,7 @@ Also:
 
 ## 14. Phase 2 as built (LUC-179)
 
-Phase 2 is six pull requests: continuing a run by replaying its journal; snapshots; `FollowBars` and the real clock; the calendar, W0948 and the grid check; warm-up; the settings file. This section grows with them. **Built so far: the first.**
+Phase 2 is six pull requests: continuing a run by replaying its journal; snapshots; `FollowBars` and the real clock; the calendar, W0948 and the grid check; warm-up; the settings file. This section grows with them. **Built so far: the first two.**
 
 ### Owner's decisions, 23 December 2026
 
@@ -449,10 +449,19 @@ The owner approved the plan and these choices, which the design had left open:
 
 Technical choices, not owner decisions:
 
-1. **The restart gives the whole journal to a new live object, one step at a time,** which is §3.3's fallback without a snapshot. Every step is compared with the files. Only the last one may be missing or cut short, and what it lacks is written.
+1. **Without a snapshot, the restart gives the whole journal to a new live object, one step at a time** (§3.3's fallback). Every step is compared with the files. Only the last one may be missing or cut short, and what it lacks is written.
 2. **A cross-section's close is written to `closes.csv` before the model sees it, not after.** A crash while its bars are written leaves some of them, which look like a cross-section with instruments missing. Bars without a close are taken off the journal: the model never saw them, and the source gives them again.
 3. **A line that a crash cut short is cut off**, and the restart's event names the file. Nothing else in the record is ever removed.
 4. **Bars given again are counted against the record:** the first copy of a bar is the one in the journal, and further copies are the ones already noted as late, repeated or revised. So a file replayed from its beginning adds nothing, and the cross-section that was open at the crash is rebuilt with the same arrival times.
 5. **`days.csv` has the length of each of the day's files beside its hash.** With it, a day that went on after it was checked can be told from a file that was edited. This is format 2 of the run directory. `weir replay` still reads format 1, which phase 1 wrote; such a run can't be continued.
 6. **The check at the end of a day starts from the state at that day's start,** so a day that is checked twice is checked whole.
 7. **A run stopped by a difference (exit 2) can't be continued.**
+
+### Snapshots
+
+Technical choices, not owner decisions:
+
+1. **The snapshot is `state.json`, one file instead of §3.2's `state.weir-state` with `state.json` beside it.** It holds the engine's own snapshot (0006), the instruments in lane order, the universe and the step's time. Two files could be replaced at different moments; one can't.
+2. **What isn't the engine's state is rebuilt from the day's outputs.** The ids of working orders and the trades still open come from the outputs of earlier bars. `state-day.json` keeps them as the day began, and a restart brings them up to date from the day's outputs, without the engine. So a step writes a few kilobytes however long a trade has been open.
+3. **A snapshot is used only if everything goes with it:** its own hash, this version of Weir, the outputs up to its step, and `trades.csv` and `fills.csv` as they were when the day began. Otherwise the whole journal is run again, and the restart's event says why. With another version of Weir that is always so, which is how decision N finds a version that gives other numbers.
+4. **It isn't synced to disk.** After a power cut the file can be damaged; it is then refused, and the journal, which is synced, is run again.

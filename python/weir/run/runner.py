@@ -18,7 +18,8 @@ from dataclasses import dataclass
 from .. import durations
 from ..live import Assembler, _name_order
 from . import program as programs
-from .book import STEP_COLUMNS, Book
+from . import state
+from .book import STEP_COLUMNS, Book, Rebuild
 from .errors import DataError, ParityError, Refused
 from .journal import (BARS_VERSION, FORMAT, MANIFEST, OURS, Journal, Lock, Reader, begun, day_of, read_manifest,
                       writing)
@@ -253,6 +254,7 @@ class Runner:
         self._equity: list = []
         self._ledger: list = []
         self._days: set = set()
+        self._day_start = None   # the book as the open day began, until the day's first step is written
         self._unchecked = False  # a step written since the open day was last checked
         self._known: dict = {}     # (instrument, start) -> what the record had of it when the run was continued
         self._closed_run = False
@@ -263,8 +265,9 @@ class Runner:
 
     # --- continuing a run -----------------------------------------------------------------
     def _resume(self, skip_refused) -> None:
-        """§3.3: put the files right, then give the strategy every bar of the journal again. Each step must be what the
-        run wrote; the last one is finished if the run was cut short in it."""
+        """§3.3: put the files right, take the snapshot, and give the strategy the bars of the journal after it: all of
+        them without one. Each step must be what the run wrote; the last one is finished if the run was cut short in
+        it."""
         d = self.run_dir
         self._journal = j = Journal(d, None, self.inputs, Book(self.strategy, self.fingerprint).columns)
         events = [dict(zip(("at", "event", "t", "instrument", "detail"), r)) for r in j.events.rows]
@@ -304,8 +307,15 @@ class Runner:
         from .. import __version__
         version = next((e["detail"].partition(",")[0] for e in reversed(events) if e["event"] == "restart"),
                        f"Weir {self._old['run']['weir']}")
+        snapshot, why = None, ""
+        if days:
+            try:
+                snapshot = self._snapshot(days)
+                self._go_on(snapshot[0])
+            except state.Unusable as e:
+                snapshot, why = None, f"; from the first bar, because {e}"
         try:
-            steps, refusal = self._run_again(days)
+            steps, refusal = self._run_again(days, snapshot)
         except ParityError as e:
             if version != f"Weir {__version__}":
                 raise ParityError(f"{e}. The run was made with {version} and this is Weir {__version__}: go on with "
@@ -317,7 +327,7 @@ class Runner:
         self._counts = {"late": j.closes.count("late", int(marks["closes_bytes"])),
                         "refused": j.events.count("refused", int(marks["events_bytes"]))}
         self._remember(events)
-        self._event("restart", detail=f"Weir {__version__}, {steps} steps run again"
+        self._event("restart", detail=f"Weir {__version__}, {steps} steps run again{why}"
                     + (f"; cut off an unfinished end of {', '.join(torn)}" if torn else ""))
         for t in waiting:
             self._event("left_out", t, "", "the run goes on without the bar the strategy refused")
@@ -337,35 +347,107 @@ class Runner:
                 raise DataError(f"{self.run_dir}: closes.csv has a cross-section that the bars journal doesn't")
         return n
 
-    def _run_again(self, days) -> tuple:
-        """Every step of the journal, through the model and against the files: how many, and the error of a last bar the
-        strategy refuses, when the run was killed before it could say so."""
+    def _snapshot(self, days) -> tuple:
+        """The run's snapshot, and what the model gave from the start of its day to it, by day: ``{t: step}``, as the
+        run wrote it. ``Unusable`` when the files don't go with it."""
+        s = state.read(self.run_dir, self.strategy, self.fingerprint, self.engine, self.single)
+        if s.day not in days:
+            raise state.Unusable(f"{state.DAY} is of a day that the bars journal doesn't have")
+
+        def times(day):
+            return [t for t in dict.fromkeys(int(r[0]) for r in self._bars_of(day, days)) if t not in self._refused]
+        before = max((d for d in days if d < s.day), default=None)
+        if s.t > max((t for day in days[days.index(s.day):] for t in times(day)), default=-1):
+            raise state.Unusable(f"{state.STEP} is ahead of the bars journal")
+        if before is not None and times(before) and s.t < times(before)[-1]:
+            raise state.Unusable(f"{state.STEP} is older than {state.DAY}")
+        written, held = {}, dict(s.held)
+        for day in days[days.index(s.day):]:
+            starts, steps = dict(held), {}
+            want = [t for t in times(day) if t <= s.t]
+            if want:
+                try:
+                    steps = self._written(day, held, s.t)
+                except ValueError as e:
+                    raise state.Unusable(f"the outputs of {day} can't be read: {e}") from None
+            if list(steps) != want:
+                raise state.Unusable(f"the outputs of {day} don't go up to {state.STEP}")
+            written[day] = starts, steps
+        return s, written
+
+    def _bars_of(self, day, days) -> list:
+        """The rows of a day's bars."""
+        if day == days[-1]:
+            return self._journal.bars.rows
+        return Reader(self._journal.path("bars", f"{day}.csv"), ("t", "instrument", *self.inputs), BARS_VERSION).read()
+
+    def _go_on(self, s) -> None:
+        """Take the live object of a snapshot, and the orders and trades as its day began."""
+        self.live = s.live
+        if self.assembler is not None:
+            self.assembler.live._live = s.live
+        self._book = s.book
+        self._book.broker = self.broker
+
+    def _written(self, day, held, until):
+        """The model's steps of a day as the run wrote them, up to ``until``: ``{t: step}``, as ``_booked`` takes them.
+        ``held``: a portfolio's units before the day, brought to its end."""
+        import pandas as pd
+        columns = self._journal.output_columns
+        rows = self._journal.output.rows if day == self._journal.day else Reader(
+            self._journal.path("outputs", f"{day}.csv"), columns).read()
+        rows = [r for r in rows if int(r[0]) <= until]
+        if not rows:
+            return {}
+        index = pd.to_datetime([int(r[0]) for r in rows], unit="us", utc=True)
+        if not self.single:
+            index = pd.MultiIndex.from_arrays([index, pd.Index([r[1] for r in rows], dtype=object)])
+        frame = pd.DataFrame([list(map(float, r[2:])) for r in rows], columns=list(columns[2:]), index=index)
+        again = Rebuild(self.strategy, self.name if self.single else None)
+        again.held = held
+        return dict(again.steps(frame, 0, len(frame)))
+
+    def _run_again(self, days, snapshot) -> tuple:
+        """Every step of the journal against the files: how many the model ran again, and the error of a last bar the
+        strategy refuses, when the run was killed before it could say so. The days before the snapshot's are only read,
+        and the steps up to the snapshot are taken as the run wrote them, to bring the orders and trades up to it."""
         j, n, refusal = self._journal, 0, None
         # the last day is checked as a whole when it ends, from the state the days before it left
+        snapshot, before = (None, {}) if snapshot is None else snapshot
         start = (self._book.copy(), {})
         trades, fills, whole = [], [], (0, 0)
+        if snapshot is not None:  # what the days before it wrote
+            trades = [r for r in j.trades.rows if r[2][:10] < snapshot.day]
+            fills = [r for r in j.fills.rows if r[1][:10] < snapshot.day]
+            self._ledger, whole = list(trades), (len(trades), len(fills))
         for day in days:
             last_day = day == days[-1]
-            if last_day:
-                start = (self._book.copy(), self._held_units())
-                bars = j.bars.rows
-            else:
-                bars = Reader(j.path("bars", f"{day}.csv"), ("t", "instrument", *self.inputs), BARS_VERSION).read()
+            bars = self._bars_of(day, days)
+            if snapshot is not None and day < snapshot.day:
+                for _ in self._cross_sections(bars):
+                    pass
+                self._equity += [(int(r[0]), float(r[10]), float(r[11])) for r in Reader(
+                    j.path("steps", f"{day}.csv"), STEP_COLUMNS).read() if r[1] == "step"]
+                continue
+            held, written = before.get(day, ({}, {}))
+            if last_day:  # the live object may be past the day's start already
+                start = (self._book.copy(), held if written else self._held_units())
+                self._day_start = state.day_start(*start, j.trades.mark_at(len(trades)), j.fills.mark_at(len(fills)))
             outputs, steps, done = [], [], (0, 0)
             for t, rows in self._cross_sections(bars):
                 if t in self._refused:
                     continue
                 done, whole = (len(outputs), len(steps)), (len(trades), len(fills))
                 try:
-                    step = self._update(t, rows)
+                    booked = written[t] if t in written else self._as_booked(self._update(t, rows))
                 except (KeyError, TypeError, ValueError) as e:
                     if last_day and int(bars[-1][0]) == t and len(j.output.rows) == len(outputs):
                         refusal, whole = self._refuse(t, e), (len(trades), len(fills))
                         done = (len(outputs), len(steps))
                         break
                     raise ParityError(f"the strategy refuses the bar at {iso(t)}, which the run traded on: {e}") from e
-                out = self._booked(t, rows, step)
-                n += 1
+                out = self._booked(t, rows, booked)
+                n += t not in written
                 outputs += out.outputs
                 steps += out.steps
                 trades += out.trades
@@ -380,6 +462,10 @@ class Runner:
         self._complete(j.trades, "", trades, whole[0])
         self._complete(j.fills, "", fills, whole[1])
         self._check.resume(days[:-1], self._refused, *start)
+        if self._equity:
+            state.write_day(self.run_dir, days[-1], self._day_start)
+            self._day_start = None
+            state.write_step(self.run_dir, self._equity[-1][0], self.live, self.single)
         return n, refusal
 
     def _held_units(self) -> dict:
@@ -601,6 +687,8 @@ class Runner:
         day = day_of(t)
         if day != self._journal.day:
             self._end_day()
+            self._day_start = state.day_start(self._book, self._held_units(), self._journal.trades.mark(),
+                                              self._journal.fills.mark())
             self._journal.open_day(day)
         self._journal.bars.write([[str(t), inst, *(number(rows[inst][n]) for n in self.inputs)]
                                   for inst in self._in_lane_order(rows)])
@@ -613,17 +701,21 @@ class Runner:
             step = self._update(t, rows)
         except (KeyError, TypeError, ValueError) as e:
             raise self._refuse(t, e) from e
-        out = self._booked(t, rows, step)
+        out = self._booked(t, rows, self._as_booked(step))
         self._unchecked = True
         self._journal.output.write(out.outputs)
         self._journal.steps.write(out.steps)
         self._journal.trades.write(out.trades)
         self._journal.fills.write(out.fills)
+        if self._day_start is not None:  # with the day's first step, so that it never names a day without one
+            state.write_day(self.run_dir, day, self._day_start)
+            self._day_start = None
+        state.write_step(self.run_dir, t, self.live, self.single)
         self._steps.append(RunStep(_timestamp(t), reason, step))
         return step
 
-    def _booked(self, t, rows, step):
-        out = self._book.step(t, self._as_booked(step), rows)
+    def _booked(self, t, rows, booked):
+        out = self._book.step(t, booked, rows)
         self._equity.append((t, out.equity, out.cash))
         self._ledger += out.trades
         return out

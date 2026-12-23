@@ -10,6 +10,7 @@
     events.csv          starts, restarts and stops; refused, repeated and early bars
     days.csv            one row per finished day, written last: its counts, its files' hashes, the check's result. A day
                         a run was stopped in and continued has a row per stop: the last one counts
+    state.json, state-day.json  the snapshot (``state.py``): not part of the record, and replaced as the run goes
 
 DAY is the UTC date of the bars' starts. Floats are written as their shortest exact decimal, so a file read back gives
 the same bits."""
@@ -124,6 +125,7 @@ class _File:
 
     def __init__(self, path: str, columns, version: str | None = None, again: bool = False):
         self.path, self.columns = path, tuple(columns)
+        self.head = (version + "\n" if version else "") + _csv([columns])
         self.rows: list = []
         self.cut = 0
         self.sha = hashlib.sha256()
@@ -137,7 +139,7 @@ class _File:
         else:
             with writing(path):
                 self.f = open(path, "x", encoding="utf-8", newline="")
-        self._put((version + "\n" if version else "") + _csv([columns]))
+        self._put(self.head)
 
     def _keep(self, size: int) -> None:
         """Open the file for more, after its first ``size`` bytes."""
@@ -182,6 +184,11 @@ class _File:
     def mark(self) -> tuple:
         """The file so far: its length and its hash."""
         return str(self.bytes), self.sha.hexdigest()
+
+    def mark_at(self, n: int) -> tuple:
+        """``mark`` as it was after the first ``n`` of the rows the file was opened with."""
+        data = (self.head + _csv(self.rows[:n])).encode("utf-8")
+        return str(len(data)), hashlib.sha256(data).hexdigest()
 
     def close(self) -> None:
         with writing(self.path):

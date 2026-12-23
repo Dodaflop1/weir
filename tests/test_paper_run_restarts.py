@@ -12,6 +12,7 @@
 
 import contextlib
 import json
+import json
 import os
 import shutil
 import subprocess
@@ -34,6 +35,7 @@ from weir import Orders, Price, Weights, portfolio, strategy, units  # noqa: E40
 from weir.run import CsvBars, DataError, ParityError, Refused, Runner, replay  # noqa: E402
 from weir.run import journal as journal_module  # noqa: E402
 from weir.run import runner as runner_module  # noqa: E402
+from weir.run import state as state_module  # noqa: E402
 
 QUARTER = 15 * MIN
 
@@ -46,7 +48,7 @@ class Killed(BaseException):
 def killed_at(n, part):
     """Kill the run at its ``n``-th write, with ``part`` (0 to 1) of that write's bytes on disk. Yields the count of
     writes so far."""
-    real, seen = journal_module._File._put, [0]
+    real, real_state, seen = journal_module._File._put, state_module._write, [0]
 
     def put(file, text):
         seen[0] += 1
@@ -57,8 +59,24 @@ def killed_at(n, part):
                 f.write(data[:int(len(data) * part)])
             raise Killed
         return real(file, text)
-    with mock.patch.object(journal_module._File, "_put", put):
+
+    def write(path, content):
+        seen[0] += 1
+        if seen[0] == n:
+            if part == 1.0:  # the rename is what makes it count
+                real_state(path, content)
+            elif part:
+                with open(path + ".tmp", "w", encoding="utf-8") as f:
+                    f.write("half of")
+            raise Killed
+        return real_state(path, content)
+    with mock.patch.object(journal_module._File, "_put", put), mock.patch.object(state_module, "_write", write):
         yield seen
+
+
+def open_bytes(path) -> bytes:
+    with open(path, "rb") as f:
+        return f.read()
 
 
 def record(run_dir) -> dict:
@@ -73,6 +91,9 @@ def record(run_dir) -> dict:
     for name in ("trades.csv", "fills.csv", "closes.csv"):
         with open(os.path.join(run_dir, name), "rb") as f:
             out[name] = f.read()
+    for name in ("state.json", "state-day.json"):
+        path = os.path.join(run_dir, name)
+        out[name] = open_bytes(path) if os.path.exists(path) else None
     out["events"] = [tuple(e.values()) for e in cells(os.path.join(run_dir, "events.csv"))
                      if e["event"] not in ("start", "restart", "stop")]
     days = {r["day"]: r for r in cells(os.path.join(run_dir, "days.csv"))}
@@ -121,7 +142,8 @@ def short_days(n=9):
 
 class KilledAtEveryWrite(Restarts):
     def every_write(self, s, data, engine, **kw):
-        """Kill at each write of the run, and at each of a restart's; every time the end is the same."""
+        """Kill at each write of the run, and at each of a restart's; every time the end is the same, the snapshot
+        too."""
         whole = self.dir()
         with killed_at(0, 0) as seen:
             self.go(s, data, whole, engine=engine, **kw)
@@ -235,6 +257,98 @@ class KilledAtRandom(Restarts):
             step = spacing(df)
             self.check_all([(name, s, arriving(df, k, 0.08, step))], 4 + k, bar=f"{step}us",
                            deadline=f"{step * 4 // 5}us")
+
+
+class Snapshots(Restarts):
+    def stopped(self, s, df, d, steps, **kw):
+        run = quiet(Runner, s, bars=CsvBars(df), run_dir=d, **kw)
+        for _ in range(steps):
+            run.step()
+        run._abandon()
+
+    def restart(self, s, df, d):
+        """Continue the run: what its restart said, and the steps the model was given up to then."""
+        given = []
+        real = Runner._update
+
+        def update(run, t, rows):
+            given.append(t)
+            return real(run, t, rows)
+        with mock.patch.object(Runner, "_update", update):
+            run = quiet(Runner, s, bars=CsvBars(df), run_dir=d)
+        n = len(given)
+        run.until_end()
+        return [e["detail"] for e in run.events if e["event"] == "restart"][-1], n
+
+    def programs(self):
+        return [("cross", cross, bars(230)), ("pair", pair, two(bars(230))), ("tilt", tilt, two(bars(230)))]
+
+    @unsynced()
+    def test_only_what_came_after_it_is_run_again(self):
+        for name, s, df in self.programs():
+            whole = self.dir()
+            self.go(s, df, whole)
+            for steps in (1, 95, 96, 97, 200):
+                d = self.dir()
+                self.stopped(s, df, d, steps)
+                said, n = self.restart(s, df, d)
+                self.assertEqual((n, "0 steps run again" in said, "from the first bar" in said), (0, True, False), said)
+                self.assertSameRecord(whole, d, (name, steps))
+
+    @unsynced()
+    def test_without_it_everything_is(self):
+        """Missing, cut short, a byte changed, of another version, or left behind by the journal."""
+        def old(d):
+            shutil.copy(os.path.join(d, "older.json"), os.path.join(d, "state.json"))
+
+        def edit(name, change):
+            def doing(d):
+                path = os.path.join(d, name)
+                data = change(open_bytes(path))
+                with open(path, "wb") as f:
+                    f.write(data)
+            return doing
+        flip = lambda data: data[:200] + bytes([data[200] ^ 1]) + data[201:]  # noqa: E731
+        for name, s, df in self.programs():
+            whole = self.dir()
+            self.go(s, df, whole)
+            for damage, why in ((lambda d: os.remove(os.path.join(d, "state.json")), "there is no state.json"),
+                                (lambda d: os.remove(os.path.join(d, "state-day.json")), "there is no state-day.json"),
+                                (edit("state.json", lambda data: data[:90]), "state.json is damaged"),
+                                (edit("state.json", flip), "state.json is damaged"),
+                                (edit("state-day.json", flip), "state-day.json is damaged"),
+                                (edit("state.json", lambda data: b""), "state.json is damaged"),
+                                (old, "state.json is older than state-day.json")):
+                d = self.dir()
+                self.stopped(s, df, d, 50)
+                shutil.copy(os.path.join(d, "state.json"), os.path.join(d, "older.json"))
+                run = quiet(Runner, s, bars=CsvBars(df), run_dir=d)
+                for _ in range(150):
+                    run.step()
+                run._abandon()
+                damage(d)
+                said, n = self.restart(s, df, d)
+                self.assertEqual(n, 200)
+                self.assertIn(f"200 steps run again; from the first bar, because {why}", said)
+                self.assertSameRecord(whole, d, (name, why))
+
+    @unsynced()
+    def test_one_from_the_other_engine(self):
+        """The engine's part of the state is the same from both (0006, §10)."""
+        if len(ENGINES) < 2:
+            self.skipTest("the Rust engine isn't built")
+        for name, s, df in self.programs() + [(n, s, df) for n, s, df in feature_cases()[::3]]:
+            a, b = self.dir(), self.dir()
+            self.go(s, df, a, engine="python")
+            self.go(s, df, b, engine="rust")
+            self.assertEqual(open_bytes(os.path.join(a, "state.json")), open_bytes(os.path.join(b, "state.json")), name)
+
+    def test_the_books_own_objects_come_back(self):
+        x = {"a": (1.5, float("inf"), -0.0, None, True), "b": [{"n": np.int64(3), "s": "é"}], 7: {}}
+        y = state_module._object(json.loads(json.dumps(state_module._plain(x))))
+        self.assertEqual(repr(y), repr({"a": (1.5, float("inf"), -0.0, None, True), "b": [{"n": 3, "s": "é"}], 7: {}}))
+        with self.assertRaisesRegex(TypeError, "can't hold a set"):
+            state_module._plain({1, 2})
 
 
 class ARealKill(_CommandLine):
@@ -450,6 +564,8 @@ class CannotContinue(Restarts):
             steps, equity, cash = real(run, step)
             return steps, equity + 1.0, cash
         for version, says in ((weir.__version__, False), ("9.9.9", True)):
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(os.path.join(d, "state.json"))  # the same version goes on from its snapshot
             with mock.patch.object(Runner, "_as_booked", off), mock.patch.object(weir, "__version__", version), \
                     self.assertRaises(ParityError) as e:
                 self.go(cross, bars(30), d)
@@ -590,12 +706,39 @@ class PlantedBugs(Restarts):
         """The ids of the orders working at the restart would change."""
         real = Runner._run_again
 
-        def forget(self, days):
-            out = real(self, days)
+        def forget(self, *args):
+            out = real(self, *args)
             self._book = runner_module.Book(self.strategy, self.fingerprint, self.broker)
             return out
         with mock.patch.object(Runner, "_run_again", forget):
             self.assertTrue(any(self.some(cross, short_days(6))))
+
+    def test_the_snapshot_written_before_the_step(self):
+        """Then a crash between them would lose the step: it is ahead of the outputs, and isn't used."""
+        real = Runner._booked
+
+        def early(self, t, rows, booked):
+            state_module.write_step(self.run_dir, t, self.live, self.single)
+            return real(self, t, rows, booked)
+        with mock.patch.object(Runner, "_booked", early):
+            self.assertFalse(any(self.some(cross, short_days(6))))
+            with mock.patch.object(Runner, "_snapshot", lambda run, days: (s := state_module.read(
+                    run.run_dir, run.strategy, run.fingerprint, run.engine, run.single), {
+                        d: ({}, run._written(d, {}, s.t)) for d in days if d >= s.day})):
+                self.assertTrue(any(self.some(cross, short_days(6))))
+
+    def test_the_orders_of_the_snapshot_forgotten(self):
+        real = state_module.read
+
+        def forget(*args):
+            s = real(*args)
+            s.book = runner_module.Book(s.book.program, s.book.fp)
+            return s
+        with mock.patch.object(state_module, "read", forget):
+            d = self.dir()
+            with self.assertRaises((ParityError, DataError)):
+                for n in range(100, 200, 7):
+                    self.go(cross, bars(n), d)
 
     def test_bars_given_again_used_again(self):
         with mock.patch.object(Runner, "_skipped", lambda self, b, values: False):

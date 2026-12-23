@@ -88,7 +88,7 @@ again.close()
 True 2000 steps so far
 ```
 
-- **The result is the same as if the run had never stopped,** to the last bit. On a restart the strategy is given every recorded bar again, and each step must match what the run wrote. If a crash cut the last step short, it is finished.
+- **The result is the same as if the run had never stopped,** to the last bit. After every step the run saves the strategy's state, and a restart goes on from there. If that file is missing or damaged, or was saved by another version of Weir, the strategy is given every recorded bar again instead: slower, with the same result. A step that a crash cut short is finished.
 - **The strategy and the settings must be the ones the run started with.** Otherwise it refuses with exit code 5 and says which one differs. A setting you leave out is the run's own. Only the bars file may change.
 - **A bar the run missed is late if a later one was already used** (W0903). It is reported and not used. A bar the run has, but with other values now, is noted in `events.csv` as revised and changes nothing.
 - **If the strategy refused a bar, the run stays stopped** until you add `--skip-refused` (`skip_refused=True`). It then goes on without that bar, and `weir replay` says so.
@@ -114,6 +114,7 @@ A run needs a directory of its own. The files are plain text, and nothing in the
 | `closes.csv` | when each cross-section of a panel closed and why, and the late bars |
 | `events.csv` | the starts, restarts and stops, and bars that were repeated, revised, early or refused |
 | `days.csv` | one row per finished day, with the lengths and hashes of its files |
+| `state.json`, `state-day.json` | what a restart goes on from; only there to save time |
 
 A day is the UTC date of its bars' starts. When it ends, the runner reads its files back and compares them with the backtest of all the bars so far: every output, order, fill, trade and account value. Only then does the day get its row in `days.csv`. If anything differs, the run records that, stops with exit code 2 and writes no more, and `weir replay` fails on it from then on. That would be a bug in Weir: please report it.
 
