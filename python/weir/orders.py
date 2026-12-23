@@ -3243,8 +3243,9 @@ def _quietly(fn, *args):
 def _excursion_inputs(strategy, layout, bars, seed=None, feed=None) -> dict:
     """What ``excursions.table`` reads of the data a result ran on, made again from ``layout``, in its rows' order:
     the open, high, low and close the broker read (``ohlc``, in its units), its order args (``excursions.ARGS``:
-    the entry, the exit, the stop, the entry's limit and stop levels; NaN for one the broker hasn't), and with a
-    margin series its margin args (``margin``, else None). Refuses data whose rows aren't the result's ``bars``'.
+    the entry, the exit, the stop, the entry's limit and stop levels; NaN for one the broker hasn't), with a
+    margin series its margin args (``margin``, else None), and for a futures strategy the chain stage's columns the
+    broker rolls by (``roll``, else None). Refuses data whose rows aren't the result's ``bars``'.
     For a live warmup that continues another, args computed from its rows alone aren't what the live broker read when
     an operator with memory made them: ``seed`` is the state it started from and ``feed()`` gives the function that
     feeds its rows to a live object (``_Seed.broker_args``)."""
@@ -3258,6 +3259,10 @@ def _excursion_inputs(strategy, layout, bars, seed=None, feed=None) -> dict:
     if series:
         a = blocks[engine_py.FLAG_MARGIN][1]
         positions += [a, a + 1]
+    n_own = len(positions)
+    if engine_py.FLAG_ROLL in blocks:  # design 0038: the roll's factor, the old contract's open, the expiry flag
+        a = blocks[engine_py.FLAG_ROLL][1]
+        positions += [a, a + 1, a + 2]
     cols, sub = _broker_arg_values(ir, layout, tuple(positions))
     index = layout.index if layout.long is None else layout.long.index
     if cols.shape[1] != len(bars):
@@ -3273,7 +3278,9 @@ def _excursion_inputs(strategy, layout, bars, seed=None, feed=None) -> dict:
             cols = np.empty_like(cols)
             for j, name in enumerate(layout.g.lanes):
                 cols[:, layout.g.lane_rows(j)] = got[name]
-    out = dict(zip(excursions.ARGS[:5], cols[4:9]), ohlc=cols[:4], margin=(cols[-2], cols[-1]) if series else None)
+    out = dict(zip(excursions.ARGS[:5], cols[4:9]), ohlc=cols[:4],
+               margin=(cols[n_own - 2], cols[n_own - 1]) if series else None,
+               roll=tuple(cols[n_own:]) if engine_py.FLAG_ROLL in blocks else None)
     out["stop_level"] = cols[9] if engine_py.FLAG_ENTRY_ORDERS in blocks else np.full(cols.shape[1], math.nan)
     return out
 
@@ -3745,13 +3752,25 @@ class Result(Tables):
         the level for a stop, target or liquidation, the whole bar for a market-on-close; a liquidation on the fill
         bar that fired on an extreme from before the fill adds its level). A short's worst is its highest price.
         Across a split (design 0020) they are in the shares the trade was entered in, as ``entry_price`` is: a
-        price after a split of ``q`` counts as ``q`` times itself.
+        price after a split of ``q`` counts as ``q`` times itself. Across a futures roll (design 0038) they are in the
+        contract the trade was entered in: a price of the next contract is divided by the roll's factor or, at a roll
+        with none (no closes above 0 to compare), moved by the gap between the two contracts' opens; what closes the
+        position at the roll's open does so at the old contract's. Give it ``res.futures.frame``, the rows it read.
+        A trade with the reason ``unknown`` (``roll_fills``) has no ``mae`` or ``mfe``.
         ``data`` (and ``**cols``) is the data the backtest ran on, since a result keeps no highs or lows. Data that
         clearly doesn't match the result (its closes don't mark the positions at the result's equity, a bar it
         traded has no prices, or a fill falls outside its bar) is refused; other differences, such as a held bar
         made wider with the same close, can't be caught."""
         from . import excursions
-        layout = _quietly(self.strategy._prepare_single, data, cols)
+        if self.strategy.futures is not None:
+            from .futures import Chain, rows_layout
+            if isinstance(data, Chain):
+                raise TypeError(f"`{self.strategy.name}`: pass `res.futures.frame`, the rows the strategy traded, not "
+                                "the chain: `res.excursions(res.futures.frame)`")
+        if self.strategy.futures is not None and _has_column(data, "_roll_old_open"):
+            layout = _quietly(rows_layout, self.strategy, self, data, cols)
+        else:
+            layout = _quietly(self.strategy._prepare_single, data, cols)
         inputs = _excursion_inputs(self.strategy, layout, self.bars, self._seed,
                                    lambda: _replay_feed(self.strategy, self._fed(layout), cols))
         b = {k: self.bars[k].to_numpy() for k in self.bars.columns}

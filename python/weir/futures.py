@@ -1265,6 +1265,19 @@ def _is_log(data) -> bool:
 def program_on(program, frame, actions, cols, eng=None, table=None):
     """Run ``program`` on the stage's rows (``frame``: the program's inputs and the stage's other outputs), taking
     every stage column as given: a backtest on a chain, and ``backtest(live.log)`` (design 0038, §3.2's log)."""
+    rows, args = _stage_args(program, frame, actions, cols)
+    program._on_chain = True
+    if eng is not None and table is not None:  # the engine program on the chain's own table (decision 2)
+        program._chain_table = table_arrays(table)
+    try:
+        return program.backtest(rows, engine="python" if eng is None else "rust", **args)
+    finally:
+        program._on_chain = False
+        program._chain_table = None
+
+
+def _stage_args(program, frame, actions, cols) -> tuple:
+    """What ``program`` takes of the stage's rows: (the frame of its raw inputs, its other inputs by name)."""
     inputs = [n for n, _ in program.inputs]
     keep = [c for c in (*RAW, "chain_volume") if c in inputs]
     args = dict(cols)
@@ -1275,14 +1288,21 @@ def program_on(program, frame, actions, cols, eng=None, table=None):
     for c in STAGE_COLUMNS + ("_margin_close",):
         if c in inputs:
             args[c] = frame[c].to_numpy(dtype=np.float64)
+    return frame[keep], args
+
+
+def rows_layout(program, res, frame, cols):
+    """``program``'s layout on the stage's rows ``frame`` (``res.futures.frame``), for ``res.excursions(frame)``: the
+    stage's columns as :func:`program_on` passed them, and the rolls' actions of the run ``res`` is of."""
+    actions = getattr(getattr(res, "futures", None), "actions", None)
+    if actions is None and program.ir.adjusted:
+        actions = _log_actions(frame)
+    rows, args = _stage_args(program, frame, actions, cols)
     program._on_chain = True
-    if eng is not None and table is not None:  # the engine program on the chain's own table (decision 2)
-        program._chain_table = table_arrays(table)
     try:
-        return program.backtest(frame[keep], engine="python" if eng is None else "rust", **args)
+        return program._prepare_single(rows, args)
     finally:
         program._on_chain = False
-        program._chain_table = None
 
 
 def sweep_layout(program, chain, cols, engine):
@@ -2007,13 +2027,7 @@ def load_state(program, data, engine, clock, contracts):
 def replay(program, frame, cols, eng=None):
     """``program.backtest(live.log)``: the stage's columns as given, the rolls' actions from them."""
     import pandas as pd
-    from .clock import to_us
-    t = np.asarray(to_us(frame.index, "log"), dtype=np.float64)
-    fill = fill_rows(frame)
-    actions = pd.DataFrame({
-        "known_at": frame["_roll_known"].to_numpy(dtype=np.float64)[fill].astype(np.int64),
-        "effective": t[fill], "split": np.ones(len(fill)), "cash": np.zeros(len(fill)),
-        "roll": frame["_roll"].to_numpy(dtype=np.float64)[fill]})
+    fill, actions = fill_rows(frame), _log_actions(frame)
     names = frame.attrs.get("contracts")
     out = program_on(program, frame, actions, cols, eng, _log_table(frame, program) if eng is not None else None)
     if hasattr(out, "bars") and names is not None:  # the trade table's roll columns, from the log's own columns
@@ -2023,6 +2037,18 @@ def replay(program, frame, cols, eng=None):
         finish(program, out, types.SimpleNamespace(frame=frame, rolls=rolls, names=list(names), fills=None,
                                                    zero_size=0, expired=0))
     return out
+
+
+def _log_actions(frame):
+    """The rolls' actions, from a live log's columns."""
+    import pandas as pd
+    from .clock import to_us
+    t = np.asarray(to_us(frame.index, "log"), dtype=np.float64)
+    fill = fill_rows(frame)
+    return pd.DataFrame({
+        "known_at": frame["_roll_known"].to_numpy(dtype=np.float64)[fill].astype(np.int64),
+        "effective": t[fill], "split": np.ones(len(fill)), "cash": np.zeros(len(fill)),
+        "roll": frame["_roll"].to_numpy(dtype=np.float64)[fill]})
 
 
 def _log_table(frame, program):
