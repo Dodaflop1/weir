@@ -10,20 +10,20 @@ Everything merged since 0.8.1, up to 23 December 2026. This release adds paper t
 
 **1. Live runs to start again.** When you run these from Python, live state saved before the upgrade is refused (`WrongProgramError`). Replay their history with `warmup()` instead:
 
-- every portfolio, unless it sets `absent="last_close"`;
+- every portfolio;
 - every strategy with `capacity=`, funding (`funding_pct=` or `Orders(funding=)`) and a stop, target or breakeven;
-- anything that uses the CME calendar (`CMES`), once you upgrade `exchange_calendars` to 4.13.3 or later. Another exchange's calendar can have changed too;
+- anything that uses the CME calendar (`CMES`, also called `CME`, `CBOT`, `COMEX` or `NYMEX`), once you upgrade `exchange_calendars` to 4.13.3 or later. That includes futures strategies and signals that don't set `calendar=`. Another exchange's calendar can have changed too;
 - a program that takes a power of a constant, negative or `-0.0`, whose result is too large for a float. This is rare.
 
 **Throw one kind of state away yourself, because Weir can't tell that it is wrong:** state that Rust or C saved with 0.8.0 or 0.8.1 for a futures program that uses the time or a calendar. All other live state saved by 0.8.1 still loads, and so does the state of an old program file in Rust and C.
 
-**2. Saved program files.** 0.9.0 reads every file an older Weir saved. The portfolios and strategies in the first two points above are now saved as **file format 27**, which 0.8.1 and older refuse. So upgrade the Rust crate or the C library before you give it such a file. A file saved before keeps its old sizing and funding, and its old CME hours, until you save it again from Python. The corrections for prices at 0 or below and for futures apply to old files too.
+**2. Saved program files.** 0.9.0 reads every file an older Weir saved. Portfolios (except those with `absent="last_close"`, which only run as a backtest) and the strategies in the second point above are now saved as **file format 27**, which 0.8.1 and older refuse. So upgrade the Rust crate or the C library before you give it such a file. A file saved before keeps its old sizing and funding, and its old CME hours, until you save it again from Python. The corrections for prices at 0 or below and for futures apply to old files too.
 
 **3. Code and data to change.**
 
 - **Python:** some ways to write a duration are refused, such as `"5m"`, `"2 days"` and `bar=300_000_000`. The error says what to write.
 - **Python:** import from `weir`, or from the modules the reference lists, not from the private ones (`weir.orders`). Private imports still work, but may stop working in any release.
-- **Rust:** two methods are gone, and some types need `..` or a `_` arm in a pattern.
+- **Rust:** two methods are gone. Some types can no longer be built with a struct literal, and need `..` or a `_` arm in a pattern.
 - **C:** nothing breaks. Move off the 13 functions now marked private.
 - **Data:** some bad values that were accepted are now refused, with the reason: an infinite `revision` in an event table, a fractional or infinite `Category`, and, live, a `_split` that is blank, 0, negative or infinite.
 - **The `calendars` extra** needs `exchange_calendars` 4.13.3 or later, and so numpy 1.26.4 or later.
@@ -35,10 +35,11 @@ Everything merged since 0.8.1, up to 23 December 2026. This release adds paper t
 - A price or a fill at 0 or below, or `Margin.per_contract` at a price so low that the run warned W0916.
 - A strategy or portfolio that applies splits from an actions table with `known_at` and `effective` columns.
 - A `Category` column of numbers with blanks, or dates passed as a wide table.
-- Daily CME bars.
+- Anything that uses the CME calendar (daily or weekly bars, `session_close`, account rules, futures), once `exchange_calendars` is upgraded.
 - A saved futures program that uses the time or a calendar and ran from Rust or C.
 - `fragility(base=)`, when your bars don't start on a whole multiple of their length.
-- The Python engine, with a power too large for a float.
+- A power too large for a float, of a negative number or `-0.0`: on the Python engine, and on both engines when it is a power of a constant.
+- A live panel where `_delist` can be blank.
 - Live orders: a portfolio's after a `warmup()`, a futures strategy's after a roll on an incomplete bar, and `step.unfilled` with `capacity=`.
 
 In other cases the account was right but the reports weren't: the trades, the figures in `stats()` that count them, `res.costs()` and `res.excursions()`. That happened with splits, with futures rolls, after a second `warmup()`, and with `absent="last_close"`. Some confidence intervals and benchmark figures can differ in their last few digits.
