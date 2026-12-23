@@ -1,8 +1,8 @@
 """Near and below a price of 0: ``Margin.per_contract`` keeps its dollars (LUC-177), and ``from_entry`` is a fraction of
 the fill price's size (LUC-175's rule for costs, applied to levels).
 
-- Where the dollars per contract are more than the contract is worth, no margin rate below 1 gives them. The engines
-  fell back to 50% of the value; now the requirement, the initial margin and the liquidation level use the dollars.
+- Where the maintenance dollars are more than the contract is worth, no rate below 1 gives them. The engines fell back
+  to 50% of the value; now the requirement, the initial margin and the liquidation level use the dollars.
 - ``from_entry(-0.1)`` on a long bought at -10 gave a stop of -9, above the entry, so the next bar closed it. It is
   -11: 10% of 10 against the trade. Stops, targets, trails and breakevens, long and short.
 
@@ -43,9 +43,9 @@ def bars_same(a, b):
 class PerContract(unittest.TestCase):
     """One NQ-like contract, 20 dollars a point, 1,000 initial and 800 maintenance: more than it is worth below 40."""
 
-    def run_all(self, prices, side, capital, rows=None, **kw):
+    def run_all(self, prices, side, capital, rows=None, initial=1_000, **kw):
         @strategy(futures=nq(), size=contracts(1), capital=capital,
-                  margin=Margin.per_contract(initial=1_000, maintenance=800), **kw)
+                  margin=Margin.per_contract(initial=initial, maintenance=800), **kw)
         def hold(open: P, high: P, low: P, close: P) -> Orders:
             return Orders(entry=side)
         chain = hand_chain(rows or [two(flat(p), flat(p)) for p in prices])
@@ -78,6 +78,42 @@ class PerContract(unittest.TestCase):
         b = self.run_all(None, 1.0, 1_000, rows)
         self.assertEqual(b["position"].iloc[-1], 1.0)
         self.assertEqual(b["margin_capped"].sum(), 0.0)
+
+    def test_exactly_the_initial_dollars_are_enough(self):
+        """At every price below 40, though the dollars are read back from a rate; a dollar less is refused."""
+        for k in range(1, 160):
+            for side in (1.0, -1.0):
+                b = self.run_all([k * 0.25] * 6, side, 1_000)
+                self.assertEqual((b["position"].iloc[-1], b["margin_capped"].sum()), (side, 0.0), k * 0.25)
+        self.assertEqual(self.run_all([9.75] * 6, 1.0, 999)["position"].abs().max(), 0.0)
+
+    def test_the_initial_margin_at_a_gap(self):
+        """After a close of 10 it is the dollars, not times the open over the close: at an open of 5, 600 is refused;
+        at an open of 20, 1,000 buys."""
+        self.assertEqual(self.run_all([10] + [5] * 5, 1.0, 600)["position"].abs().max(), 0.0)
+        self.assertEqual(self.run_all([10] + [20] * 5, 1.0, 1_000)["position"].iloc[1:].tolist(), [1.0] * 5)
+
+    def test_the_last_close_switches_the_rule(self):
+        """After a close of 41 the rates still apply: at an open of 30 the initial margin is 732, so 740 enters. That
+        bar's close requires the 800, and the next bar liquidates it."""
+        b = self.run_all([41] + [30] * 5, 1.0, 740)
+        self.assertEqual(b["position"].iloc[1:3].tolist(), [1.0, 0.0])
+        self.assertEqual((b["exit_price"].iloc[2], b["exit_reason"].iloc[2]), (30.0, LIQ))
+        self.assertEqual(self.run_all([41] + [30] * 5, 1.0, 730)["position"].abs().max(), 0.0)
+
+    def test_less_than_a_tick_above_the_maintenance(self):
+        """§3.2 rounds the level against the trader, so 3 dollars over the 800 (a tick is 5) are liquidated at the
+        fill, near 0 as at 200; a whole tick over isn't."""
+        for price in (10, 200):
+            b = self.run_all([price] * 6, 1.0, 803, initial=803)
+            self.assertEqual(b["exit_reason"].iloc[1:].tolist(), [LIQ] * 5)
+            self.assertEqual(self.run_all([price] * 6, 1.0, 805, initial=805)["position"].iloc[-1], 1.0)
+
+    def test_a_first_close_of_zero(self):
+        """No dollars are in force yet: W0916's fallback, until a close that isn't 0."""
+        b = self.run_all([0, 0] + [10] * 4, 1.0, 5_000)
+        self.assertEqual(b["margin_clamped"].tolist(), [1.0, 1.0, 0.0, 0.0, 0.0, 0.0])
+        np.testing.assert_allclose(b["maintenance"].iloc[3:], 800.0, rtol=1e-12)
 
     def test_through_zero(self):
         """At a close of 0 the dollars can't be read from the rate: those in force stay. A long's level below 0 acts

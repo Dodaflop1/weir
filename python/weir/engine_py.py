@@ -3200,6 +3200,8 @@ MAX_MAINTENANCE = 1.0 - 1e-6
 # a long's liquidation level at most this fraction of its average price is no level (§3.2: an unlevered long
 # can't be liquidated): rounding leaves a fully funded long's exact 0 a few ulps above it (LUC-106's review)
 NO_LONG_LEVEL = 1e-9
+# LUC-177: a relative allowance on the entry cut where the initial margin is dollars per contract
+POINTS_SNAP = 1e-12
 
 
 def broker_flags(params) -> int:
@@ -4380,6 +4382,8 @@ class Broker:
             out[self.o_capped] = 1.0
             return 0.0
         q_max = (E - self.c_order) / denom
+        if i < 0.0:  # the dollars were read back from a rate, so exactly the stated ones can come out a few ulps short
+            q_max *= 1.0 + POINTS_SNAP
         if not q_max > 0.0:
             q_max = 0.0
         if abs(q) <= q_max:

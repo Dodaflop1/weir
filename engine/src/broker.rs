@@ -676,6 +676,8 @@ const MAX_MAINTENANCE: f64 = 1.0 - 1e-6;
 /// A long's liquidation level at most this fraction of its average price is no level (§12: an unlevered
 /// long can't be liquidated, and rounding leaves a fully funded long's exact 0 a few ulps above it).
 const NO_LONG_LEVEL: f64 = 1e-9;
+/// LUC-177: a relative allowance on the entry cut where the initial margin is dollars per contract.
+const POINTS_SNAP: f64 = 1e-12;
 
 #[derive(Clone, Debug)]
 pub struct Broker {
@@ -2043,7 +2045,11 @@ impl Broker {
             self.out[O_CAPPED] = 1.0;
             return 0.0;
         }
-        let q_max = (e - self.comm.order) / denom;
+        let mut q_max = (e - self.comm.order) / denom;
+        if i < 0.0 {
+            // the dollars were read back from a rate, so exactly the stated ones can come out a few ulps short
+            q_max *= 1.0 + POINTS_SNAP;
+        }
         let q_max = if q_max > 0.0 { q_max } else { 0.0 };
         if q.abs() <= q_max {
             return q;

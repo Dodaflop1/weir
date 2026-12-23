@@ -743,7 +743,8 @@ class Margin:
         point_value)`` read at each decision close at the held contract's own close; at a roll's fill the broker
         divides them by the roll's factor, so they give the stated dollars on the new contract. Fixed amounts only
         for now. **Provisional:** it may change in a 1.x feature release. At a close
-        so low that the dollars are more than the contract is worth, the broker uses the dollars themselves (LUC-177)."""
+        so low that the maintenance dollars are more than the contract is worth, the broker uses the dollars themselves
+        (LUC-177)."""
         return PerContractMargin(initial, maintenance, liquidation_fee_pct, deficit=deficit)
 
 
