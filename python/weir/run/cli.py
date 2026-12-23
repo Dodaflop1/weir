@@ -13,12 +13,12 @@ import sys
 
 from ..diagnostics import WeirError
 
-BAD_ARGUMENT = 4
+BAD_ARGUMENT, INTERRUPTED = 4, 130
 PROVISIONAL = "Provisional: this command may change in a 1.x feature release. So may the files a run writes."
 EXIT_CODES = ("Exit codes: 0 done; 2 the backtest of the bars differs from the run (a Weir bug, or edited files); "
               "3 the bars can't be used; 4 a bad argument, or a strategy file that can't be loaded; 5 refused (another "
               "program or other settings than the run's, or a bar the strategy refused); 6 another process is writing "
-               "the run; 8 the run's files can't be written.")
+               "the run; 8 the run's files can't be written; 130 stopped at once by a second Ctrl-C.")
 
 
 def add_parsers(sub) -> None:
@@ -88,6 +88,9 @@ def _guarded(fn, args) -> int:
     except (ValueError, TypeError, OSError) as e:
         print(f"weir: {e}", file=sys.stderr)
         return BAD_ARGUMENT
+    except KeyboardInterrupt:  # a second Ctrl-C, or one before the run could take it
+        print("weir: stopped at once; the next start puts the record right", file=sys.stderr)
+        return INTERRUPTED
 
 
 def cmd_run(args) -> int:
@@ -100,7 +103,7 @@ def cmd_replay(args) -> int:
 
 def _run(args) -> int:
     from . import Runner
-    from .journal import read_manifest
+    from .journal import begun, read_manifest
     from .program import load, recorded
     run_dir, bars, manifest = args.run, args.bars, None
     if os.path.isdir(args.strategy):
@@ -122,7 +125,7 @@ def _run(args) -> int:
     else:
         program, *source = load(args.strategy)
     universe = None if args.universe is None else [x.strip() for x in args.universe.split(",") if x.strip()]
-    if manifest is None and os.path.isfile(os.path.join(run_dir, "run.toml")):
+    if manifest is None and os.path.isfile(os.path.join(run_dir, "run.toml")) and begun(run_dir):
         manifest = read_manifest(run_dir)
     run = Runner(program, bars=_source(bars, args, manifest), run_dir=run_dir, bar=args.bar,
                  universe=universe, deadline=args.deadline, engine=args.engine, instrument=args.instrument,
