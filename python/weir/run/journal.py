@@ -48,6 +48,8 @@ PER_DAY = ("bars", "steps", "outputs")
 _DAY = re.compile(r"\d{4}-\d\d-\d\d\.csv")
 # what a run makes before its first bar, in this order
 FIRST_FILES = (".gitignore", MANIFEST, *PER_DAY, "trades.csv", "fills.csv", "closes.csv", "events.csv", "days.csv")
+OVER = ".starting-over"  # while a run that hadn't begun is cleared away
+SNAPSHOT = ("state.json", "state-day.json", "state.json.tmp", "state-day.json.tmp")  # ``state.py``'s
 OURS = {".lock", ".gitignore"}  # all a directory without a manifest may hold
 
 
@@ -245,6 +247,8 @@ class Journal:
                 with writing(ignore), open(ignore, "x", encoding="utf-8", newline="\n") as f:
                     f.write("*\n")
             write_manifest(self.path(MANIFEST), manifest)
+            with writing(self.path(OVER)), contextlib.suppress(FileNotFoundError):
+                os.remove(self.path(OVER))
             for name in PER_DAY:
                 with writing(self.path(name)):
                     os.makedirs(self.path(name), exist_ok=True)
@@ -267,7 +271,19 @@ class Journal:
                 f.synced = False
 
     def _clear(self) -> None:
-        """Take away what a run killed before its first bar, or in its warm-up, had made (``begun``)."""
+        """Take away what a run killed before its first bar, or in its warm-up, had made (``begun``). A file says so
+        until the new manifest is written: what is left halfway must not pass for a run."""
+        if not os.path.exists(self.path(MANIFEST)) and not os.path.exists(self.path(OVER)):
+            return
+        warming = in_warmup(self.dir)
+        with writing(self.path(OVER)), open(self.path(OVER), "w", encoding="utf-8", newline="\n") as f:
+            f.write("[warmup]\n" if warming else "\n")
+            f.flush()
+            os.fsync(f.fileno())
+            _sync_folder(self.dir)
+        for name in SNAPSHOT:
+            with writing(self.path(name)), contextlib.suppress(FileNotFoundError):
+                os.remove(self.path(name))
         for name in reversed(FIRST_FILES[1:]):
             path = self.path(name)
             with writing(path):
@@ -379,15 +395,25 @@ class Reader:
         return rows
 
 
+def in_warmup(run_dir) -> bool:
+    """Whether the run was started with a warm-up."""
+    for name in (OVER, MANIFEST):
+        with contextlib.suppress(FileNotFoundError), open(os.path.join(run_dir, name), encoding="utf-8",
+                                                          errors="replace") as f:
+            if "\n[warmup]\n" in "\n" + f.read():
+                return True
+    return False
+
+
 def begun(run_dir) -> bool:
     """False for a directory a run was killed in while it made its first files: they are missing in the order they are
-    made, or the manifest is cut short, and there are no bars. And for one killed in its warm-up, which is started
-    over."""
+    made, or the manifest is cut short, and there are no bars. And for one killed in its warm-up, or while it was
+    started over after that."""
+    if os.path.exists(os.path.join(run_dir, OVER)):
+        return False
     there = [os.path.exists(os.path.join(run_dir, n)) for n in FIRST_FILES]
     if all(there):
-        with open(os.path.join(run_dir, MANIFEST), encoding="utf-8", errors="replace") as f:
-            warming = "\n[warmup]\n" in f.read()
-        return not warming or any(r[1] == "warm" for r in Reader(os.path.join(run_dir, "events.csv"),
+        return not in_warmup(run_dir) or any(r[1] == "warm" for r in Reader(os.path.join(run_dir, "events.csv"),
                                                                  EVENT_COLUMNS).read())
     if any(there[there.index(False):]) or not there[0]:
         return True  # something else is wrong with it

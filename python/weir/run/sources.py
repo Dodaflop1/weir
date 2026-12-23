@@ -64,7 +64,7 @@ class CsvBars:
     column whose zone can't be told for certain are refused without ``tz``: when such a bar ended would be a guess.
 
     The attributes ``arrived``, ``ended``, ``grid``, ``instrument``, ``live``, ``name``, ``path``, ``t``,
-    ``time``, ``time_given``, ``unsure`` and ``zone``, and ``columns()``, ``given()``, ``poll()`` and
+    ``time``, ``time_given``, ``unsure`` and ``zone``, and ``columns()``, ``given()``, ``last_end()``, ``poll()`` and
     ``subscribe()``, are private."""
 
     name, live = "csv", False  # not live: the bars say when they arrived
@@ -307,8 +307,12 @@ class CsvBars:
                 seen.add(key)
         order = keep[np.lexsort((keep, self.t[keep], arrived[keep]))]
         self._names, self._columns = list(columns), [columns[c] for c in columns]
-        self._labels, self._arrived, self._end = labels, arrived, ends
+        self._labels, self._arrived, self._end, self._kept = labels, arrived, ends, keep
         self._rows = iter(order.tolist())
+
+    def last_end(self) -> int | None:
+        """When the last of the bars laid out by ``subscribe`` ends."""
+        return int(self._end[self._kept].max()) if len(self._kept) else None
 
     def poll(self, timeout: float = 0.0) -> list:
         """The next bar to arrive, as a list of one; empty when the data has no more."""

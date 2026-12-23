@@ -78,7 +78,7 @@ Give the same command again. If the directory holds a run, the run goes on from 
 weir run trend.py --bars bars.csv --run runs/shell --bar 5min
 ```
 
-The first line it prints says whether this is a new run or a continued one, and where it stands, so a mistyped directory shows at once. `weir run runs/shell` also works: it takes the strategy, the settings and the file from the run. In Python, `Runner(...)` on the same `run_dir` does the same, and `run.continued` tells you which it was.
+The first line it prints says whether this is a new run or a continued one, and where it stands, so a mistyped directory shows at once. `weir run runs/shell` also works, once the run has its first bar: it takes the strategy, the settings and the file from the run. In Python, `Runner(...)` on the same `run_dir` does the same, and `run.continued` tells you which it was.
 
 ```python
 again = Runner(trend, bars="bars.csv", run_dir="runs/first")
@@ -110,7 +110,8 @@ The strategy really trades over those bars, exactly as a backtest of them does. 
 - **The ledger starts when the warm-up ends.** `trades.csv`, `fills.csv`, `run.ledger` and `run.equity` hold only what happens after it. A trade opened in the warm-up and closed after it is listed.
 - **The result counts from there too:** the last line gives the equity and how much of it came since the warm-up. In Python that is `run.equity.iloc[-1] - run.start_equity`.
 - **The warm-up's bars are in the record,** so a replay checks them too. Bars that are also in the run's own file are skipped.
-- **To continue the run, give the same command,** or leave `--warmup` out. The warm-up isn't run a second time, unless the run was killed in the middle of it: then it starts over.
+- **To continue the run, give the same command,** or leave `--warmup` out. The warm-up isn't run a second time. If the run was killed in the middle of it, it starts over, and needs the whole command again.
+- **Before a live feed, every warm-up bar must have ended.** Many downloads include the bar that is still being made; the run refuses to start until you leave it out.
 
 ## Follow a live feed
 

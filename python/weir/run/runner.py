@@ -29,8 +29,8 @@ from .book import STEP_COLUMNS, Book, Rebuild
 from .expected import Grid, Missing, day_name, name_of
 from .follow import FollowBars
 from .errors import DataError, ParityError, Refused
-from .journal import (BARS_VERSION, FORMAT, MANIFEST, OURS, Journal, Lock, Reader, begun, day_of, read_manifest,
-                      writing)
+from .journal import (BARS_VERSION, FORMAT, MANIFEST, OURS, OVER, Journal, Lock, Reader, begun, day_of, in_warmup,
+                      read_manifest, writing)
 from .orders import number
 from .paper import PaperBroker
 from .replay import Check, _same, committed_days, feed
@@ -258,7 +258,7 @@ class Runner:
         with writing(d):
             os.makedirs(d, exist_ok=True)
         others = set(os.listdir(d)) - OURS
-        if others and not os.path.exists(os.path.join(d, MANIFEST)):
+        if others and not {MANIFEST, OVER} & others:
             raise Refused(f"{d} has files that aren't a run's ({sorted(others)[0]}): give the run a directory of its "
                           "own")
         self._lock = Lock(d)
@@ -270,6 +270,9 @@ class Runner:
                 self._resume(skip_refused)
                 return
             history = self._history
+            if history is None and in_warmup(d):
+                raise Refused(f"the run in {d} was stopped in its warm-up, so it starts over: give its warm-up again, "
+                              "`warmup=` (`--warmup`)")
             if history is not None:  # refused, if it must be, before the first file is written
                 self._warm_from(history)
             from .. import __version__
@@ -314,6 +317,10 @@ class Runner:
         history.grid = self.grid
         history.subscribe(self.strategy.inputs, self.universe if history.instrument is not None else None,
                           self.bar_us or 0, self.name)
+        last = history.last_end()
+        if self.source.live and last is not None and last > _clock_us() + self.tolerance:
+            raise DataError(f"the warm-up has a bar that ends at {iso(last)}, which is still to come: it is still "
+                            "being made. Leave it out")
 
     def _warm_up(self, history) -> None:
         """Run the strategy on the bars before the run's own. They are recorded like any others, but ``trades.csv`` and

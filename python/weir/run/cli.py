@@ -117,8 +117,8 @@ def _run(args) -> int:
         run_dir = args.strategy
         manifest = read_manifest(run_dir)
         if not begun(run_dir):  # what it was started with may not all be there
-            raise Refused(f"no run has begun in {run_dir}: it was stopped before its first bar. Give the whole command "
-                          "again, `weir run FILE.py --bars BARS --run DIR` and its other options")
+            raise Refused(f"no run has begun in {run_dir}: it was stopped before its first bar or in its "
+                          "warm-up. Give the whole command again, `weir run FILE.py --bars BARS --run DIR` and its other options")
         program, *source = recorded(run_dir, manifest)
         if bars is None:
             bars = manifest["bars"].get("path")

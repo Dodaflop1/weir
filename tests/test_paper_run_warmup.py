@@ -143,6 +143,53 @@ class Kills(Warm):
             self.assertEqual((a.start_equity, a.warmed_up), (b.start_equity, b.warmed_up))
 
 
+class KilledTwice(Warm):
+    """Once in the warm-up or just after it, and once more while the directory is cleared and made again."""
+
+    @unsynced()
+    def test_at_every_removal(self):
+        df = bars(140)
+        before, after = df.iloc[:100], df.iloc[100:]
+        whole = self.dir()
+        self.go(cross, after, whole, warmup=before, bar="15min")
+        real = os.remove, os.rmdir
+        done = 0
+        for first in ("in it", "after its snapshot"):
+            for n in range(1, 40):
+                d = self.dir()
+                event = Runner._event
+
+                def dies(run, name, *args, **kw):
+                    if name == "warm":
+                        raise Killed
+                    return event(run, name, *args, **kw)
+                with (killed_at(200, 1.0) if first == "in it" else mock.patch.object(Runner, "_event", dies)), \
+                        self.assertRaises(Killed):
+                    self.go(cross, after, d, warmup=before, bar="15min")
+                left = [n]
+
+                def one(fn, left=left):
+                    def removing(path, *args, **kw):
+                        left[0] -= 1
+                        if left[0] == 0:
+                            raise Killed
+                        return fn(path, *args, **kw)
+                    return removing
+                with mock.patch.object(journal_module.os, "remove", one(real[0])), \
+                        mock.patch.object(journal_module.os, "rmdir", one(real[1])), contextlib.suppress(Killed):
+                    self.go(cross, after, d, warmup=before, bar="15min")
+                if left[0] > 0:  # there was nothing more to remove
+                    break
+                done += 1
+                self.assertFalse(journal_module.begun(d), n)
+                with self.assertRaisesRegex(Refused, "give its warm-up again"):
+                    self.go(cross, after, d, bar="15min")
+                self.assertFalse(self.go(cross, after, d, warmup=before, bar="15min").continued)
+                self.assertSameRecord(whole, d, (first, n))
+                self.assertEqual({f for f in os.listdir(d) if f.startswith(".")}, {".lock", ".gitignore"})
+        self.assertGreater(done, 25)
+
+
 class TheBars(Warm):
     @unsynced()
     def test_the_runs_file_may_have_them_too(self):
@@ -163,6 +210,22 @@ class TheBars(Warm):
             run.forever()
         self.assertEqual([bits(x) for x in run.equity], [bits(x) for x in cross.backtest(df).equity.iloc[40:]])
         self.assertEqual(replay(run.run_dir, cross).steps, 60)
+
+    def test_a_bar_still_being_made(self):
+        """Its end is ahead of the clock: the run would trade on a price that isn't final."""
+        df = bars(60)
+        data = flat(df)
+        now = int(data["t"].iloc[40]) - 60_000_000
+        feed = Feed(os.path.join(self.tmp, "feed.csv"), *lines(data.iloc[39:]),
+                    [int(t) + QUARTER + 1000 for t in data["t"].iloc[39:]], now=now)
+        with feed.clock():
+            d = self.dir()
+            with self.assertRaisesRegex(DataError, "still being made"):
+                Runner(cross, bars=FollowBars(feed.path), run_dir=d, bar="15min", warmup=df.iloc[:40])
+            self.assertEqual(set(os.listdir(d)), {".lock"})
+            run = Runner(cross, bars=FollowBars(feed.path), run_dir=d, bar="15min", warmup=df.iloc[:39])
+            feed.on_end = run.stop
+            self.assertEqual(len(run.forever().equity), 21)
 
     def test_the_disk_has_it_all_before_the_run_begins(self):
         waiting, real = {}, journal_module.os.fsync
@@ -234,6 +297,12 @@ class FromAShell(_CommandLine):
         self.assertTrue(second.startswith("cross: 50 steps, "), second)
         self.assertEqual(self.weir("run", d)[0], 0)
         self.assertEqual(self.weir("replay", d)[0], 0)
+        d = self.dir()  # killed in it: the directory alone isn't enough to start over from
+        with killed_at(200, 1.0), self.assertRaises(Killed):
+            self.weir("run", self.file, "--bars", self.bars, "--bar", "15min", "--run", d, "--warmup", old)
+        code, _, err = self.weir("run", d)
+        self.assertEqual(code, 5)
+        self.assertIn("in its warm-up", err)
 
 
 for _name in [n for n in dir(_CommandLine) if n.startswith("test_")]:

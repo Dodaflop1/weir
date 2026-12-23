@@ -493,5 +493,6 @@ Technical choices, not owner decisions:
 Technical choices, not owner decisions:
 
 1. **Warm-up bars go through the same loop and into the same journal,** and an event, `warm`, marks the last one. `steps/` and `outputs/` have them too, so a replay checks the warm-up like the rest. Only `trades.csv` and `fills.csv` begin after it.
-2. **A run killed in its warm-up starts over.** Until the `warm` event is written, the directory counts as one where no run has begun. So the warm-up's writes needn't wait for the disk one by one; all of them are there before the event is.
+2. **A run killed in its warm-up starts over.** Until the `warm` event is written, the directory counts as one where no run has begun. So the warm-up's writes needn't wait for the disk one by one; all of them are there before the event is. While the old files are cleared away, `.starting-over` marks the directory, so that a second kill there can't leave half a warm-up that passes for a run. The warm-up must be given again.
 3. **The instruments of a new run are those of its bars and its warm-up's together,** unless `universe=` names them: one may have been delisted during the warm-up.
+4. **On a live feed, a warm-up bar that hasn't ended on the computer's clock is refused** before anything is written.
