@@ -481,17 +481,17 @@ def _partial(index, keys, monthly) -> list:
     Sparser data asks whether a bar one median gap before the first, or after the last, would still fall in the
     unit: counted in whole months for monthly or sparser data (a median gap of 28 days or more), so bars dated
     at each period's start and bars dated at its end both work, and in calendar days for weekly data, with the
-    same rule as daily data at the 7-day boundary. A sample of one bar is partial."""
+    same rule as daily data at the 7-day boundary. A sample within one day is partial, whatever its number of bars."""
     out = [False] * len(keys)
     if not len(keys):
         return out
-    if len(index) < 2:
-        return [True] * len(keys)
     days = np.unique((index.tz_localize(None) if index.tz is not None else index).normalize()
                      .to_numpy().astype("datetime64[D]"))
+    if len(days) < 2:
+        return [True] * len(keys)
     start = np.datetime64(_bounds(keys[0], monthly)[0].date())
     end = np.datetime64(_bounds(keys[-1], monthly)[1].date())
-    gap = float(np.median(np.diff(days).astype(np.int64))) if len(days) > 1 else 0.0
+    gap = float(np.median(np.diff(days).astype(np.int64)))
     if gap >= 28:      # monthly or sparser: in whole months, whether bars are dated at the start or the end
         step = max(1, round(gap / 30.4375))
         first, last, begin, stop = (int(d.astype("datetime64[M]").astype(np.int64))

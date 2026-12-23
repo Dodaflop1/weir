@@ -602,6 +602,29 @@ class Annualisation(unittest.TestCase):
 
 
 class Partial(unittest.TestCase):
+    def test_intraday_bars_of_a_single_day(self):
+        # one day is never a whole month: not the first of one, not the last, and in the bars' own time zone (the last
+        # is two days in UTC). They raised a ValueError.
+        for start, tz in (("2024-03-13 09:30", None), ("2024-03-01 09:30", None), ("2024-12-31 09:30", None),
+                          ("2024-01-01 00:00", "UTC"), ("2024-03-13 18:30", "America/New_York")):
+            index = pd.date_range(start, periods=100, freq="1min", tz=tz)
+            eq = pd.Series(np.linspace(10_100.0, 11_000.0, 100), index=index)
+            for table, label in ((Account(eq).by_year(), index[0].year),
+                                 (Account(eq).by_month(), (index[0].year, index[0].month))):
+                self.assertEqual(list(table.index), [label], start)
+                self.assertEqual(list(table["partial"]), [True], start)
+                np.testing.assert_allclose(table["return_pct"], [10.0])
+                self.assertEqual(list(table["periods"]), [1])
+
+    def test_a_few_days_of_bars_are_partial(self):
+        # whichever days they are, and on both sides of a month's or a year's end
+        for first in pd.date_range("2023-12-20", "2024-03-05", freq="D"):
+            for n in (1, 2, 3, 5):
+                index = pd.date_range(first + pd.Timedelta(hours=10), periods=n * 24, freq="1h")[:-10]
+                acct = Account(walk(10_000.0, index, 5))
+                for table in (acct.by_year(), acct.by_month()):
+                    self.assertTrue(table["partial"].all(), (first, n))
+
     def test_partial_on_a_sunday_session(self):
         # FX and CME: hourly bars from Sunday 17:00 to Friday 16:00 New York, every week of 2022
         hours = pd.date_range("2022-01-02 17:00", "2022-12-30 16:00", freq="h", tz="America/New_York")
