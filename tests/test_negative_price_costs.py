@@ -388,12 +388,12 @@ class PortfolioCosts(unittest.TestCase):
         self.assertGreater(fill["fill_cost"], 0.0)
 
 
-def lowered(df, tick=None):
-    """The bars moved down by a straight line, a whole number of quarters a bar, so they cross 0 midway."""
+def lowered(df, unit=0.25):
+    """The bars moved down by a straight line, a whole number of ``unit`` a bar, so they cross 0 midway."""
     out = df.copy()
     n = len(df)
     mid = float(np.nanmedian(df["close"].to_numpy()[n // 2:n // 2 + 20]))
-    step = math.ceil(4.0 * mid / (n // 2)) * 0.25
+    step = math.ceil(mid / (n // 2) / unit) * unit
     fall = step * np.arange(n)
     for c in ("open", "high", "low", "close"):
         out[c] = df[c].to_numpy() - fall
