@@ -423,7 +423,7 @@ class Interrupted(CommandLine):
         self.assertEqual((code, err), (130, "weir: stopped at once; the next start puts the record right\n"))
         code, out, err = self.weir("run", self.file, "--bars", self.bars, "--bar", "15min", "--run", d)
         self.assertEqual((code, err), (0, ""))
-        self.assertIn("29 steps so far", out)
+        self.assertIn("30 steps so far", out)  # that bar was in the journal already
         self.assertEqual(self.weir("replay", d)[0], 0)
 
     def test_killed_while_it_wrote_its_settings(self):
