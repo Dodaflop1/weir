@@ -65,10 +65,12 @@ Made now so that 1.x won't have to break anything ([design 0042](docs/design/004
   - `funding_pct` keeps its direction: with a positive rate, longs pay and shorts receive. It had flipped;
   - a portfolio's `borrow_pct` is charged on shorts, not on longs;
   - a long with `margin=` is liquidated when the account's equity falls to the maintenance amount. Often it wasn't, even with less than nothing in the account. A fully paid long is closed when the price reaches 0. `liq_price` stays blank for such a long, and strategies without `margin=` are still never liquidated;
-  - `Margin.per_contract` keeps its dollars per contract, through a roll too. The exception is a close so near 0 that the dollars are more than the contract is worth: a fixed rate applies there, as at a positive price;
+  - `Margin.per_contract` keeps its dollars per contract, through a roll too;
   - `liq_price` shows a short's real liquidation level.
 
   **Who is affected:** strategies and portfolios that traded or held a position at a negative price, or a fully paid long with `margin=` whose price reached 0. A fill can be below 0 when the price isn't, if the slippage is larger than the price. Saved programs get the fix too, so their results change on such data ([design 0042](docs/design/0042-stability.md) records the exception). Results don't change where every price and every fill is above 0, and no fingerprint changes.
+- **`Margin.per_contract` keeps its dollars when they are more than the contract is worth**, at a positive price too. A margin of 50% of the contract's value was used there instead: with 800 dollars and 20 dollars a point, 390 at a price of 39 and 10 at a price of 1, so a position could stay open with less than the 800. The initial margin, the maintenance requirement and the liquidation level now use the dollars. **You are affected if** you use `Margin.per_contract` and the price fell so low; the run then warned W0916, which it no longer does. Saved programs get the fix too, and no fingerprint changes.
+- **`from_entry` works on a position opened below 0.** `stop=from_entry(-0.1)` on a long bought at -10 gave a stop of -9, above the entry, so the next bar closed the trade. It is now -11: the fraction is taken of the price's size. The same goes for targets, `trail()` and `Breakeven`, long and short. **You are affected if** a strategy that uses `from_entry` opened a position at a negative price. Saved programs get the fix too. Nothing changes for a position opened at 0 or above, and no fingerprint changes.
 
 ## 0.8.1 (December 2026)
 

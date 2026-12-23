@@ -421,7 +421,7 @@ class _Walker:
         else:
             j = np.flatnonzero(self.stepped[:t])
             if len(j):
-                br._rates(self.margin[0][j[-1]], self.margin[1][j[-1]], scratch)
+                br._rates(self.margin[0][j[-1]], self.margin[1][j[-1]], scratch, self.c[j[-1]])
             elif self.prior is not None:
                 br.i_l, br.m_l, br.i_s, br.m_s = self.prior["rates"]
         p = t - 1

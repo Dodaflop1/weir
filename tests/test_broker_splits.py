@@ -1026,7 +1026,7 @@ UNCHANGED = {
     "last_t", "a_blocked", "a_refused", "a_cut", "a_amb", "a_gap", "a_event", "a_low", "a_fill",
     # design 0038's roll block (bit 12): money, counts, flags and params; a futures chain has no splits (q = 1)
     "roll", "o_roll", "roll_cash", "rolls", "expired", "last_c", "_fill_bar_roll", "rc_given", "rc_spread", "rc",
-    "r_arg", "rc_per_contract",
+    "r_arg", "rc_per_contract", "points",
 }
 
 

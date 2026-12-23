@@ -798,6 +798,9 @@ pub struct Broker {
     i_l: f64,
     i_s: f64,
     m_l: f64,
+    /// Per step: the per-contract initial and maintenance dollars in force before this close, as points of price
+    /// (LUC-177).
+    points: (f64, f64),
     m_s: f64,
     // design 0022's financing state (saved only with financing): the open trade's financing so far, the last
     // stepped bar's time, the funding per unit of bars skipped since, and the cumulative totals
@@ -1243,6 +1246,7 @@ impl Broker {
             i_l,
             i_s,
             m_l,
+            points: (NAN, NAN),
             m_s,
             fin: 0.0,
             t_prev: NAN,
@@ -1569,6 +1573,9 @@ impl Broker {
     /// divided by `r`, so they give the stated dollars on the new contract until the next close reads its own.
     fn roll_rates(&mut self, rb: &RollBlock, r: f64) {
         if self.margin.is_some() && rb.per_contract && r != 1.0 {
+            if self.m_l < 0.0 {
+                return; // the dollars themselves (`rates`, LUC-177), the same on any contract
+            }
             self.i_l /= r;
             self.m_l /= r;
             self.i_s /= r;
@@ -1666,7 +1673,9 @@ impl Broker {
         } else if mode == 1.0 {
             self.round_level(v, up, overflow, row)
         } else if mode == 2.0 {
-            self.round_level(self.price(px) * (1.0 + side * v), up, overflow, row)
+            let p = self.price(px);
+            // LUC-175's rule for `from_entry`: a fraction of the fill price's size, so below 0 the sign turns
+            self.round_level(p * if p < 0.0 { 1.0 - side * v } else { 1.0 + side * v }, up, overflow, row)
         } else {
             NAN
         }
@@ -1685,7 +1694,7 @@ impl Broker {
         if self.stop_mode == 3.0 {
             return overflow.checked(ticks(best) - ticks(side * d), row);
         }
-        let dist = if self.stop_mode == 1.0 { d } else { self.price(refp) * d };
+        let dist = if self.stop_mode == 1.0 { d } else { self.price(refp).abs() * d };
         self.round_level(self.price(best) - side * dist, stop_up(side), overflow, row)
     }
 
@@ -2025,7 +2034,9 @@ impl Broker {
         if q == 0.0 {
             return q;
         }
-        let denom = notional * (i + self.comm.rate) + self.comm.unit;
+        // LUC-177: below 0, the initial margin is dollars per contract, whatever the price
+        let denom = if i < 0.0 { notional * self.comm.rate - i * self.pv } else { notional * (i + self.comm.rate) }
+            + self.comm.unit;
         if !(notional > 0.0 && denom > 0.0) && !planted(Bug::NonPositivePriceTraded) {
             // no initial margin is defined at a price at or below 0 (or a notional that underflows to 0): nothing
             // placed, counted
@@ -2037,7 +2048,8 @@ impl Broker {
         if q.abs() <= q_max {
             return q;
         }
-        if i * (q.abs() * notional) > e || planted(Bug::CommissionOnlyCutCounted) {
+        let need = if i < 0.0 { -i * (q.abs() * self.pv) } else { i * (q.abs() * notional) };
+        if need > e || planted(Bug::CommissionOnlyCutCounted) {
             // not only the commission's room
             self.out[O_CAPPED] = 1.0;
         }
@@ -2057,7 +2069,14 @@ impl Broker {
             return NAN;
         }
         let avg = self.price(self.avg);
-        let level = if self.qty > 0.0 {
+        let level = if (if self.qty > 0.0 { self.m_l } else { self.m_s }) < 0.0 {
+            // LUC-177: dollars per contract
+            let level = self.points_level();
+            if self.qty > 0.0 && (level.is_nan() || level <= NO_LONG_LEVEL * avg) {
+                return NAN;
+            }
+            level
+        } else if self.qty > 0.0 {
             let w = self.qty * self.pv;
             let d = w * (1.0 - self.m_l);
             if d.is_nan() || d <= 0.0 {
@@ -2105,6 +2124,18 @@ impl Broker {
         }
     }
 
+    /// The price at which equity meets a maintenance in dollars per contract, `D` points of price (`-m`, `rates`):
+    /// `avg + D - cash / u` for a long, `avg + cash / s - D` for a short (LUC-177). Mirrors `Broker._points_level`.
+    fn points_level(&self) -> f64 {
+        let avg = self.price(self.avg);
+        if self.qty > 0.0 {
+            let w = self.qty * self.pv;
+            return if w > 0.0 { avg - self.m_l - self.cash / w } else { NAN };
+        }
+        let w = -self.qty * self.pv;
+        if w > 0.0 { avg + self.cash / w + self.m_s } else { NAN }
+    }
+
     /// `liq_price`: `liq_level`, a short's below 0 on the value's size only where a price in use, the close `c` or the
     /// average, is below 0: above 0 the column keeps its old bits, though charges can leave an account with a level
     /// below 0 there (it is past it either way).
@@ -2121,23 +2152,32 @@ impl Broker {
         }
         let avg = self.price(self.avg);
         let w = self.qty * self.pv;
-        let mut owed = w * avg - self.cash;
-        if owed.is_nan() {
-            return NAN;
-        }
-        let d = w * (1.0 - self.m_l);
         let floor = if planted(Bug::RoundingResidueLevel) { 0.0 } else { (NO_LONG_LEVEL * avg).max(0.0) };
-        if d > 0.0 && owed / d > floor {
-            return self.liq_level(false);
-        }
-        if owed > -NO_LONG_LEVEL * (w * avg).abs() {
-            owed = 0.0;
-        }
-        let d = w * (1.0 + self.m_l);
-        if d.is_nan() || d <= 0.0 {
-            return NAN;
-        }
-        let level = owed / d;
+        let level = if self.m_l < 0.0 {
+            // LUC-177: dollars per contract
+            let level = self.points_level();
+            if level > floor {
+                return self.liq_level(false);
+            }
+            level
+        } else {
+            let mut owed = w * avg - self.cash;
+            if owed.is_nan() {
+                return NAN;
+            }
+            let d = w * (1.0 - self.m_l);
+            if d > 0.0 && owed / d > floor {
+                return self.liq_level(false);
+            }
+            if owed > -NO_LONG_LEVEL * (w * avg).abs() {
+                owed = 0.0;
+            }
+            let d = w * (1.0 + self.m_l);
+            if d.is_nan() || d <= 0.0 {
+                return NAN;
+            }
+            owed / d
+        };
         if level.is_nan() || level == f64::NEG_INFINITY {
             return NAN;
         }
@@ -2170,10 +2210,29 @@ impl Broker {
     /// (`initial` below 1e-6, `maintenance` negative, at or above 1 - 1e-6, or above the side's initial) is
     /// treated as missing on that bar (the side's constant applies) and counted (W0916). If a valid initial
     /// from a series is below the side's constant maintenance, the constant initial applies too.
-    fn rates(&mut self, m: &Margin, i_series: f64, m_series: f64, overflow: &mut Overflow, row: usize) {
+    ///
+    /// With `Margin.per_contract` the series is dollars over the close `c`'s value. Where the dollars are more than the
+    /// contract is worth, both margins are kept as the dollars themselves (LUC-177): minus their points of price, for
+    /// both sides (a rate is never below 0); at a close of 0, the points in force before it.
+    #[allow(clippy::too_many_arguments)]
+    fn rates(&mut self, m: &Margin, i_series: f64, m_series: f64, c: f64, overflow: &mut Overflow, row: usize) {
         // LUC-175: dollars per contract over a negative close are still those dollars
         let dollars = self.roll.as_ref().map_or(false, |rb| rb.per_contract);
         let (i_series, m_series) = if dollars { (i_series.abs(), m_series.abs()) } else { (i_series, m_series) };
+        if dollars && m_series > MAX_MAINTENANCE {
+            let px = self.price(c).abs();
+            let (mut i, mut mm) = (i_series * px, m_series * px);
+            if i.is_nan() || i == f64::INFINITY {
+                (i, mm) = self.points;
+            }
+            if 0.0 < mm && mm <= i && i < f64::INFINITY {
+                self.i_l = -i;
+                self.i_s = -i;
+                self.m_l = -mm;
+                self.m_s = -mm;
+                return;
+            }
+        }
         let mut bad = false;
         let mut rates = [0.0; 4];
         let short_wins = !planted(Bug::SeriesOverShortConstants);
@@ -2883,6 +2942,11 @@ impl Broker {
         // design 0038, §4.1: on a roll's fill bar, a position still held is the old contract's, so what closes it at
         // this open (a pending exit, a reversal's closing leg, an account rule's flatten) fills at the old open
         let rolling = self.roll.is_some() && self.fill_bar_roll;
+        if self.margin.is_some() && self.roll.as_ref().map_or(false, |rb| rb.per_contract) {
+            // LUC-177: the dollars in force, as points of price
+            let k = if self.m_l < 0.0 { -1.0 } else { self.price(self.last_c).abs() };
+            self.points = (self.i_l * k, self.m_l * k);
+        }
         let o_close = if rolling && self.qty != 0.0 && !old_open.is_nan() { old_open } else { o };
         if acct {
             // design 0037, §3.2 step 0: the evaluation's start or a new day, then a forced flatten
@@ -3240,10 +3304,17 @@ impl Broker {
         self.out[14] = if moc { 1.0 } else { 0.0 };
         if let Some(m) = self.margin {
             // read at this close: the next bar's entries and level
-            self.rates(&m, i_series, m_series, overflow, row);
+            self.rates(&m, i_series, m_series, c, overflow, row);
             self.out[O_LIQ] = self.liq_shown(c);
             let mm = if self.qty > 0.0 { self.m_l } else { self.m_s };
-            self.out[O_MAINT] = if self.qty != 0.0 { mm * ((self.qty.abs() * self.pv) * self.price(c).abs()) } else { 0.0 };
+            let held = self.qty.abs() * self.pv;
+            self.out[O_MAINT] = if self.qty == 0.0 {
+                0.0
+            } else if mm < 0.0 {
+                -mm * held
+            } else {
+                mm * (held * self.price(c).abs())
+            };
         }
         if self.financing.is_some() {
             self.out[O_FINANCING] = self.cum_funding;

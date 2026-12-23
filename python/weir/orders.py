@@ -215,7 +215,8 @@ class Breakeven:
 def from_entry(r) -> FromEntry:
     """A stop or target relative to the entry fill, signed by side: for a long,
     ``from_entry(-0.02)`` is 2% below the fill, ``from_entry(0.03)`` 3% above;
-    for a short the signs flip, so the same rule works both ways."""
+    for a short the signs flip, so the same rule works both ways. Below 0 it is
+    a fraction of the price's size: 10% below a fill at -10 is -11."""
     return FromEntry(r)
 
 
@@ -741,7 +742,8 @@ class Margin:
         ``maintenance`` dollars per contract, both sides. It compiles to 0022's rates, ``dollars / (close ·
         point_value)`` read at each decision close at the held contract's own close; at a roll's fill the broker
         divides them by the roll's factor, so they give the stated dollars on the new contract. Fixed amounts only
-        for now. **Provisional:** it may change in a 1.x feature release."""
+        for now. **Provisional:** it may change in a 1.x feature release. At a close
+        so low that the dollars are more than the contract is worth, the broker uses the dollars themselves (LUC-177)."""
         return PerContractMargin(initial, maintenance, liquidation_fee_pct, deficit=deficit)
 
 

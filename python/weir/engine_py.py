@@ -3789,6 +3789,7 @@ class Broker:
         self.last_c = NAN        # the last stepped close (an expiry with no bar fills there, §3.3)
         self._fill_bar_roll = False
         self.rc_per_contract = False
+        self.points = (NAN, NAN)  # per step: the initial and maintenance dollars in force before this close, as points
         if self.roll:
             at, self.r_arg = self.blocks[FLAG_ROLL]
             given, adv, rate, unit, order, fsum, off, mode, per_contract = (float(x) for x in params[at:at + 9])
@@ -4010,6 +4011,8 @@ class Broker:
         contract's open on, they are divided by ``r``, the ratio of the two decision closes, so they give the stated
         dollars on the new contract until the next close reads its own."""
         if self.margin and self.rc_per_contract and r != 1.0:
+            if self.m_l < 0.0:  # the dollars themselves (`_rates`, LUC-177), the same on any contract
+                return
             self.i_l, self.m_l = self.i_l / r, self.m_l / r
             self.i_s, self.m_s = self.i_s / r, self.m_s / r
 
@@ -4089,7 +4092,9 @@ class Broker:
         if mode == 1.0:
             return self._round_level(v, up)
         if mode == 2.0:
-            return self._round_level(self._price(px) * (1.0 + side * v), up)
+            p = self._price(px)
+            # LUC-175's rule for `from_entry`: a fraction of the fill price's size, so below 0 the sign turns
+            return self._round_level(p * (1.0 - side * v) if p < 0.0 else p * (1.0 + side * v), up)
         return NAN
 
     # --- design 0036, phase 2: the trail's and the breakeven floor's levels ---------------
@@ -4102,7 +4107,7 @@ class Broker:
         m, up = self.stop_mode, self._stop_up(side)
         if m == 3.0:
             return self.overflow.checked(int(best) - int(side * d))
-        dist = d if m == 1.0 else self._price(ref) * d
+        dist = d if m == 1.0 else abs(self._price(ref)) * d
         return self._round_level(self._price(best) - side * dist, up)
 
     def _entry_stop(self, v, side, px, raw):
@@ -4367,7 +4372,8 @@ class Broker:
             return 0.0
         if q == 0.0:
             return q
-        denom = notional * (i + self.c_rate) + self.c_unit
+        # LUC-177: below 0, the initial margin is dollars per contract, whatever the price
+        denom = (notional * (i + self.c_rate) if not i < 0.0 else notional * self.c_rate - i * self.pv) + self.c_unit
         if not (notional > 0.0 and denom > 0.0):
             # no initial margin is defined at a price at or below 0 (or a notional that underflows to 0): nothing
             # placed, counted
@@ -4378,7 +4384,7 @@ class Broker:
             q_max = 0.0
         if abs(q) <= q_max:
             return q
-        if i * (abs(q) * notional) > E:  # not only the commission's room
+        if (i * (abs(q) * notional) if not i < 0.0 else -i * (abs(q) * self.pv)) > E:  # not only the commission's room
             out[self.o_capped] = 1.0
         return math.copysign(q_max, q)
 
@@ -4396,7 +4402,11 @@ class Broker:
         if self.qty == 0.0:
             return NAN
         avg = self._price(self.avg)
-        if self.qty > 0.0:
+        if (m_l if self.qty > 0.0 else m_s) < 0.0:  # LUC-177: dollars per contract
+            level = self._points_level(m_l, m_s)
+            if self.qty > 0.0 and not level > NO_LONG_LEVEL * avg:
+                return NAN
+        elif self.qty > 0.0:
             w = self.qty * self.pv
             d = w * (1.0 - m_l)
             if not d > 0.0:  # a subnormal position (times its point value) can round the divisor to 0: no level
@@ -4421,6 +4431,16 @@ class Broker:
             return n
         return level
 
+    def _points_level(self, m_l, m_s):
+        """The price at which equity meets a maintenance in dollars per contract, ``D`` points of price (``-m``,
+        ``_rates``): ``avg + D - cash / u`` for a long, ``avg + cash / s - D`` for a short (LUC-177)."""
+        avg = self._price(self.avg)
+        if self.qty > 0.0:
+            w = self.qty * self.pv
+            return avg - m_l - self.cash / w if w > 0.0 else NAN
+        w = -self.qty * self.pv
+        return avg + self.cash / w + m_s if w > 0.0 else NAN
+
     def _liq_shown(self, c):
         """``liq_price``: ``_liq_level``, a short's below 0 on the value's size only where a price in use, the close
         ``c`` or the average, is below 0: above 0 the column keeps its old bits, though charges can leave an account
@@ -4436,18 +4456,23 @@ class Broker:
             return self._liq_level(m_l, m_s, True)
         avg = self._price(self.avg)
         w = self.qty * self.pv
-        owed = w * avg - self.cash
-        if _isnan(owed):
-            return NAN
-        d = w * (1.0 - m_l)
-        if d > 0.0 and owed / d > max(NO_LONG_LEVEL * avg, 0.0):
-            return self._liq_level(m_l, m_s)
-        if owed > -NO_LONG_LEVEL * abs(w * avg):
-            owed = 0.0
-        d = w * (1.0 + m_l)
-        if not d > 0.0:
-            return NAN
-        level = owed / d
+        if m_l < 0.0:  # LUC-177: dollars per contract
+            level = self._points_level(m_l, m_s)
+            if level > max(NO_LONG_LEVEL * avg, 0.0):
+                return self._liq_level(m_l, m_s)
+        else:
+            owed = w * avg - self.cash
+            if _isnan(owed):
+                return NAN
+            d = w * (1.0 - m_l)
+            if d > 0.0 and owed / d > max(NO_LONG_LEVEL * avg, 0.0):
+                return self._liq_level(m_l, m_s)
+            if owed > -NO_LONG_LEVEL * abs(w * avg):
+                owed = 0.0
+            d = w * (1.0 + m_l)
+            if not d > 0.0:
+                return NAN
+            level = owed / d
         if not level > -math.inf:
             return NAN
         if self.tick:
@@ -4455,17 +4480,31 @@ class Broker:
             return NAN if _isnan(n) or abs(n) > MAX_TICKS else n
         return level
 
-    def _rates(self, i_series, m_series, out):
+    def _rates(self, i_series, m_series, out, c=NAN):
         """The margin rates read at this close (§3.1, as the owner decided on LUC-106). For each side, a series
         value applies where it is given and not NaN, except that an explicit ``initial_short`` /
         ``maintenance_short`` wins for shorts; otherwise the side's constant. A series value out of range
         (``initial`` below 1e-6, ``maintenance`` negative, at or above 1 - 1e-6, or above the side's
         initial) is treated as missing on that bar (the side's constant applies) and counted (W0916). If a
         valid initial from a series is below the side's constant maintenance, the constant initial applies too,
-        so the pair always satisfies ``0 <= maintenance <= initial`` and ``maintenance < 1``."""
+        so the pair always satisfies ``0 <= maintenance <= initial`` and ``maintenance < 1``.
+
+        With ``Margin.per_contract`` the series is dollars over the close ``c``'s value. Where the dollars are more than
+        the contract is worth, no rate below 1 gives them, so both margins are kept as the dollars themselves
+        (LUC-177): minus their points of price, ``-(dollars / point value)``, for both sides (a rate is never below 0).
+        At a close of 0, which no rate can be read from, they are the points in force before it."""
         bad = False
         if self.roll and self.rc_per_contract:  # LUC-175: dollars over a negative close are still those dollars
             i_series, m_series = abs(i_series), abs(m_series)
+            if m_series > MAX_MAINTENANCE:
+                px = abs(self._price(c))
+                i, m = i_series * px, m_series * px
+                if not i < math.inf:
+                    i, m = self.points
+                if 0.0 < m <= i < math.inf:
+                    self.i_l = self.i_s = -i
+                    self.m_l = self.m_s = -m
+                    return
         rates = []
         for ci, cm, own_i, own_m in ((self.c_i, self.c_m, False, False),
                                      (self.c_is, self.c_ms, self.own_is, self.own_ms)):
@@ -4754,6 +4793,9 @@ class Broker:
         # design 0038, §4.1: on a roll's fill bar, a position still held is the old contract's, so what closes it at
         # this open (a pending exit, a reversal's closing leg, an account rule's flatten) fills at the old open
         rolling = self.roll and self._fill_bar_roll
+        if self.rc_per_contract and self.margin:  # LUC-177: the dollars in force, as points of price
+            k = -1.0 if self.m_l < 0.0 else abs(self._price(self.last_c))
+            self.points = (self.i_l * k, self.m_l * k)
         o_close = old_open if rolling and self.qty != 0.0 and not _isnan(old_open) else o
         if self.acct:  # design 0037, §3.2 step 0: the evaluation's start or a new day, then a forced flatten
             t_acct = args[self.a_arg]
@@ -5000,10 +5042,11 @@ class Broker:
         out[13], out[14] = self.pend_limit, 1.0 if moc else 0.0
         if self.margin:
             ma = self.blocks[FLAG_MARGIN][1]
-            self._rates(args[ma], args[ma + 1], out)  # read at this close: the next bar's entries and level
+            self._rates(args[ma], args[ma + 1], out, c)  # read at this close: the next bar's entries and level
             out[self.o_liq] = self._liq_shown(c)
             m = self.m_l if self.qty > 0.0 else self.m_s
-            out[self.o_maint] = m * ((abs(self.qty) * self.pv) * abs(self._price(c))) if self.qty != 0.0 else 0.0
+            held = abs(self.qty) * self.pv
+            out[self.o_maint] = 0.0 if self.qty == 0.0 else -m * held if m < 0.0 else m * (held * abs(self._price(c)))
         if self.financing:
             o_f = self.o_funding
             out[o_f], out[o_f + 1], out[o_f + 2] = self.cum_funding, self.cum_borrow, self.cum_carry
