@@ -84,6 +84,8 @@ Made now so that 1.x won't have to break anything ([design 0042](docs/design/004
 - **Futures live works with those functions on the Rust engine.** In Python, `live.update()` raised an error for such a strategy or signal (`input 18446744073709551615 isn't one a futures chain gives`). Live now gives the backtest's results on both engines.
 - **`live.event_log` works for a futures program with events**, so `backtest(live.log, **live.event_log)` repeats its live run. It raised an `AttributeError`.
 - **`by_year()` and `by_month()` work on bars of a single day.** They raised `ValueError: cannot convert float NaN to integer`. The one row they give is marked `partial`. They also work where a clock change skips or repeats midnight, as in São Paulo and Havana on 4 November 2018: bars that start on such a day, and some with `benchmark=`, raised an error about a nonexistent or ambiguous time.
+- **Futures live on the Python engine can take a corrected row after refusing a bad one.** When a strategy or signal refused a row, for example one outside the range of a calendar it uses, the live object had already moved on: the corrected row was refused because it "doesn't come after the last one". A refused row now leaves it as it was, as the Rust engine, which is the default, always did. Signals, strategies, panels and portfolios that don't trade futures were right on both engines.
+- **`live.log` of a futures program keeps a row whose `update` raised after taking it.** If you turn Weir's warnings into errors, `update()` can raise once the program has the row. That row was missing from `live.log`, on both engines, so `backtest(live.log)` could give other results.
 
 ## 0.8.1 (December 2026)
 
