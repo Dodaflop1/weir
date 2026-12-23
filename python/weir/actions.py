@@ -26,6 +26,9 @@ The table has one row per action::
 - ``from_factor(factor, kind=...)`` turns a per-bar cumulative factor column
   (CRSP's ``cfacpr``, Yahoo's ``adjclose / close``) into actions. Only its
   ratios are used, so it doesn't matter what date it is anchored to.
+
+**Public** (design 0042): ``events``, ``unadjust``, ``split_column`` and ``from_factor``.
+Everything else in this module is private and may change in any release.
 """
 
 from __future__ import annotations
@@ -37,6 +40,8 @@ import warnings
 import numpy as np
 
 from .diagnostics import WeirWarning
+
+__all__ = ["events", "unadjust", "split_column", "from_factor"]
 
 KINDS = ("split", "dividend", "roll")
 # the event input's fields an action doesn't set (a split's cash, a dividend's split, ...): no change

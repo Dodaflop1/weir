@@ -1,4 +1,8 @@
-"""Bars that another program writes as they close (design 0034, §4.2): ``FollowBars``."""
+"""Bars that another program writes as they close (design 0034, §4.2): ``FollowBars``.
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release.
+Use ``from weir.run import ...``.
+"""
 
 from __future__ import annotations
 
@@ -90,7 +94,10 @@ class FollowBars:
     when the run reads it, so an ``arrived`` column isn't used, and a line is read once its end has been written.
 
     The feed must have its first line when the run starts. It can't say which instruments will come: if its bars name
-    theirs, the run needs ``universe=``. ``time=`` and ``tz=`` are ``CsvBars``'s."""
+    theirs, the run needs ``universe=``. ``time=`` and ``tz=`` are ``CsvBars``'s.
+
+    The attributes ``ended``, ``files``, ``format``, ``instrument``, ``live``, ``name``, ``path``, ``time``,
+    ``time_given`` and ``unsure``, and ``given()``, ``poll()`` and ``subscribe()``, are private."""
 
     name, live = "follow", True
     unsure = False

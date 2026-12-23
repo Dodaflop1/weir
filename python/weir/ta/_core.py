@@ -1,5 +1,8 @@
 """The machinery every ``weir.ta`` function shares: conventions, ``on=``,
-argument checks and the frozen-definition warning W0920 (design 0019, D8 to D10)."""
+argument checks and the frozen-definition warning W0920 (design 0019, D8 to D10).
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release. Use ``from weir import ta``.
+"""
 
 from __future__ import annotations
 

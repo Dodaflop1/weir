@@ -39,6 +39,10 @@ local time that doesn't exist (the skipped hour) is the first instant after the
 gap. Tables are built lazily, one calendar year of trading dates at a time,
 and cached: a table equals the one built in a single pass over the whole
 range, which :meth:`Table.arrays` returns.
+
+**Public** (design 0042): ``restamp_daily``. ``Calendar``, ``TimeTable`` and ``by_time`` are public as
+``from weir import ...``.
+Everything else in this module is private and may change in any release.
 """
 
 from __future__ import annotations
@@ -263,6 +267,9 @@ class Calendar:
       (default 1970-01-01 to 2099-12-31). A row outside it is an error, never
       a silent fallback (D10).
     * ``name``: how ``explain()`` names it.
+
+    ``Calendar(...)``, ``Calendar.session(...)`` and ``Calendar.exchange(...)``
+    make one; everything else on it is private.
     """
 
     def __init__(self, tz="UTC", sessions=None, *, holidays=(), early_closes=None, late_opens=None,
@@ -1432,7 +1439,8 @@ class TimeTable:
     default between them. ``offsets`` are the zone's UTC offset changes over the calendar's range ``[lo, hi)``
     (the first at ``lo``), ``week`` the windows as parts of one local week, both whole µs; ``values`` the default,
     then each window's. Equal inputs are one timetable (equality, hashing, the same id, text and fingerprint). It
-    also serves as the range a backtest checks its timestamps against (``bounds``, ``contains``, ``check``)."""
+    also serves as the range a backtest checks its timestamps against (``bounds``, ``contains``, ``check``).
+    ``by_time(...)`` makes one; everything on it is private."""
 
     __slots__ = ("windows", "default", "calendar", "tz", "bar_us", "values", "week", "offsets", "lo", "hi", "id",
                  "key", "kind", "label", "_starts", "_part_starts")
@@ -1598,5 +1606,4 @@ def by_time(windows, default, *, tz=None, calendar=None, bar=None) -> TimeTable:
     return TimeTable(specs, default, cal, bar_us, tz)
 
 
-__all__ = ["Calendar", "CalendarError", "Table", "table", "fx", "continuous", "resolve", "restamp_daily",
-           "TimeTable", "by_time"]
+__all__ = ["restamp_daily"]

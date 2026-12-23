@@ -1,4 +1,8 @@
-"""The program a run trades: found in a file, checked before anything starts (design 0034, §3.6), and named."""
+"""The program a run trades: found in a file, checked before anything starts (design 0034, §3.6), and named.
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release.
+Use ``from weir.run import ...``.
+"""
 
 from __future__ import annotations
 

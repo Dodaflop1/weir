@@ -1,4 +1,8 @@
-"""What can stop a run (design 0034, §4.1): each error has the exit code ``weir run`` ends with."""
+"""What can stop a run (design 0034, §4.1): each error has the exit code ``weir run`` ends with.
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release.
+Use ``from weir.run import ...``.
+"""
 
 from __future__ import annotations
 

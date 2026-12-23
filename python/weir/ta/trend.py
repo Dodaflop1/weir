@@ -1,4 +1,7 @@
-"""Trend strength: ``dmi`` (design 0019, §3.6)."""
+"""Trend strength: ``dmi`` (design 0019, §3.6).
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release. Use ``from weir import ta``.
+"""
 
 from __future__ import annotations
 

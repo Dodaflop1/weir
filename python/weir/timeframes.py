@@ -17,6 +17,8 @@ into a table of bucket bounds (``calendars.py``), which the engine reads with a
 forward cursor. Both engines run them; a saved program (IR 12) carries its
 calendar tables, compressed into runs (``calendars.Encoding``); one that
 reads ``fresh`` (phase 4, for panels) is IR 13.
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release. Use ``from weir import ...``.
 """
 
 from __future__ import annotations

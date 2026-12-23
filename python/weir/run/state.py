@@ -6,7 +6,11 @@
 
 It only saves time: the journal is the record, and a snapshot that is missing, damaged, older than the journal or of
 another version of Weir is not used. The whole journal is then run again, and gives the same bytes. So a snapshot is
-replaced whole, by a rename, and never waited for on the disk."""
+replaced whole, by a rename, and never waited for on the disk.
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release.
+Use ``from weir.run import ...``.
+"""
 
 from __future__ import annotations
 
