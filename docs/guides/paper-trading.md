@@ -93,8 +93,10 @@ True 2000 steps so far
 - **The result is the same as if the run had never stopped,** to the last bit. After every step the run saves the strategy's state, and a restart goes on from there. If that file is missing or damaged, or was saved by another version of Weir, the strategy is given every recorded bar again instead: slower, with the same result. A step that a crash cut short is finished.
 - **The strategy and the settings must be the ones the run started with.** Otherwise it refuses with exit code 5 and says which one differs. A setting you leave out is the run's own. Only the bars file may change.
 - **A bar the run missed is late if a later one was already used** (W0903). It is reported and not used. A bar the run has, but with other values now, is noted in `events.csv` as revised and changes nothing.
-- **If the strategy refused a bar, the run stays stopped** until you add `--skip-refused` (`skip_refused=True`). It then goes on without that bar, and `weir replay` says so.
+- **If the strategy refused a bar, the run stays stopped** until you add `--skip-refused` (`skip_refused=True`). It then goes on without that bar, and `weir replay` says so. If the bar was wrong in the file, you can also put it right there. With several instruments, only the refused instrument's bar is left out when its price is off the tick grid.
 - **A day you stop in the middle of is checked at the stop, and again when it is over.** It then has two rows in `days.csv`; the last one counts. Its `late` and `refused` are those since the row before.
+- **A bar that hasn't ended yet isn't used.** Many downloads include the bar that is still being made. If a bar's end is later than your computer's clock, the run leaves it out and says so, and the next start takes the finished one. So for daily bars, a job that runs right after the market closes gets that day's bar only after midnight UTC, or midnight in `--tz`'s zone. With `--calendar` (below) the bar ends at the close, and the job gets it at once.
+- **A file's last line must end with a line break,** as nearly every program writes it. Without one the line may be half written (`98` of `98.23`), so the run leaves it out and says so. The next start takes it once it is whole.
 - **When a file ends, its last step is closed with the instruments that are there.** Don't give a panel a file that stops halfway through a step: the instruments that come later would be late. A live feed (below) is different: a step that isn't complete stays open.
 
 ## Warm up on earlier bars
@@ -111,7 +113,7 @@ The strategy really trades over those bars, exactly as a backtest of them does. 
 - **The result counts from there too:** the last line gives the equity and how much of it came since the warm-up. In Python that is `run.equity.iloc[-1] - run.start_equity`.
 - **The warm-up's bars are in the record,** so a replay checks them too. Bars that are also in the run's own file are skipped.
 - **To continue the run, give the same command,** or leave `--warmup` out. The warm-up isn't run a second time. If the run was killed in the middle of it, it starts over, and needs the whole command again.
-- **Before a live feed, every warm-up bar must have ended.** Many downloads include the bar that is still being made; the run refuses to start until you leave it out.
+- **A warm-up bar that hasn't ended yet is left out,** and the run says so. It takes that bar from its own file or feed once it has ended.
 
 ## Follow a live feed
 
@@ -123,7 +125,8 @@ weir run trend.py --bars follow:feed.csv --run runs/live --bar 5min
 
 It runs until you stop it with Ctrl-C (or the system asks it to end): it finishes the bar in hand, checks the day against the backtest and exits. A second Ctrl-C stops at once, and the next start puts things right. The same command continues it. In Python: `Runner(trend, bars=FollowBars("feed.csv"), run_dir="runs/live", bar="5min").forever()`.
 
-- **The feed is one line per closed bar,** as in a bars file: CSV with a header, or JSON lines (`.jsonl`), one object per bar. It can be a file, a directory with one file per day (read one after another, in the order of their names, so don't give each instrument a file of its own), or standard input (`follow:-`). Files may only grow. A line counts once its end is written, so half a line is never used.
+- **The feed is one line per closed bar,** as in a bars file: CSV with a header, or JSON lines (`.jsonl`), one object per bar. It can be a file, a directory with one file per day (read one after another, in the order of their names, so don't give each instrument a file of its own), or standard input (`follow:-`). A line counts once its end is written, so half a line is never used.
+- **If the file is replaced by another,** such as the next day's under the same name, the run notices, reads the new one from its beginning and notes it in `events.csv`. Bars it already has are skipped. Lines added to the old file in the last tenth of a second before may be missed, so a file per day in a directory is safer.
 - **`--bar` is required.** A bar is used only once it has ended on your computer's clock. One that comes up to 2 seconds early waits for its end; one that comes earlier than that was still being made, so the run stops.
 - **With several instruments, name them:** `--universe EUR_USD,GBP_USD`. A step closes when all of them have reported. With `--deadline 5s` it closes 5 seconds after its first bar, without the ones that are missing. Without a deadline it waits until the next bar comes.
 - **Bars already in the feed when the run starts are traded like any others,** in order.
@@ -157,7 +160,7 @@ A day is the UTC date of its bars' starts. When it ends, the runner reads its fi
 
 **Commission in `fills.csv`.** A portfolio gives each fill's commission. A strategy's broker charges its costs inside each trade's P&L and doesn't split them by fill, so the column is empty. The costs were charged all the same: `pnl` in `trades.csv` and the account are after costs, and `strategy.backtest(...).costs()` lists them by trade.
 
-**What a replay checks, and what it can't.** Every file of a finished day is checked, and so are the counts and the account in `days.csv`. A run that was killed is checked as far as it got. The hashes are there to catch damage and slips, not cheating: someone who rewrites a run and all of its hashes makes a different run that is consistent. These aren't checked:
+**What a replay checks, and what it can't.** Every file of a finished day is checked, and so are the counts and the account in `days.csv`. A run that was killed is checked as far as it got. The hashes are there to catch damage and slips, not cheating: someone who rewrites a run and all of its hashes makes a different run that is consistent. A bar edited in a day that isn't finished is noticed too, unless `state.json` is gone. These aren't checked:
 
 - the settings in `run.toml`, except the program's fingerprint;
 - what is added to `closes.csv` or `events.csv` after the last finished day, such as the line for the stop;
@@ -220,7 +223,7 @@ One detail when you compare a run with your own backtest of the same file: `pand
 |---|---|
 | 0 | done |
 | 2 | the backtest of the bars differs from the run: a bug in Weir, or files edited by hand |
-| 3 | the bars can't be used: a missing column, a bar the strategy refuses, a bar from before its end |
+| 3 | the bars can't be used: a missing column, a bar the strategy refuses, a bar said to have arrived before its end |
 | 4 | a bad argument, or a strategy file that can't be loaded: the message names the line |
 | 5 | refused: another strategy or other settings than the run's, or a run that stopped at a bar the strategy refused |
 | 6 | another process is writing the run |

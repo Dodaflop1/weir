@@ -22,6 +22,7 @@ import os
 from dataclasses import dataclass
 
 from .book import Book, PortfolioTrades, StrategyTrades
+from .errors import DataError
 from .journal import sha256
 from .orders import PortfolioOrders, StrategyOrders
 
@@ -81,7 +82,21 @@ def _write(path: str, content: dict) -> None:
         os.replace(tmp, path)
 
 
-def _read(path: str) -> dict:
+def check_bars(run_dir: str) -> None:
+    """The bars journal must still begin as it did at the snapshot, which only names what was on disk before it. Without
+    this, a bar edited in a day that isn't finished could pass: the strategy isn't given it again."""
+    try:
+        bars = _read(os.path.join(run_dir, STEP), any_version=True).get("bars")
+    except Unusable:
+        return
+    if bars is not None:
+        day, length, digest = bars
+        path = os.path.join(run_dir, "bars", f"{day}.csv")
+        if sha256(path, int(length)) != digest:
+            raise DataError(f"{path} was changed after the run wrote it")
+
+
+def _read(path: str, any_version=False) -> dict:
     from .. import __version__
     name = os.path.basename(path)
     try:
@@ -94,6 +109,8 @@ def _read(path: str) -> dict:
     if hashlib.sha256(body[:-1].encode("utf-8")).hexdigest() != digest or body[-1:] != "\n":
         raise Unusable(f"{name} is damaged")
     content = json.loads(body)
+    if any_version:
+        return content
     if content["state"] != VERSION or content["weir"] != __version__:
         raise Unusable(f"{name} is of Weir {content['weir']}")
     return content
@@ -110,12 +127,12 @@ def write_day(run_dir: str, day: str, start: dict) -> None:
     _write(os.path.join(run_dir, DAY), {"day": day, **start})
 
 
-def write_step(run_dir: str, t: int, live, single: bool) -> None:
-    """The live object after the step at ``t``."""
+def write_step(run_dir: str, t: int, live, single: bool, bars: tuple) -> None:
+    """The live object after the step at ``t``. ``bars``: that day, and the length and hash of its bars then."""
     stream = live._stream.snapshot() if single else live.state_bytes()
     _write(os.path.join(run_dir, STEP), {
         "t": t, "instruments": None if single else live.instruments, "universe": None if single else live.universe,
-        "engine_state": base64.b64encode(stream).decode("ascii")})
+        "bars": list(bars), "engine_state": base64.b64encode(stream).decode("ascii")})
 
 
 @dataclass

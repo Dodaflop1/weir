@@ -92,20 +92,24 @@ def _guarded(fn, args) -> int:
     except (ValueError, TypeError, OSError) as e:
         print(f"weir: {e}", file=sys.stderr)
         return BAD_ARGUMENT
-    except KeyboardInterrupt:  # a second Ctrl-C, or one before the run could take it
+    except _Early:
+        print("stopped before the first new bar; the next start begins here again", file=sys.stderr)
+        return 0
+    except KeyboardInterrupt:  # a second Ctrl-C
         print("weir: stopped at once; the next start puts the record right", file=sys.stderr)
         return INTERRUPTED
 
 
 def cmd_run(args) -> int:
-    return _guarded(_run, args)
+    with _stopped_by_signals() as stopping:
+        return _guarded(lambda args: _run(args, stopping), args)
 
 
 def cmd_replay(args) -> int:
     return _guarded(_replay, args)
 
 
-def _run(args) -> int:
+def _run(args, stopping) -> int:
     from . import Runner
     from .errors import Refused
     from .journal import begun, read_manifest
@@ -118,7 +122,8 @@ def _run(args) -> int:
         manifest = read_manifest(run_dir)
         if not begun(run_dir):  # what it was started with may not all be there
             raise Refused(f"no run has begun in {run_dir}: it was stopped before its first bar or in its "
-                          "warm-up. Give the whole command again, `weir run FILE.py --bars BARS --run DIR` and its other options")
+                          "warm-up. Give the whole command again, `weir run FILE.py --bars BARS --run DIR` and its other "
+                          "options")
         program, *source = recorded(run_dir, manifest)
         if bars is None:
             bars = manifest["bars"].get("path")
@@ -139,10 +144,12 @@ def _run(args) -> int:
                  universe=universe, deadline=args.deadline, engine=args.engine, instrument=args.instrument,
                  source=source, skip_refused=args.skip_refused, calendar=args.calendar,
                  warmup=args.warmup)
+    stopping.append(run)
     before = run.equity
     print(_start_line(run, before), flush=True)  # a mistyped directory shows at once
-    with _stopped_by_signals(run):
-        run.until_end() if args.until_end else run.forever()
+    for what in run.left_out:
+        print(f"left out: {what}")
+    run.until_end() if args.until_end else run.forever()
     equity = run.equity
     print(f"{program.name}: {len(equity)} steps" + (f" ({len(equity) - len(before)} new)" if run.continued else "")
           + f", {len(run.ledger)} closed trades"
@@ -169,15 +176,23 @@ def _source(bars, args, manifest):
     return CsvBars(bars, tz=tz, time=was.get("time"))
 
 
+class _Early(BaseException):
+    """Asked to stop before the run took its first new bar."""
+
+
 @contextlib.contextmanager
-def _stopped_by_signals(run):
-    """Ctrl-C, or the system's request to end, stops the run after the step in hand. A second one ends it at once."""
-    before = {}
+def _stopped_by_signals():
+    """Ctrl-C, or the system's request to end, stops the run after the step in hand. A second one ends it at once.
+    Yields a list for the run, once there is one: until then, while it reads its record or warms up, the first ends it
+    at once too, and nothing is lost."""
+    before, run = {}, []
 
     def stop(number, frame):
-        print("stopping after the step in hand", file=sys.stderr, flush=True)
-        run.stop()
         restore()
+        if not run:
+            raise _Early
+        print("stopping after the step in hand", file=sys.stderr, flush=True)
+        run[0].stop()
 
     def restore():
         while before:
@@ -188,7 +203,7 @@ def _stopped_by_signals(run):
     except ValueError:  # not in the main thread: whoever runs this there stops it
         restore()
     try:
-        yield
+        yield run
     finally:
         restore()
 
