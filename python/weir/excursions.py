@@ -65,13 +65,14 @@ def _held_until(points, level, past=False) -> tuple:
 
 
 LEVELS = ("stop", "target", "entry_limit", "entry_stop", "liq_price")  # ``_raw_price``'s ``lv``, in its order
+BEFORE = -1  # the close before the first bar, for a live warmup that continues another
 COLUMNS = ("fill_price", "mae", "mfe", "mae_pct", "mfe_pct", "stop_distance", "mae_r", "mfe_r", "mae_bar",
            "mfe_bar")
 KEYS = ("instrument", "entry_bar", "entry_time", "exit_bar", "exit_time", "side", "entry_price", "pnl")
 ARGS = ("entry", "exit", "stop", "target", "limit", "stop_level")  # the broker's order args ``table`` reads
 
 
-def table(b, inputs, strategy, trades, split=None):
+def table(b, inputs, strategy, trades, split=None, seed=None):
     """The excursions of one instrument's closed trades, a row per row of ``trades`` (its trade table), with the
     same index: the trade's columns in ``KEYS`` it has, then ``COLUMNS``.
 
@@ -80,7 +81,8 @@ def table(b, inputs, strategy, trades, split=None):
     counts on a grid); its order args by name (``ARGS``: the entry, the exit, the stop, the target, the entry's
     limit and stop levels), which give each trade's stop and target at its fill; and ``margin``, with a margin
     series its args ``(initial, maintenance)``, which a liquidation's rebuilt level reads (None: constants or no
-    margin). ``split``: each bar's split, for a broker that rescales across them. Refuses data that clearly isn't the
+    margin). ``split``: each bar's split, for a broker that rescales across them. ``seed``: for a live warmup that
+    continues another, the state it started from (``orders._Seed``), which stands for the bars before. Refuses data that clearly isn't the
     result's: a bar it traded that has no prices here, a position's mark at a close that isn't the result's equity,
     or a fill outside its bar's low and high (other differences can't be seen)."""
     from . import orders
@@ -97,7 +99,7 @@ def table(b, inputs, strategy, trades, split=None):
     if got != want:
         raise ValueError("excursions: the bars' fills don't make the result's trades; this is a bug in Weir")
     events = orders.fill_events(walk[0], walk[1], walk[3], walk[5], walk[8], walk[9])
-    walker = _Walker(params, tick, col, (o, h, l, c), inputs, events, strategy, split)
+    walker = _Walker(params, tick, col, (o, h, l, c), inputs, events, strategy, split, seed)
     walker.check_marks()
     rows = [walker.trade(tr) for tr in closed]
     entry = trades["entry_price"].to_numpy(dtype=float)
@@ -122,7 +124,7 @@ def table(b, inputs, strategy, trades, split=None):
 class _Walker:
     """Walks one instrument's trades over its bars (``table``)."""
 
-    def __init__(self, params, tick, col, ohlc, inputs, events, strategy, split=None):
+    def __init__(self, params, tick, col, ohlc, inputs, events, strategy, split=None, seed=None):
         from . import orders
 
         self.tick, self.ticked = tick, bool(tick)
@@ -140,6 +142,9 @@ class _Walker:
         self.br = engine_py.Broker(params, overflow=engine_py._Overflow())  # its level and mark arithmetic
         self.resting = self.br.entry_type != 0.0 or self.br.stop_type != 0.0
         self.worst = self.br.acct and self.br.worst
+        broker = next(n for n in strategy.ir.nodes if n.op == "broker")
+        self.same_stop = strategy.ir.nodes[broker.args[6]].op == "const"  # every close reads the same stop value
+        self.prior = None if seed is None else seed.row()  # the broker's state at the last close before the bars
 
     def units(self, x):
         """A price from the bars, in the broker's units (``_Impacts.units``)."""
@@ -162,13 +167,16 @@ class _Walker:
         split on the bar."""
         from . import orders
 
-        if t == 0:
-            return [math.nan] * len(LEVELS)
-        lv = [self.units(v[t - 1]) for v in self.lv]
-        if self.split is not None and self.split[t] != 1.0:
+        p = self.prior
+        if t > 0:
+            lv = [self.units(v[t - 1]) for v in self.lv]
+        else:
+            lv = [math.nan if p is None else p[k] for k in LEVELS]
+        if self.split is not None and self.split[t] != 1.0 and (t > 0 or p is not None):
             br = engine_py.Broker(self.params, overflow=engine_py._Overflow())
-            lv[:4] = orders.split_levels(br, self.split[t], self.col("position")[t - 1], self.average(t - 1),
-                                         self.col("next_entry")[t - 1], lv)
+            qty, avg, pend = ((self.col("position")[t - 1], self.average(t - 1), self.col("next_entry")[t - 1])
+                              if t > 0 else (p["position"], p["avg_price"], p["next_entry"]))
+            lv[:4] = orders.split_levels(br, self.split[t], qty, avg, pend, lv)
             if self.br.margin:
                 lv[4] = self._rebuilt_liq(t, [])
         return lv
@@ -278,7 +286,7 @@ class _Walker:
             return self._account_until(points, t, side)
         lv = self.levels(t)
         earlier = self._earlier_fills(t, slot)
-        if why == engine_py.LIQUIDATION and earlier:
+        if why == engine_py.LIQUIDATION and (earlier or not lv[4] > 0.0):  # `liq_price` may not show one at or below 0
             lv[4] = self._rebuilt_liq(t, earlier)
         elif why in (engine_py.STOP, engine_py.TARGET) and earlier:
             # design 0036, D6: a bracket on its entry's bar acts at the levels decided with the entry, priced from
@@ -318,14 +326,16 @@ class _Walker:
             return math.nan, math.nan
         br, fill = self.br, self.units(self.entry_px[e])
         up = br._target_up(side)
+        target = self.args["target"][j] if j >= 0 else self.prior["pend_target"]
         return (br._entry_stop(self._stop_arg(j, e, side), side, fill, raw),
-                br._level(br.target_mode, self._split_arg(self.args["target"][j], br.target_mode, j, e, up), side,
-                          fill, up))
+                br._level(br.target_mode, self._split_arg(target, br.target_mode, j, e, up), side, fill, up))
 
     def _stop_arg(self, j, e, side):
-        """The stop the rules gave at bar ``j``'s close (a trail's distance), in bar ``e``'s shares."""
+        """The stop the rules gave at bar ``j``'s close (a trail's distance), in bar ``e``'s shares; ``BEFORE`` the
+        first bar, the one the broker keeps with the waiting entry."""
         br = self.br
-        return self._split_arg(self.args["stop"][j], br.stop_mode, j, e, True if br.trail else br._stop_up(side))
+        stop = self.args["stop"][j] if j >= 0 else self.prior["pend_stop"]
+        return self._split_arg(stop, br.stop_mode, j, e, True if br.trail else br._stop_up(side))
 
     def _decision_stop(self, e, side, raw) -> float:
         """The stop the broker applies to the trade that filled at bar ``e`` (``raw`` before costs), as known at its
@@ -342,19 +352,27 @@ class _Walker:
         return br._entry_stop(self._stop_arg(j, e, side), side, self.units(self.entry_px[e]), raw)
 
     def _last_close(self, e):
-        """The last close with prices before bar ``e`` (None if none)."""
+        """The last close with prices before bar ``e``: ``BEFORE`` when only the state a warmup started from knows it
+        and still holds the stop read there; None if none. A resting entry keeps the stop of the close that placed
+        it, which is the last close's at age 0 or when the stop is a constant; else it isn't known (the broker counts
+        an entry's age only with ``expire=``)."""
         stepped = np.flatnonzero(self.stepped[:e])
-        return int(stepped[-1]) if len(stepped) else None
+        if len(stepped):
+            return int(stepped[-1])
+        known = self.prior is not None and (not self.resting or self.same_stop or self.prior["age"] == 0.0)
+        return BEFORE if known else None
 
     def _decision_bar(self, e, side):
         """The close that decided the entry filled at bar ``e`` (None if none is found): a market entry fills at
-        the open after the last close with prices; a resting one was placed at the last close with prices before
+        the open after the last close with prices (``BEFORE``: one before the first bar, which the state a warmup
+        started from stands for); a resting one was placed at the last close with prices before
         the fill that read an entry on its side and placed it: its levels were valid (a stop level finite, a limit
         not NaN), it wasn't refused (a stop-limit's limit on the wrong side, W0955; a short that can't be borrowed,
         0022 D9), and no capacity rest was in progress (0021 D5), so the order it left rests at that close."""
+        before = None if self.prior is None or self.prior["next_entry"] != side else BEFORE
         stepped = np.flatnonzero(self.stepped[:e])
         if not len(stepped):
-            return None
+            return before
         if not self.resting:
             return int(stepped[-1])  # a market entry: the last close before its fill
         a = self.args
@@ -371,7 +389,7 @@ class _Walker:
                 a["exit"][j] == a["exit"][j] and a["exit"][j] != 0.0)
             if not exiting:
                 return int(j)
-        return None
+        return before
 
     def _earlier_fills(self, t, slot) -> list:
         """The fills of bar ``t`` before the one in ``slot``, in time order, as ``(slot, units, price)``; exits due
@@ -404,9 +422,13 @@ class _Walker:
             j = np.flatnonzero(self.stepped[:t])
             if len(j):
                 br._rates(self.margin[0][j[-1]], self.margin[1][j[-1]], scratch)
+            elif self.prior is not None:
+                br.i_l, br.m_l, br.i_s, br.m_s = self.prior["rates"]
         p = t - 1
         if p >= 0:
             br.qty, br.avg, br.cash = self.col("position")[p], self.average(p), self.col("cash")[p]
+        elif self.prior is not None:
+            br.qty, br.avg, br.cash = (self.prior[k] for k in ("position", "avg_price", "cash"))
         else:
             br.qty, br.avg, br.cash = 0.0, math.nan, 0.0
         if self.split is not None and self.split[t] != 1.0:
@@ -415,7 +437,7 @@ class _Walker:
             if s != 1 and q != q:  # an exit without a quantity closes the whole position
                 q = -br.qty
             orders._replay_fill(br, s, q, self.units(px))
-        return br._liq_level(br.m_l, br.m_s)
+        return br._liq_check(br.m_l, br.m_s)
 
 
 def summary(excursions):

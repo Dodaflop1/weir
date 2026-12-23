@@ -1222,3 +1222,47 @@ fn chain_rows_do_not_allocate() {
     assert_eq!(allocs, 0, "{allocs} allocations in {} chain rows", live.len());
     assert!(stream.last_roll().is_some(), "the golden chain's roll filled in the rows checked");
 }
+
+/// LUC-160: a table of more than 64 contracts may reserve a row of all of them, and no more; such rows allocate
+/// nothing.
+#[test]
+fn a_chain_row_of_every_contract() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/golden");
+    let text = std::fs::read_to_string(dir.join("v26_futures_legs.weir-ir")).unwrap();
+    let short = Program::from_ir(&text).unwrap();
+    assert!(short.stream().reserve_chain(64, 64).is_ok());
+    assert_eq!(short.stream().reserve_chain(65, 64).unwrap_err().to_string(), "more than 64 contract bars in one row");
+    const N: usize = 100;
+    let (first, last_trade, step) = (1_796_000_000_000_000.0, 1_805_463_000_000_000u64, 3_600_000_000u64);
+    let mut wide = String::new();
+    for line in text.lines() {
+        if line.starts_with("chain ") {
+            let head = line.rsplit_once(' ').unwrap().0;
+            wide.push_str(&format!("{head} {N}\n"));
+        } else {
+            wide.push_str(&format!("{line}\n"));
+        }
+        if line.starts_with("contract 1 ") {
+            for k in 2..N {
+                let at = last_trade + k as u64 * step;
+                wide.push_str(&format!("contract {k} X{k} {at} nan {} {}\n", at - 20 * step, at - 200 * step));
+            }
+        }
+    }
+    let program = Program::from_ir(&wide).unwrap();
+    let mut stream = program.stream();
+    let mut out = vec![0.0; program.outputs().len()];
+    let row: Vec<(usize, [f64; 5])> = (0..N).map(|k| (k, [21_000.0, 21_001.0, 20_999.0, 21_000.0, 1.0])).collect();
+    assert!(stream.update_chain(first, &row[..5], &mut out).is_err(), "4 bars until reserved");
+    assert_eq!(stream.reserve_chain(N + 1, 64).unwrap_err().to_string(), "more than 100 contract bars in one row");
+    stream.reserve_chain(N, 64).unwrap();
+    stream.reserve_time_windows(10);
+    let (res, allocs) = allocations(|| {
+        for i in 0..5 {
+            assert!(stream.update_chain(first + (i * step) as f64, &row, &mut out)?);
+        }
+        Ok::<(), TickError>(())
+    });
+    res.unwrap();
+    assert_eq!(allocs, 0, "{allocs} allocations in rows of {N} bars");
+}

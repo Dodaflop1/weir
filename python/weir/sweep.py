@@ -515,14 +515,15 @@ def _positions(prog, outputs) -> dict:
 
 
 def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="B", score=None,
-                   outputs=None) -> dict:
+                   outputs=None, absent_fills=None) -> dict:
     """§4.1 step 4: from the engine's raw outputs to the setting's row,
     without a ``Result`` or ``PanelResult``: ``stats`` (``stats()``'s own dict,
     by ``weir.research.stats`` on the same equity and trade P&L), ``returns``
     (per period), ``exit_period`` of the closed trades (a position on the
     returns' grid; their P&L goes into ``stats`` and is not kept), and
     ``equity`` (the per-bar curve). ``outputs``: the output selection ``out``
-    was run with (``_outputs``), None when it holds every output."""
+    was run with (``_outputs``), None when it holds every output.
+    ``absent_fills``: a portfolio's fills in instruments without a row."""
     import pandas as pd
 
     from .research import _stats
@@ -544,7 +545,7 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
             g, long = layout.g, layout.long
             bars = pd.DataFrame(out[sel].T, columns=names, index=long.index,
                                 copy=False)
-            res = PortfolioResult(bars, prog, g.t, g.lane, list(g.lanes), long.level0,
+            res = PortfolioResult(bars, prog, g.t, g.lane, list(g.lanes), long.level0, absent_fills=absent_fills or (),
                                   **prog._split_inputs(long.src))
         equity = res.equity
         pnl = res.trades["pnl"].to_numpy(dtype=float)
@@ -695,9 +696,11 @@ def _run_one(ctx, row, setting, built, threshold) -> dict:
         prog, extra = built if built is not None else _build(ctx.make, setting)
         layout = _layout(ctx, prog, extra, _digest(extra))
         sel = _outputs(prog, layout)  # a panel stores only the columns the reduction reads (phase 5)
-        out = prog._run(layout, _engine(ctx.engine, prog.ir), outputs=sel)
+        absent = prog._absent_fills() if isinstance(prog, Portfolio) else None
+        out = prog._run(layout, _engine(ctx.engine, prog.ir), outputs=sel, absent_fills=absent)
         prog._data_warnings(layout)  # W0930-W0933: checked once per layout, warned as each setting alone would
-        red = reduce_outputs(prog, layout, out, periods=ctx.periods, freq=ctx.freq, score=ctx.score, outputs=sel)
+        red = reduce_outputs(prog, layout, out, periods=ctx.periods, freq=ctx.freq, score=ctx.score, outputs=sel,
+                             absent_fills=absent)
     except Exception as e:  # noqa: BLE001 - reported in the row's `error` column
         return {"row": row, "error": f"{type(e).__name__}: {e}"}
     r = red["returns"]
@@ -1251,6 +1254,8 @@ def _cost_spec(prog) -> dict:
         node = next(n for n in prog.ir.nodes if n.op == "portfolio")
         p = node.params
         pv, adv, rate, unit, order, tick = 1.0, p[2], p[3], p[4], p[5], tuple(int(x) for x in p[13:15])
+        if tick == (0, 0):  # no tick grid: how a portfolio with a flag word writes it (`splits=True`, design 0020)
+            tick = ()
     else:
         c = engine_py.broker_costs(next(n for n in prog.ir.nodes if n.op == "broker").params)
         pv, adv, rate, unit, order, tick = c["pv"], c["adv"], c["rate"], c["unit"], c["order"], c["tick"]
@@ -1283,10 +1288,12 @@ class _Holdings:
         with warnings.catch_warnings():  # the sweep already showed this setting's warnings
             warnings.simplefilter("ignore", WeirWarning)
             layout = prog._prepare(sw._data, {**sw._cols, **extra})
-            out = prog._run(layout, _engine(sw._engine, prog.ir))
+            is_pf = isinstance(prog, Portfolio)
+            # fills in instruments without a row (``absent="last_close"``): what is held after a lane's last row
+            self.absent_fills = prog._absent_fills() if is_pf else None
+            out = prog._run(layout, _engine(sw._engine, prog.ir), absent_fills=self.absent_fills)
         names = list(prog.output_names)
         pos = {n: j for j, n in enumerate(names)}
-        is_pf = isinstance(prog, Portfolio)
         units, eq = ("units", "equity") if is_pf else ("position", "account_equity" if layout.kind else "equity")
         if layout.kind is None:
             T = out.shape[1]
@@ -1339,6 +1346,9 @@ class _Holdings:
         last[self.lane[upto]] = upto  # the last assignment per lane wins: its latest row
         has = last >= 0
         u[has] = self.units[last[has]]
+        for t, lane, qty, *_ in self.absent_fills or ():
+            if t <= b and has[lane] and t > self.t[last[lane]]:  # filled at its last close since that row
+                u[lane] = u[lane] + qty
         fin = np.flatnonzero((self.price_t <= b) & np.isfinite(self.price))
         fin = fin[np.argsort(self.price_t[fin], kind="stable")]  # in time order within each lane
         lastp = np.full(self.lanes, -1)
@@ -1462,10 +1472,10 @@ class _SwitchCost:
         else:
             adv = _switch_adverse(spec, px) if spec["fsum"] else spec["adv"]
             fill = px + sgn * adv
-            money = np.where(trade, q * spec["pv"] * fill * spec["rate"] + q * spec["unit"] + orders * spec["order"]
+            money = np.where(trade, q * spec["pv"] * np.abs(fill) * spec["rate"] + q * spec["unit"] + orders * spec["order"]
                              + q * spec["pv"] * adv, 0.0)
         cost = float(money.sum()) / acct
-        self.log[k] = {"traded": float(np.where(trade, q * spec["pv"] * px, 0.0).sum()) / acct,
+        self.log[k] = {"traded": float(np.where(trade, q * spec["pv"] * np.abs(px), 0.0).sum()) / acct,
                        "orders": int(orders.sum())}
         return cost
 
@@ -1503,7 +1513,7 @@ class _SwitchCost:
 
         def price(x, sgn, adv, pv, rate, unit, fee=0.0):
             q = x / pv
-            return np.where(x > 0.0, q * pv * (px + sgn * adv) * rate + q * unit + fee + q * pv * adv, fee)
+            return np.where(x > 0.0, q * pv * np.abs(px + sgn * adv) * rate + q * unit + fee + q * pv * adv, fee)
 
         (xo, so, ao, *po, fo), (xn, sn, an, *pn, fn) = legs
         fees = np.where(xo > 0.0, fo, 0.0) + np.where(xn > 0.0, fn, 0.0)

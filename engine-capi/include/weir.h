@@ -597,8 +597,9 @@ int weir_stream_open_interest(WeirStream *s, size_t contract, double known_at, d
 /* Take back the last `n` open-interest values pushed since the last row accepted (a row's own values, pushed
  * before weir_stream_update_chain, when it refuses the row). */
 int weir_stream_retract_open_interest(WeirStream *s, size_t n);
-/* Room for `bars` contract bars per row (4 until then, at most 64) and `open_interest` waiting values (64 until
- * then, at most 2^20); above either, WEIR_REJECTED. */
+/* Room for `bars` contract bars per row (4 until then; at most 64, or the number of contracts in the
+ * program's table if that is more) and `open_interest` waiting values (64 until then, at most 2^20); above either,
+ * WEIR_REJECTED. */
 int weir_stream_reserve_chain(WeirStream *s, size_t bars, size_t open_interest);
 /* After the last row: the stage's 13 columns of the last row that reached the program, the pending roll, the last
  * roll filled, and 8 counts: forced, deferred, carried, the contract held, the last row accepted (µs), a strategy's
@@ -654,6 +655,27 @@ size_t weir_stream_split_memo(const WeirStream *s, uint8_t *out, size_t cap);
 int weir_stream_set_split_memo(WeirStream *s, const uint8_t *memo, size_t len);
 size_t weir_panel_stream_split_memo(const WeirPanelStream *s, uint8_t *out, size_t cap);
 int weir_panel_stream_set_split_memo(WeirPanelStream *s, const uint8_t *memo, size_t len);
+
+/* A fill of a portfolio with absent="last_close" in lane `lane`, which has no cell on grid row `row`. `reason` is
+ * the fill_reason code. */
+typedef struct WeirAbsentFill {
+    size_t row;
+    size_t lane;
+    double qty;
+    double price;
+    double cost;
+    double reason;
+} WeirAbsentFill;
+
+/* weir_panel_batch_long_events_actions (n_tables 0 for a program without event inputs), also writing those fills,
+ * which no output holds: up to `fills_cap` of them to `fills`, by grid row, then lane, and how many there were to
+ * *n_fills (above `fills_cap`: the rest didn't fit). */
+int weir_panel_batch_long_absent_fills(const WeirProgram *p, const double *const *cols, size_t n_cols,
+                                       const size_t *row, const size_t *lane, size_t cells, size_t lanes,
+                                       size_t rows, const WeirEventTable *tables, size_t n_tables,
+                                       const size_t *outputs, size_t n_outputs, size_t actions, double *out,
+                                       WeirAbsentFill *fills, size_t fills_cap, size_t *n_fills, char *err,
+                                       size_t err_len, WeirPanelOverflow *overflow);
 
 #ifdef __cplusplus
 }
