@@ -1,0 +1,11 @@
+# Breaking changes to the Rust API since the release named, each meant and in the changelog (design 0042, section 4).
+# scripts/rust_api.py reads it. Don't add to it by hand: python scripts/rust_api.py --accept
+0.8.1 enum_marked_non_exhaustive: enum RollReason
+0.8.1 inherent_method_missing: weir_signals::ChainRun::column_names
+0.8.1 inherent_method_missing: weir_signals::Program::backtest_panel_long_events_outputs
+0.8.1 struct_marked_non_exhaustive: struct ChainRun
+0.8.1 struct_marked_non_exhaustive: struct EventPush
+0.8.1 struct_marked_non_exhaustive: struct Overflows
+0.8.1 struct_marked_non_exhaustive: struct PanelOverflows
+0.8.1 struct_marked_non_exhaustive: struct Roll
+0.8.1 struct_marked_non_exhaustive: struct TakenEvent

@@ -35,6 +35,22 @@
 
 [Design 0042](docs/design/0042-stability.md) says what users may rely on. The public names are `weir.__all__` and the lists of `SUBMODULES` in `docs/_ext/weir_reference.py`. A new module is private: end its docstring with the same **Private** paragraph as the others, or the docs build fails.
 
+### The public API's records
+
+The files in `tests/api/` record what is public, and the `api` workflow compares the code with them on every pull request (on Linux; not required checks). It fails when something public is removed or changed.
+
+| Language | Record | Compare | Add what is new | Accept a removal or a change |
+|---|---|---|---|---|
+| Python | `python.txt`: every name, argument, default, attribute, result column and key, what kind of object each function gives back, and every command-line option, one per line | `python scripts/python_api.py` | `--add` | `--rerecord NAME ...` |
+| Rust | `rust.txt`: every item with its types, one per line; and the last release on crates.io, with `rust_accepted.txt`: the changes since it that are meant to break something | `python scripts/rust_api.py` (needs Rust 1.97.0 and `cargo install cargo-semver-checks`) | `--add` | `--accept` |
+| C | `include/weir.h`: the header as it was frozen; `smoke.c`: the test program as it was then | `python scripts/c_api.py` | `--add` | `--rerecord` |
+
+- **You added something public:** run `--add` and commit the record with the change. A new Python argument that must be given counts as a break, since every call without it stops working.
+- **You removed or changed something public:** before 1.0, or for something marked provisional (futures and paper trading), write a changelog entry, then accept the change with the command in the last column. The record's diff shows the reviewer what breaks. From 1.0 on, keep the old name working beside the new one instead.
+- **A new feature with columns or attributes of its own** needs a small run of it in `tests/api_specimens.py`: that is where the listing reads them from. So does a new function, for what it gives back.
+- **What the checks don't see:** any changed number or behaviour. In Python, also the types of arguments, the type of a column, what is inside a list or a tuple, and which strings an argument accepts; and a function that no specimen calls is listed without what it gives back. In Rust, whether an item newer than the last release can still be sent between threads (`Send`, `Sync`).
+- **The C interface is frozen at 1.0.** Until then the frozen header follows `weir.h`. In the pull request that releases 1.0.0, run `python scripts/c_api.py --rerecord` one last time before you change the version. From then on the command refuses anything but a provisional change, and never replaces `smoke.c`.
+
 ## Rules every kernel follows
 
 - **Causal:** the output at tick *t* depends only on inputs at ticks ≤ *t*.

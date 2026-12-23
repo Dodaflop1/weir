@@ -346,7 +346,7 @@ class Chain:
     and has no bars at all, and a price off the spec's tick grid, are refused when the chain is run.
 
     ``k``, ``t``, ``times``, ``starts``, ``values``, ``source_row``, ``with_bars``, ``last_trade``,
-    ``first_notice``, ``oi_column`` and ``oi_events`` are private."""
+    ``first_notice``, ``oi_column``, ``oi_events`` and ``row()`` are private."""
 
     def __init__(self, bars, table, *, open_interest=None):
         import pandas as pd
@@ -1450,7 +1450,7 @@ class LiveChain:
     ``weir.load_state(program, state, contracts=...)`` restores it on either engine; the log and the chain start
     empty after a restore.
 
-    ``stage`` and ``program`` are private."""
+    ``stage``, ``program``, ``save_chain()`` and ``load_chain()`` are private."""
 
     def __init__(self, program, inner, contracts=None, engine=None):
         import pandas as pd

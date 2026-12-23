@@ -1,6 +1,6 @@
 # Design: paper trading and a broker connector interface (`weir run`)
 
-Status: **Approved** (owner, 11 Dec 2026): every recommended answer of §12 accepted, with one change, no Alpaca paper account (§12, decision 3). Proposed in LUC-97 (8 December 2026; revised 9 December after review: real brokers take only entries whose quantity is known at the decision, brackets go out linked and reduce-only and follow the book, executions are de-duplicated before the book is computed, the halt command works on a hung runner, a tolerance on the bar clock, stated rules for re-sending after a restart, 0031's W0946 and send suffix, OANDA as the reference connector, and §12's questions for the owner). **Phase 1 built** (the runner on replayed bars; LUC-167, §13). It builds on the live paper mirror of the order layer ([0014](0014-order-layer.md) D2) and of the portfolio broker ([0015](0015-portfolio-broker.md) D13, §13), the Assembler ([0004](0004-cross-sectional.md) D6, §11) and snapshots ([0006](0006-rust-api.md) D7, §10, §11). Its paper fills are whatever the broker model fills, so they include the approved capacity model ([0021](0021-capacity.md)) and margin model ([0022](0022-margin.md)) once those are built. Its fill record is the one the fill-reconciliation design reads ([0031](https://github.com/Dodaflop1/weir/pull/125), LUC-92, proposed, not on `main` yet). **It needs no engine change:** no new op, no IR version, no kernel state, no snapshot format change (D17). Warning codes **W0947** and **W0948** are this design's; W0949 was allocated to it and is handed back unused (§9).
+Status: **Approved** (owner, 11 Dec 2026): every recommended answer of §12 accepted, with one change, no Alpaca paper account (§12, decision 3). Proposed in LUC-97 (8 December 2026; revised 9 December after review: real brokers take only entries whose quantity is known at the decision, brackets go out linked and reduce-only and follow the book, executions are de-duplicated before the book is computed, the halt command works on a hung runner, a tolerance on the bar clock, stated rules for re-sending after a restart, 0031's W0946 and send suffix, OANDA as the reference connector, and §12's questions for the owner). **Phase 1 built** (the runner on replayed bars; LUC-167, §13). **Phase 2 built** (restarts and live feeds; LUC-179, §14). It builds on the live paper mirror of the order layer ([0014](0014-order-layer.md) D2) and of the portfolio broker ([0015](0015-portfolio-broker.md) D13, §13), the Assembler ([0004](0004-cross-sectional.md) D6, §11) and snapshots ([0006](0006-rust-api.md) D7, §10, §11). Its paper fills are whatever the broker model fills, so they include the approved capacity model ([0021](0021-capacity.md)) and margin model ([0022](0022-margin.md)) once those are built. Its fill record is the one the fill-reconciliation design reads ([0031](https://github.com/Dodaflop1/weir/pull/125), LUC-92, proposed, not on `main` yet). **It needs no engine change:** no new op, no IR version, no kernel state, no snapshot format change (D17). Warning codes **W0947** and **W0948** are this design's; W0949 was allocated to it and is handed back unused (§9).
 
 ## 1. Problem
 
@@ -418,3 +418,94 @@ Also:
 - **Without `bar=`** (and none declared by the program) a bar's end isn't known, so nothing checks that it had closed.
 
 **Left to phase 2, with restarts:** continuing a run directory (refused until then), the snapshot of §3.1 step 6, warm-up, calendars and expected bars (W0948), and `run.toml` as an input. Phase 1's days are UTC days. A killed run can be replayed up to what its last bar had written.
+
+## 14. Phase 2 as built (LUC-179)
+
+Phase 2 has six parts: continuing a run by replaying its journal; snapshots; `FollowBars` and the real clock; the calendar, W0948 and the grid check; warm-up; the settings file. All six are built.
+
+### Owner's decisions, 23 December 2026
+
+The owner approved the plan and these choices, which the design had left open:
+
+| | Question | Decision |
+|---|---|---|
+| A | How is a run continued? | The same command with the same directory: the first time it starts, later it continues. Another strategy or setting is refused, naming it; only the bars may come from another file. `weir run DIR` works too. Every start says whether the run is new or continued, and where it stands. |
+| B | The strategy refused a bar and the run stopped. What does a restart do? | It stays stopped until `--skip-refused` says to leave that bar out. The skip is recorded, and a replay reports it. |
+| C | A run is stopped in the middle of a day and continued. | The day is checked at the stop and again when it is over. `days.csv` then has two rows for it, and the last one counts. |
+| D | The source gives bars the run has already used. | They are skipped, and noted if their values changed. A bar missed while the run was down, older than the last one used, is late. |
+| E | The bars end while a cross-section waits for an instrument. | A finished file closes it with what is there. A feed that is still being written leaves it open for the next start. |
+| F | When is W0948 raised? | Once per trading session, when the session is over or the run stops, with the count and the first missing bar. |
+| G | What is a day of the record? | A UTC day, with a calendar too. Only W0948's count follows sessions. |
+| H | Bars outside the calendar's hours. | They stop the run. With a calendar, a session's last bar ends at the close even if it is shorter than the others. Daily bars may be stamped with the date or with the session's open. |
+| I | No calendar. | Only bars closer together than `bar=` are refused, and missing bars can't be counted. `run.toml` says so. |
+| J | Where do warm-up bars come from? | From a file of earlier bars. §4.1's `history = "60d"` waits for sources that serve history, with the connectors. |
+| K | What does a warm-up do to the account? | The strategy really runs over it, so the run can start with a profit, a loss or an open position. `trades.csv` and `fills.csv` list only what happens after it; a trade opened in it and closed after it is listed. The summary gives the result since it ended. |
+| L | A new run on a feed that already holds old bars. | They are traded as normal bars, in order. |
+| M | Ctrl-C, or a stop signal. | The bar in hand is finished, the day is checked, exit code 0. A second one stops at once. |
+| N | A restart on a newer Weir. | Allowed, and the version is recorded. If a bar run again gives other numbers, the run stops (exit 2) and the message says that the version changed. |
+| O | The settings file. | A command-line option wins over it. Paths are relative to it. An unknown name is an error, and limits, `send_cutoff` and connectors are refused as not built yet. |
+
+### Continuing a run
+
+Technical choices, not owner decisions:
+
+1. **Without a snapshot, the restart gives the whole journal to a new live object, one step at a time** (§3.3's fallback). Every step is compared with the files. Only the last one may be missing or cut short, and what it lacks is written.
+2. **A cross-section's close is written to `closes.csv` before the model sees it, not after.** A crash while its bars are written leaves some of them, which look like a cross-section with instruments missing. Bars without a close are taken off the journal: the model never saw them, and the source gives them again.
+3. **A line that a crash cut short is cut off**, and the restart's event names the file. Nothing else in the record is ever removed.
+4. **Bars given again are counted against the record:** the first copy of a bar is the one in the journal, and further copies are the ones already noted as late, repeated or revised. So a file replayed from its beginning adds nothing, and the cross-section that was open at the crash is rebuilt with the same arrival times.
+5. **`days.csv` has the length of each of the day's files beside its hash.** With it, a day that went on after it was checked can be told from a file that was edited. This is format 2 of the run directory. `weir replay` still reads format 1, which phase 1 wrote; such a run can't be continued.
+6. **A row's `late` and `refused` count from the row before it,** in the same day or not. So each line of `closes.csv` and `events.csv` is counted once.
+7. **The check at the end of a day starts from the state at that day's start,** so a day that is checked twice is checked whole.
+8. **A bar of a file or a frame is used only if it has ended on the computer's clock,** as on a live feed. Otherwise a download that includes the bar still being made would be traded at a price that isn't final, and the finished bar would then be ignored as revised. A file's last line without a line ending is left out too, because nothing tells a whole line from half of one. The replay then ends where that line's bar belongs, with its step open: closed by the other instruments, it would make the bar late at the next start. A daily bar whose zone can't be told for certain gets an hour more, for a day of 25 hours. All of this is said, in the output and in `events.csv`, and the next start takes them.
+9. **A bar refused before it reaches the journal** (off the tick grid in a panel, overlapping, an impossible `_split`) is tried again at the next start, since the data may have been put right. `--skip-refused` leaves that instrument's bar out, by its own event. A bar of the warm-up can't be left out so: the warm-up starts over each time.
+10. **A run stopped by a difference (exit 2) can't be continued.**
+
+### Snapshots
+
+Technical choices, not owner decisions:
+
+1. **The snapshot is `state.json`, one file instead of §3.2's `state.weir-state` with `state.json` beside it.** It holds the engine's own snapshot (0006), the instruments in lane order, the universe and the step's time. Two files could be replaced at different moments; one can't.
+2. **What isn't the engine's state is rebuilt from the day's outputs.** The ids of working orders and the trades still open come from the outputs of earlier bars. `state-day.json` keeps them as the day began, and a restart brings them up to date from the day's outputs, without the engine. So a step writes a few kilobytes however long a trade has been open.
+3. **A snapshot is used only if everything goes with it:** its own hash, this version of Weir, the outputs up to its step, and `trades.csv` and `fills.csv` as they were when the day began. Otherwise the whole journal is run again, and the restart's event says why. With another version of Weir that is always so, which is how decision N finds a version that gives other numbers.
+4. **It isn't synced to disk.** After a power cut the file can be damaged; it is then refused, and the journal, which is synced, is run again.
+
+### Live feeds
+
+Technical choices, not owner decisions:
+
+1. **`FollowBars` is told the time by the runner, not by the file.** A bar arrives when it is read, on the computer's clock, which never goes back within a run. If the run was busy or suspended, the bars it then finds count as come since it last looked, but never before their end. So a stall doesn't make a bar late for a deadline it had met. An `arrived` column isn't used.
+2. **A live run needs `bar=`,** given or declared by the program. Without it nothing could tell that a bar had closed.
+3. **The feed needs its first line before the run starts** (a header, or a bar in JSON), so that a missing column is refused before the directory is made.
+4. **The loop looks up at least five times a second,** for a deadline, a held bar or a stop. A file is looked at ten times a second. There is no thread, except one that passes on the lines of standard input, which can't be read with a time limit.
+5. **The end of standard input ends the run, once a bar that came a little early has ended, and leaves an open step open,** as decision E has it for a feed: the program that wrote it may have died halfway through a step.
+6. **A replaced file is noticed by its identity and by what was read of it.** One with another identity but the same beginning is the same feed, written anew. Any other is read from its beginning, against the record as after a restart. The first file is kept open and read to its end before that. Where it can't be (on Windows, or when it is emptied in place), the `replaced` event says from when on lines may be missing. Of a directory, the last 8 files are kept open. A file may be missing for 5 seconds while another takes its place.
+7. **The day is checked when the next day's first bar comes, or at a stop.** The check is a backtest of the whole journal, so that bar waits for it.
+
+### The calendar
+
+Technical choices, not owner decisions:
+
+1. **The grid is 0018's table of `bar=` buckets on the calendar.** Bars follow one another from the session's open, and again from the end of its break; the last one is cut at the close. So `calendar=` needs bars that divide a day, or daily ones. Other lengths run without a calendar.
+2. **A bar is missing once the run has gone past it.** The count is a function of the bars journal and of `closes.csv`, so a restart finds the same one. On a live feed a session is also over one bar's length after its close (or the deadline, if that is longer), even if nothing more comes.
+3. **The count is in instruments and bars:** a step that nobody reported counts once for each instrument. An instrument after its last bar (`_delist`) isn't expected.
+4. **A run stopped inside a session tells the count so far.** Continued, it tells the whole session's count at the end, if there were more.
+5. **An exchange's calendar is known by its name.** `exchange_calendars` revises its schedules, so a digest would refuse a run after each update. A `Calendar` of the user's own has a digest in `run.toml`, and must be given again when the run is continued.
+
+### Warm-up
+
+Technical choices, not owner decisions:
+
+1. **Warm-up bars go through the same loop and into the same journal,** and an event, `warm`, marks the last one. `steps/` and `outputs/` have them too, so a replay checks the warm-up like the rest. Only `trades.csv` and `fills.csv` begin after it.
+2. **A run killed in its warm-up starts over.** Until the `warm` event is written, the directory counts as one where no run has begun. So the warm-up's writes needn't wait for the disk one by one; all of them are there before the event is. While the old files are cleared away, `.starting-over` marks the directory, so that a second kill there can't leave half a warm-up that passes for a run. The warm-up must be given again.
+3. **The instruments of a new run are those of its bars and its warm-up's together,** unless `universe=` names them: one may have been delisted during the warm-up.
+4. **A warm-up bar that hasn't ended on the computer's clock is left out,** like one of the run's own file, and the run says so.
+
+### The settings file
+
+Technical choices, not owner decisions:
+
+1. **It isn't called `run.toml`.** §4.1 uses that name for the input and for the manifest that a run writes. The user names the file; a run's own `run.toml` given as `--config` is refused, with the command that continues that run.
+2. **`run` names the run's directory,** which §4.1's sketch left out, so one short command starts and continues a run.
+3. **`[bars] path`, not `[bars] source = "..."` alone,** says where a file or a feed is. `source` is `"csv"` or `"follow"`.
+4. **`--skip-refused` can't be set in the file.** Decision B makes it an explicit act each time.
+5. **`universe_from = "bars"` is left out:** a run on a file already takes the instruments of its bars.

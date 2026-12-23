@@ -1,0 +1,16 @@
+t,kind,instrument,id,reason,type,side,qty,price,limit,equity,cash,more
+1704153600000000,step,,,,,,,,,9970.799233467998,9970.186729468,
+1704153600000000,fill,A,wa5mkq721mf20f.0,entry,market,sell,3.0,974.181428,,,,
+1704153600000000,fill,B,w6cfznc2jmrtzz.1,stop,stop,sell,3.0,974.431428,,,,"{""pnl"":-12.637557000000129}"
+1704153600000000,order,A,w6x5ecvtr317q1.1,stop,stop,buy,3.0,975.1556094279998,,,,
+1704153600000000,order,B,w76ef51jt005n4.0,entry,market,sell,,,,,,
+1704154500000000,step,,,,,,,,,9968.734884184,9967.264185184,
+1704154500000000,fill,A,w6x5ecvtr317q1.1,stop,stop,buy,3.0,975.1556094279998,,,,"{""pnl"":-2.922544283999514}"
+1704154500000000,fill,B,w76ef51jt005n4.0,entry,market,sell,3.0,974.47726,,,,
+1704154500000000,order,A,w3dkwxspvqgz3k.0,entry,market,sell,,,,,,
+1704154500000000,order,B,w447zmjpcrrfr8.1,stop,stop,buy,3.0,975.4517372599998,,,,
+1704155400000000,step,,,,,,,,,9979.079858404002,9964.340753404002,
+1704155400000000,fill,A,w3dkwxspvqgz3k.0,entry,market,sell,3.0,973.487027,,,,
+1704155400000000,fill,B,w447zmjpcrrfr8.1,stop,stop,buy,3.0,975.4517372599998,,,,"{""pnl"":-2.9234317799995324}"
+1704155400000000,order,A,w09bra90xcgax5.1,stop,stop,buy,3.0,974.4605140269999,,,,
+1704155400000000,order,B,wf5rx3rv4fjxvc.0,entry,market,sell,,,,,,

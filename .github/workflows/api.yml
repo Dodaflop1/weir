@@ -1,0 +1,108 @@
+name: api
+
+# The public API against its records in tests/api/ (design 0042, section 4): a name, an argument, a column or a C
+# declaration that is removed or changed fails here. Linux only, and not required checks: that is the owner's decision.
+# That is why these are jobs of their own: a step of the tests workflow would be part of a check that is required.
+# See "The public API's records" in CONTRIBUTING.md for what to do when one fails.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    # ready_for_review starts the full run when a draft is marked ready.
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+concurrency:
+  group: api-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    # The listing is the same on every version Weir supports, so both ends of the range compare with one file. The
+    # first runs on the Python engine and the second on the Rust one: it is the same on both too.
+    name: Python API listing / ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: oldest versions
+            python: "3.11"
+            oldest: true
+          - name: newest versions
+            python: "3.13"
+            oldest: false
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install the oldest numpy and pandas
+        if: ${{ matrix.oldest }}
+        run: |
+          python -m pip install $(python scripts/oldest_versions.py) "pytest>=8"
+          python scripts/oldest_versions.py --check
+      - name: Install the newest numpy and pandas
+        if: ${{ !matrix.oldest }}
+        run: python -m pip install numpy pandas "pytest>=8"
+      - uses: dtolnay/rust-toolchain@stable
+        if: ${{ !matrix.oldest }}
+      - name: Build the Rust engine
+        if: ${{ !matrix.oldest }}
+        run: python scripts/build_engine.py
+      - name: The listing agrees with the code (tests/api/python.txt)
+        run: python scripts/python_api.py
+        env:
+          WEIR_ENGINE: ${{ matrix.oldest && 'python' || '' }}
+      - name: Planted changes are reported
+        if: ${{ !cancelled() }}
+        run: python -m pytest tests/test_public_api.py -p no:cacheprovider -ra -q
+        env:
+          WEIR_API_LISTING: "1"
+          WEIR_ENGINE: ${{ matrix.oldest && 'python' || '' }}
+
+  rust:
+    name: Rust API (types, cargo-semver-checks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # Both pinned, and moved together: cargo-semver-checks and scripts/rust_api.py read rustdoc's JSON,
+      # which changes between Rust versions.
+      - name: Install the pinned Rust
+        run: rustup toolchain install 1.97.0 --profile minimal
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-semver-checks@0.52.0
+      # The types from rustdoc (tests/api/rust.txt), and cargo-semver-checks against the last release on crates.io
+      # (tests/api/rust_accepted.txt has the breaking changes that are meant).
+      - name: No public item is gone or has other types, and nothing breaks the last release
+        run: python3 scripts/rust_api.py
+        env:
+          RUSTUP_TOOLCHAIN: 1.97.0
+
+  c:
+    name: C API (frozen header, kept smoke.c)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: weir.h holds every frozen declaration (tests/api/include/weir.h)
+        run: python3 scripts/c_api.py
+      - name: Build weir-capi
+        if: ${{ !cancelled() }}
+        run: cargo build --release -p weir-capi
+      # Built with the frozen header: a program compiled long ago, on today's library. Then with today's header: the
+      # same source, compiled again.
+      - name: The kept smoke.c, with the frozen header and with today's
+        if: ${{ !cancelled() }}
+        run: |
+          for include in tests/api/include engine-capi/include; do
+            echo "smoke.c built with $include/weir.h"
+            cc -std=c11 -Wall -Wextra -Werror -pedantic -DWEIR_SMOKE_KEPT -I "$include" tests/api/smoke.c \
+               -L target/release -lweir_engine -lm -Wl,-rpath,"$PWD/target/release" -o smoke
+            ./smoke tests/golden
+          done

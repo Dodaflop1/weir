@@ -1,0 +1,23 @@
+# A Weir run (design 0034). Written when the run starts and never changed. No secrets.
+
+[program]
+name = "cross"
+kind = "strategy"
+fingerprint = "3b8a0f98c320acf7"
+
+[run]
+format = 1
+weir = "0.8.1"
+engine = "rust"
+bar_us = 900000000
+clock_tolerance_us = 2000000
+universe = ["EURUSD"]
+
+[bars]
+source = "csv"
+inputs = ["open", "high", "low", "close"]
+time_inputs = []
+instrument = "EURUSD"
+
+[broker]
+name = "paper"

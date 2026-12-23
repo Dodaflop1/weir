@@ -1,0 +1,13 @@
+# weir-fills 1
+kind,time,instrument,order_id,exec_id,side,qty,price,commission,amount,currency,order_type,bid,ask,book,note
+fill,2024-01-01T23:00:00.000000Z,A,w4x5tpf3rx79bh.0,w4x5tpf3rx79bh.0#1,buy,3.0,980.101844,,,,market,,,paper,
+fill,2024-01-01T23:15:00.000000Z,A,wbpz7f9a4ed9ef.1,wbpz7f9a4ed9ef.1#1,sell,3.0,979.121742156,,,,stop,,,paper,
+fill,2024-01-01T23:30:00.000000Z,A,w43gh6ef4zdyn3.0,w43gh6ef4zdyn3.0#1,sell,3.0,978.143947,,,,market,,,paper,
+fill,2024-01-01T23:30:00.000000Z,B,w8gqbxyd2ged21.0,w8gqbxyd2ged21.0#1,buy,3.0,978.643947,,,,market,,,paper,
+fill,2024-01-01T23:45:00.000000Z,A,w6ngjsx8skhthn.1,w6ngjsx8skhthn.1#1,buy,3.0,982.889083,,,,stop,,,paper,
+fill,2024-01-02T00:00:00.000000Z,A,wa5mkq721mf20f.0,wa5mkq721mf20f.0#1,sell,3.0,974.181428,,,,market,,,paper,
+fill,2024-01-02T00:00:00.000000Z,B,w6cfznc2jmrtzz.1,w6cfznc2jmrtzz.1#1,sell,3.0,974.431428,,,,stop,,,paper,
+fill,2024-01-02T00:15:00.000000Z,A,w6x5ecvtr317q1.1,w6x5ecvtr317q1.1#1,buy,3.0,975.1556094279998,,,,stop,,,paper,
+fill,2024-01-02T00:15:00.000000Z,B,w76ef51jt005n4.0,w76ef51jt005n4.0#1,sell,3.0,974.47726,,,,market,,,paper,
+fill,2024-01-02T00:30:00.000000Z,A,w3dkwxspvqgz3k.0,w3dkwxspvqgz3k.0#1,sell,3.0,973.487027,,,,market,,,paper,
+fill,2024-01-02T00:30:00.000000Z,B,w447zmjpcrrfr8.1,w447zmjpcrrfr8.1#1,buy,3.0,975.4517372599998,,,,stop,,,paper,

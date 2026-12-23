@@ -298,7 +298,9 @@ class Expr:
 
 
 class Rolling:
-    """``x.rolling(n).mean()`` etc., for people coming from pandas."""
+    """``x.rolling(n).mean()`` etc., for people coming from pandas.
+
+    ``x``, ``window``, ``t`` and ``loc`` are private."""
 
     def __init__(self, x, window, center, loc, t=None, min_periods=None):
         self.x, self.window, self.loc, self.t = x, window, loc, t
@@ -393,7 +395,9 @@ class _Ewm:
     computes compiles to the same program; the other is refused.
 
     **A positional argument is refused** (LUC-127): ``x.ewm(10)`` is ``com=10``
-    in pandas, but Weir read it as ``span=10``, so ``span=`` must be written."""
+    in pandas, but Weir read it as ``span=10``, so ``span=`` must be written.
+
+    Its attributes are private; ``mean()`` is public."""
 
     def __init__(self, x, span, halflife, times, loc, adjust=None, kw=None, args=()):
         self.x, self.span, self.halflife, self.times, self.loc = x, span, halflife, times, loc

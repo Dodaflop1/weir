@@ -1,0 +1,3520 @@
+# Weir's public Python API, one fact per line (design 0042, section 4). The api workflow compares it with the code.
+# Don't edit it by hand:
+#   python scripts/python_api.py --add                  add what is new
+#   python scripts/python_api.py --rerecord "NAME" ...  accept the removal or change of NAME: this can break users' code
+weir: command
+weir.AdjustedPrice: unit
+weir.AdjustedVolume: unit
+weir.Bool: unit
+weir.Breakeven: class
+weir.Breakeven(moves): argument 2, default 'stop'
+weir.Breakeven(offset): argument 3, default 0.0
+weir.Breakeven(trigger): argument 1, required
+weir.Breakeven.moves: attribute
+weir.Breakeven.offset: attribute
+weir.Breakeven.trigger: attribute
+weir.Calendar: class
+weir.Calendar(early_closes): keyword, default None
+weir.Calendar(end): keyword, default None
+weir.Calendar(extended): keyword, default None
+weir.Calendar(holidays): keyword, default ()
+weir.Calendar(late_opens): keyword, default None
+weir.Calendar(name): keyword, default None
+weir.Calendar(sessions): argument 2, default None
+weir.Calendar(start): keyword, default None
+weir.Calendar(tz): argument 1, default 'UTC'
+weir.Calendar.__eq__: operator
+weir.Calendar.exchange: method
+weir.Calendar.exchange(code): argument 1, required
+weir.Calendar.exchange(end): keyword, default None
+weir.Calendar.exchange(start): keyword, default None
+weir.Calendar.session: method
+weir.Calendar.session(): gives weir.Calendar
+weir.Calendar.session(breaks): keyword, default None
+weir.Calendar.session(close): argument 3, required
+weir.Calendar.session(days): keyword, default 'Mon-Fri'
+weir.Calendar.session(early_closes): keyword, default None
+weir.Calendar.session(end): keyword, default None
+weir.Calendar.session(extended): keyword, default None
+weir.Calendar.session(holidays): keyword, default ()
+weir.Calendar.session(late_opens): keyword, default None
+weir.Calendar.session(name): keyword, default None
+weir.Calendar.session(open): argument 2, required
+weir.Calendar.session(start): keyword, default None
+weir.Calendar.session(tz): argument 1, required
+weir.Capacity: class
+weir.Capacity(impact): argument 2, default 0.0
+weir.Capacity(max_participation): argument 1, default 0.1
+weir.Capacity(open_from): argument 3, default 'decision'
+weir.Capacity.impact: attribute
+weir.Capacity.max_participation: attribute
+weir.Capacity.open_from: attribute
+weir.Category: unit
+weir.CheckReport: class
+weir.CheckReport.__getitem__: operator
+weir.CheckReport.codes: attribute, list
+weir.CheckReport.facts: attribute, dict
+weir.CheckReport.facts[delisted]: key: number
+weir.CheckReport.facts[end]: key: Timestamp or str
+weir.CheckReport.facts[instruments]: key: number
+weir.CheckReport.facts[missing_times]: key, when a row has no timestamp: number
+weir.CheckReport.facts[rows]: key: number
+weir.CheckReport.facts[start]: key: Timestamp or str
+weir.CheckReport.facts[zero_volume]: key: number
+weir.CheckReport.findings: attribute, list
+weir.CheckReport.findings[].advice: attribute, str
+weir.CheckReport.findings[].code: attribute, str
+weir.CheckReport.findings[].count: attribute, number
+weir.CheckReport.findings[].message: attribute, str
+weir.CheckReport.findings[].rows: attribute, ndarray
+weir.CheckReport.findings[].summary: attribute, str
+weir.CheckReport.ok: attribute, bool
+weir.CheckReport.rows: method
+weir.CheckReport.rows(): gives DataFrame
+weir.CheckReport.rows(code): argument 1, required
+weir.CorruptSnapshotError: exception (SnapshotError, ValueError)
+weir.CorruptSnapshotError.offset: attribute
+weir.CorruptSnapshotError.reason: attribute
+weir.Costs: class
+weir.Costs(commission_pct): argument 1, default 0.0
+weir.Costs(commission_per_order): argument 3, default 0.0
+weir.Costs(commission_per_unit): argument 2, default 0.0
+weir.Costs(half_spread): argument 5, default 0.0
+weir.Costs(half_spread_pct): argument 9, default 0.0
+weir.Costs(half_spread_ticks): argument 7, default 0
+weir.Costs(max_age): argument 10, default None
+weir.Costs(slippage): argument 4, default 0.0
+weir.Costs(slippage_pct): argument 8, default 0.0
+weir.Costs(slippage_ticks): argument 6, default 0
+weir.Costs.__eq__: operator
+weir.Costs.commission_pct: attribute
+weir.Costs.commission_per_order: attribute
+weir.Costs.commission_per_unit: attribute
+weir.Costs.describe: method
+weir.Costs.describe(): gives str
+weir.Costs.half_spread: attribute
+weir.Costs.half_spread_pct: attribute
+weir.Costs.half_spread_ticks: attribute
+weir.Costs.max_age: attribute
+weir.Costs.slippage: attribute
+weir.Costs.slippage_pct: attribute
+weir.Costs.slippage_ticks: attribute
+weir.Duration: unit
+weir.EngineWarning: exception (RuntimeWarning, Warning)
+weir.Events: class
+weir.Events(...) in a program.age: attribute, weir.Expr
+weir.Events(...) in a program.arrived: attribute, weir.Expr
+weir.Events(...) in a program.at_open: attribute, weir.Events(...) in a program
+weir.Events(...) in a program.count: method
+weir.Events(...) in a program.count(): gives weir.Expr
+weir.Events(...) in a program.count(window): argument 1, default None
+weir.Events(...) in a program.first: method
+weir.Events(...) in a program.first(): gives weir.Expr
+weir.Events(...) in a program.first(x): argument 1, required
+weir.Events(...) in a program.known_at: attribute, weir.Expr
+weir.Events(...) in a program.latest: method
+weir.Events(...) in a program.latest(): gives weir.Expr
+weir.Events(...) in a program.latest(x): argument 1, required
+weir.Events(...) in a program.new_count: attribute, weir.Expr
+weir.Events(...) in a program.new_sum: method
+weir.Events(...) in a program.new_sum(): gives weir.Expr
+weir.Events(...) in a program.new_sum(x): argument 1, required
+weir.Events(...) in a program.period: attribute, weir.Expr
+weir.Events(...) in a program.period_ago: method
+weir.Events(...) in a program.period_ago(): gives weir.Expr
+weir.Events(...) in a program.period_ago(n): argument 2, required
+weir.Events(...) in a program.period_ago(revisions): argument 3, default 'first'
+weir.Events(...) in a program.period_ago(x): argument 1, required
+weir.Events(**fields): any more keywords
+weir.Events(bar): keyword, default None
+weir.Events(calendar): keyword, default None
+weir.Events(dates): keyword, default None
+weir.Events(delay): keyword, default '0s'
+weir.Events(period): keyword, default False
+weir.Events(real_midnights): keyword, default False
+weir.Events(revision): keyword, default False
+weir.Events(scope): keyword, default 'instrument'
+weir.Events(t): keyword, default None
+weir.Events(tz): keyword, default None
+weir.Events(vintage): keyword, default None
+weir.Events.bar: attribute
+weir.Events.calendar: attribute
+weir.Events.dates: attribute
+weir.Events.delay: attribute
+weir.Events.fields: attribute
+weir.Events.period: attribute
+weir.Events.revision: attribute
+weir.Events.scope: attribute
+weir.Events.t: attribute
+weir.Events.tz: attribute
+weir.Events.vintage: attribute
+weir.Expr: class
+weir.Expr.__abs__: operator
+weir.Expr.__add__: operator
+weir.Expr.__and__: operator
+weir.Expr.__ceil__: operator
+weir.Expr.__eq__: operator
+weir.Expr.__floor__: operator
+weir.Expr.__ge__: operator
+weir.Expr.__getitem__: operator
+weir.Expr.__gt__: operator
+weir.Expr.__invert__: operator
+weir.Expr.__iter__: operator
+weir.Expr.__le__: operator
+weir.Expr.__lt__: operator
+weir.Expr.__mod__: operator
+weir.Expr.__mul__: operator
+weir.Expr.__ne__: operator
+weir.Expr.__neg__: operator
+weir.Expr.__or__: operator
+weir.Expr.__pos__: operator
+weir.Expr.__pow__: operator
+weir.Expr.__radd__: operator
+weir.Expr.__rand__: operator
+weir.Expr.__rmod__: operator
+weir.Expr.__rmul__: operator
+weir.Expr.__ror__: operator
+weir.Expr.__round__: operator
+weir.Expr.__rsub__: operator
+weir.Expr.__rtruediv__: operator
+weir.Expr.__sub__: operator
+weir.Expr.__truediv__: operator
+weir.Expr.all: method
+weir.Expr.any: method
+weir.Expr.bfill: method
+weir.Expr.count: method
+weir.Expr.diff: method
+weir.Expr.diff(): gives weir.Expr
+weir.Expr.diff(k): argument 1, default 1
+weir.Expr.ewm: method
+weir.Expr.ewm(): gives weir.Expr.ewm()
+weir.Expr.ewm().mean: method
+weir.Expr.ewm().mean(): gives weir.Expr
+weir.Expr.ewm(**kw): any more keywords
+weir.Expr.ewm(*args): any more arguments
+weir.Expr.ewm(adjust): keyword, default None
+weir.Expr.ewm(halflife): keyword, default None
+weir.Expr.ewm(span): keyword, default None
+weir.Expr.ewm(times): keyword, default None
+weir.Expr.ffill: method
+weir.Expr.ffill(): gives weir.Expr
+weir.Expr.fillna: method
+weir.Expr.fillna(): gives weir.Expr
+weir.Expr.fillna(method): argument 2, default None
+weir.Expr.fillna(value): argument 1, default None
+weir.Expr.isna: method
+weir.Expr.isna(): gives weir.Expr
+weir.Expr.lag: method
+weir.Expr.lag(): gives weir.Expr
+weir.Expr.lag(k): argument 1, default 1
+weir.Expr.max: method
+weir.Expr.mean: method
+weir.Expr.median: method
+weir.Expr.min: method
+weir.Expr.notna: method
+weir.Expr.notna(): gives weir.Expr
+weir.Expr.pct_change: method
+weir.Expr.pct_change(): gives weir.Expr
+weir.Expr.pct_change(k): argument 1, default 1
+weir.Expr.quantile: method
+weir.Expr.quantile(**kwargs): any more keywords
+weir.Expr.quantile(*args): any more arguments
+weir.Expr.quantile(q): argument 1, default 0.5
+weir.Expr.rank: method
+weir.Expr.rank(**kwargs): any more keywords
+weir.Expr.rank(*args): any more arguments
+weir.Expr.rolling: method
+weir.Expr.rolling(): gives weir.Expr.rolling()
+weir.Expr.rolling().corr: method
+weir.Expr.rolling().corr(): gives weir.Expr
+weir.Expr.rolling().corr(other): argument 1, required
+weir.Expr.rolling().cov: method
+weir.Expr.rolling().cov(): gives weir.Expr
+weir.Expr.rolling().cov(other): argument 1, required
+weir.Expr.rolling().kurt: method
+weir.Expr.rolling().kurt(): gives weir.Expr
+weir.Expr.rolling().max: method
+weir.Expr.rolling().max(): gives weir.Expr
+weir.Expr.rolling().mean: method
+weir.Expr.rolling().mean(): gives weir.Expr
+weir.Expr.rolling().median: method
+weir.Expr.rolling().median(): gives weir.Expr
+weir.Expr.rolling().min: method
+weir.Expr.rolling().min(): gives weir.Expr
+weir.Expr.rolling().quantile: method
+weir.Expr.rolling().quantile(): gives weir.Expr
+weir.Expr.rolling().quantile(interpolation): argument 2, default 'linear'
+weir.Expr.rolling().quantile(q): argument 1, required
+weir.Expr.rolling().rank: method
+weir.Expr.rolling().rank(): gives weir.Expr
+weir.Expr.rolling().rank(ascending): argument 2, default True
+weir.Expr.rolling().rank(method): argument 1, default 'average'
+weir.Expr.rolling().rank(pct): argument 3, default False
+weir.Expr.rolling().skew: method
+weir.Expr.rolling().skew(): gives weir.Expr
+weir.Expr.rolling().std: method
+weir.Expr.rolling().std(): gives weir.Expr
+weir.Expr.rolling().sum: method
+weir.Expr.rolling().sum(): gives weir.Expr
+weir.Expr.rolling().var: method
+weir.Expr.rolling().var(): gives weir.Expr
+weir.Expr.rolling(center): argument 2, default False
+weir.Expr.rolling(min_periods): argument 3, default None
+weir.Expr.rolling(t): argument 4, default None
+weir.Expr.rolling(window): argument 1, required
+weir.Expr.round: method
+weir.Expr.round(): gives weir.Expr
+weir.Expr.round(decimals): argument 1, default 0
+weir.Expr.shift: method
+weir.Expr.shift(): gives weir.Expr
+weir.Expr.shift(k): argument 1, default 1
+weir.Expr.std: method
+weir.Expr.sum: method
+weir.Expr.var: method
+weir.Expr.where: method
+weir.Expr.where(): gives weir.Expr
+weir.Expr.where(cond): argument 1, required
+weir.Expr.where(other): argument 2, default nan
+weir.IR: class
+weir.IR.to_text: method
+weir.IR.to_text(): gives str
+weir.IR.to_text(table): argument 1, default None
+weir.LiveSignal: class
+weir.LiveSignal.event: method
+weir.LiveSignal.event(): gives nothing
+weir.LiveSignal.event(**fields): any more keywords
+weir.LiveSignal.event(known_at): keyword, required
+weir.LiveSignal.event(name): argument 1, by place only, required
+weir.LiveSignal.event(period): keyword, default None
+weir.LiveSignal.event(revision): keyword, default None
+weir.LiveSignal.event_log: attribute, dict
+weir.LiveSignal.event_log[][known_at]: key
+weir.LiveSignal.event_log[][period]: key
+weir.LiveSignal.event_log[][reported_known_at]: key
+weir.LiveSignal.event_log[][revision]: key
+weir.LiveSignal.event_log[][seq]: key
+weir.LiveSignal.late_events: attribute, list
+weir.LiveSignal.late_events[].e: attribute, number
+weir.LiveSignal.late_events[].instrument: attribute
+weir.LiveSignal.late_events[].known_at: attribute, number
+weir.LiveSignal.late_events[].name: attribute, str
+weir.LiveSignal.log: attribute, DataFrame
+weir.LiveSignal.overflowed: attribute, number
+weir.LiveSignal.reserve_actions: method
+weir.LiveSignal.reserve_actions(n): argument 1, required
+weir.LiveSignal.save_state: method
+weir.LiveSignal.save_state(): gives nothing
+weir.LiveSignal.save_state(file): argument 1, required
+weir.LiveSignal.signal: attribute, weir.Signal
+weir.LiveSignal.state_bytes: method
+weir.LiveSignal.state_bytes(): gives bytes
+weir.LiveSignal.update: method
+weir.LiveSignal.update(): gives dict or number
+weir.LiveSignal.update(**named): any more keywords
+weir.LiveSignal.update(*values): any more arguments
+weir.LiveSignal.warmup: method
+weir.LiveSignal.warmup(): gives ndarray
+weir.LiveSignal.warmup(**cols): any more keywords
+weir.LiveSignal.warmup(data): argument 1, default None
+weir.Margin: class
+weir.Margin(deficit): argument 6, default 'owe'
+weir.Margin(initial): argument 1, required
+weir.Margin(initial_short): argument 4, default None
+weir.Margin(liquidation_fee_pct): argument 3, required
+weir.Margin(maintenance): argument 2, required
+weir.Margin(maintenance_short): argument 5, default None
+weir.Margin.deficit: attribute
+weir.Margin.initial: attribute
+weir.Margin.initial_short: attribute
+weir.Margin.liquidation_fee_pct: attribute
+weir.Margin.maintenance: attribute
+weir.Margin.maintenance_short: attribute
+weir.Margin.per_contract: method [provisional]
+weir.Margin.per_contract(): gives weir.Margin.per_contract() [provisional]
+weir.Margin.per_contract().deficit: attribute [provisional]
+weir.Margin.per_contract().initial: attribute [provisional]
+weir.Margin.per_contract().initial_short: attribute [provisional]
+weir.Margin.per_contract().liquidation_fee_pct: attribute [provisional]
+weir.Margin.per_contract().maintenance: attribute [provisional]
+weir.Margin.per_contract().maintenance_short: attribute [provisional]
+weir.Margin.per_contract().per_contract: method [provisional]
+weir.Margin.per_contract().per_contract(): gives weir.Margin.per_contract() [provisional]
+weir.Margin.per_contract().per_contract(deficit): argument 4, default 'owe' [provisional]
+weir.Margin.per_contract().per_contract(initial): argument 1, required [provisional]
+weir.Margin.per_contract().per_contract(liquidation_fee_pct): argument 3, default 0.0 [provisional]
+weir.Margin.per_contract().per_contract(maintenance): argument 2, required [provisional]
+weir.Margin.per_contract(deficit): argument 4, default 'owe' [provisional]
+weir.Margin.per_contract(initial): argument 1, required [provisional]
+weir.Margin.per_contract(liquidation_fee_pct): argument 3, default 0.0 [provisional]
+weir.Margin.per_contract(maintenance): argument 2, required [provisional]
+weir.Notional: unit
+weir.Orders: class
+weir.Orders(borrow): keyword, default None
+weir.Orders(breakeven): keyword, default None
+weir.Orders(cancel): keyword, default None
+weir.Orders(costs): keyword, default None
+weir.Orders(entry): argument 1, required
+weir.Orders(entry_type): keyword, default 'market'
+weir.Orders(exit): keyword, default None
+weir.Orders(exit_on_close): keyword, default None
+weir.Orders(exits_on_fill_bar): keyword, default False
+weir.Orders(expire): keyword, default None
+weir.Orders(frozen): keyword, default False
+weir.Orders(funding): keyword, default None
+weir.Orders(initial_margin): keyword, default None
+weir.Orders(maintenance_margin): keyword, default None
+weir.Orders(open_volume): keyword, default None
+weir.Orders(stop): keyword, default None
+weir.Orders(target): keyword, default None
+weir.Orders(when_in_position): keyword, default 'ignore'
+weir.Orders.borrow: attribute
+weir.Orders.breakeven: attribute
+weir.Orders.cancel: attribute
+weir.Orders.costs: attribute
+weir.Orders.entry: attribute
+weir.Orders.entry_type: attribute
+weir.Orders.exit: attribute
+weir.Orders.exit_on_close: attribute
+weir.Orders.exits_on_fill_bar: attribute
+weir.Orders.expire: attribute
+weir.Orders.frozen: attribute
+weir.Orders.funding: attribute
+weir.Orders.initial_margin: attribute
+weir.Orders.maintenance_margin: attribute
+weir.Orders.open_volume: attribute
+weir.Orders.replace: method
+weir.Orders.replace(): gives weir.Orders
+weir.Orders.replace(**kw): any more keywords
+weir.Orders.stop: attribute
+weir.Orders.target: attribute
+weir.Orders.when_in_position: attribute
+weir.PanelResult: class
+weir.PanelResult.__getitem__: operator
+weir.PanelResult.bars: attribute, DataFrame
+weir.PanelResult.bars[account_cash]: column
+weir.PanelResult.bars[account_equity]: column
+weir.PanelResult.bars[avg_price]: column
+weir.PanelResult.bars[best_price]: column, with a trailing stop
+weir.PanelResult.bars[borrow]: column
+weir.PanelResult.bars[borrow_refused]: column
+weir.PanelResult.bars[carry]: column
+weir.PanelResult.bars[cash]: column
+weir.PanelResult.bars[cost_half_spread]: column, with costs given over time
+weir.PanelResult.bars[cost_half_spread_pct]: column, with costs given over time
+weir.PanelResult.bars[cost_held]: column, with costs given over time
+weir.PanelResult.bars[cost_slippage]: column, with costs given over time
+weir.PanelResult.bars[cost_slippage_pct]: column, with costs given over time
+weir.PanelResult.bars[cost_stale]: column, with costs given over time
+weir.PanelResult.bars[cost_unseen]: column, with costs given over time
+weir.PanelResult.bars[entry_adverse]: column, with percent costs
+weir.PanelResult.bars[entry_bars_left]: column
+weir.PanelResult.bars[entry_limit]: column
+weir.PanelResult.bars[entry_price]: column
+weir.PanelResult.bars[entry_qty]: column
+weir.PanelResult.bars[entry_req]: column
+weir.PanelResult.bars[entry_stop]: column
+weir.PanelResult.bars[equity]: column
+weir.PanelResult.bars[exit2_pnl]: column
+weir.PanelResult.bars[exit2_price]: column
+weir.PanelResult.bars[exit2_qty]: column
+weir.PanelResult.bars[exit2_reason]: column
+weir.PanelResult.bars[exit_adverse]: column, with percent costs
+weir.PanelResult.bars[exit_price]: column
+weir.PanelResult.bars[exit_qty]: column
+weir.PanelResult.bars[exit_reason]: column
+weir.PanelResult.bars[forgiven]: column
+weir.PanelResult.bars[funding]: column
+weir.PanelResult.bars[impact]: column
+weir.PanelResult.bars[liq_price]: column
+weir.PanelResult.bars[maintenance]: column
+weir.PanelResult.bars[margin_capped]: column
+weir.PanelResult.bars[margin_clamped]: column
+weir.PanelResult.bars[next_entry]: column
+weir.PanelResult.bars[next_exit]: column
+weir.PanelResult.bars[on_close]: column
+weir.PanelResult.bars[open_volume]: column, with capacity=
+weir.PanelResult.bars[position]: column
+weir.PanelResult.bars[stop]: column
+weir.PanelResult.bars[stop_floor]: column, with a trailing stop
+weir.PanelResult.bars[stop_limit_refused]: column
+weir.PanelResult.bars[target]: column
+weir.PanelResult.bars[trade_pnl]: column
+weir.PanelResult.bars[volume]: column, with capacity=
+weir.PanelResult.by_month: method
+weir.PanelResult.by_month(): gives DataFrame
+weir.PanelResult.by_month()[benchmark_pct]: column, with benchmark=
+weir.PanelResult.by_month()[compared_pct]: column, with benchmark=
+weir.PanelResult.by_month()[excess_pct]: column, with benchmark=
+weir.PanelResult.by_month()[max_drawdown_pct]: column
+weir.PanelResult.by_month()[partial]: column
+weir.PanelResult.by_month()[periods]: column
+weir.PanelResult.by_month()[return_pct]: column
+weir.PanelResult.by_month()[sharpe]: column
+weir.PanelResult.by_month()[sharpe_hi]: column
+weir.PanelResult.by_month()[sharpe_lo]: column
+weir.PanelResult.by_month()[trades]: column
+weir.PanelResult.by_month().index[month]: index
+weir.PanelResult.by_month().index[year]: index
+weir.PanelResult.by_month(benchmark): argument 1, default None
+weir.PanelResult.by_month(freq): argument 3, default 'B'
+weir.PanelResult.by_month(periods): argument 2, default 252
+weir.PanelResult.by_year: method
+weir.PanelResult.by_year(): gives DataFrame
+weir.PanelResult.by_year()[benchmark_pct]: column, with benchmark=
+weir.PanelResult.by_year()[compared_pct]: column, with benchmark=
+weir.PanelResult.by_year()[excess_pct]: column, with benchmark=
+weir.PanelResult.by_year()[max_drawdown_pct]: column
+weir.PanelResult.by_year()[partial]: column
+weir.PanelResult.by_year()[periods]: column
+weir.PanelResult.by_year()[return_pct]: column
+weir.PanelResult.by_year()[sharpe]: column
+weir.PanelResult.by_year()[sharpe_hi]: column
+weir.PanelResult.by_year()[sharpe_lo]: column
+weir.PanelResult.by_year()[trades]: column
+weir.PanelResult.by_year().index[year]: index
+weir.PanelResult.by_year(benchmark): argument 1, default None
+weir.PanelResult.by_year(freq): argument 3, default 'B'
+weir.PanelResult.by_year(periods): argument 2, default 252
+weir.PanelResult.capacity: attribute, dict
+weir.PanelResult.capacity[capped_share]: key: number
+weir.PanelResult.capacity[carried]: key: number
+weir.PanelResult.capacity[entries]: key: number
+weir.PanelResult.capacity[entries_capped]: key: number
+weir.PanelResult.capacity[exit_fills_max]: key: number
+weir.PanelResult.capacity[fill_rate]: key: number
+weir.PanelResult.capacity[impact]: key: number
+weir.PanelResult.capacity[impact_share]: key: number
+weir.PanelResult.capacity[over_cap]: key: number
+weir.PanelResult.capacity[participation_max]: key: number
+weir.PanelResult.capacity[participation_mean]: key: number
+weir.PanelResult.capacity[starved]: key: number
+weir.PanelResult.capital: attribute, number
+weir.PanelResult.carried_in: attribute, DataFrame
+weir.PanelResult.carried_in[exit_bar]: column
+weir.PanelResult.carried_in[exit_price]: column
+weir.PanelResult.carried_in[exit_time]: column
+weir.PanelResult.carried_in[instrument]: column
+weir.PanelResult.carried_in[reason]: column
+weir.PanelResult.carried_in[units]: column
+weir.PanelResult.cash: attribute, Series
+weir.PanelResult.costs: method
+weir.PanelResult.costs(): gives DataFrame
+weir.PanelResult.costs()[commission]: column
+weir.PanelResult.costs()[entry_bar]: column
+weir.PanelResult.costs()[exit_bar]: column
+weir.PanelResult.costs()[impact]: column
+weir.PanelResult.costs()[instrument]: column
+weir.PanelResult.costs()[open]: column
+weir.PanelResult.costs()[rounding]: column
+weir.PanelResult.costs()[slippage]: column
+weir.PanelResult.costs()[spread]: column
+weir.PanelResult.costs()[total]: column
+weir.PanelResult.costs(exact): argument 1, default False
+weir.PanelResult.equity: attribute, Series
+weir.PanelResult.events: attribute, dict
+weir.PanelResult.events[][at_open_on]: column
+weir.PanelResult.events[][effective_at]: column
+weir.PanelResult.events[][instrument]: column
+weir.PanelResult.events[][known_at]: column
+weir.PanelResult.events[][row]: column
+weir.PanelResult.events[][row_end]: column
+weir.PanelResult.events[][visible_on]: column
+weir.PanelResult.excursion_summary: method
+weir.PanelResult.excursion_summary(): gives DataFrame
+weir.PanelResult.excursion_summary()[median_mae_pct]: column
+weir.PanelResult.excursion_summary()[median_mae_r]: column
+weir.PanelResult.excursion_summary()[median_mfe_pct]: column
+weir.PanelResult.excursion_summary()[median_mfe_r]: column
+weir.PanelResult.excursion_summary()[trades]: column
+weir.PanelResult.excursion_summary(**cols): any more keywords
+weir.PanelResult.excursion_summary(data): argument 1, default None
+weir.PanelResult.excursions: method
+weir.PanelResult.excursions(): gives DataFrame
+weir.PanelResult.excursions()[entry_bar]: column
+weir.PanelResult.excursions()[entry_price]: column
+weir.PanelResult.excursions()[entry_time]: column
+weir.PanelResult.excursions()[exit_bar]: column
+weir.PanelResult.excursions()[exit_time]: column
+weir.PanelResult.excursions()[fill_price]: column
+weir.PanelResult.excursions()[instrument]: column
+weir.PanelResult.excursions()[mae]: column
+weir.PanelResult.excursions()[mae_bar]: column
+weir.PanelResult.excursions()[mae_pct]: column
+weir.PanelResult.excursions()[mae_r]: column
+weir.PanelResult.excursions()[mfe]: column
+weir.PanelResult.excursions()[mfe_bar]: column
+weir.PanelResult.excursions()[mfe_pct]: column
+weir.PanelResult.excursions()[mfe_r]: column
+weir.PanelResult.excursions()[pnl]: column
+weir.PanelResult.excursions()[side]: column
+weir.PanelResult.excursions()[stop_distance]: column
+weir.PanelResult.excursions(**cols): any more keywords
+weir.PanelResult.excursions(data): argument 1, default None
+weir.PanelResult.instrument: method
+weir.PanelResult.instrument(): gives weir.Result
+weir.PanelResult.instrument(name): argument 1, required
+weir.PanelResult.instruments: attribute, list
+weir.PanelResult.margin: attribute, dict
+weir.PanelResult.margin[borrow]: key: number
+weir.PanelResult.margin[capped]: key: number
+weir.PanelResult.margin[carry]: key: number
+weir.PanelResult.margin[clamped]: key: number
+weir.PanelResult.margin[first_capped]: key: Timestamp
+weir.PanelResult.margin[first_clamped]: key: Timestamp
+weir.PanelResult.margin[forgiven]: key: number
+weir.PanelResult.margin[funding]: key: number
+weir.PanelResult.margin[liquidations]: key: number
+weir.PanelResult.margin[refused]: key: number
+weir.PanelResult.open_trades: attribute, dict
+weir.PanelResult.open_trades[][entry_bar]: key: number
+weir.PanelResult.open_trades[][entry_price]: key: number
+weir.PanelResult.open_trades[][exit_fills]: key, with capacity=: number
+weir.PanelResult.open_trades[][qty]: key: number
+weir.PanelResult.open_trades[][remaining]: key, with capacity=: number
+weir.PanelResult.open_trades[][side]: key: number
+weir.PanelResult.open_trades[][split_ratio]: key, with splits=True: number
+weir.PanelResult.restated: attribute, bool
+weir.PanelResult.sleeve: attribute, number
+weir.PanelResult.stats: method
+weir.PanelResult.stats(): gives dict
+weir.PanelResult.stats()[active_return_pct]: key, with benchmark=: number
+weir.PanelResult.stats()[alpha_pct]: key, with benchmark=: number
+weir.PanelResult.stats()[alpha_pct_hi]: key, with benchmark=: number
+weir.PanelResult.stats()[alpha_pct_lo]: key, with benchmark=: number
+weir.PanelResult.stats()[benchmark_first]: key, with benchmark=: Timestamp
+weir.PanelResult.stats()[benchmark_last]: key, with benchmark=: Timestamp
+weir.PanelResult.stats()[benchmark_max_drawdown_pct]: key, with benchmark=: number
+weir.PanelResult.stats()[benchmark_name]: key, with benchmark=: str
+weir.PanelResult.stats()[benchmark_periods]: key, with benchmark=: number
+weir.PanelResult.stats()[benchmark_return_pct]: key, with benchmark=: number
+weir.PanelResult.stats()[benchmark_sharpe]: key, with benchmark=: number
+weir.PanelResult.stats()[benchmark_sharpe_hi]: key, with benchmark=: number
+weir.PanelResult.stats()[benchmark_sharpe_lo]: key, with benchmark=: number
+weir.PanelResult.stats()[beta]: key, with benchmark=: number
+weir.PanelResult.stats()[beta_hi]: key, with benchmark=: number
+weir.PanelResult.stats()[beta_lo]: key, with benchmark=: number
+weir.PanelResult.stats()[correlation]: key, with benchmark=: number
+weir.PanelResult.stats()[down_capture_pct]: key, with benchmark=: number
+weir.PanelResult.stats()[halves]: key: tuple
+weir.PanelResult.stats()[information_ratio]: key, with benchmark=: number
+weir.PanelResult.stats()[information_ratio_hi]: key, with benchmark=: number
+weir.PanelResult.stats()[information_ratio_lo]: key, with benchmark=: number
+weir.PanelResult.stats()[max_drawdown_pct]: key: number
+weir.PanelResult.stats()[note]: key, with restated events: str
+weir.PanelResult.stats()[profit_factor]: key: number
+weir.PanelResult.stats()[return_pct]: key: number
+weir.PanelResult.stats()[ruined]: key: Timestamp
+weir.PanelResult.stats()[sharpe]: key: number
+weir.PanelResult.stats()[sharpe_hi]: key: number
+weir.PanelResult.stats()[sharpe_lo]: key: number
+weir.PanelResult.stats()[tracking_error_pct]: key, with benchmark=: number
+weir.PanelResult.stats()[trades]: key: number
+weir.PanelResult.stats()[up_capture_pct]: key, with benchmark=: number
+weir.PanelResult.stats()[win_rate_pct]: key: number
+weir.PanelResult.stats(benchmark): argument 3, default None
+weir.PanelResult.stats(freq): argument 2, default 'B'
+weir.PanelResult.stats(periods): argument 1, default 252
+weir.PanelResult.stats(rf): argument 4, default 0.0
+weir.PanelResult.strategy: attribute, weir.Strategy
+weir.PanelResult.trades: attribute, DataFrame
+weir.PanelResult.trades[entry_bar]: column
+weir.PanelResult.trades[entry_price]: column
+weir.PanelResult.trades[entry_time]: column
+weir.PanelResult.trades[exit_bar]: column
+weir.PanelResult.trades[exit_fills]: column, with capacity=
+weir.PanelResult.trades[exit_price]: column
+weir.PanelResult.trades[exit_time]: column
+weir.PanelResult.trades[instrument]: column
+weir.PanelResult.trades[pnl]: column
+weir.PanelResult.trades[qty]: column
+weir.PanelResult.trades[reason]: column
+weir.PanelResult.trades[side]: column
+weir.PanelResult.trades[split_ratio]: column, with splits=True
+weir.Portfolio: class (Signal)
+weir.Portfolio.__call__: operator
+weir.Portfolio.absent: attribute, str
+weir.Portfolio.backtest: method
+weir.Portfolio.backtest(): gives weir.PortfolioResult
+weir.Portfolio.backtest(**cols): any more keywords
+weir.Portfolio.backtest(data): argument 1, default None
+weir.Portfolio.backtest(engine): keyword, default None
+weir.Portfolio.borrow_pct: attribute, number
+weir.Portfolio.capital: attribute, number
+weir.Portfolio.cash_buffer: attribute, number
+weir.Portfolio.cost_basis: attribute, str
+weir.Portfolio.costs: attribute, weir.Costs
+weir.Portfolio.event_rows: method
+weir.Portfolio.event_rows(): gives dict
+weir.Portfolio.event_rows(**cols): any more keywords
+weir.Portfolio.event_rows(data): argument 1, default None
+weir.Portfolio.explain: method
+weir.Portfolio.explain(): gives str
+weir.Portfolio.fills: attribute, str
+weir.Portfolio.futures: attribute [provisional]
+weir.Portfolio.inputs: attribute, list
+weir.Portfolio.ir: attribute, weir.IR
+weir.Portfolio.live: method
+weir.Portfolio.live(): gives weir.Portfolio.live(universe=...)
+weir.Portfolio.live(clock): keyword, default None
+weir.Portfolio.live(engine): keyword, default None
+weir.Portfolio.live(universe): keyword, default None
+weir.Portfolio.live(universe=...).add: method
+weir.Portfolio.live(universe=...).add(): gives nothing
+weir.Portfolio.live(universe=...).add(inst): argument 1, required
+weir.Portfolio.live(universe=...).assembler: method
+weir.Portfolio.live(universe=...).assembler(): gives weir.Signal.live(universe=...).assembler()
+weir.Portfolio.live(universe=...).assembler(clock): keyword, default None
+weir.Portfolio.live(universe=...).assembler(deadline): argument 2, default None
+weir.Portfolio.live(universe=...).assembler(expect): argument 1, default 'universe'
+weir.Portfolio.live(universe=...).assembler(on_late): keyword, default None
+weir.Portfolio.live(universe=...).event: method
+weir.Portfolio.live(universe=...).event(**fields): any more keywords
+weir.Portfolio.live(universe=...).event(instrument): argument 2, by place only, default None
+weir.Portfolio.live(universe=...).event(known_at): keyword, required
+weir.Portfolio.live(universe=...).event(name): argument 1, by place only, required
+weir.Portfolio.live(universe=...).event(period): keyword, default None
+weir.Portfolio.live(universe=...).event(revision): keyword, default None
+weir.Portfolio.live(universe=...).event_log: attribute
+weir.Portfolio.live(universe=...).event_log[][instrument]: key
+weir.Portfolio.live(universe=...).event_log[][known_at]: key
+weir.Portfolio.live(universe=...).event_log[][reported_known_at]: key
+weir.Portfolio.live(universe=...).event_log[][seq]: key
+weir.Portfolio.live(universe=...).instruments: attribute, list
+weir.Portfolio.live(universe=...).late_events: attribute
+weir.Portfolio.live(universe=...).listing: attribute, list
+weir.Portfolio.live(universe=...).log: attribute, DataFrame
+weir.Portfolio.live(universe=...).overflowed: attribute, number
+weir.Portfolio.live(universe=...).remove: method
+weir.Portfolio.live(universe=...).remove(): gives nothing
+weir.Portfolio.live(universe=...).remove(inst): argument 1, required
+weir.Portfolio.live(universe=...).reserve_actions: method
+weir.Portfolio.live(universe=...).reserve_actions(n): argument 1, required
+weir.Portfolio.live(universe=...).save_state: method
+weir.Portfolio.live(universe=...).save_state(): gives nothing
+weir.Portfolio.live(universe=...).save_state(file): argument 1, required
+weir.Portfolio.live(universe=...).signal: attribute, weir.Portfolio
+weir.Portfolio.live(universe=...).state_bytes: method
+weir.Portfolio.live(universe=...).state_bytes(): gives bytes
+weir.Portfolio.live(universe=...).universe: attribute, list
+weir.Portfolio.live(universe=...).update: method
+weir.Portfolio.live(universe=...).update(): gives weir.Portfolio.live(universe=...).update()
+weir.Portfolio.live(universe=...).update().__getitem__: operator
+weir.Portfolio.live(universe=...).update().account: attribute, dict
+weir.Portfolio.live(universe=...).update().account[borrow]: key: number
+weir.Portfolio.live(universe=...).update().account[cash]: key: number
+weir.Portfolio.live(universe=...).update().account[clipped]: key: number
+weir.Portfolio.live(universe=...).update().account[costs]: key: number
+weir.Portfolio.live(universe=...).update().account[equity]: key: number
+weir.Portfolio.live(universe=...).update().account[gross]: key: number
+weir.Portfolio.live(universe=...).update().account[net]: key: number
+weir.Portfolio.live(universe=...).update().account[rebalanced]: key: number
+weir.Portfolio.live(universe=...).update().account[scaled]: key: number
+weir.Portfolio.live(universe=...).update().account[shortfalls]: key: number
+weir.Portfolio.live(universe=...).update().account[stopped]: key: number
+weir.Portfolio.live(universe=...).update().account[turnover]: key: number
+weir.Portfolio.live(universe=...).update().cash: attribute, number
+weir.Portfolio.live(universe=...).update().delist_closes: attribute, dict
+weir.Portfolio.live(universe=...).update().equity: attribute, number
+weir.Portfolio.live(universe=...).update().expected_fills: attribute, dict
+weir.Portfolio.live(universe=...).update().expected_fills[].cost: attribute, number
+weir.Portfolio.live(universe=...).update().expected_fills[].price: attribute, number
+weir.Portfolio.live(universe=...).update().expected_fills[].qty: attribute, number
+weir.Portfolio.live(universe=...).update().expected_fills[].reason: attribute, str
+weir.Portfolio.live(universe=...).update().intents: attribute, dict
+weir.Portfolio.live(universe=...).update().intents[].qty: attribute, number
+weir.Portfolio.live(universe=...).update().intents[].reason: attribute, str
+weir.Portfolio.live(universe=...).update().intents[].weight: attribute, number
+weir.Portfolio.live(universe=...).update().missed: attribute, list
+weir.Portfolio.live(universe=...).update().rebalanced: attribute, bool
+weir.Portfolio.live(universe=...).update().stopped: attribute, bool
+weir.Portfolio.live(universe=...).update().t: attribute, Timestamp
+weir.Portfolio.live(universe=...).update().values: attribute, dict
+weir.Portfolio.live(universe=...).update().values[][delist_cost]: key: number
+weir.Portfolio.live(universe=...).update().values[][delist_price]: key: number
+weir.Portfolio.live(universe=...).update().values[][delist_qty]: key: number
+weir.Portfolio.live(universe=...).update().values[][fill_cost]: key: number
+weir.Portfolio.live(universe=...).update().values[][fill_price]: key: number
+weir.Portfolio.live(universe=...).update().values[][fill_qty]: key: number
+weir.Portfolio.live(universe=...).update().values[][fill_reason]: key: number
+weir.Portfolio.live(universe=...).update().values[][mark]: key: number
+weir.Portfolio.live(universe=...).update().values[][missed]: key: number
+weir.Portfolio.live(universe=...).update().values[][order]: key: number
+weir.Portfolio.live(universe=...).update().values[][target]: key: number
+weir.Portfolio.live(universe=...).update().values[][units]: key: number
+weir.Portfolio.live(universe=...).update().values[][weight]: key: number
+weir.Portfolio.live(universe=...).update(rows): argument 2, required
+weir.Portfolio.live(universe=...).update(t): argument 1, required
+weir.Portfolio.live(universe=...).warmup: method
+weir.Portfolio.live(universe=...).warmup(): gives weir.PortfolioResult
+weir.Portfolio.live(universe=...).warmup(**events): any more keywords
+weir.Portfolio.live(universe=...).warmup(data): argument 1, required
+weir.Portfolio.long_only: attribute, bool
+weir.Portfolio.max_gross: attribute, number
+weir.Portfolio.min_notional: attribute, number
+weir.Portfolio.name: attribute, str
+weir.Portfolio.output_names: attribute, list
+weir.Portfolio.program_text: method
+weir.Portfolio.program_text(): gives str
+weir.Portfolio.restated: attribute, bool
+weir.Portfolio.save: method
+weir.Portfolio.save(): gives nothing
+weir.Portfolio.save(contracts): argument 2, default None [provisional]
+weir.Portfolio.save(path): argument 1, required
+weir.Portfolio.saved_ir: method
+weir.Portfolio.saved_ir(): gives str
+weir.Portfolio.saved_ir(contracts): argument 1, default None [provisional]
+weir.Portfolio.splits: attribute, bool
+weir.Portfolio.with_futures: method [provisional]
+weir.Portfolio.with_futures(futures): argument 1, required [provisional]
+weir.PortfolioResult: class
+weir.PortfolioResult.__getitem__: operator
+weir.PortfolioResult.bars: attribute, DataFrame
+weir.PortfolioResult.bars[borrow]: column
+weir.PortfolioResult.bars[cash]: column
+weir.PortfolioResult.bars[clipped]: column
+weir.PortfolioResult.bars[costs]: column
+weir.PortfolioResult.bars[delist_cost]: column
+weir.PortfolioResult.bars[delist_price]: column
+weir.PortfolioResult.bars[delist_qty]: column
+weir.PortfolioResult.bars[equity]: column
+weir.PortfolioResult.bars[fill_cost]: column
+weir.PortfolioResult.bars[fill_price]: column
+weir.PortfolioResult.bars[fill_qty]: column
+weir.PortfolioResult.bars[fill_reason]: column
+weir.PortfolioResult.bars[gross]: column
+weir.PortfolioResult.bars[mark]: column
+weir.PortfolioResult.bars[missed]: column
+weir.PortfolioResult.bars[net]: column
+weir.PortfolioResult.bars[order]: column
+weir.PortfolioResult.bars[rebalanced]: column
+weir.PortfolioResult.bars[scaled]: column
+weir.PortfolioResult.bars[shortfalls]: column
+weir.PortfolioResult.bars[stopped]: column
+weir.PortfolioResult.bars[target]: column
+weir.PortfolioResult.bars[turnover]: column
+weir.PortfolioResult.bars[units]: column
+weir.PortfolioResult.bars[weight]: column
+weir.PortfolioResult.by_month: method
+weir.PortfolioResult.by_month(): gives DataFrame
+weir.PortfolioResult.by_month()[benchmark_pct]: column, with benchmark=
+weir.PortfolioResult.by_month()[compared_pct]: column, with benchmark=
+weir.PortfolioResult.by_month()[excess_pct]: column, with benchmark=
+weir.PortfolioResult.by_month()[max_drawdown_pct]: column
+weir.PortfolioResult.by_month()[partial]: column
+weir.PortfolioResult.by_month()[periods]: column
+weir.PortfolioResult.by_month()[return_pct]: column
+weir.PortfolioResult.by_month()[sharpe]: column
+weir.PortfolioResult.by_month()[sharpe_hi]: column
+weir.PortfolioResult.by_month()[sharpe_lo]: column
+weir.PortfolioResult.by_month()[trades]: column
+weir.PortfolioResult.by_month().index[month]: index
+weir.PortfolioResult.by_month().index[year]: index
+weir.PortfolioResult.by_month(benchmark): argument 1, default None
+weir.PortfolioResult.by_month(freq): argument 3, default 'B'
+weir.PortfolioResult.by_month(periods): argument 2, default 252
+weir.PortfolioResult.by_year: method
+weir.PortfolioResult.by_year(): gives DataFrame
+weir.PortfolioResult.by_year()[benchmark_pct]: column, with benchmark=
+weir.PortfolioResult.by_year()[compared_pct]: column, with benchmark=
+weir.PortfolioResult.by_year()[excess_pct]: column, with benchmark=
+weir.PortfolioResult.by_year()[max_drawdown_pct]: column
+weir.PortfolioResult.by_year()[partial]: column
+weir.PortfolioResult.by_year()[periods]: column
+weir.PortfolioResult.by_year()[return_pct]: column
+weir.PortfolioResult.by_year()[sharpe]: column
+weir.PortfolioResult.by_year()[sharpe_hi]: column
+weir.PortfolioResult.by_year()[sharpe_lo]: column
+weir.PortfolioResult.by_year()[trades]: column
+weir.PortfolioResult.by_year().index[year]: index
+weir.PortfolioResult.by_year(benchmark): argument 1, default None
+weir.PortfolioResult.by_year(freq): argument 3, default 'B'
+weir.PortfolioResult.by_year(periods): argument 2, default 252
+weir.PortfolioResult.capital: attribute, number
+weir.PortfolioResult.carried_in: attribute, DataFrame
+weir.PortfolioResult.carried_in[exit_price]: column
+weir.PortfolioResult.carried_in[exit_time]: column
+weir.PortfolioResult.carried_in[instrument]: column
+weir.PortfolioResult.carried_in[reason]: column
+weir.PortfolioResult.carried_in[units]: column
+weir.PortfolioResult.cash: attribute, Series
+weir.PortfolioResult.counts: attribute, dict
+weir.PortfolioResult.counts[clipped]: key: number
+weir.PortfolioResult.counts[scaled]: key: number
+weir.PortfolioResult.counts[shortfalls]: key: number
+weir.PortfolioResult.equity: attribute, Series
+weir.PortfolioResult.events: attribute, dict
+weir.PortfolioResult.events[][at_open_on]: column
+weir.PortfolioResult.events[][effective_at]: column
+weir.PortfolioResult.events[][instrument]: column
+weir.PortfolioResult.events[][known_at]: column
+weir.PortfolioResult.events[][row]: column
+weir.PortfolioResult.events[][row_end]: column
+weir.PortfolioResult.events[][visible_on]: column
+weir.PortfolioResult.fills: attribute, DataFrame
+weir.PortfolioResult.fills[cost]: column
+weir.PortfolioResult.fills[instrument]: column
+weir.PortfolioResult.fills[price]: column
+weir.PortfolioResult.fills[qty]: column
+weir.PortfolioResult.fills[reason]: column
+weir.PortfolioResult.fills[time]: column
+weir.PortfolioResult.instrument: method
+weir.PortfolioResult.instrument(): gives DataFrame
+weir.PortfolioResult.instrument()[delist_cost]: column
+weir.PortfolioResult.instrument()[delist_price]: column
+weir.PortfolioResult.instrument()[delist_qty]: column
+weir.PortfolioResult.instrument()[fill_cost]: column
+weir.PortfolioResult.instrument()[fill_price]: column
+weir.PortfolioResult.instrument()[fill_qty]: column
+weir.PortfolioResult.instrument()[fill_reason]: column
+weir.PortfolioResult.instrument()[mark]: column
+weir.PortfolioResult.instrument()[missed]: column
+weir.PortfolioResult.instrument()[order]: column
+weir.PortfolioResult.instrument()[target]: column
+weir.PortfolioResult.instrument()[units]: column
+weir.PortfolioResult.instrument()[weight]: column
+weir.PortfolioResult.instrument(name): argument 1, required
+weir.PortfolioResult.instruments: attribute, list
+weir.PortfolioResult.open_trades: attribute, dict
+weir.PortfolioResult.open_trades[][entry_price]: key: number
+weir.PortfolioResult.open_trades[][entry_time]: key: Timestamp
+weir.PortfolioResult.open_trades[][n_fills]: key: number
+weir.PortfolioResult.open_trades[][pnl]: key: number
+weir.PortfolioResult.open_trades[][side]: key: number
+weir.PortfolioResult.open_trades[][split_ratio]: key, with splits=True: number
+weir.PortfolioResult.open_trades[][units]: key: number
+weir.PortfolioResult.portfolio: attribute, weir.Portfolio
+weir.PortfolioResult.restated: attribute, bool
+weir.PortfolioResult.stats: method
+weir.PortfolioResult.stats(): gives dict
+weir.PortfolioResult.stats()[active_return_pct]: key, with benchmark=: number
+weir.PortfolioResult.stats()[alpha_pct]: key, with benchmark=: number
+weir.PortfolioResult.stats()[alpha_pct_hi]: key, with benchmark=: number
+weir.PortfolioResult.stats()[alpha_pct_lo]: key, with benchmark=: number
+weir.PortfolioResult.stats()[benchmark_first]: key, with benchmark=: Timestamp
+weir.PortfolioResult.stats()[benchmark_last]: key, with benchmark=: Timestamp
+weir.PortfolioResult.stats()[benchmark_max_drawdown_pct]: key, with benchmark=: number
+weir.PortfolioResult.stats()[benchmark_name]: key, with benchmark=: str
+weir.PortfolioResult.stats()[benchmark_periods]: key, with benchmark=: number
+weir.PortfolioResult.stats()[benchmark_return_pct]: key, with benchmark=: number
+weir.PortfolioResult.stats()[benchmark_sharpe]: key, with benchmark=: number
+weir.PortfolioResult.stats()[benchmark_sharpe_hi]: key, with benchmark=: number
+weir.PortfolioResult.stats()[benchmark_sharpe_lo]: key, with benchmark=: number
+weir.PortfolioResult.stats()[beta]: key, with benchmark=: number
+weir.PortfolioResult.stats()[beta_hi]: key, with benchmark=: number
+weir.PortfolioResult.stats()[beta_lo]: key, with benchmark=: number
+weir.PortfolioResult.stats()[correlation]: key, with benchmark=: number
+weir.PortfolioResult.stats()[down_capture_pct]: key, with benchmark=: number
+weir.PortfolioResult.stats()[halves]: key: tuple
+weir.PortfolioResult.stats()[information_ratio]: key, with benchmark=: number
+weir.PortfolioResult.stats()[information_ratio_hi]: key, with benchmark=: number
+weir.PortfolioResult.stats()[information_ratio_lo]: key, with benchmark=: number
+weir.PortfolioResult.stats()[max_drawdown_pct]: key: number
+weir.PortfolioResult.stats()[note]: key, with restated events: str
+weir.PortfolioResult.stats()[profit_factor]: key: number
+weir.PortfolioResult.stats()[return_pct]: key: number
+weir.PortfolioResult.stats()[ruined]: key
+weir.PortfolioResult.stats()[sharpe]: key: number
+weir.PortfolioResult.stats()[sharpe_hi]: key: number
+weir.PortfolioResult.stats()[sharpe_lo]: key: number
+weir.PortfolioResult.stats()[tracking_error_pct]: key, with benchmark=: number
+weir.PortfolioResult.stats()[trades]: key: number
+weir.PortfolioResult.stats()[up_capture_pct]: key, with benchmark=: number
+weir.PortfolioResult.stats()[win_rate_pct]: key: number
+weir.PortfolioResult.stats(benchmark): argument 3, default None
+weir.PortfolioResult.stats(freq): argument 2, default 'B'
+weir.PortfolioResult.stats(periods): argument 1, default 252
+weir.PortfolioResult.stats(rf): argument 4, default 0.0
+weir.PortfolioResult.trades: attribute, DataFrame
+weir.PortfolioResult.trades[entry_price]: column
+weir.PortfolioResult.trades[entry_time]: column
+weir.PortfolioResult.trades[exit_price]: column
+weir.PortfolioResult.trades[exit_time]: column
+weir.PortfolioResult.trades[instrument]: column
+weir.PortfolioResult.trades[n_fills]: column
+weir.PortfolioResult.trades[pnl]: column
+weir.PortfolioResult.trades[reason]: column
+weir.PortfolioResult.trades[side]: column
+weir.PortfolioResult.trades[split_ratio]: column, with splits=True
+weir.PortfolioResult.turnover: attribute, Series
+weir.PortfolioResult.weights: attribute, Series
+weir.Price: unit
+weir.Price(tick): keyword, required
+weir.Ratio: unit
+weir.Regression: class (tuple)
+weir.Regression.fitted: attribute, item 3
+weir.Regression.intercept: attribute, item 2
+weir.Regression.r2: attribute, item 5
+weir.Regression.residual: attribute, item 4
+weir.Regression.slope: attribute, item 1
+weir.Result: class
+weir.Result.bars: attribute, DataFrame
+weir.Result.bars[avg_price]: column
+weir.Result.bars[best_price]: column, with a trailing stop
+weir.Result.bars[borrow]: column
+weir.Result.bars[borrow_refused]: column
+weir.Result.bars[carry]: column
+weir.Result.bars[cash]: column
+weir.Result.bars[cost_half_spread]: column, with costs given over time
+weir.Result.bars[cost_held]: column, with costs given over time
+weir.Result.bars[cost_slippage]: column, with costs given over time
+weir.Result.bars[cost_slippage_pct]: column, with costs given over time
+weir.Result.bars[cost_stale]: column, with costs given over time
+weir.Result.bars[cost_unseen]: column, with costs given over time
+weir.Result.bars[daily_floor]: column, with account_rules=
+weir.Result.bars[day_pnl]: column, with account_rules=
+weir.Result.bars[dd_threshold]: column, with account_rules=
+weir.Result.bars[entry_adverse]: column, with percent costs
+weir.Result.bars[entry_bars_left]: column
+weir.Result.bars[entry_blocked]: column, with account_rules=
+weir.Result.bars[entry_impact]: column, with percent costs
+weir.Result.bars[entry_limit]: column
+weir.Result.bars[entry_price]: column
+weir.Result.bars[entry_qty]: column
+weir.Result.bars[entry_req]: column
+weir.Result.bars[entry_stop]: column
+weir.Result.bars[equity]: column
+weir.Result.bars[eval_day]: column, with account_rules=
+weir.Result.bars[eval_event]: column, with account_rules=
+weir.Result.bars[eval_low]: column, with account_rules=
+weir.Result.bars[eval_state]: column, with account_rules=
+weir.Result.bars[exit2_adverse]: column, with percent costs
+weir.Result.bars[exit2_impact]: column, with percent costs
+weir.Result.bars[exit2_pnl]: column
+weir.Result.bars[exit2_price]: column
+weir.Result.bars[exit2_qty]: column
+weir.Result.bars[exit2_reason]: column
+weir.Result.bars[exit_adverse]: column, with percent costs
+weir.Result.bars[exit_impact]: column, with percent costs
+weir.Result.bars[exit_price]: column
+weir.Result.bars[exit_qty]: column
+weir.Result.bars[exit_reason]: column
+weir.Result.bars[flat_at]: column, with account_rules=
+weir.Result.bars[flat_gap]: column, with account_rules=
+weir.Result.bars[forgiven]: column
+weir.Result.bars[funding]: column
+weir.Result.bars[impact]: column
+weir.Result.bars[liq_price]: column
+weir.Result.bars[maintenance]: column
+weir.Result.bars[margin_capped]: column
+weir.Result.bars[margin_clamped]: column
+weir.Result.bars[next_entry]: column
+weir.Result.bars[next_exit]: column
+weir.Result.bars[on_close]: column
+weir.Result.bars[open_volume]: column, with capacity=
+weir.Result.bars[position]: column
+weir.Result.bars[roll_cost]: column, with futures= [provisional]
+weir.Result.bars[roll_new_price]: column, with futures= [provisional]
+weir.Result.bars[roll_old_price]: column, with futures= [provisional]
+weir.Result.bars[rule_ambiguous]: column, with account_rules=
+weir.Result.bars[rule_cut]: column, with account_rules=
+weir.Result.bars[rule_fill]: column, with account_rules=
+weir.Result.bars[rule_level]: column, with account_rules=
+weir.Result.bars[rule_refused]: column, with account_rules=
+weir.Result.bars[stop]: column
+weir.Result.bars[stop_floor]: column, with a trailing stop
+weir.Result.bars[stop_limit_refused]: column
+weir.Result.bars[target]: column
+weir.Result.bars[trade_pnl]: column
+weir.Result.bars[trades_left]: column, with account_rules=
+weir.Result.bars[volume]: column, with capacity=
+weir.Result.bars[zero_size]: column, with futures= [provisional]
+weir.Result.by_month: method
+weir.Result.by_month(): gives DataFrame
+weir.Result.by_month()[benchmark_pct]: column, with benchmark=
+weir.Result.by_month()[compared_pct]: column, with benchmark=
+weir.Result.by_month()[excess_pct]: column, with benchmark=
+weir.Result.by_month()[max_drawdown_pct]: column
+weir.Result.by_month()[partial]: column
+weir.Result.by_month()[periods]: column
+weir.Result.by_month()[return_pct]: column
+weir.Result.by_month()[sharpe]: column
+weir.Result.by_month()[sharpe_hi]: column
+weir.Result.by_month()[sharpe_lo]: column
+weir.Result.by_month()[trades]: column
+weir.Result.by_month().index[month]: index
+weir.Result.by_month().index[year]: index
+weir.Result.by_month(benchmark): argument 1, default None
+weir.Result.by_month(freq): argument 3, default 'B'
+weir.Result.by_month(periods): argument 2, default 252
+weir.Result.by_year: method
+weir.Result.by_year(): gives DataFrame
+weir.Result.by_year()[benchmark_pct]: column, with benchmark=
+weir.Result.by_year()[compared_pct]: column, with benchmark=
+weir.Result.by_year()[excess_pct]: column, with benchmark=
+weir.Result.by_year()[max_drawdown_pct]: column
+weir.Result.by_year()[partial]: column
+weir.Result.by_year()[periods]: column
+weir.Result.by_year()[return_pct]: column
+weir.Result.by_year()[sharpe]: column
+weir.Result.by_year()[sharpe_hi]: column
+weir.Result.by_year()[sharpe_lo]: column
+weir.Result.by_year()[trades]: column
+weir.Result.by_year().index[year]: index
+weir.Result.by_year(benchmark): argument 1, default None
+weir.Result.by_year(freq): argument 3, default 'B'
+weir.Result.by_year(periods): argument 2, default 252
+weir.Result.capacity: attribute, dict
+weir.Result.capacity[capped_share]: key: number
+weir.Result.capacity[carried]: key: number
+weir.Result.capacity[entries]: key: number
+weir.Result.capacity[entries_capped]: key: number
+weir.Result.capacity[exit_fills_max]: key: number
+weir.Result.capacity[fill_rate]: key: number
+weir.Result.capacity[impact]: key: number
+weir.Result.capacity[impact_share]: key: number
+weir.Result.capacity[over_cap]: key: number
+weir.Result.capacity[participation_max]: key: number
+weir.Result.capacity[participation_mean]: key: number
+weir.Result.capacity[starved]: key: number
+weir.Result.capital: attribute, number
+weir.Result.carried_in: attribute, DataFrame
+weir.Result.carried_in[exit_bar]: column
+weir.Result.carried_in[exit_price]: column
+weir.Result.carried_in[exit_time]: column
+weir.Result.carried_in[reason]: column
+weir.Result.carried_in[units]: column
+weir.Result.costs: method
+weir.Result.costs(): gives DataFrame
+weir.Result.costs()[commission]: column
+weir.Result.costs()[entry_bar]: column
+weir.Result.costs()[exit_bar]: column
+weir.Result.costs()[impact]: column
+weir.Result.costs()[open]: column
+weir.Result.costs()[rounding]: column
+weir.Result.costs()[slippage]: column
+weir.Result.costs()[spread]: column
+weir.Result.costs()[total]: column
+weir.Result.costs(exact): argument 1, default False
+weir.Result.equity: attribute, Series
+weir.Result.evaluation: attribute, weir.Result.evaluation
+weir.Result.evaluation.bar: attribute, Timestamp
+weir.Result.evaluation.date: attribute, date
+weir.Result.evaluation.day: attribute, number
+weir.Result.evaluation.days: attribute, DataFrame
+weir.Result.evaluation.days[ambiguous]: column
+weir.Result.evaluation.days[cut]: column
+weir.Result.evaluation.days[daily_floor]: column
+weir.Result.evaluation.days[date]: column
+weir.Result.evaluation.days[dd_threshold]: column
+weir.Result.evaluation.days[end_balance]: column
+weir.Result.evaluation.days[flat_time]: column
+weir.Result.evaluation.days[low]: column
+weir.Result.evaluation.days[missed]: column
+weir.Result.evaluation.days[pnl]: column
+weir.Result.evaluation.days[refused]: column
+weir.Result.evaluation.days[start_balance]: column
+weir.Result.evaluation.days[state]: column
+weir.Result.evaluation.days[trades]: column
+weir.Result.evaluation.days.index[day]: index
+weir.Result.evaluation.equity: attribute, number
+weir.Result.evaluation.rule: attribute, str
+weir.Result.evaluation.threshold: attribute, number
+weir.Result.evaluation.verdict: attribute, str
+weir.Result.events: attribute, dict
+weir.Result.events[][at_open_on]: column
+weir.Result.events[][bar]: column
+weir.Result.events[][effective_at]: column
+weir.Result.events[][known_at]: column
+weir.Result.events[][row]: column
+weir.Result.events[][row_end]: column
+weir.Result.events[][visible_on]: column
+weir.Result.excursion_summary: method
+weir.Result.excursion_summary(): gives DataFrame
+weir.Result.excursion_summary()[median_mae_pct]: column
+weir.Result.excursion_summary()[median_mae_r]: column
+weir.Result.excursion_summary()[median_mfe_pct]: column
+weir.Result.excursion_summary()[median_mfe_r]: column
+weir.Result.excursion_summary()[trades]: column
+weir.Result.excursion_summary(**cols): any more keywords
+weir.Result.excursion_summary(data): argument 1, default None
+weir.Result.excursions: method
+weir.Result.excursions(): gives DataFrame
+weir.Result.excursions()[entry_bar]: column
+weir.Result.excursions()[entry_price]: column
+weir.Result.excursions()[entry_time]: column
+weir.Result.excursions()[exit_bar]: column
+weir.Result.excursions()[exit_time]: column
+weir.Result.excursions()[fill_price]: column
+weir.Result.excursions()[mae]: column
+weir.Result.excursions()[mae_bar]: column
+weir.Result.excursions()[mae_pct]: column
+weir.Result.excursions()[mae_r]: column
+weir.Result.excursions()[mfe]: column
+weir.Result.excursions()[mfe_bar]: column
+weir.Result.excursions()[mfe_pct]: column
+weir.Result.excursions()[mfe_r]: column
+weir.Result.excursions()[pnl]: column
+weir.Result.excursions()[side]: column
+weir.Result.excursions()[stop_distance]: column
+weir.Result.excursions(**cols): any more keywords
+weir.Result.excursions(data): argument 1, default None
+weir.Result.futures: attribute, weir.Result.futures [provisional]
+weir.Result.futures.actions: attribute, DataFrame [provisional]
+weir.Result.futures.actions[cash]: column [provisional]
+weir.Result.futures.actions[effective]: column [provisional]
+weir.Result.futures.actions[known_at]: column [provisional]
+weir.Result.futures.actions[roll]: column [provisional]
+weir.Result.futures.actions[split]: column [provisional]
+weir.Result.futures.carried: attribute, number [provisional]
+weir.Result.futures.deferred: attribute, number [provisional]
+weir.Result.futures.expired: attribute, number [provisional]
+weir.Result.futures.fills: attribute, DataFrame [provisional]
+weir.Result.futures.fills[contract]: column [provisional]
+weir.Result.futures.fills[price]: column [provisional]
+weir.Result.futures.fills[qty]: column [provisional]
+weir.Result.futures.fills[reason]: column [provisional]
+weir.Result.futures.fills[row]: column [provisional]
+weir.Result.futures.fills[side]: column [provisional]
+weir.Result.futures.fills[t]: column [provisional]
+weir.Result.futures.forced: attribute, number [provisional]
+weir.Result.futures.frame: attribute, DataFrame [provisional]
+weir.Result.futures.frame[chain_volume]: column [provisional]
+weir.Result.futures.frame[close]: column [provisional]
+weir.Result.futures.frame[high]: column [provisional]
+weir.Result.futures.frame[low]: column [provisional]
+weir.Result.futures.frame[open]: column [provisional]
+weir.Result.futures.frame[volume]: column [provisional]
+weir.Result.futures.rolls: attribute, DataFrame [provisional]
+weir.Result.futures.rolls[carried]: column [provisional]
+weir.Result.futures.rolls[decided]: column [provisional]
+weir.Result.futures.rolls[decided_row]: column [provisional]
+weir.Result.futures.rolls[factor]: column [provisional]
+weir.Result.futures.rolls[filled]: column [provisional]
+weir.Result.futures.rolls[filled_row]: column [provisional]
+weir.Result.futures.rolls[forced]: column [provisional]
+weir.Result.futures.rolls[from]: column [provisional]
+weir.Result.futures.rolls[reason]: column [provisional]
+weir.Result.futures.rolls[to]: column [provisional]
+weir.Result.futures.zero_size: attribute, number [provisional]
+weir.Result.margin: attribute, dict
+weir.Result.margin[borrow]: key: number
+weir.Result.margin[capped]: key: number
+weir.Result.margin[carry]: key: number
+weir.Result.margin[clamped]: key: number
+weir.Result.margin[first_capped]: key: Timestamp
+weir.Result.margin[first_clamped]: key: Timestamp
+weir.Result.margin[forgiven]: key: number
+weir.Result.margin[funding]: key: number
+weir.Result.margin[liquidations]: key: number
+weir.Result.margin[refused]: key: number
+weir.Result.open_trade: attribute, dict
+weir.Result.open_trade[entry_bar]: key: number
+weir.Result.open_trade[entry_contract]: key, with futures=: str [provisional]
+weir.Result.open_trade[entry_price]: key: number
+weir.Result.open_trade[exit_fills]: key, with capacity=: number
+weir.Result.open_trade[qty]: key: number
+weir.Result.open_trade[remaining]: key, with capacity=: number
+weir.Result.open_trade[roll_costs]: key, with futures=: number [provisional]
+weir.Result.open_trade[rolls]: key, with futures=: number [provisional]
+weir.Result.open_trade[side]: key: number
+weir.Result.open_trade[split_ratio]: key, with splits=True: number
+weir.Result.restated: attribute, bool
+weir.Result.stats: method
+weir.Result.stats(): gives dict
+weir.Result.stats()[active_return_pct]: key, with benchmark=: number
+weir.Result.stats()[alpha_pct]: key, with benchmark=: number
+weir.Result.stats()[alpha_pct_hi]: key, with benchmark=: number
+weir.Result.stats()[alpha_pct_lo]: key, with benchmark=: number
+weir.Result.stats()[benchmark_first]: key, with benchmark=: Timestamp
+weir.Result.stats()[benchmark_last]: key, with benchmark=: Timestamp
+weir.Result.stats()[benchmark_max_drawdown_pct]: key, with benchmark=: number
+weir.Result.stats()[benchmark_name]: key, with benchmark=: str
+weir.Result.stats()[benchmark_periods]: key, with benchmark=: number
+weir.Result.stats()[benchmark_return_pct]: key, with benchmark=: number
+weir.Result.stats()[benchmark_sharpe]: key, with benchmark=: number
+weir.Result.stats()[benchmark_sharpe_hi]: key, with benchmark=: number
+weir.Result.stats()[benchmark_sharpe_lo]: key, with benchmark=: number
+weir.Result.stats()[beta]: key, with benchmark=: number
+weir.Result.stats()[beta_hi]: key, with benchmark=: number
+weir.Result.stats()[beta_lo]: key, with benchmark=: number
+weir.Result.stats()[correlation]: key, with benchmark=: number
+weir.Result.stats()[down_capture_pct]: key, with benchmark=: number
+weir.Result.stats()[halves]: key: tuple
+weir.Result.stats()[information_ratio]: key, with benchmark=: number
+weir.Result.stats()[information_ratio_hi]: key, with benchmark=: number
+weir.Result.stats()[information_ratio_lo]: key, with benchmark=: number
+weir.Result.stats()[max_drawdown_pct]: key: number
+weir.Result.stats()[note]: key, with restated events: str
+weir.Result.stats()[profit_factor]: key: number
+weir.Result.stats()[return_pct]: key: number
+weir.Result.stats()[ruined]: key: Timestamp
+weir.Result.stats()[sharpe]: key: number
+weir.Result.stats()[sharpe_hi]: key: number
+weir.Result.stats()[sharpe_lo]: key: number
+weir.Result.stats()[tracking_error_pct]: key, with benchmark=: number
+weir.Result.stats()[trades]: key: number
+weir.Result.stats()[up_capture_pct]: key, with benchmark=: number
+weir.Result.stats()[win_rate_pct]: key: number
+weir.Result.stats(benchmark): argument 3, default None
+weir.Result.stats(freq): argument 2, default 'B'
+weir.Result.stats(periods): argument 1, default 252
+weir.Result.stats(rf): argument 4, default 0.0
+weir.Result.strategy: attribute, weir.Strategy
+weir.Result.trades: attribute, DataFrame
+weir.Result.trades[entry_bar]: column
+weir.Result.trades[entry_contract]: column, with futures= [provisional]
+weir.Result.trades[entry_price]: column
+weir.Result.trades[entry_time]: column
+weir.Result.trades[exit_bar]: column
+weir.Result.trades[exit_contract]: column, with futures= [provisional]
+weir.Result.trades[exit_fills]: column, with capacity=
+weir.Result.trades[exit_price]: column
+weir.Result.trades[exit_time]: column
+weir.Result.trades[pnl]: column
+weir.Result.trades[qty]: column
+weir.Result.trades[reason]: column
+weir.Result.trades[roll_costs]: column, with futures= [provisional]
+weir.Result.trades[rolls]: column, with futures= [provisional]
+weir.Result.trades[side]: column
+weir.Result.trades[split_ratio]: column, with splits=True
+weir.Returns: class
+weir.Returns(name): argument 2, default None
+weir.Returns(series): argument 1, required
+weir.Returns.name: attribute
+weir.Returns.returns: attribute
+weir.Returns.values: method
+weir.Returns.values(): gives Series
+weir.Signal: class
+weir.Signal.__call__: operator
+weir.Signal.backtest: method
+weir.Signal.backtest(): gives Series
+weir.Signal.backtest(**cols): any more keywords
+weir.Signal.backtest(data): argument 1, default None
+weir.Signal.backtest(engine): keyword, default None
+weir.Signal.event_rows: method
+weir.Signal.event_rows(): gives dict
+weir.Signal.event_rows(**cols): any more keywords
+weir.Signal.event_rows(data): argument 1, default None
+weir.Signal.explain: method
+weir.Signal.explain(): gives str
+weir.Signal.futures: attribute [provisional]
+weir.Signal.inputs: attribute, list
+weir.Signal.ir: attribute, weir.IR
+weir.Signal.live: method
+weir.Signal.live(): gives weir.LiveSignal or weir.Signal.live(universe=...)
+weir.Signal.live(clock): keyword, default None
+weir.Signal.live(contracts): keyword, default None [provisional]
+weir.Signal.live(engine): keyword, default None
+weir.Signal.live(universe): keyword, default None
+weir.Signal.live(universe=...).add: method
+weir.Signal.live(universe=...).add(): gives nothing
+weir.Signal.live(universe=...).add(inst): argument 1, required
+weir.Signal.live(universe=...).assembler: method
+weir.Signal.live(universe=...).assembler(): gives weir.Signal.live(universe=...).assembler()
+weir.Signal.live(universe=...).assembler().closes: attribute, list
+weir.Signal.live(universe=...).assembler().deadline: attribute, number
+weir.Signal.live(universe=...).assembler().expected: attribute, list
+weir.Signal.live(universe=...).assembler().flush: method
+weir.Signal.live(universe=...).assembler().flush(): gives list
+weir.Signal.live(universe=...).assembler().flush(now): argument 1, default None
+weir.Signal.live(universe=...).assembler().late: attribute, list
+weir.Signal.live(universe=...).assembler().late[].at: attribute, number
+weir.Signal.live(universe=...).assembler().late[].instrument: attribute, str
+weir.Signal.live(universe=...).assembler().late[].row: attribute, dict
+weir.Signal.live(universe=...).assembler().late[].t: attribute, Timestamp
+weir.Signal.live(universe=...).assembler().open: attribute
+weir.Signal.live(universe=...).assembler().poll: method
+weir.Signal.live(universe=...).assembler().poll(): gives list
+weir.Signal.live(universe=...).assembler().poll(now): argument 1, default None
+weir.Signal.live(universe=...).assembler().push: method
+weir.Signal.live(universe=...).assembler().push(): gives list
+weir.Signal.live(universe=...).assembler().push()[].at: attribute, number
+weir.Signal.live(universe=...).assembler().push()[].late: attribute, list
+weir.Signal.live(universe=...).assembler().push()[].missing: attribute, list
+weir.Signal.live(universe=...).assembler().push()[].reason: attribute, str
+weir.Signal.live(universe=...).assembler().push()[].t: attribute, Timestamp
+weir.Signal.live(universe=...).assembler().push()[].values: attribute, dict
+weir.Signal.live(universe=...).assembler().push(**values): any more keywords
+weir.Signal.live(universe=...).assembler().push(inst): argument 1, required
+weir.Signal.live(universe=...).assembler().push(row): argument 3, default None
+weir.Signal.live(universe=...).assembler().push(t): argument 2, required
+weir.Signal.live(universe=...).assembler(clock): keyword, default None
+weir.Signal.live(universe=...).assembler(deadline): argument 2, default None
+weir.Signal.live(universe=...).assembler(expect): argument 1, default 'universe'
+weir.Signal.live(universe=...).assembler(on_late): keyword, default None
+weir.Signal.live(universe=...).event: method
+weir.Signal.live(universe=...).event(): gives nothing
+weir.Signal.live(universe=...).event(**fields): any more keywords
+weir.Signal.live(universe=...).event(instrument): argument 2, by place only, default None
+weir.Signal.live(universe=...).event(known_at): keyword, required
+weir.Signal.live(universe=...).event(name): argument 1, by place only, required
+weir.Signal.live(universe=...).event(period): keyword, default None
+weir.Signal.live(universe=...).event(revision): keyword, default None
+weir.Signal.live(universe=...).event_log: attribute
+weir.Signal.live(universe=...).event_log[][instrument]: key
+weir.Signal.live(universe=...).event_log[][known_at]: key
+weir.Signal.live(universe=...).event_log[][reported_known_at]: key
+weir.Signal.live(universe=...).event_log[][seq]: key
+weir.Signal.live(universe=...).instruments: attribute, list
+weir.Signal.live(universe=...).late_events: attribute
+weir.Signal.live(universe=...).listing: attribute, list
+weir.Signal.live(universe=...).log: attribute, DataFrame
+weir.Signal.live(universe=...).overflowed: attribute, number
+weir.Signal.live(universe=...).remove: method
+weir.Signal.live(universe=...).remove(): gives nothing
+weir.Signal.live(universe=...).remove(inst): argument 1, required
+weir.Signal.live(universe=...).reserve_actions: method
+weir.Signal.live(universe=...).reserve_actions(n): argument 1, required
+weir.Signal.live(universe=...).save_state: method
+weir.Signal.live(universe=...).save_state(): gives nothing
+weir.Signal.live(universe=...).save_state(file): argument 1, required
+weir.Signal.live(universe=...).signal: attribute, weir.Signal
+weir.Signal.live(universe=...).state_bytes: method
+weir.Signal.live(universe=...).state_bytes(): gives bytes
+weir.Signal.live(universe=...).universe: attribute, list
+weir.Signal.live(universe=...).update: method
+weir.Signal.live(universe=...).update(): gives dict
+weir.Signal.live(universe=...).update(rows): argument 2, required
+weir.Signal.live(universe=...).update(t): argument 1, required
+weir.Signal.live(universe=...).warmup: method
+weir.Signal.live(universe=...).warmup(): gives DataFrame or Series
+weir.Signal.live(universe=...).warmup(**events): any more keywords
+weir.Signal.live(universe=...).warmup(data): argument 1, required
+weir.Signal.name: attribute, str
+weir.Signal.output_names: attribute
+weir.Signal.program_text: method
+weir.Signal.program_text(): gives str
+weir.Signal.restated: attribute, bool
+weir.Signal.save: method
+weir.Signal.save(): gives nothing
+weir.Signal.save(contracts): argument 2, default None [provisional]
+weir.Signal.save(path): argument 1, required
+weir.Signal.saved_ir: method
+weir.Signal.saved_ir(): gives str
+weir.Signal.saved_ir(contracts): argument 1, default None [provisional]
+weir.Signal.with_futures: method [provisional]
+weir.Signal.with_futures(futures): argument 1, required [provisional]
+weir.SnapshotError: exception (ValueError)
+weir.Strategy: class (Signal)
+weir.Strategy.__call__: operator
+weir.Strategy.account_rules: attribute
+weir.Strategy.backtest: method
+weir.Strategy.backtest(): gives weir.PanelResult or weir.Result
+weir.Strategy.backtest(**cols): any more keywords
+weir.Strategy.backtest(data): argument 1, default None
+weir.Strategy.backtest(engine): keyword, default None
+weir.Strategy.bar: attribute
+weir.Strategy.bar_columns: attribute, list
+weir.Strategy.borrow_pct: attribute
+weir.Strategy.capacity: attribute
+weir.Strategy.capital: attribute, number
+weir.Strategy.cash_pct: attribute
+weir.Strategy.costs: attribute, weir.Costs
+weir.Strategy.event_rows: method
+weir.Strategy.event_rows(): gives dict
+weir.Strategy.event_rows(**cols): any more keywords
+weir.Strategy.event_rows(data): argument 1, default None
+weir.Strategy.explain: method
+weir.Strategy.explain(): gives str
+weir.Strategy.fills: attribute, str
+weir.Strategy.funding_every: attribute
+weir.Strategy.funding_pct: attribute
+weir.Strategy.futures: attribute, weir.futures.Futures [provisional]
+weir.Strategy.inputs: attribute, list
+weir.Strategy.ir: attribute, weir.IR
+weir.Strategy.live: method
+weir.Strategy.live(): gives weir.Strategy.live() or weir.Strategy.live(contracts=...) or weir.Strategy.live(universe=...)
+weir.Strategy.live().event: method
+weir.Strategy.live().event(): gives nothing
+weir.Strategy.live().event(**fields): any more keywords
+weir.Strategy.live().event(known_at): keyword, required
+weir.Strategy.live().event(name): argument 1, by place only, required
+weir.Strategy.live().event(period): keyword, default None
+weir.Strategy.live().event(revision): keyword, default None
+weir.Strategy.live().event_log: attribute
+weir.Strategy.live().late_events: attribute
+weir.Strategy.live().log: attribute
+weir.Strategy.live().overflowed: attribute, number
+weir.Strategy.live().reserve_actions: method
+weir.Strategy.live().reserve_actions(n): argument 1, required
+weir.Strategy.live().save_state: method
+weir.Strategy.live().save_state(): gives nothing
+weir.Strategy.live().save_state(file): argument 1, required
+weir.Strategy.live().signal: attribute, weir.Strategy
+weir.Strategy.live().state_bytes: method
+weir.Strategy.live().state_bytes(): gives bytes
+weir.Strategy.live().update: method
+weir.Strategy.live().update(): gives weir.Strategy.live().update()
+weir.Strategy.live().update().__getitem__: operator
+weir.Strategy.live().update().evaluation: attribute, dict
+weir.Strategy.live().update().evaluation[daily_floor]: key: number
+weir.Strategy.live().update().evaluation[day]: key: number
+weir.Strategy.live().update().evaluation[day_pnl]: key: number
+weir.Strategy.live().update().evaluation[dd_threshold]: key: number
+weir.Strategy.live().update().evaluation[entries]: key: bool
+weir.Strategy.live().update().evaluation[flat_at]: key: Timestamp
+weir.Strategy.live().update().evaluation[level]: key: number
+weir.Strategy.live().update().evaluation[state]: key: str
+weir.Strategy.live().update().evaluation[trades_left]: key: number
+weir.Strategy.live().update().expected_fills: attribute, list
+weir.Strategy.live().update().expected_fills[account][adverse]: key, with percent costs: number
+weir.Strategy.live().update().expected_fills[account][kind]: key: str
+weir.Strategy.live().update().expected_fills[account][pnl]: key: number
+weir.Strategy.live().update().expected_fills[account][price]: key: number
+weir.Strategy.live().update().expected_fills[close][adverse]: key, with percent costs: number
+weir.Strategy.live().update().expected_fills[close][kind]: key: str
+weir.Strategy.live().update().expected_fills[close][pnl]: key: number
+weir.Strategy.live().update().expected_fills[close][price]: key: number
+weir.Strategy.live().update().expected_fills[close][qty]: key, with capacity=: number
+weir.Strategy.live().update().expected_fills[close][requested]: key, with capacity=: number
+weir.Strategy.live().update().expected_fills[entry][adverse]: key, with percent costs: number
+weir.Strategy.live().update().expected_fills[entry][kind]: key: str
+weir.Strategy.live().update().expected_fills[entry][price]: key: number
+weir.Strategy.live().update().expected_fills[entry][qty]: key: number
+weir.Strategy.live().update().expected_fills[entry][requested]: key, with capacity=: number
+weir.Strategy.live().update().expected_fills[exit][adverse]: key, with percent costs: number
+weir.Strategy.live().update().expected_fills[exit][kind]: key: str
+weir.Strategy.live().update().expected_fills[exit][pnl]: key: number
+weir.Strategy.live().update().expected_fills[exit][price]: key: number
+weir.Strategy.live().update().expected_fills[exit][qty]: key, with capacity=: number
+weir.Strategy.live().update().expected_fills[exit][requested]: key, with capacity=: number
+weir.Strategy.live().update().expected_fills[flat_time][adverse]: key, with percent costs: number
+weir.Strategy.live().update().expected_fills[flat_time][kind]: key: str
+weir.Strategy.live().update().expected_fills[flat_time][pnl]: key: number
+weir.Strategy.live().update().expected_fills[flat_time][price]: key: number
+weir.Strategy.live().update().expected_fills[liquidation][adverse]: key, with percent costs: number
+weir.Strategy.live().update().expected_fills[liquidation][kind]: key: str
+weir.Strategy.live().update().expected_fills[liquidation][pnl]: key: number
+weir.Strategy.live().update().expected_fills[liquidation][price]: key: number
+weir.Strategy.live().update().expected_fills[liquidation][qty]: key, with capacity=: number
+weir.Strategy.live().update().expected_fills[liquidation][requested]: key, with capacity=: number
+weir.Strategy.live().update().expected_fills[rest][adverse]: key, with percent costs: number
+weir.Strategy.live().update().expected_fills[rest][kind]: key: str
+weir.Strategy.live().update().expected_fills[rest][pnl]: key: number
+weir.Strategy.live().update().expected_fills[rest][price]: key: number
+weir.Strategy.live().update().expected_fills[rest][qty]: key: number
+weir.Strategy.live().update().expected_fills[rest][requested]: key: number
+weir.Strategy.live().update().expected_fills[reverse][adverse]: key, with percent costs: number
+weir.Strategy.live().update().expected_fills[reverse][kind]: key: str
+weir.Strategy.live().update().expected_fills[reverse][pnl]: key: number
+weir.Strategy.live().update().expected_fills[reverse][price]: key: number
+weir.Strategy.live().update().expected_fills[reverse][qty]: key, with capacity=: number
+weir.Strategy.live().update().expected_fills[reverse][requested]: key, with capacity=: number
+weir.Strategy.live().update().expected_fills[stop][adverse]: key, with percent costs: number
+weir.Strategy.live().update().expected_fills[stop][kind]: key: str
+weir.Strategy.live().update().expected_fills[stop][pnl]: key: number
+weir.Strategy.live().update().expected_fills[stop][price]: key: number
+weir.Strategy.live().update().expected_fills[stop][qty]: key, with capacity=: number
+weir.Strategy.live().update().expected_fills[stop][requested]: key, with capacity=: number
+weir.Strategy.live().update().expected_fills[target][adverse]: key, with percent costs: number
+weir.Strategy.live().update().expected_fills[target][kind]: key: str
+weir.Strategy.live().update().expected_fills[target][pnl]: key: number
+weir.Strategy.live().update().expected_fills[target][price]: key: number
+weir.Strategy.live().update().expected_fills[target][qty]: key, with capacity=: number
+weir.Strategy.live().update().expected_fills[target][requested]: key, with capacity=: number
+weir.Strategy.live().update().intents: attribute, list
+weir.Strategy.live().update().intents[limit entry][expires_after]: key, with a resting entry: number
+weir.Strategy.live().update().intents[limit entry][participation]: key, with splits=True: number
+weir.Strategy.live().update().intents[limit entry][price]: key: number
+weir.Strategy.live().update().intents[limit entry][reason]: key: str
+weir.Strategy.live().update().intents[limit entry][side]: key: number
+weir.Strategy.live().update().intents[limit entry][type]: key: str
+weir.Strategy.live().update().intents[limit target][participation]: key, with capacity=: number
+weir.Strategy.live().update().intents[limit target][price]: key: number
+weir.Strategy.live().update().intents[limit target][qty]: key: number
+weir.Strategy.live().update().intents[limit target][reason]: key: str
+weir.Strategy.live().update().intents[limit target][side]: key: number
+weir.Strategy.live().update().intents[limit target][type]: key: str
+weir.Strategy.live().update().intents[market account][qty]: key: number
+weir.Strategy.live().update().intents[market account][reason]: key: str
+weir.Strategy.live().update().intents[market account][side]: key: number
+weir.Strategy.live().update().intents[market account][type]: key: str
+weir.Strategy.live().update().intents[market entry][max_qty]: key, with capacity=: number
+weir.Strategy.live().update().intents[market entry][reason]: key: str
+weir.Strategy.live().update().intents[market entry][side]: key: number
+weir.Strategy.live().update().intents[market entry][type]: key: str
+weir.Strategy.live().update().intents[market exit][max_qty]: key, with capacity=: number
+weir.Strategy.live().update().intents[market exit][qty]: key, with capacity=: number
+weir.Strategy.live().update().intents[market exit][reason]: key: str
+weir.Strategy.live().update().intents[market exit][side]: key: number
+weir.Strategy.live().update().intents[market exit][type]: key: str
+weir.Strategy.live().update().intents[stop account][price]: key: number
+weir.Strategy.live().update().intents[stop account][qty]: key: number
+weir.Strategy.live().update().intents[stop account][reason]: key: str
+weir.Strategy.live().update().intents[stop account][side]: key: number
+weir.Strategy.live().update().intents[stop account][type]: key: str
+weir.Strategy.live().update().intents[stop entry][expires_after]: key: number
+weir.Strategy.live().update().intents[stop entry][participation]: key, with capacity=: number
+weir.Strategy.live().update().intents[stop entry][price]: key: number
+weir.Strategy.live().update().intents[stop entry][reason]: key: str
+weir.Strategy.live().update().intents[stop entry][side]: key: number
+weir.Strategy.live().update().intents[stop entry][type]: key: str
+weir.Strategy.live().update().intents[stop stop][participation]: key, with capacity=: number
+weir.Strategy.live().update().intents[stop stop][price]: key: number
+weir.Strategy.live().update().intents[stop stop][qty]: key: number
+weir.Strategy.live().update().intents[stop stop][reason]: key: str
+weir.Strategy.live().update().intents[stop stop][side]: key: number
+weir.Strategy.live().update().intents[stop stop][type]: key: str
+weir.Strategy.live().update().intents[stop_limit entry][expires_after]: key: number
+weir.Strategy.live().update().intents[stop_limit entry][limit]: key: number
+weir.Strategy.live().update().intents[stop_limit entry][participation]: key, with capacity=: number
+weir.Strategy.live().update().intents[stop_limit entry][price]: key: number
+weir.Strategy.live().update().intents[stop_limit entry][reason]: key: str
+weir.Strategy.live().update().intents[stop_limit entry][side]: key: number
+weir.Strategy.live().update().intents[stop_limit entry][type]: key: str
+weir.Strategy.live().update().margin: attribute, dict
+weir.Strategy.live().update().margin[equity]: key: number
+weir.Strategy.live().update().margin[level]: key: number
+weir.Strategy.live().update().margin[maintenance]: key: number
+weir.Strategy.live().update().margin[ratio]: key: number
+weir.Strategy.live().update().on_close: attribute, list
+weir.Strategy.live().update().on_close[market_on_close close][reason]: key: str
+weir.Strategy.live().update().on_close[market_on_close close][type]: key: str
+weir.Strategy.live().update().on_close[market_on_close flat_time][reason]: key: str
+weir.Strategy.live().update().on_close[market_on_close flat_time][type]: key: str
+weir.Strategy.live().update().unfilled: attribute, list
+weir.Strategy.live().update().unfilled[close][cut]: key: number
+weir.Strategy.live().update().unfilled[close][filled]: key: number
+weir.Strategy.live().update().unfilled[close][kind]: key: str
+weir.Strategy.live().update().unfilled[close][requested]: key: number
+weir.Strategy.live().update().unfilled[entry][cut]: key: number
+weir.Strategy.live().update().unfilled[entry][filled]: key: number
+weir.Strategy.live().update().unfilled[entry][kind]: key: str
+weir.Strategy.live().update().unfilled[entry][requested]: key: number
+weir.Strategy.live().update().unfilled[exit][cut]: key: number
+weir.Strategy.live().update().unfilled[exit][filled]: key: number
+weir.Strategy.live().update().unfilled[exit][kind]: key: str
+weir.Strategy.live().update().unfilled[exit][requested]: key: number
+weir.Strategy.live().update().unfilled[rest][cut]: key: number
+weir.Strategy.live().update().unfilled[rest][filled]: key: number
+weir.Strategy.live().update().unfilled[rest][kind]: key: str
+weir.Strategy.live().update().unfilled[rest][requested]: key: number
+weir.Strategy.live().update().unfilled[reverse][cut]: key: number
+weir.Strategy.live().update().unfilled[reverse][filled]: key: number
+weir.Strategy.live().update().unfilled[reverse][kind]: key: str
+weir.Strategy.live().update().unfilled[reverse][requested]: key: number
+weir.Strategy.live().update().unfilled[stop][cut]: key: number
+weir.Strategy.live().update().unfilled[stop][filled]: key: number
+weir.Strategy.live().update().unfilled[stop][kind]: key: str
+weir.Strategy.live().update().unfilled[stop][requested]: key: number
+weir.Strategy.live().update().unfilled[target][cut]: key: number
+weir.Strategy.live().update().unfilled[target][filled]: key: number
+weir.Strategy.live().update().unfilled[target][kind]: key: str
+weir.Strategy.live().update().unfilled[target][requested]: key: number
+weir.Strategy.live().update().values: attribute, dict
+weir.Strategy.live().update().values[avg_price]: key: number
+weir.Strategy.live().update().values[best_price]: key, with a trailing stop: number
+weir.Strategy.live().update().values[borrow]: key: number
+weir.Strategy.live().update().values[borrow_refused]: key: number
+weir.Strategy.live().update().values[carry]: key: number
+weir.Strategy.live().update().values[cash]: key: number
+weir.Strategy.live().update().values[cost_half_spread]: key, with costs given over time: number
+weir.Strategy.live().update().values[cost_held]: key, with costs given over time: number
+weir.Strategy.live().update().values[cost_slippage]: key, with costs given over time: number
+weir.Strategy.live().update().values[cost_slippage_pct]: key, with costs given over time: number
+weir.Strategy.live().update().values[cost_stale]: key, with costs given over time: number
+weir.Strategy.live().update().values[cost_unseen]: key, with costs given over time: number
+weir.Strategy.live().update().values[daily_floor]: key, with account_rules=: number
+weir.Strategy.live().update().values[day_pnl]: key, with account_rules=: number
+weir.Strategy.live().update().values[dd_threshold]: key, with account_rules=: number
+weir.Strategy.live().update().values[entry_adverse]: key, with percent costs: number
+weir.Strategy.live().update().values[entry_bars_left]: key: number
+weir.Strategy.live().update().values[entry_blocked]: key, with account_rules=: number
+weir.Strategy.live().update().values[entry_impact]: key, with percent costs: number
+weir.Strategy.live().update().values[entry_limit]: key: number
+weir.Strategy.live().update().values[entry_price]: key: number
+weir.Strategy.live().update().values[entry_qty]: key: number
+weir.Strategy.live().update().values[entry_req]: key: number
+weir.Strategy.live().update().values[entry_stop]: key: number
+weir.Strategy.live().update().values[equity]: key: number
+weir.Strategy.live().update().values[eval_day]: key, with account_rules=: number
+weir.Strategy.live().update().values[eval_event]: key, with account_rules=: number
+weir.Strategy.live().update().values[eval_low]: key, with account_rules=: number
+weir.Strategy.live().update().values[eval_state]: key, with account_rules=: number
+weir.Strategy.live().update().values[exit2_adverse]: key, with percent costs: number
+weir.Strategy.live().update().values[exit2_impact]: key, with percent costs: number
+weir.Strategy.live().update().values[exit2_pnl]: key: number
+weir.Strategy.live().update().values[exit2_price]: key: number
+weir.Strategy.live().update().values[exit2_qty]: key: number
+weir.Strategy.live().update().values[exit2_reason]: key: number
+weir.Strategy.live().update().values[exit_adverse]: key, with percent costs: number
+weir.Strategy.live().update().values[exit_impact]: key, with percent costs: number
+weir.Strategy.live().update().values[exit_price]: key: number
+weir.Strategy.live().update().values[exit_qty]: key: number
+weir.Strategy.live().update().values[exit_reason]: key: number
+weir.Strategy.live().update().values[flat_at]: key, with account_rules=: number
+weir.Strategy.live().update().values[flat_gap]: key, with account_rules=: number
+weir.Strategy.live().update().values[forgiven]: key: number
+weir.Strategy.live().update().values[funding]: key: number
+weir.Strategy.live().update().values[impact]: key: number
+weir.Strategy.live().update().values[liq_price]: key: number
+weir.Strategy.live().update().values[maintenance]: key: number
+weir.Strategy.live().update().values[margin_capped]: key: number
+weir.Strategy.live().update().values[margin_clamped]: key: number
+weir.Strategy.live().update().values[next_entry]: key: number
+weir.Strategy.live().update().values[next_exit]: key: number
+weir.Strategy.live().update().values[on_close]: key: number
+weir.Strategy.live().update().values[open_volume]: key, with capacity=: number
+weir.Strategy.live().update().values[position]: key: number
+weir.Strategy.live().update().values[rule_ambiguous]: key, with account_rules=: number
+weir.Strategy.live().update().values[rule_cut]: key, with account_rules=: number
+weir.Strategy.live().update().values[rule_fill]: key, with account_rules=: number
+weir.Strategy.live().update().values[rule_level]: key, with account_rules=: number
+weir.Strategy.live().update().values[rule_refused]: key, with account_rules=: number
+weir.Strategy.live().update().values[stop]: key: number
+weir.Strategy.live().update().values[stop_floor]: key, with a trailing stop: number
+weir.Strategy.live().update().values[stop_limit_refused]: key: number
+weir.Strategy.live().update().values[target]: key: number
+weir.Strategy.live().update().values[trade_pnl]: key: number
+weir.Strategy.live().update().values[trades_left]: key, with account_rules=: number
+weir.Strategy.live().update().values[volume]: key, with capacity=: number
+weir.Strategy.live().update(**named): any more keywords
+weir.Strategy.live().update(*values): any more arguments
+weir.Strategy.live().warmup: method
+weir.Strategy.live().warmup(): gives weir.Result
+weir.Strategy.live().warmup(**cols): any more keywords
+weir.Strategy.live().warmup(data): argument 1, default None
+weir.Strategy.live(clock): keyword, default None
+weir.Strategy.live(contracts): keyword, default None [provisional]
+weir.Strategy.live(contracts=...).chain: attribute, weir.futures.Chain [provisional]
+weir.Strategy.live(contracts=...).event: method [provisional]
+weir.Strategy.live(contracts=...).event(): gives nothing [provisional]
+weir.Strategy.live(contracts=...).event(**kw): any more keywords [provisional]
+weir.Strategy.live(contracts=...).event(name): argument 1, by place only, required [provisional]
+weir.Strategy.live(contracts=...).event_log: attribute, dict [provisional]
+weir.Strategy.live(contracts=...).event_log[][known_at]: key [provisional]
+weir.Strategy.live(contracts=...).event_log[][reported_known_at]: key [provisional]
+weir.Strategy.live(contracts=...).event_log[][seq]: key [provisional]
+weir.Strategy.live(contracts=...).log: attribute, DataFrame [provisional]
+weir.Strategy.live(contracts=...).log[chain_volume]: column [provisional]
+weir.Strategy.live(contracts=...).log[close]: column [provisional]
+weir.Strategy.live(contracts=...).log[high]: column [provisional]
+weir.Strategy.live(contracts=...).log[low]: column [provisional]
+weir.Strategy.live(contracts=...).log[open]: column [provisional]
+weir.Strategy.live(contracts=...).open_interest: method [provisional]
+weir.Strategy.live(contracts=...).open_interest(contract): argument 1, required [provisional]
+weir.Strategy.live(contracts=...).open_interest(known_at): keyword, required [provisional]
+weir.Strategy.live(contracts=...).open_interest(value): keyword, required [provisional]
+weir.Strategy.live(contracts=...).roll: attribute, dict [provisional]
+weir.Strategy.live(contracts=...).roll[carried]: key: number [provisional]
+weir.Strategy.live(contracts=...).roll[decided]: key: Timestamp [provisional]
+weir.Strategy.live(contracts=...).roll[factor]: key: number [provisional]
+weir.Strategy.live(contracts=...).roll[forced]: key: bool [provisional]
+weir.Strategy.live(contracts=...).roll[from]: key: str [provisional]
+weir.Strategy.live(contracts=...).roll[legs]: key: list [provisional]
+weir.Strategy.live(contracts=...).roll[to]: key: str [provisional]
+weir.Strategy.live(contracts=...).save_state: method [provisional]
+weir.Strategy.live(contracts=...).save_state(): gives nothing [provisional]
+weir.Strategy.live(contracts=...).save_state(file): argument 1, required [provisional]
+weir.Strategy.live(contracts=...).state_bytes: method [provisional]
+weir.Strategy.live(contracts=...).state_bytes(): gives bytes [provisional]
+weir.Strategy.live(contracts=...).update: method [provisional]
+weir.Strategy.live(contracts=...).update(): gives weir.Strategy.live(contracts=...).update() [provisional]
+weir.Strategy.live(contracts=...).update().__getitem__: operator [provisional]
+weir.Strategy.live(contracts=...).update().contract: attribute, str [provisional]
+weir.Strategy.live(contracts=...).update().evaluation: attribute [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills: attribute, list [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[account][contract]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[account][kind]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[account][pnl]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[account][price]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[close][contract]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[close][kind]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[close][pnl]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[close][price]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[entry][contract]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[entry][kind]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[entry][price]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[entry][qty]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[exit][contract]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[exit][kind]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[exit][pnl]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[exit][price]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[expiry][contract]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[expiry][kind]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[expiry][pnl]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[expiry][price]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[flat_time][contract]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[flat_time][kind]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[flat_time][pnl]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[flat_time][price]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[liquidation][contract]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[liquidation][kind]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[liquidation][pnl]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[liquidation][price]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[reverse][contract]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[reverse][kind]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[reverse][pnl]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[reverse][price]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[roll][contract]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[roll][kind]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[roll][price]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[roll][qty]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[stop][contract]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[stop][kind]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[stop][pnl]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[stop][price]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[target][contract]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[target][kind]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[target][pnl]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().expected_fills[target][price]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().intents: attribute, list [provisional]
+weir.Strategy.live(contracts=...).update().intents[calendar_spread roll][contract]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().intents[calendar_spread roll][qty]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().intents[calendar_spread roll][reason]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().intents[calendar_spread roll][side]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().intents[calendar_spread roll][to]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().intents[calendar_spread roll][type]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().intents[limit entry][contract]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().intents[limit entry][price]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().intents[limit entry][reason]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().intents[limit entry][side]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().intents[limit entry][type]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().intents[limit target][contract]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().intents[limit target][price]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().intents[limit target][qty]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().intents[limit target][reason]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().intents[limit target][side]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().intents[limit target][type]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().intents[market entry][contract]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().intents[market entry][reason]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().intents[market entry][side]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().intents[market entry][type]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().intents[market exit][contract]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().intents[market exit][reason]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().intents[market exit][side]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().intents[market exit][type]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().intents[market reverse][contract]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().intents[market reverse][qty]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().intents[market reverse][reason]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().intents[market reverse][side]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().intents[market reverse][type]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().intents[market roll][contract]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().intents[market roll][qty]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().intents[market roll][reason]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().intents[market roll][side]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().intents[market roll][type]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().intents[stop account][contract]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().intents[stop account][price]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().intents[stop account][qty]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().intents[stop account][reason]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().intents[stop account][side]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().intents[stop account][type]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().intents[stop entry][contract]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().intents[stop entry][price]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().intents[stop entry][reason]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().intents[stop entry][side]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().intents[stop entry][type]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().intents[stop stop][contract]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().intents[stop stop][price]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().intents[stop stop][qty]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().intents[stop stop][reason]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().intents[stop stop][side]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().intents[stop stop][type]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().intents[stop_limit entry][contract]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().intents[stop_limit entry][limit]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().intents[stop_limit entry][price]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().intents[stop_limit entry][reason]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().intents[stop_limit entry][side]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().intents[stop_limit entry][type]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().margin: attribute [provisional]
+weir.Strategy.live(contracts=...).update().on_close: attribute, list [provisional]
+weir.Strategy.live(contracts=...).update().on_close[market_on_close close][reason]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().on_close[market_on_close close][type]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().on_close[market_on_close flat_time][reason]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().on_close[market_on_close flat_time][type]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().roll: attribute, dict [provisional]
+weir.Strategy.live(contracts=...).update().roll[carried]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().roll[decided]: key: Timestamp [provisional]
+weir.Strategy.live(contracts=...).update().roll[factor]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().roll[forced]: key: bool [provisional]
+weir.Strategy.live(contracts=...).update().roll[from]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().roll[legs]: key: list [provisional]
+weir.Strategy.live(contracts=...).update().roll[legs][calendar_spread roll][contract]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().roll[legs][calendar_spread roll][qty]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().roll[legs][calendar_spread roll][reason]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().roll[legs][calendar_spread roll][side]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().roll[legs][calendar_spread roll][to]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().roll[legs][calendar_spread roll][type]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().roll[legs][market roll][contract]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().roll[legs][market roll][qty]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().roll[legs][market roll][reason]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().roll[legs][market roll][side]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().roll[legs][market roll][type]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().roll[to]: key: str [provisional]
+weir.Strategy.live(contracts=...).update().unfilled: attribute, list [provisional]
+weir.Strategy.live(contracts=...).update().values: attribute, dict [provisional]
+weir.Strategy.live(contracts=...).update().values[avg_price]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[borrow]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[borrow_refused]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[carry]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[cash]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[entry_bars_left]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[entry_limit]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[entry_price]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[entry_qty]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[entry_req]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[entry_stop]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[equity]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[exit2_pnl]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[exit2_price]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[exit2_qty]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[exit2_reason]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[exit_price]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[exit_qty]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[exit_reason]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[forgiven]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[funding]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[impact]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[liq_price]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[maintenance]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[margin_capped]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[margin_clamped]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[next_entry]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[next_exit]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[on_close]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[position]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[roll_cost]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[roll_new_price]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[roll_old_price]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[stop]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[stop_limit_refused]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[target]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[trade_pnl]: key: number [provisional]
+weir.Strategy.live(contracts=...).update().values[zero_size]: key: number [provisional]
+weir.Strategy.live(contracts=...).update(bars): keyword, required [provisional]
+weir.Strategy.live(contracts=...).update(t): argument 1, required [provisional]
+weir.Strategy.live(contracts=...).warmup: method [provisional]
+weir.Strategy.live(contracts=...).warmup(): gives weir.Strategy.live(contracts=...).update() [provisional]
+weir.Strategy.live(contracts=...).warmup(chain): argument 1, required [provisional]
+weir.Strategy.live(engine): keyword, default None
+weir.Strategy.live(universe): keyword, default None
+weir.Strategy.live(universe=...).add: method
+weir.Strategy.live(universe=...).add(): gives nothing
+weir.Strategy.live(universe=...).add(inst): argument 1, required
+weir.Strategy.live(universe=...).assembler: method
+weir.Strategy.live(universe=...).assembler(): gives weir.Signal.live(universe=...).assembler()
+weir.Strategy.live(universe=...).assembler(clock): keyword, default None
+weir.Strategy.live(universe=...).assembler(deadline): argument 2, default None
+weir.Strategy.live(universe=...).assembler(expect): argument 1, default 'universe'
+weir.Strategy.live(universe=...).assembler(on_late): keyword, default None
+weir.Strategy.live(universe=...).event: method
+weir.Strategy.live(universe=...).event(**fields): any more keywords
+weir.Strategy.live(universe=...).event(instrument): argument 2, by place only, default None
+weir.Strategy.live(universe=...).event(known_at): keyword, required
+weir.Strategy.live(universe=...).event(name): argument 1, by place only, required
+weir.Strategy.live(universe=...).event(period): keyword, default None
+weir.Strategy.live(universe=...).event(revision): keyword, default None
+weir.Strategy.live(universe=...).event_log: attribute
+weir.Strategy.live(universe=...).event_log[][instrument]: key
+weir.Strategy.live(universe=...).event_log[][known_at]: key
+weir.Strategy.live(universe=...).event_log[][reported_known_at]: key
+weir.Strategy.live(universe=...).event_log[][seq]: key
+weir.Strategy.live(universe=...).instruments: attribute, list
+weir.Strategy.live(universe=...).late_events: attribute
+weir.Strategy.live(universe=...).listing: attribute, list
+weir.Strategy.live(universe=...).log: attribute, DataFrame
+weir.Strategy.live(universe=...).overflowed: attribute, number
+weir.Strategy.live(universe=...).remove: method
+weir.Strategy.live(universe=...).remove(): gives nothing
+weir.Strategy.live(universe=...).remove(inst): argument 1, required
+weir.Strategy.live(universe=...).reserve_actions: method
+weir.Strategy.live(universe=...).reserve_actions(n): argument 1, required
+weir.Strategy.live(universe=...).save_state: method
+weir.Strategy.live(universe=...).save_state(): gives nothing
+weir.Strategy.live(universe=...).save_state(file): argument 1, required
+weir.Strategy.live(universe=...).signal: attribute, weir.Strategy
+weir.Strategy.live(universe=...).state_bytes: method
+weir.Strategy.live(universe=...).state_bytes(): gives bytes
+weir.Strategy.live(universe=...).universe: attribute, list
+weir.Strategy.live(universe=...).update: method
+weir.Strategy.live(universe=...).update(): gives weir.Strategy.live(universe=...).update()
+weir.Strategy.live(universe=...).update().__getitem__: operator
+weir.Strategy.live(universe=...).update().cash: attribute, number
+weir.Strategy.live(universe=...).update().equity: attribute, number
+weir.Strategy.live(universe=...).update().expected_fills: attribute, dict
+weir.Strategy.live(universe=...).update().intents: attribute, dict
+weir.Strategy.live(universe=...).update().on_close: attribute, dict
+weir.Strategy.live(universe=...).update().steps: attribute, dict
+weir.Strategy.live(universe=...).update().t: attribute, Timestamp
+weir.Strategy.live(universe=...).update().values: attribute, dict
+weir.Strategy.live(universe=...).update(rows): argument 2, required
+weir.Strategy.live(universe=...).update(t): argument 1, required
+weir.Strategy.live(universe=...).warmup: method
+weir.Strategy.live(universe=...).warmup(): gives weir.PanelResult
+weir.Strategy.live(universe=...).warmup(**events): any more keywords
+weir.Strategy.live(universe=...).warmup(data): argument 1, required
+weir.Strategy.margin: attribute
+weir.Strategy.name: attribute, str
+weir.Strategy.output_names: attribute, list
+weir.Strategy.program_text: method
+weir.Strategy.program_text(): gives str
+weir.Strategy.restated: attribute, bool
+weir.Strategy.roll_costs: attribute, weir.Costs [provisional]
+weir.Strategy.roll_fill: attribute, str [provisional]
+weir.Strategy.save: method
+weir.Strategy.save(): gives nothing
+weir.Strategy.save(contracts): argument 2, default None [provisional]
+weir.Strategy.save(path): argument 1, required
+weir.Strategy.saved_ir: method
+weir.Strategy.saved_ir(): gives str
+weir.Strategy.saved_ir(contracts): argument 1, default None [provisional]
+weir.Strategy.size: attribute, weir.units()
+weir.Strategy.sleeve: attribute, number
+weir.Strategy.sleeves: attribute, number
+weir.Strategy.splits: attribute, bool
+weir.Strategy.with_entries: method
+weir.Strategy.with_entries(): gives weir.Strategy
+weir.Strategy.with_futures: method [provisional]
+weir.Strategy.with_futures(): gives weir.Strategy [provisional]
+weir.Strategy.with_futures(futures): argument 1, required [provisional]
+weir.SweepResult: class
+weir.SweepResult.__len__: operator
+weir.SweepResult.best: method
+weir.SweepResult.best(): gives Series
+weir.SweepResult.best()[error]: key
+weir.SweepResult.best()[fingerprint]: key: str
+weir.SweepResult.best()[halves]: key: tuple
+weir.SweepResult.best()[max_drawdown_pct]: key: number
+weir.SweepResult.best()[profit_factor]: key: number
+weir.SweepResult.best()[return_pct]: key: number
+weir.SweepResult.best()[ruined]: key
+weir.SweepResult.best()[same_as]: key: NAType
+weir.SweepResult.best()[sharpe]: key: number
+weir.SweepResult.best()[sharpe_hi]: key: number
+weir.SweepResult.best()[sharpe_lo]: key: number
+weir.SweepResult.best()[trades]: key: number
+weir.SweepResult.best()[win_rate_pct]: key: number
+weir.SweepResult.curve: method
+weir.SweepResult.curve(): gives Series
+weir.SweepResult.curve(i): argument 1, required
+weir.SweepResult.deflated_sharpe: method
+weir.SweepResult.deflated_sharpe(): gives dict
+weir.SweepResult.deflated_sharpe()[T]: key: number
+weir.SweepResult.deflated_sharpe()[V]: key: number
+weir.SweepResult.deflated_sharpe()[best]: key: number
+weir.SweepResult.deflated_sharpe()[draws]: key: ndarray
+weir.SweepResult.deflated_sharpe()[dsr]: key: number
+weir.SweepResult.deflated_sharpe()[dsr_eff]: key: number
+weir.SweepResult.deflated_sharpe()[dsr_serial]: key: number
+weir.SweepResult.deflated_sharpe()[expected_max]: key: number
+weir.SweepResult.deflated_sharpe()[kurtosis]: key: number
+weir.SweepResult.deflated_sharpe()[n]: key: number
+weir.SweepResult.deflated_sharpe()[n_eff]: key: number
+weir.SweepResult.deflated_sharpe()[p_max]: key: number
+weir.SweepResult.deflated_sharpe()[sharpe_best]: key: number
+weir.SweepResult.deflated_sharpe()[skew]: key: number
+weir.SweepResult.deflated_sharpe()[sr0]: key: number
+weir.SweepResult.deflated_sharpe(**kw): any more keywords
+weir.SweepResult.keep: attribute, number
+weir.SweepResult.kept: attribute, list
+weir.SweepResult.parameters: attribute, list
+weir.SweepResult.pbo: method
+weir.SweepResult.pbo(): gives dict
+weir.SweepResult.pbo()[degradation]: key: dict
+weir.SweepResult.pbo()[is_metric]: key: ndarray
+weir.SweepResult.pbo()[logits]: key: ndarray
+weir.SweepResult.pbo()[n]: key: number
+weir.SweepResult.pbo()[oos_metric]: key: ndarray
+weir.SweepResult.pbo()[p_oos_loss]: key: number
+weir.SweepResult.pbo()[pbo]: key: number
+weir.SweepResult.pbo()[splits]: key: number
+weir.SweepResult.pbo(**kw): any more keywords
+weir.SweepResult.percentile: method
+weir.SweepResult.percentile(): gives number
+weir.SweepResult.percentile(i): argument 1, required
+weir.SweepResult.program: method
+weir.SweepResult.program(): gives weir.Strategy
+weir.SweepResult.program(i): argument 1, required
+weir.SweepResult.random_entry_control: method
+weir.SweepResult.random_entry_control(): gives dict
+weir.SweepResult.random_entry_control()[backtests]: key: number
+weir.SweepResult.random_entry_control()[best]: key: number
+weir.SweepResult.random_entry_control()[median]: key: number
+weir.SweepResult.random_entry_control()[p5]: key: number
+weir.SweepResult.random_entry_control()[p95]: key: number
+weir.SweepResult.random_entry_control()[percentile]: key: number
+weir.SweepResult.random_entry_control()[runs]: key: ndarray
+weir.SweepResult.random_entry_control()[sample]: key: list
+weir.SweepResult.random_entry_control()[sharpe]: key: number
+weir.SweepResult.random_entry_control()[table_sharpe]: key: number
+weir.SweepResult.random_entry_control()[with_entries]: key: number
+weir.SweepResult.random_entry_control(runs): argument 1, default 100
+weir.SweepResult.random_entry_control(sample): argument 2, default 200
+weir.SweepResult.random_entry_control(seed): keyword, default 0
+weir.SweepResult.random_entry_control(start): keyword, default 0
+weir.SweepResult.random_entry_control(start_method): keyword, default None
+weir.SweepResult.random_entry_control(workers): keyword, default None
+weir.SweepResult.reference: attribute, number
+weir.SweepResult.report: method
+weir.SweepResult.report(): gives Series
+weir.SweepResult.report()[best]: key: number
+weir.SweepResult.report()[best_setting]: key: dict
+weir.SweepResult.report()[best_sharpe]: key: number
+weir.SweepResult.report()[best_sharpe_ci]: key: tuple
+weir.SweepResult.report()[control_best]: key, with control_runs=: number
+weir.SweepResult.report()[control_best_sharpe]: key, with control_runs=: number
+weir.SweepResult.report()[control_best_table_sharpe]: key, with control_runs=: number
+weir.SweepResult.report()[control_median]: key, with control_runs=: number
+weir.SweepResult.report()[control_percentile]: key, with control_runs=: number
+weir.SweepResult.report()[control_sample]: key, with control_runs=: number
+weir.SweepResult.report()[dsr]: key: number
+weir.SweepResult.report()[dsr_eff]: key: number
+weir.SweepResult.report()[dsr_serial]: key, for a signal
+weir.SweepResult.report()[errors]: key: number
+weir.SweepResult.report()[horizon]: key, for a signal
+weir.SweepResult.report()[median_sharpe]: key: number
+weir.SweepResult.report()[n_eff]: key: number
+weir.SweepResult.report()[notes]: key: list
+weir.SweepResult.report()[p_max]: key: number
+weir.SweepResult.report()[pbo]: key: number
+weir.SweepResult.report()[programs]: key: number
+weir.SweepResult.report()[reference]: key: number
+weir.SweepResult.report()[reference_percentile]: key: number
+weir.SweepResult.report()[reference_sharpe]: key: number
+weir.SweepResult.report()[settings]: key: number
+weir.SweepResult.report()[trials]: key: number
+weir.SweepResult.report()[walk_forward_ci]: key, with train= and test=: tuple
+weir.SweepResult.report()[walk_forward_picks]: key, with train= and test=: number
+weir.SweepResult.report()[walk_forward_score_mean]: key, for a signal
+weir.SweepResult.report()[walk_forward_sharpe]: key, with train= and test=: number
+weir.SweepResult.report()[walk_forward_switch_cost]: key, with train= and test=: str
+weir.SweepResult.report()[walk_forward_switch_costs]: key, with train= and test=: number
+weir.SweepResult.report(block): keyword, default None
+weir.SweepResult.report(blocks): keyword, default 16
+weir.SweepResult.report(control_runs): keyword, default None
+weir.SweepResult.report(control_sample): keyword, default 200
+weir.SweepResult.report(draws): keyword, default 10000
+weir.SweepResult.report(min_trades): keyword, default 0
+weir.SweepResult.report(seed): keyword, default 0
+weir.SweepResult.report(switch_cost): keyword, default chosen by Weir
+weir.SweepResult.report(test): keyword, default None
+weir.SweepResult.report(train): keyword, default None
+weir.SweepResult.report(workers): keyword, default None
+weir.SweepResult.result: method
+weir.SweepResult.result(): gives weir.Result
+weir.SweepResult.result(i): argument 1, required
+weir.SweepResult.returns: attribute, DataFrame
+weir.SweepResult.settings: attribute, list
+weir.SweepResult.table: attribute, DataFrame
+weir.SweepResult.table[error]: column
+weir.SweepResult.table[fingerprint]: column
+weir.SweepResult.table[halves]: column
+weir.SweepResult.table[max_drawdown_pct]: column
+weir.SweepResult.table[periods]: column, for a signal
+weir.SweepResult.table[profit_factor]: column
+weir.SweepResult.table[return_pct]: column
+weir.SweepResult.table[ruined]: column
+weir.SweepResult.table[same_as]: column
+weir.SweepResult.table[score_mean]: column, for a signal
+weir.SweepResult.table[sharpe]: column
+weir.SweepResult.table[sharpe_hi]: column
+weir.SweepResult.table[sharpe_lo]: column
+weir.SweepResult.table[trades]: column
+weir.SweepResult.table[win_rate_pct]: column
+weir.SweepResult.table.index[setting]: index
+weir.SweepResult.trade_counts: method
+weir.SweepResult.trade_counts(): gives DataFrame
+weir.SweepResult.walk_forward: method
+weir.SweepResult.walk_forward(): gives dict
+weir.SweepResult.walk_forward()[cash_windows]: key: number
+weir.SweepResult.walk_forward()[kind]: key: str
+weir.SweepResult.walk_forward()[picks]: key: number
+weir.SweepResult.walk_forward()[returns]: key: Series
+weir.SweepResult.walk_forward()[stats]: key: dict
+weir.SweepResult.walk_forward()[stats][halves]: key: tuple
+weir.SweepResult.walk_forward()[stats][max_drawdown_pct]: key: number
+weir.SweepResult.walk_forward()[stats][periods]: key, for a signal
+weir.SweepResult.walk_forward()[stats][profit_factor]: key: number
+weir.SweepResult.walk_forward()[stats][return_pct]: key: number
+weir.SweepResult.walk_forward()[stats][ruined]: key
+weir.SweepResult.walk_forward()[stats][score_mean]: key, for a signal
+weir.SweepResult.walk_forward()[stats][sharpe]: key: number
+weir.SweepResult.walk_forward()[stats][sharpe_hi]: key: number
+weir.SweepResult.walk_forward()[stats][sharpe_lo]: key: number
+weir.SweepResult.walk_forward()[stats][trades]: key: number
+weir.SweepResult.walk_forward()[stats][win_rate_pct]: key: number
+weir.SweepResult.walk_forward()[switch_cost_model]: key: str
+weir.SweepResult.walk_forward()[windows]: key: DataFrame
+weir.SweepResult.walk_forward()[windows][median_test_sharpe]: column
+weir.SweepResult.walk_forward()[windows][pick]: column
+weir.SweepResult.walk_forward()[windows][reference_test_sharpe]: column
+weir.SweepResult.walk_forward()[windows][settings]: column
+weir.SweepResult.walk_forward()[windows][switch_cost]: column
+weir.SweepResult.walk_forward()[windows][switch_orders]: column
+weir.SweepResult.walk_forward()[windows][switch_traded]: column
+weir.SweepResult.walk_forward()[windows][test_end]: column
+weir.SweepResult.walk_forward()[windows][test_periods]: column
+weir.SweepResult.walk_forward()[windows][test_rank]: column
+weir.SweepResult.walk_forward()[windows][test_sharpe]: column
+weir.SweepResult.walk_forward()[windows][test_start]: column
+weir.SweepResult.walk_forward()[windows][train_end]: column
+weir.SweepResult.walk_forward()[windows][train_periods]: column
+weir.SweepResult.walk_forward()[windows][train_sharpe]: column
+weir.SweepResult.walk_forward()[windows][train_start]: column
+weir.SweepResult.walk_forward(**kw): any more keywords
+weir.SweepResult.walk_forward(min_trades): keyword, default 0
+weir.SweepResult.walk_forward(switch_cost): keyword, default chosen by Weir
+weir.SweepResult.walk_forward(test): keyword, required
+weir.SweepResult.walk_forward(train): keyword, required
+weir.Time: unit
+weir.TimeTable: class
+weir.TimeTable.__eq__: operator
+weir.Timeframe: class
+weir.Timeframe.closed: attribute, weir.Expr
+weir.Timeframe.count: method
+weir.Timeframe.count(): gives weir.Expr
+weir.Timeframe.count(x): argument 1, required
+weir.Timeframe.date: attribute, weir.Expr
+weir.Timeframe.end: attribute, weir.Expr
+weir.Timeframe.first: method
+weir.Timeframe.first(): gives weir.Expr
+weir.Timeframe.first(x): argument 1, required
+weir.Timeframe.fresh: attribute, weir.Expr
+weir.Timeframe.last: method
+weir.Timeframe.last(): gives weir.Expr
+weir.Timeframe.last(x): argument 1, required
+weir.Timeframe.max: method
+weir.Timeframe.max(): gives weir.Expr
+weir.Timeframe.max(x): argument 1, required
+weir.Timeframe.min: method
+weir.Timeframe.min(): gives weir.Expr
+weir.Timeframe.min(x): argument 1, required
+weir.Timeframe.ohlc: method
+weir.Timeframe.ohlc(): gives dict
+weir.Timeframe.ohlc()[close]: key: weir.Expr
+weir.Timeframe.ohlc()[high]: key: weir.Expr
+weir.Timeframe.ohlc()[low]: key: weir.Expr
+weir.Timeframe.ohlc()[open]: key: weir.Expr
+weir.Timeframe.ohlc(close): argument 4, required
+weir.Timeframe.ohlc(high): argument 2, required
+weir.Timeframe.ohlc(low): argument 3, required
+weir.Timeframe.ohlc(open): argument 1, required
+weir.Timeframe.so_far: attribute, weir.Timeframe.so_far
+weir.Timeframe.so_far.count: method
+weir.Timeframe.so_far.count(): gives weir.Expr
+weir.Timeframe.so_far.count(x): argument 1, required
+weir.Timeframe.so_far.first: method
+weir.Timeframe.so_far.first(): gives weir.Expr
+weir.Timeframe.so_far.first(x): argument 1, required
+weir.Timeframe.so_far.last: method
+weir.Timeframe.so_far.last(): gives weir.Expr
+weir.Timeframe.so_far.last(x): argument 1, required
+weir.Timeframe.so_far.max: method
+weir.Timeframe.so_far.max(): gives weir.Expr
+weir.Timeframe.so_far.max(x): argument 1, required
+weir.Timeframe.so_far.min: method
+weir.Timeframe.so_far.min(): gives weir.Expr
+weir.Timeframe.so_far.min(x): argument 1, required
+weir.Timeframe.so_far.ohlc: method
+weir.Timeframe.so_far.ohlc(): gives dict
+weir.Timeframe.so_far.ohlc()[close]: key: weir.Expr
+weir.Timeframe.so_far.ohlc()[high]: key: weir.Expr
+weir.Timeframe.so_far.ohlc()[low]: key: weir.Expr
+weir.Timeframe.so_far.ohlc()[open]: key: weir.Expr
+weir.Timeframe.so_far.ohlc(close): argument 4, required
+weir.Timeframe.so_far.ohlc(high): argument 2, required
+weir.Timeframe.so_far.ohlc(low): argument 3, required
+weir.Timeframe.so_far.ohlc(open): argument 1, required
+weir.Timeframe.so_far.sum: method
+weir.Timeframe.so_far.sum(): gives weir.Expr
+weir.Timeframe.so_far.sum(x): argument 1, required
+weir.Timeframe.start: attribute, weir.Expr
+weir.Timeframe.sum: method
+weir.Timeframe.sum(): gives weir.Expr
+weir.Timeframe.sum(x): argument 1, required
+weir.TruncatedSnapshotError: exception (SnapshotError, ValueError)
+weir.TruncatedSnapshotError.got: attribute
+weir.TruncatedSnapshotError.needed: attribute
+weir.UnsupportedVersionError: exception (SnapshotError, ValueError)
+weir.UnsupportedVersionError.found: attribute
+weir.UnsupportedVersionError.max: attribute
+weir.UnsupportedVersionError.min: attribute
+weir.Volume: unit
+weir.Weights: class
+weir.Weights(delist): keyword, default None
+weir.Weights(lot): keyword, default None
+weir.Weights(rebalance): keyword, default True
+weir.Weights(w): argument 1, required
+weir.Weights.delist: attribute
+weir.Weights.lot: attribute
+weir.Weights.rebalance: attribute
+weir.Weights.w: attribute
+weir.WeirError: exception
+weir.WeirError.codes: attribute
+weir.WeirError.diagnostics: attribute
+weir.WeirError.diagnostics[].code: attribute, str
+weir.WeirError.diagnostics[].help: attribute, list
+weir.WeirError.diagnostics[].label: attribute, str
+weir.WeirError.diagnostics[].loc: attribute, weir.WeirError.diagnostics[].loc
+weir.WeirError.diagnostics[].loc.col: attribute, number
+weir.WeirError.diagnostics[].loc.end_col: attribute, number
+weir.WeirError.diagnostics[].loc.end_lineno: attribute, number
+weir.WeirError.diagnostics[].loc.filename: attribute, str
+weir.WeirError.diagnostics[].loc.lineno: attribute, number
+weir.WeirError.diagnostics[].message: attribute, str
+weir.WeirWarning: exception (UserWarning, Warning)
+weir.WrongKindError: exception (SnapshotError, ValueError)
+weir.WrongKindError.panel: attribute
+weir.WrongProgramError: exception (SnapshotError, ValueError)
+weir.WrongProgramError.expected: attribute
+weir.WrongProgramError.found: attribute
+weir.__version__: str
+weir.account_rules: module
+weir.account_rules.AccountRules: class
+weir.account_rules.AccountRules(calendar): argument 1, default None
+weir.account_rules.AccountRules(daily_loss): keyword, default None
+weir.account_rules.AccountRules(flat_by): keyword, default None
+weir.account_rules.AccountRules(max_contracts): keyword, default None
+weir.account_rules.AccountRules(max_day_share): keyword, default None
+weir.account_rules.AccountRules(max_drawdown): keyword, default None
+weir.account_rules.AccountRules(max_trades_per_day): keyword, default None
+weir.account_rules.AccountRules(min_days): keyword, default 0
+weir.account_rules.AccountRules(on_pass): keyword, default 'stop'
+weir.account_rules.AccountRules(path): keyword, default 'tradingview'
+weir.account_rules.AccountRules(start): keyword, default None
+weir.account_rules.AccountRules(target): keyword, default None
+weir.account_rules.AccountRules(tz): keyword, default 'UTC'
+weir.account_rules.AccountRules.calendar: attribute
+weir.account_rules.AccountRules.daily_loss: attribute
+weir.account_rules.AccountRules.flat_by: attribute
+weir.account_rules.AccountRules.max_contracts: attribute
+weir.account_rules.AccountRules.max_day_share: attribute
+weir.account_rules.AccountRules.max_drawdown: attribute
+weir.account_rules.AccountRules.max_trades_per_day: attribute
+weir.account_rules.AccountRules.min_days: attribute
+weir.account_rules.AccountRules.on_pass: attribute
+weir.account_rules.AccountRules.path: attribute
+weir.account_rules.AccountRules.start: attribute
+weir.account_rules.AccountRules.target: attribute
+weir.account_rules.AccountRules.tz: attribute
+weir.account_rules.DailyLoss: class
+weir.account_rules.DailyLoss(amount): argument 1, required
+weir.account_rules.DailyLoss(basis): keyword, default 'equity'
+weir.account_rules.DailyLoss(fails): keyword, default False
+weir.account_rules.DailyLoss.amount: attribute
+weir.account_rules.DailyLoss.basis: attribute
+weir.account_rules.DailyLoss.fails: attribute
+weir.account_rules.MaxDrawdown: class
+weir.account_rules.MaxDrawdown(amount): argument 1, required
+weir.account_rules.MaxDrawdown(lock_at): keyword, default 'start'
+weir.account_rules.MaxDrawdown(trail): keyword, default 'eod'
+weir.account_rules.MaxDrawdown.amount: attribute
+weir.account_rules.MaxDrawdown.lock_at: attribute
+weir.account_rules.MaxDrawdown.trail: attribute
+weir.account_rules.before_close: class
+weir.account_rules.before_close(duration): argument 1, required
+weir.account_rules.before_close.duration: attribute
+weir.actions: module
+weir.actions.events: function
+weir.actions.events(): gives DataFrame
+weir.actions.events()[cash]: column
+weir.actions.events()[effective]: column
+weir.actions.events()[instrument]: column, with an instrument
+weir.actions.events()[known_at]: column
+weir.actions.events()[roll]: column
+weir.actions.events()[split]: column
+weir.actions.events(table): argument 1, required
+weir.actions.events(tz): keyword, default None
+weir.actions.from_factor: function
+weir.actions.from_factor(): gives DataFrame
+weir.actions.from_factor()[effective]: column
+weir.actions.from_factor()[instrument]: column, with an instrument
+weir.actions.from_factor()[kind]: column
+weir.actions.from_factor()[value]: column
+weir.actions.from_factor(close): keyword, default None
+weir.actions.from_factor(factor): argument 1, required
+weir.actions.from_factor(kind): argument 2, default 'split'
+weir.actions.from_factor(rtol): keyword, default 1e-09
+weir.actions.split_column: function
+weir.actions.split_column(): gives Series
+weir.actions.split_column(actions): argument 2, required
+weir.actions.split_column(bars): argument 1, required
+weir.actions.split_column(tz): keyword, default None
+weir.actions.unadjust: function
+weir.actions.unadjust(): gives DataFrame
+weir.actions.unadjust(actions): argument 2, required
+weir.actions.unadjust(as_of): argument 3, required
+weir.actions.unadjust(bars): argument 1, required
+weir.actions.unadjust(prices): keyword, default ('open', 'high', 'low', 'close')
+weir.actions.unadjust(tz): keyword, default None
+weir.actions.unadjust(volumes): keyword, default ()
+weir.adjusted: function
+weir.adjusted(): gives weir.Expr
+weir.adjusted(dividends): argument 2, default False
+weir.adjusted(x): argument 1, required
+weir.as_float: function
+weir.as_float(): gives weir.Expr
+weir.as_float(x): argument 1, required
+weir.as_traded: function
+weir.as_traded(): gives weir.Expr
+weir.as_traded(x): argument 1, required
+weir.bars_since: function
+weir.bars_since(): gives weir.Expr
+weir.bars_since(cond): argument 1, required
+weir.bars_since_highest: function
+weir.bars_since_highest(): gives weir.Expr
+weir.bars_since_highest(n): argument 2, required
+weir.bars_since_highest(x): argument 1, required
+weir.bars_since_lowest: function
+weir.bars_since_lowest(): gives weir.Expr
+weir.bars_since_lowest(n): argument 2, required
+weir.bars_since_lowest(x): argument 1, required
+weir.bfill: function
+weir.bfill(x): argument 1, required
+weir.both: function
+weir.both(): gives weir.Expr
+weir.both(*conds): any more arguments
+weir.by_time: function
+weir.by_time(): gives weir.TimeTable
+weir.by_time(bar): keyword, default None
+weir.by_time(calendar): keyword, default None
+weir.by_time(default): argument 2, required
+weir.by_time(tz): keyword, default None
+weir.by_time(windows): argument 1, required
+weir.calendars: module
+weir.calendars.restamp_daily: function
+weir.calendars.restamp_daily(): gives DataFrame
+weir.calendars.restamp_daily(calendar): argument 2, required
+weir.calendars.restamp_daily(data): argument 1, required
+weir.calendars.restamp_daily(hours): keyword, default 'regular'
+weir.ceil: function
+weir.ceil(): gives weir.Expr
+weir.ceil(x): argument 1, required
+weir.check_data: function
+weir.check_data(): gives weir.CheckReport
+weir.check_data(columns): keyword, default None
+weir.check_data(data): argument 1, required
+weir.check_data(ignore): keyword, default ()
+weir.check_data(strict): keyword, default False
+weir.clip: function
+weir.clip(): gives weir.Expr
+weir.clip(hi): argument 3, required
+weir.clip(lo): argument 2, required
+weir.clip(x): argument 1, required
+weir.contracts: function
+weir.contracts(): gives weir.units()
+weir.contracts(n): argument 1, required
+weir.contracts(point_value): argument 2, default None
+weir.crossover: function
+weir.crossover(): gives weir.Expr
+weir.crossover(a): argument 1, required
+weir.crossover(b): argument 2, required
+weir.crossunder: function
+weir.crossunder(): gives weir.Expr
+weir.crossunder(a): argument 1, required
+weir.crossunder(b): argument 2, required
+weir.cs_bottom: function
+weir.cs_bottom(): gives weir.Expr
+weir.cs_bottom(among): keyword, default None
+weir.cs_bottom(by): keyword, default None
+weir.cs_bottom(n): argument 2, required
+weir.cs_bottom(x): argument 1, required
+weir.cs_count: function
+weir.cs_count(): gives weir.Expr
+weir.cs_count(among): keyword, default None
+weir.cs_count(by): keyword, default None
+weir.cs_count(x): argument 1, required
+weir.cs_demean: function
+weir.cs_demean(): gives weir.Expr
+weir.cs_demean(among): keyword, default None
+weir.cs_demean(by): keyword, default None
+weir.cs_demean(x): argument 1, required
+weir.cs_mean: function
+weir.cs_mean(): gives weir.Expr
+weir.cs_mean(among): keyword, default None
+weir.cs_mean(by): keyword, default None
+weir.cs_mean(x): argument 1, required
+weir.cs_rank: function
+weir.cs_rank(): gives weir.Expr
+weir.cs_rank(among): keyword, default None
+weir.cs_rank(by): keyword, default None
+weir.cs_rank(pct): keyword, default False
+weir.cs_rank(x): argument 1, required
+weir.cs_sum: function
+weir.cs_sum(): gives weir.Expr
+weir.cs_sum(among): keyword, default None
+weir.cs_sum(by): keyword, default None
+weir.cs_sum(x): argument 1, required
+weir.cs_top: function
+weir.cs_top(): gives weir.Expr
+weir.cs_top(among): keyword, default None
+weir.cs_top(by): keyword, default None
+weir.cs_top(n): argument 2, required
+weir.cs_top(x): argument 1, required
+weir.cs_zscore: function
+weir.cs_zscore(): gives weir.Expr
+weir.cs_zscore(among): keyword, default None
+weir.cs_zscore(by): keyword, default None
+weir.cs_zscore(x): argument 1, required
+weir.cummax: function
+weir.cummax(): gives weir.Expr
+weir.cummax(x): argument 1, required
+weir.cummin: function
+weir.cummin(): gives weir.Expr
+weir.cummin(x): argument 1, required
+weir.cumprod: function
+weir.cumprod(): gives weir.Expr
+weir.cumprod(x): argument 1, required
+weir.cumsum: function
+weir.cumsum(): gives weir.Expr
+weir.cumsum(x): argument 1, required
+weir.day_of_month: function
+weir.day_of_month(): gives weir.Expr
+weir.day_of_month(t): argument 1, required
+weir.day_of_month(tz): argument 2, default 'UTC'
+weir.days: function
+weir.days(): gives weir.Expr
+weir.days(n): argument 1, required
+weir.diff: function
+weir.diff(): gives weir.Expr
+weir.diff(k): argument 2, default 1
+weir.diff(x): argument 1, required
+weir.either: function
+weir.either(): gives weir.Expr
+weir.either(*conds): any more arguments
+weir.ema: function
+weir.ema(): gives weir.Expr
+weir.ema(halflife): keyword, default None
+weir.ema(span): argument 2, default None
+weir.ema(t): keyword, default None
+weir.ema(x): argument 1, required
+weir.engine: function
+weir.engine(): gives str
+weir.exp: function
+weir.exp(): gives weir.Expr
+weir.exp(x): argument 1, required
+weir.expanding_mean: function
+weir.expanding_mean(): gives weir.Expr
+weir.expanding_mean(x): argument 1, required
+weir.expanding_std: function
+weir.expanding_std(): gives weir.Expr
+weir.expanding_std(x): argument 1, required
+weir.explain_error: function
+weir.explain_error(): gives str
+weir.explain_error(code): argument 1, required
+weir.ffill: function
+weir.ffill(): gives weir.Expr
+weir.ffill(x): argument 1, required
+weir.fillna: function
+weir.fillna(): gives weir.Expr
+weir.fillna(value): argument 2, required
+weir.fillna(x): argument 1, required
+weir.floor: function
+weir.floor(): gives weir.Expr
+weir.floor(x): argument 1, required
+weir.from_entry: function
+weir.from_entry(): gives weir.from_entry()
+weir.from_entry(r): argument 1, required
+weir.futures: module [provisional]
+weir.futures.Chain: class [provisional]
+weir.futures.Chain(bars): argument 1, required [provisional]
+weir.futures.Chain(open_interest): keyword, default None [provisional]
+weir.futures.Chain(table): argument 2, required [provisional]
+weir.futures.Chain.__len__: operator [provisional]
+weir.futures.Chain.contracts: attribute [provisional]
+weir.futures.Chain.from_csv: method [provisional]
+weir.futures.Chain.from_csv(): gives weir.futures.Chain [provisional]
+weir.futures.Chain.from_csv(open_interest): keyword, default None [provisional]
+weir.futures.Chain.from_csv(paths): argument 1, required [provisional]
+weir.futures.Chain.from_csv(table): argument 2, required [provisional]
+weir.futures.Chain.from_frames: method [provisional]
+weir.futures.Chain.from_frames(): gives weir.futures.Chain [provisional]
+weir.futures.Chain.from_frames(frames): argument 1, required [provisional]
+weir.futures.Chain.from_frames(open_interest): keyword, default None [provisional]
+weir.futures.Chain.from_frames(table): argument 2, required [provisional]
+weir.futures.Chain.root: attribute [provisional]
+weir.futures.ES: a weir.futures.Spec [provisional]
+weir.futures.ES.calendar: = 'CMES' [provisional]
+weir.futures.ES.months: = 'HMUZ' [provisional]
+weir.futures.ES.point_value: = 50.0 [provisional]
+weir.futures.ES.root: = 'ES' [provisional]
+weir.futures.ES.tick: = 1/4 [provisional]
+weir.futures.Futures: class [provisional]
+weir.futures.Futures(bar): keyword, default None [provisional]
+weir.futures.Futures(calendar): keyword, default None [provisional]
+weir.futures.Futures(roll): argument 2, default None [provisional]
+weir.futures.Futures(spec): argument 1, required [provisional]
+weir.futures.Futures.bar: attribute [provisional]
+weir.futures.Futures.calendar: attribute [provisional]
+weir.futures.Futures.roll: attribute [provisional]
+weir.futures.Futures.spec: attribute [provisional]
+weir.futures.MES: a weir.futures.Spec [provisional]
+weir.futures.MES.calendar: = 'CMES' [provisional]
+weir.futures.MES.months: = 'HMUZ' [provisional]
+weir.futures.MES.point_value: = 5.0 [provisional]
+weir.futures.MES.root: = 'MES' [provisional]
+weir.futures.MES.tick: = 1/4 [provisional]
+weir.futures.MNQ: a weir.futures.Spec [provisional]
+weir.futures.MNQ.calendar: = 'CMES' [provisional]
+weir.futures.MNQ.months: = 'HMUZ' [provisional]
+weir.futures.MNQ.point_value: = 2.0 [provisional]
+weir.futures.MNQ.root: = 'MNQ' [provisional]
+weir.futures.MNQ.tick: = 1/4 [provisional]
+weir.futures.Margin: the same as weir.Margin [provisional]
+weir.futures.NQ: a weir.futures.Spec [provisional]
+weir.futures.NQ.calendar: = 'CMES' [provisional]
+weir.futures.NQ.months: = 'HMUZ' [provisional]
+weir.futures.NQ.point_value: = 20.0 [provisional]
+weir.futures.NQ.root: = 'NQ' [provisional]
+weir.futures.NQ.tick: = 1/4 [provisional]
+weir.futures.Roll: class [provisional]
+weir.futures.Roll(at): keyword, default '08:30' [provisional]
+weir.futures.Roll(confirm): keyword, default 1 [provisional]
+weir.futures.Roll(days): keyword, default 8 [provisional]
+weir.futures.Roll(exit_before): keyword, default 1 [provisional]
+weir.futures.Roll(kind): argument 1, required [provisional]
+weir.futures.Roll(published): keyword, default '08:30' [provisional]
+weir.futures.Roll.at: attribute [provisional]
+weir.futures.Roll.before_expiry: method [provisional]
+weir.futures.Roll.before_expiry(): gives weir.futures.Roll [provisional]
+weir.futures.Roll.before_expiry(at): argument 2, default '08:30' [provisional]
+weir.futures.Roll.before_expiry(days): argument 1, default 8 [provisional]
+weir.futures.Roll.before_expiry(exit_before): keyword, default 1 [provisional]
+weir.futures.Roll.confirm: attribute [provisional]
+weir.futures.Roll.days: attribute [provisional]
+weir.futures.Roll.exit_before: attribute [provisional]
+weir.futures.Roll.kind: attribute [provisional]
+weir.futures.Roll.open_interest: method [provisional]
+weir.futures.Roll.open_interest(): gives weir.futures.Roll [provisional]
+weir.futures.Roll.open_interest(confirm): argument 1, default 1 [provisional]
+weir.futures.Roll.open_interest(exit_before): keyword, default 1 [provisional]
+weir.futures.Roll.open_interest(published): keyword, default '08:30' [provisional]
+weir.futures.Roll.published: attribute [provisional]
+weir.futures.Roll.volume: method [provisional]
+weir.futures.Roll.volume(): gives weir.futures.Roll [provisional]
+weir.futures.Roll.volume(confirm): argument 1, default 1 [provisional]
+weir.futures.Roll.volume(exit_before): keyword, default 1 [provisional]
+weir.futures.Spec: class [provisional]
+weir.futures.Spec(calendar): keyword, default 'CMES' [provisional]
+weir.futures.Spec(expiry): keyword, default None [provisional]
+weir.futures.Spec(months): keyword, default 'HMUZ' [provisional]
+weir.futures.Spec(point_value): keyword, required [provisional]
+weir.futures.Spec(root): argument 1, required [provisional]
+weir.futures.Spec(tick): keyword, required [provisional]
+weir.futures.Spec.calendar: attribute [provisional]
+weir.futures.Spec.contract: method [provisional]
+weir.futures.Spec.contract(): gives str [provisional]
+weir.futures.Spec.contract(month): argument 2, required [provisional]
+weir.futures.Spec.contract(year): argument 1, required [provisional]
+weir.futures.Spec.expiry: attribute [provisional]
+weir.futures.Spec.listing: method [provisional]
+weir.futures.Spec.listing(): gives DataFrame [provisional]
+weir.futures.Spec.listing()[contract]: column [provisional]
+weir.futures.Spec.listing()[first_notice]: column [provisional]
+weir.futures.Spec.listing()[last_trade]: column [provisional]
+weir.futures.Spec.listing(calendar): keyword, default None [provisional]
+weir.futures.Spec.listing(end): argument 2, default None [provisional]
+weir.futures.Spec.listing(start): argument 1, default None [provisional]
+weir.futures.Spec.months: attribute [provisional]
+weir.futures.Spec.point_value: attribute [provisional]
+weir.futures.Spec.root: attribute [provisional]
+weir.futures.Spec.tick: attribute [provisional]
+weir.futures.check_continuous: function [provisional]
+weir.futures.check_continuous(): gives DataFrame [provisional]
+weir.futures.check_continuous()[contract]: column [provisional]
+weir.futures.check_continuous()[return]: column [provisional]
+weir.futures.check_continuous()[t]: column [provisional]
+weir.futures.check_continuous(calendar): keyword, default None [provisional]
+weir.futures.check_continuous(end): keyword, default None [provisional]
+weir.futures.check_continuous(series): argument 1, required [provisional]
+weir.futures.check_continuous(spec): argument 2, required [provisional]
+weir.futures.check_continuous(start): keyword, default None [provisional]
+weir.futures.check_continuous(threshold): keyword, default 5.0 [provisional]
+weir.futures.cme_equity_index_expiry: function [provisional]
+weir.futures.cme_equity_index_expiry(): gives number [provisional]
+weir.futures.cme_equity_index_expiry(calendar): argument 3, default 'CMES' [provisional]
+weir.futures.cme_equity_index_expiry(month): argument 2, required [provisional]
+weir.futures.cme_equity_index_expiry(year): argument 1, required [provisional]
+weir.has_next: function
+weir.has_next(): gives weir.Expr
+weir.has_next(x): argument 1, default None
+weir.highest: function
+weir.highest(): gives weir.Expr
+weir.highest(n): argument 2, required
+weir.highest(t): argument 3, default None
+weir.highest(x): argument 1, required
+weir.hour: function
+weir.hour(): gives weir.Expr
+weir.hour(t): argument 1, required
+weir.hour(tz): argument 2, default 'UTC'
+weir.hours: function
+weir.hours(): gives weir.Expr
+weir.hours(n): argument 1, required
+weir.is_last_bar: function
+weir.is_last_bar(): gives weir.Expr
+weir.is_last_bar(x): argument 1, default None
+weir.isnan: function
+weir.isnan(): gives weir.Expr
+weir.isnan(x): argument 1, required
+weir.lag: function
+weir.lag(): gives weir.Expr
+weir.lag(k): argument 2, default 1
+weir.lag(x): argument 1, required
+weir.lead: function
+weir.lead(): gives weir.Expr
+weir.lead(k): argument 2, default 1
+weir.lead(x): argument 1, required
+weir.limit: function
+weir.limit(): gives weir.limit()
+weir.limit().price: attribute
+weir.limit(price): argument 1, required
+weir.load_state: function
+weir.load_state(): gives weir.LiveSignal or weir.Portfolio.live(universe=...) or weir.Signal.live(universe=...) or weir.Strategy.live() or weir.Strategy.live(contracts=...) or weir.Strategy.live(universe=...)
+weir.load_state(clock): keyword, default None
+weir.load_state(contracts): keyword, default None [provisional]
+weir.load_state(engine): keyword, default None
+weir.load_state(instruments): keyword, default None
+weir.load_state(listing): keyword, default None
+weir.load_state(signal): argument 1, required
+weir.load_state(state): argument 2, required
+weir.load_state(t): keyword, default None
+weir.load_state(universe): keyword, default None
+weir.local_date: function
+weir.local_date(): gives weir.Expr
+weir.local_date(t): argument 1, required
+weir.local_date(tz): argument 2, default 'UTC'
+weir.log: function
+weir.log(): gives weir.Expr
+weir.log(x): argument 1, required
+weir.log_return: function
+weir.log_return(): gives weir.Expr
+weir.log_return(k): argument 2, default 1
+weir.log_return(x): argument 1, required
+weir.lowest: function
+weir.lowest(): gives weir.Expr
+weir.lowest(n): argument 2, required
+weir.lowest(t): argument 3, default None
+weir.lowest(x): argument 1, required
+weir.margin: module
+weir.margin.funding_per_bar: function
+weir.margin.funding_per_bar(): gives Series
+weir.margin.funding_per_bar(bar): keyword, required
+weir.margin.funding_per_bar(bars): argument 2, required
+weir.margin.funding_per_bar(events): argument 1, required
+weir.margin.funding_per_bar(instrument): keyword, default None
+weir.maximum: function
+weir.maximum(): gives weir.Expr
+weir.maximum(a): argument 1, required
+weir.maximum(b): argument 2, required
+weir.microseconds: function
+weir.microseconds(): gives weir.Expr
+weir.microseconds(n): argument 1, required
+weir.milliseconds: function
+weir.milliseconds(): gives weir.Expr
+weir.milliseconds(n): argument 1, required
+weir.minimum: function
+weir.minimum(): gives weir.Expr
+weir.minimum(a): argument 1, required
+weir.minimum(b): argument 2, required
+weir.minute: function
+weir.minute(): gives weir.Expr
+weir.minute(t): argument 1, required
+weir.minute(tz): argument 2, default 'UTC'
+weir.minute_of_day: function
+weir.minute_of_day(): gives weir.Expr
+weir.minute_of_day(t): argument 1, required
+weir.minute_of_day(tz): argument 2, default 'UTC'
+weir.minutes: function
+weir.minutes(): gives weir.Expr
+weir.minutes(n): argument 1, required
+weir.month: function
+weir.month(): gives weir.Expr
+weir.month(t): argument 1, required
+weir.month(tz): argument 2, default 'UTC'
+weir.notional: function
+weir.notional(): gives weir.units()
+weir.notional(x): argument 1, required
+weir.pct_change: function
+weir.pct_change(): gives weir.Expr
+weir.pct_change(k): argument 2, default 1
+weir.pct_change(x): argument 1, required
+weir.percent_of_equity: function
+weir.percent_of_equity(): gives weir.units()
+weir.percent_of_equity(p): argument 1, required
+weir.portfolio: function
+weir.portfolio(): gives function
+weir.portfolio(absent): keyword, default 'hold'
+weir.portfolio(borrow_pct): keyword, default 0.0
+weir.portfolio(capital): keyword, default 100000.0
+weir.portfolio(cash_buffer): keyword, default 0.01
+weir.portfolio(cost_basis): keyword, default 'solve'
+weir.portfolio(costs): keyword, default None
+weir.portfolio(fills): keyword, default 'tradingview'
+weir.portfolio(fn): argument 1, default None
+weir.portfolio(long_only): keyword, default True
+weir.portfolio(max_gross): keyword, default 1.0
+weir.portfolio(min_notional): keyword, default 0.0
+weir.portfolio(name): keyword, default None
+weir.portfolio(restated): keyword, default None
+weir.portfolio(splits): keyword, default False
+weir.research: module
+weir.research.choice: class
+weir.research.choice(options): argument 1, required
+weir.research.choice.options: attribute
+weir.research.choice.sample: method
+weir.research.choice.sample(): gives list
+weir.research.choice.sample(n): argument 2, required
+weir.research.choice.sample(rng): argument 1, required
+weir.research.deflated_sharpe: function
+weir.research.deflated_sharpe(): gives dict
+weir.research.deflated_sharpe()[T]: key: number
+weir.research.deflated_sharpe()[V]: key: number
+weir.research.deflated_sharpe()[best]: key: number
+weir.research.deflated_sharpe()[draws]: key: ndarray
+weir.research.deflated_sharpe()[dsr]: key: number
+weir.research.deflated_sharpe()[dsr_eff]: key: number
+weir.research.deflated_sharpe()[dsr_serial]: key: number
+weir.research.deflated_sharpe()[expected_max]: key: number
+weir.research.deflated_sharpe()[kurtosis]: key: number
+weir.research.deflated_sharpe()[n]: key: number
+weir.research.deflated_sharpe()[n_eff]: key: number
+weir.research.deflated_sharpe()[p_max]: key: number
+weir.research.deflated_sharpe()[sharpe_best]: key: number
+weir.research.deflated_sharpe()[skew]: key: number
+weir.research.deflated_sharpe()[sr0]: key: number
+weir.research.deflated_sharpe(block): keyword, default 1
+weir.research.deflated_sharpe(draws): keyword, default 10000
+weir.research.deflated_sharpe(returns): argument 1, required
+weir.research.deflated_sharpe(seed): keyword, default 0
+weir.research.effective_trials: function
+weir.research.effective_trials(): gives dict
+weir.research.effective_trials()[draws]: key: ndarray
+weir.research.effective_trials()[expected_max]: key: number
+weir.research.effective_trials()[n]: key: number
+weir.research.effective_trials()[n_eff]: key: number
+weir.research.effective_trials(block): keyword, default 1
+weir.research.effective_trials(draws): keyword, default 10000
+weir.research.effective_trials(returns): argument 1, required
+weir.research.effective_trials(seed): keyword, default 0
+weir.research.forward_returns: function
+weir.research.forward_returns(): gives ndarray
+weir.research.forward_returns(k): argument 2, default 1
+weir.research.forward_returns(prices): argument 1, required
+weir.research.fragility: function
+weir.research.fragility(): gives weir.research.fragility()
+weir.research.fragility().best_share: attribute, dict
+weir.research.fragility().best_share[best_1]: key: number
+weir.research.fragility().best_share[best_3]: key: number
+weir.research.fragility().breaks: attribute, list
+weir.research.fragility().control: attribute, dict
+weir.research.fragility().curve: method
+weir.research.fragility().curve(): gives Series
+weir.research.fragility().curve(name): argument 1, required
+weir.research.fragility().freq: attribute, str
+weir.research.fragility().not_run: attribute, dict
+weir.research.fragility().periods: attribute, number
+weir.research.fragility().program: method
+weir.research.fragility().program(): gives weir.Strategy
+weir.research.fragility().program(name): argument 1, required
+weir.research.fragility().result: method
+weir.research.fragility().result(): gives weir.Result
+weir.research.fragility().result(name): argument 1, required
+weir.research.fragility().sweep: attribute, weir.SweepResult
+weir.research.fragility().table: attribute, DataFrame
+weir.research.fragility().table[control_median]: column
+weir.research.fragility().table[control_pct]: column
+weir.research.fragility().table[d_sharpe]: column
+weir.research.fragility().table[kept]: column
+weir.research.fragility().table[max_drawdown_pct]: column
+weir.research.fragility().table[note]: column
+weir.research.fragility().table[return_pct]: column
+weir.research.fragility().table[ruined]: column
+weir.research.fragility().table[sharpe]: column
+weir.research.fragility().table[sharpe_hi]: column
+weir.research.fragility().table[sharpe_lo]: column
+weir.research.fragility().table[status]: column
+weir.research.fragility().table[trades]: column
+weir.research.fragility().table[verdict]: column
+weir.research.fragility().table.index[stress]: index
+weir.research.fragility().weakens: attribute, list
+weir.research.fragility().worst: attribute, Series
+weir.research.fragility().worst[control_median]: key: number
+weir.research.fragility().worst[control_pct]: key: number
+weir.research.fragility().worst[d_sharpe]: key: number
+weir.research.fragility().worst[kept]: key: number
+weir.research.fragility().worst[max_drawdown_pct]: key: number
+weir.research.fragility().worst[note]: key
+weir.research.fragility().worst[return_pct]: key: number
+weir.research.fragility().worst[ruined]: key
+weir.research.fragility().worst[sharpe]: key: number
+weir.research.fragility().worst[sharpe_hi]: key: number
+weir.research.fragility().worst[sharpe_lo]: key: number
+weir.research.fragility().worst[status]: key: str
+weir.research.fragility().worst[trades]: key: number
+weir.research.fragility().worst[verdict]: key
+weir.research.fragility(**cols): any more keywords
+weir.research.fragility(aggregate): keyword, default None
+weir.research.fragility(base): keyword, default None
+weir.research.fragility(combined): keyword, default True
+weir.research.fragility(control): keyword, default 0
+weir.research.fragility(costs): keyword, default (2, 3)
+weir.research.fragility(data): argument 2, default None
+weir.research.fragility(delay): keyword, default 1
+weir.research.fragility(drop_best): keyword, default (1, 3)
+weir.research.fragility(engine): keyword, default None
+weir.research.fragility(freq): keyword, default 'B'
+weir.research.fragility(impact): keyword, default 0.0
+weir.research.fragility(max_participation): keyword, default 0.1
+weir.research.fragility(periods): keyword, default 252
+weir.research.fragility(prepare): keyword, default None
+weir.research.fragility(seed): keyword, default 0
+weir.research.fragility(shifts): keyword, default (0.3333333333333333, 0.6666666666666666)
+weir.research.fragility(start): keyword, default 0
+weir.research.fragility(start_method): keyword, default None
+weir.research.fragility(strategy): argument 1, required
+weir.research.fragility(workers): keyword, default None
+weir.research.fragility(worst_fill): keyword, default True
+weir.research.ic_series: function
+weir.research.ic_series(): gives function
+weir.research.ic_series().horizon: attribute
+weir.research.ic_series().overlap: attribute
+weir.research.ic_series(fwd): argument 1, required
+weir.research.ic_series(horizon): keyword, default None
+weir.research.ic_series(method): argument 2, default 'spearman'
+weir.research.ic_series(overlap): keyword, default 'hansen_hodrick'
+weir.research.information_coefficient: function
+weir.research.information_coefficient(): gives number
+weir.research.information_coefficient(fwd_returns): argument 2, required
+weir.research.information_coefficient(method): argument 3, default 'spearman'
+weir.research.information_coefficient(signal_values): argument 1, required
+weir.research.integers: class
+weir.research.integers(high): argument 2, required
+weir.research.integers(low): argument 1, required
+weir.research.integers.high: attribute
+weir.research.integers.low: attribute
+weir.research.integers.sample: method
+weir.research.integers.sample(): gives ndarray
+weir.research.integers.sample(n): argument 2, required
+weir.research.integers.sample(rng): argument 1, required
+weir.research.loguniform: class
+weir.research.loguniform(high): argument 2, required
+weir.research.loguniform(low): argument 1, required
+weir.research.loguniform.high: attribute
+weir.research.loguniform.low: attribute
+weir.research.loguniform.sample: method
+weir.research.loguniform.sample(): gives ndarray
+weir.research.loguniform.sample(n): argument 2, required
+weir.research.loguniform.sample(rng): argument 1, required
+weir.research.pbo: function
+weir.research.pbo(): gives dict
+weir.research.pbo()[degradation]: key: dict
+weir.research.pbo()[degradation][intercept]: key: number
+weir.research.pbo()[degradation][slope]: key: number
+weir.research.pbo()[is_metric]: key: ndarray
+weir.research.pbo()[logits]: key: ndarray
+weir.research.pbo()[n]: key: number
+weir.research.pbo()[oos_metric]: key: ndarray
+weir.research.pbo()[p_oos_loss]: key: number
+weir.research.pbo()[pbo]: key: number
+weir.research.pbo()[splits]: key: number
+weir.research.pbo(blocks): keyword, default 16
+weir.research.pbo(horizon): keyword, default None
+weir.research.pbo(metric): keyword, default 'sharpe'
+weir.research.pbo(returns): argument 1, required
+weir.research.random_entry_control: function
+weir.research.random_entry_control(): gives dict
+weir.research.random_entry_control()[entries]: key: number
+weir.research.random_entry_control()[median]: key: number
+weir.research.random_entry_control()[p5]: key: number
+weir.research.random_entry_control()[p95]: key: number
+weir.research.random_entry_control()[percentile]: key: number
+weir.research.random_entry_control()[runs]: key: ndarray
+weir.research.random_entry_control()[sharpe]: key: number
+weir.research.random_entry_control(**cols): any more keywords
+weir.research.random_entry_control(data): argument 2, default None
+weir.research.random_entry_control(engine): keyword, default None
+weir.research.random_entry_control(freq): keyword, default 'B'
+weir.research.random_entry_control(periods): keyword, default 252
+weir.research.random_entry_control(runs): keyword, default 300
+weir.research.random_entry_control(seed): keyword, default 0
+weir.research.random_entry_control(start): keyword, default 0
+weir.research.random_entry_control(strategy): argument 1, required
+weir.research.random_settings: function
+weir.research.random_settings(): gives DataFrame
+weir.research.random_settings(n): argument 2, required
+weir.research.random_settings(seed): argument 3, default 0
+weir.research.random_settings(space): argument 1, required
+weir.research.stats: function
+weir.research.stats(): gives dict
+weir.research.stats()[halves]: key: tuple
+weir.research.stats()[max_drawdown_pct]: key: number
+weir.research.stats()[profit_factor]: key: number
+weir.research.stats()[return_pct]: key: number
+weir.research.stats()[ruined]: key
+weir.research.stats()[sharpe]: key: number
+weir.research.stats()[sharpe_hi]: key: number
+weir.research.stats()[sharpe_lo]: key: number
+weir.research.stats()[trades]: key: number
+weir.research.stats()[win_rate_pct]: key: number
+weir.research.stats(capital): argument 3, required
+weir.research.stats(equity): argument 1, required
+weir.research.stats(freq): argument 5, default 'B'
+weir.research.stats(periods): argument 4, default 252
+weir.research.stats(trade_pnl): argument 2, required
+weir.research.uniform: class
+weir.research.uniform(high): argument 2, required
+weir.research.uniform(low): argument 1, required
+weir.research.uniform.high: attribute
+weir.research.uniform.low: attribute
+weir.research.uniform.sample: method
+weir.research.uniform.sample(): gives ndarray
+weir.research.uniform.sample(n): argument 2, required
+weir.research.uniform.sample(rng): argument 1, required
+weir.research.walk_forward: function
+weir.research.walk_forward(): gives dict
+weir.research.walk_forward()[cash_windows]: key: number
+weir.research.walk_forward()[kind]: key: str
+weir.research.walk_forward()[picks]: key: number
+weir.research.walk_forward()[returns]: key: Series
+weir.research.walk_forward()[stats]: key: dict
+weir.research.walk_forward()[stats][halves]: key: tuple
+weir.research.walk_forward()[stats][max_drawdown_pct]: key: number
+weir.research.walk_forward()[stats][profit_factor]: key: number
+weir.research.walk_forward()[stats][return_pct]: key: number
+weir.research.walk_forward()[stats][ruined]: key
+weir.research.walk_forward()[stats][sharpe]: key: number
+weir.research.walk_forward()[stats][sharpe_hi]: key: number
+weir.research.walk_forward()[stats][sharpe_lo]: key: number
+weir.research.walk_forward()[stats][trades]: key: number
+weir.research.walk_forward()[stats][win_rate_pct]: key: number
+weir.research.walk_forward()[switch_cost_model]: key: str
+weir.research.walk_forward()[windows]: key: DataFrame
+weir.research.walk_forward()[windows][median_test_sharpe]: column
+weir.research.walk_forward()[windows][pick]: column
+weir.research.walk_forward()[windows][purged_periods]: column, with horizon=
+weir.research.walk_forward()[windows][reference_test_sharpe]: column
+weir.research.walk_forward()[windows][settings]: column
+weir.research.walk_forward()[windows][switch_cost]: column
+weir.research.walk_forward()[windows][test_end]: column
+weir.research.walk_forward()[windows][test_periods]: column
+weir.research.walk_forward()[windows][test_rank]: column
+weir.research.walk_forward()[windows][test_sharpe]: column
+weir.research.walk_forward()[windows][test_start]: column
+weir.research.walk_forward()[windows][train_end]: column
+weir.research.walk_forward()[windows][train_periods]: column
+weir.research.walk_forward()[windows][train_sharpe]: column
+weir.research.walk_forward()[windows][train_start]: column
+weir.research.walk_forward(anchored): keyword, default True
+weir.research.walk_forward(first_test): keyword, default None
+weir.research.walk_forward(horizon): keyword, default None
+weir.research.walk_forward(min_trades): keyword, default 0
+weir.research.walk_forward(overlap): keyword, default 'hansen_hodrick'
+weir.research.walk_forward(periods): keyword, default 252
+weir.research.walk_forward(reference): keyword, default None
+weir.research.walk_forward(returns): argument 1, required
+weir.research.walk_forward(score): keyword, default False
+weir.research.walk_forward(select): keyword, default 'sharpe'
+weir.research.walk_forward(switch_cost): keyword, default None
+weir.research.walk_forward(test): keyword, required
+weir.research.walk_forward(trades): keyword, default None
+weir.research.walk_forward(train): keyword, required
+weir.retick: function
+weir.retick(): gives weir.Expr
+weir.retick(rounding): argument 3, default None
+weir.retick(tick): argument 2, required
+weir.retick(x): argument 1, required
+weir.risk: function
+weir.risk(): gives weir.units()
+weir.risk(amount): argument 1, required
+weir.rolling_corr: function
+weir.rolling_corr(): gives weir.Expr
+weir.rolling_corr(n): argument 3, required
+weir.rolling_corr(t): argument 4, default None
+weir.rolling_corr(x): argument 1, required
+weir.rolling_corr(y): argument 2, required
+weir.rolling_count: function
+weir.rolling_count(): gives weir.Expr
+weir.rolling_count(cond): argument 1, required
+weir.rolling_count(n): argument 2, required
+weir.rolling_cov: function
+weir.rolling_cov(): gives weir.Expr
+weir.rolling_cov(n): argument 3, required
+weir.rolling_cov(t): argument 4, default None
+weir.rolling_cov(x): argument 1, required
+weir.rolling_cov(y): argument 2, required
+weir.rolling_kurt: function
+weir.rolling_kurt(): gives weir.Expr
+weir.rolling_kurt(n): argument 2, required
+weir.rolling_kurt(x): argument 1, required
+weir.rolling_max: function
+weir.rolling_max(): gives weir.Expr
+weir.rolling_max(n): argument 2, required
+weir.rolling_max(t): argument 3, default None
+weir.rolling_max(x): argument 1, required
+weir.rolling_mean: function
+weir.rolling_mean(): gives weir.Expr
+weir.rolling_mean(n): argument 2, required
+weir.rolling_mean(t): argument 3, default None
+weir.rolling_mean(x): argument 1, required
+weir.rolling_meandev: function
+weir.rolling_meandev(): gives weir.Expr
+weir.rolling_meandev(n): argument 2, required
+weir.rolling_meandev(x): argument 1, required
+weir.rolling_median: function
+weir.rolling_median(): gives weir.Expr
+weir.rolling_median(n): argument 2, required
+weir.rolling_median(t): argument 3, default None
+weir.rolling_median(x): argument 1, required
+weir.rolling_min: function
+weir.rolling_min(): gives weir.Expr
+weir.rolling_min(n): argument 2, required
+weir.rolling_min(t): argument 3, default None
+weir.rolling_min(x): argument 1, required
+weir.rolling_quantile: function
+weir.rolling_quantile(): gives weir.Expr
+weir.rolling_quantile(interpolation): argument 4, default 'linear'
+weir.rolling_quantile(n): argument 2, required
+weir.rolling_quantile(q): argument 3, required
+weir.rolling_quantile(t): argument 5, default None
+weir.rolling_quantile(x): argument 1, required
+weir.rolling_rank: function
+weir.rolling_rank(): gives weir.Expr
+weir.rolling_rank(ascending): argument 4, default True
+weir.rolling_rank(method): argument 3, default 'average'
+weir.rolling_rank(n): argument 2, required
+weir.rolling_rank(pct): argument 5, default False
+weir.rolling_rank(t): argument 6, default None
+weir.rolling_rank(x): argument 1, required
+weir.rolling_regression: function
+weir.rolling_regression(): gives weir.Regression
+weir.rolling_regression(n): argument 2, required
+weir.rolling_regression(on): argument 5, default None
+weir.rolling_regression(t): argument 4, default None
+weir.rolling_regression(x): argument 3, default None
+weir.rolling_regression(y): argument 1, required
+weir.rolling_skew: function
+weir.rolling_skew(): gives weir.Expr
+weir.rolling_skew(n): argument 2, required
+weir.rolling_skew(x): argument 1, required
+weir.rolling_std: function
+weir.rolling_std(): gives weir.Expr
+weir.rolling_std(n): argument 2, required
+weir.rolling_std(t): argument 3, default None
+weir.rolling_std(x): argument 1, required
+weir.rolling_sum: function
+weir.rolling_sum(): gives weir.Expr
+weir.rolling_sum(n): argument 2, required
+weir.rolling_sum(t): argument 3, default None
+weir.rolling_sum(x): argument 1, required
+weir.rolling_var: function
+weir.rolling_var(): gives weir.Expr
+weir.rolling_var(n): argument 2, required
+weir.rolling_var(t): argument 3, default None
+weir.rolling_var(x): argument 1, required
+weir.rolling_vwap: function
+weir.rolling_vwap(): gives weir.Expr
+weir.rolling_vwap(n): argument 3, required
+weir.rolling_vwap(price): argument 1, required
+weir.rolling_vwap(t): argument 4, default None
+weir.rolling_vwap(volume): argument 2, required
+weir.rolling_weighted: function
+weir.rolling_weighted(): gives weir.Expr
+weir.rolling_weighted(weights): argument 2, required
+weir.rolling_weighted(x): argument 1, required
+weir.round_to_tick: function
+weir.round_to_tick(): gives DataFrame
+weir.round_to_tick(data): argument 1, required
+weir.round_to_tick(ticks): argument 2, required
+weir.run: module [provisional]
+weir.run.Bar: class [provisional]
+weir.run.Bar(arrived_us): argument 4, required [provisional]
+weir.run.Bar(ends_us): argument 5, required [provisional]
+weir.run.Bar(instrument): argument 1, required [provisional]
+weir.run.Bar(t_us): argument 2, required [provisional]
+weir.run.Bar(values): argument 3, required [provisional]
+weir.run.Bar.arrived_us: attribute [provisional]
+weir.run.Bar.ends_us: attribute [provisional]
+weir.run.Bar.instrument: attribute [provisional]
+weir.run.Bar.t_us: attribute [provisional]
+weir.run.Bar.values: attribute [provisional]
+weir.run.Comparison: class [provisional]
+weir.run.Comparison.bars: attribute, number [provisional]
+weir.run.Comparison.extra: attribute, list [provisional]
+weir.run.Comparison.missing: attribute, list [provisional]
+weir.run.Comparison.revised: attribute, list [provisional]
+weir.run.CsvBars: class [provisional]
+weir.run.CsvBars(data): argument 1, required [provisional]
+weir.run.CsvBars(time): keyword, default None [provisional]
+weir.run.CsvBars(tz): keyword, default None [provisional]
+weir.run.CsvBars.__len__: operator [provisional]
+weir.run.CsvBars.instruments: attribute [provisional]
+weir.run.CsvBars.tz: attribute [provisional]
+weir.run.DataError: exception (RunError) [provisional]
+weir.run.DataError.code: attribute = 3 [provisional]
+weir.run.FollowBars: class [provisional]
+weir.run.FollowBars(format): keyword, default None [provisional]
+weir.run.FollowBars(path): argument 1, required [provisional]
+weir.run.FollowBars(time): keyword, default None [provisional]
+weir.run.FollowBars(tz): keyword, default None [provisional]
+weir.run.FollowBars.instruments: attribute [provisional]
+weir.run.FollowBars.tz: attribute [provisional]
+weir.run.Locked: exception (RunError) [provisional]
+weir.run.Locked.code: attribute = 6 [provisional]
+weir.run.PaperBroker: class [provisional]
+weir.run.ParityError: exception (RunError) [provisional]
+weir.run.ParityError.code: attribute = 2 [provisional]
+weir.run.Refused: exception (RunError) [provisional]
+weir.run.Refused.code: attribute = 5 [provisional]
+weir.run.Replay: class [provisional]
+weir.run.Replay.bars: attribute, number [provisional]
+weir.run.Replay.days: attribute, number [provisional]
+weir.run.Replay.engine: attribute, str [provisional]
+weir.run.Replay.fills: attribute, number [provisional]
+weir.run.Replay.refused: attribute, list [provisional]
+weir.run.Replay.rejected: attribute, list [provisional]
+weir.run.Replay.run_dir: attribute, str [provisional]
+weir.run.Replay.steps: attribute, number [provisional]
+weir.run.Replay.trades: attribute, number [provisional]
+weir.run.Replay.unchecked: attribute [provisional]
+weir.run.Replay.uncommitted: attribute, list [provisional]
+weir.run.RunError: exception [provisional]
+weir.run.RunError.code: attribute = 1 [provisional]
+weir.run.RunStep: class [provisional]
+weir.run.RunStep.reason: attribute, str [provisional]
+weir.run.RunStep.step: attribute, weir.Strategy.live().update() [provisional]
+weir.run.RunStep.t: attribute, Timestamp [provisional]
+weir.run.Runner: class [provisional]
+weir.run.Runner(bar): keyword, default None [provisional]
+weir.run.Runner(bars): keyword, required [provisional]
+weir.run.Runner(broker): keyword, default None [provisional]
+weir.run.Runner(calendar): keyword, default None [provisional]
+weir.run.Runner(clock_tolerance): keyword, default None [provisional]
+weir.run.Runner(deadline): keyword, default None [provisional]
+weir.run.Runner(engine): keyword, default None [provisional]
+weir.run.Runner(instrument): keyword, default None [provisional]
+weir.run.Runner(run_dir): keyword, required [provisional]
+weir.run.Runner(skip_refused): keyword, default False [provisional]
+weir.run.Runner(source): keyword, default None [provisional]
+weir.run.Runner(strategy): argument 1, required [provisional]
+weir.run.Runner(universe): keyword, default None [provisional]
+weir.run.Runner(warmup): keyword, default None [provisional]
+weir.run.Runner.close: method [provisional]
+weir.run.Runner.close(): gives nothing [provisional]
+weir.run.Runner.continued: attribute [provisional]
+weir.run.Runner.engine: attribute [provisional]
+weir.run.Runner.equity: attribute [provisional]
+weir.run.Runner.events: attribute [provisional]
+weir.run.Runner.events[][at]: key: str [provisional]
+weir.run.Runner.events[][detail]: key: str [provisional]
+weir.run.Runner.events[][event]: key: str [provisional]
+weir.run.Runner.events[][instrument]: key: str [provisional]
+weir.run.Runner.events[][t]: key: str [provisional]
+weir.run.Runner.forever: method [provisional]
+weir.run.Runner.ledger: attribute [provisional]
+weir.run.Runner.ledger[entry_price]: column [provisional]
+weir.run.Runner.ledger[entry_time]: column [provisional]
+weir.run.Runner.ledger[exit_price]: column [provisional]
+weir.run.Runner.ledger[exit_time]: column [provisional]
+weir.run.Runner.ledger[fills]: column [provisional]
+weir.run.Runner.ledger[instrument]: column [provisional]
+weir.run.Runner.ledger[pnl]: column [provisional]
+weir.run.Runner.ledger[qty]: column [provisional]
+weir.run.Runner.ledger[reason]: column [provisional]
+weir.run.Runner.ledger[side]: column [provisional]
+weir.run.Runner.ledger[stop]: column [provisional]
+weir.run.Runner.ledger[target]: column [provisional]
+weir.run.Runner.left_out: attribute [provisional]
+weir.run.Runner.run_dir: attribute [provisional]
+weir.run.Runner.start_equity: attribute [provisional]
+weir.run.Runner.step: method [provisional]
+weir.run.Runner.step(): gives weir.run.RunStep [provisional]
+weir.run.Runner.stop: method [provisional]
+weir.run.Runner.strategy: attribute [provisional]
+weir.run.Runner.unfinished: attribute [provisional]
+weir.run.Runner.universe: attribute [provisional]
+weir.run.Runner.until_end: method [provisional]
+weir.run.Runner.until_end(): gives weir.run.Runner [provisional]
+weir.run.Runner.warmed_up: attribute [provisional]
+weir.run.StrategyError: exception (RunError) [provisional]
+weir.run.StrategyError.code: attribute = 4 [provisional]
+weir.run.WriteError: exception (RunError) [provisional]
+weir.run.WriteError.code: attribute = 8 [provisional]
+weir.run.compare: function [provisional]
+weir.run.compare(): gives weir.run.Comparison [provisional]
+weir.run.compare(data): argument 2, required [provisional]
+weir.run.compare(run_dir): argument 1, required [provisional]
+weir.run.order_id: function [provisional]
+weir.run.order_id(): gives str [provisional]
+weir.run.order_id(fingerprint): argument 1, required [provisional]
+weir.run.order_id(instrument): argument 3, required [provisional]
+weir.run.order_id(n): argument 5, default 0 [provisional]
+weir.run.order_id(reason): argument 4, required [provisional]
+weir.run.order_id(t_us): argument 2, required [provisional]
+weir.run.replay: function [provisional]
+weir.run.replay(): gives weir.run.Replay [provisional]
+weir.run.replay(engine): keyword, default None [provisional]
+weir.run.replay(run_dir): argument 1, required [provisional]
+weir.run.replay(strategy): argument 2, default None [provisional]
+weir.scan: function
+weir.scan(): gives tuple or weir.Expr
+weir.scan(init): argument 1, required
+weir.scan(on): keyword, default None
+weir.scan(step): argument 2, required
+weir.scan(unit): keyword, default None
+weir.seconds: function
+weir.seconds(): gives weir.Expr
+weir.seconds(n): argument 1, required
+weir.session_close: function
+weir.session_close(): gives weir.Expr
+weir.session_close(at): argument 2, default None
+weir.session_close(bar): keyword, required
+weir.session_close(calendar): keyword, default None
+weir.session_close(t): argument 1, required
+weir.session_close(tz): argument 3, default 'UTC'
+weir.session_open: function
+weir.session_open(): gives weir.Expr
+weir.session_open(at): argument 2, required
+weir.session_open(t): argument 1, required
+weir.session_open(tz): argument 3, default 'UTC'
+weir.sign: function
+weir.sign(): gives weir.Expr
+weir.sign(x): argument 1, required
+weir.signal: function
+weir.signal(): gives function or weir.Signal
+weir.signal(fn): argument 1, default None
+weir.signal(futures): keyword, default None [provisional]
+weir.signal(name): keyword, default None
+weir.sqrt: function
+weir.sqrt(): gives weir.Expr
+weir.sqrt(x): argument 1, required
+weir.stop: function
+weir.stop(): gives weir.stop()
+weir.stop().price: attribute
+weir.stop(price): argument 1, required
+weir.stop_limit: function
+weir.stop_limit(): gives weir.stop_limit()
+weir.stop_limit().limit: attribute
+weir.stop_limit().stop: attribute
+weir.stop_limit(limit): argument 2, required
+weir.stop_limit(stop): argument 1, required
+weir.strategy: function
+weir.strategy(): gives function or weir.Strategy
+weir.strategy(account_rules): keyword, default None
+weir.strategy(bar): keyword, default None
+weir.strategy(borrow_pct): keyword, default None
+weir.strategy(capacity): keyword, default None
+weir.strategy(capital): keyword, default 10000.0
+weir.strategy(cash_pct): keyword, default None
+weir.strategy(costs): keyword, default None
+weir.strategy(fills): keyword, default 'tradingview'
+weir.strategy(fn): argument 1, default None
+weir.strategy(funding_every): keyword, default None
+weir.strategy(funding_pct): keyword, default None
+weir.strategy(futures): keyword, default None [provisional]
+weir.strategy(margin): keyword, default None
+weir.strategy(name): keyword, default None
+weir.strategy(restated): keyword, default None
+weir.strategy(roll_costs): keyword, default None [provisional]
+weir.strategy(roll_fill): keyword, default 'legs' [provisional]
+weir.strategy(size): keyword, default None
+weir.strategy(sleeves): keyword, default None
+weir.strategy(splits): keyword, default False
+weir.sweep: function
+weir.sweep(): gives weir.SweepResult
+weir.sweep(chunk): keyword, default None
+weir.sweep(columns): keyword, default None
+weir.sweep(data): argument 2, default None
+weir.sweep(engine): keyword, default None
+weir.sweep(errors): keyword, default 'record'
+weir.sweep(freq): keyword, default 'B'
+weir.sweep(grid): keyword, default None
+weir.sweep(keep): keyword, default 20
+weir.sweep(make): argument 1, required
+weir.sweep(periods): keyword, default 252
+weir.sweep(reference): keyword, default None
+weir.sweep(score): keyword, default None
+weir.sweep(settings): keyword, default None
+weir.sweep(start_method): keyword, default None
+weir.sweep(workers): keyword, default None
+weir.ta: module
+weir.ta.Bands: class (tuple)
+weir.ta.Bands.lower: attribute, item 3
+weir.ta.Bands.mid: attribute, item 1
+weir.ta.Bands.upper: attribute, item 2
+weir.ta.CONVENTIONS: dict
+weir.ta.CONVENTIONS[tradingview]: key: str
+weir.ta.DEFAULT: str = 'tradingview'
+weir.ta.DMI: class (tuple)
+weir.ta.DMI.adx: attribute, item 3
+weir.ta.DMI.minus: attribute, item 2
+weir.ta.DMI.plus: attribute, item 1
+weir.ta.MACD: class (tuple)
+weir.ta.MACD.hist: attribute, item 3
+weir.ta.MACD.macd: attribute, item 1
+weir.ta.MACD.signal: attribute, item 2
+weir.ta.SUPERSEDED: dict
+weir.ta.Stoch: class (tuple)
+weir.ta.Stoch.d: attribute, item 2
+weir.ta.Stoch.k: attribute, item 1
+weir.ta.__version__: str
+weir.ta.atr: function
+weir.ta.atr(): gives weir.Expr
+weir.ta.atr(close): argument 3, required
+weir.ta.atr(high): argument 1, required
+weir.ta.atr(length): argument 4, required
+weir.ta.atr(low): argument 2, required
+weir.ta.bb: function
+weir.ta.bb(): gives weir.ta.Bands
+weir.ta.bb(length): argument 2, default 20
+weir.ta.bb(ma): argument 4, default 'sma'
+weir.ta.bb(mult): argument 3, default 2.0
+weir.ta.bb(series): argument 1, required
+weir.ta.cci: function
+weir.ta.cci(): gives weir.Expr
+weir.ta.cci(length): argument 2, default 20
+weir.ta.cci(source): argument 1, required
+weir.ta.dmi: function
+weir.ta.dmi(): gives weir.ta.DMI
+weir.ta.dmi(adx_smoothing): argument 5, default 14
+weir.ta.dmi(close): argument 3, required
+weir.ta.dmi(di_length): argument 4, default 14
+weir.ta.dmi(high): argument 1, required
+weir.ta.dmi(low): argument 2, required
+weir.ta.ema: function
+weir.ta.ema(): gives weir.Expr
+weir.ta.ema(length): argument 2, required
+weir.ta.ema(source): argument 1, required
+weir.ta.kc: function
+weir.ta.kc(): gives weir.ta.Bands
+weir.ta.kc(close): argument 3, required
+weir.ta.kc(high): argument 1, required
+weir.ta.kc(length): argument 4, default 20
+weir.ta.kc(low): argument 2, required
+weir.ta.kc(mult): argument 5, default 2.0
+weir.ta.kc(series): argument 7, default None
+weir.ta.kc(use_true_range): argument 6, default True
+weir.ta.macd: function
+weir.ta.macd(): gives weir.ta.MACD
+weir.ta.macd(fastlen): argument 2, default 12
+weir.ta.macd(siglen): argument 4, default 9
+weir.ta.macd(slowlen): argument 3, default 26
+weir.ta.macd(source): argument 1, required
+weir.ta.percentile_nearest_rank: function
+weir.ta.percentile_nearest_rank(): gives weir.Expr
+weir.ta.percentile_nearest_rank(length): argument 2, required
+weir.ta.percentile_nearest_rank(percentage): argument 3, required
+weir.ta.percentile_nearest_rank(source): argument 1, required
+weir.ta.rma: function
+weir.ta.rma(): gives weir.Expr
+weir.ta.rma(length): argument 2, required
+weir.ta.rma(source): argument 1, required
+weir.ta.rsi: function
+weir.ta.rsi(): gives weir.Expr
+weir.ta.rsi(length): argument 2, required
+weir.ta.rsi(source): argument 1, required
+weir.ta.sma: function
+weir.ta.sma(): gives weir.Expr
+weir.ta.sma(length): argument 2, required
+weir.ta.sma(source): argument 1, required
+weir.ta.stdev: function
+weir.ta.stdev(): gives weir.Expr
+weir.ta.stdev(biased): argument 3, default True
+weir.ta.stdev(length): argument 2, required
+weir.ta.stdev(source): argument 1, required
+weir.ta.stoch: function
+weir.ta.stoch(): gives weir.Expr
+weir.ta.stoch(high): argument 2, required
+weir.ta.stoch(length): argument 4, required
+weir.ta.stoch(low): argument 3, required
+weir.ta.stoch(source): argument 1, required
+weir.ta.stoch_kd: function
+weir.ta.stoch_kd(): gives weir.ta.Stoch
+weir.ta.stoch_kd(high): argument 2, required
+weir.ta.stoch_kd(low): argument 3, required
+weir.ta.stoch_kd(period_d): argument 6, default 3
+weir.ta.stoch_kd(period_k): argument 4, default 14
+weir.ta.stoch_kd(smooth_k): argument 5, default 1
+weir.ta.stoch_kd(source): argument 1, required
+weir.ta.tr: function
+weir.ta.tr(): gives weir.Expr
+weir.ta.tr(close): argument 3, required
+weir.ta.tr(handle_na): argument 4, default False
+weir.ta.tr(high): argument 1, required
+weir.ta.tr(low): argument 2, required
+weir.ta.wma: function
+weir.ta.wma(): gives weir.Expr
+weir.ta.wma(length): argument 2, required
+weir.ta.wma(source): argument 1, required
+weir.timeframe: function
+weir.timeframe(): gives weir.Timeframe
+weir.timeframe(bar): keyword, default None
+weir.timeframe(calendar): keyword, default '24/7'
+weir.timeframe(hours): keyword, default 'regular'
+weir.timeframe(spec): argument 1, required
+weir.timeframe(t): keyword, default None
+weir.timeframe(tz): keyword, default 'UTC'
+weir.trail: function
+weir.trail(): gives weir.trail()
+weir.trail().activate: attribute
+weir.trail().distance: attribute
+weir.trail(activate): argument 2, default None
+weir.trail(distance): argument 1, required
+weir.units: function
+weir.units(): gives weir.units()
+weir.units().point_value: attribute
+weir.units().value: attribute
+weir.units(n): argument 1, required
+weir.valuewhen: function
+weir.valuewhen(): gives weir.Expr
+weir.valuewhen(cond): argument 1, required
+weir.valuewhen(occurrence): argument 3, default 0
+weir.valuewhen(x): argument 2, required
+weir.vwap: function
+weir.vwap(): gives weir.Expr
+weir.vwap(price): argument 1, required
+weir.vwap(volume): argument 2, required
+weir.weekday: function
+weir.weekday(): gives weir.Expr
+weir.weekday(t): argument 1, required
+weir.weekday(tz): argument 2, default 'UTC'
+weir.where: function
+weir.where(): gives weir.Expr
+weir.where(a): argument 2, required
+weir.where(b): argument 3, default nan
+weir.where(cond): argument 1, required
+weir.will_delist: function
+weir.will_delist(): gives weir.Expr
+weir.will_delist(x): argument 1, default None
+weir.year: function
+weir.year(): gives weir.Expr
+weir.year(t): argument 1, required
+weir.year(tz): argument 2, default 'UTC'
+weir.zscore: function
+weir.zscore(): gives weir.Expr
+weir.zscore(n): argument 2, required
+weir.zscore(t): argument 3, default None
+weir.zscore(x): argument 1, required
+weir check: command
+weir check argument 1: argument, one or more, required
+weir explain: command
+weir explain argument 1: argument, required
+weir replay: command [provisional]
+weir replay --against: option, default None [provisional]
+weir replay --engine: option, one of rust, python, default None [provisional]
+weir replay --strategy: option, default None [provisional]
+weir replay argument 1: argument, required [provisional]
+weir run: command [provisional]
+weir run --bar: option, default None [provisional]
+weir run --bars: option, default None [provisional]
+weir run --calendar: option, default None [provisional]
+weir run --config: option, default None [provisional]
+weir run --config assembler.deadline: setting in the file, text [provisional]
+weir run --config bar: setting in the file, text [provisional]
+weir run --config bars.format: setting in the file, text [provisional]
+weir run --config bars.path: setting in the file, text [provisional]
+weir run --config bars.source: setting in the file, text [provisional]
+weir run --config bars.time: setting in the file, text [provisional]
+weir run --config bars.tz: setting in the file, text [provisional]
+weir run --config broker.name: setting in the file, text [provisional]
+weir run --config calendar: setting in the file, text [provisional]
+weir run --config clock_tolerance: setting in the file, text [provisional]
+weir run --config engine: setting in the file, text [provisional]
+weir run --config instrument: setting in the file, text [provisional]
+weir run --config run: setting in the file, text [provisional]
+weir run --config strategy: setting in the file, text [provisional]
+weir run --config universe: setting in the file, a list of names [provisional]
+weir run --config until_end: setting in the file, true or false [provisional]
+weir run --config warmup.path: setting in the file, text [provisional]
+weir run --deadline: option, default None [provisional]
+weir run --engine: option, one of rust, python, default None [provisional]
+weir run --format: option, one of csv, jsonl, default None [provisional]
+weir run --instrument: option, default None [provisional]
+weir run --paper: option, no value [provisional]
+weir run --run: option, default None [provisional]
+weir run --skip-refused: option, no value [provisional]
+weir run --tz: option, default None [provisional]
+weir run --universe: option, default None [provisional]
+weir run --until-end: option, no value [provisional]
+weir run --warmup: option, default None [provisional]
+weir run argument 1: argument, default None [provisional]
