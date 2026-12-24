@@ -1,0 +1,17 @@
+# Trial only, never merged: which GitHub Macs start, and after how long?
+name: mac-probe
+on:
+  push:
+    branches: ["claude/busy-ptolemy-vo4tg8"]
+permissions: {}
+jobs:
+  probe:
+    name: probe / ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-26, macos-15, macos-14, macos-26-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 3
+    steps:
+      - run: sw_vers; uname -m
