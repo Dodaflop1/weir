@@ -6,7 +6,7 @@ on:
 permissions: {}
 jobs:
   probe:
-    name: probe 1458 / ${{ matrix.os }}
+    name: probe 1558 / ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
