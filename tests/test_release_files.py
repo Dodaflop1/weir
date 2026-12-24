@@ -7,6 +7,7 @@ The tests skip when ``scripts/`` isn't here (``scripts/run_installed_tests.py``)
 import contextlib
 import copy
 import datetime
+import http.client
 import io
 import os
 import sys
@@ -96,6 +97,9 @@ class Find(unittest.TestCase):
                 self.refuses("there is no wheels run for a push", runs=[a_run(**change)])
         self.refuses("there is no wheels run for a push", runs=[])
 
+    def test_a_commit_without_a_run_names_auto_merge_and_the_way_out(self):
+        self.refuses("auto-merge merged its pull request.*Merge another pull request by hand", runs=[])
+
     def test_a_short_commit_is_refused(self):
         for sha in ("aaaaaaa", "main", "", "A" * 40):
             with self.subTest(sha), self.assertRaisesRegex(rf.Refused, "not a full commit SHA"):
@@ -115,7 +119,7 @@ class Find(unittest.TestCase):
     def test_a_job_that_did_not_pass_says_what_to_re_run(self):
         for conclusion in ("failure", "cancelled", "skipped", "timed_out", "neutral", None):
             with self.subTest(conclusion):
-                self.refuses("did not pass.*re-run its failed jobs", jobs=[a_job(conclusion=conclusion)])
+                self.refuses("did not pass.*re-run its failed jobs.*when the tag's run has finished", jobs=[a_job(conclusion=conclusion)])
         self.refuses("did not pass", jobs=[a_job(status="in_progress", conclusion=None)])
 
     def test_exactly_one_job_of_this_run(self):
@@ -182,6 +186,23 @@ class Answers(unittest.TestCase):
     def test_a_passing_failure_is_tried_again(self):
         self.assertEqual(self.get(self.error(502), TimeoutError("slow"), io.BytesIO(b'{"a": 1}')), ({"a": 1}, 3))
 
+    def test_a_connection_that_breaks_off_is_tried_again(self):
+        for problem in (http.client.IncompleteRead(b"{"), http.client.BadStatusLine("")):
+            with self.subTest(problem):
+                self.assertEqual(self.get(problem, io.BytesIO(b"{}")), ({}, 2))
+                text, calls = self.get(*[problem] * 3)
+                self.assertIn("did not answer", text)
+                self.assertEqual(calls, 3)
+
+    def test_the_token_is_sent_when_there_is_one(self):
+        for env, want in (({"GH_TOKEN": "made-up"}, "Bearer made-up"), ({}, None)):
+            with self.subTest(env), mock.patch.dict(os.environ, env), \
+                    mock.patch.object(rf.urllib.request, "urlopen", return_value=io.BytesIO(b"{}")) as opened:
+                if not env:
+                    os.environ.pop("GH_TOKEN", None)
+                rf.get("https://api.example/x")
+                self.assertEqual(opened.call_args.args[0].get_header("Authorization"), want)
+
     def test_it_gives_up_and_refuses(self):
         text, calls = self.get(*[self.error(503)] * 3)
         self.assertIn("HTTP 503", text)
@@ -197,6 +218,7 @@ class Answers(unittest.TestCase):
 
 @unittest.skipUnless(PRESENT, "scripts/ is not here")
 class Files(unittest.TestCase):
+    real_find = staticmethod(rf.find) if PRESENT else None
     ARM = "weir_signals-1.2.3-py3-none-macosx_11_0_arm64.whl"
     GOOD = [ARM, "weir_signals-1.2.3-py3-none-macosx_10_12_x86_64.whl",
             "weir_signals-1.2.3-py3-none-manylinux_2_28_aarch64.whl",
@@ -222,11 +244,56 @@ class Files(unittest.TestCase):
         with self.assertRaises(rf.Refused):
             rf.check(self.GOOD, "1.2.4")
 
+    def test_a_wheel_for_both_chips_is_not_the_arm64_one(self):
+        both = self.ARM.replace("arm64", "universal2")
+        for names, only in (([both], "macOS arm64"), ([both] + self.GOOD[1:], None)):
+            with self.subTest(only=only), self.assertRaisesRegex(rf.Refused, "arm64 wheel: missing.*unexpected"):
+                rf.check(names, "1.2.3", only=only)
+
+    def test_versions_are_spelled_as_in_the_files(self):
+        for text, want in {"0.10.0": "0.10.0", "0.10.0-rc.1": "0.10.0rc1", "1.0.0-alpha.0": "1.0.0a0",
+                           "1.0.0-beta.12": "1.0.0b12"}.items():
+            self.assertEqual(rf.file_version(text), want)
+        for text in ("1.0", "1.0.0rc1", "1.0.0-rc1", "1.0.0-rc.01", "01.0.0", "1.0.0-dev.1", "1.0.0+x", "v1.0.0", ""):
+            with self.subTest(text), self.assertRaisesRegex(rf.Refused, "can't release version"):
+                rf.file_version(text)
+
+    def test_a_bad_version_stops_the_lookup(self):
+        with mock.patch.object(rf, "version", side_effect=rf.Refused("can't release")), \
+                mock.patch.object(rf, "find") as find:
+            self.assertEqual(self.run_main("find", "--sha", SHA)[0], 1)
+        find.assert_not_called()
+
+    def test_this_version_can_be_released(self):
+        """So that a pull request finds a version the release would refuse, not the tag."""
+        rf.version()
+
+    @staticmethod
+    def run_main(*args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            return rf.main(list(args)), out.getvalue()
+
+    def test_the_command_checks_one_platform(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(rf, "version", return_value="1.2.3"):
+            open(os.path.join(d, self.ARM), "w").close()
+            self.assertEqual(self.run_main("check", d, "--only", "macOS arm64")[0], 0)
+            self.assertEqual(self.run_main("check", d, "--only", "macOS x86_64")[0], 1)
+            self.assertEqual(self.run_main("check", d)[0], 1)
+
+    def test_the_command_looks_up_the_commit_it_is_given(self):
+        for sha, code in ((SHA, 0), ("b" * 40, 1)):
+            github = GitHub()
+            with self.subTest(sha), mock.patch.dict(os.environ, {"GITHUB_API_URL": "https://api.example"}), \
+                    mock.patch.object(rf, "find", side_effect=lambda repo, sha, api: self.real_find(
+                        repo, sha, fetch=github, now=NOW, api=api)):
+                os.environ.pop("GITHUB_OUTPUT", None)
+                self.assertEqual(self.run_main("find", "--sha", sha, "--repo", REPO)[0], code)
+            self.assertIn(f"https://api.example/repos/{REPO}/", github.asked[0])
+            self.assertIn(f"head_sha={sha}&", github.asked[0])
+
     def test_the_command(self):
-        def run(*args):
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                return rf.main(list(args)), out.getvalue()
+        run = self.run_main
         with tempfile.TemporaryDirectory() as d, mock.patch.object(rf, "version", return_value="1.2.3"):
             for n in self.GOOD:
                 open(os.path.join(d, n), "w").close()

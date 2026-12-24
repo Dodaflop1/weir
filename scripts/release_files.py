@@ -12,6 +12,7 @@ Everything here fails closed: an answer that is missing, incomplete or not under
 
 import argparse
 import datetime
+import http.client
 import json
 import os
 import re
@@ -27,7 +28,8 @@ WORKFLOW = ".github/workflows/wheels.yml"
 JOB = "wheel / macos-arm64"
 ARTIFACT = "wheel-macos-arm64"
 PER_PAGE = 100
-RERUN = "re-run its failed jobs; once that job has passed, re-run the failed jobs of the tag's run"
+RERUN = ("re-run its failed jobs; once that job has passed, re-run the failed jobs of the tag's run. (Main's re-run "
+         "starts only when the tag's run has finished its other jobs: runs of one commit wait for each other)")
 
 # The platform part of each file name a release holds, one file each.
 WHEELS = {
@@ -54,7 +56,7 @@ def get(url: str) -> dict:
                 return json.load(r)
         except urllib.error.HTTPError as e:
             problem, again = f"HTTP {e.code}", e.code >= 500
-        except (OSError, ValueError) as e:
+        except (OSError, http.client.HTTPException, ValueError) as e:
             problem, again = str(e), True
         if wait is None or not again:
             break
@@ -103,7 +105,10 @@ def find(repo: str, sha: str, fetch=get, now=None, api="https://api.github.com")
     runs = [r for r in runs if ours(r)]
     if not runs:
         raise Refused(f"there is no wheels run for a push of {sha} to main, so its macOS arm64 wheel was never tested "
-                      "there. Release a commit that was pushed to main (a pull request's merge commit).")
+                      "there. Either the commit was never pushed to main, or auto-merge merged its pull request (luc-* "
+                      "branches): GitHub starts no runs on main for those merges, so there is nothing to re-run. Merge "
+                      "another pull request by hand and release its merge commit, under a new version unless the "
+                      "owner moves this tag.")
     run = max(runs, key=lambda r: r["run_number"])
     page = f"https://github.com/{repo}/actions/runs/{run['id']}"
     if run["status"] != "completed":
@@ -139,9 +144,20 @@ def find(repo: str, sha: str, fetch=get, now=None, api="https://api.github.com")
             "tested": job["completed_at"]}
 
 
+def file_version(text: str) -> str:
+    """The version as the built files' names spell it: 0.10.0-rc.1 in pyproject.toml and Cargo.toml is 0.10.0rc1 there.
+    Only the forms that Cargo and Python both read: X.Y.Z, and -alpha.N, -beta.N or -rc.N after it."""
+    n = r"(?:0|[1-9][0-9]*)"
+    m = re.fullmatch(rf"({n}\.{n}\.{n})(?:-(alpha|beta|rc)\.({n}))?", text)
+    if m is None:
+        raise Refused(f"can't release version {text!r}: use X.Y.Z, or X.Y.Z-alpha.N, -beta.N or -rc.N.")
+    release, pre, number = m.groups()
+    return release + ({"alpha": "a", "beta": "b", "rc": "rc"}[pre] + number if pre else "")
+
+
 def version() -> str:
     with open(os.path.join(ROOT, "pyproject.toml"), "rb") as f:
-        return tomllib.load(f)["project"]["version"]
+        return file_version(tomllib.load(f)["project"]["version"])
 
 
 def check(names, version: str, only=None) -> None:
@@ -177,6 +193,7 @@ def main(argv=None) -> int:
             check(names, version(), args.only)
             print("as expected: " + ", ".join(sorted(names)))
             return 0
+        version()   # a version that `check` would refuse at the end is refused here, at the start
         found = find(args.repo, args.sha, api=os.environ.get("GITHUB_API_URL", "https://api.github.com"))
     except Refused as e:
         print(f"::error::{e}" if os.environ.get("GITHUB_ACTIONS") else e)
