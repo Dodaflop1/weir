@@ -160,7 +160,7 @@ From then on, every release is [Each release](#each-release) with `CRATES_PUBLIS
 ### Each release
 
 1. Set the same version in `pyproject.toml` (`version`), `engine/Cargo.toml` and `engine-capi/Cargo.toml` (`version`) and `python/weir/__init__.py` (`__version__`), then run `cargo build` at the repository root so `Cargo.lock` picks it up (the build uses `--locked`), and `cargo metadata --format-version 1 --manifest-path engine/fuzz/Cargo.toml` so `engine/fuzz/Cargo.lock` does too (the `audit` workflow uses `--locked`). Commit, open a PR, merge it to `main` with the `wheels` workflow green.
-2. Tag the merge commit and push the tag:
+2. Wait until `wheel / macos-arm64` has passed in the `wheels` run on `main` for the merge commit. If it was cancelled because GitHub had no Mac free, re-run the failed jobs of that run. Tag the merge commit and push the tag:
 
    ```bash
    git checkout main && git pull
@@ -168,7 +168,7 @@ From then on, every release is [Each release](#each-release) with `CRATES_PUBLIS
    git push origin v0.2.0
    ```
 
-3. The `wheels` workflow runs on the tag: it builds and tests every wheel and the sdist, checks the tag matches both version fields, then (after your approval, if you set a reviewer) uploads everything to PyPI.
+3. The `wheels` workflow runs on the tag: it builds and tests the sdist and every wheel except the macOS arm64 one, which it takes from `main`'s run for the same commit, where it was tested on an Apple-chip Mac. It checks the tag matches both version fields, then (after your approval, if you set a reviewer) uploads everything to PyPI.
 4. Once `CRATES_PUBLISH` is `true`, the `crates` workflow also runs on the tag: it checks the docs, the tests, the package and the oldest supported Rust, checks the tag matches the version in `engine/Cargo.toml`, then waits for your approval of the `crates-io` environment, gets a short-lived token by trusted publishing and runs `cargo publish -p weir-signals`. Approve it once the PyPI upload has succeeded, so the two registries stay in lockstep. If crates.io refuses the token, check the trusted publisher's settings against the workflow file name and environment (setup step 1), then re-run the failed job.
 5. Check the PyPI page, then `pip install weir-signals==0.2.0` in a fresh environment; check the crates.io page and that [docs.rs](https://docs.rs/weir-signals) built the docs. Optionally create a GitHub release from the tag.
 6. Save the release's fixtures with the wheel that PyPI now has, and check them, on Linux:

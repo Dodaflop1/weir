@@ -60,7 +60,8 @@ environment = { PATH = "$HOME/.cargo/bin:$PATH" }
 before-all = "rustup target add aarch64-apple-darwin x86_64-apple-darwin"
 
 [[tool.cibuildwheel.overrides]]
-# macOS x86_64 is cross-compiled on an arm64 runner and tested under Rosetta.
+# macOS x86_64 is built and tested on an Intel Mac. The target is named so that an
+# arm64 Mac can cross-compile it too (tested under Rosetta).
 # rustc's oldest x86_64 macOS target is 10.12; cibuildwheel's default for
 # cp311 is 10.9, which delocate rejects for the engine dylib.
 select = "*-macosx_x86_64"
