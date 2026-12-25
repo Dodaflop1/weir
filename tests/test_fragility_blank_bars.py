@@ -75,7 +75,8 @@ class BlankBars(unittest.TestCase):
         for size in (units(1), percent_of_equity(50)):
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                whole, blank = (fragility(make(size), x, costs=(), shifts=(), periods=252, freq="D") for x in (d, gap))
+                whole, blank = (fragility(make(size), x, costs=(), shifts=(), periods=252, freq="D", workers=1)
+                                for x in (d, gap))
             for row in ("baseline", "drop_best_1", "drop_best_3"):
                 self.assertAlmostEqual(blank.table.loc[row, "return_pct"], whole.table.loc[row, "return_pct"], places=6)
             self.assertLess(blank.table.loc["drop_best_1", "return_pct"], blank.table.loc["baseline", "return_pct"])
