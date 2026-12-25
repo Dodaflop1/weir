@@ -516,6 +516,152 @@ class RestartsByReplay(unittest.TestCase):
                         self.assertEqual([live.update(T[i], rows(i)).equity for i in range(n, 7)], want.tolist()[n:])
 
 
+def price_factor(live, program=adjusts):
+    return weir.load_state(program, live.state_bytes(), engine="python")._stream.adjust_state().q
+
+
+class SplitsGivenThenPushed(unittest.TestCase):
+    """A row that gave its `_split` applied it: pushing that split afterwards doesn't apply it again."""
+
+    def test_the_row_gave_it(self):
+        for program in (hold, adjusts):
+            want = program.backtest(BARS, actions=ACTIONS).bars["equity"].tolist()
+            for engine in ENGINES:
+                for start in (4, 5):
+                    for restore in (False, True):
+                        with self.subTest(program=program.name, engine=engine, start=start, restore=restore):
+                            live = program.live(engine=engine, clock=lambda: 0.0)
+                            for i in range(start):
+                                equity(live, i, _split=2.0 if i == 3 else 1.0)
+                            if restore:
+                                live = weir.load_state(program, live.state_bytes(), engine=engine, clock=lambda: 0.0)
+                            live.event("actions", **PUSH)
+                            self.assertEqual([equity(live, i) for i in range(start, 7)], want[start:])
+                            if program is adjusts:
+                                self.assertEqual(price_factor(live), 2.0)
+
+    def test_two_splits_on_a_row(self):
+        table = pd.concat([ACTIONS, ACTIONS.assign(split=3.0)])
+        want = hold.backtest(BARS, actions=table).bars["equity"].tolist()
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                live = hold.live(engine=engine)
+                for i in range(5):
+                    equity(live, i, _split=6.0 if i == 3 else 1.0)
+                live.event("actions", **PUSH)
+                live.event("actions", **{**PUSH, "split": 3.0})
+                self.assertEqual([equity(live, i) for i in (5, 6)], want[5:])
+
+    def test_a_split_of_another_row_is_still_late(self):
+        live = hold.live()
+        for i in range(5):
+            equity(live, i, _split=2.0 if i == 3 else 1.0)
+        with self.assertWarnsRegex(weir.WeirWarning, "W0917"):
+            live.event("actions", **{**PUSH, "effective": T[2]})
+        equity(live, 5)
+        self.assertEqual(live.log["_split"].tolist()[-1], 2.0)
+
+    def test_a_log_warmed_up_without_its_actions(self):
+        want = hold.backtest(BARS, actions=ACTIONS).bars["equity"].tolist()
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                old = hold.live(engine=engine)
+                old.event("actions", **PUSH)
+                for i in range(5):
+                    equity(old, i)
+                live = hold.live(engine=engine)
+                live.warmup(old.log.set_axis(T[:5]))
+                live.event("actions", **PUSH)
+                self.assertEqual([equity(live, i) for i in (5, 6)], want[5:])
+
+    def test_a_panel(self):
+        for program in (hold_panel, adjusts_panel):
+            for engine in ENGINES:
+                with self.subTest(program=program.name, engine=engine):
+                    live = program.live(universe=["A", "B"], engine=engine, clock=lambda: 0.0)
+                    for i in range(5):
+                        live.update(T[i], {n: {**row(i), "_split": 2.0 if (i, n) == (3, "B") else 1.0} for n in "AB"})
+                    live.event("actions", "B", **PUSH)
+                    live.update(T[5], {n: row(5) for n in "AB"})
+                    self.assertEqual(live.log["_split"].unstack()["B"].tolist(), [1.0, 1.0, 1.0, 2.0, 1.0, 1.0])
+
+    def test_a_split_before_the_first_row(self):
+        """Pushed after the first row, it is absorbed as in a backtest, whatever the program."""
+        for program in (hold, adjusts):
+            for engine in ENGINES:
+                with self.subTest(program=program.name, engine=engine):
+                    live = program.live(engine=engine, clock=lambda: 0.0)
+                    for i in range(3):
+                        equity(live, i)
+                    live.event("actions", known_at=T[0] - pd.Timedelta("9D"), effective=T[0] - pd.Timedelta("5D"),
+                               split=7.0)
+                    equity(live, 3)
+                    self.assertEqual(live.log["_split"].tolist(), [1.0] * 4)
+
+
+class WholeTablesAgain(unittest.TestCase):
+    """A warmup of a live object that has run already, given the whole actions table: each action reaches the adjusted
+    prices once."""
+
+    TABLE = pd.concat([ACTIONS.assign(known_at=T[0], effective=T[0], split=5.0), ACTIONS,
+                       ACTIONS.assign(known_at=T[2], effective=T[4], split=1.0, cash=0.5),
+                       ACTIONS.assign(known_at=T[4], effective=T[6], split=3.0)], ignore_index=True)
+
+    def test_chunks(self):
+        want = adjusts.backtest(BARS, actions=self.TABLE).bars["equity"].tolist()
+        for engine in ENGINES:
+            for a in range(1, 6):
+                with self.subTest(engine=engine, a=a):
+                    live = adjusts.live(engine=engine, clock=lambda: 0.0)
+                    live.warmup(BARS.iloc[:a], actions=self.TABLE)
+                    live.warmup(BARS.iloc[a:6], actions=self.TABLE)
+                    self.assertEqual(equity(live, 6), want[6])
+                    self.assertEqual(price_factor(live), 6.0)
+
+    def test_after_rust(self):
+        want = adjusts.backtest(BARS, actions=self.TABLE).bars["equity"].tolist()
+        for engine in ENGINES:
+            for told in (True, False):
+                for a in (2, 4, 5):
+                    with self.subTest(engine=engine, told=told, a=a):
+                        first = adjusts.live(engine=engine, clock=lambda: 0.0)
+                        if told:
+                            raw(first, 0, T[1], T[3], 2.0)
+                        state = AdjustingPrograms().rust(first, range(a), {3: 2.0})
+                        live = weir.load_state(adjusts, state, engine=engine, clock=lambda: 0.0)
+                        live.warmup(BARS.iloc[a:6], actions=self.TABLE)
+                        self.assertEqual(equity(live, 6), want[6])
+                        self.assertEqual(price_factor(live), 6.0)
+
+    def test_a_table_that_disagrees_is_refused(self):
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                first = adjusts.live(engine=engine, clock=lambda: 0.0)
+                raw(first, 0, T[1], T[3], 2.0)
+                live = weir.load_state(adjusts, AdjustingPrograms().rust(first, range(5), {3: 2.0}), engine=engine,
+                                       clock=lambda: 0.0)
+                before = live.state_bytes()
+                with self.assertRaisesRegex(ValueError, "Rust or C already applied splits of 2 in total"):
+                    live.warmup(BARS.iloc[5:6], actions=ACTIONS.assign(split=10.0))
+                self.assertEqual(live.state_bytes(), before)
+
+    def test_a_panel(self):
+        long = pd.concat([BARS.assign(instrument=n) for n in ("A", "B")]).set_index("instrument", append=True)
+        long = long.sort_index()
+        table = pd.concat([self.TABLE.assign(instrument="A"), ACTIONS.assign(instrument="B", split=0.5)])
+        want = adjusts_panel.backtest(long, actions=table).bars["account_equity"].iloc[-1]
+        for engine in ENGINES:
+            for a in range(1, 6):
+                with self.subTest(engine=engine, a=a):
+                    live = adjusts_panel.live(universe=["A", "B"], engine=engine, clock=lambda: 0.0)
+                    live.warmup(long[long.index.get_level_values(0) < T[a]], actions=table)
+                    live.warmup(long[(long.index.get_level_values(0) >= T[a])
+                                     & (long.index.get_level_values(0) < T[6])], actions=table)
+                    self.assertEqual(live.update(T[6], {n: row(6) for n in "AB"}).equity, want)
+                    stream = weir.live._python_stream(live)[0]
+                    self.assertEqual([stream.adjust_state(k).q for k in (0, 1)], [6.0, 0.5])
+
+
 class SeveralSplits(unittest.TestCase):
     def test_all_due_are_named_and_their_product_is_right(self):
         table = pd.concat([ACTIONS, ACTIONS.assign(split=3.0)], ignore_index=True)

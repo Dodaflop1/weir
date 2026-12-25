@@ -463,6 +463,10 @@ class LiveSplits:
         self.rows: int | None = 0  # the live object's rows these know of; None: saved before they were counted
         self.unsure: dict = {}     # instruments with rows these don't know of, until their next row, in lane order
         self.gap: dict = {}        # instrument -> the time by which its rows these don't know of had ended
+        self.first: dict = {}      # instrument -> the time of its first row, when it is known
+        # instrument -> [(the row before, the row, factor)]: rows whose `_split` was given and splits by more than the
+        # actions known then: the factor no action explains yet
+        self.given: dict = {}
         self._n = 0
         self._stream = stream
         memo = stream.split_memo if stream is not None else b""
@@ -478,7 +482,8 @@ class LiveSplits:
                  "pending": [[k, e, s, q] for k, acts in self.pending.items() for e, s, q in acts],
                  "applied": [[k, e, q] for k, acts in self.applied.items() for e, q in acts],
                  "prev": [[k, t] for k, t in self.prev.items()], "rows": self.rows, "unsure": list(self.unsure),
-                 "gap": [[k, t] for k, t in self.gap.items()]}
+                 "gap": [[k, t] for k, t in self.gap.items()], "first": [[k, t] for k, t in self.first.items()],
+                 "given": [[k, a, b, q] for k, rows in self.given.items() for a, b, q in rows]}
         self._stream.split_memo = json.dumps(state, separators=(",", ":"), default=_plain).encode()
 
     def _load(self, memo: bytes) -> None:
@@ -497,19 +502,25 @@ class LiveSplits:
             rows = None if state.get("rows") is None else int(state["rows"])
             unsure = dict.fromkeys(_key(k) for k in state.get("unsure", ()))
             gap = {_key(k): _finite(t) for k, t in state.get("gap", ())}
+            first = {_key(k): _finite(t) for k, t in state.get("first", ())}
+            given: dict = {}
+            for k, a, b, q in state.get("given", ()):
+                given.setdefault(_key(k), []).append((_finite(a), _finite(b), _finite(q)))
         except Exception as err:  # noqa: BLE001 - every malformed memo (overflow, recursion, types) is corrupt
             raise CorruptSnapshotError(0, f"the splits memo isn't readable ({type(err).__name__}: {err})") from None
         self._n, self.pending, self.applied, self.prev = n, pending, applied, prev
-        self.rows, self.unsure, self.gap = rows, unsure, gap
+        self.rows, self.unsure, self.gap, self.first, self.given = rows, unsure, gap, first, given
 
     def saved(self) -> tuple:
         """What ``put_back`` returns to: a warmup that is refused leaves the splits as they were."""
         return ({k: list(v) for k, v in self.pending.items()}, {k: list(v) for k, v in self.applied.items()},
-                dict(self.prev), self._n, self.rows, dict(self.unsure), dict(self.gap))
+                dict(self.prev), self._n, self.rows, dict(self.unsure), dict(self.gap), dict(self.first),
+                {k: list(v) for k, v in self.given.items()})
 
     def put_back(self, saved, stream) -> None:
         """Back to ``saved``, on ``stream``, restored from a snapshot of then (its memo with it)."""
-        self.pending, self.applied, self.prev, self._n, self.rows, self.unsure, self.gap = saved
+        (self.pending, self.applied, self.prev, self._n, self.rows, self.unsure, self.gap, self.first,
+         self.given) = saved
         self._stream = stream
 
     def catch_up(self, rows, instruments) -> None:
@@ -593,10 +604,7 @@ class LiveSplits:
         if _same_product(state.q, known):
             return False
         extra = state.q / math.prod(v for _, v in known)
-        raise ValueError(f"the split of {q:g} for `{label}` effective at {_iso_us(eff)} may have been applied already: "
-                         f"Rust or C already applied splits of {extra:g} in total. Push only actions effective after "
-                         f"{_iso_us(last)}; those already announced are kept. If this split was really missed, replay "
-                         "the history with `warmup()`")
+        raise _applied_elsewhere(eff, q, label, extra, last)
 
     def push(self, instrument, known_at, effective, split, cash, roll, label, checked=False) -> None:
         """One action. ``checked``: the engine's event input has already parsed and checked it."""
@@ -610,6 +618,10 @@ class LiveSplits:
         q = _number(split, label, "split")
         if q == 1.0:
             return
+        if eff <= self.first.get(instrument, -math.inf) or self._explains(instrument, eff, q):
+            self.applied.setdefault(instrument, []).append((eff, q))  # absorbed, or in the `_split` its row gave
+            self._dump()
+            return
         prev = self.prev.get(instrument)
         # one from before rows these don't know of isn't late for certain: `peek` asks
         if prev is not None and self.gap.get(instrument, -math.inf) < eff <= prev:
@@ -619,6 +631,18 @@ class LiveSplits:
         self.pending.setdefault(instrument, []).append((eff, self._n, q))
         self._n += 1
         self._dump()
+
+    def _explains(self, instrument, eff, q) -> bool:
+        """Whether a split is in the ``_split`` that the row it falls on gave: that row's factor no other action
+        explains is then ``q`` smaller. A ``_split`` is the whole row's, so every split effective after the row before
+        it and by its time is in it."""
+        rows = self.given.get(instrument, [])
+        for i, (a, b, left) in enumerate(rows):
+            if a < eff <= b:
+                left = left / q
+                rows[i:i + 1] = [] if math.isclose(left, 1.0, rel_tol=1e-9) else [(a, b, left)]
+                return True
+        return False
 
     def seed(self, instrument, effective, split) -> None:
         """The actions of a warmup's table not yet applied: those effective after the instrument's last row (all
@@ -655,6 +679,7 @@ class LiveSplits:
             if have.get(a, 0) > 0:
                 have[a] -= 1
             else:
+                self._explains(instrument, *a)
                 self.applied.setdefault(instrument, []).append(a)
         self.seed(instrument, effective, split)
 
@@ -675,8 +700,16 @@ class LiveSplits:
             q = q * v
         return q
 
-    def commit(self, instrument, t_us) -> None:
-        """The row at ``t_us`` was accepted: what is now effective is applied (or absorbed, on the first row)."""
+    def commit(self, instrument, t_us, given=None) -> None:
+        """The row at ``t_us`` was accepted: what is now effective is applied (or absorbed, on the first row).
+        ``given``: its ``_split``, which may hold splits these don't know of, pushed later or never."""
+        before = self.prev.get(instrument)
+        if before is None and instrument not in self.unsure:
+            self.first[instrument] = t_us
+        if given is not None and given != 1.0 and before is not None:
+            left = given / math.prod(q for e, _, q in self.pending.get(instrument, ()) if e <= t_us)
+            if not math.isclose(left, 1.0, rel_tol=1e-9):
+                self.given.setdefault(instrument, []).append((before, t_us, left))
         self.prev[instrument] = t_us
         if instrument in self.unsure:
             del self.unsure[instrument]
@@ -754,6 +787,80 @@ def splits_of(live, rows) -> "LiveSplits":
     if sp.rows != rows and live.signal.ir.adjusted and not getattr(live.signal, "futures", None):
         sp.settle(held_actions(live), rows)
     return sp
+
+
+def untold(live, ev):
+    """For a warmup of a live object that splits and adjusts prices and has had rows, or pushes: its actions table
+    ``ev`` without the actions its engine already has, so that a whole table given again (in chunks, or after a
+    snapshot) applies each once. Those are the ones it still holds, and those known and effective by the
+    instrument's last row, when its product of splits says that they were applied. When it says that some were, but
+    not these, the table is refused, as such a push is (``LiveSplits.absorbed``)."""
+    from .actions import effective_us
+    from .clock import to_us
+    if not len(ev):
+        return ev
+    stream, k = _python_stream(live)
+    if not live._panel:
+        sources = {None: stream.sources[k]}
+    else:
+        sources = {**{inst: lane.sources[k] for inst, lane in zip(live._lanes, stream._lanes)},
+                   **{inst: s[k] for inst, s in zip(live._listed, stream.listings)}}
+    eff = effective_us(ev)
+    known = np.asarray(to_us(ev["known_at"], "known_at"), dtype=np.float64)
+    fields = np.column_stack([eff] + [np.asarray(ev[f], dtype=np.float64) for f in ("split", "cash", "roll")])
+    insts = ev["instrument"].to_numpy() if live._panel and "instrument" in ev else None
+    keep = np.ones(len(ev), dtype=bool)
+    for inst, src in sources.items():
+        rows = np.arange(len(ev)) if insts is None else np.flatnonzero([v == inst for v in insts])
+        held = [tuple(a) for a in src.adjust.pending] + [tuple(q[3][:4]) for q in src.queue]
+        past = []
+        for i in rows.tolist():
+            a = tuple(fields[i])
+            if a in held:
+                held.remove(a)
+                keep[i] = False
+            elif a[0] <= src.adjust.first:  # the first row absorbed it, or would
+                keep[i] = False
+            elif known[i] <= src.h and a[0] <= src.h:
+                past.append(i)
+        splits = [i for i in past if fields[i, 1] != 1.0]
+        if not splits:
+            continue
+        sp = live._live_splits() if live._panel else _splits(live)
+        mine = [a for a in sp.applied.get(inst, ()) if a[0] > src.adjust.first]
+        for a in _held(src):
+            if a in mine:
+                mine.remove(a)
+        extra = src.adjust.q / math.prod(q for _, q in mine)
+        unknown = []
+        for i in splits:
+            a = (float(eff[i]), float(fields[i, 1]))
+            if a in mine:
+                mine.remove(a)
+            else:
+                unknown.append((i, a))
+        if not unknown or math.isclose(extra, math.prod(q for _, (_, q) in unknown), rel_tol=1e-9):
+            keep[past] = False
+            if unknown:
+                sp.applied.setdefault(inst, []).extend(a for _, a in unknown)
+        elif math.isclose(extra, 1.0, rel_tol=1e-9):  # the engine was never told of them: late, as a push is
+            keep[[i for i in splits if i not in [j for j, _ in unknown]]] = False
+        else:
+            label = "actions" if inst is None else f"actions` of `{inst}"
+            raise _applied_elsewhere(*unknown[0][1], label, extra, src.h)
+    return ev if keep.all() else ev[keep]
+
+
+def _splits(live):
+    from .orders import live_splits
+    return live_splits(live)
+
+
+def _applied_elsewhere(eff, q, label, extra, last) -> ValueError:
+    return ValueError(f"the split of {q:g} for `{label}` effective at {_iso_us(eff)} may have been applied already: "
+                      f"Rust or C already applied splits of {extra:g} in total. Push only actions effective after "
+                      f"{_iso_us(last)}; those already announced are kept. If this split was really missed, replay "
+                      "the history with `warmup()`")
 
 
 def _plain(k):
@@ -1459,6 +1566,8 @@ class SplitsMixin:
         events = dict(events or {})
         given = SPLIT_INPUT in getattr(data, "columns", ())  # the rows say which splits they applied (a live log)
         if self.signal.splits and "actions" in events:
+            if self.signal.ir.adjusted and (self._lanes or self._listed):
+                events["actions"] = untold(self, _quiet_events(events["actions"]))
             table = events["actions"] if self.signal.ir.adjusted else events.pop("actions")
             ev = _quiet_events(table)
             from .actions import effective_us
@@ -1516,8 +1625,10 @@ class SplitsMixin:
         if self.signal.splits:  # the rows' `_split` are committed with them
             self._live_splits().catch_up(self._ticks - 1, self._lanes)
             self._live_splits().took(self._ticks)
-            for inst in rows:
-                self._live_splits().commit(inst, self._last_us)
+            from .orders import SPLIT_INPUT
+            for inst, row in rows.items():
+                q = row.get(SPLIT_INPUT) if hasattr(row, "get") else None
+                self._live_splits().commit(inst, self._last_us, None if q is None else float(q))
 
 
 class LivePanelStrategy(SplitsMixin, LivePanel):

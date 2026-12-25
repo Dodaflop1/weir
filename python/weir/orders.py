@@ -4319,7 +4319,8 @@ class LiveStrategy(LiveSignal):
                 if t_split is not None:
                     live_splits(self).catch_up(row, (None,) if row else ())
                     live_splits(self).took(self._row)
-                    live_splits(self).commit(None, t_split)
+                    q = named.get(SPLIT_INPUT) if named else dict(zip(self._names, values)).get(SPLIT_INPUT)
+                    live_splits(self).commit(None, t_split, None if q is None else float(q))
         v = self.signal._pad_values(out)
         self.capped += int(v["margin_capped"] != 0.0)
         self.clamped += int(v["margin_clamped"] != 0.0)
@@ -4348,6 +4349,10 @@ class LiveStrategy(LiveSignal):
         live_splits(self).push(None, known_at, f["effective"], f["split"], f["cash"], f["roll"], "actions",
                                checked=adjusted)
 
+    def _stream_used(self) -> bool:
+        """Whether the stream has had a row, or a push."""
+        return self._row > 0 or bool(live_splits(self).pending)
+
     def _warmup_splits(self, data, cols) -> dict:
         """``cols`` for a warmup of a strategy whose broker splits (design 0020): the data's ``_split`` if it has one;
         else each row's from the actions table, through this live object's ``LiveSplits`` (its pending actions
@@ -4355,6 +4360,9 @@ class LiveStrategy(LiveSignal):
         action on a missing bar folds into the next row), whose state then continues after the last row: the
         table's later actions stay pending. A strategy that doesn't adjust takes the table only for this."""
         s = self.signal
+        if s.ir.adjusted and cols.get("actions") is not None and self._stream_used():
+            from .live import untold
+            cols = {**cols, "actions": untold(self, _quiet_events(cols["actions"]))}
         table = cols.get("actions")
         out = split_bar_cols(s, cols)
         if table is not None and not s.ir.adjusted:
@@ -4365,6 +4373,11 @@ class LiveStrategy(LiveSignal):
             t = _bar_times_us(s, data, cols, required=False)
             if t is not None and len(t):
                 sp = live_splits(self)
+                split = np.asarray(cols[SPLIT_INPUT] if SPLIT_INPUT in cols else data[SPLIT_INPUT], dtype=np.float64)
+                sp.commit(None, float(t[0]), float(split[0]))
+                for i in (np.flatnonzero(split[1:] != 1.0) + 1).tolist():  # which rows split, for a later push
+                    sp.commit(None, float(t[i - 1]))
+                    sp.commit(None, float(t[i]), float(split[i]))
                 sp.commit(None, float(t[-1]))
                 if table is not None:  # a log replayed with its actions: the later ones are still to come
                     from .actions import effective_us
