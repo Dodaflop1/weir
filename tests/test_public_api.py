@@ -139,7 +139,7 @@ class PythonListing(unittest.TestCase):
 class PlantedInPython(unittest.TestCase):
     def test_each_planted_change_is_reported_and_nothing_else(self):
         import weir
-        from weir import __main__ as command, checks, orders, research
+        from weir import __main__ as command, checks, futures, orders, research
         before = python_api.build()
 
         def ema(x, span=14, *, t=None, halflife=None):
@@ -161,11 +161,15 @@ class PlantedInPython(unittest.TestCase):
         def unfilled(v):   # one kind of row loses a key that the others keep
             return [{k: x for k, x in row.items() if k != "cut" or row["kind"] != "entry"} for row in real_unfilled(v)]
 
+        def level(order):   # a stop entry under another name for its price
+            if (order["type"], order["reason"]) == ("stop", "entry"):
+                order["level"] = order.pop("price")
+
         def intents(v, cap=None):   # an order under another name for its level; one without its size
             out = real_intents(v, cap)
             for o in out:
-                if (o["type"], o["reason"]) == ("stop", "entry"):
-                    o["level"] = o.pop("price")
+                if "roll_old_price" not in v:   # a futures program reads these prices itself: `chain_step` has its orders
+                    level(o)
                 if (o["type"], o["reason"]) == ("market", "account"):
                     del o["qty"]
             return out
@@ -177,7 +181,13 @@ class PlantedInPython(unittest.TestCase):
                     f.pop("adverse", None)
             return out
 
-        real_intents, real_fills = orders.intents, orders.fills
+        def chain_step(self, *args):   # the same edit in the orders a futures program lists
+            step = real_chain_step(self, *args)
+            for o in step.intents:
+                level(o)
+            return step
+
+        real_intents, real_fills, real_chain_step = orders.intents, orders.fills, futures.LiveChain._step
 
         def warmup(self, data=None, **cols):   # another kind of object
             return real_warmup(self, data, **cols).equity
@@ -205,6 +215,7 @@ class PlantedInPython(unittest.TestCase):
                           mock.patch.object(orders, "unfilled", unfilled),
                           mock.patch.object(orders, "intents", intents),
                           mock.patch.object(orders, "fills", fills),
+                          mock.patch.object(futures.LiveChain, "_step", chain_step),
                           mock.patch.object(orders.LiveStrategy, "warmup", warmup),
                           mock.patch.object(checks, "_single_view", single_view),
                           mock.patch.object(command, "build_parser", parser)):
