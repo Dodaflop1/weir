@@ -316,6 +316,18 @@ else
 """
 
 
+HOLDS_NA = """//@version=6
+strategy("T")
+var float held = na
+level = close > open ? close : na
+if close > high[1] or close < low[1]
+    held := close > nz(held[1], open) or close < open ? level : held[1]
+if na(held) and not na(held[1])
+    strategy.entry("L", strategy.long)
+if not na(held)
+    strategy.close("L")
+"""
+
 LATCH = """//@version=6
 strategy("T")
 level = ta.valuewhen(close > close[1], close > open ? close : na, 0)
@@ -352,6 +364,32 @@ class Guarantees(unittest.TestCase):
                         rows.append(live.update(*row).values)
                     got = pd.DataFrame(rows)[list(whole.columns)]
                     np.testing.assert_array_equal(got.to_numpy(dtype=float), whole.to_numpy(dtype=float))
+
+
+    @quiet
+    def test_na_kept_in_state(self):
+        """A variable that is set back to na holds na exactly (§4.3, §14): in a backtest, live, and when the state is
+        saved and moved to the other engine after every bar, those on which it holds na included."""
+        t = pine.translate(HOLDS_NA)
+        self.assertTrue(t.ok, t.report())
+        self.assertIn("& on", t.source)
+        s, df = t.make(), tools.bars(260, 5, 0.02)
+        run = pine_interp.run(HOLDS_NA, df)
+        empty = np.isnan(np.asarray(run.values["held"], dtype=float))
+        self.assertTrue(30 < empty[20:].sum() < 210, empty.sum())
+        self.assertGreater(len(run.trades), 5)
+        whole = {e: s.backtest(df, engine=e).bars for e in tools.ENGINES}
+        for engine in tools.ENGINES:
+            np.testing.assert_array_equal(tools.weir_values(t, df, engine)["held"], run.values["held"])
+            self.assertEqual(tools.weir_trades(s, df, engine), (run.trades, run.open))
+            pd.testing.assert_frame_equal(whole[engine], whole["python"], check_exact=True)
+        columns = [c for c in ("open", "high", "low", "close", "volume") if c in dict(s.inputs)]
+        live, rows = s.live(engine=tools.ENGINES[0]), []
+        for i, row in enumerate(df[columns].to_numpy()):
+            rows.append(live.update(*row).values)
+            live = load_state(s, live.state_bytes(), engine=tools.ENGINES[(i + 1) % len(tools.ENGINES)])
+        got = pd.DataFrame(rows)[list(whole["python"].columns)]
+        np.testing.assert_array_equal(got.to_numpy(dtype=float), whole["python"].to_numpy(dtype=float))
 
 
 class Clock(unittest.TestCase):
