@@ -545,9 +545,8 @@ class LiveSplits:
         for k, (_, acts) in held.items():
             known = [(e, q) for e, _, q in self.pending.get(k, ())] + list(self.applied.get(k, ()))
             for a in acts:
-                if a in known:
-                    known.remove(a)
-                elif a[1] != 1.0:
+                if a[1] != 1.0 and a not in known:  # not counted: a table given twice is in the engine twice
+                    known.append(a)
                     self.pending.setdefault(k, []).append((a[0], self._n, a[1]))
                     self._n += 1
                     if a[0] <= self.prev.get(k, -math.inf):  # a row that gave its own `_split` may have had it: ask
@@ -726,9 +725,9 @@ def _sources(live, instrument) -> tuple:
 
 def _held(src) -> list:
     """The actions ``(effective, split)`` an event source holds that its adjust kernel hasn't applied, queued or
-    waiting for their ``effective``."""
+    waiting for their ``effective``; not those its first row absorbs."""
     return [(float(e), float(q)) for e, q in [(a[0], a[1]) for a in src.adjust.pending]
-            + [(ev[3][0], ev[3][1]) for ev in src.queue]]
+            + [(ev[3][0], ev[3][1]) for ev in src.queue] if not e <= src.adjust.first]
 
 
 def held_actions(live) -> dict:

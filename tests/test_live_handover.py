@@ -360,6 +360,45 @@ class AdjustingPrograms(unittest.TestCase):
                 want = adjusts.backtest(BARS, actions=ACTIONS).bars["equity"].tolist()
                 self.assertEqual([equity(live, 5, _split=1.0), equity(live, 6)], want[5:])
 
+    def test_a_split_before_the_first_row_is_not_asked_about(self):
+        """Pushed in Rust after that row: the engine ignores it, and so does the account."""
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                first = adjusts.live(engine=engine, clock=lambda: 0.0)
+                for i in range(2):
+                    equity(first, i)
+                raw(first, 0, T[1], T[0], 5.0)
+                live = weir.load_state(adjusts, first.state_bytes(), engine=engine, clock=lambda: 0.0)
+                equity(live, 2)
+                equity(live, 3)
+                self.assertEqual(live.log["_split"].tolist(), [1.0, 1.0])
+
+    def test_a_table_given_twice_then_saved(self):
+        """A warmup in parts, each with the same table: the engine holds the split twice, the account has it once."""
+        long = pd.concat([BARS.assign(instrument=n) for n in ("A", "B")]).set_index("instrument", append=True)
+        long = long.sort_index()
+        late = {"known_at": [T[1]], "effective": [T[5]]}
+        for program in (adjusts, adjusts_panel, half_adjusted):
+            for engine in ENGINES:
+                with self.subTest(program=program.name, engine=engine):
+                    panel = program is not adjusts
+                    data = long[["open", "close"]] if program is half_adjusted else long if panel else BARS
+                    table = ACTIONS.assign(**late, **({"instrument": "A"} if panel else {}))
+                    days = data.index.get_level_values(0)
+                    more = {"universe": ["A", "B"]} if panel else {}
+                    live = program.live(engine=engine, clock=lambda: 0.0, **more)
+                    live.warmup(data[days < T[3]], actions=table)
+                    live.warmup(data[(days >= T[3]) & (days < T[5])], actions=table)
+                    more = {**more, "instruments": ["A", "B"], "t": T[4]} if panel else {}
+                    live = weir.load_state(program, live.state_bytes(), engine=engine, clock=lambda: 0.0, **more)
+                    for i in (5, 6):
+                        if panel:
+                            live.update(T[i], {n: data.loc[(T[i], n)].to_dict() for n in "AB"})
+                        else:
+                            equity(live, i)
+                    used = live.log["_split"]
+                    self.assertEqual((used.unstack()["A"] if panel else used).tolist(), [2.0, 1.0])
+
     def test_python_to_rust_and_back(self):
         want = adjusts.backtest(BARS, actions=ACTIONS).bars["equity"].tolist()
         for engine in ENGINES:
