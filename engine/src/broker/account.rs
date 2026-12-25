@@ -831,7 +831,7 @@ impl Broker {
         }
         let (fill, why, level) = if fill_bar {
             let (fill, why) = match self.fill_bar_decide(&path, seg, start, bar.h, bar.l) {
-                Some((f, w)) => (Some(f), w),
+                Some((f, w, _)) => (Some(f), w),
                 None => (None, 0.0),
             };
             let level = if why == TARGET {

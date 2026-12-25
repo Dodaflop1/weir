@@ -3407,8 +3407,14 @@ def tv_exit_fill(side, o, h, l, stop, target, ticked=False):
     the path goes to the extreme nearer the open first. Returns (price, reason)
     or (None, 0.0). It is ``path_exit`` from the open of ``tv_path`` (which
     never reads the close: the open stands in for it)."""
+    fill, why, _ = tv_exit_at(side, o, h, l, stop, target, ticked)
+    return fill, why
+
+
+def tv_exit_at(side, o, h, l, stop, target, ticked=False):
+    """``tv_exit_fill`` with the point of the path where the exit happens, as ``path_exit_at`` gives it."""
     path = tv_path(o, h, l, o, ticked)
-    return path_exit(side, path, 0, o, stop, target, 1 if path[1] == h else 2)
+    return path_exit_at(side, path, 0, o, stop, target, 1 if path[1] == h else 2)
 
 
 def tv_path(o, h, l, c, ticked=False) -> tuple:
@@ -4909,7 +4915,7 @@ class Broker:
             stop, is_liq = self.stop, False
             if self.margin:
                 stop, is_liq = self._with_level(side, self.stop)
-            fill, why = tv_exit_fill(side, o, h, l, stop, self.target, bool(self.tick))
+            fill, why, at = tv_exit_at(side, o, h, l, stop, self.target, bool(self.tick))
             if fill is not None:
                 if why == STOP and is_liq:
                     why = LIQUIDATION
@@ -4920,6 +4926,9 @@ class Broker:
                     self._close(fill, why, out, *self._w(w_open if fill == o else w_bar))
                 if fill == o:
                     u_open = self._held_after_open()
+                if self.margin and self.capacity and self.qty != 0.0:  # the cap cut it
+                    u_open = self._liquidate_rest(tv_path(o, h, l, c, bool(self.tick)), max(at - 1, 0), fill, h, o,
+                                                  out, w_open, w_bar, u_open)
         if self.acct:
             if not brackets and self.qty != 0.0:  # D2: the account level acts on the fill bar too
                 # with `path="worst"` the walk may take the other order: the rest of the bar (the best price since
@@ -5102,7 +5111,7 @@ class Broker:
         both extremes count): where that rule liquidates but the path never reaches the level after the fill,
         the liquidation wins; otherwise the earlier level on the path does, a stop at the level winning a tie.
         Returns the position held across the bar (0 when the exit filled at the open)."""
-        fill, why = self._fill_bar_decide(path, seg, start, h, l)
+        fill, why, at = self._fill_bar_decide(path, seg, start, h, l)
         if fill is None:
             return u_open
         at_open = start == o and fill == o
@@ -5111,7 +5120,26 @@ class Broker:
             self._liquidate(fill, out, w)
         else:
             self._close(fill, why, out, *self._w(w))
-        return self._held_after_open() if at_open else u_open
+        if at_open:
+            u_open = self._held_after_open()
+        if self.margin and self.capacity and self.qty != 0.0:  # the cap cut it
+            u_open = self._liquidate_rest(path, max(at - 1, seg), fill, h, o, out, w_open, w_bar, u_open)
+        return u_open
+
+    def _liquidate_rest(self, path, seg, start, h, o, out, w_open, w_bar, u_open):
+        """What is left of a position whose stop or target the volume cap cut (or filled nothing of) keeps its
+        liquidation level (design 0022, §3.6 and §13): checked on the rest of the bar's path, from that exit's price
+        before costs ``start`` on segment ``seg``, and liquidated whole there, never capped, in the bar's second exit
+        slot. The level is the one of the units, average and cash left. One already passed at ``start`` fills
+        there. Returns the position held across the bar (0 when it is liquidated at the open)."""
+        side = 1.0 if self.qty > 0.0 else -1.0
+        liq, _ = self._with_level(side, NAN)
+        fill, _ = path_exit(side, path, seg, start, liq, NAN, 1 if path[1] == h else 2)
+        if fill is None:
+            return u_open
+        at_open = start == o and fill == o
+        self._liquidate(fill, out, w_open if at_open else w_bar)
+        return 0.0 if at_open else u_open
 
     def _held_after_open(self) -> float:
         """The position held across the bar after a stop, target or liquidation filled at its open (design 0022,
@@ -5120,12 +5148,13 @@ class Broker:
         return self.qty if self.rest_funding else 0.0
 
     def _fill_bar_decide(self, path, seg, start, h, l):
-        """``_fill_bar_exits``' choice, ``(fill, reason)`` or ``(None, 0.0)``, without filling it."""
+        """``_fill_bar_exits``' choice, ``(fill, reason, k)`` or ``(None, 0.0, None)``, without filling it (``k`` as
+        ``path_exit_at`` gives it)."""
         side = 1.0 if self.qty > 0.0 else -1.0
         ticked = bool(self.tick)
         hi = 1 if path[1] == h else 2  # where the bar's high is on the path
         stop, is_liq = self.stop, False
-        fill = None
+        fill = at = None
         if self.margin:
             stop, is_liq = self._with_level(side, self.stop)
             liq = self._liq_check(self.m_l, self.m_s)
@@ -5134,10 +5163,10 @@ class Broker:
                 if f0 is not None and path_exit(side, path, seg, start, liq, NAN, hi)[0] is None:
                     fill, why = f0, LIQUIDATION  # only an extreme from before the fill reached it: 0022's rule wins
         if fill is None:
-            fill, why = path_exit(side, path, seg, start, stop, self.target, hi)
+            fill, why, at = path_exit_at(side, path, seg, start, stop, self.target, hi)
             if fill is not None and why == STOP and is_liq:
                 why = LIQUIDATION
-        return fill, why
+        return fill, why, at
 
     # --- design 0036, phase 1: stop and stop-limit entries, expiry and cancel ----------
     def _rests(self) -> bool:
@@ -5618,7 +5647,7 @@ class Broker:
                 why = LIQUIDATION
             return fill, why, (self.target if why == TARGET else stop), k
         if fill_bar:
-            fill, why = self._fill_bar_decide(path, seg, start, bar.h, bar.l)
+            fill, why, _ = self._fill_bar_decide(path, seg, start, bar.h, bar.l)
             if why == TARGET:
                 level = self.target
             elif why == LIQUIDATION:

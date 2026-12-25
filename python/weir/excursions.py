@@ -381,7 +381,15 @@ class _Walker:
             # design 0036, D6: a bracket on its entry's bar acts at the levels decided with the entry, priced from
             # the fill, which no column holds (the last close's are the previous trade's or none)
             lv[0], lv[1] = self._entry_levels(t, side, points[0])
-        raw = orders._raw_price(slot, why, -side, points[0], self.c[t], lv)
+        start = points[0]
+        if why == engine_py.LIQUIDATION:  # after a stop or target the volume cap cut: on the path from its fill on
+            cut = [s for s, _, _ in earlier if s != 1]
+            first = self.col("exit_reason")[t]
+            if cut and first in (engine_py.STOP, engine_py.TARGET):
+                if any(s == 1 for s, _, _ in earlier):
+                    lv[0], lv[1] = self._entry_levels(t, side, start)
+                start = orders._raw_price(0, first, -side, start, self.c[t], lv)
+        raw = orders._raw_price(slot, why, -side, start, self.c[t], lv)
         if raw != raw:
             raise ValueError(f"excursions: no level for the exit on bar {t}; this is a bug in Weir")
         self.check_fill(t, raw)

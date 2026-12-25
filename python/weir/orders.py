@@ -2787,7 +2787,7 @@ class _Impacts:
             factor = held_units(1.0, self.split, last, t)
             w_open = w_open * factor if factor != 1.0 else w_open
         out, total, u = [], 0.0, 0.0
-        start = o  # where the bar's path starts for a liquidation: after a resting entry filled inside it, there
+        start = o  # where the bar's path starts for a liquidation: after a resting entry or a bracket inside it, there
         for k, (slot, reason, px, q, side) in enumerate(fills):
             if slot != 1 and k and fills[k - 1][0] == 1 and reason in (engine_py.STOP, engine_py.TARGET):
                 # design 0036, D6: a fill-bar bracket fills at a level decided with the entry and priced from the
@@ -2815,8 +2815,8 @@ class _Impacts:
             out.append(money)
             # replay the fill on the broker's state: the next liquidation level reads it
             _replay_fill(br, slot, q, px if self.tick is None else self.units(px))
-            if slot == 1 and raw != o:
-                start = raw
+            if raw != o and (slot == 1 or reason in (engine_py.STOP, engine_py.TARGET)):
+                start = raw  # what is left after a cut bracket is liquidated on the path from its fill on
         if total != b["impact"][t]:
             raise ValueError(f"res.costs(): the impacts of bar {t}'s fills sum to {total!r}, not the broker's "
                              f"{b['impact'][t]!r}; this is a bug in Weir")
