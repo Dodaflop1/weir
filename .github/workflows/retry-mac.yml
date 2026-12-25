@@ -1,0 +1,38 @@
+# GitHub often has no arm64 Mac free, and cancels a job that waits too long for
+# one. A release needs `wheel / macos-arm64` to pass once on main (wheels.yml), so
+# this asks again every hour, until it passes, for main's newest commit only.
+#
+# It re-runs the failed jobs of main's wheels run only when that job was
+# cancelled without ever getting a Mac and nothing else failed. A job that ran
+# and failed is never repeated. scripts/retry_mac_job.py decides, and says why.
+# To stop it, disable this workflow on the Actions page.
+name: retry the arm64 Mac job
+
+on:
+  schedule:
+    - cron: "17 * * * *"   # off the full and half hours, when GitHub is busiest
+  workflow_dispatch:
+
+concurrency:
+  group: retry-mac
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write   # re-run a workflow run's failed jobs
+
+jobs:
+  retry:
+    name: re-run main's arm64 Mac job if it got no Mac
+    # A manual run could name another branch, whose code must not get this token.
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Look at main's newest wheels run, and re-run its failed jobs if that is safe
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/retry_mac_job.py --rerun
