@@ -25,7 +25,7 @@ Everything merged since 0.8.1, up to 23 December 2026. This release adds paper t
 - **Python:** import from `weir`, or from the modules the reference lists, not from the private ones (`weir.orders`). Private imports still work, but may stop working in any release.
 - **Rust:** two methods are gone. Some types can no longer be built with a struct literal, and need `..` or a `_` arm in a pattern.
 - **C:** nothing breaks. Move off the 13 functions now marked private.
-- **Data:** some bad values that were accepted are now refused, with the reason: an infinite `revision` in an event table, a fractional or infinite `Category`, a numpy array of days in an actions table without `tz=`, text with a time of day under `dates="end"`, and, live, a `_split` that is blank, 0, negative or infinite, or a date for an action's `effective` or `known_at`.
+- **Data:** some bad values that were accepted are now refused, with the reason: an infinite `revision` in an event table, a fractional or infinite `Category`, a numpy array of days, or a text date such as `"1/3/2024"`, in an actions table without `tz=`, text with a time of day under `dates="end"`, and, live, a `_split` that is blank, 0, negative or infinite, or a date for an action's `effective` or `known_at`.
 - **The `calendars` extra** needs `exchange_calendars` 4.13.3 or later, and so numpy 1.26.4 or later.
 
 **4. Results that can change.** Run a backtest again if it has one of these. Each entry under Fixed says exactly who is affected.
