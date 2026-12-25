@@ -678,6 +678,27 @@ class Specimens:
         for event in runner.events:
             ls.keys(f"{name}.events[]", event)
         runner.close()
+        # limits, and a run at the simulated exchange
+        limits = run.Limits(max_order=5, dead_man="3D")
+        ls.object(limits)
+        res = simple().backtest(df)
+        ls.object(limits.check(res, df)[0])
+        sim = run.SimExchange(df.assign(instrument="A"), bar="1D", faults=run.Faults(partial=0.5))
+        run.Runner(simple(), bars=sim, broker=sim, run_dir="three", bar="1D").until_end()
+        ls.object(sim, planted=True)
+        for obj in (sim.faults, sim.capabilities, sim.received[0], sim.executed[0], sim.account(), sim.instrument("A"),
+                    run.OrderUpdate("w.0", "cancel", "A", 0), run.Charge("fee", 0, "1"), run.Notice("reconnected", 0),
+                    run.OrderState(sim.received[0], "1"), run.Secret("k" * 20)):
+            ls.object(obj, values=True)
+        run.halt("one")
+        from weir.run import testing
+
+        def rig():
+            venue = run.SimExchange(df.assign(instrument="A"), bar="1D")
+            return testing.Rig(broker=venue, received=lambda: venue.received, executed=lambda: venue.executed,
+                               patience=864_000, bar="1D")
+        ls.object(rig(), values=True)
+        testing.conformance(rig)
 
     def errors(self):
         ls = self.list

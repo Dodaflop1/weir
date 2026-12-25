@@ -42,3 +42,13 @@ class Refused(RunError):
 class Locked(RunError):
     """Another process is writing this run directory."""
     code = 6
+
+
+class BrokerError(RunError):
+    """The broker, or its connector, failed. What it had said before is in the record, and the same command goes on."""
+    code = 3
+
+
+class Halted(RunError):
+    """A limit or the operator halted the run (W0947). It stays halted until it is told ``clear_halt=True``."""
+    code = 7

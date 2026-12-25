@@ -105,9 +105,9 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_explain(args.code)
     if args.cmd == "check":
         return _cmd_check(args.files)
-    if args.cmd in ("run", "replay"):
+    if args.cmd in ("run", "replay", "halt"):
         from .run import cli
-        return (cli.cmd_run if args.cmd == "run" else cli.cmd_replay)(args)
+        return {"run": cli.cmd_run, "replay": cli.cmd_replay, "halt": cli.cmd_halt}[args.cmd](args)
     return 2
 
 

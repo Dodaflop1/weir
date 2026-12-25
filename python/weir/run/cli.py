@@ -1,4 +1,4 @@
-"""``weir run`` and ``weir replay``, thin over the library (design 0034, §4.1).
+"""``weir run``, ``weir replay`` and ``weir halt``, thin over the library (design 0034, §4.1).
 
 **Private** (design 0042, D2): this path, and what is here, may change in any release.
 Use ``from weir.run import ...``.
@@ -18,7 +18,7 @@ PROVISIONAL = "Provisional: this command may change in a 1.x feature release. So
 EXIT_CODES = ("Exit codes: 0 done; 2 the backtest of the bars differs from the run (a Weir bug, or edited files); "
               "3 the bars can't be used; 4 a bad argument, or a strategy file that can't be loaded; 5 refused (another "
               "program or other settings than the run's, or a bar the strategy refused); 6 another process is writing "
-               "the run; 8 the run's files can't be written; 130 stopped at once by a second Ctrl-C.")
+               "the run; 7 halted by a limit or the operator; 8 the run's files can't be written; 130 stopped at once by a second Ctrl-C.")
 
 
 def add_parsers(sub) -> None:
@@ -45,6 +45,7 @@ def add_parsers(sub) -> None:
     run.add_argument("--run", metavar="DIR", help="The run's directory: a new one, or a run to continue.")
     run.add_argument("--skip-refused", action="store_true", help="Continue a run that stopped at a bar the strategy "
                      "refused, without that bar.")
+    run.add_argument("--clear-halt", action="store_true", help="Continue a run that a limit or `weir halt` halted.")
     run.add_argument("--bar", metavar="LENGTH", help="The bars' length, e.g. 1min or 1D.")
     run.add_argument("--calendar", metavar="NAME", help="The market's calendar: 24/7, FX, or an exchange such as XNYS. "
                      "With it, missing bars are reported, and a bar outside its hours stops the run.")
@@ -69,7 +70,15 @@ def add_parsers(sub) -> None:
     replay.add_argument("--engine", choices=("rust", "python"), help="The engine to replay on (default: the run's).")
     replay.add_argument("--against", metavar="CSV", help="Also list the bars that differ from this file's, fetched "
                         "again later. A finding, not a failure.")
-    for p in (run, replay):  # argparse exits with 2, which here means a run that doesn't replay
+    halt = sub.add_parser(
+        "halt", help="Halt a run, from any process on its computer.",
+        description=("Ask the run to halt: nothing more is sent, and it stays halted until `weir run DIR --clear-halt`. If "
+                     "it doesn't answer within 10 seconds its process is stopped, and this command halts it instead. "
+                     + PROVISIONAL), epilog=EXIT_CODES)
+    halt.add_argument("run", metavar="DIR", help="The run's directory.")
+    halt.add_argument("--flatten", action="store_true", help="Also cancel every order and close every position at the "
+                      "broker. A paper run has none.")
+    for p in (run, replay, halt):  # argparse exits with 2, which here means a run that doesn't replay
         p.error = lambda message, p=p: (p.print_usage(sys.stderr),
                                         p.exit(BAD_ARGUMENT, f"{p.prog}: error: {message}\n"))
 
@@ -107,12 +116,16 @@ def cmd_run(args) -> int:
         return _guarded(lambda args: _run(args, stopping), args)
 
 
+def cmd_halt(args) -> int:
+    return _guarded(_halt, args)
+
+
 def cmd_replay(args) -> int:
     return _guarded(_replay, args)
 
 
 def _run(args, stopping) -> int:
-    from . import Runner
+    from . import Limits, Runner
     from .errors import Refused
     from .journal import begun, read_manifest
     from .program import load, recorded
@@ -147,13 +160,19 @@ def _run(args, stopping) -> int:
         universe = [x.strip() for x in universe.split(",") if x.strip()]
     if manifest is None and os.path.isfile(os.path.join(run_dir, "run.toml")) and begun(run_dir):
         manifest = read_manifest(run_dir)
+    limits = {k: given[k] for k in ("max_order", "max_order_notional", "max_loss", "max_session_loss", "dead_man")
+              if k in given}
     run = Runner(program, bars=_source(bars, args, manifest, given.get("time")), run_dir=run_dir, bar=args.bar,
                  universe=universe, deadline=args.deadline, engine=args.engine, instrument=args.instrument,
                  source=source, skip_refused=args.skip_refused, calendar=args.calendar,
-                 warmup=args.warmup, clock_tolerance=given.get("clock_tolerance"))
+                 warmup=args.warmup, clock_tolerance=given.get("clock_tolerance"),
+                 limits=Limits(**limits) if limits else None, clear_halt=args.clear_halt)
     stopping.append(run)
     before = run.equity
     print(_start_line(run, before), flush=True)  # a mistyped directory shows at once
+    unset = [] if run.limits is None else run.limits._missing()
+    if unset:
+        print(f"no limit is set for {', '.join(unset)}", file=sys.stderr)
     for what in run.left_out:
         print(f"left out: {what}")
     run.until_end() if args.until_end else run.forever()
@@ -242,6 +261,12 @@ def _start_line(run, equity) -> str:
         return line + "no steps so far"
     return line + (f"{len(equity)} steps so far, the last bar at {equity.index[-1]:%Y-%m-%d %H:%M:%S} UTC, "
                    f"{len(run.ledger)} closed trades, equity {equity.iloc[-1]:,.2f}")
+
+
+def _halt(args) -> int:
+    from . import halt
+    print(f"halted: {halt(args.run, flatten=args.flatten)}")
+    return 0
 
 
 def _replay(args) -> int:

@@ -10,6 +10,7 @@ import os
 import tomllib
 
 TEXT, NAMES, FLAG = "text in quotes", 'a list of names, such as ["EUR_USD", "GBP_USD"]', "true or false"
+NUMBER = "a number"
 # (table, name) -> (the setting it gives, what it must be). Table "" is the file's top
 SETTINGS = {
     ("", "strategy"): ("strategy", TEXT), ("", "run"): ("run", TEXT), ("", "bar"): ("bar", TEXT),
@@ -20,10 +21,13 @@ SETTINGS = {
     ("bars", "time"): ("time", TEXT), ("bars", "tz"): ("tz", TEXT),
     ("broker", "name"): ("broker", TEXT),
     ("assembler", "deadline"): ("deadline", TEXT),
+    ("limits", "max_order"): ("max_order", NUMBER), ("limits", "max_order_notional"): ("max_order_notional", NUMBER),
+    ("limits", "max_loss"): ("max_loss", NUMBER), ("limits", "max_session_loss"): ("max_session_loss", NUMBER),
+    ("limits", "dead_man"): ("dead_man", TEXT),
     ("warmup", "path"): ("warmup", TEXT),
 }
 LATER = {  # what design 0034 has a name for and isn't built: refused, never ignored
-    ("", "send_cutoff"): "it is for real brokers", ("limits", None): "a run has no limits yet",
+    ("", "send_cutoff"): "it is for real brokers",
     ("broker", "endpoint"): "there is no real broker yet", ("warmup", "history"): "a file has no history to ask for: "
     "give the earlier bars as `path`",
 }
@@ -57,6 +61,7 @@ def read(path: str) -> dict:
                     + ", ".join(f"[{t}]" for t in dict.fromkeys(t for t, _ in SETTINGS if t))))
             setting, kind = SETTINGS[table, key]
             fits = {TEXT: isinstance(v, str), FLAG: isinstance(v, bool),
+                    NUMBER: isinstance(v, (int, float)) and not isinstance(v, bool),
                     NAMES: isinstance(v, list) and all(isinstance(x, str) for x in v)}[kind]
             if not fits:
                 raise ValueError(f"{path}: {where} must be {kind}, not {v!r}")

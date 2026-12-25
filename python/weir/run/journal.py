@@ -27,8 +27,10 @@ import datetime as _dt
 import hashlib
 import io
 import json
+import math
 import os
 import re
+import time
 import tomllib
 
 from .book import STEP_COLUMNS, TRADE_COLUMNS
@@ -50,7 +52,8 @@ _DAY = re.compile(r"\d{4}-\d\d-\d\d\.csv")
 FIRST_FILES = (".gitignore", MANIFEST, *PER_DAY, "trades.csv", "fills.csv", "closes.csv", "events.csv", "days.csv")
 OVER = ".starting-over"  # while a run that hadn't begun is cleared away
 SNAPSHOT = ("state.json", "state-day.json", "state.json.tmp", "state-day.json.tmp")  # ``state.py``'s
-OURS = {".lock", ".gitignore"}  # all a directory without a manifest may hold
+HALT = "HALT"  # the operator's request to halt (``halting.py``)
+OURS = {".lock", ".gitignore", HALT}  # all a directory without a manifest may hold
 
 
 def day_of(t_us: int) -> str:
@@ -59,11 +62,13 @@ def day_of(t_us: int) -> str:
 
 # --- the lock -------------------------------------------------------------------------
 class Lock:
-    """An OS lock on ``.lock``: it goes with the process however that ends, so it is never stale."""
+    """An OS lock on ``.lock``: it goes with the process however that ends, so it is never stale. After its first byte,
+    which is the one that is locked, a runner says who holds it and when its loop last came round (``beat``)."""
 
     def __init__(self, run_dir: str):
         path = os.path.join(run_dir, ".lock")
         self.f = open(path, "a+")
+        self.beaten = -math.inf
         try:
             if os.name == "nt":
                 import msvcrt
@@ -76,8 +81,52 @@ class Lock:
             self.f.close()
             raise Locked(f"another process is writing {run_dir}") from None
 
+    def beat(self) -> None:
+        """Say that the loop came round: at most once a second."""
+        now = time.monotonic()
+        if now - self.beaten < 1.0 or self.f.closed:
+            return
+        self.beaten = now
+        text = json.dumps({"pid": os.getpid(), "host": hostname(), "born": born(os.getpid()),
+                           "beat": time.time_ns() // 1000})
+        with contextlib.suppress(OSError):  # it only helps whoever must stop a runner that hangs
+            fd = os.open(self.f.name, os.O_WRONLY)
+            try:
+                os.lseek(fd, 1, os.SEEK_SET)
+                os.write(fd, text.encode("utf-8").ljust(200))
+            finally:
+                os.close(fd)
+
     def release(self) -> None:
         self.f.close()
+
+
+def holder(run_dir: str) -> dict:
+    """What the runner that holds the lock, or held it last, said of itself; empty when nothing can be read."""
+    try:
+        fd = os.open(os.path.join(run_dir, ".lock"), os.O_RDONLY)
+    except OSError:
+        return {}
+    try:
+        os.lseek(fd, 1, os.SEEK_SET)
+        return json.loads(os.read(fd, 4096).decode("utf-8"))
+    except (OSError, ValueError):
+        return {}
+    finally:
+        os.close(fd)
+
+
+def hostname() -> str:
+    return os.uname().nodename if hasattr(os, "uname") else os.environ.get("COMPUTERNAME", "")
+
+
+def born(pid: int):
+    """When a process began, to tell it from a later one with its number; None where the system doesn't say."""
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
+            return int(f.read().rpartition(")")[2].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
 
 
 # --- the manifest ---------------------------------------------------------------------
@@ -416,7 +465,7 @@ def begun(run_dir) -> bool:
     if os.path.exists(os.path.join(run_dir, OVER)):
         return False
     if not os.path.exists(os.path.join(run_dir, MANIFEST)):  # nothing yet, or no run's directory
-        return not os.path.isdir(run_dir) or set(os.listdir(run_dir)) - {".lock"} != {".gitignore"}
+        return not os.path.isdir(run_dir) or set(os.listdir(run_dir)) - {".lock", HALT} != {".gitignore"}
     there = [os.path.exists(os.path.join(run_dir, n)) for n in FIRST_FILES[1:]]  # the first may be taken away
     if all(there):
         return not in_warmup(run_dir) or any(r[1] == "warm" for r in Reader(os.path.join(run_dir, "events.csv"),

@@ -105,7 +105,7 @@ UNIT = "units.Type"
 
 # What is provisional (design 0042, D5): these names, and everything under them.
 _PROVISIONAL = re.compile(
-    r"^weir\.(futures|run)\b|^weir (run|replay)\b"
+    r"^weir\.(futures|run)\b|^weir (run|replay|halt)\b"
     r"|\.with_futures\b|\.per_contract\b"
     r"|[.(](futures|roll_costs|roll_fill)\b"              # an argument or an attribute
     r"|\((contracts)\)$|\(contracts=\.\.\.\)")            # `live(contracts=)`: a futures contract table
@@ -240,7 +240,9 @@ class Listing:
             self.of_class[obj] = name
             error = issubclass(obj, BaseException)
             self.facts.put(name, ("exception" if error else "class") + bases(self.weir, obj))
-            if short not in MADE_BY_WEIR and not error:
+            if getattr(obj, "_is_protocol", False):   # users write these: no specimen, and nothing to construct
+                self.seen[obj] = set(obj.__annotations__)
+            elif short not in MADE_BY_WEIR and not error:
                 add_arguments(self.facts, name, inspect.signature(obj))
         elif type(obj) is self.unit:
             self.facts.put(name, "unit")
@@ -383,7 +385,7 @@ class Listing:
                 for spelling in a.option_strings or [f"argument {place}"]:
                     self.facts.put(f"weir {name} {spelling}", what)
         from weir.run import config
-        kinds = {config.TEXT: "text", config.NAMES: "a list of names", config.FLAG: "true or false"}
+        kinds = {config.TEXT: "text", config.NAMES: "a list of names", config.FLAG: "true or false", config.NUMBER: "a number"}
         for (table, key), (_, kind) in config.SETTINGS.items():
             self.facts.put(f"weir run --config {f'{table}.' if table else ''}{key}", f"setting in the file, {kinds[kind]}")
 

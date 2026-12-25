@@ -177,7 +177,7 @@ class StrategyOrders:
                 anchor, reason = self.trade or now, LEVEL if reason == "account" else reason
             out.append({"id": self._id(anchor, reason, self.i), "reason": it["reason"], "type": typ,
                         "side": side(it["side"]), "qty": it.get("qty"), "price": it.get("price"),
-                        "limit": it.get("limit"),
+                        "limit": it.get("limit"), "link": order_id(self.fp, anchor[0], self.instrument, "entry")[:-2],
                         "more": {k: v for k, v in it.items() if k not in INTENT_FIELDS}})
         for it in step.on_close:
             out.append({"id": self._id(now, it["reason"], self.i), "reason": it["reason"], "type": it["type"],

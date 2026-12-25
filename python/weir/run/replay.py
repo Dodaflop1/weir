@@ -37,7 +37,7 @@ class Check:
     """The backtest of the bars journal against what the run wrote, read back from disk: every output column, order,
     order id, fill, trade and account value. Days are added in order; ``verify`` checks one."""
 
-    def __init__(self, program, run_dir: str, *, inputs, instrument, engine):
+    def __init__(self, program, run_dir: str, *, inputs, instrument, engine, paper=True):
         self.program, self.dir, self.engine = program, run_dir, engine
         self.inputs, self.instrument = list(inputs), instrument  # the instrument of a single one's run, else None
         self.book = Book(program, programs.fingerprint(program))
@@ -53,6 +53,11 @@ class Check:
         # name -> (its reader, the column of its times, rows read of days still to come)
         self.files = {"trades": (Reader(self._path("trades.csv"), TRADE_COLUMNS), 2, []),
                       "fills": (Reader(self._path("fills.csv"), FILL_COLUMNS, FILLS_VERSION), 1, [])}
+        self.paper = paper  # else fills.csv has what a broker did, which no backtest gives
+        if not paper:
+            del self.files["fills"]
+        self.watch = None   # the run's limits (``limits.Watch``): what they find goes in ``trips``
+        self.trips: list = []
 
     def _path(self, *parts) -> str:
         return os.path.join(self.dir, *parts)
@@ -149,6 +154,10 @@ class Check:
                 at += 1
             rows = self.book.step(t, step, given)
             n_steps += 1
+            if self.watch is not None and t == self.warm:  # the limits count from the warm-up's end
+                self.watch = self.watch.begun_at(rows.equity)
+            if self.watch is not None and t > self.warm:
+                self.trips += self.watch.step(t, step, {i: v["close"] for i, v in given.items()}, rows.equity)[:1]
             if t <= self.warm:
                 rows.trades, rows.fills = [], []
             for k in want:
@@ -156,7 +165,7 @@ class Check:
         outputs = ("t", "instrument", *self.book.columns)
         got = {"outputs": Reader(self._path("outputs", f"{day}.csv"), outputs).read(),
                "steps": Reader(self._path("steps", f"{day}.csv"), STEP_COLUMNS).read(),
-               "fills": self._rows_of("fills", day), "trades": self._rows_of("trades", day)}
+               "fills": self._rows_of("fills", day) if self.paper else want["fills"], "trades": self._rows_of("trades", day)}
         partial = False
         if killed and stop > start:
             last = int(self.t[stop - 1])
@@ -219,7 +228,8 @@ class Replay:
     was killed had not finished; ``unchecked`` is the last bar of such a run, whose step may be half written.
     ``refused`` lists the bars the run recorded as refused by the strategy: ``(time, why)``. They are the only ones of
     the journal the backtest is not given. ``rejected`` lists the bars refused before they reached the strategy, which
-    are in the record's events only: ``(time, instrument, why)``."""
+    are in the record's events only: ``(time, instrument, why)``. ``halts`` lists the run's halts, ``(time, why)``: the
+    limits on its orders and its equity were reached again at the same steps, and the others are read from the record."""
     run_dir: str
     engine: str
     days: int
@@ -231,6 +241,7 @@ class Replay:
     unchecked: str | None = None
     refused: list = field(default_factory=list)
     rejected: list = field(default_factory=list)
+    halts: list = field(default_factory=list)
 
     def __str__(self) -> str:
         text = (f"{self.run_dir}: the backtest of the journal ({self.engine} engine) reproduces the run bit for bit: "
@@ -241,6 +252,8 @@ class Replay:
             text += f"\nnot used: the bar of {inst} at {t}, which was refused before the strategy's step: {why}"
         for t, why in self.refused:
             text += f"\nleft out: the bar at {t}, which the run recorded as refused: {why}"
+        for t, why in self.halts:
+            text += f"\nhalted{f' at {t}' if t else ''}: {why}"
         if self.unchecked:
             text += f"\nnot checked: the last bar, {self.unchecked}, on which the run was cut short"
         return text
@@ -288,7 +301,10 @@ def replay(run_dir, strategy=None, *, engine: str | None = None) -> Replay:
     committed.pop(open_day, None)  # it is checked again when the run finishes it again
     days = sorted({n[:-4] for n in os.listdir(os.path.join(run_dir, "bars")) if n.endswith(".csv")} | set(committed))
     uncommitted = [d for d in days if d not in committed]
-    check = Check(strategy, run_dir, inputs=m["bars"]["inputs"], instrument=m["bars"].get("instrument"), engine=engine)
+    check = Check(strategy, run_dir, inputs=m["bars"]["inputs"], instrument=m["bars"].get("instrument"), engine=engine,
+                  paper=m["broker"]["name"] == "paper")
+    halts = [e for e in events if e["event"] == "halt"]
+    pure = _watch(check, strategy, m)
     check.warm = next((int(e["t"]) for e in events if e["event"] == "warm"), -math.inf)
     before = None  # a killed run's last bar, when the strategy may not have seen it
     if uncommitted:
@@ -320,6 +336,8 @@ def replay(run_dir, strategy=None, *, engine: str | None = None) -> Replay:
             raise ParityError(f"{k}.csv has rows after the run's last bar")
     if failed is not None:
         raise ParityError(f"the run found a difference itself, which its files don't show now: {failed}")
+    _same_halts(check, [(int(e["t"]), e["detail"]) for e in halts if e["t"]
+                        and e["detail"].partition(":")[0] in pure and int(e["t"]) != before])
     used = set(zip(check.t.tolist(), check.labels.tolist()))
     rejected = {(int(e["t"]), e["instrument"]): e["detail"] for e in events if e["event"] == "rejected"}
     rejected = {k: why for k, why in rejected.items() if k not in used}  # one put right in the data since was used
@@ -327,7 +345,33 @@ def replay(run_dir, strategy=None, *, engine: str | None = None) -> Replay:
     return Replay(run_dir, engine, len(days), **total, uncommitted=uncommitted,
                   unchecked=None if unchecked is None else iso(unchecked),
                   refused=[(iso(t), why) for t, why in sorted(refused.items())],
-                  rejected=[(iso(t), inst, why) for (t, inst), why in sorted(rejected.items())])
+                  rejected=[(iso(t), inst, why) for (t, inst), why in sorted(rejected.items())],
+                  halts=[(iso(e["t"]) if e["t"] else "", e["detail"]) for e in halts])
+
+
+def _watch(check, strategy, manifest) -> tuple:
+    """Give ``check`` the run's limits, and the names of those a replay finds again. A ``Calendar`` of the user's own
+    isn't in the record, so the sessions of such a run can't be told."""
+    from .limits import PURE, Limits, Sessions, Watch
+    if "limits" not in manifest:
+        return ()
+    table, calendar = dict(manifest["limits"]), manifest["run"].get("calendar")
+    if calendar is not None and "@" in calendar:
+        table.pop("max_session_loss", None)
+        calendar = None
+    check.watch = Watch(Limits._of(table), strategy, float(strategy.capital), Sessions(calendar))
+    return tuple(n for n in PURE if table.get(n) is not None)
+
+
+def _same_halts(check, told) -> None:
+    """The limits must have been reached where the run says so, and nowhere else."""
+    found = [(x.t, x.detail) for x in check.trips]
+    if found != told:
+        a = next((x for x in found if x not in told), None)
+        b = next((x for x in told if x not in found), None)
+        raise ParityError(f"the bars reach a limit at {iso(a[0])} ({a[1]}), and the run didn't halt there" if a else
+                          f"the run halted at {iso(b[0])} ({b[1]}), and its bars don't reach that limit" if b else
+                          "the run's halts aren't in the order of its bars")
 
 
 def committed_days(run_dir, stopped=None, version=FORMAT) -> tuple:

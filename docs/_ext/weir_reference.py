@@ -138,8 +138,9 @@ SUBMODULES: list[tuple[str, str, list[str] | None]] = [
      "futures programs and their snapshots keep working, with the same outputs.",
      ["Futures", "Spec", "Roll", "Chain", "Margin", "NQ", "MNQ", "ES", "MES", "cme_equity_index_expiry",
       "check_continuous"]),
-    ("run", PROVISIONAL + "Paper trading. The names below, `weir run` and `weir replay` may change in a 1.x feature "
+    ("run", PROVISIONAL + "Paper trading. The names below, `weir run`, `weir replay` and `weir halt` may change in a 1.x feature "
      "release, with a changelog entry. So may the files a run writes.", None),
+    ("run.testing", "The checks a connector to a broker must pass. Provisional, as `weir.run` is.", None),
 ]
 
 # How a private module's docstring says so.
@@ -187,7 +188,8 @@ PRIVATE_ATTRIBUTES: dict[str, tuple] = {
                     "subscribe", "t", "time", "time_given", "torn", "unfinished", "unsure", "waits", "zone"),
     "run.FollowBars": ("ended", "files", "format", "given", "grid", "instrument", "live", "name", "path", "poll",
                        "replaced", "subscribe", "time", "time_given", "torn", "unfinished", "unsure"),
-    "run.PaperBroker": ("book", "executions", "name"),
+    "run.PaperBroker": (ALL_BUT,),
+    "run.SimExchange": ("clock", "connected"),
 }
 SHOWN_AS = {
     "units.Type": "a unit, such as `Price` or `Price(tick=0.01)`",
@@ -480,10 +482,10 @@ def private_section() -> list[str]:
 def submodules_page(weir) -> str:
     check_submodules(weir)
     out = ["# Submodules", "",
-           "`weir` exports most of what you need: see [Operators](operators.md). These eight submodules hold the rest "
+           "`weir` exports most of what you need: see [Operators](operators.md). These nine submodules hold the rest "
            "of the public API. Each public name is here with its signature and docstring, generated from the code when "
            "the site is built. An entry's address is permanent: `submodules/#research.stats`.", ""]
-    out += [f"- [`weir.{mod}`](#weir{mod})" + (" (provisional)" if intro.startswith(PROVISIONAL) else "")
+    out += [f"- [`weir.{mod}`](#weir{mod.replace('.', '')})" + (" (provisional)" if intro.startswith(PROVISIONAL) else "")
             for mod, intro, _ in SUBMODULES]
     out += ["- [What is private](#what-is-private)", ""]
     for mod, intro, names in SUBMODULES:

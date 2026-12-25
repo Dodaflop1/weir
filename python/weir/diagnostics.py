@@ -1079,6 +1079,33 @@ data's most common spacing puts settlements on the wrong bars. Give the
 strategy the length of its bars (`bar="1h"`, `bar="1D"`)."""
 
 
+EXPLANATIONS["W0947"] = """Runtime warning: a run was halted.
+
+A limit of the run was reached (`Limits`; design 0034, §3.4), or someone asked
+with `weir halt`. The warning names the limit, the step and the value:
+
+- `max_order`, `max_order_notional`: one order was larger than allowed, and
+  nothing of its step was sent;
+- `max_loss`, `max_session_loss`: the equity fell too far since the run, or the
+  session, began;
+- `dead_man`: the market was open for too long without a finished bar;
+- `operator`: `weir halt`;
+- `divergence`: with `on_divergence="halt"`, the account no longer held what the
+  strategy holds;
+- `executions`: the broker reported one execution twice with different values.
+
+Nothing more is sent. At a broker the resting entries are cancelled, and stops
+and targets are left working. After a loss limit, or `weir halt --flatten`,
+every order is cancelled and every position closed. On paper there is nothing to
+close: `events.csv` lists the positions the strategy had.
+
+The run stays halted until you continue it with `--clear-halt`
+(`clear_halt=True`), which is recorded. A loss is counted from where the run
+began, so a run that has reached `max_loss` halts again at its next step: start
+a new run instead. `Limits.check(result)` shows beforehand where a backtest
+would have been halted."""
+
+
 EXPLANATIONS["W0948"] = """Runtime warning: a paper run went on without bars that never came.
 
 With `bar=` and `calendar=`, a run (`weir run`, `weir.run.Runner`; design 0034,

@@ -2,6 +2,19 @@
 
 What changed in each release of Weir (`weir-signals` on PyPI and crates.io), written for people who use it. Design numbers point to the documents in [`docs/design/`](docs/design/). What an upgrade may change, today and from 1.0, is in [Upgrading Weir](docs/explanation/compatibility.md).
 
+## Unreleased
+
+### Added
+
+- **Limits on a run** ([design 0034](docs/design/0034-paper-trading-and-connectors.md), phase 3): `Limits(max_order=, max_order_notional=, max_loss=, max_session_loss=, dead_man=)`, or a table `[limits]` in the settings file. A limit never changes an order; when it is reached the run halts (W0947, exit code 7) and stays halted until `--clear-halt`. `Limits.check(result)` shows where a backtest would have been halted, and `weir replay` finds the halts again.
+- **`weir halt DIR`** halts a run from any process on its computer, also one that hangs or has died. `--flatten` closes its positions at a broker.
+- **A simulated exchange,** `weir.run.SimExchange`: rehearse a run against a broker that refuses orders, fills them in pieces, reports late or twice and loses its connection, all on request (`Faults`). The run keeps the account's side of every order, closes what the strategy doesn't hold, and never enters a trade late.
+- **The contract for connectors,** `weir.run.BarSource` and `weir.run.Broker`, with `weir.run.testing.conformance` to check one and a lookup for keys that keeps them out of files and logs. There is no connector to a real venue yet. See [Writing a connector](docs/guides/connectors.md).
+
+### Changed
+
+- `weir.run.Bar`'s `arrived_us` and `ends_us` can be left out.
+
 ## 0.9.0 (December 2026)
 
 Everything merged since 0.8.1, up to 23 December 2026. This release adds paper trading, corrects results, and makes now the changes that could break code, so that 1.x won't have to. It also starts the trial of 1.0 ([design 0042](docs/design/0042-stability.md), D16), which lasts at least eight weeks and until the shadow run, a daily check of one strategy against its backtest, has ended (4 March 2027 at the earliest).

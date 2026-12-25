@@ -1,6 +1,6 @@
 # Design: paper trading and a broker connector interface (`weir run`)
 
-Status: **Approved** (owner, 11 Dec 2026): every recommended answer of §12 accepted, with one change, no Alpaca paper account (§12, decision 3). Proposed in LUC-97 (8 December 2026; revised 9 December after review: real brokers take only entries whose quantity is known at the decision, brackets go out linked and reduce-only and follow the book, executions are de-duplicated before the book is computed, the halt command works on a hung runner, a tolerance on the bar clock, stated rules for re-sending after a restart, 0031's W0946 and send suffix, OANDA as the reference connector, and §12's questions for the owner). **Phase 1 built** (the runner on replayed bars; LUC-167, §13). **Phase 2 built** (restarts and live feeds; LUC-179, §14). It builds on the live paper mirror of the order layer ([0014](0014-order-layer.md) D2) and of the portfolio broker ([0015](0015-portfolio-broker.md) D13, §13), the Assembler ([0004](0004-cross-sectional.md) D6, §11) and snapshots ([0006](0006-rust-api.md) D7, §10, §11). Its paper fills are whatever the broker model fills, so they include the approved capacity model ([0021](0021-capacity.md)) and margin model ([0022](0022-margin.md)) once those are built. Its fill record is the one the fill-reconciliation design reads ([0031](https://github.com/Dodaflop1/weir/pull/125), LUC-92, proposed, not on `main` yet). **It needs no engine change:** no new op, no IR version, no kernel state, no snapshot format change (D17). Warning codes **W0947** and **W0948** are this design's; W0949 was allocated to it and is handed back unused (§9).
+Status: **Approved** (owner, 11 Dec 2026): every recommended answer of §12 accepted, with one change, no Alpaca paper account (§12, decision 3). Proposed in LUC-97 (8 December 2026; revised 9 December after review: real brokers take only entries whose quantity is known at the decision, brackets go out linked and reduce-only and follow the book, executions are de-duplicated before the book is computed, the halt command works on a hung runner, a tolerance on the bar clock, stated rules for re-sending after a restart, 0031's W0946 and send suffix, OANDA as the reference connector, and §12's questions for the owner). **Phase 1 built** (the runner on replayed bars; LUC-167, §13). **Phase 2 built** (restarts and live feeds; LUC-179, §14). **Phase 3 built** (limits, the contract and the simulated exchange; §15). It builds on the live paper mirror of the order layer ([0014](0014-order-layer.md) D2) and of the portfolio broker ([0015](0015-portfolio-broker.md) D13, §13), the Assembler ([0004](0004-cross-sectional.md) D6, §11) and snapshots ([0006](0006-rust-api.md) D7, §10, §11). Its paper fills are whatever the broker model fills, so they include the approved capacity model ([0021](0021-capacity.md)) and margin model ([0022](0022-margin.md)) once those are built. Its fill record is the one the fill-reconciliation design reads ([0031](https://github.com/Dodaflop1/weir/pull/125), LUC-92, proposed, not on `main` yet). **It needs no engine change:** no new op, no IR version, no kernel state, no snapshot format change (D17). Warning codes **W0947** and **W0948** are this design's; W0949 was allocated to it and is handed back unused (§9).
 
 ## 1. Problem
 
@@ -509,3 +509,48 @@ Technical choices, not owner decisions:
 3. **`[bars] path`, not `[bars] source = "..."` alone,** says where a file or a feed is. `source` is `"csv"` or `"follow"`.
 4. **`--skip-refused` can't be set in the file.** Decision B makes it an explicit act each time.
 5. **`universe_from = "bars"` is left out:** a run on a file already takes the instruments of its bars.
+
+## 15. Phase 3 as built
+
+`python/weir/run/` gains `limits.py` (the fuses), `halting.py` (`weir halt`), `watchdog.py`, `contract.py` (§4.2), `secrets.py` (D12), `feed.py` (a connector as the runner reads a source), `checks.py` (§3.6), `desk.py` (the working orders, the book and the sync rule), `sim.py` (`SimExchange`, `Faults`) and `testing.py` (the conformance kit). The guides are [Paper trading](../guides/paper-trading.md) and [Writing a connector](../guides/connectors.md). Nothing in the engine, the C ABI or `live.py` changed (D17), and a paper run without limits writes the same bytes as before.
+
+### Left out, because they need something that isn't on `main`
+
+1. **W0946 isn't raised live.** It is 0031's code, with one registry entry and one text for both callers (§9), and 0031 isn't built. Until then a run writes `apart` and `joined` in `events.csv`, and `on_divergence="halt"` works.
+2. **The end-to-end test through 0031's `reconcile`.** The tests compare the record with the model's fills themselves, by base id, quantity and price.
+3. **Entries sized at the decision (0036, phase 3).** Real-broker runs take `units` and `contracts` strategies and portfolios only, as §3.6 says.
+
+`[warmup] history` waits for the connectors (§14, decision J), and so do finding a connector by its name (D15's entry points), `endpoint` and D13's gate, and `--secrets` on the command line. A connector is always asked for its paper endpoint. `weir halt` from a shell halts any run, and says so when only `weir.run.halt(run_dir, broker=...)` can reach the broker.
+
+### Where the design met a `main` that had moved on
+
+1. **Stop-limit entries (0036) need a second price:** `Order` has `limit` beside `price`, and `"stop_limit"` is an order type a venue may have or not.
+2. **Brackets on the entry's own bar (0036, `exits_on_fill_bar=True`) are refused at a broker,** since their levels aren't known until the fill. So are `flat_by=` (0037), an exit at a close like `exit_on_close=`, and brokers that apply splits (0020), whose position changes without an execution.
+3. **A resting entry is sent only while the model and the book are flat.** 0014's intents list it during a trade too, where the model can't fill it.
+
+### Readings of the text
+
+Technical choices, not owner decisions:
+
+1. **Out of sync, stops, targets and exits of what the book still holds stay at the venue.** §3.5 says that the runner cancels the instrument's orders and sends one reduce-only order down to the model's position, and §3.3 that a protective order is re-placed whenever the book holds a position. Both are kept: entries are cancelled, the excess is closed, and what the book and the model both hold stays protected. All of it is reduce-only.
+2. **A venue without reduce-only orders is refused for every program,** not only for one with brackets, because the sync order needs them.
+3. **Whether a strategy sells short can't be told from its program.** At a venue without shorts, an instrument whose strategy wants one stands aside. A portfolio with `long_only=False` is refused at the start.
+4. **A step that trips a limit is written, after its halt.** Nothing of it is sent, as §3.1 says. So the stop of a trade that opened on that very bar isn't at the venue, and the halt says so in capitals.
+5. **`max_order` is checked on every intent, exits included,** as §3.4 says. An entry's size, where the rule needs a price, is worked out at the decision's close. With `risk()` it can't be, so `max_order` is refused there.
+6. **A loss counts from where the run began, also after `--clear-halt`,** so a run past `max_loss` halts again at its next step.
+7. **`dead_man` needs a calendar and must be longer than a bar.** Only the time the market is open counts, over the close and the next open together. The runner renews a venue's own timer at every step, and between steps too, since an evening is longer than any `dead_man`.
+8. **The watchdog leaves the request to halt before it ends the process** (exit code 7), so the next start finds the run halted. It doesn't count the time a day's check takes, where no connector is involved.
+9. **`weir halt` stops a process only if it is the one that wrote the lock,** by its number, its computer and, on Linux, when it began.
+10. **A run killed between writing its halt and carrying it out carries it out at the next start,** before it refuses.
+11. **Limits given in part:** `weir run` names those of the three that aren't set. A run without any says nothing, as before. D11 says that a paper run warns; doing that for every run would change what existing commands print.
+12. **The closing orders of a halt have `sync` ids,** the reason 0031 has for orders that are the runner's own.
+13. **Equality of the book and the model is to 1e-9** of the largest position held, as 0031's D9 has it: a portfolio's units are sums of floats.
+14. **`Limits`:** below 1 a loss is a fraction, above 1 an amount, and exactly 1 is refused. `check(result, data)` needs the bars for `max_order`, since a backtest doesn't keep its closes.
+
+### The simulated exchange
+
+One object is both the source and the broker, with a clock of its own that moves only while it is polled, so no test waits. A bar is four prices at even times: the open, the extreme nearer the open, the other one, the close. With every fault off, its fills equal the model's exactly, in quantity and price, on random strategies of every entry type, sleeves and portfolios. It outlives a runner that dies, and `pass_time` lets time go by without one.
+
+### What the events of a broker's run are
+
+`sent` (the order, written before it goes out), `amended`, `cancel`, `not_sent`, `joined`, `apart`, `duplicate`, `unexpected`, `notice` and `account` (the venue's equity as a session began). `halt`, `flatten`, `open` (a position of the model at the halt), `halted` (what became of it) and `clear_halt` are written by any run. The columns of `events.csv` and `fills.csv` haven't changed.
