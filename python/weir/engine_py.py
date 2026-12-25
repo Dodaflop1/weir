@@ -3536,6 +3536,30 @@ def broker_costs(params) -> dict:
             "order": float(params[8]), "tick": tick, "fs": fs, "fh": fh, "off": off}
 
 
+def roll_level(x, r, up, tick, checked=float):
+    """A level in the contract a futures roll moves to (design 0038, §4.1 step 2): ``x * r``. On a tick grid (``tick`` =
+    ``(p, q)``) ``x`` is a tick count, and the result goes back on the grid by direction (``up`` for a level reached by
+    a rise), with 0002 D7's snap. ``checked`` counts a level beyond the grid (the broker's). The broker moves its
+    levels with it, and a live futures strategy lists its orders with it before the roll fills."""
+    if _isnan(x) or not tick:
+        return x * r
+    return checked(level_to_ticks(ticks_to_price(x, *tick) * r, *tick, up))
+
+
+def roll_brackets(side, stop, target, move) -> tuple:
+    """A position's ``(stop, target)`` after a roll, each rounded as a level of that side: ``move(x, up)`` is
+    ``roll_level`` with the roll's factor and the grid."""
+    return move(stop, Broker._stop_up(side)), move(target, Broker._target_up(side))
+
+
+def roll_entry(side, limit, stop, move) -> tuple:
+    """A resting entry's ``(limit, stop)`` after a roll (``move``: as in ``roll_brackets``). A stop-limit's limit takes
+    its stop's rounding, so the rounding can't put it on the wrong side of the stop."""
+    stop_limit = not _isnan(stop) and not _isnan(limit)
+    return (move(limit, Broker._target_up(side) if stop_limit else Broker._stop_up(side)),
+            move(stop, Broker._target_up(side)))
+
+
 class Broker:
     """One position, TradingView fill rules. Each bar:
 
@@ -3888,11 +3912,8 @@ class Broker:
 
     # --- design 0038, phase 2: a futures roll (§4.1) ---------------------------------------
     def _roll_level(self, x, r, up):
-        """A level held as a price (a tick count on a grid) in the new contract: ``x * r``, and on a grid back on
-        it by direction (``up`` for a level reached by a rise), with 0002 D7's snap."""
-        if _isnan(x) or not self.tick:
-            return x * r
-        return self._round_level(self._price(x) * r, up)
+        """``roll_level`` on this broker's grid."""
+        return roll_level(x, r, up, self.tick, self.overflow.checked if self.tick else float)
 
     def _roll_arg(self, v, mode, r, up):
         """A pending stop or target after a roll: an absolute price (mode 1) times ``r``, a tick count (mode 3)
@@ -3909,21 +3930,19 @@ class Broker:
         split), stop, target, best price and breakeven floor; a trail's distance is read as given (§9.1). Always,
         the pending entry's levels held as prices: a stop-limit's limit takes its stop's rounding, so the
         rounding can't put it on the wrong side of the stop."""
+        def move(x, up):
+            return self._roll_level(x, r, up)
         side = 1.0 if self.qty > 0.0 else -1.0
         if held:
             self.avg = self.avg * r
-            self.stop = self._roll_level(self.stop, r, self._stop_up(side))
-            self.target = self._roll_level(self.target, r, self._target_up(side))
+            self.stop, self.target = roll_brackets(side, self.stop, self.target, move)
             self.best = self._roll_level(self.best, r, self._stop_up(side))
             self.floor = self._roll_level(self.floor, r, self._stop_up(side))
         ps = self.pend if self.pend != 0.0 else (side if self.qty != 0.0 else 1.0)
         if not self.trail:
             self.pend_stop = self._roll_arg(self.pend_stop, self.stop_mode, r, self._stop_up(ps))
         self.pend_target = self._roll_arg(self.pend_target, self.target_mode, r, self._target_up(ps))
-        stop_limit = not _isnan(self.pend_trigger) and not _isnan(self.pend_limit)
-        self.pend_limit = self._roll_level(self.pend_limit, r,
-                                           self._target_up(ps) if stop_limit else self._stop_up(ps))
-        self.pend_trigger = self._roll_level(self.pend_trigger, r, self._target_up(ps))
+        self.pend_limit, self.pend_trigger = roll_entry(ps, self.pend_limit, self.pend_trigger, move)
 
     def _rc_adverse(self, raw):
         """The adverse move per unit of a roll leg at ``raw`` under ``roll_costs`` (in ticks on a grid)."""

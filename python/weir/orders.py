@@ -4103,7 +4103,13 @@ class Step:
 class FuturesStep(Step):
     """A futures strategy's live bar (design 0038, phase 2): a ``Step`` whose intents and fills each name their
     ``contract``, with ``roll`` (None, or the roll decided or waiting, with its legs) and ``contract``, the one held
-    on this bar."""
+    on this bar.
+
+    While a position waits to be rolled, its stop, target and account level are listed in both contracts:
+    ``valid`` is ``"until_roll"`` in the old one (cancel them once the legs have filled) and ``"after_roll"`` in the
+    new one (place them then), so never have both working. The account level after the roll has ``estimate: True``. A
+    position whose contract can trade one more bar and isn't expected to roll has one order, a market close with
+    reason ``"expiry"``. ``margin["level"]`` is the held contract's until the roll has filled."""
     roll: dict | None = None
     contract: str | None = None
 
