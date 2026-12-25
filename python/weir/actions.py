@@ -406,11 +406,11 @@ def from_factor(factor, kind: str = "split", *, close=None, rtol: float = 1e-9):
     c = None if close is None else _long(close)[0]
     rows = []
     for inst in pd.unique(f.index.get_level_values(1)):
-        s = f[named(f.index.get_level_values(1), inst)].droplevel(1).sort_index()
+        s = f.xs(inst, level=1).sort_index()
         v = s.to_numpy(dtype=np.float64)
         if (~np.isfinite(v) | (v <= 0)).any():
             raise ValueError(f"the factor of {inst!r} must be finite and positive on every row")
-        cc = None if c is None else c[named(c.index.get_level_values(1), inst)].droplevel(1).reindex(s.index).to_numpy(dtype=np.float64)
+        cc = None if c is None else c.xs(inst, level=1).reindex(s.index).to_numpy(dtype=np.float64)
         for i in range(1, len(v)):
             r = v[i] / v[i - 1]
             if abs(r - 1.0) <= rtol:
