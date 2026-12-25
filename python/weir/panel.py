@@ -584,7 +584,7 @@ def plain_numbers(arr: np.ndarray, name: str) -> np.ndarray:
 
 def category_codes(values, name: str) -> np.ndarray:
     """A `Category` input as float codes: whole numbers as given, or labels
-    (strings and other objects) numbered in sorted order. Missing is NaN."""
+    (strings and other objects) numbered in sorted order, or as they come when they have none. Missing is NaN."""
     arr = plain_numbers(np.asarray(values.to_numpy() if hasattr(values, "to_numpy") else values), name)
     if arr.dtype.kind in "biuf":
         out = arr.astype(np.float64)
@@ -595,8 +595,11 @@ def category_codes(values, name: str) -> np.ndarray:
     import pandas as pd
     try:
         codes, _ = pd.factorize(pd.Series(arr, dtype=object), sort=True)
-    except TypeError:  # labels of mixed types: number them by their text
-        codes, _ = pd.factorize(pd.Series([None if pd.isna(v) else str(v) for v in arr], dtype=object), sort=True)
+    except TypeError:  # types with no order between them, such as a date beside a number: as they come
+        try:
+            codes, _ = pd.factorize(pd.Series(arr, dtype=object), sort=False)
+        except TypeError:  # labels that can't be hashed: number them by their text
+            codes, _ = pd.factorize(pd.Series([None if pd.isna(v) else str(v) for v in arr], dtype=object), sort=True)
     out = codes.astype(np.float64)
     out[codes < 0] = np.nan
     return out

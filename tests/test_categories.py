@@ -307,6 +307,16 @@ class LabelsOfTwoInputs(unittest.TestCase):
 
 
 class LaterRows(unittest.TestCase):
+    def test_a_later_label_merges_no_groups(self):
+        """1 and "1" are two groups; a date in a later row made them one, by numbering every label by its text."""
+        index = pd.MultiIndex.from_product([T[:3], ["A", "B"]])
+        df = pd.DataFrame({"x": [1.0, 3.0, 1.0, 3.0, 1.0, 3.0],
+                           "c": pd.Series([1, "1", 1, "1", dt.date(2024, 1, 3), 1], dtype=object).to_numpy()}, index=index)
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                self.assertEqual(bits(grouped.backtest(df.iloc[:4], engine=engine)).tolist(), [0.0] * 4)
+                self.assertEqual(bits(grouped.backtest(df, engine=engine)).tolist(), [0.0] * 6)
+
     """Random programs over ``Category`` inputs: change only later rows and events, and no earlier output moves.
     A run may be refused, never different."""
 
