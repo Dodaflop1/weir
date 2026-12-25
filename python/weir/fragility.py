@@ -829,8 +829,8 @@ def _shifts(strategy, data, cols, base, prepare, aggregate, fractions):
             parts = []
             for k, g in groups.items():
                 b = rebuild_bars(g, bar, off, origin, rules)
-                b.index = pd.MultiIndex.from_arrays([b.index, np.full(len(b), k, dtype=object)],
-                                                    names=data.index.names)
+                each = pd.Index(panel.labels_array([k] * len(b)), dtype=object, tupleize_cols=False)
+                b.index = pd.MultiIndex.from_arrays([b.index, each], names=data.index.names)
                 parts.append(b)
             frame = pd.concat(parts).sort_index(level=0, kind="stable")
         else:

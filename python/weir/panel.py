@@ -513,7 +513,7 @@ def named(names, name) -> np.ndarray:
     """Which of ``names`` (an array or an Index of instruments) are ``name``. A tuple is compared as one name: numpy
     would compare its parts with the array's elements."""
     if isinstance(name, tuple):
-        return np.fromiter((v == name for v in names), dtype=bool, count=len(names))
+        return np.fromiter((isinstance(v, tuple) and v == name for v in names), dtype=bool, count=len(names))
     return np.asarray(names == name)
 
 

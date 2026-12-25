@@ -585,8 +585,10 @@ class LiveSplits:
 
 
 def _key(k):
-    """An instrument as the memo names it: a name, or None for one instrument (JSON keeps both)."""
-    if k is not None and not isinstance(k, (str, int)):
+    """An instrument as the memo names it: a name, a number, a tuple of them, or None for one instrument."""
+    if isinstance(k, list):  # JSON's form of a tuple
+        return tuple(_key(v) for v in k)
+    if k is not None and not isinstance(k, (str, int, float)):
         raise TypeError(f"an instrument {k!r}")
     return k
 
@@ -1016,7 +1018,7 @@ class LivePanel(EventsMixin):
                 level0 = pd.Index(self._log_t)
             else:
                 level0 = pd.DatetimeIndex([])
-            insts = pd.Index(self._log_inst, dtype=object)
+            insts = pd.Index(self._log_inst, dtype=object, tupleize_cols=False)
             index = pd.MultiIndex.from_arrays([level0, insts], names=["timestamp", "instrument"])
             cols = {}
             for name, ty in self.signal.inputs:
@@ -1217,6 +1219,17 @@ class SplitsMixin:
             if not 0.0 < q < math.inf:  # as `orders.check_split`, before anything changes
                 raise split_error(f" of `{inst}`", q)
         return values, logged
+
+    def state_bytes(self) -> bytes:
+        """``LivePanel.state_bytes``. The state of a program that splits names its instruments, and finds them again by
+        comparing: a name that holds NaN equals nothing, so it is refused here."""
+        def nan(v):
+            return any(map(nan, v)) if isinstance(v, tuple) else isinstance(v, float) and math.isnan(v)
+        for inst in self._ever if self.signal.splits else ():
+            if nan(inst):
+                raise ValueError(f"instrument {inst!r} holds NaN, which equals nothing: a saved state couldn't find its "
+                                 "splits again. Give it another name")
+        return super().state_bytes()
 
     def _live_splits(self) -> "LiveSplits":
         if self._splits is None:
