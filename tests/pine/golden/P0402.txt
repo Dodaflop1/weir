@@ -1,0 +1,10 @@
+error[P0402]: `request.security_lower_tf` reads inside the bar
+ --> P0402.pine:4:10
+  |
+4 | closes = request.security_lower_tf(syminfo.tickerid, "1", close)
+  |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ not in the chart's bars
+  |
+  = note: 2 more statements depend on this one (lines 5-6) and are refused with it
+
+weir: import refused (1 error). 0 of 2 statements that reach an order translate; 0 display statements dropped.
+      `weir explain P0402` says more. `--partial` writes the part that translates.

@@ -1,0 +1,16 @@
+warning[P0905]: a buy and a sell can come on the same bar
+  --> functions.pine:21:5
+   |
+21 |     strategy.entry("S", strategy.short)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ wins over the entry at line 19
+   |
+
+warning[P0904]: the input `useWide` is fixed at its default
+  --> functions.pine:15:1
+   |
+15 | useWide = input.bool(true)
+   | ^^^^^^^ chooses the code at line 16
+   |
+   = help: to translate another choice, change the default in the script and import it again
+
+weir: imported. 10 of 10 statements that reach an order translate; 3 display statements dropped.

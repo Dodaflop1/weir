@@ -1,0 +1,43 @@
+# Imported by `weir import-pine` 1 from names.pine
+# (Pine v6, sha256 0c6595c30760ec51e28eee389ea192a75913db89d764c9633a5efb6c10f88231).
+# Options: none.
+# Translated: 12 of 12 statements that reach an order; 2 display statements dropped.
+# Validated against TradingView: no (run with --bars and --trades).
+# Licence: the script carries no licence line; its author holds the rights to it.
+# Body: sha256 3da59705dac04c419051512899412c7b9ded87c363978ce1ca4224d1d3b8ecd3
+from weir import Bool, Costs, Orders, Price, Ratio, fillna, isnan, scan, strategy, ta, units, where
+from weir.pine import known
+
+NAN = float("nan")
+SIZE = units(1)  # TradingView's default: 1 unit
+COSTS = Costs()  # TradingView's default: none
+CAPITAL = 1000000.0  # TradingView's default
+
+
+def make(len_=5):
+    # len_: Length "quoted" # not a comment
+    @strategy(size=SIZE, costs=COSTS, capital=CAPITAL)
+    def import_(open: Price, high: Price, low: Price, close: Price) -> Orders:
+        where_ = ta.sma(close, len_)  # pine:4
+        known_ = close > where_  # pine:5
+        lambda_ = ta.ema(close, 9)  # pine:6
+        t_ = lambda_ > where_  # pine:7
+        step_a = 0.0  # pine:8
+        value = where(known(known_), 0.1, 0.0)  # pine:9
+        value_ok, value_0 = ~isnan(value), fillna(value, 0.0)
+
+        def step_step_a(step_a_prev, on_2):
+            value_in = where(value_ok & on_2, value_0, NAN)
+            step_a = fillna(step_a_prev, 0.0) * 0.9 + value_in
+            return step_a, on_2
+
+        step_a, _ = scan((NAN, True), step_step_a, unit=(Ratio, Bool))
+        on = step_a > 0.5  # pine:10
+        started = on & t_  # pine:11
+        strategy_ = (low + high) / 2.0 < close  # pine:13
+        entry = started & strategy_  # pine:14
+        return Orders(entry=where(known(entry), 1.0, 0.0),  # pine:15, 17
+                      when_in_position="ignore",
+                      exit=known(where_ > close))  # pine:18
+
+    return import_

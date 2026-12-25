@@ -1,0 +1,6 @@
+// A signal from Heikin-Ashi bars.
+//@version=6
+strategy("Example")
+haClose = request.security(ticker.heikinashi(syminfo.tickerid), timeframe.period, close)
+if ta.crossover(haClose, ta.sma(haClose, 20))
+    strategy.entry("Long", strategy.long)

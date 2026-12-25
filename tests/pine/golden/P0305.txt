@@ -1,0 +1,9 @@
+error[P0305]: a stop entry
+ --> P0305.pine:4:50
+  |
+4 | strategy.entry("Breakout", strategy.long, stop = ta.highest(high, 20))
+  |                                                  ^^^^^^^^^^^^^^^^^^^^ `stop`
+  |
+
+weir: import refused (1 error). 0 of 1 statements that reach an order translate; 0 display statements dropped.
+      `weir explain P0305` says more.

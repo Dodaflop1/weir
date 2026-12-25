@@ -1,0 +1,6 @@
+// Code from another script.
+//@version=6
+strategy("Example")
+import someone/Averages/1 as averages
+if close > averages.zlema(close, 20)
+    strategy.entry("Long", strategy.long)

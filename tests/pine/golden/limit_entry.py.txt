@@ -1,0 +1,25 @@
+# Imported by `weir import-pine` 1 from limit_entry.pine
+# (Pine v5, sha256 34e10a46244264e5dfea3309989c14df2c8836f214b26157b25d5dfb9fceedb7).
+# Options: none.
+# Translated: 3 of 3 statements that reach an order; 0 display statements dropped.
+# Validated against TradingView: no (run with --bars and --trades).
+# Licence: the script carries no licence line; its author holds the rights to it.
+# Body: sha256 bcb81a9f653abd1bcc0186afabdc7a262f943752744d622036fc99264b7ed2ee
+from weir import Costs, Orders, Price, bars_since, limit, strategy, ta, units, where
+from weir.pine import known
+
+SIZE = units(1)  # TradingView's default: 1 unit
+COSTS = Costs()  # TradingView's default: none
+CAPITAL = 1000000.0  # TradingView's default
+
+
+def make():
+    @strategy(size=SIZE, costs=COSTS, capital=CAPITAL)
+    def dip_buyer(open: Price, high: Price, low: Price, close: Price) -> Orders:
+        rsi = ta.rsi(close, 5)  # pine:3
+        return Orders(entry=where(known(rsi < 40.0), 1.0, 0.0),  # pine:4-5
+                      when_in_position="ignore",
+                      exit=known(rsi > 60.0) | known(bars_since(known(rsi < 40.0)) > 12.0),  # pine:6
+                      entry_type=limit(close - 0.5))  # pine:5
+
+    return dip_buyer

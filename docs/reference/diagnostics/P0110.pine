@@ -1,0 +1,6 @@
+// In v6, the crossover is computed only on the bars where `trending` is true.
+//@version=6
+strategy("Example")
+trending = close > ta.sma(close, 200)
+if trending and ta.crossover(close, ta.sma(close, 20))
+    strategy.entry("Long", strategy.long)

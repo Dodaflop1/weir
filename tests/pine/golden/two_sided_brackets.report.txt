@@ -1,0 +1,8 @@
+warning[P0905]: a buy and a sell can come on the same bar
+  --> two_sided_brackets.pine:12:5
+   |
+12 |     strategy.entry("S", strategy.short)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ wins over the entry at line 9
+   |
+
+weir: imported. 9 of 9 statements that reach an order translate; 0 display statements dropped.

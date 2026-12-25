@@ -1,0 +1,34 @@
+# Imported by `weir import-pine` 1 from daily_filter.pine
+# (Pine v6, sha256 5c35bc52d5d66510be298e770a512aec2f3c1aa609c33c570d5f2ecd64b64eb8).
+# Options: --bar 1h, --calendar 24/7.
+# Translated: 7 of 7 statements that reach an order; 0 display statements dropped.
+# Validated against TradingView: no (run with --bars and --trades).
+# Licence: the script carries no licence line; its author holds the rights to it.
+# Body: sha256 4ae438f81bd5ef3ca48658698a011dbcb46904e93ca7ba678bd31bdd50d863d8
+from weir import (Costs, Orders, Price, Time, crossover, crossunder, ffill, lag, strategy, ta, timeframe, units,
+                  where)
+from weir.pine import known
+
+NAN = float("nan")
+BAR = "1h"  # --bar
+CALENDAR = "24/7"  # --calendar
+SIZE = units(1)  # TradingView's default: 1 unit
+COSTS = Costs()  # TradingView's default: none
+CAPITAL = 1000000.0  # TradingView's default
+
+
+def make(trendLen=5):
+    # trendLen: Days in the average
+    @strategy(size=SIZE, costs=COSTS, capital=CAPITAL)
+    def daily_filter(t: Time, open: Price, high: Price, low: Price, close: Price) -> Orders:
+        day = timeframe("1D", bar=BAR, calendar=CALENDAR)
+        dayMean = ta.sma(day.last(close), trendLen)  # pine:4
+        dayHigh = lag(day.max(high), 1, on="bar")  # pine:5
+        dayRange = where(day.closed, ta.atr(day.max(high), day.min(low), day.last(close), 3), NAN)  # pine:6
+        wide = ffill(dayRange, on="bar") / close > 0.01  # pine:7
+        below = crossunder(close, dayHigh, on="bar")  # pine:10
+        return Orders(entry=where(known(crossover(close, dayMean, on="bar") & wide), 1.0, 0.0),  # pine:8-9
+                      when_in_position="ignore",
+                      exit=known(close < dayMean) | known(below))  # pine:11
+
+    return daily_filter

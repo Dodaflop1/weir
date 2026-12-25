@@ -1,0 +1,6 @@
+// Data that is not in the bars.
+//@version=6
+strategy("Example")
+eps = request.earnings(syminfo.tickerid)
+if eps > 0
+    strategy.entry("Long", strategy.long)

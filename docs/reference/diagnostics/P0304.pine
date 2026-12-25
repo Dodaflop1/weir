@@ -1,0 +1,6 @@
+// A stop that follows the price inside the bar.
+//@version=6
+strategy("Example")
+if ta.crossover(close, ta.sma(close, 20))
+    strategy.entry("Long", strategy.long)
+strategy.exit("Trail", "Long", trail_points = 100, trail_offset = 50)

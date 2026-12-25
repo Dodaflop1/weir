@@ -1,0 +1,23 @@
+//@version=6
+strategy("Functions", overlay=true, commission_type=strategy.commission.cash_per_order, commission_value=1)
+maType = input.string("EMA", "Average", options=["SMA", "EMA"])
+len = input.int(9)
+ma(source, length, type) =>
+    type == "SMA" ? ta.sma(source, length) : ta.ema(source, length)
+band(x, n) =>
+    m = ma(x, n, maType)
+    d = ta.stdev(x, n)
+    [m - d, m + d]
+spread(a, b) => math.abs(a - b)
+[lo, hi] = band(close, len)
+[macdLine, signalLine, histLine] = ta.macd(close, 6, 13, 5)
+wide = spread(hi, lo) > ta.sma(spread(hi, lo), 10)
+useWide = input.bool(true)
+longOk = close > hi and macdLine > signalLine and (not useWide or wide)
+shortOk = close < lo and histLine < 0
+if longOk and strategy.position_size == 0
+    strategy.entry("L", strategy.long)
+if shortOk and strategy.position_size == 0
+    strategy.entry("S", strategy.short)
+if ta.cross(close, ma(close, len, maType))
+    strategy.close_all()

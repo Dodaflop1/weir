@@ -9,6 +9,7 @@ events
 scan
 many-instruments
 strategies
+pine-import
 paper-trading
 research
 rust-signal

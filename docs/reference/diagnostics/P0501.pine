@@ -1,0 +1,5 @@
+// The hour in which time zone?
+//@version=6
+strategy("Example")
+if hour == 10 and close > open
+    strategy.entry("Long", strategy.long)

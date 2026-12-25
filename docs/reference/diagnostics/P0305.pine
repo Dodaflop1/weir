@@ -1,0 +1,4 @@
+// An entry that waits above the market.
+//@version=6
+strategy("Example")
+strategy.entry("Breakout", strategy.long, stop = ta.highest(high, 20))

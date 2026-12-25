@@ -1,0 +1,5 @@
+// Up to three entries in one position.
+//@version=6
+strategy("Example", pyramiding = 3)
+if ta.crossover(close, ta.sma(close, 20))
+    strategy.entry("Long", strategy.long)

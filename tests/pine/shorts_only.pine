@@ -1,0 +1,10 @@
+//@version=6
+strategy("Fade", overlay=true, default_qty_type=strategy.percent_of_equity, default_qty_value=50)
+range10 = ta.atr(10)
+stretch = (close - ta.sma(close, 10)) / range10
+if strategy.position_size == 0
+    if stretch > 1.2
+        strategy.entry("S", strategy.short)
+        strategy.exit("Out", "S", stop = close + 2 * range10)
+if stretch < -0.5 and strategy.position_size < 0
+    strategy.close("S")

@@ -1,0 +1,10 @@
+error[P0102]: a history reference whose offset changes from bar to bar
+ --> P0102.pine:5:17
+  |
+5 | if close > high[sinceLow]
+  |                 ^^^^^^^^ must be a number or an input
+  |
+  = note: 1 more statement depends on this one (line 6) and is refused with it
+
+weir: import refused (1 error). 0 of 1 statements that reach an order translate; 1 display statements dropped.
+      `weir explain P0102` says more. `--partial` writes the part that translates.

@@ -1,0 +1,21 @@
+//@version=5
+strategy("Band flip", overlay=true)
+mult = input.float(2.0, "Multiplier")
+width = mult * ta.atr(7)
+up = hl2 - width
+up1 = nz(up[1], up)
+up := close[1] > up1 ? math.max(up, up1) : up
+dn = hl2 + width
+dn1 = nz(dn[1], dn)
+dn := close[1] < dn1 ? math.min(dn, dn1) : dn
+trend = 1
+trend := nz(trend[1], trend)
+trend := trend == -1 and close > dn1 ? 1 : trend == 1 and close < up1 ? -1 : trend
+buy = trend == 1 and trend[1] == -1
+sell = trend == -1 and trend[1] == 1
+if buy
+    strategy.entry("BUY", strategy.long)
+if sell
+    strategy.entry("SELL", strategy.short)
+upPlot = plot(trend == 1 ? up : na, title="Up")
+bgcolor(trend == 1 ? color.new(color.green, 80) : color.new(color.red, 80))

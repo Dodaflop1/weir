@@ -1,0 +1,9 @@
+warning[P0922]: `calc_on_every_tick` made the script act inside real-time bars
+ --> P0922.pine:3:42
+  |
+3 | strategy("Example", calc_on_every_tick = true)
+  |                                          ^^^^
+  |
+  = help: On TradingView this script behaved differently on real-time bars than in its backtest. The Weir strategy behaves the same in both: as the backtest did.
+
+weir: imported. 1 of 1 statements that reach an order translate; 0 display statements dropped.

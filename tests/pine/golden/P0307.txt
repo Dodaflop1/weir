@@ -1,0 +1,10 @@
+error[P0307]: an exit that is neither placed with its entry nor relative to the entry price
+ --> P0307.pine:6:38
+  |
+6 | strategy.exit("Exit", "Long", stop = ta.lowest(low, 10))
+  |                                      ^^^^^^^^^^^^^^^^^^ this level
+  |
+  = help: a level relative to the entry price is read: `strategy.position_avg_price * (1 - r)`
+
+weir: import refused (1 error). 1 of 2 statements that reach an order translate; 0 display statements dropped.
+      `weir explain P0307` says more. `--partial` writes the part that translates.

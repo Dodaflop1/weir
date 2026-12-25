@@ -1,0 +1,28 @@
+# Imported by `weir import-pine` 1 from entry_relative.pine
+# (Pine v6, sha256 4693192e12c57a1321c57b064e54fa03cec725196d185e84898ff9f343a79b4f).
+# Options: none.
+# Translated: 6 of 6 statements that reach an order; 0 display statements dropped.
+# Validated against TradingView: no (run with --bars and --trades).
+# Licence: the script carries no licence line; its author holds the rights to it.
+# Body: sha256 35b5f973a1c1414c3ae223aaa236008385ecde7f8b6a89389fe21849c018f0e6
+from weir import Costs, Orders, Price, crossover, crossunder, from_entry, strategy, ta, units, where
+from weir.pine import known
+
+SIZE = units(1)  # TradingView's default: 1 unit
+COSTS = Costs()  # TradingView's default: none
+CAPITAL = 1000000.0  # TradingView's default
+
+
+def make(slPct=1.0, tpPct=2.5):
+    # slPct: Stop %
+    # tpPct: Target %
+    @strategy(size=SIZE, costs=COSTS, capital=CAPITAL)
+    def percent_brackets_reversing(open: Price, high: Price, low: Price, close: Price) -> Orders:
+        fast = ta.ema(close, 5)  # pine:5
+        slow = ta.ema(close, 15)  # pine:6
+        return Orders(entry=where(known(crossunder(fast, slow)), -1.0, where(known(crossover(fast, slow)), 1.0, 0.0)),  # pine:7-10
+                      when_in_position="reverse",
+                      stop=from_entry(-(slPct / 100)),  # pine:12
+                      target=from_entry(tpPct / 100))
+
+    return percent_brackets_reversing

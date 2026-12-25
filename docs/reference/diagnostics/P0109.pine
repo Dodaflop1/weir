@@ -1,0 +1,5 @@
+// Pine's `%` follows the sign of the left side, Weir's that of the right side.
+//@version=6
+strategy("Example")
+if bar_index % 10 == 0
+    strategy.entry("Long", strategy.long)

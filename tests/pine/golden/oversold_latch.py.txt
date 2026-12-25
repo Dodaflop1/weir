@@ -1,0 +1,51 @@
+# Imported by `weir import-pine` 1 from oversold_latch.pine
+# (Pine v6, sha256 802a7e5b22b7eac999c4985e99fe183fb36aa34c49846ac45fc39ede35dcd7bf).
+# Options: none.
+# Translated: 15 of 15 statements that reach an order; 0 display statements dropped.
+# Validated against TradingView: no (run with --bars and --trades).
+# Licence: the script carries no licence line; its author holds the rights to it.
+# Body: sha256 d43360bf35a24dd685a29c68dff2ae4a18fefc633fb6b86e55ebb605e78ac063
+from weir import (Bool, Costs, Orders, Price, Ratio, Volume, crossover, crossunder, lag, rolling_max, scan,
+                  strategy, ta, units, where)
+from weir.pine import known
+
+SIZE = units(1)  # TradingView's default: 1 unit
+COSTS = Costs()  # TradingView's default: none
+CAPITAL = 1000000.0  # TradingView's default
+
+
+def make():
+    @strategy(size=SIZE, costs=COSTS, capital=CAPITAL)
+    def latch_and_leg(open: Price, high: Price, low: Price, close: Price, volume: Volume) -> Orders:
+        hl2 = (high + low) / 2.0
+        osc = ta.sma(hl2, 5) - ta.sma(hl2, 21)  # pine:3
+        rsi = ta.rsi(close, 14)  # pine:4
+        volOk = volume > 0.8 * ta.sma(volume, 20)  # pine:5
+        breakout = close > lag(rolling_max(high, 10), 1)  # pine:6
+        when = known(rsi < 35.0)  # pine:9
+        when_2 = known(crossover(rsi, 45.0) & (osc > lag(osc, 1)) & volOk)  # pine:11
+        breakout_now = known(breakout)
+
+        def step_zone(zone_prev, _buy):  # pine:7, 10-11, 13
+            zone = zone_prev  # pine:7
+            zone = where(when, True, zone)  # pine:9-10
+            buy = when_2 & (breakout_now | zone)  # pine:11
+            zone = where(buy, False, zone)  # pine:12-13
+            return zone, buy
+
+        _, buy = scan((False, False), step_zone, unit=(Bool, Bool))
+        when_3 = known(crossunder(rsi, 55.0) & (osc < lag(osc, 1)))  # pine:17
+
+        def step_leg(leg_prev, _goLong, _goShort):  # pine:8, 14, 16-17, 19
+            leg = leg_prev  # pine:8
+            goLong = buy & (leg != 1.0)  # pine:14
+            leg = where(goLong, 1.0, leg)  # pine:15-16
+            goShort = when_3 & (leg != -1.0)  # pine:17
+            leg = where(goShort, -1.0, leg)  # pine:18-19
+            return leg, goLong, goShort
+
+        _, goLong, goShort = scan((0.0, False, False), step_leg, unit=(Ratio, Bool, Bool))
+        return Orders(entry=where(goShort, -1.0, where(goLong, 1.0, 0.0)),  # pine:20-23
+                      when_in_position="reverse")
+
+    return latch_and_leg

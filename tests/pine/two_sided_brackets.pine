@@ -1,0 +1,13 @@
+//@version=6
+strategy("Fixed brackets", overlay=true)
+hh = ta.highest(6)[1]
+ll = ta.lowest(6)[1]
+flat = strategy.position_size == 0
+long = close > hh and flat
+short = close < ll and flat
+if long
+    strategy.entry("L", strategy.long)
+    strategy.exit("LX", "L", stop = ll, limit = close + 1.5 * (close - ll))
+if short
+    strategy.entry("S", strategy.short)
+    strategy.exit("SX", "S", stop = hh, limit = close - 1.5 * (hh - close))

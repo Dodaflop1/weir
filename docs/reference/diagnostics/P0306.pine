@@ -1,0 +1,6 @@
+// Distances in ticks.
+//@version=6
+strategy("Example")
+if ta.crossover(close, ta.sma(close, 20))
+    strategy.entry("Long", strategy.long)
+strategy.exit("Exit", "Long", profit = 100, loss = 50)

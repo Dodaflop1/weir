@@ -67,7 +67,7 @@ class Specimens:
         self.list = listing
 
     def run(self):
-        for part in (self.expressions, self.values, self.signals, self.strategies, self.portfolios,
+        for part in (self.expressions, self.pine, self.values, self.signals, self.strategies, self.portfolios,
                      self.events, self.futures, self.research, self.sweeps, self.data, self.paper, self.errors):
             part()
 
@@ -649,6 +649,19 @@ class Specimens:
         ls.columns("weir.actions.from_factor()", actions.from_factor(factor))
         ls.columns("weir.actions.from_factor()", actions.from_factor(pd.concat({"A": factor}).swaplevel()),
                    "with an instrument")
+
+    # --- the Pine importer ---------------------------------------------------------------------------
+    def pine(self):
+        ls = self.list
+        from weir import pine
+        t = pine.translate('//@version=6\nstrategy("T")\nif close > ta.sma(close, 5)\n    strategy.entry("L", strategy.long)')
+        ls.object(t, line_map=True)
+        ls.object(t.coverage)
+        ls.object(pine.translate("").diagnostics[0])
+        df = bars(40)
+        trades = pd.DataFrame([[1, "Entry Long", "2023-11-02", "L", 100.0]],
+                              columns=["Trade #", "Type", "Date/Time", "Signal", "Price"])
+        ls.object(pine.validate(t, bars=df, trades=trades, tick=0.25, tz="UTC"))
 
     # --- paper trading -------------------------------------------------------------------------------
     def paper(self):

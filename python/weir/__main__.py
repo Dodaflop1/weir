@@ -1,4 +1,4 @@
-"""Command-line interface for Weir: ``python -m weir explain``, ``check``, ``run`` and ``replay``."""
+"""Command-line interface for Weir: ``python -m weir explain``, ``check``, ``run``, ``replay`` and ``import-pine``."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from .diagnostics import EXPLANATIONS, WeirError, explain_error
 
 def _cmd_explain(code: str) -> int:
     msg = explain_error(code)
-    if code.upper() not in EXPLANATIONS:
+    if code.upper() not in EXPLANATIONS and msg == f"no explanation for {code}":
         print(msg, file=sys.stderr)
         return 1
     print(msg)
@@ -96,6 +96,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     from .run.cli import add_parsers
     add_parsers(sub)
+    from .pine.cli import add_parser
+    add_parser(sub)
     return parser
 
 
@@ -108,6 +110,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd in ("run", "replay"):
         from .run import cli
         return (cli.cmd_run if args.cmd == "run" else cli.cmd_replay)(args)
+    if args.cmd == "import-pine":
+        from .pine.cli import cmd_import
+        return cmd_import(args)
     return 2
 
 
