@@ -1407,7 +1407,6 @@ class Signal:
         what it was before."""
         state = self.__dict__.copy()
         state.pop("_made_at", None)
-        state.pop("_category_uses", None)  # derived; a pickle is what it was before
         return state
 
     def _check_event_bars(self, decls, ir) -> None:
@@ -1510,11 +1509,6 @@ class Signal:
         if len(lengths) > 1:
             raise ValueError(f"inputs have different lengths: { {n: len(a) for (n, _), a in zip(self.inputs, arrays)} }")
         return arrays + self._derived_columns(arrays), index, src
-
-    @cached_property
-    def _category_uses(self):
-        """Where a ``Category``'s number can reach a result (``weir.categories``)."""
-        return categories.uses(self)
 
     def _derived_columns(self, arrays) -> list:
         """The calendar fields, computed from the timestamp inputs (already in us)."""

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import math
+import weakref
 
 import numpy as np
 
@@ -32,6 +33,17 @@ class Uses:
     def key(self) -> tuple:
         """The same for programs whose columns are read the same way (a sweep shares them)."""
         return tuple(sorted(map(repr, self.exposed))), tuple(sorted(repr(sorted(map(repr, g))) for g in self.linked))
+
+
+_USES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()  # beside the programs: a pickle of one stays as it was
+
+
+def uses_of(signal) -> Uses:
+    """``uses``, worked out once for each program."""
+    found = _USES.get(signal)
+    if found is None:
+        found = _USES[signal] = uses(signal)
+    return found
 
 
 def uses(signal) -> Uses:
@@ -174,7 +186,7 @@ def check(signal, arrays, src, tables=None, live=False) -> None:
     those it compares. ``arrays`` and ``src`` are the inputs' engine columns and the data's own; ``tables`` the event
     tables, whose label columns keep their labels (``EventTable.labels``). ``live`` (a warmup): later rows and events
     can't be numbered with these, so labels that are compared are refused."""
-    found = signal._category_uses
+    found = uses_of(signal)
     if not found.exposed and not found.linked:
         return
 

@@ -25,7 +25,7 @@ Everything merged since 0.8.1, up to 23 December 2026. This release adds paper t
 - **Python:** import from `weir`, or from the modules the reference lists, not from the private ones (`weir.orders`). Private imports still work, but may stop working in any release.
 - **Rust:** two methods are gone. Some types can no longer be built with a struct literal, and need `..` or a `_` arm in a pattern.
 - **C:** nothing breaks. Move off the 13 functions now marked private.
-- **Data:** some bad values that were accepted are now refused, with the reason: an infinite `revision` in an event table, a fractional or infinite `Category`, and, live, a `_split` that is blank, 0, negative or infinite.
+- **Data:** some bad values that were accepted are now refused, with the reason: an infinite `revision` in an event table, a fractional or infinite `Category`, text or date labels in a `Category` that a program compares with a number or returns, and, live, a `_split` that is blank, 0, negative or infinite, and labels in the `Category` field of a panel's event table.
 - **The `calendars` extra** needs `exchange_calendars` 4.13.3 or later, and so numpy 1.26.4 or later.
 
 **4. Results that can change.** Run a backtest again if it has one of these. Each entry under Fixed says exactly who is affected.
@@ -35,6 +35,7 @@ Everything merged since 0.8.1, up to 23 December 2026. This release adds paper t
 - A price or a fill at 0 or below, or `Margin.per_contract` at a price so low that the run warned W0916.
 - A strategy or portfolio that applies splits from an actions table with `known_at` and `effective` columns.
 - A `Category` column of numbers with blanks, or dates passed as a wide table.
+- Two `Category` inputs with labels compared with each other, or a `Category` that mixes numbers, text and dates in `by=`.
 - Anything that uses the CME calendar (daily or weekly bars, `session_close`, account rules, futures), once `exchange_calendars` is upgraded.
 - A saved futures program that uses the time or a calendar and ran from Rust or C.
 - `fragility(base=)`, when your bars don't start on a whole multiple of their length.
