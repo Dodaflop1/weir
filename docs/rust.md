@@ -99,6 +99,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `Program` is immutable, `Send + Sync` and cheap to clone; `Stream` is `Send`, and `Clone` makes an independent copy.
 - `Stream::snapshot()` and `Stream::restore(&program, &bytes)` save and restore the exact state, so a restart needn't replay history (see [Snapshots](#snapshots-restarting-without-a-replay)).
 
+### Order ids
+
+`order_id(fingerprint, t_us, instrument, reason, n, &mut out)` writes the client order id of an order into a 21-byte buffer and returns its length. It gives the same bytes as Python's `weir.reconcile.order_id`, so a Rust process that sends orders under it can have its fills [reconciled](guides/reconciliation.md) in Python. The arguments are the program's `fingerprint()`, the start of the bar the order was decided on (for a stop or a target, the bar its entry was decided on), the instrument, the order's reason, and how many bars later it is sent again.
+
+```rust
+let mut out = [0u8; 21];
+let len = weir_signals::order_id(program.fingerprint(), t_us, "AAPL", "entry", 0, &mut out);
+```
+
+It doesn't allocate or panic. A count of a million or more doesn't fit: the length is then 0. The Rust API has no list of a strategy's orders, so finding the bar an order was decided on is up to your code; the rules are in [design 0034, §13](design/0034-paper-trading-and-connectors.md).
+
 ### Errors
 
 `Program::load`, `Program::from_ir` and `Program::from_bytes` never panic: any file gives either a program or a `LoadError`.

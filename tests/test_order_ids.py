@@ -21,6 +21,7 @@ from weir import Orders, Price, Time, Weights, portfolio, strategy, units  # noq
 from weir.run import order_id  # noqa: E402
 from weir.run import program as programs  # noqa: E402
 from weir.run.book import Book, Rebuild  # noqa: E402
+from weir.snapshot import fnv1a  # noqa: E402
 
 
 def frame_inputs(s, df):
@@ -234,6 +235,43 @@ class LiveIds(unittest.TestCase):
                 step = quiet(live.update, label, rows)
                 if "B" in step.intents and k >= 2:
                     self.assertEqual(step.intents["B"].id, order_id(fp, T0 + 2 * MIN, "B", "liquidation", k - 2), warm)
+
+
+class RustAgrees(unittest.TestCase):
+    """`weir_signals::order_id` (`engine/src/client_order_id.rs`) is tested on the same keys and against the same numbers."""
+
+    def test_hand_picked_keys(self):
+        for fp, t, inst, why, n, want in (
+                (0, 0, '', '', 0, 'w0tkr1hy1cdg6h.0'),
+                (18446744073709551615, 1704067200000000, 'EUR_USD', 'stop', 12, 'w4nt8q6x1f3nq9.12'),
+                (7, -1, 'é', 'rebalance', 999999, 'w384nbm28cr8c5.999999'),
+                (9223372036854775808, -9223372036854775808, 'a|b', 'sync', 0, 'wftnvfdsd374j1.0'),
+                (12345, 9223372036854775807, 'BTC-USDT', 'rest', 100000, 'wffqspyd97exb2.100000'),
+        ):
+            self.assertEqual(order_id(fp, t, inst, why, n), want)
+
+    def test_random_keys(self):
+        state = 31
+
+        def draw():  # splitmix64
+            nonlocal state
+            state = (state + 0x9E3779B97F4A7C15) % 2 ** 64
+            z = (state ^ (state >> 30)) * 0xBF58476D1CE4E5B9 % 2 ** 64
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EB % 2 ** 64
+            return z ^ (z >> 31)
+
+        names = ["AAPL", "EUR_USD", "BTC-USDT", "é", "", "a|b", "日経", "x y"]
+        reasons = ["entry", "exit", "stop", "target", "close", "rebalance", "liquidation", "delist", "rest", "sync",
+                   "account_level"]
+        ids = []
+        for _ in range(10_000):
+            fp, t = draw(), draw()
+            t = (t - 2 ** 64 if t >= 2 ** 63 else t) >> draw() % 40
+            inst = names[draw() % 8]
+            inst += str(draw() % 1000)
+            why, n = reasons[draw() % 11], draw() % 1_000_000
+            ids.append(order_id(fp, t, inst, why, n >> draw() % 20) + "\n")
+        self.assertEqual(fnv1a("".join(ids).encode()), 0xf351ea7d9619fe4d)
 
 
 if __name__ == "__main__":
