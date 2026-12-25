@@ -88,8 +88,9 @@ def to_us(values, name="t") -> np.ndarray:
     if bad.any():
         i = int(np.argmax(bad))
         unit = unit_of(arr[i]) if math.isfinite(arr[i]) else None
+        call = "" if unit is None else unit[1].replace(".astype(str)", '.astype("int64").astype(str)')
         hint = "" if unit is None else (
-            f". They look like {unit[0]}: convert them with `{unit[1]}`")
+            f". They look like {unit[0]}: convert them with `{call}`")
         raise ValueError(f"timestamp input `{name}` must be whole microseconds since the epoch; "
                          f"row {i} is {arr[i]!r}{hint}")
     return arr

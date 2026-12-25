@@ -315,7 +315,9 @@ _SEVERAL = "The `instrument` column holds several instruments: index the data by
 
 
 def _quoted(name) -> str:
-    return '"' + str(name) + '"'
+    """A column's name as Python code: in double quotes, as the rest of the advice, unless that needs more."""
+    plain = isinstance(name, str) and '"' not in name and repr(name) == f"'{name}'"
+    return f'"{name}"' if plain else repr(name)
 
 
 def newest_first(us: np.ndarray) -> bool:
@@ -368,7 +370,11 @@ def units(name: str, raw, us, event: bool = False) -> Finding | None:
     if unit is None:
         return None
     import pandas as pd
-    call = unit[1].replace("(..., unit", "(pd.to_numeric(...), unit") if came == "text" else unit[1]
+    call = unit[1]
+    if came == "text":
+        call = call.replace("(..., unit", "(pd.to_numeric(...), unit")
+    elif came == "float":  # as text, 20240101.0
+        call = call.replace(".astype(str)", '.astype("int64").astype(str)')
     first, last = (pd.Timestamp(int(x), unit="us") for x in (us[0], us[-1]))
     return Finding("W0983", len(us), (
         f"the whole-number times of `{name}` look like {unit[0]}, but Weir reads whole numbers as microseconds since "
@@ -382,12 +388,12 @@ def pushed_unit(label: str, known_at, us: float, told: set) -> None:
     if abs(us) < 2.2e13 and "W0983" not in told:  # any other number can only be microseconds
         found = safely(units, f"known_at` of `{label}", [known_at], [us], True)
         if found is not None:
-            told.add("W0983")
             warn(found)
+            told.add("W0983")  # after it: a push refused by a warning made an error is refused again
 
 
 def _numbers(raw) -> str | None:
-    """"number" for times that came as numbers, "text" as text of numbers, None as dates (text of dates isn't read)."""
+    """"number" or "float" for times that came as numbers, "text" as text of numbers, None as dates (text of dates isn't read)."""
     kind = getattr(getattr(raw, "dtype", None), "kind", None)  # pandas and numpy: no copy
     if kind is None or kind == "O":
         a = np.asarray(frames.time_values(raw))
@@ -396,8 +402,9 @@ def _numbers(raw) -> str | None:
             x = a.ravel()[0] if a.size else None
             if isinstance(x, (str, bytes)):
                 return "text"
-            return "number" if isinstance(x, (int, float, np.number)) else None
-    return "number" if kind in "iuf" else "text" if kind in "UST" else None
+            return "float" if isinstance(x, (float, np.floating)) else (
+                "number" if isinstance(x, (int, np.number)) else None)
+    return "float" if kind == "f" else "number" if kind in "iu" else "text" if kind in "UST" else None
 
 
 def given(name: str, inputs, src: dict, index, arrays) -> list:

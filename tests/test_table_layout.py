@@ -118,6 +118,11 @@ class BackInTime(unittest.TestCase):
         column = b.iloc[[1, 0, 2]].rename_axis("when").reset_index()
         found = weir.check_data(column, columns={"time": "when"})["W0937"]
         self.assertIn('`data.sort_values("when", kind="stable")`', found.advice)
+        for name in ("when", 'the "when"', "the 'when'", "a\\b", "a\nb", "`", 5):  # the advice is code: it runs
+            data = column.rename(columns={"when": name})
+            advice = weir.check_data(data, columns={"time": name})["W0937"].advice
+            call = advice[advice.index("data.sort_values("):advice.index(', kind="stable")') + len(', kind="stable")')]
+            self.assertTrue(eval(call, {"data": data})[name].is_monotonic_increasing, call)
 
     def test_a_sweep_reports_the_error(self):
         def make(n):
@@ -398,7 +403,7 @@ class Units(unittest.TestCase):
         when = pd.date_range("2024-01-02 09:30", periods=self.N, freq="D")
         want = timed.backtest(bars(self.N).set_axis(when)).to_numpy()
         close = bars(self.N).close.to_numpy()
-        for how in ("%Y%m%d%H%M", "%Y%m%d%H%M%S"):
+        for how in ("%Y%m%d", "%Y%m%d%H%M", "%Y%m%d%H%M%S"):
             t = np.array([int(x) for x in when.strftime(how)])
             _, codes, text = recorded(timed.backtest, t=t, close=close)
             self.assertEqual(codes, ["W0983"])
@@ -406,6 +411,11 @@ class Units(unittest.TestCase):
             self.assertIn(f'`pd.to_datetime(pd.Series(...).astype(str), format="{how}")`', text[0])
             fixed = pd.to_datetime(pd.Series(t).astype(str), format=how)
             np.testing.assert_array_equal(np.asarray(timed.backtest(t=fixed, close=close)), want)
+            for given in (t.astype(float), list(map(float, t)), pd.Series(t, dtype=float)):  # as text, 20240102.0
+                said = recorded(timed.backtest, t=given, close=close)[2][0]
+                self.assertIn(f'`pd.to_datetime(pd.Series(...).astype("int64").astype(str), format="{how}")`', said)
+                fixed = pd.to_datetime(pd.Series(given).astype("int64").astype(str), format=how)
+                np.testing.assert_array_equal(np.asarray(timed.backtest(t=fixed, close=close)), want)
         text = [str(x) for x in self.times(1)]
         for t in (text, np.array(text), pd.Series(text), pd.Series(text, dtype=object)):
             _, codes, said = recorded(timed.backtest, t=t, close=close)
@@ -438,6 +448,16 @@ class Units(unittest.TestCase):
                     live.event("actions", known_at=(t0 + i) * known, effective=pd.Timestamp("2024-02-01") +
                                pd.Timedelta(days=i), split=2.0)
             self.assertEqual(recorded(split, splitting.live())[1], want)
+        with warnings.catch_warnings():  # a push refused by a warning made an error is refused again
+            warnings.simplefilter("error")
+            for live, who, name, fields in (
+                    (latest.live(), (), "ev", {"v": 1.0}), (latest.live(universe=["A"]), ("A",), "ev", {"v": 1.0}),
+                    (splitting.live(), (), "actions", {"effective": pd.Timestamp("2024-02-01"), "split": 2.0})):
+                before = live.state_bytes()
+                for _ in range(3):
+                    with self.assertRaisesRegex(WeirWarning, "W0983"):
+                        live.event(name, *who, known_at=t0, **fields)
+                self.assertEqual(live.state_bytes(), before)
         self.assertEqual(recorded(latest.live().event, "ev", known_at=pd.Timestamp("2024-01-02"), v=1.0)[1], [])
 
     def test_times_counted_from_zero_are_silent(self):
@@ -510,10 +530,11 @@ class Once(unittest.TestCase):
 
         with warnings.catch_warnings():  # a warmup refused by a warning made an error has not said it yet
             warnings.simplefilter("error")
-            live = rank.live()
-            for _ in range(2):
-                with self.assertRaisesRegex(WeirWarning, "W0938"):
-                    live.warmup(b)
+            for live, data, code in ((rank.live(), b, "W0938"), (average.live(), flat, "W0939"),
+                                     (timed.live(), seconds, "W0983"), (timed.live(universe=["A"]), long, "W0983")):
+                for _ in range(3):
+                    with self.assertRaisesRegex(WeirWarning, code):
+                        live.warmup(data)
 
     def test_a_sweep_warns_once_per_code(self):
         def make(n):
