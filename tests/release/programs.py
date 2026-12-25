@@ -24,7 +24,7 @@ import pandas as pd
 import weir
 import weir.futures as wf
 from weir import (Bool, Breakeven, Calendar, Capacity, Category, Costs, Events, Margin, Orders, Price, Ratio, Time,
-                  Volume, Weights, actions, adjusted, as_float, as_traded, bars_since, bars_since_highest,
+                  Trade, Volume, Weights, actions, adjusted, as_float, as_traded, bars_since, bars_since_highest,
                   bars_since_lowest, both, by_time, ceil, clip, contracts, crossover, crossunder, cs_bottom, cs_count,
                   cs_demean, cs_mean, cs_rank, cs_sum, cs_top, cs_zscore, cummax, cummin, cumprod, cumsum,
                   day_of_month, days, diff, either, ema, exp, expanding_mean, expanding_std, ffill, fillna, floor,
@@ -1258,3 +1258,10 @@ def sized_at_the_decision(open: Price, high: Price, low: Price, close: Price, si
 @strategy(size=percent_of_equity(50), lot=1, costs=Costs(slippage=0.03125), capital=10_000.0)
 def whole_shares(open: Price, high: Price, low: Price, close: Price, side: Ratio) -> Orders:
     return Orders(entry=side, when_in_position="reverse", stop=from_entry(-0.0625))
+
+
+@_add(_sized(403, 200))
+@strategy(size=units(10), costs=Costs(slippage=0.03125, commission_per_order=0.5), capital=10_000.0)
+def reads_its_trade(open: Price, high: Price, low: Price, close: Price, side: Ratio, trade: Trade) -> Orders:
+    return Orders(entry=where(trade.exited, 0.0, side), when_in_position="reverse", stop=from_entry(-0.0625),
+                  exit=(trade.bars >= 6.0) & (trade.open_r < 0.5) | (rolling_mean(trade.open_pnl, 2) > 40.0))

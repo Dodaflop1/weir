@@ -181,6 +181,12 @@ CORRECTED_IR_VERSION = 27
 # lot) and four outputs (`entry_size`, `size_invalid`, `size_zero`, `cash_short`). Such a program is IR 30 by `save()`
 # and `to_text()` alike, whatever else it has; every other program keeps its version and its text.
 SIZING_IR_VERSION = 30
+# IR 31 adds the trade state (design 0036, phase 4): the `trade` op, whose args are those its broker reads during the
+# bar's fills (`engine_py.broker_fill_args`) and whose 17 outputs are the trade at the bar's close
+# (`engine_py.TRADE_FIELDS`), and bit 15 of the broker's flag word: no params, no outputs, one last arg, the `trade`
+# node. A program has at most one, read by exactly one broker. Such a program is IR 31 by `save()` and `to_text()`
+# alike, whatever else it has; every other program keeps its version and its text.
+TRADE_IR_VERSION = 31
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
@@ -417,8 +423,11 @@ class IR:
         ``absent="hold"`` (LUC-176) and a strategy with capacity, funding and
         a stop, target or breakeven (LUC-178) are IR 27, whatever else they
         have. A strategy with a size series, ``size_at="decision"`` or
-        ``lot=`` (design 0036, phase 3) is IR 30, whatever else it has."""
-        if self.sizing:
+        ``lot=`` (design 0036, phase 3) is IR 30, and one whose rules read
+        their ``Trade`` (its phase 4) IR 31, whatever else it has."""
+        if self.trade_state:
+            lines = [f"weir-ir {TRADE_IR_VERSION}", *self.declarations()]
+        elif self.sizing:
             lines = [f"weir-ir {SIZING_IR_VERSION}", *self.declarations()]
         elif self.corrected:  # LUC-176, LUC-178
             lines = [f"weir-ir {CORRECTED_IR_VERSION}", *self.declarations()]
@@ -683,6 +692,11 @@ class IR:
     def sizing(self) -> bool:
         """Whether the program has a broker with design 0036's sizing block (phase 3; IR 30)."""
         return any(n.op == "broker" and engine_py.broker_sizing(n.params) for n in self.walk())
+
+    @cached_property
+    def trade_state(self) -> bool:
+        """Whether the program's rules read their trade: a ``trade`` node (design 0036, phase 4; IR 31)."""
+        return any(n.op == engine_py.TRADE for n in self.nodes)
 
     @cached_property
     def corrected(self) -> bool:
@@ -1030,6 +1044,21 @@ def _futures_arg(futures):
     return futures
 
 
+def _is_trade(ann) -> bool:
+    """Whether an annotation is ``Trade`` (design 0036, D9), or its name where annotations aren't evaluated."""
+    return getattr(ann, "_is_trade_type", False) is True or ann == "Trade"
+
+
+def _trade_param(fn, name, loc, second) -> Diagnostic:
+    """W0231: a second ``Trade`` parameter, or one outside a strategy (design 0036, §4.3)."""
+    if second:
+        return Diagnostic("W0231", f"`{fn}` has two `Trade` parameters", loc, "a second trade",
+                          ["a strategy has one position, so one `Trade`: read every field from the same parameter"])
+    return Diagnostic("W0231", f"`{name}: Trade` in `{fn}`, which isn't a strategy", loc, "no trade to read",
+                      ["only `@strategy` rules have a trade of their own: a signal is computed before any order, and "
+                       "a portfolio holds weights, not trades (design 0036, D9)"])
+
+
 def _return_mismatch(expected, actual, loc, message):
     if expected.tick is not None and actual.tick is not None:
         return _tick_mismatch(expected, actual, loc, "match the return annotation and output with")
@@ -1062,11 +1091,12 @@ class Layout:
 
 class _Where(tuple):
     """``(fnode, start, indent, filename)``: where the function's source is, plus its event inputs
-    ``[(position, name, Events, loc)]`` and its number of parameters (design 0023)."""
+    ``[(position, name, Events, loc)]`` and its number of parameters (design 0023), and the position of its
+    ``Trade`` parameter or None (design 0036, phase 4)."""
 
-    def __new__(cls, where, events=(), n_params=0):
+    def __new__(cls, where, events=(), n_params=0, trade=None):
         t = super().__new__(cls, where)
-        t.events, t.n_params = list(events), n_params
+        t.events, t.n_params, t.trade = list(events), n_params, trade
         return t
 
 
@@ -1110,11 +1140,18 @@ class Signal:
         params = list(inspect.signature(fn).parameters.values())
         inputs = []
         event_params = []
+        trade = None
         for pos, p in enumerate(params):
             ty = _resolve_annotation(anns.get(p.name))
             loc = _ast_loc(arg_nodes[p.name], start, indent, filename) if p.name in arg_nodes else None
             if self.futures is not None and ty is not None:  # design 0038, D6: the spec's tick
                 ty = self._futures_tick(p.name, ty, loc, diags)
+            if _is_trade(anns.get(p.name)):  # design 0036, D9: the strategy's own trade, not a column
+                if not self._reads_trade or trade is not None:
+                    diags.append(_trade_param(self.name, p.name, loc, second=self._reads_trade))
+                elif self._reads_trade:
+                    trade = pos
+                continue
             if events.is_decl(anns.get(p.name)):  # an event input (design 0023): a table, not a column
                 event_params.append((pos, p.name, anns[p.name], loc))
                 continue
@@ -1131,7 +1168,7 @@ class Signal:
         for ty in (ret.values() if isinstance(ret, dict) else [ret]):
             if isinstance(ty, Type) and (err := _tick_size_error(ty, ret_loc, f"returns `{ty.name}`")) is not None:
                 diags.append(err)
-        return inputs, ret, diags, _Where((fnode, start, indent, filename), event_params, len(params))
+        return inputs, ret, diags, _Where((fnode, start, indent, filename), event_params, len(params), trade)
 
     def _futures_tick(self, name, ty, loc, diags):
         """Design 0038, D6: a futures program's raw prices are on the spec's tick grid. ``Price`` takes the spec's
@@ -1227,6 +1264,8 @@ class Signal:
                                           f"but returns `{out.ty.name}`"))
         return out, diags
 
+    _reads_trade = False  # whether the function may take a `Trade` parameter (design 0036, D9): a strategy's
+
     def _run_fn(self, args):
         """Call the user's function on symbolic inputs (a hook for `Strategy`)."""
         return self.fn(*args)
@@ -1282,9 +1321,12 @@ class Signal:
         self._mark_contract_levels(inputs, columns)
         decls = self._event_decls(where, inputs)
         args = columns
-        if decls:  # the function's arguments in its own order: event inputs' handles at their positions
+        if decls or where.trade is not None:
+            # the function's arguments in its own order: event inputs' handles (and the `Trade`) at their positions
             from .events import EventInput
             at = {pos: EventInput(d, k) for k, ((pos, _, _, _), d) in enumerate(zip(where.events, decls))}
+            if where.trade is not None:
+                at[where.trade] = self._trade_handle(inputs)
             it = iter(columns)
             args = [at[pos] if pos in at else next(it) for pos in range(where.n_params)] + list(it)
         from . import expr as _expr
@@ -1552,7 +1594,8 @@ class Signal:
             return self.ir.to_text(table)
         try:
             self._check_saveable()
-            return self._saved_text(SIZING_IR_VERSION if self.ir.sizing else FUTURES_IR_VERSION, table)
+            return self._saved_text(TRADE_IR_VERSION if self.ir.trade_state else SIZING_IR_VERSION if self.ir.sizing
+                                    else FUTURES_IR_VERSION, table)
         except WeirError:
             return self.ir.to_text(table)
 
@@ -2122,12 +2165,14 @@ class Signal:
         calendar. A portfolio with ``absent="hold"`` (LUC-176) and a strategy
         with capacity, funding and a stop, target or breakeven (LUC-178) are
         IR 27, and a strategy with a size series, ``size_at="decision"`` or
-        ``lot=`` (design 0036, phase 3) is IR 30, whatever else they have."""
+        ``lot=`` (design 0036, phase 3) is IR 30, and one whose rules read
+        their ``Trade`` (its phase 4) IR 31, whatever else they have."""
         self._check_saveable()
         table = self._saved_table(contracts)
         if self.ir.derived:
             return self._calendar_saved_text(table)
-        version = (SIZING_IR_VERSION if self.ir.sizing
+        version = (TRADE_IR_VERSION if self.ir.trade_state
+                   else SIZING_IR_VERSION if self.ir.sizing
                    else CORRECTED_IR_VERSION if self.ir.corrected
                    else FUTURES_IR_VERSION if self.ir.futures is not None
                    else ACCOUNT_RULES_IR_VERSION if self.ir.account_rules
@@ -2186,7 +2231,8 @@ class Signal:
         ``derived``) among the declarations, where the fingerprint doesn't read them."""
         from . import __version__
         from . import calendars as cals
-        version = (SIZING_IR_VERSION if self.ir.sizing  # design 0036, phase 3: IR 30
+        version = (TRADE_IR_VERSION if self.ir.trade_state  # design 0036, phase 4: IR 31
+                   else SIZING_IR_VERSION if self.ir.sizing  # its phase 3: IR 30
                    else CORRECTED_IR_VERSION if self.ir.corrected  # LUC-176, LUC-178: IR 27
                    else FUTURES_IR_VERSION if self.ir.futures is not None  # design 0038: IR 26
                    else ACCOUNT_RULES_IR_VERSION if self.ir.account_rules else CALENDAR_IR_VERSION)  # 0037: IR 25

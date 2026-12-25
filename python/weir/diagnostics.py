@@ -440,6 +440,25 @@ take a value on the input's own clock (`eps.at_open`'s for `eps.at_open.*`).""",
 (design 0023, §3.5) need a point-in-time table with a `period` column:
 `Events(..., period=True, vintage="pit")`. A `vintage="restated"` table has
 no first print to recover.""",
+    "W0230": """An order that fills with the bar, decided from the trade.
+
+A strategy's rules can read their own trade (`trade: Trade`, design 0036,
+phase 4): its fields are as of the bar's close, after every fill of that bar.
+`exit_on_close=`, `open_volume=`, `funding=` and `borrow=` are used while the
+bar's orders fill, so they can't depend on what the trade looks like
+afterwards. A `lag` doesn't change that: it still reads the trade. Use
+`exit=` with the same condition. It is decided at the close and fills at the
+next open. Everything else in `Orders` may read the trade.""",
+    "W0231": """A `Trade` where there is none, or read in a way that can't run.
+
+Only a `@strategy`'s rules have a trade of their own, and one is enough: a
+second `Trade` parameter, or one in a `@signal` or a `@portfolio`, is
+refused. `trade.open_r` needs a stop, since R is the distance from the entry
+to the stop the trade started with. And a `cs_*` function (`cs_rank`, ...)
+can't sit between the trade and the orders: each instrument's trade is
+followed on its own, bar by bar, so its orders can't wait for every other
+instrument's trade. Rank the prices or signals instead, and read the trade
+outside the ranking.""",
     "W0232": """An order option out of range.
 
 Design 0036's order options are checked when the strategy compiles:

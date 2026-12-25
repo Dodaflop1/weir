@@ -34,11 +34,11 @@ import numpy as np
 
 from . import checks, durations, engine_py, frames, panel
 from .relative import Tables, extend
-from .compiler import _STATE, MULTI_OUT, LiveSignal, Signal, _ast_loc, _engine
-from .diagnostics import Diagnostic, WeirError
-from .expr import Expr, adjusted_misplaced, report
+from .compiler import _STATE, CS_OPS, MULTI_OUT, LiveSignal, Signal, _ast_loc, _engine
+from .diagnostics import Diagnostic, WeirError, caller_loc
+from .expr import Expr, _mark_raw, adjusted_misplaced, as_float, report
 from .ticks import MAX_TICKS
-from .units import Bool, Category, Notional, Price, Ratio, Time, Volume, decimal_fraction, tick_text
+from .units import Bool, Category, Notional, Price, Ratio, Time, Type, Volume, decimal_fraction, tick_text
 
 BROKER_OUTPUTS = engine_py.BROKER_OUTPUTS
 BROKER_TYPES = (Volume, Price, Notional, Notional, Price, Price, Ratio, Notional, Ratio, Bool, Price, Price,
@@ -79,6 +79,7 @@ BROKER_TYPE = {**dict(zip(engine_py.BROKER_OUTPUTS, BROKER_TYPES)),
                **dict(zip(SIZING_COLUMNS, (Volume, Ratio, Ratio, Ratio)))}
 # 15 outputs, 18 for a broker with a second exit slot (design 0016, D3), 22 with capacity (design 0021, D13)
 MULTI_OUT["broker"] = engine_py.broker_outputs
+MULTI_OUT[engine_py.TRADE] = len(engine_py.TRADE_FIELDS)
 ONE_EXIT = engine_py.ONE_EXIT_OUTPUTS
 TWO_EXIT = engine_py.TWO_EXIT_OUTPUTS
 # the second exit slot's values on a bar without a second exit, and on every bar of a 15-output broker
@@ -101,7 +102,9 @@ _STATE["broker"] = lambda params: (12 + engine_py.broker_capacity(params)  # 002
                                    + 4 * engine_py.broker_management(params)  # 0036 phase 2: best, trail, floor
                                    + (len(engine_py.Broker._ACCOUNT_STATE) + len(engine_py.Broker._ACCOUNT_FLAGS))
                                    * engine_py.broker_account(params)  # 0037: the evaluation's state
-                                   + 3 * engine_py.broker_sizing(params))  # 0036 phase 3: the size, lot, quantity
+                                   + 3 * engine_py.broker_sizing(params)  # 0036 phase 3: the size, lot, quantity
+                                   + (7 - engine_py.broker_management(params))  # its phase 4: the trade's values
+                                   * engine_py.broker_trade(params))
 EXIT_REASONS = {1.0: "stop", 2.0: "target", 3.0: "exit", 4.0: "reverse", 5.0: "close", 6.0: "rest",
                 7.0: "liquidation", 8.0: "account", 9.0: "flat_time", 11.0: "expiry"}
 OHLC = ("open", "high", "low", "close")
@@ -902,6 +905,107 @@ def _event_late(x: Expr, event_names=()) -> str | None:
     return None
 
 
+# --- the trade a strategy's rules read (design 0036, phase 4) ---------------------------------
+def _trade_field(name, doc):
+    return property(lambda self: self._read(name), doc=doc)
+
+
+class Trade:
+    """A strategy's own trade, as its rules can read it.
+
+    Declare one parameter of this type, and it isn't a column of the data:
+
+        @strategy
+        def ten_bars(open: Price, high: Price, low: Price, close: Price, trade: Trade) -> Orders:
+            return Orders(entry=where(close > lag(close, 1), 1.0, 0.0), stop=from_entry(-0.02),
+                          exit=(trade.bars >= 10) & (trade.open_r < 1.0))
+
+    Every field is a series, as of the bar's close, after the bar's fills. The
+    orders the rules return then fill on the next bar at the earliest. While
+    flat, prices, ``bars`` and the open profit are NaN, so a comparison with
+    them is false. ``exit_on_close=`` and ``open_volume=`` are used during the
+    bar's fills and can't read the trade (W0230): use ``exit=``."""
+
+    _is_trade_type = True
+
+    position = _trade_field("position", "The quantity held: positive for a long, negative for a short, 0 while flat.")
+    side = _trade_field("side", "+1 for a long, -1 for a short, 0 while flat.")
+    in_position = _trade_field("in_position", "Whether a position is open.")
+    entry_price = _trade_field("entry_price", "The average price of the entry's fill, costs included.")
+    bars = _trade_field("bars", "Bars since the entry filled: 0 on the bar it filled.")
+    entries = _trade_field("entries", "How many entries filled in this position.")
+    filled = _trade_field("filled", "Whether an entry filled on this bar.")
+    exited = _trade_field("exited", "Whether an exit filled on this bar, in part or whole.")
+    exit_reason = _trade_field("exit_reason", "The reason of this bar's last exit, by ``res.bars``' code (1 stop, "
+                                              "2 target, 3 exit, 4 reverse, 5 close, ...), 0 without one.")
+    open_profit = _trade_field("open_profit", "How far the close is from the entry price, in the trade's favour.")
+    open_pnl = _trade_field("open_pnl", "The open trade's profit in money at the close, less its entry commission and "
+                                        "its financing so far.")
+    open_r = _trade_field("open_r", "The open profit in multiples of the risk: ``open_profit`` over the distance from "
+                                    "the fill to the stop the trade started with. Needs ``stop=``.")
+    best = _trade_field("best", "The best price since the entry filled: the highest for a long, the lowest for "
+                                "a short.")
+    worst = _trade_field("worst", "The worst price since the entry filled.")
+    stop = _trade_field("stop", "The stop in force on this bar.")
+    target = _trade_field("target", "The target in force on this bar.")
+    pending = _trade_field("pending", "The side of the entry order that was waiting when this bar opened, 0 without "
+                                      "one.")
+
+    _node = None  # outside a strategy's rules there is no trade to read
+
+    @classmethod
+    def _of(cls, price: Type, off_grid: bool, futures: bool) -> "Trade":
+        """The ``Trade`` a strategy's function is called with: a ``trade`` node whose args the broker's compilation
+        gives it once the rules have run (``Strategy._link_trade``), and the first place each field was read.
+        ``price``: the type of the strategy's prices; ``off_grid``: the average can leave their grid."""
+        self = cls()
+        self._types = {**dict.fromkeys(("bars", "entries", "side", "open_r", "pending"), Ratio),
+                       **dict.fromkeys(("in_position", "filled", "exited"), Bool),
+                       **dict.fromkeys(("entry_price", "best", "worst", "stop", "target"), price),
+                       "position": Volume, "open_profit": Price, "open_pnl": Notional, "exit_reason": Category}
+        self._node = Expr(engine_py.TRADE, (), (), Volume, None)
+        self._node.out_types = tuple(self._types[n] for n in engine_py.TRADE_FIELDS)
+        self._off_grid, self._futures, self._first_read = off_grid, futures, {}
+        return self
+
+    def _read(self, name):
+        if self._node is None:
+            raise TypeError("a `Trade` is read inside a strategy's rules: declare a parameter `trade: Trade`")
+        loc = caller_loc()
+        self._first_read.setdefault(name, loc)
+        j = engine_py.TRADE_FIELDS.index(name)
+        if j == 0:
+            self._node.loc = self._node.loc or loc
+            return self._node
+        x = Expr("slot", (self._node,), (float(j),), self._types[name], loc)
+        if name == "entry_price" and self._off_grid and x.ty.tick is not None:
+            x = as_float(x)  # after a split or a roll the average is a fraction of a tick: a price, not a count
+        if self._futures and name in ("entry_price", "best", "worst", "stop", "target"):
+            _mark_raw(x, f"trade.{name}")  # design 0038, §3.5: in the held contract's terms, which a roll changes
+        return x
+
+
+def _trade_reads(roots, node) -> dict:
+    """For each node of the graph above ``roots``, by id: ``(it, the field of ``node`` it reads by any path)``, or
+    ``(it, None)``."""
+    memo = {}
+    stack = [(r, False) for r in roots]
+    while stack:
+        e, ready = stack.pop()
+        if id(e) in memo:
+            continue
+        if e is node or (e.op == "slot" and e.args[0] is node):
+            memo[id(e)] = (e, e)
+            continue
+        args = e.args if e.gate is None else (*e.args, e.gate)
+        if not ready:
+            stack.append((e, True))
+            stack.extend((a, False) for a in args if id(a) not in memo)
+            continue
+        memo[id(e)] = (e, next((memo[id(a)][1] for a in args if memo[id(a)][1] is not None), None))
+    return memo
+
+
 # --- the strategy -------------------------------------------------------------------
 def _diag(msg, loc, label, hints):
     return Diagnostic("W0405", msg, loc, label, hints)
@@ -1200,6 +1304,7 @@ class Strategy(Signal):
     def __getstate__(self):
         state = super().__getstate__()
         state.pop("_layout", None)  # derived; a pickle is what it was before
+        state.pop("_trade", None)  # the compilation's
         return state
 
     @property
@@ -1259,6 +1364,61 @@ class Strategy(Signal):
     def sleeve(self) -> float:
         """Each instrument's starting capital: ``capital / sleeves`` (``capital`` without sleeves)."""
         return self.capital / self.sleeves if self.sleeves else self.capital
+
+    _reads_trade = True
+    _trade = None  # the rules' `Trade` in this compilation (design 0036, phase 4)
+
+    def _trade_handle(self, inputs):
+        """The ``Trade`` parameter's value (design 0036, D9): its prices are of the type of ``open``."""
+        price = dict(inputs).get("open") or Price
+        self._trade = Trade._of(price, self.splits or self.futures is not None, self.futures is not None)
+        return self._trade
+
+    def _link_trade(self, params, args) -> bool | None:
+        """Give the ``trade`` node its args, those its broker (``params``, ``args``) reads during a bar's fills
+        (``engine_py.broker_fill_args``), if one of the broker's args reads the trade. False when none does (the
+        program is then as without a ``Trade``),
+        None after a report: W0230 for a fill's arg that reads the trade, W0231 for a comparison across instruments
+        between the trade and the orders, or ``open_r`` without a stop."""
+        trade = self._trade
+        if trade is None:
+            return False
+        reads = _trade_reads(args, trade._node)
+        if not any(field is not None for _, field in reads.values()):
+            return False
+
+        def field_name(e):
+            return engine_py.TRADE_FIELDS[0 if e is trade._node else int(e.params[0])]
+        blocks, at = engine_py.broker_blocks(params), engine_py.broker_fill_args(params)
+        given = {9: "exit_on_close"}  # the args the rules give; the others are columns
+        if engine_py.FLAG_CAPACITY in blocks:
+            given[blocks[engine_py.FLAG_CAPACITY][1]] = "open_volume"
+        if engine_py.FLAG_FINANCING in blocks:
+            a = blocks[engine_py.FLAG_FINANCING][1]
+            given[a + 1], given[a + 2] = "borrow", "funding"
+        for i in at:
+            field, what = reads[id(args[i])][1], given.get(i)
+            if field is not None:
+                name = field_name(field)
+                hint = (f"use `exit=` with the same condition: it fills at the next open and may read `trade.{name}`"
+                        if what == "exit_on_close" else
+                        "everything else in `Orders` (entry, exit, levels, size, cancel) may read the trade")
+                report(Diagnostic("W0230", f"`{what}` reads the trade", field.loc, f"`trade.{name}` is read here",
+                                  [f"`{what}` is used while the bar's orders fill, and `trade.{name}` is what the "
+                                   "trade looks like after that: neither can be computed first, and `lag` doesn't "
+                                   "change that (design 0036, D12)", hint]))
+                return None
+        for e, field in reads.values():
+            if field is not None and e.op in CS_OPS:
+                report(Diagnostic("W0231", "a comparison across instruments reads the trade", e.loc,
+                                  f"reads `trade.{field_name(field)}`",
+                                  ["each instrument's trade is followed on its own, bar by bar, so its orders can't "
+                                   "wait for every other instrument's trade (design 0036, D11)",
+                                   "compare the instruments' prices or signals, and read the trade outside the `cs_*` "
+                                   "function"]))
+                return None
+        trade._node.args = tuple(args[i] for i in at)
+        return True
 
     def _run_fn(self, args):
         given = delist = t = split = None
@@ -1544,6 +1704,11 @@ class Strategy(Signal):
         if self.size_used.mode == 3.0 and stop_mode == 0.0:
             report(_diag("risk() sizing needs a stop", None, "no stop", ["add `stop=` to the Orders"]))
             return None
+        if self._trade is not None and "open_r" in self._trade._first_read and stop_mode == 0.0:
+            report(Diagnostic("W0231", "`open_r` needs a stop", self._trade._first_read["open_r"], "no stop",
+                              ["R is the distance from the entry to the stop: add `stop=` to the Orders, or read "
+                               "`trade.open_profit` or `trade.open_pnl` (design 0036, D9)"]))
+            return None
         if self.size_used.mode == 3.0 and act_mode != 0.0:
             report(_diag("risk() sizing needs a stop from the fill", None, "trail(activate=)",
                          ["a trail with `activate=` has no stop until the price reaches that level, so there is no "
@@ -1622,6 +1787,22 @@ class Strategy(Signal):
         if self.capacity is not None and self._charges_funding(o) and (stop_mode != 0.0 or target_mode != 0.0
                                                                        or be_mode != 0.0):
             flags |= engine_py.FLAG_REST_FUNDING  # LUC-178: only where a bracket can fill in part and funding is charged
+        order_args = ()
+        if flags & engine_py.FLAG_ENTRY_ORDERS:
+            order_args = (level, cancel if cancel is not None else Expr("const", (), (0.0,), Bool, None))
+        if flags & engine_py.FLAG_MANAGEMENT:
+            order_args += (act, off)
+        if series:
+            order_args += series["args"]
+        if flags & engine_py.FLAG_ACCOUNT:
+            order_args += (t,)  # the bar's own time: the day roll and the flat-by rule read it
+        if flags & engine_py.FLAG_ROLL:
+            order_args += self._roll_args  # design 0038: `_roll`, `_roll_old_open`, `_expire`
+        if flags & engine_py.FLAG_SIZING:
+            order_args += (s.value if size_series else Expr("const", (), (math.nan,), Ratio, None), lot)
+        split_args = (split,) if split is not None else ()  # design 0020: bit 1's arg, after capacity's
+        broker_args = (*ohlc, entry, exit_, stop, target, lim, moc, be, *cap_args, *split_args, *margin_args,
+                       *fin_args, *order_args)
         if flags:
             # design 0021 (D13) and 0022 (§5.1): the tick pair always (0 0 off a grid), the flag word, then each
             # set bit's params in bit order: capacity (max participation, k, the open reference), margin
@@ -1649,25 +1830,19 @@ class Strategy(Signal):
                                (engine_py.FLAG_SIZING, sizing_block)):
                 if flags & bit:
                     params += tuple(block)
-        order_args = ()
-        if flags & engine_py.FLAG_ENTRY_ORDERS:
-            order_args = (level, cancel if cancel is not None else Expr("const", (), (0.0,), Bool, None))
-        if flags & engine_py.FLAG_MANAGEMENT:
-            order_args += (act, off)
-        if series:
-            order_args += series["args"]
-        if flags & engine_py.FLAG_ACCOUNT:
-            order_args += (t,)  # the bar's own time: the day roll and the flat-by rule read it
-        if flags & engine_py.FLAG_ROLL:
-            order_args += self._roll_args  # design 0038: `_roll`, `_roll_old_open`, `_expire`
-        if flags & engine_py.FLAG_SIZING:
-            order_args += (s.value if size_series else Expr("const", (), (math.nan,), Ratio, None), lot)
+        linked = self._link_trade(params, broker_args)
+        if linked is None:
+            return None
+        if linked:  # design 0036, phase 4: bit 15, the last block: no params, one arg
+            if not flags:
+                params += (() if price.tick is not None else (0, 0)) + (0,)
+            word = engine_py.FLAG_WORD
+            params = params[:word] + (flags | engine_py.FLAG_TRADE,) + params[word + 1:]
+            broker_args += (self._trade._node,)
         # "reverse" with a market-on-close argument: a second exit slot (design 0016, D3); each flag adds outputs
         names = engine_py.broker_output_names(params)
         types = tuple(price if BROKER_TYPE[n] == Price and n not in FLOAT_PRICES else BROKER_TYPE[n] for n in names)
-        split_args = (split,) if split is not None else ()  # design 0020: bit 1's arg, after capacity's
-        node = Expr("broker", (*ohlc, entry, exit_, stop, target, lim, moc, be, *cap_args, *split_args, *margin_args,
-                               *fin_args, *order_args), params, types[0], None)
+        node = Expr("broker", broker_args, params, types[0], None)
         node.out_types = types
         outs = [node] + [Expr("slot", (node,), (float(j),), ty, None) for j, ty in enumerate(types) if j]
         out = dict(zip(names, outs))
@@ -3524,6 +3699,9 @@ def _sub_ir(ir, outputs):
         node = ir.nodes[i]
         todo += list(node.args) + ([node.gate] if node.gate is not None else [])
         todo += range(i + 1, i + node.n_out)  # a node with several outputs keeps its slots after it
+        if node.op == engine_py.TRADE:  # a trade is half of its broker's step (design 0036, phase 4): the whole region
+            todo.append(next(j for j, x in enumerate(ir.nodes) if x.op == "broker" and x.args[-1] == i
+                             and engine_py.broker_trade(x.params)))
     order = sorted(keep)
     new = {old: k for k, old in enumerate(order)}
     nodes = []

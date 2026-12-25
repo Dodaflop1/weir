@@ -105,7 +105,7 @@ GROUPS: list[tuple[str, str, list[str]]] = [
      ["cs_rank", "cs_mean", "cs_demean", "cs_zscore", "cs_count", "cs_sum", "cs_top", "cs_bottom", "has_next",
       "is_last_bar", "will_delist"]),
     ("Strategies and orders", "",
-     ["strategy", "Strategy", "Orders", "Costs", "Capacity", "Margin", "Result", "PanelResult", "from_entry",
+     ["strategy", "Strategy", "Orders", "Trade", "Costs", "Capacity", "Margin", "Result", "PanelResult", "from_entry",
       "limit", "stop", "stop_limit", "trail", "Breakeven"]),
     ("Position sizing", "", ["units", "contracts", "notional", "percent_of_equity", "risk"]),
     ("Portfolios", "", ["portfolio", "Portfolio", "Weights", "PortfolioResult"]),

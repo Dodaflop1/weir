@@ -51,6 +51,12 @@
 //! limits, and the pass (`account`, a child module): eighteen more params (the calendar table and flat-by table
 //! they name among them), one more arg (the bar's time), sixteen more outputs and the evaluation's state.
 //!
+//! A broker with trade state (bit 15, design 0036 phase 4, IR 31) has its step split between two nodes: the program's
+//! `trade` node (`Trade`, `ir::Op::Trade`) runs the bar's fills (`Broker::fill`) and gives the rules the trade as it
+//! stands at the close, and the broker's own node then places the orders they return. No params and no outputs of its
+//! own, one more arg (the `trade` node) and seven more state values. Every broker's step is those two halves
+//! (`fills`, `orders`), called one after the other without the bit.
+//!
 //! On the tick path (design 0006, §4.2): no `unwrap`, `expect`, `panic!` or
 //! `unreachable!` (denied below); indexing is in range by construction (the
 //! parser's checks, noted where it matters). No `mul_add`: every product and
@@ -95,7 +101,7 @@ pub const N_ARGS_CAPACITY: usize = 14;
 /// The most args a broker can have (every block of design 0022's flag word
 /// that this engine runs): also the width of the row `step_with_overflow`
 /// reads, in the file's order.
-pub const N_ARGS_MAX: usize = N_ARGS + 3 + 1 + 2 + 3 + 2 + 2 + 5 + 1 + 3 + 2;
+pub const N_ARGS_MAX: usize = N_ARGS + 3 + 1 + 2 + 3 + 2 + 2 + 5 + 1 + 3 + 2 + 1;
 pub const N_PARAMS: usize = 15;
 /// The params of a capacity broker (design 0021, D13): the 15, the tick pair
 /// (`0 0` off a grid), the flag word, then max participation, `k` and the open
@@ -138,6 +144,7 @@ const O_ROLL: usize = 65;
 const O_SIZING: usize = 69;
 
 // The fixed positions of each block's args in the row `step` reads after `Broker::arg_pos` placed them.
+const A_ON_CLOSE: usize = 9;
 const A_CAPACITY: usize = N_ARGS;
 const A_MARGIN: usize = A_CAPACITY + 3;
 const A_FINANCING: usize = A_MARGIN + 2;
@@ -154,6 +161,15 @@ const A_ACCOUNT: usize = A_SERIES + 6;
 const A_ROLL: usize = A_ACCOUNT + 1;
 /// Sizing (design 0036, phase 3): the size and the lot, after the roll block's.
 const A_SIZING: usize = A_ROLL + 3;
+/// Trade state (design 0036, phase 4): the `trade` node, after sizing's (its value is never read).
+const A_TRADE: usize = A_SIZING + 2;
+
+/// The `trade` node's outputs (`engine_py.TRADE_FIELDS`): position, side, in_position, entry_price, bars, entries,
+/// filled, exited, exit_reason, open_profit, open_pnl, open_r, best, worst, stop, target, pending.
+pub(crate) const N_TRADE: usize = 17;
+/// The most args a `trade` node can have: open, high, low, close, exit on close, then in bit order capacity's 3, the
+/// split, financing's 3, the cost timetables' clock, the account rules' clock and the roll's 3.
+pub(crate) const N_TRADE_ARGS_MAX: usize = 5 + 3 + 1 + 3 + 1 + 1 + 3;
 
 // exit_reason codes
 const STOP: f64 = 1.0;
@@ -217,6 +233,8 @@ pub(crate) const REST_FUNDING_VERSION: u32 = 27;
 /// The first IR version with sizing (design 0036, phase 3): bit 14 of the flag word. IR 28 and 29 belong to other
 /// designs.
 pub(crate) const SIZING_VERSION: u32 = 30;
+/// The first IR version with trade state (design 0036, phase 4): bit 15 of the flag word and the `trade` op.
+pub(crate) const TRADE_VERSION: u32 = 31;
 
 /// Bit 0 of the broker flag word (design 0022, §5.1): capacity (design 0021).
 pub(crate) const FLAG_CAPACITY: u64 = 1;
@@ -243,10 +261,12 @@ pub(crate) const FLAG_ROLL: u64 = 4096;
 pub(crate) const FLAG_REST_FUNDING: u64 = 8192;
 /// Bit 14: sizing (design 0036, phase 3): a size series, the quantity fixed at the decision, lots.
 pub(crate) const FLAG_SIZING: u64 = 16384;
+/// Bit 15: trade state (design 0036, phase 4): the step split with a `trade` node.
+pub(crate) const FLAG_TRADE: u64 = 32768;
 /// The bits this engine runs.
 const FLAG_RUN: u64 = FLAG_CAPACITY | FLAG_SPLIT | FLAG_MARGIN | FLAG_FINANCING | FLAG_ENTRY_ORDERS
     | FLAG_PERCENT_COSTS | FLAG_MANAGEMENT | FLAG_COST_SERIES | FLAG_ACCOUNT | FLAG_ROLL | FLAG_REST_FUNDING
-    | FLAG_SIZING;
+    | FLAG_SIZING | FLAG_TRADE;
 
 /// The params each block this engine runs adds, in bit order (design 0022, §5.1).
 pub(crate) const CAPACITY_PARAMS: usize = 3;
@@ -315,11 +335,11 @@ impl RollBlock {
 }
 
 /// The bits of the broker flag word that designs have claimed (design 0022,
-/// §5.1; design 0026 claims bits 5 and 6, design 0036 bits 7, 9 and 14, design
+/// §5.1; design 0026 claims bits 5 and 6, design 0036 bits 7, 9, 14 and 15, design
 /// 0039 bits 8 and 10, design 0037 bit 11, design 0038 bit 12), each with its
 /// block's name and the first IR version that has it (`None`: not yet
-/// assigned; LUC-178 has bit 13). Bits 15 to 52 are reserved and must be 0.
-pub(crate) const FLAG_BITS: [(u32, &str, Option<u32>); 15] = [
+/// assigned; LUC-178 has bit 13). Bits 16 to 52 are reserved and must be 0.
+pub(crate) const FLAG_BITS: [(u32, &str, Option<u32>); 16] = [
     (0, "capacity (design 0021)", Some(CAPACITY_VERSION)),
     (1, "split adjustment (design 0020)", Some(SPLIT_VERSION)),
     (2, "margin (design 0022)", Some(MARGIN_VERSION)),
@@ -335,6 +355,7 @@ pub(crate) const FLAG_BITS: [(u32, &str, Option<u32>); 15] = [
     (12, "futures rolls (design 0038)", Some(ROLL_VERSION)),
     (13, "funding on a part-filled exit's rest (LUC-178)", Some(REST_FUNDING_VERSION)),
     (14, "sizing (design 0036)", Some(SIZING_VERSION)),
+    (15, "trade state (design 0036)", Some(TRADE_VERSION)),
 ];
 
 /// A flag word is a whole number below 2^53 (design 0022, §5.1).
@@ -370,7 +391,7 @@ pub(crate) fn parse_flag_word(token: &str, version: u32) -> Result<u64, String> 
         }
     }
     if rest != 0 {
-        return Err(format!("`broker`: flag word {word} sets reserved bits ({rest:#x}): bits 15 to 52 must be 0"));
+        return Err(format!("`broker`: flag word {word} sets reserved bits ({rest:#x}): bits 16 to 52 must be 0"));
     }
     Ok(word)
 }
@@ -705,6 +726,8 @@ pub(crate) struct Blocks {
     pub rest_funding: bool,
     /// Design 0036, phase 3: bit 14, sizing.
     pub sizing: Option<Sizing>,
+    /// Design 0036, phase 4: bit 15, trade state (no params): its step is split with a `trade` node.
+    pub trade: bool,
 }
 
 /// The split a bar's `_split` arg gives the broker: `q` when finite and above 0, else 1 (no split). A NaN is a bar
@@ -826,6 +849,22 @@ pub struct Broker {
     pend_size: f64,
     pend_lot: f64,
     pend_qty: f64,
+    /// Design 0036, phase 4: trade state. Where each of the `trade` node's args goes in the row the fills read
+    /// (`A_*`), and what the bar's fills hand to its orders.
+    trade: bool,
+    fill_pos: [u8; N_TRADE_ARGS_MAX],
+    n_fill: usize,
+    carry: Carry,
+    /// The trade's running values (saved only with trade state; `best` is phase 2's): the bars since the fill, the
+    /// worst price since it, R per unit, the stop and target last shown, the entry side the last bar began with;
+    /// and per step the reason of the bar's last exit fill (0: none).
+    t_bars: f64,
+    t_worst: f64,
+    r_unit: f64,
+    t_stop: f64,
+    t_target: f64,
+    t_pend: f64,
+    t_reason: f64,
     // state
     cash: f64,
     qty: f64,
@@ -875,6 +914,19 @@ pub struct Broker {
     closed_slot: Option<usize>,
     liquidated: bool,
 }
+
+/// What a bar's fills (`Broker::fills`) hand to its orders (`Broker::orders`): whether the bar had prices, its
+/// market-on-close flag, whether an exit's rest was pending when it began, and the best price it gave the position
+/// held at its close (NaN without trade management or trade state).
+#[derive(Clone, Copy, Debug)]
+struct Carry {
+    priced: bool,
+    moc: bool,
+    resting: bool,
+    bar_best: f64,
+}
+
+const NOT_PRICED: Carry = Carry { priced: false, moc: false, resting: false, bar_best: NAN };
 
 /// What a close gives the sizing of its entry (design 0036, phase 3): the size and the lot, and what a cost series
 /// reads there (its clock, and the series' values on this bar).
@@ -1071,9 +1123,9 @@ impl Broker {
         let no_blocks = blocks.capacity.is_none() && !blocks.split && blocks.margin.is_none()
             && blocks.financing.is_none() && blocks.entry_orders.is_none() && blocks.percent_costs.is_none()
             && blocks.management.is_none() && blocks.cost_series.is_none() && blocks.account.is_none()
-            && blocks.roll.is_none() && !blocks.rest_funding && blocks.sizing.is_none();
+            && blocks.roll.is_none() && !blocks.rest_funding && blocks.sizing.is_none() && !blocks.trade;
         let Blocks { capacity, split, margin, financing, entry_orders, percent_costs, management, cost_series,
-                     account, roll, rest_funding, sizing } =
+                     account, roll, rest_funding, sizing, trade } =
             blocks;
         if rest_funding && (capacity.is_none() || financing.is_none()) {
             return Err("`broker`: flag bit 13 (funding on a part-filled exit's rest) needs capacity and financing"
@@ -1137,6 +1189,25 @@ impl Broker {
             for k in 0..2 {
                 arg_pos[n_args] = (A_SIZING + k) as u8;
                 n_args += 1;
+            }
+        }
+        if trade {
+            // design 0036, phase 4: the `trade` node, last
+            arg_pos[n_args] = A_TRADE as u8;
+            n_args += 1;
+        }
+        // what the bar's fills read (`engine_py.broker_fill_args`): the `trade` node's own args, in this order
+        let mut fill_pos = [0u8; N_TRADE_ARGS_MAX];
+        let mut n_fill = 0;
+        for (on, first, count) in [(true, 0, 4), (true, A_ON_CLOSE, 1), (capacity.is_some(), A_CAPACITY, 3),
+                                   (split, A_SPLIT, 1), (financing.is_some(), A_FINANCING, 3),
+                                   (cost_series.as_ref().map_or(false, CostSeries::timetabled), A_SERIES + 4, 1),
+                                   (account.is_some(), A_ACCOUNT, 1), (roll.is_some(), A_ROLL, 3)] {
+            if on {
+                for k in 0..count {
+                    fill_pos[n_fill] = (first + k) as u8;
+                    n_fill += 1;
+                }
             }
         }
         if args.len() != n_args || p.len() != N_PARAMS {
@@ -1315,6 +1386,17 @@ impl Broker {
             pend_size: NAN,
             pend_lot: NAN,
             pend_qty: NAN,
+            trade,
+            fill_pos,
+            n_fill,
+            carry: NOT_PRICED,
+            t_bars: NAN,
+            t_worst: NAN,
+            r_unit: NAN,
+            t_stop: NAN,
+            t_target: NAN,
+            t_pend: 0.0,
+            t_reason: 0.0,
             cash: p[4],
             qty: 0.0,
             avg: NAN,
@@ -1364,6 +1446,20 @@ impl Broker {
         &self.args[..self.n_args.min(N_ARGS_MAX)]
     }
 
+    /// Whether its step is split with a `trade` node (flag bit 15, design 0036 phase 4).
+    #[inline]
+    pub(crate) fn trade_state(&self) -> bool {
+        self.trade
+    }
+
+    /// The nodes its bar's fills read, in the order its `trade` node has them.
+    pub(crate) fn fill_args(&self) -> Vec<usize> {
+        self.fill_pos[..self.n_fill].iter().filter_map(|p| {
+            let k = self.arg_pos[..self.n_args].iter().position(|q| q == p)?;
+            self.args.get(k).copied()
+        }).collect()
+    }
+
     /// Its output count: 15, or 18 with two exit slots (design 0016, D3), plus
     /// 4 with capacity (design 0021, §3.5), 5 with margin and 4 with financing
     /// (design 0022, §12).
@@ -1385,6 +1481,10 @@ impl Broker {
     /// (the flag word's parser refuses them earlier, and this keeps a broker
     /// built otherwise honest).
     pub(crate) fn check_version(&self, version: u32) -> Result<(), String> {
+        if self.trade && version < TRADE_VERSION {
+            return Err(format!("`broker`: a broker with trade state (design 0036, phase 4) needs IR {TRADE_VERSION} \
+                                or later (this file is IR {version})"));
+        }
         if self.sizing && version < SIZING_VERSION {
             return Err(format!("`broker`: a broker with sizing (design 0036, phase 3) needs IR {SIZING_VERSION} or \
                                 later (this file is IR {version})"));
@@ -1481,6 +1581,13 @@ impl Broker {
             if self.mgmt.trail {
                 self.trail_d = self.split_arg(self.trail_d, self.stop_mode, q, true, overflow, row);
             }
+            if self.trade {
+                // design 0036, phase 4: the trade's prices, rounded as the stop and target
+                self.t_worst = self.split_level(self.t_worst, q, stop_up(side), overflow, row);
+                self.r_unit /= q;
+                self.t_stop = self.split_level(self.t_stop, q, stop_up(side), overflow, row);
+                self.t_target = self.split_level(self.t_target, q, target_up(side), overflow, row);
+            }
         }
         let ps = if self.pend != 0.0 { self.pend } else if self.qty != 0.0 { side } else { 1.0 };
         if !planted(Bug::SplitKeepsPending) {
@@ -1544,6 +1651,13 @@ impl Broker {
             self.target = self.roll_level(self.target, r, target_up(side), overflow, row);
             self.best = self.roll_level(self.best, r, stop_up(side), overflow, row);
             self.floor = self.roll_level(self.floor, r, stop_up(side), overflow, row);
+            if self.trade {
+                // design 0036, phase 4
+                self.t_worst = self.roll_level(self.t_worst, r, stop_up(side), overflow, row);
+                self.r_unit *= r;
+                self.t_stop = self.roll_level(self.t_stop, r, stop_up(side), overflow, row);
+                self.t_target = self.roll_level(self.t_target, r, target_up(side), overflow, row);
+            }
         }
         let ps = if self.pend != 0.0 { self.pend } else if self.qty != 0.0 { side } else { 1.0 };
         if !self.mgmt.trail {
@@ -2673,6 +2787,15 @@ impl Broker {
                 self.trail_d = self.pend_stop;
                 self.trail_on = self.mgmt.trail && self.mgmt.act_mode == 0.0;
             }
+            if self.trade {
+                // design 0036, phase 4
+                self.best = NAN;
+                self.t_worst = NAN;
+                self.t_stop = NAN;
+                self.t_target = NAN;
+                self.t_bars = -1.0;
+                self.r_unit = self.initial_r(side, fill, raw, row);
+            }
             if self.frozen != 0.0 || self.mgmt.fill_bar {
                 // brackets from_entry are relative to the fill price, impact included (D10); with fill-bar brackets
                 // (design 0036, D6) they act from the fill on at these levels, re-read at the close unless frozen
@@ -2861,7 +2984,13 @@ impl Broker {
             self.avg = NAN;
             self.entry_comm = 0.0;
             self.best = NAN;
+            self.t_bars = NAN;
+            self.t_worst = NAN;
+            self.r_unit = NAN;
+            self.t_stop = NAN;
+            self.t_target = NAN;
         }
+        self.t_reason = reason;
         self.stop = NAN;
         self.target = NAN;
         self.pinned = false;
@@ -2876,6 +3005,54 @@ impl Broker {
         self.close(px, LIQUIDATION, w, true, overflow, row);
         self.liquidated = true;
         self.pend_exit = false;
+    }
+
+    // --- design 0036, phase 4: the trade as the rules read it (D9, §3.9) ------------------------
+
+    /// R per unit (D9): the distance from the entry's fill to the decision's stop priced from it, or NaN without a
+    /// stop. Read only by the trade, so a level beyond the grid's range isn't counted a second time here.
+    fn initial_r(&self, side: f64, fill: f64, raw: f64, row: usize) -> f64 {
+        if self.stop_mode == 0.0 {
+            return NAN;
+        }
+        let stop = self.entry_stop(self.pend_stop, side, fill, raw, &mut Overflow::default(), row);
+        if stop.is_nan() { NAN } else { self.price(fill - stop).abs() }
+    }
+
+    /// The `trade` node's outputs after the bar's fills, `c` its close (NaN on a bar without prices: no mark).
+    fn trade_values(&self, c: f64) -> [f64; N_TRADE] {
+        let flag = |b: bool| if b { 1.0 } else { 0.0 };
+        let side = if self.qty == 0.0 { 0.0 } else if self.qty > 0.0 { 1.0 } else { -1.0 };
+        let (mut profit, mut pnl, mut r) = (NAN, NAN, NAN);
+        if self.qty != 0.0 && !c.is_nan() {
+            profit = side * self.price(c - self.avg);
+            pnl = self.money_move(self.qty, c) - self.entry_comm;
+            if self.financing.is_some() {
+                pnl -= self.fin;
+            }
+            if self.roll.is_some() {
+                pnl += self.roll_cash;
+            }
+            if self.r_unit > 0.0 && self.r_unit < f64::INFINITY {
+                r = profit / self.r_unit;
+            }
+        }
+        let held = flag(self.qty != 0.0);
+        [self.qty, side, held, self.avg, self.t_bars, held, flag(!self.out[4].is_nan()), flag(self.t_reason != 0.0),
+         self.t_reason, profit, pnl, r, self.best, self.t_worst, self.t_stop, self.t_target, self.t_pend]
+    }
+
+    /// The `trade` node's step: the bar's fills, from its own args `a` (`fill_args`), and the trade after them. The
+    /// broker node's step then places this close's orders.
+    pub(crate) fn fill(&mut self, a: &[f64; N_TRADE_ARGS_MAX], overflow: &mut Overflow, row: usize)
+                       -> [f64; N_TRADE] {
+        let mut x = [NAN; N_ARGS_MAX];
+        for (&p, &v) in self.fill_pos.iter().zip(a).take(self.n_fill) {
+            x[usize::from(p) % N_ARGS_MAX] = v;
+        }
+        let late = if planted(Bug::TradeStateLate) { Some(self.trade_values(x[3])) } else { None };
+        self.carry = self.fills_after_split(&x, overflow, row);
+        late.unwrap_or_else(|| self.trade_values(if self.carry.priced { x[3] } else { NAN }))
     }
 
     /// Its position, cash, pending orders and brackets: everything a bar
@@ -2941,6 +3118,15 @@ impl Broker {
         if self.sizing {
             // design 0036, phase 3: the waiting entry's size, lot and decided quantity
             for v in [self.pend_size, self.pend_lot, self.pend_qty] {
+                w.f64(v);
+            }
+        }
+        if self.trade {
+            // design 0036, phase 4: the trade's running values (`best` is saved once, by phase 2's block)
+            if !self.management {
+                w.f64(self.best);
+            }
+            for v in [self.t_bars, self.t_worst, self.r_unit, self.t_stop, self.t_target, self.t_pend] {
                 w.f64(v);
             }
         }
@@ -3041,6 +3227,23 @@ impl Broker {
                 || (0.0..f64::INFINITY).contains(&(self.pend * self.pend_qty));
             r.check(ok, "a broker's decided size out of range")?;
         }
+        if self.trade {
+            if !self.management {
+                self.best = r.f64()?;
+            }
+            for v in [&mut self.t_bars, &mut self.t_worst, &mut self.r_unit, &mut self.t_stop, &mut self.t_target,
+                      &mut self.t_pend] {
+                *v = r.f64()?;
+            }
+            // in a position the bars since its fill are a whole number, flat there are none (as Python checks)
+            let ok = if self.qty == 0.0 {
+                self.t_bars.is_nan()
+            } else {
+                (0.0..9_007_199_254_740_992.0).contains(&self.t_bars) && self.t_bars.fract() == 0.0
+            };
+            r.check(ok, "a broker's bars in the trade out of range")?;
+            r.check([-1.0, 0.0, 1.0].contains(&self.t_pend), "a broker's pending side out of range")?;
+        }
         Ok(())
     }
 
@@ -3049,10 +3252,12 @@ impl Broker {
         self.acct.as_ref().and_then(|_| self.before_roll().last().copied())
     }
 
-    /// Its args before the roll block's three (design 0038) and sizing's two (design 0036): all of them without.
+    /// Its args before the roll block's three (design 0038), sizing's two and the trade's one (design 0036): all of
+    /// them without.
     fn before_roll(&self) -> &[usize] {
         let a = self.args();
-        let after = if self.roll.is_some() { 3 } else { 0 } + if self.sizing { 2 } else { 0 };
+        let after = if self.roll.is_some() { 3 } else { 0 } + if self.sizing { 2 } else { 0 }
+            + usize::from(self.trade);
         &a[..a.len().saturating_sub(after)]
     }
 
@@ -3071,13 +3276,21 @@ impl Broker {
     }
 
     /// One bar. `a` holds the args in the file's order (`args()`): the 11,
-    /// then each set bit's; the rest is never read.
+    /// then each set bit's; the rest is never read. With trade state, only the
+    /// bar's orders: its `trade` node ran the fills (`fill`).
     pub(crate) fn step_with_overflow(&mut self, a: &[f64; N_ARGS_MAX], overflow: &mut Overflow, row: usize) {
         let mut x = [NAN; N_ARGS_MAX];
         for (k, &v) in a.iter().enumerate().take(self.n_args.min(N_ARGS_MAX)) {
             x[usize::from(self.arg_pos[k]) % N_ARGS_MAX] = v;
         }
-        self.step_fixed(&x, overflow, row);
+        let carry = if self.trade { self.carry } else { self.fills_after_split(&x, overflow, row) };
+        if carry.priced {
+            self.orders(&x, carry, overflow, row);
+        }
+        let q = if self.split { split_ratio(x[A_SPLIT]) } else { 1.0 };
+        if q != 1.0 && planted(Bug::SplitAfterTheOpen) {
+            self.split(q, overflow, row);
+        }
         if !self.in_place {
             for (p, &k) in self.packed.iter_mut().zip(&self.out_pos).take(self.n_out.min(N_OUT)) {
                 *p = self.out[usize::from(k) % N_OUT];
@@ -3085,24 +3298,23 @@ impl Broker {
         }
     }
 
-    /// One bar, its args at their fixed positions (`A_*`).
-    fn step_fixed(&mut self, a: &[f64; N_ARGS_MAX], overflow: &mut Overflow, row: usize) {
+    /// The first half of a bar, its args at their fixed positions (`A_*`): its split, then its fills.
+    #[inline]
+    fn fills_after_split(&mut self, a: &[f64; N_ARGS_MAX], overflow: &mut Overflow, row: usize) -> Carry {
         let q = if self.split { split_ratio(a[A_SPLIT]) } else { 1.0 };
         if q != 1.0 && !planted(Bug::SplitAfterTheOpen) {
             // design 0020, §6.3: before anything else on the row, a bar with NaN prices included
             self.split(q, overflow, row);
         }
-        self.step_bar(a, overflow, row);
-        if q != 1.0 && planted(Bug::SplitAfterTheOpen) {
-            self.split(q, overflow, row);
-        }
+        self.fills(a, overflow, row)
     }
 
-    /// One bar after its split (`step_fixed`).
-    fn step_bar(&mut self, a: &[f64; N_ARGS_MAX], overflow: &mut Overflow, row: usize) {
-        let [o, h, l, c, entry, exit, stop_in, target_in, limit_in, on_close, be_in, open_ref, volume, delisting,
-             i_series, m_series, t, borrow_in, funding_in, trigger_in, cancel_in, act_in, off_in, s0, s1, s2, s3,
-             t_cost, _, t_acct, roll_r, old_open, expire_in, size, lot] = *a;
+    /// The first half of a bar (§3.1 of design 0036, steps 1 to 4): every fill, the financing and the trade's
+    /// running values, from the args known by then (`fill_args`; a `trade` node has no other).
+    #[inline]
+    fn fills(&mut self, a: &[f64; N_ARGS_MAX], overflow: &mut Overflow, row: usize) -> Carry {
+        let [o, h, l, c, _, _, _, _, _, on_close, _, open_ref, volume, delisting, _, _, t, borrow_in, funding_in, _, _,
+             _, _, s0, s1, s2, s3, t_cost, _, t_acct, roll_r, old_open, expire_in, _, _, _] = *a;
         let liq = if self.margin.is_some() { self.liq_shown(NAN) } else { NAN };
         #[rustfmt::skip]
         let out = [self.qty, self.avg, self.cash, NAN, NAN, NAN, 0.0, NAN, self.pend, 0.0, self.stop, self.target,
@@ -3126,6 +3338,7 @@ impl Broker {
                    self.entry_size(), 0.0, 0.0, 0.0];
         self.out = out;
         self.exits = 0;
+        self.t_reason = 0.0;
         if self.series.is_some() {
             let now = [s0, s1, s2, s3];
             self.v_bar = self.field_values(t_cost, false, now);
@@ -3164,8 +3377,15 @@ impl Broker {
                 // a skipped bar charges nothing; its funding goes to the next stepped bar (§3.2)
                 self.g_skip += funding_in;
             }
-            return;
+            if self.trade && self.t_bars == -1.0 {
+                // a futures roll's reversal opened a position on a row without prices
+                self.t_bars = 0.0;
+                self.t_stop = self.stop;
+                self.t_target = self.target;
+            }
+            return NOT_PRICED;
         }
+        self.t_pend = self.pend; // the entry the last close left pending or resting
 
         // design 0021: the two reference volumes (D1). A fill at the open reads the open reference, known at the
         // decision close (or, with the backtest-only open_from="fill_bar", this bar's volume); a fill inside the
@@ -3225,7 +3445,7 @@ impl Broker {
         let mut start = o; // design 0022: where the path after the fills starts (a limit filled inside the bar)
         let mut filled_at_open = false; // (a planted bug: the level inactive on the fill bar)
         // design 0036, phase 2: the bar's intrabar path, and the segment of it where this bar's entry filled
-        let mut path = if self.management || acct { tv_path(o, h, l, c, ticked) } else { [o, h, l, c] };
+        let mut path = if self.management || acct || self.trade { tv_path(o, h, l, c, ticked) } else { [o, h, l, c] };
         let mut seg = None;
         if self.expired && self.pend != 0.0 && !self.rests() {
             self.pend = 0.0; // design 0038: no entry from an expiry until the next contract is held
@@ -3277,7 +3497,7 @@ impl Broker {
                 let e = self.cash;
                 self.open(side, raw, w, e, overflow, row);
                 filled_at_open = true;
-                seg = Some(if raw == o || !(self.management || acct) { 0 } else { path_segment(&path, raw) });
+                seg = Some(if raw == o || !(self.management || acct || self.trade) { 0 } else { path_segment(&path, raw) });
                 if raw == o {
                     // filled at the open; a limit filled inside the bar holds nothing across it (D10)
                     u_open = self.qty;
@@ -3388,6 +3608,38 @@ impl Broker {
             // design 0037, §3.2 steps 3 and 4: equity at the close, then the day's close
             self.account_close(c, t_acct);
         }
+        // design 0036, §3.5: the best (and worst) price since the fill (on the fill bar, the path after the fill)
+        let mut bar_best = NAN;
+        if (self.management || self.trade) && self.qty != 0.0 {
+            let side = if self.qty > 0.0 { 1.0 } else { -1.0 };
+            let after = seg.filter(|_| !planted(Bug::BestBeforeFill));
+            bar_best = match after {
+                Some(k) => path_best(side, &path, k, start),
+                None => if side > 0.0 { h } else { l },
+            };
+            self.best = tighter(side, self.best, bar_best); // the more favourable of the two
+            if self.trade {
+                let worst = match after {
+                    Some(k) => path_best(-side, &path, k, start),
+                    None => if side > 0.0 { l } else { h },
+                };
+                self.t_worst = tighter(-side, self.t_worst, worst);
+                self.t_bars += 1.0;
+                self.t_stop = self.stop;
+                self.t_target = self.target;
+            }
+        }
+        Carry { priced: true, moc, resting, bar_best }
+    }
+
+    /// The second half of a bar with prices (§3.1 of design 0036, steps 5 to 10): what its close decides for the
+    /// next one, and the outputs.
+    #[inline]
+    fn orders(&mut self, a: &[f64; N_ARGS_MAX], carry: Carry, overflow: &mut Overflow, row: usize) {
+        let [_, h, l, c, entry, exit, stop_in, target_in, limit_in, _, be_in, _, _, _, i_series, m_series, _, borrow_in,
+             _, trigger_in, cancel_in, act_in, off_in, s0, s1, s2, s3, t_cost, _, _, _, _, _, size, lot, _] = *a;
+        let Carry { moc, resting, bar_best, .. } = carry;
+        let acct = self.acct.is_some();
 
         // 3. the rest (design 0021, D5): an exit due on this bar, or a rest that was pending, that left a position
         // carries it to the next open, with the brackets off and no new entry until flat
@@ -3405,22 +3657,13 @@ impl Broker {
                 self.exiting = false;
             }
         }
-        // design 0036, phase 2: the best price since the fill (on the fill bar, the path after the fill), and the
-        // trail's activation by this bar
-        let mut bar_best = NAN;
-        if self.management && self.qty != 0.0 {
+        if self.mgmt.trail && self.qty != 0.0 && !self.trail_on && !self.exiting {
+            // design 0036, phase 2: the trail's activation by this bar
             let side = if self.qty > 0.0 { 1.0 } else { -1.0 };
-            bar_best = match seg {
-                Some(k) if !planted(Bug::BestBeforeFill) => path_best(side, &path, k, start),
-                _ => if side > 0.0 { h } else { l },
-            };
-            self.best = tighter(side, self.best, bar_best); // the more favourable of the two
-            if self.mgmt.trail && !self.trail_on && !self.exiting {
-                let act = self.level(self.mgmt.act_mode, act_in, side, self.avg, target_up(side), overflow, row);
-                if if side > 0.0 { bar_best > act } else { bar_best < act } {
-                    // false for a NaN level
-                    self.trail_on = true;
-                }
+            let act = self.level(self.mgmt.act_mode, act_in, side, self.avg, target_up(side), overflow, row);
+            if if side > 0.0 { bar_best > act } else { bar_best < act } {
+                // false for a NaN level
+                self.trail_on = true;
             }
         }
         if self.exiting {
@@ -4360,7 +4603,7 @@ mod tests {
         assert!(err("8193", 26).contains(
             "bit 13, funding on a part-filled exit's rest (LUC-178), needs IR 27 or later (this file is IR 26)"));
         assert!(err("16385", 27).contains("flag bit 14, sizing (design 0036), needs IR 30"));
-        assert!(err("32769", 27).contains("reserved bits (0x8000)"));
+        assert!(err("65537", 27).contains("reserved bits (0x10000)"));
         assert!(err(&format!("{}", (1u64 << 52) + 1), 15).contains("reserved"));
         for bad in ["0", "-1", "0.5", "9007199254740992", "1e300", "inf", "nan", "", "one"] {
             assert!(err(bad, 15).contains("flag word"), "{bad}");
@@ -4858,8 +5101,8 @@ mod tests {
                               // account rules refuse capacity (design 0037, §13): their outputs follow, tested apart
                               // and so do futures rolls (design 0038): theirs follow the account rules', and
                               // sizing's (design 0036, phase 3) theirs
-                              account: None, roll: None, rest_funding: false, sizing: None };
-        let all = Broker::with_blocks(&[0; N_ARGS_MAX - 7], &p, None, blocks).unwrap();
+                              account: None, roll: None, rest_funding: false, sizing: None, trade: false };
+        let all = Broker::with_blocks(&[0; N_ARGS_MAX - 8], &p, None, blocks).unwrap();
         assert_eq!((all.n_out(), all.in_place), (N_OUT - ACCOUNT_OUTPUTS - 8, true));
     }
 
@@ -4905,7 +5148,7 @@ mod tests {
         assert!(err("2060", 16).contains("bit 11, account rules (design 0037), needs IR 25"));
         assert!(err("8204", 16).contains("bit 13, funding on a part-filled exit's rest (LUC-178), needs IR 27"));
         assert!(err("16396", 16).contains("flag bit 14, sizing (design 0036), needs IR 30"));
-        assert!(err("32780", 16).contains("reserved bits (0x8000)"));
+        assert!(err("65548", 16).contains("reserved bits (0x10000)"));
         assert_eq!(flagged_params(1), N_PARAMS_CAPACITY);
         assert_eq!((flagged_params(4), flagged_params(8), flagged_params(13)), (24, 23, 32));
     }
@@ -5558,7 +5801,10 @@ mod tests {
         assert!(parse_flag_word("2048", 23).unwrap_err().contains("needs IR 25"));
         assert!(parse_flag_word("16384", 27).unwrap_err().contains("needs IR 30"));
         assert_eq!(parse_flag_word("16384", 30), Ok(FLAG_SIZING));
-        assert!(parse_flag_word("32768", 30).unwrap_err().contains("bits 15 to 52"));
+        assert!(parse_flag_word("32768", 30).unwrap_err().contains("needs IR 31"));
+        assert_eq!(parse_flag_word("32768", 31), Ok(32768));
+        assert_eq!(flagged_params(32768), N_PARAMS + 3); // trade state adds no params
+        assert!(parse_flag_word("65536", 31).unwrap_err().contains("bits 16 to 52"));
         assert!(parse_flag_word("4096", 25).unwrap_err().contains("needs IR 26"));
         assert_eq!(flagged_params(256), N_PARAMS + 3 + 4);
     }
@@ -5566,7 +5812,7 @@ mod tests {
     #[test]
     fn the_flag_word_at_ir_23() {
         // IR 24: calendar fields, no broker bit; IR 25: account rules, bit 11
-        assert_eq!(crate::ir::MAX_VERSION, SIZING_VERSION); // IR 30: sizing, bit 14; IR 27: LUC-178, bit 13; IR 26: rolls, bit 12
+        assert_eq!(crate::ir::MAX_VERSION, TRADE_VERSION); // IR 31: trade state, bit 15; IR 30: sizing, bit 14; IR 27: LUC-178, bit 13; IR 26: rolls, bit 12
         assert_eq!(parse_flag_word("8201", 27), Ok(8201));
         assert_eq!(flagged_params(8201), flagged_params(9)); // the bit adds no params
         assert_eq!(parse_flag_word("4096", 26), Ok(4096));

@@ -109,6 +109,13 @@
 //! the flag word; the broker reads the size and the lot as inputs, and appends
 //! 4 outputs (`entry_size`, `size_invalid`, `size_zero`, `cash_short`).
 //!
+//! **Trade state** (IR 31, design 0036 phase 4): a strategy's rules may read
+//! their own trade (its side, entry price, bars, open profit, R, best price,
+//! ...). The `trade` op runs its broker's fills and gives the trade at the
+//! bar's close; the broker then places the orders the rules return. Bit 15 of
+//! the flag word; no inputs or outputs of its own. A backtest runs the nodes
+//! between the two row by row, and every other node as before.
+//!
 //! **Restarts** (design 0006, D7): [`Stream::snapshot`] saves a stream's
 //! exact state as bytes and [`Stream::restore`] brings it back, continuing
 //! bit for bit as if it had never stopped, so a live process needn't replay
@@ -2324,3 +2331,5 @@ mod events_tests;
 mod adjust_tests;
 #[cfg(test)]
 mod split_tests;
+#[cfg(test)]
+mod trade_tests;

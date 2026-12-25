@@ -27,9 +27,26 @@ pub(crate) fn run_row(ops: &mut [Op], vals: &mut [f64], inputs: &[f64], overflow
 pub(crate) fn run_range(ops: &mut [Op], vals: &mut [f64], inputs: &[f64], overflow: &mut Overflow, row: usize,
                         lo: usize, hi: usize) {
     for i in lo..hi {
-        let y = step_op(&mut ops[i], i, vals, inputs, overflow, row);
-        vals[i] = y;
+        run_node(ops, i, vals, inputs, overflow, row);
     }
+}
+
+/// One tick of node `i`. A `trade` node (design 0036, phase 4) steps the first half of its broker, a later node of the
+/// same program; every other node steps on its own.
+#[inline(always)]
+pub(crate) fn run_node(ops: &mut [Op], i: usize, vals: &mut [f64], inputs: &[f64], overflow: &mut Overflow, row: usize) {
+    if let Op::Trade(t) = &ops[i] {
+        let mut args = [NAN; broker::N_TRADE_ARGS_MAX];
+        for (r, &c) in args.iter_mut().zip(&t.args) {
+            *r = vals[c];
+        }
+        if let Op::Broker(b) = &mut ops[t.broker] {
+            vals[i..i + broker::N_TRADE].copy_from_slice(&b.fill(&args, overflow, row));
+        }
+        return;
+    }
+    let y = step_op(&mut ops[i], i, vals, inputs, overflow, row);
+    vals[i] = y;
 }
 
 /// One tick of node `i`: its first output (a multi-output node also writes
@@ -94,7 +111,7 @@ fn step_op(op: &mut Op, i: usize, vals: &mut [f64], inputs: &[f64], overflow: &m
             vals[i + 1..i + portfolio::N_OUT].copy_from_slice(&out[1..]);
             out[0]
         }
-        Op::Slot(_) => vals[i],
+        Op::Slot(_) | Op::Trade(_) => vals[i], // a `trade` node steps in `run_node`
         Op::Cs(c) => {
             let (x, by, among) = (vals[c.x], c.by.map(|b| vals[b]), c.among.map(|a| vals[a]));
             cs_one(c, x, by, among)

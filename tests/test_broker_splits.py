@@ -85,6 +85,7 @@ class Compatibility(unittest.TestCase):
     NEW.add("p2_p1_explain_W0980")  # LUC-165: an old exchange_calendars closes the CME day late
     NEW.add("p2_p1_explain_W0948")  # LUC-179: a paper run's bars that never came
     NEW |= {f"p2_p1_explain_{c}" for c in ("W0233", "W0952", "W0953", "W0954")}  # design 0036's phase 3: sizing
+    NEW |= {f"p2_p1_explain_{c}" for c in ("W0230", "W0231")}  # design 0036's phase 4: trade state
 
     def test_programs_without_the_bit_are_unchanged(self):
         """Every digest recorded on main before phase 3 (``broker_splits_compat.py``): IR versions, saved texts,
@@ -1016,6 +1017,8 @@ RESCALED = {
     "g_skip": "funding per unit (design 0022)", "ref_q": "the open reference's pending factor (design 0021)",
     "pend_size": "times q for units and contracts, unchanged for money and percents (design 0036, phase 3)",
     "pend_qty": "times q, toward zero to the lot (design 0036, phase 3)",
+    "t_worst": "a price (design 0036, phase 4)", "r_unit": "a distance, divided by q (design 0036, phase 4)",
+    "t_stop": "a level (design 0036, phase 4)", "t_target": "a level (design 0036, phase 4)",
 }
 UNCHANGED = {
     # money and counts: a split changes the share count and the price, not the value
@@ -1045,6 +1048,8 @@ UNCHANGED = {
     "r_arg", "rc_per_contract", "points",
     # design 0036's sizing (bit 14): params, and the lot, which is the venue's (100 shares stay 100 shares)
     "sizing", "size_series", "at_decision", "o_size", "z_arg", "pend_lot",
+    # design 0036's trade state (bit 15): a count, a side, a reason code, and what one bar's fills hand to its orders
+    "trade", "t_bars", "t_pend", "t_reason", "fill_args", "_carry",
 }
 
 
@@ -1075,7 +1080,9 @@ RUST_UNCHANGED = {"args", "n_args", "arg_pos", "out", "packed", "out_pos", "in_p
                   "ev",
                   # design 0038, phase 3: the roll block (Python's `roll`, `rc_*`, `roll_cash` to `last_c`, above); a
                   # chain has no splits
-                  "roll", "roll_cash", "rolls", "expired", "last_c", "fill_bar_roll"}
+                  "roll", "roll_cash", "rolls", "expired", "last_c", "fill_bar_roll",
+                  # design 0036, phase 4: where the fills' args are, and what they hand to the bar's orders
+                  "fill_pos", "n_fill", "carry"}
 
 # The portfolio broker (design 0015): its lanes' units and pending orders, and their marks, by what a split does.
 PF_RESCALED = {"units": "times q, rounded toward zero to the lot (cash in lieu)",

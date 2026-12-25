@@ -399,7 +399,7 @@ The portfolio and capacity files of earlier versions keep the results they had.
 `v30_sizing` and `v30_sizing_panel` hold design 0036's sizing (phase 3): IR 30,
 bit 14 of the flag word, two params, two args and four outputs. IR 28 and 29
 belong to other designs, so the engine refuses them as reserved: `v28_future`
-stays and pins that, and `v31_future` is the version past the newest. Both
+stays and pins that. Both
 goldens were written once by the Python engine from
 `tests/sizing_golden_program.py`, and `tests/test_sizing.py` checks that the
 programs and data still describe them. `v30_sizing` is buy and sell stops good
@@ -409,6 +409,17 @@ infinite, and buys that cost more than the cash. `v30_sizing_panel` is sleeves
 on five instruments, stop-and-reverse sized by a percent of equity series at
 the decision, a lot per instrument from an input (one has none), and margin
 cutting some at the fill.
+
+`v31_trade_state` and `v31_trade_state_panel` hold design 0036's trade state
+(phase 4): IR 31, the `trade` op and bit 15 of the flag word. Both were written
+once by the Python engine from `tests/trade_state_golden_program.py`, and
+`tests/test_trade_state.py` checks that the programs and data still describe
+them. `v31_trade_state` is buy and sell stops with brackets on the fill bar on
+a quarter grid, whose exit, stop and size read the trade through a rolling
+mean, a lag and a scan, with bars without prices and splits inside trades.
+`v31_trade_state_panel` is sleeves on five instruments, stop-and-reverse
+entries whose exits read R and the bars in the trade, with margin.
+`v32_future` is the version past the newest.
 
 `snapshots/rolling_phase1.weir-state` was written by the Python engine of
 design 0019's phase 1 (main before LUC-103, when only Python ran these ops)

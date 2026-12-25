@@ -2230,6 +2230,24 @@ weir.Timeframe.start: attribute, weir.Expr
 weir.Timeframe.sum: method
 weir.Timeframe.sum(): gives weir.Expr
 weir.Timeframe.sum(x): argument 1, required
+weir.Trade: class
+weir.Trade.bars: attribute
+weir.Trade.best: attribute
+weir.Trade.entries: attribute
+weir.Trade.entry_price: attribute
+weir.Trade.exit_reason: attribute
+weir.Trade.exited: attribute
+weir.Trade.filled: attribute
+weir.Trade.in_position: attribute
+weir.Trade.open_pnl: attribute
+weir.Trade.open_profit: attribute
+weir.Trade.open_r: attribute
+weir.Trade.pending: attribute
+weir.Trade.position: attribute
+weir.Trade.side: attribute
+weir.Trade.stop: attribute
+weir.Trade.target: attribute
+weir.Trade.worst: attribute
 weir.TruncatedSnapshotError: exception (SnapshotError, ValueError)
 weir.TruncatedSnapshotError.got: attribute
 weir.TruncatedSnapshotError.needed: attribute

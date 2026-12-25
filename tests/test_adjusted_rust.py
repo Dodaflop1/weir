@@ -89,6 +89,7 @@ class Compatibility(unittest.TestCase):
         account.add("p1_explain_W0980")  # LUC-165: an old exchange_calendars closes the CME day late
         account.add("p1_explain_W0948")  # LUC-179: a paper run's bars that never came
         account |= {f"p1_explain_{c}" for c in ("W0233", "W0952", "W0953", "W0954")}  # design 0036's phase 3: sizing
+        account |= {f"p1_explain_{c}" for c in ("W0230", "W0231")}  # design 0036's phase 4: trade state
         self.assertEqual(sorted(set(now) ^ set(before)), sorted(account))
         now = {k: v for k, v in now.items() if k not in account}
         import calendar_fields_compat

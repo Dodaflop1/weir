@@ -156,8 +156,8 @@ fn program_metadata() {
 #[test]
 fn load_errors() {
     match Program::from_ir("weir-ir 99\ninputs 0\n") {
-        Err(e @ LoadError::UnsupportedVersion { found: 99, min: 1, max: 30, writer: None }) => {
-            assert_eq!(e.to_string(), "unsupported IR version 99: this engine reads IR 1 to 30; upgrade weir-signals")
+        Err(e @ LoadError::UnsupportedVersion { found: 99, min: 1, max: 31, writer: None }) => {
+            assert_eq!(e.to_string(), "unsupported IR version 99: this engine reads IR 1 to 31; upgrade weir-signals")
         }
         other => panic!("{other:?}"),
     }
@@ -165,12 +165,13 @@ fn load_errors() {
     match Program::from_ir("weir-ir 29\ninputs 0\n") {
         Err(e @ LoadError::UnsupportedVersion { .. }) => assert_eq!(
             e.to_string(),
-            "unsupported IR version 29: this engine reads IR 1 to 30 except 28 and 29, which are reserved for \
+            "unsupported IR version 29: this engine reads IR 1 to 31 except 28 and 29, which are reserved for \
              designs this engine doesn't have yet"
         ),
         other => panic!("{other:?}"),
     }
     assert!(!Program::reads_ir_version(28) && !Program::reads_ir_version(29) && Program::reads_ir_version(30));
+    assert!(Program::reads_ir_version(31));
     // IR 18 is adjusted prices (design 0020, phase 2)
     assert!(Program::reads_ir_version(18));
     assert!(Program::from_ir("weir-ir 18\nsignal one\noutput 0 value Ratio\ninputs 0\nnodes 1\nconst 0 1 1.0\noutput 0\n").is_ok());

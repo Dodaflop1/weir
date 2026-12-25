@@ -470,8 +470,8 @@ fn each_kind_is_covered() {
     let mut seen = std::collections::BTreeSet::new();
     let (mut two_exits, mut fresh, mut capacity, mut margin, mut entry_orders, mut percent, mut management) =
         (0, 0, 0, 0, 0, 0, 0);
-    let (mut series, mut timetables, mut account, mut flatby, mut sizing) = (0, 0, 0, 0, 0);
-    for i in 0..572 {
+    let (mut series, mut timetables, mut account, mut flatby, mut sizing, mut trade) = (0, 0, 0, 0, 0, 0);
+    for i in 0..616 {
         let text = random_program(&mut rng, KINDS[i % KINDS.len()]);
         two_exits += usize::from(text.starts_with("weir-ir 10\n")); // brokers with two exit slots (design 0016)
         fresh += usize::from(text.starts_with("weir-ir 13\n")); // `fresh` (design 0018, phase 4)
@@ -484,6 +484,7 @@ fn each_kind_is_covered() {
         management += usize::from(text.starts_with("weir-ir 22\n")); // trade management (design 0036, IR 22)
         account += usize::from(text.starts_with("weir-ir 25\n")); // account rules (design 0037, IR 25)
         sizing += usize::from(text.starts_with("weir-ir 30\n")); // sizing (design 0036, IR 30)
+        trade += usize::from(text.starts_with("weir-ir 31\n")); // trade state (design 0036, IR 31)
         flatby += usize::from(text.contains("\nflatby 0 ")); // and their flat-by tables (`flat_by="HH:MM"`)
         for line in text.lines() {
             if let Some(op) = line.split_whitespace().next() {
@@ -502,6 +503,7 @@ fn each_kind_is_covered() {
     assert!(management >= 20, "only {management} generated programs have a trade-management broker");
     assert!(account >= 20, "only {account} generated programs have a broker with account rules");
     assert!(sizing >= 20, "only {sizing} generated programs have a sizing broker");
+    assert!(trade >= 20, "only {trade} generated programs have a `trade` node");
     assert!(flatby >= 5, "only {flatby} generated programs have a flat-by table");
     for op in ["scan", "trsum", "trstd", "trmax", "tema", "broker", "cs_rank", "cs_account", "portfolio", "irsum", "p2t", "lag",
                "rstd", "rmin"] {

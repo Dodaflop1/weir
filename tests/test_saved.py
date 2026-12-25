@@ -34,7 +34,7 @@ from weir import (Bool, Category, Orders, Price, Ratio, Time, WeirError, cs_deme
                   ema, hour, lag, minutes, panel, rolling_mean, rolling_std, session_open, signal, strategy, units)
 from weir.compiler import (ACCOUNT_IR_VERSION, ACCOUNT_RULES_IR_VERSION, CALENDAR_IR_VERSION, CORRECTED_IR_VERSION,  # noqa: E402
                            COST_SERIES_IR_VERSION, CS_OPS, FUTURES_IR_VERSION, MANAGEMENT_IR_VERSION, OPERATORS_IR_VERSION,
-                           PERCENT_COSTS_IR_VERSION, SAVED_IR_VERSION, SIZING_IR_VERSION)
+                           PERCENT_COSTS_IR_VERSION, SAVED_IR_VERSION, TRADE_IR_VERSION)
 from weir.orders import Strategy, delist_flags  # noqa: E402
 
 from test_guarantees import (N_PROGRAMS, TRANSCENDENTAL, gen_num, random_data, random_signal,  # noqa: E402
@@ -459,9 +459,9 @@ class Format(_Saved):
         # IR 23 cost series (0039, phase 2), IR 24 calendar fields (LUC-119), IR 25 account rules (0037, phase 2)
         # and IR 26 futures chains (0038, phase 3), IR 27 the two corrections (LUC-176, LUC-178);
         # IR 17 is design 0023's event inputs and IR 18 design 0020's adjusted prices (phase 2); IR 28 and 29 belong
-        # to other designs, and IR 30 is sizing (0036, phase 3)
-        self.assertIn(f"reads IR 1 to {SIZING_IR_VERSION} except 28 and 29\n", out)
-        self.assertEqual(SIZING_IR_VERSION, 30)
+        # to other designs, IR 30 is sizing and IR 31 the trade state (0036, phases 3 and 4)
+        self.assertIn(f"reads IR 1 to {TRADE_IR_VERSION} except 28 and 29\n", out)
+        self.assertEqual(TRADE_IR_VERSION, 31)
         self.assertEqual(CORRECTED_IR_VERSION, 27)
         self.assertEqual(FUTURES_IR_VERSION, 26)
         self.assertEqual(CALENDAR_IR_VERSION, 24)

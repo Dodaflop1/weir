@@ -22,7 +22,7 @@ from weir import (Bool, Calendar, Events, Orders, Price, Ratio, Time, Volume, We
 FEATURES = {"capacity=": "capacity", "margin=": "margin", "account_rules=": "account_rules",
             "a resting entry": "entry_orders", "a trailing stop": "trade_management",
             "percent costs": "percent_costs", "costs given over time": "cost_series", "splits=True": "splits",
-            "size_at=": "sizing"}
+            "size_at=": "sizing", "trade: Trade": "trade_state"}
 USER = dict.fromkeys   # `USER(["values"], True)`: attributes that hold the user's own names
 
 
@@ -204,6 +204,13 @@ class Specimens:
                     research.loguniform(0.1, 1.0), wf.NQ, wf.Roll.before_expiry()):
             ls.object(obj)
         ls.object(Events(actual=Ratio, bar="1D"), fields=True)
+        read = {}
+
+        def reads(open: Price, high: Price, low: Price, close: Price, trade: weir.Trade) -> Orders:
+            read["trade"] = trade
+            return Orders(1.0, exit=trade.bars > 5.0)
+        strategy()(reads)
+        ls.object(read["trade"])   # design 0036, phase 4: a strategy's own trade, inside its rules
 
     # --- signals ------------------------------------------------------------------------------
     def signals(self):
