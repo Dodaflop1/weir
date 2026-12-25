@@ -581,3 +581,9 @@ accurate algorithm. `rolling_meandev` and `rolling_weighted` are O(n) per tick b
 | one instrument, 1% of the bars dry: inside the checks | 20.8 ms | 4.31% of the backtest |
 | one instrument, none dry: strategy backtest | 471.0 ms |  |
 | one instrument, none dry: inside the checks | 11.1 ms | 2.36% of the backtest |
+
+## Backtests in chunks (design 0032)
+
+`python bench/chunked_bench.py single 100000000 --hash`, and `panel 5000 250` for the one-year minute panel. The table and what it shows are in [design 0032, §9](../docs/design/0032-chunked-input.md#9-phases-1-to-3-as-built).
+
+The panel schedule's block size (`BLOCK_CELLS`, 2^18 cells) was run on six panels of 1M to 2M cells (20 to 3,000 instruments) against the unblocked schedule before it: every one was faster (4% to 34%) with less memory. Other sizes were not compared.

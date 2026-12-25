@@ -96,6 +96,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **Fixed-point prices** (`Price(tick=0.01)` in Python) take whole **tick counts**, not prices: `InputSpec::tick()` gives the tick as a fraction `(p, q)`, so a price `x` is fed as `x * q / p`, rounded to the nearest integer. Outputs are always plain `f64` prices.
 - **A NaN value** is data, not an error, and flows through the kernels as in Python.
 - `Program::backtest(&columns, &mut out)` runs whole columns (the backtest schedule) and gives the same bits as feeding the rows one by one; `Stream::warmup` feeds history at start-up.
+- `Program::batch_run()` gives a `BatchRun`, a backtest that takes its rows in chunks: `run.run(&columns, &mut out)` runs the next rows from where the last call stopped, so a history larger than memory can be read and run piece by piece. However it is cut, the outputs are the bits of one `backtest` call. `Program::panel_batch_run(lanes)` is the same for a panel (a `PanelBatchRun`, with the arguments of `backtest_panel_long`): give all the cells of a timestamp in one call, and number the lanes once, before the first ([design 0032](design/0032-chunked-input.md)). In C: `weir_batch_run_*` and `weir_panel_batch_run_*`.
 - `Program` is immutable, `Send + Sync` and cheap to clone; `Stream` is `Send`, and `Clone` makes an independent copy.
 - `Stream::snapshot()` and `Stream::restore(&program, &bytes)` save and restore the exact state, so a restart needn't replay history (see [Snapshots](#snapshots-restarting-without-a-replay)).
 

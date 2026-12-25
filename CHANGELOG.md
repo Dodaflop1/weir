@@ -2,6 +2,19 @@
 
 What changed in each release of Weir (`weir-signals` on PyPI and crates.io), written for people who use it. Design numbers point to the documents in [`docs/design/`](docs/design/). What an upgrade may change, today and from 1.0, is in [Upgrading Weir](docs/explanation/compatibility.md).
 
+## Unreleased
+
+### New
+
+- **Backtests over data larger than memory** ([design 0032](docs/design/0032-chunked-input.md)). `my_strategy.backtest(weir.read_parquet("bars.parquet"))` reads a Parquet file, a directory or a list of files a chunk at a time, for signals, strategies and portfolios, on one instrument or a panel. The numbers are the ones a backtest of the whole frame gives, bit for bit. `weir.chunks(...)` does the same for any iterable of pandas, Polars or Arrow frames. The data must be sorted by time.
+  - The result is a `ChunkedResult`: the trades, `stats()`, equity per period and, for a portfolio, the fills. It keeps nothing per row unless you ask: `out="run.parquet"` writes every row's outputs to a file, and `keep=True` keeps them in memory.
+  - Not yet: event tables and adjusted prices, futures chains, and sweeps.
+- **Rust and C:** `Program::batch_run()` and `Program::panel_batch_run(lanes)`, a backtest in several calls (`weir_batch_run_*` and `weir_panel_batch_run_*` in C).
+
+### Changed
+
+- **A panel backtest needs less memory.** The engine now works through a panel a block of timestamps at a time, instead of holding its working columns for the whole history. Results are the same bits.
+
 ## 0.9.0 (December 2026)
 
 Everything merged since 0.8.1, up to 23 December 2026. This release adds paper trading, corrects results, and makes now the changes that could break code, so that 1.x won't have to. It also starts the trial of 1.0 ([design 0042](docs/design/0042-stability.md), D16), which lasts at least eight weeks and until the shadow run, a daily check of one strategy against its backtest, has ended (4 March 2027 at the earliest).
