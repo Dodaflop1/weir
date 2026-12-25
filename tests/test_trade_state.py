@@ -1034,6 +1034,10 @@ B = engine_py.Broker
 
 
 class PlantedBugs(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        corpus()  # cached for every test: before any bug is planted, whatever class runs first
+
     def test_the_checks_pass_without_a_bug(self):
         self.assertEqual(all_failures(), {})
 

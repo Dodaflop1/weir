@@ -161,8 +161,8 @@ class PlantedInPython(unittest.TestCase):
         def unfilled(v):   # one kind of row loses a key that the others keep
             return [{k: x for k, x in row.items() if k != "cut" or row["kind"] != "entry"} for row in real_unfilled(v)]
 
-        def intents(v, cap=None):   # an order under another name for its level; one without its size
-            out = real_intents(v, cap)
+        def intents(v, cap=None, pyramiding=1):   # an order under another name for its level; one without its size
+            out = real_intents(v, cap, pyramiding)
             for o in out:
                 if (o["type"], o["reason"]) == ("stop", "entry"):
                     o["level"] = o.pop("price")

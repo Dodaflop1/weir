@@ -1213,6 +1213,10 @@ class PlantedBugs(unittest.TestCase):
     """§8's bugs of this phase, one at a time in the Python engine: the reference (or what is named) catches each. Rust's
     are in ``engine/src/scaling_tests.rs``."""
 
+    @classmethod
+    def setUpClass(cls):
+        reference_corpus(), corpus()  # cached for every test: before any bug is planted, whatever class runs first
+
     def failures(self) -> int:
         n = 0
         for sp, s, df, _ in reference_corpus():
