@@ -547,6 +547,7 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
     ``absent_fills``: a portfolio's fills in instruments without a row."""
     import pandas as pd
 
+    from .relative import from_opening
     from .research import _stats
 
     if isinstance(prog, Portfolio):
@@ -579,7 +580,8 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
         res._warn()  # W0904-W0906
         checks.warn(checks.portfolio_fills(res.bars, layout.cache.get("checks")))  # W0934
         # PortfolioResult.stats(), with the bins cached
-        st = _stats(equity, pnl, res.capital, periods=periods, freq=freq, last=last)
+        st = from_opening(_stats(equity, pnl, res.capital, periods=periods, freq=freq, last=last), equity, res.capital,
+                          freq, last)
         pm = _pmap(layout, equity.index, freq)
         r = period_returns(equity, freq, last)
         if st.get("ruined") is not None:
@@ -662,7 +664,7 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
         capital = prog.capital
         rows = t_lm[x]
     last = _sampler(layout, freq)
-    st = _stats(equity, pnl, capital, periods=periods, freq=freq, last=last)
+    st = from_opening(_stats(equity, pnl, capital, periods=periods, freq=freq, last=last), equity, capital, freq, last)
     pm = _pmap(layout, equity.index, freq)
     r = period_returns(equity, freq, last)
     if st.get("ruined") is not None:

@@ -44,7 +44,7 @@ from .compiler import _STATE, MULTI_OUT, PORTFOLIO_OP, Signal, _ast_loc, _engine
 from .diagnostics import Diagnostic, WeirError, WeirWarning
 from .expr import Expr, report
 from .orders import Costs, _adverse_cost, _percent_costs, delist_flags
-from .relative import Tables, extend
+from .relative import Tables, extend, from_opening
 from .units import Bool, Notional, Price, Ratio, Time, Volume
 
 OUTPUTS = engine_py.PORTFOLIO_OUTPUTS
@@ -561,6 +561,12 @@ def snapshot_state(data: bytes, lanes: int) -> dict:
             "stopped": data[flags] == 1, "liquidating": data[flags + 1] == 1}
 
 
+def opening_equity(pf, data: bytes) -> float:
+    """The account's equity in a live portfolio's snapshot ``data``."""
+    stream = pf._program(None).restore_panel(data)
+    return stream._portfolios[max(stream._portfolios)]._account()
+
+
 def _has(data, name) -> bool:
     if isinstance(data, dict):
         return name in data
@@ -707,15 +713,16 @@ class PortfolioResult(Tables):
     ``split`` and ``open_``: each row's ``_split`` and open, for a portfolio
     that splits (``Portfolio._split_inputs``). ``absent_fills``: the fills in
     instruments without a row (``Portfolio._absent_fills``). ``held``: what a
-    live warmup began with, instrument -> (units, mark)."""
+    live warmup began with, instrument -> (units, mark). ``opening``: what gives its equity then."""
 
     def __init__(self, bars, pf: Portfolio, t, lane, instruments, level0, split=None, open_=None, absent_fills=(),
-                 held=None):
+                 held=None, opening=None):
         import pandas as pd
 
         self.portfolio = pf
         self.bars = bars
         self.capital = pf.capital
+        self._opening = opening  # what gives the equity a live warmup that continues another began with, or None
         self.instruments = list(instruments)
         t = np.asarray(t, dtype=np.int64)
         lane = np.asarray(lane, dtype=np.int64)
@@ -848,11 +855,13 @@ class PortfolioResult(Tables):
         """``weir.research.stats`` for the account: its equity, the closed
         episodes' P&L (trade count, win rate, profit factor) and ``capital``.
         ``ruined``: the bar the account's equity reached zero, where it is
-        liquidated (None if it never does). ``benchmark=`` and ``rf=``
+        liquidated (None if it never does). ``max_drawdown_pct`` counts from
+        the opening equity, unlike there. ``benchmark=`` and ``rf=``
         compare the account with a benchmark, as in ``Result.stats``."""
         from .orders import _point_in_time
         from .research import stats
         base = stats(self.equity, self.trades["pnl"].to_numpy(dtype=float), self.capital, periods=periods, freq=freq)
+        base = from_opening(base, self.equity, self.capital if self._opening is None else self._opening(), freq)
         return _point_in_time(self.portfolio, extend(base, self.equity, benchmark, periods, freq, rf))
 
     @property

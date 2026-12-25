@@ -170,12 +170,14 @@ def without_best(res, k, periods=252, freq="B"):
     """(the equity rebuilt without the ``k`` best closed trades, ``stats()`` of it): design 0026, §3.4. ``res`` is
     a ``Result`` or a ``PanelResult`` with sleeves; ``k = 0`` is the baseline's own statistics."""
     from .orders import PanelResult
+    from .relative import from_opening
     from .research import stats
 
     compounding = res.strategy.size.mode == 2.0  # percent_of_equity
     pnl = res.trades["pnl"].to_numpy(dtype=float)
     if k == 0:
-        return res.equity, stats(res.equity, pnl, res.capital, periods=periods, freq=freq)
+        return res.equity, from_opening(stats(res.equity, pnl, res.capital, periods=periods, freq=freq), res.equity,
+                                        res.capital, freq)
     if not isinstance(res, PanelResult):
         rows = best(pnl, k)
         drop = _lane_drop(res.equity.to_numpy(), res.capital, res.trades, rows)
@@ -186,7 +188,7 @@ def without_best(res, k, periods=252, freq="B"):
         e, rows = _panel_drop(res, k, compounding)
     keep = np.ones(len(pnl), dtype=bool)
     keep[rows] = False
-    return e, stats(e, pnl[keep], res.capital, periods=periods, freq=freq)
+    return e, from_opening(stats(e, pnl[keep], res.capital, periods=periods, freq=freq), e, res.capital, freq)
 
 
 def _panel_drop(res, k, compounding):
