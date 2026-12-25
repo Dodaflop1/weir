@@ -1435,7 +1435,7 @@ class SplitsMixin:
         """``LivePanel._update``, then the rows' splits are applied and the delisted instruments leave the universe:
         also when a warning made an error is raised after the engine has taken the rows."""
         from .orders import Strategy
-        ticks_ = self._ticks
+        ticks_, splits = self._ticks, self._splits
         if self.signal.splits:
             self._live_splits()  # a restored memo is read before the row counts: afterwards it would look behind
         try:
@@ -1447,6 +1447,8 @@ class SplitsMixin:
                 for inst, row in rows.items():
                     if delist in row and _delisted(row[delist], inst, delist) and inst in self._universe:
                         self.remove(inst)  # its last bar has been sent
+            else:
+                self._splits = splits  # a refused row changes nothing
 
     def _feed(self, data, events=None):
         """``LivePanel._feed``; with splits and an actions table but no ``_split`` column, the table's actions are
