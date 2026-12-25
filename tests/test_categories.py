@@ -110,7 +110,7 @@ class NumbersOfLabels(unittest.TestCase):
                 for engine in ENGINES:
                     with self.subTest(program=program.name, column=what, engine=engine):
                         for data in (df, long(df)):
-                            with self.assertRaisesRegex(ValueError, r"input `c` (holds|mixes) .*\.map\("):
+                            with self.assertRaisesRegex(ValueError, r"input `c` (holds .*\.map\(|mixes .*\.replace\()"):
                                 quiet(program.backtest, data, engine=engine)
                         with self.assertRaisesRegex(ValueError, "input `c`"):
                             program.live(engine=engine).warmup(df)
@@ -180,6 +180,16 @@ class NumbersOfLabels(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "Category input `kind` of `e`"):
                             program.live(engine=engine, universe=[]).warmup(panel, e=both)
 
+    def test_the_advice_keeps_the_numbers_of_a_mixed_column(self):
+        df = frame(x=range(4), c=[5, 7, 5, "unknown"])
+        for data in (df, {"x": np.arange(4.0), "c": [5, 7, 5, "unknown"]}):  # a list too, which numpy makes text
+            with self.assertRaises(ValueError) as cm:
+                compared.backtest(data)
+            self.assertIn("mixes numbers with labels such as 'unknown'", str(cm.exception))
+            self.assertIn("`data['c'] = data['c'].replace({'unknown': <an unused number>})`", str(cm.exception))
+        fixed = df.assign(c=df["c"].replace({"unknown": 1}).astype(float))
+        self.assertEqual(bits(compared.backtest(fixed)).tolist(), [0.0, 0.0, 0.0, 1.0])
+
     def test_a_sweep_reads_the_columns_of_each_setting_as_its_program_does(self):
         def make(by):
             @portfolio
@@ -189,7 +199,10 @@ class NumbersOfLabels(unittest.TestCase):
             return pf
         px = pd.DataFrame({"open": np.arange(6.0) + 100, "close": np.arange(6.0) + 100}, index=T).assign(c=TEXT)
         sw = quiet(weir.sweep, make, long(px), grid={"by": [True, False]}, workers=1, errors="record")
-        self.assertIn("Category input `c`", str(sw.table.to_string()) + str(getattr(sw, "errors", "")))
+        table = sw.table.set_index("by")
+        self.assertIsNone(table["error"][True])  # `by=` takes labels
+        self.assertFalse(np.isnan(table["return_pct"][True]))
+        self.assertIn("Category input `c` holds labels", table["error"][False])
 
 
 class LabelsOfTwoInputs(unittest.TestCase):
@@ -207,6 +220,26 @@ class LabelsOfTwoInputs(unittest.TestCase):
             same(bits(pair.backtest(df.astype({"a": "category", "b": "string"}), engine=engine)), self.WANT)
             with self.assertRaisesRegex(ValueError, "live, a Category takes whole-number codes"):
                 pair.live(engine=engine).warmup(df)
+
+    def test_the_same_dates_in_any_type(self):
+        """A column in nanoseconds gave plain numbers: equal to no other date, and to a time span of as many."""
+        days = ["2024-01-02", "2024-01-03", "2024-01-04"]
+        other = ["2024-01-02", "2024-01-05", "2024-01-04"]
+        forms = {u: lambda d, u=u: np.array(d, dtype=f"datetime64[{u}]") for u in ("ns", "us", "ms", "s")}
+        forms["date"] = lambda d: pd.Series([dt.date.fromisoformat(v) for v in d], dtype=object).to_numpy()
+        forms["Timestamp"] = lambda d: pd.Series([pd.Timestamp(v) for v in d], dtype=object).to_numpy()
+        for one in forms:
+            for two in forms:
+                with self.subTest(one=one, two=two):
+                    df = pd.DataFrame({"x": [0.0] * 3, "a": forms[one](days), "b": forms[two](other)}, index=T[:3])
+                    self.assertEqual(bits(pair.backtest(df)).tolist(), [1.0, 0.0, 1.0])
+        spans = np.array(days, dtype="datetime64[ns]").astype("timedelta64[ns]")
+        df = pd.DataFrame({"x": [0.0] * 3, "a": forms["ns"](days), "b": spans}, index=T[:3])
+        self.assertEqual(bits(pair.backtest(df)).tolist(), [0.0] * 3)
+        for column, says in ((forms["ns"](days), "Timestamp('2024-01-02 00:00:00')"), (spans, "Timedelta(")):
+            with self.assertRaises(ValueError) as cm:
+                compared.backtest(pd.DataFrame({"x": [0.0] * 3, "c": column}, index=T[:3]))
+            self.assertIn(f"holds labels such as {says}", str(cm.exception))
 
     def test_a_chain_of_comparisons_shares_its_numbers(self):
         @signal
