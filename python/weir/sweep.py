@@ -1554,12 +1554,13 @@ def _shift_plan(res, start: int, runs: int) -> list:
     """The setting's real entries, rebuilt from its fills (§17.3): per
     instrument that had a fill, ``(rows, room, at, offsets, sides)``. ``rows``
     are the instrument's own rows in time order (all of them for one
-    instrument; a panel's long-table rows); ``room`` those from ``start`` to
-    the last but one, *R* of them; ``at`` the entries' real rows (one per
+    instrument; a panel's long-table rows); ``room`` those from ``start`` on
+    that have prices, but for the last of them, *R* in all (an entry on a row
+    without prices would be lost); ``at`` the entries' real rows (one per
     fill, on the bar whose decision the fill executes: the instrument's last
     bar before the fill that had prices, since a bar without them, whose
     equity is NaN, makes no decision); ``offsets`` their places in the room,
-    (bar − start) mod *R*, so an entry before ``start`` wraps to the end of
+    counted in rows with prices, mod *R*, so an entry before ``start`` wraps to the end of
     the room; ``sides`` the fills' sides, from the sign of the quantity
     filled (not the position after the fill, which is 0 when the trade also
     closes on that bar). Raises when an instrument with entries has room for
@@ -1581,13 +1582,14 @@ def _shift_plan(res, start: int, runs: int) -> list:
             raise ValueError(f"{where}a fill on bar {int(k[0])} has no bar with prices before it to place its "
                              f"entry on")
         b = ok[i]
-        room = rows[start:len(rows) - 1]
+        first = int(np.searchsorted(ok, start))
+        room = rows[ok[first:len(ok) - 1]]
         R = len(room)
         if R - 1 < runs:
             raise ValueError(f"{where}the room after bar {start} has {R} bars, so it allows {max(R - 1, 0)} "
                              f"distinct shifts of the entries, fewer than runs={runs} (each run is one shift, "
                              f"and a shift of 0 would be the real entries)")
-        plan.append((rows, room, rows[b], (b - start) % R, np.sign(qty[rows[k]])))
+        plan.append((rows, room, rows[b], (i - first) % R, np.sign(qty[rows[k]])))
     return plan
 
 

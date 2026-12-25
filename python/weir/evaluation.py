@@ -57,24 +57,37 @@ information_coefficient._original = _correlation
 
 
 def entry_plan(res, start: int) -> tuple[list, int]:
-    """``research._entry_plan`` with each entry's side taken from the quantity filled, which a trade that closes
-    on its entry's bar has too. The rows, their order and the errors are the same, so where no trade does that,
-    the same seed draws the same random entries."""
+    """``research._entry_plan`` with two corrections. Each entry's side is taken from the quantity filled, which a
+    trade that closes on its entry's bar has too. And an entry may go only on a row that has prices, up to the last
+    but one of them: the strategy decides nothing on a row without, so an entry there would be lost. The order and
+    the errors are the same, so where every row has prices and no trade closes on its entry's bar, the same seed
+    draws the same random entries."""
     plan, total = research._entry_plan(res, start)
     filled = ~np.isnan(res.bars["entry_price"].to_numpy(dtype=float))
+    priced = np.isfinite(res.bars["equity"].to_numpy(dtype=float))
     side = np.sign(res.bars["entry_qty"].to_numpy(dtype=float))
     if not hasattr(res, "instruments"):
-        return [(plan[0][0], side[filled])], total
-    lanes = [rows[filled[rows]] for rows in (res._rows[name] for name in res.instruments)]
-    lanes = [own for own in lanes if len(own)]
-    return [(room, side[own]) for (room, _), own in zip(plan, lanes, strict=True)], total
+        lanes = [(None, np.arange(len(res.bars)))]
+    else:
+        lanes = [(name, rows) for name, rows in ((n, res._rows[n]) for n in res.instruments) if filled[rows].any()]
+    out = []
+    for (name, rows), (room, _) in zip(lanes, plan, strict=True):
+        if len(room) and not priced[rows].all():
+            room = rows[start:][priced[rows[start:]]][:-1]
+        sides = side[rows[filled[rows]]]
+        if len(room) < len(sides):
+            where = "" if name is None else f"instrument {name!r}: "
+            raise ValueError(f"{where}need room for {len(sides)} random entries after bar {start}, but only "
+                             f"{len(room)} rows with prices can take one")
+        out.append((room, sides))
+    return out, total
 
 
 def random_entry_control(strategy, data=None, *, runs: int = 300, seed: int = 0, start: int = 0,
                          periods: int = 252, freq: str | None = "B", engine: str | None = None, **cols) -> dict:
     """Is the strategy's *timing* worth anything? Keep its exits, levels, sizing
     and costs, and give it as many entry signals as it really had (with the
-    same sides, a trade that closed on its entry's own bar included) at random bars, ``runs`` times.
+    same sides, a trade that closed on its entry's own bar included) at random bars that have prices, ``runs`` times.
 
     Returns the strategy's Sharpe, the Sharpe of every random run, and the
     percentage of runs the strategy beats. A strategy whose edge is in its

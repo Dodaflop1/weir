@@ -2,6 +2,7 @@
 bar: the two functions of `weir.research` corrected in `weir/evaluation.py`, since `research.py` can't change while the
 bull-flag shadow run hashes it."""
 
+import contextlib
 import hashlib
 import importlib.util
 import os
@@ -226,6 +227,104 @@ class RandomEntryControl(unittest.TestCase):
         for control in (research.random_entry_control, ALONE.random_entry_control):
             with self.assertRaisesRegex(ValueError, "need at least one entry"):
                 control(make(exit_on_close=True), flat, runs=1)
+
+
+def blanks(frame, share=0.4, seed=0):
+    """The frame with whole rows blank, never the first two."""
+    out, g = frame.copy(), np.random.default_rng(seed)
+    gone = g.random(len(out)) < share
+    gone[:2] = False
+    out[gone] = NAN
+    return out
+
+
+@contextlib.contextmanager
+def strategy_backtests(profits):
+    """Every strategy backtest inside adds its trades' profits to ``profits``."""
+    real = weir.Strategy.backtest
+
+    def spy(self, *args, **kw):
+        res = real(self, *args, **kw)
+        profits.append(res.trades["pnl"].tolist())
+        return res
+    with mock.patch.object(weir.Strategy, "backtest", spy):
+        yield
+
+
+class RowsWithoutPrices(unittest.TestCase):
+    """The strategy decides nothing on a blank row, so a random entry placed there would be lost."""
+
+    def data(self):
+        one = blanks(bars(3))
+        one.iloc[-4:] = NAN  # and none after the last row with prices
+        panel = pd.concat({"A": blanks(bars(1), seed=1), "B": bars(2)}, names=["instrument"])
+        return (None, one), (2, panel.swaplevel().sort_index())
+
+    def test_the_single_control_places_every_entry_on_a_row_with_prices(self):
+        for sleeves, data in self.data():
+            for start in (0, 25):
+                s = make(sleeves, **TIGHT)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    res = s.backtest(data)
+                    plan, total = weir.evaluation.entry_plan(res, start)
+                self.assertEqual(total, int(res.bars["entry_price"].notna().sum()))
+                close = data["close"].to_numpy()
+                lanes = [np.arange(len(data))] if sleeves is None else [res._rows[n] for n in res.instruments]
+                for (room, _), rows in zip(plan, lanes, strict=True):
+                    want = [r for r in rows[start:] if np.isfinite(close[r])][:-1]
+                    self.assertEqual(room.tolist(), want)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    old = ALONE.random_entry_control(s, data, runs=3, seed=1, start=start)
+                    new = research.random_entry_control(s, data, runs=3, seed=1, start=start)
+                self.assertFalse(np.array_equal(old["runs"], new["runs"]))
+
+    def test_the_sweep_s_control_too(self):
+        S = sys.modules["weir.sweep"]  # `weir.sweep` is the function
+        for sleeves, data in self.data():
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                res = make(sleeves, **TIGHT).backtest(data)
+            close = data["close"].to_numpy()
+            for start in (0, 25):
+                for rows, room, at, offsets, _ in S._shift_plan(res, start, 1):
+                    ok = [r for r in rows if np.isfinite(close[r])]
+                    self.assertEqual(room.tolist(), [r for r in rows[start:] if np.isfinite(close[r])][:-1])
+                    inside = np.isin(at, room)
+                    np.testing.assert_array_equal(room[offsets[inside]], at[inside])
+                    before = ok.index(room[0]) if len(room) else 0
+                    for a, k in zip(at[~inside], offsets[~inside]):  # before `start`: it wraps to the room's end
+                        self.assertEqual(k, (ok.index(a) - before) % len(room))
+
+    def test_blank_rows_between_the_prices_change_no_random_run(self):
+        """The same rows with blank ones between them: the same entries, on the same prices, in every run."""
+        @strategy(size=notional(10_000), capital=10_000)
+        def s(open: Price, high: Price, low: Price, close: Price, go: Ratio):
+            return Orders(entry=go, **TIGHT)
+        dense = bars(3, rows=200)
+        dense["go"] = np.where(np.arange(200) % 9 == 4, 1.0, 0.0)
+        sparse = pd.DataFrame(NAN, index=pd.date_range("2024", periods=600), columns=dense.columns)
+        at = np.sort(np.random.default_rng(0).choice(np.arange(2, 595), 198, replace=False))
+        at = np.r_[0, 1, at]
+        sparse.iloc[at] = dense.to_numpy()
+        runs, final = {}, {}
+        for name, data in (("dense", dense), ("sparse", sparse)):
+            final[name] = []
+            with strategy_backtests(final[name]), warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                runs[name] = research.random_entry_control(s, data, runs=6, seed=2, freq=None)
+        self.assertEqual(runs["dense"]["entries"], runs["sparse"]["entries"])
+        self.assertEqual(len(final["dense"]), 7)  # the strategy's own backtest and the six random ones
+        self.assertEqual(final["dense"], final["sparse"])
+
+    def test_too_few_rows_with_prices(self):
+        data = bars(3, rows=60)
+        s = make(None, exit_on_close=True)
+        self.assertGreater(int(s.backtest(data).bars["entry_price"].notna().sum()), 25)
+        data.iloc[40:59] = NAN
+        with self.assertRaisesRegex(ValueError, "need room for .* only 20 rows with prices can take one"):
+            research.random_entry_control(s, data, runs=1, start=20)
 
 
 class TheFrozenFile(unittest.TestCase):
