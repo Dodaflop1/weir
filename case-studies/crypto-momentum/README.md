@@ -16,7 +16,7 @@ At the close of each Monday, rank the liquid coins by their past return, buy the
 
 [fetch_data.py](fetch_data.py) downloads Binance's public archive ([data.binance.vision](https://data.binance.vision)), which keeps the files of pairs that have since been delisted. LUNAUSDT is there up to its collapse.
 
-- **Universe:** every `*USDT` spot pair, January 2020 to October 2026. October 2026 is the archive's last published month; November 2026 wasn't up yet when the data was downloaded on 5 December 2026.
+- **Universe:** every `*USDT` spot pair, January 2020 to October 2026. October 2026 is the archive's last published month; November 2026 wasn't up yet when the data was first downloaded, on 5 December 2026. It was downloaded again on 25 December 2026, with the same last month, and every number of the first run came out the same.
   - That gives 697 symbols, 26,148 monthly files and 784,024 coin-days.
   - Symbols are listed with the archive's S3 API, following its pagination.
 - **Excluded pairs.** The full list is in `fetch_data.py`.
@@ -37,12 +37,12 @@ At the close of each Monday, rank the liquid coins by their past return, buy the
 
 ```python
 @signal
-def momentum(close: Price, quote_volume: Notional) -> {"liquid": Bool, "rank7": Ratio, "rank14": Ratio, "rank28": Ratio}:
+def momentum(close: Price, quote_volume: Notional) -> {"liquid": Bool, "q7": Category, "q14": Category, "q28": Category}:
     liquid = (rolling_mean(quote_volume, 30) > 1e6) & ~isnan(lag(close, 59))
     out = {"liquid": liquid}
     for n in (7, 14, 28):
         mom = log(lag(close, 1) / lag(close, 1 + n))        # skip the latest day
-        out[f"rank{n}"] = cs_rank(mom, pct=True, among=liquid)
+        out[f"q{n}"] = cs_bucket(mom, 5, among=liquid, min_count=1)   # quintiles: 5 is the top fifth
     return out
 ```
 
@@ -50,6 +50,7 @@ def momentum(close: Price, quote_volume: Notional) -> {"liquid": Bool, "rank7": 
   - The filter leaves a median of 254 liquid pairs per week (at least 34, at most 366).
   - The 60-day rule keeps out brand-new listings, whose first weeks are mostly listing hype.
 - **Momentum:** the log return over the past 7, 14 or 28 days, skipping the most recent day. Short-horizon crypto returns tend to reverse the next day, and the skip keeps that reversal out of the momentum measure, as the standard "12-1" equity momentum does.
+- **Quintiles:** `cs_bucket` cuts the liquid pairs into fifths by momentum. The first version of the study compared `cs_rank(pct=True)` with 0.8 and 0.2; the two give the same portfolios, bit for bit, on all 79,872 equity rows of this data (both sets of rules, with and without costs).
 - **Weir's checks:**
   - The signal compiles, so it has no time-axis lookahead.
   - The survivor-only warning **W0901 is quiet on the full universe and fires on the survivors-only one.** Both are shown in [results.txt](results.txt).
@@ -61,8 +62,8 @@ def momentum(close: Price, quote_volume: Notional) -> {"liquid": Bool, "rank7": 
 @portfolio(capital=1.0, costs=Costs(commission_pct=0.1))   # plus the rules below
 def momentum_portfolio(t: Time, open: Price, close: Price, quote_volume: Notional) -> Weights:
     m = momentum(close, quote_volume)
-    liquid, rank = m["liquid"], m["rank7"]
-    top = where(rank > 0.8, 1.0, 0.0)
+    liquid = m["liquid"]
+    top = where(m["q7"] == 5, 1.0, 0.0)
     return Weights(top / cs_sum(top),                         # equal weights on the top quintile
                    rebalance=(weekday(t, "UTC") == 0) & (cs_count(where(liquid, 1.0, NAN)) >= 20))
 ```
@@ -80,7 +81,7 @@ def momentum_portfolio(t: Time, open: Price, close: Price, quote_volume: Notiona
 
   Under the published rules the `@portfolio` versions reproduce the pandas simulation the study was published with (now `tests/crypto_momentum_oracle.py`) to within float noise (below 1e-14 relative on every equity row on the test panels).
 - **Portfolios:**
-  - **Long/short:** equal-weight top quintile (`rank > 0.8`) minus equal-weight bottom quintile (`rank ≤ 0.2`), with a gross exposure of 2 (`long_only=False, max_gross=2`). This is the theoretical factor: Binance spot can't short, and many of these coins couldn't be borrowed anywhere.
+  - **Long/short:** equal-weight top quintile (bucket 5) minus equal-weight bottom quintile (bucket 1), with a gross exposure of 2 (`long_only=False, max_gross=2`). This is the theoretical factor: Binance spot can't short, and many of these coins couldn't be borrowed anywhere.
   - **Long-only:** the top quintile, equal-weight. This is the version you can trade.
   - **Benchmarks:** the equal-weight liquid universe, rebalanced weekly, and buy-and-hold BTC (bought on the first rebalance).
 - **Costs:** 0.1% per side (Binance's spot taker fee). Under the published rules it is charged on turnover, which is the sum of |target − current weight| at each rebalance. The zero-cost results are shown too.
@@ -96,7 +97,7 @@ def momentum_portfolio(t: Time, open: Price, close: Price, quote_volume: Notiona
 
 ## Results
 
-Weekly rebalancing, March 2020 to October 2026 (6.7 years), with 0.1% per side costs. The full output is in [results.txt](results.txt), from a run on 5 December 2026.
+Weekly rebalancing, March 2020 to October 2026 (6.7 years), with 0.1% per side costs. The full output is in [results.txt](results.txt), from a run on 25 December 2026.
 
 | Portfolio | Lookback | Sharpe (95% CI) | No costs | Annual return | Max DD | Turnover / wk | Halves | Beats random |
 |---|---:|---|---:|---:|---:|---:|---|---:|
@@ -120,7 +121,7 @@ A positive Sharpe next to a negative annual return isn't a mistake. These portfo
 
 ## Weir's default rules
 
-The table above uses the published rules: fills at Monday's close, the fee on the pre-trade turnover, delisted coins held to the next Monday, fully invested. The same portfolios under Weir's defaults (filled at Tuesday's 00:00 UTC open, each fill paying the fee on its own notional, a coin with no bar left alone, a delisting closed at its last close, 1% of equity kept in cash), at 0.1% per side, on the full universe. The full output is section C of [results.txt](results.txt), from a run on 6 December 2026 on the same data.
+The table above uses the published rules: fills at Monday's close, the fee on the pre-trade turnover, delisted coins held to the next Monday, fully invested. The same portfolios under Weir's defaults (filled at Tuesday's 00:00 UTC open, each fill paying the fee on its own notional, a coin with no bar left alone, a delisting closed at its last close, 1% of equity kept in cash), at 0.1% per side, on the full universe. The full output is section C of [results.txt](results.txt), from the same run.
 
 | Portfolio | Lookback | Sharpe, published → defaults | Annual return, published → defaults | Positions closed at a delisting |
 |---|---:|---|---|---:|
@@ -149,6 +150,35 @@ The table above uses the published rules: fills at Monday's close, the fee on th
 - **Delisting closes** book the same last close a few days earlier, so only the fee's timing moves: at most 0.14%. Under the defaults, 125–138 long/short positions, 30–39 long-only ones and 160 equal-weight ones are closed this way (a count of the closing fills; it includes coins whose last row is a Monday, which the published rules' count of holdings that delisted during the week leaves out).
 - **Absent coins held** adds nothing to the delisting closes on this data: the final equity is identical to the last digit shown, so no traded coin was missing at a rebalance or at its fill except after delisting. On its own (without delisting closes) it would never sell a delisted coin, so it is measured with them.
 - **The 1% cash buffer is the largest effect,** and it helps the losing books: 1% less exposure to a portfolio that loses 15–30% a year. For BTC, which rose, it costs 0.88%. Without it, a fully invested cash account is short of cash at the next open on 155–165 of the 348 rebalances (W0906), because quantities are fixed at Monday's close; with it, on none.
+
+## What each quintile earned
+
+The portfolios above only trade the outer quintiles. Section D of [results.txt](results.txt) looks at all five, with `weir.factor.quantile_report`: the mean return of each quintile from one Monday's close to the next, delisted coins included. It also tests two common refinements:
+
+- **Residual momentum:** the momentum left after a regression across the liquid pairs, each Monday, on beta (60 days, against the equal-weighted market) and size (30-day quote volume). It asks whether a coin rose more than its market exposure and its size explain.
+- **Winsorised:** the 2% most extreme coins on each side pulled in to the next value before the regression, so that one coin's jump doesn't set the fit. Winsorising momentum alone changes nothing here, since it doesn't move a coin to another quintile, so it has no rows of its own.
+
+Mean weekly return, without costs, except where stated:
+
+| Signal | Lookback | Q1 (lowest) | Q2 | Q3 | Q4 | Q5 (highest) | Q5−Q1 (t) | After costs | Long/short beats random |
+|---|---:|---:|---:|---:|---:|---:|---|---:|---:|
+| Momentum | 7d | +0.43% | +0.79% | +1.12% | +1.02% | +0.31% | −0.11% (−0.31) | −0.44% | 54% |
+| | 14d | +0.54% | +0.90% | +0.92% | +0.91% | +0.38% | −0.16% (−0.49) | −0.40% | 64% |
+| | 28d | +0.30% | +0.82% | +0.92% | +1.19% | +0.42% | +0.12% (+0.31) | −0.07% | 91% |
+| Residual | 7d | +0.32% | +0.85% | +0.91% | +1.22% | +0.35% | +0.03% (+0.10) | −0.29% | 70% |
+| | 14d | +0.27% | +0.90% | +0.95% | +1.12% | +0.41% | +0.14% (+0.51) | −0.10% | 91% |
+| | 28d | +0.08% | +0.96% | +1.02% | +1.01% | +0.56% | +0.48% (+1.42) | +0.30% | 99% |
+| Residual, winsorised | 7d | +0.34% | +0.83% | +0.99% | +1.17% | +0.32% | −0.03% (−0.09) | −0.35% | 60% |
+| | 14d | +0.27% | +0.94% | +0.98% | +1.04% | +0.41% | +0.15% (+0.52) | −0.09% | 91% |
+| | 28d | +0.13% | +0.88% | +1.15% | +1.00% | +0.49% | +0.36% (+1.08) | +0.18% | 98% |
+
+- **Both ends earn the least.** In every row the coins that rose most and the coins that fell most did worse than the three quintiles between them. A momentum effect would rise from Q1 to Q5.
+- **No spread is distinguishable from zero.** The largest t-statistic is 1.42.
+- **28-day residual momentum is the best of the nine, not a finding.** Its long/short book has a Sharpe of +0.35 after costs and beats 99% of the random books, but those lose money themselves (median −0.56). Before costs, the 95% interval of the spread's Sharpe is −0.21 to +1.31, and the best of nine tries looks better than it is. It is also the version that can't be traded on spot: long-only, it has a Sharpe of +0.30, below the random picks' median of +0.36.
+- **The rank correlation points to reversal.** Between the signal and the next week's return it is −0.025 to −0.041 on average, with t-statistics of −3.4 to −5.3: coins that rose more tended to rank slightly lower the week after. That fits the long-only picks doing worse than random ones.
+- **The report and the portfolios agree.** Compounding the report's top quintile and spread gives the equity of the zero-cost portfolios above to within 2e-14, relative.
+
+There are no sectors in this study: the archive has none, so Weir's regressions within sectors aren't tried here.
 
 ## Survivorship bias
 
@@ -203,4 +233,6 @@ The tests run on synthetic panels and need no data (`python -m pytest tests/test
 - the random control's `@portfolio` runs reproduce the published random draws
 - Weir's default rules keep a cash account's cash above zero and close delisted coins at their last close
 - the latest day is skipped
+- the quintiles are the ones the study was published with, bit for bit
+- the quintile report compounds to the zero-cost portfolios' equity
 - reuse and token swaps are split, while a real crash is not

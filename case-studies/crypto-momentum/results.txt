@@ -1,5 +1,5 @@
 CROSS-SECTIONAL MOMENTUM IN CRYPTO: BINANCE USDT SPOT PAIRS, DELISTED PAIRS INCLUDED
-   data: Binance archive, downloaded 2026-12-05, 2020-01 to 2026-10; 697 symbols, 709 instruments (203 delisted), 26148 monthly files
+   data: Binance archive, downloaded 2026-12-25, 2020-01 to 2026-10; 697 symbols, 709 instruments (203 delisted), 26148 monthly files
    split into a new instrument (symbol reused after a gap of more than 7 days, or a token swap: a 10x price change across a trading halt): BNXUSDT#2, COCOSUSDT#2, CVCUSDT#2, DREPUSDT#2, FTTUSDT#2, KEYUSDT#2, LUNAUSDT#2, NBTUSDT#2, QUICKUSDT#2, STRAXUSDT#2, SUNUSDT#2, VIDTUSDT#2
    LUNAUSDT (Terra) last close 2022-05-13: $0.000050 (peak $116.42)
    liquid = 30-day mean quote volume > $1M and >= 60 days of history; rebalanced at the close every Monday (UTC); quintiles of cs_rank(pct=True); costs 0.1% per side
@@ -132,6 +132,69 @@ C. WEIR'S DEFAULT RULES (full universe, 0.1%/side)
       each default alone: next-open fills -0.000 Sharpe, +0.01% final equity; fees on the fills -0.000 Sharpe, +0.00% final equity; absent coins held, with delisting closes +0.000 Sharpe, +0.00% final equity; delisting closes +0.000 Sharpe, +0.00% final equity; 1% cash buffer -0.001 Sharpe, -0.88% final equity
       all together: Weir's defaults -0.002 Sharpe, -0.88% final equity
       W0906 (buys scaled for a cash shortfall): 0 of 1 rebalances at the 1% buffer, 0 with no buffer
+
+D. WHAT EACH QUINTILE EARNED (full universe, Monday close to Monday close, no costs unless stated)
+   residual momentum: what a regression across the liquid pairs on beta (60 days, on the equal-weighted market) and size (log 30-day quote volume) leaves; winsorised: the 2% most extreme coins on each side pulled in
+   LOOKBACK 7 DAYS (skipping the latest day)
+      momentum
+         mean weekly return Q1..Q5: +0.43 +0.79 +1.12 +1.02 +0.31 % | monotonicity -0.1
+         Q5-Q1: -0.11 %/wk (t -0.31), Sharpe -0.12 (95% CI -0.88 to +0.64) | after 0.1%/side -0.44 %/wk | turnover 324%/wk | rank IC -0.033 (t -3.89)
+         as portfolios at 0.1%/side, daily Sharpe: long/short -0.52, long-only +0.12; beats 54% / 0% of random rankings
+         the zero-cost portfolios' equity, compounded from this report: within 2e-14
+      momentum, winsorised
+         mean weekly return Q1..Q5: +0.43 +0.79 +1.12 +1.02 +0.31 % | monotonicity -0.1
+         Q5-Q1: -0.11 %/wk (t -0.31), Sharpe -0.12 (95% CI -0.88 to +0.64) | after 0.1%/side -0.44 %/wk | turnover 324%/wk | rank IC -0.033 (t -3.89)
+         as portfolios at 0.1%/side, daily Sharpe: long/short -0.52, long-only +0.12; beats 54% / 0% of random rankings
+         W0921: `momentum_score`: 106 groups of instruments had too few members for `cs_winsorize` to clip any (a tail of q clips floor(q * n) of n values), so their values passed through; the first at 2020-02-29 00:00:00+00:00
+      residual momentum
+         mean weekly return Q1..Q5: +0.32 +0.85 +0.91 +1.22 +0.35 % | monotonicity +0.4
+         Q5-Q1: +0.03 %/wk (t +0.10), Sharpe +0.04 (95% CI -0.72 to +0.80) | after 0.1%/side -0.29 %/wk | turnover 323%/wk | rank IC -0.025 (t -3.53)
+         as portfolios at 0.1%/side, daily Sharpe: long/short -0.39, long-only +0.15; beats 70% / 0% of random rankings
+      residual momentum, winsorised
+         mean weekly return Q1..Q5: +0.34 +0.83 +0.99 +1.17 +0.32 % | monotonicity +0.0
+         Q5-Q1: -0.03 %/wk (t -0.09), Sharpe -0.03 (95% CI -0.79 to +0.72) | after 0.1%/side -0.35 %/wk | turnover 323%/wk | rank IC -0.027 (t -3.93)
+         as portfolios at 0.1%/side, daily Sharpe: long/short -0.47, long-only +0.13; beats 60% / 0% of random rankings
+         W0921: `residual_momentum`: 106 groups of instruments had too few members for `cs_winsorize` to clip any (a tail of q clips floor(q * n) of n values), so their values passed through; the first at 2020-02-29 00:00:00+00:00
+   LOOKBACK 14 DAYS (skipping the latest day)
+      momentum
+         mean weekly return Q1..Q5: +0.54 +0.90 +0.92 +0.91 +0.38 % | monotonicity -0.1
+         Q5-Q1: -0.16 %/wk (t -0.49), Sharpe -0.19 (95% CI -0.95 to +0.57) | after 0.1%/side -0.40 %/wk | turnover 242%/wk | rank IC -0.041 (t -4.63)
+         as portfolios at 0.1%/side, daily Sharpe: long/short -0.43, long-only +0.19; beats 64% / 2% of random rankings
+         the zero-cost portfolios' equity, compounded from this report: within 2e-14
+      momentum, winsorised
+         mean weekly return Q1..Q5: +0.54 +0.90 +0.92 +0.91 +0.38 % | monotonicity -0.1
+         Q5-Q1: -0.16 %/wk (t -0.49), Sharpe -0.19 (95% CI -0.95 to +0.57) | after 0.1%/side -0.40 %/wk | turnover 242%/wk | rank IC -0.041 (t -4.63)
+         as portfolios at 0.1%/side, daily Sharpe: long/short -0.43, long-only +0.19; beats 64% / 2% of random rankings
+         W0921: `momentum_score`: 106 groups of instruments had too few members for `cs_winsorize` to clip any (a tail of q clips floor(q * n) of n values), so their values passed through; the first at 2020-02-29 00:00:00+00:00
+      residual momentum
+         mean weekly return Q1..Q5: +0.27 +0.90 +0.95 +1.12 +0.41 % | monotonicity +0.4
+         Q5-Q1: +0.14 %/wk (t +0.51), Sharpe +0.20 (95% CI -0.56 to +0.96) | after 0.1%/side -0.10 %/wk | turnover 240%/wk | rank IC -0.034 (t -4.87)
+         as portfolios at 0.1%/side, daily Sharpe: long/short -0.09, long-only +0.20; beats 91% / 3% of random rankings
+      residual momentum, winsorised
+         mean weekly return Q1..Q5: +0.27 +0.94 +0.98 +1.04 +0.41 % | monotonicity +0.4
+         Q5-Q1: +0.15 %/wk (t +0.52), Sharpe +0.20 (95% CI -0.56 to +0.96) | after 0.1%/side -0.09 %/wk | turnover 241%/wk | rank IC -0.037 (t -5.28)
+         as portfolios at 0.1%/side, daily Sharpe: long/short -0.08, long-only +0.21; beats 91% / 3% of random rankings
+         W0921: `residual_momentum`: 106 groups of instruments had too few members for `cs_winsorize` to clip any (a tail of q clips floor(q * n) of n values), so their values passed through; the first at 2020-02-29 00:00:00+00:00
+   LOOKBACK 28 DAYS (skipping the latest day)
+      momentum
+         mean weekly return Q1..Q5: +0.30 +0.82 +0.92 +1.19 +0.42 % | monotonicity +0.4
+         Q5-Q1: +0.12 %/wk (t +0.31), Sharpe +0.12 (95% CI -0.64 to +0.88) | after 0.1%/side -0.07 %/wk | turnover 184%/wk | rank IC -0.031 (t -3.40)
+         as portfolios at 0.1%/side, daily Sharpe: long/short -0.09, long-only +0.23; beats 91% / 6% of random rankings
+         the zero-cost portfolios' equity, compounded from this report: within 2e-14
+      momentum, winsorised
+         mean weekly return Q1..Q5: +0.30 +0.82 +0.92 +1.19 +0.42 % | monotonicity +0.4
+         Q5-Q1: +0.12 %/wk (t +0.31), Sharpe +0.12 (95% CI -0.64 to +0.88) | after 0.1%/side -0.07 %/wk | turnover 184%/wk | rank IC -0.031 (t -3.40)
+         as portfolios at 0.1%/side, daily Sharpe: long/short -0.09, long-only +0.23; beats 91% / 6% of random rankings
+         W0921: `momentum_score`: 106 groups of instruments had too few members for `cs_winsorize` to clip any (a tail of q clips floor(q * n) of n values), so their values passed through; the first at 2020-02-29 00:00:00+00:00
+      residual momentum
+         mean weekly return Q1..Q5: +0.08 +0.96 +1.02 +1.01 +0.56 % | monotonicity +0.3
+         Q5-Q1: +0.48 %/wk (t +1.42), Sharpe +0.55 (95% CI -0.21 to +1.31) | after 0.1%/side +0.30 %/wk | turnover 181%/wk | rank IC -0.032 (t -4.18)
+         as portfolios at 0.1%/side, daily Sharpe: long/short +0.35, long-only +0.30; beats 99% / 24% of random rankings
+      residual momentum, winsorised
+         mean weekly return Q1..Q5: +0.13 +0.88 +1.15 +1.00 +0.49 % | monotonicity +0.3
+         Q5-Q1: +0.36 %/wk (t +1.08), Sharpe +0.42 (95% CI -0.34 to +1.18) | after 0.1%/side +0.18 %/wk | turnover 182%/wk | rank IC -0.033 (t -4.37)
+         as portfolios at 0.1%/side, daily Sharpe: long/short +0.21, long-only +0.27; beats 98% / 11% of random rankings
+         W0921: `residual_momentum`: 106 groups of instruments had too few members for `cs_winsorize` to clip any (a tail of q clips floor(q * n) of n values), so their values passed through; the first at 2020-02-29 00:00:00+00:00
 
 SURVIVORSHIP BIAS: Sharpe with 0.1%/side costs, full universe -> survivors only (CAGR in brackets)
    long/short Q5-Q1, L=7                    -0.52 -> -0.58  (-30%/yr -> -34%/yr)
