@@ -189,7 +189,7 @@ The calendar check was prototyped on `Calendar.session("America/New_York", "09:3
 
 - **Guarantees.** No output, IR, fingerprint or golden changes. Nothing runs on the tick path. Rust is untouched.
 - **No lookahead.** Every check is a report about data or fills after the fact. None feeds a signal or a fill.
-- **Codes.** W0930–W0936 used, W0937–W0939 reserved. 0020's W0911, 0021's W0912–W0913, 0022's W0914–W0916, 0023's W0917–W0919 and 0019's W0920 are not touched.
+- **Codes.** W0930–W0936 used, W0937–W0939 reserved (used since 0.9.0, §11). 0020's W0911, 0021's W0912–W0913, 0022's W0914–W0916, 0023's W0917–W0919 and 0019's W0920 are not touched.
 
 ## 9. Out of scope
 
