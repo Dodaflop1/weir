@@ -2649,6 +2649,26 @@ weir.limit: function
 weir.limit(): gives weir.limit()
 weir.limit().price: attribute
 weir.limit(price): argument 1, required
+weir.lint: module
+weir.lint.Finding: class
+weir.lint.Finding.cell: attribute
+weir.lint.Finding.code: attribute, str
+weir.lint.Finding.col: attribute, number
+weir.lint.Finding.end_col: attribute, number
+weir.lint.Finding.end_line: attribute, number
+weir.lint.Finding.help: attribute, tuple
+weir.lint.Finding.label: attribute, str
+weir.lint.Finding.line: attribute, number
+weir.lint.Finding.message: attribute, str
+weir.lint.Finding.path: attribute, str
+weir.lint.Finding.severity: attribute, str
+weir.lint.lint_paths: function
+weir.lint.lint_paths(): gives list
+weir.lint.lint_paths(paths): argument 1, required
+weir.lint.lint_source: function
+weir.lint.lint_source(): gives list
+weir.lint.lint_source(filename): argument 2, default '<source>'
+weir.lint.lint_source(source): argument 1, required
 weir.load_state: function
 weir.load_state(): gives weir.LiveSignal or weir.Portfolio.live(universe=...) or weir.Signal.live(universe=...) or weir.Strategy.live() or weir.Strategy.live(contracts=...) or weir.Strategy.live(universe=...)
 weir.load_state(clock): keyword, default None
@@ -3479,6 +3499,14 @@ weir check: command
 weir check argument 1: argument, one or more, required
 weir explain: command
 weir explain argument 1: argument, required
+weir lint: command
+weir lint --format: option, one of text, sarif, default 'text'
+weir lint --ignore: option, default None
+weir lint --no-notes: option, no value
+weir lint --output: option, default None
+weir lint --select: option, default None
+weir lint --strict: option, no value
+weir lint argument 1: argument, one or more, required
 weir replay: command [provisional]
 weir replay --against: option, default None [provisional]
 weir replay --engine: option, one of rust, python, default None [provisional]

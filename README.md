@@ -397,6 +397,36 @@ repos:
         files: ^signals/.*\.py$
 ```
 
+### Lookahead in pandas code: `weir lint`
+
+`weir lint` reads the pandas code you already have and points at common lookahead mistakes. It never runs or imports the files, so it is safe on a notebook from anywhere.
+
+```bash
+weir lint research/ notebook.ipynb                               # exit code 1 if there is a warning
+weir lint research/ --format sarif --output weir-lint.sarif      # for GitHub code scanning and other CI tools
+weir explain L0102                                               # what a code means, and what to write instead
+```
+
+| Code | What it finds |
+|---|---|
+| L0101 | A negative shift, such as `x.shift(-1)`. A forward return or a label is a note, not a warning |
+| L0102 | A full-sample statistic, such as `(x - x.mean()) / x.std()` |
+| L0103 | A gap filled from after it, by `bfill()` or `interpolate()` |
+| L0104 | A centred window, `rolling(n, center=True)` |
+| L0105 | The next row's date, as in `date.shift(-1) != date` |
+| L0151 | A `resample` joined back onto finer rows before its bin has closed |
+| L0152 | `merge_asof` with `direction="forward"` or `"nearest"` |
+| L0153 | A scaler or model fitted before the data is split into training and test sets |
+
+**A clean run doesn't mean the code has no lookahead.** The linter finds common patterns written in common ways, and `weir explain L0100` lists what it can't see. Polars code is covered where its method names are the same as pandas'. We ran it on public code and had two AI readers, not people, judge each warning separately:
+
+- **Is a warning right?** Both readers agreed that it was for 237 of 329 (72%). It depends on the rule: L0101, L0105 and L0153 were right at least 94% of the time, and L0103, L0104 and L0152 about 80%.
+- **L0102 and L0151 are often wrong.** L0102 was right in 23 of 76: it can't tell a price history from a table of patients or of one day's stocks. L0151 was right in 3 of 12.
+- **Does it matter?** About a third of the warnings reached a feature, a signal, a model or an evaluation. The rest were wrong, or were labels, charts and teaching examples.
+- **What does it miss?** It found 14 of the 45 mistakes that mattered in 97 files that were read line by line.
+
+Silence a finding with `# weir: ignore[L0102]` on its line, or `# weir: ignore-file[L0102]` at the top of a file. `[tool.weir.lint]` in `pyproject.toml` takes `select`, `ignore`, `exclude` and `notes = false`. From Python, `weir.lint.lint_paths(["research/"])` gives the findings as objects.
+
 ## API
 
 **Inputs and outputs** are annotated with `Price`, `Volume`, `Notional`, `Ratio` or `Bool`, or `Time` for timestamps and `Category` for group keys such as a sector.
