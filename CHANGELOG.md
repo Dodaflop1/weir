@@ -16,8 +16,8 @@ Everything merged since 0.8.1, up to 25 December 2026. This release adds paper t
 - every signal, strategy or portfolio that uses `vwap()`, or `rolling_vwap()` over a time window (`"5min"`), even if no price is ever missing. `rolling_vwap()` over a number of bars is not affected;
 - a program with an event input that uses `fillna`, `isnan`, `either`, `both`, `x ** 0` or a `where` with a constant condition on the event's fields;
 - a program that takes a power of a constant, negative or `-0.0`, whose result is too large for a float (this is rare);
-- a program that has both a `0.0` and a `-0.0` among its constants or parameters: for example one that compares with both `t` and `-t` when `t` is `0.0` (not `0`).
-- a program that uses `session_close(t, "03:00", tz, bar=)` or `session_open(t, "01:30", tz)` with a time that a clock change can affect. In New York that is an open between 01:00 and 02:00, a close between 01:00 and 04:00 with bars of an hour, or between 03:00 and 07:00 with bars of four. A 09:30 open and a 16:00 close with bars of an hour are not affected. In St John's, Moncton and a few other zones where the clocks once went back over midnight, every time of day is;
+- a program that has both a `0.0` and a `-0.0` among its constants or parameters: for example one that compares with both `t` and `-t` when `t` is `0.0` (not `0`);
+- a program that uses `session_close(t, "03:00", tz, bar=)` or `session_open(t, "01:30", tz)` with a time that a clock change can affect. In New York that is an open between 01:00 and 02:00, a close between 01:00 and 04:00 with bars of an hour, or between 03:00 and 07:00 with bars of four. A 09:30 open and a 16:00 close with bars of an hour are not affected. In St John's, Moncton and a few other zones where the clocks once went back over midnight, every time of day is.
 
 **Replay these yourself too, because Weir still loads their state.** The state keeps what the old version computed. Use `warmup()` if one of these happened before the state was saved:
 
@@ -25,11 +25,11 @@ Everything merged since 0.8.1, up to 25 December 2026. This release adds paper t
 - a strategy has `margin=` and `capacity=`, and a stop, target or breakeven did not fill whole on a bar where the price was already past the liquidation level or reached it later;
 - a program calls `adjusted(..., dividends=True)`, and a dividend and a later split were first applied on the same bar;
 - a strategy or portfolio applies splits, and its live run was restarted with `warmup(old.log, actions=...)` before a split or after one pushed late, was warmed up in parts with the same actions table, was given both `_split=` and the pushed split, or moved between Rust or C and Python with a split still to come;
-- a strategy or portfolio traded wrongly for another reason in point 4, such as a price at 0 or below: the state keeps that account.
+- a strategy or portfolio traded wrongly for another reason in point 4, such as a price at 0 or below, or a futures contract held past its deadline: the state keeps that account.
 
 **Throw one kind of state away yourself, because Weir can't tell that it is wrong:** state that Rust or C saved with 0.8.0 or 0.8.1 for a futures program that uses the time or a calendar. Start the program again from its history. All other live state saved by 0.8.1 loads and goes on as before, and so does the state of an old program file in Rust and C.
 
-**2. Saved program files.** 0.9.0 reads every file an older Weir saved. Portfolios (except those with `absent="last_close"`, which only run as a backtest) and the strategies in the second point above are now saved as **file format 27**, which 0.8.1 and older refuse. So upgrade the Rust crate or the C library before you give it such a file. A file saved before keeps its old sizing and funding, its old `vwap()` answer and its old CME hours, until you save it again from Python. The corrections for prices at 0 or below and for futures apply to old files too.
+**2. Saved program files.** 0.9.0 reads every file an older Weir saved. Portfolios (except those with `absent="last_close"`, which only run as a backtest) and the strategies in the second point above are now saved as **file format 27**, which 0.8.1 and older refuse. So upgrade the Rust crate or the C library before you give it such a file. A file saved before keeps its old sizing and funding, its old `vwap()` answer, its old `session_open()` and `session_close()` answers around a clock change and its old CME hours, until you save it again from Python. The corrections for prices at 0 or below and for futures apply to old files too.
 
 **3. Code and data to change.**
 
@@ -52,6 +52,7 @@ Everything merged since 0.8.1, up to 25 December 2026. This release adds paper t
 - A strategy with `capacity=`, funding and a stop, target or breakeven.
 - A strategy with `margin=`, `capacity=` and a stop, target or breakeven.
 - A portfolio with a decimal `lot=` and no `min_notional`.
+- A portfolio that can already hold its targets at a rebalance (with `lot=`, only if it also pays `commission_per_order`), or that runs out of cash with `cash_buffer=0`; and one with `absent="last_close"` and a lot.
 - A strategy with `capacity=` whose exits took several fills.
 - A strategy on a tick grid that applies splits, with a `stop_limit()` entry waiting across one.
 - A panel whose instruments are named with tuples.
@@ -63,6 +64,7 @@ Everything merged since 0.8.1, up to 25 December 2026. This release adds paper t
 - An actions table whose `announced` dates share a column with times, are a numpy array of days, or are text such as `"1/3/2024"` or `"20240103"`, and an event table with a time beside a date in `period`.
 - Two `Category` inputs with labels compared with each other, or a `Category` that mixes numbers, text and dates in `by=`.
 - Anything that uses the CME calendar (daily or weekly bars, `session_close`, account rules, futures), once `exchange_calendars` is upgraded.
+- `session_open()` or `session_close()` with a fixed time that a clock change can affect (point 1 says which), on data that has such a night.
 - A saved futures program that uses the time or a calendar and ran from Rust or C.
 - A futures strategy with `max_contracts` or `max_trades_per_day` that reversed on a roll row without a high, low or close.
 - A futures strategy or signal with `exit_before=0`, or whose contract's deadline (its last trade, or its first notice) comes outside trading hours, at an open or soon after one, or on missing rows.
@@ -73,6 +75,7 @@ Everything merged since 0.8.1, up to 25 December 2026. This release adds paper t
 - `weir.research.random_entry_control()` and `fragility(control=)`, for a strategy whose trades can close on the bar they opened on: with `exit_on_close=`, `exits_on_fill_bar=True`, `account_rules=` or `margin=`, or a panel where an instrument is delisted.
 - `weir.research.random_entry_control()`, `SweepResult.random_entry_control()` and `fragility(control=)`, on data with rows that have no prices.
 - `fragility(base=)`, when your bars don't start on a whole multiple of their length, or with a decimal in `shifts=`, such as 0.7.
+- `fragility()`'s `drop_best` rows, on data with bars that have no `close`.
 - `rolling_corr()`, or `rolling_regression()`'s `r2`, on values below about 1e-77.
 - `fillna`, `isnan`, `either`, `both`, `x ** 0` or a `where` with a constant condition on an event input's fields, from the first bar on.
 - A power too large for a float, of a negative number or `-0.0`: on the Python engine, and on both engines when it is a power of a constant.
@@ -81,8 +84,6 @@ Everything merged since 0.8.1, up to 25 December 2026. This release adds paper t
 - A live run that applies splits, if it was restarted with `warmup(old.log, actions=...)` before a split or after one pushed late, warmed up in parts with the same actions table, given both `_split=` and the pushed split, or moved between Rust or C and Python with a split still to come. Replay its history, see point 1.
 - Live orders: a portfolio's after a `warmup()`, a futures strategy's after a roll on an incomplete bar, and `step.unfilled` with `capacity=`.
 - `deflated_sharpe()` and `effective_trials()` with fewer than ten blocks of periods.
-- A portfolio that can already hold its targets at a rebalance (with `lot=`, only if it also pays `commission_per_order`), or that runs out of cash with `cash_buffer=0`; and one with `absent="last_close"` and a lot.
-- `fragility()`'s `drop_best` rows, on data with bars that have no `close`.
 - The max drawdown in `stats()`, sweeps and `fragility()`, when a strategy or portfolio trades within its first period.
 - The `rule_level` column on a trading day's last bar, with `account_rules=` and a position held overnight.
 
