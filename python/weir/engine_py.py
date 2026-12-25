@@ -3875,7 +3875,10 @@ class Broker:
         ps = self.pend if self.pend != 0.0 else (side if self.qty != 0.0 else 1.0)
         self.pend_stop = self._split_arg(self.pend_stop, self.stop_mode, q, True if self.trail else self._stop_up(ps))
         self.pend_target = self._split_arg(self.pend_target, self.target_mode, q, self._target_up(ps))
-        self.pend_limit = self._split_level(self.pend_limit, q, self._stop_up(ps))      # a buy limit: by a fall
+        # a buy limit is reached by a fall; a stop-limit's takes its stop's rounding, as at a roll (`_rescale`), so
+        # the rounding can't put it on the wrong side of the stop
+        stop_limit = not _isnan(self.pend_trigger) and not _isnan(self.pend_limit)
+        self.pend_limit = self._split_level(self.pend_limit, q, self._target_up(ps) if stop_limit else self._stop_up(ps))
         self.pend_trigger = self._split_level(self.pend_trigger, q, self._target_up(ps))  # a buy stop: by a rise
         if self.series:  # design 0039: a latched slippage or half spread is per unit (a price, or ticks rounded up)
             for j in range(2):

@@ -1412,7 +1412,10 @@ impl Broker {
             let stop_mode = if planted(Bug::SplitDividesRatios) && self.stop_mode == 2.0 { 1.0 } else { self.stop_mode };
             self.pend_stop = self.split_arg(self.pend_stop, stop_mode, q, up, overflow, row);
             self.pend_target = self.split_arg(self.pend_target, self.target_mode, q, target_up(ps), overflow, row);
-            self.pend_limit = self.split_level(self.pend_limit, q, stop_up(ps), overflow, row);
+            // a stop-limit's limit takes its stop's rounding, as at a roll (`rescale`): never on its stop's wrong side
+            let stop_limit = !self.pend_trigger.is_nan() && !self.pend_limit.is_nan();
+            let up = if stop_limit { target_up(ps) } else { stop_up(ps) };
+            self.pend_limit = self.split_level(self.pend_limit, q, up, overflow, row);
             self.pend_trigger = self.split_level(self.pend_trigger, q, target_up(ps), overflow, row);
         }
         for j in 0..2 {
