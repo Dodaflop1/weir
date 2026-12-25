@@ -1,4 +1,4 @@
-"""The fragility report (design 0026, phase 1): ``weir.research.fragility``.
+"""The fragility report (design 0026): ``weir.research.fragility``.
 
 Checked here: the re-export (D1); ``Strategy._stressed`` (D3, D5): the rules
 node for node, costs scaled by hand, whole ticks, the rules' own
@@ -12,7 +12,8 @@ aggregation, W0924, ``prepare=``, ``aggregate=`` and the refusals; verdicts
 baseline row equal to ``random_entry_control``, one draw of columns for every
 row, and W0908; W0923 once, one W0910; each row equal to its program run
 alone, the same with 1 and 2 workers and on both engines; and the synthetic
-known answers (D17).
+known answers (D17). The broker's side of the delay and the worst fill (phase
+2) is in ``test_stressed_broker``.
 
 Inputs are exact across platforms: seeded ``Generator.random`` draws turned
 into prices with +, - and * only (no libm ``exp`` or ``log``).
@@ -34,7 +35,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "python"))
 
 import weir  # noqa: E402
-from weir import (Bool, Costs, Orders, Price, Ratio, Time, Volume, Weights, contracts, ema, lag,  # noqa: E402
+from weir import (Bool, Capacity, Costs, Orders, Price, Ratio, Time, Volume, Weights, contracts, ema, lag,  # noqa: E402
                   notional, percent_of_equity, portfolio, rolling_mean, signal, strategy, units, where)
 from weir import fragility as fr  # noqa: E402  (the module)
 from weir.research import fragility, random_entry_control  # noqa: E402
@@ -623,18 +624,19 @@ class Verdicts(unittest.TestCase):
                                          "drop_best_1", "drop_best_3"])
         w = [m for m in msgs if m.startswith("W0923")]
         self.assertEqual(len(w), 1)
-        for n in ("delay_1", "worst_fill", "volume_cap_10pct", "combined", "shift_0", "shift_1/3", "shift_2/3"):
+        for n in ("volume_cap_10pct", "shift_0", "shift_1/3", "shift_2/3"):
             self.assertIn(n, w[0])
             self.assertEqual(t.at[n, "status"], "not run")
             self.assertIsNone(t.at[n, "verdict"])
-        for n in ("costs_x2", "costs_x3", "drop_best_1"):
+        for n in ("delay_1", "costs_x2", "costs_x3", "worst_fill", "combined", "drop_best_1"):
+            self.assertEqual(t.at[n, "status"], "ran")
             self.assertEqual(t.at[n, "d_sharpe"], t.at[n, "sharpe"] - t.at["baseline", "sharpe"])
             self.assertEqual(t.at[n, "kept"], t.at[n, "sharpe"] / t.at["baseline", "sharpe"])
         self.assertIn("Breaks under:", str(rep))
         self.assertEqual(rep.worst.name, t["sharpe"].astype(float).idxmin())
         self.assertEqual(rep.breaks, [n for n in t.index if t.at[n, "verdict"] == "breaks"])
         with self.assertRaisesRegex(ValueError, "not run"):
-            rep.program("delay_1")
+            rep.program("volume_cap_10pct")
         with self.assertRaisesRegex(ValueError, "not a run"):
             rep.result("drop_best_1")
         self.assertTrue(same(rep.curve("drop_best_1"), fr.without_best(rep.result("baseline"), 1)[0]))
@@ -646,6 +648,110 @@ class Verdicts(unittest.TestCase):
         self.assertIn("the strategy has no costs", rep.not_run.get("costs_x2", "") + rep.table.at["costs_x2", "note"])
         self.assertIn("costs_x2 (no effect", [m for m in msgs if m.startswith("W0923")][0])
         self.assertIsNone(rep.table.at["costs_x2", "verdict"])
+        # without costs, `combined` is the delay alone: a stress that ran, not one with no effect
+        t = rep.table
+        self.assertEqual((t.at["combined", "status"], t.at["combined", "sharpe"]), ("ran", t.at["delay_1", "sharpe"]))
+        self.assertIn("the same program as delay_1", t.at["combined", "note"])
+
+    def test_the_stressed_programs(self):
+        """§3.1: each row's program is the strategy under its stress, whatever the other arguments."""
+        df = resample(minutes(3_000, 9, 0.00003, regime=800))
+        s = ema_cross()
+        rep, msgs = caught(fragility, s, df, periods=365, freq="D", workers=1, delay=3, costs=(), drop_best=(),
+                           shifts=(), max_participation=None)
+        self.assertEqual(list(rep.table.index), ["baseline", "delay_3", "worst_fill", "combined"])
+        self.assertFalse([m for m in msgs if m.startswith("W0923")])
+        for n, how in (("delay_3", {"delay": 3}), ("worst_fill", {"worst_fill": True}),
+                       ("combined", {"delay": 1, "costs_x": 2})):
+            self.assertEqual(rep.program(n).ir.to_text(), s._stressed(**how).ir.to_text(), n)
+        with self.assertRaisesRegex(ValueError, "worst price"):
+            rep.program("worst_fill").live()
+        off = quiet(fragility, s, df, periods=365, freq="D", workers=1, delay=0, worst_fill=False, combined=False)
+        self.assertFalse({"delay_1", "worst_fill", "combined"} & set(off.table.index))
+        long = quiet(fragility, s, df, periods=365, freq="D", workers=1, delay=65, costs=(), drop_best=())
+        self.assertIn("from 0 to 64", long.not_run["delay_65"])
+
+    def test_with_account_rules(self):
+        from weir.account_rules import AccountRules, DailyLoss
+        df = resample(minutes(3_000, 9, 0.00003, regime=800))
+
+        @strategy(size=units(10), account_rules=AccountRules(daily_loss=DailyLoss(1e9), calendar="24/7"), bar="15min")
+        def ruled(open: Price, high: Price, low: Price, close: Price, volume: Volume) -> Orders:
+            return Orders(entry=where(ema(close, 12) > ema(close, 48), 1.0, -1.0), when_in_position="reverse")
+        rep = quiet(fragility, ruled, df, periods=365, freq="D", workers=1, drop_best=())
+        for n in ("delay_1", "worst_fill", "combined"):
+            self.assertEqual(rep.table.at[n, "status"], "ran", n)
+        # design 0037 refuses capacity with account rules, so the cap can't run
+        self.assertIn("not supported", rep.not_run["volume_cap_10pct"])
+        self.assertNotIn("\n", rep.not_run["volume_cap_10pct"])
+        self.assertIsNone(rep.program("combined").capacity)
+
+    def capped(self, capacity=None, size=units(200)):
+        @strategy(name="capped", size=size, costs=Costs(commission_pct=0.02, slippage=0.005), capacity=capacity)
+        def s(open: Price, high: Price, low: Price, close: Price, volume: Volume) -> Orders:
+            return Orders(entry=where(ema(close, 12) > ema(close, 48), 1.0, -1.0), when_in_position="reverse")
+        return s
+
+    def test_the_volume_cap(self):
+        """§3.1 and D9: the row is the strategy with ``Capacity(0.10, impact=0.0)``, and ``combined`` has the cap too."""
+        df = resample(minutes(3_000, 9, 0.00003, regime=800))
+        s = self.capped()
+        for engine in ENGINES:
+            rep, msgs = caught(fragility, s, df, periods=365, freq="D", workers=1, engine=engine, shifts=(), drop_best=(),
+                               control=3)
+            t = rep.table
+            self.assertFalse([m for m in msgs if m.startswith("W0923")])
+            hand = quiet(self.capped(Capacity(0.10, impact=0.0)).backtest, df, engine=engine)
+            self.assertTrue(same(rep.result("volume_cap_10pct").equity, hand.equity))
+            self.assertEqual(t.at["volume_cap_10pct", "sharpe"], quiet(hand.stats, 365, "D")["sharpe"])
+            self.assertIsNone(t.at["volume_cap_10pct", "note"])
+            b = rep.result("volume_cap_10pct").bars  # the cap binds: 200 units against about 750 a bar
+            self.assertGreater(int((b["entry_qty"].abs() < b["entry_req"].abs()).sum()), 3)
+            both = s._stressed(delay=1, costs_x=2, capacity=Capacity(0.10, impact=0.0))
+            self.assertEqual(rep.program("combined").ir.to_text(), both.ir.to_text())
+            self.assertIn(" 65 0.1 ", both.ir.to_text())  # bits 0 and 6
+            self.assertEqual(len(rep.control["volume_cap_10pct"]), 3)
+        five = quiet(fragility, s, df, periods=365, freq="D", workers=1, max_participation=0.05, impact=0.02,
+                     drop_best=(), costs=())
+        self.assertEqual(five.program("volume_cap_5pct").capacity, Capacity(0.05, impact=0.02))
+        off = quiet(fragility, s, df, periods=365, freq="D", workers=1, max_participation=None, drop_best=(), costs=())
+        self.assertFalse([n for n in off.table.index if n.startswith("volume_cap")])
+        self.assertIsNone(off.program("combined").capacity)
+        self.assertIsNone(off.table.at["combined", "note"])
+        for bad in ({"max_participation": 1.5}, {"max_participation": 0.0}, {"impact": -1.0}):
+            with self.assertRaises(ValueError):
+                fragility(s, df, **bad)
+
+    def test_the_strategys_own_cap_is_halved(self):
+        df = resample(minutes(3_000, 9, 0.00003, regime=800))
+        for own, want, says in ((Capacity(0.2, impact=0.03), Capacity(0.1, impact=0.03), "half the strategy's own cap"),
+                                (Capacity(None, impact=0.03), Capacity(0.1, impact=0.03), "the strategy's own impact")):
+            s = self.capped(own)
+            rep = quiet(fragility, s, df, periods=365, freq="D", workers=1, drop_best=(), costs=(), impact=0.5)
+            self.assertEqual(rep.program("volume_cap_10pct").capacity, want)
+            self.assertEqual(rep.program("combined").capacity, want)
+            self.assertIn(says, rep.table.at["volume_cap_10pct", "note"])
+            self.assertEqual(rep.table.at["volume_cap_10pct", "status"], "ran")
+            # the strategy has a cap already: only its broker line differs (D3)
+            a, b = (p.ir.to_text().splitlines() for p in (s, rep.program("volume_cap_10pct")))
+            self.assertEqual(sum(x != y for x, y in zip(a, b)), 1)
+
+    def test_the_rules_under_a_new_cap(self):
+        """D3 with a cap the strategy didn't have: its rule nodes are all there, in order; the program adds what the
+        broker reads for the cap (the open reference), and the volume among its outputs."""
+        s = self.capped()
+        ops = [[(n.op, repr(n.params)) for n in p.ir.nodes if n.op not in ("broker", "slot", "input")]
+               for p in (s, s._stressed(capacity=Capacity(0.1)))]
+        rest = iter(ops[1])
+        self.assertTrue(all(x in rest for x in ops[0]))
+
+    def test_no_volume_input(self):
+        df = resample(minutes(3_000, 9, 0.00003, regime=800))
+        rep, msgs = caught(fragility, ema_cross(), df, periods=365, freq="D", workers=1, drop_best=())
+        self.assertIn("no `volume` input", rep.not_run["volume_cap_10pct"])
+        self.assertIn("without the volume cap: no `volume` input", rep.table.at["combined", "note"])
+        self.assertEqual(rep.table.at["combined", "status"], "ran")
+        self.assertIn("volume_cap_10pct (no `volume` input", [m for m in msgs if m.startswith("W0923")][0])
 
     def test_costs_that_cannot_scale(self):
         df = resample(minutes(3_000, 9, 0.00003, regime=800))
@@ -669,7 +775,6 @@ class Verdicts(unittest.TestCase):
     def test_warnings_once(self):
         """A warning every backtest gives (W0950, capacity at the fill bar) is re-emitted once per distinct
         message, not once per row and control run."""
-        from weir.orders import Capacity
         df = resample(minutes(3_000, 9, 0.00003, regime=800))
 
         @strategy(size=units(10), costs=Costs(commission_per_order=1.0), capacity=Capacity(0.5, open_from="fill_bar"))
@@ -686,14 +791,15 @@ class Verdicts(unittest.TestCase):
         @strategy(size=notional(50_000))
         def short(open: Price, high: Price, low: Price, close: Price) -> Orders:
             return Orders(entry=where(close > 0.0, -1.0, 0.0))
-        rep, msgs = caught(fragility, short, df, periods=365, freq="D", workers=1, drop_best=(), costs=(2,))
+        rep, msgs = caught(fragility, short, df, periods=365, freq="D", workers=1, drop_best=(), costs=(2,),
+                           delay=0, worst_fill=False, combined=False)
         w = [m for m in msgs if m.startswith("W0910")]
         self.assertEqual(len(w), 1)
         self.assertIn("baseline, costs_x2", w[0])
         for n in ("baseline", "costs_x2"):
             self.assertIsInstance(rep.table.at[n, "ruined"], pd.Timestamp)
         self.assertEqual(rep.table["ruined"].dtype, object)
-        self.assertIsNone(rep.table.at["delay_1", "ruined"])
+        self.assertIsNone(rep.table.at["volume_cap_10pct", "ruined"])
 
     def test_explanations(self):
         self.assertIn("fragility report", weir.explain_error("W0923"))
@@ -734,7 +840,8 @@ class Machinery(unittest.TestCase):
         for engine in ENGINES:
             rep = quiet(fragility, ema_cross(), self.bars, base=self.m, periods=365, freq="D", engine=engine,
                         workers=1)
-            for n in ("baseline", "costs_x2", "costs_x3", "shift_0", "shift_1/3", "shift_2/3"):
+            for n in ("baseline", "delay_1", "costs_x2", "costs_x3", "worst_fill", "combined", "shift_0", "shift_1/3",
+                      "shift_2/3"):
                 r = quiet(rep.result(n).stats, 365, "D")
                 with self.subTest(engine=engine, row=n):
                     for c in STATS:
@@ -768,14 +875,18 @@ class Machinery(unittest.TestCase):
 
     def test_programs_pickle_as_a_recipe(self):
         import pickle
-        p = fr._Programs(cross, {"baseline": (1.0, False), "costs_x3": (3.0, True)},
+        p = fr._Programs(cross, {"baseline": ({}, False), "costs_x3": ({"costs_x": 3.0}, True),
+                                 "combined": ({"delay": 1, "costs_x": 2}, False),
+                                 "cap": ({"capacity": Capacity(0.1)}, False)},
                          columns=[np.zeros(len(self.bars))])
         q = pickle.loads(pickle.dumps(p))
         self.assertIs(q("baseline"), cross)
         self.assertEqual(q("costs_x3").ir.to_text(), cross._stressed(costs_x=3).with_entries().ir.to_text())
+        self.assertEqual(q("combined").ir.to_text(), cross._stressed(delay=1, costs_x=2).ir.to_text())
+        self.assertEqual(q.recipes["cap"], ({"capacity": Capacity(0.1)}, False))
         self.assertEqual(list(q("costs_x3", 0)[1]), [cross.ENTRY_INPUT])
         with self.assertRaisesRegex(TypeError, "top level of a module"):
-            pickle.dumps(fr._Programs(ema_cross(), {"baseline": (1.0, False)}))
+            pickle.dumps(fr._Programs(ema_cross(), {"baseline": ({}, False)}))
 
     def test_a_module_edited_mid_run(self):
         """The worker checks the input names as well as the program's text: swapping two inputs' names (the rules
@@ -794,7 +905,7 @@ class Machinery(unittest.TestCase):
             sys.path.insert(0, d)
             try:
                 mod = importlib.import_module("fragility_edited_mod")
-                blob = pickle.dumps(fr._Programs(mod.s, {"baseline": (1.0, False)}))
+                blob = pickle.dumps(fr._Programs(mod.s, {"baseline": ({}, False)}))
                 with open(path, "w") as f:
                     f.write(src.format(a="y", b="x"))
                 st = os.stat(path)  # the same size within the same second: move the time so no stale .pyc is read
@@ -838,7 +949,7 @@ class Machinery(unittest.TestCase):
         try:
             cross = ema_cross()  # the module's name `cross` now holds another strategy
             with self.assertRaisesRegex(TypeError, "now refers to a different object"):
-                pickle.dumps(fr._Programs(saved, {"baseline": (1.0, False)}))
+                pickle.dumps(fr._Programs(saved, {"baseline": ({}, False)}))
         finally:
             cross = saved
 
@@ -865,6 +976,11 @@ class Machinery(unittest.TestCase):
         probe = s._stressed(costs_x=3).with_entries()
         hand = [quiet(probe.backtest(self.bars, _entry=c).stats, 365, "D")["sharpe"] for c in cols]
         self.assertTrue(same(rep.control["costs_x3"], hand))
+        for n, how in (("delay_1", {"delay": 1}), ("worst_fill", {"worst_fill": True}),
+                       ("combined", {"delay": 1, "costs_x": 2})):
+            probe = s._stressed(**how).with_entries()
+            hand = [quiet(probe.backtest(self.bars, _entry=c).stats, 365, "D")["sharpe"] for c in cols]
+            self.assertTrue(same(rep.control[n], hand), n)
         probe = s.with_entries()
         hand = [fr.without_best(quiet(probe.backtest, self.bars, _entry=c), 1, 365, "D")[1]["sharpe"]
                 for c in cols]
@@ -910,13 +1026,19 @@ def bounce(open: Price, high: Price, low: Price, close: Price) -> Orders:
     return Orders(entry=where(drop, 1.0, 0.0), exit=lag(drop, 1))
 
 
+@strategy(size=percent_of_equity(100), costs=Costs(commission_pct=0.02, slippage=0.005))
+def next_open(open: Price, high: Price, low: Price, close: Price) -> Orders:
+    """The prototype's fragile strategy (design 0026, §7.1): in at the open after a drop, out at the one after."""
+    return Orders(entry=where(close < open * 0.997, 1.0, 0.0), exit=True)
+
+
 class KnownAnswers(unittest.TestCase):
     def test_robust(self):
         m = minutes(40 * 1440, 22, 0.00004, regime=6_000, noise=0.0006)
         rep = quiet(fragility, ema_cross(), resample(m), base=m, periods=365, freq="D", workers=1)
         t = rep.table
         self.assertGreater(t.at["baseline", "sharpe_lo"], 0)
-        for n in ("costs_x2", "shift_1/3", "shift_2/3", "drop_best_1"):
+        for n in ("delay_1", "costs_x2", "shift_1/3", "shift_2/3", "drop_best_1"):
             self.assertIn(t.at[n, "verdict"], ("holds", "weakens"), n)
             self.assertGreater(t.at[n, "sharpe"], 0, n)
 
@@ -926,13 +1048,28 @@ class KnownAnswers(unittest.TestCase):
         t = rep.table
         self.assertGreater(t.at["baseline", "sharpe_lo"], 0)
         self.assertGreater(t.at["baseline", "trades"], 100)
-        for n in ("costs_x2", "costs_x3", "shift_1/3", "shift_2/3"):
+        for n in ("delay_1", "costs_x2", "costs_x3", "worst_fill", "combined", "shift_1/3", "shift_2/3"):
             self.assertEqual(t.at[n, "verdict"], "breaks", n)
         for n in ("drop_best_1", "drop_best_3"):
             self.assertEqual(t.at[n, "verdict"], "holds", n)
         # costs eat a real edge: under costs x2 the timing still beats the random entries (D13)
         self.assertGreaterEqual(t.at["baseline", "control_pct"], 95)
         self.assertGreaterEqual(t.at["costs_x2", "control_pct"], 95)
+
+    def test_the_edge_was_in_the_fill(self):
+        """§3.6: held for the one bar after each drop, the rebound is the whole edge. Costs x2 eat it, and the timing
+        still beats every random run; one bar of delay removes it, and the percentile falls to the middle (over five
+        samples: one alone is noisy)."""
+        late = []
+        for seed in range(1, 6):
+            t = quiet(fragility, next_open, resample(planted(seed=seed)), periods=365, freq="D", control=40, workers=1,
+                      shifts=(), drop_best=(), costs=(2,), worst_fill=False).table
+            for n in ("baseline", "costs_x2"):
+                self.assertEqual(t.at[n, "control_pct"], 100.0, (seed, n))
+            for n in ("delay_1", "costs_x2", "combined"):
+                self.assertEqual(t.at[n, "verdict"], "breaks", (seed, n))
+            late.append(t.at["delay_1", "control_pct"])
+        self.assertTrue(25 <= np.mean(late) <= 75, late)
 
 
 if __name__ == "__main__":

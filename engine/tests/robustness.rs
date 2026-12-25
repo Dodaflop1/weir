@@ -169,7 +169,8 @@ fn generated_programs_load_and_run() {
     // valid programs of every kind, and running them must not panic
     let mut rng = Rng::new(4);
     let (mut capacity, mut margin, mut entry_orders, mut percent, mut management, mut series) = (0, 0, 0, 0, 0, 0);
-    for i in 0..736 {
+    let mut stressed = 0;
+    for i in 0..KINDS.len() * 32 {
         let kind = KINDS[i % KINDS.len()];
         let text = random_program(&mut rng, kind);
         // design 0021: the shared generator draws capacity brokers (IR 15), which the no-allocation, snapshot
@@ -185,6 +186,8 @@ fn generated_programs_load_and_run() {
         management += usize::from(text.starts_with("weir-ir 22\n"));
         // design 0039, phase 2: and cost-series brokers (IR 23), timetables among them
         series += usize::from(text.starts_with("weir-ir 23\n"));
+        // design 0026: and brokers with a delay or the worst fill (IR 29), with the other blocks now and then
+        stressed += usize::from(text.starts_with("weir-ir 29\n"));
         let program = Program::from_ir(&text).unwrap_or_else(|e| panic!("{kind:?} program {i}: {e}\n{text}"));
         let rows = random_rows(&mut rng, &program, 50, 0.0);
         let n = program.inputs().len();
@@ -201,6 +204,7 @@ fn generated_programs_load_and_run() {
     assert!(percent >= 60, "only {percent} percent-costs programs");
     assert!(management >= 60, "only {management} trade-management programs");
     assert!(series >= 60, "only {series} cost-series programs");
+    assert!(stressed >= 60, "only {stressed} stressed programs");
 }
 
 /// Counts that would size an allocation are bounded before anything is allocated: an `inputs` count far

@@ -2832,7 +2832,7 @@ weir.research.fragility().worst[sharpe_hi]: key: number
 weir.research.fragility().worst[sharpe_lo]: key: number
 weir.research.fragility().worst[status]: key: str
 weir.research.fragility().worst[trades]: key: number
-weir.research.fragility().worst[verdict]: key
+weir.research.fragility().worst[verdict]: key: str
 weir.research.fragility(**cols): any more keywords
 weir.research.fragility(aggregate): keyword, default None
 weir.research.fragility(base): keyword, default None

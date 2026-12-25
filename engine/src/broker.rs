@@ -51,6 +51,11 @@
 //! limits, and the pass (`account`, a child module): eighteen more params (the calendar table and flat-by table
 //! they name among them), one more arg (the bar's time), sixteen more outputs and the evaluation's state.
 //!
+//! A broker with the worst fill (bit 5, design 0026 phase 2, IR 29) prices market orders and triggered stops at the
+//! bar's high (a buy) or low (a sell), and fills the stop on a bar that reaches both brackets: a bound for a backtest
+//! only, with no params, args, outputs or state. One with a delay (bit 6, IR 29; one param, its bars) reads the order
+//! args the rules gave that many bars before (`DelayLine`, its state).
+//!
 //! On the tick path (design 0006, §4.2): no `unwrap`, `expect`, `panic!` or
 //! `unreachable!` (denied below); indexing is in range by construction (the
 //! parser's checks, noted where it matters). No `mul_add`: every product and
@@ -209,6 +214,10 @@ pub(crate) const ROLL_VERSION: u32 = 26;
 /// The first IR version with funding on a part-filled exit's rest (LUC-178): bit 13 of the flag word.
 pub(crate) const REST_FUNDING_VERSION: u32 = 27;
 
+/// The first IR version with the worst fill and the delay (design 0026, phase 2): bits 5 and 6 of the flag word. IR 28
+/// is another design's (`ir::RESERVED_VERSIONS`).
+pub(crate) const STRESSED_VERSION: u32 = 29;
+
 /// Bit 0 of the broker flag word (design 0022, §5.1): capacity (design 0021).
 pub(crate) const FLAG_CAPACITY: u64 = 1;
 /// Bit 1: splits (design 0020, phase 3): one arg, the bar's `_split`, and no params.
@@ -217,6 +226,10 @@ pub(crate) const FLAG_SPLIT: u64 = 2;
 pub(crate) const FLAG_MARGIN: u64 = 4;
 /// Bit 3: financing (design 0022).
 pub(crate) const FLAG_FINANCING: u64 = 8;
+/// Bit 5: the worst fill (design 0026): no params, args or outputs.
+pub(crate) const FLAG_WORST_FILL: u64 = 32;
+/// Bit 6: the delay (design 0026): one param, the bars every order is late.
+pub(crate) const FLAG_DELAY: u64 = 64;
 /// Bit 7: entry orders (design 0036): stop and stop-limit entries, expiry and cancel.
 pub(crate) const FLAG_ENTRY_ORDERS: u64 = 128;
 /// Bit 8: percent costs (design 0039): `slippage_pct` and `half_spread_pct`.
@@ -233,13 +246,15 @@ pub(crate) const FLAG_ROLL: u64 = 4096;
 /// outputs. A program saved before IR 27 doesn't have it, and charges the rest nothing on that bar.
 pub(crate) const FLAG_REST_FUNDING: u64 = 8192;
 /// The bits this engine runs.
-const FLAG_RUN: u64 = FLAG_CAPACITY | FLAG_SPLIT | FLAG_MARGIN | FLAG_FINANCING | FLAG_ENTRY_ORDERS
+const FLAG_RUN: u64 = FLAG_CAPACITY | FLAG_SPLIT | FLAG_MARGIN | FLAG_FINANCING | FLAG_WORST_FILL | FLAG_DELAY
+    | FLAG_ENTRY_ORDERS
     | FLAG_PERCENT_COSTS | FLAG_MANAGEMENT | FLAG_COST_SERIES | FLAG_ACCOUNT | FLAG_ROLL | FLAG_REST_FUNDING;
 
 /// The params each block this engine runs adds, in bit order (design 0022, §5.1).
 pub(crate) const CAPACITY_PARAMS: usize = 3;
 pub(crate) const MARGIN_PARAMS: usize = 6;
 pub(crate) const FINANCING_PARAMS: usize = 5;
+pub(crate) const DELAY_PARAMS: usize = 1;
 pub(crate) const ENTRY_ORDERS_PARAMS: usize = 2;
 pub(crate) const PERCENT_COSTS_PARAMS: usize = 4;
 pub(crate) const MANAGEMENT_PARAMS: usize = 5;
@@ -292,8 +307,8 @@ pub(crate) const FLAG_BITS: [(u32, &str, Option<u32>); 14] = [
     (2, "margin (design 0022)", Some(MARGIN_VERSION)),
     (3, "financing (design 0022)", Some(MARGIN_VERSION)),
     (4, "cash dividends (design 0020)", Some(18)),
-    (5, "worst fill (design 0026)", None),
-    (6, "delay (design 0026)", None),
+    (5, "worst fill (design 0026)", Some(STRESSED_VERSION)),
+    (6, "delay (design 0026)", Some(STRESSED_VERSION)),
     (7, "entry orders (design 0036)", Some(ENTRY_ORDERS_VERSION)),
     (8, "percent costs (design 0039)", Some(PERCENT_COSTS_VERSION)),
     (9, "trade management (design 0036)", Some(MANAGEMENT_VERSION)),
@@ -346,7 +361,7 @@ pub(crate) fn parse_flag_word(token: &str, version: u32) -> Result<u64, String> 
 pub(crate) fn flagged_params(flags: u64) -> usize {
     let mut n = N_PARAMS + 3;
     for (bit, count) in [(FLAG_CAPACITY, CAPACITY_PARAMS), (FLAG_MARGIN, MARGIN_PARAMS),
-                         (FLAG_FINANCING, FINANCING_PARAMS), (FLAG_ENTRY_ORDERS, ENTRY_ORDERS_PARAMS),
+                         (FLAG_FINANCING, FINANCING_PARAMS), (FLAG_DELAY, DELAY_PARAMS), (FLAG_ENTRY_ORDERS, ENTRY_ORDERS_PARAMS),
                          (FLAG_PERCENT_COSTS, PERCENT_COSTS_PARAMS), (FLAG_MANAGEMENT, MANAGEMENT_PARAMS),
                          (FLAG_COST_SERIES, COST_SERIES_PARAMS), (FLAG_ACCOUNT, ACCOUNT_PARAMS),
                          (FLAG_ROLL, ROLL_PARAMS)] {
@@ -652,6 +667,56 @@ impl CostSeries {
     }
 }
 
+/// The longest delay, in bars (design 0026, D4).
+pub(crate) const MAX_DELAY: usize = 64;
+/// The most order args a broker has (`DelayLine::PLACES`).
+const N_ORDER_ARGS: usize = 10;
+
+/// Design 0026, §3.2: the order args of the last `d` bars, allocated with the broker and never again. A step swaps this
+/// bar's for those of `d` bars before; before the first of them there is no entry, no exit and no level.
+#[derive(Clone, Debug)]
+pub(crate) struct DelayLine {
+    rows: Box<[[f64; N_ORDER_ARGS]]>,
+    at: usize,
+}
+
+impl DelayLine {
+    /// Where the order args are in the row `step_fixed` reads (`A_*`): entry, exit, stop, target, limit, break-even;
+    /// with entry orders the stop level and `cancel`; with trade management the activation level and the offset. Not the
+    /// market-on-close, nor any arg that is the market's.
+    const PLACES: [usize; N_ORDER_ARGS] = [4, 5, 6, 7, 8, 10, A_ENTRY_ORDERS, A_ENTRY_ORDERS + 1, A_MANAGEMENT,
+                                           A_MANAGEMENT + 1];
+    /// What a broker reads before the first decision.
+    const EMPTY: [f64; N_ORDER_ARGS] = [0.0, 0.0, NAN, NAN, NAN, NAN, NAN, 0.0, NAN, NAN];
+
+    /// The one param as written, checked as `engine_py.Broker` checks it: a whole number of bars from 1 to 64.
+    pub(crate) fn new(d: f64) -> Result<DelayLine, String> {
+        if !((1.0..=MAX_DELAY as f64).contains(&d) && d.fract() == 0.0) {
+            return Err(format!("`broker`: invalid delay {d} (a whole number of bars from 1 to {MAX_DELAY})"));
+        }
+        Ok(DelayLine { rows: vec![Self::EMPTY; d as usize].into_boxed_slice(), at: 0 })
+    }
+
+    /// Puts this bar's order args in the line and those of `d` bars before in the row `x`.
+    fn swap(&mut self, x: &mut [f64; N_ARGS_MAX]) {
+        let n = self.rows.len().max(1);
+        let at = if planted(Bug::DelayReadEarly) { (self.at + 1) % n } else { self.at };
+        let mut waiting = self.rows.get(at).copied().unwrap_or(Self::EMPTY);
+        if planted(Bug::DelayedExitStartsTrue) && waiting[2].is_nan() && waiting[0] == 0.0 {
+            waiting[1] = 1.0;
+        }
+        if let Some(row) = self.rows.get_mut(self.at) {
+            for (v, &p) in row.iter_mut().zip(&Self::PLACES) {
+                *v = x[p];
+            }
+        }
+        for (v, &p) in waiting.iter().zip(&Self::PLACES) {
+            x[p] = *v;
+        }
+        self.at = (self.at + 1) % n;
+    }
+}
+
 /// The optional blocks of a broker (design 0022's flag word): each `None` when its bit is clear.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Blocks {
@@ -660,6 +725,9 @@ pub(crate) struct Blocks {
     pub split: bool,
     pub margin: Option<Margin>,
     pub financing: Option<Financing>,
+    /// Design 0026: bit 5, the worst fill (no params), and bit 6, the delay.
+    pub worst_fill: bool,
+    pub delay: Option<DelayLine>,
     pub entry_orders: Option<EntryOrders>,
     pub percent_costs: Option<PercentCosts>,
     pub management: Option<Management>,
@@ -741,6 +809,9 @@ pub struct Broker {
     margin: Option<Margin>,
     /// Design 0022: funding, borrow and carry.
     financing: Option<Financing>,
+    /// Design 0026: market orders and stops fill at the bar's worst price; the delay's line (saved only with it).
+    worst_fill: bool,
+    line: Option<DelayLine>,
     /// Design 0036: stop entries, expiry and cancel.
     entry_orders: bool,
     /// Design 0036: the stop type (0 none, 1 absolute, 2 in ticks) and `expire` (0: none).
@@ -962,6 +1033,25 @@ fn path_exit_at(side: f64, path: &[f64; 4], seg: usize, start: f64, stop: f64, t
     None
 }
 
+/// `path_exit` for the worst fill. Mirrors `worst_exit`.
+fn worst_exit(side: f64, path: &[f64; 4], seg: usize, start: f64, stop: f64, target: f64, high: usize)
+              -> Option<(f64, f64)> {
+    worst_exit_at(side, path, seg, start, stop, target, high).map(|(fill, why, _)| (fill, why))
+}
+
+/// `path_exit_at` for the worst fill (design 0026, §3.3): when the path from `start` on reaches both levels, the stop
+/// fills first, whatever the order. A target already passed at `start` still fills there. Mirrors `worst_exit_at`.
+fn worst_exit_at(side: f64, path: &[f64; 4], seg: usize, start: f64, stop: f64, target: f64, high: usize)
+                 -> Option<(f64, f64, usize)> {
+    let (fill, why, k) = path_exit_at(side, path, seg, start, stop, target, high)?;
+    if why == TARGET && k != 0 && !planted(Bug::WorstNearerTheOpen) {
+        if let Some(first) = path_exit_at(side, path, seg, start, stop, NAN, high) {
+            return Some(first);
+        }
+    }
+    Some((fill, why, k))
+}
+
 /// Whether point `k` (1 to 3) of a path whose high is point `high` (1 or 2) is favourable for a position on
 /// `side`: the target's extreme (a long's high, a short's low), or the close when the last leg moves away from the
 /// other extreme. Mirrors `path_favourable`.
@@ -1018,12 +1108,16 @@ impl Broker {
         let no_blocks = blocks.capacity.is_none() && !blocks.split && blocks.margin.is_none()
             && blocks.financing.is_none() && blocks.entry_orders.is_none() && blocks.percent_costs.is_none()
             && blocks.management.is_none() && blocks.cost_series.is_none() && blocks.account.is_none()
-            && blocks.roll.is_none() && !blocks.rest_funding;
-        let Blocks { capacity, split, margin, financing, entry_orders, percent_costs, management, cost_series,
+            && blocks.roll.is_none() && !blocks.rest_funding && !blocks.worst_fill && blocks.delay.is_none();
+        let Blocks { capacity, split, margin, financing, worst_fill, delay, entry_orders, percent_costs, management, cost_series,
                      account, roll, rest_funding } =
             blocks;
         if rest_funding && (capacity.is_none() || financing.is_none()) {
             return Err("`broker`: flag bit 13 (funding on a part-filled exit's rest) needs capacity and financing"
+                .into());
+        }
+        if (worst_fill || delay.is_some()) && roll.is_some() {
+            return Err("`broker`: the delay and the worst fill (design 0026) are not supported with futures rolls"
                 .into());
         }
         let mut arg_pos = [0u8; N_ARGS_MAX];
@@ -1218,6 +1312,8 @@ impl Broker {
             ref_q: 1.0,
             margin,
             financing,
+            worst_fill,
+            line: delay,
             entry_orders: entry_orders.is_some(),
             stop_type,
             expire,
@@ -1313,6 +1409,10 @@ impl Broker {
     /// (the flag word's parser refuses them earlier, and this keeps a broker
     /// built otherwise honest).
     pub(crate) fn check_version(&self, version: u32) -> Result<(), String> {
+        if (self.worst_fill || self.line.is_some()) && version < STRESSED_VERSION {
+            return Err(format!("`broker`: a broker with a delay or the worst fill (design 0026) needs IR \
+                                {STRESSED_VERSION} or later (this file is IR {version})"));
+        }
         if self.rest_funding && version < REST_FUNDING_VERSION {
             return Err(format!("`broker`: a broker that charges funding on a part-filled exit's rest (LUC-178) needs \
                                 IR {REST_FUNDING_VERSION} or later (this file is IR {version})"));
@@ -1426,6 +1526,71 @@ impl Broker {
         }
         self.g_skip /= q; // design 0022: funding per unit, carried from skipped bars
         self.ref_q *= q;
+        if let Some(mut line) = self.line.take() {
+            if !planted(Bug::SplitKeepsDelayed) {
+                for waiting in line.rows.iter_mut() {
+                    self.split_row(waiting, q, overflow, row);
+                }
+            }
+            self.line = Some(line);
+        }
+    }
+
+    // --- design 0026: the delay (§3.2) and the worst fill (§3.3) ---------------------------
+
+    /// A waiting row of the delay across a split (design 0020, §6.3): its prices as `split` rescales the pending ones,
+    /// on the side of the row's own entry, else the position's. Mirrors `Broker._split_row`.
+    fn split_row(&self, v: &mut [f64; N_ORDER_ARGS], q: f64, overflow: &mut Overflow, row: usize) {
+        let own = if v[0] != 0.0 && !v[0].is_nan() {
+            v[0]
+        } else if self.qty != 0.0 {
+            self.qty
+        } else {
+            1.0
+        };
+        let (su, tu) = (stop_up(if own > 0.0 { 1.0 } else { -1.0 }), target_up(if own > 0.0 { 1.0 } else { -1.0 }));
+        // the entry's own levels count their modes 1 (a price) and 2 (ticks)
+        let resting = |kind: f64| if kind == 2.0 { 3.0 } else { kind };
+        v[2] = self.split_arg(v[2], self.stop_mode, q, self.mgmt.trail || su, overflow, row);
+        v[3] = self.split_arg(v[3], self.target_mode, q, tu, overflow, row);
+        v[4] = self.split_arg(v[4], resting(self.entry_type), q, su, overflow, row);
+        v[5] = self.split_arg(v[5], self.be_mode, q, if self.mgmt.be_stop { tu } else { su }, overflow, row);
+        if self.entry_orders {
+            v[6] = self.split_arg(v[6], resting(self.stop_type), q, tu, overflow, row);
+        }
+        if self.management {
+            v[8] = self.split_arg(v[8], self.mgmt.act_mode, q, tu, overflow, row);
+            v[9] = self.split_arg(v[9], self.mgmt.off_mode, q, false, overflow, row); // the floor rounds as a stop does
+        }
+    }
+
+    /// The price before costs of a fill at the open or at a stop (`side`: +1 a buy): the bar's high for a buy and its
+    /// low for a sell with the worst fill, else `raw`. Mirrors `Broker._worst`.
+    #[inline]
+    fn worst(&self, side: f64, raw: f64, h: f64, l: f64) -> f64 {
+        if !self.worst_fill {
+            raw
+        } else if side > 0.0 {
+            h
+        } else {
+            l
+        }
+    }
+
+    /// `worst` for a resting entry filled at `raw`, after `rest_fill`: a stop's; a limit's price stays (a stop-limit its
+    /// gap triggered is one), and a stop-limit's is never past its limit. Mirrors `Broker._worst_rest`.
+    fn worst_rest(&self, side: f64, raw: f64, h: f64, l: f64) -> f64 {
+        if !self.worst_fill || self.pend_trigger.is_nan() {
+            return raw;
+        }
+        let (px, lim) = (self.worst(side, raw, h, l), self.pend_limit);
+        if if side > 0.0 { px > lim } else { px < lim } { lim } else { px }
+    }
+
+    /// `worst` for a bracket filled at `fill` for `why`: a stop's; a target and a liquidation keep theirs.
+    #[inline]
+    fn worst_bracket(&self, side: f64, fill: f64, why: f64, h: f64, l: f64) -> f64 {
+        if why == STOP || (planted(Bug::WorstFillOnTarget) && why == TARGET) { self.worst(-side, fill, h, l) } else { fill }
     }
 
     // --- design 0038: a futures roll (§4.1) ---------------------------------------------
@@ -1793,7 +1958,7 @@ impl Broker {
         if why == LIQUIDATION {
             self.liquidate(fill, w, overflow, row);
         } else {
-            self.close(fill, why, w, false, overflow, row);
+            self.close(self.worst_bracket(self.qty, fill, why, h, l), why, w, false, overflow, row);
         }
         if at_open { self.held_after_open() } else { u_open }
     }
@@ -1823,7 +1988,8 @@ impl Broker {
                 }
             }
         }
-        path_exit(side, path, seg, start, stop, self.target, hi)
+        let walk = if self.worst_fill { worst_exit } else { path_exit };
+        walk(side, path, seg, start, stop, self.target, hi)
             .map(|(fill, why)| (fill, if why == STOP && is_liq { LIQUIDATION } else { why }))
     }
 
@@ -2752,6 +2918,23 @@ impl Broker {
             w.f64(self.last_c);
             w.bool(self.expired);
         }
+        if let Some(line) = &self.line {
+            // design 0026: where the line's next row goes, then its rows as they are held, the broker's own args
+            w.f64(line.at as f64);
+            for waiting in line.rows.iter() {
+                for (j, v) in waiting.iter().enumerate() {
+                    if self.has_order_arg(j) {
+                        w.f64(*v);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether it has the order arg at `DelayLine::PLACES[j]`: the last four come with entry orders and management.
+    #[inline]
+    fn has_order_arg(&self, j: usize) -> bool {
+        j < 6 || if j < 8 { self.entry_orders } else { self.management }
     }
 
     /// The node a cost timetable is looked up at (its `t` arg), if the broker has a timetable.
@@ -2840,6 +3023,18 @@ impl Broker {
             r.check(self.rolls >= 0.0 && self.rolls.fract() == 0.0 && self.rolls < 9_007_199_254_740_992.0,
                     "a broker's roll count out of range")?;
         }
+        let has: [bool; N_ORDER_ARGS] = std::array::from_fn(|j| self.has_order_arg(j));
+        if let Some(line) = &mut self.line {
+            let at = r.f64()?;
+            r.check((0.0..line.rows.len() as f64).contains(&at) && at.fract() == 0.0,
+                    "a broker's delay line out of range")?;
+            line.at = at as usize;
+            for waiting in line.rows.iter_mut() {
+                for (v, _) in waiting.iter_mut().zip(has).filter(|(_, has)| *has) {
+                    *v = r.f64()?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2890,7 +3085,14 @@ impl Broker {
             // design 0020, §6.3: before anything else on the row, a bar with NaN prices included
             self.split(q, overflow, row);
         }
-        self.step_bar(a, overflow, row);
+        if let Some(line) = &mut self.line {
+            // design 0026, §3.2: on every row, a bar with NaN prices included
+            let mut x = *a;
+            line.swap(&mut x);
+            self.step_bar(&x, overflow, row);
+        } else {
+            self.step_bar(a, overflow, row);
+        }
         if q != 1.0 && planted(Bug::SplitAfterTheOpen) {
             self.split(q, overflow, row);
         }
@@ -2998,7 +3200,7 @@ impl Broker {
         if acct {
             // design 0037, §3.2 step 0: the evaluation's start or a new day, then a forced flatten
             self.account_roll(t_acct);
-            if self.forced_open(o_close, t_acct, overflow, row) {
+            if self.forced_open(self.worst(-self.qty, o_close, h, l), t_acct, overflow, row) {
                 u_open = 0.0;
             }
         }
@@ -3029,7 +3231,8 @@ impl Broker {
             let side = self.pend;
             let before = self.cash;
             let held = self.qty != 0.0;
-            let closed = self.qty == 0.0 || self.close(o_close, REVERSE, w_open, false, overflow, row);
+            let closed = self.qty == 0.0
+                || self.close(self.worst(-self.qty, o_close, h, l), REVERSE, w_open, false, overflow, row);
             if acct && held && closed {
                 // design 0037: a breach on the closing leg cancels the new leg (D5)
                 self.post_fill(o_close);
@@ -3038,13 +3241,13 @@ impl Broker {
                 self.pend = 0.0;
             } else if closed && self.qty == 0.0 {
                 let e = if planted(Bug::CutBeforeReversalClose) { before } else { self.cash };
-                self.open(side, o, w_open, e, overflow, row);
+                self.open(side, self.worst(side, o, h, l), w_open, e, overflow, row);
                 filled_at_open = true;
                 seg = Some(0);
             } else {
                 if closed && self.capacity.is_some() {
                     // the close leg filled in part: the new entry is cancelled (D6), its request recorded
-                    let r = self.request(side, o, overflow, row);
+                    let r = self.request(side, self.worst(side, o, h, l), overflow, row);
                     if r.valid {
                         self.out[O_CAPACITY] = r.q;
                     }
@@ -3070,7 +3273,7 @@ impl Broker {
             let w = if raw == o { w_open } else { w_bar };
             if !raw.is_nan() {
                 let e = self.cash;
-                self.open(side, raw, w, e, overflow, row);
+                self.open(side, self.worst_rest(side, raw, h, l), w, e, overflow, row);
                 filled_at_open = true;
                 seg = Some(if raw == o || !(self.management || acct) { 0 } else { path_segment(&path, raw) });
                 if raw == o {
@@ -3081,7 +3284,8 @@ impl Broker {
                 }
             }
         } else if self.pend_exit && self.qty != 0.0 {
-            if self.close(o_close, if resting { REST } else { EXIT }, w_open, false, overflow, row) && acct {
+            let px = self.worst(-self.qty, o_close, h, l);
+            if self.close(px, if resting { REST } else { EXIT }, w_open, false, overflow, row) && acct {
                 self.post_fill(o_close);
             }
             u_open = self.qty;
@@ -3098,14 +3302,20 @@ impl Broker {
             } else {
                 (self.stop, false)
             };
-            if let Some((fill, why)) = tv_exit_fill(side, o, h, l, stop, self.target, ticked) {
+            let hit = if self.worst_fill {
+                let path = tv_path(o, h, l, o, ticked);
+                worst_exit(side, &path, 0, o, stop, self.target, if path[1] == h { 1 } else { 2 })
+            } else {
+                tv_exit_fill(side, o, h, l, stop, self.target, ticked)
+            };
+            if let Some((fill, why)) = hit {
                 let why = if why == STOP && is_liq { LIQUIDATION } else { why };
                 // a gap through the level fills at the open; a level crossed inside the bar, at the level
                 let w = if fill == o { w_open } else { w_bar };
                 if why == LIQUIDATION {
                     self.liquidate(fill, w, overflow, row);
                 } else {
-                    self.close(fill, why, w, false, overflow, row);
+                    self.close(self.worst_bracket(side, fill, why, h, l), why, w, false, overflow, row);
                 }
                 if fill == o {
                     u_open = self.held_after_open();
@@ -4123,8 +4333,8 @@ mod tests {
         assert!(err("8", 15).contains("bit 3, financing (design 0022), needs IR 16"));
         assert!(err("2", 15).contains("bit 1, split adjustment (design 0020), needs IR 18"));
         assert!(err("16", 15).contains("bit 4, cash dividends (design 0020), needs IR 18"));
-        assert!(err("32", 15).contains("bit 5, worst fill (design 0026), isn't in any IR version"));
-        assert!(err("64", 15).contains("bit 6, delay (design 0026), isn't in any IR version"));
+        assert!(err("32", 15).contains("bit 5, worst fill (design 0026), needs IR 29"));
+        assert!(err("64", 15).contains("bit 6, delay (design 0026), needs IR 29"));
         assert!(err("129", 15).contains("bit 7, entry orders (design 0036), needs IR 19 or later (this file is IR 15)"));
         assert!(err("257", 19).contains("bit 8, percent costs (design 0039), needs IR 21 or later (this file is IR 19)"));
         assert!(err("513", 21)
@@ -4621,7 +4831,7 @@ mod tests {
         assert_eq!(packed[23], 1.0, "a NaN borrow rate refuses the short");
         // capacity, splits, margin, financing, entry orders, percent costs and trade management: every output, in bit
         // order (no packing)
-        let blocks = Blocks { capacity: Capacity::new(INF, 0.0, 0.0).ok(), split: true,
+        let blocks = Blocks { capacity: Capacity::new(INF, 0.0, 0.0).ok(), split: true, worst_fill: false, delay: None,
                               margin: m.map(|m| Margin::new(&m).unwrap()),
                               financing: f.map(|f| Financing::new(&f).unwrap()),
                               entry_orders: EntryOrders::new(&[1.0, 3.0]).ok(),
@@ -4670,8 +4880,8 @@ mod tests {
         assert!(err("8", 15).contains("bit 3, financing (design 0022), needs IR 16 or later"));
         assert!(err("2", 16).contains("bit 1, split adjustment (design 0020), needs IR 18"));
         assert!(err("16", 16).contains("bit 4, cash dividends (design 0020), needs IR 18"));
-        assert!(err("32", 16).contains("bit 5, worst fill (design 0026), isn't in any IR version"));
-        assert!(err("64", 16).contains("bit 6, delay (design 0026), isn't in any IR version"));
+        assert!(err("32", 16).contains("bit 5, worst fill (design 0026), needs IR 29"));
+        assert!(err("64", 27).contains("bit 6, delay (design 0026), needs IR 29"));
         assert!(err("140", 16).contains("bit 7, entry orders (design 0036), needs IR 19"));
         assert!(err("268", 16).contains("bit 8, percent costs (design 0039), needs IR 21"));
         assert!(err("524", 16).contains("bit 9, trade management (design 0036), needs IR 22"));
@@ -5337,7 +5547,8 @@ mod tests {
     #[test]
     fn the_flag_word_at_ir_23() {
         // IR 24: calendar fields, no broker bit; IR 25: account rules, bit 11
-        assert_eq!(crate::ir::MAX_VERSION, REST_FUNDING_VERSION); // IR 27: LUC-178, bit 13; IR 26: rolls, bit 12
+        assert_eq!(crate::ir::MAX_VERSION, STRESSED_VERSION); // IR 29: design 0026, bits 5 and 6; IR 28 is reserved
+        assert_eq!(REST_FUNDING_VERSION, ROLL_VERSION + 1); // IR 27: LUC-178, bit 13; IR 26: rolls, bit 12
         assert_eq!(parse_flag_word("8201", 27), Ok(8201));
         assert_eq!(flagged_params(8201), flagged_params(9)); // the bit adds no params
         assert_eq!(parse_flag_word("4096", 26), Ok(4096));
@@ -5737,5 +5948,203 @@ mod tests {
         }
         assert_eq!(missed, [], "planted bugs the account goldens miss");
         assert_eq!(account_goldens_mismatch(), None);
+    }
+
+    // ---------------------------------------------------------- design 0026, phase 2: the delay and the worst fill
+
+    /// A broker with 15 params `p` and the stresses: `delay` bars (0: none) and the worst fill.
+    fn xbroker(p: [f64; N_PARAMS], tick: Option<TickScale>, delay: f64, worst_fill: bool, stops: bool) -> Broker {
+        let delay = if delay == 0.0 { None } else { Some(DelayLine::new(delay).unwrap()) };
+        let entry_orders = if stops { Some(EntryOrders::new(&[1.0, 0.0]).unwrap()) } else { None };
+        let n = N_ARGS + if stops { 2 } else { 0 };
+        Broker::with_blocks(&[0; N_ARGS + 2][..n], &p, tick,
+                            Blocks { delay, worst_fill, entry_orders, ..Blocks::default() }).unwrap()
+    }
+
+    /// units(1), a cost of 0.25 a unit, absolute stop and target.
+    fn xparams(policy: f64, entry_type: f64) -> [f64; N_PARAMS] {
+        [policy, 0.0, 1.0, 1.0, 10_000.0, 0.25, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, entry_type, 0.0, 1.0]
+    }
+
+    /// One bar: (open, high, low, close), then entry, exit, stop, target, market-on-close.
+    fn xbar(b: &mut Broker, ohlc: [f64; 4], entry: f64, exit: f64, stop: f64, target: f64, moc: f64) -> [f64; N_OUT] {
+        let [o, h, l, c] = ohlc;
+        b.step(&[o, h, l, c, entry, exit, stop, target, NAN, moc, NAN]);
+        b.out
+    }
+
+    const WIDE: [f64; 4] = [100.0, 103.0, 98.0, 101.0];
+
+    /// §3.3's table: the price of each fill, before the cost of 0.25.
+    fn worst_table() -> Option<String> {
+        let mut b = xbroker(xparams(1.0, 0.0), None, 0.0, true, false);
+        xbar(&mut b, WIDE, 1.0, 0.0, NAN, NAN, 0.0);
+        let o = xbar(&mut b, WIDE, -1.0, 0.0, NAN, NAN, 0.0);
+        let mut m = differs("a market buy", o[4], 103.25);
+        let o = xbar(&mut b, WIDE, 0.0, 1.0, NAN, NAN, 0.0); // reversed: both legs sell
+        m = m.or_else(|| differs("the reversal's close", o[5], 97.75)).or_else(|| differs("its entry", o[4], 97.75));
+        let o = xbar(&mut b, WIDE, 1.0, 0.0, 90.0, 120.0, 0.0);
+        m = m.or_else(|| differs("a market exit of a short", o[5], 103.25));
+        xbar(&mut b, WIDE, 0.0, 0.0, 99.0, 102.0, 0.0); // long again, its brackets placed at this close
+        let o = xbar(&mut b, WIDE, 0.0, 0.0, NAN, NAN, 0.0); // reaches both (the low nearer: the stop first either way)
+        m = m.or_else(|| differs("a stop", o[5], 97.75)).or_else(|| differs("its reason", o[6], STOP));
+        // the high nearer the open: the target first today, the stop first here
+        for (bar, px, why) in [([100.0, 102.5, 97.0, 98.0], 96.75, STOP), ([100.0, 102.5, 99.5, 100.0], 101.75, TARGET),
+                               ([102.5, 104.0, 97.0, 98.0], 102.25, TARGET), ([98.5, 104.0, 97.0, 98.0], 96.75, STOP)] {
+            let mut b = xbroker(xparams(0.0, 0.0), None, 0.0, true, false);
+            xbar(&mut b, WIDE, 1.0, 0.0, NAN, NAN, 0.0);
+            xbar(&mut b, WIDE, 0.0, 0.0, 99.0, 102.0, 0.0);
+            let o = xbar(&mut b, bar, 0.0, 0.0, NAN, NAN, 0.0);
+            m = m.or_else(|| differs("a bracket", o[5], px)).or_else(|| differs("its reason", o[6], why));
+        }
+        let mut b = xbroker(xparams(0.0, 0.0), None, 0.0, true, false);
+        xbar(&mut b, WIDE, 1.0, 0.0, NAN, NAN, 0.0);
+        let o = xbar(&mut b, WIDE, 0.0, 0.0, NAN, NAN, 1.0);
+        m.or_else(|| differs("a market-on-close", o[5], 100.75))
+    }
+
+    /// The entries that rest: a limit keeps its level, a stop fills at the extreme, a stop-limit no further than its
+    /// limit. (side, limit, stop, the bar, the price before the cost)
+    fn worst_rests() -> Option<String> {
+        let mut m = None;
+        for (side, limit, stop, bar, px) in [
+            (1.0, 99.0, NAN, WIDE, 99.0), (1.0, 101.0, NAN, WIDE, 100.0), (-1.0, 102.0, NAN, WIDE, 102.0),
+            (1.0, NAN, 102.0, WIDE, 103.0), (1.0, NAN, 99.0, WIDE, 103.0), (-1.0, NAN, 99.0, WIDE, 98.0),
+            (1.0, 102.5, 102.0, WIDE, 102.5), (1.0, 104.0, 102.0, WIDE, 103.0), (-1.0, 98.5, 99.0, WIDE, 98.5),
+            (1.0, 99.5, 99.0, WIDE, 99.5), // its gap triggers it: a limit
+        ] {
+            let mut p = xparams(0.0, if limit.is_nan() { 0.0 } else { 1.0 });
+            p[14] = 0.0;
+            let mut b = Broker::with_blocks(&[0; N_ARGS + 2], &p, None, Blocks {
+                worst_fill: true,
+                entry_orders: EntryOrders::new(&[if f64::is_nan(stop) { 0.0 } else { 1.0 }, 0.0]).ok(),
+                ..Blocks::default() }).unwrap();
+            let [o, h, l, c] = [100.0, 100.0, 100.0, 100.0];
+            b.step(&[o, h, l, c, side, 0.0, NAN, NAN, limit, 0.0, NAN, stop, 0.0]);
+            let [o, h, l, c] = bar;
+            b.step(&[o, h, l, c, 0.0, 0.0, NAN, NAN, NAN, 0.0, NAN, NAN, 0.0]);
+            m = m.or_else(|| differs(&format!("side {side}, limit {limit}, stop {stop}"), b.out[4], px + side * 0.25));
+        }
+        m
+    }
+
+    /// A delay of `d` bars against the same broker fed the args `d` bars late, on bars that decide every order; the
+    /// market-on-close is not late.
+    fn delay_by_hand() -> Option<String> {
+        for d in [1usize, 2, 5] {
+            let mut late = xbroker(xparams(1.0, 0.0), None, d as f64, false, false);
+            let mut plain = xbroker(xparams(1.0, 0.0), None, 0.0, false, false);
+            let row = |t: usize| {
+                let c = 100.0 + ((t * 7) % 11) as f64;
+                let args = [[1.0, 0.0, -1.0, 0.0, 0.0][t % 5], f64::from(u8::from(t % 7 == 3)), c - 4.0, c + 3.0];
+                ([c - 1.0, if t % 13 == 12 { NAN } else { c + 2.0 }, c - 2.0, c], args, f64::from(u8::from(t % 9 == 8)))
+            };
+            for t in 0..60 {
+                let (bar, [e, x, s, g], moc) = row(t);
+                let got = xbar(&mut late, bar, e, x, s, g, moc);
+                let [e, x, s, g] = if t < d { [0.0, 0.0, NAN, NAN] } else { row(t - d).1 };
+                let want = xbar(&mut plain, bar, e, x, s, g, moc);
+                if let Some(j) = (0..N_OUT).find(|&j| !crate::panel_tests::same(got[j], want[j])) {
+                    return Some(format!("delay {d}, output {j} on bar {t}: {} != {}", got[j], want[j]));
+                }
+            }
+        }
+        None
+    }
+
+    /// What the broker reads before the first decision (the account is flat then, so no output shows a wrong exit).
+    fn first_reads() -> Option<String> {
+        let mut line = DelayLine::new(2.0).unwrap();
+        for k in 0..3 {
+            let mut x = [7.0 + f64::from(k); N_ARGS_MAX];
+            line.swap(&mut x);
+            for (j, (&p, empty)) in DelayLine::PLACES.iter().zip(DelayLine::EMPTY).enumerate() {
+                let want = if k < 2 { empty } else { 7.0 };
+                if !crate::panel_tests::same(x[p], want) {
+                    return Some(format!("order arg {j} on bar {k}: {} != {want}", x[p]));
+                }
+            }
+            if x[9] != 7.0 + f64::from(k) {
+                return Some("the market-on-close is late".into());
+            }
+        }
+        None
+    }
+
+    fn stressed_mismatch() -> Option<String> {
+        worst_table()
+            .or_else(first_reads)
+            .or_else(worst_rests)
+            .or_else(delay_by_hand)
+            .or_else(|| ["v29_delay", "v29_worst_fill"].iter()
+                .find_map(|g| golden_mismatch(g).or_else(|| golden_split_mismatch(g, 7))))
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "replays golden files: over 2 minutes under Miri")]
+    fn stressed_brokers_hold() {
+        assert_eq!(stressed_mismatch(), None);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
+    fn planted_stress_bugs_are_caught() {
+        for bug in [Bug::DelayReadEarly, Bug::DelayedExitStartsTrue, Bug::SplitKeepsDelayed, Bug::WorstFillOnTarget,
+                    Bug::WorstNearerTheOpen] {
+            crate::cs::plant(Some(bug));
+            let caught = stressed_mismatch();
+            crate::cs::plant(None);
+            assert!(caught.is_some(), "{bug:?} was not caught");
+        }
+        assert_eq!(stressed_mismatch(), None);
+    }
+
+    #[test]
+    fn the_stresses_are_checked() {
+        for d in [0.0, 65.0, 1.5, -1.0, NAN, f64::INFINITY] {
+            assert!(DelayLine::new(d).unwrap_err().contains("from 1 to 64"), "{d}");
+        }
+        let b = xbroker(xparams(0.0, 0.0), None, 64.0, true, false);
+        assert_eq!(b.n_out(), N_OUT_ONE_EXIT); // no outputs of their own
+        assert!(b.check_version(27).unwrap_err().contains("needs IR 29"));
+        assert!(b.check_version(29).is_ok());
+        assert_eq!((parse_flag_word("96", 29), flagged_params(96), flagged_params(32)),
+                   (Ok(96), N_PARAMS + 4, N_PARAMS + 3));
+        let roll = RollBlock::new(&[0.0; ROLL_PARAMS]).ok();
+        for (worst_fill, delay) in [(true, None), (false, DelayLine::new(1.0).ok())] {
+            let e = Broker::with_blocks(&[0; N_ARGS + 3], &xparams(0.0, 0.0), None,
+                                        Blocks { worst_fill, delay, roll, ..Blocks::default() }).unwrap_err();
+            assert!(e.contains("futures rolls"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_delayed_broker_saves_its_line() {
+        for stops in [false, true] {
+            let mut b = xbroker(xparams(0.0, 0.0), None, 3.0, false, stops);
+            for k in 0..5 {
+                xbar(&mut b, WIDE, f64::from(k), 0.0, 90.0, NAN, 0.0);
+            }
+            let save = |b: &Broker| {
+                let mut bytes = vec![0u8; 1024];
+                let mut w = Writer::new(&mut bytes);
+                b.save(&mut w);
+                let n = w.written();
+                bytes.truncate(n);
+                bytes
+            };
+            let bytes = save(&b);
+            let plain = 10 * 8 + 2 + if stops { 16 } else { 0 };
+            let line = 8 + 3 * 8 * if stops { 8 } else { 6 };
+            assert_eq!(bytes.len(), plain + line);
+            let mut again = xbroker(xparams(0.0, 0.0), None, 3.0, false, stops);
+            again.load(&mut Reader::body(&bytes)).unwrap();
+            assert_eq!(save(&again), bytes);
+            for at in [3.0f64, -1.0, 0.5, NAN] {
+                let mut bad = bytes.clone();
+                bad[plain..plain + 8].copy_from_slice(&at.to_le_bytes());
+                assert!(again.load(&mut Reader::body(&bad)).is_err(), "{at}");
+            }
+        }
     }
 }

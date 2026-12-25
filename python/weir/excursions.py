@@ -88,6 +88,9 @@ def table(b, inputs, strategy, trades, split=None, seed=None):
     from . import orders
 
     params = next(n for n in strategy.ir.nodes if n.op == "broker").params
+    if engine_py.broker_worst_fill(params):
+        raise ValueError("excursions() isn't defined for the worst fill (design 0026): its prices are a bound, not "
+                         "points of the bar's path. Take the excursions of the strategy itself")
     tick = engine_py.broker_costs(params)["tick"]
     o, h, l, c = (np.asarray(x, dtype=float) for x in inputs["ohlc"])
     n = len(o)

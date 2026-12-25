@@ -14,7 +14,7 @@
 // `!(a > b)` is Python's `not (a > b)`, true for a NaN: the comparisons are written as the reference writes them
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
-use super::{Broker, ACCOUNT_EXIT, FLAT_TIME, LIQUIDATION, STOP, TARGET, O_ACCOUNT, path_exit_at,
+use super::{Broker, ACCOUNT_EXIT, FLAT_TIME, LIQUIDATION, STOP, TARGET, O_ACCOUNT, path_exit_at, worst_exit_at,
             path_favourable, path_segment, tv_exit_fill};
 use crate::calendar::{Cursor, FlatBy, Table};
 use crate::cs::{planted, Bug};
@@ -821,7 +821,8 @@ impl Broker {
         let ticked = self.tick.is_some();
         if brackets {
             let (stop, is_liq) = if self.margin.is_some() { self.with_level(side, self.stop) } else { (self.stop, false) };
-            return match path_exit_at(side, &[bar.o, path[1], path[2], bar.o], 0, bar.o, stop, self.target, hi) {
+            let walked = if self.worst_fill { worst_exit_at } else { path_exit_at };
+            return match walked(side, &[bar.o, path[1], path[2], bar.o], 0, bar.o, stop, self.target, hi) {
                 Some((fill, why, k)) => {
                     let why = if why == STOP && is_liq { LIQUIDATION } else { why };
                     (Some(fill), why, if why == TARGET { self.target } else { stop }, Some(k))
@@ -984,12 +985,14 @@ impl Broker {
                 return (u_open, walk);
             }
         } else {
+            // design 0026: the worst fill moves a stop's fill, and the check follows it (§9)
+            let px = self.worst_bracket(side, fill, why, bar.h, bar.l);
             if why == LIQUIDATION {
-                self.liquidate(fill, w, overflow, row);
+                self.liquidate(px, w, overflow, row);
             } else {
-                self.close(fill, why, w, false, overflow, row);
+                self.close(px, why, w, false, overflow, row);
             }
-            self.post_fill(fill);
+            self.post_fill(px);
         }
         (if at_open { 0.0 } else { u_open }, walk)
     }

@@ -2,6 +2,13 @@
 
 What changed in each release of Weir (`weir-signals` on PyPI and crates.io), written for people who use it. Design numbers point to the documents in [`docs/design/`](docs/design/). What an upgrade may change, today and from 1.0, is in [Upgrading Weir](docs/explanation/compatibility.md).
 
+## Unreleased
+
+### Added
+
+- **`fragility()` runs four more stresses** ([design 0026](docs/design/0026-fragility.md), phases 2 and 4). `delay_1` sends every order to the broker one bar late (`delay=` takes 1 to 64 bars). `worst_fill` fills every market order and stop at the bar's worst price, its high for a buy and its low for a sell. `volume_cap_10pct` caps each bar's fills at 10% of its volume; it needs a `volume: Volume` input, and halves the cap of a strategy that has its own `capacity=`. `combined` puts one bar of delay, costs ×2 and the volume cap together. They were listed as "not run". A report now takes longer, because it runs up to four more backtests, and up to four more for each random run with `control=`. Turn a row off with `delay=0`, `worst_fill=False`, `max_participation=None` or `combined=False`.
+- **`rep.program("delay_1")` runs live and saves**, as file format 29, which 0.9.0 and older refuse. `rep.program("worst_fill")` runs in a backtest only: `live()` and `save()` refuse it, because it fills at a price known only when the bar has closed.
+
 ## 0.9.0 (December 2026)
 
 Everything merged since 0.8.1, up to 23 December 2026. This release adds paper trading, corrects results, and makes now the changes that could break code, so that 1.x won't have to. It also starts the trial of 1.0 ([design 0042](docs/design/0042-stability.md), D16), which lasts at least eight weeks and until the shadow run, a daily check of one strategy against its backtest, has ended (4 March 2027 at the earliest).

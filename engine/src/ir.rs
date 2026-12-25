@@ -77,9 +77,12 @@ use crate::stream::run_row;
 /// `_expire`) and four outputs. IR 27 marks two corrections, so that a
 /// program saved before keeps its results (design 0042, D9): a portfolio's
 /// absent rule 2 (LUC-176, `portfolio::HOLD_WHOLE_VERSION`) and bit 13 of the
-/// broker's flag word (LUC-178, `broker::REST_FUNDING_VERSION`).
+/// broker's flag word (LUC-178, `broker::REST_FUNDING_VERSION`). IR 28 is
+/// another design's. IR 29 adds design 0026's stresses to the broker's flag
+/// word (`broker::STRESSED_VERSION`): bit 5, the worst fill, with nothing of
+/// its own, and bit 6, the delay, with one param (its bars).
 pub(crate) const MIN_VERSION: u32 = 1;
-pub(crate) const MAX_VERSION: u32 = 27;
+pub(crate) const MAX_VERSION: u32 = 29;
 
 /// The first version with futures chains (design 0038, phase 3): the `chain` section and the broker's roll block
 /// (bit 12 of its flag word, `broker::ROLL_VERSION`).
@@ -88,9 +91,8 @@ pub(crate) const CHAIN_VERSION: u32 = 26;
 /// The first version whose saved files carry calendar fields (LUC-119): `derived`, `zone` and `sessions`
 /// declaration lines, and `label` lines naming the outputs.
 pub(crate) const CALENDAR_VERSION: u32 = 24;
-/// Versions between `MIN_VERSION` and `MAX_VERSION` this engine doesn't read: numbers other designs hold (none
-/// since design 0020's phase 2 took IR 18).
-pub(crate) const RESERVED_VERSIONS: [u32; 0] = [];
+/// Versions between `MIN_VERSION` and `MAX_VERSION` this engine doesn't read: numbers other designs hold (IR 28).
+pub(crate) const RESERVED_VERSIONS: [u32; 1] = [28];
 
 /// The first version with adjusted prices: `adjust` and the `actions` input (design 0020, phase 2).
 pub(crate) const ADJUSTED_VERSION: u32 = 18;
@@ -1570,7 +1572,9 @@ fn tick_scale(op: &str, p: &str, q: &str, ln: usize) -> Res<TickScale> {
 /// fee, the deficit rule) and 2 more args (the initial and maintenance
 /// series); and bit 3, financing (IR 16): 5 more params (borrow, carry,
 /// funding, the funding interval and the bar length) and 3 more args (`t`, the
-/// borrow and funding series); bit 7, entry orders (design 0036, IR 19): 2
+/// borrow and funding series); bit 5, the worst fill (design 0026, IR 29): no
+/// params or args; bit 6, the delay (design 0026, IR 29): 1 more param (its
+/// bars) and no arg; bit 7, entry orders (design 0036, IR 19): 2
 /// more params (the stop type and `expire`) and 2 more args (the stop level
 /// and `cancel`); bit 8, percent costs (design 0039, IR 21): 4 more params
 /// (the slippage and half-spread fractions, the off-grid constant slippage and
@@ -1612,6 +1616,12 @@ fn make_flagged_broker(args: &[usize], tokens: &[&str], version: u32, ln: usize,
     if flags & broker::FLAG_FINANCING != 0 {
         let (mine, more) = rest.split_at(broker::FINANCING_PARAMS);
         blocks.financing = Some(broker::Financing::new(mine).map_err(|e| perr(ln, e))?);
+        rest = more;
+    }
+    blocks.worst_fill = flags & broker::FLAG_WORST_FILL != 0; // design 0026: no params, args or outputs
+    if flags & broker::FLAG_DELAY != 0 {
+        let (mine, more) = rest.split_at(broker::DELAY_PARAMS);
+        blocks.delay = Some(broker::DelayLine::new(mine[0]).map_err(|e| perr(ln, e))?);
         rest = more;
     }
     if flags & broker::FLAG_ENTRY_ORDERS != 0 {
