@@ -1807,8 +1807,8 @@ impl Broker {
         }
         if self.margin.is_some() && self.capacity.is_some() && self.qty != 0.0 {
             // the cap cut it
-            u_open = self.liquidate_rest(path, at.saturating_sub(1).max(seg), fill, h, w_open, w_bar, u_open, overflow,
-                                         row);
+            u_open = self.liquidate_rest(path, at.saturating_sub(1).max(seg), fill, at_open, h, w_open, w_bar, u_open,
+                                         overflow, row);
         }
         u_open
     }
@@ -1816,11 +1816,12 @@ impl Broker {
     /// What is left of a position whose stop or target the volume cap cut (or filled nothing of) keeps its
     /// liquidation level (design 0022, §3.6 and §13): checked on the rest of the bar's path, from that exit's price
     /// before costs `start` on segment `seg`, and liquidated whole there, never capped, in the bar's second exit
-    /// slot. Returns the position held across the bar (0 when it is liquidated at the open). Mirrors
+    /// slot. `at_open`: that exit filled at the open (a price equal to the open's can also be reached later). Returns
+    /// the position held across the bar (0 when it is liquidated at the open). Mirrors
     /// `Broker._liquidate_rest`.
     #[allow(clippy::too_many_arguments)]
-    fn liquidate_rest(&mut self, path: &[f64; 4], seg: usize, start: f64, h: f64, w_open: f64, w_bar: f64, u_open: f64,
-                      overflow: &mut Overflow, row: usize) -> f64 {
+    fn liquidate_rest(&mut self, path: &[f64; 4], seg: usize, start: f64, at_open: bool, h: f64, w_open: f64,
+                      w_bar: f64, u_open: f64, overflow: &mut Overflow, row: usize) -> f64 {
         if planted(Bug::LiquidationOnClose) {
             return u_open;
         }
@@ -1829,7 +1830,7 @@ impl Broker {
         let Some((fill, _)) = path_exit(side, path, seg, start, liq, NAN, if path[1] == h { 1 } else { 2 }) else {
             return u_open;
         };
-        let at_open = start == path[0] && fill == path[0];
+        let at_open = at_open && fill == start;
         self.liquidate(fill, if at_open { w_open } else { w_bar }, overflow, row);
         if at_open { 0.0 } else { u_open }
     }
@@ -3150,8 +3151,8 @@ impl Broker {
                 if self.margin.is_some() && self.capacity.is_some() && self.qty != 0.0 {
                     // the cap cut it
                     let path = tv_path(o, h, l, c, ticked);
-                    u_open = self.liquidate_rest(&path, at.saturating_sub(1), fill, h, w_open, w_bar, u_open, overflow,
-                                                 row);
+                    u_open = self.liquidate_rest(&path, at.saturating_sub(1), fill, fill == o, h, w_open, w_bar, u_open,
+                                                 overflow, row);
                 }
             }
         }

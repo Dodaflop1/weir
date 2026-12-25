@@ -4927,8 +4927,8 @@ class Broker:
                 if fill == o:
                     u_open = self._held_after_open()
                 if self.margin and self.capacity and self.qty != 0.0:  # the cap cut it
-                    u_open = self._liquidate_rest(tv_path(o, h, l, c, bool(self.tick)), max(at - 1, 0), fill, h, o,
-                                                  out, w_open, w_bar, u_open)
+                    u_open = self._liquidate_rest(tv_path(o, h, l, c, bool(self.tick)), max(at - 1, 0), fill,
+                                                  fill == o, h, out, w_open, w_bar, u_open)
         if self.acct:
             if not brackets and self.qty != 0.0:  # D2: the account level acts on the fill bar too
                 # with `path="worst"` the walk may take the other order: the rest of the bar (the best price since
@@ -5123,21 +5123,21 @@ class Broker:
         if at_open:
             u_open = self._held_after_open()
         if self.margin and self.capacity and self.qty != 0.0:  # the cap cut it
-            u_open = self._liquidate_rest(path, max(at - 1, seg), fill, h, o, out, w_open, w_bar, u_open)
+            u_open = self._liquidate_rest(path, max(at - 1, seg), fill, at_open, h, out, w_open, w_bar, u_open)
         return u_open
 
-    def _liquidate_rest(self, path, seg, start, h, o, out, w_open, w_bar, u_open):
+    def _liquidate_rest(self, path, seg, start, at_open, h, out, w_open, w_bar, u_open):
         """What is left of a position whose stop or target the volume cap cut (or filled nothing of) keeps its
         liquidation level (design 0022, §3.6 and §13): checked on the rest of the bar's path, from that exit's price
         before costs ``start`` on segment ``seg``, and liquidated whole there, never capped, in the bar's second exit
-        slot. The level is the one of the units, average and cash left. One already passed at ``start`` fills
+        slot. ``at_open``: that exit filled at the open (a price equal to the open's can also be reached later). The level is the one of the units, average and cash left. One already passed at ``start`` fills
         there. Returns the position held across the bar (0 when it is liquidated at the open)."""
         side = 1.0 if self.qty > 0.0 else -1.0
         liq, _ = self._with_level(side, NAN)
         fill, _ = path_exit(side, path, seg, start, liq, NAN, 1 if path[1] == h else 2)
         if fill is None:
             return u_open
-        at_open = start == o and fill == o
+        at_open = at_open and fill == start
         self._liquidate(fill, out, w_open if at_open else w_bar)
         return 0.0 if at_open else u_open
 

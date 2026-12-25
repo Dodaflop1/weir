@@ -1024,10 +1024,13 @@ without a cap."""
 
 EXPLANATIONS["W0913"] = """Runtime warning: a forced fill went past the participation cap.
 
-With `capacity=` (design 0021, D7), a sleeve's delisting close is never capped
-and never carried: the instrument has no more bars. It fills in full at the
-close and pays impact at its real participation, which can exceed 1 (with no
-usable volume, at a participation of 1: `impact = k * price`).
+With `capacity=` (design 0021, D7), a sleeve's delisting close and a liquidation
+(`margin=`, design 0022) are never capped and never carried: the instrument has
+no more bars, or the account can't hold the position. They fill in full, the
+delisting at the close and the liquidation at its level, also when it takes what
+the cap left of a stop or target on the same bar. They pay impact at their real
+participation, which can exceed 1 (with no usable volume, at a participation of
+1: `impact = k * price`).
 `res.capacity["over_cap"]` counts these fills; the warning comes once per
 backtest. A user's own `exit_on_close=` is not forced: it is capped like any
 exit."""

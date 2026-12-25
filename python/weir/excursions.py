@@ -381,20 +381,23 @@ class _Walker:
             # design 0036, D6: a bracket on its entry's bar acts at the levels decided with the entry, priced from
             # the fill, which no column holds (the last close's are the previous trade's or none)
             lv[0], lv[1] = self._entry_levels(t, side, points[0])
-        start = points[0]
-        if why == engine_py.LIQUIDATION:  # after a stop or target the volume cap cut: on the path from its fill on
-            cut = [s for s, _, _ in earlier if s != 1]
-            first = self.col("exit_reason")[t]
-            if cut and first in (engine_py.STOP, engine_py.TARGET):
-                if any(s == 1 for s, _, _ in earlier):
-                    lv[0], lv[1] = self._entry_levels(t, side, start)
-                start = orders._raw_price(0, first, -side, start, self.c[t], lv)
-        raw = orders._raw_price(slot, why, -side, start, self.c[t], lv)
+        before = ()
+        first = self.col("exit_reason")[t]
+        if (why == engine_py.LIQUIDATION and first in (engine_py.STOP, engine_py.TARGET)
+                and any(s != 1 for s, _, _ in earlier)):
+            # after a stop or target the volume cap cut: the path to that exit, then the level on the rest of it (the
+            # exit's costs move the level, so the path before it may cross it)
+            if any(s == 1 for s, _, _ in earlier):
+                lv[0], lv[1] = self._entry_levels(t, side, points[0])
+            cut = orders._raw_price(0, first, -side, points[0], self.c[t], lv)
+            held = _held_until(points, cut)
+            before, points, earlier = held[:-1], (cut, *points[len(held) - 1:]) if len(held) > 1 else points, ()
+        raw = orders._raw_price(slot, why, -side, points[0], self.c[t], lv)
         if raw != raw:
             raise ValueError(f"excursions: no level for the exit on bar {t}; this is a bug in Weir")
         self.check_fill(t, raw)
         # a liquidation after the bar's entry may have fired on an extreme from before the fill (0022's rule)
-        return _held_until(points, raw, past=why == engine_py.LIQUIDATION and bool(earlier))
+        return before + _held_until(points, raw, past=why == engine_py.LIQUIDATION and bool(earlier))
 
     def _account_until(self, points, t, side):
         """An account rule's flatten (design 0037) at its price before costs (``rule_fill``): at the path's start,

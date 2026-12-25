@@ -649,7 +649,9 @@ class Capacity:
     default the decision bar's ``volume``); a fill inside the bar or at its
     close by that bar's own ``volume``. All fills of a bar share one budget.
     An entry's unfilled rest is cancelled; an exit's is carried to the next
-    open (reason ``rest``) until flat. A delisting close is never capped.
+    open (reason ``rest``) until flat. With ``margin=`` the rest keeps its
+    liquidation level, so it can be liquidated on the same bar. A delisting
+    close and a liquidation are never capped.
 
     ``impact``: ``k``, the fraction of the price that trading the bar's whole
     volume costs: a fill that brings the bar's filled total to ``u`` units of
@@ -3445,7 +3447,7 @@ def capacity_summary(instruments, trades, strategy) -> dict:
     impact over the closed trades' P&L before impact (NaN unless positive);
     ``starved`` counts bars where an order filled nothing and a reference
     volume was NaN, zero or negative (W0912); ``over_cap`` counts forced
-    fills (delistings) past the cap (W0913)."""
+    fills (delistings and liquidations) past the cap (W0913)."""
     cap, _k, open_from = strategy._capacity_params
     parts = [_instrument_capacity(b, cap, open_from) for b in instruments]
     total = {k: sum(p[k] for p in parts) for k in ("entries", "entries_capped", "requested", "filled", "impact",
@@ -4068,8 +4070,9 @@ class Step:
     order this bar's close needed (``exit_on_close`` is decided from the clock
     and earlier bars only, so a live trader can compute it before the close).
     With ``capacity=`` (design 0021, D12), ``unfilled`` lists the orders the
-    model cut on this bar, with the part cut; else it is empty. With
-    ``margin=`` (design 0022, §6), ``margin`` is ``{equity, maintenance,
+    model cut on this bar, with the part cut; else it is empty. The rest of an
+    exit cut here may have been liquidated on the same bar: ``position`` in
+    ``values`` says what is still held. With ``margin=`` (design 0022, §6), ``margin`` is ``{equity, maintenance,
     level, ratio}``: the equity and the requirement at this close, the
     liquidation level for the next bar, and ``equity / maintenance`` (the
     "margin ratio" a venue shows; NaN when flat); else None. A liquidation
@@ -4230,7 +4233,8 @@ def _left(fs, position) -> list:
 def unfilled(v: dict) -> list:
     """The orders the capacity model cut on this bar (design 0021, D12): an
     entry's cancelled part, and an exit's part carried to the next open (all
-    of it for a due exit that filled nothing). ``requested`` and ``filled``
+    of it for a due exit that filled nothing), or liquidated later on this bar
+    (with ``margin=``: then a ``"liquidation"`` is among its fills). ``requested`` and ``filled``
     are signed; ``cut`` is what the model did not fill."""
     out = []
     req, got = v["entry_req"], v["entry_qty"]

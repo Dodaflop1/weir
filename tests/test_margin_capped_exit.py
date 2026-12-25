@@ -207,6 +207,87 @@ class Hand(unittest.TestCase):
                         self.assertGreater(res.costs()["impact"].iat[0], 0.0)
                         self.assertEqual(len(res.excursions(df)), 1)
 
+    def test_an_exit_at_the_opens_price_later_in_the_bar(self):
+        """A buy stop fills at 101.5 inside the bar and its stop, 100, on the way down. Where the bar happened to open
+        doesn't matter: the rest is liquidated against the bar's own volume, not the open's."""
+        def late(open: Price, high: Price, low: Price, close: Price, volume: Volume, e: Ratio) -> Orders:
+            return Orders(entry=e, entry_type=weir.stop(close * 0.0 + 101.5), stop=close * 0.0 + 100.0,
+                          exits_on_fill_bar=True)
+        s = strategy(late, size=units(100), capital=370.0, costs=Costs(commission_pct=0.1),
+                     margin=Margin(0.02, 0.005, liquidation_fee_pct=1.0), capacity=Capacity(0.1, impact=0.05))
+        for engine in ENGINES:
+            got = []
+            for o in (99.99, 100.0, 100.01):
+                df = frame([(100, 100, 100, 100, 1e6), (o, 102, 95, 96, 1100)] + AFTER)
+                b = quiet(s.backtest, df, engine=engine).bars.iloc[1]
+                self.assertEqual((b["exit_reason"], b["exit2_reason"], b["position"]), (STOP, LIQ, 0.0))
+                got.append((b["exit2_price"], b["impact"]))
+            self.assertEqual(got[0], got[1])
+            self.assertEqual(got[0], got[2])
+            self.assertLess(got[1][0], 98.0)
+
+    def test_the_path_before_the_cut_exit(self):
+        """The target's costs lift the level above the open, so the bar passed its price on the way up, before the
+        exit. The trade was held to the high all the same."""
+        def aim(open: Price, high: Price, low: Price, close: Price, volume: Volume, e: Ratio) -> Orders:
+            return Orders(entry=e, target=from_entry(0.005))
+        s = strategy(aim, size=units(100), capital=350.0, costs=Costs(commission_pct=0.1),
+                     margin=Margin(0.03, 0.005, liquidation_fee_pct=0.5), capacity=Capacity(0.25, impact=0.09))
+        df = frame([(100, 100, 100, 100, 1e9), (100, 100.1, 99.9, 99.8, 1e9), (99.8, 103, 90, 91, 320)] + AFTER)
+        for engine in ENGINES:
+            res = quiet(s.backtest, df, engine=engine)
+            self.assertEqual((res.bars["exit_reason"].iat[2], res.bars["exit2_reason"].iat[2]), (TARGET, LIQ))
+            self.assertGreater(res.bars["liq_price"].iat[1], 0.0)
+            self.assertAlmostEqual(res.excursions(df)["mfe"].iat[0], 103.0, places=9)
+            self.assertGreater(res.costs()["impact"].iat[0], 0.0)
+
+    def dear(self, target=None, stop=None):
+        """1,000 of capital and 50 an order: an exit cut to 1 unit moves the level of the 99 left by about 0.4."""
+        level = {k: from_entry(v) for k, v in (("stop", stop), ("target", target)) if v is not None}
+
+        def capped(open: Price, high: Price, low: Price, close: Price, volume: Volume, e: Ratio) -> Orders:
+            return Orders(entry=e, **level)
+        return strategy(capped, size=units(100), capital=CAPITAL, costs=Costs(commission_per_order=50.0),
+                        margin=Margin(0.09, M, liquidation_fee_pct=100 * FEE), capacity=Capacity(0.1))
+
+    def test_costs_that_lift_the_level_past_the_stop(self):
+        """The stop is just nearer than the level. Its commission puts the rest past its own level at once, so it is
+        liquidated at the stop's price: ``costs()`` and ``excursions()`` find that price."""
+        for side in (1.0, -1.0):
+            first = level(side, 100.0, 100.0, CAPITAL - 50.0)
+            stop = first + side * 0.1
+            df = frame(OPEN + [(100, 100.5, 80, 82, 10)] + AFTER, side)
+            s = self.dear(stop=side * (stop - 100.0) / 100.0)
+            for engine in ENGINES:
+                res = quiet(s.backtest, df, engine=engine)
+                b = res.bars.iloc[2]
+                self.assertEqual((b["exit_reason"], b["exit2_reason"]), (STOP, LIQ))
+                self.assertAlmostEqual(b["exit_price"], stop, places=9)
+                self.assertAlmostEqual(b["exit2_price"], stop, places=9)
+                self.assertAlmostEqual(res.costs()["commission"].iat[0], 150.0, places=9)
+                self.assertAlmostEqual(res.excursions(df)["mae"].iat[0], stop, places=9)
+
+    def test_a_low_between_the_old_level_and_the_new(self):
+        """The low comes first, just above the level; the target's commission then lifts the level above that low. Only
+        what the bar does after the target counts: a close above the new level keeps the rest, one below liquidates."""
+        for side in (1.0, -1.0):
+            old = level(side, 100.0, 100.0, CAPITAL - 50.0)
+            new = level(side, 99.0, 100.0, CAPITAL - 50.0 + 2.0 - 50.0)
+            old, new = (old, new) if side > 0 else (200 - old, 200 - new)  # `frame` mirrors a short's bars
+            self.assertGreater(new, old + 0.2)
+            low = old + 0.1
+            for close, held in ((new + 0.05, 99.0), (new - 0.05, 0.0)):
+                df = frame(OPEN + [(100, 107, low, close, 10)] + AFTER, side)
+                for engine in ENGINES:
+                    res = quiet(self.dear(target=0.02).backtest, df, engine=engine)
+                    b = res.bars.iloc[2]
+                    self.assertEqual((b["exit_reason"], b["position"]), (TARGET, side * held))
+                    self.assertEqual(b["exit2_reason"], 0.0 if held else LIQ)
+                    if not held:
+                        self.assertAlmostEqual(b["exit2_price"], new if side > 0 else 200 - new, places=9)
+                        self.assertEqual(len(res.excursions(df)), 1)
+                        res.costs()
+
     def test_sleeves(self):
         """Each instrument has its own account: the one that falls is liquidated, the other isn't."""
         fall = frame(OPEN + [(100, 100.5, 80, 82, 100)] + AFTER)
