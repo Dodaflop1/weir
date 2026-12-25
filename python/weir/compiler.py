@@ -761,15 +761,24 @@ class _Lowerer:
 
     def _knows_missing(self, e) -> bool:
         """Whether the stateless operations that make ``e`` from an event clock's held values can turn a missing one
-        into an answer: ``isnan`` does (so ``fillna``, ``either`` and ``both``), and ``x ** 0``."""
-        if e.op not in STATELESS or e.op in ("const", "input"):
-            return False
-        got = self.missing.get(id(e))
-        if got is None:
-            got = (e.op == "isnan" or e.op == "pow" and e.params[0] == 0.0
-                   or any(self._knows_missing(a) for a in e.args))
-            self.missing[id(e)] = got
-        return got
+        into an answer: ``isnan`` does (so ``fillna``, ``either`` and ``both``), ``x ** 0``, and a ``where`` whose
+        condition is a constant, since it reads only the branch it picks. Without recursion, as ``run``."""
+        got, stack = self.missing, [e]
+        while stack:
+            a = stack[-1]
+            if id(a) in got:
+                stack.pop()
+                continue
+            inner = a.args if a.op in STATELESS else ()
+            todo = [b for b in inner if id(b) not in got]
+            if todo:
+                stack.extend(todo)
+                continue
+            stack.pop()
+            got[id(a)] = (a.op == "isnan" or a.op == "pow" and a.params[0] == 0.0
+                          or a.op == "where" and not a.args[0].clocks
+                          or any(got[id(b)] for b in inner))
+        return got[id(e)]
 
     def _ref(self, a) -> int:
         """The main-program node of ``a``: a value on an event clock is read through a held `ev` node."""

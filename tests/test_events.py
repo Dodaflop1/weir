@@ -44,8 +44,8 @@ sys.path.insert(0, HERE)
 import weir  # noqa: E402
 from test_guarantees import same  # noqa: E402
 from weir import (Bool, Category, Duration, Orders, Price, Ratio, Time, WeirError, WeirWarning, cs_mean,  # noqa: E402
-                  cs_rank, diff, either, ema, engine_py, ffill, fillna, hours, isnan, lag, rolling_max, rolling_mean,
-                  rolling_std, scan, signal, strategy, timeframe, units, where)
+                  cs_rank, cumsum, diff, either, ema, engine_py, ffill, fillna, hours, isnan, lag, rolling_max,
+                  rolling_mean, rolling_std, scan, signal, strategy, timeframe, units, where)
 from weir import events as wev  # noqa: E402
 from weir.compiler import Signal  # noqa: E402
 from weir.events import Events  # noqa: E402
@@ -558,6 +558,74 @@ class HandCases(unittest.TestCase):
                 self.assertTrue(same([r[name] for r in rows], out[name]), (engine, name))
             none = s.backtest(t=hourly(3), x=np.zeros(3), ev=ev.iloc[:0], engine=engine)
             self.assertTrue(same(none["filled"], [7.0, 7.0, 7.0]) and same(none["missing"], [1.0, 1.0, 1.0]))
+
+    def test_a_constant_condition_answers_for_a_missing_field(self):
+        """`where` with a constant condition gives the branch it picks, whatever the other holds: an on/off flag."""
+        E = Events(v=Ratio, bar="1h")
+        ev = pd.DataFrame({"known_at": [T0 + 2.5 * H], "v": [5.0]})
+        for engine in ("python", "rust") if weir.engine() == "rust" else ("python",):
+            @signal
+            def s(t: Time, x: Ratio, ev: E):
+                return {"off": where(False, ev.v, 0.0), "on": where(True, ev.v, 0.0),
+                        "inside": where(True, 2.0, ev.v) + 1.0, "field": where(ev.v > 0, 1.0, 0.0)}
+            out = s.backtest(t=hourly(5), x=np.zeros(5), ev=ev, engine=engine)
+            self.assertTrue(same(out["off"], [0.0] * 5))
+            self.assertTrue(same(out["on"], [NAN, NAN, 5.0, 5.0, 5.0]))
+            self.assertTrue(same(out["inside"], [3.0] * 5))
+            self.assertTrue(same(out["field"], [NAN, NAN, 1.0, 1.0, 1.0]))  # a missing condition stays missing
+            for use_ev, trades in ((False, 1), (True, 0)):
+                @strategy(size=units(1))
+                def flag(t: Time, open: Price, high: Price, low: Price, close: Price, ev: E):
+                    return Orders(entry=where(where(use_ev, ev.v, 0.0) < 1.0, 1.0, 0.0), exit=close < 0)
+                c = np.full(5, 100.0)
+                res = quiet(flag.backtest, t=hourly(5), open=c, high=c, low=c, close=c, engine=engine,
+                            ev=ev.assign(known_at=T0 + 50 * H))
+                self.assertEqual(int(res.bars["entry_price"].notna().sum()), trades)
+
+    def test_only_these_operations_answer_for_a_missing_value(self):
+        """Every operation without memory, on every mix of missing and ordinary values: `isnan`, `x ** 0`, and
+        `where` when its condition is known. A new one that does must be added to `_knows_missing`."""
+        from itertools import product
+        from weir import compiler
+        values = [NAN, 0.0, -0.0, 1.0, -1.0, 2.0, math.inf, -math.inf]
+        params = {"pow": [(0.0,), (1.0,), (2.0,), (-1.0,)], "round": [(0.0,), (2.0,)]}
+        found = set()
+        for op in sorted(compiler.STATELESS - {"const", "input"}):
+            for p in params.get(op, [()]):
+                fn = engine_py._node_fn(op, p)
+                for args in product(values, repeat=compiler.ARITY[op]):
+                    if any(x != x for x in args) and fn(*args) == fn(*args):
+                        found.add((op, p))
+                        if op == "where":
+                            self.assertEqual(args[0], args[0])
+        self.assertEqual(found, {("isnan", ()), ("pow", (0.0,)), ("where", ())})
+
+    def test_a_long_expression_compiles(self):
+        """5,000 steps, with and without `fillna`: the search for one doesn't recurse."""
+        @signal
+        def s(t: Time, x: Ratio, ev: Events(v=Ratio, bar="1h")):
+            plain = filled = ev.v
+            filled = fillna(filled, 0.0)
+            for _ in range(5000):
+                plain, filled = plain + 1.0, filled + 1.0
+            return {"plain": plain, "filled": filled}
+        ev = pd.DataFrame({"known_at": [T0 + 1.5 * H], "v": [5.0]})
+        out = s.backtest(t=hourly(3), x=np.zeros(3), ev=ev)
+        self.assertTrue(same(out["plain"], [NAN, 5005.0, 5005.0]))
+        self.assertTrue(same(out["filled"], [5000.0, 5005.0, 5005.0]))
+
+    def test_operations_with_memory_over_bars_start_on_the_first_bar(self):
+        @signal
+        def s(t: Time, x: Ratio, ev: Events(v=Ratio, bar="1h")):
+            filled = fillna(ev.v, 1.0)
+            return {"sum": cumsum(filled, on="bar"), "mean": rolling_mean(filled, 2, on="bar"),
+                    "per_event": rolling_mean(filled, 1)}
+        ev = pd.DataFrame({"known_at": [T0 + 2.5 * H], "v": [5.0]})
+        for engine in ("python", "rust") if weir.engine() == "rust" else ("python",):
+            out = s.backtest(t=hourly(5), x=np.zeros(5), ev=ev, engine=engine)
+            self.assertTrue(same(out["sum"], [1.0, 2.0, 7.0, 12.0, 17.0]))
+            self.assertTrue(same(out["mean"], [NAN, 1.0, 3.0, 5.0, 5.0]))
+            self.assertTrue(same(out["per_event"], [NAN, NAN, 5.0, 5.0, 5.0]))  # it steps once per event
 
     def test_an_instrument_still_without_an_event_counts_in_a_cross_section(self):
         """B's first event comes three bars after A's: until then `fillna` gives B a value, so B is in the mean."""
