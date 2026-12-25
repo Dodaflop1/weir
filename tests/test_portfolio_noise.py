@@ -183,6 +183,19 @@ class FullyInvested(Against):
                 if seed % 4 == 0:
                     self.assertLessEqual(len(fills), 1 if seed % 5 else len(c))
 
+    def test_with_a_lot(self):
+        """Whole lots at their targets: the solve set the commission of two orders aside that were only noise, and sold a
+        lot of each to pay for them."""
+        prices, units = np.array([59.14, 27.93]), np.array([15.0, 6.0])
+        c = np.tile(prices, (6, 1))
+        w = units * prices / 1554.68
+        for at_close in (False, True):
+            for engine in ENGINES:
+                res = make(lot=1.0, order_fee=1.0, capital=1556.68, cash_buffer=0.0,
+                           fills="close" if at_close else "tradingview").backtest(frame(c, c, w), engine=engine)
+                self.assertEqual(res.fills["qty"].tolist(), units.tolist(), (at_close, engine))
+                self.assertEqual(res.bars["costs"].iloc[-1], 2.0)
+
     def test_live_sends_none(self):
         o = c = 100.0 * np.exp(np.cumsum(np.random.default_rng(1).normal(0.0, 0.01, (60, 1)), axis=0))
         book = make(order_fee=1.0, capital=10_000.0, cash_buffer=0.0)
