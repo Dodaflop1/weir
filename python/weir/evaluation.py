@@ -3,7 +3,8 @@
 ``research.py`` stays byte for byte as it is while the bull-flag shadow run hashes it (design 0042, D2), so
 ``weir/__init__`` sets ``weir.research.information_coefficient`` and ``weir.research.random_entry_control`` to the
 functions here, as it sets ``weir.research.fragility`` (design 0026, D1). When the shadow run has stopped, they can
-move into ``research.py`` in place of the ones there.
+move into ``research.py`` in place of the ones there. After reloading ``weir.research``, reload ``weir`` too, or its
+old functions come back.
 
 * ``information_coefficient`` gave equal values different ranks, in the order of their rows.
 * ``random_entry_control`` took an entry's side from the position after the fill, which is 0 when the trade also
@@ -19,7 +20,9 @@ import numpy as np
 
 from . import research
 
-_correlation = research.information_coefficient  # research.py's own: its "pearson" is the plain correlation
+# research.py's own function, whose "pearson" is the plain correlation: kept here because only that file may call
+# np.corrcoef (tests/test_memory_layout.py). If this module is reloaded, research has the one below by then.
+_correlation = getattr(research.information_coefficient, "_original", research.information_coefficient)
 
 
 def _average_ranks(x: np.ndarray) -> np.ndarray:
@@ -48,6 +51,9 @@ def information_coefficient(signal_values, fwd_returns, method: str = "spearman"
         s, r = _average_ranks(s), _average_ranks(r)
         method = "pearson"
     return _correlation(s, r, method)
+
+
+information_coefficient._original = _correlation
 
 
 def entry_plan(res, start: int) -> tuple[list, int]:

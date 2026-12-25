@@ -5,6 +5,7 @@ bull-flag shadow run hashes it."""
 import hashlib
 import importlib.util
 import os
+import subprocess
 import sys
 import unittest
 import warnings
@@ -17,7 +18,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "python"))
 
 import weir  # noqa: E402
-from weir import Costs, Orders, Price, from_entry, lag, notional, research, strategy, where  # noqa: E402
+from weir import (Costs, Orders, Price, Ratio, Time, from_entry, lag, notional, research, strategy,  # noqa: E402
+                  where)
+from weir.account_rules import AccountRules, DailyLoss  # noqa: E402
 
 NAN = float("nan")
 
@@ -141,6 +144,50 @@ class RandomEntryControl(unittest.TestCase):
                 for column in given:
                     np.testing.assert_array_equal(column, sides)
                 self.assertFalse(np.isnan(out["percentile"]))
+
+    def check_same_bar_closes(self, s, data):
+        """Some entries close on their own bar, and every random run still gets all of them, with their sides."""
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            b = s.backtest(data).bars
+        filled = b["entry_price"].notna()
+        self.assertTrue((filled & (b["position"] == 0)).any())
+        sides = np.sort(np.sign(b["entry_qty"][filled]))
+        out, given = self.entries_given(research.random_entry_control, s, data)
+        self.assertEqual(out["entries"], len(sides))
+        for column in given:
+            np.testing.assert_array_equal(column, sides)
+
+    def test_an_instrument_delisted_on_its_entry_bar(self):
+        """No option set: B's last bar is the one its last order fills on, and the delisting closes it there."""
+        @strategy(size=notional(1_000), sleeves=2)
+        def s(open: Price, high: Price, low: Price, close: Price, go: Ratio):
+            return Orders(entry=go, exit=lag(go, 5) != 0)
+        a, b = bars(1).assign(go=0.0), bars(2).iloc[:150].assign(go=0.0)
+        for frame, rows in ((a, (20, 60, 300)), (b, (30, 90, 148))):  # B's bars end at 149
+            frame.iloc[list(rows), frame.columns.get_loc("go")] = [1.0, -1.0, 1.0]
+        self.check_same_bar_closes(s, pd.concat({"A": a, "B": b}, names=["instrument"]).swaplevel().sort_index())
+
+    def test_an_account_rule_that_flattens_on_the_entry_bar(self):
+        @strategy(size=notional(50_000), capital=50_000, bar="4h",
+                  account_rules=AccountRules(calendar="24/7", tz="UTC", daily_loss=DailyLoss(100)))
+        def s(t: Time, open: Price, high: Price, low: Price, close: Price):
+            return Orders(entry=where(close > lag(close, 1), 1.0, -1.0), exit=close < lag(close, 3))
+        frame = bars(5)
+        frame.index = pd.date_range("2024-01-01", periods=len(frame), freq="4h")
+        self.check_same_bar_closes(s, frame)
+
+    def test_a_reload_keeps_the_corrected_functions(self):
+        """In a process of its own, since a reload replaces the module for every other test."""
+        code = ("import importlib, weir, weir.evaluation as e; from weir import research\n"
+                "importlib.reload(e); importlib.reload(weir); importlib.reload(weir)\n"
+                "assert research.information_coefficient([1, 1, 2, 3], [1, 2, 3, 5]) > 0.9\n"
+                "importlib.reload(research); importlib.reload(weir)\n"
+                "assert research.information_coefficient.__module__ == 'weir.evaluation'\n"
+                "assert research.information_coefficient([1, 1, 1], [1, 2, 3]) != 1.0\n")
+        env = {**os.environ, "PYTHONPATH": os.path.dirname(os.path.dirname(weir.__file__))}
+        done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env)
+        self.assertEqual(done.returncode, 0, done.stderr)
 
     def test_a_single_run_from_its_definition(self):
         data, s = bars(), make(exit_on_close=True)
