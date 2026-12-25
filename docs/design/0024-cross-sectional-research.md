@@ -1,6 +1,6 @@
 # Design: cross-sectional research operators and a quantile-spread report (LUC-85)
 
-Status: **Approved (owner, 11 Dec 2026)**, with every recommended answer to §8's questions accepted; the answers are recorded there. Proposed in LUC-85 (8 December 2026) and revised the same day after review. **Phases 1 to 3 are built** (IR 28; [§11](#11-phases-1-to-3-as-built)); phase 4, the report and case study 2, is not. A throwaway prototype (§9, not committed) checked the bucket rule against case study 2 and pandas, compared three winsorising rules on outliers, and measured the regression solve against exact arithmetic.
+Status: **Approved (owner, 11 Dec 2026)**, with every recommended answer to §8's questions accepted; the answers are recorded there. Proposed in LUC-85 (8 December 2026) and revised the same day after review. **Phases 1 to 3 are built** (IR 28; [§11](#11-phases-1-to-3-as-built)), and phase 4, the report and case study 2 ([§12](#12-phase-4-as-built)). A throwaway prototype (§9, not committed) checked the bucket rule against case study 2 and pandas, compared three winsorising rules on outliers, and measured the regression solve against exact arithmetic.
 
 It extends [design 0004](0004-cross-sectional.md) (`cs_*`, `Category`, `by=`, `among=`), feeds [design 0015](0015-portfolio-broker.md)'s `@portfolio`, and shares the regression conventions of the approved [design 0019](0019-indicators.md) (§3.2 there; on branch `luc-80-indicators-design` until it merges).
 
@@ -445,3 +445,15 @@ The operators, the regression, their Rust kernels and IR 28. IR N is 28, and the
 - **The regression's oracle** (§6.1) scales its tolerance by the group's largest residual. A group with as many members as the fit has coefficients has none, so there the spread of *y* is the scale.
 - **Planted bugs** also cover the shift of an absorbed group, the r² clamp and the floor with groups. "Members summed in value order" is caught by cross-sections made for `cs_std`'s squares and the regression's moments, in the golden panel and in the Python tests.
 - **Speed** is in [`bench/results.md`](../../bench/results.md).
+
+## 12. Phase 4 as built
+
+`quantile_report` and `QuantileReport` in `weir/factor.py`, and case study 2 rewritten on `cs_bucket`. What §3.6 left open, or what the build made concrete:
+
+- **The last period** ends at the panel's last close in both `entry` modes: there is no open after it. A rebalance on the panel's last timestamp starts no period.
+- **An empty bucket's return is NaN,** and the period is cash in `cumulative()`. So is a spread with an empty side, and the book behind `spread_turnover` holds nothing then.
+- **An instrument in `buckets` that `prices` doesn't have** is `missed`.
+- **`QuantileReport` also holds** `k`, `entry` and `periods`, the rebalances per year it used.
+- **The study's size exposure is `log(volume / cs_mean(volume))`,** with *volume* the 30-day mean quote volume. The logarithm of the volume itself, as §4 sketches it, is an amount of money and doesn't compile (W0203). Dividing by the cross-section's mean adds the same constant to every member's logarithm, which the regression's intercept absorbs, so the residual is the same.
+- **Winsorising the momentum alone can't change its quintiles.** It keeps the order, and the values it makes equal, 2% on each side, lie inside the outer quintiles. The study winsorises before the regression, where it changes the fit, and shows both.
+- **Sectors aren't in the study.** The archive has none, so `by=` and `absorb=` on real groups are covered by synthetic panels only (§8, question 3).
