@@ -354,9 +354,16 @@ class EvaluationReport:
     drawdown threshold at its end, the state at its end, and the flags: entries refused, entries cut, flat-by
     flattens, ambiguous bars and bars where the bar's path missed a rule the other order reaches (W0961).
 
+    A day whose last bar is missing (or a session that ends inside a bar) is closed when the next bar arrives, on the
+    equity it ended with (design 0037, §3.2). An evaluation that passes then passed on the day that closed: ``day``,
+    ``date``, ``equity`` and ``days`` say so, and ``bar`` is the day's last bar with prices. The columns of
+    ``res.bars`` and a live ``step.evaluation`` show it on the bar that closed the day, which already belongs to the
+    next one. In a live warmup that continues another (``seed``: the state it started from), ``bar`` is None when the
+    day's last bar came before it.
+
     ``strategy`` is private."""
 
-    def __init__(self, bars, strategy, rules_params):
+    def __init__(self, bars, strategy, rules_params, seed=None):
         self._bars = bars
         self.strategy = strategy
         p = dict(zip(engine_py.ACCOUNT_PARAMS, rules_params))
@@ -371,6 +378,7 @@ class EvaluationReport:
         self._b = b
         self.verdict, self.day, self.date, self.rule, self.bar = "not started", None, None, None, None
         self.equity = self.threshold = None
+        self._late = None  # a pass on a day that a later day's first bar closed: (its last bar, None before the bars)
         state = b["eval_state"]
         if not len(state) or not (state > 0).any():
             return
@@ -379,7 +387,15 @@ class EvaluationReport:
         fails = p["daily_fails"] == 1.0
         decisive = (ev == EV_DRAWDOWN) | (ev == EV_PASS) | ((ev == EV_DAILY) & fails)
         hit = np.flatnonzero(decisive)
-        if len(hit):
+        late = (self._passed_late(bars, None if seed is None else seed.account(), int(hit[0]))
+                if len(hit) and ev[hit[0]] == EV_PASS else None)
+        if late is not None:
+            last, self.day, t_last, cash = late
+            self._late = (last,)
+            self.verdict, self.rule, self.equity = "passed", self._rule_name(EV_PASS), cash
+            self.date = self._date_at(t_last)
+            self.bar = None if last is None else bars.index[last]
+        elif len(hit):
             i = int(hit[0])
             self.verdict = "passed" if ev[i] == EV_PASS else "failed"
             self.day = int(b["eval_day"][i])
@@ -393,14 +409,71 @@ class EvaluationReport:
                 self.equity = float(b["eval_low"][i])
                 self.threshold = float(b["dd_threshold" if ev[i] == EV_DRAWDOWN else "daily_floor"][i])
 
+    def _passed_late(self, bars, begun, i):
+        """Whether the pass on bar ``i`` is of the day before its own, whose last bar is missing and which ``i`` closed:
+        ``(that day's last bar with prices, the day, its time in µs, its closing balance)``, else None. A day closed by
+        its own last bar passes there, so it is the pass's day exactly when the conditions already held at the last bar
+        before ``i`` (``Broker._close_day``). ``begun``: the broker a warmup started from, whose last bar stands for
+        the one before the bars."""
+        p, b = self._p, self._b
+        day, equity, cash = b["eval_day"], b["equity"], bars["cash"].to_numpy(dtype=float)
+        stepped = np.flatnonzero(~np.isnan(equity[:i]))
+        last = int(stepped[-1]) if len(stepped) else None
+        started = begun is not None and begun._started()
+        if last is None:
+            if not started or day[i] == begun.ev_day:
+                return None
+            ended, held = begun.ev_day, begun.qty
+        else:
+            ended, held = day[last], float(bars["position"].iat[last])
+            if ended == 0.0 or day[i] == ended:
+                return None
+        if held != 0.0:
+            return None
+        # what the broker carries from day to day: the starting balance, the days traded and the best closed day
+        if started:
+            start, traded, best, opened = begun.a_S, begun.tdays, begun.best_day, begun.day_start
+            today, counted = begun.ev_day, begun.filled_today
+        else:
+            first = int(np.flatnonzero(day > 0.0)[0])
+            before = np.flatnonzero(~np.isnan(equity[:first]))
+            start = (float(cash[before[-1]]) if len(before) else float(self.strategy.sleeve) if begun is None
+                     else begun.cash)
+            traded, best, opened, today, counted = 0.0, -math.inf, start, day[first], False
+        at = begun.last_eq if started else start
+        # any fill makes its day a trading day, a futures roll's too
+        filled = np.zeros(len(equity), dtype=bool)
+        for name in ("entry_price", "exit_price", "exit2_price", "roll_old_price"):
+            if name in bars:
+                filled |= ~np.isnan(bars[name].to_numpy(dtype=float))
+        for j in stepped[day[stepped] > 0.0].tolist():
+            if day[j] != today:
+                best, opened, today, counted = max(best, at - opened), at, day[j], False
+            if filled[j] and not counted:
+                traded, counted = traded + 1.0, True
+            at = float(equity[j])
+        best = max(best, at - opened)
+        balance = float(cash[last]) if last is not None else begun.cash
+        profit = balance - start
+        if not (profit >= p["target"] and traded >= p["min_days"]):
+            return None
+        if not math.isnan(p["max_share"]) and not best <= p["max_share"] * profit:
+            return None
+        times = self._times()
+        t = begun.last_t if last is None else None if times is None else times[last]
+        return last, int(ended), t, balance
+
     def _trading_date(self, i):
         """The trading date of bar ``i``'s day (the calendar table's label), as a ``datetime.date``; None without
         the bars' times."""
-        import datetime as dt
         times = self._times()
-        if times is None:
+        return self._date_at(None if times is None else times[i])
+
+    def _date_at(self, t):
+        import datetime as dt
+        if t is None:
             return None
-        cur = self._table.locate(times[i])
+        cur = self._table.locate(t)
         if cur is None:
             return None
         return dt.date(1970, 1, 1) + dt.timedelta(days=int(self._table.bucket(cur)[2]))
@@ -448,6 +521,10 @@ class EvaluationReport:
                 "ambiguous": int(np.sum(b["rule_ambiguous"][at] != 0)),
                 "missed": int(np.sum(b["rule_ambiguous"][at] == 2)),
             })
+        if self._late is not None and self._late[0] is not None and self._p["on_pass"] == 0.0:
+            for row in rows:
+                if row["day"] == self.day:
+                    row["state"] = engine_py.ACCOUNT_STATES[engine_py.S_PASSED]
         cols = ["day", "date", "start_balance", "end_balance", "pnl", "low", "trades", "daily_floor", "dd_threshold",
                 "state", "refused", "cut", "flat_time", "ambiguous", "missed"]
         return pd.DataFrame(rows, columns=cols).set_index("day")

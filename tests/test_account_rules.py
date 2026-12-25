@@ -64,6 +64,7 @@ CHI = "America/Chicago"
 CME = Calendar.session(CHI, "17:00", "16:00", holidays=["2024-12-25"], early_closes={"2024-07-03": "12:15"},
                        start="2024-01-01", end="2024-12-31", name="CME")
 MNQ = contracts(10, point_value=2.0)
+ENGINES = ["python"] + (["rust"] if weir.engine() == "rust" else [])
 
 
 def quiet(fn, *args, **kwargs):
@@ -1596,6 +1597,136 @@ class Guarantees(unittest.TestCase):
 
 
 # --- the parallel designs (§9 and §13): every broker feature with account rules ---------------------------
+def passing_days(s, df) -> list:
+    """The days the reference engine's own ``Broker._close_day`` passed the evaluation on, or failed it, as they
+    happened: ``(what, the day, the time of the last bar before the event)``."""
+    seen, broker = [], engine_py.Broker
+    close, breach = broker._close_day, broker._breach
+
+    def close_day(self, equity):
+        before = self.passed_once
+        close(self, equity)
+        if self.passed_once and not before:
+            seen.append(("passed", int(self.ev_day), equity))
+
+    def breached(self, rule):
+        before = self.ev_state
+        breach(self, rule)
+        if self.ev_state == engine_py.S_FAILED and before != engine_py.S_FAILED:
+            seen.append(("failed", int(self.ev_day), None))
+    with mock.patch.object(broker, "_close_day", close_day), mock.patch.object(broker, "_breach", breached):
+        quiet(s.backtest, df, engine="python")
+    return seen
+
+
+class DaysClosedLate(unittest.TestCase):
+    """A day whose last bar is missing is closed by the next day's first bar: the report names the day it closed."""
+
+    RULES = dict(calendar=CME, target=500)
+
+    def half_day(self, on_pass="stop", then=()):
+        """3 July 2024 ends at 12:15, inside the 12:00 bar, so its last hourly bar is 11:00; the next is a session on."""
+        times = pd.DatetimeIndex(list(chicago("2024-07-03", 8, 4)) + list(chicago("2024-07-04", 17, 1 + len(then))))
+        rows = [bar(18000, sig=1), bar(18000, c=18030), bar(18030, ex=1), bar(18030), bar(18030, sig=1), *then]
+        return hand(rows, AccountRules(on_pass=on_pass, **self.RULES), times=times)
+
+    def test_the_verdict_and_the_table(self):
+        for engine in ENGINES:
+            s, df, _ = self.half_day()
+            ev = quiet(s.backtest, df, engine=engine).evaluation
+            self.assertEqual((ev.verdict, ev.day, str(ev.date), ev.rule, ev.equity, ev.bar),
+                             ("passed", 1, "2024-07-03", "profit target", 50_600.0, df.index[3]))
+            self.assertEqual(str(ev), "passed on day 1 (2024-07-03, profit target): balance 50,600.00 at the day's close")
+            self.assertEqual(ev.days["state"].tolist(), ["passed", "passed"])
+            # the engine's columns say it on the bar that closed the day
+            b = quiet(s.backtest, df, engine=engine).bars
+            self.assertEqual((b["eval_event"].tolist(), b["eval_day"].tolist()), ([0, 0, 0, 0, 3], [1, 1, 1, 1, 2]))
+
+    def test_an_evaluation_that_never_starts_has_an_empty_table(self):
+        s, df, r = hand([bar(18000, sig=1), bar(18000)], utc(target=500, start="2030-01-01"))
+        self.assertEqual((r.evaluation.verdict, len(r.evaluation.days)), ("not started", 0))
+
+    def test_live_and_a_warmup_that_starts_on_the_next_day(self):
+        s, df, _ = self.half_day()
+        for engine in ENGINES:
+            live = s.live(engine=engine)
+            steps = [live.update(**r) for r in live_rows(s, df)]
+            self.assertEqual([(x.evaluation["state"], x.evaluation["day"]) for x in steps][3:],
+                             [("active", 1), ("passed", 2)])  # the state now, and today's day
+            live = s.live(engine=engine)
+            quiet(live.warmup, df.iloc[:4])
+            ev = quiet(live.warmup, df.iloc[4:]).evaluation
+            self.assertEqual((ev.verdict, ev.day, str(ev.date), ev.equity, ev.bar),
+                             ("passed", 1, "2024-07-03", 50_600.0, None))
+
+    def test_a_failure_on_the_bar_that_closed_a_passed_day(self):
+        """With ``on_pass="continue"`` the account goes on; the bar that closes the passed day may buy and fall through
+        the drawdown. Its event is then the failure, and the verdict is the first decisive event (design 0037, §13)."""
+        times = pd.DatetimeIndex(list(chicago("2024-07-03", 8, 4)) + list(chicago("2024-07-04", 17, 2)))
+        rows = [bar(18000, sig=1), bar(18000, c=18030), bar(18030, ex=1), bar(18030, sig=1),
+                bar(18030, l=18000, c=18000), bar(18000)]
+        rules = AccountRules(on_pass="continue", max_drawdown=MaxDrawdown(2000, trail="none"), **self.RULES)
+        for engine in ENGINES:
+            s, df, _ = hand(rows, rules, times=times)
+            r = quiet(s.backtest, df, engine=engine)
+            self.assertEqual(r.bars["eval_event"].tolist(), [0, 0, 0, 0, 3, 0])
+            self.assertEqual((r.evaluation.verdict, r.evaluation.day), ("passed", 1))
+            self.assertEqual(r.evaluation.days["state"].iat[0], "active")  # it goes on trading
+            s, df, _ = hand(rows[:4] + [bar(18030, l=17700, c=17700), bar(17700)], rules, times=times)
+            r = quiet(s.backtest, df, engine=engine)
+            self.assertEqual(r.bars["eval_event"].iat[4], 2)
+            self.assertEqual((r.evaluation.verdict, r.evaluation.day), ("failed", 2))
+
+    def test_random_evaluations_name_the_day_the_engine_closed(self):
+        """Random rules on data whose days often lose their last bar: the verdict is the bars' first decisive event, and
+        its day the one the engine closed or breached on, on the whole run and in two warmups."""
+        def verdict(r):
+            decided = r.bars["eval_event"][r.bars["eval_event"].isin([engine_py.EV_DRAWDOWN, engine_py.EV_PASS])]
+            if not len(decided):
+                return "open" if (r.bars["eval_state"] > 0).any() else "not started"
+            return "passed" if decided.iloc[0] == engine_py.EV_PASS else "failed"
+        late = passed = failed = split = 0
+        for seed in range(N_SINGLE):
+            sp, df = corpus_data(seed)
+            unit = sp["n"] * sp["pv"] * 15.0
+            sp = {**sp, "target": round(unit * 1.5), "daily": None,
+                  "dd": None if seed % 2 else round(unit * 12.0)}
+            rng = np.random.default_rng(seed)
+            last = np.r_[df.index[1:] - df.index[:-1] > pd.Timedelta("1h"), False] | (df.index.hour == 23)
+            df = df[~(last & (rng.random(len(df)) < 0.7))]
+            s = build(sp, df.index)
+            days = passing_days(s, df)
+            res = {e: quiet(s.backtest, df, engine=e) for e in ENGINES}
+            for engine, r in res.items():
+                ev = r.evaluation
+                self.assertEqual(ev.verdict, verdict(r), (seed, engine))
+                want = next((w for w in days if w[0] == ev.verdict), (ev.verdict, None, None))
+                self.assertEqual(ev.day, want[1], (seed, engine))
+                if ev.verdict == "passed":
+                    self.assertAlmostEqual(ev.equity, want[2], places=6)
+                    self.assertEqual(ev.date, ev.days.loc[ev.day, "date"])
+            ev = res["python"].evaluation
+            if ev.verdict in ("open", "not started"):
+                continue
+            passed, failed = passed + (ev.verdict == "passed"), failed + (ev.verdict == "failed")
+            late += ev._late is not None
+            at = df.index.get_loc(ev.bar) + 1  # the second warmup starts right after the deciding day's last bar
+            for cut in {at, max(1, at - 30)}:
+                live = s.live(engine=ENGINES[-1])
+                first = quiet(live.warmup, df.iloc[:cut]).evaluation
+                if cut < len(df):
+                    res2 = quiet(live.warmup, df.iloc[cut:])
+                    second = res2.evaluation
+                    self.assertEqual(second.verdict, verdict(res2), seed)
+                    if first.verdict == ev.verdict:
+                        self.assertEqual(first.day, ev.day, seed)
+                    else:
+                        self.assertEqual((second.verdict, second.day, second.date), (ev.verdict, ev.day, ev.date), seed)
+                        split += 1
+        self.assertGreaterEqual(min(passed, failed, split), 10)
+        self.assertGreaterEqual(late, 8)
+
+
 def wide(seed, tight=True):
     """A strategy using the order layer's other features (design 0036's stop and stop-limit entries, expiry,
     fill-bar brackets, trails and breakevens; design 0039's percent costs, a cost series and a timetable; design

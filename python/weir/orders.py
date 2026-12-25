@@ -260,7 +260,10 @@ class Orders:
         the other extreme, close): an entry at the open checks the whole bar,
         one filled inside it only the path after its fill. The levels acting
         on that bar are the ones decided with the entry, priced from the fill
-        (as ``frozen=True`` places them). Default ``False``: brackets act from
+        (as ``frozen=True`` places them). Live, they are in no intent before
+        the entry fills: ``step.intents`` lists the entry alone, and the stop
+        and target from that bar's close on. Whoever sends the intents to a
+        broker must attach them to the entry's order. Default ``False``: brackets act from
         the next bar, as before. TradingView acts on the fill bar: a Pine port
         should set this to ``True`` to match it.
     exit_on_close
@@ -2856,7 +2859,9 @@ def cost_table(b, strategy, prices=None, exact=False, times=None, split=None):
     parts sum exactly, one fill at a time (slow on long runs); otherwise in floats, with numpy. A trade whose exit
     no column shows (``roll_fills``) has blank costs. ``split``: each
     bar's split, for a broker that rescales across them (design 0020): an exit pays on the shares it closed, those
-    after the splits. 0022's liquidation fee is not a cost here: ``res.margin`` reports it."""
+    after the splits. 0022's liquidation fee is not a cost here: ``res.margin`` reports it. A futures strategy's table
+    has a ``roll`` column before ``total``: what the trade's rolls cost, both legs' commissions and adverse moves, as
+    the broker booked them (``roll_cost``; the trade table's ``roll_costs``)."""
     import pandas as pd
 
     params = next(n for n in strategy.ir.nodes if n.op == "broker").params
@@ -2939,6 +2944,12 @@ def cost_table(b, strategy, prices=None, exact=False, times=None, split=None):
     if len(unknown):
         last_exit[unknown], is_open[unknown] = unknown_at, False
     order = np.r_[np.flatnonzero(~is_open), np.flatnonzero(is_open)]
+    names = COST_PARTS
+    if strategy.futures is not None:  # design 0038: a trade pays for the rolls after its entry's bar, up to its exit's
+        names = COST_PARTS + ("roll",)
+        cost, end = np.asarray(b["roll_cost"], dtype=float), np.where(is_open, n - 1, last_exit)
+        rolled = np.flatnonzero(~np.isnan(cost) & (cost != 0.0))
+        paid_on = [rolled[(rolled > e) & (rolled <= x)] for e, x in zip(t[entries].tolist(), end.tolist())]
     if exact:
         rows = [dict.fromkeys(COST_PARTS, Fraction(0)) for _ in range(n_tr)]
         s_amt, h_amt, fs, fh, pv = amounts[0], amounts[1], Fraction(bc["fs"]), Fraction(bc["fh"]), Fraction(bc["pv"])
@@ -2961,8 +2972,11 @@ def cost_table(b, strategy, prices=None, exact=False, times=None, split=None):
             for p_name, v in (("commission", comm), ("slippage", slip), ("spread", spread), ("impact", imp),
                               ("rounding", paid - slip - spread - imp)):
                 row[p_name] += v
-        parts = {p_name: [rows[k][p_name] for k in order] for p_name in COST_PARTS}
-        parts["total"] = [sum((rows[k][p_name] for p_name in COST_PARTS), Fraction(0)) for k in order]
+        if "roll" in names:
+            for row, at in zip(rows, paid_on):
+                row["roll"] = sum((Fraction(float(cost[i])) for i in at), Fraction(0))
+        parts = {p_name: [rows[k][p_name] for k in order] for p_name in names}
+        parts["total"] = [sum((rows[k][p_name] for p_name in names), Fraction(0)) for k in order]
         values = {k: pd.Series(v, dtype=object) for k, v in parts.items()}
     else:
         aq = np.abs(q)
@@ -2982,14 +2996,16 @@ def cost_table(b, strategy, prices=None, exact=False, times=None, split=None):
         per = {"commission": comm, "slippage": slip, "spread": spread, "impact": imp,
                "rounding": paid - slip - spread - imp}
         values = {k: np.bincount(trade, weights=v, minlength=n_tr)[order] for k, v in per.items()}
-        values["total"] = sum(values[k] for k in COST_PARTS)
+        if "roll" in names:
+            values["roll"] = np.array([float(np.sum(cost[at])) for at in paid_on], dtype=float)[order]
+        values["total"] = sum(values[k] for k in names)
     out = pd.DataFrame({"entry_bar": t[entries][order].astype(np.int64),
                         "exit_bar": np.where(is_open, -1, last_exit)[order].astype(np.int64),
                         "open": is_open[order]})
-    for k in COST_PARTS + ("total",):
+    for k in names + ("total",):
         out[k] = values[k]
     if len(unknown):
-        out.loc[np.isin(order, unknown), [*COST_PARTS, "total"]] = math.nan
+        out.loc[np.isin(order, unknown), [*names, "total"]] = math.nan
     return out
 
 
@@ -3106,6 +3122,10 @@ class _Seed:
         """The units this instrument held."""
         return self.kernels()[next(i for i, n in enumerate(self.strategy.ir.nodes) if n.op == "broker")].qty
 
+    def account(self):
+        """The broker of a strategy with account rules, whose fields hold the evaluation so far (design 0037)."""
+        return self.kernels()[next(i for i, n in enumerate(self.strategy.ir.nodes) if n.op == "broker")]
+
     def replay(self, feed):
         """The broker's margin args (initial, maintenance) on each row a warmup fed (``broker_args``). One instrument:
         two arrays; a panel: instrument -> (initial, maintenance), each in the instrument's time order."""
@@ -3157,7 +3177,8 @@ class _Seed:
         """The broker's state at the last close before the warmup, as ``_Impacts`` and ``excursions`` read a bar
         before the first: the position, average price, cash and resting levels (in the broker's units), the
         liquidation level, the waiting entry's stop and target values and its age (None without ``expire=``: the
-        broker doesn't count it), the open reference latched at that close (with ``capacity``), and the margin rates read there."""
+        broker doesn't count it), the open reference latched at that close (with ``capacity``), the margin rates read
+        there, and the financing charged so far."""
         if self._row is None:
             s = self.strategy
             kernels = self.kernels()
@@ -3169,7 +3190,9 @@ class _Seed:
                    "liq_price": br._liq_check(br.m_l, br.m_s) if br.margin else math.nan, "next_entry": br.pend,
                    "pend_stop": br.pend_stop, "pend_target": br.pend_target,
                    "age": br.age if br.expire != 0.0 else None,
-                   "rates": (br.i_l, br.m_l, br.i_s, br.m_s) if br.margin else None}
+                   "rates": (br.i_l, br.m_l, br.i_s, br.m_s) if br.margin else None,
+                   "financing": {"funding": br.cum_funding, "borrow": br.cum_borrow, "carry": br.cum_carry}
+                   if br.financing else dict.fromkeys(("funding", "borrow", "carry"), 0.0)}
             if "open_volume" not in s.output_names:
                 self._row = row
                 return row
@@ -3392,14 +3415,16 @@ def _usable(w):
     return w > 0.0  # False for NaN, zero and negative (D3)
 
 
-def _instrument_capacity(b, cap, open_from) -> dict:
-    """The capacity counts of one instrument's bars (``b``: column -> array, in time order)."""
+def _instrument_capacity(b, cap, open_from, seed=None) -> dict:
+    """The capacity counts of one instrument's bars (``b``: column -> array, in time order). ``seed``: the state a live
+    warmup that continues another started from (``_Seed``), whose open reference the first bar's open fills read."""
     f = {c: np.asarray(b[c], dtype=float) for c in ("entry_req", "entry_qty", "entry_price", "exit_price",
                                                      "exit_reason", "exit_qty", "exit2_price", "exit2_reason",
                                                      "exit2_qty", "impact", "volume", "open_volume")}
     T = len(f["volume"])
     w_bar = f["volume"]
-    w_open = w_bar if open_from == 1.0 else np.r_[math.nan, f["open_volume"][:-1]] if T else w_bar
+    w_open = w_bar if open_from == 1.0 else np.r_[math.nan if seed is None else seed.row()["open_volume"],
+                                                f["open_volume"][:-1]] if T else w_bar
     req, got = f["entry_req"], f["entry_qty"]
     due = ~np.isnan(req) & (req != 0.0)
     filled = np.where(np.isnan(got), 0.0, np.abs(got))
@@ -3435,7 +3460,7 @@ def _instrument_capacity(b, cap, open_from) -> dict:
     return out
 
 
-def capacity_summary(instruments, trades, strategy) -> dict:
+def capacity_summary(instruments, trades, strategy, seeds=None) -> dict:
     """``res.capacity`` (design 0021, D14) from the bars of each instrument
     and the trade list. ``fill_rate`` is filled over requested entry units
     (the requested size of an entry that filled nothing has no fill price);
@@ -3445,9 +3470,11 @@ def capacity_summary(instruments, trades, strategy) -> dict:
     impact over the closed trades' P&L before impact (NaN unless positive);
     ``starved`` counts bars where an order filled nothing and a reference
     volume was NaN, zero or negative (W0912); ``over_cap`` counts forced
-    fills (delistings) past the cap (W0913)."""
+    fills (delistings) past the cap (W0913). ``seeds``: each instrument's
+    ``_Seed`` or None, for a live warmup that continues another."""
     cap, _k, open_from = strategy._capacity_params
-    parts = [_instrument_capacity(b, cap, open_from) for b in instruments]
+    seeds = [None] * len(instruments) if seeds is None else seeds
+    parts = [_instrument_capacity(b, cap, open_from, seed) for b, seed in zip(instruments, seeds)]
     total = {k: sum(p[k] for p in parts) for k in ("entries", "entries_capped", "requested", "filled", "impact",
                                                     "starved", "over_cap")}
     part = [x for p in parts for x in p["participation"]]
@@ -3492,7 +3519,7 @@ def _first(times, flags):
     return times[hit[0]] if times is not None else int(hit[0])
 
 
-def margin_summary(instruments, times=None) -> dict:
+def margin_summary(instruments, times=None, seeds=None) -> dict:
     """``res.margin`` (design 0022) from each instrument's bars (``b``: column ->
     array, in time order; ``times``: each one's bar labels, or None for
     positions). Counts: ``liquidations`` (exits with reason ``liquidation``),
@@ -3503,7 +3530,10 @@ def margin_summary(instruments, times=None) -> dict:
     money); ``first_capped`` / ``first_clamped`` (the first bar of each, the
     earliest instrument's); and the financing totals ``funding``, ``borrow``,
     ``carry`` (costs positive: a short collecting funding drives ``funding``
-    negative), each instrument's last value summed in lane order."""
+    negative), each instrument's last value summed in lane order. ``seeds``:
+    each instrument's ``_Seed`` or None: a live warmup that continues another
+    counts from the totals it started with (the columns are the account's since
+    its first bar)."""
     out = {"liquidations": 0, "capped": 0, "clamped": 0, "refused": 0, "forgiven": 0.0,
            "funding": 0.0, "borrow": 0.0, "carry": 0.0, "first_capped": None, "first_clamped": None}
     for j, b in enumerate(instruments):
@@ -3516,7 +3546,10 @@ def margin_summary(instruments, times=None) -> dict:
         for key in ("funding", "borrow", "carry"):
             col = np.asarray(b[key], dtype=float)
             if len(col):
-                out[key] = out[key] + float(col[-1])
+                last = float(col[-1])
+                if seeds is not None and seeds[j] is not None:
+                    last = last - seeds[j].row()["financing"][key]
+                out[key] = out[key] + last
         for key, col in (("first_capped", "margin_capped"), ("first_clamped", "margin_clamped")):
             first = _first(at, b[col])
             if first is not None and (out[key] is None or first < out[key]):
@@ -3724,7 +3757,7 @@ class Result(Tables):
         if self.strategy.capacity is None:
             return None
         if not hasattr(self, "_capacity"):
-            self._capacity = capacity_summary([self.bars], self.trades, self.strategy)
+            self._capacity = capacity_summary([self.bars], self.trades, self.strategy, [self._seed])
         return self._capacity
 
     def costs(self, exact: bool = False):
@@ -3734,7 +3767,9 @@ class Result(Tables):
         ``exact=True`` gives them as Fractions, which sum exactly (``cost_table``), and is slow on long runs (tens
         of seconds at a million bars, where floats take a fraction of a second). They come from the bars (and,
         for a capacity strategy without percent costs, the open and close the backtest kept). 0022's liquidation
-        fee isn't among them: ``res.margin`` reports it."""
+        fee isn't among them: ``res.margin`` reports it. A futures strategy's table has one more column, ``roll``: what
+        the trade paid to roll from contract to contract, both legs' commission, slippage and spread together
+        (``trades["roll_costs"]``)."""
         times = self._times_us()
         return cost_table(self.bars, self.strategy, self._prices, exact, times[0] if times else None,
                           self._split)
@@ -3807,7 +3842,7 @@ class Result(Tables):
         if not hasattr(self, "_margin"):
             index = self.bars.index
             times = None if index is None or type(index).__name__ == "RangeIndex" else [index]
-            self._margin = margin_summary([self.bars], times)
+            self._margin = margin_summary([self.bars], times, [self._seed])
         return self._margin
 
     @property
@@ -3818,7 +3853,7 @@ class Result(Tables):
             return None
         if not hasattr(self, "_evaluation"):
             from .account_rules import EvaluationReport
-            self._evaluation = EvaluationReport(self.bars, self.strategy, self.strategy._account_params)
+            self._evaluation = EvaluationReport(self.bars, self.strategy, self.strategy._account_params, self._seed)
         return self._evaluation
 
     def _times_us(self) -> list:
@@ -4016,7 +4051,7 @@ class PanelResult(Tables):
         if not hasattr(self, "_capacity"):
             cols = {c: self.bars[c].to_numpy() for c in self.bars.columns if c not in ACCOUNT_OUTPUTS}
             per = [{c: v[self._rows[n]] for c, v in cols.items()} for n in self.instruments]
-            self._capacity = capacity_summary(per, self.trades, self.strategy)
+            self._capacity = capacity_summary(per, self.trades, self.strategy, self._lane_seeds())
         return self._capacity
 
     @property
@@ -4028,8 +4063,13 @@ class PanelResult(Tables):
         if not hasattr(self, "_margin"):
             cols = {c: self.bars[c].to_numpy() for c in self.bars.columns if c not in ACCOUNT_OUTPUTS}
             per = [{c: v[self._rows[n]] for c, v in cols.items()} for n in self.instruments]
-            self._margin = margin_summary(per, [self._times[self._rows[n]] for n in self.instruments])
+            self._margin = margin_summary(per, [self._times[self._rows[n]] for n in self.instruments],
+                                          self._lane_seeds())
         return self._margin
+
+    def _lane_seeds(self) -> list:
+        """Each instrument's state when a live warmup that continues another began (``_Seed``), or None."""
+        return [None if self._seed is None else self._seed.lane(n) for n in self.instruments]
 
     def _times_us(self) -> list:
         import pandas as pd
@@ -4067,6 +4107,8 @@ class Step:
     bar), the fills the backtest makes on this bar, and the market-on-close
     order this bar's close needed (``exit_on_close`` is decided from the clock
     and earlier bars only, so a live trader can compute it before the close).
+    With ``exits_on_fill_bar=True`` the stop and target acting on the entry's
+    own bar are in no intent before it, only in ``expected_fills`` once hit.
     With ``capacity=`` (design 0021, D12), ``unfilled`` lists the orders the
     model cut on this bar, with the part cut; else it is empty. With
     ``margin=`` (design 0022, §6), ``margin`` is ``{equity, maintenance,
@@ -4110,6 +4152,11 @@ class FuturesStep(Step):
 
 def intents(v: dict, cap=None) -> list:
     """Orders to have working at the broker from the next bar, from one bar's columns.
+
+    With ``exits_on_fill_bar=True`` the stop and the target also act on the
+    bar the entry fills on, and are in no intent before it: the entry is
+    listed alone, and they follow from that bar's close on. An exit on the
+    entry's own bar is only seen afterwards, in ``Step.expected_fills``.
 
     With ``capacity=`` (``cap``: the max participation, design 0021, D12), an
     order filling at the next open carries ``max_qty``, the model's budget

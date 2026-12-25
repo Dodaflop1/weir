@@ -23,7 +23,8 @@ sys.path.insert(0, HERE)
 
 import weir  # noqa: E402
 from test_futures import make_bars, nq, table, grid, last_of, US_H  # noqa: E402
-from test_futures_roll import (CHI_TZ, FILL, col, feed_live, flat, hand_case_rows, hand_chain, quiet, two)  # noqa: E402
+from test_futures_roll import (CHI_TZ, FILL, col, feed_live, flat, hand_case_rows, hand_chain, long_from_entry,  # noqa: E402
+                               quiet, random_chain, random_strategy, two)
 from weir import (Costs, Margin, Orders, Price, Time, adjusted, contracts, ema, from_entry, limit, orders,  # noqa: E402
                   strategy, where)
 from weir import futures as wf  # noqa: E402
@@ -243,6 +244,72 @@ class RandomChains(unittest.TestCase):
                         held = None
             self.assertEqual(got, tr[["entry_bar", "exit_bar", "entry_price", "reason", "entry_contract",
                                       "exit_contract"]].values.tolist())
+
+
+class RollCosts(unittest.TestCase):
+    """``res.costs()`` of a futures strategy has what its rolls cost, so the total is all the trade paid."""
+
+    def check(self, res, ticks, unit=2.5):
+        """Each closed trade's total is its P&L before costs (every leg at the market's price) less its P&L, for a
+        strategy that pays ``unit`` a contract and ``ticks`` ticks; the rolls paid what the bars booked."""
+        c, exact, tr = res.costs(), res.costs(exact=True), res.trades
+        self.assertEqual(list(c.columns), ["entry_bar", "exit_bar", "open", "commission", "slippage", "spread", "impact",
+                                           "rounding", "roll", "total"])
+        frame, b = res.futures.frame, res.bars
+        old_open, new_open = frame["_roll_old_open"].to_numpy(), frame["open"].to_numpy()
+        rolled = b["roll_old_price"].notna().to_numpy()
+        crossed = 0
+        for k, x in tr.iterrows():
+            row = c.iloc[k]
+            self.assertEqual((row["entry_bar"], row["exit_bar"]), (x["entry_bar"], x["exit_bar"]))
+            if x["reason"] == "unknown":
+                self.assertTrue(row[["commission", "roll", "total"]].isna().all())
+                continue
+            raw, points = x["entry_price"] - x["side"] * ticks * 0.25, 0.0
+            for i in np.flatnonzero(rolled[x["entry_bar"] + 1:x["exit_bar"] + 1]) + x["entry_bar"] + 1:
+                points, raw, crossed = points + old_open[i] - raw, new_open[i], crossed + 1
+            points += x["exit_price"] + x["side"] * ticks * 0.25 - raw
+            gross = x["side"] * x["qty"] * 20.0 * points
+            self.assertAlmostEqual(row["total"], gross - x["pnl"], places=5)
+            self.assertAlmostEqual(row["roll"], x["roll_costs"], places=9)
+            self.assertAlmostEqual(row["commission"], 2 * unit * x["qty"], places=9)
+            parts = exact.iloc[k][["commission", "slippage", "spread", "impact", "rounding", "roll"]]
+            self.assertEqual(sum(parts), exact.iloc[k]["total"])
+            self.assertAlmostEqual(float(exact.iloc[k]["total"]), row["total"], places=6)
+        if res.open_trade is not None:
+            self.assertAlmostEqual(c["roll"].iloc[-1], res.open_trade["roll_costs"], places=9)
+        return crossed
+
+    def test_random_chains(self):
+        roll = Costs(commission_per_unit=1.0, slippage_ticks=3)
+        crossed = 0
+        for seed in range(9):
+            kw = [{}, {"roll_costs": roll}, {"roll_costs": roll, "roll_fill": "spread"}][seed % 3]
+            s, chain = random_strategy(seed, costs=Costs(commission_per_unit=2.5, slippage_ticks=1), **kw), random_chain(seed)
+            for engine in ("python", "rust") if weir.engine() == "rust" else ("python",):
+                crossed += self.check(quiet(s.backtest, chain, engine=engine), 1)
+        self.assertGreater(crossed, 20)
+
+    def test_hand_cases(self):
+        """A trade rolled once: 15 for its own two fills, and for its roll 15, 22 with ``roll_costs`` and 11 as a spread
+        (one contract). An exit the bars don't show leaves the row blank."""
+        roll = Costs(commission_per_unit=1.0, slippage_ticks=2)
+        for kw, paid in (({}, 15.0), ({"roll_costs": roll}, 22.0), ({"roll_costs": roll, "roll_fill": "spread"}, 11.0)):
+            s = long_from_entry(costs=Costs(commission_per_unit=2.5, slippage_ticks=1), **kw)
+            chain = hand_chain(hand_case_rows(low_new=19700.0))
+            c, tr = quiet(s.backtest, chain).costs(), quiet(s.backtest, chain).trades
+            self.assertEqual((c["roll"].iat[0], c["total"].iat[0]), (paid, 15.0 + paid))
+            free = quiet(long_from_entry().backtest, chain).trades
+            self.assertAlmostEqual(free["pnl"].iat[0] - tr["pnl"].iat[0], 15.0 + paid, places=6)
+        s = buyer(costs=Costs(commission_per_unit=2.5, slippage_ticks=1))
+        self.check(quiet(s.backtest, hand_chain(rows(bar=(21000, 21000, 19000, 19500)))), 1)
+
+    def test_a_strategy_without_futures_has_no_such_column(self):
+        @weir.strategy(size=weir.units(1), costs=Costs(commission_per_unit=1.0))
+        def s(open: Price, high: Price, low: Price, close: Price) -> Orders:
+            return Orders(entry=1.0)
+        df = pd.DataFrame({k: [10.0] * 4 for k in ("open", "high", "low", "close")})
+        self.assertNotIn("roll", s.backtest(df).costs().columns)
 
 
 class NothingElseChanges(unittest.TestCase):

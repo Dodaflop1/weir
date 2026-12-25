@@ -25,7 +25,8 @@ import test_split_trades as st  # noqa: E402
 import weir  # noqa: E402
 from test_broker_splits import pf_panel, pf_split, random_pf  # noqa: E402
 from test_excursions import quiet, single_cases  # noqa: E402
-from weir import Bool, Costs, Events, Orders, Price, Ratio, Time, limit, rolling_mean, units, where  # noqa: E402
+from weir import (Bool, Capacity, Costs, Events, Orders, Price, Ratio, Time, Volume, lag, limit, rolling_mean,  # noqa: E402
+                  units, where)
 
 ENGINES = ["python"] + (["rust"] if weir.engine() == "rust" else [])
 KEEP = ["side", "entry_price", "pnl", "fill_price", "mae", "mfe", "mae_pct", "mfe_pct", "stop_distance", "mae_r", "mfe_r"]
@@ -472,6 +473,50 @@ class CarriedIn(unittest.TestCase):
                                 self.assertEqual(row["reason"], a["reason"], (label, cut))
         self.assertGreater(closed, 300)
         self.assertGreater(n, closed)
+
+
+class Summaries(unittest.TestCase):
+    """``res.margin`` and ``res.capacity`` of a part count that part only."""
+
+    def test_financing(self):
+        """A long held for 100 hours, paying 0.01 an hour per unit: each part's funding is what its equity lost."""
+        @weir.strategy(size=units(100), capital=100_000, funding_pct=0.01, funding_every="1h", bar="1h", borrow_pct=5.0,
+                       cash_pct=5.0, sleeves=2)
+        def held(open: Price, high: Price, low: Price, close: Price, e: Ratio) -> Orders:
+            return Orders(entry=e)
+        n = 100
+        df = pd.DataFrame({k: 100.0 for k in ("open", "high", "low", "close")},
+                          index=pd.date_range("2024-01-01", periods=n, freq="h", tz="UTC"))
+        long = pd.concat({"A": df.assign(e=1.0), "B": df.iloc[30:].assign(e=-1.0)}, names=["instrument", "time"])
+        long = long.swaplevel().sort_index()
+        times = long.index.get_level_values(0)
+        whole = held.backtest(long)
+        for engine in ENGINES:
+            live = held.live(universe=["A", "B"], engine=engine)
+            parts = [live.warmup(long[(times >= df.index[a]) & (times < df.index[a] + pd.Timedelta("25h"))])
+                     for a in range(0, n, 25)]
+            for key in ("funding", "borrow", "carry"):
+                self.assertAlmostEqual(sum(p.margin[key] for p in parts), whole.margin[key], places=8)
+            before = 100_000.0
+            for p in parts:
+                paid = sum(p.margin[k] for k in ("funding", "borrow", "carry"))
+                self.assertAlmostEqual(before - p.equity.iloc[-1], paid, places=6)
+                alone = sum(p[name].margin["funding"] for name in p.instruments)
+                self.assertAlmostEqual(alone, p.margin["funding"], places=9)
+                before = p.equity.iloc[-1]
+
+    def test_an_exit_cut_at_a_parts_first_open(self):
+        """The cap cuts the exit at the open to 60 units and leaves none for the close: not a bar without volume."""
+        @weir.strategy(size=units(100), capital=100_000, capacity=Capacity(0.1))
+        def cut(open: Price, high: Price, low: Price, close: Price, volume: Volume, e: Ratio, x: Ratio) -> Orders:
+            return Orders(entry=e, exit=x == 1.0, exit_on_close=lag(x, 1) == 1.0)
+        df = pd.DataFrame({k: 100.0 for k in ("open", "high", "low", "close")},
+                          index=pd.date_range("2024-01-01", periods=6, tz="UTC"))
+        df = df.assign(volume=[1000.0, 1000, 600, 500, 1000, 1000], e=[1.0, 0, 0, 0, 0, 0], x=[0.0, 0, 1, 0, 0, 0])
+        self.assertEqual(cut.backtest(df).capacity["starved"], 0)
+        for engine in ENGINES:
+            live = cut.live(engine=engine)
+            self.assertEqual([live.warmup(d).capacity["starved"] for d in (df.iloc[:3], df.iloc[3:])], [0, 0])
 
 
 if __name__ == "__main__":
