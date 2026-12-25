@@ -216,7 +216,7 @@ class RandomEntryControl(unittest.TestCase):
         s, data = make(exit_on_close=True), bars()
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            rep = research.fragility(s, data, control=6, seed=2)
+            rep = research.fragility(s, data, control=6, seed=2, workers=1)
         want = research.random_entry_control(s, data, runs=6, seed=2)
         row = rep.table.iloc[0]
         self.assertEqual((row["control_pct"], row["control_median"]), (want["percentile"], want["median"]))
