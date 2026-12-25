@@ -116,6 +116,13 @@
 //! the flag word; no inputs or outputs of its own. A backtest runs the nodes
 //! between the two row by row, and every other node as before.
 //!
+//! **Scaling** (IR 32, design 0036 phase 5): a strategy may add to its position
+//! (`pyramiding=`), close a fraction of it at the next open (`part()`), and
+//! have up to three targets that each close a part (`leg()`). Bit 16 of the
+//! flag word; the broker reads the legs' fractions and levels as inputs, and
+//! appends 6 to 25 outputs: a slot for each exit a bar can have, the entries,
+//! and what each leg still has to close.
+//!
 //! **Restarts** (design 0006, D7): [`Stream::snapshot`] saves a stream's
 //! exact state as bytes and [`Stream::restore`] brings it back, continuing
 //! bit for bit as if it had never stopped, so a live process needn't replay
@@ -2333,3 +2340,5 @@ mod adjust_tests;
 mod split_tests;
 #[cfg(test)]
 mod trade_tests;
+#[cfg(test)]
+mod scaling_tests;

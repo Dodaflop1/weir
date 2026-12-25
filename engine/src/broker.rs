@@ -4796,7 +4796,7 @@ mod tests {
         assert!(err("8193", 26).contains(
             "bit 13, funding on a part-filled exit's rest (LUC-178), needs IR 27 or later (this file is IR 26)"));
         assert!(err("16385", 27).contains("flag bit 14, sizing (design 0036), needs IR 30"));
-        assert!(err("65537", 27).contains("reserved bits (0x10000)"));
+        assert!(err("131073", 27).contains("reserved bits (0x20000)"));
         assert!(err(&format!("{}", (1u64 << 52) + 1), 15).contains("reserved"));
         for bad in ["0", "-1", "0.5", "9007199254740992", "1e300", "inf", "nan", "", "one"] {
             assert!(err(bad, 15).contains("flag word"), "{bad}");
@@ -5294,9 +5294,10 @@ mod tests {
                               // account rules refuse capacity (design 0037, §13): their outputs follow, tested apart
                               // and so do futures rolls (design 0038): theirs follow the account rules', and
                               // sizing's (design 0036, phase 3) theirs
-                              account: None, roll: None, rest_funding: false, sizing: None, trade: false };
-        let all = Broker::with_blocks(&[0; N_ARGS_MAX - 8], &p, None, blocks).unwrap();
-        assert_eq!((all.n_out(), all.in_place), (N_OUT - ACCOUNT_OUTPUTS - 8, true));
+                              account: None, roll: None, rest_funding: false, sizing: None, trade: false,
+                              scaling: None }; // refused with capacity and margin (design 0036, D16)
+        let all = Broker::with_blocks(&[0; N_ARGS_MAX - 8 - SCALING_ARGS], &p, None, blocks).unwrap();
+        assert_eq!((all.n_out(), all.in_place), (N_OUT - ACCOUNT_OUTPUTS - 8 - SCALING_OUTPUTS, true));
     }
 
     #[test]
@@ -5341,7 +5342,7 @@ mod tests {
         assert!(err("2060", 16).contains("bit 11, account rules (design 0037), needs IR 25"));
         assert!(err("8204", 16).contains("bit 13, funding on a part-filled exit's rest (LUC-178), needs IR 27"));
         assert!(err("16396", 16).contains("flag bit 14, sizing (design 0036), needs IR 30"));
-        assert!(err("65548", 16).contains("reserved bits (0x10000)"));
+        assert!(err("131084", 16).contains("reserved bits (0x20000)"));
         assert_eq!(flagged_params(1), N_PARAMS_CAPACITY);
         assert_eq!((flagged_params(4), flagged_params(8), flagged_params(13)), (24, 23, 32));
     }
@@ -5997,7 +5998,7 @@ mod tests {
         assert!(parse_flag_word("32768", 30).unwrap_err().contains("needs IR 31"));
         assert_eq!(parse_flag_word("32768", 31), Ok(32768));
         assert_eq!(flagged_params(32768), N_PARAMS + 3); // trade state adds no params
-        assert!(parse_flag_word("65536", 31).unwrap_err().contains("bits 16 to 52"));
+        assert!(parse_flag_word("131072", 32).unwrap_err().contains("bits 17 to 52"));
         assert!(parse_flag_word("4096", 25).unwrap_err().contains("needs IR 26"));
         assert_eq!(flagged_params(256), N_PARAMS + 3 + 4);
     }
@@ -6005,7 +6006,7 @@ mod tests {
     #[test]
     fn the_flag_word_at_ir_23() {
         // IR 24: calendar fields, no broker bit; IR 25: account rules, bit 11
-        assert_eq!(crate::ir::MAX_VERSION, TRADE_VERSION); // IR 31: trade state, bit 15; IR 30: sizing, bit 14; IR 27: LUC-178, bit 13; IR 26: rolls, bit 12
+        assert_eq!(crate::ir::MAX_VERSION, SCALING_VERSION); // IR 32: scaling, bit 16; IR 31: trade state, bit 15; IR 30: sizing, bit 14; IR 27: LUC-178, bit 13; IR 26: rolls, bit 12
         assert_eq!(parse_flag_word("8201", 27), Ok(8201));
         assert_eq!(flagged_params(8201), flagged_params(9)); // the bit adds no params
         assert_eq!(parse_flag_word("4096", 26), Ok(4096));

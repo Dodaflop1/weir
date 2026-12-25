@@ -225,7 +225,7 @@ const char *weir_last_error(void);
 /* ---------------------------------------------------------------- programs */
 
 /* Load a program from IR text: the contents of a file saved by Python's
- * signal.save() (IR 7 to 31; IR 17 for event inputs, design 0023), or
+ * signal.save() (IR 7 to 32; IR 17 for event inputs, design 0023), or
  * signal.ir.to_text() (IR 1 to 6). A
  * strategy's broker has 15 outputs per bar, or 18 when it can exit twice in
  * one bar (IR 10, design 0016: a reversal at the open, then a market-on-close
@@ -277,6 +277,15 @@ const char *weir_last_error(void);
  * cash_short; the size and a lot input are inputs like any other.
  * Rules that read their own trade (IR 31, design 0036 phase 4) add no input
  * and no output.
+ * Several entries in one position, exits in parts and target legs (IR 32,
+ * design 0036 phase 5) append, after every other block, exit_qty and
+ * exit2_qty (the units each exit slot closed), for every leg after the first
+ * another exit slot (exit3_price, exit3_reason, exit3_pnl, exit3_qty, and
+ * exit3_adverse with a percent cost or a cost series), entries, entry_after
+ * (how many of the bar's exits came before its entry), exit_size and
+ * leg_merged, with legs each one's units and the second and third one's
+ * level, and with a futures chain roll_qty. Such a broker has the second exit
+ * slot always.
  * Count a program's outputs with
  * weir_program_outputs; nothing else differs. `ir` is a
  * NUL-terminated UTF-8 string. Returns a new program, which the caller frees

@@ -307,7 +307,7 @@ class FlagWord(unittest.TestCase):
                       self.refused(self.edited(17, "8193")))
         self.assertIn("needs IR 30", self.refused(self.edited(17, "16385")))  # sizing (design 0036, phase 3)
         self.assertIn("needs IR 31", self.refused(self.edited(17, "32769")))  # trade state (design 0036, phase 4)
-        self.assertIn("reserved bits (0x10000)", self.refused(self.edited(17, "65537")))
+        self.assertIn("reserved bits (0x20000)", self.refused(self.edited(17, "131073")))
         self.assertIn("bit 8, percent costs (design 0039), needs IR 21", self.refused(self.edited(17, "257")))
         self.assertIn("reserved bits", self.refused(self.edited(17, str(1 + (1 << 52)))))
         for bad in ("0", "-1", "1.5", "9007199254740992", "inf", "nan", "x"):

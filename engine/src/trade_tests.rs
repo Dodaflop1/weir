@@ -92,8 +92,13 @@ fn hand_mismatch() -> Option<String> {
 
 /// `v31_trade_state` in blocks of every size and through a stream snapshotted every seven rows, then the panel goldens.
 fn goldens_mismatch() -> Option<String> {
-    let p = Program::load(golden_dir().join("v31_trade_state.weir-ir")).unwrap();
-    let text = std::fs::read_to_string(golden_dir().join("v31_trade_state.golden")).unwrap();
+    replay_mismatch("v31_trade_state").or_else(check_goldens)
+}
+
+/// A one-instrument golden in blocks of every size, then through a stream snapshotted every seven rows.
+pub(crate) fn replay_mismatch(name: &str) -> Option<String> {
+    let p = Program::load(golden_dir().join(format!("{name}.weir-ir"))).unwrap();
+    let text = std::fs::read_to_string(golden_dir().join(format!("{name}.golden"))).unwrap();
     let hex = |s: &str| f64::from_bits(u64::from_str_radix(s, 16).unwrap());
     let rows: Vec<(Vec<f64>, Vec<f64>)> = text.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()).map(|l| {
         let (ins, outs) = l.split_once("->").unwrap();
@@ -121,7 +126,7 @@ fn goldens_mismatch() -> Option<String> {
             return Some(format!("live: output {j} at row {r}: {} != {}", live[j], want[j]));
         }
     }
-    check_goldens()
+    None
 }
 
 #[test]
