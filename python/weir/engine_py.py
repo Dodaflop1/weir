@@ -5460,9 +5460,10 @@ class Broker:
             return NAN if up else -float(MAX_TICKS)
         return n
 
-    def _a_nearer(self, T):
-        """(the account level, its rule): the nearer of ``A(F)`` and ``A(T)``, the drawdown at a tie (§3.3)."""
-        a_f, a_t = self._a_level(self._F()), self._a_level(T)
+    def _a_nearer(self, T, F=None):
+        """(the account level, its rule): the nearer of ``A(F)`` and ``A(T)``, the drawdown at a tie (§3.3). ``F``: the
+        daily floor, today's unless given."""
+        a_f, a_t = self._a_level(self._F() if F is None else F), self._a_level(T)
         if _isnan(a_f):
             return a_t, EV_DRAWDOWN
         if _isnan(a_t):
@@ -5518,6 +5519,11 @@ class Broker:
         if rule:
             self._breach(rule)
 
+    def _day_over(self) -> bool:
+        """Whether the next row starts a new day: this day was closed by its own row, or the last row, one without
+        prices, reaches its end."""
+        return self.day_closed or self.last_t + self.a_bar >= self.day_end
+
     def _entry_blocked(self) -> bool:
         """§3.2 step 5 (D6): whether no entry can fill on the next bar, decided at the last row (``last_t``: this
         close, or a later row without prices) from what it knows: the evaluation not running (before its start,
@@ -5527,7 +5533,7 @@ class Broker:
         state, so the next step reads it again before its day roll (``a_blocked``)."""
         if not self._armed():
             return True
-        if self.day_closed or self.last_t + self.a_bar >= self.day_end:
+        if self._day_over():
             return False
         return (self.ev_state == S_PAUSED or (self.max_trades != 0.0 and self.trades >= self.max_trades)
                 or self.last_t + 2.0 * self.a_bar > self.flat_at)
@@ -5549,8 +5555,16 @@ class Broker:
         return not refused
 
     def _rule_level(self) -> float:
-        """The price at which the account would hit the nearer of its limits now (``rule_level``); NaN: none."""
-        return self._a_nearer(self._T())[0] if self._armed() and self.qty != 0.0 else NAN
+        """The price at which the account would hit the nearer of its limits on the next bar (``rule_level``); NaN: none.
+        Once the day is over (``_day_over``) those are the next day's: its daily floor starts from the equity at the
+        last close with prices, and an end-of-day trail has moved with it, as ``_account_roll`` does on the next
+        row."""
+        if not self._armed() or self.qty == 0.0:
+            return NAN
+        if not self._day_over():
+            return self._a_nearer(self._T())[0]
+        peak = max(self.peak, self.last_eq) if self.a_trail == 1.0 else self.peak
+        return self._a_nearer(self._T(peak), NAN if self.realized else self.last_eq - self.daily)[0]
 
     def _account_outputs(self, equity) -> list:
         """The account block's outputs (``ACCOUNT_OUTPUT_NAMES``) with the state now and the bar's ``equity`` at the

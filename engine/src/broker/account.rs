@@ -325,7 +325,12 @@ impl Broker {
 
     /// (the account level, its rule): the nearer of `A(F)` and `A(T)`, the drawdown at a tie (§3.3).
     fn a_nearer(&self, t: f64) -> (f64, f64) {
-        let (a_f, a_t) = (self.a_level(self.floor_f(false)), self.a_level(t));
+        self.nearer_of(self.floor_f(false), t)
+    }
+
+    /// `a_nearer` with the daily floor `f`.
+    fn nearer_of(&self, f: f64, t: f64) -> (f64, f64) {
+        let (a_f, a_t) = (self.a_level(f), self.a_level(t));
         if a_f.is_nan() {
             return (a_t, EV_DRAWDOWN);
         }
@@ -442,6 +447,13 @@ impl Broker {
         }
     }
 
+    /// Whether the next row starts a new day: this day was closed by its own row, or the last row, one without
+    /// prices, reaches its end.
+    fn day_over(&self) -> bool {
+        let Some(r) = self.rules() else { return false };
+        self.ev.day_closed || self.ev.last_t + r.bar >= self.ev.day_end
+    }
+
     /// §3.2 step 5 (D6): whether no entry can fill on the next bar, decided at the last row from what it knows.
     fn entry_blocked(&self) -> bool {
         let Some(r) = self.rules() else { return false };
@@ -452,7 +464,7 @@ impl Broker {
             return self.ev.state == S_PAUSED && !self.ev.day_closed;
         }
         let ev = &self.ev;
-        if ev.day_closed || ev.last_t + r.bar >= ev.day_end {
+        if self.day_over() {
             return false;
         }
         ev.state == S_PAUSED || (r.max_trades != 0.0 && ev.trades >= r.max_trades)
@@ -475,9 +487,20 @@ impl Broker {
         !refused
     }
 
-    /// The price at which the account would hit the nearer of its limits now (`rule_level`); NaN: none.
+    /// The price at which the account would hit the nearer of its limits on the next bar (`rule_level`); NaN: none.
+    /// Once the day is over (`day_over`) those are the next day's: its daily floor starts from the equity at the last
+    /// close with prices, and an end-of-day trail has moved with it, as `account_roll` does on the next row.
     pub(super) fn rule_level(&self) -> f64 {
-        if self.armed() && self.qty != 0.0 { self.a_nearer(self.threshold(self.ev.peak)).0 } else { NAN }
+        let Some(r) = self.rules() else { return NAN };
+        if !self.armed() || self.qty == 0.0 {
+            return NAN;
+        }
+        if !self.day_over() {
+            return self.a_nearer(self.threshold(self.ev.peak)).0;
+        }
+        let peak = if r.trail == 1.0 { py_max(self.ev.peak, self.ev.last_eq) } else { self.ev.peak };
+        let floor = if r.realized { NAN } else { self.ev.last_eq - r.daily };
+        self.nearer_of(floor, self.threshold(peak)).0
     }
 
     /// The account block's outputs at their fixed positions, with the state now and the bar's `equity` at the
