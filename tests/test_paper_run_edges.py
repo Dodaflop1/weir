@@ -111,14 +111,16 @@ class OddLineBreaks(Runs):
 
 
 class MidnightTwice(Runs):
-    """Clocks that go back onto midnight (Havana): a feed written bar by bar, in one run."""
+    """Clocks that go back onto midnight (Havana), or skip it: a feed written bar by bar, in one run."""
 
-    def follow(self, first, n, bar="1h", offset=False, zone="America/Havana"):
-        starts = pd.date_range(first, periods=n, freq=bar, tz="UTC").tz_convert(zone)
+    def follow(self, first, n, bar="1h", offset=False, zone="America/Havana", lines=None):
         path = os.path.join(self.tmp, "feed.csv")
-        form = "%Y-%m-%d %H:%M" + ("%z" if offset else "")
-        lines = [f"{t.strftime(form)},{i},{i},{i},{i}\n" for i, t in enumerate(starts, 1)]
-        ends = [int(t.timestamp() * 1e6) + pd.Timedelta(bar) // pd.Timedelta("1us") for t in starts]
+        if lines is None:
+            starts = pd.date_range(first, periods=n, freq=bar, tz="UTC").tz_convert(zone)
+            form = "%Y-%m-%d %H:%M" + ("%z" if offset else "")
+            lines = ([f"{t.strftime(form)},{i},{i},{i},{i}\n" for i, t in enumerate(starts, 1)],
+                     [int(t.timestamp() * 1e6) + pd.Timedelta(bar) // pd.Timedelta("1us") for t in starts])
+        lines, ends = lines
         feed = Feed(path, "t,open,high,low,close\n", lines, ends)
         with feed.clock():
             run = Runner(one, bars=FollowBars(path, tz=zone), run_dir=self.dir(), bar=bar)
@@ -146,6 +148,18 @@ class MidnightTwice(Runs):
     def test_times_with_their_offset_go_on(self):
         run, error = self.follow("2025-11-02 03:00", 5, offset=True)
         self.assertEqual((error, len(run.equity)), (None, 5))
+
+    def test_a_midnight_that_is_skipped(self):
+        """9 March 2025 begins at 01:00: a bar stamped 00:00 took that place, and the real one was ignored."""
+        for bar in ("1h", "30min"):
+            lines = [f"2025-03-0{d},{x},{x},{x},{x}\n" for d, x in (("8 23:00", 1), ("9 00:00", 2), ("9 01:00", 3))]
+            ends = [int(pd.Timestamp(t, tz="UTC").timestamp() * 1e6) for t in
+                    ("2025-03-09 05:00", "2025-03-09 06:00", "2025-03-09 06:00:01")]
+            run, error = self.follow(None, 0, bar=bar, lines=(lines, ends))
+            self.assertIn("2025-03-09 00:00 never happens in America/Havana", error)
+            self.assertNotIn("revised", self.events(run))
+            run, error = self.follow(None, 0, bar=bar, lines=(lines[::2], ends[::2]))  # a correct feed
+            self.assertEqual((error, len(run.equity)), (None, 2))
 
     def test_daily_bars_are_dates(self):
         frame = pd.DataFrame({"t": ["2025-11-01", "2025-11-02", "2025-11-03"], **{c: [1.0, 2.0, 3.0] for c in

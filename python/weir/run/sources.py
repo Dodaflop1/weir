@@ -118,7 +118,7 @@ class CsvBars:
                                 f"`time=`; the columns are {list(self._cols)}")
             labels = self._cols.get("instrument")
         self.zone = tz if tz is not None else self._zone_of(times)
-        self._midnight = None  # why the first bar at a local midnight that comes twice can't be placed
+        self._midnight = None  # why the first bar at a local midnight that comes twice, or never, can't be placed
         self.t = self._times(times, what, bars=True)
         self.instrument = None
         if labels is not None:
@@ -191,7 +191,7 @@ class CsvBars:
             if self.tz is not None and v.dtype.kind == "M" and not isinstance(v.dtype, pd.DatetimeTZDtype):
                 if (v == v.dt.normalize()).all():  # dates: each is the first instant of its day in the zone
                     if bars:
-                        self._midnight = self._clock_change(v, skipped=False)
+                        self._midnight = self._clock_change(v)
                     return self._day_starts(v.dt.date)
                 problem = self._clock_change(v)
                 if problem:
@@ -204,13 +204,11 @@ class CsvBars:
         except Exception as e:  # noqa: BLE001 - pandas' ambiguous and missing local times have classes of their own
             raise DataError(f"the bars' times can't be read: {str(e) or type(e).__name__}") from None
 
-    def _clock_change(self, v, skipped=True) -> str | None:
-        """Why the first of the local times ``v`` that a clock change repeats (or, with ``skipped``, skips) can't be
-        placed, or None."""
+    def _clock_change(self, v) -> str | None:
+        """Why the first of the local times ``v`` that a clock change repeats or skips can't be placed, or None."""
         from zoneinfo import ZoneInfo
         zone = ZoneInfo(self.tz)
-        bad = v.notna() & v.dt.tz_localize(zone, ambiguous="NaT",
-                                           nonexistent="NaT" if skipped else "shift_forward").isna()
+        bad = v.notna() & v.dt.tz_localize(zone, ambiguous="NaT", nonexistent="NaT").isna()
         if not bad.any():
             return None
         t = v[bad].iloc[0]
