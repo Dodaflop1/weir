@@ -2504,6 +2504,7 @@ class LiveSignal(EventsMixin):
         not go back within an input; a rejected push changes nothing."""
         k, known, values = self._need_events().parse(name, None, known_at, period, revision, fields)
         self._stream.push_event(k, known, values)
+        self._events.pushed(k, None, known, values)
         self._sync()
 
     @property
@@ -2575,6 +2576,10 @@ class LiveSignal(EventsMixin):
             for (n, ty), arr in zip(self.signal.inputs, arrays):
                 self._log[n] += ticks.prices(arr, ty.tick).tolist() if ty.tick is not None else list(map(float, arr))
         if tables is not None:
+            for k, tb in enumerate(tables):
+                if self._events.decls[k].actions:
+                    for i in range(len(tb)):
+                        self._events.pushed(k, None, tb.known_at[i], tb.values(i))
             self._sync()
         return out, index, arrays
 

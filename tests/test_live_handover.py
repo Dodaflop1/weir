@@ -7,6 +7,7 @@ import json
 import os
 import random
 import sys
+import time
 import unittest
 import warnings
 
@@ -562,12 +563,6 @@ class RestartsByReplay(unittest.TestCase):
                             live.warmup(old.log, **table)
                             with self.assertWarnsRegex(weir.WeirWarning, "W0219"):
                                 live.event("actions", **PUSH)
-                            if program is hold and n == 3:  # no times: the split may be older than the log
-                                with self.assertRaisesRegex(MissingActionsError, "whether the split of 2"):
-                                    equity(live, 3)
-                                equity(live, 3, _split=2.0)
-                                self.assertEqual([equity(live, i) for i in range(4, 7)], want[4:])
-                                continue
                             self.assertEqual([equity(live, i) for i in range(n, 7)], want[n:])
 
     def test_sleeves_and_a_portfolio(self):
@@ -654,7 +649,7 @@ class LateSplitsInALog(unittest.TestCase):
                 for i in range(4):
                     equity(old, i)
                 live = hold.live(engine=engine)
-                live.warmup(old.log, actions=ACTIONS)
+                live.warmup(old.log.reset_index(drop=True), actions=ACTIONS)
                 live.event("actions", known_at=T[4], effective=T[0], split=4.0)
                 with self.assertRaisesRegex(MissingActionsError, "whether the split of 4"):
                     equity(live, 4)
@@ -694,14 +689,21 @@ class SplitsGivenThenPushed(unittest.TestCase):
                 live.event("actions", **{**PUSH, "split": 3.0})
                 self.assertEqual([equity(live, i) for i in (5, 6)], want[5:])
 
-    def test_a_split_of_another_row_is_still_late(self):
-        live = hold.live()
-        for i in range(5):
-            equity(live, i, _split=2.0 if i == 3 else 1.0)
-        with self.assertWarnsRegex(weir.WeirWarning, "W0917"):
-            live.event("actions", **{**PUSH, "effective": T[2]})
-        equity(live, 5)
-        self.assertEqual(live.log["_split"].tolist()[-1], 2.0)
+    def test_a_split_of_another_row(self):
+        """One of the ratio given later may be the one given, applied late: asked. Any other is late."""
+        for q in (2.0, 0.5):
+            live = hold.live()
+            for i in range(5):
+                equity(live, i, _split=2.0 if i == 3 else 1.0)
+            if q == 2.0:
+                live.event("actions", **{**PUSH, "effective": T[2]})
+                with self.assertRaisesRegex(MissingActionsError, "whether the split of 2"):
+                    equity(live, 5)
+                continue
+            with self.assertWarnsRegex(weir.WeirWarning, "W0917"):
+                live.event("actions", **{**PUSH, "effective": T[2], "split": q})
+            equity(live, 5)
+            self.assertEqual(live.log["_split"].tolist()[-1], q)
 
     def test_a_log_warmed_up_without_its_actions(self):
         want = hold.backtest(BARS, actions=ACTIONS).bars["equity"].tolist()
@@ -771,7 +773,13 @@ class WholeTablesAgain(unittest.TestCase):
                             raw(first, 0, T[1], T[3], 2.0)
                         state = AdjustingPrograms().rust(first, range(a), {3: 2.0})
                         live = weir.load_state(adjusts, state, engine=engine, clock=lambda: 0.0)
-                        live.warmup(BARS.iloc[a:6], actions=self.TABLE)
+                        if not told and a > 3:  # Rust may have been given the split's `_split`, or not
+                            with self.assertRaisesRegex(MissingActionsError, "Feed this row first"):
+                                live.warmup(BARS.iloc[a:6], actions=self.TABLE)
+                            equity(live, a, _split=1.0)
+                            live.warmup(BARS.iloc[a + 1:6], actions=self.TABLE)
+                        else:
+                            live.warmup(BARS.iloc[a:6], actions=self.TABLE)
                         self.assertEqual(equity(live, 6), want[6])
                         self.assertEqual(price_factor(live), 6.0)
 
@@ -844,6 +852,221 @@ class TheEngineHasASplitTwice(unittest.TestCase):
                 saved = weir.load_state(adjusts, live.state_bytes(), engine=engine, clock=lambda: 0.0)
                 self.assertEqual([equity(live, i) for i in range(3, 7)], [equity(saved, i) for i in range(3, 7)])
                 self.assertEqual(live.log["_split"].tolist()[-4:], [2.0, 1.0, 1.0, 1.0])
+
+
+HOUR = pd.Timedelta("1h")
+DAYS = pd.date_range("2024-06-03", periods=10, freq="1D", tz="UTC")
+
+
+class WhatTheLogSays(unittest.TestCase):
+    """A log names the splits each row applied, and a single instrument's has its rows' times, so a replay goes on as
+    the process that wrote it would have. Prices are flat: only the position tells."""
+
+    def step(self, live, i, **more):
+        row_ = {c: 100.0 for c in ("open", "high", "low", "close")}
+        return live.update(t=DAYS[i], **row_, **more).values["position"]
+
+    def push(self, live, q, eff, known):
+        live.event("actions", known_at=known, effective=DAYS[0] + eff * pd.Timedelta("1D"), split=q)
+
+    def table(self, *acts):
+        return pd.DataFrame({"known_at": [a[2] for a in acts], "effective": [DAYS[0] + a[1] * pd.Timedelta("1D")
+                                                                             for a in acts],
+                             "split": [a[0] for a in acts], "cash": 0.0, "roll": 1.0})
+
+    def old_logs(self, log):
+        """The log as written now, and as before: without `_split_of`, and without times too."""
+        old = log.drop(columns="_split_of", errors="ignore")
+        return {"now": log, "old": old, "untimed": old.reset_index(drop=True)}
+
+    def each(self, *programs):
+        for program in programs or (hold, adjusts):
+            for engine in ENGINES:
+                yield program, engine, program.live(engine=engine, clock=lambda: 0.0)
+
+    def on(self, program, engine, log, *acts):
+        live = program.live(engine=engine, clock=lambda: 0.0)
+        live.warmup(log, **({"actions": self.table(*acts)} if acts or program is adjusts else {}))
+        return live
+
+    def test_a_split_and_its_reverse(self):
+        for program, engine, old in self.each():
+            acts = (2.0, 2, DAYS[3] + HOUR), (0.5, 2, DAYS[4] + HOUR)
+            for i in range(4):
+                self.step(old, i)
+            self.push(old, *acts[0])
+            self.step(old, 4)
+            self.push(old, *acts[1])
+            for how, log in self.old_logs(old.log).items():
+                with self.subTest(program=program.name, engine=engine, log=how):
+                    if how == "untimed" and program is hold:
+                        with self.assertRaises(MissingActionsError):
+                            self.step(self.on(program, engine, log, *acts), 5)
+                    else:
+                        self.assertEqual(self.step(self.on(program, engine, log, *acts), 5), 10.0)
+
+    def test_a_late_split_older_than_the_last_one(self):
+        for program, engine, old in self.each():
+            acts = (2.0, 4, DAYS[1]), (3.0, 2, DAYS[5] + HOUR)
+            self.push(old, *acts[0])
+            for i in range(6):
+                self.step(old, i)
+            self.push(old, *acts[1])
+            for how, log in self.old_logs(old.log).items():
+                with self.subTest(program=program.name, engine=engine, log=how):
+                    live = self.on(program, engine, log, *acts)
+                    if how == "untimed" and program is hold:
+                        with self.assertRaises(MissingActionsError):
+                            self.step(live, 6)
+                    else:
+                        self.assertEqual(self.step(live, 6), 60.0)
+
+    def test_a_split_given_and_another_to_come(self):
+        """The same ratio, but not the same split."""
+        for program, engine, old in self.each():
+            for i in range(4):
+                self.step(old, i, _split=2.0 if i == 2 else 1.0)
+            future = 2.0, 7, DAYS[3] + HOUR
+            for how, log in self.old_logs(old.log).items():
+                with self.subTest(program=program.name, engine=engine, log=how):
+                    live = self.on(program, engine, log, future)
+                    n = 20.0 if program is hold else 10.0  # `adjusts` buys a bar later, after the split
+                    self.assertEqual([self.step(live, i) for i in range(4, 9)], [n, n, n, 2.0 * n, 2.0 * n])
+
+    def test_a_log_warmed_up_without_a_split_it_applied_late(self):
+        for program, engine, old in self.each():
+            act = 2.0, 3, DAYS[4] + HOUR
+            for i in range(5):
+                self.step(old, i)
+            self.push(old, *act)
+            self.step(old, 5)
+            for how, log in self.old_logs(old.log).items():
+                with self.subTest(program=program.name, engine=engine, log=how):
+                    live = self.on(program, engine, log)
+                    self.push(live, *act)
+                    if how == "now":
+                        self.assertEqual(self.step(live, 6), 20.0)
+                    else:
+                        with self.assertRaisesRegex(MissingActionsError, "whether the split of 2"):
+                            self.step(live, 6)
+
+    def test_a_push_that_contradicts_the_split_given(self):
+        for program, engine, live in self.each():
+            with self.subTest(program=program.name, engine=engine):
+                for i in range(5):
+                    self.step(live, i, _split=6.0 if i == 3 else 1.0)
+                self.push(live, 2.0, 3, DAYS[1])  # part of it
+                before = live.state_bytes()
+                for q in (2.0 / 7.0, 5.0):
+                    with self.assertRaisesRegex(ValueError, "contradicts the `_split` given on its row"):
+                        self.push(live, q, 3, DAYS[2])
+                self.assertEqual(live.state_bytes(), before)
+                self.push(live, 3.0, 3, DAYS[2])
+                self.assertEqual(self.step(live, 5), 60.0)
+                if program is adjusts:
+                    self.assertEqual(price_factor(live), 6.0)
+
+    def test_an_old_split_in_the_table_needs_no_answer(self):
+        """A split from years before the log: every restart asked for `_split`."""
+        for program, engine, old in self.each():
+            with self.subTest(program=program.name, engine=engine):
+                acts = (4.0, -5000, DAYS[0] - pd.Timedelta("5000D")), (2.0, 6, DAYS[1])
+                for i in range(4):
+                    self.step(old, i)
+                live = self.on(program, engine, old.log, *acts)
+                self.assertEqual([self.step(live, i) for i in range(4, 8)], [10.0, 10.0, 20.0, 20.0])
+
+    def test_the_table_given_with_the_last_part_only(self):
+        for program, engine, old in self.each():
+            with self.subTest(program=program.name, engine=engine):
+                act = 2.0, 1, DAYS[4] + HOUR
+                for i in range(5):
+                    self.step(old, i)
+                live = self.on(program, engine, old.log.iloc[:3])
+                live.warmup(old.log.iloc[3:], actions=self.table(act))
+                self.assertEqual(self.step(live, 5), 20.0)
+                if program is adjusts:
+                    self.assertEqual(price_factor(live), 2.0)
+
+    def test_the_event_log_has_what_is_still_queued(self):
+        for act, rows in (((2.0, 3, DAYS[2] + HOUR), 3), ((2.0, 6, DAYS[1]), 1), ((2.0, 2, DAYS[4]), 5)):
+            for program, engine, old in self.each(adjusts):
+                with self.subTest(act=act, engine=engine):
+                    for i in range(rows):
+                        self.step(old, i)
+                    self.push(old, *act)
+                    self.assertEqual(old.event_log["actions"]["split"].tolist(), [2.0])
+                    live = adjusts.live(engine=engine, clock=lambda: 0.0)
+                    live.warmup(old.log, **old.event_log)
+                    got = [self.step(live, i) for i in range(rows, 8)]
+                    self.assertEqual(got, [self.step(old, i) for i in range(rows, 8)])
+                    self.assertEqual((got[-1], price_factor(live)), (20.0, 2.0))
+                    self.assertEqual(len(live.event_log["actions"]), 1)
+                    self.assertEqual(adjusts.backtest(old.log, **old.event_log).bars["position"].tolist()[-1], 20.0)
+
+    def test_the_first_update_after_a_restore_gives_the_split(self):
+        for program, engine, old in self.each():
+            with self.subTest(program=program.name, engine=engine):
+                for i in range(3):
+                    self.step(old, i)
+                live = weir.load_state(program, old.state_bytes(), engine=engine, clock=lambda: 0.0)
+                self.step(live, 3, _split=2.0)
+                self.push(live, 2.0, 3, DAYS[1])
+                self.assertEqual([self.step(live, 4), self.step(live, 5)], [20.0, 20.0])
+
+    def test_a_split_given_for_two_with_one_not_pushed_yet(self):
+        for program, engine, old in self.each():
+            acts = (2.0, 3, DAYS[1]), (3.0, 3, DAYS[4] + HOUR)
+            self.push(old, *acts[0])
+            for i in range(5):
+                self.step(old, i, **({"_split": 6.0} if i == 3 else {}))
+            self.push(old, *acts[1])
+            with self.subTest(program=program.name, engine=engine):
+                self.assertEqual(old.log["_split_of"].tolist()[3], f"{DAYS[3].value // 1000}:2.0 ?:3.0"
+                                 if DAYS.unit == "ns" else old.log["_split_of"].tolist()[3])
+                live = self.on(program, engine, old.log, *acts)
+                self.assertEqual([self.step(live, 5), self.step(old, 5)], [60.0, 60.0])
+
+    def test_many_splits_waiting(self):
+        """An old log's `_split` is matched with sets of the splits due: not with every set of many."""
+        acts = [(1.0 + k / 7.0, 1, DAYS[0]) for k in range(1, 25)]
+        n = 2000
+        t = pd.date_range("2024-06-03", periods=n, freq="1D", tz="UTC")
+        log = pd.DataFrame({c: 100.0 for c in ("open", "high", "low", "close")}, index=t).assign(_split=1.0)
+        log.iloc[5::50, 4] = 1.25
+        start = time.perf_counter()
+        hold.live().warmup(log, actions=self.table(*acts))
+        self.assertLess(time.perf_counter() - start, 5.0)
+
+    def test_the_log_replays_and_its_columns(self):
+        live = hold.live()
+        for i in range(3):
+            self.step(live, i)
+        self.assertEqual(list(live.log.columns), ["open", "high", "low", "close", "_split", "_split_of"])
+        self.assertEqual(list(live.log.index), list(DAYS[:3]))
+        self.push(live, 2.0, 3, DAYS[1])
+        self.step(live, 3)
+        self.assertEqual(hold.backtest(live.log).bars["position"].tolist()[-1], 20.0)
+
+    def test_a_panel(self):
+        for program in (hold_panel, adjusts_panel):
+            for engine in ENGINES:
+                with self.subTest(program=program.name, engine=engine):
+                    flat = {n: {c: 100.0 for c in ("open", "high", "low", "close")} for n in "AB"}
+                    old = program.live(universe=["A", "B"], engine=engine, clock=lambda: 0.0)
+                    acts = (2.0, 2, DAYS[3] + HOUR), (0.5, 2, DAYS[4] + HOUR)
+                    push = lambda live, q, eff, known: live.event(  # noqa: E731
+                        "actions", "B", known_at=known, effective=DAYS[eff], split=q)
+                    for i in range(4):
+                        old.update(DAYS[i], flat)
+                    push(old, *acts[0])
+                    old.update(DAYS[4], flat)
+                    push(old, *acts[1])
+                    live = program.live(universe=["A", "B"], engine=engine, clock=lambda: 0.0)
+                    live.warmup(old.log, actions=self.table(*acts).assign(instrument="B"))
+                    step = live.update(DAYS[5], flat)
+                    self.assertEqual([step[n].values["position"] for n in "AB"], [10.0, 10.0])
+                    self.assertEqual(live.log["_split"].unstack()["B"].tolist(), [1.0, 1.0, 1.0, 1.0, 2.0, 0.5])
 
 
 class SeveralSplits(unittest.TestCase):
