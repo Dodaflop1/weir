@@ -897,7 +897,7 @@ before, and so does a warmup with that table. (Code from design 0020's
 W0214-W0219.)"""
 
 
-EXPLANATIONS["W0977"] = """Runtime warning: a score's interval assumes independent periods.
+EXPLANATIONS["W0977"] = """Runtime warning: a statistic needs more periods, or periods that don't overlap.
 
 A sweep of a signal treats its score, such as `ic_series(fwd)`, as a return
 series and gives its Sharpe ratio a 95% interval (design 0017, §3). That
@@ -929,6 +929,8 @@ fewer than ten blocks (`block=`, three horizons in a sweep of scores). So few
 blocks call noise significant: with no edge, `p_max` was below 5% in 6 to 46%
 of simulated tests on two to eight blocks. `p_max`, `n_eff`, `dsr_eff` and
 `dsr_serial` are then NaN. Use more periods: at a horizon of 20, at least 600.
+On overlapping scores `p_max` is still too small on ten blocks, where it was
+below 5% in about 12% of the tests, and less so on more.
 
 A score function of your own can set
 `score.horizon = h` to say the same. (The design's working code was W0944;
