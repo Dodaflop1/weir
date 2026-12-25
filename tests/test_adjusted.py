@@ -312,6 +312,7 @@ class Compatibility(unittest.TestCase):
         account += ["explain_W0243"]  # design 0038's phase 3: a chain that disagrees with the program's table
         account += ["explain_W0980"]  # LUC-165: an old exchange_calendars closes the CME day late
         account += ["explain_W0948"]  # LUC-179: a paper run's bars that never came
+        account += ["explain_W0917", "explain_W0919"]  # the documentation check before 0.9.0: two live warnings had no explanation
         self.assertEqual(sorted(set(now) - set(before)),
                          sorted(["explain_W0214", "explain_W0215", "explain_W0216", "explain_W0217", "explain_W0218",
                                  "explain_W0219", "explain_W0911"] + account))  # W0219: phase 3
@@ -322,7 +323,11 @@ class Compatibility(unittest.TestCase):
                 for f in ("saved", "version"):
                     if f in now[k] and calendar_fields_compat.newly_saved(self, k, f, d.get(f), now[k]):
                         now[k][f] = d.get(f)
+        # the documentation check before 0.9.0 corrects these explanations
+        reworded = {f"explain_W{c:04}" for c in (105, 212, 301, 401, 402, 934)}
+        self.assertTrue(all(now[k] != before[k] for k in reworded))
         changed = [k for k in before if now[k] != before[k]
+                   and k not in reworded
                    and k != "explain_W0501"  # LUC-119 and LUC-142 reword W0501's explanation
                    and k != "explain_W0913"  # W0913 names liquidations too (0022 §13)
                    and k not in ("explain_W0220", "explain_W0221")]  # LUC-150: they name the real `restated=`

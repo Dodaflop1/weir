@@ -69,13 +69,15 @@ class Compatibility(unittest.TestCase):
         new.add("explain_W0243")  # design 0038's phase 3: a chain that disagrees with the program's table
         new.add("explain_W0980")  # LUC-165: an old exchange_calendars closes the CME day late
         new.add("explain_W0948")  # LUC-179: a paper run's bars that never came
+        new |= {"explain_W0917", "explain_W0919"}  # the documentation check before 0.9.0: two live warnings had no explanation
         self.assertEqual(sorted(set(now) ^ set(before)), sorted(new))
         now = {k: v for k, v in now.items() if k not in new}
         # and rewords W0217's (its warning now covers rolls only: the broker rescales across splits)
         changed = sorted(k for k in before if now[k] != before[k])
         # LUC-150, merged since: W0220's and W0221's explanations name where `restated=` really is
-        # W0913 names liquidations too (0022 §13)
-        self.assertEqual(changed, ["explain_W0217", "explain_W0220", "explain_W0221", "explain_W0913"])
+        # the documentation check before 0.9.0 corrects these explanations; W0913 names liquidations too (0022 §13)
+        reworded = {f"explain_W{c:04}" for c in (105, 212, 301, 401, 402, 501, 934, 913)}
+        self.assertEqual(changed, sorted({"explain_W0217", "explain_W0220", "explain_W0221"} | reworded))
         before = {k: v for k, v in before.items() if k not in changed}
         for k, d in before.items():
             with self.subTest(k=k):

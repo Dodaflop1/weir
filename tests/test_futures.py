@@ -202,10 +202,16 @@ class Compatibility(unittest.TestCase):
         new.add("p1_explain_W0243")  # design 0038's phase 3: a chain that disagrees with the program's table
         new.add("p1_explain_W0980")  # LUC-165: an old exchange_calendars closes the CME day late
         new.add("p1_explain_W0948")  # LUC-179: a paper run's bars that never came
+        new |= {"p1_explain_W0917", "p1_explain_W0919"}  # the documentation check before 0.9.0: two live warnings had no explanation
+        # the documentation check before 0.9.0 corrects these explanations
+        reworded = {f"p1_explain_W{c:04}" for c in (105, 212, 301, 401, 402, 501, 934)}
         self.assertEqual(sorted(set(now) - set(before)), sorted(new))
         self.assertEqual(sorted(set(before) - set(now)), [])
         for name in before:
             if name == "p1_explain_W0217":  # phase 2 says a futures strategy never warns (test_futures_roll checks it)
+                continue
+            if name in reworded:
+                self.assertNotEqual(now[name], before[name])
                 continue
             # LUC-150: they name where `restated=` really is; W0913 names liquidations too (0022 §13)
             if name in ("p1_explain_W0220", "p1_explain_W0221", "p1_explain_W0913"):

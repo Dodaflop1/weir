@@ -634,7 +634,7 @@ strategy: True
 The [README](../README.md) is the full reference. Useful sections:
 
 - [API](../README.md#api): every operator, grouped by kind.
-- [What a mistake looks like](../README.md#what-a-mistake-looks-like): every error code and what it catches.
+- [What a mistake looks like](../README.md#what-a-mistake-looks-like): the common error codes and what they catch. `weir explain CODE` explains any code.
 - [Timestamps and calendar rules](../README.md#timestamps-and-calendar-rules) and [time windows](../README.md#time-windows) such as `rolling_mean(x, "5min")`.
 - [Recursive state: `scan`](../README.md#recursive-state-scan) for latches, trailing stops and counters.
 - [Many instruments](../README.md#many-instruments-panels-and-cross-sections): panels and the `cs_*` operators.

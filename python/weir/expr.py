@@ -793,7 +793,8 @@ def _contract_level(e: Expr, inp: str) -> Diagnostic:
                  "this is the same level when no roll happened in the window, and that level in today's contract "
                  "when one did",
                  "or carry what one row makes of its own prices: a comparison (`close < open`), a ratio "
-                 "(`(close - open) / open`) or a range (`high - low`)"]
+                 "(`(close - open) / open`) or a range (`high - low`)",
+                 "`adjusted` and `as_traded` need an input `t: Time`"]
     return Diagnostic("W0240", f"`{call}` mixes contracts: after a roll, {what}", e.loc,
                       "a raw futures price carried across rows", hints)
 

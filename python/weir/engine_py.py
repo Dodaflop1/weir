@@ -1293,6 +1293,15 @@ class TimeOrder(_Order):
         self.sorted = _sorted_window(x for _, x in self.dq)
 
 
+_TINY = 2.2250738585072014e-308  # the smallest normal float (f64::MIN_POSITIVE)
+
+
+def _geometric(a, b) -> float:
+    """``sqrt(a * b)`` for positive ``a`` and ``b``, by their own roots where the product is too small for a float."""
+    p = a * b
+    return math.sqrt(p) if p >= _TINY else math.sqrt(a) * math.sqrt(b)
+
+
 class _CoMoments:
     """Bivariate Welford add / remove on values shifted by a pivot per input,
     and the exact two-pass recompute that re-centres both (design 0019, D5)."""
@@ -1384,9 +1393,14 @@ class _CoMoments:
             if cxx <= 0.0 or cyy <= 0.0:
                 return NAN
             if kind == 1:
-                c = cxy / math.sqrt(cxx * cyy)
+                c = cxy / _geometric(cxx, cyy)
                 return -1.0 if c < -1.0 else 1.0 if c > 1.0 else c
-            r2 = cxy * cxy / (cxx * cyy)
+            p = cxx * cyy
+            if p >= _TINY:
+                r2 = cxy * cxy / p
+            else:  # the product is too small for a float, though r2 isn't
+                c = cxy / _geometric(cxx, cyy)
+                r2 = c * c
             return 1.0 if r2 > 1.0 else r2
         if cxx <= 0.0:
             return NAN

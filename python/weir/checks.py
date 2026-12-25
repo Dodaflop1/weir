@@ -359,7 +359,8 @@ def warn(finding: Finding | None) -> None:
 _NOTHING_TRADED = ("Nothing traded on those bars, so the fill price is a vendor's placeholder, often the previous "
                    "close. ")
 _TAILS = {
-    None: _NOTHING_TRADED + "Pass `capacity=Capacity(...)` to refuse such fills (design 0021), or drop the bars",
+    None: _NOTHING_TRADED + ("Pass `capacity=Capacity(...)` to refuse such fills inside a bar or at its close, though "
+                             "not at the open (design 0021), or drop the bars"),
     "decision": _NOTHING_TRADED + ("These are open fills sized by the decision bar's volume (design 0021 D1) and "
                                    "forced closes, which `capacity=` doesn't refuse; drop the bars if no trade could "
                                    "have happened there"),

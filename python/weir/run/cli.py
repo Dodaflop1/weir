@@ -15,10 +15,12 @@ from ..diagnostics import WeirError
 
 BAD_ARGUMENT, INTERRUPTED = 4, 130
 PROVISIONAL = "Provisional: this command may change in a 1.x feature release. So may the files a run writes."
-EXIT_CODES = ("Exit codes: 0 done; 2 the backtest of the bars differs from the run (a Weir bug, or edited files); "
-              "3 the bars can't be used; 4 a bad argument, or a strategy file that can't be loaded; 5 refused (another "
-              "program or other settings than the run's, or a bar the strategy refused); 6 another process is writing "
-               "the run; 8 the run's files can't be written; 130 stopped at once by a second Ctrl-C.")
+EXIT_CODES = ("Exit codes: 0 done; 2 the backtest of the bars differs from the run (a Weir bug, or trades.csv, fills.csv or "
+              "an unfinished day's steps or outputs edited by hand); 3 the bars can't be used, or a finished day's files "
+              "were changed; 4 a bad argument, or a strategy file that can't be loaded; 5 refused (something a run "
+              "doesn't support, another program or other settings than the run's, or a bar the strategy refused); 6 "
+              "another process is writing the run; 8 the run's files can't be written; 130 stopped at once by a second "
+              "Ctrl-C.")
 
 
 def add_parsers(sub) -> None:
