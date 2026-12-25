@@ -79,6 +79,7 @@ class Compatibility(unittest.TestCase):
     CHANGED |= {"p2_p1_explain_W0913": None}  # W0913 names liquidations too (0022 §13)
     # the documentation check before 0.9.0 corrects these explanations
     CHANGED |= {f"p2_p1_explain_W{c:04}": None for c in (105, 212, 301, 401, 402, 501, 934)}
+    CHANGED["p2_p1_explain_W0903"] = None  # W0903: a tick the live panel already had
     NEW = {"p2_p1_explain_W0219"}  # the one new digest: W0219's explanation (a split pushed twice)
     # design 0038's futures chains and rolls (phases 1 and 2), merged since, add their codes' explanations
     NEW |= {f"p2_p1_explain_W0{c}" for c in (240, 241, 242, 964, 965, 966, 967, 968, 969)}

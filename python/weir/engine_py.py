@@ -7553,6 +7553,8 @@ class PyStream:
         for t in range(T):
             for k, (_, h) in enumerate(ends):
                 pos[k] = self._push_table(k, events[k][1], pos[k], h[t])
+            for k, (tt, h) in enumerate(ends):  # as `update` does; a warmup it refuses is undone
+                self.sources[k].check_actions(k, None, float(tt[t]), float(h[t]))
             vals = self._run([c[t] for c in columns], [(float(tt[t]), float(h[t])) for tt, h in ends])
             out[:, t] = [vals[o] for o in self.ir.outputs]
             if adjust is not None:

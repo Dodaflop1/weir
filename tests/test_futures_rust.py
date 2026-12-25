@@ -85,6 +85,7 @@ class Compatibility(unittest.TestCase):
     CHANGED |= {"p1_explain_W0913"}  # W0913 names liquidations too (0022 §13)
     # the documentation check before 0.9.0 corrects these explanations
     CHANGED |= {f"p1_explain_W{c:04}" for c in (105, 212, 301, 401, 402, 501, 934, 240)}
+    CHANGED |= {"p1_explain_W0903"}  # W0903: a tick the live panel already had
 
     def test_everything_recorded_before_this_phase_is_unchanged(self):
         import futures_rust_compat

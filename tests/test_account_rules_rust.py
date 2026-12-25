@@ -75,8 +75,9 @@ class Compatibility(unittest.TestCase):
         # and rewords W0217's (its warning now covers rolls only: the broker rescales across splits)
         changed = sorted(k for k in before if now[k] != before[k])
         # LUC-150, merged since: W0220's and W0221's explanations name where `restated=` really is
-        # the documentation check before 0.9.0 corrects these explanations; W0913 names liquidations too (0022 §13)
-        reworded = {f"explain_W{c:04}" for c in (105, 212, 301, 401, 402, 501, 934, 913)}
+        # the documentation check before 0.9.0 corrects these explanations
+        # W0913 names liquidations too (0022 §13); W0903: a tick the live panel already had
+        reworded = {f"explain_W{c:04}" for c in (105, 212, 301, 401, 402, 501, 934, 903, 913)}
         self.assertEqual(changed, sorted({"explain_W0217", "explain_W0220", "explain_W0221"} | reworded))
         before = {k: v for k, v in before.items() if k not in changed}
         for k, d in before.items():

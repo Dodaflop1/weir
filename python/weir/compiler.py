@@ -381,6 +381,12 @@ class IR:
         from .events import ADJUST
         return any(n.op == "ev" and int(n.params[1]) == ADJUST for n in self.nodes)
 
+    @property
+    def takes_actions(self) -> bool:
+        """Whether the program has an actions table, which only IR 18 or later can declare: also when nothing reads it, because
+        the result of ``adjusted()`` isn't used."""
+        return self.adjusted or any(s.decl.actions for s in self.events)
+
     def to_text(self, table=None) -> str:
         """Serialised form read by the Rust engine. One node per line:
         ``<op> <nargs> <args...> <nparams> <params...>``. A ``scan`` line is
@@ -428,7 +434,7 @@ class IR:
             lines = [f"weir-ir {OPERATORS_IR_VERSION}", *self.declarations()]
         elif self.entry_orders:
             lines = [f"weir-ir {ENTRY_ORDERS_IR_VERSION}", *self.declarations()]
-        elif self.adjusted or self.splits:
+        elif self.takes_actions or self.splits:
             lines = [f"weir-ir {ADJUSTED_IR_VERSION}", *self.declarations()]
         elif self.events:
             lines = [f"weir-ir {EVENTS_IR_VERSION}", *self.declarations()]
@@ -2134,7 +2140,7 @@ class Signal:
                    else PERCENT_COSTS_IR_VERSION if self.ir.percent_costs
                    else OPERATORS_IR_VERSION if self.ir.operators_0040
                    else ENTRY_ORDERS_IR_VERSION if self.ir.entry_orders
-                   else ADJUSTED_IR_VERSION if self.ir.adjusted or self.ir.splits
+                   else ADJUSTED_IR_VERSION if self.ir.takes_actions or self.ir.splits
                    else EVENTS_IR_VERSION if self.ir.events
                    else MARGIN_IR_VERSION if self.ir.margin
                    else CAPACITY_IR_VERSION if self.ir.capacity

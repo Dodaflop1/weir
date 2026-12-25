@@ -213,8 +213,8 @@ class Compatibility(unittest.TestCase):
             if name in reworded:
                 self.assertNotEqual(now[name], before[name])
                 continue
-            # LUC-150: they name where `restated=` really is; W0913 names liquidations too (0022 §13)
-            if name in ("p1_explain_W0220", "p1_explain_W0221", "p1_explain_W0913"):
+            # LUC-150: they name where `restated=` really is; W0913 names liquidations too (0022 §13); W0903: a tick the live panel already had
+            if name in ("p1_explain_W0220", "p1_explain_W0221", "p1_explain_W0903", "p1_explain_W0913"):
                 continue
             with self.subTest(name=name):
                 self.assertEqual(now[name], before[name])
