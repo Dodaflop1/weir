@@ -464,14 +464,14 @@ impl Program {
     }
 
     /// The lowest and highest IR versions this engine reads: `(min, max)`. A version between them that a
-    /// design holds before this engine has it is refused (IR 28 to 32 now); [`Program::reads_ir_version`] says which
+    /// design holds before this engine has it is refused (those between IR 27 and the newest, now); [`Program::reads_ir_version`] says which
     /// are read.
     pub fn supported_ir_versions() -> (u32, u32) {
         (ir::MIN_VERSION, ir::MAX_VERSION)
     }
 
     /// Whether this engine reads files of IR `version`: one from [`Program::supported_ir_versions`]'s range that
-    /// isn't reserved for a design this engine doesn't have yet (IR 28 to 32 are).
+    /// isn't reserved for a design this engine doesn't have yet (those between IR 27 and the newest are).
     pub fn reads_ir_version(version: u32) -> bool {
         (ir::MIN_VERSION..=ir::MAX_VERSION).contains(&version) && !ir::RESERVED_VERSIONS.contains(&version)
     }

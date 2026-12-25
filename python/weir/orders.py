@@ -2047,8 +2047,9 @@ def strategy(fn=None, *, name=None, fills="tradingview", size=None, costs=None, 
     the trade's P&L, and stops, targets and resting levels don't move. The
     bar's dividend is the input ``_cash`` (0 elsewhere), taken from
     ``actions=``, the data or live pushes as ``_split`` is
-    (``weir.actions.cash_column``). It turns ``splits=True`` on, since the
-    same table has the splits. Without it (the default), dividends pay
+    (``weir.actions.cash_column``). Trades get a ``dividends`` column, the
+    part of their P&L it is. It turns ``splits=True`` on, since the same
+    table has the splits. Without it (the default), dividends pay
     nothing, as on TradingView.
 
     ``futures``: a ``weir.futures.Futures`` (design 0038): the strategy runs
@@ -2152,6 +2153,31 @@ def held_ratio(split, e, x) -> float:
     """The product of the splits after bar ``e`` up to bar ``x`` (design 0020): the shares one share entered on
     ``e`` became by ``x``, multiplied in time order."""
     return math.prod(float(v) for v in split[e + 1:x + 1]) if x > e else 1.0
+
+
+def dividends_paid(position, split, dividend, point_value) -> np.ndarray:
+    """The money each bar's dividend moved (design 0020, phase 4), as ``Broker._pay_dividend`` computes it: on the units
+    held into the bar, after its split; below 0 for a short. ``position``: the units after each bar."""
+    out = np.zeros(len(position))
+    for t in np.flatnonzero(np.asarray(dividend, dtype=float) != 0.0).tolist():
+        if t > 0:
+            units = float(position[t - 1]) * (1.0 if split is None else engine_py.split_ratio(float(split[t])))
+            out[t] = (units * point_value) * engine_py.dividend_cash(float(dividend[t]))
+    return out
+
+
+def add_dividends(trades, open_trade, paid) -> None:
+    """The ``dividends`` of each trade (and of ``open_trade``, or None), which its P&L counts: what it was paid on the
+    bars after its entry up to its exit, added in time order; below 0 when a short paid them."""
+    def total(e, x):
+        out = 0.0
+        for v in paid[e + 1:x + 1].tolist():
+            out = out + v
+        return out
+    trades["dividends"] = np.array([total(int(e), int(x)) for e, x in zip(trades["entry_bar"], trades["exit_bar"])],
+                                   dtype=float)
+    if open_trade is not None:
+        open_trade["dividends"] = total(open_trade["entry_bar"], len(paid) - 1)
 
 
 def splits_after(split, e, x) -> list:
@@ -3780,6 +3806,9 @@ class Result(Tables):
         else:
             self.trades, self.open_trade = (trades_from_bars(bars, capacity=True) if strategy.capacity is not None
                                             else trades_from_bars(bars))
+        if self._dividend is not None:
+            add_dividends(self.trades, self.open_trade, dividends_paid(
+                bars["position"].to_numpy(dtype=float), self._split, self._dividend, float(strategy.size.point_value)))
 
     @property
     def equity(self):
@@ -3995,13 +4024,18 @@ class PanelResult(Tables):
             trades, open_trade = table(*(c[rows] for c in columns),
                                        lambda p, rows=rows: pd.Index(level0[rows[p]], name=times.name),
                                        split=None if self._split is None else self._split[rows])
+            if self._dividend is not None:
+                add_dividends(trades, open_trade, dividends_paid(
+                    bars["position"].to_numpy(dtype=float)[rows], None if self._split is None else self._split[rows],
+                    self._dividend[rows], float(strategy.size.point_value)))
             if len(trades):
                 frames.append(trades.assign(instrument=name))
             if open_trade is not None:
                 self.open_trades[name] = open_trade
         cols = ["instrument", "entry_bar", "entry_time", "exit_bar", "exit_time", "side", "qty", "entry_price",
                 "exit_price", "reason", "pnl"] + (["exit_fills"] if capacity else []) + (
-                    ["split_ratio"] if self._split is not None else [])
+                    ["split_ratio"] if self._split is not None else []) + (
+                    ["dividends"] if self._dividend is not None else [])
         if frames:
             trades = pd.concat(frames, ignore_index=True)
             lane = {n: j for j, n in enumerate(self.instruments)}

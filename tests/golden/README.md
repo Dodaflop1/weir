@@ -407,8 +407,8 @@ adds margin and financing to the capacity broker; `v33_dividends_panel`
 (`.panel-golden`) has sleeves; `v33_portfolio_dividends` (`.golden` and
 `.panel-golden`) is the long/short portfolio with lots.
 `engine/src/dividend_tests.rs` plants the broker's dividend bugs and requires
-`v33_dividends` to catch them. IR 28 to 32 are held by other designs, and
-`v28_future` became `v34_future`.
+`v33_dividends` to catch them. The number is provisional
+(`ir::MAX_VERSION` says how to change it); `v28_future` became `v34_future`.
 
 `snapshots/rolling_phase1.weir-state` was written by the Python engine of
 design 0019's phase 1 (main before LUC-103, when only Python ran these ops)

@@ -610,7 +610,8 @@ class Episodes:
 
     ``open``: the episodes still open, by instrument: ``entry_time``, ``side``, ``entry_price``, ``units`` (held
     now), ``pnl`` (cash in minus cash out so far, costs included), ``n_fills`` and ``split_ratio`` (the product of
-    the splits held across so far, as in a strategy's trades).
+    the splits held across so far, as in a strategy's trades), and ``dividends`` (those in ``pnl``, below 0 for a
+    short's).
 
     ``held``: what was held before the first step (instrument -> units). How those positions were entered isn't
     known, so they are no episodes (LUC-171): they are followed in ``carried`` until they end, and are then in
@@ -624,7 +625,7 @@ class Episodes:
     @staticmethod
     def _opened(time, q, price, units=0.0) -> dict:
         return {"entry_time": time, "side": 1 if q > 0 else -1, "entry_price": price, "units": units, "pnl": 0.0,
-                "n_fills": 0, "split_ratio": 1.0}
+                "n_fills": 0, "split_ratio": 1.0, "dividends": 0.0}
 
     def _held(self, name):
         """The instrument's open episode, or the position it was carried in with, or None."""
@@ -643,7 +644,9 @@ class Episodes:
         for name, d in dividends:
             e = self._held(name)
             if e is not None:
-                e["pnl"] += e["units"] * d
+                paid = e["units"] * d
+                e["pnl"] += paid
+                e["dividends"] += paid
         for name, f in fills:
             self._fill(time, name, f, closed)
         return closed
@@ -725,6 +728,8 @@ class PortfolioResult(Tables):
     the episode was held across. Prices and quantities are in the shares
     trading at each fill, and the cash paid for part of a lot after a split
     is in the P&L; an episode it ends has the reason ``cash_in_lieu``.
+    One paid cash dividends gives both their ``dividends`` too, the part
+    of the P&L they are.
     ``stats()``: the account's statistics.
 
     ``split`` and ``open_``: each row's ``_split`` and open, for a portfolio
@@ -832,7 +837,7 @@ class PortfolioResult(Tables):
             splits, fills, paid = steps[t]
             rows += book.step(fills[0][1].time if fills else self._times[t], fills, splits, paid)
         cols = ["instrument", "entry_time", "exit_time", "side", "entry_price", "exit_price", "reason", "n_fills",
-                "pnl"] + (["split_ratio"] if split is not None else [])
+                "pnl"] + (["split_ratio"] if split is not None else []) + (["dividends"] if dividend is not None else [])
         if rows:
             trades = pd.DataFrame([{c: r[c] for c in cols} for r in rows])
         else:

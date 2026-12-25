@@ -29,6 +29,7 @@ import weir  # noqa: E402
 from test_broker_splits import ENGINES, frame, pf_panel, pf_split, run, same  # noqa: E402
 from test_split_trades import every_way, quiet, swept, with_splits  # noqa: E402
 from weir import Bool, Orders, Price, Ratio, Volume, WeirWarning, actions, engine_py  # noqa: E402
+from weir.compiler import DIVIDENDS_IR_VERSION  # noqa: E402
 from weir.orders import MissingActionsError, Strategy  # noqa: E402
 
 nan = math.nan
@@ -88,6 +89,7 @@ class HandCases(unittest.TestCase):
     def test_a_short_pays_it(self):
         r = run(strategy(), bars([10, 10, 10, 9.5], [-1, 0, 0, 0], cash=[0, 0, 0, 0.5]))
         self.assertEqual(r.bars["cash"].tolist(), [10_000.0] * 3 + [9_950.0])
+        self.assertEqual(r.open_trade["dividends"], -50.0)
         self.assertEqual(r.bars["equity"].iloc[-1], 10_000.0)
 
     def test_shares_bought_at_the_ex_date_open_are_paid_nothing(self):
@@ -99,7 +101,9 @@ class HandCases(unittest.TestCase):
         # held into the day, sold at its open: the seller keeps the dividend, and it is in the trade's P&L
         r = run(strategy(), bars([10, 10, 10, 9.75], [1, 0, 0, 0], out=[0, 0, 1, 0], cash=[0, 0, 0, 0.5]))
         t = r.trades.iloc[0]
-        self.assertEqual((t["entry_price"], t["exit_price"], t["pnl"]), (10.0, 9.75, 100 * -0.25 + 100 * 0.5))
+        self.assertEqual((t["entry_price"], t["exit_price"], t["pnl"], t["dividends"]),
+                         (10.0, 9.75, 100 * -0.25 + 100 * 0.5, 50.0))
+        self.assertIsNone(r.open_trade)
         self.assertEqual(r.bars["cash"].iloc[-1], 10_025.0)
 
     def test_a_reversal_on_the_ex_date(self):
@@ -109,7 +113,8 @@ class HandCases(unittest.TestCase):
         s = Strategy(flip, "flip", size=weir.units(100), dividends="cash")
         r = run(s, frame([10, 10, 10, 10, 10], go=[1, 0, -1, 0, 0], _split=[1] * 5, _cash=[0, 0, 0, 0.5, 0]))
         self.assertEqual(r.bars["position"].tolist(), [0, 100, 100, -100, -100])
-        self.assertEqual(r.trades["pnl"].tolist(), [50.0])
+        self.assertEqual(r.trades[["pnl", "dividends"]].to_numpy().tolist(), [[50.0, 50.0]])
+        self.assertEqual((r.open_trade["side"], r.open_trade["dividends"]), (-1, 0.0))
         self.assertEqual(r.bars["cash"].iloc[-1], 10_050.0)
 
     def test_levels_are_not_moved(self):
@@ -124,6 +129,7 @@ class HandCases(unittest.TestCase):
         # D is per share trading on the bar (§11's share basis): 100 shares become 200, each paid $0.25
         r = run(strategy(), bars([10, 10, 4.75, 4.75], [1, 0, 0, 0], split=[1, 1, 2, 1], cash=[0, 0, 0.25, 0]))
         self.assertEqual((r.bars["position"].iloc[2], r.bars["cash"].iloc[2]), (200.0, 10_050.0))
+        self.assertEqual((r.open_trade["dividends"], r.open_trade["split_ratio"]), (50.0, 2.0))
         self.assertEqual(r.bars["equity"].iloc[2], 10_000.0)
 
     def test_a_bar_without_prices_is_paid(self):
@@ -135,6 +141,7 @@ class HandCases(unittest.TestCase):
         s = Strategy(rules, "pv", size=weir.contracts(3, point_value=100), dividends="cash")
         r = run(s, bars([10, 10, 9.5], [1, 0, 0], cash=[0, 0, 0.5]))
         self.assertEqual((r.bars["cash"].iloc[2], r.bars["equity"].iloc[2]), (10_150.0, 10_000.0))
+        self.assertEqual(r.open_trade["dividends"], 150.0)
 
     def test_the_next_size_counts_the_cash(self):
         # sized at half the equity after a dividend: the money is there to trade with from the open it was paid at
@@ -195,7 +202,8 @@ class HandCases(unittest.TestCase):
             paid = Strategy(s.fn, s.name, size=s.size, costs=s.costs, dividends="cash")
             a, b = run(s, df), run(paid, df.assign(_cash=0.0))
             self.assertTrue(same(a.bars.to_numpy(), b.bars.to_numpy()), seed)
-            pd.testing.assert_frame_equal(a.trades, b.trades, check_exact=True)
+            self.assertEqual(set(b.trades["dividends"]), {0.0} if len(b.trades) else set())
+            pd.testing.assert_frame_equal(a.trades, b.trades.drop(columns="dividends"), check_exact=True)
 
 
 # --- planted bugs ------------------------------------------------------------------------------------------------
@@ -341,6 +349,11 @@ class RandomStrategies(unittest.TestCase):
             np.testing.assert_allclose(got.bars["cash"], base.bars["cash"] + paid, rtol=1e-12, err_msg=str(seed))
             np.testing.assert_allclose(got.bars["equity"], base.bars["equity"] + paid, rtol=1e-12)
             total += int((held * df["_cash"] != 0.0).sum())
+            # the trades' `dividends` are that money, trade by trade, and what they add to each one's P&L
+            self.assertEqual(got.trades.columns.tolist(), [*base.trades.columns, "dividends"])
+            np.testing.assert_allclose(got.trades["pnl"] - base.trades["pnl"], got.trades["dividends"], atol=1e-8)
+            opened = got.open_trade["dividends"] if got.open_trade is not None else 0.0
+            np.testing.assert_allclose(got.trades["dividends"].sum() + opened, paid.iloc[-1], atol=1e-8)
         self.assertGreater(total, 100)
 
     def test_batch_equals_live_and_snapshots_move_between_engines(self):
@@ -612,6 +625,23 @@ class Live(unittest.TestCase):
         got = live.warmup(df.iloc[:4], actions=twice).bars["cash"].tolist()
         self.assertEqual(got + live.warmup(df.iloc[4:], actions=twice).bars["cash"].tolist(), want)
 
+    def test_two_equal_dividends_in_a_table_are_one_of_their_sum_pushed_live(self):
+        # live ignores the second of two equal pushes (W0219), so they are pushed as one: the backtest's bits
+        s, df, idx, acts = live_case()
+        twice = pd.concat([acts, acts.iloc[:1]], ignore_index=True)
+        for engine in ENGINES:
+            want = s.backtest(df, actions=twice, engine=engine)
+            live = s.live(engine=engine)
+            got, w = caught(feed, live, df, idx, range(12), [(4, 6, {"cash": 1.0}), (4, 8, SPLIT)])
+            self.assertEqual([m for m in w if "W0219" in m], [])
+            self.assertEqual(got, want.bars["cash"].tolist())
+            self.assertTrue(same(s.backtest(live.log).bars[list(s.output_names)], want.bars[list(s.output_names)]))
+            self.assertEqual(s.backtest(live.log).open_trade, want.open_trade)
+            live = s.live(engine=engine)
+            got, w = caught(feed, live, df, idx, range(12), [(4, 6, DIV), (4, 6, DIV), (4, 8, SPLIT)])
+            self.assertEqual(got, self.WANT)
+            self.assertEqual(len([m for m in w if "W0219" in m and "of their sum" in m]), 1)
+
     def test_a_warmup_that_is_refused_changes_nothing(self):
         s, df, idx, acts = live_case()
         live = s.live()
@@ -709,6 +739,7 @@ class Portfolios(unittest.TestCase):
             self.assertEqual(r.cash.tolist(), [10_000.0, 7_500.0, 7_500.0, 10_000.0, 10_000.0])
             self.assertEqual(r.equity.tolist(), [10_000.0] * 5)
             self.assertEqual(r.trades["pnl"].tolist(), [0.0, 0.0])
+            self.assertEqual(r.trades["dividends"].tolist(), [250.0, -125.0])
 
     def test_random_portfolios(self):
         # both engines, a live warmup in chunks on either, a sweep; and the episodes' P&L add up to the account
@@ -725,6 +756,11 @@ class Portfolios(unittest.TestCase):
             made = res.trades["pnl"].sum() + sum(
                 e["pnl"] + e["units"] * res.instrument(k)["mark"].iloc[-1] for k, e in res.open_trades.items())
             self.assertAlmostEqual(made, res.equity.iloc[-1] - pf.capital, delta=1e-6 * pf.capital, msg=str(seed))
+            before = res.bars["units"].groupby(level=1).shift(fill_value=0.0)
+            if not pf._lots:  # with lots, a split's bar pays the units its rounding left
+                self.assertAlmostEqual(
+                    res.trades["dividends"].sum() + sum(e["dividends"] for e in res.open_trades.values()),
+                    (before * df["_split"] * df["_cash"]).sum(), delta=1e-6 * pf.capital, msg=str(seed))
             universe = sorted(set(df.index.get_level_values(1)))
             for e in ENGINES:
                 self.assertTrue(same(quiet(pf.backtest, df, engine=e).bars, res.bars), seed)
@@ -763,8 +799,8 @@ class Portfolios(unittest.TestCase):
 class SavedPrograms(unittest.TestCase):
     def test_the_version(self):
         s = strategy()
-        self.assertTrue(s.saved_ir().startswith("weir-ir 33\n"))
-        self.assertTrue(s.ir.to_text().startswith("weir-ir 33\n"))
+        self.assertTrue(s.saved_ir().startswith(f"weir-ir {DIVIDENDS_IR_VERSION}\n"))
+        self.assertTrue(s.ir.to_text().startswith(f"weir-ir {DIVIDENDS_IR_VERSION}\n"))
         line = next(x for x in s.saved_ir().splitlines() if x.startswith("broker"))
         self.assertTrue(line.endswith(" 0 0 18"), line)  # no tick grid, then the flag word: bits 1 and 4
         self.assertIn("\ninput 8 _cash Price\n", s.saved_ir())
@@ -776,8 +812,8 @@ class SavedPrograms(unittest.TestCase):
         for prog in (strategy(), paying_pf(0)):
             text = prog.saved_ir()
             for v in (18, 27):
-                with self.assertRaisesRegex(RuntimeError, "bit 4, cash dividends .design 0020., needs IR 33"):
-                    engine_rust.RustProgram(prog.ir, text.replace("weir-ir 33", f"weir-ir {v}", 1))
+                with self.assertRaisesRegex(RuntimeError, f"bit 4, cash dividends .design 0020., needs IR {DIVIDENDS_IR_VERSION}"):
+                    engine_rust.RustProgram(prog.ir, text.replace(f"weir-ir {DIVIDENDS_IR_VERSION}", f"weir-ir {v}", 1))
 
     def test_the_python_engine_refuses_other_bits_on_a_portfolio(self):
         for word in (1, 4, 32, 2 | 4):

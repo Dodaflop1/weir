@@ -80,8 +80,12 @@ use crate::stream::run_row;
 /// broker's flag word (LUC-178, `broker::REST_FUNDING_VERSION`). IR 33 adds
 /// cash dividends (design 0020, phase 4, `broker::DIVIDEND_VERSION`): bit 4 of
 /// the `broker` and `portfolio` flag words, no params and one arg (the bar's
-/// `_cash`). IR 28 to 32 are held by other designs (`RESERVED_VERSIONS`).
+/// `_cash`). The numbers between are not read (`RESERVED_VERSIONS`).
 pub(crate) const MIN_VERSION: u32 = 1;
+// Design 0020's number (cash dividends) is provisional: the feature takes the next free one when it merges. To
+// renumber it, change this line and `DIVIDENDS_IR_VERSION` in `python/weir/compiler.py` (everything in the engines
+// follows, `RESERVED` too), rename the golden files `v33_*` (and `v34_future`) with the version in their first line,
+// which no fingerprint reads, and the number in `docs/rust.md` and `CHANGELOG.md`.
 pub(crate) const MAX_VERSION: u32 = 33;
 
 /// The first version with futures chains (design 0038, phase 3): the `chain` section and the broker's roll block
@@ -91,8 +95,9 @@ pub(crate) const CHAIN_VERSION: u32 = 26;
 /// The first version whose saved files carry calendar fields (LUC-119): `derived`, `zone` and `sessions`
 /// declaration lines, and `label` lines naming the outputs.
 pub(crate) const CALENDAR_VERSION: u32 = 24;
-/// Versions between `MIN_VERSION` and `MAX_VERSION` this engine doesn't read: numbers other designs hold.
-pub(crate) const RESERVED_VERSIONS: [u32; 5] = [28, 29, 30, 31, 32];
+/// Versions between `MIN_VERSION` and `MAX_VERSION` this engine doesn't read: those between IR 27 and design 0020's
+/// provisional number, which it doesn't know (none once that number is 28).
+pub(crate) const RESERVED_VERSIONS: std::ops::Range<u32> = broker::REST_FUNDING_VERSION + 1..broker::DIVIDEND_VERSION;
 
 /// The first version with adjusted prices: `adjust` and the `actions` input (design 0020, phase 2).
 pub(crate) const ADJUSTED_VERSION: u32 = 18;

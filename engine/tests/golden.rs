@@ -350,8 +350,8 @@ fn refused_golden_files_give_their_error() {
     let future = Program::load(golden_dir().join("v34_future.weir-ir")).unwrap_err();
     assert_eq!(
         future.to_string(),
-        "unsupported IR version 34: this engine reads IR 1 to 33; the file was written by weir-signals 34.0.0; \
-         upgrade weir-signals"
+        format!("unsupported IR version 34: this engine reads IR 1 to {}; the file was written by weir-signals 34.0.0; \
+                 upgrade weir-signals", Program::supported_ir_versions().1)
     );
 }
 

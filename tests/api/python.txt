@@ -566,6 +566,7 @@ weir.PanelResult.margin[funding]: key: number
 weir.PanelResult.margin[liquidations]: key: number
 weir.PanelResult.margin[refused]: key: number
 weir.PanelResult.open_trades: attribute, dict
+weir.PanelResult.open_trades[][dividends]: key, with dividends="cash": number
 weir.PanelResult.open_trades[][entry_bar]: key: number
 weir.PanelResult.open_trades[][entry_price]: key: number
 weir.PanelResult.open_trades[][exit_fills]: key, with capacity=: number
@@ -617,6 +618,7 @@ weir.PanelResult.stats(periods): argument 1, default 252
 weir.PanelResult.stats(rf): argument 4, default 0.0
 weir.PanelResult.strategy: attribute, weir.Strategy
 weir.PanelResult.trades: attribute, DataFrame
+weir.PanelResult.trades[dividends]: column, with dividends="cash"
 weir.PanelResult.trades[entry_bar]: column
 weir.PanelResult.trades[entry_price]: column
 weir.PanelResult.trades[entry_time]: column
@@ -1199,6 +1201,7 @@ weir.Result.margin[funding]: key: number
 weir.Result.margin[liquidations]: key: number
 weir.Result.margin[refused]: key: number
 weir.Result.open_trade: attribute, dict
+weir.Result.open_trade[dividends]: key, with dividends="cash": number
 weir.Result.open_trade[entry_bar]: key: number
 weir.Result.open_trade[entry_contract]: key, with futures=: str [provisional]
 weir.Result.open_trade[entry_price]: key: number
@@ -1252,6 +1255,7 @@ weir.Result.stats(periods): argument 1, default 252
 weir.Result.stats(rf): argument 4, default 0.0
 weir.Result.strategy: attribute, weir.Strategy
 weir.Result.trades: attribute, DataFrame
+weir.Result.trades[dividends]: column, with dividends="cash"
 weir.Result.trades[entry_bar]: column
 weir.Result.trades[entry_contract]: column, with futures= [provisional]
 weir.Result.trades[entry_price]: column

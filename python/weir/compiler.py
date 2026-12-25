@@ -179,7 +179,8 @@ CORRECTED_IR_VERSION = 27
 # IR 33 adds cash dividends in the broker (design 0020, phase 4): bit 4 of the `broker` and `portfolio` lines' flag
 # word, no params and one arg (the bar's `_cash`, the dividend per share on its ex-date's bar). Such a program is IR 33
 # by `save()` and `to_text()` alike, whatever else it has; every other program keeps its version and its text. (Design
-# 0022 had given the bit IR 18's slot, but released engines read IR 18 without it. IR 28 to 32 are other designs'.)
+# 0022 had given the bit IR 18's slot, but released engines read IR 18 without it.) The number is provisional: the feature takes the next free one when it
+# merges. Here and `ir::MAX_VERSION` in Rust are the only places that set it (that comment lists the files to rename).
 DIVIDENDS_IR_VERSION = 33
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 

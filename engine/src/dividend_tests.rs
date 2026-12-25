@@ -87,7 +87,7 @@ fn golden_matches() -> bool {
     };
     let hex = |s: &str| f64::from_bits(u64::from_str_radix(s, 16).unwrap());
     let p = Program::from_ir(&read("v33_dividends.weir-ir")).unwrap();
-    assert_eq!(p.ir_version(), 33);
+    assert_eq!(p.ir_version(), crate::ir::MAX_VERSION);
     let mut s = p.stream();
     let mut out = vec![0.0; p.outputs().len()];
     for (i, line) in read("v33_dividends.golden").lines().filter(|l| !l.starts_with('#')).enumerate() {

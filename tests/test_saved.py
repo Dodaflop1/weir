@@ -457,11 +457,11 @@ class Format(_Saved):
         out = subprocess.run([weir_run_path(), "--version"], capture_output=True, text=True, check=True).stdout
         # IR 20 adds design 0040's operators, IR 21 percent costs (0039), IR 22 trade management (0036, phase 2),
         # IR 23 cost series (0039, phase 2), IR 24 calendar fields (LUC-119), IR 25 account rules (0037, phase 2)
-        # and IR 26 futures chains (0038, phase 3), IR 27 the two corrections (LUC-176, LUC-178), IR 33 the broker's
+        # and IR 26 futures chains (0038, phase 3), IR 27 the two corrections (LUC-176, LUC-178), then the broker's
         # cash dividends (0020, phase 4); IR 17 is design 0023's event inputs and IR 18 design 0020's adjusted prices
-        # (phase 2). IR 28 to 32 are other designs'
+        # (phase 2)
         self.assertIn(f"reads IR 1 to {DIVIDENDS_IR_VERSION}", out)
-        self.assertEqual(DIVIDENDS_IR_VERSION, 33)
+        self.assertGreater(DIVIDENDS_IR_VERSION, CORRECTED_IR_VERSION)
         self.assertEqual(CORRECTED_IR_VERSION, 27)
         self.assertEqual(FUTURES_IR_VERSION, 26)
         self.assertEqual(CALENDAR_IR_VERSION, 24)

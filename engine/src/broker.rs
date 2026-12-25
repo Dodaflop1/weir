@@ -213,7 +213,8 @@ pub(crate) const ROLL_VERSION: u32 = 26;
 pub(crate) const REST_FUNDING_VERSION: u32 = 27;
 /// The first IR version with cash dividends in the broker and the portfolio (design 0020, phase 4): bit 4 of the flag
 /// word. Design 0022 had given the bit IR 18's slot, but the engines released since read IR 18 without it.
-pub(crate) const DIVIDEND_VERSION: u32 = 33;
+/// The number is set in one place, `ir::MAX_VERSION`.
+pub(crate) const DIVIDEND_VERSION: u32 = crate::ir::MAX_VERSION;
 
 /// Bit 0 of the broker flag word (design 0022, §5.1): capacity (design 0021).
 pub(crate) const FLAG_CAPACITY: u64 = 1;
@@ -4204,7 +4205,7 @@ mod tests {
         assert!(err("4", 15).contains("bit 2, margin (design 0022), needs IR 16"));
         assert!(err("8", 15).contains("bit 3, financing (design 0022), needs IR 16"));
         assert!(err("2", 15).contains("bit 1, split adjustment (design 0020), needs IR 18"));
-        assert!(err("16", 15).contains("bit 4, cash dividends (design 0020), needs IR 33"));
+        assert!(err("16", 15).contains(&format!("bit 4, cash dividends (design 0020), needs IR {DIVIDEND_VERSION}")));
         assert!(err("32", 15).contains("bit 5, worst fill (design 0026), isn't in any IR version"));
         assert!(err("64", 15).contains("bit 6, delay (design 0026), isn't in any IR version"));
         assert!(err("129", 15).contains("bit 7, entry orders (design 0036), needs IR 19 or later (this file is IR 15)"));
@@ -4751,7 +4752,7 @@ mod tests {
         assert!(err("4", 15).contains("bit 2, margin (design 0022), needs IR 16 or later (this file is IR 15)"));
         assert!(err("8", 15).contains("bit 3, financing (design 0022), needs IR 16 or later"));
         assert!(err("2", 16).contains("bit 1, split adjustment (design 0020), needs IR 18"));
-        assert!(err("16", 16).contains("bit 4, cash dividends (design 0020), needs IR 33"));
+        assert!(err("16", 16).contains(&format!("bit 4, cash dividends (design 0020), needs IR {DIVIDEND_VERSION}")));
         assert!(err("32", 16).contains("bit 5, worst fill (design 0026), isn't in any IR version"));
         assert!(err("64", 16).contains("bit 6, delay (design 0026), isn't in any IR version"));
         assert!(err("140", 16).contains("bit 7, entry orders (design 0036), needs IR 19"));
