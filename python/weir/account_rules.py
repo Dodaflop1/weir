@@ -431,7 +431,7 @@ class EvaluationReport:
         rows = []
         for d in np.unique(day[day > 0]):
             at = np.flatnonzero(day == d)
-            stepped = at[~np.isnan(b["equity"][at])]
+            stepped = at[~np.isnan(b["day_pnl"][at])]  # not a row without prices, where only an exit gave an equity
             i0, i1 = int(at[0]), int(stepped[-1]) if len(stepped) else int(at[-1])
             end = float(b["equity"][i1])
             lows = b["eval_low"][at]

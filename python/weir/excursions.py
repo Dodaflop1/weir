@@ -232,9 +232,14 @@ class _Walker:
 
     def check_marks(self) -> None:
         """The data is the result's: every bar the broker stepped has prices here, and every position's mark at a
-        close, ``cash + money_move(position, close)`` in the broker's arithmetic, is the result's equity."""
+        close, ``cash + money_move(position, close)`` in the broker's arithmetic, is the result's equity. A futures
+        position closed on a row without prices (an expiry, or an exit where its contract rolls) leaves its cash as
+        the equity there."""
         eq, pos, cash, avg = (self.col(k) for k in ("equity", "position", "cash", "avg_price"))
-        missing = np.flatnonzero(~self.stepped & ~np.isnan(eq))
+        missing = ~self.stepped & ~np.isnan(eq)
+        if self.roll is not None:
+            missing &= ~((self.roll.expires | self.roll.fills) & (pos == 0.0) & ~np.isnan(self.exit_px) & (eq == cash))
+        missing = np.flatnonzero(missing)
         if len(missing):
             raise ValueError(f"the data doesn't match the result: bar {int(missing[0])} has no prices here, but the "
                              "result traded it")

@@ -1587,7 +1587,8 @@ def _shift_plan(res, start: int, runs: int) -> list:
     fewer than ``runs`` distinct shifts (*R* − 1)."""
     qty = res.bars["entry_qty"].to_numpy(dtype=float)
     filled = ~np.isnan(res.bars["entry_price"].to_numpy(dtype=float))
-    priced = np.isfinite(res.bars["equity"].to_numpy(dtype=float))
+    from .evaluation import decides
+    priced = decides(res)
     lanes = ([(None, np.arange(len(res.bars)))] if not hasattr(res, "instruments")
              else [(name, res._rows[name]) for name in res.instruments])
     plan = []
