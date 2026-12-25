@@ -81,6 +81,7 @@ class Compatibility(unittest.TestCase):
     NEW |= {"p1_explain_W0980"}  # LUC-165: an old exchange_calendars closes the CME day late
     NEW |= {"p1_explain_W0948"}  # LUC-179: a paper run's bars that never came
     CHANGED = {"p1_explain_W0220", "p1_explain_W0221"}  # LUC-150: they name where `restated=` really is
+    CHANGED |= {"p1_explain_W0913"}  # W0913 names liquidations too (0022 §13)
 
     def test_everything_recorded_before_this_phase_is_unchanged(self):
         import futures_rust_compat

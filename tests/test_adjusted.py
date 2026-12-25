@@ -324,6 +324,7 @@ class Compatibility(unittest.TestCase):
                         now[k][f] = d.get(f)
         changed = [k for k in before if now[k] != before[k]
                    and k != "explain_W0501"  # LUC-119 and LUC-142 reword W0501's explanation
+                   and k != "explain_W0913"  # W0913 names liquidations too (0022 §13)
                    and k not in ("explain_W0220", "explain_W0221")]  # LUC-150: they name the real `restated=`
         self.assertEqual(changed, [])
 

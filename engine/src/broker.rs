@@ -894,8 +894,15 @@ pub(crate) fn any_nan(prices: &[f64]) -> bool {
 /// returns (price, reason).
 #[inline]
 fn tv_exit_fill(side: f64, o: f64, h: f64, l: f64, stop: f64, target: f64, ticked: bool) -> Option<(f64, f64)> {
+    tv_exit_at(side, o, h, l, stop, target, ticked).map(|(fill, why, _)| (fill, why))
+}
+
+/// `tv_exit_fill` with the point of the path where the exit happens, as `path_exit_at` gives it. Mirrors
+/// `tv_exit_at`.
+#[inline]
+fn tv_exit_at(side: f64, o: f64, h: f64, l: f64, stop: f64, target: f64, ticked: bool) -> Option<(f64, f64, usize)> {
     let path = tv_path(o, h, l, o, ticked);
-    path_exit(side, &path, 0, o, stop, target, if path[1] == h { 1 } else { 2 })
+    path_exit_at(side, &path, 0, o, stop, target, if path[1] == h { 1 } else { 2 })
 }
 
 /// TradingView's intrabar path (design 0036, §3.4): open, the extreme nearer
@@ -1784,8 +1791,8 @@ impl Broker {
     /// fill. Returns the position held across the bar. Mirrors `Broker._fill_bar_exits`.
     #[allow(clippy::too_many_arguments)]
     fn fill_bar_exits(&mut self, path: &[f64; 4], seg: usize, start: f64, h: f64, l: f64, w_open: f64, w_bar: f64,
-                      u_open: f64, overflow: &mut Overflow, row: usize) -> f64 {
-        let Some((fill, why)) = self.fill_bar_decide(path, seg, start, h, l) else {
+                      mut u_open: f64, overflow: &mut Overflow, row: usize) -> f64 {
+        let Some((fill, why, at)) = self.fill_bar_decide(path, seg, start, h, l) else {
             return u_open;
         };
         let at_open = start == path[0] && fill == path[0];
@@ -1795,7 +1802,37 @@ impl Broker {
         } else {
             self.close(fill, why, w, false, overflow, row);
         }
-        if at_open { self.held_after_open() } else { u_open }
+        if at_open {
+            u_open = self.held_after_open();
+        }
+        if self.margin.is_some() && self.capacity.is_some() && self.qty != 0.0 {
+            // the cap cut it
+            u_open = self.liquidate_rest(path, at.saturating_sub(1).max(seg), fill, at_open, h, w_open, w_bar, u_open,
+                                         overflow, row);
+        }
+        u_open
+    }
+
+    /// What is left of a position whose stop or target the volume cap cut (or filled nothing of) keeps its
+    /// liquidation level (design 0022, §3.6 and §13): checked on the rest of the bar's path, from that exit's price
+    /// before costs `start` on segment `seg`, and liquidated whole there, never capped, in the bar's second exit
+    /// slot. `at_open`: that exit filled at the open (a price equal to the open's can also be reached later). Returns
+    /// the position held across the bar (0 when it is liquidated at the open). Mirrors
+    /// `Broker._liquidate_rest`.
+    #[allow(clippy::too_many_arguments)]
+    fn liquidate_rest(&mut self, path: &[f64; 4], seg: usize, start: f64, at_open: bool, h: f64, w_open: f64,
+                      w_bar: f64, u_open: f64, overflow: &mut Overflow, row: usize) -> f64 {
+        if planted(Bug::LiquidationOnClose) {
+            return u_open;
+        }
+        let side = if self.qty > 0.0 { 1.0 } else { -1.0 };
+        let (liq, _) = self.with_level(side, NAN);
+        let Some((fill, _)) = path_exit(side, path, seg, start, liq, NAN, if path[1] == h { 1 } else { 2 }) else {
+            return u_open;
+        };
+        let at_open = at_open && fill == start;
+        self.liquidate(fill, if at_open { w_open } else { w_bar }, overflow, row);
+        if at_open { 0.0 } else { u_open }
     }
 
     /// The position held across the bar after a stop, target or liquidation filled at its open (design 0022, D10):
@@ -1805,8 +1842,9 @@ impl Broker {
         if self.rest_funding { self.qty } else { 0.0 }
     }
 
-    /// `fill_bar_exits`' choice, `(fill, reason)`, without filling it. Mirrors `Broker._fill_bar_decide`.
-    fn fill_bar_decide(&self, path: &[f64; 4], seg: usize, start: f64, h: f64, l: f64) -> Option<(f64, f64)> {
+    /// `fill_bar_exits`' choice, `(fill, reason, k)`, without filling it (`k` as `path_exit_at` gives it). Mirrors
+    /// `Broker._fill_bar_decide`.
+    fn fill_bar_decide(&self, path: &[f64; 4], seg: usize, start: f64, h: f64, l: f64) -> Option<(f64, f64, usize)> {
         let side = if self.qty > 0.0 { 1.0 } else { -1.0 };
         let ticked = self.tick.is_some();
         let hi = if path[1] == h { 1 } else { 2 }; // where the bar's high is on the path
@@ -1818,13 +1856,13 @@ impl Broker {
                 if let Some((f0, _)) = tv_exit_fill(side, start, h, l, liq, NAN, ticked) {
                     if path_exit(side, path, seg, start, liq, NAN, hi).is_none() {
                         // only an extreme from before the fill reached it: design 0022's rule wins
-                        return Some((f0, LIQUIDATION));
+                        return Some((f0, LIQUIDATION, 0));
                     }
                 }
             }
         }
-        path_exit(side, path, seg, start, stop, self.target, hi)
-            .map(|(fill, why)| (fill, if why == STOP && is_liq { LIQUIDATION } else { why }))
+        path_exit_at(side, path, seg, start, stop, self.target, hi)
+            .map(|(fill, why, k)| (fill, if why == STOP && is_liq { LIQUIDATION } else { why }, k))
     }
 
     #[inline]
@@ -3098,7 +3136,7 @@ impl Broker {
             } else {
                 (self.stop, false)
             };
-            if let Some((fill, why)) = tv_exit_fill(side, o, h, l, stop, self.target, ticked) {
+            if let Some((fill, why, at)) = tv_exit_at(side, o, h, l, stop, self.target, ticked) {
                 let why = if why == STOP && is_liq { LIQUIDATION } else { why };
                 // a gap through the level fills at the open; a level crossed inside the bar, at the level
                 let w = if fill == o { w_open } else { w_bar };
@@ -3109,6 +3147,12 @@ impl Broker {
                 }
                 if fill == o {
                     u_open = self.held_after_open();
+                }
+                if self.margin.is_some() && self.capacity.is_some() && self.qty != 0.0 {
+                    // the cap cut it
+                    let path = tv_path(o, h, l, c, ticked);
+                    u_open = self.liquidate_rest(&path, at.saturating_sub(1), fill, fill == o, h, w_open, w_bar, u_open,
+                                                 overflow, row);
                 }
             }
         }
