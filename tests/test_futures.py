@@ -209,6 +209,8 @@ class Compatibility(unittest.TestCase):
                 continue
             if name in ("p1_explain_W0220", "p1_explain_W0221"):  # LUC-150: they name where `restated=` really is
                 continue
+            if name == "p1_explain_W0219":  # design 0020's phase 4, merged since: a dividend pushed twice too
+                continue
             with self.subTest(name=name):
                 self.assertEqual(now[name], before[name])
 

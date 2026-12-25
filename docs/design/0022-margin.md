@@ -183,7 +183,7 @@ res.margin          # capped entries (W0914), scaled rebalances (W0915), clamped
   | 1 | 2 | split adjustment | 0020's | 0020's | 0020's | 18 | 0020 |
   | 2 | 4 | margin | 6: `initial`, `maintenance`, `initial_short`, `maintenance_short` (NaN = same as long), `liq_fee`, `deficit` (0 owe, 1 forgive) | 2: `initial_margin`, `maintenance_margin` | 2: `liq_price`, `maintenance`; and the two exit slots of 0016 with the `reverse` policy | 16 | this design |
   | 3 | 8 | financing | 5: `borrow`, `carry` (fractions a year), `funding_rate` (fraction per settlement; 0 = none), `funding_every` (µs; 0 = none), `bar` (µs) | 3: `t`, `borrow`, `funding` (per unit, `Price`; D10) | 2: `funding`, `borrow` (cumulative) | 16 | this design |
-  | 4 | 16 | cash dividends | 0020's | 0020's | 0020's | 18 | 0020 |
+  | 4 | 16 | cash dividends | 0020's | 0020's | 0020's | 33 (18 as planned; design 0020, §14) | 0020 |
   | 5–52 | | reserved: must be 0 | | | | | |
 
   A bit set in a file below its first IR is refused at load with 0006's version message, as `Broker::check_version` refuses two exits below IR 10; a reserved bit is a `Parse` error. The portfolio line uses the same word and the same bits, each with that node's own counts (0021 §6 for bit 0; §3.4 here for bits 2 and 3: the same params, the margin and financing args per lane, and the account outputs `maintenance`, `funding`, `liquidations`).

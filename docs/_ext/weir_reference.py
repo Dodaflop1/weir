@@ -129,7 +129,7 @@ SUBMODULES: list[tuple[str, str, list[str] | None]] = [
     ("ta", "TradingView-style indicators.", None),
     ("margin", "Perpetual funding as a column of the bars.", ["funding_per_bar"]),
     ("actions", "Splits, dividends and rolls for adjusted prices.",
-     ["events", "unadjust", "split_column", "from_factor"]),
+     ["events", "unadjust", "split_column", "cash_column", "from_factor"]),
     ("account_rules", "A prop firm's evaluation rules, for `@strategy(account_rules=)`.",
      ["AccountRules", "DailyLoss", "MaxDrawdown", "before_close"]),
     ("calendars", "Daily bars put on a calendar's sessions. `Calendar` itself is in `weir`.", ["restamp_daily"]),
@@ -155,9 +155,9 @@ PRIVATE_ATTRIBUTES: dict[str, tuple] = {
     "Expr": ("op", "args", "params", "ty", "coef", "level", "dev", "gate", "in_step", "clocks", "loc", "out_types",
              "restated", "scan"),
     "Signal": _COMPILED,
-    "Strategy": (*_COMPILED, "costs_used", "DELIST_INPUT", "ENTRY_INPUT", "MARGIN_CLOSE", "ROLL_INPUTS",
+    "Strategy": (*_COMPILED, "costs_used", "CASH_INPUT", "DELIST_INPUT", "ENTRY_INPUT", "MARGIN_CLOSE", "ROLL_INPUTS",
                  "SPLIT_INPUT", "TIME_INPUT"),
-    "Portfolio": (*_COMPILED, "DELIST_INPUT", "SPLIT_INPUT", "TIME_INPUT"),
+    "Portfolio": (*_COMPILED, "CASH_INPUT", "DELIST_INPUT", "SPLIT_INPUT", "TIME_INPUT"),
     "Calendar": (ALL_BUT, "session", "exchange"),   # its constructors, with Calendar(...) itself
     "TimeTable": (ALL_BUT,),                        # by_time(...) makes one
     "Capacity": ("params",),

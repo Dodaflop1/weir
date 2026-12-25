@@ -1,0 +1,83 @@
+# design 0020's portfolio paid cash dividends (IR 33, flag bit 4) across splits: lots, a cent grid
+weir-ir 33
+writer weir-signals 0.9.0
+signal v33_portfolio_dividends
+input 0 open Price tick=1/100
+input 1 close Price tick=1/100
+input 2 x Ratio
+input 3 lot Volume
+input 4 flag Bool
+input 5 _delist Bool
+input 6 _split Ratio
+input 7 _cash Price
+output 0 units Volume
+output 1 mark Price
+output 2 weight Ratio
+output 3 target Ratio
+output 4 order Volume
+output 5 fill_qty Volume
+output 6 fill_price Price
+output 7 fill_cost Notional
+output 8 fill_reason Ratio
+output 9 delist_qty Volume
+output 10 delist_price Price
+output 11 delist_cost Notional
+output 12 missed Ratio
+output 13 equity Notional
+output 14 cash Notional
+output 15 gross Notional
+output 16 net Notional
+output 17 turnover Ratio
+output 18 costs Notional
+output 19 borrow Notional
+output 20 rebalanced Bool
+output 21 scaled Ratio
+output 22 clipped Ratio
+output 23 shortfalls Ratio
+output 24 stopped Bool
+inputs 8
+lanes 1
+nodes 42
+input 0 1 0.0
+input 0 1 1.0
+input 0 1 2.0
+const 0 1 nan
+const 0 1 nan
+cs_rank 3 2 3 4 1 1.0
+const 0 1 0.45
+sub 2 5 6 0
+input 0 1 4.0
+input 0 1 5.0
+input 0 1 3.0
+const 0 1 nan
+input 0 1 6.0
+input 0 1 7.0
+portfolio 9 0 1 7 8 9 10 11 12 13 16 100000.0 0.0 1.0 0.0 0.0 1.0 0.0 1.5 0.0 0.0 200.0 0.0 2.0 1 100 18
+slot 1 14 1 1.0
+slot 1 14 1 2.0
+slot 1 14 1 3.0
+slot 1 14 1 4.0
+slot 1 14 1 5.0
+slot 1 14 1 6.0
+slot 1 14 1 7.0
+slot 1 14 1 8.0
+slot 1 14 1 9.0
+slot 1 14 1 10.0
+slot 1 14 1 11.0
+slot 1 14 1 12.0
+slot 1 14 1 13.0
+slot 1 14 1 14.0
+slot 1 14 1 15.0
+slot 1 14 1 16.0
+slot 1 14 1 17.0
+slot 1 14 1 18.0
+slot 1 14 1 19.0
+slot 1 14 1 20.0
+slot 1 14 1 21.0
+slot 1 14 1 22.0
+slot 1 14 1 23.0
+slot 1 14 1 24.0
+t2p 1 15 2 1 100
+t2p 1 20 2 1 100
+t2p 1 24 2 1 100
+outputs 25 14 39 16 17 18 19 40 21 22 23 41 25 26 27 28 29 30 31 32 33 34 35 36 37 38

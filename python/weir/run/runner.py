@@ -950,6 +950,8 @@ class Runner:
         q, gone = values.get("_split", 1.0), values.get("_delist", 0.0)
         if not (0.0 < q < math.inf):
             return f"`_split` is {q}: it is the new shares per old, above 0, and 1 on a bar without a split"
+        if not (0.0 <= values.get("_cash", 0.0) < math.inf):
+            return f"`_cash` is {values['_cash']}: it is the dividend per share, at least 0, and 0 on a bar without one"
         if gone not in (0.0, 1.0) and not math.isnan(gone):  # a blank is no delisting, live and in a backtest
             return f"`_delist` is {gone}: it is 1 on an instrument's last bar and 0 on every other"
         for n in self._categories:

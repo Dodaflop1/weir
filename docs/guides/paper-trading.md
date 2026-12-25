@@ -238,7 +238,7 @@ It says so before it starts, and writes nothing:
 
 A bar the strategy itself refuses, such as a price off its tick grid, stops the run with exit code 3. The bar stays in the record with the reason in `events.csv`. `weir replay` gives it to the strategy again, which must refuse it for the same reason, and says so.
 
-A strategy whose broker applies splits (`splits=True`) needs a `_split` column in the bars, 1 where there is no split. A `_split`, `_delist` or `Category` value that isn't one stops the run with exit code 3 before the strategy sees it.
+A strategy whose broker applies splits (`splits=True`) needs a `_split` column in the bars, 1 where there is no split. One paid cash dividends (`dividends="cash"`) needs a `_cash` column too: the dividend per share on its ex-date's first bar, 0 elsewhere. A `_split`, `_cash`, `_delist` or `Category` value that isn't one stops the run with exit code 3 before the strategy sees it.
 
 One detail when you compare a run with your own backtest of the same file: before pandas 3.1, `pandas.read_csv` can be off in the last digit of a float by default, and `CsvBars` isn't. There, read the file with `float_precision="round_trip"` and the two agree exactly. From pandas 3.1 they agree without it, and it gives a warning.
 

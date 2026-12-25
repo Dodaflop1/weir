@@ -286,6 +286,10 @@ class CsvBars:
                 raise DataError("the strategy's broker applies splits, so the bars need a `_split` column: the new "
                                 "shares per old on a split's first bar, 1 elsewhere (`weir.actions.split_rows` "
                                 "derives it)")
+            elif name == "_cash":
+                raise DataError("the strategy's broker pays cash dividends, so the bars need a `_cash` column: the "
+                                "dividend per share on its ex-date's first bar, 0 elsewhere (`weir.actions.cash_rows` "
+                                "derives it)")
             else:
                 raise DataError(f"the bars have no column `{name}`, an input of the strategy; the columns are "
                                 f"{list(self._cols)}")

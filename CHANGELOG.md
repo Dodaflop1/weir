@@ -2,6 +2,12 @@
 
 What changed in each release of Weir (`weir-signals` on PyPI and crates.io), written for people who use it. Design numbers point to the documents in [`docs/design/`](docs/design/). What an upgrade may change, today and from 1.0, is in [Upgrading Weir](docs/explanation/compatibility.md).
 
+## Unreleased
+
+### Added
+
+- **Cash dividends in the broker** ([design 0020](docs/design/0020-adjusted-prices.md), phase 4). `@strategy(dividends="cash")` and `@portfolio(dividends="cash")` pay each dividend in cash on the first bar of its ex-date, before that bar's orders fill: a long is paid the dividend per share on every share it holds, and a short pays it. The money is in the trade's P&L, a `dividends` column in the trade list shows it, and stops, targets and resting orders don't move. Dividends come from the `actions=` table, from a `_cash` column (`weir.actions.cash_column` makes one), or live from `live.event("actions", ..., cash=0.25)`. A dividend pushed after its bar is paid on the next one (W0917), and one pushed twice is paid once (W0219). It turns `splits=True` on, because the same table has the splits. Without it, dividends pay nothing, as before. Such programs are saved as file format 33 (provisional: the number is set when this merges), which 0.9.0 and older refuse; every other program is saved as it was.
+
 ## 0.9.0 (December 2026)
 
 Everything merged since 0.8.1, up to 23 December 2026. This release adds paper trading, corrects results, and makes now the changes that could break code, so that 1.x won't have to. It also starts the trial of 1.0 ([design 0042](docs/design/0042-stability.md), D16), which lasts at least eight weeks and until the shadow run, a daily check of one strategy against its backtest, has ended (4 March 2027 at the earliest).
@@ -34,6 +40,7 @@ Everything merged since 0.8.1, up to 23 December 2026. This release adds paper t
 - A strategy with `capacity=`, funding and a stop, target or breakeven.
 - A price or a fill at 0 or below, or `Margin.per_contract` at a price so low that the run warned W0916.
 - A strategy or portfolio that applies splits from an actions table with `known_at` and `effective` columns.
+- `adjusted(..., dividends=True)` on an instrument with no bar between a dividend and a split that follows it.
 - A `Category` column of numbers with blanks, or dates passed as a wide table.
 - Anything that uses the CME calendar (daily or weekly bars, `session_close`, account rules, futures), once `exchange_calendars` is upgraded.
 - A saved futures program that uses the time or a calendar and ran from Rust or C.
@@ -93,6 +100,8 @@ Made now so that 1.x won't have to break anything ([design 0042](docs/design/004
 - **A portfolio's trades are right across a stock split.** With `splits=True` (or `adjusted()`), `trades` and `open_trades` never applied a split to the units held, so a trade held across one got a wrong profit or loss and could leave a position that didn't exist in `open_trades`. The trade count, win rate and profit factor in `stats()` and in sweeps were wrong with it. Equity, cash, weights and fills were always right. Both tables gain a `split_ratio` column, as a strategy's trades have, cash paid for part of a lot after a split is now in the trade's P&L, and a trade it ends has the reason `cash_in_lieu`. **You are affected if** you ran a portfolio that applies splits and it held a position across one.
 - **A strategy's costs, excursions and sweeps are right across a stock split.** For a strategy that applies splits, on trades held across one: `res.costs()` charged per-share costs on the shares bought, not on those sold after the split; `res.excursions()` compared prices from before and after the split as if they were the same shares, and with prices on a tick grid could refuse the right data. With `capacity=`, a sweep left such trades out of its statistics or gave them wrong, `res.costs()` showed them as still open or failed, and `res.excursions()` failed. Equity from a backtest was always right, and so were its trades and `stats()`, except that with `capacity=` a trade held across two or more splits could be missing from both. The trades of a live panel warmed up with `warmup(data, actions=...)` ignored the splits too. **You are affected if** you used any of these on a strategy that held a trade across a split.
 - **`walk_forward` works on a sweep of portfolios that apply splits.** With `splits=True` (or `adjusted()`) and prices not on a tick grid, it raised a `ZeroDivisionError` when it priced a change of setting.
+
+- **`adjusted(..., dividends=True)` counts a dividend on the shares of its own day.** When the ex-date had no bar and a split took effect before the next one, the dividend was taken off per share after the split. With $1 paid on a $10 share, a 2-for-1 split the next day and no bar on the ex-date, the adjusted return on the split's bar was +12.5% instead of 0%; after a reverse split, too little was taken off. The dividend is now first divided by the splits that take effect after it, up to that bar. **You are affected if** a signal, strategy or portfolio calls `adjusted()` with `dividends=True` and an instrument has no bar between a dividend and a split that follows it. Its results change from that bar on, in Python, Rust and C, saved program files included; every other bar is the same, and live state still loads, but keeps a wrong factor it already holds: if it already passed such a bar, start it again with `warmup()`. A split and a dividend that take effect at the same time are read as before: the dividend is per share after the split. So is a dividend announced only after a later split was already applied.
 
 #### Prices at 0 or below
 

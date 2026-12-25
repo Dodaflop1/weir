@@ -586,7 +586,8 @@ impl Broker {
     fn new_day(&mut self, start: f64, end: f64, equity: f64) {
         self.ev.day_end = end;
         self.ev.day_start = equity;
-        self.ev.day_cash = self.cash;
+        // design 0020, phase 4: a dividend paid since the last close is this day's, as the open's fall in price is
+        self.ev.day_cash = self.cash - self.div_new;
         self.ev.trades = 0.0;
         if self.ev.state == S_PAUSED && !planted(Bug::AccountPausedDayCarried) {
             self.ev.state = S_ACTIVE;
@@ -650,7 +651,7 @@ impl Broker {
                 return;
             }
             let Some((start, end)) = self.day_of(t) else { return };
-            self.ev.s = self.cash;
+            self.ev.s = self.cash - self.div_new;
             self.ev.state = S_ACTIVE;
             self.ev.peak = self.ev.s;
             self.new_day(start, end, self.ev.s);

@@ -2,6 +2,7 @@
 //! two schedules agree bit for bit.
 
 use super::{LoadError, Program, Stream, TickError};
+use crate::ir::MAX_VERSION;
 
 /// `{"s": rolling_sum(x, "10us"), "m": ema(x, 3), "z": x - lag(x, 1)}` over
 /// `(x: Price, t: Time)`, as the Python compiler writes it.
@@ -156,12 +157,20 @@ fn program_metadata() {
 #[test]
 fn load_errors() {
     match Program::from_ir("weir-ir 99\ninputs 0\n") {
-        Err(e @ LoadError::UnsupportedVersion { found: 99, min: 1, max: 27, writer: None }) => {
-            assert_eq!(e.to_string(), "unsupported IR version 99: this engine reads IR 1 to 27; upgrade weir-signals")
+        Err(e @ LoadError::UnsupportedVersion { found: 99, min: 1, max: MAX_VERSION, writer: None }) => {
+            assert_eq!(e.to_string(), format!("unsupported IR version 99: this engine reads IR 1 to {MAX_VERSION}; \
+                                                upgrade weir-signals"))
         }
         other => panic!("{other:?}"),
     }
-    // IR 18 is adjusted prices (design 0020, phase 2): no version in the range is reserved any more
+    // the numbers between IR 27 and design 0020's dividends, which is the newest
+    for v in 28..MAX_VERSION {
+        assert!(!Program::reads_ir_version(v));
+        assert!(matches!(Program::from_ir(&format!("weir-ir {v}\ninputs 0\n")),
+                         Err(LoadError::UnsupportedVersion { found, .. }) if found == v));
+    }
+    assert!(Program::reads_ir_version(MAX_VERSION));
+    // IR 18 is adjusted prices (design 0020, phase 2)
     assert!(Program::reads_ir_version(18));
     assert!(Program::from_ir("weir-ir 18\nsignal one\noutput 0 value Ratio\ninputs 0\nnodes 1\nconst 0 1 1.0\noutput 0\n").is_ok());
     assert!(Program::reads_ir_version(17));

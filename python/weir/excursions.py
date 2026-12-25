@@ -72,7 +72,7 @@ KEYS = ("instrument", "entry_bar", "entry_time", "exit_bar", "exit_time", "side"
 ARGS = ("entry", "exit", "stop", "target", "limit", "stop_level")  # the broker's order args ``table`` reads
 
 
-def table(b, inputs, strategy, trades, split=None, seed=None):
+def table(b, inputs, strategy, trades, split=None, seed=None, dividend=None):
     """The excursions of one instrument's closed trades, a row per row of ``trades`` (its trade table), with the
     same index: the trade's columns in ``KEYS`` it has, then ``COLUMNS``.
 
@@ -81,7 +81,8 @@ def table(b, inputs, strategy, trades, split=None, seed=None):
     counts on a grid); its order args by name (``ARGS``: the entry, the exit, the stop, the target, the entry's
     limit and stop levels), which give each trade's stop and target at its fill; and ``margin``, with a margin
     series its args ``(initial, maintenance)``, which a liquidation's rebuilt level reads (None: constants or no
-    margin). ``split``: each bar's split, for a broker that rescales across them. ``seed``: for a live warmup that
+    margin). ``split``: each bar's split, for a broker that rescales across them; ``dividend``: its cash dividend per
+    share, for one paid them. ``seed``: for a live warmup that
     continues another, the state it started from (``orders._Seed``), which stands for the bars before. Refuses data that clearly isn't the
     result's: a bar it traded that has no prices here, a position's mark at a close that isn't the result's equity,
     or a fill outside its bar's low and high (other differences can't be seen)."""
@@ -102,7 +103,7 @@ def table(b, inputs, strategy, trades, split=None, seed=None):
     if got != want:
         raise ValueError("excursions: the bars' fills don't make the result's trades; this is a bug in Weir")
     events = orders.fill_events(walk[0], walk[1], walk[3], walk[5], walk[8], walk[9], first)
-    walker = _Walker(params, tick, col, (o, h, l, c), inputs, events, strategy, split, seed)
+    walker = _Walker(params, tick, col, (o, h, l, c), inputs, events, strategy, split, seed, dividend)
     walker.check_marks()
     rows = [walker.trade(tr) for tr in closed]
     entry = trades["entry_price"].to_numpy(dtype=float)
@@ -143,11 +144,12 @@ class _Rolls:
 class _Walker:
     """Walks one instrument's trades over its bars (``table``)."""
 
-    def __init__(self, params, tick, col, ohlc, inputs, events, strategy, split=None, seed=None):
+    def __init__(self, params, tick, col, ohlc, inputs, events, strategy, split=None, seed=None, dividend=None):
         from . import orders
 
         self.tick, self.ticked = tick, bool(tick)
         self.split = split if split is not None and (np.asarray(split) != 1.0).any() else None
+        self.dividend = dividend if dividend is not None and (np.asarray(dividend) != 0.0).any() else None
         self.col = col
         self.o, self.h, self.l, self.c = ohlc
         self.args = {k: np.asarray(inputs[k], dtype=float) for k in ARGS}
@@ -207,8 +209,9 @@ class _Walker:
                 lv[4] = self._rebuilt_liq(t, [])
         if split and (t > 0 or p is not None):
             lv[:4] = orders.split_levels(br, self.split[t], qty, avg, pend, lv)
-            if self.br.margin:
-                lv[4] = self._rebuilt_liq(t, [])
+        paid = self.dividend is not None and self.dividend[t] != 0.0  # a dividend moves only the liquidation level
+        if (split or paid) and (t > 0 or p is not None) and self.br.margin:
+            lv[4] = self._rebuilt_liq(t, [])
         return lv
 
     def _split_arg(self, v, mode, j, e, up, trail=False):
@@ -533,6 +536,8 @@ class _Walker:
             br.qty, br.avg, br.cash = 0.0, math.nan, 0.0
         if self.split is not None and self.split[t] != 1.0:
             br._split(self.split[t])
+        if self.dividend is not None and self.dividend[t] != 0.0:
+            br._pay_dividend(self.dividend[t])
         if self.roll is not None:
             stepped = np.flatnonzero(self.stepped[:t])
             since = stepped[-1] + 1 if len(stepped) else 0  # the rates are the last close's: every roll since moved them
