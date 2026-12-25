@@ -4,7 +4,7 @@
 //! timeframes on calendar tables with gated nodes and `fresh` on a panel, and
 //! design 0019's rolling ops on count and time windows and a timeframe,
 //! design 0021's capacity brokers, design 0022's margin and financing
-//! brokers, design 0036's entry orders and trade management, design 0039's
+//! brokers, design 0036's entry orders, trade management, sizing and trade state, design 0039's
 //! percent costs and cost series, on one instrument and with sleeves,
 //! LUC-119's calendar fields, design 0020's brokers and portfolio across
 //! splits, and design 0037's account rules).
@@ -26,7 +26,8 @@ const TEXTS: &[&str] = golden![
     "v16_margin", "v16_margin_panel", "v19_entry_orders", "v19_entry_orders_panel", "v21_percent_costs",
     "v21_percent_costs_panel", "v22_trade_management", "v22_trade_management_panel", "v23_cost_series",
     "v23_cost_series_panel", "v24_calendar_fields", "v18_splits", "v18_splits_panel", "v18_portfolio_splits",
-    "v25_account_rules", "v25_account_eod", "v25_account_worst", "v25_account_cases",
+    "v25_account_rules", "v25_account_eod", "v25_account_worst", "v25_account_cases", "v30_sizing", "v30_sizing_panel",
+    "v31_trade_state", "v31_trade_state_panel",
 ];
 
 /// Where a program with timeframes (IR 12 to 14) starts its timestamps: inside
@@ -38,8 +39,8 @@ const TF_T0: f64 = 1.717e15;
 /// or past the table now and then), so that most ticks are accepted.
 pub fn tick_time(b: &mut Bytes, program: &Program, last: f64) -> f64 {
     // IR 15's to 22's goldens have no timeframes; IR 23's timetables cover 2000 to 2040, IR 24's calendar
-    // table all of 2024 and IR 25's account rules' calendars 2024 too (one 1970 to 2099), around `TF_T0`
-    if program.ir_version() < 12 || (15..23).contains(&program.ir_version()) {
+    // table all of 2024 (IR 30's and 31's have none) and IR 25's account rules' calendars 2024 too (one 1970 to 2099), around `TF_T0`
+    if program.ir_version() < 12 || (15..23).contains(&program.ir_version()) || program.ir_version() >= 30 {
         return b.time(last);
     }
     let base = if last.is_finite() && last >= TF_T0 { last } else { TF_T0 };

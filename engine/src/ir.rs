@@ -77,9 +77,14 @@ use crate::stream::run_row;
 /// `_expire`) and four outputs. IR 27 marks two corrections, so that a
 /// program saved before keeps its results (design 0042, D9): a portfolio's
 /// absent rule 2 (LUC-176, `portfolio::HOLD_WHOLE_VERSION`) and bit 13 of the
-/// broker's flag word (LUC-178, `broker::REST_FUNDING_VERSION`).
+/// broker's flag word (LUC-178, `broker::REST_FUNDING_VERSION`). IR 28 and 29 belong to other designs
+/// (`RESERVED_VERSIONS`). IR 30 adds brokers with sizing (design 0036, phase 3, `broker::SIZING_VERSION`): bit 14 of
+/// the flag word, two more params (whether the size is a series, whether the quantity is fixed at the decision), two
+/// more args (the size, the lot) and four more outputs. IR 31 adds the trade state (design 0036, phase 4,
+/// `broker::TRADE_VERSION`): the `trade` op, whose args are those its broker reads during a bar's fills and whose 17
+/// outputs are the trade at the bar's close, and bit 15 of the flag word, one more arg (the `trade` node).
 pub(crate) const MIN_VERSION: u32 = 1;
-pub(crate) const MAX_VERSION: u32 = 27;
+pub(crate) const MAX_VERSION: u32 = 31;
 
 /// The first version with futures chains (design 0038, phase 3): the `chain` section and the broker's roll block
 /// (bit 12 of its flag word, `broker::ROLL_VERSION`).
@@ -88,9 +93,8 @@ pub(crate) const CHAIN_VERSION: u32 = 26;
 /// The first version whose saved files carry calendar fields (LUC-119): `derived`, `zone` and `sessions`
 /// declaration lines, and `label` lines naming the outputs.
 pub(crate) const CALENDAR_VERSION: u32 = 24;
-/// Versions between `MIN_VERSION` and `MAX_VERSION` this engine doesn't read: numbers other designs hold (none
-/// since design 0020's phase 2 took IR 18).
-pub(crate) const RESERVED_VERSIONS: [u32; 0] = [];
+/// Versions between `MIN_VERSION` and `MAX_VERSION` this engine doesn't read: numbers other designs hold.
+pub(crate) const RESERVED_VERSIONS: [u32; 2] = [28, 29];
 
 /// The first version with adjusted prices: `adjust` and the `actions` input (design 0020, phase 2).
 pub(crate) const ADJUSTED_VERSION: u32 = 18;
@@ -193,9 +197,37 @@ pub(crate) enum Op {
     /// A stateful node on a higher timeframe (design 0018, D7): it steps only
     /// on the rows where its gate is true, and holds its outputs in between.
     Gated(Box<Gated>),
+    /// A broker's trade as its rules read it (design 0036, phase 4): `broker::N_TRADE` outputs, like a scan. Its step
+    /// is the first half of its broker's, whose state it is (`stream::run_node`). Main program only.
+    Trade(Box<Trade>),
     /// A calendar field of a timestamp input (LUC-119): a saved file's hidden input column, computed in the
     /// engine from its zone's offsets or its session table. Main program only; it reads its input in place.
     Cal(Box<CalField>),
+}
+
+/// A `trade` node (design 0036, phase 4): its args, which are those its broker's fills read (`Broker::fill_args`),
+/// and its broker's node.
+#[derive(Clone, Debug)]
+pub(crate) struct Trade {
+    pub args: Vec<usize>,
+    pub broker: usize,
+}
+
+/// The feedback region of a program with a `trade` node (design 0036, D11): the nodes that read the trade, by any
+/// path, and that its broker reads, with the `trade` node, the broker and their slots. A bar's trade depends on the
+/// orders the bar before it, so the column schedule runs these row by row, at the `trade` node's place in `order`.
+#[derive(Clone, Debug)]
+pub(crate) struct Region {
+    /// The order the column schedule runs the nodes in: those that don't read the trade, the `trade` node (for the
+    /// whole region), then the others that read it.
+    pub order: Vec<usize>,
+    pub trade: usize,
+    /// The region's nodes, in order (their slots are written with them).
+    pub nodes: Vec<usize>,
+    /// The nodes outside it that it reads.
+    pub reads: Vec<usize>,
+    /// The nodes (slots too) read after it, or outputs of the program.
+    pub exports: Vec<usize>,
 }
 
 /// A gated node: `op` steps on the rows where node `gate` (a completed `tf
@@ -217,6 +249,7 @@ impl Op {
             Op::Scan(s) => s.k,
             Op::Broker(b) => b.n_out(),
             Op::Portfolio(_) => portfolio::N_OUT,
+            Op::Trade(_) => broker::N_TRADE,
             Op::Gated(g) => g.op.n_outputs(),
             _ => 1,
         }
@@ -278,7 +311,8 @@ fn pure_body(ops: &[Op], k: usize) -> Option<Vec<Ins>> {
             Op::Bin(b, x, y) => Ins::Bin(b, d, x, y),
             Op::Where(c, x, y) => Ins::Where(d, c, x, y),
             Op::St(..) | Op::Fixed(..) | Op::Tw(..) | Op::Scan(_) | Op::Slot(_) | Op::Broker(_) | Op::Cs(_)
-            | Op::Portfolio(_) | Op::Tf(..) | Op::Gated(_) | Op::Co(..) | Op::When(..) | Op::Per(..) | Op::Cal(_) => {
+            | Op::Portfolio(_) | Op::Tf(..) | Op::Gated(_) | Op::Co(..) | Op::When(..) | Op::Per(..) | Op::Cal(_)
+            | Op::Trade(_) => {
                 return None
             }
         });
@@ -409,6 +443,7 @@ fn reserve_one(op: &mut Op, n: usize) {
         | Op::Tf(..)
         | Op::When(..)
         | Op::Per(..)
+        | Op::Trade(_)
         | Op::Cal(_) => {}
     }
 }
@@ -430,6 +465,7 @@ fn tag(op: &Op) -> u8 {
         Op::Per(..) => TAG_PERIODS,
         Op::Gated(g) => tag(&g.op),
         Op::Input(_) | Op::Const(_) | Op::Un(..) | Op::Bin(..) | Op::Where(..) | Op::Slot(_) | Op::Cs(_) => 0,
+        Op::Trade(_) => 0, // its state is its broker's
         Op::Cal(_) => 0, // stateless: a program reading the column as an input restores into it (LUC-119)
     }
 }
@@ -466,7 +502,7 @@ fn save_op(op: &Op, w: &mut Writer) {
         }
         // no state (a new variant must be added here: no wildcard, audit 0.8 finding 5)
         Op::Input(_) | Op::Const(_) | Op::Un(..) | Op::Bin(..) | Op::Where(..) | Op::Slot(_) | Op::Cs(_) => {}
-        Op::Cal(_) => {}
+        Op::Cal(_) | Op::Trade(_) => {}
     }
 }
 
@@ -524,7 +560,7 @@ fn load_op(op: &mut Op, r: &mut Reader) -> Result<(), SnapshotError> {
         }
         // no state (a new variant must be added here: no wildcard, audit 0.8 finding 5)
         Op::Input(_) | Op::Const(_) | Op::Un(..) | Op::Bin(..) | Op::Where(..) | Op::Slot(_) | Op::Cs(_) => {}
-        Op::Cal(_) => {}
+        Op::Cal(_) | Op::Trade(_) => {}
     }
     Ok(())
 }
@@ -582,8 +618,11 @@ pub(crate) struct Ir {
     pub ops: Vec<Op>,
     /// One node index per signal output.
     pub outputs: Vec<usize>,
-    /// For each node, the last node that reads it (`usize::MAX` for outputs).
+    /// For each node, the last node that reads it in the column schedule's order (`usize::MAX` for outputs); the
+    /// `trade` node for one last read in the feedback region.
     pub last_use: Vec<usize>,
+    /// Design 0036, phase 4: the feedback region of a program with a `trade` node.
+    pub region: Option<Region>,
     /// A panel program (IR 6's `lanes 1` line, design 0004).
     pub lanes: bool,
     /// The timeframes' checks, per timestamp input (design 0018).
@@ -710,7 +749,7 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, versio
         if np > line.len() {
             return Err(perr(ln, format!("{np} params is more than the line holds")));
         }
-        if scope.event && (matches!(head, "broker" | "portfolio" | "tf") || CS_OPS.contains(&head)) {
+        if scope.event && (matches!(head, "broker" | "portfolio" | "tf" | "trade") || CS_OPS.contains(&head)) {
             return Err(perr(ln, format!("`{head}` in an event program: an event program steps once per event, \
                                          on its fields alone (W0224)")));
         }
@@ -795,7 +834,25 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, versio
             } else if head == "broker" && np > broker::N_PARAMS + 2 {
                 // design 0022's flag word after the tick pair: its bits fix every other count of the line
                 let tokens = tokens.collect::<Res<Vec<_>>>()?;
-                make_flagged_broker(&args, &tokens, version, ln, tables, extra)?
+                let op = make_flagged_broker(&args, &tokens, version, ln, tables, extra)?;
+                if depth > 0 && matches!(&op, Op::Broker(b) if b.trade_state()) {
+                    return Err(perr(ln, "`broker` with trade state inside a scan body: its `trade` node is in the main \
+                                         program"));
+                }
+                op
+            } else if head == "trade" {
+                // design 0036, phase 4: checked against its broker once every node is read (`trade_region`)
+                if version < broker::TRADE_VERSION {
+                    return Err(perr(ln, format!("`trade` needs IR {} or later (this file is IR {version})",
+                                                broker::TRADE_VERSION)));
+                }
+                if depth > 0 {
+                    return Err(perr(ln, "`trade` inside a scan body: it is the main program's broker's"));
+                }
+                if np != 0 || !(5..=broker::N_TRADE_ARGS_MAX).contains(&args.len()) {
+                    return Err(perr(ln, format!("`trade` takes 5 to {} args and no params", broker::N_TRADE_ARGS_MAX)));
+                }
+                Op::Trade(Box::new(Trade { args, broker: 0 }))
             } else {
                 let params: Vec<f64> = tokens.map(|p| p?.parse().map_err(|_| perr(ln, "bad param")))
                     .collect::<Res<_>>()?;
@@ -1582,7 +1639,10 @@ fn tick_scale(op: &str, p: &str, q: &str, ln: usize) -> Res<TickScale> {
 /// timetable, which names one of `timetables`) and one arg per series field,
 /// then `t` with a timetable; and bit 11, account rules (design 0037 phase 2,
 /// IR 25): 18 more params (`tables` holds the calendar table they name, and
-/// `extra` a `flatby` table) and one arg (the bar's time). Any other bit is refused: one this file's IR can't have
+/// `extra` a `flatby` table) and one arg (the bar's time); and bit 14, sizing (design 0036 phase 3, IR 30): 2 more
+/// params (whether the size is a series, whether the quantity is fixed at the decision) and 2 more args (the size,
+/// the lot); and bit 15, trade state (design 0036 phase 4, IR 31): no params and 1 more arg (the `trade` node). Any
+/// other bit is refused: one this file's IR can't have
 /// says which IR it needs, a reserved one is refused as such.
 fn make_flagged_broker(args: &[usize], tokens: &[&str], version: u32, ln: usize, tables: &[Table], extra: &Sections)
                        -> Res<Op> {
@@ -1640,10 +1700,16 @@ fn make_flagged_broker(args: &[usize], tokens: &[&str], version: u32, ln: usize,
         rest = more;
     }
     if flags & broker::FLAG_ROLL != 0 {
-        let (mine, _) = rest.split_at(broker::ROLL_PARAMS);
+        let (mine, more) = rest.split_at(broker::ROLL_PARAMS);
         blocks.roll = Some(broker::RollBlock::new(mine).map_err(|e| perr(ln, e))?);
+        rest = more;
+    }
+    if flags & broker::FLAG_SIZING != 0 {
+        let (mine, _) = rest.split_at(broker::SIZING_PARAMS);
+        blocks.sizing = Some(broker::Sizing::new(mine).map_err(|e| perr(ln, e))?);
     }
     blocks.rest_funding = flags & broker::FLAG_REST_FUNDING != 0; // LUC-178: no params, args or outputs
+    blocks.trade = flags & broker::FLAG_TRADE != 0; // design 0036, phase 4: no params, one arg (the `trade` node)
     let b = Broker::with_blocks(args, &params, scale, blocks).map_err(|e| perr(ln, e))?;
     b.check_version(version).map_err(|e| perr(ln, e))?;
     Ok(Op::Broker(Box::new(b)))
@@ -1688,6 +1754,72 @@ fn check_slots(ops: &[Op]) -> Res<()> {
         }
     }
     Ok(())
+}
+
+/// The feedback region of a program with a `trade` node (design 0036, D11), after checking the node against its broker:
+/// one `trade`, named by exactly one broker with trade state as its last arg, with the args that broker's fills read, so
+/// that the two halves of the step can't see different bars. `trade`'s broker index is filled in here. No
+/// cross-sectional node may be in the region: each lane's runs row by row on its own. None without a `trade` node.
+fn trade_region(ops: &mut [Op], outputs: &[usize]) -> Res<Option<Region>> {
+    let trades: Vec<usize> = (0..ops.len()).filter(|&i| matches!(ops[i], Op::Trade(_))).collect();
+    let brokers: Vec<usize> =
+        (0..ops.len()).filter(|&i| matches!(&ops[i], Op::Broker(b) if b.trade_state())).collect();
+    let (trade, broker) = match (&trades[..], &brokers[..]) {
+        ([], []) => return Ok(None),
+        ([t], [b]) => (*t, *b),
+        _ => return Err(perr(0, format!("{} `trade` nodes and {} brokers with trade state: a program has one of each, or \
+                                         neither", trades.len(), brokers.len()))),
+    };
+    let (named, fills) = match &ops[broker] {
+        Op::Broker(b) => (b.args().last().copied(), b.fill_args()),
+        _ => (None, Vec::new()),
+    };
+    if named != Some(trade) {
+        return Err(perr(0, format!("the broker %{broker} doesn't name the `trade` node %{trade} as its last arg")));
+    }
+    if let Op::Trade(t) = &mut ops[trade] {
+        if t.args != fills {
+            return Err(perr(0, format!("the `trade` node %{trade} must have the args its broker %{broker} reads during a \
+                                        bar's fills, {fills:?}, not {:?}", t.args)));
+        }
+        t.broker = broker;
+    }
+    let mut reads = vec![false; ops.len()];
+    let mut needed = vec![false; ops.len()];
+    for i in 0..ops.len() {
+        reads[i] = i == trade || args_of(&ops[i]).iter().any(|&a| reads[a]);
+    }
+    needed[broker] = true;
+    for i in (0..=broker).rev() {
+        if needed[i] {
+            for a in args_of(&ops[i]) {
+                needed[a] = true;
+            }
+        }
+    }
+    let nodes: Vec<usize> =
+        (0..ops.len()).filter(|&i| reads[i] && needed[i] && !matches!(ops[i], Op::Slot(_))).collect();
+    let mut inside = vec![false; ops.len()];
+    for &i in &nodes {
+        if matches!(ops[i], Op::Cs(_) | Op::Portfolio(_)) {
+            return Err(perr(0, format!("%{i} compares instruments between the `trade` node and its broker: a program's \
+                                        orders can't wait for every instrument's trade (W0231)")));
+        }
+        for j in 0..ops[i].n_outputs() {
+            inside[i + j] = true;
+        }
+    }
+    let mut order: Vec<usize> = (0..ops.len()).filter(|&i| !reads[i]).collect();
+    order.push(trade);
+    order.extend((0..ops.len()).filter(|&i| reads[i] && !inside[i]));
+    let mut outside: Vec<usize> = nodes.iter().flat_map(|&i| args_of(&ops[i])).filter(|&a| !inside[a]).collect();
+    outside.sort_unstable();
+    outside.dedup();
+    let mut exports: Vec<usize> = (0..ops.len()).filter(|&i| !inside[i]).flat_map(|i| args_of(&ops[i]))
+        .chain(outputs.iter().copied()).filter(|&a| inside[a]).collect();
+    exports.sort_unstable();
+    exports.dedup();
+    Ok(Some(Region { order, trade, nodes, reads: outside, exports }))
 }
 
 fn make(op: &str, a: &[usize], p: &[f64], ln: usize) -> Res<Op> {
@@ -2278,7 +2410,7 @@ fn parse_body(lines: &mut Lines, version: u32) -> Res<Ir> {
     let mut reads = Vec::new();
     let mut scope = Scope { reads: Some(&mut reads), evlens: &evlens, event: false, limit: None };
     let extra = Sections { timetables, flats };
-    let (ops, outputs) = parse_ops(lines, n_inputs, "output", 0, version, &tables, &extra, &mut scope)?;
+    let (mut ops, outputs) = parse_ops(lines, n_inputs, "output", 0, version, &tables, &extra, &mut scope)?;
     check_adjust(&events, &reads)?;
     event_needs(&mut events, &reads);
     if let Some((ln, l)) = lines.next() {
@@ -2323,10 +2455,23 @@ fn parse_body(lines: &mut Lines, version: u32) -> Res<Ir> {
                                         (this file is IR {version})")));
         }
     }
+    let region = trade_region(&mut ops, &outputs)?;
     let mut last_use = vec![0usize; ops.len()];
-    for (i, op) in ops.iter().enumerate() {
-        for a in args_of(op) {
-            last_use[a] = i;
+    let mut note = |i: usize, by: usize| {
+        for a in args_of(&ops[i]) {
+            last_use[a] = by;
+        }
+    };
+    match &region {
+        None => (0..ops.len()).for_each(|i| note(i, i)),
+        Some(g) => {
+            for &i in &g.order {
+                if i == g.trade {
+                    g.nodes.iter().for_each(|&k| note(k, i));
+                } else {
+                    note(i, i);
+                }
+            }
         }
     }
     for &o in &outputs {
@@ -2336,7 +2481,7 @@ fn parse_body(lines: &mut Lines, version: u32) -> Res<Ir> {
     if chain.is_some() && lanes_line.is_some() {
         return Err(perr(0, "a futures chain (design 0038) runs on one instrument: a panel program can't have one"));
     }
-    Ok(Ir { version, decls: None, fingerprint: 0, n_inputs, ops, outputs, last_use, lanes: lanes_line.is_some(), tf,
+    Ok(Ir { version, decls: None, fingerprint: 0, n_inputs, ops, outputs, last_use, region, lanes: lanes_line.is_some(), tf,
             events, reads, chain })
 }
 
@@ -2450,6 +2595,7 @@ pub(crate) fn args_of(op: &Op) -> Vec<usize> {
         Op::Broker(b) => b.args().to_vec(),
         Op::Cs(c) => c.args.to_vec(),
         Op::Portfolio(p) => p.args().to_vec(),
+        Op::Trade(t) => t.args.clone(),
         Op::Tf(_, x, t) | Op::When(_, x, t) | Op::Per(_, x, t) => vec![*x, *t],
         Op::Co(_, y, x, t) => std::iter::once(*y).chain(std::iter::once(*x)).chain(*t).collect(),
         Op::Gated(g) => {

@@ -311,7 +311,8 @@ class FlagWord(unittest.TestCase):
         self.assertIn("bit 11, account rules (design 0037), needs IR 25", self.refused(self.edited(17, "2060")))
         self.assertIn("bit 13, funding on a part-filled exit's rest (LUC-178), needs IR 27",
                       self.refused(self.edited(17, "8204")))
-        self.assertIn("reserved bits (0x4000)", self.refused(self.edited(17, "16396")))
+        self.assertIn("needs IR 30", self.refused(self.edited(17, "16396")))  # sizing (design 0036, phase 3)
+        self.assertIn("reserved bits (0x10000)", self.refused(self.edited(17, "65548")))
 
     def test_counts_follow_the_word(self):
         # the word says margin and financing (11 more params): margin alone would need 6, so the line is wrong

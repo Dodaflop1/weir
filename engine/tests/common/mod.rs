@@ -146,14 +146,26 @@ pub enum Kind {
     /// percent costs and trade management now and then. Not on panels: sleeves with account rules are refused
     /// (W0238, phase 3).
     Account,
+    /// A strategy whose broker has sizing (IR 30, design 0036 phase 3): bit 14 of the flag word, a size series and
+    /// lots from any nodes, sizing at the decision, and the other blocks now and then.
+    Sizing,
+    /// A panel strategy with a sizing broker per lane and the account totals (IR 30).
+    PanelSizing,
+    /// A strategy whose rules read their trade (IR 31, design 0036 phase 4): a `trade` node on the args its broker's
+    /// fills read, random nodes that may read its outputs (windows, scans and other brokers among them), then the broker
+    /// with bit 15 of the flag word, and the other blocks now and then.
+    TradeState,
+    /// A panel strategy whose rules read each lane's trade, and the account totals (IR 31).
+    PanelTradeState,
 }
 
-pub const KINDS: [Kind; 24] = [Kind::Signal, Kind::Strategy, Kind::Panel, Kind::PanelStrategy, Kind::Portfolio,
+pub const KINDS: [Kind; 28] = [Kind::Signal, Kind::Strategy, Kind::Panel, Kind::PanelStrategy, Kind::Portfolio,
                                Kind::Timeframe, Kind::PanelTimeframe, Kind::Rolling, Kind::PanelRolling,
                                Kind::Capacity, Kind::PanelCapacity, Kind::Margin, Kind::PanelMargin,
                                Kind::EntryOrders, Kind::PanelEntryOrders, Kind::Operators, Kind::PanelOperators,
                                Kind::PercentCosts, Kind::PanelPercentCosts, Kind::Management, Kind::PanelManagement,
-                               Kind::CostSeries, Kind::PanelCostSeries, Kind::Account];
+                               Kind::CostSeries, Kind::PanelCostSeries, Kind::Account, Kind::Sizing, Kind::PanelSizing,
+                               Kind::TradeState, Kind::PanelTradeState];
 
 /// Where `random_rows` starts an IR 12 golden (15 January 2024): inside every golden's calendar.
 const GOLDEN_TF_T0: f64 = 1.7052768e15;
@@ -209,6 +221,19 @@ struct Gen<'a> {
     series: bool,
     /// Brokers have account rules (IR 25, design 0037 phase 2).
     account: bool,
+    /// Brokers have sizing (IR 30, design 0036 phase 3).
+    sizing: bool,
+    /// The next broker is the drawn `trade` node's (IR 31, design 0036 phase 4).
+    trade: Option<TradeNode>,
+}
+
+/// A drawn `trade` node, its broker's flag word, and the args of the broker's blocks that it reads too.
+#[derive(Clone)]
+struct TradeNode {
+    node: usize,
+    flags: usize,
+    capacity: [usize; 3],
+    financing: [usize; 3],
 }
 
 impl Gen<'_> {
@@ -412,7 +437,8 @@ impl Gen<'_> {
     /// nodes, the tick pair always, the flag word and the cap, `k` and the
     /// open reference). Returns its first node and its output count.
     fn broker(&mut self, args: &[usize]) -> (usize, usize) {
-        if self.margin || self.entry_orders || self.percent || self.management || self.series || self.account {
+        if self.margin || self.entry_orders || self.percent || self.management || self.series || self.account
+            || self.sizing || self.trade.is_some() {
             return self.margin_broker(args);
         }
         if self.capacity {
@@ -500,7 +526,12 @@ impl Gen<'_> {
     /// more slots (3 more with capacity too). With trade management (IR 22, design 0036 phase 2), bit 9 always
     /// and the others now and then, its activation level and offset from any nodes, and 2 more slots.
     fn margin_broker(&mut self, args: &[usize]) -> (usize, usize) {
-        let flags = if self.account {
+        let trade = self.trade.take();
+        let flags = if let Some(t) = &trade {
+            t.flags
+        } else if self.sizing {
+            16384 | [0, 0, 1, 4, 8, 128, 129, 256, 512, 640, 1024, 132][self.rng.below(12)]
+        } else if self.account {
             // never with capacity (refused) or cost series (their timetable would come before the calendar table)
             2048 | [0, 0, 4, 8, 12, 128, 256, 512, 640, 136][self.rng.below(10)]
         } else if self.series {
@@ -521,14 +552,20 @@ impl Gen<'_> {
         };
         let mut extra = Vec::new();
         if flags & 1 != 0 {
-            extra.extend([self.any(), self.any(), self.any()]);
+            extra.extend(match &trade {
+                Some(t) => t.capacity,
+                None => [self.any(), self.any(), self.any()],
+            });
         }
         if flags & 4 != 0 {
             extra.extend([self.any(), self.any()]);
         }
         if flags & 8 != 0 {
             let t = self.time_node;
-            extra.extend([t, self.any(), self.any()]);
+            extra.extend(match &trade {
+                Some(t) => t.financing,
+                None => [t, self.any(), self.any()],
+            });
         }
         if flags & 128 != 0 {
             extra.extend([self.any(), self.any()]);
@@ -592,6 +629,22 @@ impl Gen<'_> {
                 self.tables.push(text);
                 flat_tod = Some(tod as f64);
             }
+        }
+        if flags & 16384 != 0 {
+            // the size, then the lot: none, a constant or any node
+            let size = self.any();
+            let lot = match self.rng.below(4) {
+                0 => self.nan_const(),
+                1 | 2 => {
+                    let v = *self.rng.pick(&[0.01, 1.0, 5.0, 0.3, -1.0]);
+                    self.push(format!("const 0 1 {v:?}"))
+                }
+                _ => self.any(),
+            };
+            extra.extend([size, lot]);
+        }
+        if let Some(t) = &trade {
+            extra.push(t.node); // the last block's one arg
         }
         let ticked = self.rng.below(3) == 0;
         let r = &mut *self.rng;
@@ -701,6 +754,10 @@ impl Gen<'_> {
             ];
             block.extend(b.iter().map(|v| format!("{v:?}")));
         }
+        if flags & 16384 != 0 {
+            // whether the size is a series, and whether the quantity is fixed at the decision
+            block.extend([r.below(2), r.below(3).min(1)].map(|v| format!("{:?}", v as f64)));
+        }
         let two_exits = (policy == 1 && moc == 1) || flags & 1 != 0 || (policy == 1 && flags & 4 != 0)
             || (policy == 1 && fill_bar == 1) || (policy == 1 && flags & 2048 != 0);
         let costbits = flags & (256 | 1024) != 0;
@@ -710,7 +767,8 @@ impl Gen<'_> {
             + if costbits && flags & 1 != 0 { 3 } else { 0 }
             + if flags & 512 != 0 { 2 } else { 0 }
             + if flags & 1024 != 0 { kinds.iter().filter(|k| **k != 0).count() + 3 } else { 0 }
-            + if flags & 2048 != 0 { 16 } else { 0 };
+            + if flags & 2048 != 0 { 16 } else { 0 }
+            + if flags & 16384 != 0 { 4 } else { 0 };
         let args_s: Vec<String> = args.iter().chain(&extra).map(usize::to_string).collect();
         let p_s: Vec<String> = p.iter().map(|v| format!("{v:?}")).collect();
         let tick = if ticked { "1 100" } else { "0 0" };
@@ -721,6 +779,27 @@ impl Gen<'_> {
             self.push(format!("slot 1 {first} 1 {j}.0"));
         }
         (first, n_out)
+    }
+
+    /// A `trade` node on the bar's prices and a market-on-close flag from what came before, with its broker's flag word
+    /// (never cost series, account rules or a futures roll: the Python tests cover those), then its 16 slots.
+    fn trade_node(&mut self, on_close: usize) -> TradeNode {
+        let flags = 32768 | [0, 0, 1, 4, 8, 128, 512, 512, 640, 16384, 137, 17024][self.rng.below(12)];
+        let capacity = [self.any(), self.any(), self.any()];
+        let financing = [self.time_node, self.any(), self.any()];
+        let mut args = vec![0, 1, 2, 3, on_close];
+        if flags & 1 != 0 {
+            args.extend(capacity);
+        }
+        if flags & 8 != 0 {
+            args.extend(financing);
+        }
+        let args: Vec<String> = args.iter().map(usize::to_string).collect();
+        let node = self.push(format!("trade {} {} 0", args.len(), args.join(" ")));
+        for j in 1..17 {
+            self.push(format!("slot 1 {node} 1 {j}.0"));
+        }
+        TradeNode { node, flags, capacity, financing }
     }
 
     /// A portfolio on `open` (node 0) and `close` (node 3) with random
@@ -927,7 +1006,7 @@ impl Gen<'_> {
 }
 
 /// A random valid program of `kind` (IR 7, IR 8 for a panel strategy, IR 9
-/// for a portfolio, IR 10 with a broker that has two exit slots, IR 11 with a portfolio on a tick grid, IR 12 or 13 with timeframes, IR 14 with design 0019's rolling ops, IR 15 with capacity brokers, IR 16 with margin and financing brokers, IR 19 with entry-orders brokers, IR 20 with design 0040's operators, IR 21 with percent-costs brokers, IR 22 with trade-management brokers). Its inputs are numbered values, then a timestamp `t`; a
+/// for a portfolio, IR 10 with a broker that has two exit slots, IR 11 with a portfolio on a tick grid, IR 12 or 13 with timeframes, IR 14 with design 0019's rolling ops, IR 15 with capacity brokers, IR 16 with margin and financing brokers, IR 19 with entry-orders brokers, IR 20 with design 0040's operators, IR 21 with percent-costs brokers, IR 22 with trade-management brokers, IR 30 with sizing brokers, IR 31 with a `trade` node). Its inputs are numbered values, then a timestamp `t`; a
 /// strategy's and a portfolio's are `open`, `high`, `low`, `close`, then `t`.
 pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
     let capacity = matches!(kind, Kind::Capacity | Kind::PanelCapacity);
@@ -937,12 +1016,14 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
     let management = matches!(kind, Kind::Management | Kind::PanelManagement);
     let series = matches!(kind, Kind::CostSeries | Kind::PanelCostSeries);
     let account = kind == Kind::Account;
+    let sizing = matches!(kind, Kind::Sizing | Kind::PanelSizing);
+    let trade = matches!(kind, Kind::TradeState | Kind::PanelTradeState);
     let strategy = matches!(kind, Kind::Strategy | Kind::PanelStrategy | Kind::Portfolio) || capacity || margin
-        || entry_orders || percent || management || series || account;
+        || entry_orders || percent || management || series || account || sizing || trade;
     let panel = matches!(kind, Kind::Panel | Kind::PanelStrategy | Kind::Portfolio | Kind::PanelTimeframe
                                | Kind::PanelRolling | Kind::PanelCapacity | Kind::PanelMargin | Kind::PanelEntryOrders
                                | Kind::PanelOperators | Kind::PanelPercentCosts | Kind::PanelManagement
-                               | Kind::PanelCostSeries);
+                               | Kind::PanelCostSeries | Kind::PanelSizing | Kind::PanelTradeState);
     let rolling = matches!(kind, Kind::Rolling | Kind::PanelRolling);
     // percent costs with design 0040's operators now and then: both in one IR 21 program
     let operators = matches!(kind, Kind::Operators | Kind::PanelOperators) || percent;
@@ -951,7 +1032,7 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
     let n_values = if strategy { 4 } else { 1 + rng.below(3) };
     let mut g = Gen { rng, lines: Vec::new(), n: 0, time_node: n_values, panel, two_exits: false, ticked: false, tf,
                       fresh: false, tables: Vec::new(), n_tables: 0, node_line: Vec::new(), rolling, operators,
-                      capacity, margin, entry_orders, percent, management, series, account };
+                      capacity, margin, entry_orders, percent, management, series, account, sizing, trade: None };
     for c in 0..=n_values {
         g.push(format!("input 0 1 {c}.0"));
     }
@@ -963,15 +1044,31 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
         let p = g.portfolio();
         (p..p + 25).collect()
     } else if strategy {
+        // rules that read the trade: more nodes after it, none of them across instruments (the region holds none)
+        let read = trade.then(|| {
+            let on_close = g.any();
+            let t = g.trade_node(on_close);
+            g.panel = false;
+            for _ in 0..3 + g.rng.below(10) {
+                g.node();
+            }
+            g.panel = panel;
+            (on_close, t)
+        });
         // entries and exits from what came before, then the broker on OHLC
         let entry = g.any();
         let exit = g.any();
         let mut args = vec![0, 1, 2, 3, entry, exit];
         args.extend((0..5).map(|_| g.any()));
+        if let Some((on_close, t)) = read {
+            args[9] = on_close;
+            g.trade = Some(t);
+        }
         let (b, n_out) = g.broker(&args);
         let mut outs: Vec<usize> = (b..b + n_out).collect();
         if matches!(kind, Kind::PanelStrategy | Kind::PanelCapacity | Kind::PanelMargin | Kind::PanelEntryOrders
-                          | Kind::PanelPercentCosts | Kind::PanelManagement | Kind::PanelCostSeries) {
+                          | Kind::PanelPercentCosts | Kind::PanelManagement | Kind::PanelCostSeries
+                          | Kind::PanelSizing | Kind::PanelTradeState) {
             let (e1, e2) = (g.nan_const(), g.nan_const());
             let sleeves = 1 + g.rng.below(6);
             outs.push(g.push(format!("cs_account 3 {} {e1} {e2} 2 {sleeves}.0 10000.0", b + 3)));
@@ -987,6 +1084,8 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
         outs
     };
     let version = match kind {
+        Kind::TradeState | Kind::PanelTradeState => 31,
+        Kind::Sizing | Kind::PanelSizing => 30,
         Kind::Account => 25,
         Kind::Management | Kind::PanelManagement => 22,
         Kind::CostSeries | Kind::PanelCostSeries => 23,

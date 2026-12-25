@@ -261,6 +261,12 @@ pub(crate) enum Bug {
     NonPositivePriceTraded,
     /// `percent_of_equity()` sized from a negative cash balance, flipping the entry's side (LUC-128).
     SizedFromNegativeEquity,
+    /// A quantity fixed at the decision (`size_at="decision"`, design 0036 phase 3) sized again at the fill.
+    DecidedSizeRecomputed,
+    /// The trade's state written after the bar's orders (design 0036 phase 4): the rules read last bar's trade.
+    TradeStateLate,
+    /// The feedback region run node by node over a block of rows, like any other column (design 0036, D11).
+    RegionColumnwise,
     /// `notional()` / `percent_of_equity()` sized at a price at or below 0, or one whose division overflows, and
     /// `risk()` at a distance whose division overflows (the old division): an infinite or side-flipped entry
     /// instead of none (LUC-111).

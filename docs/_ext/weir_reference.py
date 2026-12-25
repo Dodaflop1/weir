@@ -105,7 +105,7 @@ GROUPS: list[tuple[str, str, list[str]]] = [
      ["cs_rank", "cs_mean", "cs_demean", "cs_zscore", "cs_count", "cs_sum", "cs_top", "cs_bottom", "has_next",
       "is_last_bar", "will_delist"]),
     ("Strategies and orders", "",
-     ["strategy", "Strategy", "Orders", "Costs", "Capacity", "Margin", "Result", "PanelResult", "from_entry",
+     ["strategy", "Strategy", "Orders", "Trade", "Costs", "Capacity", "Margin", "Result", "PanelResult", "from_entry",
       "limit", "stop", "stop_limit", "trail", "Breakeven"]),
     ("Position sizing", "", ["units", "contracts", "notional", "percent_of_equity", "risk"]),
     ("Portfolios", "", ["portfolio", "Portfolio", "Weights", "PortfolioResult"]),
@@ -155,7 +155,7 @@ PRIVATE_ATTRIBUTES: dict[str, tuple] = {
     "Expr": ("op", "args", "params", "ty", "coef", "level", "dev", "gate", "in_step", "clocks", "loc", "out_types",
              "restated", "scan"),
     "Signal": _COMPILED,
-    "Strategy": (*_COMPILED, "costs_used", "DELIST_INPUT", "ENTRY_INPUT", "MARGIN_CLOSE", "ROLL_INPUTS",
+    "Strategy": (*_COMPILED, "costs_used", "size_used", "DELIST_INPUT", "ENTRY_INPUT", "MARGIN_CLOSE", "ROLL_INPUTS",
                  "SPLIT_INPUT", "TIME_INPUT"),
     "Portfolio": (*_COMPILED, "DELIST_INPUT", "SPLIT_INPUT", "TIME_INPUT"),
     "Calendar": (ALL_BUT, "session", "exchange"),   # its constructors, with Calendar(...) itself
