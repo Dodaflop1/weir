@@ -2555,6 +2555,67 @@ weir.expanding_std(x): argument 1, required
 weir.explain_error: function
 weir.explain_error(): gives str
 weir.explain_error(code): argument 1, required
+weir.factor: module
+weir.factor.QuantileReport: class
+weir.factor.QuantileReport(counts): keyword, required
+weir.factor.QuantileReport(delisted): keyword, required
+weir.factor.QuantileReport(entry): keyword, required
+weir.factor.QuantileReport(ic): keyword, required
+weir.factor.QuantileReport(k): keyword, required
+weir.factor.QuantileReport(missed): keyword, required
+weir.factor.QuantileReport(net_spread): keyword, required
+weir.factor.QuantileReport(periods): keyword, required
+weir.factor.QuantileReport(returns): keyword, required
+weir.factor.QuantileReport(spread): keyword, required
+weir.factor.QuantileReport(spread_turnover): keyword, required
+weir.factor.QuantileReport(turnover): keyword, required
+weir.factor.QuantileReport.counts: attribute
+weir.factor.QuantileReport.counts[1]: column
+weir.factor.QuantileReport.counts[2]: column
+weir.factor.QuantileReport.cumulative: method
+weir.factor.QuantileReport.cumulative(): gives DataFrame
+weir.factor.QuantileReport.cumulative()[1]: column
+weir.factor.QuantileReport.cumulative()[2]: column
+weir.factor.QuantileReport.cumulative()[spread]: column
+weir.factor.QuantileReport.delisted: attribute
+weir.factor.QuantileReport.delisted[1]: column
+weir.factor.QuantileReport.delisted[2]: column
+weir.factor.QuantileReport.entry: attribute
+weir.factor.QuantileReport.ic: attribute
+weir.factor.QuantileReport.k: attribute
+weir.factor.QuantileReport.missed: attribute
+weir.factor.QuantileReport.missed[1]: column
+weir.factor.QuantileReport.missed[2]: column
+weir.factor.QuantileReport.net_spread: attribute
+weir.factor.QuantileReport.periods: attribute
+weir.factor.QuantileReport.returns: attribute
+weir.factor.QuantileReport.returns[1]: column
+weir.factor.QuantileReport.returns[2]: column
+weir.factor.QuantileReport.spread: attribute
+weir.factor.QuantileReport.spread_turnover: attribute
+weir.factor.QuantileReport.summary: method
+weir.factor.QuantileReport.summary(): gives DataFrame
+weir.factor.QuantileReport.summary()[annualised]: column
+weir.factor.QuantileReport.summary()[mean]: column
+weir.factor.QuantileReport.summary()[monotonicity]: column
+weir.factor.QuantileReport.summary()[periods]: column
+weir.factor.QuantileReport.summary()[sharpe]: column
+weir.factor.QuantileReport.summary()[sharpe_hi]: column
+weir.factor.QuantileReport.summary()[sharpe_lo]: column
+weir.factor.QuantileReport.summary()[t]: column
+weir.factor.QuantileReport.turnover: attribute
+weir.factor.QuantileReport.turnover[1]: column
+weir.factor.QuantileReport.turnover[2]: column
+weir.factor.quantile_report: function
+weir.factor.quantile_report(): gives weir.factor.QuantileReport
+weir.factor.quantile_report(buckets): argument 1, required
+weir.factor.quantile_report(cost): keyword, default 0.0
+weir.factor.quantile_report(entry): keyword, default 'next_open'
+weir.factor.quantile_report(k): keyword, default None
+weir.factor.quantile_report(periods): keyword, default None
+weir.factor.quantile_report(prices): argument 2, required
+weir.factor.quantile_report(rebalance): keyword, default None
+weir.factor.quantile_report(signal): keyword, default None
 weir.ffill: function
 weir.ffill(): gives weir.Expr
 weir.ffill(x): argument 1, required

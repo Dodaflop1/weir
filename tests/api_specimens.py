@@ -563,6 +563,14 @@ class Specimens:
         ls.keys("weir.research.random_entry_control()", research.random_entry_control(simple(), df, runs=3))
         rng = np.random.default_rng(0)
         prices = df["close"].to_numpy()
+        days = pd.MultiIndex.from_product([pd.date_range("2024-01-01", periods=6), list("AB")])
+        px = pd.DataFrame({"open": np.arange(1.0, 13.0), "close": np.arange(2.0, 14.0)}, index=days)
+        report = weir.factor.quantile_report(pd.Series([1.0, 2.0] * 6, index=days), px, signal=px["close"])
+        ls.object(report)
+        for name in ("returns", "counts", "missed", "delisted", "turnover"):
+            ls.columns(f"weir.factor.QuantileReport.{name}", getattr(report, name).rename(columns=str))
+        ls.columns("weir.factor.QuantileReport.summary()", report.summary())
+        ls.columns("weir.factor.QuantileReport.cumulative()", report.cumulative().rename(columns=str))
         research.information_coefficient(prices, research.forward_returns(prices, 5))
         research.random_settings({"a": research.choice([1, 2]), "b": research.integers(1, 5),
                                   "c": research.uniform(0.0, 1.0), "d": research.loguniform(0.1, 1.0)}, 3)

@@ -287,6 +287,51 @@ class PortfolioParity(unittest.TestCase):
                         delisted += dl
             self.assertGreater(delisted, 0, "the panel must delist coins while they are held")
 
+    def test_buckets_are_the_published_quintiles(self):
+        """Design 0024, D10: the quintiles from `cs_bucket` give every equity row the bits of `rank > 0.8` and
+        `rank <= 0.2`, under the published rules and Weir's defaults."""
+        for rules in (st.PUBLISHED, st.DEFAULTS):
+            for kind in ("ls", "lo"):
+                for n in st.LOOKBACKS:
+                    @st._decorator("by_rank", kind, st.FEE, rules.params)
+                    def by_rank(t: st.Time, open: st.Price, close: st.Price, quote_volume: st.Notional) -> st.Weights:
+                        m = st.momentum(close, quote_volume)
+                        r = m[f"rank{n}"]
+                        return st.Weights(st.quintile_weights(kind, r > 0.8, r <= 0.2, m["liquid"]),
+                                          rebalance=st.schedule(t, m["liquid"]))
+
+                    for seed, long in self.panels.items():
+                        long = long[["open", "close", "quote_volume"]]
+                        old = st.backtest(by_rank, long, rules).equity
+                        new = st.backtest(st.momentum_portfolio(kind, n, st.FEE, **rules.params), long, rules).equity
+                        with self.subTest(rules=rules.name, kind=kind, n=n, seed=seed):
+                            np.testing.assert_array_equal(new.to_numpy(), old.to_numpy())
+
+    def test_the_quantile_report_is_the_portfolios(self):
+        """Design 0024, D10: compounded, the report's top quintile and spread are the zero-cost portfolios' equity."""
+        for seed, long in self.panels.items():
+            res = st.portfolios(long, 0.0)
+            reb = st.rebalances(res[("ew", None)][2])
+            for n in st.LOOKBACKS:
+                rep, _ = st.bucket_report(long, "momentum", n, reb)
+                with self.subTest(seed=seed, n=n):
+                    self.assertLess(st.largest_difference(rep, res[("lo", n)][2], res[("ls", n)][2]), 1e-10)
+                    self.assertGreater(int(rep.delisted.to_numpy().sum()), 0)
+
+    def test_section_d(self):
+        """Every signal of the section runs, and its lines are printed."""
+        long = self.panels[4]
+        rng = np.random.default_rng(0)     # coins of different sizes: a constant size can't be regressed on
+        long = long.assign(quote_volume=long["quote_volume"] * np.exp(rng.normal(0, 0.5, len(long))))
+        with contextlib.redirect_stdout(io.StringIO()) as text:
+            full = st.study(long, "A", control=False)
+            out = st.factor_reports(long, full)
+        self.assertEqual(set(out), {(v, n) for v in st.VARIANTS for n in st.LOOKBACKS})
+        self.assertIn("compounded from this report: within", text.getvalue())
+        plain, resid = (out[(v, 28)][0].returns for v in ("momentum", "residual momentum"))
+        self.assertFalse(resid.isna().all().any())
+        self.assertFalse(plain.equals(resid))
+
     def test_random_control_reproduces_the_published_draws(self):
         # the published draws follow the wide frame's column order, which on a filtered panel (survivors only)
         # pandas doesn't always lay out alphabetically: the rank column must follow the same order

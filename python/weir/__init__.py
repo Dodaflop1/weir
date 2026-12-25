@@ -49,6 +49,7 @@ from .events import Events
 from .timeframes import Timeframe, timeframe
 from .units import AdjustedPrice, AdjustedVolume, Bool, Category, Duration, Notional, Price, Ratio, Time, Volume
 from . import ta  # noqa: E402  (a submodule: `from weir import ta`, then `ta.rsi(...)`)
+from . import factor  # noqa: E402  (design 0024: `weir.factor.quantile_report`)
 from . import actions  # noqa: E402  (design 0020: `weir.actions.events`, `unadjust`, `from_factor`)
 
 __version__ = "0.9.0"

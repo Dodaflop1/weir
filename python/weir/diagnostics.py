@@ -1266,7 +1266,7 @@ really published at midnight, `Events(..., real_midnights=True)`."""
 
 EXPLANATIONS["W0921"] = """Runtime warning: groups of instruments too small for a cross-sectional op.
 
-Three cases, the first two in one warning, each warned once per backtest with the number of groups and the
+Four cases, the first two in one warning, each warned once per backtest with the number of groups and the
 first timestamp:
 
 * **Fewer members than `min_count`:** every instrument of the group gets NaN.
@@ -1278,6 +1278,10 @@ first timestamp:
 * **`cs_winsorize` with nothing to clip:** a tail of `q` clips `floor(q * n)` of
   `n` values, which is none when `q * n` is below 1 (1% of 20 instruments). The
   values pass through unchanged.
+
+* **A bucket that is often empty:** `weir.factor.quantile_report` warns when a
+  bucket holds no instrument in more than 5% of the periods. Its mean return then
+  covers the other periods only. Many equal values in the signal do this.
 
 A few such groups at the start of the data are normal. Many mean that the
 groups are too fine for the universe: use fewer buckets or a coarser `by=`, a

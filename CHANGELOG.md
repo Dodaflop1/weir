@@ -5,6 +5,7 @@ What changed in each release of Weir (`weir-signals` on PyPI and crates.io), wri
 ## Unreleased
 
 - **Cross-sectional research operators** ([design 0024](docs/design/0024-cross-sectional-research.md)): `cs_quantile`, `cs_median`, `cs_std`, `cs_winsorize` and `cs_bucket`; `cs_regression` and `cs_residual`, a regression across instruments with up to 16 exposures and optional sector intercepts (`absorb=`); and `min_count=` on every `cs_*` operator. A bucket is a `Category` with labels 1 to `k`. New codes: W0226 to W0229, and the warnings W0921 (groups with too few instruments) and W0922 (collinear exposures).
+- **A quantile report:** `weir.factor.quantile_report` gives what each bucket of a `cs_bucket` signal earned, the spread between the top and the bottom one with its turnover and costs, and the signal's rank correlation with the returns. The [crypto study](case-studies/crypto-momentum/) uses both.
 
 ## 0.9.0 (December 2026)
 

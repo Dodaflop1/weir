@@ -8,10 +8,11 @@ Three steps, each with one job:
 1. **The signal, in Weir** (`momentum`). On the long (timestamp, instrument) panel
    of every Binance USDT pair, delisted ones included: a causal liquidity
    filter, then the past L-day log return for L in {7, 14, 28}, ranked with
-   `cs_rank(pct=True)` among the liquid pairs. Weir's compiler checks it for
-   lookahead, so nothing in it can read a future close.
+   `cs_rank(pct=True)` and put in quintiles with `cs_bucket` among the liquid
+   pairs. Weir's compiler checks it for lookahead, so nothing in it can read a
+   future close.
 
-2. **Portfolios, in Weir** (`@portfolio`, design 0015). The signal's ranks
+2. **Portfolios, in Weir** (`@portfolio`, design 0015). The signal's quintiles
    set target weights per instrument; Weir's portfolio broker trades one
    shared account toward them each Monday and holds the units in between.
    Two sets of rules: `PUBLISHED`, the rules the results were published
@@ -25,6 +26,10 @@ Three steps, each with one job:
    interval, drawdown and half-sample code the TradingView case study uses),
    a 300-run random-ranking control, and the same study re-run on the pairs
    that survived to the end, to show what survivorship bias does.
+
+4. **What each quintile earned** (`weir.factor.quantile_report`, design 0024),
+   checked against the zero-cost portfolios, for momentum and for momentum with
+   the market and size taken out (`cs_residual`), with and without winsorising.
 """
 
 from __future__ import annotations
@@ -46,8 +51,10 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", "python"))
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
-from weir import (Bool, Costs, Notional, Price, Ratio, Time, WeirWarning, Weights, cs_count, cs_rank,  # noqa: E402
-                  cs_sum, isnan, lag, log, portfolio, rolling_mean, signal, weekday, where)
+from weir import (Bool, Category, Costs, Notional, Price, Ratio, Time, WeirWarning, Weights, cs_bucket, cs_count,  # noqa: E402
+                  cs_mean, cs_rank, cs_residual, cs_sum, cs_winsorize, isnan, lag, log, portfolio, rolling_mean,
+                  rolling_regression, signal, weekday, where)
+from weir.factor import quantile_report  # noqa: E402
 from weir.research import stats  # noqa: E402
 
 # --- Parameters (all documented in the README) ---------------------------------------------------------------
@@ -57,6 +64,9 @@ MIN_QUOTE_VOLUME = 1e6      # liquid: 30-day mean daily quote volume above $1M .
 VOLUME_DAYS = 30
 MIN_HISTORY = 60            # ... and at least 60 days of history (so no brand-new listings)
 QUINTILE = 0.2              # top / bottom 20% by rank
+QUINTILES = 5
+BETA_DAYS = 60              # section D: days of the regression on the market's return
+TAIL = 0.02                 # ... and the share of coins winsorised in each tail
 FEE = 0.001                 # 0.1% per side on turnover (Binance spot taker fee)
 MIN_PAIRS = 20              # start trading on the first Monday with at least this many liquid pairs
 RUNS = 300                  # random-ranking control
@@ -70,16 +80,41 @@ NAN = float("nan")
 # =============================================================================
 @signal
 def momentum(close: Price, quote_volume: Notional) -> {"liquid": Bool, "rank7": Ratio, "rank14": Ratio,
-                                                        "rank28": Ratio}:
+                                                        "rank28": Ratio, "q7": Category, "q14": Category,
+                                                        "q28": Category}:
     # Causal universe filter: what a trader knows at today's close. lag(close, 59) exists only from an
     # instrument's 60th row (each instrument steps on its own rows), so this is "at least 60 days of history".
     liquid = (rolling_mean(quote_volume, VOLUME_DAYS) > MIN_QUOTE_VOLUME) & ~isnan(lag(close, MIN_HISTORY - 1))
-    out = {"liquid": liquid}
-    for n in LOOKBACKS:
-        # log return from the close L+1 days ago to yesterday's close: today's move is skipped
-        mom = log(lag(close, SKIP) / lag(close, SKIP + n))
-        out[f"rank{n}"] = cs_rank(mom, pct=True, among=liquid)
-    return out
+    # log return from the close L+1 days ago to yesterday's close: today's move is skipped
+    mom = {n: log(lag(close, SKIP) / lag(close, SKIP + n)) for n in LOOKBACKS}
+    ranks = {f"rank{n}": cs_rank(mom[n], pct=True, among=liquid) for n in LOOKBACKS}
+    # The same ranks in fifths: 5 is `rank > 0.8` and 1 is `rank <= 0.2`, in a cross-section of any size
+    return {"liquid": liquid, **ranks,
+            **{f"q{n}": cs_bucket(mom[n], QUINTILES, among=liquid, min_count=1) for n in LOOKBACKS}}
+
+
+VARIANTS = ("momentum", "momentum, winsorised", "residual momentum", "residual momentum, winsorised")
+
+
+@functools.lru_cache(maxsize=None)
+def factor(variant: str, n: int):
+    """Section D's signals: the momentum of `n` days, or what a regression across the liquid pairs on the coin's
+    beta and size leaves of it, winsorised first or not. Outputs: the score and its quintile."""
+    @signal(name="residual_momentum" if "residual" in variant else "momentum_score")
+    def scored(close: Price, quote_volume: Notional) -> {"score": Ratio, "q": Category, "liquid": Bool}:
+        liquid = momentum(close, quote_volume)["liquid"]
+        score = log(lag(close, SKIP) / lag(close, SKIP + n))
+        if "winsorised" in variant:
+            score = cs_winsorize(score, TAIL, among=liquid)
+        if "residual" in variant:
+            ret = log(close / lag(close, 1))
+            beta = rolling_regression(ret, BETA_DAYS, x=cs_mean(ret)).slope
+            # relative to the average coin: `log` takes a ratio, and the intercept takes up the common factor
+            volume = rolling_mean(quote_volume, VOLUME_DAYS)
+            score = cs_residual(score, [beta, log(volume / cs_mean(volume))], among=liquid)
+        return {"score": score, "q": cs_bucket(score, QUINTILES, among=liquid, min_count=1), "liquid": liquid}
+
+    return scored
 
 
 def run_signal(long: pd.DataFrame):
@@ -133,16 +168,16 @@ def schedule(t, liquid):
     return (weekday(t, "UTC") == 0) & (cs_count(where(liquid, 1.0, NAN)) >= MIN_PAIRS)
 
 
-def quintile_weights(kind: str, rank, liquid):
-    """Target weights from percentile ranks (NaN outside the liquid cross-section). 'lo': 1/n on the top
+def quintile_weights(kind: str, top, bottom, liquid):
+    """Target weights from the conditions "in the top quintile" and "in the bottom one". 'lo': 1/n on the top
     quintile; 'ls': that minus 1/n on the bottom quintile (gross 2, net 0); 'ew': 1/n on every liquid pair.
     An empty quintile divides 0 by 0, and a NaN weight is flat: the book holds cash."""
     if kind == "ew":
         return where(liquid, 1.0, 0.0) / cs_count(where(liquid, 1.0, NAN))
-    top = where(rank > 1 - QUINTILE, 1.0, 0.0)
+    top = where(top, 1.0, 0.0)
     w = top / cs_sum(top)
     if kind == "ls":
-        bottom = where(rank <= QUINTILE, 1.0, 0.0)
+        bottom = where(bottom, 1.0, 0.0)
         w = w - bottom / cs_sum(bottom)
     return w
 
@@ -160,8 +195,8 @@ def _momentum_portfolio(kind: str, n: int | None, fee: float, params: tuple):
     def momentum_portfolio(t: Time, open: Price, close: Price, quote_volume: Notional) -> Weights:
         m = momentum(close, quote_volume)
         liquid = m["liquid"]
-        rank = m[f"rank{n}"] if n else None
-        return Weights(quintile_weights(kind, rank, liquid), rebalance=schedule(t, liquid))
+        top, bottom = (m[f"q{n}"] == QUINTILES, m[f"q{n}"] == 1) if n else (None, None)
+        return Weights(quintile_weights(kind, top, bottom, liquid), rebalance=schedule(t, liquid))
 
     return momentum_portfolio
 
@@ -176,7 +211,8 @@ def momentum_portfolio(kind: str, n: int | None, fee: float, **params):
 def _ranked_portfolio(kind: str, fee: float, params: tuple):
     @_decorator(f"random_{kind}", kind, fee, dict(params))
     def ranked_portfolio(t: Time, open: Price, close: Price, rank: Ratio, liquid: Bool) -> Weights:
-        return Weights(quintile_weights(kind, rank, liquid), rebalance=schedule(t, liquid))
+        return Weights(quintile_weights(kind, rank > 1 - QUINTILE, rank <= QUINTILE, liquid),
+                       rebalance=schedule(t, liquid))
 
     return ranked_portfolio
 
@@ -198,6 +234,18 @@ def _hold_portfolio(fee: float, params: tuple):
 def hold_portfolio(fee: float, **params):
     """Buy-and-hold one coin: all in at the close where `buy` is true (the first rebalance), then held."""
     return _hold_portfolio(fee, tuple(sorted(params.items())))
+
+
+@functools.lru_cache(maxsize=None)
+def factor_portfolio(variant: str, kind: str, n: int, fee: float):
+    """Section D's portfolios: the quintiles of `factor(variant, n)` under the published rules."""
+    @_decorator(f"{kind}{n}", kind, fee, PUBLISHED.params)
+    def book(t: Time, open: Price, close: Price, quote_volume: Notional) -> Weights:
+        f = factor(variant, n)(close, quote_volume)
+        return Weights(quintile_weights(kind, f["q"] == QUINTILES, f["q"] == 1, f["liquid"]),
+                       rebalance=schedule(t, f["liquid"]))
+
+    return book
 
 
 def backtest(pf, data: pd.DataFrame, rules: Rules):
@@ -473,6 +521,67 @@ def default_rules(long: pd.DataFrame, published: dict) -> dict:
     return out
 
 
+def bucket_report(long: pd.DataFrame, variant: str, n: int, reb: pd.DatetimeIndex):
+    """`quantile_report` of one signal at the study's Mondays, bought at the close as in the published rules.
+    Returns (report, Weir's W0921 and W0922 messages)."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        out = factor(variant, n).backtest(long[["close", "quote_volume"]])
+        rep = quantile_report(out["q"], long, rebalance=pd.Series(True, index=reb), entry="close", signal=out["score"],
+                              cost=FEE, k=QUINTILES)
+    return rep, [str(w.message) for w in caught if str(w.message)[:5] in ("W0921", "W0922")]
+
+
+def largest_difference(rep, long_only, long_short) -> float:
+    """How far the report's compounded top quintile and spread are from the zero-cost portfolios' equity at the
+    rebalances, relative (design 0024, D10)."""
+    grown = rep.cumulative()
+    return max(float(np.max(np.abs(grown[c].to_numpy() / res.equity.reindex(grown.index).to_numpy() - 1.0)))
+               for c, res in ((QUINTILES, long_only), ("spread", long_short)))
+
+
+def factor_reports(long: pd.DataFrame, full: dict) -> dict:
+    """Section D: what each quintile earned per week, for momentum and residual momentum, winsorised or not.
+    `full` is `study(...)`'s result on the full universe."""
+    print("\nD. WHAT EACH QUINTILE EARNED (full universe, Monday close to Monday close, no costs unless stated)")
+    print(f"   residual momentum: what a regression across the liquid pairs on beta ({BETA_DAYS} days, on the "
+          f"equal-weighted market) and size (log {VOLUME_DAYS}-day quote volume) leaves; winsorised: the {TAIL:.0%} "
+          "most extreme coins on each side pulled in")
+    out, res0 = {}, full["res"][0.0]
+    for n in LOOKBACKS:
+        print(f"   LOOKBACK {n} DAYS (skipping the latest day)")
+        for variant in VARIANTS:
+            rep, said = bucket_report(long, variant, n, full["rebalances"])
+            s = rep.summary()
+            last = s.iloc[-1]
+            week = " ".join(f"{m * 100:+.2f}" for m in s["mean"].iloc[:-1])
+            print(f"      {variant}")
+            print(f"         mean weekly return Q1..Q5: {week} % | monotonicity {last['monotonicity']:+.1f}")
+            print(f"         Q5-Q1: {last['mean'] * 100:+.2f} %/wk (t {last['t']:+.2f}), Sharpe {last['sharpe']:+.2f} "
+                  f"(95% CI {last['sharpe_lo']:+.2f} to {last['sharpe_hi']:+.2f}) | after 0.1%/side "
+                  f"{rep.net_spread.mean() * 100:+.2f} %/wk | turnover {rep.spread_turnover.iloc[1:].mean() * 100:.0f}"
+                  f"%/wk | rank IC {rep.ic.mean():+.3f} (t {rep.ic.mean() / rep.ic.sem():+.2f})")
+            books = {}
+            for kind in ("ls", "lo"):
+                pf = factor_portfolio(variant, kind, n, FEE)
+                books[kind] = summary(backtest(pf, long[["open", "close", "quote_volume"]], PUBLISHED))
+            beats = ""
+            if full["ctl"] is not None:
+                beats = "; beats {:.0f}% / {:.0f}% of random rankings".format(
+                    *((full["ctl"][kind] < books[kind]["sharpe"]).mean() * 100 for kind in ("ls", "lo")))
+            print(f"         as portfolios at 0.1%/side, daily Sharpe: long/short {books['ls']['sharpe']:+.2f}, "
+                  f"long-only {books['lo']['sharpe']:+.2f}{beats}")
+            for m in said:
+                print(f"         {m}")
+            if variant == VARIANTS[0]:
+                diff = largest_difference(rep, res0[("lo", n)][2], res0[("ls", n)][2])
+                if not diff <= 1e-10:
+                    raise AssertionError(f"the report and the zero-cost portfolios differ by {diff:.1e}")
+                print(f"         the zero-cost portfolios' equity, compounded from this report: within {diff:.0e}")
+            out[(variant, n)] = (rep, books)
+    return out
+
+
 def load_panel() -> pd.DataFrame:
     df = pd.read_csv(os.path.join(HERE, "data", "panel.csv.gz"), parse_dates=["date"])
     df["date"] = pd.to_datetime(df["date"], utc=True)
@@ -503,6 +612,7 @@ def main() -> None:
     surv = study(surv_long, "B. SURVIVORS ONLY (pairs still trading at the end: the biased universe)")
 
     default_rules(long, full["res"][FEE])
+    factor_reports(long, full)
 
     print("\nSURVIVORSHIP BIAS: Sharpe with 0.1%/side costs, full universe -> survivors only (CAGR in brackets)")
     for key in KEYS:

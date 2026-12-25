@@ -127,6 +127,7 @@ SUBMODULES: list[tuple[str, str, list[str] | None]] = [
      ["stats", "random_entry_control", "forward_returns", "information_coefficient", "fragility", "deflated_sharpe",
       "effective_trials", "ic_series", "pbo", "walk_forward", "random_settings", "choice", "integers", "uniform",
       "loguniform"]),
+    ("factor", "What each quantile bucket of a signal earned, outside `@signal`.", None),
     ("ta", "TradingView-style indicators.", None),
     ("margin", "Perpetual funding as a column of the bars.", ["funding_per_bar"]),
     ("actions", "Splits, dividends and rolls for adjusted prices.",
