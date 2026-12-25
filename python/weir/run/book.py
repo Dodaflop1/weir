@@ -156,8 +156,9 @@ class Rebuild:
         self.portfolio = hasattr(program, "long_only")
         self.held: dict = {}  # instrument -> its units, in lane order (an absent one keeps them)
 
-    def steps(self, bars, start: int, stop: int):
-        """``(t, step)`` for the cross-sections in rows ``start`` to ``stop``."""
+    def steps(self, bars, start: int, stop: int, stale=None):
+        """``(t, step)`` for the cross-sections in rows ``start`` to ``stop``. ``stale``: ``weir.orders.stale_costs`` of
+        the rows, the one thing a live step reads that no column has."""
         part = bars.iloc[start:stop]
         names = list(bars.columns)
         values = part.to_numpy(dtype=np.float64)
@@ -171,15 +172,16 @@ class Rebuild:
             while b < len(us) and us[b] == us[a]:
                 b += 1
             rows = {insts[r]: dict(zip(names, values[r].tolist())) for r in range(a, b)}
-            yield us[a], (self._portfolio(us[a], rows) if self.portfolio else self._strategy(rows, panel))
+            old = {} if stale is None else {insts[r]: bool(stale[start + r]) for r in range(a, b)}
+            yield us[a], (self._portfolio(us[a], rows) if self.portfolio else self._strategy(rows, panel, old))
             a = b
 
-    def _strategy(self, rows, panel):
+    def _strategy(self, rows, panel, stale):
         from ..orders import _step
         steps, equity, cash = {}, NAN, NAN
         for inst, v in rows.items():
             equity, cash = ((v.pop("account_equity"), v.pop("account_cash")) if panel else (v["equity"], v["cash"]))
-            steps[inst] = _step(self.program, v)
+            steps[inst] = _step(self.program, v, stale.get(inst, False))
         return steps, equity, cash
 
     def _portfolio(self, t, rows):

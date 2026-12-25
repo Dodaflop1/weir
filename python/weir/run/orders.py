@@ -106,8 +106,8 @@ class StrategyOrders:
         # flat when the entry is looked at: before the bar, or once an account rule closed the position at its open
         flat = self.position == 0.0 or v.get("flat_gap", 0.0) != 0.0 or (
             self.exit is not None and self.exit[1] == "account")
-        if not flat or v.get("cost_stale", 0.0) != 0.0:
-            return False  # not looked at (0039). A request refused for a stale cost lists nothing
+        if not flat:
+            return False  # not looked at. Nor while a cost is stale (0039), but then it isn't listed
         up = 1.0 if it["side"] > 0 else -1.0  # a sell is a buy upside down
         o, h, l = (o, h, l) if up > 0.0 else (-o, -l, -h)
         stop = up * it["price"] / split if it["type"] != "limit" else None

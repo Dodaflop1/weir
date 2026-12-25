@@ -779,9 +779,14 @@ class EntriesAsTheEngineHasThem(Runs):
 
         def no_gap(orders, step, bar, split):  # a bar without prices taken for one with
             return real(orders, step, {k: 100.0 if math.isnan(v) else v for k, v in bar.items()}, split)
-        plants = {"by flag": by_flag, "no level": no_level, "no gap": no_gap, "stale costs": changed(cost_stale=0.0)}
+        plants = {name: mock.patch.object(StrategyOrders, "_entry_over", plant) for name, plant in
+                  {"by flag": by_flag, "no level": no_level, "no gap": no_gap}.items()}
+        # an entry listed, by the run and its check alike, on a bar whose costs are too old to fill it
+        plants["stale costs"] = mock.patch.multiple(
+            weir.orders, stale_costs=lambda *a: None,
+            _step=lambda strategy, v, stale=False, real=weir.orders._step: real(strategy, v))
         for name, plant in plants.items():
-            with self.subTest(name), mock.patch.object(StrategyOrders, "_entry_over", plant):
+            with self.subTest(name), plant:
                 with self.assertRaises(AssertionError):
                     for seed in range(144):
                         self.check(self.program(seed), self.frame(seed))

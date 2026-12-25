@@ -575,7 +575,17 @@ class Runner:
         frame = pd.DataFrame([list(map(float, r[2:])) for r in rows], columns=list(columns[2:]), index=index)
         again = Rebuild(self.strategy, self.name if self.single else None)
         again.held = held
-        return dict(again.steps(frame, 0, len(frame)))
+        return dict(again.steps(frame, 0, len(frame), self._stale_on(day, until, len(frame))))
+
+    def _stale_on(self, day, until, n):
+        """``Check.stale`` of a day's ``n`` rows up to ``until``: the costs' ages count from the journal's first bar."""
+        if getattr(getattr(self.strategy, "costs_used", None), "max_age", None) is None:
+            return None
+        check = self._new_check()
+        for name in sorted(os.listdir(self._journal.path("bars"))):
+            if name <= f"{day}.csv":
+                check.load(name[:-4], self._refused, until + 1)
+        return check.stale()[len(check.t) - n:]
 
     def _run_again(self, days, snapshot) -> tuple:
         """Every step of the journal against the files: how many the model ran again, and the error of a last bar the

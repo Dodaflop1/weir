@@ -4086,7 +4086,11 @@ class Step:
     ``flat_at``. An account rule's flatten is an expected fill of kind
     ``"account"``, the flat-by flatten of kind ``"flat_time"``, and a breach
     at the close an intent to flatten at the next open with reason
-    ``"account"``."""
+    ``"account"``.
+
+    An entry that the model still holds but would refuse on the next bar isn't
+    in ``intents``: one the account rules block, and a resting one while a cost
+    is older than ``Costs(max_age=)``. It is listed again once it can fill."""
     values: dict
     intents: list
     expected_fills: list
@@ -4108,7 +4112,7 @@ class FuturesStep(Step):
     contract: str | None = None
 
 
-def intents(v: dict, cap=None) -> list:
+def intents(v: dict, cap=None, stale=False) -> list:
     """Orders to have working at the broker from the next bar, from one bar's columns.
 
     With ``capacity=`` (``cap``: the max participation, design 0021, D12), an
@@ -4126,7 +4130,9 @@ def intents(v: dict, cap=None) -> list:
     simply no longer listed: the runner cancels what the model no longer
     wants. With account rules (design 0037), no entry is listed while the
     rules block entries on the next bar (``entry_blocked``): a resting entry
-    stays in the model and is listed again once entries are allowed."""
+    stays in the model and is listed again once entries are allowed. The same
+    goes for ``stale``: a cost is older than ``Costs(max_age=)`` at this close
+    (``_CostAge``), so the next bar refuses the entry (design 0039, D4)."""
     side = int(v["next_entry"])
     extra = {}
     if cap is not None:
@@ -4134,8 +4140,8 @@ def intents(v: dict, cap=None) -> list:
         extra = {"max_qty": (math.inf if w == math.inf else cap * w) if w > 0.0 else 0.0}
     level = {} if cap is None else {"participation": cap}
     lim, trig = v["entry_limit"], v["entry_stop"]
-    if v.get("entry_blocked", 0.0) != 0.0:
-        side = 0  # design 0037: no entry can fill on the next bar (a resting one stays in the model, unlisted)
+    if stale or v.get("entry_blocked", 0.0) != 0.0:
+        side = 0  # design 0037 and 0039: no entry can fill on the next bar (a resting one stays in the model, unlisted)
     if side and math.isnan(lim) and math.isnan(trig):
         return [{"type": "market", "side": side, "reason": "entry", **extra}]
     out = []
@@ -4276,16 +4282,102 @@ def evaluation_view(v: dict) -> dict:
             "level": v["rule_level"], "entries": v["entry_blocked"] == 0.0, "flat_at": flat_at, "trades_left": left}
 
 
-def _step(strategy, v: dict) -> "Step":
-    """A ``Step`` from one bar's padded columns."""
+class _CostAge:
+    """Whether a cost is older than ``Costs(max_age=)`` after the bar a live strategy just took (design 0039, D4), so
+    that the next bar refuses a resting entry. The broker knows it at the close, but no output says it: ``cost_held``
+    only counts the series held there. That count bounds the oldest one's age, and settles it with one series; where it
+    can't tell (after a warmup or ``load_state``, or with several series held on different bars) the age is read from
+    the stream's state: on the Python engine the broker itself, on the Rust engine a snapshot. A live object takes its
+    ``_CostAge`` off while it updates (``taken``), so one whose update raised starts again from the state."""
+
+    def __init__(self, strategy):
+        self.strategy, self.max_age = strategy, strategy.costs_used.max_age
+        params = next(n for n in strategy.ir.nodes if n.op == "broker").params
+        at = engine_py.broker_blocks(params)[engine_py.FLAG_COST_SERIES][0]
+        self.series = sum(k in (1.0, 2.0) for k in params[at + 2:at + 10:2])
+        self.bounds = {}  # instrument (None: one) -> the least and the most its oldest value's age can be
+
+    @staticmethod
+    def taken(live) -> "_CostAge | None":
+        """``live``'s, or a new one; None for a strategy without ``max_age=``."""
+        if live.signal.costs_used.max_age is None:
+            return None
+        got = live.__dict__.pop("_cost_age", None)
+        return _CostAge(live.signal) if got is None else got
+
+    def look(self, live, steps, lanes=None) -> dict:
+        """``{instrument: whether a resting entry is refused on its next bar}`` for the bars' columns ``steps``
+        (instrument -> its columns), and back on ``live``. ``lanes``: a live panel's lane per instrument."""
+        live._cost_age = self
+        out, brokers = {}, None
+        for name, v in steps.items():
+            low, high = self.bounds.get(name, (0.0, math.inf))
+            held = v["cost_held"]
+            if not math.isnan(v["equity"]):  # a bar without prices changes no age
+                low, high = ((0.0, 0.0) if held == 0.0 else
+                             (low + 1.0 if held == self.series else 1.0, high + 1.0))
+            resting = v["next_entry"] != 0.0 and not (math.isnan(v["entry_limit"]) and math.isnan(v["entry_stop"]))
+            if resting and low <= self.max_age < high:
+                if brokers is None:
+                    brokers = self._read(getattr(live._stream, "_real", live._stream), lanes)
+                br = brokers[0 if lanes is None else lanes[name]]
+                low = high = max(a for a, k in zip(br.ages, br.kinds) if k in (1.0, 2.0))
+            self.bounds[name] = low, high
+            out[name] = resting and low > self.max_age
+        return out
+
+    def _read(self, stream, lanes) -> list:
+        """The broker of each lane as the stream holds it now, to be read only."""
+        at = next(i for i, n in enumerate(self.strategy.ir.nodes) if n.op == "broker")
+        rust = _stream_engine(stream) is not None
+        if lanes is None:
+            if rust:
+                stream = engine_py.PyStream.restore_rows(self.strategy._program(None), stream.snapshot())
+            return [stream.rows.fns[at]]
+        if rust:
+            stream = self.strategy._program(None).restore_panel(stream.snapshot())
+        return [lane.kernels[at] for lane in stream._lanes]
+
+
+def stale_costs(strategy, data, engine: str) -> np.ndarray | None:
+    """What ``_CostAge`` says after every row of ``data`` (a frame as ``backtest`` takes it, from the first bar on), for
+    the paper runner, which rebuilds the live steps from a backtest: worked out from the cost series themselves, as
+    the broker latches them (design 0039, §3.3). None for a strategy without ``max_age=``."""
+    limit = strategy.costs_used.max_age
+    if limit is None:
+        return None
+    from . import engine_rust, panel
+    layout = _quietly(strategy._prepare_single, data, {}) if data.index.nlevels == 1 \
+        else _quietly(strategy._prepare_panel, panel.LONG, data, {})
+    params = next(n for n in strategy.ir.nodes if n.op == "broker").params
+    param, arg = engine_py.broker_blocks(params)[engine_py.FLAG_COST_SERIES][:2]
+    fields = [j for j, k in enumerate(params[param + 2:param + 10:2]) if k in (1.0, 2.0)]
+    cols, _ = _broker_arg_values(strategy.ir, layout, (0, 1, 2, 3, *range(arg, arg + len(fields))),
+                                 engine_rust if engine == "rust" else None)
+    stepped = ~np.isnan(cols[:4]).any(axis=0)
+    out = np.zeros(cols.shape[1], dtype=bool)
+    lanes = [np.arange(cols.shape[1])] if layout.long is None else \
+        [layout.g.lane_rows(j) for j in range(len(layout.g.lanes))]
+    for rows in lanes:
+        closes = np.cumsum(stepped[rows])  # the closes with prices so far
+        for j, v in zip(fields, cols[4:]):
+            valid = stepped[rows] & (v[rows] >= 0.0) & (v[rows] < (100.0 if j >= 2 else math.inf))
+            last = np.maximum.accumulate(np.where(valid, closes, 0))  # 0: no valid value yet, so no age
+            out[rows] |= (last > 0) & (closes - last > limit)
+    return out
+
+
+def _step(strategy, v: dict, stale=False) -> "Step":
+    """A ``Step`` from one bar's padded columns (``stale``: ``intents``)."""
     m = margin_view(v) if strategy.margin is not None else None
     adverse = strategy.ir.percent_costs or strategy.ir.cost_series
     if strategy._account_params is not None:
-        return Step(v, intents(v), fills(v, adverse=adverse), on_close(v), margin=m, evaluation=evaluation_view(v))
+        return Step(v, intents(v, stale=stale), fills(v, adverse=adverse), on_close(v), margin=m,
+                    evaluation=evaluation_view(v))
     if strategy.capacity is None:
-        return Step(v, intents(v), fills(v, adverse=adverse), on_close(v), margin=m)
+        return Step(v, intents(v, stale=stale), fills(v, adverse=adverse), on_close(v), margin=m)
     cap = strategy._capacity_params[0]
-    return Step(v, intents(v, cap), fills(v, capacity=True, adverse=adverse), on_close(v), unfilled(v), margin=m)
+    return Step(v, intents(v, cap, stale), fills(v, capacity=True, adverse=adverse), on_close(v), unfilled(v), margin=m)
 
 
 class LiveStrategy(LiveSignal):
@@ -4309,7 +4401,7 @@ class LiveStrategy(LiveSignal):
         if named and self.signal.splits and SPLIT_INPUT not in named:  # design 0020: derived from pushed actions
             t_split = live_split_time(self.signal, named)
             named = {**named, SPLIT_INPUT: live_splits(self).peek(None, t_split)}
-        row = self._row
+        row, ages = self._row, _CostAge.taken(self)
         try:
             out = super().update(*values, **named)
         finally:  # the row was taken: also when a warning made an error is raised after it
@@ -4323,7 +4415,7 @@ class LiveStrategy(LiveSignal):
         self.clamped += int(v["margin_clamped"] != 0.0)
         self.liquidations += int(v["exit_reason"] == engine_py.LIQUIDATION) + int(
             v["exit2_reason"] == engine_py.LIQUIDATION)
-        return _step(self.signal, v)
+        return _step(self.signal, v, ages is not None and ages.look(self, {None: v})[None])
 
     def event(self, name, /, *, known_at, period=None, revision=None, **fields) -> None:
         """``LiveSignal.event``; for a strategy whose broker splits (design 0020), an ``"actions"`` push is also kept
@@ -4381,6 +4473,7 @@ class LiveStrategy(LiveSignal):
             if s.splits:  # design 0020: `_split` from `actions=`, as a backtest derives it, continuing this live object
                 cols = self._warmup_splits(data, cols)
             seed = _Seed.of(s, self._stream)  # the state this warmup starts from
+            _CostAge.taken(self)  # its rows don't pass through `update`: the ages are the stream's after it
             out, index, arrays = self._feed(data, cols)
             prices = kept_prices(s, dict(zip([n for n, _ in s.inputs], arrays)),
                                  lambda: _quietly(s._prepare_single, data, cols), _stream_engine(self._stream), seed,

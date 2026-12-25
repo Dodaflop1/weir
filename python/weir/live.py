@@ -1321,14 +1321,17 @@ class LivePanelStrategy(SplitsMixin, LivePanel):
 
     def update(self, t, rows: dict) -> PanelStep:
         """One cross-section of finished bars; returns a :class:`PanelStep`."""
-        from .orders import _step
+        from .orders import _CostAge, _step
+        ages = _CostAge.taken(self)
         out = self._checked_update(t, rows)
         names = self.signal.output_names
-        steps, equity, cash = {}, NAN, NAN
+        padded, equity, cash = {}, NAN, NAN
         for inst, v in out.items():
             vals = self.signal._pad_values(dict(zip(names, map(float, v))))
             equity, cash = vals.pop("account_equity"), vals.pop("account_cash")
-            steps[inst] = _step(self.signal, vals)
+            padded[inst] = vals
+        stale = {} if ages is None else ages.look(self, padded, self._lane)
+        steps = {inst: _step(self.signal, v, stale.get(inst, False)) for inst, v in padded.items()}
         return PanelStep(t, steps, equity, cash)
 
     def warmup(self, data, **events):
@@ -1338,10 +1341,11 @@ class LivePanelStrategy(SplitsMixin, LivePanel):
         ``log`` does). A position held when it begins isn't among its trades:
         ``carried_in`` lists it."""
         from . import panel
-        from .orders import PanelResult, _quietly, _Seed, _stream_engine, long_prices
+        from .orders import PanelResult, _CostAge, _quietly, _Seed, _stream_engine, long_prices
         s = self.signal
         seed = _Seed.of(s, self._stream, self._lane, self._universe, self._listed)  # the state it starts from
         with self._undone_if_refused():
+            _CostAge.taken(self)  # its rows don't pass through `update`: the ages are the stream's after it
             res, long = self._feed(data, events)
             pd = _pandas()
             bars = pd.DataFrame(s._pad(res).T, columns=s.bar_columns, index=long.index, copy=False)

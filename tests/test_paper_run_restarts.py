@@ -252,6 +252,36 @@ class KilledAtRandom(Restarts):
     def test_broker_features(self):
         self.check_all(feature_cases(), 3)
 
+    def test_entries_held_back_by_old_costs(self):
+        """What ``Costs(max_age=)`` holds back is in no output, so a replay, and a restart that reads the steps of the day
+        back, work it out from the bars (``weir.orders.stale_costs``): with two costs, blank on different bars."""
+        def rules(open: Price, high: Price, low: Price, close: Price, a: Price, b: weir.Ratio) -> Orders:
+            return Orders(entry=weir.where(close > weir.lag(close, 1), 1.0, 0.0), entry_type=weir.limit(close * 0.998),
+                          exit=close < weir.lag(close, 2), costs=weir.Costs(slippage=weir.ema(a, 1), half_spread_pct=b,
+                                                                           max_age=2))
+        rng = np.random.default_rng(0)
+        programs = []
+        for n in range(4):
+            df = bars(150, seed=n)
+            if n % 2:
+                s = weir.orders.Strategy(rules, "sleeved", size=units(1), sleeves=2)
+                df = pd.concat({"A": df, "B": df.iloc[7:] * 1.5}, names=["instrument", "t"]).swaplevel().sort_index()
+            else:
+                s = weir.orders.Strategy(rules, "one", size=units(1))
+            blank = lambda v: np.where(rng.random(len(df)) < 0.7, np.nan, v)  # noqa: E731
+            programs.append((s.name + str(n), s, df.assign(a=blank(0.01), b=blank(0.02))))
+        for name, s, df in programs:
+            live, held = s.live(**({"universe": ["A", "B"]} if "sleeved" in name else {})), 0
+            for t, g in df.groupby(level=0):
+                if "sleeved" in name:
+                    steps = quiet(live.update, t, {i: r for (_, i), r in g.to_dict("index").items()}).steps.values()
+                else:
+                    steps = [quiet(live.update, **g.iloc[0].to_dict())]
+                held += sum(st.values["next_entry"] != 0.0 and not any(i["reason"] == "entry" for i in st.intents)
+                            for st in steps)
+            self.assertGreater(held, 10, name)
+        self.check_all(programs, 5)
+
     def test_bars_that_come_late(self):
         for k, (name, s, df) in enumerate(panel_cases()[1::4]):
             step = spacing(df)

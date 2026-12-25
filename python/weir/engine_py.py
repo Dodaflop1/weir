@@ -7367,6 +7367,17 @@ class PyStream:
         r.finish()
         return s
 
+    @classmethod
+    def restore_rows(cls, program: PyProgram, data) -> "PyStream":
+        """Only the kernels of a snapshot (``rows``), to be read and not fed: what comes after them (events, the splits
+        memo, a futures chain) is left out."""
+        s = cls(program.ir, program)
+        r, _, _ = _snap.open_snapshot(data, _snap.KIND_STREAM, program.fingerprint, [i for i, _ in s._times])
+        for _ in s._times:
+            _load_time(r)
+        s.rows.load(r)
+        return s
+
     def update(self, inputs) -> float:
         """One tick; the first output (the only one for most signals)."""
         inputs = [float(v) for v in inputs]  # what isn't a number is refused here, before any node runs

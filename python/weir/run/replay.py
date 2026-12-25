@@ -50,6 +50,7 @@ class Check:
         self.checked = 0  # journal rows whose steps are checked
         self.left_out: dict = {}  # the refused bars found in the journal: time -> {instrument: values}
         self.days = {}    # day -> the row its bars end at
+        self._stale = None  # (the rows read, ``stale``)
         # name -> (its reader, the column of its times, rows read of days still to come)
         self.files = {"trades": (Reader(self._path("trades.csv"), TRADE_COLUMNS), 2, []),
                       "fills": (Reader(self._path("fills.csv"), FILL_COLUMNS, FILLS_VERSION), 1, [])}
@@ -135,6 +136,15 @@ class Check:
             except (ValueError, TypeError, KeyError) as e:
                 raise ParityError(f"the backtest refuses the bars the run traded on: {e}") from e
 
+    def stale(self):
+        """``weir.orders.stale_costs`` of the journal so far (None for a portfolio, or without ``max_age=``)."""
+        from ..orders import stale_costs
+        if self.book.portfolio:
+            return None
+        if self._stale is None or self._stale[0] != len(self.t):
+            self._stale = len(self.t), stale_costs(self.program, self.frame(), self.engine)
+        return self._stale[1]
+
     def verify(self, day: str, res, killed=False) -> dict:
         """Check ``day``, the next one, against ``res``, a backtest of every day loaded. Raises ``ParityError`` with
         the first difference; returns the day's counts. ``killed``: the last day of a run that never finished it, whose
@@ -142,7 +152,7 @@ class Check:
         start, stop = self.checked, self.days[day]
         want = {"steps": [], "outputs": [], "trades": [], "fills": []}
         n_steps, at = 0, start
-        for t, step in self.rebuild.steps(res.bars, start, stop):
+        for t, step in self.rebuild.steps(res.bars, start, stop, self.stale()):
             given = {}
             while at < stop and self.t[at] == t:
                 given[self.labels[at]] = dict(zip(self.inputs, self.values[at].tolist()))

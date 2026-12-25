@@ -708,6 +708,13 @@ def hand(rows, costs, *, tick=None, policy="ignore", stop_=None, moc=None, entry
     return s, res.bars.reset_index(drop=True), res
 
 
+def hand_frame(rows, cs):
+    """The bars of ``hand``."""
+    a = np.array(rows, dtype=float)
+    return pd.DataFrame({"open": a[:, 0], "high": a[:, 1], "low": a[:, 2], "close": a[:, 3], "sig": a[:, 4], "mc": 0.0,
+                         "lv": a[:, 5], "cs": cs}, index=pd.date_range("2024-01-02", periods=len(a), freq="1h"))
+
+
 def flat(px, sig=0.0):
     return (px, px, px, px, sig)
 
@@ -782,6 +789,131 @@ class Hand(unittest.TestCase):
         # it may fill on bars 1 to 3: 1 and 2 don't reach it, 3 holds it back (stale), then it expires
         self.assertTrue(b["entry_price"].isna().all())
         self.assertEqual(b["cost_stale"][3], 1.0)
+
+    def test_a_live_entry_isnt_listed_while_its_cost_is_stale(self):
+        """The same row, live: listed at closes 0 and 1 (ages 0 and 1), not at 2 and 3 (2 and 3: bars 3 and 4 refuse it),
+        again from close 4, where a fresh value comes, and filled on bar 5. A bar without prices changes nothing."""
+        rows = [(10.0, 10.0, 10.0, 10.0, 1.0, 9.0)] + [(10.0, 10.0, 9.5, 10.0, 0.0, 9.0)] * 2 \
+            + [(10.0, 10.0, 8.0, 10.0, 0.0, 9.0)] * 4
+        cs = [0.01, NAN, NAN, NAN, 0.02, 0.02, 0.02]
+        costs = lambda cs: Costs(half_spread=cs, max_age=1)  # noqa: E731
+        order = {"type": "limit", "side": 1, "price": 9.0, "reason": "entry"}
+        for engine in ENGINES:
+            s, _, _ = hand(rows, costs, cs=cs, entry_type="limit")
+            steps, _ = live_bars(s, hand_frame(rows, cs), engine)
+            self.assertEqual([[i for i in st.intents if i["reason"] == "entry"] for st in steps],
+                             [[order], [order], [], [], [order], [], []])
+            self.assertEqual([bool(st.expected_fills) for st in steps], [False] * 5 + [True, False])
+            s, _, _ = hand(rows, costs, cs=cs, entry_type="limit", expire=5)
+            steps, _ = live_bars(s, hand_frame(rows, cs), engine)
+            self.assertEqual([[i["expires_after"] for i in st.intents if i["reason"] == "entry"] for st in steps],
+                             [[5], [4], [], [], [1], [], []])
+            gap = rows[:3] + [(NAN,) * 4 + (0.0, 9.0)] + rows[3:]
+            steps, _ = live_bars(s, hand_frame(gap, cs[:3] + [0.5] + cs[3:]), engine)
+            self.assertEqual([len(st.intents) for st in steps], [1, 1, 0, 0, 0, 1, 0, 0])
+
+    def test_random_live_entries_are_listed_only_while_their_costs_are_fresh(self):
+        """Resting entries with two cost series, on both engines, one instrument and sleeves, from a warmup and after
+        ``load_state``: an entry is listed exactly while the broker holds it and no value is older than ``max_age``
+        (counted here from the column). None that a stale cost holds back is listed for the bar that does."""
+        hidden = shown = 0
+        for seed in range(12):
+            rng = np.random.default_rng(seed)
+            age, kind = int(rng.integers(1, 4)), ["limit", "stop"][seed % 2]
+
+            def rules(open: Price, high: Price, low: Price, close: Price, sig: Ratio, a: Price, b: Ratio) -> Orders:
+                level = close * (0.995 if kind == "limit" else 1.005)
+                return Orders(entry=sig, entry_type=limit(level) if kind == "limit" else weir.stop(level),
+                              stop=weir.from_entry(-0.01), expire=6 if seed % 3 == 0 else None,
+                              costs=Costs(slippage=a, half_spread_pct=b, max_age=age))
+            n = 120
+            frames = {}
+            for name in ("A", "B"):
+                c = 100.0 + np.cumsum(rng.normal(0, 0.4, n))
+                o = np.r_[c[0], c[:-1]]
+                df = pd.DataFrame({"open": o, "high": np.maximum(o, c) + 0.2, "low": np.minimum(o, c) - 0.2, "close": c,
+                                   "sig": (rng.random(n) < 0.2) * 1.0,
+                                   "a": np.where(rng.random(n) < 0.6, NAN, 0.01),
+                                   "b": np.where(rng.random(n) < 0.6, NAN, 0.02)},
+                                  index=pd.date_range("2024-01-01", periods=n, freq="1h"))
+                df.loc[rng.random(n) < 0.05, "close"] = NAN
+                frames[name] = df
+            stale = {}
+            for name, df in frames.items():  # how old each column's last valid value is, over the bars with prices
+                ages, seen, out = {"a": 0, "b": 0}, {"a": False, "b": False}, []
+                for _, row in df.iterrows():
+                    for k in ("a", "b"):
+                        if row["close"] == row["close"]:
+                            ages[k] = 0 if row[k] == row[k] else ages[k] + seen[k]
+                            seen[k] = seen[k] or row[k] == row[k]
+                    out.append(max(ages.values()) > age)
+                stale[name] = out
+
+            def look(name, i, st, after):
+                nonlocal hidden, shown
+                v = st.values
+                listed = any(x["reason"] == "entry" for x in st.intents)
+                self.assertEqual(listed, v["next_entry"] != 0.0 and not stale[name][i], (seed, name, i))
+                hidden, shown = hidden + (v["next_entry"] != 0.0 and not listed), shown + listed
+                if after is not None and v["next_entry"] != 0.0 and v["position"] == 0.0 and not np.isnan(after["equity"]):
+                    if not listed:
+                        self.assertEqual((after["cost_stale"], np.isnan(after["entry_price"])), (1.0, True))
+            k = n // 3
+            for engine in ENGINES:
+                s = Strategy(rules, "one", size=units(1))
+                bars = quiet(s.backtest, frames["A"], engine=engine).bars
+                live = s.live(engine=engine)
+                quiet(live.warmup, frames["A"].iloc[:k])
+                for i in range(k, n):
+                    if i == 2 * k:
+                        live = load_state(s, live.state_bytes(), engine=engine)
+                    st = quiet(live.update, **frames["A"].iloc[i].to_dict())
+                    look("A", i, st, bars.iloc[i + 1] if i + 1 < n else None)
+                p = Strategy(rules, "two", size=units(1), sleeves=2)
+                live = p.live(universe=["A", "B"], engine=engine)
+                for i, t in enumerate(frames["A"].index):
+                    step = quiet(live.update, t, {m: f.iloc[i].to_dict() for m, f in frames.items()})
+                    for m in frames:
+                        look(m, i, step[m], None)
+        self.assertGreater(hidden, 200)
+        self.assertGreater(shown, 200)
+
+    def test_a_futures_entry_isnt_listed_while_its_cost_is_stale(self):
+        """Live futures give their steps through a stand-in for the stream: its state is read all the same."""
+        from test_futures import nq
+        from test_futures_roll import chain_table, random_chain
+        import weir.futures as wf
+
+        def feed(live, chain, n):
+            out = []
+            for i in range(n):
+                at = range(chain.starts[i], chain.starts[i + 1])
+                bars = {chain.contracts[int(chain.k[j])]: {c: float(chain.values[c][j]) for c in wf.RAW} for j in at}
+                out.append(quiet(live.update, float(chain.times[i]), bars=bars))
+            return out
+        P = Price(tick=0.25)
+
+        @weir.strategy(futures=nq(), size=weir.contracts(1), capital=1_000_000)
+        def f(t: weir.Time, open: P, high: P, low: P, close: P) -> Orders:
+            hour = weir.hour(t, "UTC")
+            fresh = weir.where(hour == 3, 0.01, weir.where(hour == 9, 0.02, NAN))
+            return Orders(entry=1.0, entry_type=limit(weir.as_float(close) - 30.0), exit=hour == 13,
+                          costs=Costs(slippage_pct=fresh, max_age=3))
+        chain = random_chain(3, names_n=2)
+        got = []
+        for engine in ENGINES:
+            live = f.live(engine=engine, contracts=chain_table(chain))
+            steps = feed(live, chain, 400)
+            got.append([[i["reason"] for i in st.intents] for st in steps if st is not None])
+            steps = [st for st in steps if st is not None]
+            hidden = [st.values["next_entry"] != 0.0 and "entry" not in x for st, x in zip(steps, got[-1])]
+            self.assertGreater(sum(hidden), 20)
+            for i in range(len(steps) - 1):  # the bar after says whether a stale cost held a waiting entry back
+                v, after = steps[i].values, steps[i + 1].values
+                if v["next_entry"] != 0.0 and v["position"] == 0.0 and hidden[i] and not np.isnan(after["equity"]):
+                    self.assertEqual(after["cost_stale"], 1.0)
+                    self.assertTrue(np.isnan(after["entry_price"]))
+        self.assertTrue(all(g == got[0] for g in got))
 
     def test_a_resting_limit_pays_the_value_latched_before_its_fill(self):
         rows = [(10.0, 10.0, 10.0, 10.0, 1.0, 9.0)] + [(10.0, 10.0, 9.5, 10.0, 0.0, 9.0)] * 9 \
