@@ -151,6 +151,16 @@ pub(crate) fn lot_units(u: f64, lot: f64) -> f64 {
     scale.ticks_to_price(n as i128)
 }
 
+/// Of a lot: a difference this small is the rounding of `units + order`, never an order (`engine_py.LOT_NOISE`).
+const LOT_NOISE: f64 = 1.0 / (1u64 << 20) as f64;
+
+/// Whether the order `d`, a `target` in whole lots less the units held, is only float noise: the units already are
+/// that many lots. A target of 0 always trades, so a close is exact. Mirrors `engine_py.lot_noise`.
+#[inline]
+fn lot_noise(d: f64, target: f64, lot: f64) -> bool {
+    target != 0.0 && d != 0.0 && lot > 0.0 && d.abs() <= lot * LOT_NOISE // false for a NaN lot
+}
+
 /// The portfolio node: its parameters, per-lane state and the account.
 #[derive(Clone, Debug)]
 pub(crate) struct Portfolio {
@@ -703,7 +713,9 @@ impl Portfolio {
                         q = if planted(Bug::ScaledOrderRounded) {
                             lot_units(q, lot)
                         } else {
-                            lot_units(self.units[j] + q, lot) - self.units[j]
+                            let target = lot_units(self.units[j] + q, lot);
+                            let d = target - self.units[j];
+                            if lot_noise(d, target, lot) { 0.0 } else { d }
                         };
                         if q.is_nan() {
                             self.lot_failed(j, overflow, row);
@@ -947,7 +959,11 @@ impl Portfolio {
             let lot = self.lot[i];
             // (a lane at a price at or below 0 is here only to be closed: its target is 0 units)
             let p = self.price_of(self.px[i]);
-            let mut d = if p > 0.0 { lot_units((self.w[i] * v_after) / p, lot) } else { 0.0 } - held;
+            let target = if p > 0.0 { lot_units((self.w[i] * v_after) / p, lot) } else { 0.0 };
+            let mut d = target - held;
+            if lot_noise(d, target, lot) {
+                d = 0.0;
+            }
             // a lot in use that can't be applied: no order, counted. Without a lot a NaN order stays NaN.
             let lot_nan = d.is_nan() && !(lot.is_nan() || lot == 0.0);
             if lot_nan {

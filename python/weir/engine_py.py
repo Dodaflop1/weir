@@ -5921,6 +5921,17 @@ def lot_units(u, lot):
     return ticks_to_price(n, scale[0], scale[1])
 
 
+LOT_NOISE = 2.0 ** -20  # of a lot: a difference this small is the rounding of ``units + order``, never an order
+
+
+def lot_noise(d, target, lot) -> bool:
+    """Whether the order ``d``, a ``target`` in whole lots less the units held, is only float noise: the units already
+    are that many lots. A fill leaves ``units + order`` at most half an ulp of the larger one off its lots: under
+    ``LOT_NOISE`` of a lot for positions up to 2^32 lots, while a real order is a lot or more. A target of 0 always
+    trades, so a close is exact. Rust: `portfolio::lot_noise`."""
+    return target != 0.0 and d != 0.0 and lot > 0.0 and abs(d) <= lot * LOT_NOISE  # False for a NaN lot
+
+
 def solve_equity(T, w, c, idx, k, cost, base=None) -> float:
     """The equity left after a rebalance's costs (design 0015, §5.3): the fixed
     point of ``f(x) = T - sum_i cost(i, w_i * x - c_i)`` over the lanes
@@ -6230,7 +6241,10 @@ class Portfolio:
                     # (the order is that position minus the units held), and the buy is dropped below the
                     # minimum notional at the close it was sized at (the lane's mark, before this row marks)
                     if not (_isnan(lot[j]) or lot[j] == 0.0):
-                        qj = lot_units(self.units[j] + qj, lot[j]) - self.units[j]
+                        target = lot_units(self.units[j] + qj, lot[j])
+                        qj = target - self.units[j]
+                        if lot_noise(qj, target, lot[j]):
+                            qj = 0.0
                         if _isnan(qj):
                             self._lot_failed(j)
                     if qj > 0.0 and self.min_notional > 0.0 and abs(self._money(qj, self.mark[j])) < self.min_notional:
@@ -6545,7 +6559,10 @@ class Portfolio:
             # at this close is dropped (the lane keeps its units)
             # (a lane at a price at or below 0 is here only to be closed: its target is 0 units)
             p = self._p(px[i])
-            d = (lot_units((ww[i] * v_after) / p, lot[i]) if p > 0.0 else 0.0) - self.units[i]
+            target = lot_units((ww[i] * v_after) / p, lot[i]) if p > 0.0 else 0.0
+            d = target - self.units[i]
+            if lot_noise(d, target, lot[i]):
+                d = 0.0
             # a lot in use that can't be applied: no order, counted; without a lot a NaN order stays NaN
             lot_nan = _isnan(d) and not (_isnan(lot[i]) or lot[i] == 0.0)
             if lot_nan:
