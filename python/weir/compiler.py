@@ -743,6 +743,7 @@ class _Lowerer:
         self.event_input = event_input
         self.nodes: list[Node] = []
         self.memo: dict[int, int] = {}
+        self.missing: dict[int, bool] = {}
         self.cse: dict[tuple, int] = {}
         self.n_inputs = n_inputs
         self.derived = derived if derived is not None else []
@@ -773,6 +774,27 @@ class _Lowerer:
             self.subs[k] = sub
         return self.subs[k]
 
+    def _knows_missing(self, e) -> bool:
+        """Whether the stateless operations that make ``e`` from an event clock's held values can turn a missing one
+        into an answer: ``isnan`` does (so ``fillna``, ``either`` and ``both``), ``x ** 0``, and a ``where`` whose
+        condition is a constant, since it reads only the branch it picks. Without recursion, as ``run``."""
+        got, stack = self.missing, [e]
+        while stack:
+            a = stack[-1]
+            if id(a) in got:
+                stack.pop()
+                continue
+            inner = a.args if a.op in STATELESS else ()
+            todo = [b for b in inner if id(b) not in got]
+            if todo:
+                stack.extend(todo)
+                continue
+            stack.pop()
+            got[id(a)] = (a.op == "isnan" or a.op == "pow" and a.params[0] == 0.0
+                          or a.op == "where" and not a.args[0].clocks
+                          or any(got[id(b)] for b in inner))
+        return got[id(e)]
+
     def _ref(self, a) -> int:
         """The main-program node of ``a``: a value on an event clock is read through a held `ev` node."""
         m = self.memo[id(a)]
@@ -792,7 +814,9 @@ class _Lowerer:
             if self.events is not None and not ready:
                 from .events import event_clock
                 c = event_clock(e)
-                if c is not None:  # a value on an event clock: a node of that input's event program
+                # a value on an event clock is a node of that input's event program. One that has an answer for a
+                # missing value has it before the first event too, so it is computed on the bars' held values instead
+                if c is not None and not self._knows_missing(e):
                     sub = self._sub(c.k)
                     memo[id(e)] = _EvRef(c.k, c.mode, sub.run([e])[0], e.ty)
                     self.rolling_loc = sub.rolling_loc
@@ -804,14 +828,18 @@ class _Lowerer:
                 continue
             if not ready:
                 stack.append((e, True))
-                for a in reversed(e.args if e.gate is None else (*e.args, e.gate)):
+                for a in reversed(() if e.op == "ev" else e.args if e.gate is None else (*e.args, e.gate)):
                     if id(a) not in memo:
                         stack.append((a, False))
                 continue
             if e.op == "state":
                 raise _escaped_state(e)
             if e.op == "ev":  # a bar-clock read of an event input (design 0023): its value is a param
-                node = memo[id(e.args[0])].node if e.args else -1
+                node = -1
+                if e.args:  # `new_sum(x)`: x once per event, whatever x is
+                    sub = self._sub(int(e.params[0]))
+                    node = sub.run([e.args[0]])[0]
+                    self.rolling_loc = sub.rolling_loc
                 memo[id(e)] = self.intern("ev", (), e.params[:2] + (float(node),) + tuple(e.params[3:]), e.ty)
                 continue
             args = tuple(self._ref(a) for a in e.args)
