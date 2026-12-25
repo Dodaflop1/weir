@@ -116,5 +116,7 @@ best = df[df["score"] == df["score"].max()]  # expect: none
 gap = x.mean() > x.median()  # expect: none
 last = x.iloc[-1] > x.mean()  # expect: none
 rewards = (rewards - rewards.mean()) / rewards.std()  # expect: none
+rand = (rand - rand.mean()) / rand.std()  # expect: none
+z = df.groupby(["sector", "eom"]).transform(lambda x: x.fillna(x.median()))  # expect: none
 minutes = (df["m"] - df["m"].min()) / 60  # expect: none
 share = x / x.sum()  # expect: none

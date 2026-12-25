@@ -147,6 +147,20 @@ In Weir: `session_close(t, "16:00", tz, bar="1h")`, and
 Intended? `# weir: ignore[L0105]` on the line.
 
 The same mistake inside a Weir signal is W0105 (`weir explain W0105`).""",
+    "L0151": """Lookahead bias in pandas: a resampled value joined back at its bin's label.
+
+`daily = df.close.resample("D").last()` labels each day by its start, 00:00.
+Joined back onto the hourly rows, the day's close is on the 00:00 row, a day
+before it is known. Period-end bins (`"ME"`, `"W"`) are labelled by their
+last day at 00:00: on hourly rows that is up to a day early, and on daily
+rows it is right only for a decision taken at that day's close.
+
+In pandas: join `daily.shift(1)`, or resample a fixed-length bin with
+`label="right", closed="left"`, so that a value lands on the first row after
+its bin has closed.
+In Weir: `day = timeframe("1D", bar="1h")`, then `day.last(close)`, which is
+the last completed day's close on every row.
+Intended? `# weir: ignore[L0151]` on the line.""",
     "L0152": """Lookahead bias in pandas: `merge_asof` that joins to a later row.
 
 `pd.merge_asof(a, b, direction="forward")` gives each row of `a` the first
@@ -159,6 +173,17 @@ In Weir: there is no equivalent, because an input is a column on the signal's
 own rows. Join backward in pandas before passing it in.
 Intended (say, to find the next trade after an order)?
 `# weir: ignore[L0152]` on the line.""",
+    "L0153": """Lookahead bias in pandas: fitted on data that includes the test period.
+
+A scaler, a PCA or an imputer fitted on every row before the split has seen
+the test period: its mean, its range, its directions. So has a model fitted
+on the whole table and then scored on a part of it.
+
+In Python: split first, `fit` on the training rows only, and `transform` both
+parts. scikit-learn's `Pipeline` with `TimeSeriesSplit` does it for each fold.
+In Weir: operators such as `zscore(x, n)` read past rows only. Choose
+parameters out of sample with `weir.sweep(...).walk_forward(...)`.
+Intended? `# weir: ignore[L0153]` on the line.""",
 }
 
 # What `weir explain W0101` points to.
@@ -171,7 +196,9 @@ RULES = {
     "L0103": "lookahead bias: back-fill copies future values into the past",
     "L0104": "lookahead bias: centred window uses future rows",
     "L0105": "lookahead bias: this reads the next row's timestamp",
+    "L0151": "lookahead bias: a resampled value is joined back at its bin's label, before the bin has closed",
     "L0152": "lookahead bias: `merge_asof` joins each row to a later one",
+    "L0153": "lookahead bias: fitted on data that includes the test period",
 }
 
 NOTE_L0101 = ("a forward return: fine as a label or for evaluation, a lookahead if it reaches a feature or a signal")
@@ -197,6 +224,8 @@ WEIR_FORMS = {
     "quantile": "rolling_quantile({x}, n, q)",
     "session_close": 'session_close(t, "16:00", tz, bar="1h")',
     "session_open": 'session_open(t, "09:30", tz)',
+    "timeframe": 'timeframe("1D", bar="1h").last({x})',
+    "walk_forward": "weir.sweep(make, data, grid=grid).walk_forward(train=train, test=test)",
 }
 
 
@@ -679,7 +708,7 @@ def _is_date_key(name: str) -> bool:
     words = _words(name)
     if "of" in words:           # day_of_week: every Monday together, the future ones too
         return False
-    return any(w in _TIME_WORDS or w in ("day", "period", "month") or w.endswith(("date", "datetime", "timestamp"))
+    return any(w in _TIME_WORDS or w in ("day", "period", "month", "eom") or w.endswith(("date", "datetime", "timestamp"))
                for w in words)
 
 
@@ -690,7 +719,7 @@ def _is_time_name(name: str) -> bool:
                             words[-1].endswith(("datetime", "timestamp")))
 
 
-_TRAIN = re.compile(r"(?:x|y|df|data)?train(?:ing)?|tr|insample|calibration")
+_TRAIN = re.compile(r"(?:x|y|df|data)?train(?:ing)?(?:val|valid)?|tr|insample|calibration")
 
 
 def _is_train_name(name: str | None) -> bool:
@@ -720,8 +749,9 @@ _WINDOWS = {"rolling", "expanding", "ewm", "resample", "group_by_dynamic", "grou
             "cummax", "cummin", "head", "tail", "truncate", "sample", "iterrows", "itertuples", "xs", "transpose",
             "last", "first", "nlargest", "nsmallest"}
 
-# What isn't a history, by its name: a table of a grid's results, an agent's rewards.
-_NO_HISTORY = {"reward", "rewards", "advantage", "advantages", "adv", "loss", "losses", "result", "results", "params"}
+# What isn't a history, by its name: a table of a grid's results, an agent's rewards, random draws.
+_NO_HISTORY = {"reward", "rewards", "advantage", "advantages", "adv", "loss", "losses", "result", "results", "params",
+               "rand", "random", "randn", "noise", "simulated"}
 
 _Stat = namedtuple("_Stat", "node name shown of")        # `.mean()` as shown; `of`: what it is taken over
 
@@ -1292,6 +1322,431 @@ class _Rules:
 
 
 # --------------------------------------------------------------------------
+# The rules that follow a value through names
+# --------------------------------------------------------------------------
+_TEST_WORDS = {"test", "testing", "valid", "validation", "val", "oos", "holdout"}
+
+
+def _is_test_name(name: str | None) -> bool:
+    words = _words(name or "")
+    return any(w in _TEST_WORDS or w in ("xtest", "ytest") for w in words) or \
+        any(w == ("out", "of", "sample") for w in zip(words, words[1:], words[2:]))
+
+
+# What they learn is which categories there are, or nothing: no value of the test period.
+_LEARNS_NO_VALUES = {"LabelEncoder", "OneHotEncoder", "OrdinalEncoder", "LabelBinarizer", "MultiLabelBinarizer",
+                     "PolynomialFeatures", "FunctionTransformer", "Normalizer", "Binarizer"}
+_AGGREGATES = {"mean", "sum", "last", "first", "max", "min", "ohlc", "agg", "aggregate", "std", "var", "median", "count",
+               "size", "prod", "quantile", "apply", "nunique"}
+_BIN_START = re.compile(r"\d*(?:D|d|H|h|T|min|S|s|ms|us|L|U|N|ns)")
+_BIN_END = re.compile(r"\d*(?:W(?:-\w+)?|B?M|ME|BME|B?Q(?:-\w+)?|B?QE(?:-\w+)?|B?Y(?:-\w+)?|B?YE(?:-\w+)?|B?A(?:-\w+)?)")
+
+
+class _Flow(_Rules):
+    """L0151 and L0153: where a value came from, through assignments and calls to the file's own functions."""
+
+    DEPTH = 8
+
+    def run(self) -> list:
+        self.columns_set: dict = {}         # a frame's name -> [(position, scope, value)] of `df["x"] = value`
+        self.reindexed: set = set()         # frames whose index is set by hand
+        self.positions = {id(u.tree): u.index for u in self.file.units if u.tree is not None}
+        assigned = []
+        for unit in self.file.units:
+            for node in ast.walk(unit.tree) if unit.tree is not None else ():
+                if isinstance(node, ast.Assign):
+                    assigned.append((unit, node))
+                    for t in node.targets:
+                        if isinstance(t, ast.Subscript) and _root(t):
+                            self.columns_set.setdefault(_root(t), []).append(
+                                ((unit.index, node.lineno), self.file.scope(node), node.value))
+                        elif isinstance(t, ast.Attribute) and t.attr == "index" and _root(t):
+                            self.reindexed.add(_root(t))
+        calls = [(u, n) for u, n in self.file.nodes if isinstance(n, ast.Call)]
+        self.calls = calls
+        if any(_method(n) == "resample" for _, n in calls):
+            for unit, node in calls:
+                self.unit = unit
+                self.joined(node)
+            for unit, node in assigned:
+                self.unit = unit
+                self.stored(node)
+        self.fits: dict = {}                # (scope, object) -> [(position, unit, `m.fit(x)`)]
+        for unit, node in calls:
+            if _method(node) in ("fit", "fit_transform") and node.args and not self.file.is_module(node.func.value):
+                self.fits.setdefault((self.file.scope(node), _key(node.func.value)), []).append(
+                    (self.at(node), unit, node))
+        self.units = {id(n): u for u, n in calls}
+        self.reported: set = set()
+        for unit, node in calls:
+            if (_method(node) or getattr(node.func, "id", None)) == "train_test_split":
+                for a in node.args:
+                    self.split(a, node)
+            elif _method(node) in ("predict", "transform", "predict_proba", "score") and node.args:
+                self.scored(node)
+        for unit, node in assigned:
+            for t in node.targets:
+                self.sliced(t, node.value, node)
+        return self.found
+
+    def at(self, node) -> tuple:
+        return self.positions.get(id(self.file.top(node)), 0), node.lineno
+
+    # --- L0151 ------------------------------------------------------------------------
+    def bins(self, node, depth=0):
+        """The ``resample(...)`` whose aggregate a value is, unless it was moved to after its bin; or None."""
+        if depth > self.DEPTH or node is None:
+            return None
+        aggregated = False
+        while True:
+            name = _method(node)
+            if name in ("stack", "melt"):               # its rows aren't the bins any more
+                return None
+            if name in ("shift", "tshift"):
+                k = node.args[0] if node.args else _kw(node, "periods")
+                if k is None or self.negative(k) is None:
+                    return None
+            elif name == "resample":
+                if not aggregated or self.closes_first(node):
+                    return None
+                return node
+            elif name in _AGGREGATES:
+                aggregated = True
+            elif name in ("DataFrame", "Series") and node.args and self.is_pandas(node.func.value):
+                return self.bins(node.args[0], depth + 1)
+            elif name in ("reindex", "asfreq", "join", "merge"):
+                return None                             # flagged where it is joined
+            if isinstance(node, (ast.Attribute, ast.Subscript)):
+                node = node.value
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                node = node.func.value
+            elif isinstance(node, ast.BinOp):
+                return self.bins(node.left, depth + 1) or self.bins(node.right, depth + 1)
+            elif isinstance(node, ast.Name):
+                given = self.file.binding(node)
+                if node.id in self.reindexed or given is None or given[0] != "=":
+                    return None
+                if not aggregated:
+                    return self.bins(given[1], depth + 1)
+                if _method(given[1]) == "resample":     # r = x.resample("D"); r.last()
+                    return None if self.closes_first(given[1]) else given[1]
+                return self.bins(given[1], depth + 1)
+            else:
+                return None
+
+    @staticmethod
+    def is_pandas(node) -> bool:
+        return isinstance(node, ast.Name) and node.id in ("pd", "pandas")
+
+    @staticmethod
+    def rule_of(resample) -> str | None:
+        rule = resample.args[0] if resample.args else _kw(resample, "rule")
+        return _const(rule) if isinstance(_const(rule), str) else None
+
+    def closes_first(self, resample) -> bool:
+        """``label="right", closed="left"``: the label is the first instant after the bin."""
+        if _const(_kw(resample, "label")) != "right":
+            return False
+        closed, rule = _const(_kw(resample, "closed")), self.rule_of(resample)
+        return closed == "left" or closed is None and rule is not None and bool(_BIN_START.fullmatch(rule))
+
+    def is_aggregate(self, node, depth=0) -> bool:
+        """Whether a frame's rows are bins already, or are made from nothing."""
+        if depth > self.DEPTH:
+            return False
+        for part in _chain(node):
+            if _method(part) in ("resample", "groupby", "date_range", "bdate_range"):
+                return True
+            if isinstance(part, ast.Call) and _method(part) in ("DataFrame", "Series", "date_range"):
+                return not part.args or any(self.is_aggregate(a, depth + 1) for a in (
+                    *part.args[:1], *(k.value for k in part.keywords if k.arg == "index")))
+            if isinstance(part, ast.Name):
+                given = self.file.binding(part)
+                if given and given[0] == "=" and given[1] is not node:
+                    return self.is_aggregate(given[1], depth + 1)
+        return False
+
+    _FILLS = ("ffill", "pad", "forward_fill")
+
+    def fills(self, call) -> bool:
+        """``x.ffill()``, ``x.fillna(method="ffill")``, ``x.reindex(..., method="ffill")``."""
+        return _method(call) in self._FILLS or _const(_kw(call, "method")) in self._FILLS
+
+    def finer(self, bins, other, node, stored=None) -> bool:
+        """Whether the bins are put on rows finer than they are, as far as the text shows: on the rows that were
+        resampled, or on rows whose gaps are then filled. Another table may well be at the bins' own frequency."""
+        if self.made_of(bins.func.value) & self.made_of(other):
+            return True
+        child = node
+        while child in self.file.parent and not isinstance(child, ast.stmt):
+            if isinstance(child, ast.Call) and self.fills(child):
+                return True
+            child = self.file.parent[child]
+        names = {stored} if stored else {n for t in getattr(child, "targets", ()) for n in self.names_in_target(t)[:1]}
+        here = self.at(node)
+        return any(self.fills(n) and self.at(n) > here and _root(n) in names for _, n in self.calls)
+
+    def join(self, node, bins) -> None:
+        rule = self.rule_of(bins)
+        if rule and _BIN_START.fullmatch(rule):
+            why = f'`"{rule}"` bins are labelled by their start, so each value lands on the row where its bin begins'
+        elif rule and _BIN_END.fullmatch(rule):
+            why = f'`"{rule}"` bins are labelled by their last day at 00:00, before that day has traded'
+        else:
+            why = "days and shorter bins are labelled by their start, weeks and longer ones by their last day at 00:00"
+        self.report(node, "L0151", RULES["L0151"], "joined back here",
+                    [why, "join the bins shifted by one, `.shift(1)`, so that each lands after it has closed",
+                     f"in Weir: {_weir('timeframe', 'close')}, the last completed day's",
+                     "if this is intended: `# weir: ignore[L0151]`"])
+
+    def joined(self, call) -> None:
+        name = _method(call) or getattr(call.func, "id", None)
+        if name in ("reindex", "asfreq", "resample") and isinstance(call.func, ast.Attribute):
+            bins = self.bins(call.func.value)
+            if bins is None:
+                return
+            if name == "reindex":
+                index = call.args[0] if call.args else _kw(call, "index")
+                if index is None or self.is_aggregate(index):
+                    return
+                rows = isinstance(index, ast.Attribute) and index.attr == "index"
+                if isinstance(index, ast.Name):
+                    given = self.file.binding(index)
+                    rows = bool(given) and given[0] == "=" and isinstance(given[1], ast.Attribute) and \
+                        given[1].attr == "index" and not self.is_aggregate(given[1])
+                if not rows or not self.finer(bins, index, call):
+                    return
+            else:
+                up = self.file.parent.get(call)
+                fills = isinstance(up, ast.Attribute) and up.attr in ("ffill", "pad", "bfill", "nearest", "interpolate")
+                if name == "resample" and not fills or self.rule_of(call) == self.rule_of(bins):
+                    return
+            self.join(call, bins)
+        elif name in ("join", "merge", "merge_asof"):
+            if name == "join" and not isinstance(call.func, ast.Attribute):
+                return
+            of_module = isinstance(call.func, ast.Name) or self.is_pandas(call.func.value)
+            sides = [*([] if of_module else [call.func.value]), *call.args[:2 if of_module else 1],
+                     *(k.value for k in call.keywords if k.arg in ("left", "right", "other"))]
+            if len(sides) != 2:
+                return
+            for one, other in (sides, sides[::-1]):
+                bins = self.bins(one)
+                if bins is not None and not self.is_aggregate(other) and (
+                        name == "merge_asof" or self.finer(bins, other, call)):
+                    self.join(call, bins)
+                    return
+
+    def stored(self, stmt) -> None:
+        """``df["day_close"] = df["close"].resample("D").last()``."""
+        for t in stmt.targets:
+            if not isinstance(t, ast.Subscript) or not isinstance(t.value, ast.Name) or _string_key(t.slice) is None:
+                continue
+            given = self.file.binding(t.value)
+            if given is None or given[0] != "=" or isinstance(given[1], (ast.Dict, ast.DictComp)) or \
+                    isinstance(given[1], ast.Call) and getattr(given[1].func, "id", None) in ("dict", "defaultdict") or \
+                    self.is_aggregate(t.value):
+                continue
+            bins = self.bins(stmt.value)
+            if bins is not None and self.finer(bins, t.value, stmt.value, t.value.id):
+                self.join(stmt.value, bins)
+                return
+
+    # --- L0153 ------------------------------------------------------------------------
+    def fitted(self, node, depth=0, seen=None) -> list:
+        """The fits on whole data whose output a value holds."""
+        seen = set() if seen is None else seen
+        if node is None or depth > self.DEPTH or id(node) in seen:
+            return []
+        seen.add(id(node))
+
+        def go(*nodes) -> list:
+            return [f for n in nodes for f in self.fitted(n, depth + 1, seen)]
+        if isinstance(node, ast.Name):
+            return go(*self.sources(node))
+        if isinstance(node, (ast.Attribute, ast.Subscript)):
+            return go(node.value)
+        if not isinstance(node, ast.Call):
+            return []
+        name = _method(node)
+        if self.whole_sample_function(node.func) not in (None, "zscore") and node.args:
+            return [] if self.is_partial(node.args[0]) else [node]
+        if name in ("apply", "transform", "pipe") and node.args and \
+                self.whole_sample_function(node.args[0]) not in (None, "zscore"):
+            return [] if self.is_partial(node.func.value) or _across(node, 1) else [node]
+        if name == "fit_transform" and node.args:
+            return [node] if self.is_whole_fit(node) else []
+        if name == "transform" and node.args and not _const(node.args[0]):
+            fit = node.func.value if _method(node.func.value) == "fit" else self.last_fit(node)
+            return [fit] if fit is not None and _method(fit) == "fit" and self.is_whole_fit(fit) else []
+        if name in ("DataFrame", "Series", "array", "asarray", "reshape", "nan_to_num") and node.args and \
+                (self.file.is_module(node.func.value) or getattr(node.func.value, "id", None) in ("pd", "np")):
+            return go(node.args[0])
+        if name in _SAME_VALUES or name in ("apply", "fillna", "head", "tail", "rename", "set_index", "round"):
+            return go(node.func.value)
+        if isinstance(node.func, ast.Name) and node.func.id in self.file.defs:
+            made = [r.value for d in self.file.defs[node.func.id] for r in self.returns(d)]
+            made = [e for v in made for e in (v.elts if isinstance(v, ast.Tuple) else [v])]
+            return go(*node.args, *(k.value for k in node.keywords), *made)
+        return []
+
+    def returns(self, function) -> list:
+        return [n for n in ast.walk(function) if isinstance(n, ast.Return) and n.value is not None and
+                self.file.scope(n) is function]
+
+    def sources(self, name) -> list:
+        """What a name was given before this use: its value, the columns stored in it since, or, for an argument, what
+        the file's calls pass."""
+        given = self.file.binding(name)
+        if given is None:
+            return []
+        kind, value = given
+        if kind == "param":
+            out, a = [], value.args
+            params = [p.arg for p in (*a.posonlyargs, *a.args)]
+            for use in self.file.uses.get(getattr(value, "name", ""), ()):
+                call = self.file.parent.get(use)
+                if isinstance(call, ast.Call) and call.func is use:
+                    i = params.index(name.id) if name.id in params else len(call.args)
+                    out.append(_kw(call, name.id) or (call.args[i] if i < len(call.args) else None))
+            return out
+        if isinstance(kind, tuple):
+            return []
+        here, scope = self.at(name), self.file.scope(name)
+        since = [v for at, s, v in self.columns_set.get(name.id, ()) if s is scope and at < here]
+        if isinstance(value, ast.stmt):
+            return since
+        # only the columns stored after the frame was last made
+        since = [v for v in since if self.at(v) >= self.at(value)]
+        return [*since, value]
+
+    def last_fit(self, call):
+        """The ``m.fit(...)`` before ``m.predict(...)``, in the same function."""
+        before = [n for at, _, n in self.fits.get((self.file.scope(call), _key(call.func.value)), ())
+                  if at <= self.at(call) and n is not call]
+        return before[-1] if before else None
+
+    def is_partial(self, node, depth=0) -> bool:
+        """A training set, a test set or some of the rows, by its name or by where it came from."""
+        if node is None or depth > self.DEPTH:
+            return False
+        if isinstance(node, (ast.List, ast.Tuple)):         # np.vstack([x_train, x_val]), but not with x_test
+            test = any({"test", "xtest", "oos", "holdout"} & set(_words(_root(e) or "")) for e in node.elts)
+            return not test and any(self.is_partial(e, depth + 1) for e in node.elts)
+        if self.is_part(node):
+            return True
+        for part in _chain(node):
+            if isinstance(part, ast.Name):
+                if _is_test_name(part.id):
+                    return True
+                given = self.file.binding(part)
+                if given is None:
+                    return False
+                kind, value = given
+                if isinstance(kind, tuple):
+                    return True                     # one of a loop's folds or groups
+                if isinstance(kind, int) and isinstance(value, ast.Call) and \
+                        "split" in (_method(value) or getattr(value.func, "id", "")):
+                    return True
+                if kind == "param":
+                    given = [s for s in self.sources(part) if s is not None]
+                    return bool(given) and all(self.is_partial(s, depth + 1) for s in given)
+                if isinstance(value, ast.Call):     # made from a part: f(train), np.array(train), f(train, 60)
+                    return self.is_partial(value, depth + 1)
+                return value is not node and self.is_partial(value, depth + 1)
+            if isinstance(part, ast.Attribute) and _is_test_name(part.attr) or \
+                    isinstance(part, ast.Subscript) and self.picks_rows(part, by_name=False):
+                return True
+            if isinstance(part, ast.Call) and any(self.is_partial(a, depth + 1) for a in (
+                    *part.args, *(k.value for k in part.keywords)) if not isinstance(a, ast.Constant)):
+                return True
+        return False
+
+    def is_whole_fit(self, fit) -> bool:
+        made = fit.func.value
+        if isinstance(made, ast.Name):
+            given = self.file.binding(made)
+            made = given[1] if given and given[0] == "=" else made
+        kind = getattr(made.func, "id", None) or _method(made) if isinstance(made, ast.Call) else None
+        return kind not in _LEARNS_NO_VALUES and not self.is_partial(fit.args[0])
+
+    def picks_rows(self, sub, by_name=True) -> bool:
+        """``x[:n]``, ``x.loc[:"2018"]``, ``x["2019"]``, ``x[dates < cut]``: some of the rows, by position or date."""
+        s = sub.slice.elts[0] if isinstance(sub.slice, ast.Tuple) and sub.slice.elts else sub.slice
+        if isinstance(s, ast.Slice):
+            return s.lower is not None or s.upper is not None
+        if isinstance(_const(s), str):
+            return bool(re.match(r"(?:19|20)\d\d(?:-|$)", _const(s)))
+        if isinstance(s, (ast.Compare, ast.BoolOp)) or isinstance(s, ast.BinOp) and \
+                isinstance(s.op, (ast.BitAnd, ast.BitOr)):
+            return True
+        return by_name and isinstance(s, ast.Name) and (_is_train_name(s.id) or _is_test_name(s.id))
+
+    def sliced(self, target, value, stmt) -> None:
+        """``train, test = x[:n], x[n:]``."""
+        if isinstance(target, (ast.Tuple, ast.List)):
+            if isinstance(value, (ast.Tuple, ast.List)) and len(value.elts) == len(target.elts):
+                for t, v in zip(target.elts, value.elts):
+                    self.sliced(t, v, stmt)
+            return
+        if not any(_is_train_name(n) or _is_test_name(n) for n in self.names_in_target(target) if n):
+            return
+        for part in _chain(value):
+            if isinstance(part, ast.Subscript) and self.picks_rows(part) or _method(part) in ("head", "tail"):
+                self.split(part.value if isinstance(part, ast.Subscript) else part.func.value, stmt)
+                return
+
+    def split(self, node, where) -> None:
+        for fit in self.fitted(node):
+            self.flag_fit(fit, f"its output is split into training and test sets on line {where.lineno}", where)
+
+    def scored(self, call) -> None:
+        """``m.fit(x)``, then ``m.predict(x_test)``."""
+        fit = self.last_fit(call)
+        if fit is None or _method(fit) != "fit" or not self.is_whole_fit(fit):
+            return
+        given = call.args[0]
+        if not (_is_test_name(_root(given)) or isinstance(given, ast.Subscript) and
+                _is_test_name(_string_key(given.slice))):
+            return
+        if self.made_of(fit.args[0]) & self.made_of(given):     # the test rows are among the fitted ones
+            self.flag_fit(fit, f"then used on a test set on line {call.lineno}", call)
+
+    def made_of(self, node, depth=0) -> set:
+        """The names a value was made from, by where each was given its value."""
+        out: set = set()
+        if node is None or depth > self.DEPTH:
+            return out
+        for name in ast.walk(node):
+            if not isinstance(name, ast.Name) or name.id in self.file.modules or name.id in self.file.imported or \
+                    name.id in self.file.defs or self.file.binding(name) is None:
+                continue
+            kind, value = self.file.binding(name)
+            if isinstance(value, ast.Constant) or isinstance(value, ast.Call) and \
+                    getattr(value.func, "id", None) in ("int", "len", "round", "float", "range"):
+                continue                            # `n`, in both x[:n] and x[n:]
+            if kind == "param":
+                out.add((id(value), name.id))
+            else:
+                out.add(id(value))
+                out |= self.made_of(value, depth + 1) if not isinstance(kind, tuple) else set()
+        return out
+
+    def flag_fit(self, fit, label, where) -> None:
+        if id(fit) in self.reported:
+            return
+        self.reported.add(id(fit))
+        self.unit = self.units[id(fit)]
+        cell = self.at(where)[0] != self.at(fit)[0]
+        if cell:                                    # a line number means nothing across cells
+            label = re.sub(r" on line \d+$", " in a later cell", label)
+        self.report(fit, "L0153", RULES["L0153"], label,
+                    ["split first, and fit on the training rows only",
+                     f"in Weir: {_weir('walk_forward')} picks parameters on training rows only",
+                     "if this is intended: `# weir: ignore[L0153]`"])
+
+
+# --------------------------------------------------------------------------
 # Comments that silence a finding
 # --------------------------------------------------------------------------
 _IGNORE = re.compile(r"#\s*weir:\s*(ignore|ignore-file)\[([^\]]*)\]")
@@ -1365,7 +1820,11 @@ def _check(file: _File, options: _Options) -> list:
         out.append(Finding(None, "note", f"file not checked: a notebook in {file.other_language}, not Python", "", (),
                            file.path, None, 1, 1, 1, 1))
     ignores = _Ignores(file)
-    for unit, node, code, severity, message, label, help in _Rules(file).run():
+    found = _Rules(file).run() + _Flow(file).run()
+    fitted = {id(node) for _, node, code, *_ in found if code == "L0153" and code in options.select}
+    for unit, node, code, severity, message, label, help in found:
+        if code == "L0102" and id(node) in fitted:      # `scale(x)` before a split: the finding that names the split
+            continue
         if code not in options.select or severity == "note" and not options.notes or ignores.covers(unit, node, code):
             continue
         out.append(Finding(code, severity, message, label, help, file.path, unit.cell, node.lineno,

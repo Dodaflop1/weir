@@ -227,7 +227,7 @@ class WeirForms(unittest.TestCase):
     def test_every_form_compiles(self):
         frame = {name: getattr(weir, name) for name in weir.__all__}
         for name, form in lint.WEIR_FORMS.items():
-            if name == "forward_returns":
+            if name in ("forward_returns", "walk_forward"):     # outside a signal: below
                 continue
             with self.subTest(form=form):
                 text = form.format(x="x", k="3")
@@ -245,6 +245,13 @@ class WeirForms(unittest.TestCase):
         call = ast.parse(lint.WEIR_FORMS["forward_returns"].format(k="3"), mode="eval").body
         self.assertEqual(ast.unparse(call.func), "weir.research.forward_returns")
         inspect.signature(weir.research.forward_returns).bind(*call.args)
+
+    def test_walk_forward(self):
+        call = ast.parse(lint.WEIR_FORMS["walk_forward"], mode="eval").body
+        made = call.func.value
+        self.assertEqual((ast.unparse(made.func), call.func.attr), ("weir.sweep", "walk_forward"))
+        inspect.signature(weir.sweep).bind(*made.args, **{k.arg: k.value for k in made.keywords})
+        inspect.signature(weir.SweepResult.walk_forward).bind(None, **{k.arg: k.value for k in call.keywords})
 
     def test_help_lines_name_nothing_else(self):
         """Every ``f(`` after "in Weir:" is a form of the table."""
