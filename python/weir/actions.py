@@ -34,6 +34,7 @@ Everything else in this module is private and may change in any release.
 from __future__ import annotations
 
 import datetime as _dt
+import functools
 import math
 import re
 import warnings
@@ -72,8 +73,26 @@ def is_event_table(table) -> bool:
     return "known_at" in cols and "effective" in cols and "kind" not in cols
 
 
-# A time of day in text: "09:30", "20240103T0930", "9 am", "2024-01-03 09".
-_TIME_OF_DAY = re.compile(r":|\dT\d|\d\s*[ap]m\b|\d{4}-\d\d?-\d\d? \d", re.IGNORECASE)
+# A time of day in text, midnight too: "09:30", "20240103T0930", "9 am", "2024-01-03 09", "202401030930" and a last
+# number of four or six digits after the year, "20240103 0930" or "3 Jan 2024 0930"
+_TIME_OF_DAY = re.compile(r":|\dT\d|\d\s*[ap]m\b|\d{4}-\d\d?-\d\d? \d|^\d{10,14}$|\d{4}.*\s\d{4}(\d\d)?$",
+                          re.IGNORECASE)
+
+
+@functools.lru_cache(maxsize=4096)
+def _is_date_text(text) -> bool:
+    """Whether text names a day and no time of day: nothing in it looks like one, and pandas reads it as a midnight.
+    Text that pandas can't read counts as a date: reading the column then raises pandas' own error."""
+    import pandas as pd
+    if _TIME_OF_DAY.search(text):
+        return False
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # that it reads 13/02/2024 with the day first: said when the column is read
+        try:
+            t = pd.Timestamp(text)
+        except (ValueError, OverflowError):
+            return True
+    return t is pd.NaT or t == t.normalize()
 
 
 def _is_date(v) -> bool:
@@ -82,7 +101,7 @@ def _is_date(v) -> bool:
     if isinstance(v, np.datetime64):
         return np.datetime_data(v.dtype)[0] in ("D", "W", "M", "Y")
     if isinstance(v, str):
-        return bool(v.strip()) and not _TIME_OF_DAY.search(v)
+        return bool(v.strip()) and _is_date_text(v.strip())
     return isinstance(v, _dt.date) and not isinstance(v, _dt.datetime)
 
 

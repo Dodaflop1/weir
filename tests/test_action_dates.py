@@ -89,6 +89,18 @@ class ActionsTables(unittest.TestCase):
                 self.assertEqual(table["known_at"].tolist(),
                                  [us(str(np.datetime64(d) + 1)) for d in days])
 
+    def test_a_time_of_day_in_any_text_form(self):
+        for text in ("20240103 0930", "202401030930", "20240103093000", "3 Jan 2024 0930", "2024/01/03 0930",
+                     "20240103T0930", "2024-01-03 0930", "2024-01-03 9:30", "2024-01-03 9:30am"):
+            with self.subTest(text=text):
+                table = actions([text], [DATE])
+                self.assertEqual(table["known_at"].tolist(), [us("2024-01-03 09:30")])
+        for text in ("20240103 0000", "202401030000", "3 Jan 2024 0000", "2024/01/03 0000", "2024-01-03 00:00"):
+            with self.subTest(text=text):  # a midnight given as a time isn't the end of the day
+                self.assertEqual(actions([text], [DATE])["known_at"].tolist(), [us("2024-01-03")])
+        with self.assertRaisesRegex(ValueError, "is text that mixes dates"):
+            actions(["20240103", "20240104 0930"], [DATE, DATE])
+
     def test_text_dates_of_different_lengths(self):
         table = actions([DATE, DATE], ["1/3/2024", "01/14/2024"])
         self.assertEqual(table["effective"].tolist(), [us("2024-01-03"), us("2024-01-14")])
@@ -227,6 +239,8 @@ class Live(unittest.TestCase):
                                                          field: date})
                             self.assertEqual(live.state_bytes(), before)
                 live.event("actions", known_at=TIME, effective=TIME, split=2.0)
+            if program is splits:  # text with a time of day, written without a colon, is a time
+                program.live().event("actions", known_at=TIME, effective="20240103 0930", split=2.0)
 
 
 if __name__ == "__main__":
