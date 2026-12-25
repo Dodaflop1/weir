@@ -25,6 +25,7 @@ It needs **no IR change, no engine change and no Rust**. All of it is post-proce
 
 ### 1.1 Conventions this builds on
 
+- **`stats()`'s drawdown (LUC-199, 25 December 2026).** The results' `stats()`, sweeps and `fragility()` count `max_drawdown_pct` from the opening equity, as the year tables do: `relative.from_opening` corrects what `research.stats` returns, since that file can't be changed while the shadow run hashes it. The Sharpe ratio keeps its grid below.
 - **`stats()`'s period grid.** `weir.research.stats` resamples a timestamped equity to `freq` with `.last()`, forward-fills, takes `pct_change`, and annualises with `periods` (`252, "B"` for stocks; `365, "D"` for crypto; 0017 D6). Every relative statistic uses the same `periods` and `freq`.
 - **Ruin (LUC-69, PR #93).** An account is ruined at the first bar whose equity is zero or below. That bar's return is −100%, and nothing after it counts. `ruined` names the bar, the Sharpe and the halves stop there, the max drawdown is −100%, and W0910 warns. `return_pct` stays the true final equity against capital. Design 0022 (margin, approved today) liquidates most accounts before they get there, but a gap past the bankruptcy price, or funding charged after a liquidation, can still reach zero. So the rule stays.
 - **Lo's interval.** `stats()` reports `sharpe_lo`/`sharpe_hi` = SR ± 1.96 · √((1 + SR²/2)/n), annualised. This assumes IID returns.

@@ -1492,10 +1492,12 @@ class LivePortfolio(SplitsMixin, LivePanel):
         portfolio's ``log`` does). A position held when it begins isn't among
         its trades: ``carried_in`` lists it."""
         from . import panel
-        from .portfolio import PortfolioResult, snapshot_state
-        held = None
+        from .portfolio import PortfolioResult, opening_equity, snapshot_state
+        held = opening = None
         if self._lanes:  # what this warmup begins with
-            st = snapshot_state(self._stream.snapshot(), len(self._lanes))
+            state = self._stream.snapshot()
+            st = snapshot_state(state, len(self._lanes))
+            opening = lambda: opening_equity(self.signal, state)  # noqa: E731
             held = dict(zip(self._lanes, zip(st["units"], st["mark"])))
         with self._undone_if_refused():
             res, long = self._feed(data, events)
@@ -1503,6 +1505,7 @@ class LivePortfolio(SplitsMixin, LivePanel):
             g = panel.grid(long)
             bars = pd.DataFrame(res.T, columns=list(self.signal.output_names), index=long.index, copy=False)
             result = PortfolioResult(bars, self.signal, g.t, g.lane, list(g.lanes), long.level0, held=held,
+                                     opening=opening,
                                      **self.signal._split_inputs(long.src))
         self._read_state()
         return result

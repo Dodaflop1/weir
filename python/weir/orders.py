@@ -33,7 +33,7 @@ from fractions import Fraction
 import numpy as np
 
 from . import checks, durations, engine_py, frames, panel
-from .relative import Tables, extend
+from .relative import Tables, extend, from_opening
 from .compiler import _STATE, MULTI_OUT, LiveSignal, Signal, _ast_loc, _engine
 from .diagnostics import Diagnostic, WeirError
 from .expr import Expr, adjusted_misplaced, report
@@ -3067,15 +3067,16 @@ class _Seed:
     read only when ``res.costs()`` or ``res.excursions()`` needs it, on the Python engine (``row``). ``lanes``: a
     live panel's lane per instrument; ``name``: this instrument's (None for one instrument)."""
 
-    def __init__(self, strategy, data, lanes=None, name=None, universe=None, rust=False, listing=()):
+    def __init__(self, strategy, data, lanes=None, name=None, universe=None, rust=False, listing=(), equity=math.nan):
         self.strategy, self.data, self.lanes, self.name = strategy, data, lanes, name
+        self.equity = equity  # one instrument's equity then, as the live object saw it; NaN when it didn't
         self.universe, self.rust = universe, rust  # a live panel's universe; whether the live stream is Rust's
         self.listing = listing  # a live panel's instruments with events queued before they reported
         self._kernels = {}  # the restored kernels, by lane (None: one instrument), shared by a panel's lanes
         self._row = None
 
     @staticmethod
-    def of(strategy, stream, lanes=None, universe=None, listing=()):
+    def of(strategy, stream, lanes=None, universe=None, listing=(), equity=math.nan):
         """The state ``stream`` holds now, or None while it holds nothing (no tick yet)."""
         from . import snapshot
         data = stream.snapshot()
@@ -3083,7 +3084,7 @@ class _Seed:
             return None
         return _Seed(strategy, data, dict(lanes) if lanes is not None else None, None,
                      list(universe) if universe is not None else None, _stream_engine(stream) is not None,
-                     list(listing))
+                     list(listing), equity)
 
     def lane(self, name):
         if self.lanes is None or name not in self.lanes:
@@ -3099,8 +3100,26 @@ class _Seed:
             if self.lanes is None:
                 self._kernels[None] = program.restore(self.data).rows.fns
             else:
-                self._kernels.update((j, lane.kernels) for j, lane in enumerate(program.restore_panel(self.data)._lanes))
+                stream = program.restore_panel(self.data)
+                self._kernels.update((j, lane.kernels) for j, lane in enumerate(stream._lanes))
+                self._kernels["equity"] = next(iter(stream._held.values()), [])  # each sleeve's latest (`cs_account`)
         return self._kernels[None if self.lanes is None else self.lanes[self.name]]
+
+    def opening(self) -> float:
+        """The equity the warmup began with: this instrument's, or a panel's account (no ``name``). NaN when it isn't
+        known: one instrument's position, right after ``load_state`` (the state has no last close to value it at)."""
+        if self.lanes is None:
+            if self.equity == self.equity:
+                return self.equity
+            row = self.row()
+            return row["cash"] if row["position"] == 0.0 else math.nan
+        if self.name is None:
+            some = next(iter(self.lanes), None)
+            held = [] if some is None else (self.lane(some).kernels() and self._kernels["equity"])
+            return engine_py.account_sum(held, self.strategy.sleeves, self.strategy.sleeve)
+        self.kernels()
+        held = self._kernels["equity"][self.lanes[self.name]]
+        return self.strategy.sleeve if held != held else held
 
     def held(self) -> float:
         """The units this instrument held."""
@@ -3832,7 +3851,8 @@ class Result(Tables):
         """Sharpe (with a 95% CI), return, max drawdown, trade count, win rate,
         profit factor, the Sharpe of each half, and ``ruined``: the first bar
         whose equity is zero or below (None if none), after which nothing
-        counts (W0910); see ``weir.research.stats``. With ``benchmark=`` (a
+        counts (W0910); see ``weir.research.stats``. ``max_drawdown_pct`` counts
+        from the opening equity, unlike there. With ``benchmark=`` (a
         value series, a result, or ``weir.Returns``), the same keys followed
         by beta, alpha, correlation (beta, alpha and correlation on returns
         in excess of ``rf=``), tracking error, the information ratio, capture
@@ -3842,6 +3862,7 @@ class Result(Tables):
         periods) moves them slightly. Design 0025, ``weir.relative``."""
         from .research import stats
         base = stats(self.equity, self.trades["pnl"].to_numpy(), self.capital, periods=periods, freq=freq)
+        base = from_opening(base, self.equity, self.capital if self._seed is None else self._seed.opening(), freq)
         return _point_in_time(self.strategy, extend(base, self.equity, benchmark, periods, freq, rf))
 
     @property
@@ -4043,10 +4064,12 @@ class PanelResult(Tables):
     def stats(self, periods=252, freq="B", benchmark=None, rf=0.0) -> dict:
         """``Result.stats`` for the whole account: the account's equity, every
         instrument's closed trades, and ``capital``. ``ruined`` is the account's;
-        a sleeve's own is in ``res[name].stats()``. ``benchmark=`` and ``rf=``
+        a sleeve's own is in ``res[name].stats()``. ``max_drawdown_pct`` counts
+        from the opening equity. ``benchmark=`` and ``rf=``
         compare the account with a benchmark, as in ``Result.stats``."""
         from .research import stats
         base = stats(self.equity, self.trades["pnl"].to_numpy(dtype=float), self.capital, periods=periods, freq=freq)
+        base = from_opening(base, self.equity, self.capital if self._seed is None else self._seed.opening(), freq)
         return _point_in_time(self.strategy, extend(base, self.equity, benchmark, periods, freq, rf))
 
     @property
@@ -4293,6 +4316,7 @@ class LiveStrategy(LiveSignal):
     capped = 0     # design 0022: entries cut by initial margin on the bars fed so far (W0914)
     clamped = 0    # bars with a margin series value out of range (W0916)
     liquidations = 0
+    _equity = math.nan  # the last bar's equity: a warmup's opening one
 
     def update(self, *values, **named) -> Step:
         """Feed one finished bar; returns a ``Step``. A strategy with sleeves
@@ -4309,16 +4333,19 @@ class LiveStrategy(LiveSignal):
         if named and self.signal.splits and SPLIT_INPUT not in named:  # design 0020: derived from pushed actions
             t_split = live_split_time(self.signal, named)
             named = {**named, SPLIT_INPUT: live_splits(self).peek(None, t_split)}
-        row = self._row
+        row, equity, self._equity = self._row, self._equity, math.nan
         try:
             out = super().update(*values, **named)
         finally:  # the row was taken: also when a warning made an error is raised after it
+            if self._row == row:
+                self._equity = equity
             if self.signal.splits and self._row != row:
                 if t_split is None and named:
                     t_split = live_split_time(self.signal, named, required=False)
                 if t_split is not None:
                     live_splits(self).commit(None, t_split)
         v = self.signal._pad_values(out)
+        self._equity = equity if math.isnan(v["equity"]) else v["equity"]  # NaN on a bar without prices
         self.capped += int(v["margin_capped"] != 0.0)
         self.clamped += int(v["margin_clamped"] != 0.0)
         self.liquidations += int(v["exit_reason"] == engine_py.LIQUIDATION) + int(
@@ -4380,10 +4407,14 @@ class LiveStrategy(LiveSignal):
         with self._undone_if_refused():
             if s.splits:  # design 0020: `_split` from `actions=`, as a backtest derives it, continuing this live object
                 cols = self._warmup_splits(data, cols)
-            seed = _Seed.of(s, self._stream)  # the state this warmup starts from
+            seed = _Seed.of(s, self._stream, equity=self._equity)  # the state this warmup starts from
             out, index, arrays = self._feed(data, cols)
             prices = kept_prices(s, dict(zip([n for n, _ in s.inputs], arrays)),
                                  lambda: _quietly(s._prepare_single, data, cols), _stream_engine(self._stream), seed,
                                  lambda: _replay_feed(s, arrays, cols))
             split = dict(zip([n for n, _ in s.inputs], arrays)).get(Strategy.SPLIT_INPUT)
-            return Result(s._shape(out, index, native=False), s, prices=prices, split=split, seed=seed)
+            res = Result(s._shape(out, index, native=False), s, prices=prices, split=split, seed=seed)
+            known = res.equity.dropna()
+            if len(known):
+                self._equity = float(known.iloc[-1])
+            return res
