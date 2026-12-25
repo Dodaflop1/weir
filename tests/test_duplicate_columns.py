@@ -167,10 +167,29 @@ class Repeated(unittest.TestCase):
 
 
 class NotOneColumn(unittest.TestCase):
-    def test_arrays_with_two_dimensions(self):
+    def test_a_table_with_one_column_is_that_column(self):
+        """n rows by 1: right on the Rust engine before, and an error on the Python engine."""
+        df = bars()
+        tall = {c: df[c].to_numpy().reshape(-1, 1) for c in df}
+        t = np.asarray(df.index).reshape(-1, 1)
+        for engine in ENGINES:
+            want = average.backtest(df, engine=engine).to_numpy()
+            fortran = np.asfortranarray(np.c_[df["close"], df["open"]])[:, :1]  # its memory isn't in one piece
+            for close in (tall["close"], fortran, tall["close"][::-1][::-1]):
+                np.testing.assert_array_equal(average.backtest(close=close, engine=engine), want)
+                np.testing.assert_array_equal(average.live(engine=engine).warmup(close=close), want)
+            np.testing.assert_array_equal(timed.backtest(t=t, close=tall["close"], engine=engine),
+                                          timed.backtest(t=df.index, close=df["close"], engine=engine))
+            got = grouped.backtest(sector=np.ones((N, 1)), close=tall["close"], engine=engine)
+            self.assertTrue((got["tech"] == 1).all())
+            np.testing.assert_array_equal(quiet(crossing.backtest, tall, engine=engine).bars.to_numpy(),
+                                          quiet(crossing.backtest, df.reset_index(drop=True), engine=engine)
+                                          .bars.to_numpy())
+
+    def test_arrays_with_several_columns(self):
         close = bars()["close"].to_numpy()
         for engine in ENGINES:
-            for bad in (np.c_[close, close], close.reshape(-1, 1), close.reshape(1, -1)):
+            for bad in (np.c_[close, close], close.reshape(1, -1), close.reshape(-1, 1, 1)):
                 message = rf"^input `close` must be a single column, found an array of shape \({bad.shape[0]}, "
                 with self.assertRaisesRegex(ValueError, message):
                     average.backtest(close=bad, engine=engine)

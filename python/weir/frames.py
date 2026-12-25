@@ -74,14 +74,17 @@ def frame_columns(data, kind: str) -> dict:
 
 
 def one_column(col, name: str):
-    """``col``, if it is one column of values. The engines read a column's memory row by row, so a table with
-    several (what pandas gives for a name that two columns share) would be read as other rows' values."""
+    """``col`` as one column of values: itself, or a table of n rows by 1 as its only column. The engines read a
+    column's memory row by row, so a table with several (what pandas gives for a name that two columns share)
+    would be read as other rows' values: those are refused."""
     if isinstance(col, Repeated) or (hasattr(col, "columns") and getattr(col, "ndim", 0) == 2):
         n = col.count if isinstance(col, Repeated) else col.shape[1]
         if n != 1:
             raise ValueError(f"the data has {n} columns named `{name}`, so it isn't clear which one to read: keep one, "
                              "or rename the others")
     if getattr(col, "ndim", 1) > 1:
+        if col.ndim == 2 and col.shape[1] == 1:
+            return col.iloc[:, 0] if hasattr(col, "iloc") else np.asarray(col)[:, 0]
         raise ValueError(f"input `{name}` must be a single column, found an array of shape {tuple(col.shape)}")
     return col
 
@@ -110,7 +113,7 @@ def _is_column(col) -> bool:
 
 def as_float64(col, name: str) -> np.ndarray:
     """A contiguous float64 array; zero-copy for a null-free float64 column in one chunk."""
-    one_column(col, name)
+    col = one_column(col, name)
     lib = _lib(col) if _is_column(col) else None
     if lib == POLARS:
         pl = sys.modules["polars"]
