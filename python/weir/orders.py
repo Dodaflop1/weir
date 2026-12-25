@@ -77,7 +77,8 @@ SCALING_TYPES = {**{f"exit{i}_{k}": ty for i in (3, 4) for k, ty in (("price", P
                                                                      ("adverse", Price))},
                  "entries": Ratio, "entry_after": Ratio, "exit_size": Volume, "leg_merged": Ratio,
                  "target_qty": Volume, "target2_qty": Volume, "target3_qty": Volume, "target2": Price,
-                 "target3": Price, "roll_qty": Volume, "exit_leg": Ratio, "exit2_leg": Ratio, "exit3_leg": Ratio, "exit4_leg": Ratio}
+                 "target3": Price, "roll_qty": Volume, "exit_leg": Ratio, "exit2_leg": Ratio, "exit3_leg": Ratio,
+                 "exit4_leg": Ratio}
 OWN_COLUMNS = frozenset(tuple(SCALING_TYPES) + COST_COLUMNS + MANAGEMENT_COLUMNS + ACCOUNT_COLUMNS + ROLL_COLUMNS
                         + SIZING_COLUMNS)  # only the brokers with their bit
 BROKER_TYPE = {**dict(zip(engine_py.BROKER_OUTPUTS, BROKER_TYPES)),

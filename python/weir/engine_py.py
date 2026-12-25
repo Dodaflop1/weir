@@ -3334,8 +3334,9 @@ def scaling_output_names(params) -> tuple:
     units and (with a cost bit) adverse move; then the position's entry fills so far, how many of the bar's exits
     came before its entry (NaN without one), the units a pending ``part()`` exit closes (NaN without one), whether a
     leg rounded to 0 lots on this bar (W0956), with legs the units each still has to close, the second and
-    third leg's levels (the first leg's is ``target``) and which leg filled each exit slot (from 1; 0 for none), and with futures rolls the units rolled on this bar (NaN
-    without a roll): a part, or a leg passed at the old contract's open, closes before the rest rolls."""
+    third leg's levels (the first leg's is ``target``) and which leg filled each exit slot (from 1; 0 for none), and
+    with futures rolls the units rolled on this bar (NaN without a roll): a part, or a leg passed at the old
+    contract's open, closes before the rest rolls."""
     legs = broker_legs(params)
     names = ("exit_qty", "exit2_qty")
     for i in range(3, legs + 2):
@@ -3727,6 +3728,15 @@ class Broker:
     distance from the fill to the decision's stop priced from it, D9), and the
     stop, target and pending side last shown, which a bar with NaN prices
     repeats.
+
+    Scaling (design 0036, phase 5, flag bit 16). An entry on the side of the
+    position held adds to it (D13), up to ``pyramiding`` entries, at one
+    average price, which is a float even on a tick grid; ``part()`` closes a
+    fraction of it at the next open; and up to three target legs each close
+    their part, the last what is left (D14). A bar has one exit slot more than
+    there are legs (D15). The rest of a bar is walked event by event along its
+    path (``_scaled_walk``): the stop, the nearest leg, the account level and
+    the resting add, an exit first at one price.
 
     The arithmetic order (``gross = (qty * pv) * (px - avg)``, ``pnl = gross -
     commission``) is part of the specification: the Rust kernel mirrors it."""
@@ -4962,6 +4972,7 @@ class Broker:
                                  else self._level(self.stop_mode, self.pend_stop, side, fill, self._stop_up(side)))
                 self.target = self._level(self.target_mode, self.pend_target, side, fill, self._target_up(side))
             if self.scaling:
+                # design 0036, phase 5: the first entry of a position
                 self.entries, self.leg_done = 1.0, [False] * 3
                 self.first = [self.pend_stop, self.pend_target, *self.pend_levels]
                 self._size_legs(out)
@@ -5108,7 +5119,8 @@ class Broker:
             if 0.0 < self.r_unit < math.inf:
                 r = profit / self.r_unit
         held = 1.0 if qty != 0.0 else 0.0
-        return [qty, side, held, self.avg, self.t_bars, self.entries if self.scaling else held, 0.0 if _isnan(out[4]) else 1.0,
+        entries = self.entries if self.scaling else held
+        return [qty, side, held, self.avg, self.t_bars, entries, 0.0 if _isnan(out[4]) else 1.0,
                 1.0 if self.t_reason != 0.0 else 0.0, self.t_reason, profit, pnl, r, self.best,
                 self.t_worst, self.t_stop, self.t_target, self.t_pend]
 
@@ -5250,7 +5262,8 @@ class Broker:
         start = o  # design 0022: where the path after the fills starts (a limit filled inside the bar: there)
         # design 0036, phase 2: the bar's intrabar path, and the segment of it where this bar's entry filled (-1: no
         # entry filled on this bar)
-        path = tv_path(o, h, l, c, bool(self.tick)) if self.management or self.acct or self.trade or self.scaling else ()
+        walks = self.management or self.acct or self.trade or self.scaling
+        path = tv_path(o, h, l, c, bool(self.tick)) if walks else ()
         seg = -1
         if self.expired and self.pend != 0.0 and not self._rests():
             self.pend = 0.0  # design 0038: no entry from an expiry until the next contract is held
@@ -5259,7 +5272,7 @@ class Broker:
             held = self.qty != 0.0
             add = self.scaling and self._adds()  # design 0036, D13: it joins the position
             closed = add or self.qty == 0.0 or self._close(o_close, REVERSE, out, *self._w(w_open))
-            if self.acct and held and closed and not add:  # design 0037: a breach on the closing leg cancels the new leg (D5)
+            if self.acct and held and closed and not add:  # design 0037: a breach on the closing leg cancels it (D5)
                 self._post_fill(o_close)
             if add:
                 if self.acct and self._refuse_entry(t_acct):
@@ -5305,8 +5318,8 @@ class Broker:
             if self.pend_exit:
                 self._exit_part(o_close, out)
             if self.qty != 0.0:
-                u_open = self._scaled_bar(_AcctBar(o, h, l, out, NAN, NAN), _Walk(path, 0, o), True,
-                                          self._rest_fill(o, h, l) if self._adds() and self._rests() else NAN, t_acct)[0]
+                raw = self._rest_fill(o, h, l) if self._adds() and self._rests() else NAN
+                u_open = self._scaled_bar(_AcctBar(o, h, l, out, NAN, NAN), _Walk(path, 0, o), True, raw, t_acct)[0]
             else:
                 u_open = 0.0
             brackets = True
@@ -5765,7 +5778,8 @@ class Broker:
         return self._leg_level(self.legs - 1)
 
     def _flattened(self, side) -> None:
-        """The position on ``side`` is closed: nothing is left of its entries and legs, and a resting add is cancelled (§3.7)."""
+        """The position on ``side`` is closed: nothing is left of its entries and legs, and a resting add is
+        cancelled (§3.7)."""
         if self.pend != 0.0 and self._rests() and self.entries < self.pyramiding and self.pend == side:
             self._drop_rest()
         self.entries, self.added = 0.0, False
@@ -6004,7 +6018,9 @@ class Broker:
         """The scaling columns of a bar before its fills, in ``scaling_output_names``' order."""
         slot = [NAN, 0.0, NAN, NAN] + ([NAN] if self.costbits else [])
         out = [NAN, NAN] + slot * (self.legs - 1) + [self.entries, NAN, NAN, 0.0]
-        return out + ([NAN] * (2 * self.legs - 1) + [0.0] * (self.legs + 1) if self.legs > 1 else []) + ([NAN] if self.roll else [])
+        if self.legs > 1:
+            out += [NAN] * (2 * self.legs - 1) + [0.0] * (self.legs + 1)
+        return out + ([NAN] if self.roll else [])
 
     def _show_scaling(self, out) -> None:
         """The scaling state after the bar: the entries, the pending part and the legs still working."""
@@ -6027,7 +6043,7 @@ class Broker:
             else:
                 out[at + 4 + n + i - 1] = level
 
-    _SCALING_LISTS = (("leg_qty", 1), ("leg_levels", 1), ("pend_x", 1), ("pend_levels", 1))
+    _LEG_STATE = ("leg_qty", "leg_levels", "pend_x", "pend_levels")
 
     def _save_scaling(self, w) -> None:
         """Snapshots: the entries, the part and its lot, the legs' lot, the four values fixed with the first entry,
@@ -6037,7 +6053,7 @@ class Broker:
             w.f64(x)
         for i in range(self.legs - 1):
             w.bool(self.leg_done[i])
-            for name, _ in self._SCALING_LISTS:
+            for name in self._LEG_STATE:
                 w.f64(getattr(self, name)[i])
 
     def _load_scaling(self, r) -> None:
@@ -6045,7 +6061,7 @@ class Broker:
         self.first = [r.f64() for _ in range(4)]
         for i in range(self.legs - 1):
             self.leg_done[i] = r.bool()
-            for name, _ in self._SCALING_LISTS:
+            for name in self._LEG_STATE:
                 getattr(self, name)[i] = r.f64()
         n = self.entries
         r.check(n == 0.0 if self.qty == 0.0 else (1.0 <= n <= self.pyramiding and n == math.floor(n)),

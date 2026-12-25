@@ -316,7 +316,8 @@ def closed_positions(col, names, group=None, split=None) -> tuple:
     """(entry rows, exit rows, P&Ls) of the closed trades, as ``trade_table`` lists them; ``group`` keeps instruments
     apart (rows of one instrument are contiguous and in time order)."""
     fills = all_fills(col, names)
-    cuts = [0] + [i for i in range(1, len(fills)) if group is not None and group[fills[i].bar] != group[fills[i - 1].bar]]
+    cuts = [0] + [i for i in range(1, len(fills))
+                  if group is not None and group[fills[i].bar] != group[fills[i - 1].bar]]
     rows = []
     for a, b in zip(cuts, cuts[1:] + [len(fills)]):
         for p in positions(fills[a:b], split)[0]:
@@ -371,7 +372,8 @@ def by_entry(col, names, params, at=None, split=None):
                 ratio = held_units(1.0, split, e.bar, f.bar)
                 entered = q / ratio
                 gross = side * (q * pv) * (f.price - e.price / ratio)
-                paid = commission(e.qty, e.price) * (entered / abs(e.qty)) + commission(f.qty, f.price) * (q / abs(f.qty))
+                paid = (commission(e.qty, e.price) * (entered / abs(e.qty))
+                        + commission(f.qty, f.price) * (q / abs(f.qty)))
                 rows.append((k, e.bar, f.bar, int(side), entered, e.price, f.price, EXIT_REASONS.get(f.reason, "?"),
                              gross - paid))
                 left = max(left - q, 0.0)
@@ -414,7 +416,8 @@ def step_fills(v, adverse=False) -> list:
 def legs(v) -> list:
     """The target legs still working after the bar, as (their number from 1, level, units)."""
     out = []
-    for i, (level, qty) in enumerate((("target", "target_qty"), ("target2", "target2_qty"), ("target3", "target3_qty"))):
+    for i, level in enumerate(("target", "target2", "target3")):
+        qty = f"{level}_qty"
         if qty in v and not math.isnan(v[qty]) and not math.isnan(v[level]):
             out.append((i + 1, v[level], v[qty]))
     return out
