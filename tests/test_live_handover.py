@@ -1014,6 +1014,55 @@ class WhatTheLogSays(unittest.TestCase):
                 self.push(live, 2.0, 3, DAYS[1])
                 self.assertEqual([self.step(live, 4), self.step(live, 5)], [20.0, 20.0])
 
+    def test_a_push_beside_one_still_asked_about(self):
+        """Its prices have the first split, and the account asks for it: the second isn't taken for one Rust applied."""
+        for program, engine, old in self.each(adjusts):
+            with self.subTest(engine=engine):
+                acts = (4.0, 2, DAYS[4]), (0.5, 5, DAYS[7])
+                for i in range(7):
+                    self.step(old, i, **({"_split": 3.0} if i == 4 else {}))
+                live = self.on(program, engine, self.old_logs(old.log)["old"], acts[0])
+                self.push(live, *acts[1])
+                with self.assertRaisesRegex(MissingActionsError, "which of the splits"):
+                    self.step(live, 7)
+
+    def test_an_answer_is_not_a_second_split(self):
+        """An old log leaves a doubt, the answer is that the split was applied; the new log then says so once."""
+        for program, engine, old in self.each():
+            with self.subTest(program=program.name, engine=engine):
+                act = 0.5, 3, DAYS[4]
+                for i in range(5):
+                    self.step(old, i, **({"_split": 0.5} if i == 3 else {}))
+                live = self.on(program, engine, self.old_logs(old.log)["old"], act)
+                with self.assertRaises(MissingActionsError):
+                    self.step(live, 5)
+                self.step(live, 5, _split=1.0)
+                live = self.on(program, engine, live.log, act)
+                self.assertEqual(live._splits.applied, {None: [((DAYS[3] - pd.Timestamp(0, tz="UTC"))
+                                                                / pd.Timedelta("1us"), 0.5)]})
+                for i in (6, 7, 8):
+                    self.step(live, i)
+                self.push(live, 2.0, 7, DAYS[8])  # late, and not a repeat
+                self.assertEqual(self.step(live, 9), 10.0)
+
+    def test_a_doubt_of_an_old_log_is_kept(self):
+        """No guess goes past it, and a second restart, from the new log, still asks."""
+        for program, engine, old in self.each():
+            for how in ("old", "untimed"):
+                with self.subTest(program=program.name, engine=engine, log=how):
+                    old = program.live(engine=engine, clock=lambda: 0.0)
+                    act = 0.5, 3, DAYS[1]
+                    for i in range(6):  # 2 was given where 0.5 was due, then a 0.5 that is another split's
+                        self.step(old, i, **({"_split": {3: 2.0, 4: 0.5}[i]} if i in (3, 4) else {}))
+                    live = self.on(program, engine, self.old_logs(old.log)[how], act)
+                    live = self.on(program, engine, live.log, act)
+                    with self.assertRaisesRegex(MissingActionsError, "whether the split of 0.5"):
+                        self.step(live, 6)
+                    self.step(live, 6, _split=1.0)
+                    live = self.on(program, engine, live.log, act)
+                    self.step(live, 7)
+                    self.assertEqual(live.log["_split"].tolist()[-1], 1.0)
+
     def test_a_split_given_for_two_with_one_not_pushed_yet(self):
         for program, engine, old in self.each():
             acts = (2.0, 3, DAYS[1]), (3.0, 3, DAYS[4] + HOUR)

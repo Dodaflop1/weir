@@ -645,8 +645,10 @@ class LiveSplits:
             self.applied.setdefault(instrument, []).append((eff, q))
             self._dump()
             return True
-        known = [(e, v) for e, v in self.applied.get(instrument, ()) if e > state.first]
-        for a in _held(sources[k]):  # applied to the account, but not visible to the prices yet
+        # one still pending for the account, late or asked about, is known here too, and the prices may have it
+        known = [(e, v) for e, v in list(self.applied.get(instrument, ()))
+                 + [(e, v) for e, _, v in self.pending.get(instrument, ())] if e > state.first]
+        for a in _held(sources[k]):  # known here, but not visible to the prices yet
             if a in known:
                 known.remove(a)
         if _same_product(state.q, known):
@@ -691,7 +693,7 @@ class LiveSplits:
         except (TypeError, ValueError):
             return  # the push's own checks say what is wrong
         for a, b, left in self.given.get(instrument, ()) if q != 1.0 else ():
-            if a < eff <= b and not _part(q, left):
+            if a < eff <= b and b > self.gap.get(instrument, -math.inf) and not _part(q, left):  # not a row in doubt
                 raise ValueError(f"the split of {q:g} for `{label}` effective at {_iso_us(eff)} contradicts the `_split` "
                                  f"given on its row, at {_iso_us(b)}: {left:g} of that isn't explained by the splits "
                                  "pushed, and this one isn't part of it. Nothing was changed")
@@ -727,6 +729,8 @@ class LiveSplits:
         row's time that the row didn't apply may have been left out on purpose: asked. Returns the `_split_of`."""
         due = [a for a in self.pending.get(instrument, ()) if a[0] <= t_us]
         rest, named = given, []
+        if of is not None and "?" in of.split():  # copied from an older log, and in doubt there
+            of = None
         if of:
             rest = 1.0
             for word in of.split():
@@ -739,10 +743,15 @@ class LiveSplits:
                 if hit is not None:
                     due.remove(hit)
                     self.pending[instrument].remove(hit)
+                elif word[0] == "=" and (float(e), float(q)) in self.applied.get(instrument, ()):
+                    continue  # an earlier row of the log already had it
                 self.applied.setdefault(instrument, []).append((float(e), float(q)))
             due = [a for a in due if a[0] > before]  # pushed later, for this row's `_split`
         if rest != 1.0:
-            done = _guess(due, rest, math.inf if of else t_us, self.known)
+            if of is None and any(a[0] <= self.gap.get(instrument, -math.inf) for a in due):
+                done = []  # an earlier row left one of them in doubt
+            else:
+                done = _guess(due, rest, math.inf if of else t_us, self.known)
             if done:
                 for a in done:
                     self.pending[instrument].remove(a)
@@ -758,6 +767,8 @@ class LiveSplits:
                     and self.known.get(a[1], -math.inf) <= t_us]
             if left and not _same_product(1.0, [(e, v) for e, _, v in left]):
                 self.gap[instrument] = t_us
+            if any(a[0] <= self.gap.get(instrument, -math.inf) for a in self.pending.get(instrument, ())):
+                named.append("?")
         self.prev[instrument] = t_us
         self.unsure.pop(instrument, None)
         return " ".join(named)
@@ -773,6 +784,8 @@ class LiveSplits:
         self.seed(None, effective, split)
         for words in of:
             for word in (words or "").split():
+                if word == "?":
+                    continue
                 e, q = word.lstrip("=").split(":")
                 if e != "?":
                     a = float(e), float(q)
@@ -833,7 +846,8 @@ class LiveSplits:
         """The row at ``t_us`` was accepted: what is now effective is applied (or absorbed, on the first row).
         ``given``: its ``_split``, which may hold splits these don't know of, pushed later or never. Returns the log's
         `_split_of` for the row: each split applied on it, ``effective:q``, after ``=`` one that the row's given
-        ``_split`` says was applied before; ``?:q``, a factor given that nothing pushed explains."""
+        ``_split`` says was applied before; ``?:q``, a factor given that nothing pushed explains; ``?``, a row copied
+        from an older log that leaves a split in doubt."""
         before = self.prev.get(instrument)
         if self.replaying and before is not None:
             return self._replay(instrument, before, t_us, given, of)
@@ -845,6 +859,8 @@ class LiveSplits:
             self.settled[instrument] = t_us
         due = sorted(a for a in self.pending.get(instrument, ()) if a[0] <= t_us)
         words = []
+        if before is None and instrument in self.unsure:
+            before = -2.0 ** 53  # there were rows, at times not known
         if before is not None:
             product = math.prod(q for _, _, q in due)
             here = due
@@ -858,6 +874,8 @@ class LiveSplits:
                     self.given.setdefault(instrument, []).append((before, t_us, left))
                     words.append(f"?:{left!r}")
             words = [_word(e, q) for e, _, q in here] + ["=" + _word(a[0], a[2]) for a in due if a not in here] + words
+            for e, _, q in (a for a in due if a not in here):  # applied before: perhaps by a `_split` given then
+                self._explains(instrument, e, q)
         self.prev[instrument] = t_us
         if instrument in self.unsure:
             del self.unsure[instrument]
@@ -1017,7 +1035,8 @@ def untold(live, ev):
         if not splits:
             continue
         sp = live._live_splits() if live._panel else _splits(live)
-        mine = [a for a in sp.applied.get(inst, ()) if a[0] > src.adjust.first]
+        mine = [a for a in list(sp.applied.get(inst, ())) + [(e, q) for e, _, q in sp.pending.get(inst, ())]
+                if a[0] > src.adjust.first]  # known here, also when it is still to be asked about
         for a in _held(src):
             if a in mine:
                 mine.remove(a)

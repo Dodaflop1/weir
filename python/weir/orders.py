@@ -4403,7 +4403,7 @@ class LiveStrategy(LiveSignal):
                 sp.replayed(None)
                 sp.replaying, sp._stream = False, stream
                 sp._dump()
-            self._logged(t, [words or "" for words in of])
+            self._logged(t, ["?" if words is None else words for words in of])
             return out
         if table is None:
             raise MissingActionsError(f"`{s.name}` rescales across splits (design 0020): {SPLIT_NEEDED}")
