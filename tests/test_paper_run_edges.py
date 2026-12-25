@@ -1,5 +1,5 @@
-"""Four rare ways a paper run went wrong (``weir.run``): a stop lost while it started, a bar after a delisting, a record
-cut inside a cell, and an odd line break in a feed."""
+"""Rare ways a paper run went wrong (``weir.run``): a stop lost while it started, a bar after a delisting, a record
+cut inside a cell, an odd line break in a feed, and a local midnight that comes twice."""
 
 import json
 import os
@@ -13,6 +13,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 from test_paper_run import PYTHON, Runs, quiet  # noqa: E402
+from test_paper_run_follow import Feed  # noqa: E402
 import weir  # noqa: E402
 from weir import Orders, Price, lag, strategy, units, where  # noqa: E402
 from weir.run import CsvBars, DataError, FollowBars, Runner, replay  # noqa: E402
@@ -107,6 +108,51 @@ class OddLineBreaks(Runs):
                         run = quiet(lambda: Runner(one, bars=FollowBars(path), run_dir=self.dir(),
                                                    bar="5min").until_end())
                         self.assertEqual(len(run.equity), 3)
+
+
+class MidnightTwice(Runs):
+    """Clocks that go back onto midnight (Havana): a feed written bar by bar, in one run."""
+
+    def follow(self, first, n, bar="1h", offset=False, zone="America/Havana"):
+        starts = pd.date_range(first, periods=n, freq=bar, tz="UTC").tz_convert(zone)
+        path = os.path.join(self.tmp, "feed.csv")
+        form = "%Y-%m-%d %H:%M" + ("%z" if offset else "")
+        lines = [f"{t.strftime(form)},{i},{i},{i},{i}\n" for i, t in enumerate(starts, 1)]
+        ends = [int(t.timestamp() * 1e6) + pd.Timedelta(bar) // pd.Timedelta("1us") for t in starts]
+        feed = Feed(path, "t,open,high,low,close\n", lines, ends)
+        with feed.clock():
+            run = Runner(one, bars=FollowBars(path, tz=zone), run_dir=self.dir(), bar=bar)
+            waits = []
+
+            def on_end():
+                waits.append(1)
+                if len(waits) > 3:
+                    run.stop()
+            feed.on_end = on_end
+            try:
+                quiet(run.forever)
+            except DataError as e:
+                return run, str(e)
+        return run, None
+
+    def test_it_stops_as_at_any_other_repeated_hour(self):
+        for first, zone, why in (("2025-11-02 03:00", "America/Havana", "2025-11-02 00:00 happens twice"),
+                                 ("2025-11-02 04:00", "America/New_York", "2025-11-02 01:00 happens twice")):
+            run, error = self.follow(first, 5, zone=zone)
+            self.assertIn(why, error)
+            self.assertIn("offset from UTC", error)
+            self.assertNotIn("revised", self.events(run))
+
+    def test_times_with_their_offset_go_on(self):
+        run, error = self.follow("2025-11-02 03:00", 5, offset=True)
+        self.assertEqual((error, len(run.equity)), (None, 5))
+
+    def test_daily_bars_are_dates(self):
+        frame = pd.DataFrame({"t": ["2025-11-01", "2025-11-02", "2025-11-03"], **{c: [1.0, 2.0, 3.0] for c in
+                                                                                  ("open", "high", "low", "close")}})
+        run = quiet(lambda: Runner(one, bars=CsvBars(frame, tz="America/Havana"), run_dir=self.dir(),
+                                   bar="1D").until_end())
+        self.assertEqual(len(run.equity), 3)
 
 
 @unittest.skipIf(sys.platform == "win32", "SIGTERM ends a process at once on Windows")
