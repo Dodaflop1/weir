@@ -48,6 +48,8 @@ from .events import Events
 from .timeframes import Timeframe, timeframe
 from .units import AdjustedPrice, AdjustedVolume, Bool, Category, Duration, Notional, Price, Ratio, Time, Volume
 from . import ta  # noqa: E402  (a submodule: `from weir import ta`, then `ta.rsi(...)`)
+from .labels import TrainingSet, training_set
+from . import labels, ml  # noqa: E402  (design 0030: `weir.labels.fwd_return`, `weir.ml.PurgedKFold`)
 from . import actions  # noqa: E402  (design 0020: `weir.actions.events`, `unadjust`, `from_factor`)
 
 __version__ = "0.9.0"
@@ -83,4 +85,5 @@ __all__ = [
     "portfolio", "Portfolio", "Weights", "PortfolioResult",
     "sweep", "SweepResult", "Returns",
     "check_data", "CheckReport",
+    "training_set", "TrainingSet", "labels", "ml",
 ]

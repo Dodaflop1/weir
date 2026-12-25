@@ -11,6 +11,7 @@ many-instruments
 strategies
 paper-trading
 research
+training
 rust-signal
 /rust
 ```

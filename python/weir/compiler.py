@@ -30,9 +30,9 @@ import numpy as np
 from . import checks, clock, engine_py, events, frames, panel, ticks
 from .diagnostics import _PKG_DIR, Diagnostic, Loc, WeirError, WeirWarning
 from .live import EventsMixin
-from .expr import (_TA_USES, _TIME_INPUTS, _TRACES, CALENDAR_FIELDS, CO_KINDS, INTERPOLATIONS, OPERATORS_0040,
-                   RANK_METHODS, ROLLING_0019, TIMEZONES, Expr, _as_float, _poison, _public_name, _tick_mismatch,
-                   _tick_size_error, report)
+from .expr import (_TA_USES, _TIME_INPUTS, _TRACES, _TRAINING, CALENDAR_FIELDS, CO_KINDS, INTERPOLATIONS,
+                   OPERATORS_0040, RANK_METHODS, ROLLING_0019, TIMEZONES, Expr, _as_float, _poison, _public_name,
+                   _tick_mismatch, _tick_size_error, report)
 from .units import ANNOTATION_TYPES, Price, Ratio, Time, Type, tick_text
 
 IR_VERSION = 6  # 6: panel programs (cs_* ops, `lanes 1`); 5: fixed point; other programs still use v4
@@ -1169,6 +1169,7 @@ class Signal:
         # what a time window without `t=` reads (an event input's handle is not a series)
         _TIME_INPUTS.append([a for a in args if isinstance(a, Expr) and a.ty.is_time])
         _TA_USES.append(set())  # the `weir.ta` functions it calls, for `explain()`
+        _TRAINING.append(None)  # design 0030: `lead` is an error here, unless a training set's function is running
         try:
             out = self._run_fn(args)
         except WeirError as e:  # a fatal error (e.g. `if series:`) still reports earlier ones
@@ -1177,6 +1178,7 @@ class Signal:
         finally:
             _TRACES.pop()
             _TIME_INPUTS.pop()
+            _TRAINING.pop()
             self._ta_uses = sorted(_TA_USES.pop())
         fnode, start, indent, filename = where
         ret_loc = None
@@ -1285,6 +1287,9 @@ class Signal:
             _expr._ADJUST.pop()
         if not trace_diags:
             trace_diags = self._check_adjusted(inputs, decls, ctx)
+        if not trace_diags:  # design 0030: no label, however it got here, is in a program
+            from .labels import check_program
+            trace_diags = check_program(self.name, out)
         if trace_diags:
             raise WeirError(trace_diags)
         if ctx["uses"] and ctx["cache"]:  # design 0020: the `actions` event input the adjust kernel reads
@@ -1477,6 +1482,7 @@ class Signal:
 
     def _read(self, data, cols) -> tuple:
         """``(arrays, index, src)``: ``_columns``, with every column of the data by name."""
+        frames.refuse_labels(self.name, data, cols)
         if panel.kind(data, cols) is not None:
             raise TypeError(f"`{self.name}`: panel input (several instruments) goes to `backtest(panel)`, or "
                             "to a live panel: `live(universe=[...])` and its `warmup(panel)`")
@@ -1730,6 +1736,7 @@ class Signal:
 
     def _prepare_panel(self, kind, data, cols, warn_level: int = 4) -> "Layout":
         """A panel's layout; ``warn_level`` is the stack level W0901 / W0902 are reported at."""
+        frames.refuse_labels(self.name, data, cols)
         actions = self._actions(cols)
         cols, tables = self._split_events(cols, single=False)
         long = panel.from_long(data, cols) if kind == panel.LONG else panel.from_wide(data, cols)
