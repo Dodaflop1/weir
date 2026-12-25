@@ -106,7 +106,7 @@ GROUPS: list[tuple[str, str, list[str]]] = [
       "is_last_bar", "will_delist"]),
     ("Strategies and orders", "",
      ["strategy", "Strategy", "Orders", "Trade", "Costs", "Capacity", "Margin", "Result", "PanelResult", "from_entry",
-      "limit", "stop", "stop_limit", "trail", "Breakeven"]),
+      "limit", "stop", "stop_limit", "trail", "Breakeven", "part", "leg"]),
     ("Position sizing", "", ["units", "contracts", "notional", "percent_of_equity", "risk"]),
     ("Portfolios", "", ["portfolio", "Portfolio", "Weights", "PortfolioResult"]),
     ("Research and data checks", "",

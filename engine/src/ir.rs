@@ -83,8 +83,10 @@ use crate::stream::run_row;
 /// more args (the size, the lot) and four more outputs. IR 31 adds the trade state (design 0036, phase 4,
 /// `broker::TRADE_VERSION`): the `trade` op, whose args are those its broker reads during a bar's fills and whose 17
 /// outputs are the trade at the bar's close, and bit 15 of the flag word, one more arg (the `trade` node).
+/// IR 32 adds brokers with scaling (design 0036, phase 5, `broker::SCALING_VERSION`): bit 16 of the flag word, five more
+/// params, four more args and up to 20 more outputs.
 pub(crate) const MIN_VERSION: u32 = 1;
-pub(crate) const MAX_VERSION: u32 = 31;
+pub(crate) const MAX_VERSION: u32 = 32;
 
 /// The first version with futures chains (design 0038, phase 3): the `chain` section and the broker's roll block
 /// (bit 12 of its flag word, `broker::ROLL_VERSION`).
@@ -1641,8 +1643,9 @@ fn tick_scale(op: &str, p: &str, q: &str, ln: usize) -> Res<TickScale> {
 /// IR 25): 18 more params (`tables` holds the calendar table they name, and
 /// `extra` a `flatby` table) and one arg (the bar's time); and bit 14, sizing (design 0036 phase 3, IR 30): 2 more
 /// params (whether the size is a series, whether the quantity is fixed at the decision) and 2 more args (the size,
-/// the lot); and bit 15, trade state (design 0036 phase 4, IR 31): no params and 1 more arg (the `trade` node). Any
-/// other bit is refused: one this file's IR can't have
+/// the lot); and bit 15, trade state (design 0036 phase 4, IR 31): no params and 1 more arg (the `trade` node); and
+/// bit 16, scaling (design 0036 phase 5, IR 32): 5 more params (`broker::Scaling`) and 4 more args (the legs' fractions
+/// and levels). Any other bit is refused: one this file's IR can't have
 /// says which IR it needs, a reserved one is refused as such.
 fn make_flagged_broker(args: &[usize], tokens: &[&str], version: u32, ln: usize, tables: &[Table], extra: &Sections)
                        -> Res<Op> {
@@ -1705,8 +1708,13 @@ fn make_flagged_broker(args: &[usize], tokens: &[&str], version: u32, ln: usize,
         rest = more;
     }
     if flags & broker::FLAG_SIZING != 0 {
-        let (mine, _) = rest.split_at(broker::SIZING_PARAMS);
+        let (mine, more) = rest.split_at(broker::SIZING_PARAMS);
         blocks.sizing = Some(broker::Sizing::new(mine).map_err(|e| perr(ln, e))?);
+        rest = more;
+    }
+    if flags & broker::FLAG_SCALING != 0 {
+        let (mine, _) = rest.split_at(broker::SCALING_PARAMS);
+        blocks.scaling = Some(broker::Scaling::new(mine).map_err(|e| perr(ln, e))?);
     }
     blocks.rest_funding = flags & broker::FLAG_REST_FUNDING != 0; // LUC-178: no params, args or outputs
     blocks.trade = flags & broker::FLAG_TRADE != 0; // design 0036, phase 4: no params, one arg (the `trade` node)
@@ -1771,7 +1779,7 @@ fn trade_region(ops: &mut [Op], outputs: &[usize]) -> Res<Option<Region>> {
                                          neither", trades.len(), brokers.len()))),
     };
     let (named, fills) = match &ops[broker] {
-        Op::Broker(b) => (b.args().last().copied(), b.fill_args()),
+        Op::Broker(b) => (b.trade_arg(), b.fill_args()),
         _ => (None, Vec::new()),
     };
     if named != Some(trade) {

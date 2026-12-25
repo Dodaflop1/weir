@@ -1,0 +1,1172 @@
+"""Design 0036, phase 5: several entries in one position and exits in parts (D13 to D15, §3.7, §3.8; the scaling bit,
+IR 32).
+
+- Compatibility: strategies that don't scale keep their IR version, text,
+  fingerprint, outputs, trades and snapshots (``scaling_compat.py``, a
+  fixture written on phase 4's commit).
+- Scaling that changes nothing: an add that never comes, ``part(1.0)`` and
+  legs at one level equal the same strategy without them.
+- An independent reference (``reference``) of the position, average, cash,
+  legs and fills, written from §3.7 and §3.8 on the path's arc length: none
+  of the broker's code.
+- Invariants, batch == live, causality, snapshots, Rust == Python, on random
+  strategies with every other block that may go with scaling.
+- Hand cases, the compile-time checks, the tables, the goldens, and planted
+  bugs.
+"""
+
+import functools
+import json
+import math
+import os
+import sys
+import unittest
+import warnings
+from unittest import mock
+
+import numpy as np
+import pandas as pd
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "python"))
+sys.path.insert(0, HERE)
+
+from test_guarantees import same  # noqa: E402
+from test_live_panel import check_live  # noqa: E402
+from test_margin import matrix, quiet  # noqa: E402
+from test_sizing import live_bars, perturb  # noqa: E402
+import test_trade_state as ts  # noqa: E402
+import weir  # noqa: E402
+from weir import (Breakeven, Capacity, Costs, Margin, Orders, Price, Ratio, Time, Trade, WeirError,  # noqa: E402
+                  WeirWarning, adjusted, as_float, contracts, engine_py, from_entry, lag, leg, limit, load_state, part,
+                  percent_of_equity, risk, stop, units, where)
+from weir.orders import Strategy  # noqa: E402
+
+from weir.account_rules import AccountRules, DailyLoss, MaxDrawdown  # noqa: E402
+
+N_SINGLE = int(os.environ.get("WEIR_SCALING_SINGLE", "120"))
+N_PANEL = int(os.environ.get("WEIR_SCALING_PANEL", "14"))
+N_REFERENCE = int(os.environ.get("WEIR_SCALING_REFERENCE", "120"))
+ENGINES = ["python", "rust"] if weir.engine() == "rust" and not os.environ.get("WEIR_TMP_PY") else ["python"]
+BLOCKS = ("plain", "management", "trail", "percent", "series", "account", "split", "financing", "timetable")
+RATIOS = (0.012, 0.02, 0.03)  # the legs' distances from the average
+nan = math.nan
+
+
+# --- random strategies --------------------------------------------------------------------------
+def scale(sp, o, sig, lvl, x):
+    """``sp["scale"]`` on the orders ``test_trade_state.build`` returns."""
+    k = sp["scale"]
+    kw = {"pyramiding": k["pyramiding"]}
+    if k["part"]:
+        kw["exit"] = part(where(lag(sig, 2) != 0.0, x * 0.5, 0.0))
+    if k["legs"] > 1:
+        fr = (k["first"], x * 0.3)
+        levels = [from_entry(r) for r in k["ratios"]]
+        kw["target"] = [leg(v, f) for v, f in zip(levels[:k["legs"] - 1], fr)] + [leg(levels[k["legs"] - 1])]
+        if o.breakeven is not None:
+            kw["breakeven"] = Breakeven(from_entry(0.01), moves="stop")
+    return o.replace(**kw)
+
+
+def draw(seed, blocks=BLOCKS, sleeves=None):
+    sp = ts.draw(seed, sleeves)
+    rng = np.random.default_rng(seed + 90_000)
+    block = blocks[seed % len(blocks)]
+    if sleeves and block in ("account", "timetable"):
+        block = "plain"
+    sp["block"], sp["fill_bar"] = block, block == "management" or (block in ("trail", "plain") and rng.random() < 0.4)
+    if block == "trail":
+        sp["stop"] = "trail"
+    elif sp["stop"] == "trail":
+        sp["stop"] = "rel"
+    if sp["size"] == "risk" and sp["stop"] not in ("rel", "abs"):
+        sp["size"] = "units"
+    legs = int(rng.integers(1, 4))
+    ratios = sorted(rng.choice(np.arange(4, 32), legs, replace=False) / 1000.0)
+    if rng.random() < 0.2:
+        ratios = ratios[::-1]  # the last leg nearest: it closes everything
+    sp["scale"] = {"pyramiding": int(rng.choice([1, 2, 3, 16])), "part": bool(rng.integers(2)), "legs": legs,
+                   "first": float(rng.choice([0.4, 0.12])),
+                   "ratios": [float(r) for r in ratios]}
+    if sp["scale"]["pyramiding"] == 1 and legs == 1:
+        sp["scale"]["part"] = True
+    sp["lot"] = [None, None, 1, 0.1][int(rng.integers(4))]
+    sp["scaling"] = scale
+    if block == "account":
+        realized = rng.random() < 0.3
+        sp["rules"] = AccountRules(
+            daily_loss=DailyLoss(float(rng.choice([4.0, 8.0, 30.0])), basis="realized" if realized else "equity"),
+            max_drawdown=MaxDrawdown(500.0, trail=str(rng.choice(["intraday", "eod"])), lock_at=None),
+            max_contracts=int(rng.choice([7, 12, 40])), max_trades_per_day=int(rng.choice([4, 30])),
+            flat_by=[None, "21:00"][int(rng.integers(2))], path=str(rng.choice(["tradingview", "worst"])),
+            calendar="24/7")
+    return sp
+
+
+@functools.lru_cache(maxsize=None)
+def corpus():
+    """``(sp, strategy, frame, Python backtest)``."""
+    out = []
+    for seed in range(7_000, 7_000 + N_SINGLE):
+        sp = draw(seed)
+        s = ts.build(sp, "read" if seed % 3 else "none")
+        df = ts.frame(np.random.default_rng(seed + 7), 260, sp)
+        df.index = pd.date_range("2024-01-01", periods=len(df), freq="1h", tz="UTC")
+        df = ts.with_time(s, df)
+        out.append((sp, s, df, quiet(s.backtest, df, engine="python")))
+    return out
+
+
+# --- the reference --------------------------------------------------------------------------------
+def grid(px, tick, up):
+    """A level on the grid by the way price reaches it, with a snap for float noise."""
+    if not tick or px != px:
+        return px
+    k = px / tick
+    k = round(k) if abs(k - round(k)) < 1e-6 else (math.ceil(k) if up else math.floor(k))
+    return k * tick
+
+
+class Walk:
+    """A bar's path by its arc length: ``first(reached)`` is where a price condition first holds from here on."""
+
+    def __init__(self, pts):
+        self.pts, self.at, self.px = pts, 0.0, pts[0]
+        self.ends = np.cumsum([0.0] + [abs(b - a) for a, b in zip(pts, pts[1:])])
+
+    def reach(self, level, rising):
+        """(arc, price) where a level reached by a rise (or a fall) fills: here when already passed, else at the
+        level; None when the rest of the path never gets there."""
+        if self.px >= level if rising else self.px <= level:
+            return self.at, self.px
+        for a, b, start, end in zip(self.pts, self.pts[1:], self.ends, self.ends[1:]):
+            if end < self.at or not (b >= level if rising else b <= level):
+                continue
+            return max(start + abs(level - a), self.at), level
+        return None
+
+    def go(self, arc, px):
+        self.at, self.px = arc, px
+
+
+def reference(sp, df) -> list:
+    """Each bar's (position, average, cash, entries, fills, legs' units) after its close; a fill is (kind, price,
+    units). For strategies without a trade read, on one instrument, with fixed costs."""
+    k, tick = sp["scale"], sp["tick"]
+    slip = tick or 0.01
+    base = {"units": 5.0, "notional": 700.0, "risk": 40.0}[sp["size"]]
+    lot = sp["lot"]
+    eps = 1e-9
+    q, avg, cash, n, stop, extras = 0.0, nan, 10_000.0, 0, nan, None
+    legs, rest, market, out_units = [], None, None, 0.0
+    out = []
+
+    def lots(u):
+        return u if not lot else math.floor(u / lot + 1e-7) * lot
+
+    def size(raw, side, x, stp, held_stop, equity):
+        px = raw + side * slip
+        if sp["size"] == "units":
+            return lots(base * x)
+        if sp["size"] == "notional":
+            return lots(base * x / px)
+        s = held_stop
+        if s is None:
+            s = px * (1.0 - side * 0.015) if sp["stop"] == "rel" else stp
+            s = grid(s, tick, side < 0)
+        d = abs(px - s)
+        return lots(base * x / d) if d > 0.0 else 0.0
+
+    def leg_units(fr):
+        carry = 0.0
+        for i, x in enumerate(legs[:-1]):
+            if x["done"]:
+                continue
+            f = fr[i]
+            carry += f if f > 0.0 else 0.0
+            u = lots(min(carry, 1.0) * abs(q))
+            x["units"] = u if u > eps else 0.0
+            if x["units"]:
+                carry = 0.0
+
+    def enter(order, raw, fills):
+        nonlocal q, avg, cash, n, stop, legs, extras
+        side = order["side"]
+        if order["units"] is not None:
+            u = order["units"]
+        else:
+            u = size(raw, side, order["x"], order["stp"], stop if q else None, None)
+        if not u > eps:
+            return False
+        px = raw + side * slip
+        cash -= u * px * 0.0004 + 0.5
+        avg = px if not q else (abs(q) * avg + u * px) / (abs(q) + u)
+        fresh = not q
+        q += side * u
+        n += 1
+        fills.append(("entry", px, side * u))
+        if fresh:
+            legs = [{"done": False, "units": 0.0, "r": r, "level": nan} for r in k["ratios"]]
+            if k["legs"] == 1:
+                legs[0]["r"] = 0.03
+            extras = order
+            stop = nan
+            if sp["frozen"] or sp["fill_bar"]:
+                levels(order["stp"], side)
+        leg_units(order["fr"])
+        return True
+
+    def levels(stp, side):
+        nonlocal stop
+        if sp["stop"] == "rel":
+            stop = grid(avg * (1.0 - side * 0.015), tick, side < 0)
+        elif sp["stop"] == "abs":
+            stop = grid(stp, tick, side < 0)
+        for x in legs:
+            if not x["done"]:
+                x["level"] = grid(avg * (1.0 + side * x["r"]), tick, side > 0)
+
+    def leave(raw, units, kind, fills):
+        nonlocal q, avg, cash, n, stop, legs, rest
+        side = 1.0 if q > 0 else -1.0
+        whole = units >= abs(q) * (1.0 - 1e-12)
+        u = abs(q) if whole else units
+        px = raw - side * slip
+        cash += side * u * (px - avg) - (u * px * 0.0004 + 0.5)
+        fills.append((kind, px, -side * u))
+        if not whole:
+            q -= side * u
+            return
+        if rest and rest["side"] == side and n < k["pyramiding"]:
+            rest = None
+        q, avg, n, stop, legs = 0.0, nan, 0, nan, []
+
+    sig, lvl, stp, xs = (df[c].to_numpy() for c in ("sig", "lvl", "stp", "x"))
+    for t, (o, h, lo, c) in enumerate(df[["open", "high", "low", "close"]].to_numpy()):
+        fills = []
+        if o != o:
+            out.append((q, avg, cash, n, fills, [x["units"] for x in legs]))
+            continue
+        walk = Walk(ts.path(o, h, lo, c))
+        brackets, added, resting = q != 0.0, False, None
+        if market:
+            if q and q * market["side"] < 0:
+                leave(o, math.inf, "reverse", fills)
+                brackets = False
+            held = q != 0.0
+            added = enter(market, o, fills) and held
+            if not held:
+                brackets = sp["fill_bar"]
+        elif q and out_units:
+            leave(o, out_units, "exit", fills)
+        elif rest and not q:
+            raw = entry_price(rest, o, h, lo)
+            if raw is not None:
+                order, rest = rest, None
+                if raw != o:
+                    walk.go(*walk.reach(raw, raw > o))
+                enter(order, raw, fills)
+                brackets = sp["fill_bar"]
+        market, out_units = None, 0.0
+        if rest and q and rest["side"] * q > 0 and n < k["pyramiding"] and brackets:
+            raw = entry_price(rest, o, h, lo)
+            if raw is not None:
+                resting = (0.0, raw) if raw == o else walk.reach(raw, raw > o)
+        while q and brackets:
+            side = 1.0 if q > 0 else -1.0
+            found = []
+            if stop == stop:
+                hit = walk.reach(stop, side < 0)
+                found += [(hit[0], 0, hit[1], None)] if hit else []
+            for i, x in enumerate(legs):
+                last = i == len(legs) - 1
+                if x["level"] == x["level"] and not x["done"] and (last or x["units"] > 0.0):
+                    hit = walk.reach(x["level"], side > 0)
+                    # legs passed together (a gap) fill the nearest level first
+                    found += [(hit[0], 1 + side * x["level"] * 1e-9 + i * 1e-12, hit[1], i)] if hit else []
+            if resting and rest:
+                found.append((resting[0], 9, resting[1], "add"))
+            if not found:
+                break
+            arc = min(f[0] for f in found)
+            _, _, px, what = min((f for f in found if f[0] <= arc + eps), key=lambda f: f[1])
+            walk.go(arc, px)
+            if what == "add":
+                order, rest, resting = rest, None, None
+                added = enter(order, px, fills)
+            elif what is None:
+                leave(px, math.inf, "stop", fills)
+            else:
+                x = legs[what]
+                leave(px, math.inf if what == len(legs) - 1 else x["units"], "target", fills)
+                x["done"], x["units"], x["level"] = True, 0.0, nan
+        if sp["moc"] and t >= 3 and sig[t - 3] > 0.5 and q:
+            leave(c, math.inf, "close", fills)
+        side = 1.0 if q > 0 else -1.0
+        if q and not sp["frozen"]:
+            if not (sp["stop"] == "abs" and stp[t] != stp[t]):
+                levels(stp[t], side)
+        elif q and added:
+            levels(extras["stp"], side)
+        want = k["part"] and t >= 2 and sig[t - 2] != 0.0 and q
+        part_units = nan
+        if want:
+            f = xs[t] * 0.5
+            part_units = math.inf if f >= 1.0 else lots(f * abs(q))
+            want = part_units > 0.0
+        s = sig[t]
+        if s:
+            add = q * s > 0 and n < k["pyramiding"]
+            order = {"side": s, "x": xs[t], "stp": stp[t], "fr": (k["first"], xs[t] * 0.3), "units": None, "kind": sp["entry"]}
+            place = (sp["entry"] != "market" or not q or (add and not want)
+                     or (sp["policy"] == "reverse" and q * s < 0))
+            if sp["entry"] in ("stop", "limit", "stop_limit"):
+                order["stop"] = grid(lvl[t], tick, s > 0) if sp["entry"] != "limit" else nan
+                cap = lvl[t] * (1.0 + 0.002 * s) if sp["entry"] == "stop_limit" else lvl[t]
+                order["limit"] = grid(cap, tick, s < 0) if sp["entry"] != "stop" else nan
+                if sp["entry"] == "stop_limit" and (order["limit"] - order["stop"]) * s < 0:
+                    order["limit"] = order["stop"]
+                order["age"] = 0
+            if place and sp["decision"]:
+                at = c if sp["entry"] == "market" else order["limit"] if sp["entry"] == "limit" else order["stop"]
+                u = size(at, s, xs[t], stp[t], stop if add else None, None)
+                order["units"], place = u, u > eps
+        else:
+            place = False
+        if rest and sp["entry"] == "stop":  # expire=3
+            rest["age"] += 1
+            if rest["age"] >= 3:
+                rest = None
+        if place and sp["entry"] == "market":
+            market = order
+        elif place:
+            rest = order
+        if not market and want:
+            out_units = part_units
+        out.append((q, avg, cash, n, fills, [x["units"] for x in legs]))
+    return out
+
+
+def entry_price(order, o, h, lo):
+    """§3.2: the raw price a resting entry fills at on a bar, None for none."""
+    buy, s, lim = order["side"] > 0, order["stop"], order["limit"]
+    if s == s and lim == lim and (o > lim if buy else o < lim):
+        order["stop"] = s = nan
+    if s != s:
+        if o <= lim if buy else o >= lim:
+            return o
+        return lim if (lo <= lim if buy else h >= lim) else None
+    if o >= s if buy else o <= s:
+        return o
+    return s if (h >= s if buy else lo <= s) else None
+
+
+def reference_failures(sp, s, df, res) -> list:
+    """The bars where the backtest isn't the reference's (to 1e-7 of the value)."""
+    from weir.scaling import bar_fills
+    b, bad = res.bars, []
+    cols = {c: b[c].to_numpy(dtype=float) for c in b}
+
+    def near(x, y):
+        return (x != x and y != y) or abs(x - y) <= 1e-7 * max(1.0, abs(x), abs(y))
+    kinds = {0.0: "entry", 1.0: "stop", 2.0: "target", 3.0: "exit", 4.0: "reverse", 5.0: "close"}
+    for t, (q, avg, cash, n, fills, legs) in enumerate(reference(sp, df)):
+        v = {c: x[t] for c, x in cols.items()}
+        got = [(kinds[f.reason], f.price, f.qty) for f in bar_fills(v)]
+        ok = (near(v["position"], q) and near(v["avg_price"], avg) and near(v["cash"], cash) and v["entries"] == n
+              and len(got) == len(fills)
+              and all(a[0] == e[0] and near(a[1], e[1]) and near(a[2], e[2]) for a, e in zip(got, fills)))
+        if not ok:
+            bad.append((t, (v["position"], v["avg_price"], v["cash"], v["entries"], got), (q, avg, cash, n, fills)))
+            break  # the rest follows from it
+    return bad
+
+
+@functools.lru_cache(maxsize=None)
+def reference_corpus():
+    out = []
+    for seed in range(8_000, 8_000 + N_REFERENCE):
+        sp = draw(seed, blocks=("plain", "management"))
+        s = ts.build(sp, "none")
+        df = ts.frame(np.random.default_rng(seed + 7), 300, sp)
+        out.append((sp, s, df, quiet(s.backtest, df, engine="python")))
+    return out
+
+
+def nothing(sp, o, sig, lvl, x):
+    """Scaling that changes nothing: a whole exit written as a part, and legs that merge into the last."""
+    out = part(where(lag(sig, 2) != 0.0, 1.0, 0.0)) if sp["part"] else (lag(sig, 2) != 0.0)
+    if not sp["as_scaling"]:
+        return o.replace(exit=lag(sig, 2) != 0.0) if sp["part"] else o
+    target = [leg(from_entry(0.05), 0.0 * x), leg(from_entry(0.04), 0.0 * x), leg(from_entry(0.03))]
+    if o.breakeven is not None:
+        target = o.target
+    return o.replace(target=target, **({"exit": out} if sp["part"] else {"pyramiding": 1}))
+
+
+@functools.lru_cache(maxsize=None)
+def panel_corpus():
+    out = []
+    for seed in range(9_000, 9_000 + N_PANEL):
+        rng = np.random.default_rng(seed)
+        n, T = int(rng.integers(2, 6)), 130
+        sp = draw(seed, sleeves=n)
+        sp["reads"] = [i for i in sp["reads"] if ts.READS[i] != "timeframe"] or [0]
+        times = pd.date_range("2024-01-01", periods=T, freq="1h")
+        parts = []
+        for j in range(n):
+            a = 0 if rng.random() < 0.5 else int(rng.integers(0, T // 2))
+            b = T if rng.random() < 0.5 else int(rng.integers(a + 10, T + 1))
+            frame = ts.frame(rng, b - a, sp)
+            keep = rng.random(b - a) >= 0.08
+            keep[0] = True
+            frame = frame[keep]
+            frame.index = pd.MultiIndex.from_arrays([times[a:b][keep], [f"X{j}"] * int(keep.sum())],
+                                                    names=["t", "inst"])
+            parts.append(frame)
+        df = pd.concat(parts).sort_index(level=0, kind="stable")
+        s = ts.build(sp, "read" if seed % 2 else "none")
+        out.append((sp, s, df, quiet(s.backtest, df, engine="python")))
+    return out
+
+
+def exit_prices(b) -> list:
+    return [c for c in b.columns if c.startswith("exit") and c.endswith("_price")]
+
+
+class Compatibility(unittest.TestCase):
+    def test_strategies_that_do_not_scale_are_unchanged(self):
+        import scaling_compat
+        with open(os.path.join(HERE, "fixtures", "scaling_compat.json")) as f:
+            want = json.load(f)
+        got = scaling_compat.digests()
+        self.assertEqual(sorted(got), sorted(want))
+        for k in want:
+            with self.subTest(case=k):
+                self.assertEqual({n: v for n, v in got[k].items() if n in want[k]},
+                                 {n: v for n, v in want[k].items() if n in got[k]})
+        self.assertGreater(sum(v["version"] == "weir-ir 31" for v in want.values()), 40)
+
+    def test_scaling_that_changes_nothing(self):
+        """Off a tick grid to the bit; on one the average is a float price, so to rounding."""
+        exits = 0
+        for seed in range(7_500, 7_560):
+            sp = draw(seed)
+            sp.pop("scale")
+            sp.update(scaling=nothing, part=bool(seed % 2))
+            if not sp["part"] and "breakeven" in [ts.READS[i] for i in sp["reads"]]:
+                sp["reads"] = [0]
+            df = ts.frame(np.random.default_rng(seed + 7), 260, sp)
+            df.index = pd.date_range("2024-01-01", periods=len(df), freq="1h", tz="UTC")
+            mode = "read" if seed % 3 and not sp["part"] else "none"
+            a, b = (ts.build({**sp, "as_scaling": x}, mode) for x in (False, True))
+            with self.subTest(seed=seed):
+                self.assertFalse(a.ir.scaling)
+                self.assertTrue(b.ir.scaling)
+                ra, rb = (quiet(x.backtest, ts.with_time(x, df), engine="python").bars for x in (a, b))
+                cols = [c for c in ra.columns if c not in ("exit_qty", "exit2_qty", "target")]
+                x, y = ra[cols].to_numpy(dtype=float), rb[cols].to_numpy(dtype=float)
+                exits += int(ra["exit_price"].notna().sum())
+                if sp["tick"] is None:
+                    self.assertTrue(same(x, y))
+                else:
+                    np.testing.assert_allclose(y, x, rtol=1e-9, atol=1e-7)
+        self.assertGreater(exits, 1_000)
+
+
+class Corpus(unittest.TestCase):
+    def test_the_reference(self):
+        for sp, s, df, res in reference_corpus():
+            with self.subTest(seed=sp["seed"]):
+                self.assertEqual(reference_failures(sp, s, df, res), [])
+
+    def test_the_corpus_is_not_vacuous(self):
+        n = dict.fromkeys(["adds", "resting adds", "legs", "every slot used", "merged", "parts", "add after an exit",
+                           "add before an exit", "all legs at a gap", "stop after a leg", "an add cancelled",
+                           "account after a leg", *BLOCKS], 0)
+        for sp, s, df, res in corpus():
+            b = res.bars
+            px = b[exit_prices(b)].notna().to_numpy()
+            k, held = px.sum(axis=1), b["position"].to_numpy()
+            why = b[[c.replace("_price", "_reason") for c in exit_prices(b)]].to_numpy()
+            add = (b["entry_price"].notna() & (b["entries"].shift(1, fill_value=0.0) > 0)
+                   & (b["position"].shift(1, fill_value=0.0) * b["entry_qty"] > 0)).to_numpy()
+            n[sp["block"]] += int(add.sum()) + int(k.sum())
+            n["adds"] += int(add.sum())
+            n["resting adds"] += int(add.sum()) * (sp["entry"] != "market")
+            n["legs"] += int(((why == engine_py.TARGET).any(axis=1) & (held != 0.0)).sum())
+            n["every slot used"] += int((k == px.shape[1]).sum())
+            n["merged"] += int(b["leg_merged"].sum())
+            n["parts"] += int(((why[:, 0] == engine_py.EXIT) & (held != 0.0)).sum())
+            n["add after an exit"] += int((add & (b["entry_after"] > 0)).sum())
+            n["add before an exit"] += int((add & (b["entry_after"] < k)).sum())
+            n["all legs at a gap"] += int(((why[:, 1] == engine_py.TARGET) & (why[:, 0] == engine_py.TARGET)
+                                           & (b["exit_price"] == b["exit2_price"])).sum())
+            n["stop after a leg"] += int(((why[:, 0] == engine_py.TARGET) & (why[:, 1] == engine_py.STOP)).sum())
+            n["account after a leg"] += int(((why[:, 1:] == engine_py.ACCOUNT_EXIT).any(axis=1)).sum())
+            rest = b["entry_limit"].notna() | b["entry_stop"].notna()
+            n["an add cancelled"] += int((rest.shift(1, fill_value=False) & ~rest & (k > 0) & (held == 0.0)
+                                          & b["entry_price"].isna()).sum())
+        for name, v in n.items():
+            with self.subTest(event=name):
+                self.assertGreaterEqual(v, 5, n)
+
+    def test_the_accounting(self):
+        """Equity is the capital, the trades' P&L and the open position's; every entry's units leave exactly once; no bar
+        has more exits than slots, more than one entry, or a leg that fills twice."""
+        for sp, s, df, res in corpus():
+            b = res.bars
+            with self.subTest(seed=sp["seed"]):
+                legs = sp["scale"]["legs"]
+                self.assertEqual(len(exit_prices(b)), legs + 1)
+                self.assertLessEqual(b["entries"].max(), sp["scale"]["pyramiding"])
+                pnl = sum(b["trade_pnl" if c == "exit_price" else c.replace("price", "pnl")].fillna(0.0).cumsum()
+                          for c in exit_prices(b))
+                if sp["block"] != "financing":  # which leaves the cash bar by bar
+                    held = b["position"] != 0.0
+                    np.testing.assert_allclose(b["cash"][~held], 10_000.0 + pnl[~held], atol=1e-6)
+                if sp["block"] != "split":
+                    units = b["entry_qty"].fillna(0.0) + sum(b[c.replace("price", "qty")].fillna(0.0)
+                                                             for c in exit_prices(b))
+                    np.testing.assert_allclose(b["position"], units.cumsum(), atol=1e-6)
+                self.assertTrue((b["equity"].isna() | np.isclose(
+                    b["equity"], b["cash"] + np.where(b["position"] != 0.0, b["position"] * (df["close"] - b["avg_price"]),
+                                                      0.0))).all())
+
+    def test_the_tables(self):
+        """``trades``, ``trades_by_entry``, ``costs``, ``excursions`` and a sweep agree about the money."""
+        for sp, s, df, res in corpus()[::2]:
+            with self.subTest(seed=sp["seed"]):
+                t = res.trades
+                self.assertEqual(int(t["entries"].sum()) + (res.open_trade or {}).get("entries", 0),
+                                 int(res.bars["entry_price"].notna().sum()))
+                self.assertEqual(len(quiet(res.excursions, df)), len(t))
+                x = quiet(res.excursions, df)
+                self.assertTrue((((x["mfe"] - x["mae"]) * x["side"]) >= -1e-9).all())
+                pieces = res.trades_by_entry()
+                if sp["block"] != "financing":
+                    np.testing.assert_allclose(pieces.groupby("trade")["pnl"].sum().to_numpy(), t["pnl"], atol=1e-6)
+                if sp["block"] != "split":
+                    np.testing.assert_allclose(pieces.groupby("trade")["qty"].sum().to_numpy(), t["qty"], rtol=1e-9)
+                c = quiet(res.costs, exact=True)
+                self.assertEqual(len(c), len(t) + (res.open_trade is not None))
+                self.assertTrue(all(row["total"] == sum(row[k] for k in ("commission", "slippage", "spread", "impact",
+                                                                        "rounding")) for _, row in c.iterrows()))
+
+    def test_rust_equals_python(self):
+        if "rust" not in ENGINES:
+            self.skipTest("the Rust engine isn't built")
+        for sp, s, d, res in corpus() + panel_corpus():
+            with self.subTest(seed=sp["seed"], sleeves=sp["sleeves"]):
+                self.assertTrue(same(matrix(quiet(s.backtest, d, engine="rust")), matrix(res)))
+
+
+class Guarantees(unittest.TestCase):
+    def test_batch_equals_live(self):
+        for sp, s, d, res in corpus()[:54]:
+            for engine in ENGINES:
+                with self.subTest(seed=sp["seed"], engine=engine):
+                    self.assertTrue(same(quiet(live_bars, s, d, engine)[2], matrix(res)))
+
+    def test_live_panels(self):
+        cases = [(sp["seed"], s, df) for sp, s, df, _ in panel_corpus() if not s.splits][:8]
+        for engine in ENGINES:
+            self.assertEqual(quiet(check_live, cases, engine), [])
+
+    def test_snapshots(self):
+        rng = np.random.default_rng(3)
+        for sp, s, d, res in corpus()[:54]:
+            held = np.flatnonzero((res.bars["entries"] > 1.0).to_numpy()[:-1]) + 1
+            ks = {int(rng.integers(1, len(d)))} | ({int(rng.choice(held))} if len(held) else set())
+            for k in ks:
+                for a, b in [(e, f) for e in ENGINES for f in ENGINES]:
+                    live = s.live(engine=a)
+                    quiet(live.warmup, d.iloc[:k])
+                    rest = quiet(load_state(s, live.state_bytes(), engine=b).warmup, d.iloc[k:])
+                    with self.subTest(seed=sp["seed"], k=k, engines=(a, b)):
+                        self.assertTrue(same(matrix(rest), matrix(res)[k:]))
+
+    def test_the_two_engines_write_the_same_state(self):
+        if "rust" not in ENGINES:
+            self.skipTest("the Rust engine isn't built")
+        for sp, s, d, _ in corpus()[:54]:
+            states = []
+            for e in ENGINES:
+                live = s.live(engine=e)
+                quiet(live.warmup, d.iloc[:150])
+                states.append(live.state_bytes())
+            with self.subTest(seed=sp["seed"]):
+                self.assertEqual(states[0], states[1])
+
+    def test_causality(self):
+        """Changing any input after t changes nothing at or before t."""
+        rng = np.random.default_rng(4)
+        for sp, s, d, res in corpus()[:54]:
+            cut = int(rng.integers(0, len(d)))
+            noisy = perturb(d, np.arange(len(d)) > cut, np.random.default_rng(sp["seed"]), sp["tick"])
+            for engine in ENGINES:
+                with self.subTest(seed=sp["seed"], engine=engine):
+                    self.assertTrue(same(matrix(quiet(s.backtest, noisy, engine=engine))[: cut + 1],
+                                         matrix(res)[: cut + 1]))
+
+    def test_futures(self):
+        """A chain with rolls: a part, an add and legs around them. Rust == Python, live == batch, and the trades' P&L is
+        the account's."""
+        import weir.futures as wf
+        from futures_roll_compat import CME, chain
+        from test_futures_roll import feed_live
+        P = Price(tick=0.25)
+        seen = dict.fromkeys(("rolls", "after a part", "adds"), 0)
+        for seed in range(12):
+            rng = np.random.default_rng(seed)
+            k = {"p": int(rng.integers(1, 5)), "legs": int(rng.integers(1, 4)), "frozen": bool(rng.integers(2)),
+                 "entry": ["market", "stop", "limit"][seed % 3], "rules": seed % 4 == 3}
+
+            def rules(t: Time, open: P, high: P, low: P, close: P, trade: Trade) -> Orders:
+                up = adjusted(close) > lag(adjusted(close), 6)
+                c = as_float(close)
+                legs = [leg(from_entry(0.004), 0.4), leg(from_entry(0.01), 0.3), leg(from_entry(0.03))][3 - k["legs"]:]
+                kind = {"market": "market", "stop": stop(c * where(up, 1.002, 0.998)),
+                        "limit": limit(c * where(up, 0.998, 1.002))}[k["entry"]]
+                return Orders(entry=where(up, 1.0, -1.0), entry_type=kind, stop=from_entry(-0.05), target=legs,
+                              when_in_position="reverse" if seed % 6 == 0 else "ignore", frozen=k["frozen"],
+                              pyramiding=k["p"], exit=part(where(trade.bars % 2.0 == 1.0, 0.3, 0.0)))
+            kw = {"account_rules": AccountRules(daily_loss=DailyLoss(9_000.0), max_contracts=9, calendar=CME),
+                  "bar": "1h"} if k["rules"] else {}
+            s = Strategy(rules, "f", size=contracts(int(rng.integers(4, 9)), 20), capital=1_000_000,
+                         costs=Costs(commission_per_unit=2.0, slippage_ticks=1),
+                         futures=wf.Futures(wf.NQ, roll=wf.Roll.before_expiry(), bar="1h", calendar=CME), **kw)
+            ch = chain(73_000 + seed, 700)
+            with self.subTest(seed=seed):
+                res = quiet(s.backtest, ch, engine="python")
+                b = res.bars
+                if "rust" in ENGINES:
+                    self.assertTrue(same(matrix(quiet(s.backtest, ch, engine="rust")), matrix(res)))
+                rolled = b["roll_qty"].notna()
+                before = b["position"].shift(1, fill_value=0.0)
+                seen["rolls"] += int(rolled.sum())
+                seen["after a part"] += int((rolled & (b["roll_qty"] != before)).sum())
+                seen["adds"] += int((b["entries"] > 1.0).sum())
+                qty = [c for c in b if c.startswith("exit") and c.endswith("qty")]
+                self.assertTrue((b[qty + ["entry_qty", "roll_qty", "position"]].fillna(0.0) % 1.0 == 0.0).all(axis=None))
+                f = res.futures.fills
+                self.assertEqual(f["qty"].iloc[::2].tolist(), b["roll_qty"].dropna().abs().tolist())
+                if res.open_trade is None:
+                    self.assertAlmostEqual(b["cash"].iloc[-1], 1e6 + res.trades["pnl"].sum(), places=4)
+                if seed < 6:
+                    _, steps = quiet(feed_live, s, ch)
+                    steps = [x for x in steps if x is not None]
+                    np.testing.assert_array_equal(pd.DataFrame([x.values for x in steps])[list(b)].to_numpy(),
+                                                  b.to_numpy())
+                    held = {}
+                    for x in steps:  # each contract's fills leave the position in the contract held, and none elsewhere
+                        for y in x.expected_fills:
+                            held[y["contract"]] = held.get(y["contract"], 0.0) + y["qty"]
+                        self.assertEqual({c: q for c, q in held.items() if q},
+                                         {x.contract: x.values["position"]} if x.values["position"] else {})
+        for name, n in seen.items():
+            self.assertGreaterEqual(n, 2, seen)
+
+
+# --- hand cases ---------------------------------------------------------------------------------------
+FREE = Costs()
+
+
+def hand(rows, orders, *, tick=None, size=None, costs=FREE, trade=False, **kw):
+    """``orders(close, sig, x)`` (with ``trade``, ``orders(close, sig, x, trade)``) on ``rows`` of (open, high, low,
+    close, sig, x)."""
+    P = Price if tick is None else Price(tick=tick)
+
+    def plain(open: P, high: P, low: P, close: P, sig: Ratio, x: Ratio) -> Orders:
+        return orders(close, sig, x)
+
+    def reads(open: P, high: P, low: P, close: P, sig: Ratio, x: Ratio, trade: Trade) -> Orders:
+        return orders(close, sig, x, trade)
+    s = Strategy(reads if trade else plain, "hand", size=size or units(100), capital=100_000, costs=costs, **kw)
+    df = pd.DataFrame(rows, columns=["open", "high", "low", "close", "sig", "x"], dtype=float)
+    runs = [quiet(s.backtest, df, engine=e) for e in ENGINES]
+    for r in runs[1:]:
+        assert same(matrix(r), matrix(runs[0]))
+    return runs[0]
+
+
+def flat(px, sig=0.0, x=0.0):
+    return (px, px, px, px, sig, x)
+
+
+def fills(res, t):
+    from weir.scaling import step_fills
+    return [(f["kind"], f["price"], f["qty"]) for f in step_fills(res.bars.iloc[t].to_dict())]
+
+
+class Hand(unittest.TestCase):
+    def test_the_designs_two_resting_adds(self):
+        """§3.7: long 100 at 10.00, stop 9.50, a buy-stop add at 10.50."""
+        def orders(close, sig, x):
+            return Orders(entry=where(sig > 0.0, 1.0, 0.0), entry_type=stop(sig * close), stop=close * 0.0 + 9.5,
+                          pyramiding=2)
+        rows = [flat(10.0, 1.0), flat(10.0, 1.05)]
+        a = hand([*rows, (10.0, 10.6, 9.45, 10.2, 0, 0), (10.2, 10.8, 10.2, 10.3, 0, 0)], orders)
+        self.assertEqual(fills(a, 2), [("stop", 9.5, -100.0)])
+        self.assertEqual((a.bars["next_entry"][2], fills(a, 3)), (0.0, []))  # the add went with its position
+        b = hand([*rows, (10.0, 10.55, 9.40, 10.2, 0, 0)], orders)
+        self.assertEqual(fills(b, 2), [("entry", 10.5, 100.0), ("stop", 9.5, -200.0)])
+        self.assertEqual(b.bars["trade_pnl"][2], (200.0) * (9.5 - 10.25))
+
+    def test_an_exit_and_an_add_at_one_price(self):
+        """A gap past the stop and a limit add below it: the stop fills first and cancels the add."""
+        def orders(close, sig, x):
+            return Orders(entry=where(sig > 0.0, 1.0, 0.0), entry_type=limit(sig * close), stop=close * 0.0 + 9.5,
+                          pyramiding=2)
+        r = hand([flat(10.0, 1.0), flat(10.0, 0.95), (9.0, 9.2, 8.9, 9.0, 0, 0), flat(9.0)], orders)
+        self.assertEqual(fills(r, 2), [("stop", 9.0, -100.0)])
+        self.assertEqual(r.bars["position"].tolist(), [0.0, 100.0, 0.0, 0.0])
+
+    def test_the_average_on_a_grid(self):
+        """The formula of §3.7, to the bit, between two ticks; ``from_entry`` levels follow it from the next close."""
+        r = hand([flat(10.0, 1.0), flat(10.01, 1.0), flat(10.09, 1.0), flat(10.04), flat(10.04)],
+                 lambda c, sig, x: Orders(entry=sig, target=from_entry(0.1), pyramiding=3), tick=0.01, size=units(3))
+        first = (3.0 * 10.01 + 3.0 * 10.09) / 6.0
+        self.assertEqual(first.hex(), "0x1.4199999999999p+3")  # not 10.05, as avg + (dq / q) * (fill - avg) gives
+        self.assertEqual(r.bars["avg_price"].tolist()[1:3], [10.01, first])
+        want = (6.0 * first + 3.0 * 10.04) / 9.0
+        self.assertEqual(r.bars["avg_price"][3], want)
+        self.assertEqual(r.bars["entries"].tolist(), [0.0, 1.0, 2.0, 3.0, 3.0])
+        self.assertEqual(r.bars["target"][3], math.ceil(want * 1.1 * 100.0) / 100.0)
+        self.assertEqual(r.bars["position"][4], 9.0)  # a fourth entry isn't taken
+
+    def test_frozen_levels_follow_the_average(self):
+        """Relative levels fixed with the first entry are priced again after an add, with the first entry's ratios."""
+        def orders(close, sig, x):
+            return Orders(entry=where(sig != 0.0, 1.0, 0.0), stop=from_entry(-0.1 * sig), target=from_entry(0.2 * sig),
+                          frozen=True, pyramiding=2)
+        r = hand([flat(10.0, 1.0), flat(10.0, 3.0), flat(11.0), flat(11.0)], orders)
+        self.assertEqual((r.bars["stop"][1], r.bars["target"][1]), (9.0, 12.0))
+        self.assertAlmostEqual(r.bars["stop"][2], 10.5 * 0.9)
+        self.assertAlmostEqual(r.bars["target"][2], 10.5 * 1.2)
+
+    def test_three_legs_and_a_close(self):
+        """K = 3: a part at the open, two legs on the path and a market-on-close: four exits, in time order."""
+        def orders(close, sig, x):
+            return Orders(entry=sig, exit=part(x), exit_on_close=lag(sig, 2) > 0.0,
+                          target=[leg(from_entry(0.1), 0.25), leg(from_entry(0.2), 0.25), leg(from_entry(0.5))])
+        r = hand([flat(10.0, 1.0), flat(10.0, 0.0, 0.2), (10.0, 12.5, 9.9, 11.5, 0, 0), flat(11.5)], orders)
+        self.assertEqual(fills(r, 2), [("exit", 10.0, -20.0), ("target", 11.0, -25.0), ("target", 12.0, -25.0),
+                                       ("close", 11.5, -30.0)])
+        self.assertEqual(r.bars["cash"][2], 100_000 + 25.0 + 50.0 + 45.0)
+        t = r.trades.iloc[0]
+        self.assertEqual((t["qty"], t["entries"], t["exit_fills"], t["reason"], t["pnl"]), (100.0, 1, 4, "exit", 120.0))
+
+    def test_a_leg_larger_than_what_a_part_left(self):
+        r = hand([flat(10.0, 1.0), flat(10.0, 0.0, 0.9), (10.0, 11.0, 10.0, 11.0, 0, 0), flat(11.0)],
+                 lambda c, sig, x: Orders(entry=sig, exit=part(x), target=[leg(from_entry(0.1), 0.5),
+                                                                          leg(from_entry(0.5))]))
+        self.assertEqual(fills(r, 2)[0], ("exit", 10.0, -90.0))
+        self.assertEqual([f[0] for f in fills(r, 2)], ["exit", "target"])
+        self.assertAlmostEqual(fills(r, 2)[1][2], -10.0)
+        self.assertEqual(r.bars["position"][2], 0.0)
+
+    def test_part_reads(self):
+        """``part(x)``: a fraction of what is held then; 1 or more is everything; 0, NaN or 0 lots is nothing."""
+        def orders(close, sig, x):
+            return Orders(entry=sig, exit=part(x))
+        r = hand([flat(10.0, 1.0), flat(10.0, 0.0, 0.5), flat(10.0, 0.0, 0.5), flat(10.0, 0.0, math.nan),
+                  flat(10.0, 0.0, -1.0), flat(10.0, 0.0, 0.01), flat(10.0, 0.0, 2.0), flat(10.0)], orders, lot=1)
+        self.assertEqual(r.bars["position"].tolist(), [0.0, 100.0, 50.0, 25.0, 25.0, 25.0, 25.0, 0.0])
+        self.assertEqual(r.bars["exit_size"][1], 50.0)
+        self.assertTrue(np.isnan(r.bars["exit_size"][6]) and r.bars["next_exit"][6] == 1.0)
+
+    def test_an_exit_and_an_add_asked_at_one_close(self):
+        r = hand([flat(10.0, 1.0), flat(10.0, 1.0, 1.0), flat(10.0), flat(10.0)],
+                 lambda c, sig, x: Orders(entry=sig, exit=x > 0.0, pyramiding=2))
+        self.assertEqual(r.bars["position"].tolist(), [0.0, 100.0, 0.0, 0.0])
+        self.assertEqual(r.bars["next_entry"][1], 0.0)
+
+    def test_merged_legs(self):
+        """5 lots: the first leg's 0.75 is none, so its fraction goes to the second, 0.3 of 5 = 1.5, which is 1 (W0956)."""
+        def orders(close, sig, x):
+            return Orders(entry=sig, target=[leg(from_entry(0.1), 0.15), leg(from_entry(0.2), 0.15), leg(from_entry(0.3))])
+        with warnings.catch_warnings(record=True) as got:
+            warnings.simplefilter("always")
+            df = pd.DataFrame([flat(10.0, 1.0), flat(10.0), flat(10.0)],
+                              columns=["open", "high", "low", "close", "sig", "x"])
+
+            def rules(open: Price, high: Price, low: Price, close: Price, sig: Ratio, x: Ratio) -> Orders:
+                return orders(close, sig, x)
+            res = Strategy(rules, "merged", size=units(5), lot=1).backtest(df)
+        self.assertIn("W0956: `merged` had 1 entry (the first at 1)", " ".join(str(w.message) for w in got))
+        b = res.bars
+        self.assertTrue(np.isnan(b["target_qty"][1]) and np.isnan(b["target"][1]))
+        self.assertEqual((b["target2_qty"][1], b["target2"][1], b["target3_qty"][1]), (1.0, 12.0, 4.0))
+
+    def test_an_adds_risk_is_to_the_stop_in_force(self):
+        r = hand([flat(10.0, 1.0), flat(11.0, 1.0), flat(12.0), flat(12.0)],
+                 lambda c, sig, x: Orders(entry=sig, stop=from_entry(-0.2), pyramiding=2), size=risk(100))
+        self.assertAlmostEqual(r.bars["entry_qty"][1], 100 / (11.0 * 0.2))
+        self.assertAlmostEqual(r.bars["entry_qty"][2], 100 / (12.0 - r.bars["stop"][1]))
+
+    def test_an_adds_share_of_the_equity(self):
+        """``percent_of_equity`` counts the open profit at the add's fill."""
+        r = hand([flat(10.0, 1.0), flat(10.0, 1.0), flat(20.0)],
+                 lambda c, sig, x: Orders(entry=sig, pyramiding=2), size=percent_of_equity(10))
+        self.assertAlmostEqual(r.bars["entry_qty"][2], 0.1 * (100_000 + 1_000 * 10.0) / 20.0)
+
+    def test_the_commission_of_the_entries_is_in_the_last_exit(self):
+        r = hand([flat(10.0, 1.0), flat(10.0, 1.0), flat(10.0, 0.0, 0.5), flat(10.0, 0.0, 1.0), flat(10.0)],
+                 lambda c, sig, x: Orders(entry=sig, exit=part(x), pyramiding=2), costs=Costs(commission_per_order=1.0))
+        self.assertEqual(r.bars["trade_pnl"].tolist()[3:], [-1.0, -3.0])
+        self.assertEqual(r.trades["pnl"].tolist(), [-4.0])
+
+    def test_the_trade_as_the_rules_read_it(self):
+        def orders(close, sig, x, trade):
+            return Orders(entry=sig, stop=from_entry(-0.1), pyramiding=2, exit=trade.entry_price > 10.4)
+        r = hand([flat(10.0, 1.0), flat(10.0, 1.0), flat(11.0), flat(11.0), flat(11.0)], orders, trade=True, tick=0.01)
+        f = ts.trade_fields(r.strategy, pd.DataFrame([flat(10.0, 1.0), flat(10.0, 1.0), flat(11.0), flat(11.0)],
+                                                     columns=["open", "high", "low", "close", "sig", "x"],
+                                                     index=pd.date_range("2024-01-01", periods=4, freq="1h")))
+        self.assertEqual(f["entries"].tolist(), [0.0, 1.0, 2.0, 0.0])
+        self.assertEqual(f["bars"].tolist()[1:3], [0.0, 1.0])
+        self.assertAlmostEqual(f["open_r"].iloc[2], 0.5)  # from the average, by the first entry's risk of 1.00
+        self.assertEqual(f["exited"].iloc[3], 1.0)
+
+    def test_account_rules(self):
+        """0037 §9: an add is cut to ``max_contracts`` and is a trade; a part that reaches the limit closes the rest."""
+        rules = AccountRules(max_contracts=150, max_trades_per_day=2, calendar="24/7", daily_loss=DailyLoss(100.0,
+                             basis="realized"))
+
+        def strategy_rules(t: Time, open: Price, high: Price, low: Price, close: Price, sig: Ratio, x: Ratio) -> Orders:
+            return Orders(entry=sig, exit=part(x), pyramiding=5)
+        s = Strategy(strategy_rules, "a", size=units(100), capital=100_000, costs=FREE, account_rules=rules, bar="1h")
+        df = pd.DataFrame([flat(10.0, 1.0), flat(10.0, 1.0), flat(10.0, 1.0), flat(10.0, 0.0, 0.5), flat(8.0), flat(8.0)],
+                          columns=["open", "high", "low", "close", "sig", "x"],
+                          index=pd.date_range("2024-01-02", periods=6, freq="1h", name="t"))
+        for engine in ENGINES:
+            b = quiet(s.backtest, df, engine=engine).bars
+            self.assertEqual(b["position"].tolist(), [0.0, 100.0, 150.0, 150.0, 0.0, 0.0])
+            self.assertEqual(b["rule_cut"].tolist()[2], 1.0)
+            self.assertEqual((b["exit_reason"].iloc[4], b["exit2_reason"].iloc[4]), (3.0, 8.0))
+            self.assertEqual((b["exit_qty"].iloc[4], b["exit2_qty"].iloc[4]), (-75.0, -75.0))
+
+
+class Live(unittest.TestCase):
+    def step(self, rows, orders, **kw):
+        s = hand(rows, orders, **kw).strategy
+        live = s.live()
+        for r in rows:
+            out = live.update(*r)
+        return out
+
+    def test_intents(self):
+        def fixed(close, sig, x):
+            return Orders(entry=sig, exit=part(x), stop=from_entry(-0.1), pyramiding=2,
+                          target=[leg(from_entry(0.1), 0.25), leg(from_entry(0.2))])
+        add = self.step([flat(10.0, 1.0), flat(10.0, 1.0)], fixed).intents
+        self.assertEqual(add[0], {"type": "market", "side": 1, "reason": "add"})
+        self.assertEqual([(i["reason"], i["price"], i["qty"], i.get("leg")) for i in add[1:]],
+                         [("stop", 9.0, 100.0, None), ("target", 11.0, 25.0, 1), ("target", 12.0, 75.0, 2)])
+        out = self.step([flat(10.0, 1.0), flat(10.0, 0.0, 0.5)], fixed).intents
+        self.assertEqual((out[0]["reason"], out[0]["qty"]), ("exit", 50.0))
+        self.assertEqual([i["reason"] for i in out[1:]], ["stop", "target", "target"])
+        whole = self.step([flat(10.0, 1.0), flat(10.0, 0.0, 1.0)], fixed).intents
+        self.assertEqual(whole, [{"type": "market", "side": -1, "reason": "exit"}])
+
+    def test_replay_from_the_intents(self):
+        """0014 §6: an exchange that knows nothing of the strategy, given each bar's intents alone, fills what the backtest
+        fills."""
+        n = resized = 0
+        for sp, s, df, res in reference_corpus():
+            if sp["fill_bar"] or sp["moc"] or sp["size"] == "risk" or not sp["decision"]:
+                continue
+            live = s.live()
+            pos, orders = 0.0, []
+            slip = sp["tick"] or 0.01
+            for t, row in enumerate(df[[k for k, _ in s.inputs]].to_dict("records")):
+                step = quiet(live.update, **row)
+                if row["open"] == row["open"]:
+                    got = exchange(orders, pos, row, slip)
+                    want = [(f["price"], f["qty"]) for f in step.expected_fills]
+                    if got is None:
+                        resized += 1
+                        self.assertIn("entry", [f["kind"] for f in step.expected_fills])
+                    else:
+                        self.assertEqual(len(got), len(want), (sp["seed"], t, got, want, orders))
+                        for g, w in zip(got, want):
+                            np.testing.assert_allclose(g, w, rtol=1e-9)
+                        n += len(want)
+                    pos = step.values["position"]
+                    orders = step.intents
+        self.assertGreater(n, 400)
+        self.assertGreater(resized, 5)  # and only bars with an add
+
+
+def exchange(orders, pos, bar, slip):
+    """The fills of ``orders`` on ``bar``: market orders at the open, then the resting ones along the path, a position's
+    own exits before an entry at one price; an order whose position is gone is void. None when an add fills with legs still
+    working: the model sizes them again at that fill, and the intents only show it with the next bar's."""
+    out, side = [], float(np.sign(pos))
+    walk = Walk(ts.path(bar["open"], bar["high"], bar["low"], bar["close"]))
+    work = [dict(o) for o in orders]
+    entered = False
+
+    def fill(o, px, qty):
+        nonlocal pos, entered
+        out.append((px + slip * float(np.sign(qty)), qty))
+        pos += qty
+        if abs(pos) < 1e-9:
+            pos = 0.0
+    for o in [o for o in work if o["type"] == "market"]:
+        if o["reason"] == "exit":
+            fill(o, bar["open"], -min(o.get("qty", abs(pos)), abs(pos)) * side)
+        else:
+            if pos * o["side"] < 0.0:
+                fill(o, bar["open"], -pos)
+            fill(o, bar["open"], o["qty"] * o["side"])
+            entered = True
+            if o["reason"] == "add" and any("leg" in w for w in work):
+                return None
+        work.remove(o)
+        if pos == 0.0 or (entered and o["reason"] == "entry"):
+            return out
+    was_flat = pos == 0.0
+    while work:
+        found = []
+        for i, o in enumerate(work):
+            is_entry = o["reason"] in ("entry", "add")
+            if o["reason"] == "entry" and not was_flat:
+                continue
+            if o["type"] == "stop_limit":
+                raw = entry_price({"side": o["side"], "stop": o["price"], "limit": o["limit"]}, bar["open"], bar["high"],
+                                  bar["low"])
+                hit = None if raw is None else (0.0, raw) if raw == bar["open"] else walk.reach(raw, raw > bar["open"])
+            else:
+                hit = walk.reach(o["price"], (o["side"] > 0) == (o["type"] == "stop"))
+            if hit is not None:
+                # two targets passed by one gap: the one the price would have reached first
+                near = -o["side"] * o["price"] * 1e-9 if o["reason"] == "target" else 0.0
+                found.append((hit[0], 3.0 if is_entry else 1.0 + near if o["reason"] == "target" else 0.0, i, hit[1]))
+        if not found:
+            return out
+        arc = min(f[0] for f in found)
+        _, _, i, px = min((f for f in found if f[0] <= arc + 1e-9), key=lambda f: (f[1], f[2]))
+        o = work.pop(i)
+        walk.go(arc, px)
+        if o["reason"] in ("entry", "add"):
+            fill(o, px, o["qty"] * o["side"])
+            if o["reason"] == "entry":
+                return out
+            if any("leg" in w for w in work):
+                return None
+        else:
+            last = o["reason"] == "stop" or "leg" not in o or o["leg"] == max(w.get("leg", 0) for w in [o, *work])
+            fill(o, px, -(abs(pos) if last else min(o["qty"], abs(pos))) * float(np.sign(pos)))
+            if pos == 0.0:
+                return out
+    return out
+
+
+class Checks(unittest.TestCase):
+    def refused(self, code, orders, text, **kw):
+        with self.assertRaises(WeirError) as e:
+            hand([flat(10.0)], orders, **kw)
+        self.assertIn(f"error[{code}]", str(e.exception))
+        self.assertIn(text, str(e.exception))
+
+    def test_w0232(self):
+        for n in (0, 17, 1.5, True, "2"):
+            self.refused("W0232", lambda c, s, x: Orders(entry=s, pyramiding=n), "pyramiding=")
+        for x_ in (0.0, 1.5, -0.1, nan):
+            self.refused("W0232", lambda c, s, x: Orders(entry=s, exit=part(x_)), "part() has the fraction")
+            self.refused("W0232", lambda c, s, x: Orders(entry=s, target=[leg(from_entry(0.1), x_), leg(from_entry(0.2))]),
+                         "leg() has the fraction")
+        self.refused("W0232", lambda c, s, x: Orders(entry=s, target=[leg(from_entry(0.1), 0.2)] * 4), "4 legs")
+        self.refused("W0232", lambda c, s, x: Orders(entry=s, target=[]), "0 legs")
+
+    def test_w0405(self):
+        two = [leg(from_entry(0.1), 0.5), leg(from_entry(0.2))]
+        self.refused("W0405", lambda c, s, x: Orders(entry=s, target=two), "`margin=`", margin=Margin(0.5, 0.25, 0.0))
+        self.refused("W0405", lambda c, s, x: Orders(entry=s, pyramiding=2), "`margin=`", margin=Margin(0.5, 0.25, 0.0))
+        self.refused("W0405", lambda c, s, x: Orders(entry=s, target=two, breakeven=from_entry(-0.1)), "breakeven=level")
+        self.refused("W0405", lambda c, s, x: Orders(entry=s, target=[from_entry(0.1), from_entry(0.2)]), "item 1")
+        self.refused("W0405", lambda c, s, x: Orders(entry=s, target=[leg(from_entry(0.1)), leg(from_entry(0.2))]),
+                     "no fraction")
+        self.refused("W0405", lambda c, s, x: Orders(entry=s, exit=part(c)), "the fraction of part()")
+
+        def volume(open: Price, high: Price, low: Price, close: Price, volume: weir.Volume) -> Orders:
+            return Orders(entry=1.0, exit=part(0.5))
+        with self.assertRaises(WeirError) as e:
+            Strategy(volume, "v", capacity=Capacity(0.1))
+        self.assertIn("`capacity=`", str(e.exception))
+
+    def test_the_program(self):
+        """IR 32 and bit 16, only for a strategy that uses it; one leg, and ``pyramiding=1``, are the plain broker's."""
+        plain = hand([flat(10.0)], lambda c, s, x: Orders(entry=s, target=from_entry(0.1), exit=x > 0.0)).strategy
+        same_ = hand([flat(10.0)], lambda c, s, x: Orders(entry=s, target=[leg(from_entry(0.1))], exit=x > 0.0,
+                                                          pyramiding=1)).strategy
+        self.assertEqual(plain.ir.to_text(), same_.ir.to_text())
+        s = hand([flat(10.0)], lambda c, s, x: Orders(entry=s, pyramiding=2)).strategy
+        self.assertTrue(s.ir.to_text().startswith("weir-ir 32\n"))
+        node = next(n for n in s.ir.nodes if n.op == "broker")
+        self.assertEqual(engine_py.broker_flags(node.params), engine_py.FLAG_SCALING)
+        self.assertEqual(node.params[-5:], (2.0, 0.0, 1.0, 0.0, 0.0))
+
+    def test_a_block_that_is_not_one_is_refused(self):
+        s = hand([flat(10.0)], lambda c, s, x: Orders(entry=s, pyramiding=2, target=from_entry(0.1))).strategy
+        params = next(n for n in s.ir.nodes if n.op == "broker").params
+        for block in ((1.0, 0.0, 1.0, 0.0, 0.0), (17.0, 0.0, 1.0, 0.0, 0.0), (2.0, 2.0, 1.0, 0.0, 0.0),
+                      (2.0, 0.0, 4.0, 1.0, 1.0), (2.0, 0.0, 2.0, 0.0, 0.0), (2.0, 0.0, 1.0, 1.0, 0.0),
+                      (2.0, 0.0, 2.0, 3.0, 0.0)):
+            with self.assertRaises(ValueError):
+                engine_py.Broker(params[:-5] + block)
+
+    def test_a_state_no_stream_can_be_in_is_refused(self):
+        s = hand([flat(10.0, 1.0), flat(10.0)], lambda c, s, x: Orders(entry=s, pyramiding=2)).strategy
+        live = s.live(engine="python")
+        for r in (flat(10.0, 1.0), flat(10.0)):
+            live.update(*r)
+        from test_sizing import find_broker
+        k = find_broker(live)
+        for name, bad in (("entries", 3.0), ("entries", 0.0), ("part_qty", -1.0)):
+            with mock.patch.object(k, name, bad):
+                data = live.state_bytes()
+            for engine in ENGINES:
+                with self.assertRaises(weir.CorruptSnapshotError):
+                    load_state(s, data, engine=engine)
+
+
+class PlantedBugs(unittest.TestCase):
+    """§8's bugs of this phase, one at a time in the Python engine: the reference (or what is named) catches each. Rust's
+    are in ``engine/src/scaling_tests.rs``."""
+
+    def failures(self) -> int:
+        n = 0
+        for sp, s, df, _ in reference_corpus():
+            n += bool(reference_failures(sp, s, df, quiet(s.backtest, df, engine="python")))
+            if n >= 3:
+                break
+        return n
+
+    def caught(self, name, bug):
+        self.assertEqual(self.failures(), 0)
+        with mock.patch.object(engine_py.Broker, name, bug):
+            self.assertGreater(self.failures(), 0, "the planted bug wasn't caught")
+
+    def caught_by(self, case, name, bug):
+        """By a hand case, on the Python engine alone."""
+        with mock.patch(f"{__name__}.ENGINES", ["python"]):
+            Hand(case).debug()
+            with mock.patch.object(engine_py.Broker, name, bug), self.assertRaises(AssertionError):
+                Hand(case).debug()
+
+    def test_the_average_in_another_order(self):
+        """A last bit: only the hand case, and Rust, see it."""
+        real = engine_py.Broker._added
+
+        def bug(b, dq, fill, comm, adverse, out):
+            q, avg = b.qty + dq, b.avg
+            real(b, dq, fill, comm, adverse, out)
+            b.avg = avg + (dq / q) * (b._price(fill) - avg)
+        self.caught_by("test_the_average_on_a_grid", "_added", bug)
+
+    def test_the_entry_commission_at_the_first_part(self):
+        real = engine_py.Broker._close
+
+        def bug(b, px, reason, out, W=nan, forced=False, units=math.inf):
+            before, slot = b.entry_comm, b._slot()
+            done = real(b, px, reason, out, W, forced, units)
+            if done and b.qty != 0.0 and before:
+                out[slot + 2] -= before
+                b.entry_comm = 0.0
+            return done
+        self.caught_by("test_the_commission_of_the_entries_is_in_the_last_exit", "_close", bug)
+
+    def test_a_leg_filled_twice(self):
+        real = engine_py.Broker._leg_works
+
+        def bug(b, i):
+            return real(b, i) or (b.qty != 0.0 and b.leg_done[i])
+        real_level = engine_py.Broker._leg_level
+
+        def level(b, i):
+            x = real_level(b, i)
+            return b.t_first_leg if b.leg_done[i] and i == 0 else x
+        real_size = engine_py.Broker._size_legs
+
+        def size(b, out):
+            real_size(b, out)
+            b.t_first_leg = b.target
+        units_ = engine_py.Broker._leg_units
+
+        def leg_units(b, i):
+            return b.leg_qty[i] or 1.0 if i < b.legs - 1 else units_(b, i)
+        with mock.patch.multiple(engine_py.Broker, _leg_level=level, _size_legs=size, _leg_units=leg_units):
+            self.caught("_leg_works", bug)
+
+    def test_legs_not_sized_again_by_an_add(self):
+        real = engine_py.Broker._size_legs
+        self.caught("_size_legs", lambda b, out: None if b.entries > 1.0 else real(b, out))
+
+    def test_a_merged_legs_fraction_lost(self):
+        def bug(b, out):
+            for i in range(b.legs - 1):
+                if not b.leg_done[i]:
+                    x = b.pend_x[i]
+                    b.leg_qty[i] = b._lots_after(min(x if x > 0.0 else 0.0, 1.0) * abs(b.qty), b.pend_lot)
+        self.caught("_size_legs", bug)
+
+    def test_levels_kept_after_an_add(self):
+        self.caught("_replace_levels", lambda b: None)
+
+    def test_the_add_before_the_stop(self):
+        self.caught("_add_first", staticmethod(lambda path, seg, start, add_seg, add, k, fill: True))
+
+    def test_an_add_kept_after_its_position(self):
+        real = engine_py.Broker._flattened
+
+        def bug(b, side):
+            rest = (b.pend, b.pend_limit, b.pend_trigger)
+            real(b, side)
+            b.pend, b.pend_limit, b.pend_trigger = rest
+        self.caught("_flattened", bug)
+
+    def test_a_part_of_the_first_quantity(self):
+        real = engine_py.Broker._part_units
+
+        def bug(b, x, args):
+            q, b.qty = b.qty, math.copysign(max(abs(b.qty), 8.0), b.qty) if b.qty else 0.0
+            try:
+                return real(b, x, args)
+            finally:
+                b.qty = q
+        self.caught("_part_units", bug)
+
+    def test_one_entry_too_many(self):
+        self.caught("_adding", lambda b, side: b.scaling and b.qty * side > 0.0 and b.entries <= b.pyramiding)
+
+    def test_the_farthest_leg_first(self):
+        def bug(b, side):
+            level, leg_ = nan, 0
+            for i in range(b.legs):
+                x = b._leg_level(i)
+                if b._leg_works(i) and x == x and (level != level or (x > level if side > 0.0 else x < level)):
+                    level, leg_ = x, i
+            return level, leg_
+        self.caught("_next_leg", bug)
+
+    def test_the_rest_kept_after_a_breach(self):
+        self.caught_by("test_account_rules", "_post_part", lambda b, raw, out: b._post_fill(raw))
+
+    def test_an_add_over_the_contract_limit(self):
+        real = engine_py.Broker._contract_cut
+
+        def bug(b, q):
+            held, b.qty = b.qty, 0.0
+            try:
+                return real(b, q)
+            finally:
+                b.qty = held
+        self.caught_by("test_account_rules", "_contract_cut", bug)
+
+
+if __name__ == "__main__":
+    unittest.main()

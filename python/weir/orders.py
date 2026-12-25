@@ -32,11 +32,11 @@ from fractions import Fraction
 
 import numpy as np
 
-from . import checks, durations, engine_py, frames, panel
+from . import checks, durations, engine_py, frames, panel, scaling
 from .relative import Tables, extend
 from .compiler import _STATE, CS_OPS, MULTI_OUT, LiveSignal, Signal, _ast_loc, _engine
 from .diagnostics import Diagnostic, WeirError, caller_loc
-from .expr import Expr, _mark_raw, adjusted_misplaced, as_float, report
+from .expr import _TRACES, Expr, _mark_raw, adjusted_misplaced, as_float, report
 from .ticks import MAX_TICKS
 from .units import Bool, Category, Notional, Price, Ratio, Time, Type, Volume, decimal_fraction, tick_text
 
@@ -69,14 +69,23 @@ ROLL_COLUMNS = engine_py.ROLL_OUTPUT_NAMES
 # design 0036, phase 3's columns, only on a broker with the sizing bit: the decided quantity of the entry waiting or
 # resting now, and three per-bar counts (W0952, W0953, W0954)
 SIZING_COLUMNS = engine_py.SIZING_OUTPUT_NAMES
-OWN_COLUMNS = frozenset(COST_COLUMNS + MANAGEMENT_COLUMNS + ACCOUNT_COLUMNS + ROLL_COLUMNS
+# design 0036, phase 5's columns, only on a broker with the scaling bit (``engine_py.scaling_output_names``): the exit
+# slots after the second, the entries so far, the entry's place among the bar's exits, a pending part, a merged leg
+# (W0956), and each leg's units and level
+SCALING_TYPES = {**{f"exit{i}_{k}": ty for i in (3, 4) for k, ty in (("price", Price), ("reason", Ratio),
+                                                                     ("pnl", Notional), ("qty", Volume),
+                                                                     ("adverse", Price))},
+                 "entries": Ratio, "entry_after": Ratio, "exit_size": Volume, "leg_merged": Ratio,
+                 "target_qty": Volume, "target2_qty": Volume, "target3_qty": Volume, "target2": Price,
+                 "target3": Price, "roll_qty": Volume}
+OWN_COLUMNS = frozenset(tuple(SCALING_TYPES) + COST_COLUMNS + MANAGEMENT_COLUMNS + ACCOUNT_COLUMNS + ROLL_COLUMNS
                         + SIZING_COLUMNS)  # only the brokers with their bit
 BROKER_TYPE = {**dict(zip(engine_py.BROKER_OUTPUTS, BROKER_TYPES)),
                **{n: Price for n in PERCENT_COLUMNS + MANAGEMENT_COLUMNS},
                **dict(zip(SERIES_COLUMNS, (Price, Price, Ratio, Ratio, Ratio, Ratio, Ratio))),
                **ACCOUNT_TYPES,
                "roll_old_price": Price, "roll_new_price": Price, "roll_cost": Notional, "zero_size": Ratio,
-               **dict(zip(SIZING_COLUMNS, (Volume, Ratio, Ratio, Ratio)))}
+               **dict(zip(SIZING_COLUMNS, (Volume, Ratio, Ratio, Ratio))), **SCALING_TYPES}
 # 15 outputs, 18 for a broker with a second exit slot (design 0016, D3), 22 with capacity (design 0021, D13)
 MULTI_OUT["broker"] = engine_py.broker_outputs
 MULTI_OUT[engine_py.TRADE] = len(engine_py.TRADE_FIELDS)
@@ -104,7 +113,9 @@ _STATE["broker"] = lambda params: (12 + engine_py.broker_capacity(params)  # 002
                                    * engine_py.broker_account(params)  # 0037: the evaluation's state
                                    + 3 * engine_py.broker_sizing(params)  # 0036 phase 3: the size, lot, quantity
                                    + (7 - engine_py.broker_management(params))  # its phase 4: the trade's values
-                                   * engine_py.broker_trade(params))
+                                   * engine_py.broker_trade(params)
+                                   # its phase 5: the entries, the part, the first entry's values, then per leg
+                                   + (8 + 5 * (engine_py.broker_legs(params) - 1)) * engine_py.broker_scaling(params))
 EXIT_REASONS = {1.0: "stop", 2.0: "target", 3.0: "exit", 4.0: "reverse", 5.0: "close", 6.0: "rest",
                 7.0: "liquidation", 8.0: "account", 9.0: "flat_time", 11.0: "expiry"}
 OHLC = ("open", "high", "low", "close")
@@ -252,11 +263,21 @@ class Orders:
         With a resting entry: a ``Bool`` series; true cancels the entry
         resting at this close, before this close's request is placed.
     exit
-        Bool: close the position at the next open.
+        Bool: close the position at the next open. ``part(x)`` closes the
+        fraction ``x`` of it (design 0036, D14).
+    pyramiding
+        The most entries one position takes, a whole number from 1 to 16
+        (design 0036, D13; default 1: no adds). An entry on the side of the
+        position held then adds to it, sized as any entry; ``risk()`` sizes it
+        by the stop in force. Profit is measured from the average price.
+        ``from_entry`` levels move to the new average at the close after an
+        add. A resting add is cancelled if the position closes first.
     stop, target
         Bracket levels: a price series, or ``from_entry(r)``. Re-read every bar
         while in a position (a NaN keeps the old levels), unless ``frozen``.
         ``stop=trail(distance)`` is a trailing stop (design 0036, D7).
+        ``target=[leg(level, x), ..., leg(level)]`` takes profit in up to 3
+        pieces (design 0036, D14).
     when_in_position
         ``"ignore"``: entries are ignored while in a position. ``"reverse"``: an
         opposite entry closes the position and opens the new one at the same open.
@@ -339,7 +360,7 @@ class Orders:
     def __init__(self, entry, *, exit=None, stop=None, target=None, when_in_position="ignore", frozen=False,
                  entry_type="market", exit_on_close=None, breakeven=None, open_volume=None, initial_margin=None,
                  maintenance_margin=None, borrow=None, funding=None, expire=None, cancel=None, costs=None,
-                 exits_on_fill_bar=False, size=None):
+                 exits_on_fill_bar=False, size=None, pyramiding=1):
         self.entry, self.exit, self.stop, self.target = entry, exit, stop, target
         self.costs, self.size = costs, size
         self.when_in_position, self.frozen = when_in_position, frozen
@@ -349,6 +370,7 @@ class Orders:
         self.borrow, self.funding = borrow, funding
         self.expire, self.cancel = expire, cancel
         self.exits_on_fill_bar = exits_on_fill_bar
+        self.pyramiding = pyramiding
 
     def replace(self, **kw) -> "Orders":
         f = dict(exit=self.exit, stop=self.stop, target=self.target, when_in_position=self.when_in_position,
@@ -356,7 +378,7 @@ class Orders:
                  breakeven=self.breakeven, open_volume=self.open_volume, initial_margin=self.initial_margin,
                  maintenance_margin=self.maintenance_margin, borrow=self.borrow, funding=self.funding,
                  expire=self.expire, cancel=self.cancel, costs=self.costs, exits_on_fill_bar=self.exits_on_fill_bar,
-                 size=self.size)
+                 size=self.size, pyramiding=self.pyramiding)
         f.update(kw)
         return Orders(kw.get("entry", self.entry), **{k: v for k, v in f.items() if k != "entry"})
 
@@ -931,8 +953,8 @@ class Trade:
     position = _trade_field("position", "The quantity held: positive for a long, negative for a short, 0 while flat.")
     side = _trade_field("side", "+1 for a long, -1 for a short, 0 while flat.")
     in_position = _trade_field("in_position", "Whether a position is open.")
-    entry_price = _trade_field("entry_price", "The average price of the entry's fill, costs included.")
-    bars = _trade_field("bars", "Bars since the entry filled: 0 on the bar it filled.")
+    entry_price = _trade_field("entry_price", "The average price of the entry's fills, costs included.")
+    bars = _trade_field("bars", "Bars since the first entry filled: 0 on the bar it filled.")
     entries = _trade_field("entries", "How many entries filled in this position.")
     filled = _trade_field("filled", "Whether an entry filled on this bar.")
     exited = _trade_field("exited", "Whether an exit filled on this bar, in part or whole.")
@@ -954,15 +976,18 @@ class Trade:
     _node = None  # outside a strategy's rules there is no trade to read
 
     @classmethod
-    def _of(cls, price: Type, off_grid: bool, futures: bool) -> "Trade":
+    def _of(cls, price: Type, off_grid: bool, futures: bool, average: bool = False) -> "Trade":
         """The ``Trade`` a strategy's function is called with: a ``trade`` node whose args the broker's compilation
         gives it once the rules have run (``Strategy._link_trade``), and the first place each field was read.
-        ``price``: the type of the strategy's prices; ``off_grid``: the average can leave their grid."""
+        ``price``: the type of the strategy's prices; ``off_grid``: the average can leave their grid;
+        ``average``: it is always a float price (design 0036, §3.7)."""
         self = cls()
         self._types = {**dict.fromkeys(("bars", "entries", "side", "open_r", "pending"), Ratio),
                        **dict.fromkeys(("in_position", "filled", "exited"), Bool),
                        **dict.fromkeys(("entry_price", "best", "worst", "stop", "target"), price),
                        "position": Volume, "open_profit": Price, "open_pnl": Notional, "exit_reason": Category}
+        if average:
+            self._types["entry_price"] = Price
         self._node = Expr(engine_py.TRADE, (), (), Volume, None)
         self._node.out_types = tuple(self._types[n] for n in engine_py.TRADE_FIELDS)
         self._off_grid, self._futures, self._first_read = off_grid, futures, {}
@@ -1488,7 +1513,15 @@ class Strategy(Signal):
         if costs is None:
             return None
         adv, a_s, a_h = costs
+        mark = len(_TRACES[-1]) if _TRACES else 0
         out = self.fn(*args)
+        if self._trade is not None and price.tick is not None and isinstance(out, Orders) and scaling.uses(out):
+            # design 0036, §3.7: a scaling broker's average is a float price, so the rules run again with one
+            if _TRACES:
+                del _TRACES[-1][mark:]
+            handle = self._trade
+            self._trade = Trade._of(price, self.splits or self.futures is not None, self.futures is not None, True)
+            out = self.fn(*(self._trade if a is handle else a for a in args))
         if not isinstance(out, Orders):
             report(_diag(f"strategy `{self.name}` must return `Orders(...)`, not `{type(out).__name__}`", None,
                          "not Orders", ["return Orders(entry=..., stop=..., target=...)"]))
@@ -1603,7 +1636,9 @@ class Strategy(Signal):
         if not ok:
             report(_diag(f"`{what}` must be {ty.name}, but is {v.ty.name}", v.loc, f"this is {v.ty.name}",
                          {"entry": ["use +1 for long, -1 for short, 0 for nothing, e.g. `where(up, 1.0, 0.0)`"],
-                          "exit": ["use a condition such as `close < stop_line`"]}
+                          "exit": ["use a condition such as `close < stop_line`"],
+                          **dict.fromkeys(("the fraction of part()", "the fraction of leg()"),
+                                          ["a fraction of the position is a ratio, such as `0.5` for half"])}
                          .get(what, ["a level is a price, or `from_entry(r)` with a ratio `r`"])))
             return None
         return v
@@ -1634,14 +1669,17 @@ class Strategy(Signal):
                          ['use "ignore" or "reverse"']))
             return None
         entry = self._series(o.entry, "entry", Ratio, 0.0)
-        exit_ = self._series(o.exit, "exit", Bool, 0.0)
+        if not scaling.check(self, o):
+            return None
+        exit_ = scaling.exit_series(self, o)
         management = self._management(o, price)
         if management is None:
             return None
         (fill_bar, trailing, act_mode, be_stop, off_mode), (act, off) = management
         stop_mode, stop = self._level(o.stop.distance if trailing else o.stop, "trail()" if trailing else "stop",
                                       price)
-        target_mode, target = self._level(o.target, "target", price)
+        first = o.target[0].level if isinstance(o.target, (list, tuple)) else o.target
+        target_mode, target = self._level(first, "target", price)
         trigger = o.breakeven.trigger if isinstance(o.breakeven, Breakeven) else o.breakeven
         be_mode, be = self._level(trigger, "breakeven", price)
         none = Expr("const", (), (math.nan,), Price, None)
@@ -1761,6 +1799,9 @@ class Strategy(Signal):
             roll_block = self._roll_block(price)
             if roll_block is None:
                 return None
+        scaled = scaling.block(self, o, price) if scaling.uses(o) else ()  # design 0036, phase 5
+        if scaled is None:
+            return None
         c, s = self.costs_used, self.size_used
         size_series = isinstance(s.value, Expr)  # design 0036, D4: read from the sizing block's arg, not param 2
         sizing_block = (float(size_series), float(self.size_at == "decision"))
@@ -1783,7 +1824,8 @@ class Strategy(Signal):
                  | (engine_py.FLAG_COST_SERIES if series else 0)
                  | (engine_py.FLAG_ACCOUNT if account is not None else 0)
                  | (engine_py.FLAG_ROLL if roll_block else 0)
-                 | (engine_py.FLAG_SIZING if any(sizing_block) or self.lot is not None else 0))
+                 | (engine_py.FLAG_SIZING if any(sizing_block) or self.lot is not None else 0)
+                 | (engine_py.FLAG_SCALING if scaled else 0))
         if self.capacity is not None and self._charges_funding(o) and (stop_mode != 0.0 or target_mode != 0.0
                                                                        or be_mode != 0.0):
             flags |= engine_py.FLAG_REST_FUNDING  # LUC-178: only where a bracket can fill in part and funding is charged
@@ -1830,6 +1872,8 @@ class Strategy(Signal):
                                (engine_py.FLAG_SIZING, sizing_block)):
                 if flags & bit:
                     params += tuple(block)
+            if scaled:  # design 0036, phase 5: bit 16, after the trade's
+                params += scaled[0]
         linked = self._link_trade(params, broker_args)
         if linked is None:
             return None
@@ -1839,9 +1883,12 @@ class Strategy(Signal):
             word = engine_py.FLAG_WORD
             params = params[:word] + (flags | engine_py.FLAG_TRADE,) + params[word + 1:]
             broker_args += (self._trade._node,)
+        if scaled:
+            broker_args += scaled[1]
         # "reverse" with a market-on-close argument: a second exit slot (design 0016, D3); each flag adds outputs
         names = engine_py.broker_output_names(params)
-        types = tuple(price if BROKER_TYPE[n] == Price and n not in FLOAT_PRICES else BROKER_TYPE[n] for n in names)
+        floats = FLOAT_PRICES | {"avg_price"} if scaled else FLOAT_PRICES  # a scaling broker's average is a price
+        types = tuple(price if BROKER_TYPE[n] == Price and n not in floats else BROKER_TYPE[n] for n in names)
         node = Expr("broker", broker_args, params, types[0], None)
         node.out_types = types
         outs = [node] + [Expr("slot", (node,), (float(j),), ty, None) for j, ty in enumerate(types) if j]
@@ -2146,7 +2193,7 @@ class Strategy(Signal):
     def _fill_warnings(self, bars, layout) -> None:
         """W0934 (design 0028, D6): fills on bars with zero or missing volume."""
         checks.warn(checks.strategy_fills(lambda name: bars[name].to_numpy(), layout.cache.get("checks"),
-                                          self.capacity, exit2="exit2_price" in self._broker_names))
+                                          self.capacity, slots=scaling.slot_count(self._broker_names)))
 
     @property
     def _fills_bars(self) -> bool:
@@ -2161,6 +2208,8 @@ class Strategy(Signal):
         _warn_stop_limits(self, res.bars, stacklevel)
         if self.ir.sizing:
             _warn_sizing(self, res.bars, stacklevel)
+        if self.ir.scaling:
+            scaling.warn_merged(self, res.bars, stacklevel)
         if self.ir.cost_series:
             _warn_cost_series(self, res, stacklevel)
         if self.capacity is not None:
@@ -2398,6 +2447,8 @@ def trades_from_bars(bars, capacity=False, split=None) -> tuple:
     index = bars.index
     at = None if index is None or isinstance(index, pd.RangeIndex) else index.__getitem__
     n = len(bars)
+    if scaling.is_scaled(bars):  # design 0036, phase 5
+        return scaling.trade_table(lambda c: bars[c].to_numpy(), bars, at, split)
     # bars without the second exit slot (a frame built elsewhere) have an empty one
     cols = [bars[c].to_numpy() if c in bars else np.full(n, _EMPTY_EXIT2.get(c, math.nan)) for c in _TRADE_COLUMNS]
     if capacity:
@@ -2492,6 +2543,9 @@ def average_units(x, tick) -> float:
 _TRADE_COLUMNS = ("entry_price", "exit_price", "entry_qty", "exit_reason", "trade_pnl",
                   "exit2_price", "exit2_reason", "exit2_pnl")
 _EXIT_QTY_COLUMNS = ("exit_qty", "exit2_qty")
+# what a scaling strategy's trades are read from (design 0036, phase 5)
+SCALED_FILL_COLUMNS = ("entry_price", "entry_qty", "entry_after") + tuple(
+    n for i in range(engine_py.MAX_LEGS + 1) for n in scaling.slot_names(i)[:4])
 BEFORE = -1  # the entry bar of a position held before the bars
 _EMPTY_EXIT2 = {"exit2_reason": 0.0}
 
@@ -2580,6 +2634,8 @@ def carried_exit(columns, units, split=None):
     """How a position of ``units`` held before the bars ended on them: ``exit_bar``, ``exit_price`` and ``reason`` as a
     trade's, or None while it is held. ``columns``: name -> the bars' values."""
     n = len(columns("entry_price"))
+    if columns("entry_after") is not None:  # design 0036, phase 5
+        return scaling.carried_exit(columns, [c for c in SCALED_FILL_COLUMNS if columns(c) is not None], units, split)
     cols = [np.asarray(columns(c), dtype=float) if columns(c) is not None else np.full(n, _EMPTY_EXIT2.get(c, math.nan))
             for c in _TRADE_COLUMNS + _EXIT_QTY_COLUMNS]
     # the first exit comes before any entry: only the bars up to the next one matter
@@ -3197,7 +3253,14 @@ def cost_table(b, strategy, prices=None, exact=False, times=None, split=None):
     rolls = roll_fills(lambda c: b[c] if c in b else None)
     if rolls is not None:
         f["exit2_price"], f["exit2_reason"], f["exit2_pnl"] = rolls.exit2
-    t, slot, trade = _cost_events(f, None if rolls is None else rolls.first)
+    scaled = scaling.is_scaled(b)
+    if scaled:  # design 0036, phase 5: the bars hold every fill's units, and a trade may have several entries
+        rolls, fs_ = None, scaling.all_fills(lambda c: b[c], b)
+        t = np.array([x.bar for x in fs_], dtype=np.int64)
+        slot = np.array([1 if x.slot < 0 else 0 for x in fs_], dtype=np.int64)
+        trade = scaling.trade_numbers(fs_, split)
+    else:
+        t, slot, trade = _cost_events(f, None if rolls is None else rolls.first)
     unknown = np.zeros(0, dtype=np.int64)
     if rolls is not None:  # an exit no column shows: its trade's costs aren't known
         seen = ~((slot == 2) & np.isinf(f["exit2_price"][t]))
@@ -3206,17 +3269,20 @@ def cost_table(b, strategy, prices=None, exact=False, times=None, split=None):
     pick = {0: "exit", 1: "entry", 2: "exit2"}
     col = lambda name: np.select([slot == k for k in pick], [f[f"{v}_{name}"][t] for v in pick.values()])  # noqa
     px, q, a_col, i_col = col("price"), col("qty"), col("adverse"), col("impact")
+    if scaled:
+        px, q, a_col = (np.array([getattr(x, k) for x in fs_], dtype=float) for k in ("price", "qty", "adverse"))
     # each fill's trade's entry quantity: a position a live warmup started with (trade -1) is its start's
     seed = prices.seed if prices is not None and prices.seed is not None else None
     carried = seed.row()["position"] if seed is not None and (trade < 0).any() else math.nan
-    q0 = np.r_[q[slot == 1], carried][trade]
-    side = np.where(q0 > 0.0, 1.0, -1.0) * np.where(slot == 1, 1.0, -1.0)
+    q0 = q if scaled else np.r_[q[slot == 1], carried][trade]
+    side = np.sign(q) if scaled else np.where(q0 > 0.0, 1.0, -1.0) * np.where(slot == 1, 1.0, -1.0)
     whole = q0
-    if split is not None and (np.asarray(split) != 1.0).any():
+    if split is not None and (np.asarray(split) != 1.0).any() and not scaled:
         opened = np.r_[t[slot == 1], -1][trade]
         whole = np.array([held_units(x, split, int(a), int(z)) for x, a, z in zip(q0, opened, t)], dtype=float)
     q = np.where(np.isnan(q), -whole, q)  # an exit without a quantity closes the whole position
-    reason = np.where(slot == 2, f["exit2_reason"][t], f["exit_reason"][t])
+    reason = (np.array([x.reason for x in fs_], dtype=float) if scaled
+              else np.where(slot == 2, f["exit2_reason"][t], f["exit_reason"][t]))
     money = np.zeros(len(t))  # design 0021's impact of each fill, without percent costs
     if cap and not pct:
         if prices is None:
@@ -3236,6 +3302,8 @@ def cost_table(b, strategy, prices=None, exact=False, times=None, split=None):
                                                                                  side, reason, money))
     is_entry = slot == 1
     entries = np.flatnonzero(is_entry)
+    if scaled:  # each trade's first entry
+        entries = entries[np.unique(trade[entries], return_index=True)[1]]
     q0 = q[entries]
     if pct:  # the price before costs: the fill's price less its adverse move, in whole ticks on a grid
         if tick is None:
@@ -3253,11 +3321,11 @@ def cost_table(b, strategy, prices=None, exact=False, times=None, split=None):
     np.maximum.at(last_exit, trade[exits], t[exits])
     is_open = np.zeros(n_tr, dtype=bool)
     if n_tr:  # only the last trade can still be open: no exit, or (capacity) exits that left part of it
-        mine = np.flatnonzero((trade == n_tr - 1) & exits)
+        mine = np.flatnonzero(trade == n_tr - 1)[1:] if scaled else np.flatnonzero((trade == n_tr - 1) & exits)
         left, at = q0[-1], int(t[entries[-1]])
         for i in mine:
             left, at = held_units(left, split, at, int(t[i])) + q[i], int(t[i])
-        is_open[-1] = not len(mine) or (cap and left != 0.0)
+        is_open[-1] = not len(mine) or ((cap or scaled) and left != 0.0)
     if len(unknown):
         last_exit[unknown], is_open[unknown] = unknown_at, False
     order = np.r_[np.flatnonzero(~is_open), np.flatnonzero(is_open)]
@@ -3700,7 +3768,7 @@ def _sub_ir(ir, outputs):
         todo += list(node.args) + ([node.gate] if node.gate is not None else [])
         todo += range(i + 1, i + node.n_out)  # a node with several outputs keeps its slots after it
         if node.op == engine_py.TRADE:  # a trade is half of its broker's step (design 0036, phase 4): the whole region
-            todo.append(next(j for j, x in enumerate(ir.nodes) if x.op == "broker" and x.args[-1] == i
+            todo.append(next(j for j, x in enumerate(ir.nodes) if x.op == "broker"
                              and engine_py.broker_trade(x.params)))
     order = sorted(keep)
     new = {old: k for k, old in enumerate(order)}
@@ -4087,6 +4155,20 @@ class Result(Tables):
         return cost_table(self.bars, self.strategy, self._prices, exact, times[0] if times else None,
                           self._split)
 
+    def trades_by_entry(self):
+        """The trades of a strategy with ``pyramiding=``, ``part()`` or several target legs, split by entry: each
+        exit's units are matched to the entries first in, first out, as TradingView lists trades. One row per piece:
+        ``trade`` (its row in ``trades``), its entry and exit, its units and its ``pnl``. The money is the same as in
+        ``trades``, where a trade is one position from flat to flat; only the split differs. Financing and futures
+        rolls belong to no entry and are left out (design 0036, D13)."""
+        if not self.strategy.ir.scaling:
+            raise ValueError(f"`{self.strategy.name}` has one entry and one exit per trade: read `trades`")
+        import pandas as pd
+        b = self.bars
+        at = None if b.index is None or isinstance(b.index, pd.RangeIndex) else b.index.__getitem__
+        params = next(n for n in self.strategy.ir.nodes if n.op == "broker").params
+        return scaling.by_entry(lambda c: b[c].to_numpy(), b, params, at, self._split)
+
     def excursions(self, data=None, **cols):
         """How far each closed trade went against the position and in its favour (LUC-118): a row per row of
         ``trades``, with the same index, giving the trade (``entry_bar``, ``exit_bar``, their times when the bars
@@ -4456,7 +4538,7 @@ class FuturesStep(Step):
     contract: str | None = None
 
 
-def intents(v: dict, cap=None) -> list:
+def intents(v: dict, cap=None, pyramiding=1) -> list:
     """Orders to have working at the broker from the next bar, from one bar's columns.
 
     With ``capacity=`` (``cap``: the max participation, design 0021, D12), an
@@ -4476,7 +4558,17 @@ def intents(v: dict, cap=None) -> list:
     ``qty``, the quantity decided for it (``entry_size``), the one to send.
     With account rules (design 0037), no entry is listed while the rules block
     entries on the next bar (``entry_blocked``): a resting entry stays in the
-    model and is listed again once entries are allowed."""
+    model and is listed again once entries are allowed.
+
+    With ``pyramiding=``, ``part()`` or several target legs (design 0036,
+    phase 5), the levels of a position held stay listed beside an add, whose
+    reason is ``"add"``; a part carries ``qty`` and the brackets for the rest;
+    each leg is a target of its own ``qty``, with its number, ``leg``. When
+    an add fills, the model's stop and legs cover the larger position from
+    that fill on: raise their quantities as soon as it fills, not at the
+    bar's close.
+    ``pyramiding`` is the strategy's: a resting entry on a full position's
+    side waits until flat, as any entry."""
     side = int(v["next_entry"])
     extra = {}
     if cap is not None:
@@ -4488,9 +4580,13 @@ def intents(v: dict, cap=None) -> list:
         side = 0  # design 0037: no entry can fill on the next bar (a resting one stays in the model, unlisted)
     decided = v.get("entry_size", math.nan)
     sized = {} if math.isnan(decided) else {"qty": abs(decided)}  # design 0036, D5
-    if side and math.isnan(lim) and math.isnan(trig):
+    scaled = scaling.is_scaled(v)
+    adding = scaled and side * v["position"] > 0.0 and v["entries"] < pyramiding
+    if side and math.isnan(lim) and math.isnan(trig) and not adding:
         return [{"type": "market", "side": side, "reason": "entry", **sized, **extra}]
     out = []
+    if adding and math.isnan(lim) and math.isnan(trig):
+        out, side = [{"type": "market", "side": side, "reason": "add", **sized}], 0
     if side:  # a resting entry: it can fill only while flat
         if math.isnan(trig):
             order = {"type": "limit", "side": side, "price": lim}
@@ -4500,18 +4596,24 @@ def intents(v: dict, cap=None) -> list:
             order = {"type": "stop_limit", "side": side, "price": trig, "limit": lim}
         if not math.isnan(v["entry_bars_left"]):
             order["expires_after"] = int(v["entry_bars_left"])
-        out.append({**order, "reason": "entry", **sized, **level})
+        out.append({**order, "reason": "add" if adding else "entry", **sized, **level})
     flatten = v["position"] != 0.0 and v.get("eval_event", 0.0) in (engine_py.EV_DAILY, engine_py.EV_DRAWDOWN)
     if flatten:  # design 0037: a breach at this close (financing) flattens at the next open, before anything else
         out.append({"type": "market", "side": -1 if v["position"] > 0 else 1, "qty": abs(v["position"]),
                     "reason": "account"})
     elif v["next_exit"] == 1.0:
         more = {} if cap is None else {"qty": abs(v["position"]), **extra}
+        if scaled and not math.isnan(v["exit_size"]):
+            more = {"qty": v["exit_size"]}
         out.append({"type": "market", "side": -1 if v["position"] > 0 else 1, "reason": "exit", **more})
-    elif v["position"] != 0.0:
+    if v["position"] != 0.0 and not flatten and (v["next_exit"] != 1.0 or (scaled and not math.isnan(v["exit_size"]))):
         close_side = -1 if v["position"] > 0 else 1
+        legs = scaling.legs(v) if scaled else []
         for kind in ("stop", "target"):
-            if not math.isnan(v[kind]):
+            if kind == "target" and legs:
+                out += [{"type": "limit", "side": close_side, "price": px, "qty": q, "reason": "target", "leg": i}
+                        for i, px, q in legs]
+            elif not math.isnan(v[kind]):
                 out.append({"type": "stop" if kind == "stop" else "limit", "side": close_side, "price": v[kind],
                             "qty": abs(v["position"]), "reason": kind, **level})
         if not math.isnan(v.get("rule_level", math.nan)):  # design 0037: the account level, an always-active stop
@@ -4525,7 +4627,7 @@ def on_close(v: dict) -> list:
     D6), the flat-by flatten at this close (decided from the clock: the next bar would end after the flat-by
     time) is one too, with reason ``"flat_time"``."""
     out = [{"type": "market_on_close", "reason": "close"}] if v["on_close"] == 1.0 else []
-    flat = v.get("exit_reason") == engine_py.FLAT_TIME or v.get("exit2_reason") == engine_py.FLAT_TIME
+    flat = scaling.flat_time(v)
     if flat and v.get("flat_gap") == 0.0:  # not the flatten at the open after a gap (W0962)
         out.append({"type": "market_on_close", "reason": "flat_time"})
     return out
@@ -4540,7 +4642,10 @@ def fills(v: dict, capacity=False, adverse=False) -> list:
     was to close). The bar's impact, in money, is ``values["impact"]``; each
     fill's is in its price. With ``adverse`` (a broker with percent costs,
     design 0039, D13) each fill has ``adverse``, its adverse move per unit as
-    charged (impact included), in price units."""
+    charged (impact included), in price units. A strategy that adds or
+    closes in parts (design 0036, phase 5) can have more, each with ``qty``."""
+    if scaling.is_scaled(v):
+        return scaling.step_fills(v, adverse)
     exit_ = []
     if not math.isnan(v["exit_price"]):
         exit_ = [{"kind": EXIT_REASONS.get(v["exit_reason"], "?"), "price": v["exit_price"], "pnl": v["trade_pnl"]}]
@@ -4631,6 +4736,10 @@ def evaluation_view(v: dict) -> dict:
 def _step(strategy, v: dict) -> "Step":
     """A ``Step`` from one bar's padded columns."""
     m = margin_view(v) if strategy.margin is not None else None
+    if strategy.ir.scaling:  # design 0036, phase 5
+        return Step(v, intents(v, None, scaling.max_entries(strategy.ir)),
+                    fills(v, adverse=strategy.ir.percent_costs or strategy.ir.cost_series), on_close(v),
+                    evaluation=evaluation_view(v) if strategy._account_params is not None else None)
     adverse = strategy.ir.percent_costs or strategy.ir.cost_series
     if strategy._account_params is not None:
         return Step(v, intents(v), fills(v, adverse=adverse), on_close(v), margin=m, evaluation=evaluation_view(v))

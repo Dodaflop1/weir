@@ -138,7 +138,8 @@ def build(sp, mode):
             kw["exit"] = timeframe("4h", t=t, bar="1h").last(trade.side) != trade.side
         given = {"units": units, "notional": notional, "risk": risk}[sp["size"]]
         base = {"units": 5.0, "notional": 700.0, "risk": 40.0}[sp["size"]] * (20.0 if block == "margin" else 1.0)
-        return Orders(size=given(size * base), **kw)
+        out = Orders(size=given(size * base), **kw)
+        return sp["scaling"](sp, out, sig, lvl, x) if "scaling" in sp else out  # phase 5's (test_scaling.py)
 
     if mode == "none":
         def rules(open: P, high: P, low: P, close: P, sig: Ratio, lvl: Price, stp: Price, dist: Price, x: Ratio,
@@ -166,11 +167,14 @@ def build(sp, mode):
     elif block == "timetable":
         kw["costs"] = Costs(commission_pct=0.02, slippage=by_time([("09:00", "15:00", 0.02)], 0.05, tz="UTC", bar="1h"))
     elif block == "account":
-        kw.update(account_rules=AccountRules(daily_loss=DailyLoss(150.0), max_contracts=45, calendar="24/7"), bar="1h")
+        rules_ = AccountRules(daily_loss=DailyLoss(150.0), max_contracts=45, calendar="24/7")
+        kw.update(account_rules=sp.get("rules", rules_), bar="1h")
     elif block == "split":
         kw["splits"] = True
     elif block == "financing":
         kw.update(borrow_pct=30.0, cash_pct=5.0, bar="1h")
+    if sp.get("lot"):
+        kw["lot"] = sp["lot"]
     return Strategy(rules, f"t{sp['seed']}", size_at="decision" if sp["decision"] else "fill",
                     capital=10_000.0 * (sp["sleeves"] or 1), sleeves=sp["sleeves"], **kw)
 

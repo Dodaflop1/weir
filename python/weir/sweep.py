@@ -44,7 +44,8 @@ import numpy as np
 from . import checks, engine_py, frames
 from .compiler import Layout, Signal, _engine
 from .diagnostics import WeirWarning
-from .orders import EXIT2_EMPTY, Strategy, roll_fills
+from .orders import EXIT2_EMPTY, SCALED_FILL_COLUMNS, Strategy, roll_fills
+from .scaling import closed_positions, is_scaled, slot_count
 from .portfolio import Portfolio, PortfolioResult
 from .snapshot import fingerprint as _ir_fingerprint
 
@@ -502,6 +503,8 @@ def _outputs(prog, layout: Layout):
         names = _PANEL_STRATEGY_COLUMNS + tuple(n for n in _EXIT2_COLUMNS if n in pos)
         if getattr(prog, "capacity", None) is not None:  # design 0021: partial exits (§3.3)
             names += _CAPACITY_TRADE_COLUMNS
+        if is_scaled(pos):  # design 0036, phase 5
+            names += tuple(n for n in SCALED_FILL_COLUMNS if n in pos and n not in names)
     else:
         return None
     if not all(n in pos for n in names):  # e.g. a strategy without sleeves: the reduction says why it can't run
@@ -587,7 +590,7 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
     # what a capacity broker holds changes on a split's bar too (design 0020)
     split = (np.asarray(layout.arrays[[n for n, _ in prog.inputs].index(prog.SPLIT_INPUT)] if layout.kind is None
                         else layout.long.src[prog.SPLIT_INPUT], dtype=float)
-             if prog.splits and prog.capacity is not None else None)
+             if prog.splits and (prog.capacity is not None or is_scaled(pos)) else None)
     if layout.kind is None:
         T = out.shape[1]
 
@@ -598,8 +601,10 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
         index = _single_index(layout, T)
         equity = pd.Series(out[pos["equity"]], index=index, name="equity")
         checks.warn(checks.strategy_fills(col, layout.cache.get("checks"), prog.capacity,  # W0934
-                                          exit2="exit2_price" in pos))
-        if prog.capacity is not None:
+                                          slots=slot_count(pos)))
+        if is_scaled(pos):  # design 0036, phase 5: a trade is a position, from flat to flat
+            _, x, pnl = closed_positions(col, pos, split=split)
+        elif prog.capacity is not None:
             _, x, pnl = capacity_closed_trades(col, split=split)
         else:
             rolls = roll_fills(lambda n: out[pos[n]] if n in pos else None)  # a futures strategy's (design 0038)
@@ -633,8 +638,10 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
             return out[j][at] if j is not None else np.full(len(at), EXIT2_EMPTY[name])
 
         checks.warn(checks.strategy_fills(col, layout.cache.get("checks"), prog.capacity, at,  # W0934
-                                          exit2="exit2_price" in pos))
-        if prog.capacity is not None:
+                                          slots=slot_count(pos)))
+        if is_scaled(pos):
+            e, x, pnl = closed_positions(col, pos, group=lane_lm, split=None if split is None else split[at])
+        elif prog.capacity is not None:
             e, x, pnl = capacity_closed_trades(col, group=lane_lm, split=None if split is None else split[at])
         else:
             e, x, pnl = closed_trades(col("entry_price"), col("exit_price"), col("exit_reason"), col("trade_pnl"),

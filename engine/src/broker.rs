@@ -57,6 +57,9 @@
 //! own, one more arg (the `trade` node) and seven more state values. Every broker's step is those two halves
 //! (`fills`, `orders`), called one after the other without the bit.
 //!
+//! A broker with scaling (bit 16, design 0036 phase 5, IR 32) adds to its position and closes it in parts (`scaling`, a
+//! child module): five more params, four more args, up to twenty more outputs, and the entries and legs as state.
+//!
 //! On the tick path (design 0006, §4.2): no `unwrap`, `expect`, `panic!` or
 //! `unreachable!` (denied below); indexing is in range by construction (the
 //! parser's checks, noted where it matters). No `mul_add`: every product and
@@ -64,8 +67,11 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
 
 mod account;
+mod scaling;
 
 pub(crate) use account::{AccountRules, ACCOUNT_PARAMS};
+pub(crate) use scaling::{Scaling, SCALING_PARAMS};
+use scaling::{ScaleState, SCALING_ARGS, SCALING_OUTPUTS};
 use account::{AcctBar, Evaluation, Walk, ACCOUNT_OUTPUTS};
 
 use crate::calendar::Timetable;
@@ -80,9 +86,9 @@ use crate::snapshot::{Reader, SnapshotError, Writer};
 /// costs' 3 (`O_ADVERSE`) and, with capacity too, 3 more (`O_IMPACT`), trade
 /// management's 2 (`O_MANAGEMENT`), then cost series' 4 values (`O_COSTS`) and
 /// 3 counts (`O_COST_COUNTS`), account rules' 16 (`O_ACCOUNT`), the futures roll block's 4 (`O_ROLL`)
-/// and sizing's 4 (`O_SIZING`). `Broker::outputs`
+/// sizing's 4 (`O_SIZING`) and scaling's 20 (`O_SCALING`). `Broker::outputs`
 /// gives the broker's own `n_out` of them in the file's order.
-pub const N_OUT: usize = 73;
+pub const N_OUT: usize = 73 + SCALING_OUTPUTS;
 /// The outputs of a capacity broker (design 0021) without margin or financing.
 #[cfg(test)]
 pub const N_OUT_CAPACITY: usize = 22;
@@ -101,7 +107,7 @@ pub const N_ARGS_CAPACITY: usize = 14;
 /// The most args a broker can have (every block of design 0022's flag word
 /// that this engine runs): also the width of the row `step_with_overflow`
 /// reads, in the file's order.
-pub const N_ARGS_MAX: usize = N_ARGS + 3 + 1 + 2 + 3 + 2 + 2 + 5 + 1 + 3 + 2 + 1;
+pub const N_ARGS_MAX: usize = N_ARGS + 3 + 1 + 2 + 3 + 2 + 2 + 5 + 1 + 3 + 2 + 1 + SCALING_ARGS;
 pub const N_PARAMS: usize = 15;
 /// The params of a capacity broker (design 0021, D13): the 15, the tick pair
 /// (`0 0` off a grid), the flag word, then max participation, `k` and the open
@@ -142,6 +148,8 @@ const O_RULE_LEVEL: usize = O_ACCOUNT + 5;
 const O_ROLL: usize = 65;
 /// Sizing's (design 0036, phase 3): `entry_size`, `size_invalid`, `size_zero`, `cash_short`.
 const O_SIZING: usize = 69;
+/// Scaling's (design 0036, phase 5): `scaling`'s own layout.
+const O_SCALING: usize = 73;
 
 // The fixed positions of each block's args in the row `step` reads after `Broker::arg_pos` placed them.
 const A_ON_CLOSE: usize = 9;
@@ -163,6 +171,8 @@ const A_ROLL: usize = A_ACCOUNT + 1;
 const A_SIZING: usize = A_ROLL + 3;
 /// Trade state (design 0036, phase 4): the `trade` node, after sizing's (its value is never read).
 const A_TRADE: usize = A_SIZING + 2;
+/// Scaling (design 0036, phase 5): the legs' fractions and levels, after the `trade` node.
+const A_SCALING: usize = A_TRADE + 1;
 
 /// The `trade` node's outputs (`engine_py.TRADE_FIELDS`): position, side, in_position, entry_price, bars, entries,
 /// filled, exited, exit_reason, open_profit, open_pnl, open_r, best, worst, stop, target, pending.
@@ -235,6 +245,8 @@ pub(crate) const REST_FUNDING_VERSION: u32 = 27;
 pub(crate) const SIZING_VERSION: u32 = 30;
 /// The first IR version with trade state (design 0036, phase 4): bit 15 of the flag word and the `trade` op.
 pub(crate) const TRADE_VERSION: u32 = 31;
+/// The first IR version with scaling (design 0036, phase 5): bit 16 of the flag word.
+pub(crate) const SCALING_VERSION: u32 = 32;
 
 /// Bit 0 of the broker flag word (design 0022, §5.1): capacity (design 0021).
 pub(crate) const FLAG_CAPACITY: u64 = 1;
@@ -263,10 +275,12 @@ pub(crate) const FLAG_REST_FUNDING: u64 = 8192;
 pub(crate) const FLAG_SIZING: u64 = 16384;
 /// Bit 15: trade state (design 0036, phase 4): the step split with a `trade` node.
 pub(crate) const FLAG_TRADE: u64 = 32768;
+/// Bit 16: scaling (design 0036, phase 5): pyramiding, `part()` exits, target legs.
+pub(crate) const FLAG_SCALING: u64 = 65536;
 /// The bits this engine runs.
 const FLAG_RUN: u64 = FLAG_CAPACITY | FLAG_SPLIT | FLAG_MARGIN | FLAG_FINANCING | FLAG_ENTRY_ORDERS
     | FLAG_PERCENT_COSTS | FLAG_MANAGEMENT | FLAG_COST_SERIES | FLAG_ACCOUNT | FLAG_ROLL | FLAG_REST_FUNDING
-    | FLAG_SIZING | FLAG_TRADE;
+    | FLAG_SIZING | FLAG_TRADE | FLAG_SCALING;
 
 /// The params each block this engine runs adds, in bit order (design 0022, §5.1).
 pub(crate) const CAPACITY_PARAMS: usize = 3;
@@ -335,11 +349,11 @@ impl RollBlock {
 }
 
 /// The bits of the broker flag word that designs have claimed (design 0022,
-/// §5.1; design 0026 claims bits 5 and 6, design 0036 bits 7, 9, 14 and 15, design
+/// §5.1; design 0026 claims bits 5 and 6, design 0036 bits 7, 9 and 14 to 16, design
 /// 0039 bits 8 and 10, design 0037 bit 11, design 0038 bit 12), each with its
 /// block's name and the first IR version that has it (`None`: not yet
-/// assigned; LUC-178 has bit 13). Bits 16 to 52 are reserved and must be 0.
-pub(crate) const FLAG_BITS: [(u32, &str, Option<u32>); 16] = [
+/// assigned; LUC-178 has bit 13). Bits 17 to 52 are reserved and must be 0.
+pub(crate) const FLAG_BITS: [(u32, &str, Option<u32>); 17] = [
     (0, "capacity (design 0021)", Some(CAPACITY_VERSION)),
     (1, "split adjustment (design 0020)", Some(SPLIT_VERSION)),
     (2, "margin (design 0022)", Some(MARGIN_VERSION)),
@@ -356,6 +370,7 @@ pub(crate) const FLAG_BITS: [(u32, &str, Option<u32>); 16] = [
     (13, "funding on a part-filled exit's rest (LUC-178)", Some(REST_FUNDING_VERSION)),
     (14, "sizing (design 0036)", Some(SIZING_VERSION)),
     (15, "trade state (design 0036)", Some(TRADE_VERSION)),
+    (16, "scaling (design 0036)", Some(SCALING_VERSION)),
 ];
 
 /// A flag word is a whole number below 2^53 (design 0022, §5.1).
@@ -391,7 +406,7 @@ pub(crate) fn parse_flag_word(token: &str, version: u32) -> Result<u64, String> 
         }
     }
     if rest != 0 {
-        return Err(format!("`broker`: flag word {word} sets reserved bits ({rest:#x}): bits 16 to 52 must be 0"));
+        return Err(format!("`broker`: flag word {word} sets reserved bits ({rest:#x}): bits 17 to 52 must be 0"));
     }
     Ok(word)
 }
@@ -404,7 +419,8 @@ pub(crate) fn flagged_params(flags: u64) -> usize {
                          (FLAG_FINANCING, FINANCING_PARAMS), (FLAG_ENTRY_ORDERS, ENTRY_ORDERS_PARAMS),
                          (FLAG_PERCENT_COSTS, PERCENT_COSTS_PARAMS), (FLAG_MANAGEMENT, MANAGEMENT_PARAMS),
                          (FLAG_COST_SERIES, COST_SERIES_PARAMS), (FLAG_ACCOUNT, ACCOUNT_PARAMS),
-                         (FLAG_ROLL, ROLL_PARAMS), (FLAG_SIZING, SIZING_PARAMS)] {
+                         (FLAG_ROLL, ROLL_PARAMS), (FLAG_SIZING, SIZING_PARAMS),
+                         (FLAG_SCALING, SCALING_PARAMS)] {
         if flags & bit != 0 {
             n += count;
         }
@@ -728,6 +744,8 @@ pub(crate) struct Blocks {
     pub sizing: Option<Sizing>,
     /// Design 0036, phase 4: bit 15, trade state (no params): its step is split with a `trade` node.
     pub trade: bool,
+    /// Design 0036, phase 5: bit 16, scaling.
+    pub scaling: Option<Scaling>,
 }
 
 /// The split a bar's `_split` arg gives the broker: `q` when finite and above 0, else 1 (no split). A NaN is a bar
@@ -852,6 +870,10 @@ pub struct Broker {
     /// Design 0036, phase 4: trade state. Where each of the `trade` node's args goes in the row the fills read
     /// (`A_*`), and what the bar's fills hand to its orders.
     trade: bool,
+    /// Design 0036, phase 5: scaling, its params, and its state (saved only with it).
+    scaling: bool,
+    scale: Scaling,
+    sc: ScaleState,
     fill_pos: [u8; N_TRADE_ARGS_MAX],
     n_fill: usize,
     carry: Carry,
@@ -1123,9 +1145,10 @@ impl Broker {
         let no_blocks = blocks.capacity.is_none() && !blocks.split && blocks.margin.is_none()
             && blocks.financing.is_none() && blocks.entry_orders.is_none() && blocks.percent_costs.is_none()
             && blocks.management.is_none() && blocks.cost_series.is_none() && blocks.account.is_none()
-            && blocks.roll.is_none() && !blocks.rest_funding && blocks.sizing.is_none() && !blocks.trade;
+            && blocks.roll.is_none() && !blocks.rest_funding && blocks.sizing.is_none() && !blocks.trade
+            && blocks.scaling.is_none();
         let Blocks { capacity, split, margin, financing, entry_orders, percent_costs, management, cost_series,
-                     account, roll, rest_funding, sizing, trade } =
+                     account, roll, rest_funding, sizing, trade, scaling } =
             blocks;
         if rest_funding && (capacity.is_none() || financing.is_none()) {
             return Err("`broker`: flag bit 13 (funding on a part-filled exit's rest) needs capacity and financing"
@@ -1192,9 +1215,26 @@ impl Broker {
             }
         }
         if trade {
-            // design 0036, phase 4: the `trade` node, last
+            // design 0036, phase 4: the `trade` node
             arg_pos[n_args] = A_TRADE as u8;
             n_args += 1;
+        }
+        if let Some(s) = &scaling {
+            // design 0036, phase 5: the legs' fractions and levels, last
+            for k in 0..SCALING_ARGS {
+                arg_pos[n_args] = (A_SCALING + k) as u8;
+                n_args += 1;
+            }
+            if capacity.is_some() || margin.is_some() {
+                return Err("`broker`: pyramiding or partial exits with capacity or margin are not supported (design \
+                            0036, D16)".into());
+            }
+            let in_ticks = tick.is_none() && s.modes.contains(&3.0);
+            let pins = p.get(13).map_or(false, |m| *m != 0.0) && !management.map_or(false, |m| m.be_stop);
+            if in_ticks || (s.legs > 1 && (p.get(10) == Some(&0.0) || pins)) {
+                return Err("`broker`: invalid scaling block (legs need a target and no breakeven that moves it, and a \
+                            level in ticks a tick grid)".into());
+            }
         }
         // what the bar's fills read (`engine_py.broker_fill_args`): the `trade` node's own args, in this order
         let mut fill_pos = [0u8; N_TRADE_ARGS_MAX];
@@ -1274,7 +1314,8 @@ impl Broker {
         // 0022, D14: so are a reversal at the open and a liquidation of the new position intrabar; design 0036,
         // D6: and a reversal at the open and a fill-bar stop or target of the new position; design 0037, D13: and a
         // reversal at the open and an `account` or `flat_time` flatten of the new position
-        let two_exits = (policy == 1.0 && moc == 1.0) || capacity.is_some() || (policy == 1.0 && margin.is_some())
+        // (design 0036, D15: a scaling broker has a slot more than its legs, so two at least)
+        let two_exits = scaling.is_some() || (policy == 1.0 && moc == 1.0) || capacity.is_some() || (policy == 1.0 && margin.is_some())
             || (policy == 1.0 && fill_bar) || (policy == 1.0 && account.is_some());
         let mut out_pos = [0u8; N_OUT];
         let mut n_out = 0;
@@ -1320,6 +1361,12 @@ impl Broker {
                 out_pos[n_out] = (O_SIZING + k) as u8;
                 n_out += 1;
             }
+        }
+        if let Some(s) = &scaling {
+            scaling::scaling_positions(s.legs, costbits, roll.is_some(), |k| {
+                out_pos[n_out] = k as u8;
+                n_out += 1;
+            });
         }
         let in_place = out_pos[..n_out].iter().enumerate().all(|(j, &k)| usize::from(k) == j);
         let (i_l, i_s, m_l, m_s) = match &margin {
@@ -1387,6 +1434,9 @@ impl Broker {
             pend_lot: NAN,
             pend_qty: NAN,
             trade,
+            scaling: scaling.is_some(),
+            scale: scaling.unwrap_or(Scaling { legs: 1, ..Scaling::default() }),
+            sc: ScaleState::default(),
             fill_pos,
             n_fill,
             carry: NOT_PRICED,
@@ -1452,6 +1502,12 @@ impl Broker {
         self.trade
     }
 
+    /// The `trade` node among its args.
+    pub(crate) fn trade_arg(&self) -> Option<usize> {
+        let k = self.arg_pos[..self.n_args].iter().position(|&p| usize::from(p) == A_TRADE)?;
+        self.args.get(k).copied()
+    }
+
     /// The nodes its bar's fills read, in the order its `trade` node has them.
     pub(crate) fn fill_args(&self) -> Vec<usize> {
         self.fill_pos[..self.n_fill].iter().filter_map(|p| {
@@ -1481,6 +1537,10 @@ impl Broker {
     /// (the flag word's parser refuses them earlier, and this keeps a broker
     /// built otherwise honest).
     pub(crate) fn check_version(&self, version: u32) -> Result<(), String> {
+        if self.scaling && version < SCALING_VERSION {
+            return Err(format!("`broker`: a broker with scaling (design 0036, phase 5) needs IR {SCALING_VERSION} or \
+                                later (this file is IR {version})"));
+        }
         if self.trade && version < TRADE_VERSION {
             return Err(format!("`broker`: a broker with trade state (design 0036, phase 4) needs IR {TRADE_VERSION} \
                                 or later (this file is IR {version})"));
@@ -1605,6 +1665,9 @@ impl Broker {
                 self.pend_qty = lot_units(self.pend_qty * q, self.pend_lot);
             }
         }
+        if self.scaling {
+            self.split_scaling(q, side, ps, overflow, row);
+        }
         for j in 0..2 {
             // design 0039: a latched slippage or half spread is per unit (a price, or ticks rounded up)
             let kind = self.series.as_ref().map_or(0.0, |cs| cs.kinds[j]);
@@ -1668,6 +1731,7 @@ impl Broker {
         let up = if stop_limit { target_up(ps) } else { stop_up(ps) };
         self.pend_limit = self.roll_level(self.pend_limit, r, up, overflow, row);
         self.pend_trigger = self.roll_level(self.pend_trigger, r, target_up(ps), overflow, row);
+        self.roll_scaling(r, held, side, ps, overflow, row);
     }
 
     /// The adverse move per unit of a roll leg at `raw` under `roll_costs` (in ticks on a grid): design 0039's
@@ -1729,6 +1793,7 @@ impl Broker {
         self.rolls += 1.0;
         self.out[O_ROLL] = f_old;
         self.out[O_ROLL + 1] = f_new;
+        self.out[scaling::O_ROLL_QTY] = q; // read only by a scaling broker
         self.out[O_ROLL + 2] = (c_old + c_new) + (self.adv_money(q, a_old) + self.adv_money(q, a_new));
         if self.acct.is_some() {
             self.acct_filled();
@@ -1746,9 +1811,16 @@ impl Broker {
             self.close(c, EXPIRY, NAN, false, overflow, row); // nothing to roll from: the old contract's last close
         }
         let mut roll = false;
+        if self.qty != 0.0 && !old_open.is_nan() && self.part_pending() {
+            // design 0036, phase 5: a part closes at the old contract's open; the rest rolls
+            self.pend_exit = false;
+            self.exit_part(old_open, overflow, row);
+        }
         if self.qty != 0.0 && !old_open.is_nan() {
-            let replaced = self.pend_exit || (self.pend != 0.0 && !self.rests());
-            if !replaced {
+            let replaced = self.pend_exit || (self.pend != 0.0 && !self.rests() && !self.adds());
+            if !replaced && self.scaling {
+                roll = !self.scaled_gap(old_open, overflow, row);
+            } else if !replaced {
                 let side = if self.qty > 0.0 { 1.0 } else { -1.0 };
                 let (stop, is_liq) = if self.margin.is_some() { self.with_level(side, self.stop) } else { (self.stop, false) };
                 match tv_exit_fill(side, old_open, old_open, old_open, stop, self.target, self.tick.is_some()) {
@@ -1835,7 +1907,8 @@ impl Broker {
             if !o.is_nan() {
                 let acct = self.acct.take();
                 self.roll_open(roll_r, old_open, o, overflow, row);
-                if self.qty != 0.0 && !old_open.is_nan() && (self.pend_exit || (self.pend != 0.0 && !self.rests())) {
+                if self.qty != 0.0 && !old_open.is_nan()
+                    && (self.pend_exit || (self.pend != 0.0 && !self.rests() && !self.adds())) {
                     // a pending exit or reversal replaced the roll (§4.1): the old contract closes at its open here
                     let reverse = self.pend != 0.0 && !self.rests();
                     self.pend_exit = false;
@@ -1876,8 +1949,8 @@ impl Broker {
     /// The average price as a level (a breakeven floor, a target pinned at the entry): itself, but on a tick grid
     /// after a split, where it is a fraction of a tick (design 0020), back on the grid by direction.
     fn avg_level(&self, up: bool, overflow: &mut Overflow, row: usize) -> f64 {
-        if self.tick.is_some() && fractional(self.avg) {
-            return self.round_level(self.price(self.avg), up, overflow, row);
+        if self.tick.is_some() && (self.scaling || fractional(self.avg)) {
+            return self.round_level(self.avg_price(), up, overflow, row);
         }
         self.avg
     }
@@ -1914,10 +1987,19 @@ impl Broker {
         }
     }
 
+    /// `level` for the position held, at its average.
+    fn level_avg(&self, mode: f64, v: f64, side: f64, up: bool, overflow: &mut Overflow, row: usize) -> f64 {
+        if self.scaling && mode == 2.0 {
+            let p = self.avg;
+            return self.round_level(p * if p < 0.0 { 1.0 - side * v } else { 1.0 + side * v }, up, overflow, row);
+        }
+        self.level(mode, v, side, self.avg, up, overflow, row)
+    }
+
     // --- design 0036, phase 2: the trail's and the breakeven floor's levels ---------------
 
     /// A trailing stop `d` behind `best` (D7), on the grid the way a stop rounds: `d` a float price (stop mode 1),
-    /// `from_entry`'s fraction of `refp`, the fill price or average (mode 2), or whole ticks (mode 3). A distance
+    /// `from_entry`'s fraction of `refp`, the fill price or average as a price (mode 2), or whole ticks (mode 3). A distance
     /// that is NaN, negative or infinite gives no level. Mirrors `Broker._trail_level`.
     #[allow(clippy::too_many_arguments)]
     fn trail_level(&self, best: f64, d: f64, side: f64, refp: f64, overflow: &mut Overflow, row: usize) -> f64 {
@@ -1927,7 +2009,7 @@ impl Broker {
         if self.stop_mode == 3.0 {
             return overflow.checked(ticks(best) - ticks(side * d), row);
         }
-        let dist = if self.stop_mode == 1.0 { d } else { self.price(refp).abs() * d };
+        let dist = if self.stop_mode == 1.0 { d } else { refp.abs() * d };
         self.round_level(self.price(best) - side * dist, stop_up(side), overflow, row)
     }
 
@@ -1937,7 +2019,7 @@ impl Broker {
     #[allow(clippy::too_many_arguments)]
     fn entry_stop(&self, v: f64, side: f64, px: f64, raw: f64, overflow: &mut Overflow, row: usize) -> f64 {
         if self.mgmt.trail {
-            if self.mgmt.act_mode == 0.0 { self.trail_level(raw, v, side, px, overflow, row) } else { NAN }
+            if self.mgmt.act_mode == 0.0 { self.trail_level(raw, v, side, self.price(px), overflow, row) } else { NAN }
         } else {
             self.level(self.stop_mode, v, side, px, stop_up(side), overflow, row)
         }
@@ -1957,9 +2039,9 @@ impl Broker {
                 NAN
             }
         } else if m == 2.0 {
-            self.level(2.0, off, side, self.avg, stop_up(side), overflow, row)
+            self.level_avg(2.0, off, side, stop_up(side), overflow, row)
         } else {
-            self.round_level(self.price(self.avg) + side * off, stop_up(side), overflow, row)
+            self.round_level(self.avg_price() + side * off, stop_up(side), overflow, row)
         }
     }
 
@@ -1969,7 +2051,7 @@ impl Broker {
         if !self.trail_on {
             return self.stop;
         }
-        let level = self.trail_level(self.best, d, side, self.avg, overflow, row);
+        let level = self.trail_level(self.best, d, side, self.avg_price(), overflow, row);
         if planted(Bug::TrailLoosens) && !level.is_nan() {
             return level;
         }
@@ -2097,6 +2179,9 @@ impl Broker {
     #[inline]
     fn money_move(&self, q: f64, px: f64) -> f64 {
         let weight = q * self.pv;
+        if self.scaling {
+            return weight * (self.price(px) - self.avg); // design 0036, §3.7: the average is a price
+        }
         match &self.tick {
             // design 0020: a fractional average after a split
             Some(tick) if fractional(self.avg) => tick.money_move_frac(weight, px - self.avg),
@@ -2114,7 +2199,9 @@ impl Broker {
     fn size(&self, side: f64, px: f64, stop: f64) -> f64 {
         // the size and the lot read at the decision (design 0036, D4, D5)
         let size = if self.size_series { self.pend_size } else { self.size_value };
-        self.whole_lots(self.size_units(side, px, stop, size, self.cash), self.pend_lot)
+        // an add (design 0036, phase 5) takes a percentage of the equity marked at its own fill
+        let equity = if self.scaling { self.equity_at(px) } else { self.cash };
+        self.whole_lots(self.size_units(side, px, stop, size, equity), self.pend_lot)
     }
 
     /// `q` toward zero to whole contracts (design 0038, D7) and to whole lots (design 0036, §3.6: 0015 D8's rule);
@@ -2199,7 +2286,9 @@ impl Broker {
             return None;
         }
         if q == 0.0 {
-            self.zero_lots();
+            if !self.at_limit(side) {
+                self.zero_lots();
+            }
             return None;
         }
         Some((size, lot, q))
@@ -2219,7 +2308,13 @@ impl Broker {
         if self.tick.is_some() && px.is_nan() {
             return NAN;
         }
-        let stop = if self.size_mode == 3.0 { self.entry_stop(stop_in, side, px, raw, overflow, row) } else { NAN };
+        let stop = if self.size_mode != 3.0 {
+            NAN
+        } else if self.adding(side) {
+            self.stop // an add's risk is to the stop in force (design 0036, §3.7)
+        } else {
+            self.entry_stop(stop_in, side, px, raw, overflow, row)
+        };
         let equity = self.cash + if self.qty != 0.0 { self.money_move(self.qty, c) } else { 0.0 };
         if self.size_mode == 2.0 && (equity.is_nan() || equity <= 0.0) {
             return NAN; // nothing to take a percentage of, with margin too: the order can't be sized
@@ -2241,7 +2336,8 @@ impl Broker {
     /// chain).
     fn cash_short(&self, q: f64, fill: f64, comm: f64) -> bool {
         q > 0.0 && self.margin.is_none() && self.roll.is_none() && self.pv == 1.0
-            && q * self.price(fill) + comm > self.cash
+            && (q * self.price(fill) + if self.scaling && self.qty != 0.0 { self.qty * self.avg } else { 0.0 }) + comm
+                > self.cash
     }
 
     /// `entry_size`: the quantity decided for the entry waiting or resting now, NaN without one.
@@ -2688,7 +2784,9 @@ impl Broker {
         let adverse = self.adverse(raw, 0.0, overflow, row);
         let px = self.fill_price(raw, side * adverse, overflow, row);
         let valid = self.tick.is_none() || !px.is_nan();
-        let stop = if valid && self.size_mode == 3.0 {
+        let stop = if valid && self.size_mode == 3.0 && self.scaling && self.qty != 0.0 {
+            self.stop // an add's risk is to the stop in force (design 0036, §3.7)
+        } else if valid && self.size_mode == 3.0 {
             self.entry_stop(self.pend_stop, side, px, raw, overflow, row)
         } else {
             NAN
@@ -2720,7 +2818,7 @@ impl Broker {
                 q = lot_units(q, self.pend_lot); // design 0036, phase 3: and to whole lots
             }
         }
-        if self.sizing && q == 0.0 {
+        if self.sizing && q == 0.0 && !self.at_limit(side) {
             self.zero_lots();
         }
         if self.margin.is_some() && valid && !q.is_nan() {
@@ -2740,7 +2838,7 @@ impl Broker {
                 q = q.trunc() + 0.0; // design 0038, D7: the cut rounds toward zero, to whole contracts
             }
         }
-        if self.roll.is_some() && valid && q == 0.0 {
+        if self.roll.is_some() && valid && q == 0.0 && !self.at_limit(side) {
             self.out[O_ROLL + 3] = 1.0; // design 0038, D7: a size that rounds to 0 contracts places nothing
         }
         let capacity = self.capacity;
@@ -2770,8 +2868,16 @@ impl Broker {
                 self.out[O_SIZING + 3] = 1.0;
             }
             self.cash -= comm;
+            if self.scaling {
+                self.entry_place();
+                if self.qty != 0.0 {
+                    self.add_fill(q, fill, comm, adverse);
+                    self.drop_rest();
+                    return;
+                }
+            }
             self.qty = q;
-            self.avg = fill;
+            self.avg = if self.scaling { self.price(fill) } else { fill };
             self.entry_comm = comm;
             self.roll_cash = 0.0;
             self.rolls = 0.0;
@@ -2802,7 +2908,7 @@ impl Broker {
                 self.stop = if self.mgmt.trail {
                     // a trail from the fill point (D7, §3.5): on the fill bar's path only, once on
                     if self.mgmt.fill_bar && self.trail_on {
-                        self.trail_level(raw, self.pend_stop, side, fill, overflow, row)
+                        self.trail_level(raw, self.pend_stop, side, self.price(fill), overflow, row)
                     } else {
                         NAN
                     }
@@ -2812,6 +2918,9 @@ impl Broker {
                     self.level(self.stop_mode, self.pend_stop, side, fill, stop_up(side), overflow, row)
                 };
                 self.target = self.level(self.target_mode, self.pend_target, side, fill, target_up(side), overflow, row);
+            }
+            if self.scaling {
+                self.first_entry(side, fill, overflow, row);
             }
             self.out[4] = fill;
             self.out[12] = q;
@@ -2846,6 +2955,9 @@ impl Broker {
     /// price, P&L or commission), and the rest carries.
     #[allow(clippy::too_many_arguments)]
     fn close(&mut self, px: f64, reason: f64, w: f64, forced: bool, overflow: &mut Overflow, row: usize) -> bool {
+        if self.scaling {
+            return self.close_units(px, reason, f64::INFINITY, overflow, row);
+        }
         match self.capacity {
             Some(cap) => self.close_capped(&cap, px, reason, w, forced, overflow, row),
             None => self.close_whole(px, reason, overflow, row),
@@ -3025,7 +3137,7 @@ impl Broker {
         let side = if self.qty == 0.0 { 0.0 } else if self.qty > 0.0 { 1.0 } else { -1.0 };
         let (mut profit, mut pnl, mut r) = (NAN, NAN, NAN);
         if self.qty != 0.0 && !c.is_nan() {
-            profit = side * self.price(c - self.avg);
+            profit = side * if self.scaling { self.price(c) - self.avg } else { self.price(c - self.avg) };
             pnl = self.money_move(self.qty, c) - self.entry_comm;
             if self.financing.is_some() {
                 pnl -= self.fin;
@@ -3038,7 +3150,8 @@ impl Broker {
             }
         }
         let held = flag(self.qty != 0.0);
-        [self.qty, side, held, self.avg, self.t_bars, held, flag(!self.out[4].is_nan()), flag(self.t_reason != 0.0),
+        let entries = if self.scaling { self.entries_held() } else { held };
+        [self.qty, side, held, self.avg, self.t_bars, entries, flag(!self.out[4].is_nan()), flag(self.t_reason != 0.0),
          self.t_reason, profit, pnl, r, self.best, self.t_worst, self.t_stop, self.t_target, self.t_pend]
     }
 
@@ -3129,6 +3242,9 @@ impl Broker {
             for v in [self.t_bars, self.t_worst, self.r_unit, self.t_stop, self.t_target, self.t_pend] {
                 w.f64(v);
             }
+        }
+        if self.scaling {
+            self.save_scaling(w);
         }
     }
 
@@ -3244,6 +3360,9 @@ impl Broker {
             r.check(ok, "a broker's bars in the trade out of range")?;
             r.check([-1.0, 0.0, 1.0].contains(&self.t_pend), "a broker's pending side out of range")?;
         }
+        if self.scaling {
+            self.load_scaling(r)?;
+        }
         Ok(())
     }
 
@@ -3252,12 +3371,12 @@ impl Broker {
         self.acct.as_ref().and_then(|_| self.before_roll().last().copied())
     }
 
-    /// Its args before the roll block's three (design 0038), sizing's two and the trade's one (design 0036): all of
+    /// Its args before the roll block's three (design 0038), sizing's two, the trade's one and scaling's four (design 0036): all of
     /// them without.
     fn before_roll(&self) -> &[usize] {
         let a = self.args();
         let after = if self.roll.is_some() { 3 } else { 0 } + if self.sizing { 2 } else { 0 }
-            + usize::from(self.trade);
+            + usize::from(self.trade) + if self.scaling { SCALING_ARGS } else { 0 };
         &a[..a.len().saturating_sub(after)]
     }
 
@@ -3314,7 +3433,8 @@ impl Broker {
     #[inline]
     fn fills(&mut self, a: &[f64; N_ARGS_MAX], overflow: &mut Overflow, row: usize) -> Carry {
         let [o, h, l, c, _, _, _, _, _, on_close, _, open_ref, volume, delisting, _, _, t, borrow_in, funding_in, _, _,
-             _, _, s0, s1, s2, s3, t_cost, _, t_acct, roll_r, old_open, expire_in, _, _, _] = *a;
+             _, _, s0, s1, s2, s3, t_cost, _, t_acct, roll_r, old_open, expire_in, _, _, _,
+             _, _, _, _] = *a;
         let liq = if self.margin.is_some() { self.liq_shown(NAN) } else { NAN };
         #[rustfmt::skip]
         let out = [self.qty, self.avg, self.cash, NAN, NAN, NAN, 0.0, NAN, self.pend, 0.0, self.stop, self.target,
@@ -3335,8 +3455,14 @@ impl Broker {
                    // design 0038: roll_old_price, roll_new_price, roll_cost, zero_size
                    NAN, NAN, 0.0, 0.0,
                    // design 0036, phase 3: entry_size, size_invalid, size_zero, cash_short
-                   self.entry_size(), 0.0, 0.0, 0.0];
+                   self.entry_size(), 0.0, 0.0, 0.0,
+                   // design 0036, phase 5: written below when the broker has them
+                   NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN];
         self.out = out;
+        if self.scaling {
+            self.start_bar();
+            self.scaling_outputs();
+        }
         self.exits = 0;
         self.t_reason = 0.0;
         if self.series.is_some() {
@@ -3381,7 +3507,10 @@ impl Broker {
                 // a futures roll's reversal opened a position on a row without prices
                 self.t_bars = 0.0;
                 self.t_stop = self.stop;
-                self.t_target = self.target;
+                self.t_target = self.shown_target();
+            }
+            if self.scaling {
+                self.show_scaling();
             }
             return NOT_PRICED;
         }
@@ -3445,7 +3574,8 @@ impl Broker {
         let mut start = o; // design 0022: where the path after the fills starts (a limit filled inside the bar)
         let mut filled_at_open = false; // (a planted bug: the level inactive on the fill bar)
         // design 0036, phase 2: the bar's intrabar path, and the segment of it where this bar's entry filled
-        let mut path = if self.management || acct || self.trade { tv_path(o, h, l, c, ticked) } else { [o, h, l, c] };
+        let walks = self.management || acct || self.trade || self.scaling;
+        let mut path = if walks { tv_path(o, h, l, c, ticked) } else { [o, h, l, c] };
         let mut seg = None;
         if self.expired && self.pend != 0.0 && !self.rests() {
             self.pend = 0.0; // design 0038: no entry from an expiry until the next contract is held
@@ -3454,12 +3584,23 @@ impl Broker {
             let side = self.pend;
             let before = self.cash;
             let held = self.qty != 0.0;
-            let closed = self.qty == 0.0 || self.close(o_close, REVERSE, w_open, false, overflow, row);
-            if acct && held && closed {
+            let add = self.adds(); // design 0036, D13: it joins the position
+            let closed = add || self.qty == 0.0 || self.close(o_close, REVERSE, w_open, false, overflow, row);
+            if acct && held && closed && !add {
                 // design 0037: a breach on the closing leg cancels the new leg (D5)
                 self.post_fill(o_close);
             }
-            if acct && closed && self.qty == 0.0 && (self.pend == 0.0 || self.refuse_entry(t_acct)) {
+            if add {
+                if acct && self.refuse_entry(t_acct) {
+                    self.pend = 0.0;
+                } else {
+                    let e = self.cash;
+                    self.open(side, o, NAN, e, overflow, row);
+                }
+                let walk = Walk { path, seg: 0, start: o };
+                (u_open, _) = self.scaled_bar(&bar, walk, true, NAN, t_acct, true, overflow, row);
+                brackets = true;
+            } else if acct && closed && self.qty == 0.0 && (self.pend == 0.0 || self.refuse_entry(t_acct)) {
                 self.pend = 0.0;
             } else if closed && self.qty == 0.0 {
                 let e = if planted(Bug::CutBeforeReversalClose) { before } else { self.cash };
@@ -3476,7 +3617,9 @@ impl Broker {
                 }
                 self.pend = 0.0;
             }
-            u_open = self.qty;
+            if !add {
+                u_open = self.qty;
+            }
         } else if self.pend != 0.0 && self.qty == 0.0 && self.stale() && !planted(Bug::StaleRestFills) {
             // design 0039, D4: while a cost is older than max_age a resting entry is a new trade that can't open:
             // it keeps resting (its age still counts at the close), and the bar is counted (W0972)
@@ -3497,7 +3640,7 @@ impl Broker {
                 let e = self.cash;
                 self.open(side, raw, w, e, overflow, row);
                 filled_at_open = true;
-                seg = Some(if raw == o || !(self.management || acct || self.trade) { 0 } else { path_segment(&path, raw) });
+                seg = Some(if raw == o || !walks { 0 } else { path_segment(&path, raw) });
                 if raw == o {
                     // filled at the open; a limit filled inside the bar holds nothing across it (D10)
                     u_open = self.qty;
@@ -3505,6 +3648,18 @@ impl Broker {
                     start = raw; // its position exists from the limit on: the level's path starts there
                 }
             }
+        } else if self.scaling && self.qty != 0.0 && (!self.pend_exit || self.part_pending()) {
+            // design 0036, phase 5: a part at the open, then the brackets, the legs and a resting add along the path
+            if self.pend_exit {
+                self.exit_part(o_close, overflow, row);
+            }
+            u_open = 0.0;
+            if self.qty != 0.0 {
+                let raw = if self.adds() && self.rests() { self.rest_fill(o, h, l) } else { NAN };
+                let walk = Walk { path, seg: 0, start: o };
+                (u_open, _) = self.scaled_bar(&bar, walk, true, raw, t_acct, true, overflow, row);
+            }
+            brackets = true;
         } else if self.pend_exit && self.qty != 0.0 {
             if self.close(o_close, if resting { REST } else { EXIT }, w_open, false, overflow, row) && acct {
                 self.post_fill(o_close);
@@ -3539,7 +3694,18 @@ impl Broker {
         }
         let level_on = !(planted(Bug::LevelInactiveOnFillBar) && filled_at_open)
             && !planted(Bug::LiquidationOnClose);
-        if acct {
+        if self.scaling {
+            if !brackets && self.qty != 0.0 {
+                let walk = Walk { path, seg: seg.unwrap_or(0), start };
+                let fill_bar = self.mgmt.fill_bar && seg.is_some();
+                let (u, taken) = self.scaled_bar(&bar, walk, fill_bar, NAN, t_acct, true, overflow, row);
+                u_open = u;
+                if seg.is_some() {
+                    path = taken.path;
+                    seg = Some(taken.seg);
+                }
+            }
+        } else if acct {
             if !brackets && self.qty != 0.0 {
                 // D2: the account level acts on the fill bar too; with `path="worst"` the walk may take the other
                 // order, and the rest of the bar (the best price since the fill) follows it
@@ -3626,7 +3792,7 @@ impl Broker {
                 self.t_worst = tighter(-side, self.t_worst, worst);
                 self.t_bars += 1.0;
                 self.t_stop = self.stop;
-                self.t_target = self.target;
+                self.t_target = self.shown_target();
             }
         }
         Carry { priced: true, moc, resting, bar_best }
@@ -3637,7 +3803,8 @@ impl Broker {
     #[inline]
     fn orders(&mut self, a: &[f64; N_ARGS_MAX], carry: Carry, overflow: &mut Overflow, row: usize) {
         let [_, h, l, c, entry, exit, stop_in, target_in, limit_in, _, be_in, _, _, _, i_series, m_series, _, borrow_in,
-             _, trigger_in, cancel_in, act_in, off_in, s0, s1, s2, s3, t_cost, _, _, _, _, _, size, lot, _] = *a;
+             _, trigger_in, cancel_in, act_in, off_in, s0, s1, s2, s3, t_cost, _, _, _, _, _, size, lot, _, _, _, _,
+             _] = *a;
         let Carry { moc, resting, bar_best, .. } = carry;
         let acct = self.acct.is_some();
 
@@ -3660,7 +3827,7 @@ impl Broker {
         if self.mgmt.trail && self.qty != 0.0 && !self.trail_on && !self.exiting {
             // design 0036, phase 2: the trail's activation by this bar
             let side = if self.qty > 0.0 { 1.0 } else { -1.0 };
-            let act = self.level(self.mgmt.act_mode, act_in, side, self.avg, target_up(side), overflow, row);
+            let act = self.level_avg(self.mgmt.act_mode, act_in, side, target_up(side), overflow, row);
             if if side > 0.0 { bar_best > act } else { bar_best < act } {
                 // false for a NaN level
                 self.trail_on = true;
@@ -3672,20 +3839,23 @@ impl Broker {
             let side = if self.qty > 0.0 { 1.0 } else { -1.0 };
             let s_on = self.stop_mode != 0.0;
             let t_on = self.target_mode != 0.0;
-            let any_nan = (s_on && stop_in.is_nan()) || (t_on && target_in.is_nan());
+            // a leg that has filled has no level left to move (design 0036, D14)
+            let t1 = t_on && !self.first_leg_done();
+            let any_nan = (s_on && stop_in.is_nan()) || (t1 && target_in.is_nan()) || self.legs_nan(a);
             if (s_on || t_on) && !any_nan {
                 let stop = if self.mgmt.trail {
                     // the ratchet (D7): a trail level that is NaN keeps the stop, and blocks nothing
                     self.trailed(side, stop_in, overflow, row)
                 } else {
-                    self.level(self.stop_mode, stop_in, side, self.avg, stop_up(side), overflow, row)
+                    self.level_avg(self.stop_mode, stop_in, side, stop_up(side), overflow, row)
                 };
-                let target = if !self.pinned {
-                    self.level(self.target_mode, target_in, side, self.avg, target_up(side), overflow, row)
+                let target = if !self.pinned && t1 {
+                    self.level_avg(self.target_mode, target_in, side, target_up(side), overflow, row)
                 } else {
                     self.target
                 };
-                let invalid = (s_on && !self.mgmt.trail && stop.is_nan()) || (t_on && !self.pinned && target.is_nan());
+                let (levels, bad_leg) = self.leg_targets(a, side, overflow, row);
+                let invalid = bad_leg || (s_on && !self.mgmt.trail && stop.is_nan()) || (t1 && !self.pinned && target.is_nan());
                 if self.tick.is_none() || !invalid {
                     if s_on {
                         self.stop = stop;
@@ -3693,10 +3863,16 @@ impl Broker {
                     if t_on && !self.pinned {
                         self.target = target;
                     }
+                    self.set_leg_targets(levels);
                 }
             }
+        } else if self.added_now() && self.qty != 0.0 && !self.mgmt.trail {
+            self.replace_levels(overflow, row);
         } else if self.qty != 0.0 && self.mgmt.trail {
             // a frozen trail: the distance decided with the entry
+            if self.added_now() {
+                self.replace_levels(overflow, row);
+            }
             let side = if self.qty > 0.0 { 1.0 } else { -1.0 };
             self.stop = self.trailed(side, self.trail_d, overflow, row);
         }
@@ -3706,7 +3882,7 @@ impl Broker {
             let side = if self.qty > 0.0 { 1.0 } else { -1.0 };
             let mut fired = false;
             if self.floor.is_nan() {
-                let trigger = self.level(self.be_mode, be_in, side, self.avg, target_up(side), overflow, row);
+                let trigger = self.level_avg(self.be_mode, be_in, side, target_up(side), overflow, row);
                 if if side > 0.0 { bar_best > trigger } else { bar_best < trigger } {
                     // false for a NaN trigger
                     self.floor = self.floor_level(off_in, side, overflow, row);
@@ -3720,7 +3896,7 @@ impl Broker {
         if self.qty != 0.0 && self.be_mode != 0.0 && !self.mgmt.be_stop && !self.pinned && !self.exiting {
             let side = if self.qty > 0.0 { 1.0 } else { -1.0 };
             // reached by a fall for a long
-            let trigger = self.level(self.be_mode, be_in, side, self.avg, stop_up(side), overflow, row);
+            let trigger = self.level_avg(self.be_mode, be_in, side, stop_up(side), overflow, row);
             if if side > 0.0 { l < trigger } else { h > trigger } {
                 // false for a NaN trigger
                 self.target = self.avg_level(target_up(side), overflow, row);
@@ -3747,10 +3923,19 @@ impl Broker {
         let ins = SizeInputs { size, lot, t_cost, now: [s0, s1, s2, s3] };
         let resting_type = self.entry_type != 0.0 || self.stop_type != 0.0;
         let unborrowable = self.financing.is_some() && borrow_in.is_nan();
+        let mut wants_exit = !exit.is_nan() && exit != 0.0;
+        let mut part = (NAN, NAN);
+        if wants_exit && self.takes_parts() {
+            part = self.part_units(exit, lot);
+            wants_exit = part.0 != 0.0;
+        }
         if !entry.is_nan() && entry != 0.0 && !self.exiting {
             // an exit in progress finishes first (D5)
             let side = if entry > 0.0 { 1.0 } else { -1.0 };
-            let held = if self.qty == 0.0 { 0.0 } else if self.qty > 0.0 { 1.0 } else { -1.0 };
+            let mut held = if self.qty == 0.0 { 0.0 } else if self.qty > 0.0 { 1.0 } else { -1.0 };
+            if self.adding(side) && (!wants_exit || resting_type) {
+                held = 0.0; // design 0036, D13: an add is placed as an entry from flat is, but not over a market exit
+            }
             if side < 0.0 && unborrowable
                 && (resting_type || held == 0.0 || (self.policy == 1.0 && held != side)) {
                 // design 0022 (D9): a NaN borrow rate at the decision close means the instrument can't be
@@ -3762,7 +3947,7 @@ impl Broker {
             } else if resting_type {
                 // a limit, stop or stop-limit rests even while in a position, and fills once flat
                 if self.placing(true) {
-                    self.place_rest(side, limit_in, trigger_in, stop_in, target_in, c, &ins, overflow, row);
+                    self.place_rest(side, limit_in, trigger_in, stop_in, target_in, c, &ins, a, overflow, row);
                 }
             } else if held == 0.0 || (self.policy == 1.0 && held != side) {
                 if self.placing(false) {
@@ -3777,6 +3962,7 @@ impl Broker {
                         self.pend_stop = stop_in;
                         self.pend_target = target_in;
                         (self.pend_size, self.pend_lot, self.pend_qty) = sized;
+                        self.decide_legs(a);
                     }
                 } else if held != 0.0 && self.armed() {
                     // design 0037: a reversal whose new leg the account rules refuse still closes the position, as
@@ -3792,8 +3978,11 @@ impl Broker {
             self.out[O_REFUSED] = 1.0;
         }
         let market_entry = self.pend != 0.0 && !self.rests();
-        if !market_entry && self.qty != 0.0 && !exit.is_nan() && exit != 0.0 {
+        if !market_entry && self.qty != 0.0 && wants_exit {
             self.pend_exit = true;
+            if self.takes_parts() {
+                self.set_part(part);
+            }
         }
 
         let equity = self.cash + if self.qty != 0.0 { self.money_move(self.qty, c) } else { 0.0 };
@@ -3839,6 +4028,9 @@ impl Broker {
         }
         if self.sizing {
             self.out[O_SIZING] = self.entry_size();
+        }
+        if self.scaling {
+            self.show_scaling();
         }
     }
 
@@ -3978,7 +4170,7 @@ impl Broker {
     /// This close's resting entry request (§3.2). Mirrors `Broker._place_rest`.
     #[allow(clippy::too_many_arguments)]
     fn place_rest(&mut self, side: f64, limit_in: f64, trigger_in: f64, stop_in: f64, target_in: f64, c: f64,
-                  ins: &SizeInputs, overflow: &mut Overflow, row: usize) {
+                  ins: &SizeInputs, a: &[f64; N_ARGS_MAX], overflow: &mut Overflow, row: usize) {
         let mut stop = NAN;
         if self.stop_type != 0.0 {
             // a buy stop is reached by a rise, a sell stop by a fall
@@ -4017,6 +4209,7 @@ impl Broker {
         self.pend_trigger = stop;
         self.pend_stop = stop_in;
         self.pend_target = target_in;
+        self.decide_legs(a);
         self.age = 0.0;
     }
 }

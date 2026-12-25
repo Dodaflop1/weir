@@ -32,10 +32,12 @@ class StrategyTrades:
     trade's entry."""
 
     def __init__(self, instrument, strategy):
-        from ..orders import _EXIT_QTY_COLUMNS, _TRADE_COLUMNS
+        from ..orders import _EXIT_QTY_COLUMNS, _TRADE_COLUMNS, SCALED_FILL_COLUMNS
         self.instrument = instrument
         self.capacity, self.splits = strategy.capacity is not None, strategy.splits
         self.columns = _TRADE_COLUMNS + _EXIT_QTY_COLUMNS
+        if strategy.ir.scaling:  # design 0036, phase 5
+            self.columns = tuple(c for c in SCALED_FILL_COLUMNS if c in strategy.bar_columns)
         self.bars = []  # (t, values, split) since the open trade's entry
 
     def step(self, t, v, split) -> list:

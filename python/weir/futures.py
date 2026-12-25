@@ -1364,12 +1364,15 @@ def finish(program, res, r: StageRun) -> int:
     new = bars["roll_new_price"].to_numpy(dtype=np.float64)
     cost = bars["roll_cost"].to_numpy(dtype=np.float64)
     pos = bars["position"].to_numpy(dtype=np.float64)
+    units = bars["roll_qty"].to_numpy(dtype=np.float64) if "roll_qty" in bars else None
     contract = frame["_contract"].to_numpy(dtype=np.float64).astype(np.int64)
     rolled = ~np.isnan(old)
     prev = {int(i): int(contract[i - 1]) if i > 0 else int(contract[i]) for i in fill_rows(frame)}
     legs = []
     for i in np.flatnonzero(rolled):
         q = float(pos[i - 1]) if i > 0 else 0.0  # the position held into the bar: a roll keeps its count
+        if units is not None:  # design 0036, phase 5: a part may have closed at the old contract's open first
+            q = float(units[i])
         side = 1.0 if q > 0 else -1.0
         t = bars.index[i]
         legs.append({"t": t, "row": int(i), "contract": r.names[prev[int(i)]], "side": -side, "qty": abs(q),
@@ -1380,8 +1383,9 @@ def finish(program, res, r: StageRun) -> int:
     r.zero_size = int(np.nansum(bars["zero_size"].to_numpy(dtype=np.float64)))
     reasons = bars["exit_reason"].to_numpy(dtype=np.float64)
     r.expired = int((reasons == 11.0).sum())
-    if "exit2_reason" in bars:
-        r.expired += int((bars["exit2_reason"].to_numpy(dtype=np.float64) == 11.0).sum())
+    for k in ("exit2_reason", "exit3_reason", "exit4_reason"):
+        if k in bars:
+            r.expired += int((bars[k].to_numpy(dtype=np.float64) == 11.0).sum())
     r.first_expired = int(np.flatnonzero(reasons == 11.0)[0]) if (reasons == 11.0).any() else None
     tr = res.trades
     rolls_n, rcost, ec, xc = [], [], [], []
@@ -1792,8 +1796,13 @@ class LiveChain:
         replaced = v["next_exit"] == 1.0 or (v["next_entry"] != 0.0 and v["position"] != 0.0
                                              and math.isnan(v["entry_limit"]) and math.isnan(v["entry_stop"]))
         q = v["position"]
+        scaled = "roll_qty" in v  # design 0036, phase 5: a part or an add doesn't replace the roll
+        part = scaled and v["next_exit"] == 1.0 and not math.isnan(v["exit_size"])
+        adding = any(it.get("reason") == "add" for it in step.intents)
+        if part or adding:
+            replaced = False
         for it in step.intents:
-            entry = it.get("reason") == "entry"
+            entry = it.get("reason") in ("entry", "add")
             if entry and roll is not None and q != 0.0 and it.get("type") == "market" and replaced:
                 # a reversal replacing the roll (§4.1): the backtest closes the old contract at its open and opens
                 # the new position in the next contract, so the runner gets the two orders, each in its contract
@@ -1802,19 +1811,20 @@ class LiveChain:
             intents.append({**it, "contract": nxt if entry else held})
         if roll is not None and q != 0.0 and not replaced and not math.isnan(q):
             side = 1 if q > 0 else -1
+            left = abs(q) - v["exit_size"] if part else abs(q)
             if self.program.roll_fill == "spread":
-                legs = [{"type": "calendar_spread", "side": side, "qty": abs(q), "contract": held, "to": roll["to"],
+                legs = [{"type": "calendar_spread", "side": side, "qty": left, "contract": held, "to": roll["to"],
                          "reason": "roll"}]
             else:
-                legs = [{"type": "market", "side": -side, "qty": abs(q), "contract": held, "reason": "roll"},
-                        {"type": "market", "side": side, "qty": abs(q), "contract": roll["to"], "reason": "roll"}]
+                legs = [{"type": "market", "side": -side, "qty": left, "contract": held, "reason": "roll"},
+                        {"type": "market", "side": side, "qty": left, "contract": roll["to"], "reason": "roll"}]
             roll["legs"] = legs
             intents = legs + intents
         fills = []
         before = self._prev_position or 0.0
         expected = list(step.expected_fills)
         # a position held into the bar, and an entry on it: its exit came first (``orders.roll_fills``)
-        first = (before != 0.0 and len(expected) > 1 and expected[0]["kind"] == "entry"
+        first = (not scaled and before != 0.0 and len(expected) > 1 and expected[0]["kind"] == "entry"
                  and after_entry(v["exit_reason"]))
         if first:
             expected[:2] = expected[1], expected[0]
@@ -1823,6 +1833,10 @@ class LiveChain:
         rolled = filled is not None and not math.isnan(v["roll_old_price"])
         if rolled:  # §4.2: both legs, at the prices the broker filled them
             old, side = self._names[int(filled["from"])], (1 if before > 0 else -1)
+            while scaled and expected and expected[0]["kind"] != "entry" and before != v["roll_qty"]:
+                f = expected.pop(0)  # closed at the old contract's open, before the rest rolled
+                before = before + f["qty"]
+                fills.append({**f, "contract": old})
             fills += [{"kind": "roll", "contract": old, "price": v["roll_old_price"], "qty": -side * abs(before)},
                       {"kind": "roll", "contract": held, "price": v["roll_new_price"], "qty": side * abs(before)}]
         # on a fill bar where the position wasn't rolled, its exit at the open was the old contract's (§4.1)
@@ -1830,7 +1844,7 @@ class LiveChain:
         for f in expected:
             old = at_old and f["kind"] != "entry"
             fills.append({**f, "contract": self._names[int(filled["from"])] if old else held})
-            at_old = at_old and not old
+            at_old = at_old and (old if scaled else not old)
         self._prev_position = q
         from .orders import FuturesStep
         return FuturesStep(step.values, intents, fills, step.on_close, step.unfilled, step.margin, step.evaluation,

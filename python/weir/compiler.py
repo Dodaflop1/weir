@@ -187,6 +187,12 @@ SIZING_IR_VERSION = 30
 # node. A program has at most one, read by exactly one broker. Such a program is IR 31 by `save()` and `to_text()`
 # alike, whatever else it has; every other program keeps its version and its text.
 TRADE_IR_VERSION = 31
+# IR 32 adds brokers with scaling (design 0036, phase 5): bit 16 of the flag word, five params (the most entries of a
+# position, whether the exit arg is a fraction, the number of target legs, the second and third leg's level modes),
+# four args (the first and second leg's fractions, the second and third leg's levels) and the outputs of
+# `engine_py.scaling_output_names`. Such a program is IR 32 by `save()` and `to_text()` alike, whatever else it has;
+# every other program keeps its version and its text.
+SCALING_IR_VERSION = 32
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
@@ -424,8 +430,11 @@ class IR:
         a stop, target or breakeven (LUC-178) are IR 27, whatever else they
         have. A strategy with a size series, ``size_at="decision"`` or
         ``lot=`` (design 0036, phase 3) is IR 30, and one whose rules read
-        their ``Trade`` (its phase 4) IR 31, whatever else it has."""
-        if self.trade_state:
+        their ``Trade`` (its phase 4) IR 31. One that adds to a position or
+        closes it in parts (its phase 5) is IR 32, whatever else it has."""
+        if self.scaling:
+            lines = [f"weir-ir {SCALING_IR_VERSION}", *self.declarations()]
+        elif self.trade_state:
             lines = [f"weir-ir {TRADE_IR_VERSION}", *self.declarations()]
         elif self.sizing:
             lines = [f"weir-ir {SIZING_IR_VERSION}", *self.declarations()]
@@ -692,6 +701,11 @@ class IR:
     def sizing(self) -> bool:
         """Whether the program has a broker with design 0036's sizing block (phase 3; IR 30)."""
         return any(n.op == "broker" and engine_py.broker_sizing(n.params) for n in self.walk())
+
+    @cached_property
+    def scaling(self) -> bool:
+        """Whether the program has a broker with design 0036's scaling block (phase 5; IR 32)."""
+        return any(n.op == "broker" and engine_py.broker_scaling(n.params) for n in self.walk())
 
     @cached_property
     def trade_state(self) -> bool:
@@ -1594,7 +1608,8 @@ class Signal:
             return self.ir.to_text(table)
         try:
             self._check_saveable()
-            return self._saved_text(TRADE_IR_VERSION if self.ir.trade_state else SIZING_IR_VERSION if self.ir.sizing
+            return self._saved_text(SCALING_IR_VERSION if self.ir.scaling else
+                                    TRADE_IR_VERSION if self.ir.trade_state else SIZING_IR_VERSION if self.ir.sizing
                                     else FUTURES_IR_VERSION, table)
         except WeirError:
             return self.ir.to_text(table)
@@ -2166,12 +2181,14 @@ class Signal:
         with capacity, funding and a stop, target or breakeven (LUC-178) are
         IR 27, and a strategy with a size series, ``size_at="decision"`` or
         ``lot=`` (design 0036, phase 3) is IR 30, and one whose rules read
-        their ``Trade`` (its phase 4) IR 31, whatever else they have."""
+        their ``Trade`` (its phase 4) IR 31. One that adds to a position or
+        closes it in parts (its phase 5) is IR 32, whatever else they have."""
         self._check_saveable()
         table = self._saved_table(contracts)
         if self.ir.derived:
             return self._calendar_saved_text(table)
-        version = (TRADE_IR_VERSION if self.ir.trade_state
+        version = (SCALING_IR_VERSION if self.ir.scaling
+                   else TRADE_IR_VERSION if self.ir.trade_state
                    else SIZING_IR_VERSION if self.ir.sizing
                    else CORRECTED_IR_VERSION if self.ir.corrected
                    else FUTURES_IR_VERSION if self.ir.futures is not None
@@ -2231,7 +2248,8 @@ class Signal:
         ``derived``) among the declarations, where the fingerprint doesn't read them."""
         from . import __version__
         from . import calendars as cals
-        version = (TRADE_IR_VERSION if self.ir.trade_state  # design 0036, phase 4: IR 31
+        version = (SCALING_IR_VERSION if self.ir.scaling  # design 0036, phase 5: IR 32
+                   else TRADE_IR_VERSION if self.ir.trade_state  # design 0036, phase 4: IR 31
                    else SIZING_IR_VERSION if self.ir.sizing  # its phase 3: IR 30
                    else CORRECTED_IR_VERSION if self.ir.corrected  # LUC-176, LUC-178: IR 27
                    else FUTURES_IR_VERSION if self.ir.futures is not None  # design 0038: IR 26

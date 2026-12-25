@@ -70,7 +70,7 @@ pub(crate) struct AccountRules {
     min_days: f64,
     max_share: f64,
     max_trades: f64,
-    max_contracts: f64,
+    pub(super) max_contracts: f64,
     cont: bool,
     bar: f64,
 }
@@ -186,7 +186,7 @@ pub(super) struct Walk {
 /// The equities at the favourable points a walk passed before the account level (an intraday trail's peak): at
 /// most three, kept in place.
 #[derive(Clone, Copy, Default)]
-struct Updates {
+pub(super) struct Updates {
     k: [usize; 3],
     e: [f64; 3],
     n: usize,
@@ -204,11 +204,11 @@ impl Updates {
 
 /// The account level's first reach on a walk: the fill, the point (0 at the start), the rule and the level.
 #[derive(Clone, Copy)]
-struct Reach {
-    fill: f64,
-    k: usize,
-    rule: f64,
-    level: f64,
+pub(super) struct Reach {
+    pub fill: f64,
+    pub k: usize,
+    pub rule: f64,
+    pub level: f64,
 }
 
 /// One walk's decision (`Broker._account_decide`).
@@ -265,7 +265,7 @@ impl Broker {
     }
 
     #[inline]
-    fn equity_at(&self, px: f64) -> f64 {
+    pub(super) fn equity_at(&self, px: f64) -> f64 {
         self.cash + if self.qty != 0.0 { self.money_move(self.qty, px) } else { 0.0 }
     }
 
@@ -301,7 +301,7 @@ impl Broker {
         if self.qty == 0.0 || h.is_nan() {
             return NAN;
         }
-        let level = self.price(self.avg) + (h - self.cash) / (self.qty * self.pv);
+        let level = self.avg_price() + (h - self.cash) / (self.qty * self.pv);
         if !(level > f64::NEG_INFINITY && level < f64::INFINITY) {
             return NAN;
         }
@@ -381,7 +381,7 @@ impl Broker {
     /// D5: a drawdown (or a daily loss with `fails=True`) fails the evaluation for good, a daily loss pauses it for
     /// the rest of the day; resting and pending entries are cancelled, and a pending exit dropped (the caller
     /// flattens).
-    fn breach(&mut self, rule: f64) {
+    pub(super) fn breach(&mut self, rule: f64) {
         self.event(rule);
         let fails = self.rules().map_or(false, |r| r.daily_fails);
         if rule == EV_DRAWDOWN || fails {
@@ -420,16 +420,17 @@ impl Broker {
     }
 
     /// §3.2 step 2: after an exit fill, the equity (marked at the fill's price before costs) is checked against the
-    /// thresholds; a breach is recorded (the account is flat after an exit).
-    pub(super) fn post_fill(&mut self, raw: f64) {
+    /// thresholds; a breach is recorded (the account is flat after an exit, but a part's or a leg's: `post_part`).
+    /// Returns the rule reached, 0 for none.
+    pub(super) fn post_fill(&mut self, raw: f64) -> f64 {
         if planted(Bug::AccountReversalLegAfterBreach) && self.pend != 0.0 && !self.rests() {
-            return;
+            return 0.0;
         }
         if planted(Bug::AccountStopAtLevelNotRecorded) && self.exits != 0 && self.qty == 0.0 {
-            return;
+            return 0.0;
         }
         if !self.armed() {
-            return;
+            return 0.0;
         }
         let equity = self.equity_at(raw);
         self.ev.low = py_min(self.ev.low, equity);
@@ -439,6 +440,36 @@ impl Broker {
         let rule = self.reached(equity, true);
         if rule != 0.0 {
             self.breach(rule);
+        }
+        rule
+    }
+
+    /// An account rule's flatten filled at `raw` (before costs).
+    pub(super) fn account_filled_at(&mut self, raw: f64) {
+        self.ev.fill = raw;
+    }
+
+    /// A flatten whose ticked price overflows is tried again at the next open.
+    pub(super) fn flatten_later(&mut self) {
+        self.ev.force_pend = true;
+    }
+
+    pub(super) fn set_ambiguous(&mut self, amb: f64) {
+        self.ev.amb = amb;
+    }
+
+    /// The marks of a walk up to its point `k` (all of it for `None`): the lowest equity, an intraday trail's peak.
+    pub(super) fn mark_walk(&mut self, walk: &Walk, k: Option<usize>, updates: &Updates) {
+        self.ev.low = py_min(self.ev.low, self.equity_at(walk.start));
+        for &x in walk.path.iter().take(k.unwrap_or(4)).skip(walk.seg + 1) {
+            self.ev.low = py_min(self.ev.low, self.equity_at(x));
+        }
+        if self.rules().map_or(false, |r| r.trail == 2.0) {
+            for j in 0..updates.n.min(3) {
+                if k.map_or(true, |k| updates.k[j] < k) {
+                    self.ev.peak = py_max(self.ev.peak, updates.e[j]);
+                }
+            }
         }
     }
 
@@ -504,7 +535,10 @@ impl Broker {
     /// D6: an entry larger than `max_contracts` is cut to it, toward zero, and counted (W0960).
     pub(super) fn contract_cut(&mut self, q: f64) -> f64 {
         let Some(r) = self.rules() else { return q };
-        let max = r.max_contracts;
+        let mut max = r.max_contracts;
+        if self.adding(q) {
+            max = py_max(max - self.qty.abs(), 0.0); // an add: the position after it is at most the limit
+        }
         if q.abs() > max {
             self.ev.cut = 1.0;
             return max.copysign(q);
@@ -760,7 +794,7 @@ impl Broker {
     /// The account level's first reach on the walk, and the equities at the favourable points passed before it
     /// (an intraday trail's peak). On each segment the level is the threshold in force before the segment's
     /// favourable end (§3.4); a level an intraday trail raised at or beyond a segment's start fills there.
-    fn account_event(&self, side: f64, walk: &Walk, hi: usize) -> (Option<Reach>, Updates) {
+    pub(super) fn account_event(&self, side: f64, walk: &Walk, hi: usize) -> (Option<Reach>, Updates) {
         let mut updates = Updates::default();
         if planted(Bug::AccountCheckAtClose) {
             return (None, updates);
@@ -889,7 +923,7 @@ impl Broker {
 
     /// The walk on the other order of the bar's high and low (§3.4), from the same start; None on a bar whose high
     /// is its low.
-    fn other_walk(bar: &AcctBar, walk: &Walk) -> Option<Walk> {
+    pub(super) fn other_walk(bar: &AcctBar, walk: &Walk) -> Option<Walk> {
         let Walk { path, seg, start } = *walk;
         if path[1] == path[2] {
             return None;
@@ -902,7 +936,7 @@ impl Broker {
     }
 
     /// §3.4: (the bar's `rule_ambiguous`, whether to take the other order).
-    fn ambiguity(&self, reached: bool, reached_other: bool) -> (f64, bool) {
+    pub(super) fn ambiguity(&self, reached: bool, reached_other: bool) -> (f64, bool) {
         let worst = self.rules().map_or(false, |r| r.worst);
         let (amb, other) = if reached && !reached_other {
             (1.0, false)
@@ -953,20 +987,10 @@ impl Broker {
                 }
             }
         }
-        let Walk { path, seg, start } = walk;
+        let start = walk.start;
         let Decision { account, fill, why, k, updates, .. } = decision;
         if self.armed() {
-            self.ev.low = py_min(self.ev.low, self.equity_at(start));
-            for &x in path.iter().take(k.unwrap_or(4)).skip(seg + 1) {
-                self.ev.low = py_min(self.ev.low, self.equity_at(x));
-            }
-            if self.rules().map_or(false, |r| r.trail == 2.0) {
-                for j in 0..updates.n.min(3) {
-                    if k.map_or(true, |k| updates.k[j] < k) {
-                        self.ev.peak = py_max(self.ev.peak, updates.e[j]);
-                    }
-                }
-            }
+            self.mark_walk(&walk, k, &updates);
         }
         let Some(fill) = fill else { return (u_open, walk) };
         let at_open = start == bar.o && fill == bar.o;

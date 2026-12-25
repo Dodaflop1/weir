@@ -39,6 +39,7 @@ from .expr import (day_of_month, days, hour, hours, local_date, microseconds, mi
                    minutes, month, seconds, session_close, session_open, weekday, year)
 from .orders import (Breakeven, Capacity, Costs, Margin, Orders, PanelResult, Result, Strategy, Trade, contracts,
                      from_entry, limit, notional, percent_of_equity, risk, stop, stop_limit, strategy, trail, units)
+from .scaling import leg, part
 from . import margin
 from .portfolio import Portfolio, PortfolioResult, Weights, portfolio
 from .relative import Returns
@@ -79,7 +80,7 @@ __all__ = [
     "cs_rank", "cs_mean", "cs_demean", "cs_zscore", "cs_count", "cs_sum", "cs_top", "cs_bottom",
     "has_next", "is_last_bar", "will_delist",
     "strategy", "Strategy", "Orders", "Trade", "Costs", "Capacity", "Margin", "Result", "PanelResult", "from_entry",
-    "limit", "stop", "stop_limit", "trail", "Breakeven", "units", "contracts", "notional", "percent_of_equity", "risk",
+    "limit", "stop", "stop_limit", "trail", "Breakeven", "part", "leg", "units", "contracts", "notional", "percent_of_equity", "risk",
     "portfolio", "Portfolio", "Weights", "PortfolioResult",
     "sweep", "SweepResult", "Returns",
     "check_data", "CheckReport",

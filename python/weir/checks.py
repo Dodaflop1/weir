@@ -414,11 +414,11 @@ def _names(codes, names: dict, default: str) -> np.ndarray:
     return np.array([names.get(c, default) for c in codes], dtype=object)
 
 
-def strategy_fills(col, dc: DataChecks | None, capacity, rows=None, exit2: bool = True) -> Finding | None:
+def strategy_fills(col, dc: DataChecks | None, capacity, rows=None, slots: int = 2) -> Finding | None:
     """W0934 for a strategy. ``col(name)`` is a broker column over ``rows`` (the
     long rows it holds, e.g. only those with a fill; None: every row);
-    ``capacity`` its ``Capacity`` or None; ``exit2`` whether its broker can
-    exit twice in a bar. Entries, exits and second exits each count; a
+    ``capacity`` its ``Capacity`` or None; ``slots`` how many exits its
+    broker can have in a bar. Entries and exits each count; a
     liquidation, and a close on a delisting row, are forced. Only the bars with
     zero or missing volume are read, and the fills are counted only when one
     of them has one. ``dc`` None (a program that checks nothing): None."""
@@ -433,7 +433,8 @@ def strategy_fills(col, dc: DataChecks | None, capacity, rows=None, exit2: bool 
     px = col("entry_price")[k]
     m = np.flatnonzero(~np.isnan(px))
     groups = [_DryFills(at[m], px[m], np.full(len(m), "entry", dtype=object), np.zeros(len(m), dtype=bool))]
-    exits = (("exit_price", "exit_reason"), ("exit2_price", "exit2_reason"))[:2 if exit2 else 1]
+    from .scaling import slot_names
+    exits = tuple(slot_names(i)[:2] for i in range(slots))
     for price, reason in exits:
         px = col(price)[k]
         m = np.flatnonzero(~np.isnan(px))

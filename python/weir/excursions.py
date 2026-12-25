@@ -38,7 +38,7 @@ import math
 
 import numpy as np
 
-from . import engine_py
+from . import engine_py, scaling
 from .engine_py import path_best, path_segment, tv_path  # the broker's own intrabar path (design 0036, §3.4-§3.5)
 
 def _plain(xs) -> str:
@@ -72,6 +72,26 @@ KEYS = ("instrument", "entry_bar", "entry_time", "exit_bar", "exit_time", "side"
 ARGS = ("entry", "exit", "stop", "target", "limit", "stop_level")  # the broker's order args ``table`` reads
 
 
+def _plain_trades(b, col, split) -> tuple:
+    """(the closed trades, the bars' fills in time order, the walker) of a strategy with one entry a trade."""
+    from . import orders
+    walk = [col(k) for k in orders._TRADE_COLUMNS + orders._EXIT_QTY_COLUMNS]
+    rolls, first = orders.roll_fills(lambda k: b[k] if k in b else None), None
+    if rolls is not None:  # a futures strategy's bars with an exit at the old contract's open, then an entry
+        walk[5:8], first = rolls.exit2, rolls.first
+    closed, _ = orders.walk_trades(*walk, split=split, first=first)
+    events = orders.fill_events(walk[0], walk[1], walk[3], walk[5], walk[8], walk[9], first)
+    return closed, events, _Walker
+
+
+def _scaled_trades(b, split) -> list:
+    """The closed positions of a scaling strategy (design 0036, phase 5), with ``orders.walk_trades``' keys."""
+    closed, _ = scaling.positions(scaling.all_fills(lambda c: b[c], b), split)
+    return [{"entry_bar": p["entry_bar"],
+             "fills": [(f.bar, f.price, f.reason, f.pnl, f.qty, f.slot) for f in p["fills"]],
+             "adverse": p["fills"][-1].adverse} for p in closed]
+
+
 def table(b, inputs, strategy, trades, split=None, seed=None):
     """The excursions of one instrument's closed trades, a row per row of ``trades`` (its trade table), with the
     same index: the trade's columns in ``KEYS`` it has, then ``COLUMNS``.
@@ -85,27 +105,25 @@ def table(b, inputs, strategy, trades, split=None, seed=None):
     continues another, the state it started from (``orders._Seed``), which stands for the bars before. Refuses data that clearly isn't the
     result's: a bar it traded that has no prices here, a position's mark at a close that isn't the result's equity,
     or a fill outside its bar's low and high (other differences can't be seen)."""
-    from . import orders
-
     params = next(n for n in strategy.ir.nodes if n.op == "broker").params
     tick = engine_py.broker_costs(params)["tick"]
     o, h, l, c = (np.asarray(x, dtype=float) for x in inputs["ohlc"])
     n = len(o)
     col = (lambda k: np.asarray(b[k], dtype=float) if k in b else np.full(n, math.nan))  # noqa: E731
-    walk = [col(k) for k in orders._TRADE_COLUMNS + orders._EXIT_QTY_COLUMNS]
-    rolls, first = orders.roll_fills(lambda k: b[k] if k in b else None), None
-    if rolls is not None:  # a futures strategy's bars with an exit at the old contract's open, then an entry
-        walk[5:8], first = rolls.exit2, rolls.first
-    closed, _ = orders.walk_trades(*walk, split=split, first=first)
+    if scaling.is_scaled(b):  # design 0036, phase 5
+        closed, events, walker_type = _scaled_trades(b, split), (), _ScaledWalker
+    else:
+        closed, events, walker_type = _plain_trades(b, col, split)
     got = [(tr["entry_bar"], tr["fills"][-1][0]) for tr in closed]
     want = list(zip(trades["entry_bar"].to_numpy().tolist(), trades["exit_bar"].to_numpy().tolist()))
     if got != want:
         raise ValueError("excursions: the bars' fills don't make the result's trades; this is a bug in Weir")
-    events = orders.fill_events(walk[0], walk[1], walk[3], walk[5], walk[8], walk[9], first)
-    walker = _Walker(params, tick, col, (o, h, l, c), inputs, events, strategy, split, seed)
+    walker = walker_type(params, tick, col, (o, h, l, c), inputs, events, strategy, split, seed)
     walker.check_marks()
     rows = [walker.trade(tr) for tr in closed]
-    entry = trades["entry_price"].to_numpy(dtype=float)
+    # what a trade risked and gained per unit is measured from its (first) entry's fill
+    entry = (col("entry_price")[trades["entry_bar"].to_numpy(dtype=np.int64)] if walker_type is _ScaledWalker
+             else trades["entry_price"].to_numpy(dtype=float))
     side = trades["side"].to_numpy(dtype=float)
     fill, mae, mfe, stop = (np.array([r[k] for r in rows], dtype=float) for k in range(4))
     distance = np.abs(entry - stop)
@@ -547,6 +565,48 @@ class _Walker:
                 q = -br.qty
             orders._replay_fill(br, s, q, self.units(px))
         return br._liq_check(br.m_l, br.m_s)
+
+
+class _ScaledWalker(_Walker):
+    """``_Walker`` for a strategy that adds or closes in parts: a trade runs from its first entry to the fill that
+    leaves it flat, whose price before costs is the fill's less its adverse move."""
+
+    def check_marks(self) -> None:
+        eq, pos, cash, avg = (self.col(k) for k in ("equity", "position", "cash", "avg_price"))
+        missing = np.flatnonzero(~self.stepped & ~np.isnan(eq))
+        if len(missing):
+            raise ValueError(f"the data doesn't match the result: bar {int(missing[0])} has no prices here, but the "
+                             "result traded it")
+        for t in np.flatnonzero((pos != 0.0) & self.stepped & ~np.isnan(eq)):
+            mark = cash[t] + (pos[t] * self.br.pv) * (self.price(self.c[t]) - avg[t])
+            if mark != eq[t]:
+                raise ValueError(f"the data doesn't match the result: bar {t}'s close {float(self.price(self.c[t]))!r} "
+                                 f"marks its position at {float(mark)!r}, and the result's equity is {float(eq[t])!r}")
+
+    def trade(self, tr) -> tuple:
+        t, px, why, pnl, q, slot = tr["fills"][-1]
+        self.last = (px, tr["adverse"], q)
+        if self.roll is not None and t > tr["entry_bar"] and self.roll.fills[t] and not self.roll.held[t]:
+            slot = 0  # closed at the old contract's open
+        else:
+            slot = 2
+        return super().trade({**tr, "fills": [(t, px, why, pnl, q, slot)]})
+
+    def _until(self, points, t, slot, why, side):
+        if why not in (engine_py.STOP, engine_py.TARGET):
+            return super()._until(points, t, slot, why, side)
+        px, adverse, q = self.last
+        px, adverse = self.units(px), (self.br.adv if adverse != adverse else self.units(adverse))
+        raw = px - (1.0 if q > 0.0 else -1.0) * adverse
+        self.check_fill(t, min(max(raw, self.l[t]), self.h[t]) if abs(raw - px) < math.inf else raw)
+        near = 1e-9 * max(abs(raw), 1.0)
+        for k in range(len(points)):
+            if abs(points[k] - raw) <= near:
+                return tuple(points[:k + 1])
+            if k + 1 < len(points) and min(points[k], points[k + 1]) <= raw <= max(points[k], points[k + 1]):
+                return tuple(points[:k + 1]) + (raw,)
+        raise ValueError(f"excursions: the path {_plain(points)} never reaches the exit at {float(raw)!r}; this is a "
+                         "bug in Weir")
 
 
 def summary(excursions):
