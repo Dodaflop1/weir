@@ -610,8 +610,8 @@ class Episodes:
 
     ``open``: the episodes still open, by instrument: ``entry_time``, ``side``, ``entry_price``, ``units`` (held
     now), ``pnl`` (cash in minus cash out so far, costs included), ``n_fills`` and ``split_ratio`` (the product of
-    the splits held across so far, as in a strategy's trades), and ``dividends`` (those in ``pnl``, below 0 for a
-    short's).
+    the splits held across so far, as in a strategy's trades), and once it was paid one, ``dividends`` (those in ``pnl``,
+    below 0 for a short's).
 
     ``held``: what was held before the first step (instrument -> units). How those positions were entered isn't
     known, so they are no episodes (LUC-171): they are followed in ``carried`` until they end, and are then in
@@ -625,7 +625,7 @@ class Episodes:
     @staticmethod
     def _opened(time, q, price, units=0.0) -> dict:
         return {"entry_time": time, "side": 1 if q > 0 else -1, "entry_price": price, "units": units, "pnl": 0.0,
-                "n_fills": 0, "split_ratio": 1.0, "dividends": 0.0}
+                "n_fills": 0, "split_ratio": 1.0}
 
     def _held(self, name):
         """The instrument's open episode, or the position it was carried in with, or None."""
@@ -646,7 +646,7 @@ class Episodes:
             if e is not None:
                 paid = e["units"] * d
                 e["pnl"] += paid
-                e["dividends"] += paid
+                e["dividends"] = e.get("dividends", 0.0) + paid
         for name, f in fills:
             self._fill(time, name, f, closed)
         return closed
@@ -839,14 +839,15 @@ class PortfolioResult(Tables):
         cols = ["instrument", "entry_time", "exit_time", "side", "entry_price", "exit_price", "reason", "n_fills",
                 "pnl"] + (["split_ratio"] if split is not None else []) + (["dividends"] if dividend is not None else [])
         if rows:
-            trades = pd.DataFrame([{c: r[c] for c in cols} for r in rows])
+            trades = pd.DataFrame([{c: r.get(c, 0.0) if c == "dividends" else r[c] for c in cols} for r in rows])
         else:
             trades = pd.DataFrame({c: pd.Series(dtype=object if c in ("instrument", "reason") else float)
                                    for c in cols})
         keep = ["entry_time", "side", "entry_price", "units", "pnl", "n_fills"] + cols[9:]
         carried = orders.carried_table([(name, units, book.ended.get(name)) for name, (units, _) in self._held.items()],
                                        times=self._times)
-        return trades, {name: {k: e[k] for k in keep} for name, e in book.open.items()}, carried
+        return trades, {name: {k: e.get(k, 0.0) if k == "dividends" else e[k] for k in keep}
+                        for name, e in book.open.items()}, carried
 
     def _split_of(self, r, split, open_) -> "Split":
         """The split on long row ``r``, as ``Episodes.step`` takes it."""
