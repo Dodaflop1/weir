@@ -89,6 +89,8 @@ The running total `u` is shared by every fill of the bar, whatever its `W`. So a
 
 On a tick grid (0002), `adv` is whole ticks as today and `impact` becomes a whole number of ticks **rounded up** (against the trader), after 0002 §4.4's snap, so a value a few ulps over a tick doesn't cost a whole tick more: `n = snap_or_ceil(impact · q_tick / p_tick)`. The sum is checked against ±2^53 ticks as every ticked fill is (`fill_price`). A fill with `q = 0` doesn't happen: nothing is written, no commission is paid.
 
+An exit that the cap would leave at most `2^-36` of what is held of (0002's snap window, about 1.5e-11) fills whole. The caps' fills can add up to exactly the position, and `qty` then holds the rounding of the subtractions before: at most about half an ulp of the position per fill. The bound is a fraction of the units still held, so it never touches a real remainder, however small the position. Until 0.9.0 such a rest of about 1e-16 units left at the next open as a fill of its own, one more `commission_per_order` and a bar later.
+
 For an exit, `r` is the whole position (`−qty`). For an entry, `r` is today's size at `raw ± adv` (D10). P&L and cash are today's formulas on `q`: `pnl = money_move(q, px) − comm(q, px)` for an exit (the position falls to `qty + q`, `avg` unchanged), and `cash −= comm(q, px)` for an entry.
 
 ### 3.2 Worked examples

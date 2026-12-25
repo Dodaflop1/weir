@@ -64,7 +64,7 @@ use account::{AcctBar, Evaluation, Walk, ACCOUNT_OUTPUTS};
 
 use crate::calendar::Timetable;
 use crate::cs::{planted, Bug};
-use crate::kernels::{fractional, Overflow, TickScale, NAN, MAX_TICKS};
+use crate::kernels::{fractional, Overflow, TickScale, LEVEL_SNAP, NAN, MAX_TICKS};
 use crate::snapshot::{Reader, SnapshotError, Writer};
 
 /// The width of `Broker::out`, every output a broker can have at its fixed
@@ -2588,6 +2588,9 @@ impl Broker {
         let mut q = -self.qty;
         if !forced {
             q = self.capped(cap, q, w);
+            if q.abs() >= self.qty.abs() * (1.0 - LEVEL_SNAP) {
+                q = -self.qty; // what the cap would leave is only the rounding of the fills before: a full close
+            }
         }
         if q == 0.0 {
             // due, but nothing fills: the reason and a 0 quantity mark the slot, no price or P&L

@@ -96,6 +96,8 @@ The approved option is first. **Owner** marks the six in the summary.
 
 **Another exception, before 1.0: portfolios' lots.** With `Weights(lot=)`, the float noise in the units held (about 1e-16) became an order at the next rebalance, on both engines: it paid `commission_per_order` and was a live intent no exchange accepts. The owner approved correcting this in place on 25 December 2026, saved programs included. No fingerprint or snapshot changed. Results change only for portfolios with lots, at a rebalance whose target the units held already matched. The rule is in [0015](0015-portfolio-broker.md) §14.
 
+**Another exception, before 1.0: the rounding a volume cap leaves.** With `capacity=`, when an exit's capped fills added up to exactly the position, float rounding could leave about 1e-16 units, which left at the next open as one more fill, on both engines. The owner approved correcting this in place on 25 December 2026, saved programs included. No fingerprint or snapshot changed. Results change only for strategies with `capacity=`, where that happened. The rule is in [0021](0021-capacity.md) §3.1.
+
 **The three public Rust methods with no caller (the audit's third item), one by one.** `Program::contract_index`: **keep, with a doctest**; it is to contracts what `input_index` is to inputs. `ChainRun::column_names`: **remove**; it returns the public constant `STAGE_COLUMNS`. `Program::backtest_panel_long_events_outputs`: **remove**; `backtest_panel_long_events_with_actions` does the same and more, and it is the one `weir-capi` calls. *Alternative:* keep all three with doctests. That costs two duplicates kept until 2.0. Removing them is a breaking change, so it must be in 0.9.
 
 ## 4. The tests that hold us to it

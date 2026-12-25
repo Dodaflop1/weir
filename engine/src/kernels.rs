@@ -322,7 +322,7 @@ impl Overflow {
 /// A broker level this close to a grid point, relative to its tick count, is
 /// on the grid (`ticks.LEVEL_SNAP`); the window never exceeds `LEVEL_SNAP_MAX`
 /// ticks.
-const LEVEL_SNAP: f64 = 1.0 / (1u64 << 36) as f64;
+pub(crate) const LEVEL_SNAP: f64 = 1.0 / (1u64 << 36) as f64;
 const LEVEL_SNAP_MAX: f64 = 1.0 / 16.0;
 
 /// A positive tick size `p / q` with `p, q <= 2^53`. The IR parser rejects

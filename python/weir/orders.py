@@ -3427,7 +3427,8 @@ def _instrument_capacity(b, cap, open_from) -> dict:
                 # past what is left of the budget (a liquidation's is the bar's own volume here)
                 budget = (math.inf if w_bar[t] == math.inf else cap * w_bar[t]) if _usable(w_bar[t]) else 0.0
                 room = budget - u
-                if abs(q) > (room if room > 0.0 else 0.0):
+                # (a close the cap would have left only rounding of fills whole: not past it)
+                if abs(q) * (1.0 - engine_py.LEVEL_SNAP) > (room if room > 0.0 else 0.0):
                     out["over_cap"] += 1
             u = u + (abs(q) if not math.isnan(px) else 0.0)
         if u > 0.0 and _usable(w_bar[t]):

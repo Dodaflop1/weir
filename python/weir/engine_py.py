@@ -27,7 +27,7 @@ import numpy as np
 from . import clock
 from . import snapshot as _snap
 from .events import ADJUST
-from .ticks import (MAX_TICKS, NEAREST_TIES_UP, count_to_price, level_to_ticks, price_to_ticks, ticks_to_price,
+from .ticks import (LEVEL_SNAP, MAX_TICKS, NEAREST_TIES_UP, count_to_price, level_to_ticks, price_to_ticks, ticks_to_price,
                     warn_overflow)
 
 NAN = float("nan")
@@ -4685,6 +4685,8 @@ class Broker:
         if self.capacity:
             if not forced:
                 q = self._capped(q, W)
+                if abs(q) >= abs(self.qty) * (1.0 - LEVEL_SNAP):
+                    q = -self.qty  # what the cap would leave is only the rounding of the fills before: a full close
             if q == 0.0:  # due, but nothing fills: the reason and a 0 quantity mark the slot, no price or P&L
                 self.due = True
                 slot = 5 if self.exits == 0 else 15
