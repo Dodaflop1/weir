@@ -16,7 +16,7 @@ At the close of each Monday, rank the liquid coins by their past return, buy the
 
 [fetch_data.py](fetch_data.py) downloads Binance's public archive ([data.binance.vision](https://data.binance.vision)), which keeps the files of pairs that have since been delisted. LUNAUSDT is there up to its collapse.
 
-- **Universe:** every `*USDT` spot pair, January 2020 to October 2026. October 2026 is the archive's last published month; November 2026 wasn't up yet when the data was first downloaded, on 5 December 2026. It was downloaded again on 25 December 2026, with the same last month, and every number of the first run came out the same.
+- **Universe:** every `*USDT` spot pair, January 2020 to October 2026. October 2026 is the archive's last published month; November 2026 wasn't up yet when the data was first downloaded, on 5 December 2026. It was downloaded again on 25 December 2026, stopped at October so that the period is the same, and every number of the first run came out the same.
   - That gives 697 symbols, 26,148 monthly files and 784,024 coin-days.
   - Symbols are listed with the archive's S3 API, following its pagination.
 - **Excluded pairs.** The full list is in `fetch_data.py`.
