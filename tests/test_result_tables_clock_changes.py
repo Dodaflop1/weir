@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "python"))
 
 import weir  # noqa: E402
 from weir import Orders, Price, Weights, cs_demean, ema, portfolio, strategy, units  # noqa: E402
-from weir.relative import resampled  # noqa: E402
+from weir.relative import _next_label, resampled  # noqa: E402
 
 # (zone, the first bar in UTC): midnight comes twice in Havana, and not at all in the others
 STARTS = (("America/Havana", "2018-11-04 04:00"), ("America/Sao_Paulo", "2018-11-04 03:00"),
@@ -103,6 +103,21 @@ class Tables(unittest.TestCase):
             self.assertTrue(np.isfinite(r.stats(freq="W")["sharpe"]))
 
 
+    def test_benchmarks_around_such_a_day(self):
+        """Data that ends just before it, starts on it, or spans it."""
+        for tz, day in (("America/Havana", "2024-11-03 04:00"), ("America/Sao_Paulo", "2018-11-04 03:00"),
+                        ("Asia/Beirut", "2024-03-30 22:00"), ("Africa/Cairo", "2024-04-25 22:00")):
+            for before, after in ((240, 0), (240, 1), (0, 240), (120, 120), (24 * 40, 24 * 40)):
+                b = bars(tz, pd.Timestamp(day) - pd.Timedelta(hours=before), before + after)
+                r = always.backtest(b)
+                for freq in ("D", "B", "W", "MS", "6h"):
+                    for bench in (b.close, b.close[::24]):
+                        with self.subTest(tz=tz, before=before, after=after, freq=freq, prints=len(bench)):
+                            self.assertIn("beta", r.stats(freq=freq, benchmark=bench))
+                            self.assertGreater(len(r.by_month(freq=freq, benchmark=bench)), 0)
+                            self.assertGreater(len(r.by_year(freq=freq, benchmark=bench)), 0)
+
+
 class Resampled(unittest.TestCase):
     def test_bins_and_labels(self):
         for tz, start in STARTS:
@@ -126,6 +141,8 @@ class Resampled(unittest.TestCase):
             for freq in ("B", "D", "W", "4h"):
                 for how in ("last", "min", "max", "count"):
                     pd.testing.assert_series_equal(resampled(s, freq, how), getattr(s.resample(freq), how)())
+                label = s.resample(freq).last().index[3]
+                self.assertEqual(_next_label(label, freq), pd.date_range(label, periods=2, freq=freq)[-1])
         with self.assertRaises(ValueError):  # any other error is pandas' own
             resampled(s, "no such", "last")
 

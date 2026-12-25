@@ -166,18 +166,13 @@ def quiet(f, *a, **kw):
 
 
 class Compatibility(unittest.TestCase):
-    # the recorded programs with `session_close(t, at, tz, bar=)` in a zone whose clocks change
-    CLOSES = ("field_panel1", "field_panel3", "field_strategy1", "field_strategy3", "field_strategy7",
-              "fields_America/New_York", "fields_Australia/Lord_Howe", "fields_Australia/Sydney", "fields_Europe/London")
-
     def test_existing_programs_are_unchanged(self):
         """Every digest recorded on main before LUC-119 (``calendar_fields_compat.py``). The one change: a program
         with calendar fields, refused by main's ``save()`` (W0501), saves as IR 24; its text, fingerprint,
         outputs, trades and snapshots are as they were."""
         with open(os.path.join(HERE, "fixtures", "calendar_fields_compat.json")) as f:
             fixture = json.load(f)
-        with C.before_the_fix():
-            now = C.digests()
+        now = C.digests()
         self.assertEqual(sorted(set(fixture) - set(now)), [])
         saved_now = 0
         for name, d in fixture.items():
@@ -191,10 +186,6 @@ class Compatibility(unittest.TestCase):
                         continue
                     self.assertEqual(now[name].get(key), value)
         self.assertEqual(saved_now, 79)  # every calendar case, and nothing else
-        # `session_close(t, at, tz, bar=)` since: another text in the zones whose clocks change, and nothing else moves
-        fixed = C.digests()
-        self.assertEqual(sorted(k for k in now if fixed[k] != now[k]), sorted(self.CLOSES))
-        self.assertEqual(sorted(fixed), sorted(now))
 
     def test_the_shadow_runs_fingerprint(self):
         sys.path.insert(0, os.path.join(HERE, "..", "case-studies", "bull-flag"))
@@ -496,8 +487,7 @@ class Range(unittest.TestCase):
 @unittest.skipUnless(RUST, "the Rust engine isn't built")
 class HandWritten(unittest.TestCase):
     def text(self):
-        with C.before_the_fix():  # a file with one zone, as 0.8.1 saved it
-            return C.fields_signal("Europe/London").saved_ir()
+        return C.fields_signal("Europe/London").saved_ir()
 
     def refused(self, text, pattern):
         with self.assertRaisesRegex(ValueError, pattern):
@@ -567,19 +557,16 @@ class Goldens(unittest.TestCase):
     def test_one_instrument(self):
         import calendar_fields_golden_program as g
         from test_margin_rust import _unhex
-        with C.before_the_fix():
-            old = g.columns()
+        s, cols, full = g.columns()
         with open(os.path.join(HERE, "golden", "v24_calendar_fields.weir-ir"), encoding="utf-8") as f:
-            self.assertEqual(self.strip(f.read()), self.strip(old[0].saved_ir()))
+            self.assertEqual(self.strip(f.read()), self.strip(s.saved_ir()))
+        out = np.asarray(quiet(s._program(None).batch, full))
         golden = self.lines("v24_calendar_fields.golden")
-        # the file's own text, and today's source: no bar here ends across a clock change, so both give its bits
-        for s, cols, full in (old, g.columns()):
-            out = np.asarray(quiet(s._program(None).batch, full))
-            self.assertEqual(len(golden), len(cols[0]))
-            for i, line in enumerate(golden):
-                ins, outs = line.split("->")
-                self.assertTrue(same(np.array([_unhex(v) for v in ins.split()]), np.array([c[i] for c in cols])), i)
-                self.assertTrue(same(np.array([_unhex(v) for v in outs.split()]), out[:, i]), i)
+        self.assertEqual(len(golden), len(cols[0]))
+        for i, line in enumerate(golden):
+            ins, outs = line.split("->")
+            self.assertTrue(same(np.array([_unhex(v) for v in ins.split()]), np.array([c[i] for c in cols])), i)
+            self.assertTrue(same(np.array([_unhex(v) for v in outs.split()]), out[:, i]), i)
         trades = quiet(s.backtest, g.frame(), engine="python").trades
         self.assertGreaterEqual(len(trades), 20)
         self.assertEqual(set(trades["side"]), {-1, 1})

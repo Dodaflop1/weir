@@ -186,6 +186,16 @@ def resampled(s, freq, how):
     return out.set_axis(_day_start(out.index, tz))
 
 
+def _next_label(label, freq):
+    """The label after ``label`` on ``resampled``'s grid: hours and shorter by the clock, days and longer on the local
+    calendar, so that a midnight the clocks skip or repeat is its day's first instant here too."""
+    import pandas as pd
+    step = pd.tseries.frequencies.to_offset(freq)
+    if label.tz is None or isinstance(step, pd.offsets.Tick) and not isinstance(step, pd.offsets.Day):
+        return pd.date_range(label, periods=2, freq=freq)[-1]
+    return _day_start(pd.date_range(label.tz_localize(None).normalize(), periods=2, freq=freq)[-1], label.tz)
+
+
 def _day_start(day, tz):
     """The first instant of each local day: midnight, its first pass, or what follows a skipped one."""
     import pandas as pd
@@ -300,7 +310,7 @@ def _prints(equity, e, b, freq):
     rows["label"] = rows["bar"]
     real, grid = resampled(e, freq, "last").dropna(), _grid(e, freq).index
     # a print may come at most in the period after the strategy's last one (its last bar's close, say)
-    limit = pd.date_range(real.index[-1], periods=2, freq=freq)[-1] if len(real) else None
+    limit = _next_label(real.index[-1], freq) if len(real) else None
     return rows, real, grid, limit
 
 

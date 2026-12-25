@@ -8,8 +8,6 @@ _SIZING = ("LUC-176", "absent=\"hold\": the others are sized on the whole accoun
            "(IR 27)")
 _FUNDING = ("LUC-178", "what is left of a stop or target part-filled at the open pays that bar's funding (IR 27)")
 _VWAP = ("LUC-191", "a bar with no price no longer leaves its volume in `vwap` (design 0042, after D9)")
-_CLOSE = ("LUC-11", "`session_close(t, at, tz, bar=)`, from that issue, reads the local time at the bar's end, across a clock "
-          "change too (design 0042, after D9)")
 
 EXCEPTIONS = {
     **{("0.8.1", name): _SIZING for name in (
@@ -17,7 +15,6 @@ EXCEPTIONS = {
         "weights_from_events")},
     **{("0.8.1", name): _FUNDING for name in ("funding_and_capped_stops", "capped_across_splits")},
     ("0.8.1", "running_values"): _VWAP,
-    ("0.8.1", "calendar_fields"): _CLOSE,
 }
 
 # Single saved values that the owner lets every later version give differently, saved files included. The release's files
