@@ -590,14 +590,16 @@ class Specimens:
 
     def training(self):
         """A training set, its export and its splits (design 0030)."""
-        from weir.labels import fwd_return
+        from weir.labels import fwd_return, triple_barrier
         from weir.ml import PurgedKFold, PurgedWalkForward, cross_validate
         ls = self.list
 
         @weir.training_set(name="training")
         def f(open: Price, high: Price, low: Price, close: Price):
+            barriers = triple_barrier(open, high, low, upper=0.02, lower=0.02, max_bars=10)
+            ls.object(barriers)
             return weir.TrainingSet(features={"m": close / lag(close, 5) - 1.0},
-                                    labels={"y": fwd_return(open, 5, skip=1)})
+                                    labels={"y": fwd_return(open, 5, skip=1), "tb": barriers.label})
         ls.held[f"{ls.object(f)}.horizons"] = True   # by the label's name
         ts = f.frame(panel())
         name = ls.object(ts)

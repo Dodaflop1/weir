@@ -2664,12 +2664,30 @@ weir.isnan: function
 weir.isnan(): gives weir.Expr
 weir.isnan(x): argument 1, required
 weir.labels: module
+weir.labels.TripleBarrier: class (tuple)
+weir.labels.TripleBarrier.barrier: attribute, item 4
+weir.labels.TripleBarrier.bars: attribute, item 3
+weir.labels.TripleBarrier.label: attribute, item 1
+weir.labels.TripleBarrier.ret: attribute, item 2
 weir.labels.fwd_return: function
 weir.labels.fwd_return(): gives weir.Expr
 weir.labels.fwd_return(h): argument 2, required
 weir.labels.fwd_return(log): argument 4, default False
 weir.labels.fwd_return(price): argument 1, required
 weir.labels.fwd_return(skip): argument 3, default 0
+weir.labels.triple_barrier: function
+weir.labels.triple_barrier(): gives weir.labels.TripleBarrier
+weir.labels.triple_barrier(costs): keyword, default None
+weir.labels.triple_barrier(entry): keyword, default 'open'
+weir.labels.triple_barrier(high): argument 2, required
+weir.labels.triple_barrier(low): argument 3, required
+weir.labels.triple_barrier(lower): keyword, required
+weir.labels.triple_barrier(max_bars): keyword, required
+weir.labels.triple_barrier(open): argument 1, required
+weir.labels.triple_barrier(path): keyword, default 'bar'
+weir.labels.triple_barrier(side): keyword, default None
+weir.labels.triple_barrier(upper): keyword, required
+weir.labels.triple_barrier(vertical): keyword, default 'sign'
 weir.lag: function
 weir.lag(): gives weir.Expr
 weir.lag(k): argument 2, default 1

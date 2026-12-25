@@ -83,7 +83,7 @@ class Expr:
         # (`"low"`), or None. Only a futures program's raw inputs are marked, so nothing else changes.
         _infer_level(self)
         # `horizon` (design 0030, D1): a label's rows until it is known, 0 for an ordinary value; `pinned`, why `lag`
-        # never lowers it (`"cs"`: it compares instruments), or None; `leads`, whether a `lead` is anywhere below it.
+        # never lowers it (`"cs"`: it compares instruments; `"barrier"`: a triple barrier), or None; `leads`, whether a `lead` is anywhere below it.
         _infer_label(self)
 
     def __repr__(self) -> str:
@@ -517,7 +517,7 @@ STATEFUL = {"lag", "rsum", "rmean", "rvar", "rstd", "rmin", "rmax", "ema", "cums
 _TIMED = {"trsum", "trmean", "trvar", "trstd", "trmin", "trmax", "tema", "trord", "trco"}
 # Ops that always run on the base rows, whatever clocks their inputs read.
 _BASE_ONLY = {"input", "cal", "broker", "portfolio", "cs_account", "cs_rank", "cs_mean", "cs_demean", "cs_zscore",
-              "cs_count", "cs_top", "cs_bottom", "cs_sum", "ev"}
+              "cs_count", "cs_top", "cs_bottom", "cs_sum", "ev", "barrier"}
 _PUBLIC = {"lag": "lag", "rsum": "rolling_sum", "rmean": "rolling_mean", "rvar": "rolling_var", "rstd": "rolling_std",
            "rmin": "rolling_min", "rmax": "rolling_max", "ema": "ema", "cumsum": "cumsum", "cummax": "cummax",
            "cummin": "cummin", "expmean": "expanding_mean", "expstd": "expanding_std", "ffill": "ffill",
@@ -774,6 +774,8 @@ def _infer_label(e: Expr) -> None:
     op = e.op
     if op == "lead":
         e.horizon, e.leads = e.horizon + int(e.params[0]), True
+    elif op == "barrier":  # `weir.labels.triple_barrier`, which has no form that runs live
+        e.horizon, e.pinned, e.leads = e.params[0].horizon, "barrier", True
     elif e.horizon:
         if op == "lag" and e.pinned is None and not e.in_step:
             e.horizon = max(0, e.horizon - int(e.params[0]))

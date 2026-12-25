@@ -163,6 +163,16 @@ def level_to_ticks(value, p: int, q: int, up: bool):
     return whole + 1 if up else whole
 
 
+def levels_to_ticks(values: np.ndarray, p: int, q: int, up: bool) -> np.ndarray:
+    """``level_to_ticks`` of an array, step for step."""
+    with np.errstate(over="ignore", invalid="ignore"):
+        scaled = (values * q) / p
+        whole = np.floor(scaled)
+        nearest = whole + (scaled - whole >= 0.5)
+        snapped = np.abs(scaled - nearest) <= np.minimum(np.abs(nearest) * LEVEL_SNAP, LEVEL_SNAP_MAX)
+        return np.where(np.isfinite(scaled), np.where(snapped, nearest, whole + 1 if up else whole), scaled)
+
+
 def _round_column(column, tick, name):
     values = frames.as_float64(column, name)
     counts = _nearest(_scaled(values, tick))

@@ -13,12 +13,14 @@ moved back on its own instrument's rows. ``lead(close, 5) / close`` at row *t* i
 from __future__ import annotations
 
 import ast
+import dataclasses
 import functools
 import inspect
 import linecache
 import numbers
 import sys
 import textwrap
+import typing
 import warnings
 
 import numpy as np
@@ -31,7 +33,7 @@ from .expr import (BAR, CS_OPS, MAX_WINDOW, STATEFUL, Expr, _as_float, _binary, 
                    _report_once, _unary_num, lead, report)
 from .units import CASH_ADJ, Bool, Price, Ratio
 
-__all__ = ["fwd_return"]
+__all__ = ["fwd_return", "triple_barrier", "TripleBarrier"]
 
 
 # ---------------------------------------------------------------------------
@@ -92,7 +94,10 @@ def leak(e: Expr, what: str, loc=None) -> Diagnostic:
              f"reads `{name}`, a label known {_rows(h)} later" if name else f"a label, known {_rows(h)} later")
     hints = [("features must be known when their row ends" if what == "a feature" else
               f"{what} must be known when the row ends") + "; a label is known only after its horizon"]
-    if e.pinned == "cs":
+    if e.pinned == "barrier":
+        hints.append("`lag` never makes a triple-barrier label known: it is computed apart from the program that runs "
+                     "live. For the past, use a past return, e.g. `lag(fwd_return(close, 5), 5)`")
+    elif e.pinned == "cs":
         hints.append("`lag` never makes a cross-sectional label known: rows on another instrument may lie further "
                      "ahead. Compare past values instead, e.g. `cs_rank(close / lag(close, 5) - 1)`")
     else:
@@ -219,27 +224,345 @@ def fwd_return(price, h: int, skip: int = 0, log: bool = False) -> Expr:
     return _unary_num("log", ratio, loc, need_ratio=True) if log else _binary("sub", ratio, 1.0, loc)
 
 
+def _is_price(ty) -> bool:
+    return ty.is_num and (ty.unadjusted() == Price or ty.tick is not None)
+
+
+def _close_of(ty, loc) -> Expr | None:
+    """The training set's ``close`` input, adjusted as a price of type ``ty`` is, on its own grid; None without a usable
+    one, which ``frame()`` refuses if an instrument delists."""
+    ctx = _expr._TRAINING[-1]
+    close = ctx["close"]
+    if close is not None and _is_price(close.ty):
+        if ty.adjusted and not ty.vendor and not close.ty.adjusted:
+            close = _expr.adjusted(close, dividends=ty == Price * CASH_ADJ)
+        if close.ty == ty or not (close.ty.adjusted or ty.adjusted):
+            return close
+    ctx["no_close"] = ctx["no_close"] or loc
+    return None
+
+
 def _with_delisting(price: Expr, loc) -> tuple:
     """``(price, its exit)``: the exit also holds, past an instrument's delisting, the delisting bar's close (D5): a
     ``carry`` node, which the label program reads as that and the features as the price itself."""
-    ctx = _expr._TRAINING[-1]
-    if price.horizon or price.clocks - {BAR} or not price.ty.is_num or \
-            (price.ty.unadjusted() != Price and price.ty.tick is None):
+    if price.horizon or price.clocks - {BAR} or not _is_price(price.ty):
         return price, price
-    close = ctx["close"]
-    if close is None or (close.ty.unadjusted() != Price and close.ty.tick is None):
-        ctx["no_close"] = ctx["no_close"] or loc
+    close = _close_of(price.ty, loc)
+    if close is None:
         return price, price
-    if price.ty.adjusted and not price.ty.vendor and not close.ty.adjusted:
-        close = _expr.adjusted(close, dividends=price.ty == Price * CASH_ADJ)
-        if close.ty != price.ty:
-            return price, price
     if price.ty != close.ty:
-        if price.ty.adjusted or close.ty.adjusted:
-            ctx["no_close"] = ctx["no_close"] or loc
-            return price, price
         price, close = _as_float(price), _as_float(close)
     return price, Expr("carry", (price, close), (), price.ty, loc)
+
+
+# --- the triple barrier (D6) ---------------------------------------------------------------------------------
+@dataclasses.dataclass(frozen=True)
+class _Barriers:
+    """What a ``triple_barrier`` call fixes: the time limit, whether the label is a meta-label, whether the time limit's
+    label is 0, whether only closes are read, and the costs as the broker's params: the adverse move per unit (whole
+    ticks on a grid), its off-grid part, the percents as one fraction, and the commission's rate and amount per unit."""
+    max_bars: int
+    meta: bool
+    zero: bool
+    closes: bool
+    adv: float = 0.0
+    off: float = 0.0
+    fsum: float = 0.0
+    rate: float = 0.0
+    unit: float = 0.0
+    tick: tuple = ()
+
+    @property
+    def horizon(self) -> int:
+        return self.max_bars if self.closes else self.max_bars + 1
+
+
+class TripleBarrier(typing.NamedTuple):
+    """The outcome of the trade each row would place, from :func:`triple_barrier`: four labels.
+
+    * ``label``: 1 when the target was reached first, -1 for the stop; at the time limit (or a delisting) the sign of
+      the return, or 0 with ``vertical="zero"``. With ``side=``, the meta-label: 1 when that side's trade made money,
+      0 when it didn't.
+    * ``ret``: the trade's return, after ``costs``.
+    * ``bars``: how many bars the trade was held, from the entry's to the exit's.
+    * ``barrier``: what ended it: 1 the target, -1 the stop, 0 the time limit, 2 a delisting."""
+    label: Expr
+    ret: Expr
+    bars: Expr
+    barrier: Expr
+
+
+def triple_barrier(open, high, low, *, upper, lower, max_bars, side=None, costs=None, vertical: str = "sign",
+                   entry: str = "open", path: str = "bar") -> TripleBarrier:
+    """Triple-barrier labels (López de Prado, *Advances in Financial Machine Learning*, ch. 3), with the fills of a Weir
+    strategy: the outcome of the trade this row's signal would place. Known at most ``max_bars + 1`` rows later.
+
+    The trade enters at the next open. Its target is ``upper`` above the entry price and its stop ``lower`` below it, as
+    fractions; both act from the bar after the entry. A bar that opens past a level fills at the open, and a bar that
+    reaches both goes to the extreme nearer its open first. With neither reached, the trade ends at the open after
+    ``max_bars`` bars, whatever that open is. This is what ``Orders(frozen=True, stop=from_entry(-lower),
+    target=from_entry(upper))`` does with a market exit at the end of the last bar, to the bit.
+
+    * ``upper``, ``lower``: numbers, or ratios known on the row (a volatility). ``float("inf")`` leaves one out.
+    * ``side``: 1 or -1 per row, the side a primary model chose, or 0 for no trade; -1 mirrors the barriers. The label
+      is then the **meta-label** (§3.6): did that trade make money? By default every row is a long.
+    * ``costs``: a :class:`weir.Costs` of constants, without ``commission_per_order``, which a trade of no given size
+      can't be charged. Slippage moves the entry, and so its levels, as in a backtest.
+    * ``vertical``: at the time limit, ``"sign"`` labels the return's sign and ``"zero"`` labels 0.
+    * ``entry="close", path="close"``: the book's own version, for replication: entered at the row's close and tested
+      on closes alone. No order fills like that, so don't trade a model trained on it.
+
+    A trade still open when an instrument delists closes at its last close. One still open when the data ends is unknown
+    (NaN), and so is a row where a width or the side is missing."""
+    from .orders import _diag
+    loc = caller_loc()
+    if not (_expr._TRAINING and _expr._TRAINING[-1] is not None):
+        lead(open, max_bars if isinstance(max_bars, numbers.Integral) and max_bars > 0 else 1)  # W0101
+        return TripleBarrier(*[_poison(loc)] * 4)
+    bad = TripleBarrier(*[_poison(loc)] * 4)
+
+    def refused(message, label, hints):
+        report(_diag(message, loc, label, hints))
+        return bad
+
+    if isinstance(max_bars, bool) or not isinstance(max_bars, numbers.Integral) or not 1 <= max_bars < MAX_WINDOW - 1:
+        shown = "a series" if isinstance(max_bars, Expr) else f"`{max_bars!r}`"
+        _no_horizon(f"`triple_barrier` needs `max_bars=`, a positive whole number, found {shown}", loc,
+                    "when does the trade end?", ["a label must end: with no time limit, a price that reaches neither "
+                                                 "barrier is never labelled, e.g. `max_bars=10`"])
+        return bad
+    if vertical not in ("sign", "zero"):
+        return refused(f"unknown vertical={vertical!r}", "vertical=", ['use "sign" (the default) or "zero"'])
+    if (entry, path) not in (("open", "bar"), ("close", "close")):
+        return refused(f"entry={entry!r} with path={path!r}", "entry= and path=",
+                       ['`entry="open", path="bar"` (the default) is the trade a strategy places; `entry="close", '
+                        'path="close"` is the version in the literature'])
+    prices = [_need_series(p, "triple_barrier", loc) for p in (open, high, low)]
+    if any(p is None for p in prices):
+        return bad
+    ty = prices[0].ty
+    for p in prices:
+        if p.horizon:
+            refuse(p, "a triple barrier's price", loc)
+            return bad
+        if p.clocks - {BAR}:
+            _no_horizon("`triple_barrier` of a higher timeframe's prices", loc, "how many rows ahead?",
+                        ["the trade is walked over the base rows: pass the inputs `open`, `high` and `low`"])
+            return bad
+        if not _is_price(p.ty) or p.ty != ty:
+            return refused(f"`triple_barrier` takes the bars' open, high and low, found {', '.join(q.ty.name for q in prices)}",
+                           "prices", ["three prices of one unit, on one tick grid"])
+    widths = []
+    for name, w in (("upper", upper), ("lower", lower)):
+        if isinstance(w, Expr):
+            if w.ty.is_error:
+                return bad
+            if w.horizon:
+                refuse(w, "a barrier's width", loc)
+                return bad
+            if not w.ty.is_ratio:
+                return refused(f"`{name}=` of `triple_barrier` must be a ratio, found {w.ty.name}", f"{name}=",
+                               ["a fraction of the entry price: `2 * vol`, or `0.02` for 2%"])
+            widths.append(w)
+        elif isinstance(w, numbers.Real) and not isinstance(w, bool) and w > 0:
+            widths.append(Expr("const", (), (float(w),), Ratio, loc))
+        else:
+            return refused(f"`{name}=` of `triple_barrier` must be a positive fraction, found `{w!r}`", f"{name}=",
+                           ["a fraction of the entry price: `0.02` for 2%, `float(\"inf\")` for no barrier there"])
+    nan = Expr("const", (), (float("nan"),), Ratio, loc)
+    if side is None:
+        way = nan
+    elif isinstance(side, Expr):
+        if side.ty.is_error:
+            return bad
+        if side.horizon:
+            refuse(side, "a meta-label's side", loc)
+            return bad
+        if not side.ty.is_ratio:
+            return refused(f"`side=` of `triple_barrier` must be a ratio, found {side.ty.name}", "side=",
+                           ["1 for a long, -1 for a short, 0 for no trade: `where(mom > 0, 1.0, -1.0)`"])
+        way = side
+    elif isinstance(side, numbers.Real) and not isinstance(side, bool) and side in (1, -1):
+        way = Expr("const", (), (float(side),), Ratio, loc)
+    else:
+        return refused(f"`side=` of `triple_barrier` must be a series, 1 or -1, found `{side!r}`", "side=",
+                       ["`side=where(mom > 0, 1.0, -1.0)`"])
+    paid = _barrier_costs(costs, ty, loc)
+    if paid is None:
+        return bad
+    spec = _Barriers(int(max_bars), side is not None, vertical == "zero", path == "close", *paid,
+                     tick=() if ty.tick is None else (ty.tick.numerator, ty.tick.denominator))
+    close = _close_of(ty, loc)
+    if close is not None and close.ty != ty:  # another grid than the bars': no exit of theirs
+        close, _expr._TRAINING[-1]["no_close"] = None, _expr._TRAINING[-1]["no_close"] or loc
+    if close is None and spec.closes:
+        return refused('`entry="close"` needs the closes', "no close",
+                       ["add an input `close: Price`, in the unit of the other prices"])
+    args = (*prices, close if close is not None else nan, *widths, way)
+    return TripleBarrier(*[Expr("barrier", args, (spec, j), Ratio, loc) for j in range(4)])
+
+
+def _barrier_costs(costs, ty, loc) -> tuple | None:
+    """``costs`` as the broker reads them: (adverse move, off-grid part, percent fraction, commission rate, commission
+    per unit); None after a report."""
+    from .orders import Costs, _adverse_cost, _diag, _percent_costs
+    if costs is None:
+        return 0.0, 0.0, 0.0, 0.0, 0.0
+    if not isinstance(costs, Costs):
+        report(_diag(f"`costs=` of `triple_barrier` must be a `Costs`, found `{type(costs).__name__}`", loc, "costs=",
+                     ["`costs=Costs(commission_pct=0.1, slippage_pct=0.05)`"]))
+        return None
+    if costs._over_time() or costs.max_age is not None:
+        report(_diag("`costs=` of `triple_barrier` takes constants only", loc, "costs=",
+                     ["a series or a timetable isn't supported in a label yet: give a typical cost"]))
+        return None
+    if costs.commission_per_order:
+        report(_diag("`commission_per_order` has no size to be spread over in a label", loc, "costs=",
+                     ["a label is the return of a trade of any size: give the commission as a percent or per unit"]))
+        return None
+    percent = _percent_costs(costs, loc, "triple_barrier")
+    if percent is None:
+        return None
+    amounts = [costs.slippage, costs.half_spread, costs.commission_per_unit]
+    if any(not 0.0 <= x < float("inf") for x in [*amounts, costs.commission_pct, costs.slippage_ticks,
+                                                 costs.half_spread_ticks]):
+        report(_diag("`costs=` of `triple_barrier` must be finite and at least 0", loc, "costs=", []))
+        return None
+    if ty.adjusted and any(amounts):
+        report(_diag(f"an amount per unit on `{ty.name}`", loc, "costs=",
+                     ["an adjusted price has no fixed scale, so a cost in its units means nothing: use "
+                      "`slippage_pct`, `half_spread_pct` and `commission_pct`"]))
+        return None
+    adverse = _adverse_cost(costs, ty.tick, loc, off_grid=bool(percent))
+    if adverse is None:
+        return None
+    whole, slip, spread = adverse
+    return (float(whole), slip + spread, percent[0] + percent[1] if percent else 0.0, costs.commission_pct / 100.0,
+            float(costs.commission_per_unit))
+
+
+def _walk(spec: _Barriers, rows: "Rows", o, h, l, c, up, lo, side) -> dict:
+    """Each row's trade (D6), by the broker's rules (0014 §3, 0016 §1): the four labels, ``known_at`` in µs, and the
+    entry and exit prices. ``o`` ... ``c`` are prices, or tick counts on a grid; ``c`` may be None.
+
+    Every open trade steps one bar at a time, together: the bars after the entry against the frozen levels, then the
+    time limit's open. A delisting closes at its bar's close, after that bar's levels. A row without prices fills
+    nothing, as in the broker; one at the entry, at the last bar held or at the time limit leaves the trade unknown."""
+    order, tick = rows.order, spec.tick
+    n = rows.R
+    o, h, l, up, lo, side = (np.broadcast_to(np.asarray(x, dtype=np.float64), (n,))[order] for x in (o, h, l, up, lo, side))
+    c = np.full(n, np.nan) if c is None else np.asarray(c, dtype=np.float64)[order]
+    lane = rows.lane[order]
+    last = (rows.start + rows.count - 1)[lane]
+    gone, end = rows.delisted[lane], rows.end[order]
+    priced = ~np.isnan(c) if spec.closes else ~(np.isnan(o) | np.isnan(h) | np.isnan(l))
+    if not spec.closes and not np.isnan(c).all():
+        priced &= ~np.isnan(c)
+    s = np.where(side > 0, 1.0, np.where(side < 0, -1.0, np.nan)) if spec.meta else np.ones(n)
+    i = np.arange(n)
+    first = i if spec.closes else i + 1
+
+    def price(x):
+        return x if not tick else (x * tick[0]) / tick[1]
+
+    def adverse(raw):
+        """The broker's adverse move per unit of a fill at ``raw`` (``engine_py.percent_adverse``)."""
+        r = np.abs(price(raw)) * spec.fsum
+        if not tick:
+            return spec.adv + r
+        x = spec.off + r
+        return spec.adv + np.where(x > 0.0, ticks.levels_to_ticks(np.where(x > 0.0, x, 0.0), *tick, True), 0.0)
+
+    def level(p, v, rises):
+        """``from_entry(v)`` of a fill at ``p`` for a position on ``s`` (``Broker._level``)."""
+        with np.errstate(invalid="ignore"):
+            x = np.where(p < 0.0, p * (1.0 - s * v), p * (1.0 + s * v))
+        return x if not tick else np.where(rises, ticks.levels_to_ticks(x, *tick, True),
+                                           ticks.levels_to_ticks(x, *tick, False))
+
+    asked = priced & ~np.isnan(up) & ~np.isnan(lo) & ~np.isnan(s)
+    known = np.where(asked, np.inf, end)
+    enters = asked & (first <= last)
+    at = np.minimum(first, last)
+    known[enters & ~priced[at]] = end[at][enters & ~priced[at]]  # nothing to enter at: no trade, and never one
+    active = enters & priced[at]
+    raw = (c if spec.closes else o)[at]
+    paid = raw + s * adverse(raw)
+    target, stop = level(price(paid), up, s > 0), level(price(paid), -lo, s < 0)
+    out, how, when = np.full(n, np.nan), np.full(n, np.nan), np.zeros(n, dtype=np.int64)
+
+    def leave(who, px, why, row):
+        out[who], how[who], when[who] = px, why, row
+        known[who] = end[row]
+        active[who] = False
+
+    def delist(row):
+        """The trades still open after the delisting bar's levels."""
+        who = np.flatnonzero(active & gone & (row == last))
+        fine = priced[last[who]] & ~np.isnan(c[last[who]])
+        leave(who[fine], c[last[who[fine]]], 2.0, last[who[fine]])
+        known[who[~fine]] = end[last[who[~fine]]]
+        active[who[~fine]] = False
+
+    if not spec.closes:
+        delist(first)
+    for k in range(1, spec.max_bars + (1 if spec.closes else 0)):
+        who = np.flatnonzero(active)
+        if not len(who):
+            break
+        row = first[who] + k
+        who, row = who[row <= last[who]], row[row <= last[who]]
+        some = priced[row]
+        who, row = who[some], row[some]
+        long, t, b = s[who] > 0, target[who], stop[who]
+        has_t, has_b = np.isfinite(t), np.isfinite(b)
+        if spec.closes:
+            x = c[row]
+            hit_t = has_t & np.where(long, x >= t, x <= t)
+            hit_b = has_b & np.where(long, x <= b, x >= b) & ~hit_t
+            leave(who[hit_t], x[hit_t], 1.0, row[hit_t])
+            leave(who[hit_b], x[hit_b], -1.0, row[hit_b])
+        else:
+            x, hi, low = o[row], h[row], l[row]
+            gap_b = has_b & np.where(long, x <= b, x >= b)
+            gap_t = has_t & np.where(long, x >= t, x <= t) & ~gap_b
+            high_first = (hi - x < x - low) | (hi == low)
+            in_t = has_t & np.where(long, hi >= t, low <= t)
+            in_b = has_b & np.where(long, low <= b, hi >= b)
+            t_first = high_first == long
+            in_t, in_b = in_t & (t_first | ~in_b), in_b & (~t_first | ~in_t)
+            gap = gap_b | gap_t
+            leave(who[gap_b], x[gap_b], -1.0, row[gap_b])
+            leave(who[gap_t], x[gap_t], 1.0, row[gap_t])
+            leave(who[in_t & ~gap], t[in_t & ~gap], 1.0, row[in_t & ~gap])
+            leave(who[in_b & ~gap], b[in_b & ~gap], -1.0, row[in_b & ~gap])
+        if not spec.closes or k < spec.max_bars:
+            delist(first + k)
+    limit = first + spec.max_bars
+    who = np.flatnonzero(active & (limit <= last))
+    row = limit[who]
+    fine = priced[row] & (True if spec.closes else priced[row - 1])  # the exit is decided on the last bar held
+    leave(who[fine], (c if spec.closes else o)[row[fine]], 0.0, row[fine])
+    known[who[~fine]] = end[row[~fine]]
+    active[who[~fine]] = False
+
+    got = out - s * adverse(out)
+    move = s * (got - paid) if not tick else (s * ((got - paid) * tick[0])) / tick[1]
+    pay, take = np.abs(price(paid)), np.abs(price(got))
+    ret = ((move - (take * spec.rate + spec.unit)) - (pay * spec.rate + spec.unit)) / pay
+    if spec.meta:
+        label = np.where(np.isnan(ret), np.nan, (ret > 0.0).astype(np.float64))
+    else:
+        by_time = (how == 0.0) | (how == 2.0)
+        label = np.where(by_time, 0.0 if spec.zero else np.sign(ret), how)
+    label = np.where(np.isnan(how), np.nan, label)
+    held = np.where(np.isnan(how), np.nan, when - first)
+    res = {}
+    for name, x in (("label", label), ("ret", ret), ("bars", held), ("barrier", how), ("known", known),
+                    ("entry_price", price(paid)), ("exit_price", price(got))):
+        res[name] = np.empty(n)
+        res[name][order] = x
+    return res
 
 
 # ---------------------------------------------------------------------------
@@ -298,10 +621,10 @@ class _Rewrite:
     own row is a leaf, lagged as a whole.
 
     ``leaf`` gives the expression that stands for a leaf (a column already computed, in a label's program), or None
-    to keep it: the features' own program. ``carry`` likewise stands for a ``carry`` node."""
+    to keep it: the features' own program. ``carry`` and ``barrier`` likewise stand for those nodes."""
 
-    def __init__(self, leaf=None, carry=None):
-        self.leaf, self.carry, self.memo = leaf, carry, {}
+    def __init__(self, leaf=None, carry=None, barrier=None):
+        self.leaf, self.carry, self.barrier, self.memo = leaf, carry, barrier, {}
 
     def _plan(self, e: Expr, d: int):
         """``(children, build)``: the ``(expression, delay)`` pairs it needs, and how to put them together."""
@@ -309,6 +632,8 @@ class _Rewrite:
             if self.carry is not None:
                 return [], lambda: _lagged(self.carry(e), d)
             return [(e.args[0], d)], lambda x: x
+        if e.op == "barrier":  # walked in Python, and read here on the row where it is known at the latest
+            return [], lambda: _lagged(self.barrier(e), d - e.horizon)
         if e.horizon:
             if e.op == "lead":
                 return [(e.args[0], d - int(e.params[0]))], lambda x: x
@@ -345,12 +670,16 @@ class _Rewrite:
 
 class _Part:
     """A column a label's program reads or gives: ``kind`` is ``"leaf"`` (a causal value, output ``index`` of the
-    leaves' signal), ``"lane"`` (a label computed on each instrument's own rows, then moved back ``horizon`` rows),
+    leaves' signal), ``"barrier"`` (a triple barrier's output), ``"lane"`` (a label computed on each instrument's own rows, then moved back ``horizon`` rows),
     ``"cs"`` (computed at the row, across instruments, §3.3) or ``"shift"`` (a cross-sectional label ``horizon`` rows
     ahead)."""
 
     def __init__(self, kind, e, ir=None, inputs=(), horizon=0, index=None):
         self.kind, self.e, self.ir, self.inputs, self.horizon, self.index = kind, e, ir, inputs, horizon, index
+
+
+class _Column(int):
+    """A part's number, where a constant could stand instead."""
 
 
 DEAD = -1  # the input of a label program that is true past an instrument's delisting
@@ -397,6 +726,9 @@ class LabelPlan:
                 return self.memo[id(e)]
         if e.pinned == "cs" and e.op == "lead":
             return self._add(_Part("shift", e, inputs=(self.column(e.args[0]),), horizon=int(e.params[0])))
+        if e.op == "barrier":
+            return self._add(_Part("barrier", e, inputs=tuple(
+                a.params[0] if a.op == "const" else _Column(self.column(a)) for a in e.args)))
         inputs: list = []  # the parts the program reads, in input order
 
         def read(part, ty) -> Expr:
@@ -411,14 +743,17 @@ class LabelPlan:
                 price, close = (read(self._leaf(a), a.ty) for a in node.args)
                 held = Expr("ffill", (close,), (), close.ty, None)
                 return Expr("where", (read(DEAD, Bool), held, price), (), price.ty, None)
-            root = _Rewrite(lambda leaf: read(self._leaf(leaf), leaf.ty), carry)(e, e.horizon)
+
+            def barrier(node) -> Expr:
+                return read((self.column(node), node.horizon), node.ty)
+            root = _Rewrite(lambda leaf: read(self._leaf(leaf), leaf.ty), carry, barrier)(e, e.horizon)
             kind, horizon = "lane", e.horizon
         ir = lower([_as_float(root)], len(inputs))
         ir.inputs = [(f"c{i}", self._type(p)) for i, p in enumerate(inputs)]
         return self._add(_Part(kind, e, ir, tuple(inputs), horizon))
 
     def _type(self, part):
-        ty = Bool if part == DEAD else self.parts[part].e.ty
+        ty = Bool if part == DEAD or isinstance(part, tuple) else self.parts[part].e.ty
         return ty if ty.tick is not None else Ratio
 
     def _across(self, root: Expr, read) -> Expr:
@@ -469,11 +804,14 @@ class LabelPlan:
                 continue
             if part.kind == "shift":
                 got = rows.ahead(values[part.inputs[0]], part.horizon)
+            elif part.kind == "barrier":
+                got = known.walk(part)[TripleBarrier._fields[part.e.params[1]]]
             elif part.kind == "cs":
                 got = rows.across(part.ir, [values[p] for p in part.inputs], eng)
             else:
-                cols = [rows.dead(part.horizon) if p == DEAD else rows.padded(values[p], part.horizon)
-                        for p in part.inputs]
+                cols = [rows.dead(part.horizon) if p == DEAD else
+                        rows.padded(values[p[0]], part.horizon, late=p[1]) if isinstance(p, tuple) else
+                        rows.padded(values[p], part.horizon) for p in part.inputs]
                 got = rows.along(part.ir, cols, part.horizon, eng)
             if part.kind != "shift":
                 got = self._counts(got, part.e)
@@ -519,11 +857,11 @@ class Rows:
         first = np.concatenate([[0], np.cumsum(n)])[:-1]
         return lane, np.arange(int(n.sum())) - np.repeat(first, n)
 
-    def padded(self, x, pad: int, fill=np.nan) -> np.ndarray:
-        """``x`` lane after lane, with ``pad`` rows of ``fill`` after each instrument's last."""
+    def padded(self, x, pad: int, late: int = 0) -> np.ndarray:
+        """``x`` lane after lane, ``late`` rows after its own, with ``pad`` rows in all after each instrument's last."""
         lane, row = self._spread(pad)
-        out = np.full(len(lane), fill, dtype=np.float64)
-        out[row < self.count[lane]] = np.asarray(x)[self.order]
+        out = np.full(len(lane), np.nan)
+        out[(row >= late) & (row < self.count[lane] + late)] = np.asarray(x)[self.order]
         return out
 
     def dead(self, pad: int) -> np.ndarray:
@@ -575,7 +913,15 @@ class _KnownAt:
     cross-section is known when the last of the instruments it compares is (§3.3)."""
 
     def __init__(self, plan: LabelPlan, rows: Rows):
-        self.plan, self.rows, self.memo, self.values = plan, rows, {}, []
+        self.plan, self.rows, self.memo, self.values, self.walks = plan, rows, {}, [], {}
+
+    def walk(self, part: _Part) -> dict:
+        """The trades of a ``triple_barrier`` call, walked once for its four outputs."""
+        spec, key = part.e.params[0], id(part.e.params[0])
+        if key not in self.walks:
+            o, h, l, c, *rest = [self.values[p] if isinstance(p, _Column) else p for p in part.inputs]
+            self.walks[key] = _walk(spec, self.rows, o, h, l, c if isinstance(c, np.ndarray) else None, *rest)
+        return self.walks[key]
 
     def of(self, e: Expr) -> np.ndarray:
         """(R,): ``e``'s known_at on each long row."""
@@ -598,8 +944,10 @@ class _KnownAt:
         return memo[(id(root), ahead)]
 
     def _needs(self, e, k) -> list:
-        if not e.horizon or e.op in CS_OPS and k:
+        if not e.horizon or (e.op in CS_OPS or e.op == "barrier") and k:
             return [(e, 0)] if e.horizon else []
+        if e.op == "barrier":
+            return []
         if e.op == "lead":
             return [(e.args[0], k + int(e.params[0]))]
         if e.op == "lag" and k >= int(e.params[0]):
@@ -617,8 +965,11 @@ class _KnownAt:
                 return rows.ahead(end, k, np.inf)
             last = end[rows.order[(rows.start + rows.count - 1)[rows.lane]]]
             return rows.ahead(end, k, np.where(rows.delisted[rows.lane], last, np.inf))
-        if k and (e.op in STATEFUL and not (e.op == "lag" and k >= int(e.params[0])) or e.op in CS_OPS):
+        if k and (e.op in STATEFUL and not (e.op == "lag" and k >= int(e.params[0])) or e.op in CS_OPS
+                  or e.op == "barrier"):
             return rows.ahead(got[0], k, np.inf)
+        if e.op == "barrier":
+            return self.walk(self.plan.parts[self.plan.column(e)])["known"]
         if e.op == "lead":
             return np.maximum(got[0], end)
         if e.op == "lag" and k >= int(e.params[0]):
