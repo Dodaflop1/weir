@@ -508,7 +508,7 @@ class LiveSplits:
         self._stream = stream
 
     def catch_up(self, rows, instruments) -> None:
-        """Before a row: the live object has had ``rows`` rows and ``instruments`` have reported. If these know of
+        """Once a row is accepted (a refused one changes nothing): before it, the live object has had ``rows`` rows and ``instruments`` have reported. If these know of
         fewer, another process (Rust or C) or updates without a time took the others. State saved before 0.9 doesn't
         say how many it knew of, so it can't rule that out either."""
         if self.rows != rows:
@@ -584,11 +584,12 @@ class LiveSplits:
                 self._n += 1
         self._dump()
 
-    def peek(self, instrument, t_us) -> float:
+    def peek(self, instrument, t_us, rows, reported) -> float:
         """The ``_split`` of ``instrument``'s row at ``t_us``, without committing it: every split pushed and not yet
         applied that is effective by then (one pushed after its own row, late, on the next row); none on the
-        instrument's first row, which absorbs them. An ``unsure`` instrument's row with an action due is refused."""
-        if instrument in self.unsure:
+        instrument's first row, which absorbs them. An ``unsure`` instrument's row with an action due is refused:
+        also one that has ``reported`` when the live object has had more ``rows`` than these know of."""
+        if instrument in self.unsure or (reported and self.rows != rows):
             due = [a for a in self.pending.get(instrument, ()) if a[0] <= t_us]
             if due:
                 from .orders import SPLIT_INPUT, MissingActionsError
@@ -1266,7 +1267,7 @@ class SplitsMixin:
     def _row(self, inst, row, t_us) -> tuple:
         from .orders import SPLIT_INPUT, split_error
         if self.signal.splits and hasattr(row, "keys") and SPLIT_INPUT not in row:
-            row = {**row, SPLIT_INPUT: self._live_splits().peek(inst, t_us)}
+            row = {**row, SPLIT_INPUT: self._live_splits().peek(inst, t_us, self._ticks, inst in self._lane)}
             if self._split_used is not None:
                 self._split_used[t_us, inst] = row[SPLIT_INPUT]
         values, logged = super()._row(inst, row, t_us)
@@ -1286,8 +1287,6 @@ class SplitsMixin:
         also when a warning made an error is raised after the engine has taken the rows."""
         from .orders import Strategy
         ticks_ = self._ticks
-        if self.signal.splits:
-            self._live_splits().catch_up(ticks_, self._lanes)
         try:
             return super()._update(t, rows)
         finally:
@@ -1350,6 +1349,7 @@ class SplitsMixin:
 
     def _commit_splits(self, rows) -> None:
         if self.signal.splits:  # the rows' `_split` are committed with them
+            self._live_splits().catch_up(self._ticks - 1, self._lanes)
             self._live_splits().took(self._ticks)
             for inst in rows:
                 self._live_splits().commit(inst, self._last_us)
