@@ -1358,9 +1358,37 @@ def _zone_offsets(tz: str):
     return got
 
 
-def changes_clocks(tz: str) -> bool:
-    """Whether the zone's UTC offset changes between 1969 and 2101."""
-    return len(_zone_offsets(tz)[0]) > 1
+def clock_change_matters(tz: str, at_us, bar_us) -> bool:
+    """Whether a change of the zone's clocks (1969 to 2101) can alter which bar of a local day is the first whose end,
+    ``bar_us`` after its start, reaches the time of day ``at_us``: against reading the end as the start's time of day
+    plus ``bar_us``, and telling the first by the bar before it. It can where
+
+    - ``at`` lies between those two readings of the end, for some bar that a change falls in;
+    - the clocks go back over ``at``, so it is reached, not reached, and reached again on one day;
+    - the clocks go back over midnight, so a day comes back.
+
+    ``bar_us=0``: the bar's start itself (``session_open``). It errs only towards yes: a different reading of one bar
+    may still leave the same bar first."""
+    if tz == "UTC":
+        return False
+    at, bar = int(at_us), int(bar_us)
+    a, o = _zone_offsets(tz)
+    for when, before, after in zip(a[1:].tolist(), o[:-1].tolist(), o[1:].tolist()):
+        old, new = when + before, when + after     # the wall clock at the change, on each side
+        step = new - old
+        if step < 0:
+            if (old - 1) // DAY_US > new // DAY_US:
+                return True
+            day = new // DAY_US * DAY_US           # reached before the change, and not at its first instant after
+            if new + bar < day + at <= old - 1:
+                return True
+        for d in range((old - bar) // DAY_US, (old - 1) // DAY_US + 1) if bar else ():
+            lo, hi = max(old - bar, d * DAY_US), min(old - 1, (d + 1) * DAY_US - 1)  # starts of the bars it falls in
+            x = d * DAY_US + at - bar              # reached from this start on, by the start's time of day
+            first, last = (x - step, x - 1) if step > 0 else (x, x - step - 1)       # where the readings differ
+            if max(lo, first) <= min(hi, last):
+                return True
+    return False
 
 
 def zone_lines(tz: str, local_id: int) -> list:
