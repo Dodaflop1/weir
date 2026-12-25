@@ -1821,6 +1821,8 @@ class Strategy(Signal):
         ``sleeves=``. Each instrument trades its own sleeve with its own broker
         on its own bars, and the result is a ``PanelResult``."""
         self._reject_universe(cols)
+        if (res := self._chunked_backtest(data, engine, cols)) is not None:
+            return res
         if (chain := self._chain_backtest(data, engine, cols)) is not None:
             return chain[0]
         kind = panel.kind(data, self._bar_cols(cols))
@@ -3550,10 +3552,13 @@ def _warn_bar_spacing(strategy, times_us_per_instrument, stacklevel=3) -> None:
         return
     gaps = [np.diff(np.asarray(t, dtype=np.int64)) for t in times_us_per_instrument if len(t) > 1]
     gaps = np.concatenate(gaps) if gaps else np.array([], dtype=np.int64)
-    gaps = gaps[gaps > 0]
-    if not len(gaps):
+    _say_bar_spacing(strategy, *np.unique(gaps[gaps > 0], return_counts=True), stacklevel + 1)
+
+
+def _say_bar_spacing(strategy, values, counts, stacklevel) -> None:
+    """``_warn_bar_spacing`` from the gaps between bars (``values``, sorted) and how often each comes."""
+    if not len(values):
         return
-    values, counts = np.unique(gaps, return_counts=True)
     spacing = int(values[np.argmax(counts)])
     bar = int(strategy._financing_params[4])
     if spacing != bar:
@@ -3603,48 +3608,61 @@ def _warn_cost_series(strategy, res, stacklevel=3) -> None:
     last valid one: the bars, the first, the longest run), W0971 (entries refused before a series had a valid
     value), W0972 (entries refused by ``max_age``), W0973 (a timetable none of whose windows holds any row's
     start), W0974 (a percent series whose valid values are all positive and below 0.001)."""
-    import warnings
-
     from .calendars import get_timetable
-    from .diagnostics import WeirWarning
     params = next(n for n in strategy.ir.nodes if n.op == "broker").params
     kinds = engine_py.series_kinds(params)
     parts = [res[n].bars for n in res.instruments] if isinstance(res, PanelResult) else [res.bars]
-    say = lambda msg: warnings.warn(msg, WeirWarning, stacklevel=stacklevel + 1)  # noqa: E731
     held = [_held_runs(b["cost_held"].to_numpy(dtype=float) > 0.0) for b in parts]
-    n_held = sum(h[0] for h in held)
-    if n_held:
+    facts = {"held": sum(h[0] for h in held), "longest": max((h[2] for h in held), default=0)}
+    if facts["held"]:
         k = next(i for i, h in enumerate(held) if h[0])
-        first = parts[k].index[held[k][1]]
-        where = f" of `{res.instruments[k]}`" if len(parts) > 1 else ""
-        say(f"W0970: `{strategy.name}`'s cost series held an invalid value (NaN, negative, infinite, or a percent of "
-            f"100 or more) at its last valid one on {n_held} bar(s), the first at {first}{where}, the longest run "
-            f"{max(h[2] for h in held)} bar(s): fills there paid the last valid cost (design 0039, D4)")
-    n = int(sum((b["cost_unseen"].to_numpy(dtype=float) != 0.0).sum() for b in parts))
-    if n:
-        say(f"W0971: `{strategy.name}` refused {n} entr{'y' if n == 1 else 'ies'} because a cost series had no "
-            "valid value yet (warm-up); exits always fill (design 0039, D4)")
-    n = int(sum((b["cost_stale"].to_numpy(dtype=float) != 0.0).sum() for b in parts))
-    if n:
-        say(f"W0972: on {n} bar(s) of `{strategy.name}`, a new entry was refused or a resting one held back because "
-            "a cost series' value was older than max_age; exits always fill (design 0039, D4)")
+        facts["first"] = parts[k].index[held[k][1]]
+        facts["where"] = f" of `{res.instruments[k]}`" if len(parts) > 1 else ""
+    for key, col in (("unseen", "cost_unseen"), ("stale", "cost_stale")):
+        facts[key] = int(sum((b[col].to_numpy(dtype=float) != 0.0).sum() for b in parts))
     times = res._times_us()
+    facts["missed"], facts["small"] = [], []  # the timetables no row falls in, the percent series that look small
     for j, (kind, tid) in enumerate(kinds):
-        name = engine_py.COST_SERIES_FIELDS[j]
         if kind == engine_py.SERIES_TIMETABLE and times:
-            tt = get_timetable(tid)
             us = np.concatenate([np.asarray(x, dtype=float) for x in times])
-            if len(us) and not tt.index(us).any():
-                say(f"W0973: no row's start falls in any window of `{name}`'s timetable, so every fill paid its "
-                    "default: daily bars stamped at midnight, or bars stamped at their close? Stamp each bar at "
-                    "its start (design 0039, D5; design 0018, §3.6)")
+            if len(us) and not get_timetable(tid).index(us).any():
+                facts["missed"].append(j)
         if kind == 1.0 and j >= 2:
             v = np.concatenate([b[engine_py.COST_VALUE_NAMES[j]].to_numpy(dtype=float) for b in parts])
             v = v[~np.isnan(v)]
             if len(v) and ((v > 0.0) & (v < SMALL_PERCENT)).all():
-                say(f"W0974: every valid value of the `{name}` series is positive and below 0.001 percent: it "
-                    f"looks like a fraction given as a percent ({name} is in percent: 0.1 means 0.1%, 1 basis "
-                    "point is 0.01; design 0039, D1)")
+                facts["small"].append(j)
+    _say_cost_series(strategy, facts, stacklevel + 1)
+
+
+def _say_cost_series(strategy, facts, stacklevel) -> None:
+    """``_warn_cost_series`` from what the bars showed (``facts``)."""
+    import warnings
+
+    from .diagnostics import WeirWarning
+    say = lambda msg: warnings.warn(msg, WeirWarning, stacklevel=stacklevel + 1)  # noqa: E731
+    if facts["held"]:
+        say(f"W0970: `{strategy.name}`'s cost series held an invalid value (NaN, negative, infinite, or a percent of "
+            f"100 or more) at its last valid one on {facts['held']} bar(s), the first at {facts['first']}"
+            f"{facts['where']}, the longest run {facts['longest']} bar(s): fills there paid the last valid cost "
+            "(design 0039, D4)")
+    n = facts["unseen"]
+    if n:
+        say(f"W0971: `{strategy.name}` refused {n} entr{'y' if n == 1 else 'ies'} because a cost series had no "
+            "valid value yet (warm-up); exits always fill (design 0039, D4)")
+    n = facts["stale"]
+    if n:
+        say(f"W0972: on {n} bar(s) of `{strategy.name}`, a new entry was refused or a resting one held back because "
+            "a cost series' value was older than max_age; exits always fill (design 0039, D4)")
+    for j, name in enumerate(engine_py.COST_SERIES_FIELDS):
+        if j in facts["missed"]:
+            say(f"W0973: no row's start falls in any window of `{name}`'s timetable, so every fill paid its "
+                "default: daily bars stamped at midnight, or bars stamped at their close? Stamp each bar at "
+                "its start (design 0039, D5; design 0018, §3.6)")
+        if j in facts["small"]:
+            say(f"W0974: every valid value of the `{name}` series is positive and below 0.001 percent: it "
+                f"looks like a fraction given as a percent ({name} is in percent: 0.1 means 0.1%, 1 basis "
+                "point is 0.01; design 0039, D1)")
 
 
 def _warn_fill_bar(strategy, stacklevel=3) -> None:

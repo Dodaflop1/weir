@@ -72,6 +72,68 @@ weir.CheckReport.ok: attribute, bool
 weir.CheckReport.rows: method
 weir.CheckReport.rows(): gives DataFrame
 weir.CheckReport.rows(code): argument 1, required
+weir.ChunkedResult: class
+weir.ChunkedResult.capital: attribute
+weir.ChunkedResult.counts: attribute
+weir.ChunkedResult.counts[clipped]: key: number
+weir.ChunkedResult.counts[scaled]: key: number
+weir.ChunkedResult.counts[shortfalls]: key: number
+weir.ChunkedResult.fills: attribute
+weir.ChunkedResult.fills[cost]: column
+weir.ChunkedResult.fills[instrument]: column
+weir.ChunkedResult.fills[price]: column
+weir.ChunkedResult.fills[qty]: column
+weir.ChunkedResult.fills[reason]: column
+weir.ChunkedResult.fills[time]: column
+weir.ChunkedResult.instruments: attribute
+weir.ChunkedResult.open_trade: attribute
+weir.ChunkedResult.open_trades: attribute
+weir.ChunkedResult.open_trades[][entry_price]: key: number
+weir.ChunkedResult.open_trades[][entry_time]: key: Timestamp
+weir.ChunkedResult.open_trades[][n_fills]: key: number
+weir.ChunkedResult.open_trades[][pnl]: key: number
+weir.ChunkedResult.open_trades[][side]: key: number
+weir.ChunkedResult.open_trades[][units]: key: number
+weir.ChunkedResult.out: attribute
+weir.ChunkedResult.outputs: attribute
+weir.ChunkedResult.overflows: attribute
+weir.ChunkedResult.period_equity: method
+weir.ChunkedResult.period_equity(): gives Series
+weir.ChunkedResult.period_equity(freq): argument 1, default 'B'
+weir.ChunkedResult.program: attribute
+weir.ChunkedResult.restated: attribute
+weir.ChunkedResult.rows: attribute
+weir.ChunkedResult.stats: method
+weir.ChunkedResult.stats(): gives dict
+weir.ChunkedResult.stats()[halves]: key: tuple
+weir.ChunkedResult.stats()[max_drawdown_pct]: key: number
+weir.ChunkedResult.stats()[profit_factor]: key: number
+weir.ChunkedResult.stats()[return_pct]: key: number
+weir.ChunkedResult.stats()[ruined]: key
+weir.ChunkedResult.stats()[sharpe]: key: number
+weir.ChunkedResult.stats()[sharpe_hi]: key: number
+weir.ChunkedResult.stats()[sharpe_lo]: key: number
+weir.ChunkedResult.stats()[trades]: key: number
+weir.ChunkedResult.stats()[win_rate_pct]: key: number
+weir.ChunkedResult.stats(freq): argument 2, default 'B'
+weir.ChunkedResult.stats(periods): argument 1, default 252
+weir.ChunkedResult.trades: attribute
+weir.ChunkedResult.trades[entry_bar]: column
+weir.ChunkedResult.trades[entry_price]: column
+weir.ChunkedResult.trades[entry_time]: column
+weir.ChunkedResult.trades[exit_bar]: column
+weir.ChunkedResult.trades[exit_price]: column
+weir.ChunkedResult.trades[exit_time]: column
+weir.ChunkedResult.trades[pnl]: column
+weir.ChunkedResult.trades[qty]: column
+weir.ChunkedResult.trades[reason]: column
+weir.ChunkedResult.trades[side]: column
+weir.ChunkedResult.turnover: attribute
+weir.Chunks: class
+weir.Chunks(iterable): argument 1, required
+weir.Chunks.__iter__: operator
+weir.Chunks.num_rows: attribute
+weir.Chunks.schema: attribute
 weir.CorruptSnapshotError: exception (SnapshotError, ValueError)
 weir.CorruptSnapshotError.offset: attribute
 weir.CorruptSnapshotError.reason: attribute
@@ -634,7 +696,7 @@ weir.Portfolio: class (Signal)
 weir.Portfolio.__call__: operator
 weir.Portfolio.absent: attribute, str
 weir.Portfolio.backtest: method
-weir.Portfolio.backtest(): gives weir.PortfolioResult
+weir.Portfolio.backtest(): gives weir.ChunkedResult or weir.PortfolioResult
 weir.Portfolio.backtest(**cols): any more keywords
 weir.Portfolio.backtest(data): argument 1, default None
 weir.Portfolio.backtest(engine): keyword, default None
@@ -1277,7 +1339,7 @@ weir.Returns.values(): gives Series
 weir.Signal: class
 weir.Signal.__call__: operator
 weir.Signal.backtest: method
-weir.Signal.backtest(): gives Series
+weir.Signal.backtest(): gives Series or weir.ChunkedResult
 weir.Signal.backtest(**cols): any more keywords
 weir.Signal.backtest(data): argument 1, default None
 weir.Signal.backtest(engine): keyword, default None
@@ -1389,7 +1451,7 @@ weir.Strategy: class (Signal)
 weir.Strategy.__call__: operator
 weir.Strategy.account_rules: attribute
 weir.Strategy.backtest: method
-weir.Strategy.backtest(): gives weir.PanelResult or weir.Result
+weir.Strategy.backtest(): gives weir.ChunkedResult or weir.PanelResult or weir.Result
 weir.Strategy.backtest(**cols): any more keywords
 weir.Strategy.backtest(data): argument 1, default None
 weir.Strategy.backtest(engine): keyword, default None
@@ -2377,6 +2439,9 @@ weir.check_data(columns): keyword, default None
 weir.check_data(data): argument 1, required
 weir.check_data(ignore): keyword, default ()
 weir.check_data(strict): keyword, default False
+weir.chunks: function
+weir.chunks(): gives weir.Chunks
+weir.chunks(iterable): argument 1, required
 weir.clip: function
 weir.clip(): gives weir.Expr
 weir.clip(hi): argument 3, required
@@ -2738,6 +2803,12 @@ weir.portfolio(min_notional): keyword, default 0.0
 weir.portfolio(name): keyword, default None
 weir.portfolio(restated): keyword, default None
 weir.portfolio(splits): keyword, default False
+weir.read_parquet: function
+weir.read_parquet(chunk_rows): keyword, default 1000000
+weir.read_parquet(columns): keyword, default None
+weir.read_parquet(filters): keyword, default None
+weir.read_parquet(memory): keyword, default None
+weir.read_parquet(path): argument 1, required
 weir.research: module
 weir.research.choice: class
 weir.research.choice(options): argument 1, required

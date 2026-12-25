@@ -19,6 +19,7 @@ from .fragility import fragility as _fragility
 research.fragility = _fragility  # research.py stays byte for byte the same: the bull-flag shadow run hashes it
 del _fragility
 from .checks import CheckReport, check_data
+from .chunked import ChunkedResult, Chunks, chunks, read_parquet
 from .compiler import IR, LiveSignal, Signal, signal
 from .diagnostics import EngineWarning, WeirError, WeirWarning, explain_error
 from .live import load_state
@@ -83,4 +84,5 @@ __all__ = [
     "portfolio", "Portfolio", "Weights", "PortfolioResult",
     "sweep", "SweepResult", "Returns",
     "check_data", "CheckReport",
+    "read_parquet", "chunks", "Chunks", "ChunkedResult",
 ]

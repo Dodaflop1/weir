@@ -57,6 +57,13 @@ def momentum(n=5):
     return score
 
 
+def cross_portfolio():
+    @portfolio(name="top")
+    def weights(open: Price, close: Price) -> Weights:
+        return Weights(weir.where(weir.cs_top(close / lag(close, 5), 1), 1.0, 0.0))
+    return weights
+
+
 def cross_sections(df):
     """``[(time, {instrument: row})]`` of a long panel."""
     return [(t, {i[1]: row for i, row in zip(g.index, g.to_dict("records"))}) for t, g in df.groupby(level=0)]
@@ -649,6 +656,22 @@ class Specimens:
         ls.columns("weir.actions.from_factor()", actions.from_factor(factor))
         ls.columns("weir.actions.from_factor()", actions.from_factor(pd.concat({"A": factor}).swaplevel()),
                    "with an instrument")
+
+        ls.object(weir.chunks([df]))
+        for prog, frame in ((momentum(), df), (simple(), df), (cross_portfolio(), panel(60))):
+            res = prog.backtest(weir.chunks([frame.iloc[:9], frame.iloc[9:]]), keep=True)
+            name = ls.object(res)
+            if prog.name != "momentum":
+                res.period_equity()
+                if hasattr(res, "fills"):
+                    ls.columns(f"{name}.fills", res.fills)
+                else:
+                    ls.columns(f"{name}.trades", res.trades)
+                ls.keys(f"{name}.stats()", res.stats())
+        ls.keys(f"{name}.counts", res.counts)
+        ls.keys(f"{name}.open_trades[]", next(iter(res.open_trades.values())))
+        for held in ("open_trades", "outputs"):  # by instrument; the program's own outputs
+            ls.held[f"{name}.{held}"] = True
 
     # --- paper trading -------------------------------------------------------------------------------
     def paper(self):

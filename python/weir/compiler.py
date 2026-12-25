@@ -1594,6 +1594,8 @@ class Signal:
         value). Each instrument runs on its own rows with its own state, and
         the result is indexed by (timestamp, instrument)."""
         self._reject_universe(cols)
+        if (res := self._chunked_backtest(data, engine, cols)) is not None:
+            return res
         if (chain := self._chain_backtest(data, engine, cols)) is not None:
             return chain[0]
         kind = panel.kind(data, self._bar_cols(cols))
@@ -1605,6 +1607,12 @@ class Signal:
         out = self._run(layout, eng)
         self._adjust_warnings(layout, out)
         return self._shape(out, layout.index)
+
+    def _chunked_backtest(self, data, engine, cols):
+        """Design 0032: the backtest of a source read in chunks (``weir.read_parquet``, ``weir.chunks``), a
+        ``ChunkedResult``; None for any other data."""
+        from . import chunked
+        return chunked.backtest(self, data, engine, cols) if isinstance(data, chunked.Chunks) else None
 
     def _chain_backtest(self, data, engine, cols):
         """Design 0038: a futures program runs on a `weir.futures.Chain` (``(result,)``), and a chain needs a
@@ -1736,6 +1744,20 @@ class Signal:
         g = panel.grid(long)
         self._panel_warnings(g, warn_level)
         self._panel_defaults(long, g)
+        arrays = self._panel_arrays(long, g)
+        # the long layout (LUC-57): the present cells only, timestamp-major, never a timestamps x instruments grid
+        columns, t, lane, cells = panel.to_engine(g, arrays)
+        layout = Layout(kind, columns, None, long, g, engine=(t, lane, cells))
+        if self._fills_bars:
+            layout.cache["checks"] = checks.DataChecks(long.src, self._price_inputs(), checks.Where.of_panel(long, g))
+        if tables is not None:
+            layout.events = [self._lane_events(decl, tb, g, warn_level)
+                             for (_, decl), tb in zip(self.event_inputs, tables)]
+        layout.cache["actions"] = actions
+        return layout
+
+    def _panel_arrays(self, long, g) -> list:
+        """A panel's input arrays, in input order, one value per long row."""
         arrays = []
         for name, ty in self.inputs:
             if ty.is_time:  # timestamps: from a column, else the panel's timestamp key
@@ -1756,17 +1778,7 @@ class Signal:
                 continue
             arr = frames.as_float64(long.src[name], name)
             arrays.append(ticks.tick_counts(arr, ty.tick, name) if ty.tick is not None else arr)
-        arrays += self._derived_columns(arrays)
-        # the long layout (LUC-57): the present cells only, timestamp-major, never a timestamps x instruments grid
-        columns, t, lane, cells = panel.to_engine(g, arrays)
-        layout = Layout(kind, columns, None, long, g, engine=(t, lane, cells))
-        if self._fills_bars:
-            layout.cache["checks"] = checks.DataChecks(long.src, self._price_inputs(), checks.Where.of_panel(long, g))
-        if tables is not None:
-            layout.events = [self._lane_events(decl, tb, g, warn_level)
-                             for (_, decl), tb in zip(self.event_inputs, tables)]
-        layout.cache["actions"] = actions
-        return layout
+        return arrays + self._derived_columns(arrays)
 
     # --- data checks (design 0028): a program that fills on bars checks them once per layout ------------------
     _fills_bars = False  # strategies and portfolios; a signal checks nothing (it may not even run on bars)

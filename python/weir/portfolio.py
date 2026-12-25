@@ -401,6 +401,8 @@ class Portfolio(Signal):
         long-only portfolio) and W0906 (buys scaled for a cash shortfall), each
         once with the first timestamp and the count."""
         self._reject_universe(cols)
+        if (res := self._chunked_backtest(data, engine, cols)) is not None:
+            return res
         if self.fills == "close":
             warnings.warn(f"W0907: `{self.name}` fills at the close its weights read (fills=\"close\"): an "
                           "optimistic baseline no live process can trade; the default fills at the next open",
