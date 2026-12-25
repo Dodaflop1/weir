@@ -245,18 +245,17 @@ The time blocks also run every ordinary panel backtest (`backtest_panel`, `backt
 | Blocks of one row, of 1 to 40 cells and of the whole panel, on both layouts, for every golden, random `cs_*` programs, strategies and 120 portfolios: outputs and overflow reports | no result depends on where a block ends | `chunks_tests.rs`, `any_cut_of_a_golden_panel_…`, `…_random_panel_…`, `…_random_portfolio_gives_the_whole_backtest` (`panel_mismatch`) |
 | Batch against the live row schedule, which has no blocks | backtest == live | `batch_equals_live_on_random_panels`, `portfolio_backtest_equals_live` |
 | Rust against the Python engine, which has no blocks | an independent schedule agrees | `tests/test_chunked_engines.py::Panels`, and the panel suites that were there before |
-| The engine before the change against the one after, on six panels of 0.9M to 2M cells (a `cs_*` signal, a plain signal, a strategy, a portfolio; 20 to 3,000 instruments): the same hash of all outputs | the shipped block size, over several blocks | run once by hand, not in the suite |
+| The engine before the change against the one after, on six panels of 0.9M to 2M cells (a `cs_*` signal, a plain signal, a strategy, a portfolio; 20 to 3,000 instruments): the same hash of all outputs | the shipped block size, over several blocks | run once by hand; the next row is the test for it |
+| A panel of 288,609 cells, which crosses a block end at the shipped size: a signal against the Python engine, and a strategy (53,822 trades) and a portfolio (24,015 fills) against hashes recorded with the engine before the change (9557bd8). Fresh state from the block's end on gives other bits | the shipped block size, on every run of the suite | `tests/test_panel_blocks.py` |
 | Fresh kernels per call, and lanes renumbered per call, planted | the checks above can fail | `planted_fresh_kernels_per_chunk_are_caught`, `planted_lanes_renumbered_per_chunk_are_caught` |
-
-**One gap:** the panels in the suite hold fewer than 2¹⁸ cells, so they cross block ends only through the smaller sizes the tests pass. The shipped size was crossed by the six panels above and by the benchmark's 17M-row panel, where a whole run (many blocks) and a run in chunks (cut elsewhere) gave the same bits. Those are not in CI.
 
 ### PROPOSAL, not approved: an honest memory limit for D6
 
 D6's formula leaves out what the measurements show: pyarrow's buffers, the copies between it, pandas and the engine, a panel's keys and positions, and the real size of a trade and of a lane's state. Proposed in its place, for a plain backtest (one worker, one setting):
 
-`40 MB + chunk_rows × (8 B × (inputs + live buffers + outputs) + r) + lanes × 12 kB + trades × 900 B`
+`40 MB + chunk_rows × (8 B × (inputs + live buffers + outputs) + r) + lanes × 60 kB + trades × 900 B`
 
-with `r` = 70 B a row for one instrument and 230 B for a panel. The other terms of D6 are unchanged: 8 B a period, and a sweep's multiplication by settings and workers, which has not been built or measured. A program with long windows holds more than 12 kB a lane.
+with `r` = 70 B a row for one instrument and 230 B for a panel. The other terms of D6 are unchanged: 8 B a period, and a sweep's multiplication by settings and workers, which has not been built or measured. A program with long windows can hold more than 60 kB a lane.
 
 | run | measured | D6's columns | proposed limit | measured / limit |
 |---|---:|---:|---:|---:|
@@ -265,11 +264,21 @@ with `r` = 70 B a row for one instrument and 230 B for a panel. The other terms 
 | `zscore_100`, `ut_bot`, 1B rows | 91, 133 MB | 40, 88 MB | 150, 198 MB | 0.61, 0.67 |
 | strategy, 304,453 trades | 439 MB | 328 MB | 712 MB | 0.62 |
 | strategy, 3,034,782 trades | 2,825 MB | 328 MB | 3,169 MB | 0.89 |
-| panel `cs_zscore`, 500 / 5,000 lanes | 253 / 264 MB | 48 / 48 MB | 324 / 378 MB | 0.78 / 0.70 |
-| panel strategy, 500 lanes, 9,147 trades | 589 MB | 344 MB | 628 MB | 0.94 |
-| panel strategy, 5,000 lanes, 228,461 trades | 835 MB | 344 MB | 880 MB | 0.95 |
+| panel `cs_zscore`, 500 / 5,000 lanes | 253 / 264 MB | 48 / 48 MB | 348 / 618 MB | 0.73 / 0.43 |
+| panel strategy, 500 lanes, 9,147 trades | 589 MB | 344 MB | 652 MB | 0.90 |
+| panel strategy, 5,000 lanes, 228,461 trades | 835 MB | 344 MB | 1,120 MB | 0.75 |
 
-The constants were **fitted to these same runs**, on one machine and one pyarrow version, and rounded up until every run fitted; they are not a prediction that was tested. Three runs are within 6% of the limit. If this is approved, the memory test in CI should use the formula, and `memory=` should pick `chunk_rows` from it; today `memory=` allows twice D6's columns and nothing for lanes or trades.
+The constants were fitted to these runs, on one machine and one pyarrow version, first with **12 kB** a lane. That version was then tried on five shapes it had not seen, and **two of them went over it**, both with 2,000 instruments:
+
+| new shape | rows | trades | measured | limit at 12 kB a lane | measured / limit | limit at 60 kB | measured / limit |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 50 instruments, many trades | 4.4M | 152,211 | 620 MB | 752 MB | 0.82 | 754 MB | 0.82 |
+| 2,000 instruments, few trades | 27.8M | 5,605 | 660 MB | 643 MB | **1.03** | 739 MB | 0.89 |
+| the same, chunks of 300k | 27.8M | 5,605 | 322 MB | 241 MB | **1.34** | 337 MB | 0.96 |
+| 50 instruments, a portfolio (fills for trades) | 4.4M | 95,711 | 621 MB | 813 MB | 0.76 | 815 MB | 0.76 |
+| one instrument, few trades, chunks of 3M | 20M | 2,061 | 1,082 MB | 1,236 MB | 0.88 | 1,236 MB | 0.88 |
+
+The first fit had put memory of the lanes down to trades. At 60 kB a lane all 19 runs fit, but that constant was chosen after seeing them, so **the corrected formula has not been tried on anything new**. It is loose for signals on many instruments (0.43). If this is approved, the memory test in CI should use the formula, and `memory=` should pick `chunk_rows` from it; today `memory=` allows twice D6's columns and nothing for lanes or trades.
 
 ### PROPOSAL, not approved and not built: event tables for a batch run (phase 4)
 
