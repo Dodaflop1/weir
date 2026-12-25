@@ -154,6 +154,10 @@ pub(crate) fn lot_units(u: f64, lot: f64) -> f64 {
 /// Of a lot: a difference this small is the rounding of `units + order`, never an order (`engine_py.LOT_NOISE`).
 const LOT_NOISE: f64 = 1.0 / (1u64 << 20) as f64;
 
+/// Of an instrument's share of the account's size: money this small is the rounding of the account's sums, never an
+/// order (`engine_py.ORDER_NOISE`).
+const ORDER_NOISE: f64 = 1.0 / (1u64 << 40) as f64;
+
 /// Whether the order `d`, a `target` in whole lots less the units held, is only float noise: the units already are
 /// that many lots. A target of 0 always trades, so a close is exact. Mirrors `engine_py.lot_noise`.
 #[inline]
@@ -204,6 +208,8 @@ pub(crate) struct Portfolio {
     idx: Vec<usize>,
     /// Each lane's lot on this row (NaN when absent).
     lot: Vec<f64>,
+    /// `ORDER_NOISE` of the account's size on this decision (times a weight: `noise`); scratch, not state.
+    dust: f64,
     /// The lane of the row's first overflow (a tick or a lot), for the batch
     /// schedule's `(row, lane)` label; scratch, not state.
     ov_lane: Option<usize>,
@@ -315,6 +321,7 @@ impl Portfolio {
             q_comm: Vec::new(),
             idx: Vec::new(),
             lot: Vec::new(),
+            dust: 0.0,
             ov_lane: None,
             cash: *capital,
             last_t: NAN,
@@ -583,7 +590,15 @@ impl Portfolio {
             let u = self.units[i];
             return Some((u.abs(), if u < 0.0 { 1.0 } else { -1.0 }));
         }
-        (d != 0.0).then(|| (d.abs() / p, if d > 0.0 { 1.0 } else { -1.0 }))
+        (d != 0.0 && !self.noise(i, d)).then(|| (d.abs() / p, if d > 0.0 { 1.0 } else { -1.0 }))
+    }
+
+    /// Whether an order for `d` of money in lane `i` is only float noise: the lane is at its target already, and the
+    /// target, its weight's share of the account's sum, is rounded as that sum is. No order is sent for it and it
+    /// costs nothing. A target of 0 always trades, so a close is exact.
+    #[inline]
+    fn noise(&self, i: usize, d: f64) -> bool {
+        self.w[i] != 0.0 && d.abs() <= self.dust * self.w[i].abs()
     }
 
     /// Whether weight `x` (not 0) can be turned into units of lane `i` at `px[i]` (LUC-173): the price is above 0,
@@ -822,6 +837,7 @@ impl Portfolio {
         let mut part = 0; // participating lanes, in lane order, go to idx[..part]
         let mut clipped = false;
         // LUC-173: the equity plus every holding's size, at least what the targets are sized on
+        self.dust = 0.0;
         let mut most = Neumaier::default();
         most.add(equity);
         for j in 0..n {
@@ -904,6 +920,7 @@ impl Portfolio {
         if equity <= 0.0 {
             return NAN; // a bust account doesn't rebalance (step 6 liquidates it)
         }
+        self.dust = ORDER_NOISE * most;
         let mut t_eq = equity - held.value();
         let (g, mut size) = (if g > self.max_gross { self.max_gross } else { g }, 0.0);
         let mut closes = unpriced; // with nothing to size with, the targets of 0 still close
@@ -961,11 +978,13 @@ impl Portfolio {
             let p = self.price_of(self.px[i]);
             let target = if p > 0.0 { lot_units((self.w[i] * v_after) / p, lot) } else { 0.0 };
             let mut d = target - held;
-            if lot_noise(d, target, lot) {
+            let whole = !(lot.is_nan() || lot == 0.0);
+            let noise = if whole { lot_noise(d, target, lot) } else { self.noise(i, self.money(d, self.px[i])) };
+            if noise {
                 d = 0.0;
             }
             // a lot in use that can't be applied: no order, counted. Without a lot a NaN order stays NaN.
-            let lot_nan = d.is_nan() && !(lot.is_nan() || lot == 0.0);
+            let lot_nan = d.is_nan() && whole;
             if lot_nan {
                 self.lot_failed(i, overflow, row);
             }

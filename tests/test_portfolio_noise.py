@@ -1,0 +1,234 @@
+"""Float noise is no order in a portfolio (design 0015, §14), and what surrounds it: every fill of random portfolios
+against a ledger kept here in 60-digit decimals, where the rounding of doubles doesn't exist."""
+
+import os
+import sys
+import unittest
+import warnings
+from decimal import Decimal, localcontext
+
+import numpy as np
+import pandas as pd
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "python"))
+
+import weir  # noqa: E402
+from weir import Bool, Costs, Price, Ratio, Volume, Weights, portfolio  # noqa: E402
+
+ENGINES = ["python"] + (["rust"] if weir.engine() == "rust" else [])
+D = Decimal
+NOTHING = D(10) ** -13  # relative: the prices and weights are doubles, so they carry a rounding of 1e-16 themselves
+
+
+def frame(o, c, w, names=None, **more):
+    """A panel from (rows, instruments) arrays; an instrument has no row where its open is NaN."""
+    T, N = c.shape
+    index = pd.MultiIndex.from_product([pd.date_range("2024-01-01", periods=T), names or [f"X{j}" for j in range(N)]])
+    df = pd.DataFrame({"open": o.ravel(), "close": c.ravel(), "w": np.broadcast_to(w, (T, N)).ravel(),
+                       **{k: np.broadcast_to(v, (T, N)).ravel() for k, v in more.items()}}, index=index)
+    return df[df["open"].notna()]
+
+
+def make(lot=None, order_fee=0.0, pct=0.0, **kw):
+    @portfolio(costs=Costs(commission_per_order=order_fee, commission_pct=pct), **kw)
+    def book(open: Price, close: Price, w: Ratio) -> Weights:
+        return Weights(w, lot=lot)
+    return book
+
+
+def ledger(o, c, w, capital, order_fee=0.0, pct=0.0, buffer=0.0, at_close=False, last_close=False, lot=None):
+    """The fills ``(row, instrument, units, price)`` and the equity of each row: long only, no leverage, no slippage."""
+    T, N = c.shape
+    fee, rate, keep, step = D(order_fee), D(pct) / 100, 1 - D(buffer), None if lot is None else D(str(lot))
+    cash, units, mark, pending = D(capital), [D(0)] * N, [None] * N, [D(0)] * N
+    fills, equity = [], []
+
+    def whole(u):
+        # a double can be a hair below a whole number of lots: the snap of 0002 §4.4
+        if step is None:
+            return u
+        n = u / step
+        return (n.to_integral_value() if abs(n - n.to_integral_value()) < D(2) ** -36 * max(abs(n), 1) else
+                n.to_integral_value(rounding="ROUND_FLOOR")) * step
+
+    def trade(t, orders, price):
+        nonlocal cash
+
+        def fill(j, q):
+            nonlocal cash
+            cash -= q * price[j] + abs(q) * price[j] * rate + fee
+            units[j] += q
+            fills.append((t, j, q, price[j]))
+        for j in range(N):
+            if orders[j] < 0:
+                fill(j, orders[j])
+        buys = [j for j in range(N) if orders[j] > 0]
+        need = sum((orders[j] * price[j] * (1 + rate) + fee for j in buys), D(0))
+        k = D(1)
+        if buys and need - cash > D("1e-12") * need:
+            spare = cash - fee * len(buys)
+            size = need + sum((u * m for u, m in zip(units, mark) if u), D(0))
+            k = spare / (need - fee * len(buys)) if spare > NOTHING * size else D(0)
+        for j in buys:
+            q = orders[j] if k == 1 else whole(units[j] + orders[j] * k) - units[j]
+            if q > 0:
+                fill(j, q)
+
+    for t in range(T):
+        here = [not np.isnan(o[t, j]) for j in range(N)]
+        op = [D(float(o[t, j])) if here[j] else mark[j] if last_close else None for j in range(N)]
+        if not at_close:
+            orders, pending = [q if op[j] is not None else D(0) for j, q in enumerate(pending)], [D(0)] * N
+            trade(t, orders, op)
+        for j in range(N):
+            if here[j]:
+                mark[j] = D(float(c[t, j]))
+        total = cash + sum((u * m for u, m in zip(units, mark) if u), D(0))
+        weight = [D(float(w[t, j])) * keep if here[j] else D(0) for j in range(N)]
+        held = [u * m if u else D(0) for u, m in zip(units, mark)]
+
+        def cost(x):
+            out = D(0)
+            for j in range(N):
+                d = weight[j] * x - held[j]
+                if d and (weight[j] == 0 or abs(d) > NOTHING * total * weight[j]):
+                    out += abs(d) * rate + fee
+            return out
+        x = total
+        for _ in range(100):
+            x, before = total - cost(x), x
+            if abs(x - before) <= D(10) ** -40 * total:
+                break
+        orders = [D(0)] * N
+        if x > 0:
+            for j in range(N):
+                if weight[j] or units[j]:
+                    q = whole(weight[j] * x / mark[j]) - units[j]
+                    orders[j] = q if weight[j] == 0 or abs(q * mark[j]) > NOTHING * total * weight[j] else D(0)
+        if at_close:
+            trade(t, orders, mark)
+        else:
+            pending = orders
+        equity.append(cash + sum((u * m for u, m in zip(units, mark) if u), D(0)))
+    return fills, equity
+
+
+def random_case(seed, gaps=False):
+    g = np.random.default_rng(seed)
+    T, N = int(g.integers(20, 50)), int(g.integers(1, 6))
+    c = 10.0 ** g.uniform(-4, 5, N) * np.exp(np.cumsum(g.normal(0.0, 0.03, (T, N)), axis=0))
+    o = c * np.exp(g.normal(0.0, 0.01, (T, N))) if seed % 2 else np.r_[c[:1], c[:-1]]
+    w = g.random(N) / N
+    kind = seed % 4
+    if kind == 0:  # one instrument, fully invested: nothing to trade after the first buy
+        w = np.eye(N)[0]
+    elif kind == 1:  # each weight follows its holding's value: nothing to trade either, up to the solve's costs
+        w = np.full(N, 1.0 / N) * c / c[0]
+        w = w / w.sum(axis=1, keepdims=True)
+    elif kind == 2:  # a rotation from one instrument to the next
+        w = np.eye(N)[(np.arange(T) // 5) % N]
+    if gaps:
+        off = g.random((T, N)) < 0.15
+        off[0] = False
+        o, c = np.where(off, np.nan, o), np.where(off, np.nan, c)
+    return o, c, np.broadcast_to(w, (T, N)), dict(
+        capital=float(10.0 ** g.integers(3, 9)), order_fee=float(g.choice([0.0, 1.0])), pct=float(g.choice([0.0, 0.1])))
+
+
+class Against(unittest.TestCase):
+    def agree(self, o, c, w, lot=None, last_close=False, at_close=False, buffer=0.0, **kw):
+        """The engines' fills are the ledger's, one for one, and so is the equity."""
+        with localcontext() as ctx:
+            ctx.prec = 60
+            fills, equity = ledger(o, c, w, lot=lot, last_close=last_close, at_close=at_close, buffer=buffer, **kw)
+        # bars without a row for anyone aren't rows of the panel
+        rows = np.flatnonzero(~np.isnan(o).all(axis=1))
+        book = make(lot=lot, cash_buffer=buffer, fills="close" if at_close else "tradingview",
+                    absent="last_close" if last_close else "hold", **kw)
+        days = pd.date_range("2024-01-01", periods=len(c))
+        for engine in ENGINES:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                res = book.backtest(frame(o, c, w), engine=engine)
+            f = res.fills
+            got = sorted(zip(f["time"], f["instrument"], f["qty"], f["price"]))
+            want = sorted((days[t], f"X{j}", float(q), float(p)) for t, j, q, p in fills)
+            self.assertEqual([x[:2] for x in got], [x[:2] for x in want], engine)
+            np.testing.assert_allclose([x[2:] for x in got], [x[2:] for x in want], rtol=1e-7)
+            np.testing.assert_allclose(res.equity, [float(equity[t]) for t in rows], rtol=1e-9)
+        return fills
+
+
+class FullyInvested(Against):
+    def test_one_order_and_one_fee(self):
+        """An instrument at a weight of 1 with no cash buffer is bought once; every later order was noise."""
+        c = 100.0 * np.exp(np.cumsum(np.random.default_rng(0).normal(0.0, 0.01, (250, 1)), axis=0))
+        o = np.r_[c[:1], c[:-1]]
+        for at_close in (False, True):
+            for basis in ("solve", "pre_trade"):
+                book = make(order_fee=1.0, capital=10_000.0, cash_buffer=0.0, cost_basis=basis,
+                            fills="close" if at_close else "tradingview")
+                for engine in ENGINES:
+                    res = book.backtest(frame(o, c, 1.0), engine=engine)
+                    self.assertEqual((len(res.fills), res.bars["costs"].iloc[-1]), (1, 1.0), (at_close, basis, engine))
+
+    def test_random_portfolios(self):
+        """Whole panels: each fill of the engines is one of the ledger's, and each of the ledger's is made."""
+        for seed in range(160):
+            o, c, w, kw = random_case(seed)
+            with self.subTest(seed=seed):
+                fills = self.agree(o, c, w, at_close=seed % 3 == 0, buffer=0.0 if seed % 5 else 0.01, **kw)
+                if seed % 4 == 0:
+                    self.assertLessEqual(len(fills), 1 if seed % 5 else len(c))
+
+    def test_live_sends_none(self):
+        o = c = 100.0 * np.exp(np.cumsum(np.random.default_rng(1).normal(0.0, 0.01, (60, 1)), axis=0))
+        book = make(order_fee=1.0, capital=10_000.0, cash_buffer=0.0)
+        for engine in ENGINES:
+            live, sent = book.live(universe=["X0"], engine=engine), 0
+            for t, day in enumerate(pd.date_range("2024-01-01", periods=len(c))):
+                step = live.update(day, {"X0": {"open": o[t, 0], "close": c[t, 0], "w": 1.0}})
+                sent += len(step.intents)
+            self.assertEqual(sent, 1)
+
+
+class RealOrders(unittest.TestCase):
+    """What isn't noise is still sent, however small next to the account."""
+
+    def fills(self, price, w, capital, **kw):
+        c = np.full((len(w), 1), price)
+        out = []
+        for engine in ENGINES:
+            f = make(capital=capital, cash_buffer=0.0, **kw).backtest(frame(c, c, np.reshape(w, (-1, 1))), engine=engine)
+            out.append(f.fills["qty"].tolist())
+        for x in out[1:]:
+            self.assertEqual(x, out[0])
+        return out[0]
+
+    def test_small_changes(self):
+        # a satoshi and a half more in an account of $1,000,000 that holds bitcoin at $60,000 (no lot)
+        first, more = self.fills(60_000.0, [0.5, 0.5 + 1e-9, 0.5 + 1e-9], 1e6)
+        self.assertAlmostEqual(more, 1e-9 * 1e6 / 60_000.0, delta=1e-13)
+        # $1,000,000 in an instrument at $0.0001: 100 units more of 5,000,000,000
+        first, more = self.fills(0.0001, [0.5, 0.5 + 1e-8, 0.5 + 1e-8], 1e6)
+        self.assertAlmostEqual(more, 100.0, delta=1e-3)
+        # lots of 1e-8: one lot more
+        first, more = self.fills(60_000.0, [0.1, 0.1 + 6.0001e-10, 0.1 + 6.0001e-10], 1e6, lot=1e-8)
+        self.assertAlmostEqual(more, 1e-8, delta=1e-14)
+
+    def test_a_tiny_weight(self):
+        """Noise is measured against the instrument's own share: a holding of a millionth of the account follows its
+        target's moves of a part in 10^9, which are 10^-15 of the account."""
+        qty = self.fills(10.0, [1e-6, 1e-6 * (1 + 1e-9), 1e-6 * (1 + 1e-9)], 1e6)
+        self.assertEqual(len(qty), 2)
+        self.assertAlmostEqual(qty[1] / qty[0], 1e-9, delta=1e-12)
+
+    def test_a_close_is_exact(self):
+        for price, w in ((3.7, 1e-6), (61_234.5, 0.3), (0.0001234, 1.0)):
+            a, b = self.fills(price, [w, w, 0.0, 0.0], 1e6)
+            self.assertEqual(a + b, 0.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

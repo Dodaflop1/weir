@@ -1088,9 +1088,9 @@ PF_UNCHANGED = {
     "last_t", "n", "adv", "at_close", "borrow_rate", "buffer", "c_order", "c_rate", "c_unit", "cash_account",
     "last_close", "whole", "long_only", "max_gross", "min_notional", "pre_trade", "tick", "split", "overflow", "row_of",
     # per-row scratch, rewritten before it is read
-    "_c", "_comm", "_idx", "_lot", "_px", "_q", "_w",
+    "_c", "_comm", "_dust", "_idx", "_lot", "_px", "_q", "_w",
 }
-PF_RUST_UNCHANGED = {"args", "n_args", "comm", "w", "c", "px", "q", "q_comm", "idx", "lot", "ov_lane"}
+PF_RUST_UNCHANGED = {"args", "n_args", "comm", "w", "c", "px", "q", "q_comm", "idx", "lot", "dust", "ov_lane"}
 
 
 RUST_SRC = os.path.join(HERE, "..", "engine", "src", "broker.rs")

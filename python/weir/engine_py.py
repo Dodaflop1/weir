@@ -6097,6 +6097,10 @@ def lot_noise(d, target, lot) -> bool:
     return target != 0.0 and d != 0.0 and lot > 0.0 and abs(d) <= lot * LOT_NOISE  # False for a NaN lot
 
 
+ORDER_NOISE = 2.0 ** -40  # of an instrument's share of the account's size: money this small is the rounding of the
+# account's sums, never an order. On random portfolios the rounding stays below 1e-14 and real orders start at 1e-11
+
+
 def solve_equity(T, w, c, idx, k, cost, base=None) -> float:
     """The equity left after a rebalance's costs (design 0015, §5.3): the fixed
     point of ``f(x) = T - sum_i cost(i, w_i * x - c_i)`` over the lanes
@@ -6207,6 +6211,7 @@ class Portfolio:
         self._comm: list = []
         self._idx: list = []
         self._lot: list = []
+        self._dust = 0.0  # `ORDER_NOISE` of the account's size on this decision (times a weight: `_noise`)
         # account
         self.cash = float(capital)
         self.last_t = NAN
@@ -6288,7 +6293,7 @@ class Portfolio:
         px = self._px[i]
         if not self._p(px) > 0.0:
             q, side = self._closing(i)
-        elif d == 0.0:
+        elif d == 0.0 or self._noise(i, d):
             return 0.0
         else:
             q = abs(d) / self._p(px)
@@ -6300,12 +6305,18 @@ class Portfolio:
         px = self._px[i]
         if not self._p(px) > 0.0:
             q, side = self._closing(i)
-        elif d == 0.0:
+        elif d == 0.0 or self._noise(i, d):
             return 0.0
         else:
             q = abs(d) / self._p(px)
             side = 1.0 if d > 0.0 else -1.0
         return self._comm_at(q, self._p(px + side * self.adv))
+
+    def _noise(self, i, d) -> bool:
+        """Whether an order for ``d`` of money in lane ``i`` is only float noise: the lane is at its target already, and
+        the target, its weight's share of the account's sum, is rounded as that sum is. No order is sent for it and it costs nothing. A target of
+        0 always trades, so a close is exact."""
+        return self._w[i] != 0.0 and abs(d) <= self._dust * abs(self._w[i])
 
     def _closing(self, i) -> tuple:
         """The units and the side of closing lane ``i``: the only order at a price at or below 0 (LUC-173), where a
@@ -6627,6 +6638,7 @@ class Portfolio:
         ww, cv, px, q, comm, idx = self._w, self._c, self._px, self._q, self._comm, self._idx
         part = 0  # participating lanes, in lane order, go to idx[:part]
         clipped = False
+        self._dust = 0.0
         most = _Neumaier()  # LUC-173: the equity plus every holding's size, at least what the targets are sized on
         most.add(equity)
         for j in range(n):
@@ -6687,6 +6699,7 @@ class Portfolio:
                     held.add(v)
         if equity <= 0.0:
             return NAN  # a bust account doesn't rebalance (step 6 liquidates it)
+        self._dust = ORDER_NOISE * most.value()
         T, base = equity - held.value(), None
         closes = unpriced  # with nothing to size with, the targets of 0 still close
         if self.whole and not unpriced:  # LUC-176; a row with a price at or below 0 keeps LUC-173's rule
@@ -6726,10 +6739,11 @@ class Portfolio:
             p = self._p(px[i])
             target = lot_units((ww[i] * v_after) / p, lot[i]) if p > 0.0 else 0.0
             d = target - self.units[i]
-            if lot_noise(d, target, lot[i]):
+            whole = not (_isnan(lot[i]) or lot[i] == 0.0)
+            if lot_noise(d, target, lot[i]) if whole else self._noise(i, self._money(d, px[i])):
                 d = 0.0
             # a lot in use that can't be applied: no order, counted; without a lot a NaN order stays NaN
-            lot_nan = _isnan(d) and not (_isnan(lot[i]) or lot[i] == 0.0)
+            lot_nan = _isnan(d) and whole
             if lot_nan:
                 self._lot_failed(i)
             if lot_nan or (d != 0.0 and self.min_notional > 0.0
