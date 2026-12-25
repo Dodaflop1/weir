@@ -635,7 +635,7 @@ class Specimens:
         ds.frame(), ds.between("2023-12-01", "2024-03-01")
         simple().backtest(ds)
         sw = weir.sweep(simple, ds, grid={"n": [3, 8]}, workers=1)
-        plain = weir.sweep(simple, ds.frame(), grid={"n": [3, 8]}, workers=1).report(draws=50, blocks=4)
+        plain = weir.sweep(simple, bars(seed=4), grid={"n": [3, 8]}, workers=1).report(draws=50, blocks=4)
         report = sw.report(draws=50, blocks=4)
         for k in report.index.difference(plain.index):
             ls.facts.put(f"weir.SweepResult.report()[{k}]", "key, on a tracked dataset")

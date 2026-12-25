@@ -13,6 +13,7 @@
 | `python/weir/timeframes.py` | Higher timeframes (design 0018): `timeframe()`, its accessors and clocks |
 | `python/weir/events.py` | Event inputs (design 0023): `Events`, the event clock and its accessors, event tables and the rows' ends |
 | `python/weir/run/` | Paper trading (design 0034): the runner's loop, the run directory and `weir replay`; Python around the live objects, no engine code |
+| `python/weir/ledger.py` | Tracked datasets (design 0027): `weir.dataset`, the ledger of every run on one, the locked holdout and recognition; the entry points call `enter` and `done` |
 | `python/weir/calendars.py` | Calendars for timeframes (design 0018): `Calendar`, `"FX"`, the `exchange_calendars` adapter, and the bucket tables both engines read |
 | `engine/src/lib.rs` | `weir-signals`, the engine's public Rust API: `Program`, `Stream`, `LoadError`, `TickError` (design 0006) |
 | `engine/src/kernels.rs` | Rust kernels, mirroring `engine_py.py` operation for operation (private, like every module below) |

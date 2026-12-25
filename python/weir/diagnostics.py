@@ -956,6 +956,23 @@ writes down that you have seen it, and why it happened, and the warning stops
 until something else changes. The reason stays in the ledger."""
 
 
+EXPLANATIONS["W0927"] = """Runtime warning: a plain frame holds rows of a locked holdout.
+
+This process has a tracked dataset open whose holdout is locked, and the
+frame passed to `backtest` or `weir.sweep` holds rows of it: usually the same
+file read with pandas, instead of through `weir.dataset` (design 0027, §4.7).
+The run goes on, and its result has seen the holdout. So the ledger records it
+as an untracked look, and `ds.ledger.stats()` and `sw.report()` count those
+under `untracked` from now on.
+
+Pass the dataset itself, `strategy.backtest(ds)`: its rows end before the
+holdout. When you have chosen the program to test on it, use
+`ds.unlock(program, reason=...)`, which is what the holdout is for. If this
+look was an accident and nothing was decided from it, say so where you report
+the result; the ledger can't know. `weir.ledger.recognise(False)` turns the
+check off, and writes that in the ledger too."""
+
+
 EXPLANATIONS["W0928"] = """Runtime warning: a run read a holdout that has been unlocked.
 
 The dataset had a holdout, rows that no run could read until

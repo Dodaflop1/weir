@@ -84,7 +84,7 @@ class Compatibility(unittest.TestCase):
     NEW.add("p2_p1_explain_W0243")  # design 0038's phase 3: a chain that disagrees with the program's table
     NEW.add("p2_p1_explain_W0980")  # LUC-165: an old exchange_calendars closes the CME day late
     NEW.add("p2_p1_explain_W0948")  # LUC-179: a paper run's bars that never came
-    NEW |= {f"p2_p1_explain_W0{c}" for c in (925, 926, 928, 929)}  # design 0027's dataset ledger
+    NEW |= {f"p2_p1_explain_W0{c}" for c in (925, 926, 927, 928, 929)}  # design 0027's dataset ledger
 
     def test_programs_without_the_bit_are_unchanged(self):
         """Every digest recorded on main before phase 3 (``broker_splits_compat.py``): IR versions, saved texts,

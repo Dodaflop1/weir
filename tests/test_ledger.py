@@ -111,6 +111,7 @@ class Case(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.dir, True)
         self.path = os.path.join(self.dir, "bars.pkl")
         self.side = self.path + ".weir"
+        self.addCleanup(ledger._OPEN.clear)  # nothing of this test is recognised in the next
 
     def write(self, df):
         df.to_pickle(self.path)
@@ -299,7 +300,7 @@ class SameBits(Case):
                 with self.subTest(name, engine=engine):
                     self.equal(prog.backtest(ds, engine=engine), prog.backtest(ds.frame(), engine=engine))
                     self.equal(prog.backtest(ds, engine=engine), prog.backtest(df, engine=engine))
-            self.assertEqual(len(self.lines()) - before, 2 * len(ENGINES))
+            self.assertEqual(len(self.lines()) - before, 4 * len(ENGINES))  # the plain frames are recognised
             shutil.rmtree(self.side)
 
     def test_other_frames(self):
@@ -633,7 +634,7 @@ class Statistics(Case):
         for k in ("dsr_ledger", "p_max_ledger", "n_eff_ledger", "dsr_eff_ledger"):
             self.assertEqual(rep[k], want[k])
         self.assertTrue(any("valid for one look; the ledger has 4 so far" in n for n in rep["notes"]))
-        plain = weir.sweep(make, ds.frame(), grid={"fast": [3]}, workers=1).report(draws=50, blocks=4)
+        plain = weir.sweep(make, bars(seed=9), grid={"fast": [3]}, workers=1).report(draws=50, blocks=4)
         self.assertNotIn("n_ledger", plain.index)
 
 
@@ -1249,6 +1250,172 @@ class Unlocking(Held):
 
 
 # =====================================================================================================================
+class Recognition(Held):
+    def kinds(self):
+        return [json.loads(x)["kind"] for x in self.lines()]
+
+    def test_plain_frames_of_the_data_are_recorded(self):
+        for df, prog in ((bars(), make()), (panel(), make(sleeves=3)), (panel(), book()), (panel(), score_of())):
+            ds = self.track(df)
+            prog.backtest(ds)
+            for frame in (ds.frame(), pd.read_pickle(self.path), df.iloc[len(df) // 3:], df[["open", "high", "low", "close"]],
+                          df.set_axis(df.index if isinstance(df.index, pd.MultiIndex) else df.index.tz_localize("UTC"))):
+                prog.backtest(frame)
+            self.assertEqual(self.kinds(), ["declare"] + ["backtest"] * 6)
+            lines = [json.loads(x) for x in self.lines()]
+            self.assertEqual(lines[2]["data"], lines[1]["data"])
+            self.assertEqual(lines[4]["data"], ledger._Rows.of(df.iloc[len(df) // 3:], "").fingerprint())
+            if prog.name != "momentum":  # the same frame is the same trial; its last two thirds are another
+                self.assertEqual(ds.ledger.stats()["n_ledger"], 2)
+            sw = weir.sweep(lambda n, p=prog: p, ds.frame(), grid={"n": [1]}, workers=1, score=lambda x: x.groupby(
+                level=0).mean())
+            self.assertEqual(self.kinds()[-1], "sweep")
+            self.assertIn("n_ledger", sw.report(draws=50, blocks=4))
+            shutil.rmtree(self.side)
+
+    def test_other_libraries(self):
+        df = bars()
+        self.hold(df)
+        with contextlib.suppress(ImportError):
+            import pyarrow as pa
+            table = pa.Table.from_pandas(df.reset_index(), preserve_index=False)
+            make().backtest(table.slice(0, 200))
+            with seen("W0927") as said:
+                make().backtest(table)
+            self.assertEqual(len(said), 1)
+            self.assertEqual(self.kinds(), ["declare", "backtest", "untracked"])
+
+    def test_a_locked_holdout_is_seen(self):
+        df = bars()
+        ds = self.hold(df)
+        make().backtest(ds)
+        whole, tail = pd.read_pickle(self.path), df[CUT:]
+        for k, run in enumerate((lambda: make().backtest(whole), lambda: make().backtest(tail),
+                                 lambda: weir.sweep(make, whole, grid={"fast": [3, 5]}, workers=1),
+                                 lambda: weir.sweep(make, whole, grid={"fast": [3, 5]}, workers=2)), 1):
+            with seen("W0927") as said:
+                run()
+            self.assertEqual(len(said), 1)
+            self.assertIn("rows of bars.pkl's locked holdout (from 2020-10-01); recorded as an untracked look", said[0])
+            self.assertEqual(self.kinds()[2:], ["untracked"] * k)
+            self.assertEqual(ds.ledger.stats()["untracked"], k)
+        got = ds.ledger.stats()
+        self.assertEqual((got["looks"], got["holdout"]), (1, "locked"))
+        # what they made before the holdout are trials like any other: make(5)'s is the one there was, make(3)'s is new
+        self.assertEqual(got["n_ledger"], 2)
+        rep = weir.sweep(make, ds, grid={"fast": [3]}, workers=1).report(draws=50, blocks=4)
+        self.assertEqual(rep["untracked"], 4)
+        with self.assertRaisesRegex(ValueError, "still locked"):
+            ds.declare_next_holdout(who="ab")
+
+    def test_rows_that_came_after_the_declaration(self):
+        whole = bars(420)
+        self.hold(whole.iloc[:300])
+        with seen("W0927") as said:
+            make().backtest(pd.concat([whole[:"2020-09-30"], whole.iloc[310:]]))
+        self.assertEqual(len(said), 1)
+
+    def test_an_untracked_look_is_a_read(self):
+        """A run on a plain frame counts for the late-holdout rule (D6)."""
+        whole = bars(420)
+        self.track(whole.iloc[:200])
+        make().backtest(whole.iloc[:250])
+        self.open(whole)
+        with self.assertRaisesRegex(ValueError, f"up to {whole.index[249].date()}"):
+            self.open(holdout=whole.index[220], who="ab")
+
+    def test_after_the_unlock(self):
+        ledger._SAID.clear()
+        ds = self.hold()
+        ds.unlock(make(), reason="x", who="ab")
+        with seen() as said:
+            make(9).backtest(ds.holdout_frame())
+        self.assertEqual([m[:5] for m in said], ["W0928"])
+        self.assertEqual(self.kinds()[-1], "backtest")
+        self.assertIs(json.loads(self.lines()[-1])["spent"], True)
+
+    def test_what_is_not_the_data(self):
+        df = bars()
+        self.hold(df)
+        n = len(self.lines())
+        other = bars(seed=9)
+        rounded = df.copy()
+        rounded[["open", "high", "low", "close"]] = rounded[["open", "high", "low", "close"]].round(2)
+
+        @signal
+        def renamed(px: Price) -> Ratio:
+            return px / lag(px, 1)
+
+        @signal
+        def by_volume(volume: weir.Volume) -> weir.Volume:
+            return volume - lag(volume, 1)
+        with seen("W0927") as said:
+            make().backtest(other)  # `volume` is the same constant in both: that says nothing
+            make().backtest(rounded)
+            by_volume.backtest(other[["volume"]])
+            renamed.backtest(df[["close"]].rename(columns={"close": "px"}))
+            make().backtest(df.reset_index(drop=True))
+            make().backtest({c: df[c].to_numpy() for c in df})
+            make().backtest(df.set_axis(df.index + pd.Timedelta("1h")))
+        self.assertEqual(said, [])
+        self.assertEqual(len(self.lines()), n)
+
+    def test_weirs_own_runs_are_not_recognised(self):
+        ds = self.track()
+        frame = ds.frame()
+        sw = weir.sweep(make, frame, grid={"fast": [3, 5]}, workers=2)
+        n = len(self.lines())
+        self.assertEqual(n, 2)
+        sw.result(0), sw.random_entry_control(runs=2, workers=2), make().live().warmup(frame)
+        self.assertEqual(len(self.lines()), n)
+        weir.research.random_entry_control(make(), frame, runs=3)
+        self.assertEqual(len(self.lines()), n + 1)
+        rep = weir.research.fragility(make(), frame, costs=(2,), workers=1)
+        rep.result("baseline")
+        self.assertEqual(len(self.lines()), n + 2)
+
+    def test_nothing_is_checked_when_nothing_is_open(self):
+        with mock.patch.object(ledger, "_recognise", side_effect=AssertionError("checked")):
+            self.assertEqual(ledger._OPEN, {})
+            make().backtest(bars())
+            self.open(bars())  # untracked
+            make().backtest(bars())
+            weir.sweep(make, bars(), grid={"fast": [3]}, workers=1)
+        self.track()
+        with mock.patch.object(ledger, "_recognise", side_effect=AssertionError("checked")), \
+                self.assertRaisesRegex(AssertionError, "checked"):
+            make().backtest(bars(seed=4))
+
+    def test_a_directory_that_is_gone_is_forgotten(self):
+        self.track()
+        shutil.rmtree(self.side)
+        make().backtest(bars())
+        self.assertEqual(ledger._OPEN, {})
+
+    def test_turning_it_off_is_on_the_record(self):
+        self.addCleanup(ledger._LOOKING.__setitem__, 0, True)
+        ds = self.hold()
+        weir.ledger.recognise(True)  # it is on
+        self.assertEqual(self.kinds(), ["declare"])
+        weir.ledger.recognise(False)
+        with seen("W0927") as said:
+            make().backtest(bars())
+        self.assertEqual(said, [])
+        first, self.path = self.path, os.path.join(self.dir, "second.pkl")
+        self.side = self.path + ".weir"
+        self.track(bars(seed=5)), self.open()  # opened while it is off: said there too, once
+        self.assertEqual(self.kinds(), ["declare", "recognise"])
+        weir.ledger.recognise(True)
+        self.assertEqual(self.kinds(), ["declare", "recognise", "recognise"])
+        self.side = first + ".weir"
+        self.assertEqual(self.kinds(), ["declare", "recognise", "recognise"])
+        self.assertEqual(ds.ledger.entries()["reason"].tolist()[1:], ["recognition turned off", "recognition turned on"])
+        make().backtest(ds)
+        with self.assertRaises(TypeError):
+            weir.ledger.recognise(0)
+
+
+# =====================================================================================================================
 class Privacy(Case):
     def test_what_the_files_hold(self):
         host = "the-name-of-this-machine"
@@ -1278,7 +1445,7 @@ class Privacy(Case):
             self.assertLessEqual(set(x), {
                 "id", "time", "kind", "weir", "data", "rows", "from", "to", "measure", "trial", "runs", "runs_sha256",
                 "who", "reason", "tag", "maxima", "manifest", "change", "was", "seen", "ledger", "without", "problems",
-                "prev", "sha256", "holdout", "programs", "p_max", "trials", "spent"})
+                "prev", "sha256", "holdout", "programs", "p_max", "trials", "spent", "on"})
 
 
 class ShadowRun(unittest.TestCase):

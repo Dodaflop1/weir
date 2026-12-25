@@ -23,7 +23,14 @@ A **holdout** is the rows from a declared time on. While it is locked, a
 ``Dataset`` drops them as it loads the file, before anything can run on them;
 ``ds.unlock(program, reason=)`` reads them once, and the ledger says so.
 
-**Private** (design 0042, D2): this path, and what is here, may change in any release. Use ``from weir import ...``.
+**Recognition** (§4.7): while a tracked dataset is open in the process, a plain
+frame passed to ``backtest`` or ``weir.sweep`` is compared with sampled rows of
+it. A frame that holds them is recorded as a run on the dataset, and one that
+holds rows of a locked holdout warns W0927 and is recorded as an untracked
+look. ``weir.ledger.recognise(False)`` turns that off.
+
+Public here: ``recognise``. The rest is private (design 0042, D2), and may
+change in any release; ``dataset`` and ``Dataset`` are in ``weir``.
 """
 
 from __future__ import annotations
@@ -45,9 +52,12 @@ import numpy as np
 from . import clock, frames
 from .diagnostics import WeirWarning
 
+__all__ = ["recognise"]
+
 FORMAT = 1
 DRAWS = 10_000        # the multiplier draws, B in design 0027 §4.6
 RETURNS = "returns"   # the pool of strategies and portfolios; a scored signal's is named after its score
+COMPARED = 64         # sampled rows compared with a frame's
 SAMPLED = 1024        # rows of a part of the data whose hashes the manifest keeps
 _CACHED = 6_500       # periods whose multipliers a process keeps (40 KB each)
 _COLUMNS = 512        # trials per matrix product
@@ -837,7 +847,8 @@ def dataset(path, *, track: bool = False, holdout=None, freq=None, periods=None,
     ``track=True`` creates ``<path>.weir/`` next to the file, which holds the
     ledger. Once it exists, ``weir.dataset(path)`` is enough: every run on the
     dataset is recorded, and ``ds.ledger.stats()`` and ``sw.report()`` count
-    every trial made on this data. Without it, the dataset is a plain loader
+    every trial made on this data. While it is open, a plain frame of its rows
+    is recorded too (``weir.ledger.recognise``). Without a ledger, the dataset is a plain loader
     and nothing is written. ``ledger_dir=`` puts the record in another
     directory, for data that can't be written next to.
 
@@ -896,6 +907,7 @@ def dataset(path, *, track: bool = False, holdout=None, freq=None, periods=None,
         if said:
             manifest = _lock_away(store, manifest, name, rows, start, _who(who))
     ds = Dataset._make(name, _visible(rows, manifest), store, manifest, tag, read=lambda: _Rows.of(read(path), name))
+    _register(ds)
     if said:
         print(ds)
     return ds
@@ -1090,14 +1102,16 @@ def _hashes(rows, at, salt: str, names=None) -> dict:
 
 
 def _matches(rows, sample: dict, salt: str) -> tuple:
-    """``(sampled rows found in these rows by time and instrument, how many of them hold the same values)``. Columns
+    """``(sampled rows found in these rows by time and instrument, how many of them hold the same values)``, of up to
+    ``COMPARED`` of them, evenly spaced. Columns
     are compared by name; one that is constant over the sample says nothing, and is left out."""
     told = {n: h for n, h in sample["columns"].items() if len(set(h)) > 1}
     shared = [n for n in rows.columns() if n in told]
     if not shared or (rows.instruments is not None) != ("instrument" in sample):
         return 0, 0
     t = np.asarray(sample["t"], dtype=np.int64)
-    near = np.flatnonzero(np.isin(rows.us, t))
+    at = np.minimum(np.searchsorted(t, rows.us), len(t) - 1)  # the sample is in time order
+    near = np.flatnonzero(t[at] == rows.us)
     if rows.instruments is None:
         where = {(int(rows.us[i]),): i for i in near}
         keys = [(int(x),) for x in t]
@@ -1107,6 +1121,7 @@ def _matches(rows, sample: dict, salt: str) -> tuple:
     found = [(j, where[k]) for j, k in enumerate(keys) if k in where]
     if not found:
         return 0, 0
+    found = found[::(len(found) - 1) // COMPARED + 1]  # enough to tell
     got = _hashes(rows, np.array([i for _, i in found]), salt, shared)
     same = sum(all(got[n][m] == told[n][j] for n in got) for m, (j, _) in enumerate(found)) if got else 0
     return len(found), same
@@ -1328,6 +1343,7 @@ class Dataset:
     def _become(self, rows, manifest) -> None:
         self._rows = self._whole = rows
         self._manifest, self._fp = manifest, None
+        _register(self)
 
     def _check_current(self) -> None:
         """A holdout declared since this object was opened, over rows it holds: a run on them would be a look."""
@@ -1588,7 +1604,9 @@ class Ledger:
         Also ``program`` (its fingerprint), ``sharpe`` (per period),
         ``periods``, ``measure``, ``tag``, ``since`` (the first run's time)
         ``V_ledger`` (the variance of the trials' Sharpe ratios) and
-        ``holdout`` (``"locked"``, ``"spent"`` or None). Once a holdout is
+        ``holdout`` (``"locked"``, ``"spent"`` or None), and ``untracked``:
+        how many runs read rows of a locked holdout from a plain frame
+        (W0927). Any at all means the holdout is not unseen. Once a holdout is
         spent, runs that read it still count, on the periods before it.
 
         ``tag=`` counts only the runs made with that tag. That is a subset
@@ -1645,6 +1663,7 @@ class Ledger:
         out["n_all"] = _distinct_runs(runs)
         out["looks"] = len(looks)
         out["since"] = None if not looks else _stamp(looks[0]["time"])
+        out["untracked"] = sum(x["kind"] == "untracked" for x in lines)
         held = self._manifest["holdouts"]
         out["holdout"] = held[-1]["state"] if held else None
         return out
@@ -1696,12 +1715,104 @@ def enter(program, data, cols=None) -> tuple:
     """``(the rows to run on, the run's recorder or None)``: a dataset's frame, or ``data`` as it is. ``program`` is
     None for a sweep."""
     if not isinstance(data, Dataset):
-        return data, None
-    if data._store is None or getattr(_INSIDE, "depth", 0) or getattr(program, "_entries_from_data", False):
-        return data._rows.frame, None  # a `with_entries()` probe is the random-entry control's: it chooses nothing
+        if not _OPEN or not _LOOKING[0] or _skipped(program):
+            return data, None
+        return data, _recognise(program, data, cols or {})
+    if data._store is None or _skipped(program):
+        return data._rows.frame, None
     data._check_current()
     _warn_spent(data)
     return data._rows.frame, _Recorder(data, program, cols or {})
+
+
+def _skipped(program) -> bool:
+    """A run inside a recorded one; a ``with_entries()`` probe, which is the random-entry control's and chooses
+    nothing; and the run a futures chain makes on its own rows."""
+    return bool(getattr(_INSIDE, "depth", 0) or getattr(program, "_entries_from_data", False)
+                or getattr(program, "_on_chain", False))
+
+
+# --- recognition (§4.7) ---
+_OPEN: dict = {}  # the tracked datasets this process has opened: directory -> a Dataset without its rows
+_LOOKING = [True]
+
+
+def _register(ds) -> None:
+    """Remember an open dataset: what a frame is compared with, and not its rows."""
+    f = ds._rows.frame
+    empty = _Rows(f.iloc[:0].copy() if frames.frame_kind(f) is None else None, ds._whole.us)
+    key = os.path.realpath(ds._store.dir)
+    known = key in _OPEN
+    _OPEN[key] = Dataset._make(ds._name, empty, ds._store, ds._manifest, ds._tag)
+    if not _LOOKING[0] and not known:
+        ds._store.append(_switched(False))
+
+
+def _switched(on: bool) -> dict:
+    return {"kind": "recognise", "on": on, "reason": f"recognition turned {'on' if on else 'off'}"}
+
+
+def recognise(on: bool) -> None:
+    """Turn recognition on or off for this process (design 0027, §4.7).
+
+    It is on by default: while a tracked dataset is open, a plain frame of
+    its rows passed to ``backtest`` or ``weir.sweep`` (the file read with
+    pandas, or ``ds.frame()``) is recorded as a run on it, and one that holds
+    rows of its locked holdout warns W0927 and is recorded as an untracked
+    look. Each switch writes a line in the ledger of every tracked dataset
+    that is open, or is opened while it is off, so the record shows when it
+    was off."""
+    if not isinstance(on, bool):
+        raise TypeError(f"recognise takes True or False, not {on!r}")
+    if on == _LOOKING[0]:
+        return
+    for ds in _still_open():
+        ds._store.append(_switched(on))
+    _LOOKING[0] = on
+
+
+def _still_open() -> list:
+    """The open datasets whose directory is still there, with their manifests as they are now."""
+    for key, ds in list(_OPEN.items()):
+        if not os.path.exists(ds._store.manifest_path):
+            del _OPEN[key]
+        elif (now := ds._store.manifest_if_changed(ds._manifest)) is not None:
+            ds._manifest = now
+    return list(_OPEN.values())
+
+
+def _recognise(program, data, cols):
+    """The recorder of a frame that holds rows of an open dataset, or None."""
+    import pandas as pd
+
+    if not isinstance(data, pd.DataFrame) and frames.frame_kind(data) is None:
+        return None
+    try:
+        rows = _Rows.of(data, "the frame")
+    except (ValueError, TypeError):  # no times: nothing to compare
+        return None
+    if not len(rows):
+        return None
+    for ds in _still_open():
+        sample, salt = ds._manifest["sample"], ds._manifest["id"]
+        ours = _holds(rows, sample["visible"], salt)
+        if not ours and not ("holdout" in sample and _holds(rows, sample["holdout"], salt)):
+            continue
+        mine = Dataset._make(ds._name, rows, ds._store, ds._manifest, None, ds._whole)
+        held = _locked(ds._manifest)
+        if held is not None and rows.last >= _us(held["start"]):  # they are its rows, and some are locked away
+            _warn(f"W0927: this frame holds rows of {ds._name}'s locked holdout (from {_short(_us(held['start']))}); "
+                  "recorded as an untracked look")
+            return _Recorder(mine, program, cols, untracked=True)
+        _warn_spent(mine)
+        return _Recorder(mine, program, cols)
+    return None
+
+
+def _holds(rows, sample, salt) -> bool:
+    """Whether the rows are the sampled ones: most of those found by time and instrument have the same values."""
+    found, same = _matches(rows, sample, salt)
+    return found > 0 and 2 * same >= found
 
 
 _SAID: set = set()  # the spent holdouts this process has warned about: (directory, start)
@@ -1744,8 +1855,8 @@ def setting_key(key, fp, built, cols) -> tuple:
 class _Recorder:
     """One run on a tracked dataset, from its start to its line in the ledger."""
 
-    def __init__(self, ds: Dataset, program, cols):
-        self.ds, self.program, self.cols = ds, program, cols
+    def __init__(self, ds: Dataset, program, cols, untracked: bool = False):
+        self.ds, self.program, self.cols, self.untracked = ds, program, cols, untracked
         self.grid = ds._grid()
         self.entry = None  # the ledger's line, once written
 
@@ -1763,7 +1874,10 @@ class _Recorder:
             about["spent"] = True
         rows = line.pop("rows", None)
         with ds._store.lock():
-            ds._check_current()  # a holdout declared while this ran: its result is not returned
+            if self.untracked:
+                kind = "untracked"
+            else:
+                ds._check_current()  # a holdout declared while this ran: its result is not returned
             self.entry = ds._store.append({"kind": kind, **about, **line}, rows=rows, maxima=maxima)["id"]
 
     def backtest(self, result) -> None:
@@ -1830,7 +1944,8 @@ class _Recorder:
             raise ValueError("the sweep's line isn't in the ledger")
         got = led._stats(read, measure=line["measure"] if self._counted(read) else None, sweep=self.entry)
         return {k: got[k] for k in ("n_ledger", "n_all", "n_eff_ledger", "dsr_ledger", "dsr_eff_ledger",
-                                    "p_max_ledger", "looks", "since", "holdout")}
+                                    "p_max_ledger", "looks", "since", "untracked",
+                                    "holdout")}
 
     def _counted(self, read) -> bool:
         return any(x["id"] == self.entry and tr["counted"].any() for x, (tr, _) in zip(read[0], read[1]))

@@ -151,6 +151,7 @@ weir.Dataset.ledger.stats()[program]: key: str
 weir.Dataset.ledger.stats()[sharpe]: key: number
 weir.Dataset.ledger.stats()[since]: key: Timestamp
 weir.Dataset.ledger.stats()[tag]: key
+weir.Dataset.ledger.stats()[untracked]: key: number
 weir.Dataset.ledger.stats(measure): keyword, default None
 weir.Dataset.ledger.stats(program): argument 1, default None
 weir.Dataset.ledger.stats(tag): keyword, default None
@@ -2178,6 +2179,7 @@ weir.SweepResult.report()[reference_sharpe]: key: number
 weir.SweepResult.report()[settings]: key: number
 weir.SweepResult.report()[since]: key, on a tracked dataset
 weir.SweepResult.report()[trials]: key: number
+weir.SweepResult.report()[untracked]: key, on a tracked dataset
 weir.SweepResult.report()[walk_forward_ci]: key, with train= and test=: tuple
 weir.SweepResult.report()[walk_forward_picks]: key, with train= and test=: number
 weir.SweepResult.report()[walk_forward_score_mean]: key, for a signal
@@ -2771,6 +2773,9 @@ weir.lead: function
 weir.lead(): gives weir.Expr
 weir.lead(k): argument 2, default 1
 weir.lead(x): argument 1, required
+weir.ledger: module
+weir.ledger.recognise: function
+weir.ledger.recognise(on): argument 1, required
 weir.limit: function
 weir.limit(): gives weir.limit()
 weir.limit().price: attribute
