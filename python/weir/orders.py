@@ -4337,6 +4337,9 @@ class LiveStrategy(LiveSignal):
         if live_splits(self).duplicate(None, fields.get("effective"), fields.get("split", 1.0), "actions"):
             return  # W0219: not pushed to the event input either, so `event_log` replays what live did
         if adjusted:
+            self._events.parse(name, None, known_at, period, revision, fields)  # its checks come first
+            if live_splits(self).absorbed(None, fields.get("effective"), fields.get("split", 1.0), self, "actions"):
+                return
             super().event(name, known_at=known_at, period=period, revision=revision, **fields)
         from .actions import DEFAULTS
         f = {**DEFAULTS, **fields}
@@ -4361,7 +4364,12 @@ class LiveStrategy(LiveSignal):
         if _split_given(data, cols):
             t = _bar_times_us(s, data, cols, required=False)
             if t is not None and len(t):
-                live_splits(self).commit(None, float(t[-1]))
+                sp = live_splits(self)
+                sp.commit(None, float(t[-1]))
+                if table is not None:  # a log replayed with its actions: the later ones are still to come
+                    from .actions import effective_us
+                    ev = _quiet_events(table)
+                    sp.replayed(None, effective_us(ev), np.asarray(ev["split"], dtype=np.float64))
             return out
         if table is None:
             raise MissingActionsError(f"`{s.name}` rescales across splits (design 0020): {SPLIT_NEEDED}")

@@ -566,6 +566,38 @@ class LiveSplits:
                       "restore or a warmup with its table)", _warning(), stacklevel=4)
         return True
 
+    def absorbed(self, instrument, effective, split, live, label) -> bool:
+        """For a program that adjusts prices, before an action pushed now reaches the engine: whether it is a split the
+        instrument's first row absorbs (then it is only kept as applied: the engine would ignore it). A split that
+        may repeat one Rust or C applied, unknown here, is refused: the engine's product of splits (``q``) isn't
+        that of the splits known here, and the row it falls on has run. Nothing changes then."""
+        try:
+            stamp = _pandas().Timestamp(effective) if isinstance(effective, str) else effective
+            eff = _event_value(stamp, _time_type(), label, "effective")
+            q = _number(split, label, "split")
+        except (TypeError, ValueError):
+            return False  # the push's own checks say what is wrong
+        last = self.prev.get(instrument)
+        if q == 1.0 or last is None or not eff <= last:  # still to come, whatever the engine has applied
+            return False
+        sources, k = _sources(live, instrument)
+        state = sources[k].adjust
+        if eff <= state.first:
+            self.applied.setdefault(instrument, []).append((eff, q))
+            self._dump()
+            return True
+        known = [(e, v) for e, v in self.applied.get(instrument, ()) if e > state.first]
+        for a in _held(sources[k]):  # applied to the account, but not visible to the prices yet
+            if a in known:
+                known.remove(a)
+        if _same_product(state.q, known):
+            return False
+        extra = state.q / math.prod(v for _, v in known)
+        raise ValueError(f"the split of {q:g} for `{label}` effective at {_iso_us(eff)} may have been applied already: "
+                         f"Rust or C already applied splits of {extra:g} in total. Push only actions effective after "
+                         f"{_iso_us(last)}; those already announced are kept. If this split was really missed, replay "
+                         "the history with `warmup()`")
+
     def push(self, instrument, known_at, effective, split, cash, roll, label, checked=False) -> None:
         """One action. ``checked``: the engine's event input has already parsed and checked it."""
         stamp = lambda v: _pandas().Timestamp(v)  # noqa: E731
@@ -607,6 +639,24 @@ class LiveSplits:
                 self.pending.setdefault(instrument, []).append((e, self._n, q))
                 self._n += 1
         self._dump()
+
+    def replayed(self, instrument, effective, split) -> None:
+        """The actions of a warmup's table whose rows gave ``_split`` themselves (a live log): the splits effective by
+        the instrument's last row were applied, or absorbed, by those rows, and are kept as such, so that a push
+        that repeats one is known; the later ones are kept as if pushed (``seed``)."""
+        last = self.prev.get(instrument, -math.inf)
+        have: dict = {}
+        for a in self.applied.get(instrument, ()):
+            have[a] = have.get(a, 0) + 1
+        for e, q in zip(effective, split):
+            a = float(e), float(q)
+            if a[0] > last or a[1] == 1.0:
+                continue
+            if have.get(a, 0) > 0:
+                have[a] -= 1
+            else:
+                self.applied.setdefault(instrument, []).append(a)
+        self.seed(instrument, effective, split)
 
     def peek(self, instrument, t_us, rows, reported, warmup=False) -> float:
         """The ``_split`` of ``instrument``'s row at ``t_us``, without committing it: every split pushed and not yet
@@ -655,20 +705,43 @@ def _unsure_error(instrument, t_us, due, warmup) -> str:
             f"applied {'it' if len(due) == 1 else 'some'} already. {how}: {value}")
 
 
+def _same_product(q, splits) -> bool:
+    """Whether the engine's product ``q`` is that of ``splits``, multiplied in any order."""
+    return math.isclose(q, math.prod(v for _, v in splits), rel_tol=1e-9)
+
+
+def _python_stream(live) -> tuple:
+    """A live object's stream, as the Python engine holds it, and which event input is the actions. The Rust engine's
+    is read from its snapshot."""
+    from . import engine_py
+    stream, ir = live._stream, live.signal.ir
+    if not isinstance(stream, (engine_py.PyStream, engine_py.PyPanelStream)):
+        program = live.signal._program(None)
+        stream = (program.restore_panel if live._panel else program.restore)(stream.snapshot())
+    return stream, next(i for i, spec in enumerate(ir.events) if spec.decl.actions)
+
+
+def _sources(live, instrument) -> tuple:
+    """The event sources of an instrument that has reported, and which of them is the actions."""
+    stream, k = _python_stream(live)
+    return (stream._lanes[live._lane[instrument]].sources if live._panel else stream.sources), k
+
+
+def _held(src) -> list:
+    """The actions ``(effective, split)`` an event source holds that its adjust kernel hasn't applied, queued or
+    waiting for their ``effective``."""
+    return [(float(e), float(q)) for e, q in [(a[0], a[1]) for a in src.adjust.pending]
+            + [(ev[3][0], ev[3][1]) for ev in src.queue]]
+
+
 def held_actions(live) -> dict:
     """``LiveSplits.settle``'s ``held``, from the engine's state of a live object whose program adjusts prices: the
     actions pushed that its adjust kernels haven't applied, queued or waiting for their ``effective``."""
-    from . import engine_py
-    stream, ir = live._stream, live.signal.ir
-    if not isinstance(stream, (engine_py.PyStream, engine_py.PyPanelStream)):  # the Rust engine's: its snapshot, read by the Python engine
-        program = live.signal._program(None)
-        stream = (program.restore_panel if live._panel else program.restore)(stream.snapshot())
-    k = next(i for i, spec in enumerate(ir.events) if spec.decl.actions)
+    stream, k = _python_stream(live)
 
     def of(sources):
         src = sources[k]
-        acts = [(a[0], a[1]) for a in src.adjust.pending] + [(ev[3][0], ev[3][1]) for ev in src.queue]
-        return (src.h if math.isfinite(src.h) else None), [(float(e), float(q)) for e, q in acts]
+        return (src.h if math.isfinite(src.h) else None), _held(src)
     if not live._panel:
         return {None: of(stream.sources)}
     return {**{inst: of(lane.sources) for inst, lane in zip(live._lanes, stream._lanes)},
@@ -1363,6 +1436,8 @@ class SplitsMixin:
         also when a warning made an error is raised after the engine has taken the rows."""
         from .orders import Strategy
         ticks_ = self._ticks
+        if self.signal.splits:
+            self._live_splits()  # a restored memo is read before the row counts: afterwards it would look behind
         try:
             return super()._update(t, rows)
         finally:
@@ -1380,7 +1455,8 @@ class SplitsMixin:
         The ``_split`` derived for each row joins the long table's columns: the result's trades need it."""
         from .orders import SPLIT_INPUT, _quiet_events
         events = dict(events or {})
-        if self.signal.splits and "actions" in events and SPLIT_INPUT not in getattr(data, "columns", ()):
+        given = SPLIT_INPUT in getattr(data, "columns", ())  # the rows say which splits they applied (a live log)
+        if self.signal.splits and "actions" in events:
             table = events["actions"] if self.signal.ir.adjusted else events.pop("actions")
             ev = _quiet_events(table)
             from .actions import effective_us
@@ -1388,10 +1464,16 @@ class SplitsMixin:
             q = np.asarray(ev["split"], dtype=np.float64)
             insts = ev["instrument"].to_numpy() if "instrument" in ev else None
             sp = self._live_splits()
-            for inst in ([None] if insts is None else _pandas().unique(insts)):
-                mine = np.ones(len(eff), dtype=bool) if insts is None else insts == inst
+            tables = [(inst, np.ones(len(eff), dtype=bool) if insts is None else insts == inst)
+                      for inst in ([None] if insts is None else _pandas().unique(insts))]
+            for inst, mine in tables if not given else ():
                 sp.seed(inst, eff[mine], q[mine])
-        if not self.signal.splits or SPLIT_INPUT in getattr(data, "columns", ()):
+            if given:
+                fed = super()._feed(data, events)
+                for inst, mine in tables:
+                    sp.replayed(inst, eff[mine], q[mine])
+                return fed
+        if not self.signal.splits or given:
             return super()._feed(data, events)
         self._split_used = {}
         try:
@@ -1411,6 +1493,11 @@ class SplitsMixin:
             adjusted = self.signal.ir.adjusted
             if self._live_splits().duplicate(instrument, fields.get("effective"), fields.get("split", 1.0), label):
                 return  # W0219: not pushed to the event input either, so `event_log` replays what live did
+            if adjusted and instrument in self._lane:
+                self._events.parse(name, instrument, known_at, period, revision, fields)  # its checks come first
+                if self._live_splits().absorbed(instrument, fields.get("effective"), fields.get("split", 1.0), self,
+                                                label):
+                    return
             if adjusted:
                 super().event(name, instrument, known_at=known_at, period=period, revision=revision, **fields)
             from .actions import DEFAULTS
