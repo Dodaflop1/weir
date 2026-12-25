@@ -180,6 +180,24 @@ class NumbersOfLabels(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "Category input `kind` of `e`"):
                             program.live(engine=engine, universe=[]).warmup(panel, e=both)
 
+    def test_a_live_panel_refuses_the_labels_of_events(self):
+        """Each warmup numbered its own table's labels, so a group could mix two of them."""
+        @signal
+        def by_kind(t: Time, x: Ratio, e: Events(kind=Category, bar="1h")) -> Ratio:
+            return cs_sum(x, by=e.kind)
+        bars = long(pd.DataFrame({"x": [1.0, 2.0]}, index=T[:2]))
+        table = pd.DataFrame({"known_at": [T[0], T[0]], "instrument": ["A", "B"], "kind": ["tech", "oil"]})
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                self.assertEqual(bits(by_kind.backtest(bars, e=table, engine=engine)).tolist(), [1.0, 1.0, 2.0, 2.0])
+                live = by_kind.live(universe=["A", "B"], engine=engine)
+                before = live.state_bytes()
+                with self.assertRaisesRegex(TypeError, "`kind` of `e` holds labels such as 'tech': live, a Category"):
+                    live.warmup(bars, e=table)
+                self.assertEqual(live.state_bytes(), before)
+                got = live.warmup(bars, e=table.assign(kind=[1, 2]))
+                self.assertEqual(bits(got).tolist(), [1.0, 1.0, 2.0, 2.0])
+
     def test_the_advice_keeps_the_numbers_of_a_mixed_column(self):
         df = frame(x=range(4), c=[5, 7, 5, "unknown"])
         for data in (df, {"x": np.arange(4.0), "c": [5, 7, 5, "unknown"]}):  # a list too, which numpy makes text
