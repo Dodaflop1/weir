@@ -1233,3 +1233,31 @@ def trails_from_entries_below_zero(open: QUARTER, high: QUARTER, low: QUARTER, c
     return Orders(entry=side, exit=leave, stop=trail(from_entry(0.125), activate=from_entry(0.0625)),
                   breakeven=Breakeven(from_entry(0.09375), moves="stop", offset=from_entry(0.03125)),
                   target=from_entry(0.3125))
+
+
+# --- cash dividends in the broker -----------------------------------------------------------------------------------
+def _paid(w, n, bars):
+    """A dividend about every sixth bar, of up to a sixteenth of its close, on bars with a split too."""
+    cash = _column([w.one(0, 5) == 0 and w.one(1, 16) for _ in range(n)], 256) * np.floor(bars["close"])
+    return {**_split_columns(w, n, bars), "_cash": cash}
+
+
+@_add(_splits_while_waiting(3301, _paid))
+@strategy(size=units(60), costs=Costs(slippage=0.03125), capital=20_000.0, capacity=Capacity(0.2), dividends="cash",
+          borrow_pct=5.0, bar="1h", margin=Margin(0.5, 0.25, 0.5))
+def paid_dividends(t: Time, open: Price, high: Price, low: Price, close: Price, side: Ratio,
+                   volume: Volume) -> Orders:
+    return Orders(entry=side, stop=close * (1.0 - side / 48.0), target=from_entry(0.02), frozen=True)
+
+
+def _paid_portfolio():
+    df, tables = _portfolio_reports()
+    w = Whole(33_002)
+    cash = _column([w.one(0, 4) == 0 and w.one(1, 32) for _ in range(len(df))], 64)
+    return df.assign(_cash=cash), tables
+
+
+@_add(_paid_portfolio)
+@portfolio(capital=30_000.0, long_only=False, costs=Costs(commission_pct=0.05), dividends="cash")
+def paid_weights(t: Time, open: Price, close: Price, news: Events(score=Ratio, bar="1h")) -> Weights:
+    return Weights(where(news.age < hours(12), news.score / 4.0, 0.0), rebalance=news.arrived)

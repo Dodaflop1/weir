@@ -2,6 +2,12 @@
 
 What changed in each release of Weir (`weir-signals` on PyPI and crates.io), written for people who use it. Design numbers point to the documents in [`docs/design/`](docs/design/). What an upgrade may change, today and from 1.0, is in [Upgrading Weir](docs/explanation/compatibility.md).
 
+## Unreleased
+
+### Added
+
+- **Cash dividends in the broker** ([design 0020](docs/design/0020-adjusted-prices.md), phase 4). `@strategy(dividends="cash")` and `@portfolio(dividends="cash")` pay each dividend in cash on the first bar of its ex-date, before that bar's orders fill: a long is paid the dividend per share on every share it holds, and a short pays it. The money is in the trade's P&L, and stops, targets and resting orders don't move. Dividends come from the `actions=` table, from a `_cash` column (`weir.actions.cash_column` makes one), or live from `live.event("actions", ..., cash=0.25)`. A dividend pushed after its bar is paid on the next one (W0917), and one pushed twice is paid once (W0219). It turns `splits=True` on, because the same table has the splits. Without it, dividends pay nothing, as before. Such programs are saved as file format 33, which 0.9.0 and older refuse; every other program is saved as it was.
+
 ## 0.9.0 (December 2026)
 
 Everything merged since 0.8.1, up to 23 December 2026. This release adds paper trading, corrects results, and makes now the changes that could break code, so that 1.x won't have to. It also starts the trial of 1.0 ([design 0042](docs/design/0042-stability.md), D16), which lasts at least eight weeks and until the shadow run, a daily check of one strategy against its backtest, has ended (4 March 2027 at the earliest).

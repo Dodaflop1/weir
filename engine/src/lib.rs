@@ -464,14 +464,14 @@ impl Program {
     }
 
     /// The lowest and highest IR versions this engine reads: `(min, max)`. A version between them that a
-    /// design holds before this engine has it would be refused (none is now: IR 18, adjusted prices, was the
-    /// last); [`Program::reads_ir_version`] says which are read.
+    /// design holds before this engine has it is refused (IR 28 to 32 now); [`Program::reads_ir_version`] says which
+    /// are read.
     pub fn supported_ir_versions() -> (u32, u32) {
         (ir::MIN_VERSION, ir::MAX_VERSION)
     }
 
     /// Whether this engine reads files of IR `version`: one from [`Program::supported_ir_versions`]'s range that
-    /// isn't reserved for a design this engine doesn't have yet (none is, since IR 18 became adjusted prices).
+    /// isn't reserved for a design this engine doesn't have yet (IR 28 to 32 are).
     pub fn reads_ir_version(version: u32) -> bool {
         (ir::MIN_VERSION..=ir::MAX_VERSION).contains(&version) && !ir::RESERVED_VERSIONS.contains(&version)
     }
@@ -1663,7 +1663,7 @@ impl fmt::Display for LoadError {
                 if let Some(w) = writer {
                     write!(f, "; the file was written by {w}")?;
                 }
-                if found > max {
+                if found > max || ir::RESERVED_VERSIONS.contains(found) {
                     f.write_str("; upgrade weir-signals")?;
                 }
                 Ok(())
@@ -2313,3 +2313,5 @@ mod events_tests;
 mod adjust_tests;
 #[cfg(test)]
 mod split_tests;
+#[cfg(test)]
+mod dividend_tests;

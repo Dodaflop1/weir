@@ -156,12 +156,19 @@ fn program_metadata() {
 #[test]
 fn load_errors() {
     match Program::from_ir("weir-ir 99\ninputs 0\n") {
-        Err(e @ LoadError::UnsupportedVersion { found: 99, min: 1, max: 27, writer: None }) => {
-            assert_eq!(e.to_string(), "unsupported IR version 99: this engine reads IR 1 to 27; upgrade weir-signals")
+        Err(e @ LoadError::UnsupportedVersion { found: 99, min: 1, max: 33, writer: None }) => {
+            assert_eq!(e.to_string(), "unsupported IR version 99: this engine reads IR 1 to 33; upgrade weir-signals")
         }
         other => panic!("{other:?}"),
     }
-    // IR 18 is adjusted prices (design 0020, phase 2): no version in the range is reserved any more
+    // IR 28 to 32 are held by designs this engine doesn't have (IR 33 is design 0020's dividends)
+    for v in 28..=32 {
+        assert!(!Program::reads_ir_version(v));
+        assert!(matches!(Program::from_ir(&format!("weir-ir {v}\ninputs 0\n")),
+                         Err(LoadError::UnsupportedVersion { found, .. }) if found == v));
+    }
+    assert!(Program::reads_ir_version(33));
+    // IR 18 is adjusted prices (design 0020, phase 2)
     assert!(Program::reads_ir_version(18));
     assert!(Program::from_ir("weir-ir 18\nsignal one\noutput 0 value Ratio\ninputs 0\nnodes 1\nconst 0 1 1.0\noutput 0\n").is_ok());
     assert!(Program::reads_ir_version(17));

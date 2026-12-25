@@ -3108,7 +3108,7 @@ FILL_BAR_REVERSE_CAPACITY = ("fill-bar brackets with \"reverse\" are not support
                              "stop on the new position and a market-on-close would be three exits in one bar (design "
                              "0036, D6)")
 # The broker flag word (design 0022, §5.1): param 17 when present. Bit 0 is capacity (design 0021), bit 2 margin
-# and bit 3 financing (design 0022); bits 1 and 4 belong to design 0020, 5 and 6 are reserved for design 0026;
+# and bit 3 financing (design 0022); bits 1 and 4 are design 0020's, 5 and 6 are reserved for design 0026;
 # bit 7 is the entry orders of design 0036 (stop and stop-limit entries, expiry, cancel); bit 8 the percent costs
 # of design 0039 (`slippage_pct`, `half_spread_pct`); bit 9 design 0036's trade management (phase 2); bit 10
 # design 0039's cost series (phase 2: costs given as series or timetables, `max_age`).
@@ -3118,6 +3118,7 @@ FLAG_COST_SERIES = 1024
 FLAG_ACCOUNT = 2048  # bit 11: design 0037's account rules
 FLAG_SPLIT = 2  # bit 1: design 0020's splits (phase 3): one arg, the bar's `_split` (q new shares per old, else 1)
 SPLIT_VERSION = 18  # the first IR with bit 1 (design 0020, §6.1 and §6.3)
+FLAG_DIVIDEND = 16  # bit 4: design 0020's cash dividends (phase 4, IR 33): one arg, the bar's `_cash` (per share, else 0)
 # bit 12: design 0038's roll block (phase 2, the Python engine only: phase 3 gives it an IR version and Rust). Its
 # params: whether `roll_costs` is given, then its adverse move (slippage + half spread: a price, whole ticks on a
 # grid), commission rate, per unit and per order, percent fractions summed and the off-grid constants a grid rounds
@@ -3128,18 +3129,18 @@ FLAG_ROLL = 4096
 # bit 13: a stop or target that fills only in part at the open leaves the rest paying the bar's funding (LUC-178, IR
 # 27). No params, args or outputs. Without it (a program saved before) that bar charges the rest nothing.
 FLAG_REST_FUNDING = 8192
-FLAG_KNOWN = (FLAG_CAPACITY | FLAG_SPLIT | FLAG_MARGIN | FLAG_FINANCING | FLAG_ENTRY_ORDERS | FLAG_PERCENT_COSTS
-              | FLAG_MANAGEMENT | FLAG_COST_SERIES | FLAG_ACCOUNT | FLAG_ROLL | FLAG_REST_FUNDING)
-FLAG_RESERVED = ~((1 << 14) - 1)  # bits 14 and up must be 0 (bit 4 belongs to design 0020, 5 and 6 to 0026)
-FLAG_ORDER = (FLAG_CAPACITY, FLAG_SPLIT, FLAG_MARGIN, FLAG_FINANCING, FLAG_ENTRY_ORDERS, FLAG_PERCENT_COSTS,
-              FLAG_MANAGEMENT, FLAG_COST_SERIES, FLAG_ACCOUNT, FLAG_ROLL, FLAG_REST_FUNDING)
+FLAG_KNOWN = (FLAG_CAPACITY | FLAG_SPLIT | FLAG_MARGIN | FLAG_FINANCING | FLAG_DIVIDEND | FLAG_ENTRY_ORDERS
+              | FLAG_PERCENT_COSTS | FLAG_MANAGEMENT | FLAG_COST_SERIES | FLAG_ACCOUNT | FLAG_ROLL | FLAG_REST_FUNDING)
+FLAG_RESERVED = ~((1 << 14) - 1)  # bits 14 and up must be 0 (bits 5 and 6 belong to design 0026)
+FLAG_ORDER = (FLAG_CAPACITY, FLAG_SPLIT, FLAG_MARGIN, FLAG_FINANCING, FLAG_DIVIDEND, FLAG_ENTRY_ORDERS,
+              FLAG_PERCENT_COSTS, FLAG_MANAGEMENT, FLAG_COST_SERIES, FLAG_ACCOUNT, FLAG_ROLL, FLAG_REST_FUNDING)
 CAPACITY_PARAMS = 21             # 15 + the tick pair + the flag word + 3
 # design 0022 (§5.1): each set bit's params, args and outputs follow in bit order
-BLOCK_PARAMS = {FLAG_CAPACITY: 3, FLAG_SPLIT: 0, FLAG_MARGIN: 6, FLAG_FINANCING: 5, FLAG_ENTRY_ORDERS: 2,
-                FLAG_PERCENT_COSTS: 4, FLAG_MANAGEMENT: 5, FLAG_COST_SERIES: 10, FLAG_ACCOUNT: 18, FLAG_ROLL: 9,
+BLOCK_PARAMS = {FLAG_CAPACITY: 3, FLAG_SPLIT: 0, FLAG_MARGIN: 6, FLAG_FINANCING: 5, FLAG_DIVIDEND: 0,
+                FLAG_ENTRY_ORDERS: 2, FLAG_PERCENT_COSTS: 4, FLAG_MANAGEMENT: 5, FLAG_COST_SERIES: 10, FLAG_ACCOUNT: 18, FLAG_ROLL: 9,
                 FLAG_REST_FUNDING: 0}
-BLOCK_ARGS = {FLAG_CAPACITY: 3, FLAG_SPLIT: 1, FLAG_MARGIN: 2, FLAG_FINANCING: 3, FLAG_ENTRY_ORDERS: 2,
-              FLAG_PERCENT_COSTS: 0, FLAG_MANAGEMENT: 2, FLAG_ACCOUNT: 1, FLAG_ROLL: 3,
+BLOCK_ARGS = {FLAG_CAPACITY: 3, FLAG_SPLIT: 1, FLAG_MARGIN: 2, FLAG_FINANCING: 3, FLAG_DIVIDEND: 1,
+              FLAG_ENTRY_ORDERS: 2, FLAG_PERCENT_COSTS: 0, FLAG_MANAGEMENT: 2, FLAG_ACCOUNT: 1, FLAG_ROLL: 3,
               FLAG_REST_FUNDING: 0}
 CAPACITY_OUTPUT_NAMES = BROKER_OUTPUTS[18:22]
 # margin (bit 2): the level for the next bar, the requirement at the close, and per-bar counts: an entry cut by
@@ -3237,6 +3238,17 @@ def split_ratio(q) -> float:
     """The split a bar's ``_split`` arg gives the broker: ``q`` when finite and above 0, else 1 (no split). A NaN
     is a bar with no split; the Python front end refuses every other bad value before a run (design 0020, §6.3)."""
     return q if 0.0 < q < math.inf else 1.0
+
+
+def broker_dividends(params) -> bool:
+    """Whether a broker is paid cash dividends on the position it holds (design 0020, phase 4: flag bit 4)."""
+    return bool(broker_flags(params) & FLAG_DIVIDEND)
+
+
+def dividend_cash(d) -> float:
+    """The dividend a bar's ``_cash`` arg gives the broker: the cash per share when finite and above 0, else 0 (none),
+    as ``split_ratio`` reads ``_split`` (design 0020, phase 4)."""
+    return d if 0.0 < d < math.inf else 0.0
 
 
 def broker_margin(params) -> bool:
@@ -3615,7 +3627,8 @@ class Broker:
         flags = broker_flags(params)
         if flags & FLAG_RESERVED or flags & ~FLAG_KNOWN:
             raise ValueError(f"broker flag word {flags}: only bits 0 (capacity, design 0021), 1 (splits, design "
-                             "0020), 2 (margin) and 3 (financing, design 0022), 7 (entry orders, design 0036), 8 "
+                             "0020), 2 (margin) and 3 (financing, design 0022), 4 (cash dividends, design 0020), 7 "
+                             "(entry orders, design 0036), 8 "
                              "(percent costs, design 0039), 9 (trade management, design 0036), 10 (cost series, "
                              "design 0039), 11 (account rules, design 0037), 12 (futures rolls, design 0038) and 13 (funding "
                              "on a part-filled exit's rest, LUC-178) are supported")
@@ -3625,6 +3638,7 @@ class Broker:
         self.capacity = bool(flags & FLAG_CAPACITY)
         # design 0020, phase 3: the bar's split, read before anything else on the row (§6.3)
         self.split = bool(flags & FLAG_SPLIT)
+        self.dividend = bool(flags & FLAG_DIVIDEND)  # phase 4: the bar's cash dividend, right after the split
         self.management = bool(flags & FLAG_MANAGEMENT)
         self.margin = bool(flags & FLAG_MARGIN)
         self.financing = bool(flags & FLAG_FINANCING)
@@ -3648,6 +3662,11 @@ class Broker:
         # design 0020: the product of the splits since the last bar the broker stepped, which latched the open
         # reference volume a fill at the next open reads (design 0021, D2): that volume is in the shares before them
         self.ref_q = 1.0
+        # design 0020, phase 4: the open trade's dividends so far (a short's below 0), added to its P&L when it closes;
+        # and those paid since the last bar the broker stepped, which the account rules count in the day that bar
+        # starts, as they count the open's fall in price
+        self.d_arg = self.blocks[FLAG_DIVIDEND][1] if self.dividend else -1
+        self.div = self.div_new = 0.0
         # design 0022: the margin block (initial, maintenance, initial and maintenance for shorts with NaN as
         # "the same as long", the liquidation fee as a fraction of notional, the deficit rule) and the financing
         # block (borrow and carry per year, funding per settlement, the settlement grid and the bar length, in µs)
@@ -3885,6 +3904,17 @@ class Broker:
                     self.latched[j] = self._split_level(self.latched[j], q, True)
         self.g_skip = self.g_skip / q  # design 0022: funding per unit, carried from skipped bars
         self.ref_q = self.ref_q * q
+
+    def _pay_dividend(self, d):
+        """The bar's cash dividend, ``d`` per share now trading (not 0), after its split and before anything else on the
+        row (design 0020, phase 4): ``d`` times the position held into the bar, credited on a long and debited on a
+        short. Levels are not moved."""
+        if self.qty == 0.0:
+            return
+        money = (self.qty * self.pv) * d
+        self.cash = self.cash + money
+        self.div = self.div + money
+        self.div_new = self.div_new + money
 
     # --- design 0038, phase 2: a futures roll (§4.1) ---------------------------------------
     def _roll_level(self, x, r, up):
@@ -4721,6 +4751,9 @@ class Broker:
             if self.roll:  # design 0038, §4.2: the trade's P&L carries its rolls' legs and costs
                 closing = closing + self.roll_cash
                 self.roll_cash = 0.0
+            if self.dividend:  # design 0020, phase 4: and its dividends
+                closing = closing + self.div
+                self.div = 0.0
             self.closed_slot = slot
         # a futures position closed at a roll's open and the bar's new one closed too are two exits, whatever the
         # broker: with one slot, the second is in no column (`Broker::settle` in Rust)
@@ -4759,6 +4792,10 @@ class Broker:
             q = split_ratio(args[self.q_arg])
             if q != 1.0:
                 self._split(q)
+        if self.dividend:  # phase 4: the ex-date's dividend, on the shares held into the bar
+            d = dividend_cash(args[self.d_arg])
+            if d != 0.0:
+                self._pay_dividend(d)
         out = [self.qty, self.avg, self.cash, NAN, NAN, NAN, 0.0, NAN, self.pend, 0.0, self.stop, self.target,
                NAN, self.pend_limit, 0.0]
         if self.two_exits:
@@ -4840,6 +4877,7 @@ class Broker:
             self._account_roll(t_acct)
             if self._forced_open(o_close, t_acct, out):
                 u_open = 0.0
+        self.div_new = 0.0  # design 0020, phase 4: the day `_account_roll` started counts them
         if expire:  # design 0038, §3.3: the contract can't be rolled in time: closed at this open, entries stop
             self._expire_open(o, out)
             u_open = self.qty
@@ -5465,7 +5503,8 @@ class Broker:
 
     def _new_day(self, start, end, equity) -> None:
         """§3.2 step 0: a new day starts from ``equity``, the equity at the last stepped close."""
-        self.day_end, self.day_start, self.day_cash = end, equity, self.cash
+        # design 0020, phase 4: a dividend paid since the last close is this day's, as the open's fall in price is
+        self.day_end, self.day_start, self.day_cash = end, equity, self.cash - self.div_new
         self.trades = 0.0
         if self.ev_state == S_PAUSED:
             self.ev_state = S_ACTIVE
@@ -5507,7 +5546,7 @@ class Broker:
             if not t >= self.a_start:
                 return
             start, end = self._day_of(t)
-            self.a_S = self.cash
+            self.a_S = self.cash - self.div_new
             self.ev_state = S_ACTIVE
             self.peak = self.a_S
             self._new_day(start, end, self.a_S)
@@ -5827,6 +5866,7 @@ class Broker:
 
     _MARGIN_STATE = ("i_l", "i_s", "m_l", "m_s")  # the rates read at the last close
     _FINANCING_STATE = ("fin", "t_prev", "g_skip", "cum_funding", "cum_borrow", "cum_carry")
+    _DIVIDEND_STATE = ("div", "div_new")  # design 0020, phase 4: the open trade's dividends, and the last bars'
     _ENTRY_ORDER_STATE = ("pend_trigger", "age")  # design 0036: the resting stop level and the entry's age
 
     def _extra_state(self) -> tuple:
@@ -5835,6 +5875,7 @@ class Broker:
         0039's percent costs keep none; design 0036 phase 2's, with its flag, is saved after)."""
         return ((("ref_q",) if self.split and self.capacity else ())
                 + (self._MARGIN_STATE if self.margin else ()) + (self._FINANCING_STATE if self.financing else ())
+                + (self._DIVIDEND_STATE if self.dividend else ())
                 + (self._ENTRY_ORDER_STATE if self.entry_orders else ()))
 
 
@@ -5864,6 +5905,13 @@ def portfolio_flags(params) -> int:
 def portfolio_split(params) -> bool:
     """Whether a portfolio rescales its lanes across splits (flag bit 1: a per-lane arg, the bar's `_split`)."""
     return bool(portfolio_flags(params) & FLAG_SPLIT)
+
+
+def portfolio_dividends(params) -> bool:
+    """Whether a portfolio's lanes are paid cash dividends (phase 4, flag bit 4: a per-lane arg, the bar's `_cash`)."""
+    return bool(portfolio_flags(params) & FLAG_DIVIDEND)
+
+
 PORTFOLIO_LANE_OUTPUTS = ("units", "mark", "weight", "target", "order", "fill_qty", "fill_price", "fill_cost",
                           "fill_reason", "delist_qty", "delist_price", "delist_cost", "missed")
 PORTFOLIO_ACCOUNT_OUTPUTS = ("equity", "cash", "gross", "net", "turnover", "costs", "borrow", "rebalanced",
@@ -6001,11 +6049,13 @@ class Portfolio:
         if self.tick == (0, 0):  # a flag word's line writes the pair off a grid too (design 0020)
             self.tick = ()
         flags = portfolio_flags(params)
-        if flags & ~FLAG_SPLIT:
-            raise ValueError(f"portfolio flag word {flags}: only bit 1 (splits, design 0020) is supported")
+        if flags & ~(FLAG_SPLIT | FLAG_DIVIDEND):
+            raise ValueError(f"portfolio flag word {flags}: only bits 1 (splits) and 4 (cash dividends, design 0020) are "
+                             "supported")
         if len(params) not in ((13, 15) if not flags else (16,)):
             raise ValueError(f"a portfolio has 13 params, 15 on a tick grid, or 16 with a flag word, not {len(params)}")
         self.split = bool(flags & FLAG_SPLIT)  # design 0020, phase 3: a per-lane arg, the bar's `_split`
+        self.dividend = bool(flags & FLAG_DIVIDEND)  # phase 4: one more after it, the bar's `_cash`
         self.overflow = overflow if overflow is not None else _Overflow()
         # The batch schedule labels an overflow with the long row of the lane it happens in
         # (`row_of(j)`); the row schedule leaves the row alone, as Rust's does.
@@ -6289,18 +6339,22 @@ class Portfolio:
     def row(self, present, o, c, w, reb, dl, lot, t, *more) -> None:
         """One row over the lanes: ``present`` and the args are per-lane lists
         (only present lanes' values are read; ``lot`` NaN or 0 is fractional
-        units), then with flag bit 1 the split (design 0020); the last of
+        units), then with flag bit 1 the split and with bit 4 the cash
+        dividend per share (design 0020); the last of
         ``more``, ``out[j]``, is lane j's output list (``PORTFOLIO_OUTPUTS``),
         written for present lanes only."""
         out = more[-1]
         n = self.n
-        if self.split:  # design 0020, §6.3: each present lane's split, before anything else on the row
-            sp = more[0]
-            for j in range(n):
-                if present[j]:
-                    q = split_ratio(sp[j])
-                    if q != 1.0:
-                        self._split(j, q, o[j], lot[j])
+        if self.split or self.dividend:  # design 0020, §6.3: each present lane's split, then its cash dividend, before
+            for j in range(n):           # anything else on the row
+                if not present[j]:
+                    continue
+                q = split_ratio(more[0][j]) if self.split else 1.0
+                if q != 1.0:
+                    self._split(j, q, o[j], lot[j])
+                d = dividend_cash(more[-2][j]) if self.dividend else 0.0
+                if d != 0.0 and self.units[j] != 0.0:  # phase 4: on the units held into the bar; a short pays it
+                    self.cash = self.cash + self.units[j] * d
         nl = len(PORTFOLIO_LANE_OUTPUTS)
         for j in range(n):
             if present[j]:
@@ -7334,7 +7388,7 @@ class PyStream:
             self.events.save_seqs(w)
             for src in self.sources:
                 src.save(w)
-        if self.ir.splits:  # design 0020, phase 3: the splits memo, last (Rust's `save_splits_memo`)
+        if self.ir.keeps_splits_memo:  # design 0020, phase 3: the splits memo, last (Rust's `save_splits_memo`)
             _save_splits_memo(self.split_memo, w)
         if getattr(self.ir, "futures", None) is not None:  # design 0038, phase 3: the chain stage, after it
             if getattr(self, "chain", None) is None:
@@ -7357,7 +7411,7 @@ class PyStream:
             s.events.load_seqs(r)
             for src in s.sources:
                 src.load(r)
-        if program.ir.splits:
+        if program.ir.keeps_splits_memo:
             s.split_memo = _load_splits_memo(r)
         if getattr(program.ir, "futures", None) is not None:  # design 0038, phase 3
             if chain is None:
@@ -7723,7 +7777,7 @@ class PyPanelStream:
             for src in self.events.shared:
                 if src is not None:
                     src.save(w)
-        if self.ir.splits:  # design 0020, phase 3: the splits memo, before the portfolios
+        if self.ir.keeps_splits_memo:  # design 0020, phase 3: the splits memo, before the portfolios
             _save_splits_memo(self.split_memo, w)
         for i in sorted(self._portfolios):  # the portfolios last: `portfolio.snapshot_state` reads them there
             self._portfolios[i].save(w)
@@ -7769,7 +7823,7 @@ class PyPanelStream:
             for src in ev.shared:
                 if src is not None:
                     src.load(r)
-        if program.ir.splits:
+        if program.ir.keeps_splits_memo:
             s.split_memo = _load_splits_memo(r)
         for i in sorted(s._portfolios):
             s._portfolios[i].load(r, lanes)

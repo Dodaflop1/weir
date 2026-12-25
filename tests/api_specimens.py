@@ -21,7 +21,8 @@ from weir import (Bool, Calendar, Events, Orders, Price, Ratio, Time, Volume, We
 # option -> the golden program that uses it (tests/*_golden_program.py)
 FEATURES = {"capacity=": "capacity", "margin=": "margin", "account_rules=": "account_rules",
             "a resting entry": "entry_orders", "a trailing stop": "trade_management",
-            "percent costs": "percent_costs", "costs given over time": "cost_series", "splits=True": "splits"}
+            "percent costs": "percent_costs", "costs given over time": "cost_series", "splits=True": "splits",
+            "dividends=\"cash\"": "dividends"}
 USER = dict.fromkeys   # `USER(["values"], True)`: attributes that hold the user's own names
 
 
@@ -641,6 +642,7 @@ class Specimens:
         ls.columns("weir.actions.events()", actions.events(splits))
         ls.columns("weir.actions.events()", actions.events(splits.assign(instrument="A")), "with an instrument")
         actions.unadjust(df, splits, df.index[-1]), actions.split_column(df, splits)
+        actions.cash_column(df, splits)
         funding = pd.DataFrame({"known_at": [df.index[5]], "rate": [0.0001]})
         weir.margin.funding_per_bar(funding, df, bar="1D")
         dates = df.set_axis(pd.bdate_range("2023-10-02", periods=len(df)))

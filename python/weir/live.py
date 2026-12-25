@@ -447,12 +447,18 @@ class LiveSplits:
     ``effective`` then of the pushes, as ``weir.actions.split_rows`` derives a backtest's column. An instrument's
     first row absorbs what is effective at or before it. Its state is the stream's splits memo (``stream``'s
     ``split_memo``, written on every change), so snapshots keep it and a restored live object goes on deriving from
-    the actions pushed before the snapshot, in either engine."""
+    the actions pushed before the snapshot, in either engine.
 
-    def __init__(self, stream=None):
+    ``dividends`` (phase 4): the bar's ``_cash`` too, by the same rule: the sum of the ``cash`` of the same actions, as
+    ``weir.actions.cash_rows`` sums a backtest's."""
+
+    def __init__(self, stream=None, dividends=False):
         self.pending: dict = {}  # instrument (None for one) -> [(effective µs, push order, q)]
         self.applied: dict = {}  # instrument -> [(effective µs, q)]: split (or absorbed) on a row already processed
         self.prev: dict = {}     # instrument -> the time of its last row
+        self.dividends = dividends
+        self.cash_pending: dict = {}  # as `pending` and `applied`, with the cash per share (phase 4)
+        self.cash_applied: dict = {}
         self._n = 0
         self._stream = stream
         memo = stream.split_memo if stream is not None else b""
@@ -468,6 +474,9 @@ class LiveSplits:
                  "pending": [[k, e, s, q] for k, acts in self.pending.items() for e, s, q in acts],
                  "applied": [[k, e, q] for k, acts in self.applied.items() for e, q in acts],
                  "prev": [[k, t] for k, t in self.prev.items()]}
+        if self.dividends:  # phase 4: a program without them writes the bytes it always did
+            state["cash_pending"] = [[k, e, s, d] for k, acts in self.cash_pending.items() for e, s, d in acts]
+            state["cash_applied"] = [[k, e, d] for k, acts in self.cash_applied.items() for e, d in acts]
         self._stream.split_memo = json.dumps(state, separators=(",", ":")).encode()
 
     def _load(self, memo: bytes) -> None:
@@ -477,44 +486,63 @@ class LiveSplits:
         try:
             state = json.loads(memo.decode())
             n = int(state["n"])
-            pending, applied = {}, {}
-            for k, e, sq, q in state["pending"]:
-                pending.setdefault(_key(k), []).append((_finite(e), int(sq), _finite(q)))
-            for k, e, q in state["applied"]:
-                applied.setdefault(_key(k), []).append((_finite(e), _finite(q)))
+            tables = []
+            for name in ("", "cash_") if self.dividends else ("",):
+                pending, applied = {}, {}
+                for k, e, sq, q in state[name + "pending"]:
+                    pending.setdefault(_key(k), []).append((_finite(e), int(sq), _finite(q)))
+                for k, e, q in state[name + "applied"]:
+                    applied.setdefault(_key(k), []).append((_finite(e), _finite(q)))
+                tables += [pending, applied]
             prev = {_key(k): _finite(t) for k, t in state["prev"]}
         except Exception as err:  # noqa: BLE001 - every malformed memo (overflow, recursion, types) is corrupt
             raise CorruptSnapshotError(0, f"the splits memo isn't readable ({type(err).__name__}: {err})") from None
-        self._n, self.pending, self.applied, self.prev = n, pending, applied, prev
+        self._n, self.prev, self.pending, self.applied = n, prev, *tables[:2]
+        if self.dividends:
+            self.cash_pending, self.cash_applied = tables[2:]
 
     def saved(self) -> tuple:
         """What ``put_back`` returns to: a warmup that is refused leaves the splits as they were."""
-        return ({k: list(v) for k, v in self.pending.items()}, {k: list(v) for k, v in self.applied.items()},
-                dict(self.prev), self._n)
+        copy = lambda table: {k: list(v) for k, v in table.items()}  # noqa: E731
+        return (copy(self.pending), copy(self.applied), dict(self.prev), self._n, copy(self.cash_pending),
+                copy(self.cash_applied))
 
     def put_back(self, saved, stream) -> None:
         """Back to ``saved``, on ``stream``, restored from a snapshot of then (its memo with it)."""
-        self.pending, self.applied, self.prev, self._n = saved
+        self.pending, self.applied, self.prev, self._n, self.cash_pending, self.cash_applied = saved
         self._stream = stream
 
-    def duplicate(self, instrument, effective, split, label) -> bool:
+    @staticmethod
+    def _held(pending, applied, instrument, eff, value) -> str | None:
+        """How the action (``eff``, ``value``) is already held in these tables, or None."""
+        if (eff, value) in [(e, v) for e, _, v in pending.get(instrument, ())]:
+            return "is pending"
+        return "was applied" if (eff, value) in applied.get(instrument, ()) else None
+
+    def duplicate(self, instrument, effective, split, label, cash=0.0) -> bool:
         """Whether an action pushed now repeats a split already pending or already applied (the same instrument,
         effective time and q): warned W0219, and ignored, so a split pushed twice (again after a restore, or after
-        a warmup whose table had it) never applies twice. Values that don't parse are left to the push's checks,
+        a warmup whose table had it) never applies twice; with dividends, one already pending or paid (the same
+        instrument, effective time and cash) likewise. Values that don't parse are left to the push's checks,
         but for text that isn't a time: refused here, before the action is queued anywhere."""
         stamp = _pandas().Timestamp(effective) if isinstance(effective, str) else effective
         try:
             eff = _event_value(stamp, _time_type(), label, "effective")
             q = _number(split, label, "split")
+            d = _number(cash, label, "cash") if self.dividends else 0.0
         except (TypeError, ValueError):
             return False
-        if q == 1.0:
-            return False
-        held = [(e, v) for e, _, v in self.pending.get(instrument, ())] + list(self.applied.get(instrument, ()))
-        if (eff, q) not in held:
-            return False
-        what = "is pending" if (eff, q) in [(e, v) for e, _, v in self.pending.get(instrument, ())] else \
-            "was applied"
+        what = self._held(self.pending, self.applied, instrument, eff, q) if q != 1.0 else None
+        if what is None:
+            paid = self._held(self.cash_pending, self.cash_applied, instrument, eff, d) if d != 0.0 else None
+            if paid is None:
+                return False
+            warnings.warn(f"W0219: a dividend of {d:g} for `{label}` effective at {_iso_us(eff)} "
+                          f"{'is pending' if paid == 'is pending' else 'was paid'} already: this push repeats it and is "
+                          "ignored (a dividend is paid once; push an action only once, also after a restore or a warmup "
+                          "with its table, and two equal dividends on one date as one, of their sum)", _warning(),
+                          stacklevel=4)
+            return True
         warnings.warn(f"W0219: a split of {q:g} for `{label}` effective at {_iso_us(eff)} {what} already: this push "
                       "repeats it and is ignored (a split is applied once; push an action only once, also after a "
                       "restore or a warmup with its table)", _warning(), stacklevel=4)
@@ -530,35 +558,47 @@ class LiveSplits:
             known = _us(stamp(known_at) if isinstance(known_at, str) else known_at, f"known_at` of `{label}")
             _check_action([eff, q, d, r], known, label)
         q = _number(split, label, "split")
-        if q == 1.0:
+        d = _number(cash, label, "cash") if self.dividends else 0.0
+        if q == 1.0 and d == 0.0:
             return
         prev = self.prev.get(instrument)
-        if prev is not None and eff <= prev:
+        late = prev is not None and eff <= prev
+        if late and d != 0.0:
+            warnings.warn(f"W0917: a dividend of `{label}` effective at {_iso_us(eff)} was pushed after that row was "
+                          "processed: the broker pays it on the next row, on the shares held then, and `live.log`'s "
+                          "`_cash` says so (pass `_cash=` on the ex-date's own update to pay it on its bar)", _warning(),
+                          stacklevel=4)
+        if late and q != 1.0:
             warnings.warn(f"W0917: a split of `{label}` effective at {_iso_us(eff)} was pushed after that row was "
                           "processed: the broker splits on the next row, and `live.log`'s `_split` says so (pass "
                           "`_split=` on the split's own update to split on its bar)", _warning(), stacklevel=4)
-        self.pending.setdefault(instrument, []).append((eff, self._n, q))
+        if q != 1.0:
+            self.pending.setdefault(instrument, []).append((eff, self._n, q))
+        if d != 0.0:
+            self.cash_pending.setdefault(instrument, []).append((eff, self._n, d))
         self._n += 1
         self._dump()
 
-    def seed(self, instrument, effective, split) -> None:
+    def seed(self, instrument, effective, split, cash=()) -> None:
         """The actions of a warmup's table not yet applied: those effective after the instrument's last row (all
         before its first), kept as if pushed, in the table's order. A table fed again (a warmup in chunks) adds
         none twice: each (effective, q) is kept as many times as the table has it, counting those already pending,
         so a row the table really gives twice still applies twice, as in a backtest."""
         after = self.prev.get(instrument, -math.inf)
-        have: dict = {}
-        for e, _, q in self.pending.get(instrument, ()):
-            have[(e, q)] = have.get((e, q), 0) + 1
-        seen: dict = {}
-        for e, q in zip(effective, split):
-            e, q = float(e), float(q)
-            if e <= after or q == 1.0:
-                continue
-            seen[(e, q)] = seen.get((e, q), 0) + 1
-            if seen[(e, q)] > have.get((e, q), 0):
-                self.pending.setdefault(instrument, []).append((e, self._n, q))
-                self._n += 1
+        for pending, values, none in ((self.pending, split, 1.0),
+                                      (self.cash_pending, cash if self.dividends else (), 0.0)):
+            have: dict = {}
+            for e, _, q in pending.get(instrument, ()):
+                have[(e, q)] = have.get((e, q), 0) + 1
+            seen: dict = {}
+            for e, q in zip(effective, values):
+                e, q = float(e), float(q)
+                if e <= after or q == none:
+                    continue
+                seen[(e, q)] = seen.get((e, q), 0) + 1
+                if seen[(e, q)] > have.get((e, q), 0):
+                    pending.setdefault(instrument, []).append((e, self._n, q))
+                    self._n += 1
         self._dump()
 
     def peek(self, instrument, t_us) -> float:
@@ -573,14 +613,28 @@ class LiveSplits:
                 q = q * v
         return q
 
+    def peek_cash(self, instrument, t_us) -> float:
+        """The ``_cash`` of ``instrument``'s row at ``t_us``, as ``peek`` gives its ``_split``: the dividends pushed and
+        not yet paid that are effective by then, summed; none on the instrument's first row."""
+        d = 0.0
+        if self.prev.get(instrument) is not None:
+            for eff, _, v in sorted(self.cash_pending.get(instrument, ())):
+                if eff <= t_us:
+                    d = d + v
+        return d
+
+    def derive(self, name, instrument, t_us) -> float:
+        """The broker's input ``name`` (``_split`` or ``_cash``) of ``instrument``'s row at ``t_us``."""
+        return self.peek_cash(instrument, t_us) if name == "_cash" else self.peek(instrument, t_us)
+
     def commit(self, instrument, t_us) -> None:
         """The row at ``t_us`` was accepted: what is now effective is applied (or absorbed, on the first row)."""
         self.prev[instrument] = t_us
-        if instrument in self.pending:
-            done = [a for a in self.pending[instrument] if a[0] <= t_us]
+        for pending, applied in ((self.pending, self.applied), (self.cash_pending, self.cash_applied)):
+            done = [a for a in pending.get(instrument, ()) if a[0] <= t_us]
             if done:
-                self.applied.setdefault(instrument, []).extend((e, q) for e, _, q in done)
-                self.pending[instrument] = [a for a in self.pending[instrument] if a[0] > t_us]
+                applied.setdefault(instrument, []).extend((e, q) for e, _, q in done)
+                pending[instrument] = [a for a in pending[instrument] if a[0] > t_us]
         self._dump()
 
 
@@ -1199,28 +1253,33 @@ def _replay_feed(signal, data, events):
 
 
 class SplitsMixin:
-    """Design 0020, phase 3: a live panel strategy's or portfolio's ``_split`` per instrument, derived from the
-    actions pushed (``LiveSplits``) when a row leaves it out."""
+    """Design 0020, phase 3: a live panel strategy's or portfolio's ``_split`` per instrument (and with phase 4's
+    dividends its ``_cash``), derived from the actions pushed (``LiveSplits``) when a row leaves it out."""
 
     # --- design 0020, phase 3: each instrument's `_split`, derived when a row leaves it out ----------------------
-    _split_used = None  # while a warmup feeds: (the row's time, instrument) -> the `_split` derived for it
+    _split_used = None  # while a warmup feeds: input name -> {(the row's time, instrument): the value derived for it}
 
     def _row(self, inst, row, t_us) -> tuple:
-        from .orders import SPLIT_INPUT, split_error
-        if self.signal.splits and hasattr(row, "keys") and SPLIT_INPUT not in row:
-            row = {**row, SPLIT_INPUT: self._live_splits().peek(inst, t_us)}
-            if self._split_used is not None:
-                self._split_used[t_us, inst] = row[SPLIT_INPUT]
+        from .orders import CASH_INPUT, SPLIT_INPUT, action_inputs, cash_error, split_error
+        for name in action_inputs(self.signal) if hasattr(row, "keys") else ():
+            if name not in row:
+                row = {**row, name: self._live_splits().derive(name, inst, t_us)}
+                if self._split_used is not None and name in self._split_used:
+                    self._split_used[name][t_us, inst] = row[name]
         values, logged = super()._row(inst, row, t_us)
         if self.signal.splits:
             q = values[self._names.index(SPLIT_INPUT)]
             if not 0.0 < q < math.inf:  # as `orders.check_split`, before anything changes
                 raise split_error(f" of `{inst}`", q)
+        if CASH_INPUT in action_inputs(self.signal):
+            d = values[self._names.index(CASH_INPUT)]
+            if not 0.0 <= d < math.inf:
+                raise cash_error(f" of `{inst}`", d)
         return values, logged
 
     def _live_splits(self) -> "LiveSplits":
         if self._splits is None:
-            self._splits = LiveSplits(self._stream)  # a restored stream's memo, if any
+            self._splits = LiveSplits(self._stream, self.signal.dividends is not None)  # a restored stream's memo, if any
         return self._splits
 
     def _update(self, t, rows: dict) -> dict:
@@ -1242,39 +1301,42 @@ class SplitsMixin:
         """``LivePanel._feed``; with splits and an actions table but no ``_split`` column, the table's actions are
         kept first (``LiveSplits.seed``), so each row's ``_split`` is the backtest's (``weir.actions.split_rows``),
         and the ones after the last row stay pending; a strategy that doesn't adjust takes the table only for it.
-        The ``_split`` derived for each row joins the long table's columns: the result's trades need it."""
-        from .orders import SPLIT_INPUT, _quiet_events
+        The ``_split`` derived for each row joins the long table's columns: the result's trades need it. With
+        dividends, ``_cash`` the same way."""
+        from .orders import _quiet_events, action_inputs
         events = dict(events or {})
-        if self.signal.splits and "actions" in events and SPLIT_INPUT not in getattr(data, "columns", ()):
+        missing = [n for n in action_inputs(self.signal) if n not in getattr(data, "columns", ())]
+        if missing and "actions" in events:
             table = events["actions"] if self.signal.ir.adjusted else events.pop("actions")
             ev = _quiet_events(table)
             from .actions import effective_us
             eff = effective_us(ev)
-            q = np.asarray(ev["split"], dtype=np.float64)
+            q, d = (np.asarray(ev[f], dtype=np.float64) for f in ("split", "cash"))
             insts = ev["instrument"].to_numpy() if "instrument" in ev else None
             sp = self._live_splits()
             for inst in ([None] if insts is None else _pandas().unique(insts)):
                 mine = np.ones(len(eff), dtype=bool) if insts is None else insts == inst
-                sp.seed(inst, eff[mine], q[mine])
-        if not self.signal.splits or SPLIT_INPUT in getattr(data, "columns", ()):
+                sp.seed(inst, eff[mine], q[mine], d[mine])
+        if not missing:
             return super()._feed(data, events)
-        self._split_used = {}
+        self._split_used = {n: {} for n in missing}
         try:
             res, long = super()._feed(data, events)
-            long.src[SPLIT_INPUT] = np.array([self._split_used[float(t), inst] for t, inst in
-                                              zip(long.us, long.instruments)], dtype=float)
+            for n, used in self._split_used.items():
+                long.src[n] = np.array([used[float(t), inst] for t, inst in zip(long.us, long.instruments)], dtype=float)
         finally:
             self._split_used = None
         return res, long
 
     def event(self, name, instrument=None, /, *, known_at, period=None, revision=None, **fields) -> None:
         """``LivePanel.event``; for a strategy or portfolio whose broker splits (design 0020), an ``"actions"`` push is also kept
-        to derive each instrument's ``_split`` (``LiveSplits``), and is accepted even when the strategy doesn't
-        adjust prices (then only ``_split`` reads it)."""
+        to derive each instrument's ``_split`` and ``_cash`` (``LiveSplits``), and is accepted even when the
+        strategy doesn't adjust prices (then only they read it)."""
         if name == "actions" and self.signal.splits:
             label = f"actions` of `{instrument}"
             adjusted = self.signal.ir.adjusted
-            if self._live_splits().duplicate(instrument, fields.get("effective"), fields.get("split", 1.0), label):
+            if self._live_splits().duplicate(instrument, fields.get("effective"), fields.get("split", 1.0), label,
+                                             fields.get("cash", 0.0)):
                 return  # W0219: not pushed to the event input either, so `event_log` replays what live did
             if adjusted:
                 super().event(name, instrument, known_at=known_at, period=period, revision=revision, **fields)
@@ -1348,7 +1410,8 @@ class LivePanelStrategy(SplitsMixin, LivePanel):
             prices = long_prices(s, long, lambda: _quietly(s._prepare_panel, panel.LONG, data, dict(events)),
                                  _stream_engine(self._stream), seed, lambda: _replay_feed(s, data, events))
             return PanelResult(bars, s, long, panel.grid(long), prices=prices,
-                               split=long.src.get(s.SPLIT_INPUT) if s.splits else None, seed=seed)
+                               split=long.src.get(s.SPLIT_INPUT) if s.splits else None, seed=seed,
+                               dividend=long.src.get(s.CASH_INPUT) if s.dividends is not None else None)
 
     def __repr__(self) -> str:
         return (f"<weir live panel strategy {self.signal.name}: {len(self._universe)} instruments in the universe, "

@@ -730,13 +730,13 @@ class Reference(unittest.TestCase):
         def changed(mod, names):
             return [(m, i, names if m == mod else n) for m, i, n in wr.SUBMODULES]
         for submodules, attributes, message in (
-                (changed("actions", ["events", "unadjust", "split_column"]), None,
+                (changed("actions", ["events", "unadjust", "split_column", "cash_column"]), None,
                  "weir.actions.__all__ and SUBMODULES differ: from_f"),
                 (changed("research", ["stats", "gone"]), None, "weir.research.gone doesn't exist"),
                 ([s for s in wr.SUBMODULES if s[0] != "margin"], None, "weir.margin is not in SUBMODULES"),
                 (wr.SUBMODULES, dict(wr.PRIVATE_ATTRIBUTES, Expr=("gone",)), "Expr.gone doesn't exist"),
                 (wr.SUBMODULES, {**wr.PRIVATE_ATTRIBUTES, "run.Runner": ("gone",)}, "run.Runner.gone doesn't exist"),
-                (wr.SUBMODULES, dict(wr.PRIVATE_ATTRIBUTES, Portfolio=("TIME_INPUT",)), "DELIST_INPUT, SPLIT_INPUT")):
+                (wr.SUBMODULES, dict(wr.PRIVATE_ATTRIBUTES, Portfolio=("TIME_INPUT",)), "CASH_INPUT, DELIST_INPUT, SPLIT_INPUT")):
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                 wr.check_submodules(self.weir, submodules, attributes)
 

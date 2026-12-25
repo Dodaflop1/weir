@@ -77,9 +77,12 @@ use crate::stream::run_row;
 /// `_expire`) and four outputs. IR 27 marks two corrections, so that a
 /// program saved before keeps its results (design 0042, D9): a portfolio's
 /// absent rule 2 (LUC-176, `portfolio::HOLD_WHOLE_VERSION`) and bit 13 of the
-/// broker's flag word (LUC-178, `broker::REST_FUNDING_VERSION`).
+/// broker's flag word (LUC-178, `broker::REST_FUNDING_VERSION`). IR 33 adds
+/// cash dividends (design 0020, phase 4, `broker::DIVIDEND_VERSION`): bit 4 of
+/// the `broker` and `portfolio` flag words, no params and one arg (the bar's
+/// `_cash`). IR 28 to 32 are held by other designs (`RESERVED_VERSIONS`).
 pub(crate) const MIN_VERSION: u32 = 1;
-pub(crate) const MAX_VERSION: u32 = 27;
+pub(crate) const MAX_VERSION: u32 = 33;
 
 /// The first version with futures chains (design 0038, phase 3): the `chain` section and the broker's roll block
 /// (bit 12 of its flag word, `broker::ROLL_VERSION`).
@@ -88,9 +91,8 @@ pub(crate) const CHAIN_VERSION: u32 = 26;
 /// The first version whose saved files carry calendar fields (LUC-119): `derived`, `zone` and `sessions`
 /// declaration lines, and `label` lines naming the outputs.
 pub(crate) const CALENDAR_VERSION: u32 = 24;
-/// Versions between `MIN_VERSION` and `MAX_VERSION` this engine doesn't read: numbers other designs hold (none
-/// since design 0020's phase 2 took IR 18).
-pub(crate) const RESERVED_VERSIONS: [u32; 0] = [];
+/// Versions between `MIN_VERSION` and `MAX_VERSION` this engine doesn't read: numbers other designs hold.
+pub(crate) const RESERVED_VERSIONS: [u32; 5] = [28, 29, 30, 31, 32];
 
 /// The first version with adjusted prices: `adjust` and the `actions` input (design 0020, phase 2).
 pub(crate) const ADJUSTED_VERSION: u32 = 18;
@@ -471,10 +473,14 @@ fn save_op(op: &Op, w: &mut Writer) {
 }
 
 /// Load what `save_ops` wrote into `ops`, a fresh copy of the same program's nodes.
-/// Whether a program's broker or portfolio rescales across splits (design 0020, phase 3: flag bit 1); its streams'
-/// snapshots then end with the splits memo (`TAG_SPLITS`).
+/// Whether a program's broker or portfolio rescales across splits (design 0020, phase 3: flag bit 1) or is paid cash
+/// dividends (phase 4: bit 4); its streams' snapshots then end with the splits memo (`TAG_SPLITS`).
 pub(crate) fn splits(ops: &[Op]) -> bool {
-    ops.iter().any(|op| matches!(op, Op::Broker(b) if b.splits()) || matches!(op, Op::Portfolio(p) if p.splits()))
+    ops.iter().any(|op| match op {
+        Op::Broker(b) => b.splits() || b.dividends(),
+        Op::Portfolio(p) => p.splits() || p.dividends(),
+        _ => false,
+    })
 }
 
 /// The tag of a splits memo in a snapshot (design 0020, phase 3): what a live process derives a bar's `_split` from
@@ -767,7 +773,8 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, versio
                 Op::Portfolio(Box::new(p))
             } else if head == "portfolio" && np == portfolio::N_PARAMS + 3 {
                 // design 0020, phase 3: design 0022's flag word on the portfolio line, after the tick pair (`0 0` off
-                // a grid); bit 1 (splits, IR 18) is the only one a portfolio takes, with no params and one more arg
+                // a grid); a portfolio takes bit 1 (splits, IR 18) and bit 4 (phase 4's cash dividends, IR 33), each
+                // with no params and one more arg
                 if depth > 0 {
                     return Err(perr(ln, "`portfolio` inside a scan body: a scan steps per lane"));
                 }
@@ -777,11 +784,12 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, versio
                     .collect::<Res<Vec<f64>>>()?;
                 let scale = if rest[..2] == ["0", "0"] { None } else { Some(tick_scale("portfolio", rest[0], rest[1], ln)?) };
                 let flags = broker::parse_flag_word(rest[2], version).map_err(|e| perr(ln, e.replace("`broker`", "`portfolio`")))?;
-                if flags != broker::FLAG_SPLIT {
-                    return Err(perr(ln, format!("`portfolio`: flag word {flags}: a portfolio takes only bit 1 (splits, \
-                                                 design 0020)")));
+                if flags & !(broker::FLAG_SPLIT | broker::FLAG_DIVIDEND) != 0 {
+                    return Err(perr(ln, format!("`portfolio`: flag word {flags}: a portfolio takes only bits 1 (splits) \
+                                                 and 4 (cash dividends, design 0020)")));
                 }
-                let p = Portfolio::with_flags(&args, &params, scale, true).map_err(|e| perr(ln, e))?;
+                let (split, dividend) = (flags & broker::FLAG_SPLIT != 0, flags & broker::FLAG_DIVIDEND != 0);
+                let p = Portfolio::with_flags(&args, &params, scale, split, dividend).map_err(|e| perr(ln, e))?;
                 Op::Portfolio(Box::new(p))
             } else if head == "broker" && np == broker::N_PARAMS + 2 {
                 // a broker on the tick grid: the usual params, then the tick's numerator and denominator
@@ -1570,7 +1578,8 @@ fn tick_scale(op: &str, p: &str, q: &str, ln: usize) -> Res<TickScale> {
 /// fee, the deficit rule) and 2 more args (the initial and maintenance
 /// series); and bit 3, financing (IR 16): 5 more params (borrow, carry,
 /// funding, the funding interval and the bar length) and 3 more args (`t`, the
-/// borrow and funding series); bit 7, entry orders (design 0036, IR 19): 2
+/// borrow and funding series); bit 4, cash dividends (design 0020 phase 4, IR 33): no params and 1 more arg (the
+/// bar's `_cash`); bit 7, entry orders (design 0036, IR 19): 2
 /// more params (the stop type and `expire`) and 2 more args (the stop level
 /// and `cancel`); bit 8, percent costs (design 0039, IR 21): 4 more params
 /// (the slippage and half-spread fractions, the off-grid constant slippage and
@@ -1614,6 +1623,7 @@ fn make_flagged_broker(args: &[usize], tokens: &[&str], version: u32, ln: usize,
         blocks.financing = Some(broker::Financing::new(mine).map_err(|e| perr(ln, e))?);
         rest = more;
     }
+    blocks.dividend = flags & broker::FLAG_DIVIDEND != 0; // design 0020, phase 4: no params, one arg (`_cash`)
     if flags & broker::FLAG_ENTRY_ORDERS != 0 {
         let (mine, more) = rest.split_at(broker::ENTRY_ORDERS_PARAMS);
         blocks.entry_orders = Some(broker::EntryOrders::new(mine).map_err(|e| perr(ln, e))?);

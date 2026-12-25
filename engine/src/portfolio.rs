@@ -42,7 +42,7 @@
 //! the callers size the argument and output slices with.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
 
-use crate::broker::{any_nan, fill_price, split_ratio, Commission};
+use crate::broker::{any_nan, dividend_cash, fill_price, split_ratio, Commission, DIVIDEND_VERSION};
 use crate::cs::{planted, Bug};
 use crate::kernels::{fractional, gcd, Neumaier, Overflow, TickScale, MAX_TICKS, NAN};
 use crate::panel::AbsentFill;
@@ -60,8 +60,8 @@ pub const N_ACCOUNT_OUT: usize = 12;
 pub const N_OUT: usize = N_LANE_OUT + N_ACCOUNT_OUT;
 /// Args per lane: `open`, `close`, `weight`, `rebalance`, `delist`, `lot`, `t`.
 pub const N_ARGS: usize = 7;
-/// With flag bit 1 (design 0020, phase 3), one more: the bar's `_split`.
-pub const N_ARGS_MAX: usize = N_ARGS + 1;
+/// With flag bit 1 (design 0020, phase 3), one more: the bar's `_split`; with bit 4 (phase 4), then its `_cash`.
+pub const N_ARGS_MAX: usize = N_ARGS + 2;
 /// Params: capital, fill model, adverse move, the commission's rate, per
 /// unit and per order, long only, max gross, cash buffer, borrow rate,
 /// minimum notional, cost basis, absent lanes. On a tick grid (IR 11), the
@@ -76,8 +76,6 @@ const REBALANCE: usize = 3;
 const DELIST: usize = 4;
 const LOT: usize = 5;
 const TIME: usize = 6;
-/// Design 0020, phase 3: the bar's split, with flag bit 1.
-const SPLIT: usize = 7;
 
 // output slots of a fill: the rebalance / liquidation fill, and the delisting close
 const FILL: usize = 5;
@@ -154,11 +152,14 @@ pub(crate) fn lot_units(u: f64, lot: f64) -> f64 {
 /// The portfolio node: its parameters, per-lane state and the account.
 #[derive(Clone, Debug)]
 pub(crate) struct Portfolio {
-    /// Node indices of the args, in order (`N_ARGS`, then `_split` with flag bit 1); `args()` gives them.
+    /// Node indices of the args, in order (`N_ARGS`, then `_split` with flag bit 1, then `_cash` with bit 4);
+    /// `args()` gives them.
     args: [usize; N_ARGS_MAX],
     n_args: usize,
     /// Design 0020, phase 3: each lane's split (`_split`) rescales it first (§6.3).
     split: bool,
+    /// Design 0020, phase 4: each lane's units are paid the bar's cash dividend (`_cash`) after its split.
+    dividend: bool,
     // params
     at_close: bool,
     adv: f64,
@@ -245,13 +246,14 @@ impl Portfolio {
 
     /// `new` with open and close on the tick grid `tick` (IR 11), or none.
     pub(crate) fn with_ticks(args: &[usize], p: &[f64], tick: Option<TickScale>) -> Result<Portfolio, String> {
-        Portfolio::with_flags(args, p, tick, false)
+        Portfolio::with_flags(args, p, tick, false, false)
     }
 
-    /// `with_ticks`, with flag bit 1 (`split`, design 0020 phase 3): one more arg, the bar's `_split`.
-    pub(crate) fn with_flags(args: &[usize], p: &[f64], tick: Option<TickScale>, split: bool)
+    /// `with_ticks`, with flag bit 1 (`split`, design 0020 phase 3): one more arg, the bar's `_split`; and bit 4
+    /// (`dividend`, phase 4): one more after it, the bar's `_cash`.
+    pub(crate) fn with_flags(args: &[usize], p: &[f64], tick: Option<TickScale>, split: bool, dividend: bool)
                              -> Result<Portfolio, String> {
-        let n_args = if split { N_ARGS_MAX } else { N_ARGS };
+        let n_args = N_ARGS + usize::from(split) + usize::from(dividend);
         let ([capital, fills, adv, rate, unit, order, long_only, max_gross, buffer, borrow, min_notional,
               cost_basis, absent], true) = (p, args.len() == n_args) else {
             return Err(format!("`portfolio` takes {n_args} args and {N_PARAMS} params"));
@@ -275,6 +277,7 @@ impl Portfolio {
             args: all,
             n_args,
             split,
+            dividend,
             at_close: flag(*fills, "fill model")?,
             adv: *adv,
             comm: Commission { rate: *rate, unit: *unit, order: *order },
@@ -324,6 +327,10 @@ impl Portfolio {
             return Err(format!("`portfolio`: absent rule 2 (LUC-176) needs IR {HOLD_WHOLE_VERSION} or later (this \
                                 file is IR {version})"));
         }
+        if self.dividend && version < DIVIDEND_VERSION {
+            return Err(format!("`portfolio`: cash dividends (design 0020) need IR {DIVIDEND_VERSION} or later (this \
+                                file is IR {version})"));
+        }
         Ok(())
     }
 
@@ -357,7 +364,13 @@ impl Portfolio {
         self.split
     }
 
-    /// The node indices it reads, in order: `N_ARGS`, then `_split` with flag bit 1.
+    /// Whether its lanes are paid cash dividends (flag bit 4, IR 33).
+    #[inline]
+    pub(crate) fn dividends(&self) -> bool {
+        self.dividend
+    }
+
+    /// The node indices it reads, in order: `N_ARGS`, then `_split` with flag bit 1 and `_cash` with bit 4.
     #[inline]
     pub(crate) fn args(&self) -> &[usize] {
         &self.args[..self.n_args.min(N_ARGS_MAX)]
@@ -1030,12 +1043,21 @@ pub(crate) fn portfolio_row(state: &mut Portfolio, present: &[bool], args: &[f64
                             overflow: &mut Overflow, row: usize) {
     let s = state;
     let n = s.n;
-    if s.split {
-        // design 0020, §6.3: each present lane's split, before anything else on the row
+    if s.split || s.dividend {
+        // design 0020, §6.3: each present lane's split, then its cash dividend, before anything else on the row
+        let cash_arg = N_ARGS + usize::from(s.split);
         for j in 0..n {
-            let q = split_ratio(args[SPLIT * n + j]);
-            if present[j] && q != 1.0 {
+            if !present[j] {
+                continue;
+            }
+            let q = if s.split { split_ratio(args[N_ARGS * n + j]) } else { 1.0 };
+            if q != 1.0 {
                 s.split_lane(j, q, args[OPEN * n + j], args[LOT * n + j]);
+            }
+            let d = if s.dividend { dividend_cash(args[cash_arg * n + j]) } else { 0.0 };
+            if d != 0.0 && s.units[j] != 0.0 {
+                // phase 4: `d` per share now trading on the units held into the bar; a short pays it
+                s.cash += s.units[j] * d;
             }
         }
     }

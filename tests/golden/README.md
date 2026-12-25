@@ -396,6 +396,20 @@ gap at the open on thin bars, so that a part of the position stays and pays.
 The portfolio and capacity files of earlier versions keep the results they had.
 `v27_future` became `v28_future`.
 
+`v33_dividends`, `v33_dividends_panel` and `v33_portfolio_dividends` are
+design 0020's cash dividends (phase 4): IR 33, whose `broker` and `portfolio`
+lines set bit 4 of design 0022's flag word beside bit 1 (one more arg per lane
+after the split's, the bar's `_cash`: the dividend per share on its ex-date's
+bar, 0 elsewhere). Programs and data in `tests/dividends_golden_program.py`:
+the rules and bars of the `v18_splits` files with dividends on a quarter of the
+bars, on splits' bars and on bars without prices. `v33_dividends` (`.golden`)
+adds margin and financing to the capacity broker; `v33_dividends_panel`
+(`.panel-golden`) has sleeves; `v33_portfolio_dividends` (`.golden` and
+`.panel-golden`) is the long/short portfolio with lots.
+`engine/src/dividend_tests.rs` plants the broker's dividend bugs and requires
+`v33_dividends` to catch them. IR 28 to 32 are held by other designs, and
+`v28_future` became `v34_future`.
+
 `snapshots/rolling_phase1.weir-state` was written by the Python engine of
 design 0019's phase 1 (main before LUC-103, when only Python ran these ops)
 after 230 rows of `v14_rolling`'s data; `rolling_phase1.ticks` holds the rows

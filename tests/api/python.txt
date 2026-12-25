@@ -643,6 +643,7 @@ weir.Portfolio.capital: attribute, number
 weir.Portfolio.cash_buffer: attribute, number
 weir.Portfolio.cost_basis: attribute, str
 weir.Portfolio.costs: attribute, weir.Costs
+weir.Portfolio.dividends: attribute
 weir.Portfolio.event_rows: method
 weir.Portfolio.event_rows(): gives dict
 weir.Portfolio.event_rows(**cols): any more keywords
@@ -1400,6 +1401,7 @@ weir.Strategy.capacity: attribute
 weir.Strategy.capital: attribute, number
 weir.Strategy.cash_pct: attribute
 weir.Strategy.costs: attribute, weir.Costs
+weir.Strategy.dividends: attribute
 weir.Strategy.event_rows: method
 weir.Strategy.event_rows(): gives dict
 weir.Strategy.event_rows(**cols): any more keywords
@@ -2296,6 +2298,11 @@ weir.account_rules.before_close: class
 weir.account_rules.before_close(duration): argument 1, required
 weir.account_rules.before_close.duration: attribute
 weir.actions: module
+weir.actions.cash_column: function
+weir.actions.cash_column(): gives Series
+weir.actions.cash_column(actions): argument 2, required
+weir.actions.cash_column(bars): argument 1, required
+weir.actions.cash_column(tz): keyword, default None
 weir.actions.events: function
 weir.actions.events(): gives DataFrame
 weir.actions.events()[cash]: column
@@ -2730,6 +2737,7 @@ weir.portfolio(capital): keyword, default 100000.0
 weir.portfolio(cash_buffer): keyword, default 0.01
 weir.portfolio(cost_basis): keyword, default 'solve'
 weir.portfolio(costs): keyword, default None
+weir.portfolio(dividends): keyword, default None
 weir.portfolio(fills): keyword, default 'tradingview'
 weir.portfolio(fn): argument 1, default None
 weir.portfolio(long_only): keyword, default True
@@ -3287,6 +3295,7 @@ weir.strategy(capacity): keyword, default None
 weir.strategy(capital): keyword, default 10000.0
 weir.strategy(cash_pct): keyword, default None
 weir.strategy(costs): keyword, default None
+weir.strategy(dividends): keyword, default None
 weir.strategy(fills): keyword, default 'tradingview'
 weir.strategy(fn): argument 1, default None
 weir.strategy(funding_every): keyword, default None

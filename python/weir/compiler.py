@@ -176,6 +176,11 @@ FUTURES_IR_VERSION = 26
 # of an exit part-filled at the open pays the bar's funding (LUC-178). Such a program is IR 27 by `save()` and
 # `to_text()` alike, whatever else it has; every other program keeps its version and its text.
 CORRECTED_IR_VERSION = 27
+# IR 33 adds cash dividends in the broker (design 0020, phase 4): bit 4 of the `broker` and `portfolio` lines' flag
+# word, no params and one arg (the bar's `_cash`, the dividend per share on its ex-date's bar). Such a program is IR 33
+# by `save()` and `to_text()` alike, whatever else it has; every other program keeps its version and its text. (Design
+# 0022 had given the bit IR 18's slot, but released engines read IR 18 without it. IR 28 to 32 are other designs'.)
+DIVIDENDS_IR_VERSION = 33
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
@@ -411,8 +416,11 @@ class IR:
         ``weir.futures.program_table``, by default). A portfolio with
         ``absent="hold"`` (LUC-176) and a strategy with capacity, funding and
         a stop, target or breakeven (LUC-178) are IR 27, whatever else they
-        have."""
-        if self.corrected:  # LUC-176, LUC-178
+        have. A broker or portfolio paid cash dividends (design 0020, phase
+        4) is IR 33, whatever else it has."""
+        if self.dividends:  # design 0020, phase 4
+            lines = [f"weir-ir {DIVIDENDS_IR_VERSION}", *self.declarations()]
+        elif self.corrected:  # LUC-176, LUC-178
             lines = [f"weir-ir {CORRECTED_IR_VERSION}", *self.declarations()]
         elif self.futures is not None:  # design 0038, phase 3: a futures program is IR 26, whatever else it has
             lines = [f"weir-ir {FUTURES_IR_VERSION}", *self.declarations()]
@@ -633,6 +641,18 @@ class IR:
         bit 1; IR 18)."""
         return any((n.op == "broker" and engine_py.broker_split(n.params))
                    or (n.op == "portfolio" and engine_py.portfolio_split(n.params)) for n in self.walk())
+
+    @cached_property
+    def dividends(self) -> bool:
+        """Whether the program has a broker or portfolio paid cash dividends (design 0020, phase 4: flag bit 4; IR
+        33)."""
+        return any((n.op == "broker" and engine_py.broker_dividends(n.params))
+                   or (n.op == "portfolio" and engine_py.portfolio_dividends(n.params)) for n in self.walk())
+
+    @property
+    def keeps_splits_memo(self) -> bool:
+        """Whether its snapshots end with the splits memo, which live derives `_split` and `_cash` from."""
+        return self.splits or self.dividends
 
     @cached_property
     def entry_orders(self) -> bool:
@@ -2108,12 +2128,15 @@ class Signal:
         ``futures=`` is), or the spec's listing from 2000 to 2035 on its
         calendar. A portfolio with ``absent="hold"`` (LUC-176) and a strategy
         with capacity, funding and a stop, target or breakeven (LUC-178) are
-        IR 27, whatever else they have."""
+        IR 27, whatever else they have. A strategy or portfolio with
+        ``dividends="cash"`` (design 0020, phase 4) is IR 33, whatever else
+        it has."""
         self._check_saveable()
         table = self._saved_table(contracts)
         if self.ir.derived:
             return self._calendar_saved_text(table)
-        version = (CORRECTED_IR_VERSION if self.ir.corrected
+        version = (DIVIDENDS_IR_VERSION if self.ir.dividends  # design 0020, phase 4
+                   else CORRECTED_IR_VERSION if self.ir.corrected
                    else FUTURES_IR_VERSION if self.ir.futures is not None
                    else ACCOUNT_RULES_IR_VERSION if self.ir.account_rules
                    else COST_SERIES_IR_VERSION if self.ir.cost_series
@@ -2171,7 +2194,8 @@ class Signal:
         ``derived``) among the declarations, where the fingerprint doesn't read them."""
         from . import __version__
         from . import calendars as cals
-        version = (CORRECTED_IR_VERSION if self.ir.corrected  # LUC-176, LUC-178: IR 27
+        version = (DIVIDENDS_IR_VERSION if self.ir.dividends  # design 0020, phase 4: IR 33
+                   else CORRECTED_IR_VERSION if self.ir.corrected  # LUC-176, LUC-178: IR 27
                    else FUTURES_IR_VERSION if self.ir.futures is not None  # design 0038: IR 26
                    else ACCOUNT_RULES_IR_VERSION if self.ir.account_rules else CALENDAR_IR_VERSION)  # 0037: IR 25
         lines = [f"weir-ir {version}", f"writer weir-signals {__version__}",
@@ -2401,8 +2425,10 @@ class LiveSignal(EventsMixin):
         # the inputs whose values a backtest checks beyond being a number: each value's check, as (value, name, row)
         self._checked = [(i, panel.category_code) for i, (_, ty) in enumerate(signal.inputs) if ty.is_category]
         if signal.ir.splits:
-            from .orders import SPLIT_INPUT, split_value
+            from .orders import CASH_INPUT, SPLIT_INPUT, cash_value, split_value
             self._checked += [(i, split_value) for i, n in enumerate(self._names) if n == SPLIT_INPUT]
+            if signal.ir.dividends:
+                self._checked += [(i, cash_value) for i, n in enumerate(self._names) if n == CASH_INPUT]
         self._converts = bool(self._times or self._ticks or self._checked)
         self._row = 0
         self._events = None

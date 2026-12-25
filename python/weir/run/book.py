@@ -70,12 +70,15 @@ class PortfolioTrades:
     def __init__(self, program):
         from ..portfolio import Episodes
         self.episodes, self.lots, self.splits = Episodes(), program._lots, program.splits
+        self.dividends = program.dividends is not None
         # instrument -> its last mark: what cash in lieu is paid at when a split's bar has no open
         self.marks: dict = {}
 
     def step(self, t, fills, step, bars) -> list:
         from ..portfolio import Split
         splits = []
+        paid = [(inst, d) for inst in (step.values if self.dividends else ())
+                if (d := engine_py.dividend_cash(bars[inst]["_cash"])) != 0.0]
         for inst, v in step.values.items() if self.splits else ():
             q = engine_py.split_ratio(bars[inst]["_split"])
             if q != 1.0:
@@ -86,7 +89,7 @@ class PortfolioTrades:
             self.marks[inst] = v["mark"]
         return [[e["instrument"], iso(e["entry_time"]), iso(t), "long" if e["side"] > 0 else "short", "",
                  number(e["entry_price"]), number(e["exit_price"]), number(e["pnl"]), e["reason"], "", "",
-                 str(e["n_fills"])] for e in self.episodes.step(t, fills, splits)]
+                 str(e["n_fills"])] for e in self.episodes.step(t, fills, splits, paid)]
 
 
 class Rows:

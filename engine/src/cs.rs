@@ -387,6 +387,19 @@ pub(crate) enum Bug {
     SplitAfterTheOpen,
     /// A split's ticked levels re-rounded to the nearest tick instead of by direction.
     SplitRoundsNearest,
+    // cash dividends in the broker (design 0020 phase 4)
+    /// A dividend credited on a short as on a long.
+    DividendCreditsShorts,
+    /// A dividend paid on the shares held after the bar's fills, not on those held into it.
+    DividendAfterTheOpen,
+    /// A dividend paid on the shares before the same bar's split.
+    DividendBeforeSplit,
+    /// A dividend lowering the active stop and target.
+    DividendMovesLevels,
+    /// A dividend left out of its trade's P&L.
+    DividendNotInTrade,
+    /// The open trade's dividends left out of a snapshot.
+    DividendNotSaved,
 }
 
 #[cfg(test)]
