@@ -268,3 +268,20 @@ fn the_parser_checks_ir_18s_lines() {
                 output 0\n";
     assert!(Program::from_ir(ir17).unwrap_err().to_string().contains("needs IR 18"));
 }
+
+/// A dividend folded with a split that takes effect after it is in the shares of its own day: over the split's q. One
+/// at the split's time, or after it, is in the new shares already.
+#[test]
+fn a_dividend_before_a_split_on_one_row_is_divided_by_it() {
+    let p = Program::from_ir(&channels_text()).unwrap();
+    let mut s = p.stream();
+    for (day, split, cash, roll) in [(4.0, 2.0, 0.0, 1.0), (3.0, 1.0, 1.0, 1.0), (4.0, 1.0, 0.25, 1.0), // any order
+                                     (5.0, 4.0, 0.0, 1.0), (6.0, 1.0, 0.125, 1.0), (7.0, 1.0, 0.0, 1.25)] {
+        s.push_event(0, T0, &[T0 + day * D, split, cash, roll]).unwrap();
+    }
+    let mut out = [0.0; 4];
+    s.update_into(&[T0 + D], &mut out).unwrap();
+    let mut s = Stream::restore(&p, &s.snapshot()).unwrap();
+    s.update_into(&[T0 + 8.0 * D], &mut out).unwrap(); // the days between have no row
+    assert_eq!(out, [8.0, 1.25, 1.0 / 8.0 + 0.25 / 4.0 + 0.125, 2.0 * 4.0 / 1.25]);
+}

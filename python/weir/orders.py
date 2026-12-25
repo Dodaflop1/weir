@@ -33,7 +33,7 @@ from fractions import Fraction
 import numpy as np
 
 from . import checks, durations, engine_py, frames, panel
-from .relative import Tables, extend
+from .relative import Tables, extend, from_opening
 from .compiler import _STATE, MULTI_OUT, LiveSignal, Signal, _ast_loc, _engine
 from .diagnostics import Diagnostic, WeirError
 from .expr import Expr, adjusted_misplaced, report
@@ -649,7 +649,9 @@ class Capacity:
     default the decision bar's ``volume``); a fill inside the bar or at its
     close by that bar's own ``volume``. All fills of a bar share one budget.
     An entry's unfilled rest is cancelled; an exit's is carried to the next
-    open (reason ``rest``) until flat. A delisting close is never capped.
+    open (reason ``rest``) until flat. With ``margin=`` the rest keeps its
+    liquidation level, so it can be liquidated on the same bar. A delisting
+    close and a liquidation are never capped.
 
     ``impact``: ``k``, the fraction of the price that trading the bar's whole
     volume costs: a fill that brings the bar's filled total to ``u`` units of
@@ -1748,6 +1750,7 @@ class Strategy(Signal):
                 inputs = inputs + [(self.TIME_INPUT, Time)]
                 self._time_name = self.TIME_INPUT
         if self.splits:
+            check_split_of(self.name, inputs)
             inputs = inputs + [(self.SPLIT_INPUT, Ratio)]  # `_run_fn` takes the last ones first
         if self.futures is not None:  # design 0038, phase 2: the roll block's args, after every other input
             price = dict((n, ty) for n, ty in inputs).get("open") or Price
@@ -1851,6 +1854,10 @@ class Strategy(Signal):
         ``with_entries()`` (``random_entry_control``'s runs): the strategy's own
         backtest has already warned about the same data."""
         return not self._entries_from_data
+
+    @property
+    def _entries_from_probe(self) -> bool:
+        return self._entries_from_data
 
     def _broker_warnings(self, res, stacklevel=4) -> None:
         """The broker's runtime warnings, once per backtest: W0955 (design 0036), capacity's (0021), margin's and
@@ -2458,6 +2465,7 @@ def delisting_wins(delist: Expr, rule: Expr) -> Expr:
 
 # --- design 0020, phase 3: the `_split` input of a broker or portfolio that splits ---------------------------------
 SPLIT_INPUT = "_split"
+SPLIT_OF = "_split_of"  # a live log's column: the splits each row applied (`weir.live.LiveSplits.commit`)
 class MissingActionsError(ValueError):
     """A strategy or portfolio whose broker splits (design 0020) has no ``_split`` to read: neither the column nor
     ``actions=`` to derive it from (live: neither ``_split=`` nor the bar's time)."""
@@ -2474,9 +2482,15 @@ def _splitting(prog) -> bool:
 def split_bar_cols(prog, cols) -> dict:
     """``cols`` without the actions table of a program that splits but doesn't adjust (it isn't an input there:
     only ``_split`` is derived from it)."""
-    if not cols or not _splitting(prog) or prog.ir.adjusted or "actions" not in cols:
+    if not cols or not _splitting(prog) or prog.ir.takes_actions or "actions" not in cols:
         return cols
     return {k: v for k, v in cols.items() if k != "actions"}
+
+
+def check_split_of(name, inputs) -> None:
+    if any(n == SPLIT_OF for n, _ in inputs):
+        raise ValueError(f"`{name}` has an input named `{SPLIT_OF}`: a strategy or portfolio that applies splits keeps "
+                         "that name for a column of `live.log`, the splits each row applied. Rename the input")
 
 
 def _split_given(data, cols) -> bool:
@@ -2500,7 +2514,7 @@ def split_single(prog, data, cols) -> dict:
     if not _splitting(prog):
         return cols
     table = cols.get("actions")
-    if table is not None and not prog.ir.adjusted:
+    if table is not None and not prog.ir.takes_actions:
         from . import actions
         actions.events(table)  # the checks and W0911, once
     out = split_bar_cols(prog, cols)
@@ -2542,7 +2556,7 @@ def split_panel(prog, data, cols) -> dict:
     if not _splitting(prog):
         return cols
     table = cols.get("actions")
-    if table is not None and not prog.ir.adjusted:
+    if table is not None and not prog.ir.takes_actions:
         from . import actions
         actions.events(table)
     out = split_bar_cols(prog, cols)
@@ -2569,7 +2583,7 @@ def split_defaults(prog, long, g) -> None:
     out = np.ones(len(long.us))
     for j, name in enumerate(g.lanes):
         rows = g.lane_rows(j)
-        mine = np.ones(len(eff), dtype=bool) if inst is None else inst == name
+        mine = np.ones(len(eff), dtype=bool) if inst is None else panel.named(inst, name)
         out[rows] = actions.split_rows(np.asarray(long.us, dtype=np.float64)[rows], eff[mine], q[mine])
     long.src[SPLIT_INPUT] = out
 
@@ -2610,8 +2624,8 @@ def split_value(value, name: str, row: int) -> float:
 def live_splits(live):
     """A live object's ``weir.live.LiveSplits`` (design 0020, phase 3), made on first use."""
     if getattr(live, "_splits", None) is None:
-        from .live import LiveSplits
-        live._splits = LiveSplits(live._stream)  # a restored stream's memo, if any
+        from .live import splits_of
+        live._splits = splits_of(live, live._row)  # a restored stream's memo, if any
     return live._splits
 
 
@@ -2649,6 +2663,7 @@ FILL_BAR_COSTS = ("res.costs() can't split the impact of a stop or target that f
                   "(Costs(slippage_pct=...)) or costs given over time (a series or by_time) each fill's adverse "
                   "move is in the bars and res.costs() works")
 COST_PARTS = ("commission", "slippage", "spread", "impact", "rounding")
+ROLL_PART = "roll"  # after them, on a futures strategy: what the trade paid to roll (design 0038)
 
 
 def _raw_price(slot, reason, side, o, c, lv) -> float:
@@ -2787,7 +2802,7 @@ class _Impacts:
             factor = held_units(1.0, self.split, last, t)
             w_open = w_open * factor if factor != 1.0 else w_open
         out, total, u = [], 0.0, 0.0
-        start = o  # where the bar's path starts for a liquidation: after a resting entry filled inside it, there
+        start = o  # where the bar's path starts for a liquidation: after a resting entry or a bracket inside it, there
         for k, (slot, reason, px, q, side) in enumerate(fills):
             if slot != 1 and k and fills[k - 1][0] == 1 and reason in (engine_py.STOP, engine_py.TARGET):
                 # design 0036, D6: a fill-bar bracket fills at a level decided with the entry and priced from the
@@ -2815,8 +2830,8 @@ class _Impacts:
             out.append(money)
             # replay the fill on the broker's state: the next liquidation level reads it
             _replay_fill(br, slot, q, px if self.tick is None else self.units(px))
-            if slot == 1 and raw != o:
-                start = raw
+            if raw != o and (slot == 1 or reason in (engine_py.STOP, engine_py.TARGET)):
+                start = raw  # what is left after a cut bracket is liquidated on the path from its fill on
         if total != b["impact"][t]:
             raise ValueError(f"res.costs(): the impacts of bar {t}'s fills sum to {total!r}, not the broker's "
                              f"{b['impact'][t]!r}; this is a bug in Weir")
@@ -2856,7 +2871,9 @@ def cost_table(b, strategy, prices=None, exact=False, times=None, split=None):
     parts sum exactly, one fill at a time (slow on long runs); otherwise in floats, with numpy. A trade whose exit
     no column shows (``roll_fills``) has blank costs. ``split``: each
     bar's split, for a broker that rescales across them (design 0020): an exit pays on the shares it closed, those
-    after the splits. 0022's liquidation fee is not a cost here: ``res.margin`` reports it."""
+    after the splits. A futures strategy has one more part, ``roll``, before ``total``: what the trade paid to roll,
+    both legs together (the bars' ``roll_cost``, as the trade table's ``roll_costs`` sums it). 0022's liquidation fee
+    is not a cost here: ``res.margin`` reports it."""
     import pandas as pd
 
     params = next(n for n in strategy.ir.nodes if n.op == "broker").params
@@ -2939,6 +2956,13 @@ def cost_table(b, strategy, prices=None, exact=False, times=None, split=None):
     if len(unknown):
         last_exit[unknown], is_open[unknown] = unknown_at, False
     order = np.r_[np.flatnonzero(~is_open), np.flatnonzero(is_open)]
+    names = COST_PARTS
+    if "roll_cost" in b:  # design 0038: a trade's rolls are those after its entry's bar, up to its exit's
+        names += (ROLL_PART,)
+        paid_to_roll = np.asarray(b["roll_cost"], dtype=float)
+        spans = [paid_to_roll[int(t[e]) + 1:n if live else int(x) + 1]
+                 for e, x, live in zip(entries, last_exit, is_open)]
+        rolled = [[x for x in s.tolist() if x == x] for s in spans]
     if exact:
         rows = [dict.fromkeys(COST_PARTS, Fraction(0)) for _ in range(n_tr)]
         s_amt, h_amt, fs, fh, pv = amounts[0], amounts[1], Fraction(bc["fs"]), Fraction(bc["fh"]), Fraction(bc["pv"])
@@ -2961,8 +2985,11 @@ def cost_table(b, strategy, prices=None, exact=False, times=None, split=None):
             for p_name, v in (("commission", comm), ("slippage", slip), ("spread", spread), ("impact", imp),
                               ("rounding", paid - slip - spread - imp)):
                 row[p_name] += v
-        parts = {p_name: [rows[k][p_name] for k in order] for p_name in COST_PARTS}
-        parts["total"] = [sum((rows[k][p_name] for p_name in COST_PARTS), Fraction(0)) for k in order]
+        if ROLL_PART in names:
+            for row, costs in zip(rows, rolled):
+                row[ROLL_PART] = sum(map(Fraction, costs), Fraction(0))
+        parts = {p_name: [rows[k][p_name] for k in order] for p_name in names}
+        parts["total"] = [sum((rows[k][p_name] for p_name in names), Fraction(0)) for k in order]
         values = {k: pd.Series(v, dtype=object) for k, v in parts.items()}
     else:
         aq = np.abs(q)
@@ -2982,14 +3009,16 @@ def cost_table(b, strategy, prices=None, exact=False, times=None, split=None):
         per = {"commission": comm, "slippage": slip, "spread": spread, "impact": imp,
                "rounding": paid - slip - spread - imp}
         values = {k: np.bincount(trade, weights=v, minlength=n_tr)[order] for k, v in per.items()}
-        values["total"] = sum(values[k] for k in COST_PARTS)
+        if ROLL_PART in names:
+            values[ROLL_PART] = np.array([float(sum(rolled[k])) for k in order], dtype=float)
+        values["total"] = sum(values[k] for k in names)
     out = pd.DataFrame({"entry_bar": t[entries][order].astype(np.int64),
                         "exit_bar": np.where(is_open, -1, last_exit)[order].astype(np.int64),
                         "open": is_open[order]})
-    for k in COST_PARTS + ("total",):
+    for k in names + ("total",):
         out[k] = values[k]
     if len(unknown):
-        out.loc[np.isin(order, unknown), [*COST_PARTS, "total"]] = math.nan
+        out.loc[np.isin(order, unknown), [*names, "total"]] = math.nan
     return out
 
 
@@ -3067,15 +3096,16 @@ class _Seed:
     read only when ``res.costs()`` or ``res.excursions()`` needs it, on the Python engine (``row``). ``lanes``: a
     live panel's lane per instrument; ``name``: this instrument's (None for one instrument)."""
 
-    def __init__(self, strategy, data, lanes=None, name=None, universe=None, rust=False, listing=()):
+    def __init__(self, strategy, data, lanes=None, name=None, universe=None, rust=False, listing=(), equity=math.nan):
         self.strategy, self.data, self.lanes, self.name = strategy, data, lanes, name
+        self.equity = equity  # one instrument's equity then, as the live object saw it; NaN when it didn't
         self.universe, self.rust = universe, rust  # a live panel's universe; whether the live stream is Rust's
         self.listing = listing  # a live panel's instruments with events queued before they reported
         self._kernels = {}  # the restored kernels, by lane (None: one instrument), shared by a panel's lanes
         self._row = None
 
     @staticmethod
-    def of(strategy, stream, lanes=None, universe=None, listing=()):
+    def of(strategy, stream, lanes=None, universe=None, listing=(), equity=math.nan):
         """The state ``stream`` holds now, or None while it holds nothing (no tick yet)."""
         from . import snapshot
         data = stream.snapshot()
@@ -3083,7 +3113,7 @@ class _Seed:
             return None
         return _Seed(strategy, data, dict(lanes) if lanes is not None else None, None,
                      list(universe) if universe is not None else None, _stream_engine(stream) is not None,
-                     list(listing))
+                     list(listing), equity)
 
     def lane(self, name):
         if self.lanes is None or name not in self.lanes:
@@ -3099,8 +3129,26 @@ class _Seed:
             if self.lanes is None:
                 self._kernels[None] = program.restore(self.data).rows.fns
             else:
-                self._kernels.update((j, lane.kernels) for j, lane in enumerate(program.restore_panel(self.data)._lanes))
+                stream = program.restore_panel(self.data)
+                self._kernels.update((j, lane.kernels) for j, lane in enumerate(stream._lanes))
+                self._kernels["equity"] = next(iter(stream._held.values()), [])  # each sleeve's latest (`cs_account`)
         return self._kernels[None if self.lanes is None else self.lanes[self.name]]
+
+    def opening(self) -> float:
+        """The equity the warmup began with: this instrument's, or a panel's account (no ``name``). NaN when it isn't
+        known: one instrument's position, right after ``load_state`` (the state has no last close to value it at)."""
+        if self.lanes is None:
+            if self.equity == self.equity:
+                return self.equity
+            row = self.row()
+            return row["cash"] if row["position"] == 0.0 else math.nan
+        if self.name is None:
+            some = next(iter(self.lanes), None)
+            held = [] if some is None else (self.lane(some).kernels() and self._kernels["equity"])
+            return engine_py.account_sum(held, self.strategy.sleeves, self.strategy.sleeve)
+        self.kernels()
+        held = self._kernels["equity"][self.lanes[self.name]]
+        return self.strategy.sleeve if held != held else held
 
     def held(self) -> float:
         """The units this instrument held."""
@@ -3427,7 +3475,8 @@ def _instrument_capacity(b, cap, open_from) -> dict:
                 # past what is left of the budget (a liquidation's is the bar's own volume here)
                 budget = (math.inf if w_bar[t] == math.inf else cap * w_bar[t]) if _usable(w_bar[t]) else 0.0
                 room = budget - u
-                if abs(q) > (room if room > 0.0 else 0.0):
+                # (a close the cap would have left only rounding of fills whole: not past it)
+                if abs(q) * (1.0 - engine_py.LEVEL_SNAP) > (room if room > 0.0 else 0.0):
                     out["over_cap"] += 1
             u = u + (abs(q) if not math.isnan(px) else 0.0)
         if u > 0.0 and _usable(w_bar[t]):
@@ -3445,7 +3494,7 @@ def capacity_summary(instruments, trades, strategy) -> dict:
     impact over the closed trades' P&L before impact (NaN unless positive);
     ``starved`` counts bars where an order filled nothing and a reference
     volume was NaN, zero or negative (W0912); ``over_cap`` counts forced
-    fills (delistings) past the cap (W0913)."""
+    fills (delistings and liquidations) past the cap (W0913)."""
     cap, _k, open_from = strategy._capacity_params
     parts = [_instrument_capacity(b, cap, open_from) for b in instruments]
     total = {k: sum(p[k] for p in parts) for k in ("entries", "entries_capped", "requested", "filled", "impact",
@@ -3730,7 +3779,8 @@ class Result(Tables):
     def costs(self, exact: bool = False):
         """What each trade paid in costs (design 0039, §4): a row per trade, the closed ones in exit order and
         then the one still open (``open``), with ``commission``, ``slippage``, ``spread``, ``impact`` (design
-        0021), ``rounding`` (a tick grid's round-up of each fill's cost) and their ``total``, in money.
+        0021), ``rounding`` (a tick grid's round-up of each fill's cost), on a futures strategy ``roll`` (what the
+        trade paid to roll, both legs together), and their ``total``, in money.
         ``exact=True`` gives them as Fractions, which sum exactly (``cost_table``), and is slow on long runs (tens
         of seconds at a million bars, where floats take a fraction of a second). They come from the bars (and,
         for a capacity strategy without percent costs, the open and close the backtest kept). 0022's liquidation
@@ -3832,7 +3882,8 @@ class Result(Tables):
         """Sharpe (with a 95% CI), return, max drawdown, trade count, win rate,
         profit factor, the Sharpe of each half, and ``ruined``: the first bar
         whose equity is zero or below (None if none), after which nothing
-        counts (W0910); see ``weir.research.stats``. With ``benchmark=`` (a
+        counts (W0910); see ``weir.research.stats``. ``max_drawdown_pct`` counts
+        from the opening equity, unlike there. With ``benchmark=`` (a
         value series, a result, or ``weir.Returns``), the same keys followed
         by beta, alpha, correlation (beta, alpha and correlation on returns
         in excess of ``rf=``), tracking error, the information ratio, capture
@@ -3842,6 +3893,7 @@ class Result(Tables):
         periods) moves them slightly. Design 0025, ``weir.relative``."""
         from .research import stats
         base = stats(self.equity, self.trades["pnl"].to_numpy(), self.capital, periods=periods, freq=freq)
+        base = from_opening(base, self.equity, self.capital if self._seed is None else self._seed.opening(), freq)
         return _point_in_time(self.strategy, extend(base, self.equity, benchmark, periods, freq, rf))
 
     @property
@@ -3904,7 +3956,7 @@ class PanelResult(Tables):
                                        lambda p, rows=rows: pd.Index(level0[rows[p]], name=times.name),
                                        split=None if self._split is None else self._split[rows])
             if len(trades):
-                frames.append(trades.assign(instrument=name))
+                frames.append(panel.with_instrument(trades, name))
             if open_trade is not None:
                 self.open_trades[name] = open_trade
         cols = ["instrument", "entry_bar", "entry_time", "exit_bar", "exit_time", "side", "qty", "entry_price",
@@ -3960,7 +4012,7 @@ class PanelResult(Tables):
         """``Result.costs()`` for every instrument, with an ``instrument`` column, in lane order."""
         import pandas as pd
 
-        frames = [self.instrument(n).costs(exact).assign(instrument=n) for n in self.instruments]
+        frames = [panel.with_instrument(self.instrument(n).costs(exact), n) for n in self.instruments]
         out = pd.concat(frames, ignore_index=True)
         return out[["instrument"] + [c for c in out.columns if c != "instrument"]]
 
@@ -3983,7 +4035,7 @@ class PanelResult(Tables):
             lane = {k: None if v is None else (tuple(x[rows] for x in v) if k == "margin" else v[..., rows])
                     for k, v in inputs.items()}
             split = None if self._split is None else self._split[rows]
-            frames.append(excursions.table(b, lane, s, self.trades[names == name], split,
+            frames.append(excursions.table(b, lane, s, self.trades[panel.named(names, name)], split,
                                            None if self._seed is None else self._seed.lane(name)))
         return pd.concat(frames).sort_index()  # every instrument's rows, back in the trade table's order
 
@@ -4043,10 +4095,12 @@ class PanelResult(Tables):
     def stats(self, periods=252, freq="B", benchmark=None, rf=0.0) -> dict:
         """``Result.stats`` for the whole account: the account's equity, every
         instrument's closed trades, and ``capital``. ``ruined`` is the account's;
-        a sleeve's own is in ``res[name].stats()``. ``benchmark=`` and ``rf=``
+        a sleeve's own is in ``res[name].stats()``. ``max_drawdown_pct`` counts
+        from the opening equity. ``benchmark=`` and ``rf=``
         compare the account with a benchmark, as in ``Result.stats``."""
         from .research import stats
         base = stats(self.equity, self.trades["pnl"].to_numpy(dtype=float), self.capital, periods=periods, freq=freq)
+        base = from_opening(base, self.equity, self.capital if self._seed is None else self._seed.opening(), freq)
         return _point_in_time(self.strategy, extend(base, self.equity, benchmark, periods, freq, rf))
 
     @property
@@ -4068,8 +4122,9 @@ class Step:
     order this bar's close needed (``exit_on_close`` is decided from the clock
     and earlier bars only, so a live trader can compute it before the close).
     With ``capacity=`` (design 0021, D12), ``unfilled`` lists the orders the
-    model cut on this bar, with the part cut; else it is empty. With
-    ``margin=`` (design 0022, §6), ``margin`` is ``{equity, maintenance,
+    model cut on this bar, with the part cut; else it is empty. The rest of an
+    exit cut here may have been liquidated on the same bar: ``position`` in
+    ``values`` says what is still held. With ``margin=`` (design 0022, §6), ``margin`` is ``{equity, maintenance,
     level, ratio}``: the equity and the requirement at this close, the
     liquidation level for the next bar, and ``equity / maintenance`` (the
     "margin ratio" a venue shows; NaN when flat); else None. A liquidation
@@ -4103,7 +4158,21 @@ class Step:
 class FuturesStep(Step):
     """A futures strategy's live bar (design 0038, phase 2): a ``Step`` whose intents and fills each name their
     ``contract``, with ``roll`` (None, or the roll decided or waiting, with its legs) and ``contract``, the one held
-    on this bar."""
+    on this bar.
+
+    ``intents`` are good whichever contract opens. While a roll waits, the orders good in one case only are in
+    ``roll["orders"]``, a list for each case:
+
+    - ``"both_open"``: only if both contracts open on the next bar (the roll's legs, and an entry in the new contract);
+    - ``"only_old_open"``: only if the old contract opens and the new one doesn't (the same entry in the old contract,
+      and on the old contract's last bar a market close with reason ``"expiry"``);
+    - ``"after_roll"``: the stop, target and account level in the new contract, once the legs have filled. The same three
+      in the old contract are intents, with ``valid: "until_roll"``: cancel them then.
+
+    Compare your own position and contract with ``values["position"]`` and ``contract`` on every step, and stop if they
+    differ: a program that doesn't send ``roll["orders"]`` stays in the old contract. The account level after the roll has ``estimate: True``, and a
+    ``price`` of None after a roll with no factor: the old level + the new open - the old open. ``margin["level"]`` is
+    the held contract's until the roll has filled."""
     roll: dict | None = None
     contract: str | None = None
 
@@ -4230,7 +4299,8 @@ def _left(fs, position) -> list:
 def unfilled(v: dict) -> list:
     """The orders the capacity model cut on this bar (design 0021, D12): an
     entry's cancelled part, and an exit's part carried to the next open (all
-    of it for a due exit that filled nothing). ``requested`` and ``filled``
+    of it for a due exit that filled nothing), or liquidated later on this bar
+    (with ``margin=``: then a ``"liquidation"`` is among its fills). ``requested`` and ``filled``
     are signed; ``cut`` is what the model did not fill."""
     out = []
     req, got = v["entry_req"], v["entry_qty"]
@@ -4293,12 +4363,20 @@ class LiveStrategy(LiveSignal):
     capped = 0     # design 0022: entries cut by initial margin on the bars fed so far (W0914)
     clamped = 0    # bars with a margin series value out of range (W0916)
     liquidations = 0
+    _equity = math.nan  # the last bar's equity: a warmup's opening one
+
+    def __init__(self, *args, **more):
+        super().__init__(*args, **more)
+        self._log_t: list = []   # a strategy whose broker splits: each logged row's time (NaN: not given)
+        self._log_when: list = []  # that time as it was given
+        self._log_of: list = []  # and its `_split_of`
 
     def update(self, *values, **named) -> Step:
         """Feed one finished bar; returns a ``Step``. A strategy with sleeves
         takes ``_delist=True`` on the instrument's last bar (default False). A
         strategy with financing and no ``Time`` input of its own takes the
         bar's time as ``t=`` (its hidden ``_t``)."""
+        when = named.get("t", named.get(Strategy.TIME_INPUT))
         if named and self.signal.sleeves and Strategy.DELIST_INPUT not in named:
             named = {**named, Strategy.DELIST_INPUT: 0.0}
         if named and self.signal._time_name == Strategy.TIME_INPUT and Strategy.TIME_INPUT not in named \
@@ -4308,17 +4386,31 @@ class LiveStrategy(LiveSignal):
         t_split = None
         if named and self.signal.splits and SPLIT_INPUT not in named:  # design 0020: derived from pushed actions
             t_split = live_split_time(self.signal, named)
-            named = {**named, SPLIT_INPUT: live_splits(self).peek(None, t_split)}
-        row = self._row
+            named = {**named, SPLIT_INPUT: live_splits(self).peek(None, t_split, self._row, self._row > 0)}
+        row, splits, equity, self._equity = self._row, self._splits, self._equity, math.nan
+        if self.signal.splits:
+            live_splits(self)  # a restored memo is read before the row counts: afterwards it would look behind
         try:
             out = super().update(*values, **named)
         finally:  # the row was taken: also when a warning made an error is raised after it
+            if self._row == row:
+                self._equity = equity
             if self.signal.splits and self._row != row:
-                if t_split is None and named:
-                    t_split = live_split_time(self.signal, named, required=False)
+                if t_split is None:  # positional values too: a `Time` input is among them
+                    t_split = live_split_time(self.signal, named or dict(zip(self._names, values)), required=False)
+                of = ""  # NOT_SAID
                 if t_split is not None:
-                    live_splits(self).commit(None, t_split)
+                    live_splits(self).catch_up(row, (None,) if row else ())
+                    live_splits(self).took(self._row)
+                    q = named.get(SPLIT_INPUT) if named else dict(zip(self._names, values)).get(SPLIT_INPUT)
+                    of = live_splits(self).commit(None, t_split, None if q is None else float(q))
+                self._log_t.append(math.nan if t_split is None else t_split)
+                self._log_when.append(when)
+                self._log_of.append(of)
+            elif self.signal.splits:
+                self._splits = splits  # a refused row changes nothing
         v = self.signal._pad_values(out)
+        self._equity = equity if math.isnan(v["equity"]) else v["equity"]  # NaN on a bar without prices
         self.capped += int(v["margin_capped"] != 0.0)
         self.clamped += int(v["margin_clamped"] != 0.0)
         self.liquidations += int(v["exit_reason"] == engine_py.LIQUIDATION) + int(
@@ -4334,14 +4426,25 @@ class LiveStrategy(LiveSignal):
         adjusted = self.signal.ir.adjusted
         if live_splits(self).duplicate(None, fields.get("effective"), fields.get("split", 1.0), "actions"):
             return  # W0219: not pushed to the event input either, so `event_log` replays what live did
+        live_splits(self).contradicts(None, fields.get("effective"), fields.get("split", 1.0), "actions")
         if adjusted:
+            self._events.parse(name, None, known_at, period, revision, fields)  # its checks come first
+            if live_splits(self).absorbed(None, fields.get("effective"), fields.get("split", 1.0), self, "actions"):
+                return
             super().event(name, known_at=known_at, period=period, revision=revision, **fields)
         from .actions import DEFAULTS
         f = {**DEFAULTS, **fields}
         if set(f) - {"effective", "split", "cash", "roll"} or "effective" not in f:
             raise TypeError(f"an action has the fields `effective`, `split`, `cash` and `roll`, not {sorted(f)}")
-        live_splits(self).push(None, known_at, f["effective"], f["split"], f["cash"], f["roll"], "actions",
-                               checked=adjusted)
+        pushed = live_splits(self).push(None, known_at, f["effective"], f["split"], f["cash"], f["roll"], "actions",
+                                        checked=adjusted)
+        from .live import _only_splits
+        if _only_splits(self.signal):
+            self._events.aside(self._events.input(name), float(self._stream.event_end), [pushed])
+
+    def _stream_used(self) -> bool:
+        """Whether the stream has had a row, or a push."""
+        return self._row > 0 or bool(live_splits(self).pending)
 
     def _warmup_splits(self, data, cols) -> dict:
         """``cols`` for a warmup of a strategy whose broker splits (design 0020): the data's ``_split`` if it has one;
@@ -4350,15 +4453,39 @@ class LiveStrategy(LiveSignal):
         action on a missing bar folds into the next row), whose state then continues after the last row: the
         table's later actions stay pending. A strategy that doesn't adjust takes the table only for this."""
         s = self.signal
+        if s.ir.adjusted and cols.get("actions") is not None and self._stream_used():
+            from .live import untold
+            cols = {**cols, "actions": untold(self, _quiet_events(cols["actions"]))}
         table = cols.get("actions")
         out = split_bar_cols(s, cols)
-        if table is not None and not s.ir.adjusted:
+        if table is not None and not s.ir.takes_actions:
             from . import actions
             actions.events(table)  # the checks and W0911, once
+        live_splits(self).catch_up(self._row, (None,) if self._row else ())
         if _split_given(data, cols):
             t = _bar_times_us(s, data, cols, required=False)
-            if t is not None and len(t):
-                live_splits(self).commit(None, float(t[-1]))
+            sp = live_splits(self)
+            split = np.asarray(cols[SPLIT_INPUT] if SPLIT_INPUT in cols else data[SPLIT_INPUT], dtype=np.float64)
+            from .live import NONE, NOT_SAID, known_us, names_in, split_of
+            of = [split_of(v) for v in data[SPLIT_OF]] if _has_column(data, SPLIT_OF) else [None] * len(split)
+            from .actions import effective_us
+            ev = None if table is None else _quiet_events(table)
+            acts = ([], []) if ev is None else (effective_us(ev), np.asarray(ev["split"], dtype=np.float64))
+            if t is None and len(split):
+                sp.replay_untimed(of, *acts)
+                of = [NOT_SAID if words is None else words or NONE for words in of]
+                sp.took(self._row + len(split))
+            elif t is not None and len(t):  # each row's `_split_of`, or its `_split`, says which splits it applied
+                sp.named = {None: names_in(of)}
+                sp.seed(None, *acts, None if ev is None else known_us(ev))
+                sp.replaying = True
+                stream, sp._stream = sp._stream, None  # written once, after the last row
+                of = [sp.commit(None, ti, q, words) for ti, q, words in zip(t.tolist(), split.tolist(), of)]
+                sp.named = {}
+                sp.replayed(None)
+                sp.replaying, sp._stream = False, stream
+                sp._dump()
+            self._logged(t, data, of)
             return out
         if table is None:
             raise MissingActionsError(f"`{s.name}` rescales across splits (design 0020): {SPLIT_NEEDED}")
@@ -4366,12 +4493,53 @@ class LiveStrategy(LiveSignal):
         t = _bar_times_us(s, data, cols)
         ev = _quiet_events(table)
         sp = live_splits(self)
-        sp.seed(None, effective_us(ev), np.asarray(ev["split"], dtype=np.float64))
-        q = np.ones(len(t))
+        from .live import known_us
+        sp.seed(None, effective_us(ev), np.asarray(ev["split"], dtype=np.float64), known_us(ev))
+        q, of = np.ones(len(t)), []
         for i, ti in enumerate(t):
-            q[i] = sp.peek(None, float(ti))
-            sp.commit(None, float(ti))
+            q[i] = sp.peek(None, float(ti), sp.rows, False, warmup=True)
+            of.append(sp.commit(None, float(ti)))
+        self._logged(t, data, of)
         return {**out, SPLIT_INPUT: q}
+
+    def _logged(self, t, data, of) -> None:
+        """The times (None: not known), as given and in µs, and `_split_of` of a warmup's rows, for ``log``."""
+        import pandas as pd
+        self._log_t += [math.nan] * len(of) if t is None else list(map(float, t))
+        index = getattr(data, "index", None)
+        self._log_when += list(index) if t is not None and isinstance(index, pd.DatetimeIndex) else [None] * len(of)
+        self._log_of += of
+
+    def _warmup_state(self) -> tuple:
+        logs, fields = super()._warmup_state()
+        return ([*logs, self._log_t, self._log_when, self._log_of] if self.signal.splits else logs), fields
+
+    @property
+    def log(self):
+        """``LiveSignal.log``. For a strategy whose broker splits, indexed by the rows' times when every update gave its
+        time and no input holds it (as they were given, or in UTC), and with a column `_split_of` that names the splits each row applied, so that
+        ``warmup(live.log, actions=...)`` needn't guess. A backtest doesn't read it."""
+        out = super().log
+        if not self.signal.splits:
+            return out
+        t = np.asarray(self._log_t, dtype=np.float64)
+        if len(t) and not np.isnan(t).any() and (np.diff(t) > 0).all() and not any(
+                ty is not None and ty.is_time and not n.startswith("_") for n, ty in self.signal.inputs):
+            import pandas as pd
+
+            from .actions import _times_us
+            from .live import _us_times
+            index = None
+            if not any(v is None or isinstance(v, (int, float, np.number)) for v in self._log_when):
+                try:
+                    index = pd.Index(self._log_when)
+                except (TypeError, ValueError):  # some with a time zone and some without
+                    pass
+            same = isinstance(index, pd.DatetimeIndex) and np.array_equal(_times_us(index), t)
+            out.index = index if same else _us_times(t)
+        if len(self._log_of) == len(out):
+            out[SPLIT_OF] = np.array(self._log_of, dtype=object)
+        return out
 
     def warmup(self, data=None, **cols) -> Result:
         """Feed history bar by bar; returns the same ``Result`` a backtest would. A position held when it begins (this
@@ -4380,10 +4548,16 @@ class LiveStrategy(LiveSignal):
         with self._undone_if_refused():
             if s.splits:  # design 0020: `_split` from `actions=`, as a backtest derives it, continuing this live object
                 cols = self._warmup_splits(data, cols)
-            seed = _Seed.of(s, self._stream)  # the state this warmup starts from
+            seed = _Seed.of(s, self._stream, equity=self._equity)  # the state this warmup starts from
             out, index, arrays = self._feed(data, cols)
+            if s.splits and _bar_times_us(s, data, cols, required=False) is not None:  # its rows' times are kept
+                live_splits(self).took(self._row)
             prices = kept_prices(s, dict(zip([n for n, _ in s.inputs], arrays)),
                                  lambda: _quietly(s._prepare_single, data, cols), _stream_engine(self._stream), seed,
                                  lambda: _replay_feed(s, arrays, cols))
             split = dict(zip([n for n, _ in s.inputs], arrays)).get(Strategy.SPLIT_INPUT)
-            return Result(s._shape(out, index, native=False), s, prices=prices, split=split, seed=seed)
+            res = Result(s._shape(out, index, native=False), s, prices=prices, split=split, seed=seed)
+            known = res.equity.dropna()
+            if len(known):
+                self._equity = float(known.iloc[-1])
+            return res

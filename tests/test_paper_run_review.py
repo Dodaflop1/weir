@@ -549,7 +549,8 @@ class DamagedFiles(Runs):
 # --- item 16: times that aren't ------------------------------------------------------------------------
 class Times(unittest.TestCase):
     def test_numbers_that_are_not_microseconds(self):
-        for unit, x in (("seconds", 1_704_067_200), ("milliseconds", 1_704_067_200_000), ("a date", 20_240_101)):
+        for unit, x in (("seconds", 1_704_067_200), ("milliseconds", 1_704_067_200_000), ("a date", 20_240_101),
+                        ("a date such as 202401010930", 202_401_010_930)):
             for arrived in (False, True):
                 df = pd.DataFrame({"t": [T0, T0 + MIN] if arrived else [x, x + 1], "x": 1.0})
                 if arrived:

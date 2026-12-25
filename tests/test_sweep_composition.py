@@ -478,15 +478,18 @@ def shift_u(seed, j):
 def shifted_entries(res, start, u):
     """§17.3 recomputed here, bar by bar: per instrument, each fill's entry on the bar whose decision it
     executes (walking back from the fill to the first bar with prices, i.e. a finite equity), with the side of
-    the quantity filled; with ``u``, moved within the room (the instrument's bars from ``start`` to the last but
-    one, R of them) from offset (bar - start) mod R by 1 + (u mod (R - 1)). Written in time order."""
+    the quantity filled; with ``u``, moved within the room (the instrument's bars from ``start`` that have prices,
+    but for the last of them, R in all) by 1 + (u mod (R - 1)) places, wrapping round; a bar before ``start``
+    counts back from the room's first. Written in time order."""
     entry = np.zeros(len(res.bars))
     filled = ~np.isnan(res.bars["entry_price"].to_numpy())
     qty = res.bars["entry_qty"].to_numpy()
     equity = res.bars["equity"].to_numpy()
     lanes = [res._rows[n] for n in res.instruments] if hasattr(res, "instruments") else [np.arange(len(res.bars))]
     for rows in lanes:
-        R = len(rows) - 1 - start
+        ok = [b for b in range(len(rows)) if not math.isnan(equity[rows[b]])]
+        room = [b for b in ok if b >= start][:-1]
+        R = len(room)
         for b in range(1, len(rows)):
             if not filled[rows[b]]:
                 continue
@@ -494,7 +497,8 @@ def shifted_entries(res, start, u):
             while math.isnan(equity[rows[bar]]):
                 bar -= 1
             if u is not None:
-                bar = start + ((bar - start) % R + 1 + u % (R - 1)) % R
+                place = ok.index(bar) - ok.index(room[0])
+                bar = room[(place % R + 1 + u % (R - 1)) % R]
             entry[rows[bar]] = np.sign(qty[rows[b]])
     return entry
 
@@ -747,26 +751,34 @@ class Control(unittest.TestCase):
 
     @unittest.skipUnless(HAS_FORK, "needs fork")
     def test_a_failure_doesnt_wait_for_slow_tasks(self):
-        """Processes: the first sampled setting fails at once and the others take seconds each. The call
-        raises long before they would finish (with 2 workers, the 5 slow ones take at least 6 s)."""
+        """Processes: the first sampled setting fails while another, which takes a minute, is running. The call
+        raises without waiting for it: no slow setting finished, and every worker was ended by the first signal (one
+        that had to be killed was waited for). It doesn't time the call, which a busy computer makes slower."""
+        import signal
         import time
         first = self.distinct()[0]
         real = S._control_runs
+        running, finished = mp.get_context("fork").Event(), mp.get_context("fork").Value("i", 0, lock=False)
 
         def runs(token, row, *a):  # inherited by the forked workers
             if row == first:
+                if not running.wait(50):
+                    raise RuntimeError("no slow setting began")
                 raise ValueError("planted failure")
-            time.sleep(2.0)
+            running.set()
+            time.sleep(60)
+            finished.value = 1
             return real(token, row, *a)
 
         with mock.patch.object(S, "_control_runs", runs), watch_pools() as pools:
-            t0 = time.perf_counter()
             with self.assertRaisesRegex(ValueError, "planted"):
                 quiet(self.sw.random_entry_control, runs=1, sample=6, seed=0, workers=2, start_method="fork")
-            elapsed = time.perf_counter() - t0
         self.assertIn(first, sorted(np.random.default_rng(0).choice(self.distinct(), 6, replace=False)))
-        self.assertLess(elapsed, 3.0)
-        self.assertFalse(any(w.is_alive() for workers, _ in pools for w in workers))
+        self.assertEqual(finished.value, 0)
+        self.assertEqual(len(pools), 1)
+        for workers, thread in pools:
+            self.assertEqual([w.exitcode for w in workers], [-signal.SIGTERM] * 2)
+            self.assertFalse(thread is not None and thread.is_alive())
 
     @unittest.skipUnless(HAS_FORK, "needs fork")
     def test_forks_after_failures(self):

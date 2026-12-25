@@ -299,6 +299,7 @@ def _table(table):
         if need not in table.columns:
             raise KeyError(f"a contract table needs columns `contract` and `last_trade` (and optionally "
                            f"`first_notice`); missing `{need}`")
+    _one_column_each(table, ("contract", "last_trade", "first_notice"), "the contract table")
     names = [str(c) for c in table["contract"].tolist()]
     if len(set(names)) != len(names):
         dup = next(n for n in names if names.count(n) > 1)
@@ -315,6 +316,14 @@ def _table(table):
         else None
 
 
+def _one_column_each(table, names, of: str) -> None:
+    """Refuse a column of ``names`` that ``table`` (``of``, for the error) has more than once."""
+    from .frames import one_column
+    for c in names:
+        if c in table.columns:
+            one_column(table[c], c, of)
+
+
 def _instants(values, what) -> np.ndarray:
     import pandas as pd
 
@@ -324,6 +333,11 @@ def _instants(values, what) -> np.ndarray:
         return s.to_numpy(dtype=np.float64)
     out = np.full(len(s), np.nan)
     present = s.notna().to_numpy()
+    if present.any():
+        number = present & s.map(lambda v: isinstance(v, (int, float, np.integer, np.floating))
+                                 and not isinstance(v, bool)).to_numpy(dtype=bool)
+        out[number] = np.asarray(s[number].tolist(), dtype=np.float64)  # microseconds, also beside datetimes
+        present = present & ~number
     if present.any():
         idx = pd.DatetimeIndex(pd.to_datetime(s[present].tolist()))
         if idx.tz is None:
@@ -361,6 +375,7 @@ class Chain:
             if need not in df.columns:
                 raise KeyError(f"chain bars need columns `t`, `contract`, `open`, `high`, `low`, `close` and "
                                f"`volume`; missing `{need}`")
+        _one_column_each(df, ("t", "contract", *RAW, "open_interest"), "the table of the chain's bars")
         t = _instants(df["t"], "t")
         if np.isnan(t).any():
             raise ValueError(f"chain bars: row {int(np.argmax(np.isnan(t)))} has no time")
@@ -397,6 +412,7 @@ class Chain:
                 if need not in oi.columns:
                     raise KeyError(f"an open-interest table needs columns `contract`, `known_at` and "
                                    f"`open_interest`; missing `{need}`")
+            _one_column_each(oi, ("contract", "known_at", "open_interest"), "the open-interest table")
             on = [str(c) for c in oi["contract"].tolist()]
             bad = [i for i, c in enumerate(on) if c not in index_of]
             if bad:
@@ -1437,10 +1453,12 @@ class LiveChain:
     nor the next contract has a bar (the program doesn't see it, as in a backtest).
 
     ``roll`` (``step.roll`` on a strategy, ``live.roll`` after every update) is None, or the roll decided or
-    waiting: ``{"from", "to", "factor", "decided", "carried", "forced", "legs"}``, with the legs to send. On a
-    strategy each intent carries a ``contract`` key (§9.1, D18), and while a position is held into a roll's fill
-    the intents hold its two legs (or one spread order with ``roll_fill="spread"``), listed again on each bar the
-    fill waits (W0969). ``expected_fills`` on the fill bar lists both legs.
+    waiting: ``{"from", "to", "factor", "decided", "carried", "forced", "legs", "orders"}``. On a strategy each intent
+    carries a ``contract`` key (§9.1, D18), and ``orders`` holds the orders that are good in one case only, listed again
+    on each bar the fill waits (W0969): ``orders.FuturesStep`` names the cases. While a position is held into a roll's
+    fill they hold its two legs (``legs`` too), or one spread order with ``roll_fill="spread"``. ``expected_fills`` on
+    the fill bar lists both legs. A position whose contract trades its last bar
+    next has a market close with reason ``"expiry"``; with no next contract no entry is listed from then on.
 
     ``log`` is every row the program saw: its inputs and the stage's columns (``_roll``, ``_roll_old_open``,
     ``_contract``, ``_margin_close``, ``_expire``, ``chain_volume`` and ``_roll_known``, the decision's end on a
@@ -1594,7 +1612,7 @@ class LiveChain:
             else:
                 self._took(out, seen.outs)
             raise
-        self._rows.append(out)
+        self._took_row(out)
         self.roll = self._roll_view()
         if self._strategy:
             return self._step(res, out, filled)
@@ -1640,7 +1658,7 @@ class LiveChain:
     def _took(self, out, outs) -> None:
         """A row the program took, but whose update raises after it (a warning turned into an error): it is in the
         log, and the next step starts from it."""
-        self._rows.append(out)
+        self._took_row(out)
         self.roll = self._roll_view()
         if self._strategy:
             self._prev_position = float(outs[0])
@@ -1690,10 +1708,10 @@ class LiveChain:
             raise
         self._accept(t, parsed)
         st = stream.chain_state()
+        row = st["row"]
         self.roll = _roll_dict(self._names, st["pending"], carried_only=not ran)
         if not ran:
             return None
-        row = st["row"]
         out = dict(zip(STAGE_OUTPUTS, row))
         filled = None
         if st["filled_now"] and st["last"] is not None:
@@ -1705,7 +1723,7 @@ class LiveChain:
         except BaseException:
             self._took(out, outs)
             raise
-        self._rows.append(out)
+        self._took_row(out)
         if self._strategy:
             return self._step(res, out, filled)
         return res
@@ -1780,7 +1798,73 @@ class LiveChain:
             return None
         return {"from": self._names[p["from"]], "to": self._names[p["to"]], "factor": p["r"],
                 "decided": _ts(p["t"]), "carried": int(p["carried"]), "forced": bool(p["forced"]),
-                "legs": []}
+                "legs": [], "orders": _roll_orders()}
+
+    def _moved(self, side, r, brackets=None, entry=None) -> tuple:
+        """A ``(stop, target)`` of a position on ``side``, or a resting entry's ``(limit, stop)``, in the contract a
+        pending roll moves to, in prices: what the broker itself makes of them when the roll fills (``roll_brackets``,
+        ``roll_entry``), with a factor of 1 for a roll that has none."""
+        from . import engine_py
+        from .ticks import count_to_price, tick_count
+
+        params = next(n for n in self.program.ir.nodes if n.op == "broker").params
+        tick = engine_py.broker_costs(params)["tick"]
+        r = 1.0 if math.isnan(r) else r
+        grid = self.program.futures.spec.tick
+        given = [tick_count(x, grid, "level") if tick else x for x in (brackets or entry)]
+        out = (engine_py.roll_brackets if brackets else engine_py.roll_entry)(
+            side, *given, lambda x, up: engine_py.roll_level(x, r, up, tick))
+        return tuple(count_to_price(x, *tick) if tick else x for x in out)
+
+    def _moved_entry(self, it, r) -> dict:
+        """A resting entry's intent with its levels in the contract a pending roll moves to."""
+        if it["type"] == "market":
+            return it
+        kind, nan = it["type"], math.nan
+        limit, stop = self._moved(it["side"], r, entry=(it["price"] if kind == "limit" else it.get("limit", nan),
+                                                        nan if kind == "limit" else it["price"]))
+        out = {**it, "price": limit if kind == "limit" else stop}
+        if kind == "stop_limit":
+            out["limit"] = limit
+        return out
+
+    def _after_roll(self, v, close, r, contract) -> list:
+        """The protective orders of a position in the contract a pending roll moves it to, for the roll's own bar:
+        its stop and target as the broker moves them, and the account rules' level moved by the distance between the
+        two contracts at this close. That last one is an estimate: the real one depends on the prices and the costs
+        the roll fills at. A roll with no factor has no distance to move it by, so its price is None: the order is
+        still listed, and the opens give the price (the old level + the new open - the old open)."""
+        q = v["position"]
+        side, qty = (1 if q > 0 else -1), abs(q)
+        stop, target = self._moved(side, r, brackets=(v["stop"], v["target"]))
+        base = {"side": -side, "qty": qty, "contract": contract}
+        out = [{"type": kind, "price": x, "reason": why, **base}
+               for kind, x, why in (("stop", stop, "stop"), ("limit", target, "target")) if not math.isnan(x)]
+        level = v.get("rule_level", math.nan)
+        if not math.isnan(level):
+            price = None
+            if not math.isnan(r):
+                from . import engine_py
+                tick = self.program.futures.spec.tick
+                p, d = tick.numerator, tick.denominator
+                near = level if math.isnan(close) else close  # a row without a close: the level itself is near enough
+                price = engine_py.ticks_to_price(engine_py.level_to_ticks(level + near * (r - 1.0), p, d, side > 0), p, d)
+            out.append({"type": "stop", "price": price, "reason": "account", **base, "estimate": True})
+        return out
+
+    def _took_row(self, out) -> None:
+        """A row the program took: in the log, and whether the held contract's last bar has now passed."""
+        self._rows.append(out)
+        if out["_expire"] == 1.0:
+            self._gone = int(out["_contract"])
+
+    def _due(self, out) -> bool:
+        """Whether the row after this one (``out``, the stage's columns) is the last the held contract can trade, or
+        that row has passed, with a roll still waiting or no next contract: the stage's own test (``expire_next``), a
+        function of the row alone, so both engines and a restored object give the same."""
+        k = int(out["_contract"])
+        return ((self.roll is not None or k + 1 == len(self._names))
+                and bool(self.stage.end(out["t"], 2) > self.stage.deadline[k]))
 
     def _step(self, step, out, filled):
         from .engine_py import after_entry
@@ -1788,28 +1872,54 @@ class LiveChain:
         roll = self.roll
         v = step.values
         nxt = roll["to"] if roll is not None else held
-        intents = []
+        intents = []  # good whichever contract opens; the others go in `roll["orders"]`, so that no one sends both
+        cases = roll["orders"] if roll is not None else {}
         replaced = v["next_exit"] == 1.0 or (v["next_entry"] != 0.0 and v["position"] != 0.0
                                              and math.isnan(v["entry_limit"]) and math.isnan(v["entry_stop"]))
         q = v["position"]
-        for it in step.intents:
+        flatten = any(it["reason"] == "account" and it["type"] == "market" for it in step.intents)
+        held_on = q != 0.0 and not math.isnan(q)
+        due, gone = self._due(out), self._gone == int(out["_contract"])
+        given = step.intents
+        # §3.3: on the held contract's last bar the broker closes the position at the open, unless it rolls there
+        expiry = {"type": "market", "side": -1 if q > 0 else 1, "qty": abs(q), "reason": "expiry", "contract": held}
+        if due and roll is None:  # no next contract: nothing else to do for the position, and none to enter
+            given = [{k: x for k, x in expiry.items() if k != "contract"}] if held_on and not flatten else [
+                it for it in given if it["reason"] != "entry"]
+        # a roll of the position: its legs, its levels in the old contract until they fill, then in the new one
+        rolls = roll is not None and held_on and not (replaced or flatten)
+        for it in given:
             entry = it.get("reason") == "entry"
             if entry and roll is not None and q != 0.0 and it.get("type") == "market" and replaced:
                 # a reversal replacing the roll (§4.1): the backtest closes the old contract at its open and opens
                 # the new position in the next contract, so the runner gets the two orders, each in its contract
                 intents.append({"type": "market", "side": -1 if q > 0 else 1, "qty": abs(q), "contract": held,
                                 "reason": "reverse"})
-            intents.append({**it, "contract": nxt if entry else held})
-        if roll is not None and q != 0.0 and not replaced and not math.isnan(q):
+            if entry and roll is not None:
+                # it fills in the next contract at the first open of both (§3.2), or of that one alone once the old
+                # one's last bar has passed; where only the old one opens, before its last bar, it still fills there
+                moved = {**self._moved_entry(it, roll["factor"]), "contract": nxt}
+                (intents if gone else cases["both_open"]).append(moved)
+                if not due:
+                    cases["only_old_open"].append({**it, "contract": held})
+                continue
+            it = {**it, "contract": held}
+            if rolls:
+                it["valid"] = "until_roll"
+            intents.append(it)
+        if rolls:
             side = 1 if q > 0 else -1
             if self.program.roll_fill == "spread":
                 legs = [{"type": "calendar_spread", "side": side, "qty": abs(q), "contract": held, "to": roll["to"],
                          "reason": "roll"}]
             else:
-                legs = [{"type": "market", "side": -side, "qty": abs(q), "contract": held, "reason": "roll"},
-                        {"type": "market", "side": side, "qty": abs(q), "contract": roll["to"], "reason": "roll"}]
+                legs = [{"type": "market", "side": s, "qty": abs(q), "contract": k, "reason": "roll"}
+                        for s, k in ((-side, held), (side, roll["to"]))]
             roll["legs"] = legs
-            intents = legs + intents
+            cases["both_open"][:0] = [dict(x) for x in legs]
+            cases["after_roll"] += self._after_roll(v, out["close"], roll["factor"], roll["to"])
+            if due:
+                cases["only_old_open"].append(expiry)
         fills = []
         before = self._prev_position or 0.0
         expected = list(step.expected_fills)
@@ -1837,6 +1947,7 @@ class LiveChain:
                            roll=roll, contract=held)
 
     _prev_position = None
+    _gone = None  # the held contract, once its last bar has passed with no roll filled (the stage's ``expired``)
 
     # --- the log ------------------------------------------------------------------------------------------------
     @property
@@ -1890,7 +2001,7 @@ class LiveChain:
         return out
 
     def event(self, name, /, **kw) -> None:
-        if self._actions is not None and name == self.program.event_inputs[self._actions][0]:
+        if name == "actions" and _takes_actions(self.program):
             raise ValueError(f"`{self.program.name}`'s actions are the chain's rolls: the stage pushes them")
         return self._inner.event(name, **kw)
 
@@ -1899,8 +2010,8 @@ class LiveChain:
         """``{input: DataFrame}``: the events of the program's own event inputs applied so far, so that
         ``backtest(live.log, **live.event_log)`` reproduces every output. The rolls are in ``log``."""
         own = self._inner.event_log
-        if self._actions is not None:
-            own.pop(self.program.event_inputs[self._actions][0], None)
+        if _takes_actions(self.program):
+            own.pop("actions", None)
         return own
 
     def state_bytes(self) -> bytes:
@@ -1970,10 +2081,15 @@ class LiveChain:
         if self._rust:
             st = self._inner._stream.chain_state()
             self.roll = _roll_dict(self._names, st["pending"])
+            row = dict(zip(STAGE_OUTPUTS, st["row"]))
             self._last_row = None if math.isnan(st["last_row"]) else st["last_row"]
             self._prev_position = None if math.isnan(st["position"]) else st["position"]
+            if self.roll is not None and not math.isnan(row["t"]) and self._due(row):
+                # the last bar may have passed some rows ago, which the last row's columns don't say: the state does
+                self._gone = load_state(self.program, self.state_bytes(), "python", None, self._table)._gone
         else:
             self.roll = self._roll_view()
+            self._gone = self.stage.held if self.stage.expired else None
 
     def __repr__(self) -> str:
         n = self._n_rolls if self._rust else len(self.stage.rolls)
@@ -2035,12 +2151,17 @@ class _Seen(_Given):
         return out
 
 
+def _roll_orders() -> dict:
+    """``roll["orders"]``: the orders good in one case only, by the case (``orders.FuturesStep``)."""
+    return {"both_open": [], "only_old_open": [], "after_roll": []}
+
+
 def _roll_dict(names, v, carried_only=False):
     """A pending roll from the Rust stream's chain state (``ROLL_FIELDS`` values), as ``LiveChain.roll`` gives it."""
     if v is None:
         return None
     return {"from": names[int(v[0])], "to": names[int(v[1])], "factor": v[2], "decided": _ts(v[4]),
-            "carried": int(v[8]), "forced": bool(v[6]), "legs": []}
+            "carried": int(v[8]), "forced": bool(v[6]), "legs": [], "orders": _roll_orders()}
 
 
 def check_table(name, table, chain) -> None:

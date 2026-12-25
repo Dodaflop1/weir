@@ -171,8 +171,8 @@ is true on the first bar of each day whose end (its start plus the bar
 length) reaches 16:00, so it is known when that bar opens. Its counterpart
 `session_open(t, "09:30", tz)` marks the first bar at or after the open. A
 day that closes early has no bar reaching 16:00, so its session close does
-not fire: Weir has no exchange calendar, and will not infer one from the
-data's future.""",
+not fire. `session_close(t, bar="1h", calendar="XNYS")` takes each session's
+close from an exchange calendar instead, half days included.""",
     "W0106": """Lookahead bias: a market-on-close exit decided from the bar's own data.
 
 `Orders(exit_on_close=...)` fills at this bar's close, so the order has to
@@ -256,7 +256,11 @@ integer codes or labels. The codes are names, not quantities: adding,
 averaging or lagging them has no meaning. A Category can be compared with
 `==` and `!=` (with another Category or a whole-number code) and passed as
 `by=` to a cross-sectional operator, e.g. `cs_demean(x, by=sector)`. If the
-values really are numbers, declare the input as `Ratio`.""",
+values really are numbers, declare the input as `Ratio`.
+
+A column compared with a number, or returned as an output, must hold codes:
+map text labels to whole numbers of your own first. Two columns compared with
+each other must both hold codes, or both labels. Grouping takes any column.""",
     "W0210": """A fixed-point tick size out of range.
 
 `Price(tick=...)` takes a tick that is a fraction p/q in lowest terms with p
@@ -292,7 +296,7 @@ spec must also be a whole number of bars.
 
 The calendar is "24/7" (the default; `tz=` sets its zone, UTC by default),
 "FX", an exchange code read through the optional `exchange_calendars` package
-(`pip install weir-signals[calendars]`), or a `weir.Calendar`. `tz=` applies to
+(`pip install "weir-signals[calendars]"`), or a `weir.Calendar`. `tz=` applies to
 "24/7" only: other calendars carry their own zone. `hours="extended"` needs a
 calendar that defines extended hours (`Calendar(..., extended=...)`).
 
@@ -463,7 +467,9 @@ Windows and lags must be constants known at compile time: a whole number of
 ticks, or for a time window a duration such as "5min", "30s", "250ms" or
 `minutes(5)` (at least one microsecond). A count window's live state then has a
 fixed size; a time window's holds the ticks inside it. `rolling_count`,
-`rolling_meandev` and `rolling_weighted` take a whole number of ticks only.
+`rolling_meandev`, `rolling_weighted`, `rolling_skew`, `rolling_kurt`,
+`bars_since_highest` and `bars_since_lowest` take a whole number of ticks
+only.
 
 Also raised for the other constant arguments of the rolling operators (design
 0019): a `q` of `rolling_quantile` outside 0 to 1 or given as a series, an
@@ -500,9 +506,10 @@ rows. A `cs_*` operator on the state would need every instrument to step
 together, which is not supported yet. Apply the `cs_*` operator to the value
 `scan` returns, outside the step; a `cs_*` value computed outside the step can
 be read inside it.""",
-    "W0401": """A signal must return a single series expression.""",
+    "W0401": """A signal must return a series expression, or a dict of them for several outputs.""",
     "W0402": """Every signal input needs a unit annotation (Price, Volume, Notional,
-Ratio or Bool), so the compiler can check how the inputs are combined.""",
+Ratio, Bool, Time for timestamps, or Category for group labels), so the
+compiler can check how the inputs are combined.""",
     "W0403": """The returned series does not have the declared unit.""",
     "W0404": """A signal called inside another signal with the wrong arguments.
 
@@ -557,9 +564,7 @@ runs with no Python in the process. A strategy with
 fills at the open by the fill bar's own volume, which trades after the open.
 That lookahead is for backtests that measure it; `live()` refuses it, and a
 saved file would run live from Rust or C, where nothing could. Save the
-strategy with the default `open_from="decision"`. A program with adjusted
-prices (design 0020, phase 1) can't be saved either: only the Python engine
-runs `adjusted()` and `as_traded()` so far.
+strategy with the default `open_from="decision"`.
 
 Until IR 24 this code also refused calendar fields (`hour(t, tz)`,
 `weekday`, `local_date`, `session_open`, `session_close`, ...). Since LUC-119
@@ -634,6 +639,10 @@ timestamp, or when its deadline passes. A tick that arrives after its
 timestamp closed is late: it is dropped, so its instrument is absent at that
 timestamp, for its own state (`lag`, windows, its broker) too, exactly as the
 log records it. `backtest(live.log)` therefore still equals live.
+
+A tick is also late when the live panel already had its timestamp, from a
+`warmup` or a restore (`load_state` with `t=`): the feed repeated a bar, and
+the row isn't used again.
 
 Each late tick is in `Assembler.late`, in the next closed step's `late`, and
 passed to `on_late`. If ticks are often late, raise the deadline, or check the
@@ -897,7 +906,7 @@ before, and so does a warmup with that table. (Code from design 0020's
 W0214-W0219.)"""
 
 
-EXPLANATIONS["W0977"] = """Runtime warning: a score's interval assumes independent periods.
+EXPLANATIONS["W0977"] = """Runtime warning: a statistic needs more periods, or periods that don't overlap.
 
 A sweep of a signal treats its score, such as `ic_series(fwd)`, as a return
 series and gives its Sharpe ratio a 95% interval (design 0017, §3). That
@@ -922,7 +931,17 @@ with a horizon above 1, or with none, and when a score has fewer than two
 horizons of periods. Its periods then overlap too much for an interval to be
 estimated (at `horizon` or fewer, every period overlaps every other), so
 `sharpe_lo` and `sharpe_hi` are NaN, as is walk-forward's interval when its
-out-of-sample series is that short. A score function of your own can set
+out-of-sample series is that short.
+
+`deflated_sharpe` and `effective_trials` give it too when the periods hold
+fewer than ten blocks (`block=`, three horizons in a sweep of scores). So few
+blocks call noise significant: with no edge, `p_max` was below 5% in 6 to 46%
+of simulated tests on two to eight blocks. `p_max`, `n_eff`, `dsr_eff` and
+`dsr_serial` are then NaN. Use more periods: at a horizon of 20, at least 600.
+On overlapping scores `p_max` is still too small on ten blocks, where it was
+below 5% in about 12% of the tests, and less so on more.
+
+A score function of your own can set
 `score.horizon = h` to say the same. (The design's working code was W0944;
 design 0025 uses that.)"""
 
@@ -1024,10 +1043,13 @@ without a cap."""
 
 EXPLANATIONS["W0913"] = """Runtime warning: a forced fill went past the participation cap.
 
-With `capacity=` (design 0021, D7), a sleeve's delisting close is never capped
-and never carried: the instrument has no more bars. It fills in full at the
-close and pays impact at its real participation, which can exceed 1 (with no
-usable volume, at a participation of 1: `impact = k * price`).
+With `capacity=` (design 0021, D7), a sleeve's delisting close and a liquidation
+(`margin=`, design 0022) are never capped and never carried: the instrument has
+no more bars, or the account can't hold the position. They fill in full, the
+delisting at the close and the liquidation at its level, also when it takes what
+the cap left of a stop or target on the same bar. They pay impact at their real
+participation, which can exceed 1 (with no usable volume, at a participation of
+1: `impact = k * price`).
 `res.capacity["over_cap"]` counts these fills; the warning comes once per
 backtest. A user's own `exit_on_close=` is not forced: it is capped like any
 exit."""
@@ -1109,7 +1131,7 @@ decision close. Every backtest with it warns, and `live()` refuses it."""
 
 _DATA_CHECKS = """A strategy or portfolio backtest checks the bars it fills on once, when it
 lays out its data (a sweep: once per data layout), and warns once per code
-with the count and the first bar. Signal backtests check nothing.
+with the count and the first bar. Signal backtests skip these checks.
 `weir.check_data(data)` runs the same checks and returns a report instead
 (design 0028). A warning never changes a result. Silence a code with
 `warnings.filterwarnings("ignore", message="{code}")`."""
@@ -1207,15 +1229,135 @@ how many were forced (delisting closes and liquidations) and the first one.
 It reads the fill bar's volume after the run, as a report, never as a fill
 rule, so it is not lookahead.
 
-Without `capacity=`, pass `capacity=Capacity(...)` to refuse such fills
-(design 0021). With it, fills inside a bar or at its close on such a bar are
-already refused (W0912) and never counted here: what is left are open fills,
+Without `capacity=`, pass `capacity=Capacity(...)` to refuse such fills inside
+a bar or at its close, though not at the open (design 0021). With it, they are
+refused (W0912) and never counted here: what is left are open fills,
 sized by the decision bar's volume (0021 D1), and forced closes, which
 `capacity=` doesn't refuse. Drop the bars if no trade could have happened
 there. Pre-market bars with volume 0 are normal; they matter only when a fill
 lands on one. Once per backtest; in a sweep, once per code with the settings
 that gave it. Silence it with
 `warnings.filterwarnings("ignore", message="W0934")`."""
+
+
+EXPLANATIONS["W0917"] = """Runtime warning: an event or a split pushed live too late for its row.
+
+A live signal or strategy uses an event (design 0023) at the first row that
+ends at or after the time it became known. This one was pushed after `update`
+had already run that row, or, for a strategy that reads `at_open`, after the
+row had opened. It isn't dropped: it is applied at the next row, and that
+row's end is its time from then on. `live.late_events` lists it and
+`live.event_log` records it, so a backtest of the live log gives the same
+results. A backtest of the original table sees the event on the row it belongs
+to.
+
+Push each event as soon as you have it, before the `update` of the row it
+belongs to. If your source publishes with a delay, say so with `delay=` on the
+event input, and the backtest will wait for it too.
+
+A split (`live.event("actions", ...)`) pushed after the row it takes effect on
+gives the same warning. The broker then splits on the next row, and
+`live.log`'s `_split` says so; pass `_split=` on the split's own `update` to
+split on its bar."""
+
+EXPLANATIONS["W0919"] = """Runtime warning: `update` was called before its row had ended.
+
+A row of a program with event inputs (design 0023) sees every event known by
+the row's end: its start plus `bar=`, or the session's close. Live, the clock
+said that the row hadn't ended yet when `update` was called. An event published
+between the two is visible on that row in a backtest and wasn't live, so the
+two can differ.
+
+Call `update` once the bar has closed. For daily bars of a market with
+sessions, declare `bar="session", calendar="XNYS"` (or your exchange), so that
+a day ends at the market's close and not at midnight. The warning is given once
+per live object."""
+
+EXPLANATIONS["W0937"] = """Runtime warning: some rows go back in time.
+
+Weir reads one instrument's rows from top to bottom. After a row that is
+earlier than the one before it, an average or a signal can use data from its
+own future. The warning gives the count and the first such row. Sort the data
+by time before the backtest, for example with `data.sort_index(kind="stable")`,
+which keeps rows with equal times in order. If the table holds several
+instruments, sorting isn't enough: index it by time and instrument
+(`weir explain W0939`).
+
+Bars stamped in local time go back one hour when the clocks do. Use UTC times,
+or an index with a time zone.
+
+If the times never increase from row to row, the data is newest first, as some
+vendors send it. A backtest refuses such data with a `ValueError`, when it has
+more than two different times. `weir.check_data` reports it under this code. A
+program with a `Time` input refuses any step back, and so does a panel.
+
+A plain date column, or data without a pandas `DatetimeIndex` (Polars, Arrow, a
+dict), can't be checked: Weir doesn't know which column is the time.
+
+Any backtest makes this check, a signal's too, and so does a live `warmup`. It
+warns once per backtest and never changes a result. Silence it with
+`warnings.filterwarnings("ignore", message="W0937")`."""
+
+
+EXPLANATIONS["W0938"] = """Runtime warning: a program for several instruments was given only one.
+
+`cs_rank`, `cs_mean` and the other `cs_*` operators compare instruments at the
+same time. With one instrument they compare it with itself, so its rank is
+always 1. A strategy with `sleeves=n` gives each instrument its share of the
+capital, `capital / n`, so with one instrument the rest is never used.
+
+Usually the data holds several instruments, but as an ordinary table. Weir
+takes several instruments as a pandas DataFrame indexed by time and instrument:
+`data.set_index(["timestamp", "instrument"])`, with the names of your own
+columns, or `data.set_index("instrument", append=True)` when the times are the
+index already. If you meant to run one instrument, nothing is wrong.
+
+Any backtest makes this check, a signal's too, and so does a live `warmup`. It
+warns once per backtest, and once per live object. It never changes a result.
+Silence it with `warnings.filterwarnings("ignore", message="W0938")`."""
+
+
+EXPLANATIONS["W0939"] = """Runtime warning: a table with several instruments ran as one.
+
+The data has a column named `instrument` with more than one value, and the
+program doesn't read it. `reset_index()` and `read_csv` give such a table. Weir
+ran its rows one after another as if they were one instrument, so an average
+mixes their prices.
+
+Index the table by time and instrument, and each instrument runs on its own:
+`data.set_index(["timestamp", "instrument"])`, with the names of your own
+columns, or `data.set_index("instrument", append=True)` when the times are the
+index already. If the table really is one series, such as futures contracts
+joined end to end with the contract's name beside each bar, nothing is wrong.
+
+Any backtest makes this check, a signal's too, and so does a live `warmup`. It
+warns once per backtest, and once per live object. It never changes a result.
+Silence it with `warnings.filterwarnings("ignore", message="W0939")`."""
+
+
+EXPLANATIONS["W0983"] = """Runtime warning: whole-number times that look like another unit.
+
+Weir reads a time given as a whole number as microseconds since 1970. Times in
+seconds or milliseconds, or dates such as 20240101 or 202401010930, then all
+fall in 1970. `year(t)` gives 1970, and a window of five days covers
+everything. In an event or actions table it is worse: a `known_at` in 1970
+makes every event known from the first bar. The warning names the unit the
+numbers look like, and the dates Weir read. Convert the times first, with
+`pd.to_datetime(t, unit="s")` or `unit="ms"`. For dates written as numbers, use
+`pd.to_datetime(pd.Series(t).astype(str), format="%Y%m%d")`. Numbers given as
+text are checked too, and so is the `known_at` of `live.event(...)`.
+
+Times counted from 0 are fine. The check is silent when the first is less than
+a day from 0 in the unit it suspects, when it is one bar from 0 (whole seconds,
+and no larger than the step to the next time), or when the last would be before
+1990 in that unit. A `known_at` gets only the 1990 rule. A count that starts
+higher can look the same. If yours does, nothing is wrong. Nanoseconds are too
+large to be microseconds, so they are refused with an error that says so.
+
+Any backtest makes this check, a signal's too, and so does a live `warmup`. It
+warns once per backtest, and once per live object; but an event or actions
+table warns at every `warmup` that is given it. It never changes a result.
+Silence it with `warnings.filterwarnings("ignore", message="W0983")`."""
 
 
 EXPLANATIONS["W0918"] = """Runtime warning: an event table that looks wrong.
@@ -1376,7 +1518,8 @@ longer held.
 
 Carry the adjusted price instead, which has no jump at a roll, and convert at
 the end: `as_traded(lag(adjusted(low), 5))` is the same level when no roll
-happened in the window, and that level in today's contract when one did.
+happened in the window, and that level in today's contract when one did. It
+needs an input `t: Time`.
 What one row makes of its own prices can be carried: a comparison (`lag(close
 < open, 5)`), a ratio (`(close - open) / open`) or a range (`high - low`),
 which a roll changes by at most its factor, with no jump. For volume, use the

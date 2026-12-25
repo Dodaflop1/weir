@@ -41,7 +41,7 @@ from concurrent.futures.process import BrokenProcessPool
 
 import numpy as np
 
-from . import checks, engine_py, frames
+from . import categories, checks, engine_py, frames
 from .compiler import Layout, Signal, _engine
 from .diagnostics import WeirWarning
 from .orders import EXIT2_EMPTY, Strategy, roll_fills
@@ -88,15 +88,33 @@ def _expand(grid, settings) -> tuple[list[dict], list]:
     return rows, names
 
 
+_NUMBERS = (int, float, np.integer, np.floating)
+
+
+def _same_value(x, y) -> bool:
+    """Whether two parameters are equal, with ``0.0`` and ``-0.0`` told apart (LUC-188): as numbers, and inside
+    tuples, lists, dicts and arrays. Any other object is compared by its own ``==``."""
+    if x is y:
+        return True
+    if not bool(x == y):
+        return False
+    if isinstance(x, np.ndarray) and isinstance(y, np.ndarray):
+        x, y = x.tolist(), y.tolist()  # one element: a larger array's == has no single answer
+    if isinstance(x, _NUMBERS) and isinstance(y, _NUMBERS):
+        return x != 0 or math.copysign(1.0, x) == math.copysign(1.0, y)
+    if isinstance(x, (tuple, list)) and isinstance(y, (tuple, list)):
+        return all(map(_same_value, x, y))
+    if isinstance(x, dict) and isinstance(y, dict):
+        return all(_same_value(v, y[k]) for k, v in x.items())
+    return True
+
+
 def _same_setting(a: dict, b: dict) -> bool:
     if a.keys() != b.keys():
         return False
     for k in a:
-        x, y = a[k], b[k]
-        if x is y:
-            continue
         try:
-            if bool(x == y):
+            if _same_value(a[k], b[k]):
                 continue
         except Exception:  # noqa: BLE001 - values that don't compare (arrays): different
             return False
@@ -174,7 +192,7 @@ def _input_key(prog) -> tuple:
     ticks, the calendar fields, and the class (its defaults: a strategy's or
     portfolio's delisting flags)."""
     return (type(prog).__name__, tuple((n, ty.kind, ty.tick) for n, ty in prog.inputs),
-            tuple(map(repr, prog.ir.derived)))
+            tuple(map(repr, prog.ir.derived)), categories.uses_of(prog).key())
 
 
 def _layout(ctx, prog, extra: dict, digest: bytes) -> Layout:
@@ -529,6 +547,7 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
     ``absent_fills``: a portfolio's fills in instruments without a row."""
     import pandas as pd
 
+    from .relative import from_opening
     from .research import _stats
 
     if isinstance(prog, Portfolio):
@@ -561,7 +580,8 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
         res._warn()  # W0904-W0906
         checks.warn(checks.portfolio_fills(res.bars, layout.cache.get("checks")))  # W0934
         # PortfolioResult.stats(), with the bins cached
-        st = _stats(equity, pnl, res.capital, periods=periods, freq=freq, last=last)
+        st = from_opening(_stats(equity, pnl, res.capital, periods=periods, freq=freq, last=last), equity, res.capital,
+                          freq, last)
         pm = _pmap(layout, equity.index, freq)
         r = period_returns(equity, freq, last)
         if st.get("ruined") is not None:
@@ -644,7 +664,7 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
         capital = prog.capital
         rows = t_lm[x]
     last = _sampler(layout, freq)
-    st = _stats(equity, pnl, capital, periods=periods, freq=freq, last=last)
+    st = from_opening(_stats(equity, pnl, capital, periods=periods, freq=freq, last=last), equity, capital, freq, last)
     pm = _pmap(layout, equity.index, freq)
     r = period_returns(equity, freq, last)
     if st.get("ruined") is not None:
@@ -1554,12 +1574,13 @@ def _shift_plan(res, start: int, runs: int) -> list:
     """The setting's real entries, rebuilt from its fills (§17.3): per
     instrument that had a fill, ``(rows, room, at, offsets, sides)``. ``rows``
     are the instrument's own rows in time order (all of them for one
-    instrument; a panel's long-table rows); ``room`` those from ``start`` to
-    the last but one, *R* of them; ``at`` the entries' real rows (one per
+    instrument; a panel's long-table rows); ``room`` those from ``start`` on
+    that have prices, but for the last of them, *R* in all (an entry on a row
+    without prices would be lost); ``at`` the entries' real rows (one per
     fill, on the bar whose decision the fill executes: the instrument's last
     bar before the fill that had prices, since a bar without them, whose
     equity is NaN, makes no decision); ``offsets`` their places in the room,
-    (bar − start) mod *R*, so an entry before ``start`` wraps to the end of
+    counted in rows with prices, mod *R*, so an entry before ``start`` wraps to the end of
     the room; ``sides`` the fills' sides, from the sign of the quantity
     filled (not the position after the fill, which is 0 when the trade also
     closes on that bar). Raises when an instrument with entries has room for
@@ -1581,13 +1602,14 @@ def _shift_plan(res, start: int, runs: int) -> list:
             raise ValueError(f"{where}a fill on bar {int(k[0])} has no bar with prices before it to place its "
                              f"entry on")
         b = ok[i]
-        room = rows[start:len(rows) - 1]
+        first = int(np.searchsorted(ok, start))
+        room = rows[ok[first:len(ok) - 1]]
         R = len(room)
         if R - 1 < runs:
             raise ValueError(f"{where}the room after bar {start} has {R} bars, so it allows {max(R - 1, 0)} "
                              f"distinct shifts of the entries, fewer than runs={runs} (each run is one shift, "
                              f"and a shift of 0 would be the real entries)")
-        plan.append((rows, room, rows[b], (b - start) % R, np.sign(qty[rows[k]])))
+        plan.append((rows, room, rows[b], (i - first) % R, np.sign(qty[rows[k]])))
     return plan
 
 
@@ -1881,7 +1903,9 @@ class SweepResult:
         overlap of its periods; ``dsr`` stays the published, i.i.d. one.
         Under overlap ``p_max`` reads about 8% (6–10%) at a nominal 5% on
         no-edge settings, against 40–60% at ``block=1``, and ``dsr_serial`` is
-        the conservative reading (design 0030 §14)."""
+        the conservative reading (design 0030 §14). With fewer than ten
+        blocks, so fewer than 30 horizons of periods, these are NaN, with
+        W0977; with just ten, ``p_max`` reads about 12%."""
         from .overfitting import _overlap_block, deflated_sharpe
         if self.horizon is not None:
             kw.setdefault("block", _overlap_block(self.horizon))
@@ -1960,9 +1984,10 @@ class SweepResult:
         with prices before the fill), with the side of the quantity filled,
         rerun with ``with_entries()``. In each of ``runs`` runs, **one shared circular
         shift** moves every sampled setting's entries forward by the same
-        number of bars, wrapping round in the room (per instrument, the bars
-        from ``start`` to the last but one, *R* of them; an entry before
-        ``start`` wraps to the end): run *j* draws one number *u* from
+        number of bars with prices, wrapping round in the room (per instrument,
+        the bars from ``start`` on that have prices, but for the last of them,
+        *R* in all; an entry before ``start`` wraps to the end). ``start``
+        counts all rows, blank ones included. Run *j* draws one number *u* from
         (``seed``, *j*) and the shift is 1 + (*u* mod (*R* − 1)), never 0. So the
         random settings keep their real entries' number (less the rare entry
         wrapped onto a later one's bar), sides, spacing and

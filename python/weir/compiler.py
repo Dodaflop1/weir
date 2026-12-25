@@ -27,7 +27,7 @@ from functools import cached_property
 
 import numpy as np
 
-from . import checks, clock, engine_py, events, frames, panel, ticks
+from . import categories, checks, clock, engine_py, events, frames, panel, ticks
 from .diagnostics import _PKG_DIR, Diagnostic, Loc, WeirError, WeirWarning
 from .live import EventsMixin
 from .expr import (_TA_USES, _TIME_INPUTS, _TRACES, CALENDAR_FIELDS, CO_KINDS, INTERPOLATIONS, OPERATORS_0040,
@@ -381,6 +381,12 @@ class IR:
         from .events import ADJUST
         return any(n.op == "ev" and int(n.params[1]) == ADJUST for n in self.nodes)
 
+    @property
+    def takes_actions(self) -> bool:
+        """Whether the program has an actions table, which only IR 18 or later can declare: also when nothing reads it, because
+        the result of ``adjusted()`` isn't used."""
+        return self.adjusted or any(s.decl.actions for s in self.events)
+
     def to_text(self, table=None) -> str:
         """Serialised form read by the Rust engine. One node per line:
         ``<op> <nargs> <args...> <nparams> <params...>``. A ``scan`` line is
@@ -428,7 +434,7 @@ class IR:
             lines = [f"weir-ir {OPERATORS_IR_VERSION}", *self.declarations()]
         elif self.entry_orders:
             lines = [f"weir-ir {ENTRY_ORDERS_IR_VERSION}", *self.declarations()]
-        elif self.adjusted or self.splits:
+        elif self.takes_actions or self.splits:
             lines = [f"weir-ir {ADJUSTED_IR_VERSION}", *self.declarations()]
         elif self.events:
             lines = [f"weir-ir {EVENTS_IR_VERSION}", *self.declarations()]
@@ -716,6 +722,15 @@ def _escaped_state(e: Expr) -> WeirError:
         ["use the value `scan` returns instead; the state placeholder only exists inside the step"])])
 
 
+def _minus_zeros(params, body=None) -> tuple:
+    """Where ``params`` and the constants and params of a ``scan`` body are ``-0.0``: empty when none is.
+    ``-0.0 == 0.0`` in Python, but ``1 / x`` tells them apart, so nodes that differ in one are two nodes (LUC-188)."""
+    own = tuple(i for i, p in enumerate(params) if isinstance(p, float) and p == 0.0 and math.copysign(1.0, p) < 0.0)
+    inner = () if body is None else tuple((i, z) for i, n in enumerate(body.nodes)
+                                          if (z := _minus_zeros(n.params, n.body)))
+    return (own, inner) if own or inner else ()
+
+
 class _Lowerer:
     """Topological sort with common-subexpression elimination and constant folding."""
 
@@ -728,6 +743,7 @@ class _Lowerer:
         self.event_input = event_input
         self.nodes: list[Node] = []
         self.memo: dict[int, int] = {}
+        self.missing: dict[int, bool] = {}
         self.cse: dict[tuple, int] = {}
         self.n_inputs = n_inputs
         self.derived = derived if derived is not None else []
@@ -737,7 +753,7 @@ class _Lowerer:
 
     def intern(self, op, args, params, ty, body=None, gate=None) -> int:
         nodes = self.nodes
-        key = (op, args, params, body, gate)
+        key = (op, args, params, body, gate, _minus_zeros(params, body))
         if ty.tick is not None:
             key += (ty.tick,)
         if key in self.cse:
@@ -758,6 +774,27 @@ class _Lowerer:
             self.subs[k] = sub
         return self.subs[k]
 
+    def _knows_missing(self, e) -> bool:
+        """Whether the stateless operations that make ``e`` from an event clock's held values can turn a missing one
+        into an answer: ``isnan`` does (so ``fillna``, ``either`` and ``both``), ``x ** 0``, and a ``where`` whose
+        condition is a constant, since it reads only the branch it picks. Without recursion, as ``run``."""
+        got, stack = self.missing, [e]
+        while stack:
+            a = stack[-1]
+            if id(a) in got:
+                stack.pop()
+                continue
+            inner = a.args if a.op in STATELESS else ()
+            todo = [b for b in inner if id(b) not in got]
+            if todo:
+                stack.extend(todo)
+                continue
+            stack.pop()
+            got[id(a)] = (a.op == "isnan" or a.op == "pow" and a.params[0] == 0.0
+                          or a.op == "where" and not a.args[0].clocks
+                          or any(got[id(b)] for b in inner))
+        return got[id(e)]
+
     def _ref(self, a) -> int:
         """The main-program node of ``a``: a value on an event clock is read through a held `ev` node."""
         m = self.memo[id(a)]
@@ -777,7 +814,9 @@ class _Lowerer:
             if self.events is not None and not ready:
                 from .events import event_clock
                 c = event_clock(e)
-                if c is not None:  # a value on an event clock: a node of that input's event program
+                # a value on an event clock is a node of that input's event program. One that has an answer for a
+                # missing value has it before the first event too, so it is computed on the bars' held values instead
+                if c is not None and not self._knows_missing(e):
                     sub = self._sub(c.k)
                     memo[id(e)] = _EvRef(c.k, c.mode, sub.run([e])[0], e.ty)
                     self.rolling_loc = sub.rolling_loc
@@ -789,14 +828,18 @@ class _Lowerer:
                 continue
             if not ready:
                 stack.append((e, True))
-                for a in reversed(e.args if e.gate is None else (*e.args, e.gate)):
+                for a in reversed(() if e.op == "ev" else e.args if e.gate is None else (*e.args, e.gate)):
                     if id(a) not in memo:
                         stack.append((a, False))
                 continue
             if e.op == "state":
                 raise _escaped_state(e)
             if e.op == "ev":  # a bar-clock read of an event input (design 0023): its value is a param
-                node = memo[id(e.args[0])].node if e.args else -1
+                node = -1
+                if e.args:  # `new_sum(x)`: x once per event, whatever x is
+                    sub = self._sub(int(e.params[0]))
+                    node = sub.run([e.args[0]])[0]
+                    self.rolling_loc = sub.rolling_loc
                 memo[id(e)] = self.intern("ev", (), e.params[:2] + (float(node),) + tuple(e.params[3:]), e.ty)
                 continue
             args = tuple(self._ref(a) for a in e.args)
@@ -1109,7 +1152,8 @@ class Signal:
                 got = anns.get(p.name)
                 what = "has no unit annotation" if got is None else f"has an unknown annotation `{getattr(got, '__name__', got)}`"
                 diags.append(Diagnostic("W0402", f"input `{p.name}` {what}", loc, "needs a unit",
-                                        [f"annotate it, e.g. `{p.name}: Price` (one of Price, Volume, Notional, Ratio, Bool)"]))
+                                        [f"annotate it, e.g. `{p.name}: Price` (one of Price, Volume, Notional, Ratio, Bool, Time "
+                                         "for timestamps, or Category for group labels)"]))
             elif (err := _tick_size_error(ty, loc, f"`{p.name}: {ty.name}`")) is not None:
                 diags.append(err)
             inputs.append((p.name, ty))
@@ -1603,6 +1647,7 @@ class Signal:
         self._program(eng)  # the program first, as before: an engine that rejects it says so before the data is read
         layout = self._prepare_single(data, cols)
         out = self._run(layout, eng)
+        self._data_warnings(layout)
         self._adjust_warnings(layout, out)
         return self._shape(out, layout.index)
 
@@ -1720,8 +1765,10 @@ class Signal:
         actions = self._actions(cols)
         cols, tables = self._split_events(cols, single=True)
         arrays, index, src = self._read(data, cols)
+        categories.check(self, arrays, src, tables)
         layout = Layout(None, arrays, index, events=None if tables is None else [("global", tb) for tb in tables])
         layout.cache["actions"] = actions
+        layout.cache["given"] = checks.given(self.name, self.inputs, src, index, arrays)
         if self._fills_bars:
             clock_name = checks.bar_clock([n for n, ty in self.inputs if ty.is_time], self._time_name, src, index)
             us = arrays[[n for n, _ in self.inputs].index(clock_name)] if clock_name is not None else None
@@ -1735,6 +1782,9 @@ class Signal:
         long = panel.from_long(data, cols) if kind == panel.LONG else panel.from_wide(data, cols)
         g = panel.grid(long)
         self._panel_warnings(g, warn_level)
+        for name, _ in self.inputs:
+            if name in long.src:
+                long.src[name] = frames.one_column(long.src[name], name)
         self._panel_defaults(long, g)
         arrays = []
         for name, ty in self.inputs:
@@ -1757,9 +1807,11 @@ class Signal:
             arr = frames.as_float64(long.src[name], name)
             arrays.append(ticks.tick_counts(arr, ty.tick, name) if ty.tick is not None else arr)
         arrays += self._derived_columns(arrays)
+        categories.check(self, arrays, long.src, tables)
         # the long layout (LUC-57): the present cells only, timestamp-major, never a timestamps x instruments grid
         columns, t, lane, cells = panel.to_engine(g, arrays)
         layout = Layout(kind, columns, None, long, g, engine=(t, lane, cells))
+        layout.cache["given"] = checks.given_panel(self.inputs, long, g)
         if self._fills_bars:
             layout.cache["checks"] = checks.DataChecks(long.src, self._price_inputs(), checks.Where.of_panel(long, g))
         if tables is not None:
@@ -1777,10 +1829,27 @@ class Signal:
     def _data_warnings(self, layout: "Layout") -> None:
         """W0930-W0933, from the checks made when ``layout`` was laid out, warned after the engine has run (with
         W0934, which reads the run). A sweep warns from them for each setting that shares the layout, as each
-        setting run alone would."""
+        setting run alone would. Before them, how the data was laid out: W0937-W0939 and W0983."""
+        if not self._entries_from_probe:
+            self._given_warnings(layout.cache["given"], layout.kind is None, layout.index)
         dc = layout.cache.get("checks")
         for f in dc.bars if dc is not None else ():
             checks.warn(f)
+
+    _entries_from_probe = False  # a strategy's `with_entries()` runs, whose own backtest has already warned
+
+    def _given_warnings(self, found, one: bool, index=None, told: set | None = None) -> None:
+        """The findings of ``checks.given``, and W0938 for ``one`` instrument's data, indexed by ``index``. ``told``:
+        the codes a live object has shown, which it doesn't repeat at every ``warmup``. Rows back in time are the
+        data's, not the set-up's: W0937 is shown each time."""
+        told = set() if told is None else told
+        if one and not self._on_chain and "W0938" not in told:
+            found = found + [checks.safely(checks.alone, self, checks._is_datetime(index))]
+        for f in found:
+            if f is not None and f.code not in told:
+                checks.warn(f)
+                if f.code != "W0937":
+                    told.add(f.code)
 
     @staticmethod
     def _lane_events(decl, table, g, warn_level):
@@ -2121,7 +2190,7 @@ class Signal:
                    else PERCENT_COSTS_IR_VERSION if self.ir.percent_costs
                    else OPERATORS_IR_VERSION if self.ir.operators_0040
                    else ENTRY_ORDERS_IR_VERSION if self.ir.entry_orders
-                   else ADJUSTED_IR_VERSION if self.ir.adjusted or self.ir.splits
+                   else ADJUSTED_IR_VERSION if self.ir.takes_actions or self.ir.splits
                    else EVENTS_IR_VERSION if self.ir.events
                    else MARGIN_IR_VERSION if self.ir.margin
                    else CAPACITY_IR_VERSION if self.ir.capacity
@@ -2404,6 +2473,7 @@ class LiveSignal(EventsMixin):
             from .orders import SPLIT_INPUT, split_value
             self._checked += [(i, split_value) for i, n in enumerate(self._names) if n == SPLIT_INPUT]
         self._converts = bool(self._times or self._ticks or self._checked)
+        self._told: set = set()  # the codes about how its data is laid out that a warmup has shown
         self._row = 0
         self._events = None
         self._watch = signal.ir.adjusted  # design 0020: the runtime checks, on each row (W0217, W0218)
@@ -2504,6 +2574,7 @@ class LiveSignal(EventsMixin):
         not go back within an input; a rejected push changes nothing."""
         k, known, values = self._need_events().parse(name, None, known_at, period, revision, fields)
         self._stream.push_event(k, known, values)
+        self._events.pushed(k, None, known, values)
         self._sync()
 
     @property
@@ -2556,7 +2627,11 @@ class LiveSignal(EventsMixin):
         tables = None
         if self._events is not None:
             cols, tables = self.signal._split_events(cols, single=True)
-        arrays, index = self.signal._columns(data, cols)
+            from .live import set_aside
+            tables = [set_aside(self, k, tb) for k, tb in enumerate(tables)]
+        arrays, index, src = self.signal._read(data, cols)
+        categories.check(self.signal, arrays, src, tables, live=True)
+        found = checks.given(self.signal.name, self.signal.inputs, src, index, arrays)
         if self.signal.ir.splits:
             from .orders import check_split_column
             check_split_column(self.signal, arrays)
@@ -2575,7 +2650,14 @@ class LiveSignal(EventsMixin):
             for (n, ty), arr in zip(self.signal.inputs, arrays):
                 self._log[n] += ticks.prices(arr, ty.tick).tolist() if ty.tick is not None else list(map(float, arr))
         if tables is not None:
+            for k, tb in enumerate(tables):
+                if self._events.decls[k].actions:
+                    for i in range(len(tb)):
+                        self._events.pushed(k, None, tb.known_at[i], tb.values(i))
             self._sync()
+        self.signal._given_warnings(found, True, index, self._told)
+        if out.shape[1]:  # W0983 reads how a column begins: only the first history does
+            self._told.add("W0983")
         return out, index, arrays
 
 

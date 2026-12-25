@@ -16,3 +16,13 @@ EXCEPTIONS = {
     **{("0.8.1", name): _FUNDING for name in ("funding_and_capped_stops", "capped_across_splits")},
     ("0.8.1", "running_values"): _VWAP,
 }
+
+# Single saved values that the owner lets every later version give differently, saved files included. The release's files
+# keep the old values; the checks, here and in `engine/tests/release_fixtures.rs`, put the new ones in their place and
+# hold everything else to the saved bits. ``{(release, program, output): (reason, {row: value})}``. An entry fails when
+# the program gives the saved value again.
+CORRECTED = {
+    ("0.8.1", "account_rules_end", "rule_level"): (
+        "the account stop after a day's last bar is the next day's (design 0042, after D9; the owner, 25 December 2026)",
+        {12: 397.5, 36: 401.25, 60: 445.25}),
+}

@@ -18,6 +18,10 @@ from . import research
 from .fragility import fragility as _fragility
 research.fragility = _fragility  # research.py stays byte for byte the same: the bull-flag shadow run hashes it
 del _fragility
+from . import evaluation as _evaluation
+research.information_coefficient = _evaluation.information_coefficient  # corrected there, for the same reason
+research.random_entry_control = _evaluation.random_entry_control
+del _evaluation
 from .checks import CheckReport, check_data
 from .compiler import IR, LiveSignal, Signal, signal
 from .diagnostics import EngineWarning, WeirError, WeirWarning, explain_error

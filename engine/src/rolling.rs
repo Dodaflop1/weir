@@ -433,6 +433,17 @@ struct CoMoments {
 
 const MAX_RUN: u64 = MAX_COUNTER as u64;
 
+/// `sqrt(a * b)` for positive `a` and `b`, by their own roots where the product is too small for a float.
+#[inline(always)]
+fn geometric(a: f64, b: f64) -> f64 {
+    let p = a * b;
+    if p >= f64::MIN_POSITIVE {
+        p.sqrt()
+    } else {
+        a.sqrt() * b.sqrt()
+    }
+}
+
 impl CoMoments {
     fn new() -> Self {
         CoMoments { k: 0, px: NAN, py: NAN, mx: 0.0, my: 0.0, cxx: 0.0, cyy: 0.0, cxy: 0.0, lx: NAN, ly: NAN, rx: 0, ry: 0 }
@@ -592,13 +603,20 @@ impl CoMoments {
                 return NAN;
             }
             if kind == CO_CORR {
-                let c = cxy / (cxx * cyy).sqrt();
+                let c = cxy / geometric(cxx, cyy);
                 if planted(Bug::CorrNotClamped) {
                     return c;
                 }
                 return c.clamp(-1.0, 1.0); // NaN stays NaN, as Python's comparisons leave it
             }
-            let r2 = cxy * cxy / (cxx * cyy);
+            let p = cxx * cyy;
+            let r2 = if p >= f64::MIN_POSITIVE {
+                cxy * cxy / p
+            } else {
+                // the product is too small for a float, though r2 isn't
+                let c = cxy / geometric(cxx, cyy);
+                c * c
+            };
             if planted(Bug::R2NotClamped) {
                 return r2;
             }
@@ -611,7 +629,8 @@ impl CoMoments {
         if kind == CO_SLOPE {
             return slope;
         }
-        let ybar = self.my + self.py;
+        // y constant in the window: exactly its value
+        let ybar = if self.ry >= kk { self.ly + 0.0 } else { self.my + self.py };
         if kind == CO_INTERCEPT && has_x {
             return ybar - slope * (self.mx + self.px);
         }
@@ -1066,7 +1085,8 @@ impl Ring {
 }
 
 /// Mean absolute deviation around the window's mean (Pine's `ta.dev`, §3.3):
-/// two compensated passes over the ring, oldest first. O(n).
+/// two compensated passes over the ring, oldest first. O(n). Exactly 0 on a flat
+/// window (§13).
 #[derive(Clone, Debug)]
 pub struct RollMeanDev {
     r: Ring,
@@ -1085,6 +1105,9 @@ impl RollMeanDev {
         let Ring { n, buf, head, .. } = &self.r;
         let (n, head, buf) = (*n, *head, buf.written()); // full: every slot written
         let oldest_first = buf[head..].iter().chain(&buf[..head]);
+        if x.is_finite() && buf.iter().all(|&v| v == x) {
+            return 0.0;
+        }
         let mut s = Neumaier::default();
         for &v in oldest_first.clone() {
             s.add(v);

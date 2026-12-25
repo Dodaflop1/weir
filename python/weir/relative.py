@@ -196,6 +196,25 @@ def _grid(e, freq):
     return e.ffill().dropna()
 
 
+def from_opening(base, equity, opening, freq, last=None) -> dict:
+    """``base``, a ``weir.research.stats()`` dict of ``equity``, with ``max_drawdown_pct`` counted from ``opening``, the
+    equity the bars began with (the capital; a later live warmup's own opening equity). ``research.stats`` starts it at
+    the end of the first period, so it leaves out a loss made in that period (LUC-199), and that file can't be changed:
+    a live shadow run hashes it. Everything else, the Sharpe ratio included, stays. A NaN ``opening`` (not known) and a
+    ruined account (-100%) leave ``base`` as it is. ``last``: a sweep's cached ``resample(freq).last()``."""
+    import pandas as pd
+    if base["ruined"] is not None or not opening > 0.0:
+        return base
+    e = equity
+    if isinstance(e.index, pd.DatetimeIndex) and freq:
+        e = e.resample(freq).last() if last is None else last(e)
+    e = e.dropna().to_numpy(dtype=float)
+    if not len(e):
+        return base
+    v = np.r_[float(opening), e]
+    return {**base, "max_drawdown_pct": float((v / np.maximum.accumulate(v) - 1).min() * 100)}
+
+
 def _zoned(s, tz, what):
     """``s`` in time zone ``tz``; a naive index against an aware one is refused."""
     if (s.index.tz is None) != (tz is None):

@@ -509,6 +509,30 @@ def lay_out(g: Grid, values: np.ndarray) -> np.ndarray:
     return out.reshape(N, T).T
 
 
+def named(names, name) -> np.ndarray:
+    """Which of ``names`` (an array or an Index of instruments) are ``name``. A tuple is compared as one name: numpy
+    would compare its parts with the array's elements."""
+    if isinstance(name, tuple):
+        return np.fromiter((isinstance(v, tuple) and v == name for v in names), dtype=bool, count=len(names))
+    return np.asarray(names == name)
+
+
+def labels_array(names) -> np.ndarray:
+    """Instruments as a (N,) object array (numpy would make a table of a list of tuples)."""
+    out = np.empty(len(names), dtype=object)
+    for i, v in enumerate(names):
+        out[i] = v
+    return out
+
+
+def with_instrument(df, name):
+    """``df`` with a column ``instrument`` that is ``name`` on every row (pandas would spread a tuple over them)."""
+    if isinstance(name, tuple):
+        import pandas as pd
+        name = pd.Series([name] * len(df), index=df.index, dtype=object)
+    return df.assign(instrument=name)
+
+
 def gather(g: Grid, out: np.ndarray) -> np.ndarray:
     """(k, T, N) dense engine outputs -> (k, R): each long row's cell."""
     lm = out.transpose(0, 2, 1)
@@ -546,12 +570,24 @@ def category_error(name: str, row: int, value) -> ValueError:
                       f"{np.float64(value)!r}")
 
 
+def unwrapped(arr: np.ndarray) -> np.ndarray:
+    """An object column with each 0-d numpy array (``np.array(1.0)``) as the one value it holds, as live reads it."""
+    if arr.dtype != object or not any(isinstance(v, np.ndarray) and v.ndim == 0 for v in arr):
+        return arr
+    out = arr.copy()
+    for i, v in enumerate(arr):
+        if isinstance(v, np.ndarray) and v.ndim == 0:
+            out[i] = v[()]
+    return out
+
+
 def plain_numbers(arr: np.ndarray, name: str) -> np.ndarray:
     """An object column holding only numbers (``True`` and ``Decimal`` too, not text) and blanks as float64, the codes
     live reads in the same values; any other column, one with a label in it included, unchanged. A number float64
     would round is refused: two codes must not become one."""
     if arr.dtype != object:
         return arr
+    arr = unwrapped(arr)
     import pandas as pd
     blank = np.asarray(pd.isna(arr), dtype=bool)
     if not all(isinstance(v, _NUMBERS) and not isinstance(v, np.timedelta64) for v in arr[~blank]):
@@ -572,8 +608,10 @@ def plain_numbers(arr: np.ndarray, name: str) -> np.ndarray:
 
 def category_codes(values, name: str) -> np.ndarray:
     """A `Category` input as float codes: whole numbers as given, or labels
-    (strings and other objects) numbered in sorted order. Missing is NaN."""
-    arr = plain_numbers(np.asarray(values.to_numpy() if hasattr(values, "to_numpy") else values), name)
+    (strings and other objects) numbered in sorted order, or as they come when they have none. Missing is NaN."""
+    values = frames_.one_column(values, name)
+    arr = frames_.one_column(np.asarray(values.to_numpy() if hasattr(values, "to_numpy") else values), name)
+    arr = plain_numbers(arr, name)
     if arr.dtype.kind in "biuf":
         out = arr.astype(np.float64)
         bad = np.flatnonzero(np.isfinite(out) & (out != np.round(out)) | np.isinf(out))
@@ -583,8 +621,11 @@ def category_codes(values, name: str) -> np.ndarray:
     import pandas as pd
     try:
         codes, _ = pd.factorize(pd.Series(arr, dtype=object), sort=True)
-    except TypeError:  # labels of mixed types: number them by their text
-        codes, _ = pd.factorize(pd.Series([None if pd.isna(v) else str(v) for v in arr], dtype=object), sort=True)
+    except TypeError:  # types with no order between them, such as a date beside a number: as they come
+        try:
+            codes, _ = pd.factorize(pd.Series(arr, dtype=object), sort=False)
+        except TypeError:  # labels that can't be hashed: number them by their text
+            codes, _ = pd.factorize(pd.Series([None if pd.isna(v) else str(v) for v in arr], dtype=object), sort=True)
     out = codes.astype(np.float64)
     out[codes < 0] = np.nan
     return out

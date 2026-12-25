@@ -88,6 +88,8 @@ class Compatibility(unittest.TestCase):
         account.add("p1_explain_W0243")  # design 0038's phase 3: a chain that disagrees with the program's table
         account.add("p1_explain_W0980")  # LUC-165: an old exchange_calendars closes the CME day late
         account.add("p1_explain_W0948")  # LUC-179: a paper run's bars that never came
+        account |= {"p1_explain_W0917", "p1_explain_W0919"}  # the documentation check before 0.9.0: two live warnings had no explanation
+        account |= {f"p1_explain_W0{c}" for c in (937, 938, 939, 983)}  # how a table is laid out: rows back in time, one instrument, units
         self.assertEqual(sorted(set(now) ^ set(before)), sorted(account))
         now = {k: v for k, v in now.items() if k not in account}
         import calendar_fields_compat
@@ -106,7 +108,11 @@ class Compatibility(unittest.TestCase):
             now[k] = before[k]
         changed = [k for k in before if now[k] != before[k]]
         # LUC-150, merged since: W0220's and W0221's explanations name where `restated=` really is
-        self.assertEqual(changed, ["p1_explain_W0217", "p1_explain_W0220", "p1_explain_W0221", "p1_explain_W0501"])
+        # the documentation check before 0.9.0 corrects these explanations; W0209 says when a Category must hold codes
+        # W0913 names liquidations too (0022 §13); W0903: a tick the live panel already had; W0930 to W0933, the data
+        # checks', say that a signal skips them
+        reworded = {f"p1_explain_W{c:04}" for c in (105, 209, 212, 301, 401, 402, 501, 934, 903, 913, 930, 931, 932, 933)}
+        self.assertEqual(sorted(changed), sorted({"p1_explain_W0217", "p1_explain_W0220", "p1_explain_W0221"} | reworded))
         self.assertTrue(any(k.startswith("adj_strategy") and v["warned"] != wsha("") for k, v in now.items()))
 
 

@@ -41,6 +41,7 @@ import numpy as np
 
 from . import engine_py, panel
 from .diagnostics import WeirWarning
+from .frames import one_column
 
 STATUS_RAN, STATUS_NO_EFFECT, STATUS_NOT_RUN = "ran", "no effect", "not run"
 COLUMNS = ("status", "note", "sharpe", "sharpe_lo", "sharpe_hi", "trades", "return_pct", "max_drawdown_pct",
@@ -169,12 +170,14 @@ def without_best(res, k, periods=252, freq="B"):
     """(the equity rebuilt without the ``k`` best closed trades, ``stats()`` of it): design 0026, §3.4. ``res`` is
     a ``Result`` or a ``PanelResult`` with sleeves; ``k = 0`` is the baseline's own statistics."""
     from .orders import PanelResult
+    from .relative import from_opening
     from .research import stats
 
     compounding = res.strategy.size.mode == 2.0  # percent_of_equity
     pnl = res.trades["pnl"].to_numpy(dtype=float)
     if k == 0:
-        return res.equity, stats(res.equity, pnl, res.capital, periods=periods, freq=freq)
+        return res.equity, from_opening(stats(res.equity, pnl, res.capital, periods=periods, freq=freq), res.equity,
+                                        res.capital, freq)
     if not isinstance(res, PanelResult):
         rows = best(pnl, k)
         drop = _lane_drop(res.equity.to_numpy(), res.capital, res.trades, rows)
@@ -185,7 +188,7 @@ def without_best(res, k, periods=252, freq="B"):
         e, rows = _panel_drop(res, k, compounding)
     keep = np.ones(len(pnl), dtype=bool)
     keep[rows] = False
-    return e, stats(e, pnl[keep], res.capital, periods=periods, freq=freq)
+    return e, from_opening(stats(e, pnl[keep], res.capital, periods=periods, freq=freq), e, res.capital, freq)
 
 
 def _panel_drop(res, k, compounding):
@@ -198,7 +201,7 @@ def _panel_drop(res, k, compounding):
     account = res.equity.to_numpy(dtype=float).copy()
     for name in pd.unique(trades["instrument"].iloc[rows]):
         lane = res[name]
-        own = np.flatnonzero(trades["instrument"].to_numpy() == name)
+        own = np.flatnonzero(panel.named(trades["instrument"].to_numpy(), name))
         # the lane's trade table is in the same order as its rows of the panel's (entry time, then lane)
         lt = lane.trades
         key = list(zip(lt["entry_bar"].to_numpy(), lt["exit_bar"].to_numpy()))
@@ -560,7 +563,8 @@ def fragility(strategy, data=None, *, base=None, prepare=None, periods: int = 25
     taken from a sweep."""
     import pandas as pd
 
-    from .research import _entry_column, _entry_plan, _ranked, _warn_selected
+    from .evaluation import entry_plan
+    from .research import _entry_column, _ranked, _warn_selected
     from .sweep import sweep
 
     _check_strategy(strategy)
@@ -679,7 +683,7 @@ def fragility(strategy, data=None, *, base=None, prepare=None, periods: int = 25
         # the control under stress (D13)
         control_cols: dict = {}
         if control:
-            plan, _ = _entry_plan(res0, start)
+            plan, _ = entry_plan(res0, start)
             rng = np.random.default_rng(seed)
             columns = [_entry_column(plan, rng, res0, data, cols) for _ in range(control)]
             probe = strategy.with_entries()
@@ -781,6 +785,13 @@ def _nan(x) -> bool:
     return isinstance(x, float) and math.isnan(x)
 
 
+def _offset(f, bar: int, step: int) -> int:
+    """``f`` of a bar, in µs, rounded down to whole base steps. ``f`` is read as the fraction it was written as (0.7 is
+    7/10, 1/3 a third): the float itself can be a hair below it, and so could its product, a whole step short. At most
+    a bar less one step: a fraction read as 1 would give the bars that weren't moved."""
+    return min(math.floor(Fraction(f).limit_denominator(10 ** 6) * bar) // step * step, bar - step)
+
+
 def _shifts(strategy, data, cols, base, prepare, aggregate, fractions):
     """(why each shift row isn't run: {row or "*": reason}, the rebuilt data of each row that can run)."""
     import pandas as pd
@@ -818,10 +829,13 @@ def _shifts(strategy, data, cols, base, prepare, aggregate, fractions):
     missing_base = [c for c in rules if any(c not in g.columns for g in groups.values())]
     if missing_base:
         raise ValueError(f"base= has no column {missing_base[0]!r} to aggregate")
+    for g in groups.values():
+        for c in rules:
+            one_column(g[c], c, "base=")
     origin = times.min()
     why, out = {}, {}
     for f, n in zip([0.0] + fractions, names):
-        off = (int(f * bar) // step) * step
+        off = _offset(f, bar, step)
         if f and off == 0:
             why[n] = f"a {_fraction(f)} bar rounds to 0 steps of base="
             continue
@@ -829,8 +843,8 @@ def _shifts(strategy, data, cols, base, prepare, aggregate, fractions):
             parts = []
             for k, g in groups.items():
                 b = rebuild_bars(g, bar, off, origin, rules)
-                b.index = pd.MultiIndex.from_arrays([b.index, np.full(len(b), k, dtype=object)],
-                                                    names=data.index.names)
+                each = pd.Index(panel.labels_array([k] * len(b)), dtype=object, tupleize_cols=False)
+                b.index = pd.MultiIndex.from_arrays([b.index, each], names=data.index.names)
                 parts.append(b)
             frame = pd.concat(parts).sort_index(level=0, kind="stable")
         else:

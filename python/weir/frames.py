@@ -16,6 +16,7 @@ engines read:
 from __future__ import annotations
 
 import sys
+from collections import Counter
 
 import numpy as np
 
@@ -54,11 +55,70 @@ def frame_kind(data) -> str | None:
     return None
 
 
+class Repeated:
+    """Stands in for the columns of an Arrow table that share a name: ``one_column`` refuses them where one is read."""
+    __slots__ = ("count",)
+
+    def __init__(self, count: int):
+        self.count = count
+
+
 def frame_columns(data, kind: str) -> dict:
     """Column name -> the library's own column object (no data is touched)."""
     if kind == POLARS:
         return {name: data.get_column(name) for name in data.columns}
-    return dict(zip(data.schema.names, data.columns))
+    names = data.schema.names
+    out = dict(zip(names, data.columns))
+    if len(out) < len(names):
+        out.update({name: Repeated(n) for name, n in Counter(names).items() if n > 1})
+    return out
+
+
+class NotOneColumn(ValueError):
+    """An input that isn't one column of values (``one_column``)."""
+
+
+def one_column(col, name: str, of: str = "the data"):
+    """``col`` as one column of values: itself, or a table of n rows by 1 as its only column. The engines read a
+    column's memory row by row, so a table with several (what pandas gives for a name that two columns share)
+    would be read as other rows' values: those are refused. ``of``: the table the column is in, for the error."""
+    if isinstance(col, (list, tuple)) and len(col) and isinstance(col[0], (list, tuple, np.ndarray)):
+        col = np.asarray(col)
+    names = None
+    if isinstance(col, Repeated):
+        names = [name] * col.count
+    elif _lib(col) is not None:
+        kind = None if _is_column(col) else frame_kind(col)
+        if kind is not None:  # a whole Polars or Arrow table
+            names = list(col.columns) if kind == POLARS else list(col.schema.names)
+            col = col if len(names) != 1 else col.get_column(names[0]) if kind == POLARS else col.column(0)
+    elif hasattr(col, "columns") and getattr(col, "ndim", 0) == 2:
+        names = list(col.columns)
+        col = col if len(names) != 1 else col.iloc[:, 0]
+    if names is not None and len(names) != 1:
+        if names and all(isinstance(n, str) and n == name for n in names):
+            raise NotOneColumn(f"{of} has {len(names)} columns named `{name}`, so it isn't clear which one to read: "
+                               "keep one, or rename the others")
+        some = ", ".join(map(str, names[:3])) + (", ..." if len(names) > 3 else "")
+        raise NotOneColumn(f"`{name}` was given a table of {len(names)} columns" + (f" ({some})" if names else "")
+                           + ": give it one column")
+    if getattr(col, "ndim", 1) > 1:
+        if col.ndim == 2 and col.shape[1] == 1:
+            return np.asarray(col)[:, 0]
+        raise NotOneColumn(f"input `{name}` must be a single column, found an array of shape {tuple(col.shape)}")
+    return col
+
+
+class Columns(dict):
+    """An event or actions table's columns, each checked by ``one_column`` when it is read: a repeated column that
+    nothing reads is harmless."""
+
+    def __init__(self, cols, of: str):
+        super().__init__(cols)
+        self.of = of
+
+    def __getitem__(self, name):
+        return one_column(super().__getitem__(name), name, self.of)
 
 
 def _arrow_array(col):
@@ -85,6 +145,7 @@ def _is_column(col) -> bool:
 
 def as_float64(col, name: str) -> np.ndarray:
     """A contiguous float64 array; zero-copy for a null-free float64 column in one chunk."""
+    col = one_column(col, name)
     lib = _lib(col) if _is_column(col) else None
     if lib == POLARS:
         pl = sys.modules["polars"]
@@ -94,7 +155,7 @@ def as_float64(col, name: str) -> np.ndarray:
             col = col.cast(pl.Float64)
         except Exception as e:
             raise TypeError(f"input `{name}` has polars type {col.dtype}, which is not numeric") from e
-        return np.ascontiguousarray(col.to_numpy(), dtype=np.float64)  # nulls -> NaN
+        return np.ascontiguousarray(one_column(col.to_numpy(), name), dtype=np.float64)  # nulls -> NaN; not a struct
     if lib == ARROW:
         import pyarrow as pa
         import pyarrow.compute as pc
@@ -106,7 +167,7 @@ def as_float64(col, name: str) -> np.ndarray:
         except Exception as e:
             raise TypeError(f"input `{name}` has Arrow type {arr.type}, which is not numeric") from e
         return np.ascontiguousarray(arr.to_numpy(zero_copy_only=False), dtype=np.float64)  # nulls -> NaN
-    return np.ascontiguousarray(pandas_float64(col))
+    return np.ascontiguousarray(one_column(pandas_float64(col), name))  # again: an object that only numpy can open
 
 
 def pandas_float64(values) -> np.ndarray:

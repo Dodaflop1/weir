@@ -49,6 +49,9 @@ import math
 
 import numpy as np
 
+from .frames import one_column
+from .panel import named
+
 __all__ = ["funding_per_bar"]
 
 
@@ -123,6 +126,9 @@ def funding_per_bar(events, bars, *, bar, instrument=None):
 
     bar_us = _duration_us(bar, "bar")
     ev = events.reset_index(drop=True)
+    for col in ("known_at", "rate", "mark", "instrument"):
+        if col in ev:
+            one_column(ev[col], col, "the events table")
     for col in ("known_at", "rate"):
         if col not in ev:
             raise KeyError(f"the events need a {col!r} column")
@@ -144,15 +150,15 @@ def funding_per_bar(events, bars, *, bar, instrument=None):
         insts = np.asarray(index.get_level_values(1), dtype=object)
         close_all = bars["close"].to_numpy(dtype=float) if not has_mark else np.zeros(len(bars))
         for name in pd.unique(insts):
-            rows = np.flatnonzero(insts == name)
+            rows = np.flatnonzero(named(insts, name))
             rows = rows[np.argsort(t_all[rows], kind="stable")]
-            sel = names == name
+            sel = named(names, name)
             out[rows] = _one(t_all[rows], close_all[rows], known_all[sel], products[sel], has_mark, bar_us)
     else:
         t_us = _us(index)
         if np.any(np.diff(t_us) <= 0):
             raise ValueError("one instrument's bars must have increasing timestamps")
-        sel = np.ones(len(known_all), dtype=bool) if instrument is None or names is None else names == instrument
+        sel = np.ones(len(known_all), dtype=bool) if instrument is None or names is None else named(names, instrument)
         close = bars["close"].to_numpy(dtype=float) if not has_mark else np.zeros(len(bars))
         out = _one(t_us, close, known_all[sel], products[sel], has_mark, bar_us)
     return pd.Series(out, index=index, name="funding")

@@ -64,7 +64,7 @@ use account::{AcctBar, Evaluation, Walk, ACCOUNT_OUTPUTS};
 
 use crate::calendar::Timetable;
 use crate::cs::{planted, Bug};
-use crate::kernels::{fractional, Overflow, TickScale, NAN, MAX_TICKS};
+use crate::kernels::{fractional, Overflow, TickScale, LEVEL_SNAP, NAN, MAX_TICKS};
 use crate::snapshot::{Reader, SnapshotError, Writer};
 
 /// The width of `Broker::out`, every output a broker can have at its fixed
@@ -894,8 +894,15 @@ pub(crate) fn any_nan(prices: &[f64]) -> bool {
 /// returns (price, reason).
 #[inline]
 fn tv_exit_fill(side: f64, o: f64, h: f64, l: f64, stop: f64, target: f64, ticked: bool) -> Option<(f64, f64)> {
+    tv_exit_at(side, o, h, l, stop, target, ticked).map(|(fill, why, _)| (fill, why))
+}
+
+/// `tv_exit_fill` with the point of the path where the exit happens, as `path_exit_at` gives it. Mirrors
+/// `tv_exit_at`.
+#[inline]
+fn tv_exit_at(side: f64, o: f64, h: f64, l: f64, stop: f64, target: f64, ticked: bool) -> Option<(f64, f64, usize)> {
     let path = tv_path(o, h, l, o, ticked);
-    path_exit(side, &path, 0, o, stop, target, if path[1] == h { 1 } else { 2 })
+    path_exit_at(side, &path, 0, o, stop, target, if path[1] == h { 1 } else { 2 })
 }
 
 /// TradingView's intrabar path (design 0036, §3.4): open, the extreme nearer
@@ -1412,7 +1419,10 @@ impl Broker {
             let stop_mode = if planted(Bug::SplitDividesRatios) && self.stop_mode == 2.0 { 1.0 } else { self.stop_mode };
             self.pend_stop = self.split_arg(self.pend_stop, stop_mode, q, up, overflow, row);
             self.pend_target = self.split_arg(self.pend_target, self.target_mode, q, target_up(ps), overflow, row);
-            self.pend_limit = self.split_level(self.pend_limit, q, stop_up(ps), overflow, row);
+            // a stop-limit's limit takes its stop's rounding, as at a roll (`rescale`): never on its stop's wrong side
+            let stop_limit = !self.pend_trigger.is_nan() && !self.pend_limit.is_nan();
+            let up = if stop_limit { target_up(ps) } else { stop_up(ps) };
+            self.pend_limit = self.split_level(self.pend_limit, q, up, overflow, row);
             self.pend_trigger = self.split_level(self.pend_trigger, q, target_up(ps), overflow, row);
         }
         for j in 0..2 {
@@ -1636,7 +1646,7 @@ impl Broker {
             }
         } else if self.fill_bar_roll {
             if !o.is_nan() {
-                let acct = self.acct.take();
+                let mut acct = self.acct.take();
                 self.roll_open(roll_r, old_open, o, overflow, row);
                 if self.qty != 0.0 && !old_open.is_nan() && (self.pend_exit || (self.pend != 0.0 && !self.rests())) {
                     // a pending exit or reversal replaced the roll (§4.1): the old contract closes at its open here
@@ -1645,10 +1655,19 @@ impl Broker {
                     if self.close(old_open, if reverse { REVERSE } else { EXIT }, NAN, false, overflow, row) && reverse
                         && self.qty == 0.0 && !self.expired {
                         let (side, e) = (self.pend, self.cash);
+                        // the entry's own account rules (the contract limit, the day's trades) need no price of this
+                        // row but its open; the checks of the equity wait for the next row with prices
+                        // (not `min_days`: the row's day only starts on the next row with prices)
+                        self.acct = acct.take();
+                        let days = self.trading_days();
                         self.open(side, o, NAN, e, overflow, row);
+                        self.set_trading_days(days);
+                        self.account_outputs(NAN);
                     }
                 }
-                self.acct = acct;
+                if acct.is_some() {
+                    self.acct = acct;
+                }
             } else {
                 self.rescale(if roll_r.is_nan() { 1.0 } else { roll_r }, false, overflow, row);
                 self.expired = false;
@@ -1784,8 +1803,8 @@ impl Broker {
     /// fill. Returns the position held across the bar. Mirrors `Broker._fill_bar_exits`.
     #[allow(clippy::too_many_arguments)]
     fn fill_bar_exits(&mut self, path: &[f64; 4], seg: usize, start: f64, h: f64, l: f64, w_open: f64, w_bar: f64,
-                      u_open: f64, overflow: &mut Overflow, row: usize) -> f64 {
-        let Some((fill, why)) = self.fill_bar_decide(path, seg, start, h, l) else {
+                      mut u_open: f64, overflow: &mut Overflow, row: usize) -> f64 {
+        let Some((fill, why, at)) = self.fill_bar_decide(path, seg, start, h, l) else {
             return u_open;
         };
         let at_open = start == path[0] && fill == path[0];
@@ -1795,7 +1814,37 @@ impl Broker {
         } else {
             self.close(fill, why, w, false, overflow, row);
         }
-        if at_open { self.held_after_open() } else { u_open }
+        if at_open {
+            u_open = self.held_after_open();
+        }
+        if self.margin.is_some() && self.capacity.is_some() && self.qty != 0.0 {
+            // the cap cut it
+            u_open = self.liquidate_rest(path, at.saturating_sub(1).max(seg), fill, at_open, h, w_open, w_bar, u_open,
+                                         overflow, row);
+        }
+        u_open
+    }
+
+    /// What is left of a position whose stop or target the volume cap cut (or filled nothing of) keeps its
+    /// liquidation level (design 0022, §3.6 and §13): checked on the rest of the bar's path, from that exit's price
+    /// before costs `start` on segment `seg`, and liquidated whole there, never capped, in the bar's second exit
+    /// slot. `at_open`: that exit filled at the open (a price equal to the open's can also be reached later). Returns
+    /// the position held across the bar (0 when it is liquidated at the open). Mirrors
+    /// `Broker._liquidate_rest`.
+    #[allow(clippy::too_many_arguments)]
+    fn liquidate_rest(&mut self, path: &[f64; 4], seg: usize, start: f64, at_open: bool, h: f64, w_open: f64,
+                      w_bar: f64, u_open: f64, overflow: &mut Overflow, row: usize) -> f64 {
+        if planted(Bug::LiquidationOnClose) {
+            return u_open;
+        }
+        let side = if self.qty > 0.0 { 1.0 } else { -1.0 };
+        let (liq, _) = self.with_level(side, NAN);
+        let Some((fill, _)) = path_exit(side, path, seg, start, liq, NAN, if path[1] == h { 1 } else { 2 }) else {
+            return u_open;
+        };
+        let at_open = at_open && fill == start;
+        self.liquidate(fill, if at_open { w_open } else { w_bar }, overflow, row);
+        if at_open { 0.0 } else { u_open }
     }
 
     /// The position held across the bar after a stop, target or liquidation filled at its open (design 0022, D10):
@@ -1805,8 +1854,9 @@ impl Broker {
         if self.rest_funding { self.qty } else { 0.0 }
     }
 
-    /// `fill_bar_exits`' choice, `(fill, reason)`, without filling it. Mirrors `Broker._fill_bar_decide`.
-    fn fill_bar_decide(&self, path: &[f64; 4], seg: usize, start: f64, h: f64, l: f64) -> Option<(f64, f64)> {
+    /// `fill_bar_exits`' choice, `(fill, reason, k)`, without filling it (`k` as `path_exit_at` gives it). Mirrors
+    /// `Broker._fill_bar_decide`.
+    fn fill_bar_decide(&self, path: &[f64; 4], seg: usize, start: f64, h: f64, l: f64) -> Option<(f64, f64, usize)> {
         let side = if self.qty > 0.0 { 1.0 } else { -1.0 };
         let ticked = self.tick.is_some();
         let hi = if path[1] == h { 1 } else { 2 }; // where the bar's high is on the path
@@ -1818,13 +1868,13 @@ impl Broker {
                 if let Some((f0, _)) = tv_exit_fill(side, start, h, l, liq, NAN, ticked) {
                     if path_exit(side, path, seg, start, liq, NAN, hi).is_none() {
                         // only an extreme from before the fill reached it: design 0022's rule wins
-                        return Some((f0, LIQUIDATION));
+                        return Some((f0, LIQUIDATION, 0));
                     }
                 }
             }
         }
-        path_exit(side, path, seg, start, stop, self.target, hi)
-            .map(|(fill, why)| (fill, if why == STOP && is_liq { LIQUIDATION } else { why }))
+        path_exit_at(side, path, seg, start, stop, self.target, hi)
+            .map(|(fill, why, k)| (fill, if why == STOP && is_liq { LIQUIDATION } else { why }, k))
     }
 
     #[inline]
@@ -1965,7 +2015,8 @@ impl Broker {
     /// `sign(r) * min(|r|, max(0, B - u))` with the budget `B = cap * W`: 0
     /// when `W` is NaN, zero or negative (even with no cap, D3), +inf when `W`
     /// is +inf. `r` itself whenever it fits, so an uncapped fill is today's
-    /// quantity bit for bit.
+    /// quantity bit for bit. Room of at most 2^-36 of what the bar has already
+    /// filled is only the rounding of `cap * W` and `u`: none.
     #[inline]
     fn capped(&self, cap: &Capacity, r: f64, w: f64) -> f64 {
         let w = if planted(Bug::NanVolumeNoCap) && w.is_nan() { f64::INFINITY } else { w };
@@ -1980,7 +2031,13 @@ impl Broker {
             // max(0, B - u), and a NaN (inf - inf) is no room
             return 0.0;
         }
-        if r.abs() <= room { r } else { room.copysign(r) }
+        if r.abs() <= room {
+            r
+        } else if room <= u * LEVEL_SNAP {
+            0.0
+        } else {
+            room.copysign(r)
+        }
     }
 
     /// The impact of a fill that brings the bar's filled total to `u` (D8):
@@ -2588,6 +2645,9 @@ impl Broker {
         let mut q = -self.qty;
         if !forced {
             q = self.capped(cap, q, w);
+            if q.abs() >= self.qty.abs() * (1.0 - LEVEL_SNAP) {
+                q = -self.qty; // what the cap would leave is only the rounding of the fills before: a full close
+            }
         }
         if q == 0.0 {
             // due, but nothing fills: the reason and a 0 quantity mark the slot, no price or P&L
@@ -3098,7 +3158,7 @@ impl Broker {
             } else {
                 (self.stop, false)
             };
-            if let Some((fill, why)) = tv_exit_fill(side, o, h, l, stop, self.target, ticked) {
+            if let Some((fill, why, at)) = tv_exit_at(side, o, h, l, stop, self.target, ticked) {
                 let why = if why == STOP && is_liq { LIQUIDATION } else { why };
                 // a gap through the level fills at the open; a level crossed inside the bar, at the level
                 let w = if fill == o { w_open } else { w_bar };
@@ -3109,6 +3169,12 @@ impl Broker {
                 }
                 if fill == o {
                     u_open = self.held_after_open();
+                }
+                if self.margin.is_some() && self.capacity.is_some() && self.qty != 0.0 {
+                    // the cap cut it
+                    let path = tv_path(o, h, l, c, ticked);
+                    u_open = self.liquidate_rest(&path, at.saturating_sub(1), fill, fill == o, h, w_open, w_bar, u_open,
+                                                 overflow, row);
                 }
             }
         }

@@ -80,7 +80,16 @@ class Compatibility(unittest.TestCase):
     NEW = {"p1_explain_W0243"}  # this phase's: a chain that disagrees with the program's contract table
     NEW |= {"p1_explain_W0980"}  # LUC-165: an old exchange_calendars closes the CME day late
     NEW |= {"p1_explain_W0948"}  # LUC-179: a paper run's bars that never came
+    NEW |= {"p1_explain_W0917", "p1_explain_W0919"}  # the documentation check before 0.9.0: two live warnings had no explanation
+    NEW |= {f"p1_explain_W0{c}" for c in (937, 938, 939, 983)}  # how a table is laid out: rows back in time, one instrument, units
     CHANGED = {"p1_explain_W0220", "p1_explain_W0221"}  # LUC-150: they name where `restated=` really is
+    CHANGED |= {"p1_explain_W0913"}  # W0913 names liquidations too (0022 §13)
+    # the documentation check before 0.9.0 corrects these explanations
+    CHANGED |= {f"p1_explain_W{c:04}" for c in (105, 212, 301, 401, 402, 501, 934, 240)}
+    CHANGED |= {"p1_explain_W0903"}  # W0903: a tick the live panel already had
+    CHANGED |= {"p1_explain_W0209"}  # W0209 says when a Category column must hold codes
+    CHANGED |= {"p1_explain_W0977"}  # it says when `deflated_sharpe` has too few blocks
+    CHANGED |= {f"p1_explain_W0{c}" for c in (930, 931, 932, 933)}  # and the data checks' say that a signal skips them
 
     def test_everything_recorded_before_this_phase_is_unchanged(self):
         import futures_rust_compat

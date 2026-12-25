@@ -793,7 +793,8 @@ def _contract_level(e: Expr, inp: str) -> Diagnostic:
                  "this is the same level when no roll happened in the window, and that level in today's contract "
                  "when one did",
                  "or carry what one row makes of its own prices: a comparison (`close < open`), a ratio "
-                 "(`(close - open) / open`) or a range (`high - low`)"]
+                 "(`(close - open) / open`) or a range (`high - low`)",
+                 "`adjusted` and `as_traded` need an input `t: Time`"]
     return Diagnostic("W0240", f"`{call}` mixes contracts: after a roll, {what}", e.loc,
                       "a raw futures price carried across rows", hints)
 
@@ -1738,7 +1739,9 @@ def crossunder(a, b) -> Expr:
 
 @_takes_on
 def zscore(x, n, t=None) -> Expr:
-    """``(x - rolling_mean(x, n)) / rolling_std(x, n)``, a dimensionless ratio. ``n`` may be a time window."""
+    """``(x - rolling_mean(x, n)) / rolling_std(x, n)``, a dimensionless ratio. ``n`` may be a time window.
+
+    NaN on a window of equal values (0 / 0)."""
     loc = caller_loc()
     return _binary("div", _binary("sub", x, _rolling("rmean", x, n, loc, t), loc), _rolling("rstd", x, n, loc, t),
                    loc)

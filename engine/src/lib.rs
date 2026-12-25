@@ -60,7 +60,9 @@
 //! bar's fills by a share of a reference volume (the decision bar's for fills
 //! at the open, the bar's own for fills inside it or at its close), cancels an
 //! entry's unfilled rest, carries an exit's rest to the next open (exit reason
-//! 6, `rest`) until flat, and charges square-root price impact. Its broker
+//! 6, `rest`) until flat, and charges square-root price impact. With margin
+//! (below) the rest keeps its liquidation level, so it can be liquidated on the
+//! same bar, in full whatever the volume, as a delisting closes. Its broker
 //! reads three more inputs (the open reference volume, `volume` and the
 //! delisting flag) and has 22 outputs: the 18 of a two-exit broker, then
 //! `entry_req`, `exit_qty`, `exit2_qty` and `impact`. Its line in the file

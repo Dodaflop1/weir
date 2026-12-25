@@ -247,10 +247,10 @@ One detail when you compare a run with your own backtest of the same file: befor
 | Code | Meaning |
 |---|---|
 | 0 | done |
-| 2 | the backtest of the bars differs from the run: a bug in Weir, or files edited by hand |
-| 3 | the bars can't be used: a missing column, a bar the strategy refuses, a bar said to have arrived before its end |
+| 2 | the backtest of the bars differs from the run: a bug in Weir, or `trades.csv`, `fills.csv` or an unfinished day's steps or outputs edited by hand |
+| 3 | the bars can't be used: a missing column, a bar the strategy refuses, a bar said to have arrived before its end, or a finished day's files were changed |
 | 4 | a bad argument, or a strategy file that can't be loaded: the message names the line |
-| 5 | refused: another strategy or other settings than the run's, or a run that stopped at a bar the strategy refused |
+| 5 | refused: something a run doesn't support, another strategy or other settings than the run's, or a run that stopped at a bar the strategy refused |
 | 6 | another process is writing the run |
 | 8 | the run's files can't be written, such as on a full disk; what was written can still be replayed |
 | 130 | stopped at once by a second Ctrl-C |

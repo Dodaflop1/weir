@@ -118,7 +118,8 @@ class CsvBars:
                                 f"`time=`; the columns are {list(self._cols)}")
             labels = self._cols.get("instrument")
         self.zone = tz if tz is not None else self._zone_of(times)
-        self.t = self._times(times, what)
+        self._midnight = None  # why the first bar at a local midnight that comes twice, or never, can't be placed
+        self.t = self._times(times, what, bars=True)
         self.instrument = None
         if labels is not None:
             self.instrument = np.asarray(labels, dtype=object)
@@ -172,8 +173,8 @@ class CsvBars:
         named = set(self._offsets(pd.Series(np.asarray(values, dtype=object))).dropna())
         return "UTC" if named <= {"Z", "+00:00", "+0000", "+00", "-00:00"} else None
 
-    def _times(self, values, what) -> np.ndarray:
-        """Times as whole µs (int64)."""
+    def _times(self, values, what, bars=False) -> np.ndarray:
+        """Times as whole µs (int64). ``bars``: the bars' starts, whose midnights ``_ends`` checks."""
         import pandas as pd
         v = values if isinstance(values, pd.Series) else pd.Series(np.asarray(values)
                                                                   if not isinstance(values, pd.Index) else values)
@@ -189,7 +190,12 @@ class CsvBars:
                 v = pd.to_datetime(v, utc=not local, format="ISO8601")
             if self.tz is not None and v.dtype.kind == "M" and not isinstance(v.dtype, pd.DatetimeTZDtype):
                 if (v == v.dt.normalize()).all():  # dates: each is the first instant of its day in the zone
+                    if bars:
+                        self._midnight = self._clock_change(v)
                     return self._day_starts(v.dt.date)
+                problem = self._clock_change(v)
+                if problem:
+                    raise ValueError(problem)
                 from zoneinfo import ZoneInfo
                 v = v.dt.tz_localize(ZoneInfo(self.tz))
             return clock.to_us(v, what).astype(np.int64)
@@ -197,6 +203,28 @@ class CsvBars:
             raise
         except Exception as e:  # noqa: BLE001 - pandas' ambiguous and missing local times have classes of their own
             raise DataError(f"the bars' times can't be read: {str(e) or type(e).__name__}") from None
+
+    def _clock_change(self, v) -> str | None:
+        """Why the first of the local times ``v`` that a clock change repeats or skips can't be placed, or None."""
+        from zoneinfo import ZoneInfo
+
+        import pandas as pd
+        zone = ZoneInfo(self.tz)
+        bad = v.notna() & v.dt.tz_localize(zone, ambiguous="NaT", nonexistent="NaT").isna()
+        if not bad.any():
+            return None
+        t = v[bad].iloc[0]
+        first = v[bad].iloc[:1].dt.tz_localize(zone, ambiguous=np.array([True]), nonexistent="NaT").iloc[0]
+        if first == first:
+            return (f"{t:%Y-%m-%d %H:%M} happens twice in {self.tz}, where the clocks go back, so it can't say which bar "
+                    f"it is: write all the feed's times with their offset from UTC, such as {t:%Y-%m-%d %H:%M}"
+                    f"{str(first)[-6:]}, or in UTC with a Z")
+        begins = ""
+        if t == t.normalize():
+            day = pd.Timestamp(int(self._day_starts([t.date()])[0]), unit="us", tz="UTC").tz_convert(zone)
+            begins = f"; that day begins at {day:%H:%M}"
+        return (f"{t:%Y-%m-%d %H:%M} never happens in {self.tz}: the clocks skip it{begins}. Correct the bar's time, or "
+                "write all the feed's times with their offset from UTC, or in UTC with a Z")
 
     def _day_starts(self, dates) -> np.ndarray:
         """The first instant of each date in ``tz``: midnight, the first one when the clocks repeat it, and the end of
@@ -216,6 +244,8 @@ class CsvBars:
                                             (0.0, 1e10, "seconds since 1970"),
                                             (1e10, 4.2e12, "milliseconds since 1970"),
                                             (1e17, math.inf, "nanoseconds since 1970")) if low <= top < high), None)
+        if 1.9e11 <= top < 2.2e11 and clock._reads(top, "%Y%m%d%H%M"):
+            unit = "a date such as 202401010930"
         if unit is not None:
             raise DataError(f"the times of `{what}` look like {unit}; whole numbers are microseconds since 1970. Write "
                             "them as dates and times (2024-01-31 09:30), which also works for times near 1970")
@@ -223,6 +253,8 @@ class CsvBars:
     def _ends(self, bar_us: int) -> np.ndarray:
         """When each bar ends. ``self.unsure`` is set for daily bars of a zone that can't be told."""
         self.unsure = False
+        if self._midnight is not None and 0 < bar_us < DAY_US:  # not dates after all
+            raise DataError(f"the bars' times can't be read: {self._midnight}")
         if self.grid is not None:
             return self.grid.ends(self.t)
         if bar_us < DAY_US or bar_us % DAY_US or not len(self.t):
