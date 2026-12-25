@@ -201,6 +201,26 @@ class LiveInputs(unittest.TestCase):
             want = want.to_numpy(dtype=float).reshape(len(want), -1)
             np.testing.assert_array_equal(run_saved(program, ch), want, program.name)
 
+    @unittest.skipUnless("rust" in ENGINES, "Rust engine not built")
+    def test_a_saved_file_whose_adjusted_price_is_not_used(self):
+        """Its rolls are still its actions table: Rust and C refused its backtest, which Python ran."""
+        @signal(futures=nq())
+        def unused(t: Time, close: P) -> P:
+            adjusted(close)
+            return close
+
+        @strategy(futures=nq(), size=contracts(1), capital=1_000_000)
+        def trades(t: Time, open: P, high: P, low: P, close: P) -> Orders:
+            adjusted(close)
+            return Orders(entry=where(hour(t, CHI) < 12, 1.0, -1.0), when_in_position="reverse")
+        ch = random_chain(3, names_n=3)
+        for program in (unused, trades):
+            with self.subTest(program=program.name):
+                res = quiet(program.backtest, ch, engine="python")
+                want = res.bars[list(program.output_names)] if hasattr(res, "bars") else res
+                want = want.to_numpy(dtype=float).reshape(len(want), -1)
+                np.testing.assert_array_equal(run_saved(program, ch), want)
+
     def test_events(self):
         self.check(news_alone, events=True)
 

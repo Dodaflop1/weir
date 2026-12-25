@@ -325,8 +325,8 @@ impl Program {
         let o = if ir.events.is_empty() {
             self.backtest(&inputs, out)?
         } else {
-            let adjust: Vec<bool> = ir.events.iter().map(|d| d.needs[0].as_ref().map_or(false, |n| n.adjust)).collect();
-            if adjust.iter().filter(|a| **a).count() != 1 || ir.events.len() != 1 {
+            // the rolls are its actions table, also when nothing reads it: the result of `adjusted()` isn't used
+            if ir.events.len() != 1 || !crate::ir::is_actions(&ir.events[0]) {
                 return Err(TickError::EventTables { expected: ir.events.len(), got: 1 });
             }
             let known: Vec<f64> = run.rolls.iter().map(|p| p.known_at).collect();
