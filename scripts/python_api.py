@@ -83,6 +83,8 @@ RETURNED = {
     "orders.Stop": "weir.stop()",
     "orders.StopLimit": "weir.stop_limit()",
     "orders.Trail": "weir.trail()",
+    "scaling.Part": "weir.part()",
+    "scaling.Leg": "weir.leg()",
     "orders.PerContractMargin": "weir.Margin.per_contract()",
     "futures.LiveChain": "weir.Strategy.live(contracts=...)",
     "futures.StageRun": "weir.Result.futures",

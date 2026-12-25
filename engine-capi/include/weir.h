@@ -284,7 +284,7 @@ const char *weir_last_error(void);
  * exit3_adverse with a percent cost or a cost series), entries, entry_after
  * (how many of the bar's exits came before its entry), exit_size and
  * leg_merged, with legs each one's units and the second and third one's
- * level, and with a futures chain roll_qty. Such a broker has the second exit
+ * level and the leg that filled each slot, and with a futures chain roll_qty. Such a broker has the second exit
  * slot always.
  * Count a program's outputs with
  * weir_program_outputs; nothing else differs. `ir` is a

@@ -60,7 +60,7 @@ MIN = 60_000_000
 BAR = dict(open=1.0, high=1.0, low=1.0, close=1.0)
 T0 = 1_704_067_200_000_000  # 2024-01-01
 FEATURES = ("margin", "capacity", "account_rules", "entry_orders", "trade_management", "cost_series", "percent_costs",
-            "splits", "sizing", "trade_state")
+            "splits", "sizing", "trade_state", "scaling")
 
 
 def quiet(fn, *args, **kwargs):
@@ -371,7 +371,8 @@ class OrdersAndFills(Runs):
                     why = "account level"
                 elif why == "rest":  # 0021's rest is listed as an exit and filled as a rest
                     why = "exit"
-                order = (inst, why, trade.get(inst, 0))
+                leg = json.loads(r["more"] or "{}").get("leg", "")  # each target of several is an order (0036, phase 5)
+                order = (inst, f"{why}{leg}", trade.get(inst, 0))
                 self.assertEqual(whose.setdefault(base, order), order, (name, t, r["id"]))
                 self.assertEqual(first.setdefault(base, k - int(n)), k - int(n), (name, t, r["id"]))
                 if r["kind"] == "fill" and r["reason"] == "entry":

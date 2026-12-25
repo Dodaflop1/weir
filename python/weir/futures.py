@@ -1833,7 +1833,7 @@ class LiveChain:
         rolled = filled is not None and not math.isnan(v["roll_old_price"])
         if rolled:  # §4.2: both legs, at the prices the broker filled them
             old, side = self._names[int(filled["from"])], (1 if before > 0 else -1)
-            while scaled and expected and expected[0]["kind"] != "entry" and before != v["roll_qty"]:
+            while scaled and expected and expected[0]["kind"] not in ("entry", "add") and before != v["roll_qty"]:
                 f = expected.pop(0)  # closed at the old contract's open, before the rest rolled
                 before = before + f["qty"]
                 fills.append({**f, "contract": old})
@@ -1842,7 +1842,7 @@ class LiveChain:
         # on a fill bar where the position wasn't rolled, its exit at the open was the old contract's (§4.1)
         at_old = filled is not None and not rolled and before != 0.0
         for f in expected:
-            old = at_old and f["kind"] != "entry"
+            old = at_old and f["kind"] not in ("entry", "add")
             fills.append({**f, "contract": self._names[int(filled["from"])] if old else held})
             at_old = at_old and (old if scaled else not old)
         self._prev_position = q

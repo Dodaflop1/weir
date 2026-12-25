@@ -71,6 +71,7 @@ class Compatibility(unittest.TestCase):
         new.add("explain_W0948")  # LUC-179: a paper run's bars that never came
         new |= {f"explain_{c}" for c in ("W0233", "W0952", "W0953", "W0954")}  # design 0036's phase 3: sizing
         new |= {f"explain_{c}" for c in ("W0230", "W0231")}  # design 0036's phase 4: trade state
+        new |= {f"explain_{c}" for c in ("W0956",)}  # design 0036's phase 5: scaling
         self.assertEqual(sorted(set(now) ^ set(before)), sorted(new))
         now = {k: v for k, v in now.items() if k not in new}
         # and rewords W0217's (its warning now covers rolls only: the broker rescales across splits)

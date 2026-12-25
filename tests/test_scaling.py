@@ -554,6 +554,49 @@ class Corpus(unittest.TestCase):
                 self.assertTrue(all(row["total"] == sum(row[k] for k in ("commission", "slippage", "spread", "impact",
                                                                         "rounding")) for _, row in c.iterrows()))
 
+    def test_a_panels_tables(self):
+        """A panel's trades, costs, excursions and trades by entry are each instrument's own, and a sweep counts the same
+        trades."""
+        n = 0
+        for sp, s, df, res in panel_corpus():
+            with self.subTest(seed=sp["seed"]):
+                t = res.trades
+                x = quiet(res.excursions, df)
+                pieces = res.trades_by_entry()
+                self.assertEqual(len(x), len(t))
+                for name in res.instruments:
+                    one = res.instrument(name)
+                    mine = t[t["instrument"] == name].drop(columns="instrument").reset_index(drop=True)
+                    pd.testing.assert_frame_equal(mine, one.trades[list(mine)], check_dtype=False)
+                    if sp["block"] != "financing":
+                        self.assertAlmostEqual(pieces.loc[pieces["instrument"] == name, "pnl"].sum(),
+                                               one.trades["pnl"].sum(), places=6)
+                self.assertEqual(len(quiet(res.costs)), len(t) + len(res.open_trades))
+                n += int((t["entries"] > 1).sum())
+        self.assertGreater(n, 50)
+
+    def test_a_sweep_counts_the_same_trades(self):
+        """``weir.sweep`` reduces the broker's columns itself: one setting's statistics are the backtest's."""
+        def factory(n):
+            def rules(open: Price, high: Price, low: Price, close: Price, sig: Ratio) -> Orders:
+                return Orders(entry=sig, stop=from_entry(-0.02), pyramiding=n,
+                              target=[leg(from_entry(0.01), 0.5), leg(from_entry(0.03))])
+            return Strategy(rules, f"s{n}", capital=10_000.0, size=units(5))
+        sp = draw(7_001)
+        df = ts.frame(np.random.default_rng(5), 400, {**sp, "tick": None, "entry": "market", "block": "plain"})
+        df.index = pd.date_range("2024-01-01", periods=len(df), freq="1D")
+        for engine in ENGINES:
+            sw = quiet(weir.sweep, factory, df[["open", "high", "low", "close", "sig"]], grid={"n": [1, 3]}, engine=engine)
+            for k, n in enumerate((1, 3)):
+                res = quiet(factory(n).backtest, df, engine=engine)
+                want = res.stats()
+                row = sw.table.iloc[k]
+                self.assertGreater(len(res.trades), 20)
+                same_keys = [c for c in want if c in sw.table and isinstance(want[c], (int, float))]
+                self.assertGreater(len(same_keys), 5)
+                for c in same_keys:
+                    np.testing.assert_allclose(row[c], want[c], rtol=1e-12, err_msg=c)
+
     def test_rust_equals_python(self):
         if "rust" not in ENGINES:
             self.skipTest("the Rust engine isn't built")
@@ -711,7 +754,7 @@ class Hand(unittest.TestCase):
         self.assertEqual(fills(a, 2), [("stop", 9.5, -100.0)])
         self.assertEqual((a.bars["next_entry"][2], fills(a, 3)), (0.0, []))  # the add went with its position
         b = hand([*rows, (10.0, 10.55, 9.40, 10.2, 0, 0)], orders)
-        self.assertEqual(fills(b, 2), [("entry", 10.5, 100.0), ("stop", 9.5, -200.0)])
+        self.assertEqual(fills(b, 2), [("add", 10.5, 100.0), ("stop", 9.5, -200.0)])
         self.assertEqual(b.bars["trade_pnl"][2], (200.0) * (9.5 - 10.25))
 
     def test_an_exit_and_an_add_at_one_price(self):
@@ -888,7 +931,7 @@ class Live(unittest.TestCase):
                     want = [(f["price"], f["qty"]) for f in step.expected_fills]
                     if got is None:
                         resized += 1
-                        self.assertIn("entry", [f["kind"] for f in step.expected_fills])
+                        self.assertIn("add", [f["kind"] for f in step.expected_fills])
                     else:
                         self.assertEqual(len(got), len(want), (sp["seed"], t, got, want, orders))
                         for g, w in zip(got, want):
@@ -1032,6 +1075,57 @@ class Checks(unittest.TestCase):
             for engine in ENGINES:
                 with self.assertRaises(weir.CorruptSnapshotError):
                     load_state(s, data, engine=engine)
+
+
+class Goldens(unittest.TestCase):
+    """``tests/golden/v32_scaling*`` (IR 32) were written once from ``scaling_golden_program`` by the Python engine: its
+    programs and data still match them. (``cargo test`` checks that Rust reproduces them.)"""
+
+    def lines(self, name):
+        with open(os.path.join(HERE, "golden", name), encoding="utf-8") as f:
+            return [ln for ln in f if not ln.startswith("#")]
+
+    def strip(self, text):
+        return [ln for ln in text.splitlines() if not ln.startswith(("#", "writer "))]
+
+    def test_one_instrument(self):
+        import scaling_golden_program as g
+        from test_margin_rust import _unhex
+        s, cols = g.columns()
+        with open(os.path.join(HERE, "golden", "v32_scaling.weir-ir"), encoding="utf-8") as f:
+            self.assertEqual(self.strip(f.read()), self.strip(s.saved_ir()))
+        out = np.asarray(quiet(s._program(None).batch, cols))
+        golden = self.lines("v32_scaling.golden")
+        self.assertEqual(len(golden), g.ROWS)
+        for i, line in enumerate(golden):
+            ins, outs = line.split("->")
+            self.assertTrue(same(np.array([_unhex(v) for v in ins.split()]), np.array([c[i] for c in cols])), i)
+            self.assertTrue(same(np.array([_unhex(v) for v in outs.split()]), out[:, i]), i)
+        df = g.frame()
+        b = quiet(s.backtest, df).bars
+        held = b["position"] != 0.0
+        self.assertEqual(b["entries"].max(), 4.0)
+        self.assertGreaterEqual(int((held & (df["_split"] != 1.0)).sum()), 3)
+        self.assertGreaterEqual(int((held & df["open"].isna()).sum()), 2)
+        self.assertGreaterEqual(int((b["exit3_price"].notna()).sum()), 1)
+        self.assertGreaterEqual(int((b["rule_ambiguous"] == 2.0).sum()), 1)
+        self.assertGreaterEqual(int(b["leg_merged"].sum()), 10)
+
+    def test_panel(self):
+        import scaling_golden_program as g
+        from test_margin_rust import _unhex
+        s, grids, presence = g.panel_columns()
+        with open(os.path.join(HERE, "golden", "v32_scaling_panel.weir-ir"), encoding="utf-8") as f:
+            self.assertEqual(self.strip(f.read()), self.strip(s.saved_ir()))
+        cube = np.asarray(quiet(s._program(None).batch_panel, grids, presence))
+        golden = self.lines("v32_scaling_panel.panel-golden")
+        self.assertEqual(golden[0].split(), ["lanes", str(g.LANES), "rows", str(presence.shape[0])])
+        self.assertEqual(len(golden) - 1, int(presence.sum()))
+        for line in golden[1:]:
+            at, rest = line.split(":")
+            r, lane = map(int, at.split())
+            outs = rest.split("->")[1]
+            self.assertTrue(same(np.array([_unhex(v) for v in outs.split()]), cube[:, r, lane]), at)
 
 
 class PlantedBugs(unittest.TestCase):

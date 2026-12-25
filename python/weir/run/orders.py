@@ -11,10 +11,12 @@ time a backtest of the log has:
   bars without any. A resting one lasts until its level is reached: a request that was refused, or that moves its level,
   leaves it the same order. A stop-limit whose stop was passed goes on as a limit, the same order; one asked for again
   from then on, at that very close too, waits for its stop anew and is another. So is an entry on the other side;
+* an add to a position (0036, phase 5): as an entry, with its number in the position in its reason;
 * a market exit, an account flatten, a portfolio's liquidation: the bar it was first listed on;
 * a rebalance: its step;
 * a stop, a target, an account level, a carried rest (0021): the entry's anchor, so a stop can go out with its entry. A
-  stop, a target or an account level may fill on its entry's own bar, before any bar lists it;
+  stop, a target or an account level may fill on its entry's own bar, before any bar lists it. Of several targets
+  (0036, phase 5) each is an order of its own, with its leg's number in its reason from the second on;
 * a market-on-close, a delisting: the bar itself;
 * a strategy's liquidation (0022): the bar before, whose close set the level.
 
@@ -58,6 +60,12 @@ AT_CLOSE = ("close", "flat_time")
 LEVEL = "account_level"  # the id's reason for the account level: a flatten decided on its anchor bar is `account` too
 
 
+def leg_reason(reason, order) -> str:
+    """An id's reason for a stop or a target: the target's own, then ``target2`` and ``target3`` for the later legs."""
+    leg = order.get("leg", 1)
+    return reason if leg == 1 else f"{reason}{leg}"
+
+
 class StrategyOrders:
     """One instrument of a strategy, step by step: its orders and fills with their ids and quantities."""
 
@@ -66,7 +74,7 @@ class StrategyOrders:
         self.i = -1                # this instrument's bars so far, less one
         self.last = None           # (t, i) of the bar before
         self.position = 0.0
-        self.entry = None          # (anchor, the order) of the entry listed on the bar before
+        self.entry = None          # (anchor, the order, its id's reason) of the entry listed on the bar before
         self.exit = None           # (anchor, reason) of the market exit listed on the bar before
         self.trade = None          # the open trade's anchor: its entry's
         self.resting = False       # an exit was cut and its rest is carried (0021)
@@ -100,11 +108,12 @@ class StrategyOrders:
         it, v = self.entry[1], step.values
         if it["type"] == "market":
             return True
-        if (any(f["kind"] == "entry" for f in step.expected_fills) or not math.isnan(v["entry_req"])
+        if (any(f["kind"] in ("entry", "add") for f in step.expected_fills) or not math.isnan(v["entry_req"])
                 or v["margin_capped"] != 0.0):
             return True
         # flat when the entry is looked at: before the bar, or once an account rule closed the position at its open
-        flat = self.position == 0.0 or v.get("flat_gap", 0.0) != 0.0 or (
+        looked = self.position != 0.0 and it["reason"] == "add"  # an add is looked at while its position is held
+        flat = looked or self.position == 0.0 or v.get("flat_gap", 0.0) != 0.0 or (
             self.exit is not None and self.exit[1] == "account")
         if not flat or v.get("cost_stale", 0.0) != 0.0:
             return False  # not looked at (0039). A request refused for a stale cost lists nothing
@@ -116,7 +125,7 @@ class StrategyOrders:
             reached = h >= stop
         else:  # a limit, or a stop-limit whose open passed both: a limit from there
             reached = l <= cap
-            self.entry = (self.entry[0], {**it, "type": "limit"})
+            self.entry = (self.entry[0], {**it, "type": "limit"}, self.entry[2])
         # reached, but refused by an account rule (0037): it keeps resting
         return reached and v.get("rule_refused", 0.0) == 0.0
 
@@ -131,13 +140,17 @@ class StrategyOrders:
             reason, typ = kind, "market"
             sent = self.i - 1  # whatever fills on this bar was sent on the one before, but for a market-on-close
             if kind == "entry":
-                anchor, order = self.entry if self.entry is not None else (before, {"type": "market"})
+                anchor, order = self.entry[:2] if self.entry is not None else (before, {"type": "market"})
                 typ, self.trade, self.resting = order["type"], anchor, False
                 self.exit = None  # an exit listed from here on is the new trade's
+            elif kind == "add":
+                anchor, order, reason = self.entry
+                typ = order["type"]
             elif kind == "reverse":  # the reversing entry's own order closes the old position first
                 anchor, reason = (self.entry[0] if self.entry is not None else before), "entry"
             elif kind in ("stop", "target"):
                 anchor, typ = self.trade or before, "stop" if kind == "stop" else "limit"
+                reason = leg_reason(kind, f)
             elif kind == "rest":
                 anchor = self.trade or before
             elif kind in AT_CLOSE:
@@ -148,6 +161,8 @@ class StrategyOrders:
                 anchor, typ, reason = self.trade or before, "stop", LEVEL  # the account level, hit inside the bar
             elif kind in ("exit", "account"):
                 anchor = self.exit[0] if self.exit is not None else before
+                if "exit_size" in step.values:
+                    self.exit = None  # a part of the position (0036, phase 5): the next one is another order
             else:  # a liquidation
                 anchor = before
             extra = {k: v for k, v in f.items() if k not in ("kind", "qty", "price")}
@@ -162,19 +177,21 @@ class StrategyOrders:
             self.resting = True
         for it in step.intents:
             reason, typ = it["reason"], it["type"]
-            if reason == "entry":
+            if reason in ("entry", "add"):
                 was = self.entry[1] if self.entry is not None else None
                 # a limit that is a stop-limit now was asked for anew: its stop must be passed again
-                same = was is not None and was["side"] == it["side"] and (was["type"], typ) != ("limit", "stop_limit")
+                if reason == "add":
+                    reason = f"add{int(step.values['entries'])}"
+                same = was is not None and was["side"] == it["side"] and self.entry[2] == reason and (was["type"], typ) != ("limit", "stop_limit")
                 anchor = self.entry[0] if same else now
-                entry = (anchor, it)
+                entry = (anchor, it, reason)
             elif reason == "exit" and self.resting:
                 anchor, reason = self.trade or now, "rest"
             elif typ == "market":  # an exit, or an account rule's flatten
                 anchor = self.exit[0] if self.exit is not None and self.exit[1] == reason else now
                 exit_ = (anchor, reason)
             else:  # a stop, a target, the account level
-                anchor, reason = self.trade or now, LEVEL if reason == "account" else reason
+                anchor, reason = self.trade or now, LEVEL if reason == "account" else leg_reason(reason, it)
             out.append({"id": self._id(anchor, reason, self.i), "reason": it["reason"], "type": typ,
                         "side": side(it["side"]), "qty": it.get("qty"), "price": it.get("price"),
                         "limit": it.get("limit"),

@@ -120,7 +120,7 @@
 //! (`pyramiding=`), close a fraction of it at the next open (`part()`), and
 //! have up to three targets that each close a part (`leg()`). Bit 16 of the
 //! flag word; the broker reads the legs' fractions and levels as inputs, and
-//! appends 6 to 25 outputs: a slot for each exit a bar can have, the entries,
+//! appends 6 to 29 outputs: a slot for each exit a bar can have, the entries,
 //! and what each leg still has to close.
 //!
 //! **Restarts** (design 0006, D7): [`Stream::snapshot`] saves a stream's

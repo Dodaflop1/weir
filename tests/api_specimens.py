@@ -22,7 +22,7 @@ from weir import (Bool, Calendar, Events, Orders, Price, Ratio, Time, Volume, We
 FEATURES = {"capacity=": "capacity", "margin=": "margin", "account_rules=": "account_rules",
             "a resting entry": "entry_orders", "a trailing stop": "trade_management",
             "percent costs": "percent_costs", "costs given over time": "cost_series", "splits=True": "splits",
-            "size_at=": "sizing", "trade: Trade": "trade_state"}
+            "size_at=": "sizing", "trade: Trade": "trade_state", "pyramiding=": "scaling"}
 USER = dict.fromkeys   # `USER(["values"], True)`: attributes that hold the user's own names
 
 
@@ -131,7 +131,7 @@ class Specimens:
                          day=day, so_far=day.so_far, fit=fit, eps=eps,
                          bands=weir.ta.bb(close, 5), macd=weir.ta.macd(close), kd=weir.ta.stoch_kd(high, low, close),
                          dmi=weir.ta.dmi(high, low, close), ohlc=day.ohlc(open, high, low, close),
-                         sizes=[limit(close), stop(close), stop_limit(close, close), trail(close)])
+                         sizes=[limit(close), stop(close), stop_limit(close, close), trail(close), weir.part(0.5), weir.leg(close, 0.5)])
             return close / day.last(close) + eps.latest(eps.actual)
         for key in ("expr", "rolling", "ewm", "day", "so_far", "fit", "eps", "bands", "macd", "kd", "dmi"):
             ls.object(found[key])
@@ -330,11 +330,13 @@ class Specimens:
         weir.load_state(many, everyone.state_bytes(), universe=["A", "B", "C"], instruments=everyone.instruments)
         ls.object(everyone, log=True)
         ls.object(step, **USER(("steps", "values", "intents", "expected_fills", "on_close"), True))   # by instrument
-        for option, module in FEATURES.items():
-            g = importlib.import_module(f"{module}_golden_program")
-            self.feature(g.strategy(), g.frame(), "weir.Result", option)
-            if hasattr(g, "panel_strategy"):
-                self.feature(g.panel_strategy(), g.panel_frame(), "weir.PanelResult", option)
+        def features(options):
+            for option in options:
+                g = importlib.import_module(f"{FEATURES[option]}_golden_program")
+                self.feature(g.strategy(), g.frame(), "weir.Result", option)
+                if hasattr(g, "panel_strategy"):
+                    self.feature(g.panel_strategy(), g.panel_frame(), "weir.PanelResult", option)
+        features([x for x in FEATURES if x != "pyramiding="])
 
         slippage, spread = (weir.by_time([("09:30", "10:00", x)], x / 2, tz="UTC") for x in (0.02, 0.01))
         every_cost = strategy(crossing, sleeves=3, costs=weir.Costs(slippage=slippage, half_spread=spread,
@@ -342,6 +344,7 @@ class Specimens:
         self.result(every_cost.backtest(long), "weir.PanelResult", "with costs given over time", data=long)
 
         self.every_order()
+        features(["pyramiding="])   # last: it gives keys that older options give too
 
     def orders_of(self, step, name, note):
         for part in ("intents", "expected_fills", "on_close", "unfilled"):

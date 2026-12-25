@@ -475,7 +475,13 @@ Phase 2's options are checked the same way: `exits_on_fill_bar=` is `True`
 or `False`; a `trail(distance)` given as a constant (or `from_entry(r)` with
 a constant `r`) has a distance of at least 0; `Breakeven(moves=)` is
 `"stop"` or `"target"`, and `moves="target"` (today's `breakeven=level`,
-which pins the target) takes no offset.""",
+which pins the target) takes no offset.
+
+So are phase 5's: `pyramiding=` is a whole number from 1 (no adds) to 16; a
+list of targets has 1 to 3 legs; a fraction given as a constant, in
+`part(x)` or `leg(level, x)`, is above 0 and at most 1. A series of fractions
+is read bar by bar instead: `part(x)` closes nothing where `x` is NaN or not
+above 0, and everything where it is 1 or more.""",
     "W0233": """A `lot=` that isn't a lot.
 
 `@strategy(lot=...)` (design 0036, D5) is the smallest quantity the venue
@@ -573,7 +579,15 @@ Design 0022's `Orders` fields need their settings on the strategy:
 `margin=Margin(...)`; `borrow=` (percent a year, NaN = not borrowable) needs
 `borrow_pct=`, the rate a short already open accrues at where the series is
 NaN; `funding=` (a `Price`: the funding per unit held on the bar) needs
-`bar=`, the bar length that assigns settlements to bars.""",
+`bar=`, the bar length that assigns settlements to bars.
+
+Adding to a position and closing it in parts (`pyramiding=`, `part()`, a
+`target=` of several `leg()`s; design 0036, D13 to D16) are refused with
+`capacity=`, where volume could fill only part of a leg, and with `margin=`,
+whose initial margin is checked on an account without a position. Several
+targets are refused with `breakeven=level`, which moves the one target to the
+entry price: `Breakeven(trigger, moves="stop")` moves the stop instead. In a
+list, each target is a `leg(level, fraction)`; the last needs no fraction.""",
 }
 
 
@@ -1120,6 +1134,19 @@ than the account to begin with. Size below 100% (`percent_of_equity(95)`), or
 give the strategy `margin=`, which cuts the entry at the fill. Shorts, and
 contracts with a point value, aren't counted. `cash_short` marks the bars; the
 warning comes once per backtest with the count and the first bar."""
+
+
+EXPLANATIONS["W0956"] = """Runtime warning: entries with a target leg of 0 units.
+
+`target=[leg(level, x), ...]` (design 0036, D14) fixes how many units each leg
+closes when the position opens, and again when it adds: the fraction `x` of
+the position, rounded toward zero to whole lots. A quarter of 3 shares is 0,
+so that leg would sell nothing. Its fraction goes to the next leg instead: a
+quarter and a half of 3 shares become one leg of 2, at the second level. The
+same happens where a series of fractions is NaN, zero or negative at the close
+that decides the entry. Use larger positions, fewer legs, or a smaller lot.
+`leg_merged` marks the bars; the warning comes once per backtest with the
+count and the first bar."""
 
 
 EXPLANATIONS["W0955"] = """Runtime warning: stop-limit requests with the limit on the wrong side of the stop.

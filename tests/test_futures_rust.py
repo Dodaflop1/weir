@@ -82,6 +82,7 @@ class Compatibility(unittest.TestCase):
     NEW |= {"p1_explain_W0948"}  # LUC-179: a paper run's bars that never came
     NEW |= {f"p1_explain_{c}" for c in ("W0233", "W0952", "W0953", "W0954")}  # design 0036's phase 3: sizing
     NEW |= {f"p1_explain_{c}" for c in ("W0230", "W0231")}  # design 0036's phase 4: trade state
+    NEW |= {f"p1_explain_{c}" for c in ("W0956",)}  # design 0036's phase 5: scaling
     CHANGED = {"p1_explain_W0220", "p1_explain_W0221"}  # LUC-150: they name where `restated=` really is
 
     def test_everything_recorded_before_this_phase_is_unchanged(self):

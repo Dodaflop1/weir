@@ -77,7 +77,7 @@ SCALING_TYPES = {**{f"exit{i}_{k}": ty for i in (3, 4) for k, ty in (("price", P
                                                                      ("adverse", Price))},
                  "entries": Ratio, "entry_after": Ratio, "exit_size": Volume, "leg_merged": Ratio,
                  "target_qty": Volume, "target2_qty": Volume, "target3_qty": Volume, "target2": Price,
-                 "target3": Price, "roll_qty": Volume}
+                 "target3": Price, "roll_qty": Volume, "exit_leg": Ratio, "exit2_leg": Ratio, "exit3_leg": Ratio, "exit4_leg": Ratio}
 OWN_COLUMNS = frozenset(tuple(SCALING_TYPES) + COST_COLUMNS + MANAGEMENT_COLUMNS + ACCOUNT_COLUMNS + ROLL_COLUMNS
                         + SIZING_COLUMNS)  # only the brokers with their bit
 BROKER_TYPE = {**dict(zip(engine_py.BROKER_OUTPUTS, BROKER_TYPES)),
@@ -4328,17 +4328,25 @@ class PanelResult(Tables):
         capacity = strategy.capacity is not None
         columns = [bars[c].to_numpy() for c in _TRADE_COLUMNS + (_EXIT_QTY_COLUMNS if capacity else ())]
         table = _capacity_trade_table if capacity else _trade_table
+        scaled = scaling.is_scaled(bars)
+        if scaled:  # design 0036, phase 5
+            names = [c for c in SCALED_FILL_COLUMNS if c in bars]
+            columns = [bars[c].to_numpy() for c in names]
+
+            def table(*cols, at, split):
+                return scaling.trade_table(dict(zip(names, cols)).__getitem__, names, at, split)
         for name in self.instruments:
             rows = self._rows[name]
             trades, open_trade = table(*(c[rows] for c in columns),
-                                       lambda p, rows=rows: pd.Index(level0[rows[p]], name=times.name),
+                                       at=lambda p, rows=rows: pd.Index(level0[rows[p]], name=times.name),
                                        split=None if self._split is None else self._split[rows])
             if len(trades):
                 frames.append(trades.assign(instrument=name))
             if open_trade is not None:
                 self.open_trades[name] = open_trade
         cols = ["instrument", "entry_bar", "entry_time", "exit_bar", "exit_time", "side", "qty", "entry_price",
-                "exit_price", "reason", "pnl"] + (["exit_fills"] if capacity else []) + (
+                "exit_price", "reason", "pnl"] + (["entries", "exit_fills"] if scaled else
+                                                    ["exit_fills"] if capacity else []) + (
                     ["split_ratio"] if self._split is not None else [])
         if frames:
             trades = pd.concat(frames, ignore_index=True)
@@ -4348,7 +4356,7 @@ class PanelResult(Tables):
             self.trades = trades[[c for c in cols if c in trades.columns]].reset_index(drop=True)
         else:
             self.trades = pd.DataFrame({c: pd.Series(dtype=object if c in ("instrument", "reason") else
-                                                     np.int64 if c == "exit_fills" else float) for c in cols})
+                                                     np.int64 if c in ("entries", "exit_fills") else float) for c in cols})
 
     @property
     def carried_in(self):
@@ -4393,6 +4401,16 @@ class PanelResult(Tables):
         frames = [self.instrument(n).costs(exact).assign(instrument=n) for n in self.instruments]
         out = pd.concat(frames, ignore_index=True)
         return out[["instrument"] + [c for c in out.columns if c != "instrument"]]
+
+    def trades_by_entry(self):
+        """``Result.trades_by_entry()`` for every instrument, with an ``instrument`` column; ``trade`` is the row in that
+        instrument's own ``trades``."""
+        import pandas as pd
+        parts = [self.instrument(name).trades_by_entry() for name in self.instruments]
+        for name, part in zip(self.instruments, parts):
+            part.insert(0, "instrument", pd.Series([name] * len(part), dtype=object))
+        kept = [p for p in parts if len(p)] or parts[:1]
+        return pd.concat(kept, ignore_index=True)
 
     def excursions(self, data=None, **cols):
         """``Result.excursions()`` for every instrument's closed trades, a row per row of ``trades`` (with its
@@ -4643,7 +4661,9 @@ def fills(v: dict, capacity=False, adverse=False) -> list:
     fill's is in its price. With ``adverse`` (a broker with percent costs,
     design 0039, D13) each fill has ``adverse``, its adverse move per unit as
     charged (impact included), in price units. A strategy that adds or
-    closes in parts (design 0036, phase 5) can have more, each with ``qty``."""
+    closes in parts (design 0036, phase 5) can have more, each with ``qty``;
+    an entry that adds to a position has the kind ``"add"``, and a target the
+    number of its ``leg`` when there are several."""
     if scaling.is_scaled(v):
         return scaling.step_fills(v, adverse)
     exit_ = []

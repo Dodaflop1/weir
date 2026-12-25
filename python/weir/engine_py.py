@@ -3333,8 +3333,8 @@ def scaling_output_names(params) -> tuple:
     as with capacity), then for each slot beyond the second, up to one more than its legs, its price, reason, P&L,
     units and (with a cost bit) adverse move; then the position's entry fills so far, how many of the bar's exits
     came before its entry (NaN without one), the units a pending ``part()`` exit closes (NaN without one), whether a
-    leg rounded to 0 lots on this bar (W0956), with legs the units each still has to close and the second and
-    third leg's levels (the first leg's is ``target``), and with futures rolls the units rolled on this bar (NaN
+    leg rounded to 0 lots on this bar (W0956), with legs the units each still has to close, the second and
+    third leg's levels (the first leg's is ``target``) and which leg filled each exit slot (from 1; 0 for none), and with futures rolls the units rolled on this bar (NaN
     without a roll): a part, or a leg passed at the old contract's open, closes before the rest rolls."""
     legs = broker_legs(params)
     names = ("exit_qty", "exit2_qty")
@@ -3345,6 +3345,7 @@ def scaling_output_names(params) -> tuple:
     names += ("entries", "entry_after", "exit_size", "leg_merged")
     if legs > 1:
         names += ("target_qty", "target2_qty", "target3_qty")[:legs] + ("target2", "target3")[:legs - 1]
+        names += ("exit_leg", "exit2_leg", "exit3_leg", "exit4_leg")[:legs + 1]
     if broker_roll(params):
         names += ("roll_qty",)
     return names
@@ -5922,7 +5923,10 @@ class Broker:
                     self.force_pend = True
                     break
             else:
+                slot = self.exits
                 done = self._close(fill, why, bar.out, units=self._leg_units(leg) if why == TARGET else math.inf)
+                if done and why == TARGET and 1 < self.legs >= slot:
+                    bar.out[self.o_scale + 4 + 2 * self.legs - 1 + slot] = leg + 1.0
                 if done and why == TARGET and self.qty != 0.0:
                     self.leg_done[leg], self.leg_qty[leg] = True, 0.0
                     if leg == 0:
@@ -6000,7 +6004,7 @@ class Broker:
         """The scaling columns of a bar before its fills, in ``scaling_output_names``' order."""
         slot = [NAN, 0.0, NAN, NAN] + ([NAN] if self.costbits else [])
         out = [NAN, NAN] + slot * (self.legs - 1) + [self.entries, NAN, NAN, 0.0]
-        return out + ([NAN] * (2 * self.legs - 1) if self.legs > 1 else []) + ([NAN] if self.roll else [])
+        return out + ([NAN] * (2 * self.legs - 1) + [0.0] * (self.legs + 1) if self.legs > 1 else []) + ([NAN] if self.roll else [])
 
     def _show_scaling(self, out) -> None:
         """The scaling state after the bar: the entries, the pending part and the legs still working."""

@@ -28,8 +28,8 @@ from weir import (Bool, Breakeven, Calendar, Capacity, Category, Costs, Events, 
                   bars_since_lowest, both, by_time, ceil, clip, contracts, crossover, crossunder, cs_bottom, cs_count,
                   cs_demean, cs_mean, cs_rank, cs_sum, cs_top, cs_zscore, cummax, cummin, cumprod, cumsum,
                   day_of_month, days, diff, either, ema, exp, expanding_mean, expanding_std, ffill, fillna, floor,
-                  from_entry, highest, hour, hours, isnan, lag, limit, local_date, log, log_return, lowest, maximum, microseconds,
-                  milliseconds, minimum, minute, minute_of_day, month, notional, pct_change, percent_of_equity, portfolio, retick, risk,
+                  from_entry, highest, hour, hours, isnan, lag, leg, limit, local_date, log, log_return, lowest, maximum, microseconds,
+                  milliseconds, minimum, minute, minute_of_day, month, notional, part, pct_change, percent_of_equity, portfolio, retick, risk,
                   rolling_corr, rolling_count, rolling_cov, rolling_kurt, rolling_max, rolling_mean, rolling_meandev,
                   rolling_median, rolling_min, rolling_quantile, rolling_rank, rolling_regression, rolling_skew,
                   rolling_std, rolling_sum, rolling_var, rolling_vwap, rolling_weighted, scan, seconds,
@@ -1265,3 +1265,11 @@ def whole_shares(open: Price, high: Price, low: Price, close: Price, side: Ratio
 def reads_its_trade(open: Price, high: Price, low: Price, close: Price, side: Ratio, trade: Trade) -> Orders:
     return Orders(entry=where(trade.exited, 0.0, side), when_in_position="reverse", stop=from_entry(-0.0625),
                   exit=(trade.bars >= 6.0) & (trade.open_r < 0.5) | (rolling_mean(trade.open_pnl, 2) > 40.0))
+
+
+@_add(_sized(404, 200))
+@strategy(size=units(40), lot=1, costs=Costs(slippage=0.03125, commission_per_order=0.5), capital=10_000.0)
+def scales_in_and_out(open: Price, high: Price, low: Price, close: Price, side: Ratio) -> Orders:
+    return Orders(entry=side, entry_type=stop(where(side > 0.0, high, low)), pyramiding=3, stop=from_entry(-0.0625),
+                  target=[leg(from_entry(0.03125), 0.25), leg(from_entry(0.0625), 0.5), leg(from_entry(0.125))],
+                  exit=part(where(lag(side, 5) != 0.0, 0.25, 0.0)))

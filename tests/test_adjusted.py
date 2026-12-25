@@ -308,6 +308,7 @@ class Compatibility(unittest.TestCase):
         account += ["explain_W0948"]  # LUC-179: a paper run's bars that never came
         account += [f"explain_{c}" for c in ("W0233", "W0952", "W0953", "W0954")]  # design 0036's phase 3: sizing
         account += [f"explain_{c}" for c in ("W0230", "W0231")]  # design 0036's phase 4: trade state
+        account += [f"explain_{c}" for c in ("W0956",)]  # design 0036's phase 5: scaling
         self.assertEqual(sorted(set(now) - set(before)),
                          sorted(["explain_W0214", "explain_W0215", "explain_W0216", "explain_W0217", "explain_W0218",
                                  "explain_W0219", "explain_W0911"] + account))  # W0219: phase 3

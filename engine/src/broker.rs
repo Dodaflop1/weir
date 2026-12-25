@@ -58,7 +58,7 @@
 //! (`fills`, `orders`), called one after the other without the bit.
 //!
 //! A broker with scaling (bit 16, design 0036 phase 5, IR 32) adds to its position and closes it in parts (`scaling`, a
-//! child module): five more params, four more args, up to twenty more outputs, and the entries and legs as state.
+//! child module): five more params, four more args, up to twenty-four more outputs, and the entries and legs as state.
 //!
 //! On the tick path (design 0006, §4.2): no `unwrap`, `expect`, `panic!` or
 //! `unreachable!` (denied below); indexing is in range by construction (the
@@ -86,7 +86,7 @@ use crate::snapshot::{Reader, SnapshotError, Writer};
 /// costs' 3 (`O_ADVERSE`) and, with capacity too, 3 more (`O_IMPACT`), trade
 /// management's 2 (`O_MANAGEMENT`), then cost series' 4 values (`O_COSTS`) and
 /// 3 counts (`O_COST_COUNTS`), account rules' 16 (`O_ACCOUNT`), the futures roll block's 4 (`O_ROLL`)
-/// sizing's 4 (`O_SIZING`) and scaling's 20 (`O_SCALING`). `Broker::outputs`
+/// sizing's 4 (`O_SIZING`) and scaling's 24 (`O_SCALING`). `Broker::outputs`
 /// gives the broker's own `n_out` of them in the file's order.
 pub const N_OUT: usize = 73 + SCALING_OUTPUTS;
 /// The outputs of a capacity broker (design 0021) without margin or financing.
@@ -3457,7 +3457,8 @@ impl Broker {
                    // design 0036, phase 3: entry_size, size_invalid, size_zero, cash_short
                    self.entry_size(), 0.0, 0.0, 0.0,
                    // design 0036, phase 5: written below when the broker has them
-                   NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN];
+                   NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN,
+                   NAN, NAN, NAN, NAN];
         self.out = out;
         if self.scaling {
             self.start_bar();

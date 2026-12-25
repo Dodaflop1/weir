@@ -20,8 +20,8 @@ pub(crate) const SCALING_PARAMS: usize = 5;
 pub(super) const SCALING_ARGS: usize = 4;
 /// Its outputs at their fixed positions: the third and fourth exit slots (price, reason, P&L, units, adverse move
 /// each), then `entries`, `entry_after`, `exit_size`, `leg_merged`, the three legs' units, the second and third
-/// leg's levels, and the units a futures roll moved. The first two slots' units are capacity's columns, which such a broker never has.
-pub(super) const SCALING_OUTPUTS: usize = 20;
+/// leg's levels, the leg that filled each of the four slots, and the units a futures roll moved. The first two slots' units are capacity's columns, which such a broker never has.
+pub(super) const SCALING_OUTPUTS: usize = 24;
 const SLOT: usize = 5;
 const O_ENTRIES: usize = O_SCALING + 2 * SLOT;
 const O_ENTRY_AFTER: usize = O_ENTRIES + 1;
@@ -29,7 +29,8 @@ const O_EXIT_SIZE: usize = O_ENTRIES + 2;
 const O_MERGED: usize = O_ENTRIES + 3;
 const O_LEG_QTY: usize = O_ENTRIES + 4;
 const O_LEG_LEVEL: usize = O_ENTRIES + 7;
-pub(super) const O_ROLL_QTY: usize = O_ENTRIES + 9;
+const O_SLOT_LEG: usize = O_ENTRIES + 9;
+pub(super) const O_ROLL_QTY: usize = O_ENTRIES + 13;
 const MAX_PYRAMIDING: f64 = 16.0;
 /// A part or a leg that would leave at most this fraction of what is held closes all of it (`engine_py.CRUMB`).
 const CRUMB: f64 = 1e-12;
@@ -561,7 +562,11 @@ impl Broker {
                 }
             } else {
                 let units = if why == TARGET && leg + 1 < self.scale.legs { self.sc.leg_qty[leg] } else { f64::INFINITY };
+                let slot = usize::from(self.exits);
                 let done = self.close_units(fill, why, units, overflow, row);
+                if done && why == TARGET && slot <= self.scale.legs {
+                    self.out[O_SLOT_LEG + slot] = (leg + 1) as f64;
+                }
                 if done && why == TARGET && self.qty != 0.0 {
                     if planted(Bug::LegFillsTwice) && self.exits == 1 {
                         self.set_leg_level(leg, fill);
@@ -656,6 +661,7 @@ impl Broker {
         out[SLOT + 1] = 0.0;
         self.out[O_SCALING..O_SCALING + SCALING_OUTPUTS].copy_from_slice(&out);
         self.out[O_ENTRIES] = self.sc.entries;
+        self.out[O_SLOT_LEG..O_SLOT_LEG + 4].copy_from_slice(&[0.0; 4]);
         self.out[O_MERGED] = 0.0;
     }
 
@@ -736,6 +742,9 @@ pub(super) fn scaling_positions(legs: usize, costbits: bool, rolls: bool, mut pu
         }
         for i in 0..legs - 1 {
             push(O_LEG_LEVEL + i);
+        }
+        for i in 0..=legs {
+            push(O_SLOT_LEG + i);
         }
     }
     if rolls {

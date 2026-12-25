@@ -84,7 +84,7 @@ use crate::stream::run_row;
 /// `broker::TRADE_VERSION`): the `trade` op, whose args are those its broker reads during a bar's fills and whose 17
 /// outputs are the trade at the bar's close, and bit 15 of the flag word, one more arg (the `trade` node).
 /// IR 32 adds brokers with scaling (design 0036, phase 5, `broker::SCALING_VERSION`): bit 16 of the flag word, five more
-/// params, four more args and up to 20 more outputs.
+/// params, four more args and up to 24 more outputs.
 pub(crate) const MIN_VERSION: u32 = 1;
 pub(crate) const MAX_VERSION: u32 = 32;
 

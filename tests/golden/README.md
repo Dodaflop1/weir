@@ -419,7 +419,16 @@ a quarter grid, whose exit, stop and size read the trade through a rolling
 mean, a lag and a scan, with bars without prices and splits inside trades.
 `v31_trade_state_panel` is sleeves on five instruments, stop-and-reverse
 entries whose exits read R and the bars in the trade, with margin.
-`v32_future` is the version past the newest.
+
+`v32_scaling` and `v32_scaling_panel` hold design 0036's scaling (phase 5): IR
+32, bit 16 of the flag word. Both were written once by the Python engine from
+`tests/scaling_golden_program.py`, and `tests/test_scaling.py` checks that the
+programs and data still describe them. `v32_scaling` is up to four stop entries
+a position on a quarter grid with three target legs, parts closed when the
+trade fades, lots of 5 and account rules on the bar's worst path, with bars
+without prices and splits inside trades. `v32_scaling_panel` is sleeves on five
+instruments, stop-and-reverse entries that add once, with two legs and percent
+costs. `v33_future` is the version past the newest.
 
 `snapshots/rolling_phase1.weir-state` was written by the Python engine of
 design 0019's phase 1 (main before LUC-103, when only Python ran these ops)

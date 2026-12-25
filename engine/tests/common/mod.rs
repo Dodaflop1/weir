@@ -807,8 +807,9 @@ impl Gen<'_> {
             + if flags & 1024 != 0 { kinds.iter().filter(|k| **k != 0).count() + 3 } else { 0 }
             + if flags & 2048 != 0 { 16 } else { 0 }
             + if flags & 16384 != 0 { 4 } else { 0 }
-            // the first two slots' units, a slot more for each leg after the first, four, and each leg's units and level
-            + if flags & 65536 != 0 { 2 + (legs - 1) * if costbits { 5 } else { 4 } + 4 + if legs > 1 { 2 * legs - 1 }
+            // the first two slots' units, a slot more for each leg after the first, four, then each leg's units, the
+            // later ones' levels and each slot's leg
+            + if flags & 65536 != 0 { 2 + (legs - 1) * if costbits { 5 } else { 4 } + 4 + if legs > 1 { 3 * legs }
                                       else { 0 } } else { 0 };
         let args_s: Vec<String> = args.iter().chain(&extra).map(usize::to_string).collect();
         let p_s: Vec<String> = p.iter().map(|v| format!("{v:?}")).collect();

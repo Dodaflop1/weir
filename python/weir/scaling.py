@@ -149,7 +149,7 @@ def exit_series(strategy, o):
 @dataclass(frozen=True)
 class Fill:
     """One fill: its bar, its place among the bar's exits (-1 for the entry), its price, exit reason (0 for an entry),
-    P&L (NaN for an entry), signed units and adverse move per unit (NaN without a cost bit)."""
+    P&L (NaN for an entry), signed units, adverse move per unit (NaN without a cost bit) and target leg (0: none)."""
     bar: int
     slot: int
     price: float
@@ -157,6 +157,7 @@ class Fill:
     pnl: float
     qty: float
     adverse: float = math.nan
+    leg: int = 0
 
 
 def max_entries(ir) -> int:
@@ -188,7 +189,8 @@ def bar_fills(v, t=0) -> list:
     for i in range(MAX_LEGS + 1):
         names = slot_names(i)
         if names[0] in v and not math.isnan(v[names[0]]):
-            out.append(Fill(t, i, *(float(v[n]) for n in names[:4]), float(v.get(names[4], math.nan))))
+            out.append(Fill(t, i, *(float(v[n]) for n in names[:4]), float(v.get(names[4], math.nan)),
+                            int(v.get(names[1].replace("reason", "leg"), 0.0))))
     if not math.isnan(v["entry_price"]):
         e = Fill(t, -1, float(v["entry_price"]), 0.0, math.nan, float(v["entry_qty"]),
                  float(v.get("entry_adverse", math.nan)))
@@ -394,11 +396,17 @@ def step_fills(v, adverse=False) -> list:
     """``orders.fills`` for a scaling strategy: the bar's fills in time order, each with its signed ``qty``."""
     from .orders import EXIT_REASONS
     out = []
-    for f in bar_fills(v):
-        d = ({"kind": "entry", "price": f.price, "qty": f.qty} if f.slot < 0 else
+    fills = bar_fills(v)
+    held = v["position"] - sum(f.qty for f in fills)  # before the bar; what is held at each fill, to rounding
+    for f in fills:
+        add = f.slot < 0 and abs(held) > 1e-9 * abs(f.qty)
+        held += f.qty
+        d = ({"kind": "add" if add else "entry", "price": f.price, "qty": f.qty} if f.slot < 0 else
              {"kind": EXIT_REASONS.get(f.reason, "?"), "price": f.price, "pnl": f.pnl, "qty": f.qty})
         if adverse:
             d["adverse"] = f.adverse
+        if f.leg:
+            d["leg"] = f.leg
         out.append(d)
     return out
 

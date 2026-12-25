@@ -364,6 +364,7 @@ weir.Orders(funding): keyword, default None
 weir.Orders(initial_margin): keyword, default None
 weir.Orders(maintenance_margin): keyword, default None
 weir.Orders(open_volume): keyword, default None
+weir.Orders(pyramiding): keyword, default 1
 weir.Orders(size): keyword, default None
 weir.Orders(stop): keyword, default None
 weir.Orders(target): keyword, default None
@@ -383,6 +384,7 @@ weir.Orders.funding: attribute
 weir.Orders.initial_margin: attribute
 weir.Orders.maintenance_margin: attribute
 weir.Orders.open_volume: attribute
+weir.Orders.pyramiding: attribute
 weir.Orders.replace: method
 weir.Orders.replace(): gives weir.Orders
 weir.Orders.replace(**kw): any more keywords
@@ -409,7 +411,9 @@ weir.PanelResult.bars[cost_slippage]: column, with costs given over time
 weir.PanelResult.bars[cost_slippage_pct]: column, with costs given over time
 weir.PanelResult.bars[cost_stale]: column, with costs given over time
 weir.PanelResult.bars[cost_unseen]: column, with costs given over time
+weir.PanelResult.bars[entries]: column, with pyramiding=
 weir.PanelResult.bars[entry_adverse]: column, with percent costs
+weir.PanelResult.bars[entry_after]: column, with pyramiding=
 weir.PanelResult.bars[entry_bars_left]: column
 weir.PanelResult.bars[entry_limit]: column
 weir.PanelResult.bars[entry_price]: column
@@ -418,17 +422,28 @@ weir.PanelResult.bars[entry_req]: column
 weir.PanelResult.bars[entry_size]: column, with size_at=
 weir.PanelResult.bars[entry_stop]: column
 weir.PanelResult.bars[equity]: column
+weir.PanelResult.bars[exit2_adverse]: column, with pyramiding=
+weir.PanelResult.bars[exit2_leg]: column, with pyramiding=
 weir.PanelResult.bars[exit2_pnl]: column
 weir.PanelResult.bars[exit2_price]: column
 weir.PanelResult.bars[exit2_qty]: column
 weir.PanelResult.bars[exit2_reason]: column
+weir.PanelResult.bars[exit3_adverse]: column, with pyramiding=
+weir.PanelResult.bars[exit3_leg]: column, with pyramiding=
+weir.PanelResult.bars[exit3_pnl]: column, with pyramiding=
+weir.PanelResult.bars[exit3_price]: column, with pyramiding=
+weir.PanelResult.bars[exit3_qty]: column, with pyramiding=
+weir.PanelResult.bars[exit3_reason]: column, with pyramiding=
 weir.PanelResult.bars[exit_adverse]: column, with percent costs
+weir.PanelResult.bars[exit_leg]: column, with pyramiding=
 weir.PanelResult.bars[exit_price]: column
 weir.PanelResult.bars[exit_qty]: column
 weir.PanelResult.bars[exit_reason]: column
+weir.PanelResult.bars[exit_size]: column, with pyramiding=
 weir.PanelResult.bars[forgiven]: column
 weir.PanelResult.bars[funding]: column
 weir.PanelResult.bars[impact]: column
+weir.PanelResult.bars[leg_merged]: column, with pyramiding=
 weir.PanelResult.bars[liq_price]: column
 weir.PanelResult.bars[maintenance]: column
 weir.PanelResult.bars[margin_capped]: column
@@ -443,7 +458,10 @@ weir.PanelResult.bars[size_zero]: column, with size_at=
 weir.PanelResult.bars[stop]: column
 weir.PanelResult.bars[stop_floor]: column, with a trailing stop
 weir.PanelResult.bars[stop_limit_refused]: column
+weir.PanelResult.bars[target2]: column, with pyramiding=
+weir.PanelResult.bars[target2_qty]: column, with pyramiding=
 weir.PanelResult.bars[target]: column
+weir.PanelResult.bars[target_qty]: column, with pyramiding=
 weir.PanelResult.bars[trade_pnl]: column
 weir.PanelResult.bars[volume]: column, with capacity=
 weir.PanelResult.by_month: method
@@ -572,6 +590,7 @@ weir.PanelResult.margin[funding]: key: number
 weir.PanelResult.margin[liquidations]: key: number
 weir.PanelResult.margin[refused]: key: number
 weir.PanelResult.open_trades: attribute, dict
+weir.PanelResult.open_trades[][entries]: key, with pyramiding=: number
 weir.PanelResult.open_trades[][entry_bar]: key: number
 weir.PanelResult.open_trades[][entry_price]: key: number
 weir.PanelResult.open_trades[][exit_fills]: key, with capacity=: number
@@ -623,6 +642,7 @@ weir.PanelResult.stats(periods): argument 1, default 252
 weir.PanelResult.stats(rf): argument 4, default 0.0
 weir.PanelResult.strategy: attribute, weir.Strategy
 weir.PanelResult.trades: attribute, DataFrame
+weir.PanelResult.trades[entries]: column, with pyramiding=
 weir.PanelResult.trades[entry_bar]: column
 weir.PanelResult.trades[entry_price]: column
 weir.PanelResult.trades[entry_time]: column
@@ -636,6 +656,7 @@ weir.PanelResult.trades[qty]: column
 weir.PanelResult.trades[reason]: column
 weir.PanelResult.trades[side]: column
 weir.PanelResult.trades[split_ratio]: column, with splits=True
+weir.PanelResult.trades_by_entry: method
 weir.Portfolio: class (Signal)
 weir.Portfolio.__call__: operator
 weir.Portfolio.absent: attribute, str
@@ -970,7 +991,9 @@ weir.Result.bars[cost_unseen]: column, with costs given over time
 weir.Result.bars[daily_floor]: column, with account_rules=
 weir.Result.bars[day_pnl]: column, with account_rules=
 weir.Result.bars[dd_threshold]: column, with account_rules=
+weir.Result.bars[entries]: column, with pyramiding=
 weir.Result.bars[entry_adverse]: column, with percent costs
+weir.Result.bars[entry_after]: column, with pyramiding=
 weir.Result.bars[entry_bars_left]: column
 weir.Result.bars[entry_blocked]: column, with account_rules=
 weir.Result.bars[entry_impact]: column, with percent costs
@@ -987,20 +1010,34 @@ weir.Result.bars[eval_low]: column, with account_rules=
 weir.Result.bars[eval_state]: column, with account_rules=
 weir.Result.bars[exit2_adverse]: column, with percent costs
 weir.Result.bars[exit2_impact]: column, with percent costs
+weir.Result.bars[exit2_leg]: column, with pyramiding=
 weir.Result.bars[exit2_pnl]: column
 weir.Result.bars[exit2_price]: column
 weir.Result.bars[exit2_qty]: column
 weir.Result.bars[exit2_reason]: column
+weir.Result.bars[exit3_leg]: column, with pyramiding=
+weir.Result.bars[exit3_pnl]: column, with pyramiding=
+weir.Result.bars[exit3_price]: column, with pyramiding=
+weir.Result.bars[exit3_qty]: column, with pyramiding=
+weir.Result.bars[exit3_reason]: column, with pyramiding=
+weir.Result.bars[exit4_leg]: column, with pyramiding=
+weir.Result.bars[exit4_pnl]: column, with pyramiding=
+weir.Result.bars[exit4_price]: column, with pyramiding=
+weir.Result.bars[exit4_qty]: column, with pyramiding=
+weir.Result.bars[exit4_reason]: column, with pyramiding=
 weir.Result.bars[exit_adverse]: column, with percent costs
 weir.Result.bars[exit_impact]: column, with percent costs
+weir.Result.bars[exit_leg]: column, with pyramiding=
 weir.Result.bars[exit_price]: column
 weir.Result.bars[exit_qty]: column
 weir.Result.bars[exit_reason]: column
+weir.Result.bars[exit_size]: column, with pyramiding=
 weir.Result.bars[flat_at]: column, with account_rules=
 weir.Result.bars[flat_gap]: column, with account_rules=
 weir.Result.bars[forgiven]: column
 weir.Result.bars[funding]: column
 weir.Result.bars[impact]: column
+weir.Result.bars[leg_merged]: column, with pyramiding=
 weir.Result.bars[liq_price]: column
 weir.Result.bars[maintenance]: column
 weir.Result.bars[margin_capped]: column
@@ -1023,7 +1060,12 @@ weir.Result.bars[size_zero]: column, with size_at=
 weir.Result.bars[stop]: column
 weir.Result.bars[stop_floor]: column, with a trailing stop
 weir.Result.bars[stop_limit_refused]: column
+weir.Result.bars[target2]: column, with pyramiding=
+weir.Result.bars[target2_qty]: column, with pyramiding=
+weir.Result.bars[target3]: column, with pyramiding=
+weir.Result.bars[target3_qty]: column, with pyramiding=
 weir.Result.bars[target]: column
+weir.Result.bars[target_qty]: column, with pyramiding=
 weir.Result.bars[trade_pnl]: column
 weir.Result.bars[trades_left]: column, with account_rules=
 weir.Result.bars[volume]: column, with capacity=
@@ -1208,6 +1250,7 @@ weir.Result.margin[funding]: key: number
 weir.Result.margin[liquidations]: key: number
 weir.Result.margin[refused]: key: number
 weir.Result.open_trade: attribute, dict
+weir.Result.open_trade[entries]: key, with pyramiding=: number
 weir.Result.open_trade[entry_bar]: key: number
 weir.Result.open_trade[entry_contract]: key, with futures=: str [provisional]
 weir.Result.open_trade[entry_price]: key: number
@@ -1261,6 +1304,7 @@ weir.Result.stats(periods): argument 1, default 252
 weir.Result.stats(rf): argument 4, default 0.0
 weir.Result.strategy: attribute, weir.Strategy
 weir.Result.trades: attribute, DataFrame
+weir.Result.trades[entries]: column, with pyramiding=
 weir.Result.trades[entry_bar]: column
 weir.Result.trades[entry_contract]: column, with futures= [provisional]
 weir.Result.trades[entry_price]: column
@@ -1277,6 +1321,7 @@ weir.Result.trades[roll_costs]: column, with futures= [provisional]
 weir.Result.trades[rolls]: column, with futures= [provisional]
 weir.Result.trades[side]: column
 weir.Result.trades[split_ratio]: column, with splits=True
+weir.Result.trades_by_entry: method
 weir.Returns: class
 weir.Returns(name): argument 2, default None
 weir.Returns(series): argument 1, required
@@ -1461,6 +1506,10 @@ weir.Strategy.live().update().expected_fills[account][adverse]: key, with percen
 weir.Strategy.live().update().expected_fills[account][kind]: key: str
 weir.Strategy.live().update().expected_fills[account][pnl]: key: number
 weir.Strategy.live().update().expected_fills[account][price]: key: number
+weir.Strategy.live().update().expected_fills[account][qty]: key, with pyramiding=: number
+weir.Strategy.live().update().expected_fills[add][kind]: key: str
+weir.Strategy.live().update().expected_fills[add][price]: key: number
+weir.Strategy.live().update().expected_fills[add][qty]: key: number
 weir.Strategy.live().update().expected_fills[close][adverse]: key, with percent costs: number
 weir.Strategy.live().update().expected_fills[close][kind]: key: str
 weir.Strategy.live().update().expected_fills[close][pnl]: key: number
@@ -1508,6 +1557,7 @@ weir.Strategy.live().update().expected_fills[stop][qty]: key, with capacity=: nu
 weir.Strategy.live().update().expected_fills[stop][requested]: key, with capacity=: number
 weir.Strategy.live().update().expected_fills[target][adverse]: key, with percent costs: number
 weir.Strategy.live().update().expected_fills[target][kind]: key: str
+weir.Strategy.live().update().expected_fills[target][leg]: key, with pyramiding=: number
 weir.Strategy.live().update().expected_fills[target][pnl]: key: number
 weir.Strategy.live().update().expected_fills[target][price]: key: number
 weir.Strategy.live().update().expected_fills[target][qty]: key, with capacity=: number
@@ -1519,6 +1569,7 @@ weir.Strategy.live().update().intents[limit entry][price]: key: number
 weir.Strategy.live().update().intents[limit entry][reason]: key: str
 weir.Strategy.live().update().intents[limit entry][side]: key: number
 weir.Strategy.live().update().intents[limit entry][type]: key: str
+weir.Strategy.live().update().intents[limit target][leg]: key, with pyramiding=: number
 weir.Strategy.live().update().intents[limit target][participation]: key, with capacity=: number
 weir.Strategy.live().update().intents[limit target][price]: key: number
 weir.Strategy.live().update().intents[limit target][qty]: key: number
@@ -1543,6 +1594,11 @@ weir.Strategy.live().update().intents[stop account][qty]: key: number
 weir.Strategy.live().update().intents[stop account][reason]: key: str
 weir.Strategy.live().update().intents[stop account][side]: key: number
 weir.Strategy.live().update().intents[stop account][type]: key: str
+weir.Strategy.live().update().intents[stop add][expires_after]: key: number
+weir.Strategy.live().update().intents[stop add][price]: key: number
+weir.Strategy.live().update().intents[stop add][reason]: key: str
+weir.Strategy.live().update().intents[stop add][side]: key: number
+weir.Strategy.live().update().intents[stop add][type]: key: str
 weir.Strategy.live().update().intents[stop entry][expires_after]: key: number
 weir.Strategy.live().update().intents[stop entry][participation]: key, with capacity=: number
 weir.Strategy.live().update().intents[stop entry][price]: key: number
@@ -1619,7 +1675,9 @@ weir.Strategy.live().update().values[cost_unseen]: key, with costs given over ti
 weir.Strategy.live().update().values[daily_floor]: key, with account_rules=: number
 weir.Strategy.live().update().values[day_pnl]: key, with account_rules=: number
 weir.Strategy.live().update().values[dd_threshold]: key, with account_rules=: number
+weir.Strategy.live().update().values[entries]: key, with pyramiding=: number
 weir.Strategy.live().update().values[entry_adverse]: key, with percent costs: number
+weir.Strategy.live().update().values[entry_after]: key, with pyramiding=: number
 weir.Strategy.live().update().values[entry_bars_left]: key: number
 weir.Strategy.live().update().values[entry_blocked]: key, with account_rules=: number
 weir.Strategy.live().update().values[entry_impact]: key, with percent costs: number
@@ -1636,20 +1694,34 @@ weir.Strategy.live().update().values[eval_low]: key, with account_rules=: number
 weir.Strategy.live().update().values[eval_state]: key, with account_rules=: number
 weir.Strategy.live().update().values[exit2_adverse]: key, with percent costs: number
 weir.Strategy.live().update().values[exit2_impact]: key, with percent costs: number
+weir.Strategy.live().update().values[exit2_leg]: key, with pyramiding=: number
 weir.Strategy.live().update().values[exit2_pnl]: key: number
 weir.Strategy.live().update().values[exit2_price]: key: number
 weir.Strategy.live().update().values[exit2_qty]: key: number
 weir.Strategy.live().update().values[exit2_reason]: key: number
+weir.Strategy.live().update().values[exit3_leg]: key, with pyramiding=: number
+weir.Strategy.live().update().values[exit3_pnl]: key, with pyramiding=: number
+weir.Strategy.live().update().values[exit3_price]: key, with pyramiding=: number
+weir.Strategy.live().update().values[exit3_qty]: key, with pyramiding=: number
+weir.Strategy.live().update().values[exit3_reason]: key, with pyramiding=: number
+weir.Strategy.live().update().values[exit4_leg]: key, with pyramiding=: number
+weir.Strategy.live().update().values[exit4_pnl]: key, with pyramiding=: number
+weir.Strategy.live().update().values[exit4_price]: key, with pyramiding=: number
+weir.Strategy.live().update().values[exit4_qty]: key, with pyramiding=: number
+weir.Strategy.live().update().values[exit4_reason]: key, with pyramiding=: number
 weir.Strategy.live().update().values[exit_adverse]: key, with percent costs: number
 weir.Strategy.live().update().values[exit_impact]: key, with percent costs: number
+weir.Strategy.live().update().values[exit_leg]: key, with pyramiding=: number
 weir.Strategy.live().update().values[exit_price]: key: number
 weir.Strategy.live().update().values[exit_qty]: key: number
 weir.Strategy.live().update().values[exit_reason]: key: number
+weir.Strategy.live().update().values[exit_size]: key, with pyramiding=: number
 weir.Strategy.live().update().values[flat_at]: key, with account_rules=: number
 weir.Strategy.live().update().values[flat_gap]: key, with account_rules=: number
 weir.Strategy.live().update().values[forgiven]: key: number
 weir.Strategy.live().update().values[funding]: key: number
 weir.Strategy.live().update().values[impact]: key: number
+weir.Strategy.live().update().values[leg_merged]: key, with pyramiding=: number
 weir.Strategy.live().update().values[liq_price]: key: number
 weir.Strategy.live().update().values[maintenance]: key: number
 weir.Strategy.live().update().values[margin_capped]: key: number
@@ -1669,7 +1741,12 @@ weir.Strategy.live().update().values[size_zero]: key, with size_at=: number
 weir.Strategy.live().update().values[stop]: key: number
 weir.Strategy.live().update().values[stop_floor]: key, with a trailing stop: number
 weir.Strategy.live().update().values[stop_limit_refused]: key: number
+weir.Strategy.live().update().values[target2]: key, with pyramiding=: number
+weir.Strategy.live().update().values[target2_qty]: key, with pyramiding=: number
+weir.Strategy.live().update().values[target3]: key, with pyramiding=: number
+weir.Strategy.live().update().values[target3_qty]: key, with pyramiding=: number
 weir.Strategy.live().update().values[target]: key: number
+weir.Strategy.live().update().values[target_qty]: key, with pyramiding=: number
 weir.Strategy.live().update().values[trade_pnl]: key: number
 weir.Strategy.live().update().values[trades_left]: key, with account_rules=: number
 weir.Strategy.live().update().values[volume]: key, with capacity=: number
@@ -2680,6 +2757,12 @@ weir.lead: function
 weir.lead(): gives weir.Expr
 weir.lead(k): argument 2, default 1
 weir.lead(x): argument 1, required
+weir.leg: function
+weir.leg(): gives weir.leg()
+weir.leg().fraction: attribute, number
+weir.leg().level: attribute, weir.Expr
+weir.leg(fraction): argument 2, default None
+weir.leg(level): argument 1, required
 weir.limit: function
 weir.limit(): gives weir.limit()
 weir.limit().price: attribute
@@ -2750,6 +2833,10 @@ weir.month(tz): argument 2, default 'UTC'
 weir.notional: function
 weir.notional(): gives weir.units()
 weir.notional(x): argument 1, required
+weir.part: function
+weir.part(): gives weir.part()
+weir.part().fraction: attribute, number
+weir.part(x): argument 1, required
 weir.pct_change: function
 weir.pct_change(): gives weir.Expr
 weir.pct_change(k): argument 2, default 1
