@@ -1748,6 +1748,7 @@ class Strategy(Signal):
                 inputs = inputs + [(self.TIME_INPUT, Time)]
                 self._time_name = self.TIME_INPUT
         if self.splits:
+            check_split_of(self.name, inputs)
             inputs = inputs + [(self.SPLIT_INPUT, Ratio)]  # `_run_fn` takes the last ones first
         if self.futures is not None:  # design 0038, phase 2: the roll block's args, after every other input
             price = dict((n, ty) for n, ty in inputs).get("open") or Price
@@ -2478,6 +2479,12 @@ def split_bar_cols(prog, cols) -> dict:
     if not cols or not _splitting(prog) or prog.ir.adjusted or "actions" not in cols:
         return cols
     return {k: v for k, v in cols.items() if k != "actions"}
+
+
+def check_split_of(name, inputs) -> None:
+    if any(n == SPLIT_OF for n, _ in inputs):
+        raise ValueError(f"`{name}` has an input named `{SPLIT_OF}`: a strategy or portfolio that applies splits keeps "
+                         "that name for a column of `live.log`, the splits each row applied. Rename the input")
 
 
 def _split_given(data, cols) -> bool:
@@ -4298,6 +4305,7 @@ class LiveStrategy(LiveSignal):
     def __init__(self, *args, **more):
         super().__init__(*args, **more)
         self._log_t: list = []   # a strategy whose broker splits: each logged row's time (NaN: not given)
+        self._log_when: list = []  # that time as it was given
         self._log_of: list = []  # and its `_split_of`
 
     def update(self, *values, **named) -> Step:
@@ -4305,6 +4313,7 @@ class LiveStrategy(LiveSignal):
         takes ``_delist=True`` on the instrument's last bar (default False). A
         strategy with financing and no ``Time`` input of its own takes the
         bar's time as ``t=`` (its hidden ``_t``)."""
+        when = named.get("t", named.get(Strategy.TIME_INPUT))
         if named and self.signal.sleeves and Strategy.DELIST_INPUT not in named:
             named = {**named, Strategy.DELIST_INPUT: 0.0}
         if named and self.signal._time_name == Strategy.TIME_INPUT and Strategy.TIME_INPUT not in named \
@@ -4324,13 +4333,14 @@ class LiveStrategy(LiveSignal):
             if self.signal.splits and self._row != row:
                 if t_split is None:  # positional values too: a `Time` input is among them
                     t_split = live_split_time(self.signal, named or dict(zip(self._names, values)), required=False)
-                of = ""
+                of = ""  # NOT_SAID
                 if t_split is not None:
                     live_splits(self).catch_up(row, (None,) if row else ())
                     live_splits(self).took(self._row)
                     q = named.get(SPLIT_INPUT) if named else dict(zip(self._names, values)).get(SPLIT_INPUT)
                     of = live_splits(self).commit(None, t_split, None if q is None else float(q))
                 self._log_t.append(math.nan if t_split is None else t_split)
+                self._log_when.append(when)
                 self._log_of.append(of)
             elif self.signal.splits:
                 self._splits = splits  # a refused row changes nothing
@@ -4387,23 +4397,26 @@ class LiveStrategy(LiveSignal):
             t = _bar_times_us(s, data, cols, required=False)
             sp = live_splits(self)
             split = np.asarray(cols[SPLIT_INPUT] if SPLIT_INPUT in cols else data[SPLIT_INPUT], dtype=np.float64)
-            from .live import known_us, split_of
+            from .live import NONE, NOT_SAID, known_us, names_in, split_of
             of = [split_of(v) for v in data[SPLIT_OF]] if _has_column(data, SPLIT_OF) else [None] * len(split)
             from .actions import effective_us
             ev = None if table is None else _quiet_events(table)
             acts = ([], []) if ev is None else (effective_us(ev), np.asarray(ev["split"], dtype=np.float64))
             if t is None and len(split):
                 sp.replay_untimed(of, *acts)
+                of = [NOT_SAID if words is None else words or NONE for words in of]
                 sp.took(self._row + len(split))
             elif t is not None and len(t):  # each row's `_split_of`, or its `_split`, says which splits it applied
+                sp.named = {None: names_in(of)}
                 sp.seed(None, *acts, None if ev is None else known_us(ev))
                 sp.replaying = True
                 stream, sp._stream = sp._stream, None  # written once, after the last row
                 of = [sp.commit(None, ti, q, words) for ti, q, words in zip(t.tolist(), split.tolist(), of)]
+                sp.named = {}
                 sp.replayed(None)
                 sp.replaying, sp._stream = False, stream
                 sp._dump()
-            self._logged(t, ["?" if words is None else words for words in of])
+            self._logged(t, data, of)
             return out
         if table is None:
             raise MissingActionsError(f"`{s.name}` rescales across splits (design 0020): {SPLIT_NEEDED}")
@@ -4417,22 +4430,25 @@ class LiveStrategy(LiveSignal):
         for i, ti in enumerate(t):
             q[i] = sp.peek(None, float(ti), sp.rows, False, warmup=True)
             of.append(sp.commit(None, float(ti)))
-        self._logged(t, of)
+        self._logged(t, data, of)
         return {**out, SPLIT_INPUT: q}
 
-    def _logged(self, t, of) -> None:
-        """The times (None: not known) and `_split_of` of a warmup's rows, for ``log``."""
+    def _logged(self, t, data, of) -> None:
+        """The times (None: not known), as given and in µs, and `_split_of` of a warmup's rows, for ``log``."""
+        import pandas as pd
         self._log_t += [math.nan] * len(of) if t is None else list(map(float, t))
+        index = getattr(data, "index", None)
+        self._log_when += list(index) if t is not None and isinstance(index, pd.DatetimeIndex) else [None] * len(of)
         self._log_of += of
 
     def _warmup_state(self) -> tuple:
         logs, fields = super()._warmup_state()
-        return ([*logs, self._log_t, self._log_of] if self.signal.splits else logs), fields
+        return ([*logs, self._log_t, self._log_when, self._log_of] if self.signal.splits else logs), fields
 
     @property
     def log(self):
         """``LiveSignal.log``. For a strategy whose broker splits, indexed by the rows' times when every update gave its
-        time and no input holds it, and with a column `_split_of` that names the splits each row applied, so that
+        time and no input holds it (as they were given, or in UTC), and with a column `_split_of` that names the splits each row applied, so that
         ``warmup(live.log, actions=...)`` needn't guess. A backtest doesn't read it."""
         out = super().log
         if not self.signal.splits:
@@ -4440,8 +4456,18 @@ class LiveStrategy(LiveSignal):
         t = np.asarray(self._log_t, dtype=np.float64)
         if len(t) and not np.isnan(t).any() and (np.diff(t) > 0).all() and not any(
                 ty is not None and ty.is_time and not n.startswith("_") for n, ty in self.signal.inputs):
+            import pandas as pd
+
+            from .actions import _times_us
             from .live import _us_times
-            out.index = _us_times(t)
+            index = None
+            if not any(v is None or isinstance(v, (int, float, np.number)) for v in self._log_when):
+                try:
+                    index = pd.Index(self._log_when)
+                except (TypeError, ValueError):  # some with a time zone and some without
+                    pass
+            same = isinstance(index, pd.DatetimeIndex) and np.array_equal(_times_us(index), t)
+            out.index = index if same else _us_times(t)
         if len(self._log_of) == len(out):
             out[SPLIT_OF] = np.array(self._log_of, dtype=object)
         return out

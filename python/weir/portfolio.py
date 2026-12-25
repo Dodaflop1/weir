@@ -178,6 +178,7 @@ class Portfolio(Signal):
                 inputs = inputs + [(self.TIME_INPUT, Time)]
                 self._time_name = self.TIME_INPUT
         if self.splits:
+            orders.check_split_of(self.name, inputs)
             inputs = inputs + [(self.SPLIT_INPUT, Ratio)]  # last: `_run_fn` takes it first
         self._where = where
         return inputs, None, diags, where  # the return annotation is `Weights`

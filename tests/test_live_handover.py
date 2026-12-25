@@ -17,7 +17,7 @@ import pandas as pd
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
 
 import weir  # noqa: E402
-from weir import (Orders, Price, Time, Weights, adjusted, lag, portfolio, strategy, units, where)  # noqa: E402
+from weir import (Events, Orders, Price, Time, Weights, adjusted, lag, portfolio, strategy, units, where)  # noqa: E402
 from weir.orders import MissingActionsError  # noqa: E402
 
 ENGINES = ["python"] + (["rust"] if weir.engine() == "rust" else [])
@@ -1088,6 +1088,108 @@ class WhatTheLogSays(unittest.TestCase):
                 live = self.on(program, engine, self.old_logs(old.log)["old"], *acts)
                 self.assertEqual(live._splits.pending.get(None), [])
                 self.assertEqual(self.step(live, 3), 10.0)
+
+    def test_an_older_log_joined_to_a_new_one(self):
+        """Its rows have a blank `_split_of`: they don't say what they applied."""
+        for program, engine, old in self.each():
+            acts = (3.0, 1, DAYS[3] + HOUR), (3.0, 4, DAYS[5] + HOUR)
+            for i in range(7):
+                self.step(old, i, **({"_split": 3.0} if i == 1 else {}))
+                for act, bar in zip(acts, (3, 5)):
+                    if i == bar:
+                        self.push(old, *act)
+            want = self.step(old, 7)
+            log = old.log.iloc[:7]
+            for blank in (float("nan"), None, "", pd.NA):
+                for n in (2, 4, 7):  # how many rows come from the older log
+                    with self.subTest(program=program.name, engine=engine, blank=blank, n=n):
+                        both = log.assign(_split_of=[blank] * n + log["_split_of"].tolist()[n:])
+                        live = self.on(program, engine, both, *acts)
+                        try:
+                            got = self.step(live, 7)
+                        except MissingActionsError:
+                            continue
+                        self.assertEqual(got, want)
+            joined = pd.concat([log.iloc[:4].drop(columns="_split_of"), log.iloc[4:]])
+            with self.assertRaises(MissingActionsError):
+                self.step(self.on(program, engine, joined, *acts), 7)
+
+    def test_two_splits_of_one_ratio(self):
+        """One of them is the `_split` given; which, the later row that names the other tells."""
+        for program, engine, old in self.each():
+            acts = (2.0, 3, DAYS[3] + HOUR), (2.0, 2.5, DAYS[3] + 2 * HOUR)
+            for i in range(4):
+                self.step(old, i, **({"_split": 2.0} if i == 3 else {}))
+            self.push(old, *acts[0])
+            self.push(old, *acts[1])
+            self.step(old, 4)
+            self.assertEqual(old.log["_split"].tolist(), [1.0, 1.0, 1.0, 2.0, 2.0])
+            for parts in ((5,), (4, 5), (2, 4, 5)):
+                with self.subTest(program=program.name, engine=engine, parts=parts):
+                    live, a = program.live(engine=engine, clock=lambda: 0.0), 0
+                    for b in parts:
+                        live.warmup(old.log.iloc[a:b], actions=self.table(*acts))
+                        a = b
+                    self.assertEqual(self.step(live, 5), 40.0)
+
+    def test_a_split_given_against_the_one_known(self):
+        """1 was given where 2 was due: a reverse split pushed for that row may be why."""
+        for program, engine, old in self.each():
+            acts = (2.0, 3, DAYS[1]), (0.5, 3, DAYS[3] + HOUR)
+            self.push(old, *acts[0])
+            for i in range(4):
+                self.step(old, i, **({"_split": 1.0} if i == 3 else {}))
+            again = self.on(program, engine, old.log, acts[0])
+            for how, live in (("live", old), ("restarted", again)):
+                with self.subTest(program=program.name, engine=engine, how=how):
+                    self.push(live, *acts[1])
+                    with self.assertRaisesRegex(MissingActionsError, "whether the split of 0.5"):
+                        self.step(live, 4)
+                    self.assertEqual(self.step(live, 4, _split=1.0), 10.0)
+
+    def test_the_name_of_the_column_is_reserved(self):
+        def rules(open: Price, high: Price, low: Price, close: Price, _split_of: Price) -> Orders:
+            return Orders(1.0)
+
+        def held(open: Price, close: Price, _split_of: Price) -> Weights:
+            return Weights(where(close > 0.0 * close, 0.5, 0.0))
+        for make in (lambda: strategy(size=units(1), splits=True)(rules), lambda: portfolio(splits=True)(held)):
+            with self.assertRaisesRegex(ValueError, "input named `_split_of`.* Rename the input"):
+                make()
+        strategy(size=units(1))(rules)  # one that doesn't apply splits may have it
+
+    def test_other_text_in_the_column(self):
+        for bad in ("2-for-1", "x:2.0", 2.0, "1717632000000000:"):
+            live = hold.live()
+            log = BARS.iloc[:3].assign(_split=1.0, _split_of=["-", bad, "-"])
+            with self.assertRaisesRegex(ValueError, "names the splits each row applied"):
+                live.warmup(log, actions=ACTIONS)
+            panel = hold_panel.live(universe=["A"])
+            with self.assertRaisesRegex(ValueError, "names the splits each row applied"):
+                panel.warmup(log.assign(instrument="A").set_index("instrument", append=True))
+
+    def test_the_times_are_as_they_were_given(self):
+        for zone in (None, "UTC", "America/New_York"):
+            with self.subTest(zone=zone):
+                days = DAYS.tz_convert(zone) if zone else DAYS.tz_localize(None)
+                live = hold.live()
+                live.warmup(BARS.iloc[:2].set_axis(days[:2]).assign(_split=1.0))
+                for i in (2, 3):
+                    live.update(t=days[i], **row(i))
+                self.assertEqual(list(live.log.index), list(days[:4]))
+                self.assertEqual(str(live.log.index.tz), str(days.tz))
+        live = hold.live()
+        for t in (DAYS[0], DAYS.tz_localize(None)[1], DAYS[2].value // 1000):  # of different kinds: UTC
+            live.update(t=t, **row(0))
+        self.assertEqual(list(live.log.index), list(DAYS[:3]))
+
+        @strategy(size=units(10))
+        def plain(t: Time, open: Price, high: Price, low: Price, close: Price, e: Events(x=Price, bar="1D")) -> Orders:
+            return Orders(1.0)
+        live = plain.live(clock=lambda: 0.0)
+        live.update(t=DAYS[0], **row(0))
+        self.assertEqual(list(live.log.index), [0])  # it applies no splits
+        self.assertNotIn("_split_of", live.log)
 
     def test_a_split_given_for_two_with_one_not_pushed_yet(self):
         for program, engine, old in self.each():
