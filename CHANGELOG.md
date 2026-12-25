@@ -2,6 +2,15 @@
 
 What changed in each release of Weir (`weir-signals` on PyPI and crates.io), written for people who use it. Design numbers point to the documents in [`docs/design/`](docs/design/). What an upgrade may change, today and from 1.0, is in [Upgrading Weir](docs/explanation/compatibility.md).
 
+## Unreleased
+
+### Added
+
+- **Tracked datasets and a trial ledger** ([design 0027](docs/design/0027-holdout-and-ledger.md)). `weir.dataset(path, track=True, who=...)` opens a data file and keeps a record next to it of every backtest and sweep run on it. `ds.ledger.stats()` and `sw.report()` then give the deflated Sharpe ratio, the effective number of trials and the max-statistic p-value against every trial made on that data, not one sweep's alone. Pass the dataset where a frame goes; results are the same, bit for bit, and nothing changes for data you don't track.
+- **A locked holdout.** `weir.dataset(..., holdout="2025-07-01")` keeps every row from that time on out of every backtest, sweep and frame, until `ds.unlock(program, reason=...)` tests a program on it, once, and records it.
+- **Plain frames of a tracked file are recognised.** While a tracked dataset is open, a frame of its rows passed to `backtest` or `weir.sweep` is recorded as a run on it. `weir.ledger.recognise(False)` turns this off.
+- Warnings: W0925 (a tracked file's rows changed), W0926 (a damaged ledger), W0927 (a plain frame that holds locked rows), W0928 (a run on a holdout that is already unlocked) and W0929 (a sweep's own statistics, when the ledger holds more trials).
+
 ## 0.9.0 (December 2026)
 
 Everything merged since 0.8.1, up to 23 December 2026. This release adds paper trading, corrects results, and makes now the changes that could break code, so that 1.x won't have to. It also starts the trial of 1.0 ([design 0042](docs/design/0042-stability.md), D16), which lasts at least eight weeks and until the shadow run, a daily check of one strategy against its backtest, has ended (4 March 2027 at the earliest).

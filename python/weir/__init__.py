@@ -21,6 +21,7 @@ del _fragility
 from .checks import CheckReport, check_data
 from .compiler import IR, LiveSignal, Signal, signal
 from .diagnostics import EngineWarning, WeirError, WeirWarning, explain_error
+from .ledger import Dataset, dataset
 from .live import load_state
 from .sweep import SweepResult, sweep
 from .snapshot import (CorruptSnapshotError, SnapshotError, TruncatedSnapshotError, UnsupportedVersionError,
@@ -82,5 +83,5 @@ __all__ = [
     "stop", "stop_limit", "trail", "Breakeven", "units", "contracts", "notional", "percent_of_equity", "risk",
     "portfolio", "Portfolio", "Weights", "PortfolioResult",
     "sweep", "SweepResult", "Returns",
-    "check_data", "CheckReport",
+    "check_data", "CheckReport", "dataset", "Dataset",
 ]

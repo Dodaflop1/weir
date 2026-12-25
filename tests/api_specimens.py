@@ -8,7 +8,9 @@ adds is listed ``with`` that option.
 
 from __future__ import annotations
 
+import contextlib
 import importlib
+import io
 
 import numpy as np
 import pandas as pd
@@ -68,7 +70,8 @@ class Specimens:
 
     def run(self):
         for part in (self.expressions, self.values, self.signals, self.strategies, self.portfolios,
-                     self.events, self.futures, self.research, self.sweeps, self.data, self.paper, self.errors):
+                     self.events, self.futures, self.research, self.sweeps, self.datasets, self.data, self.paper,
+                     self.errors):
             part()
 
     # --- results ------------------------------------------------------------------------
@@ -623,6 +626,34 @@ class Specimens:
         for k in scored.walk_forward(train=100, test=40)["stats"]:
             if f"{name}.walk_forward()[stats][{k}]" not in ls.facts:
                 ls.facts.put(f"{name}.walk_forward()[stats][{k}]", "key, for a signal")
+
+    def datasets(self):
+        ls = self.list
+        bars().to_csv("tracked.csv")
+        ds = weir.dataset("tracked.csv", track=True, freq="D", periods=365, who="ab")
+        ls.object(ds)
+        ds.frame(), ds.between("2023-12-01", "2024-03-01")
+        simple().backtest(ds)
+        sw = weir.sweep(simple, ds, grid={"n": [3, 8]}, workers=1)
+        plain = weir.sweep(simple, bars(seed=4), grid={"n": [3, 8]}, workers=1).report(draws=50, blocks=4)
+        report = sw.report(draws=50, blocks=4)
+        for k in report.index.difference(plain.index):
+            ls.facts.put(f"weir.SweepResult.report()[{k}]", "key, on a tracked dataset")
+        name = ls.object(ds.ledger)
+        ls.columns(f"{name}.entries()", ds.ledger.entries(), index=True)
+        ls.columns(f"{name}.trials()", ds.ledger.trials())
+        ls.keys(f"{name}.stats()", ds.ledger.stats())
+        ds.ledger.acknowledge(reason="a look")
+        with contextlib.redirect_stdout(io.StringIO()):   # a declaration prints the dataset
+            for file, programs in (("one.csv", simple()), ("three.csv", [simple(3), simple(5), simple(8)])):
+                df = bars()
+                df.to_csv(file)
+                ds = weir.dataset(file, track=True, holdout=df.index[200], who="ab")
+                found = ds.unlock(programs, reason="chosen", who="ab")
+                name = ls.object(found)
+                ls.keys(f"{name}.record", found.record)
+                ls.keys(f"{name}.stats", found.stats[0] if isinstance(found.stats, list) else found.stats)
+                ds.holdout_frame(), ds.declare_next_holdout(who="ab")
 
     # --- data --------------------------------------------------------------------------------------
     def data(self):

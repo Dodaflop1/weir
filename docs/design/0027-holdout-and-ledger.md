@@ -1,6 +1,6 @@
 # Design: a locked holdout and a trial ledger (LUC-88)
 
-Status: **Approved (owner, 11 Dec 2026)**, with the recommended answer to each of §11's four questions. Nothing here is built. The measurements in §5 come from throwaway scripts run on the current `main` (a 4-vCPU cloud VM, numpy with OpenBLAS); they are described where they are used and are not committed. Revised after a review from another session: per-period multipliers keyed by time (D8), a late holdout refused (D6), the control's probes and a sweep's inner backtests not recorded (D3), the real cost of a tracked backtest (§4.3), float32-rounding equality (§5.1), one maxima file per pool, sha256 returns fingerprints, and §11's questions for the owner, since decided. Warning codes W0925–W0929 are this design's allocation. No IR version, op, input kind, FFI function or engine change is needed (D11). `python/weir/research.py` and `case-studies/bull-flag/` stay byte for byte the same (§6.3).
+Status: **Approved (owner, 11 Dec 2026)**, with the recommended answer to each of §11's four questions. **Phases 1 to 3 are built (§13); phase 4 is not.** The measurements in §5 come from throwaway scripts run on the current `main` (a 4-vCPU cloud VM, numpy with OpenBLAS); they are described where they are used and are not committed. Revised after a review from another session: per-period multipliers keyed by time (D8), a late holdout refused (D6), the control's probes and a sweep's inner backtests not recorded (D3), the real cost of a tracked backtest (§4.3), float32-rounding equality (§5.1), one maxima file per pool, sha256 returns fingerprints, and §11's questions for the owner, since decided. Warning codes W0925–W0929 are this design's allocation. No IR version, op, input kind, FFI function or engine change is needed (D11). `python/weir/research.py` and `case-studies/bull-flag/` stay byte for byte the same (§6.3).
 
 ## 1. Problem
 
@@ -368,3 +368,34 @@ The owner accepted the recommended answer to each of the four questions below (Q
 - J. P. Simmons, L. D. Nelson and U. Simonsohn (2011), "False-Positive Psychology: Undisclosed Flexibility in Data Collection and Analysis Allows Presenting Anything as Significant", *Psychological Science* 22(11).
 - A. Gelman and E. Loken (2013), "The Garden of Forking Paths: Why Multiple Comparisons Can Be a Problem, Even When There Is No 'Fishing Expedition' or 'p-Hacking' and the Research Hypothesis Was Posited Ahead of Time", working paper, Columbia University.
 - Design 0017 (parameter sweeps and overfitting statistics), D7–D9, §4.3, §10, §12 and §17; design 0006 §5.1 (program fingerprints); the bull-flag case study's pre-registration and shadow ledger.
+
+## 13. Phases 1 to 3 as built
+
+Built as designed, in `python/weir/ledger.py`. §7.1's tests are in `tests/test_ledger.py`, and each planted bug of §7.2 was planted and caught. What follows is where the design left something open, or the build differs from its text.
+
+**What the design left open**
+
+- **Tags (D4).** `weir.dataset(path, tag="trend")` labels the runs made through that object. `ds.ledger.stats(tag=)` gives the subset's count, variance and DSR. The pooled maxima can't be split by tag, so `p_max_ledger`, `n_eff_ledger` and `dsr_eff_ledger` are NaN there.
+- **`weir.research.fragility`** (design 0026, built after this design). Its baseline is one trial. Its stresses choose nothing, like the random-entry control's runs, and aren't counted.
+- **Signals can't unlock a holdout.** A signal has no equity, so `stats()` has nothing to read. `ds.unlock(signal)` is refused before anything is read.
+- **Programs that need more than the file** (an event table, or columns made by a sweep's factory) can't unlock a holdout yet, because `unlock` takes no extra inputs. The missing input is an error, and the holdout stays locked.
+- **`ledger_dir=` and other data (§11, Q3).** A revision and another file both change the fingerprint. The manifest's sampled rows tell them apart: if at least half of those found hold the same values it is a revision (W0925), otherwise the ledger is refused with both fingerprints.
+- **Rows added at the end** of a dataset without a holdout change its fingerprint too, but nothing that was read has changed. The ledger records them on a `revise` line, without W0925.
+- **A score's horizon** (design 0030 D12, built after this design). The pool of a scored sweep is named after its score and its horizon (`ic_h5`), and its multipliers come in blocks of three horizons, as the sweep's own do. `ds.ledger.stats(measure="ic_h5")` reads it.
+- **Two counts.** `n_ledger` counts distinct returns. `n_all` counts distinct (program, rows) pairs, counted or not, so a repeated backtest adds to neither.
+- **`declare_next_holdout`** starts after the last row present at the unlock, or after the last row a recorded run has read since, if that is later. Both of D6's and D7's rules then hold.
+
+**What differs from the text**
+
+- **A setting takes about 110 bytes in `runs/`, not 50 (§5.4):** two sha256 hashes, and the skewness and kurtosis, which the DSR of a trial from an earlier run needs.
+- **Each line also holds its own sha256,** so an edited last line shows without waiting for the next one.
+- **The sweep keeps its own `freq` and `periods`.** If they aren't the dataset's, each setting's returns are resampled twice: once for the sweep, whose rows equal a sweep on the frame, and once for the ledger.
+- **A dataset object opened before a holdout was declared** still holds the rows. A run on it, if it holds locked ones, is refused.
+- **A holdout that starts inside a period** (at noon, with daily periods): that period is not one of the holdout's in the unlock's statistics.
+- **Recognition compares up to 64 of the sampled rows** it finds in a frame, and skips columns that are constant over the sample. It takes 4 ms per sampled part on 140,000 rows. A frame of the data that reaches past the holdout's start is an untracked look even if none of the holdout's own samples are in it.
+- **The memory guard:** a process keeps at most 6,500 periods of multipliers (260 MB). A longer grid draws the rest again on each run, on up to 8 threads: about 2 seconds at 30,000 periods on 4 cores. Weir prints this when tracking of such a grid starts.
+- **A new manifest is written before its ledger line,** as `manifest.json.next`, and takes the old one's place after it. So are a sweep's file and the pooled maxima. A run cut short before its line changes nothing, and a crash or a file in use after it loses nothing: the next read finishes the step. Once the line is written, an unlock always returns its result.
+- **`.gitattributes`** in the directory (`* -text`) keeps git on Windows from changing line ends, which would break every hash. A holdout is refused while any line of the ledger is missing or unreadable, acknowledged or not, because what those runs read isn't known. A file in `runs/` or `maxima/` that no line names, and maxima that aren't the recorded ones, are signs of missing lines. Lines cut from the end leave no sign if none of those runs was a sweep or raised a maximum: a repeat, a flat trial, a signal without a score.
+- **Recognition reads samples made when the dataset is opened,** not the manifest's, so it also knows the rows added since the declaration. Columns that come with no times (arrays in a dict, or as keywords) are matched by position, when there are as many as the dataset has rows. A file open under two ledgers is recorded in both, and if one can't be written the result is still given, with W0926. Of the columns a frame shares with the data, one must have mostly different values, such as a price: a flag or an hour of the day can agree by chance. Data whose every column takes few values isn't recognised.
+
+**The samples in the manifest can be read back.** §4.7 stores a 64-bit hash of each sampled value, and the salt is beside it. A price has few likely values, so trying them all recovers it: the review of the build recovered every sampled close. That includes the holdout's. The README says so. Since recognition no longer reads them, their only use left is telling a revision from another file with `ledger_dir=`. *Proposed, not built:* keep one hash per sampled row over all its columns together, and none for the holdout. A single price could then not be tried alone.

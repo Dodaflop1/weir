@@ -39,7 +39,7 @@ from typing import NamedTuple
 
 import numpy as np
 
-from . import checks, engine_py, frames, orders, panel
+from . import checks, engine_py, frames, ledger, orders, panel
 from .compiler import _STATE, MULTI_OUT, PORTFOLIO_OP, Signal, _ast_loc, _engine
 from .diagnostics import Diagnostic, WeirError, WeirWarning
 from .expr import Expr, report
@@ -405,6 +405,7 @@ class Portfolio(Signal):
             warnings.warn(f"W0907: `{self.name}` fills at the close its weights read (fills=\"close\"): an "
                           "optimistic baseline no live process can trade; the default fills at the next open",
                           WeirWarning, stacklevel=2)
+        data, recorder = ledger.enter(self, data, cols)  # a tracked dataset (design 0027)
         kind = panel.kind(data, self._bar_cols(cols))
         if kind is not None:
             absent = self._absent_fills()
@@ -419,7 +420,7 @@ class Portfolio(Signal):
         out._events_later = self._event_rows_later(layout)
         out._warn()
         checks.warn(checks.portfolio_fills(out.bars, layout.cache.get("checks")))  # W0934 (design 0028, D6)
-        return out
+        return ledger.done(recorder, out)
 
     def _read(self, data, cols):
         """One instrument never delists, unless the data says so."""

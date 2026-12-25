@@ -461,6 +461,10 @@ PRELUDE = {
         hold_result = buy_and_hold.backtest(ohlcv(300, days))
         returns = pd.DataFrame(rng.normal(0.0002, 0.01, (1000, 40)),
                                index=pd.date_range("2021-01-01", periods=1000, freq="D"))   # 40 settings' returns
+
+        import os
+        os.makedirs("data", exist_ok=True)
+        ohlcv(12_000, pd.date_range("2025-01-01", periods=12_000, freq="15min")).to_csv("data/btc_15m.csv")
     """,
     "docs/rust.md": """
         import numpy as np
@@ -716,9 +720,9 @@ class Reference(unittest.TestCase):
     def test_the_public_submodules_and_what_is_private(self):
         wr.check_submodules(self.weir)
         page = wr.submodules_page(self.weir)
-        self.assertEqual(len(wr.SUBMODULES), 8)
+        self.assertEqual(len(wr.SUBMODULES), 9)
         for anchor in ("research.stats", "ta.rsi", "margin.funding_per_bar", "futures.NQ", "calendars.restamp_daily",
-                       "actions.split_column", "run.Runner"):
+                       "actions.split_column", "ledger.recognise", "run.Runner"):
             self.assertIn(f'<span id="{anchor}"></span>', page)
         self.assertIn("NQ = Spec('NQ'", page)
         self.assertIn("| `IR` | everything but `to_text` |", page)

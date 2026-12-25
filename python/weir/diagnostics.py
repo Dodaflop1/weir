@@ -927,6 +927,85 @@ out-of-sample series is that short. A score function of your own can set
 design 0025 uses that.)"""
 
 
+EXPLANATIONS["W0925"] = """Runtime warning: a tracked dataset's rows changed since they were last recorded.
+
+A dataset opened with `weir.dataset(path, track=True)` keeps the fingerprint
+of its rows in its ledger (design 0027, §4.1). The file now holds other rows:
+a vendor revised a value, a column was added or renamed, or the file was
+written in a format that rounds. The dataset opens all the same, and the
+ledger records the new fingerprint. Trials made on either version count,
+since they were tries at the same question.
+
+If the change is a surprise, find out what changed before you run anything.
+Rows added after the last one are not a revision and don't warn. A change of
+file format that keeps every value keeps the fingerprint."""
+
+
+EXPLANATIONS["W0926"] = """Runtime warning: a dataset's ledger is damaged.
+
+Each line of a ledger holds the hash of the line before it, and of the
+files it speaks of (design 0027, D10). They no longer agree, or the last line
+was cut off, as when a process is killed or a disk fills up. The message says
+which: a line that was edited, removed or moved, a line cut off, the pooled
+maxima, the manifest, a sweep's file under `runs/`, or a file that no line
+names, which means lines were removed. A file open under two ledgers also
+gives it when a run could be written in one of them and not in the other.
+
+What was lost can't be counted, so the ledger's figures may be too
+favourable: they count fewer trials than were made. Restore the files from a
+backup or from git if you can. Otherwise `ds.ledger.acknowledge(reason=...)`
+writes down that you have seen it, and why it happened, and the warning stops
+until something else changes. The reason stays in the ledger."""
+
+
+EXPLANATIONS["W0927"] = """Runtime warning: a plain frame holds rows of a locked holdout.
+
+This process has a tracked dataset open whose holdout is locked, and the
+frame passed to `backtest` or `weir.sweep` holds rows of it: usually the same
+file read with pandas, instead of through `weir.dataset` (design 0027, §4.7).
+The run goes on, and its result has seen the holdout. So the ledger records it
+as an untracked look, and `ds.ledger.stats()` and `sw.report()` count those
+under `untracked` from now on.
+
+Pass the dataset itself, `strategy.backtest(ds)`: its rows end before the
+holdout. When you have chosen the program to test on it, use
+`ds.unlock(program, reason=...)`, which is what the holdout is for. If this
+look was an accident and nothing was decided from it, say so where you report
+the result; the ledger can't know. `weir.ledger.recognise(False)` turns the
+check off, and writes that in the ledger too."""
+
+
+EXPLANATIONS["W0928"] = """Runtime warning: a run read a holdout that has been unlocked.
+
+The dataset had a holdout, rows that no run could read until
+`ds.unlock(program, reason=...)` tested one program on them, once (design
+0027, §4.4). That has happened, so the rows are part of `ds.frame()` again.
+Whatever is chosen from now on was chosen by someone who could have seen
+them: results over those periods are in sample, like the rest.
+
+This is expected when you deploy the program and want its indicators warm, or
+study what went wrong. It is not a second test. For one, call
+`ds.declare_next_holdout()`, which locks the rows still to come. To research
+without reading the old holdout, use `ds.between(start, end)`. The warning is
+given once per process, and the ledger marks each such run."""
+
+
+EXPLANATIONS["W0929"] = """Runtime warning: the sweep's own statistics count only its settings.
+
+The sweep ran on a tracked dataset (`weir.dataset`), whose ledger holds more
+trials than this sweep made: earlier sweeps, or single backtests. The sweep's
+deflated Sharpe ratio, effective number of trials and max-statistic p-value
+count its own settings alone, as they always have, so they don't know about
+the rest of the search (design 0027, §1). In a simulation of ten sweeps on
+returns with no edge, stopping at the first one that looked good, 41% found a
+p-value below 0.05.
+
+`sw.report()` also gives the figures that count every trial on the data:
+`dsr_ledger`, `n_eff_ledger` and `p_max_ledger`. `ds.ledger.stats()` gives
+them for the best trial of all. They are valid for one look: a p-value read
+after every sweep, to decide when to stop, is still too favourable."""
+
+
 EXPLANATIONS["W0980"] = """Runtime warning: an old `exchange_calendars` ends the CME day an hour late.
 
 A `CMES` calendar (or `CME`, `CBOT`, `COMEX` or `NYMEX`, which are the same

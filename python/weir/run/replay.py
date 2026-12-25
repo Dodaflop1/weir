@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from .. import ledger
 from . import program as programs
 from .book import STEP_COLUMNS, TRADE_COLUMNS, Book, Rebuild
 from .errors import DataError, ParityError, Refused, WriteError
@@ -128,7 +129,7 @@ class Check:
     def backtest(self):
         """``strategy.backtest(journal)``, quietly: its warnings are about the data, and the user's to ask for."""
         frame = self.frame()
-        with warnings.catch_warnings():
+        with ledger.inside(), warnings.catch_warnings():  # a check, not a trial (design 0027)
             warnings.simplefilter("ignore")
             try:
                 return self.program.backtest(frame, engine=self.engine)
