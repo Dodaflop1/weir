@@ -1854,6 +1854,10 @@ class Strategy(Signal):
         backtest has already warned about the same data."""
         return not self._entries_from_data
 
+    @property
+    def _entries_from_probe(self) -> bool:
+        return self._entries_from_data
+
     def _broker_warnings(self, res, stacklevel=4) -> None:
         """The broker's runtime warnings, once per backtest: W0955 (design 0036), capacity's (0021), margin's and
         financing's (0022)."""

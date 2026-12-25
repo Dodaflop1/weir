@@ -244,6 +244,8 @@ class CsvBars:
                                             (0.0, 1e10, "seconds since 1970"),
                                             (1e10, 4.2e12, "milliseconds since 1970"),
                                             (1e17, math.inf, "nanoseconds since 1970")) if low <= top < high), None)
+        if 1.9e11 <= top < 2.2e11 and clock._reads(top, "%Y%m%d%H%M"):
+            unit = "a date such as 202401010930"
         if unit is not None:
             raise DataError(f"the times of `{what}` look like {unit}; whole numbers are microseconds since 1970. Write "
                             "them as dates and times (2024-01-31 09:30), which also works for times near 1970")

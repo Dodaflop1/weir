@@ -737,6 +737,11 @@ def prepare(decl: EventDecl, table, *, single: bool) -> EventTable:
     log = LOG_MARK in cols  # an event log (phase 2): `known_at` is the effective time less the delay
     known = np.asarray(_known_at(cols, index, decl, name, log), dtype=np.float64)
     E = len(known)
+    if E and not log:  # events stamped in seconds are all in 1970: visible from the first row
+        from . import checks
+        raw = cols["known_at"] if "known_at" in cols else index
+        ends = np.array([known.min(), known.max()])
+        checks.warn(checks.safely(checks.units, f"known_at` of `{name}", raw, ends, True))
     reported = known
     if log:
         reported = np.asarray(_known_at({"known_at": cols[LOG_MARK]}, None, decl, name, log), dtype=np.float64)

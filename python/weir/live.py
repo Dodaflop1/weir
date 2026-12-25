@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from . import clock, durations, ticks
+from . import checks, clock, durations, ticks
 from .panel import LIVE_LABEL
 from .snapshot import WrongProgramError
 
@@ -166,6 +166,7 @@ class LiveEvents:
         self.decls = [d for _, d in signal.event_inputs]
         self.clock = clock if clock is not None else _time.time
         self.warned = False
+        self.told: set = set()  # W0983, once a push has shown it
         self.late: list = []
         self._late = {}  # (input, seq) -> LateEvent, until it is applied
         self._log = [[] for _ in self.names]  # per input: (instrument, e, seq, values)
@@ -201,6 +202,7 @@ class LiveEvents:
         p = self._period(decl, period, label)
         rev = self._revision(decl, revision, label)
         now = self.now()
+        checks.pushed_unit(label, known_at, known, self.told)
         if not math.isnan(p) and known < p:
             warnings.warn(f"W0918: an event of `{label}` was known before its period ended (`known_at` < `period`): "
                           "usually a vendor error, or `period` and `known_at` swapped", _warning(), stacklevel=4)
@@ -475,6 +477,7 @@ class LiveSplits:
         self.unsure: dict = {}     # instruments with rows these don't know of, until their next row, in lane order
         self.gap: dict = {}        # instrument -> the time by which its rows these don't know of had ended
         self._n = 0
+        self.told: set = set()  # W0983, once a push has shown it
         self._stream = stream
         memo = stream.split_memo if stream is not None else b""
         if memo:
@@ -634,6 +637,7 @@ class LiveSplits:
             q, d, r = (_number(v, label, f) for v, f in ((split, "split"), (cash, "cash"), (roll, "roll")))
             known = _us(stamp(known_at) if isinstance(known_at, str) else known_at, f"known_at` of `{label}")
             _check_action([eff, q, d, r], known, label)
+            checks.pushed_unit(label, known_at, known, self.told)
         q = _number(split, label, "split")
         if q == 1.0:
             return
@@ -927,6 +931,7 @@ class LivePanel(EventsMixin):
         self._log_cols = {n: [] for n in self._names}
         self._time_given: set = set()
         self._log_cache = None
+        self._told: set = set()  # the codes about how its data is laid out that a warmup has shown
         self._events = LiveEvents(signal, clock) if signal.event_inputs else None
         self._listed: list = []  # instruments with events queued before they reported: the stream's listings
         self._watch = signal.ir.adjusted  # design 0020: the runtime checks of each instrument (W0217, W0218)
@@ -1268,6 +1273,7 @@ class LivePanel(EventsMixin):
         T = g.presence.shape[0]
         rows_of = g.rows
         feed = _EventFeed(self, events or {}, set(long.instruments)) if self._events is not None else None
+        found = checks.given_panel(self.signal.inputs, long, g)
         for ti in range(T):
             lanes = np.flatnonzero(g.presence[ti])
             longrows = rows_of[ti, lanes]
@@ -1285,6 +1291,9 @@ class LivePanel(EventsMixin):
                 res[:, r] = out[long.instruments[r]]
         if feed is not None:
             feed.rest()
+        self.signal._given_warnings(found, False, told=self._told)
+        if T:  # W0983 reads how a column begins: only the first history does
+            self._told.add("W0983")
         return res, long
 
     @property

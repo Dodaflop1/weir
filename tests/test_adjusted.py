@@ -313,6 +313,7 @@ class Compatibility(unittest.TestCase):
         account += ["explain_W0980"]  # LUC-165: an old exchange_calendars closes the CME day late
         account += ["explain_W0948"]  # LUC-179: a paper run's bars that never came
         account += ["explain_W0917", "explain_W0919"]  # the documentation check before 0.9.0: two live warnings had no explanation
+        account += [f"explain_W0{c}" for c in (937, 938, 939, 983)]  # how a table is laid out: rows back in time, one instrument, units
         self.assertEqual(sorted(set(now) - set(before)),
                          sorted(["explain_W0214", "explain_W0215", "explain_W0216", "explain_W0217", "explain_W0218",
                                  "explain_W0219", "explain_W0911"] + account))  # W0219: phase 3
@@ -332,7 +333,8 @@ class Compatibility(unittest.TestCase):
                    and k != "explain_W0913"  # W0913 names liquidations too (0022 §13)
                    and k not in ("explain_W0220", "explain_W0221",  # LUC-150: they name the real `restated=`
                                  "explain_W0903",  # W0903: a tick the live panel already had
-                                 "explain_W0209")]  # W0209 says when a Category column must hold codes
+                                 "explain_W0209")  # W0209 says when a Category column must hold codes
+                   and k not in [f"explain_W0{c}" for c in (930, 931, 932, 933)]]  # and the data checks' say that a signal skips them
         self.assertEqual(changed, [])
 
     def test_a_program_without_adjusted_has_no_actions_input(self):

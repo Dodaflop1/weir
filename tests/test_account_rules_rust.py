@@ -70,14 +70,16 @@ class Compatibility(unittest.TestCase):
         new.add("explain_W0980")  # LUC-165: an old exchange_calendars closes the CME day late
         new.add("explain_W0948")  # LUC-179: a paper run's bars that never came
         new |= {"explain_W0917", "explain_W0919"}  # the documentation check before 0.9.0: two live warnings had no explanation
+        new |= {f"explain_W0{c}" for c in (937, 938, 939, 983)}  # how a table is laid out: rows back in time, one instrument, units
         self.assertEqual(sorted(set(now) ^ set(before)), sorted(new))
         now = {k: v for k, v in now.items() if k not in new}
         # and rewords W0217's (its warning now covers rolls only: the broker rescales across splits)
         changed = sorted(k for k in before if now[k] != before[k])
         # LUC-150, merged since: W0220's and W0221's explanations name where `restated=` really is
         # the documentation check before 0.9.0 corrects these explanations; W0209 says when a Category must hold codes
-        # W0913 names liquidations too (0022 §13); W0903: a tick the live panel already had
-        reworded = {f"explain_W{c:04}" for c in (105, 209, 212, 301, 401, 402, 501, 934, 903, 913)}
+        # W0913 names liquidations too (0022 §13); W0903: a tick the live panel already had; W0930 to W0933, the data
+        # checks', say that a signal skips them
+        reworded = {f"explain_W{c:04}" for c in (105, 209, 212, 301, 401, 402, 501, 934, 903, 913, 930, 931, 932, 933)}
         self.assertEqual(changed, sorted({"explain_W0217", "explain_W0220", "explain_W0221"} | reworded))
         before = {k: v for k, v in before.items() if k not in changed}
         for k, d in before.items():

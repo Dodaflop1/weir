@@ -1647,6 +1647,7 @@ class Signal:
         self._program(eng)  # the program first, as before: an engine that rejects it says so before the data is read
         layout = self._prepare_single(data, cols)
         out = self._run(layout, eng)
+        self._data_warnings(layout)
         self._adjust_warnings(layout, out)
         return self._shape(out, layout.index)
 
@@ -1767,6 +1768,7 @@ class Signal:
         categories.check(self, arrays, src, tables)
         layout = Layout(None, arrays, index, events=None if tables is None else [("global", tb) for tb in tables])
         layout.cache["actions"] = actions
+        layout.cache["given"] = checks.given(self.name, self.inputs, src, index, arrays)
         if self._fills_bars:
             clock_name = checks.bar_clock([n for n, ty in self.inputs if ty.is_time], self._time_name, src, index)
             us = arrays[[n for n, _ in self.inputs].index(clock_name)] if clock_name is not None else None
@@ -1809,6 +1811,7 @@ class Signal:
         # the long layout (LUC-57): the present cells only, timestamp-major, never a timestamps x instruments grid
         columns, t, lane, cells = panel.to_engine(g, arrays)
         layout = Layout(kind, columns, None, long, g, engine=(t, lane, cells))
+        layout.cache["given"] = checks.given_panel(self.inputs, long, g)
         if self._fills_bars:
             layout.cache["checks"] = checks.DataChecks(long.src, self._price_inputs(), checks.Where.of_panel(long, g))
         if tables is not None:
@@ -1826,10 +1829,27 @@ class Signal:
     def _data_warnings(self, layout: "Layout") -> None:
         """W0930-W0933, from the checks made when ``layout`` was laid out, warned after the engine has run (with
         W0934, which reads the run). A sweep warns from them for each setting that shares the layout, as each
-        setting run alone would."""
+        setting run alone would. Before them, how the data was laid out: W0937-W0939 and W0983."""
+        if not self._entries_from_probe:
+            self._given_warnings(layout.cache["given"], layout.kind is None, layout.index)
         dc = layout.cache.get("checks")
         for f in dc.bars if dc is not None else ():
             checks.warn(f)
+
+    _entries_from_probe = False  # a strategy's `with_entries()` runs, whose own backtest has already warned
+
+    def _given_warnings(self, found, one: bool, index=None, told: set | None = None) -> None:
+        """The findings of ``checks.given``, and W0938 for ``one`` instrument's data, indexed by ``index``. ``told``:
+        the codes a live object has shown, which it doesn't repeat at every ``warmup``. Rows back in time are the
+        data's, not the set-up's: W0937 is shown each time."""
+        told = set() if told is None else told
+        if one and not self._on_chain and "W0938" not in told:
+            found = found + [checks.safely(checks.alone, self, checks._is_datetime(index))]
+        for f in found:
+            if f is not None and f.code not in told:
+                checks.warn(f)
+                if f.code != "W0937":
+                    told.add(f.code)
 
     @staticmethod
     def _lane_events(decl, table, g, warn_level):
@@ -2453,6 +2473,7 @@ class LiveSignal(EventsMixin):
             from .orders import SPLIT_INPUT, split_value
             self._checked += [(i, split_value) for i, n in enumerate(self._names) if n == SPLIT_INPUT]
         self._converts = bool(self._times or self._ticks or self._checked)
+        self._told: set = set()  # the codes about how its data is laid out that a warmup has shown
         self._row = 0
         self._events = None
         self._watch = signal.ir.adjusted  # design 0020: the runtime checks, on each row (W0217, W0218)
@@ -2607,6 +2628,7 @@ class LiveSignal(EventsMixin):
             cols, tables = self.signal._split_events(cols, single=True)
         arrays, index, src = self.signal._read(data, cols)
         categories.check(self.signal, arrays, src, tables, live=True)
+        found = checks.given(self.signal.name, self.signal.inputs, src, index, arrays)
         if self.signal.ir.splits:
             from .orders import check_split_column
             check_split_column(self.signal, arrays)
@@ -2626,6 +2648,9 @@ class LiveSignal(EventsMixin):
                 self._log[n] += ticks.prices(arr, ty.tick).tolist() if ty.tick is not None else list(map(float, arr))
         if tables is not None:
             self._sync()
+        self.signal._given_warnings(found, True, index, self._told)
+        if out.shape[1]:  # W0983 reads how a column begins: only the first history does
+            self._told.add("W0983")
         return out, index, arrays
 
 

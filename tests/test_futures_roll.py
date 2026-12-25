@@ -142,6 +142,7 @@ class Compatibility(unittest.TestCase):
     NEW.add("p1_explain_W0980")  # LUC-165: an old exchange_calendars closes the CME day late
     NEW.add("p1_explain_W0948")  # LUC-179: a paper run's bars that never came
     NEW |= {"p1_explain_W0917", "p1_explain_W0919"}  # the documentation check before 0.9.0: two live warnings had no explanation
+    NEW |= {f"p1_explain_W0{c}" for c in (937, 938, 939, 983)}  # how a table is laid out: rows back in time, one instrument, units
     # this phase's wording: W0217 no longer concerns futures strategies, W0964 names a position held across a roll
     # with no factor, W0969 the expiry it can end in
     CHANGED = {"p1_explain_W0217", "p1_explain_W0964", "p1_explain_W0969"}
@@ -151,6 +152,7 @@ class Compatibility(unittest.TestCase):
     CHANGED |= {f"p1_explain_W{c:04}" for c in (105, 212, 301, 401, 402, 501, 934, 240)}
     CHANGED |= {"p1_explain_W0903"}  # W0903: a tick the live panel already had
     CHANGED |= {"p1_explain_W0209"}  # W0209 says when a Category column must hold codes
+    CHANGED |= {f"p1_explain_W0{c}" for c in (930, 931, 932, 933)}  # and the data checks' say that a signal skips them
 
     def test_programs_without_futures_and_futures_signals_are_unchanged(self):
         import futures_roll_compat
