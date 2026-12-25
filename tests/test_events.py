@@ -44,8 +44,8 @@ sys.path.insert(0, HERE)
 import weir  # noqa: E402
 from test_guarantees import same  # noqa: E402
 from weir import (Bool, Category, Duration, Orders, Price, Ratio, Time, WeirError, WeirWarning, cs_rank,  # noqa: E402
-                  diff, ema, engine_py, ffill, fillna, hours, lag, rolling_max, rolling_mean, rolling_std, scan,
-                  signal, strategy, timeframe, where)
+                  diff, either, ema, engine_py, ffill, fillna, hours, isnan, lag, rolling_max, rolling_mean,
+                  rolling_std, scan, signal, strategy, timeframe, units, where)
 from weir import events as wev  # noqa: E402
 from weir.compiler import Signal  # noqa: E402
 from weir.events import Events  # noqa: E402
@@ -524,6 +524,49 @@ class HandCases(unittest.TestCase):
             return {"v": ev.v, "age": ev.age, "n": ev.count(), "arr": ev.arrived, "new": ev.new_count}
         out = s.backtest(t=hourly(2), x=np.zeros(2), ev=pd.DataFrame({"known_at": [T0 + 5 * H], "v": [1.0]}))
         self.assertTrue(same(out.to_numpy().T, [[NAN, NAN], [NAN, NAN], [0, 0], [0, 0], [0, 0]]))
+
+    def test_a_missing_value_has_its_answer_before_the_first_event_too(self):
+        """`fillna`, `isnan`, `either` and the like answer for a missing field on every row, not only once an event
+        came: on both engines, live with a restart, inside bar-clock operators, and with an empty table."""
+        E = Events(v=Ratio, bar="1h")
+
+        @signal
+        def s(t: Time, x: Ratio, ev: E):
+            known = ~isnan(ev.v)
+            return {"filled": fillna(ev.v, 7.0), "missing": isnan(ev.v), "either": either(ev.v > 0, isnan(ev.v)),
+                    "picked": where(known, ev.v, -1.0), "lagged": fillna(lag(ev.v, 1), 9.0), "power": ev.v ** 0,
+                    "mean": rolling_mean(fillna(ev.v, 0.0), 2, on="bar"), "open": fillna(ev.at_open.v, 3.0),
+                    "sum": fillna(ev.new_sum(ev.v), 0.0), "plain": ev.v + 1.0,
+                    "stateful": rolling_mean(fillna(ev.v, 0.0), 2, on=ev)}
+        want = {"filled": [7, 7, 5, 7, 6], "missing": [1, 1, 0, 1, 0], "either": [1, 1, 1, 1, 1],
+                "picked": [-1, -1, 5, -1, 6], "lagged": [9, 9, 9, 5, 9], "power": [1, 1, 1, 1, 1],
+                "mean": [NAN, 0, 2.5, 2.5, 3], "open": [3, 3, 3, 5, 3], "sum": [0, 0, 5, 0, 6],
+                "plain": [NAN, NAN, 6, NAN, 7], "stateful": [NAN, NAN, NAN, 2.5, 3]}
+        ev = pd.DataFrame({"known_at": T0 + H * np.array([2.5, 3.5, 4.5]), "v": [5.0, NAN, 6.0]})
+        for engine in ("python", "rust") if weir.engine() == "rust" else ("python",):
+            out = s.backtest(t=hourly(5), x=np.zeros(5), ev=ev, engine=engine)
+            for name, values in want.items():
+                self.assertTrue(same(out[name], np.array(values, dtype=float)), (engine, name, list(out[name])))
+            live, rows = s.live(engine=engine), []
+            for i in range(5):
+                if i >= 2:
+                    live.event("ev", known_at=T0 + H * (i + 0.5), v=float(ev["v"][i - 2]))
+                if i in (1, 3):
+                    live = weir.load_state(s, live.state_bytes(), engine=engine)
+                rows.append(live.update(t=T0 + i * H, x=0.0))
+            for name in want:
+                self.assertTrue(same([r[name] for r in rows], out[name]), (engine, name))
+            none = s.backtest(t=hourly(3), x=np.zeros(3), ev=ev.iloc[:0], engine=engine)
+            self.assertTrue(same(none["filled"], [7.0, 7.0, 7.0]) and same(none["missing"], [1.0, 1.0, 1.0]))
+
+    def test_a_condition_on_a_missing_field_does_not_block_trades(self):
+        @strategy(size=units(1))
+        def s(t: Time, open: Price, high: Price, low: Price, close: Price, ev: Events(v=Ratio, bar="1h")):
+            return Orders(entry=where(fillna(ev.v, 0.0) < 1.0, 1.0, 0.0), exit=close < 0)
+        c = np.full(5, 100.0)
+        res = quiet(s.backtest, t=hourly(5), open=c, high=c, low=c, close=c,
+                    ev=pd.DataFrame({"known_at": [T0 + 50 * H], "v": [2.0]}))
+        self.assertEqual(int(res.bars["entry_price"].notna().sum()), 1)  # it never traded before
 
     def test_ties_keep_the_tables_order_or_seq(self):
         ev = pd.DataFrame({"known_at": [T0 + 0.5 * H] * 3, "rate": [1.0, 2.0, 3.0]})
