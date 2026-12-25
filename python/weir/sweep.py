@@ -1881,7 +1881,8 @@ class SweepResult:
         overlap of its periods; ``dsr`` stays the published, i.i.d. one.
         Under overlap ``p_max`` reads about 8% (6–10%) at a nominal 5% on
         no-edge settings, against 40–60% at ``block=1``, and ``dsr_serial`` is
-        the conservative reading (design 0030 §14)."""
+        the conservative reading (design 0030 §14). With fewer than ten
+        blocks, so fewer than 30 horizons of periods, these are NaN, with W0977."""
         from .overfitting import _overlap_block, deflated_sharpe
         if self.horizon is not None:
             kw.setdefault("block", _overlap_block(self.horizon))

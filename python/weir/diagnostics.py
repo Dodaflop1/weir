@@ -922,7 +922,15 @@ with a horizon above 1, or with none, and when a score has fewer than two
 horizons of periods. Its periods then overlap too much for an interval to be
 estimated (at `horizon` or fewer, every period overlaps every other), so
 `sharpe_lo` and `sharpe_hi` are NaN, as is walk-forward's interval when its
-out-of-sample series is that short. A score function of your own can set
+out-of-sample series is that short.
+
+`deflated_sharpe` and `effective_trials` give it too when the periods hold
+fewer than ten blocks (`block=`, three horizons in a sweep of scores). So few
+blocks call noise significant: with no edge, `p_max` was below 5% in 6 to 46%
+of simulated tests on two to eight blocks. `p_max`, `n_eff`, `dsr_eff` and
+`dsr_serial` are then NaN. Use more periods: at a horizon of 20, at least 600.
+
+A score function of your own can set
 `score.horizon = h` to say the same. (The design's working code was W0944;
 design 0025 uses that.)"""
 

@@ -399,6 +399,21 @@ def _check_length(T: int) -> None:
                          f"{MIN_PERIODS} (the Sharpe ratios' moments would be noise)")
 
 
+_MIN_BLOCKS = 10  # fewer leave the null too narrow: with no edge, `p_max` at 5% rejected 6 to 46% of the time
+
+
+def _too_few_blocks(T: int, block: int, blank: str) -> bool:
+    """Whether ``T`` periods hold fewer than ten blocks of more than one period; then W0977 says that ``blank`` is
+    NaN."""
+    if block <= 1 or T >= _MIN_BLOCKS * block:
+        return False
+    from .engine_py import _user_stacklevel
+    warnings.warn(f"W0977: {T} periods are too few for blocks of {block}: with fewer than {_MIN_BLOCKS} blocks these "
+                  f"statistics call noise significant, so {blank} NaN. Use at least {_MIN_BLOCKS * block} periods",
+                  _weir_warning(), stacklevel=_user_stacklevel())
+    return True
+
+
 def effective_trials(returns, *, draws: int = 10_000, block: int = 1, seed: int = 0) -> dict:
     """The effective number of independent trials (design 0017 D8).
 
@@ -408,7 +423,8 @@ def effective_trials(returns, *, draws: int = 10_000, block: int = 1, seed: int 
     ratios when none has an edge. That expectation is estimated from the
     settings' own return correlations with Gaussian multiplier draws (fixed
     ``seed``: deterministic). ``block`` > 1 keeps serial dependence within
-    blocks of that many periods.
+    blocks of that many periods; ``n_eff`` is NaN, with W0977, on fewer
+    than ten blocks.
 
     N_eff reads low and moves a lot: e(N) grows slowly, so a 1% change in
     the expected maximum moves N_eff by about 7% at N = 100. On 100
@@ -428,7 +444,8 @@ def effective_trials(returns, *, draws: int = 10_000, block: int = 1, seed: int 
     sr = _sharpe(X, mom)
     sd_sr = float(np.std(sr, ddof=1)) if len(sr) > 1 else 0.0
     em = float(M.mean())
-    return {"n_eff": _solve_n_eff(em, sd_sr, len(cols)), "n": len(cols),
+    few = _too_few_blocks(X.shape[0], block, "n_eff is")
+    return {"n_eff": math.nan if few else _solve_n_eff(em, sd_sr, len(cols)), "n": len(cols),
             "expected_max": em, "draws": M}
 
 
@@ -459,7 +476,9 @@ def deflated_sharpe(returns, *, draws: int = 10_000, block: int = 1, seed: int =
     ``dsr_eff`` stay the published PSR, which assumes i.i.d. periods.
     ``dsr_serial`` is ``dsr`` with PSR's variance multiplied by the best
     setting's long-run variance ratio, estimated from the same blocks (Lo
-    2002); it equals ``dsr`` at ``block=1`` (design 0017 §12).
+    2002); it equals ``dsr`` at ``block=1`` (design 0017 §12). With fewer
+    than ten blocks in the periods, these four are NaN, with W0977: so few
+    blocks call noise significant.
 
     Needs at least 30 periods: below that, the moments PSR reads are noise.
     """
@@ -477,11 +496,13 @@ def deflated_sharpe(returns, *, draws: int = 10_000, block: int = 1, seed: int =
     sr0 = math.sqrt(V) * _expected_max(n)
     M = _null_maxima(X, draws=draws, block=block, seed=seed, moments=mom)
     em = float(M.mean())
+    few = _too_few_blocks(T, block, "p_max, n_eff, dsr_eff and dsr_serial are")
     return {
         "dsr": _psr(best, sr0, T, skew, kurt), "sr0": sr0, "n": int(n),
-        "n_eff": _solve_n_eff(em, math.sqrt(V), n), "dsr_eff": _psr(best, em, T, skew, kurt),
-        "dsr_serial": _psr(best, sr0, T, skew, kurt, _lrv_ratio(X[:, i], block)),
-        "expected_max": em, "p_max": float((1 + np.count_nonzero(M >= best)) / (len(M) + 1)),
+        "n_eff": math.nan if few else _solve_n_eff(em, math.sqrt(V), n),
+        "dsr_eff": math.nan if few else _psr(best, em, T, skew, kurt),
+        "dsr_serial": math.nan if few else _psr(best, sr0, T, skew, kurt, _lrv_ratio(X[:, i], block)),
+        "expected_max": em, "p_max": math.nan if few else float((1 + np.count_nonzero(M >= best)) / (len(M) + 1)),
         "best": labels[int(cols[i])], "sharpe_best": best, "skew": skew, "kurtosis": kurt,
         "T": int(T), "V": V, "draws": M,
     }
