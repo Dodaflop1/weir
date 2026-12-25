@@ -727,9 +727,10 @@ class LivePanel(EventsMixin):
         self._events = LiveEvents(signal, clock) if signal.event_inputs else None
         self._listed: list = []  # instruments with events queued before they reported: the stream's listings
         self._watch = signal.ir.adjusted  # design 0020: the runtime checks of each instrument (W0217, W0218)
-        # design 0024: the groups with too few members for a cross-sectional op so far, which a backtest warns of
-        # (W0921); not in a snapshot, so a restored panel counts from 0
-        self.short_groups = 0
+        # design 0024: the groups with too few members for a cross-sectional op so far, and those whose regression had
+        # collinear exposures, which a backtest warns of (W0921, W0922); not in a snapshot, so a restored panel
+        # counts from 0
+        self.short_groups = self.collinear = 0
         if hasattr(stream, "reserve_lanes"):
             stream.reserve_lanes(len(names))
 
@@ -792,7 +793,7 @@ class LivePanel(EventsMixin):
         return logs, {"_universe": dict(self._universe), "_ever": set(self._ever), "_lane": dict(self._lane),
                       "_lanes": list(self._lanes), "_listed": list(self._listed), "_last_us": self._last_us,
                       "_last_t": self._last_t, "_ticks": self._ticks, "_time_given": set(self._time_given),
-                      "short_groups": self.short_groups,
+                      "short_groups": self.short_groups, "collinear": self.collinear,
                       "_log_cache": None}
 
     # --- one cross-section --------------------------------------------------------
@@ -923,11 +924,12 @@ class LivePanel(EventsMixin):
 
     def _count_groups(self, out, presence):
         """Design 0024, D11: add this cross-section's groups that a cross-sectional op couldn't serve to
-        ``short_groups``, and give the outputs without the hidden ones that count them."""
+        ``short_groups`` and ``collinear``, and give the outputs without the hidden ones that count them."""
         from . import cs_checks
         n = self.signal.ir.n_outputs
-        short = cs_checks.count(self.signal.ir, out[presence, n:].T)
+        short, collinear = cs_checks.count(self.signal.ir, out[presence, n:].T)
         self.short_groups += short
+        self.collinear += collinear
         return out[:, :n]
 
     def _watch_rows(self, t_us, present, cols, out, lane_of) -> None:

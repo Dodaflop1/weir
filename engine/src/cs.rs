@@ -20,8 +20,12 @@
 //!   sleeves no lane has filled yet. It is the one `cs` op with state (the
 //!   held value, one per lane, in `Cs::held`); see `account_sum`.
 //!
-//! The functions never allocate: the caller passes a scratch slice of at
-//! least N lane indices.
+//! - The research ops (design 0024): `cs_quantile` and `cs_winsorize` read the
+//!   members' values in total order, `cs_bucket` the ranks' tie runs in whole
+//!   numbers, and `cs_reg` fits a regression per group (`cs_reg_row`).
+//!
+//! The functions never allocate: the caller passes scratch slices, sized by
+//! the number of lanes and of a regression's exposures.
 //!
 //! On the tick path (design 0006, §4.2): no `unwrap`, `expect`, `panic!` or
 //! `unreachable!` (denied below); indexing is in range by construction (the
@@ -31,6 +35,21 @@
 use std::cmp::Ordering;
 
 use crate::kernels::{Neumaier, NAN};
+use crate::rolling::{quantile_of, NEAREST_RANK_TOL};
+
+/// The most exposures of a `cs_reg` (design 0024, D9): its matrices live on the stack.
+pub(crate) const MAX_EXPOSURES: usize = 16;
+
+/// `cs_reg` kinds (design 0024, §5.2).
+pub(crate) const REG_SLOPE: u8 = 0;
+pub(crate) const REG_INTERCEPT: u8 = 1;
+pub(crate) const REG_FITTED: u8 = 2;
+pub(crate) const REG_RESIDUAL: u8 = 3;
+pub(crate) const REG_R2: u8 = 4;
+pub(crate) const REG_STATUS: u8 = 5;
+
+/// A pivot at or below this share of its exposure's variation is collinear: 2^-26 (§3.4).
+const PIVOT_TOL: f64 = 1.0 / (1u64 << 26) as f64;
 
 /// Which cross-sectional op, with its parameters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,12 +64,21 @@ pub(crate) enum CsOp {
     Bottom(usize),
     /// `cs_account`: `n` sleeves of `sleeve` each (the bits of an `f64`, so the enum stays `Eq`).
     Account { n: usize, sleeve: u64 },
+    // design 0024; floats as bits, as `sleeve` is
+    Quantile { q: u64, interp: u8 },
+    Std { ddof: usize },
+    Winsorize { lower: u64, upper: u64 },
+    /// `cs_bucket` into this many buckets.
+    Bucket(usize),
+    /// `cs_reg`: output `kind` (`REG_*`) of the regression on `p` exposures (1 to `MAX_EXPOSURES`), for exposure
+    /// `i < p` when it is a slope, in groups of at least `min` members.
+    Reg { kind: u8, i: u8, p: u8, min: usize },
 }
 
 /// A `cs_*` node: the op, its value argument, and its optional group and
 /// filter arguments (an empty slot in the IR is a constant NaN, read here as
 /// `None`).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Cs {
     pub op: CsOp,
     pub x: usize,
@@ -58,6 +86,10 @@ pub(crate) struct Cs {
     pub among: Option<usize>,
     /// The three argument nodes as written, empty slots included.
     pub args: [usize; 3],
+    /// `cs_reg` only: its `absorb` argument as written, then its exposures. Empty for every other op.
+    pub more: Box<[usize]>,
+    /// `cs_reg` only: whether `absorb` (`more[0]`) is given.
+    pub absorbs: bool,
     /// `cs_account` only: this lane's latest non-NaN value, NaN until it has
     /// one. Each lane keeps its own copy of the node, so this is per lane.
     pub held: f64,
@@ -387,6 +419,27 @@ pub(crate) enum Bug {
     SplitAfterTheOpen,
     /// A split's ticked levels re-rounded to the nearest tick instead of by direction.
     SplitRoundsNearest,
+    // cross-sectional research (design 0024, §6.3)
+    /// `cs_bucket` rounds `k * r / n` down instead of up.
+    BucketByFloor,
+    /// `cs_bucket` gives ties one bucket after another instead of one.
+    BucketTiesByLane,
+    /// `cs_winsorize` counts its tails from the present lanes instead of the members.
+    WinsorizeCountsPresent,
+    /// `cs_winsorize` clips at interpolated quantiles.
+    WinsorizeInterpolates,
+    /// `cs_std` gives NaN when every member is equal.
+    StdNanAtZeroSpread,
+    /// `cs_reg`'s moments summed from uncentred values.
+    RegUncentred,
+    /// `cs_reg` solves whatever its pivots are.
+    RegNoPivotTest,
+    /// `cs_reg` demeans each absorbed group by the pooled mean.
+    RegPooledMean,
+    /// `cs_reg` writes a residual for lanes outside `among`.
+    RegIgnoresAmong,
+    /// `cs_reg`'s moments summed smallest first instead of in lane order.
+    RegValueOrder,
 }
 
 #[cfg(test)]
@@ -423,7 +476,9 @@ fn cmp_values(a: f64, b: f64) -> Ordering {
 
 /// One row of a cs op over N lanes: `x`, `by`, `among` and `present` hold one
 /// value per lane (`by` / `among` are `None` when not given) and `out` gets
-/// one value per lane. `members` is scratch space for at least N indices.
+/// one value per lane. `members` and `keys` are scratch space for at least N
+/// values each.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn cs_row(
     op: CsOp,
     x: &[f64],
@@ -432,9 +487,10 @@ pub(crate) fn cs_row(
     present: &[bool],
     out: &mut [f64],
     members: &mut [usize],
+    keys: &mut [f64],
 ) {
     let n = x.len();
-    debug_assert!(present.len() == n && out.len() == n && members.len() >= n);
+    debug_assert!(present.len() == n && out.len() == n && members.len() >= n && keys.len() >= n);
     out.fill(NAN);
     let count_absent = op == CsOp::Count && planted(Bug::AbsentCounted);
     let mut m = 0;
@@ -460,7 +516,7 @@ pub(crate) fn cs_row(
     }
     let members = &mut members[..m];
     match by {
-        None => group(op, x, members, out),
+        None => group(op, x, members, out, keys),
         Some(b) => {
             // group members by key, keeping lane order inside each group
             members.sort_unstable_by(|&i, &j| cmp_values(b[i], b[j]).then(i.cmp(&j)));
@@ -471,7 +527,7 @@ pub(crate) fn cs_row(
                 while end < m && b[members[end]] == key {
                     end += 1;
                 }
-                group(op, x, &mut members[start..end], out);
+                group(op, x, &mut members[start..end], out, keys);
                 start = end;
             }
         }
@@ -492,15 +548,57 @@ fn lane_sum(x: &[f64], lanes: &mut [usize]) -> f64 {
 
 /// One group of the cross-section: `lanes` (in lane order, may be reordered
 /// here) are its members, never empty.
-fn group(op: CsOp, x: &[f64], lanes: &mut [usize], out: &mut [f64]) {
+fn group(op: CsOp, x: &[f64], lanes: &mut [usize], out: &mut [f64], keys: &mut [f64]) {
     let n = lanes.len();
     match op {
+        CsOp::Quantile { q, interp } => {
+            let v = quantile_of(sorted(x, lanes, keys), f64::from_bits(q), interp);
+            for &j in lanes.iter() {
+                out[j] = v;
+            }
+        }
+        CsOp::Winsorize { lower, upper } => {
+            let (lower, upper) = (f64::from_bits(lower), f64::from_bits(upper));
+            let of = if planted(Bug::WinsorizeCountsPresent) { x.len() } else { n } as f64;
+            let s = sorted(x, lanes, keys);
+            // a tail is below 0.5 (the parser checks), so each count is at most n / 2
+            let (cl, cu) = (snap_floor(lower * of).min(n - 1), snap_floor(upper * of).min(n - 1));
+            let (mut lo, mut hi) = (s[cl], s[n - 1 - cu]);
+            if planted(Bug::WinsorizeInterpolates) {
+                (lo, hi) = (quantile_of(s, lower, 0), quantile_of(s, 1.0 - upper, 0));
+            }
+            for &j in lanes.iter() {
+                // `min2(max2(x, lo), hi)`, as `clip`
+                let v = if x[j] >= lo { x[j] } else { lo };
+                out[j] = if v <= hi { v } else { hi };
+            }
+        }
+        CsOp::Bucket(buckets) => {
+            lanes.sort_unstable_by(|&i, &j| cmp_values(x[i], x[j]).then(i.cmp(&j)));
+            let (b, m) = (buckets as u64, n as u64);
+            let mut i = 0;
+            while i < n {
+                let mut k = i + 1;
+                while k < n && x[lanes[k]] == x[lanes[i]] && !planted(Bug::BucketTiesByLane) {
+                    k += 1;
+                }
+                // twice the average rank of positions i..k-1, a whole number; then ceil(b * rank / n)
+                let twice = (i + 1 + k) as u64;
+                let up = if planted(Bug::BucketByFloor) { 0 } else { 2 * m - 1 };
+                let v = ((b * twice + up) / (2 * m)) as f64;
+                for &j in &lanes[i..k] {
+                    out[j] = v;
+                }
+                i = k;
+            }
+        }
+        CsOp::Reg { .. } => {} // it reads several values per lane: `cs_reg_row`
         CsOp::Count => {
             for &j in lanes.iter() {
                 out[j] = n as f64;
             }
         }
-        CsOp::Sum | CsOp::Mean | CsOp::Demean | CsOp::Zscore { .. } => {
+        CsOp::Sum | CsOp::Mean | CsOp::Demean | CsOp::Zscore { .. } | CsOp::Std { .. } => {
             let total = lane_sum(x, lanes);
             if op == CsOp::Sum {
                 for &j in lanes.iter() {
@@ -520,11 +618,17 @@ fn group(op: CsOp, x: &[f64], lanes: &mut [usize], out: &mut [f64]) {
                         out[j] = x[j] - mean;
                     }
                 }
-                CsOp::Zscore { ddof } => {
+                CsOp::Zscore { ddof } | CsOp::Std { ddof } => {
                     // two-pass sample std, squares summed in lane order;
                     // zero spread means every member is exactly equal
                     let first = x[lanes[0]];
+                    let is_std = matches!(op, CsOp::Std { .. });
                     if n <= ddof || lanes.iter().all(|&j| x[j] == first) {
+                        if is_std && n > ddof && !planted(Bug::StdNanAtZeroSpread) {
+                            for &j in lanes.iter() {
+                                out[j] = 0.0; // no spread is a spread of exactly 0
+                            }
+                        }
                         return;
                     }
                     let mut acc = Neumaier::default();
@@ -534,6 +638,12 @@ fn group(op: CsOp, x: &[f64], lanes: &mut [usize], out: &mut [f64]) {
                     }
                     let var = acc.value() / (n - ddof) as f64;
                     let sd = if var.is_nan() || var < 0.0 { NAN } else { var.sqrt() };
+                    if is_std {
+                        for &j in lanes.iter() {
+                            out[j] = sd;
+                        }
+                        return;
+                    }
                     if sd.is_nan() || sd <= 0.0 {
                         return; // the squares underflowed
                     }
@@ -586,6 +696,288 @@ fn group(op: CsOp, x: &[f64], lanes: &mut [usize], out: &mut [f64]) {
     }
 }
 
+/// The members' values in total order (-0.0 before +0.0), in `keys`.
+fn sorted<'a>(x: &[f64], lanes: &[usize], keys: &'a mut [f64]) -> &'a [f64] {
+    let keys = &mut keys[..lanes.len()];
+    for (k, &j) in keys.iter_mut().zip(lanes) {
+        *k = x[j];
+    }
+    keys.sort_unstable_by(f64::total_cmp);
+    keys
+}
+
+/// `floor(v)` for `v >= 0`, but the whole number just above `v` when `v` is
+/// within a few ulps below it (design 0024, §3.2): `0.29 * 100` is
+/// 28.999999999999996 and gives 29.
+fn snap_floor(v: f64) -> usize {
+    let r = (v + 0.5).floor();
+    (if (v - r).abs() <= NEAREST_RANK_TOL * v.max(1.0) { r } else { v.floor() }) as usize
+}
+
+/// The values a `cs_reg` node reads besides `y`: `absorb` (when given) and the
+/// exposures, lane by lane, exposure `e`'s at `xs[e * n..(e + 1) * n]`.
+#[derive(Clone, Copy)]
+pub(crate) struct Exposures<'a> {
+    pub absorb: Option<&'a [f64]>,
+    pub xs: &'a [f64],
+}
+
+/// The scratch values a `cs_reg` row over `n` lanes needs: the centred `y`,
+/// each lane's mean of `y`, and the centred exposures.
+pub(crate) const fn reg_work(n: usize, p: usize) -> usize {
+    n * (p + 2)
+}
+
+/// One row of a `cs_reg` node over N lanes (`cs_reg_row` in `engine_py.py`):
+/// the regression of `y` on the exposures in each group. A lane is a member as
+/// in `cs_row`, and also needs every exposure, and `absorb` if given, to be
+/// non-NaN. `work` is scratch space for at least `reg_work(N, p)` values.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cs_reg_row(
+    op: CsOp,
+    y: &[f64],
+    by: Option<&[f64]>,
+    among: Option<&[f64]>,
+    e: Exposures,
+    present: &[bool],
+    out: &mut [f64],
+    members: &mut [usize],
+    work: &mut [f64],
+) {
+    let n = y.len();
+    out.fill(NAN);
+    let CsOp::Reg { kind, i, p, min } = op else {
+        return;
+    };
+    let fit = Fit { kind, i: i as usize, p: p as usize, min };
+    debug_assert!(present.len() == n && out.len() == n && members.len() >= n);
+    debug_assert!(fit.p <= MAX_EXPOSURES && e.xs.len() == n * fit.p && work.len() >= reg_work(n, fit.p));
+    let mut m = 0;
+    for j in 0..n {
+        if !present[j] || y[j].is_nan() || (0..fit.p).any(|k| e.xs[k * n + j].is_nan()) {
+            continue;
+        }
+        if let Some(a) = among {
+            if (a[j].is_nan() || a[j] == 0.0) && !planted(Bug::RegIgnoresAmong) {
+                continue;
+            }
+        }
+        if e.absorb.map_or(false, |a| a[j].is_nan()) || by.map_or(false, |b| b[j].is_nan()) {
+            continue;
+        }
+        members[m] = j;
+        m += 1;
+    }
+    let members = &mut members[..m];
+    let Some(b) = by else {
+        if m > 0 {
+            fit.group(y, e, members, out, work);
+        }
+        return;
+    };
+    // group members by key, keeping lane order inside each group
+    members.sort_unstable_by(|&i, &j| cmp_values(b[i], b[j]).then(i.cmp(&j)));
+    let mut start = 0;
+    while start < m {
+        let end = run_end(b, members, start);
+        fit.group(y, e, &mut members[start..end], out, work);
+        start = end;
+    }
+}
+
+/// The end of the run of lanes from `start` with `lanes[start]`'s key.
+fn run_end(key: &[f64], lanes: &[usize], start: usize) -> usize {
+    let first = key[lanes[start]];
+    start + lanes[start..].iter().take_while(|&&j| key[j] == first).count()
+}
+
+/// A `cs_reg` node's parameters.
+struct Fit {
+    kind: u8,
+    i: usize,
+    p: usize,
+    min: usize,
+}
+
+impl Fit {
+    /// One group's fit, in design 0024's fixed order (§3.4): `lanes` (in lane order, never empty) are its members.
+    #[allow(clippy::needless_range_loop)] // the matrices are read by index, as the design writes them
+    fn group(&self, y: &[f64], e: Exposures, lanes: &mut [usize], out: &mut [f64], work: &mut [f64]) {
+        let (n, p, nl) = (lanes.len(), self.p, y.len());
+        let mut parts = 1;
+        if let Some(a) = e.absorb {
+            // each absorb group has its own intercept: its members together, in lane order
+            lanes.sort_unstable_by(|&i, &j| cmp_values(a[i], a[j]).then(i.cmp(&j)));
+            parts = 0;
+            let mut start = 0;
+            while start < n {
+                start = run_end(a, lanes, start);
+                parts += 1;
+            }
+        }
+        if n < self.min.max(parts + p) {
+            return;
+        }
+        let (yc, rest) = work.split_at_mut(nl);
+        let (ybar, xc) = rest.split_at_mut(nl);
+        // 1. Shift by the part's first member, then centre: a constant exposure centres to exact zeros.
+        let mut line = [0.0; MAX_EXPOSURES]; // each exposure's mean, for the intercept (one part only)
+        let mut start = 0;
+        while start < n {
+            let end = e.absorb.map_or(n, |a| run_end(a, lanes, start));
+            let part = &lanes[start..end];
+            let py = y[part[0]];
+            let my = shifted_mean(y, py, part);
+            for &j in part {
+                yc[j] = (y[j] - py) - my;
+                ybar[j] = my + py;
+            }
+            for k in 0..p {
+                let (x, c) = (&e.xs[k * nl..(k + 1) * nl], &mut xc[k * nl..(k + 1) * nl]);
+                let px = x[part[0]];
+                let mx = shifted_mean(x, px, if planted(Bug::RegPooledMean) { lanes } else { part });
+                for &j in part {
+                    c[j] = (x[j] - px) - mx;
+                }
+                line[k] = mx + px;
+            }
+            start = end;
+        }
+        if e.absorb.is_some() {
+            lanes.sort_unstable(); // the moments are summed in lane order
+        }
+        let lanes = &*lanes;
+        let xc = |k: usize| &xc[k * nl..(k + 1) * nl];
+        // 2. The centred moments, each summed in lane order.
+        let mut cc = [[0.0; MAX_EXPOSURES]; MAX_EXPOSURES];
+        let mut c = [0.0; MAX_EXPOSURES];
+        for a in 0..p {
+            for b in 0..=a {
+                cc[a][b] = if planted(Bug::RegUncentred) {
+                    let x = |k: usize| &e.xs[k * nl..(k + 1) * nl];
+                    lane_dot(x(a), x(b), lanes) - line[a] * line[b] * n as f64
+                } else {
+                    lane_dot(xc(a), xc(b), lanes)
+                };
+            }
+            c[a] = lane_dot(xc(a), yc, lanes);
+        }
+        // 3. LDL' without square roots.
+        let mut l = [[0.0; MAX_EXPOSURES]; MAX_EXPOSURES];
+        let mut d = [0.0; MAX_EXPOSURES];
+        for j in 0..p {
+            let mut s = 0.0;
+            for k in 0..j {
+                s += l[j][k] * l[j][k] * d[k];
+            }
+            d[j] = cc[j][j] - s;
+            let solvable = d[j] > PIVOT_TOL * cc[j][j]; // false for a NaN: an infinite exposure
+            if !solvable && !planted(Bug::RegNoPivotTest) {
+                if self.kind == REG_STATUS {
+                    for &m in lanes {
+                        out[m] = 0.0;
+                    }
+                }
+                return; // collinear
+            }
+            for i in j + 1..p {
+                let mut s = 0.0;
+                for k in 0..j {
+                    s += l[i][k] * l[j][k] * d[k];
+                }
+                l[i][j] = (cc[i][j] - s) / d[j];
+            }
+        }
+        // 4. Forward, diagonal, back.
+        let mut beta = [0.0; MAX_EXPOSURES];
+        for i in 0..p {
+            let mut s = 0.0;
+            for k in 0..i {
+                s += l[i][k] * beta[k];
+            }
+            beta[i] = c[i] - s;
+        }
+        for i in 0..p {
+            beta[i] /= d[i];
+        }
+        for i in (0..p).rev() {
+            let mut s = 0.0;
+            for k in i + 1..p {
+                s += l[k][i] * beta[k];
+            }
+            beta[i] -= s;
+        }
+        // 5. The outputs.
+        let v = match self.kind {
+            REG_FITTED | REG_RESIDUAL => {
+                for &j in lanes {
+                    let mut acc = Neumaier::default();
+                    for k in 0..p {
+                        acc.add(beta[k] * xc(k)[j]);
+                    }
+                    let fitted = ybar[j] + acc.value();
+                    out[j] = if self.kind == REG_FITTED { fitted } else { y[j] - fitted };
+                }
+                return;
+            }
+            REG_SLOPE => beta[self.i],
+            REG_INTERCEPT => {
+                let mut acc = Neumaier::default();
+                for k in 0..p {
+                    acc.add(beta[k] * line[k]);
+                }
+                ybar[lanes[0]] - acc.value()
+            }
+            REG_R2 => {
+                let cyy = lane_dot(yc, yc, lanes);
+                let v = if cyy <= 0.0 {
+                    NAN
+                } else if p == 1 {
+                    c[0] * c[0] / (cc[0][0] * cyy)
+                } else {
+                    let mut acc = Neumaier::default();
+                    for k in 0..p {
+                        acc.add(beta[k] * c[k]);
+                    }
+                    acc.value() / cyy
+                };
+                v.clamp(0.0, 1.0) // a NaN stays one
+            }
+            _ => 1.0, // the status of a fit
+        };
+        for &j in lanes {
+            out[j] = v;
+        }
+    }
+}
+
+/// The mean of `x - pivot` over `lanes`, summed in lane order.
+fn shifted_mean(x: &[f64], pivot: f64, lanes: &[usize]) -> f64 {
+    let mut acc = Neumaier::default();
+    for &j in lanes {
+        acc.add(x[j] - pivot);
+    }
+    acc.value() / lanes.len() as f64
+}
+
+/// The sum of `a * b` over `lanes`, in lane order.
+fn lane_dot(a: &[f64], b: &[f64], lanes: &[usize]) -> f64 {
+    #[cfg(test)]
+    if planted(Bug::RegValueOrder) {
+        let mut lanes = lanes.to_vec();
+        lanes.sort_by(|&i, &j| cmp_values(a[i], a[j]));
+        return lanes.iter().fold(Neumaier::default(), |mut acc, &j| {
+            acc.add(a[j] * b[j]);
+            acc
+        }).value();
+    }
+    let mut acc = Neumaier::default();
+    for &j in lanes {
+        acc.add(a[j] * b[j]);
+    }
+    acc.value()
+}
+
 /// The account total of `cs_account` over the lanes' held values (`held[l]`
 /// NaN for a lane with no value yet): the non-NaN ones summed in lane order
 /// with Neumaier compensation, then `(n_sleeves - m) * sleeve` for the
@@ -628,8 +1020,12 @@ pub(crate) fn cs_one(c: &mut Cs, x: f64, by: Option<f64>, among: Option<f64>) ->
         }
         return account_sum(&[c.held], n, f64::from_bits(sleeve), &mut [0]);
     }
+    if matches!(op, CsOp::Reg { .. }) {
+        return NAN; // one member is below the floor of any regression (`min >= p + 1 >= 2`, which the parser checks)
+    }
     let (by, among) = (by.map(|b| [b]), among.map(|a| [a]));
     let mut out = [NAN];
-    cs_row(op, &[x], by.as_ref().map(|b| &b[..]), among.as_ref().map(|a| &a[..]), &[true], &mut out, &mut [0]);
+    cs_row(op, &[x], by.as_ref().map(|b| &b[..]), among.as_ref().map(|a| &a[..]), &[true], &mut out, &mut [0],
+           &mut [NAN]);
     out[0]
 }

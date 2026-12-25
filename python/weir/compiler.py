@@ -30,7 +30,8 @@ import numpy as np
 from . import checks, clock, engine_py, events, frames, panel, ticks
 from .diagnostics import _PKG_DIR, Diagnostic, Loc, WeirError, WeirWarning
 from .live import EventsMixin
-from .expr import (_CS_CHECKS, _TA_USES, _TIME_INPUTS, _TRACES, CALENDAR_FIELDS, CO_KINDS, CS_0024, INTERPOLATIONS, OPERATORS_0040,
+from .expr import (_CS_CHECKS, _TA_USES, _TIME_INPUTS, _TRACES, CALENDAR_FIELDS, CO_KINDS, CS_0024,
+                   INTERPOLATIONS, OPERATORS_0040,
                    RANK_METHODS, ROLLING_0019, TIMEZONES, Expr, _as_float, _poison, _public_name, _tick_mismatch,
                    _tick_size_error, report)
 from .units import ANNOTATION_TYPES, Price, Ratio, Time, Type, tick_text
@@ -177,8 +178,9 @@ FUTURES_IR_VERSION = 26
 # `to_text()` alike, whatever else it has; every other program keeps its version and its text.
 CORRECTED_IR_VERSION = 27
 # IR 28 adds the cross-sectional research operators (design 0024): `cs_quantile`, `cs_std`, `cs_winsorize` and
-# `cs_bucket`, each with the three args of every cs op. A program with one is IR 28 by `save()` and `to_text()` alike,
-# whatever else it has; every other program keeps its version and its text (`min_count=` compiles to older ops).
+# `cs_bucket`, each with the three args of every cs op, and `cs_reg`, a regression across instruments. A program with
+# one is IR 28 by `save()` and `to_text()` alike, whatever else it has; every other program keeps its version and its
+# text (`min_count=` compiles to older ops).
 CS_RESEARCH_IR_VERSION = 28
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 
@@ -204,6 +206,8 @@ ARITY = {
     "cs_sum": 3,
     # design 0024 (IR 28; see `expr.CS_0024`), params: (q, interpolation), (ddof), (lower, upper), (k)
     "cs_quantile": 3, "cs_std": 3, "cs_winsorize": 3, "cs_bucket": 3,
+    # and the regression, (y, by, among, absorb, x1 .. xp), params (kind, exposure, p, min): 4 + p args
+    "cs_reg": None,
     # a panel strategy's account total (design 0004, phase 5): (x, -, -), params (n_sleeves, sleeve); IR 8
     "cs_account": 3,
     # a higher timeframe's accessor (design 0018): (x, t), params (kind, mode, period, origin, bar, table)
@@ -634,7 +638,7 @@ class IR:
     @cached_property
     def cs_research(self) -> bool:
         """Whether the program uses an operator of design 0024 (`cs_quantile`, `cs_std`, `cs_winsorize`,
-        `cs_bucket`; IR 28)."""
+        `cs_bucket`, `cs_reg`; IR 28)."""
         return any(n.op in CS_0024 for n in self.walk())
 
     @cached_property
@@ -913,12 +917,13 @@ class EventSpec:
 
 @dataclass(frozen=True)
 class ShortGroups:
-    """One check of a cross-sectional op (design 0024, D9): ``expr.CsCheck`` with the hidden output that holds the
-    groups' member count."""
+    """One check of a cross-sectional op (design 0024, D9): ``expr.CsCheck`` with the hidden outputs that hold the
+    groups' member count and, for a regression, its status."""
     name: str
     kind: int
     count: int
     bound: tuple
+    status: int | None = None
 
 
 def _cs_checks(roots, checks) -> list:
@@ -949,10 +954,10 @@ def lower(outputs, n_inputs: int, events=None, checks=()) -> IR:
     outs = lw.run(roots)
     n_own, hidden, found = len(outs), [], []
     for c in _cs_checks(roots, checks):
-        node = lw.run([c.count])[0]
-        if node not in hidden:
-            hidden.append(node)
-        check = ShortGroups(c.name, c.kind, n_own + hidden.index(node), c.bound)
+        nodes = lw.run([c.count] if c.status is None else [c.count, c.status])
+        hidden += [n for n in nodes if n not in hidden]
+        check = ShortGroups(c.name, c.kind, n_own + hidden.index(nodes[0]), c.bound,
+                            None if c.status is None else n_own + hidden.index(nodes[1]))
         if check not in found:  # one call lowered twice, or two calls that say the same
             found.append(check)
     ir = IR([], lw.nodes, outs + hidden, lw.derived, lw.cs_loc, lw.tf_loc, lw.rolling_loc)
@@ -1037,9 +1042,7 @@ def _engine(engine: str | None, ir: IR | None = None):
     the rolling operators of design 0019, capacity brokers (design 0021) and margin and financing (design 0022)
     since their phase 2, event inputs (design 0023) since its phase 3, adjusted prices (design 0020) since
     its phase 2, account rules (design 0037) since its phase 2, and futures chains (design 0038) since its phase
-    3. An operator of design 0024 runs on the Python engine only, until that design's phase 3."""
-    if engine in (None, "auto") and ir is not None and ir.cs_research:
-        return None
+    3, and design 0024's cross-sectional operators since its phase 3."""
     if engine in (None, "auto", "rust"):
         from . import engine_rust
         # engine="rust" without the library raises below; it doesn't warn first
@@ -2007,7 +2010,7 @@ class Signal:
         output selection), one instrument's are taken from the full run.
         ``absent_fills``: for a portfolio, a list that gets a panel's fills in
         instruments without a row (``Portfolio._absent_fills``). The hidden
-        outputs (design 0024, D9) are counted here (W0921) and dropped."""
+        outputs (design 0024, D9) are counted here (W0921, W0922) and dropped."""
         if self.ir.hidden:
             n = self.ir.n_outputs
             if outputs is not None:
@@ -2018,8 +2021,8 @@ class Signal:
         return self._run_raw(layout, eng, outputs, absent_fills)
 
     def _cs_warnings(self, layout: "Layout", hidden) -> None:
-        """W0921 (design 0024, D11): the groups a cross-sectional op couldn't serve, once per case with the count
-        and the first timestamp. ``hidden``: the hidden outputs, one value per row (of the frame given)."""
+        """W0921 and W0922 (design 0024, D11): the groups a cross-sectional op couldn't serve, once per case with the
+        count and the first timestamp. ``hidden``: the hidden outputs, one value per row (of the frame given)."""
         from . import cs_checks
         if layout.kind is None:
             index = layout.index
@@ -2214,8 +2217,9 @@ class Signal:
         IR 27, whatever else they have, and a program with a cross-sectional
         operator of design 0024 (``cs_bucket``, ...) is IR 28. A program with
         ``min_count=`` or one of those operators has outputs named
-        ``_cs_check0``, ... after its own: the group sizes a backtest here
-        reads for its warnings (W0921) and drops."""
+        ``_cs_check0``, ... after its own: the group sizes, and whether each
+        regression was solved, which a backtest here reads for its warnings
+        (W0921, W0922) and drops."""
         self._check_saveable()
         table = self._saved_table(contracts)
         if self.ir.derived:

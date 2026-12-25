@@ -514,7 +514,8 @@ STATEFUL = {"lag", "rsum", "rmean", "rvar", "rstd", "rmin", "rmax", "ema", "cums
 _TIMED = {"trsum", "trmean", "trvar", "trstd", "trmin", "trmax", "tema", "trord", "trco"}
 # Ops that always run on the base rows, whatever clocks their inputs read.
 _BASE_ONLY = {"input", "cal", "broker", "portfolio", "cs_account", "cs_rank", "cs_mean", "cs_demean", "cs_zscore",
-              "cs_count", "cs_top", "cs_bottom", "cs_sum", "cs_quantile", "cs_std", "cs_winsorize", "cs_bucket", "ev"}
+              "cs_count", "cs_top", "cs_bottom", "cs_sum", "cs_quantile", "cs_std", "cs_winsorize", "cs_bucket",
+              "cs_reg", "ev"}
 _PUBLIC = {"lag": "lag", "rsum": "rolling_sum", "rmean": "rolling_mean", "rvar": "rolling_var", "rstd": "rolling_std",
            "rmin": "rolling_min", "rmax": "rolling_max", "ema": "ema", "cumsum": "cumsum", "cummax": "cummax",
            "cummin": "cummin", "expmean": "expanding_mean", "expstd": "expanding_std", "ffill": "ffill",
@@ -2860,9 +2861,9 @@ def scan(init, step, *, unit=None, on=None):
 # Every cs node has three args: the value, the group key (`by=`) and the
 # filter (`among=`). An empty `by` or `among` slot is a constant NaN.
 CS_OPS = ("cs_rank", "cs_mean", "cs_demean", "cs_zscore", "cs_count", "cs_top", "cs_bottom", "cs_sum",
-          "cs_quantile", "cs_std", "cs_winsorize", "cs_bucket")
+          "cs_quantile", "cs_std", "cs_winsorize", "cs_bucket", "cs_reg")
 # The ops design 0024 added: IR 28.
-CS_0024 = frozenset({"cs_quantile", "cs_std", "cs_winsorize", "cs_bucket"})
+CS_0024 = frozenset({"cs_quantile", "cs_std", "cs_winsorize", "cs_bucket", "cs_reg"})
 # Ops that only compare values: on a ticked price they read the tick counts,
 # which order exactly like the prices. The others do arithmetic, so they
 # convert to a plain `Price` first (see design 0004, "Ticked prices").
@@ -2871,6 +2872,9 @@ _CS_ORDER_ONLY = {"cs_rank", "cs_count", "cs_top", "cs_bottom", "cs_bucket"}
 # only with an interpolation that selects).
 _CS_SELECTS = {"cs_winsorize", "cs_quantile"}
 MAX_BUCKETS = 1000
+MAX_EXPOSURES = 16
+# `cs_reg`'s params: (kind, exposure, p, min), args (y, by, among, absorb, x1 .. xp)
+REG_KINDS = ("slope", "intercept", "fitted", "residual", "r2", "status")
 
 
 def _tf_in_step(outputs, states):
@@ -2911,15 +2915,18 @@ class CsCheck(NamedTuple):
     """What a backtest reads to count the groups an op couldn't serve (design 0024, D9 and D11): the op's
     ``result`` (the check counts only if an output reads it), the public name, the kind of check, the node of the
     group's member count and, for each kind, its bound: ``CHECK_SHORT``, the ``min_count``; ``CHECK_CLIP``, the
-    non-zero tails of a ``cs_winsorize`` and its ``min_count``."""
+    ``min_count`` of a ``cs_winsorize`` and its non-zero tails; ``CHECK_FIT``, a regression's least number of members,
+    its exposures and whether it absorbs groups, with its ``status`` node: 1 for a fit, 0 for collinear exposures
+    (W0922), NaN for a group below its floor."""
     result: Expr
     name: str
     kind: int
     count: Expr
     bound: tuple
+    status: Expr | None = None
 
 
-CHECK_SHORT, CHECK_CLIP = 0, 1
+CHECK_SHORT, CHECK_CLIP, CHECK_FIT = 0, 1, 2
 
 
 def _add_check(check: CsCheck) -> None:
@@ -3216,6 +3223,236 @@ def cs_bucket(x, k=5, *, by=None, among=None, min_count=None) -> Expr:
     if k is None:
         return _poison(loc)
     return _cs("cs_bucket", x, by, among, (float(k),), loc, k if min_count is None else min_count)
+
+
+def _exposure(fname: str, x, loc) -> Expr | None:
+    """One exposure of a regression as a float series (a `Bool` is a 0/1 dummy), None after reporting."""
+    if isinstance(x, Expr) and x.ty.is_category and x.ty.ordinal is None:
+        report(Diagnostic("W0209", f"cannot use a `Category` as an exposure of `{fname}`", loc, "this is a category",
+                          ["for an intercept per group with shared slopes, use `absorb=sector`; for a separate "
+                           "regression in each group, `by=sector`"]))
+        return None
+    x = _need_series(x, fname, loc)
+    if x is None or _cs_adjusted(fname, x, loc):
+        return None
+    return _as_float(x, loc)
+
+
+def _structures(exprs) -> list:
+    """For each of ``exprs``, ``(key, constant)``: two expressions written the same way have equal keys, and
+    ``constant`` says whether the value is known when the signal compiles."""
+    from . import engine_py
+    pure = {*engine_py.UNARY, *engine_py.BINARY, "where", "pow", "t2p", "p2t", "imul"}
+    keys, memo = {}, {}
+    stack = [(e, False) for e in exprs]
+    while stack:
+        e, ready = stack.pop()
+        if id(e) in memo:
+            continue
+        if not ready:
+            stack.append((e, True))
+            stack.extend((a, False) for a in e.args)
+            continue
+        own = id(e) if e.scan is not None else tuple(map(repr, e.params))
+        key = (e.op, own, tuple(memo[id(a)][0] for a in e.args), None if e.gate is None else id(e.gate))
+        const = e.op == "const" or (e.op in pure and all(memo[id(a)][1] for a in e.args))
+        memo[id(e)] = (keys.setdefault(key, len(keys)), const)
+    return [memo[id(e)] for e in exprs]
+
+
+def _collinear(fname: str, y: Expr, xs: list, loc) -> bool:
+    """W0226: exposures collinear by construction, whatever the data (design 0024, D11). True if reported."""
+    (ykey, _), *found = _structures([y, *xs])
+    seen: dict = {}
+    for i, (key, const) in enumerate(found):
+        if const:
+            what, label = f"exposure {i} of `{fname}` is a constant", "a constant exposure"
+            hint = "the regression already has an intercept, which takes up any constant: leave this exposure out"
+        elif key == ykey:
+            what, label = f"exposure {i} of `{fname}` is `y` itself", "y among its own exposures"
+            hint = "regressing a series on itself leaves a residual of 0: leave it out of the exposures"
+        elif key in seen:
+            what, label = f"exposures {seen[key]} and {i} of `{fname}` are the same series", "the same exposure twice"
+            hint = "two equal exposures have no slopes of their own: leave one out"
+        else:
+            seen[key] = i
+            continue
+        report(Diagnostic("W0226", what, loc, label, [hint]))
+        return True
+    return False
+
+
+class CsRegression:
+    """The fit of ``cs_regression``: ``.residual``, ``.fitted``, ``.intercept``,
+    ``.r2``, ``.slope`` with one exposure and ``.slopes`` (in the order given)
+    with several, each a series."""
+
+    __slots__ = ("_name", "_y", "_xs", "_slots", "_least", "_empty", "_absorbs", "_nodes", "_loc")
+
+    def __init__(self, name, y, xs, slots, least, empty, absorbs, loc):
+        self._name, self._y, self._xs, self._slots, self._least = name, y, xs, slots, least
+        self._empty, self._absorbs, self._loc = empty, absorbs, loc
+        self._nodes: dict = {}
+
+    def _node(self, kind: str, i: int = 0) -> Expr:
+        if (kind, i) in self._nodes:
+            return self._nodes[kind, i]
+        loc = self._loc
+        if self._y is None:  # already reported
+            out = _poison(loc)
+        else:
+            y, xs = self._y, self._xs
+            ty = y.ty / xs[i].ty if kind == "slope" else Ratio if kind in ("r2", "status") else y.ty
+            if self._empty:
+                out = Expr("const", (), (float("nan"),), ty, loc)
+            else:
+                params = (float(REG_KINDS.index(kind)), float(i), float(len(xs)), float(self._least))
+                out = Expr("cs_reg", (y, *self._slots, *xs), params, ty, loc)
+                if kind != "status":
+                    _add_check(CsCheck(out, self._name, CHECK_FIT, self._members(),
+                                       (self._least, len(xs), self._absorbs), self._node("status")))
+        self._nodes[kind, i] = out
+        return out
+
+    def _members(self) -> Expr:
+        """The number of members of each group: instruments where ``y`` and every exposure are there."""
+        if "count" not in self._nodes:
+            loc, v = self._loc, self._y
+            by, among, absorb = self._slots
+            for x in (*self._xs, *([absorb] if self._absorbs else [])):
+                v = Expr("where", (Expr("isnan", (x,), (), Bool, loc),
+                                   Expr("const", (), (float("nan"),), self._y.ty, loc), v), (), self._y.ty, loc)
+            self._nodes["count"] = Expr("cs_count", (v, by, among), (), Ratio, loc)
+        return self._nodes["count"]
+
+    @property
+    def residual(self) -> Expr:
+        """``y - fitted``, in the unit of ``y``."""
+        return self._node("residual")
+
+    @property
+    def fitted(self) -> Expr:
+        """The fit's value at each instrument's own exposures, in the unit of ``y``."""
+        return self._node("fitted")
+
+    @property
+    def intercept(self) -> Expr:
+        """The fit's value where every exposure is 0, in the unit of ``y``. W0301 with ``absorb=``, which has one
+        intercept per group."""
+        if self._absorbs:
+            loc = caller_loc()
+            report(Diagnostic("W0301", f"`.intercept` of `{self._name}` with `absorb=` isn't one number", loc,
+                              "one intercept per absorbed group",
+                              ["each `absorb=` group has its own intercept: use `.fitted` or `.residual`, or `by=` "
+                               "for a separate regression in each group"]))
+            return _poison(loc)
+        return self._node("intercept")
+
+    @property
+    def r2(self) -> Expr:
+        """The share of ``y``'s variation the exposures explain, a ratio from 0 to 1; with ``absorb=``, of its
+        variation within the groups."""
+        return self._node("r2")
+
+    @property
+    def slope(self) -> Expr:
+        """``y`` per unit of the one exposure; use ``slopes[i]`` with several."""
+        if self._xs is not None and len(self._xs) != 1:
+            loc = caller_loc()
+            report(Diagnostic("W0301", f"`.slope` of a `{self._name}` on {len(self._xs)} exposures", loc,
+                              "which slope?", ["use `.slopes[i]`, in the order of the exposures"]))
+            return _poison(loc)
+        return self._node("slope")
+
+    @property
+    def slopes(self) -> tuple:
+        """The slope of each exposure, in the order given: ``y`` per unit of that exposure."""
+        return tuple(self._node("slope", i) for i in range(len(self._xs) if self._xs is not None else MAX_EXPOSURES))
+
+    def __repr__(self) -> str:
+        return "<weir CsRegression: residual, fitted, intercept, r2, slope, slopes>"
+
+
+def _cs_fit(fname: str, y, x, by, among, absorb, min_count, loc) -> CsRegression:
+    failed = CsRegression(fname, None, None, None, None, None, absorb is not None, loc)
+    many = isinstance(x, (list, tuple))
+    given = list(x) if many else [x]
+    if not given:
+        report(Diagnostic("W0301", f"`{fname}` needs at least one exposure", loc, "no exposures",
+                          ["to take out the mean alone, use `cs_demean(y)`"]))
+        return failed
+    if len(given) > MAX_EXPOSURES:
+        report(Diagnostic("W0227", f"`{fname}` takes at most {MAX_EXPOSURES} exposures, found {len(given)}", loc,
+                          f"{len(given)} exposures",
+                          ["for an intercept per sector or country, use `absorb=sector` instead of one 0/1 exposure "
+                           "per group"]))
+        return failed
+    y = _numeric_input(y, fname, loc)
+    ok = y is not None and not _cs_adjusted(fname, y, loc)
+    xs = [_exposure(fname, v, loc) for v in given]
+    ok = ok and all(v is not None for v in xs)  # not `in`: a series has no truth value
+    for what, key in (("by", by), ("absorb", absorb)):
+        if key is not None and _cs_group_key(fname, key, loc, what) is None:
+            ok = False
+    empty = False
+    if among is not None:
+        known, among, empty = _cs_among(fname, among, loc)
+        ok = ok and known
+    least = len(xs) + 1
+    if min_count is not None:
+        least = _min_count(fname, min_count, least, loc)
+        ok = ok and least is not None
+    if not ok:
+        return failed
+    if by is not None and absorb is not None:
+        (a, _), (b, _) = _structures([by, absorb])
+        if a == b:
+            report(Diagnostic("W0229", f"`by=` and `absorb=` of `{fname}` are the same groups", loc,
+                              "the same Category twice",
+                              ["`by=` already fits each group on its own, with its own intercept, so `absorb=` does "
+                               "nothing: leave out `absorb=` for slopes of each group's own, or `by=` for shared "
+                               "ones"]))
+            return failed
+    y = _as_float(y, loc)
+    if _collinear(fname, y, xs, loc):
+        return failed
+    slots = (*_cs_slots(by, among, loc), absorb if absorb is not None else
+             Expr("const", (), (float("nan"),), Category, loc))
+    return CsRegression(fname, y, xs, slots, least, empty, absorb is not None, loc)
+
+
+def cs_regression(y, x, *, by=None, among=None, absorb=None, min_count=None) -> CsRegression:
+    """Ordinary least squares of ``y`` on ``x`` across the instruments at the same
+    timestamp, with an intercept. ``x`` is one series or a list of up to 16; a
+    condition counts as 0 or 1.
+
+    Returns a handle: ``.residual``, ``.fitted``, ``.intercept``, ``.r2``, and
+    ``.slope`` for one exposure or ``.slopes[i]`` for several.
+    ``cs_residual(y, x)`` is ``cs_regression(y, x).residual``.
+
+    * ``by=`` (a ``Category``) fits each group on its own.
+    * ``absorb=`` (a ``Category``) gives each group its own intercept and shares
+      the slopes: sector fixed effects. The only instrument of its group has a
+      residual of exactly 0. A sector column that holds today's sectors for all of
+      history is lookahead that Weir can't see.
+    * ``among=`` (a condition) keeps only the instruments where it is true.
+    * ``min_count=`` raises the least number of instruments, which is one more
+      than the exposures (with ``absorb=``, the exposures plus the groups). A
+      smaller group is NaN, and a backtest counts it (W0921).
+
+    An instrument with NaN ``y``, any NaN exposure, or outside ``among=`` is left
+    out of the fit and gets NaN. Exposures that are collinear at a timestamp give
+    NaN there, and a backtest counts them (W0922). An infinite value gives NaN for
+    its whole group."""
+    return _cs_fit("cs_regression", y, x, by, among, absorb, min_count, caller_loc())
+
+
+def cs_residual(y, x, *, by=None, among=None, absorb=None, min_count=None) -> Expr:
+    """What is left of ``y`` after a regression on ``x`` across the instruments at
+    the same timestamp: ``cs_regression(y, x, ...).residual``, in the unit of
+    ``y``. For example, momentum with the market and size taken out, neutral to
+    sectors: ``cs_residual(mom, [beta, size], absorb=sector)``."""
+    return _cs_fit("cs_residual", y, x, by, among, absorb, min_count, caller_loc()).residual
 
 
 # Lookahead along the instrument axis (survivorship): W0107.

@@ -60,7 +60,7 @@ pub(crate) const CO_RESIDUAL: u8 = 5;
 pub(crate) const CO_R2: u8 = 6;
 
 /// The snap of `nearest_rank`: 8 · 2^-52 (D3).
-const NEAREST_RANK_TOL: f64 = 1.0 / (1u64 << 49) as f64;
+pub(crate) const NEAREST_RANK_TOL: f64 = 1.0 / (1u64 << 49) as f64;
 
 // ------------------------------------------------------------ the sorted window
 
@@ -100,7 +100,7 @@ fn rebuild_sorted(s: &mut Vec<f64>, values: impl Iterator<Item = f64>) {
 
 /// The `q` quantile of the sorted values `s` (at least one): pandas'
 /// `roll_quantile` expressions, then the nearest rank with its snap (D3).
-fn quantile_of(s: &[f64], q: f64, interp: u8) -> f64 {
+pub(crate) fn quantile_of(s: &[f64], q: f64, interp: u8) -> f64 {
     let k = s.len();
     if k == 1 {
         return s[0];

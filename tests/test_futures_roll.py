@@ -130,6 +130,7 @@ def col(res, name):
 class Compatibility(unittest.TestCase):
     NEW = {"p1_explain_W0242", "p1_explain_W0967"}
     NEW.add("p1_explain_W0977")  # design 0030's phase 2, merged since: a score's interval assumes independence
+    NEW |= {f"p1_explain_W0{c}" for c in (226, 227, 228, 229, 921, 922)}  # design 0024: cross-sectional research
     NEW |= {"p1_explain_W0923", "p1_explain_W0924"}  # design 0026's fragility report (phase 1)
     NEW.add("p1_explain_W0243")  # design 0038's phase 3: a chain that disagrees with the program's contract table
     NEW.add("p1_explain_W0980")  # LUC-165: an old exchange_calendars closes the CME day late

@@ -1,0 +1,192 @@
+# design 0024's cross-sectional research ops (IR 28): cs_quantile, cs_std, cs_winsorize, cs_bucket and cs_reg
+weir-ir 28
+writer weir-signals 0.9.0
+signal v28_panel_cs_research
+input 0 a Ratio
+input 1 x Ratio
+input 2 size Ratio
+input 3 z Ratio
+input 4 s Category
+input 5 f Bool
+output 0 q_linear Ratio
+output 1 q_lower Ratio
+output 2 q_higher Ratio
+output 3 q_nearest Ratio
+output 4 q_midpoint Ratio
+output 5 q_nearest_rank Ratio
+output 6 median Ratio
+output 7 std Ratio
+output 8 std_in Ratio
+output 9 tails Ratio
+output 10 tail Ratio
+output 11 fifth Ratio
+output 12 third Ratio
+output 13 in_third Ratio
+output 14 rank Ratio
+output 15 slope Ratio
+output 16 intercept Ratio
+output 17 fitted Ratio
+output 18 residual Ratio
+output 19 r2 Ratio
+output 20 absorbed Ratio
+output 21 absorbed_fit Ratio
+output 22 absorbed_r2 Ratio
+output 23 b1 Ratio
+output 24 b2 Ratio
+output 25 b3 Ratio
+output 26 each Ratio
+output 27 each_b Ratio
+output 28 each_a Ratio
+output 29 each_r2 Ratio
+output 30 sized Ratio
+output 31 _cs_check0 Ratio
+output 32 _cs_check1 Ratio
+output 33 _cs_check2 Ratio
+output 34 _cs_check3 Ratio
+output 35 _cs_check4 Ratio
+output 36 _cs_check5 Ratio
+output 37 _cs_check6 Ratio
+output 38 _cs_check7 Ratio
+output 39 _cs_check8 Ratio
+output 40 _cs_check9 Ratio
+output 41 _cs_check10 Ratio
+output 42 _cs_check11 Ratio
+output 43 _cs_check12 Ratio
+output 44 _cs_check13 Ratio
+inputs 6
+lanes 1
+nodes 133
+input 0 1 0.0
+const 0 1 nan
+const 0 1 nan
+cs_quantile 3 0 1 2 2 0.3 0.0
+const 0 1 nan
+const 0 1 nan
+cs_quantile 3 0 4 5 2 0.3 1.0
+const 0 1 nan
+const 0 1 nan
+cs_quantile 3 0 7 8 2 0.3 2.0
+const 0 1 nan
+const 0 1 nan
+cs_quantile 3 0 10 11 2 0.3 3.0
+const 0 1 nan
+const 0 1 nan
+cs_quantile 3 0 13 14 2 0.3 4.0
+const 0 1 nan
+const 0 1 nan
+cs_quantile 3 0 16 17 2 0.3 5.0
+input 0 1 4.0
+const 0 1 nan
+cs_quantile 3 0 19 20 2 0.5 0.0
+const 0 1 nan
+const 0 1 nan
+cs_std 3 0 22 23 1 1.0
+input 0 1 5.0
+cs_std 3 0 19 25 1 1.0
+const 0 1 nan
+const 0 1 nan
+cs_winsorize 3 0 27 28 2 0.29 0.29
+const 0 1 nan
+cs_winsorize 3 0 19 30 2 0.0 0.4
+const 0 1 nan
+const 0 1 nan
+cs_count 3 0 32 33 0
+const 0 1 5.0
+ge 2 34 35 0
+cs_bucket 3 0 32 33 1 5.0
+const 0 1 nan
+where 3 36 37 38 0
+const 0 1 4.0
+ge 2 39 40 0
+const 0 1 1.0
+const 0 1 0.0
+where 3 41 42 43 0
+const 0 1 nan
+cs_count 3 0 45 25 0
+const 0 1 2.0
+ge 2 46 47 0
+cs_bucket 3 0 45 25 1 3.0
+const 0 1 nan
+where 3 48 49 50 0
+eq 2 51 42 0
+where 3 52 42 43 0
+input 0 1 2.0
+const 0 1 nan
+cs_std 3 54 51 55 1 1.0
+const 0 1 nan
+cs_count 3 0 19 57 0
+const 0 1 3.0
+ge 2 58 59 0
+cs_rank 3 0 19 57 1 1.0
+const 0 1 nan
+where 3 60 61 62 0
+const 0 1 nan
+const 0 1 nan
+const 0 1 nan
+input 0 1 1.0
+cs_reg 5 0 64 65 66 67 4 0.0 0.0 1.0 2.0
+cs_reg 5 0 64 65 66 67 4 1.0 0.0 1.0 2.0
+cs_reg 5 0 64 65 66 67 4 2.0 0.0 1.0 2.0
+cs_reg 5 0 64 65 66 67 4 3.0 0.0 1.0 2.0
+cs_reg 5 0 64 65 66 67 4 4.0 0.0 1.0 2.0
+const 0 1 nan
+const 0 1 nan
+input 0 1 3.0
+cs_reg 7 0 73 74 19 67 54 75 4 3.0 0.0 3.0 5.0
+cs_reg 7 0 73 74 19 67 54 75 4 2.0 0.0 3.0 5.0
+cs_reg 7 0 73 74 19 67 54 75 4 4.0 0.0 3.0 5.0
+cs_reg 7 0 73 74 19 67 54 75 4 0.0 0.0 3.0 5.0
+cs_reg 7 0 73 74 19 67 54 75 4 0.0 1.0 3.0 5.0
+cs_reg 7 0 73 74 19 67 54 75 4 0.0 2.0 3.0 5.0
+const 0 1 nan
+cs_reg 6 0 19 25 82 67 75 4 3.0 0.0 2.0 3.0
+cs_reg 6 0 19 25 82 67 75 4 0.0 1.0 2.0 3.0
+cs_reg 6 0 19 25 82 67 75 4 1.0 0.0 2.0 3.0
+cs_reg 6 0 19 25 82 67 75 4 4.0 0.0 2.0 3.0
+gt 2 0 43 0
+where 3 87 42 43 0
+const 0 1 nan
+const 0 1 nan
+cs_count 3 54 89 90 0
+ge 2 91 47 0
+cs_bucket 3 54 89 90 1 2.0
+const 0 1 nan
+where 3 92 93 94 0
+const 0 1 nan
+const 0 1 nan
+gt 2 0 42 0
+cs_reg 6 88 95 96 97 54 98 4 3.0 0.0 2.0 3.0
+cs_count 3 0 27 28 0
+cs_count 3 0 19 30 0
+isnan 1 67 0
+const 0 1 nan
+where 3 102 103 0 0
+cs_count 3 104 64 65 0
+cs_reg 5 0 64 65 66 67 4 5.0 0.0 1.0 2.0
+isnan 1 19 0
+const 0 1 nan
+isnan 1 75 0
+const 0 1 nan
+isnan 1 54 0
+const 0 1 nan
+const 0 1 nan
+where 3 102 113 0 0
+where 3 111 112 114 0
+where 3 109 110 115 0
+where 3 107 108 116 0
+cs_count 3 117 73 74 0
+cs_reg 7 0 73 74 19 67 54 75 4 5.0 0.0 3.0 5.0
+const 0 1 nan
+const 0 1 nan
+where 3 102 121 0 0
+where 3 109 120 122 0
+cs_count 3 123 19 25 0
+cs_reg 6 0 19 25 82 67 75 4 5.0 0.0 2.0 3.0
+isnan 1 98 0
+const 0 1 nan
+const 0 1 nan
+where 3 111 128 88 0
+where 3 126 127 129 0
+cs_count 3 130 95 96 0
+cs_reg 6 88 95 96 97 54 98 4 5.0 0.0 2.0 3.0
+outputs 45 3 6 9 12 15 18 21 24 26 29 31 44 53 56 63 68 69 70 71 72 76 77 78 79 80 81 83 84 85 86 99 46 100 101 34 58 105 106 118 119 124 125 91 131 132

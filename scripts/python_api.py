@@ -63,6 +63,7 @@ MADE_BY_WEIR = {"Signal", "LiveSignal", "IR", "Expr", "Strategy", "Portfolio", "
 
 # How one gets an object whose class `weir` doesn't export.
 RETURNED = {
+    "expr.CsRegression": "weir.cs_regression()",
     "live.LateEvent": "weir.LiveSignal.late_events[]",
     "live.LivePanel": "weir.Signal.live(universe=...)",
     "live.LivePanelStrategy": "weir.Strategy.live(universe=...)",

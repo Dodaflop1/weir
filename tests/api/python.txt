@@ -667,6 +667,7 @@ weir.Portfolio.live(universe=...).assembler(clock): keyword, default None
 weir.Portfolio.live(universe=...).assembler(deadline): argument 2, default None
 weir.Portfolio.live(universe=...).assembler(expect): argument 1, default 'universe'
 weir.Portfolio.live(universe=...).assembler(on_late): keyword, default None
+weir.Portfolio.live(universe=...).collinear: attribute, number
 weir.Portfolio.live(universe=...).event: method
 weir.Portfolio.live(universe=...).event(**fields): any more keywords
 weir.Portfolio.live(universe=...).event(instrument): argument 2, by place only, default None
@@ -1333,6 +1334,7 @@ weir.Signal.live(universe=...).assembler(clock): keyword, default None
 weir.Signal.live(universe=...).assembler(deadline): argument 2, default None
 weir.Signal.live(universe=...).assembler(expect): argument 1, default 'universe'
 weir.Signal.live(universe=...).assembler(on_late): keyword, default None
+weir.Signal.live(universe=...).collinear: attribute, number
 weir.Signal.live(universe=...).event: method
 weir.Signal.live(universe=...).event(): gives nothing
 weir.Signal.live(universe=...).event(**fields): any more keywords
@@ -1890,6 +1892,7 @@ weir.Strategy.live(universe=...).assembler(clock): keyword, default None
 weir.Strategy.live(universe=...).assembler(deadline): argument 2, default None
 weir.Strategy.live(universe=...).assembler(expect): argument 1, default 'universe'
 weir.Strategy.live(universe=...).assembler(on_late): keyword, default None
+weir.Strategy.live(universe=...).collinear: attribute, number
 weir.Strategy.live(universe=...).event: method
 weir.Strategy.live(universe=...).event(**fields): any more keywords
 weir.Strategy.live(universe=...).event(instrument): argument 2, by place only, default None
@@ -2450,6 +2453,28 @@ weir.cs_rank(by): keyword, default None
 weir.cs_rank(min_count): keyword, default None
 weir.cs_rank(pct): keyword, default False
 weir.cs_rank(x): argument 1, required
+weir.cs_regression: function
+weir.cs_regression(): gives weir.cs_regression()
+weir.cs_regression().fitted: attribute, weir.Expr
+weir.cs_regression().intercept: attribute, weir.Expr
+weir.cs_regression().r2: attribute, weir.Expr
+weir.cs_regression().residual: attribute, weir.Expr
+weir.cs_regression().slope: attribute, weir.Expr
+weir.cs_regression().slopes: attribute, tuple
+weir.cs_regression(absorb): keyword, default None
+weir.cs_regression(among): keyword, default None
+weir.cs_regression(by): keyword, default None
+weir.cs_regression(min_count): keyword, default None
+weir.cs_regression(x): argument 2, required
+weir.cs_regression(y): argument 1, required
+weir.cs_residual: function
+weir.cs_residual(): gives weir.Expr
+weir.cs_residual(absorb): keyword, default None
+weir.cs_residual(among): keyword, default None
+weir.cs_residual(by): keyword, default None
+weir.cs_residual(min_count): keyword, default None
+weir.cs_residual(x): argument 2, required
+weir.cs_residual(y): argument 1, required
 weir.cs_std: function
 weir.cs_std(): gives weir.Expr
 weir.cs_std(among): keyword, default None

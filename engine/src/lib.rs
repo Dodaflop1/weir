@@ -2302,6 +2302,8 @@ mod tests;
 #[cfg(test)]
 mod panel_tests;
 #[cfg(test)]
+mod cs_tests;
+#[cfg(test)]
 mod portfolio_tests;
 #[cfg(test)]
 mod tf_tests;

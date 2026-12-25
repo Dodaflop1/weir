@@ -26,7 +26,8 @@ import weir.futures as wf
 from weir import (Bool, Breakeven, Calendar, Capacity, Category, Costs, Events, Margin, Orders, Price, Ratio, Time,
                   Volume, Weights, actions, adjusted, as_float, as_traded, bars_since, bars_since_highest,
                   bars_since_lowest, both, by_time, ceil, clip, contracts, crossover, crossunder, cs_bottom, cs_bucket,
-                  cs_count, cs_demean, cs_mean, cs_median, cs_quantile, cs_rank, cs_std, cs_sum, cs_top, cs_winsorize,
+                  cs_count, cs_demean, cs_mean, cs_median, cs_quantile, cs_rank, cs_regression,
+                  cs_residual, cs_std, cs_sum, cs_top, cs_winsorize,
                   cs_zscore, cummax, cummin, cumprod, cumsum,
                   day_of_month, days, diff, either, ema, exp, expanding_mean, expanding_std, ffill, fillna, floor,
                   from_entry, highest, hour, hours, isnan, lag, limit, local_date, log, log_return, lowest, maximum, microseconds,
@@ -1248,3 +1249,14 @@ def cross_section_research(close: Price, volume: Volume, sector: Category):
             "rank_type_1": cs_quantile(close, 0.7, "nearest_rank"), "spread": cs_std(close, among=big),
             "tails": cs_winsorize(r, 0.3), "one_tail": cs_winsorize(close, lower=0.0, upper=0.45, by=sector),
             "in_pairs": cs_rank(r, by=sector, min_count=2)}
+
+
+@_add(_universe)
+@signal
+def cross_section_fit(close: Price, volume: Volume, sector: Category):
+    r = close / lag(close, 3) - 1.0
+    fit = cs_regression(r, [volume, close > lag(close, 1)], min_count=4)
+    one = cs_regression(close, volume, among=volume > 250.0)
+    return {"residual": fit.residual, "volume_slope": fit.slopes[0], "up_slope": fit.slopes[1], "r2": fit.r2,
+            "level": one.intercept, "slope": one.slope, "fitted": one.fitted,
+            "in_sectors": cs_residual(r, volume, absorb=sector), "each": cs_residual(r, volume, by=sector)}
