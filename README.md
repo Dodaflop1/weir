@@ -428,7 +428,7 @@ repos:
 
 ### Input data: pandas, Polars, Arrow
 
-`backtest`, `live().warmup` and strategies take a pandas DataFrame, a **Polars DataFrame**, a **pyarrow Table or RecordBatch**, a dict of columns (numpy arrays, pandas, Polars or Arrow columns), or keyword columns. Inputs are matched to columns by name.
+`backtest`, `live().warmup` and strategies take a pandas DataFrame, a **Polars DataFrame**, a **pyarrow Table or RecordBatch**, a dict of columns (numpy arrays, pandas, Polars or Arrow columns), or keyword columns. Inputs are matched to columns by name. A name that the program reads and the data has twice is an error.
 
 - **No copy when there's nothing to convert.** A column that is already float64, with no nulls, in one chunk is handed to the engine in place (a NaN value is data, not a null, so it doesn't stop this). Anything else (integers, float32, booleans, nulls, several chunks) is converted once, with nulls becoming NaN.
 - **Timestamps** for a `Time` input come from the column of that name: a Polars `Datetime` or Arrow `timestamp` in any unit (`s`, `ms`, `us`, `ns`) and any time zone, read as the instant it denotes (sub-microsecond parts are floored, as for pandas). A naive timestamp is taken as UTC. They are validated exactly as for pandas: a null is an error (like NaT) and they must never go backwards. Polars and Arrow frames have no index, so the timestamp must be a column.

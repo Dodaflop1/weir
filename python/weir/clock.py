@@ -36,6 +36,8 @@ def to_us(values, name="t") -> np.ndarray:
     integer microseconds) as float microseconds since the epoch."""
     import pandas as pd
 
+    from .frames import one_column
+    one_column(values, name)
     if isinstance(values, (pd.DatetimeIndex, pd.Series)) and isinstance(getattr(values, "dtype", None),
                                                                         pd.DatetimeTZDtype):
         # a Series' own tz_convert converts its index; its values convert through `.dt` (LUC-130)

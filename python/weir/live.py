@@ -1048,10 +1048,14 @@ class LivePanel(EventsMixin):
 
     def _feed(self, data, events=None):
         from . import panel
+        from .frames import one_column
         if panel.kind(data, {}) != panel.LONG:
             raise TypeError("`warmup` takes a long pandas DataFrame indexed by (timestamp, instrument), "
                             "such as a live panel's `log`")
         long = panel.from_long(data, {})
+        for name, _ in self.signal.inputs:  # before any row is taken; a column the program doesn't read may repeat
+            if name in long.src:
+                one_column(long.src[name], name)
         g = panel.grid(long)
         level0 = long.level0
         k = len(self.signal.ir.outputs)

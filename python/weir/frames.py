@@ -54,11 +54,36 @@ def frame_kind(data) -> str | None:
     return None
 
 
+class Repeated:
+    """Stands in for the columns of an Arrow table that share a name: ``one_column`` refuses them where one is read."""
+    __slots__ = ("count",)
+
+    def __init__(self, count: int):
+        self.count = count
+
+
 def frame_columns(data, kind: str) -> dict:
     """Column name -> the library's own column object (no data is touched)."""
     if kind == POLARS:
         return {name: data.get_column(name) for name in data.columns}
-    return dict(zip(data.schema.names, data.columns))
+    names = data.schema.names
+    out = dict(zip(names, data.columns))
+    if len(out) < len(names):
+        out.update({name: Repeated(names.count(name)) for name in out if names.count(name) > 1})
+    return out
+
+
+def one_column(col, name: str):
+    """``col``, if it is one column of values. The engines read a column's memory row by row, so a table with
+    several (what pandas gives for a name that two columns share) would be read as other rows' values."""
+    if isinstance(col, Repeated) or (hasattr(col, "columns") and getattr(col, "ndim", 0) == 2):
+        n = col.count if isinstance(col, Repeated) else col.shape[1]
+        if n != 1:
+            raise ValueError(f"the data has {n} columns named `{name}`, so it isn't clear which one to read: keep one, "
+                             "or rename the others")
+    if getattr(col, "ndim", 1) > 1:
+        raise ValueError(f"input `{name}` must be a single column, found an array of shape {tuple(col.shape)}")
+    return col
 
 
 def _arrow_array(col):
@@ -85,6 +110,7 @@ def _is_column(col) -> bool:
 
 def as_float64(col, name: str) -> np.ndarray:
     """A contiguous float64 array; zero-copy for a null-free float64 column in one chunk."""
+    one_column(col, name)
     lib = _lib(col) if _is_column(col) else None
     if lib == POLARS:
         pl = sys.modules["polars"]
