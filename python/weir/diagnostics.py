@@ -1121,8 +1121,8 @@ EXPLANATIONS["W0923"] = """Runtime warning: a stress of the fragility report was
 realistic stresses. A report with a silent gap would read as a pass, so the
 report warns once, listing every stress it couldn't test and why:
 
-- `delay_1`, `worst_fill` and `combined` need an engine change that comes in a
-  later phase of design 0026, and `volume_cap_10pct` its volume-cap phase;
+- `volume_cap_10pct` comes in a later phase of design 0026, and until then
+  `combined` runs without the cap;
 - `costs_x2`, `costs_x3` have no effect on a strategy with no costs (the
   stressed program is the baseline's), and aren't run when a multiplier would
   leave a tick count that isn't whole, or a percent at 100 or more;

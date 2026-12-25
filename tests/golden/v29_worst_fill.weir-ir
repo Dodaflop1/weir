@@ -1,0 +1,125 @@
+# design 0026's worst fill (IR 29, flag bit 5) with capacity and entry orders, on a cent grid
+weir-ir 29
+writer weir-signals 0.9.0
+signal v29_worst_fill
+input 0 open Price tick=1/100
+input 1 high Price tick=1/100
+input 2 low Price tick=1/100
+input 3 close Price tick=1/100
+input 4 volume Volume
+input 5 sig Ratio
+input 6 trig Price tick=1/100
+input 7 sl Price tick=1/100
+input 8 tgt Price tick=1/100
+input 9 out Bool
+input 10 moc Bool
+output 0 position Volume
+output 1 avg_price Price
+output 2 cash Notional
+output 3 equity Notional
+output 4 entry_price Price
+output 5 exit_price Price
+output 6 exit_reason Ratio
+output 7 trade_pnl Notional
+output 8 next_entry Ratio
+output 9 next_exit Bool
+output 10 stop Price
+output 11 target Price
+output 12 entry_qty Volume
+output 13 entry_limit Price
+output 14 on_close Bool
+output 15 exit2_price Price
+output 16 exit2_reason Ratio
+output 17 exit2_pnl Notional
+output 18 entry_req Volume
+output 19 exit_qty Volume
+output 20 exit2_qty Volume
+output 21 impact Notional
+output 22 entry_stop Price
+output 23 entry_bars_left Ratio
+output 24 stop_limit_refused Ratio
+output 25 best_price Price
+output 26 stop_floor Price
+output 27 volume Volume
+output 28 open_volume Volume
+inputs 11
+nodes 68
+input 0 1 0.0
+input 0 1 1.0
+input 0 1 2.0
+input 0 1 3.0
+input 0 1 5.0
+input 0 1 9.0
+input 0 1 7.0
+input 0 1 8.0
+const 0 1 nan
+input 0 1 10.0
+lag 1 9 1 1.0
+const 0 1 nan
+isnan 1 0 0
+isnan 1 1 0
+or 2 12 13 0
+isnan 1 2 0
+or 2 14 15 0
+isnan 1 3 0
+or 2 16 17 0
+not 1 18 0
+input 0 1 4.0
+isnan 1 20 0
+const 0 1 0.0
+where 3 21 22 20 0
+scan 3 19 23 21 2 1.0 0.0
+{
+  input 0 1 0.0
+  input 0 1 1.0
+  input 0 1 2.0
+  input 0 1 3.0
+  input 0 1 4.0
+  where 3 2 4 0 0
+  where 3 2 3 1 0
+  yield 2 5 6
+}
+slot 1 24 1 1.0
+const 0 1 nan
+where 3 24 26 25 0
+lag 1 27 1 1.0
+input 0 1 6.0
+const 0 1 nan
+broker 18 0 1 2 3 4 5 6 7 8 10 11 28 20 22 29 22 30 30 28 0.0 0.0 300.0 1.0 1000000.0 1.0 0.0002 0.0 0.0 3.0 3.0 0.0 0.0 0.0 1.0 1 100 673 0.2 0.01 0.0 2.0 0.0 1.0 0.0 0.0 0.0 0.0
+slot 1 31 1 1.0
+slot 1 31 1 2.0
+slot 1 31 1 3.0
+slot 1 31 1 4.0
+slot 1 31 1 5.0
+slot 1 31 1 6.0
+slot 1 31 1 7.0
+slot 1 31 1 8.0
+slot 1 31 1 9.0
+slot 1 31 1 10.0
+slot 1 31 1 11.0
+slot 1 31 1 12.0
+slot 1 31 1 13.0
+slot 1 31 1 14.0
+slot 1 31 1 15.0
+slot 1 31 1 16.0
+slot 1 31 1 17.0
+slot 1 31 1 18.0
+slot 1 31 1 19.0
+slot 1 31 1 20.0
+slot 1 31 1 21.0
+slot 1 31 1 22.0
+slot 1 31 1 23.0
+slot 1 31 1 24.0
+slot 1 31 1 25.0
+slot 1 31 1 26.0
+t2p 1 32 2 1 100
+t2p 1 35 2 1 100
+t2p 1 36 2 1 100
+t2p 1 41 2 1 100
+t2p 1 42 2 1 100
+t2p 1 44 2 1 100
+t2p 1 46 2 1 100
+t2p 1 53 2 1 100
+t2p 1 56 2 1 100
+t2p 1 57 2 1 100
+outputs 29 31 58 33 34 59 60 37 38 39 40 61 62 43 63 45 64 47 48 49 50 51 52 65 54 55 66 67 20 27

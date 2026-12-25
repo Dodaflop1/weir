@@ -1,0 +1,77 @@
+# design 0026's delay (IR 29, flag bit 6) with sleeves and splits, on a cent grid
+weir-ir 29
+writer weir-signals 0.9.0
+signal v29_delay_panel
+input 0 open Price tick=1/100
+input 1 high Price tick=1/100
+input 2 low Price tick=1/100
+input 3 close Price tick=1/100
+input 4 sig Ratio
+input 5 sl Price tick=1/100
+input 6 _delist Bool
+input 7 _split Ratio
+output 0 position Volume
+output 1 avg_price Price
+output 2 cash Notional
+output 3 equity Notional
+output 4 entry_price Price
+output 5 exit_price Price
+output 6 exit_reason Ratio
+output 7 trade_pnl Notional
+output 8 next_entry Ratio
+output 9 next_exit Bool
+output 10 stop Price
+output 11 target Price
+output 12 entry_qty Volume
+output 13 entry_limit Price
+output 14 on_close Bool
+output 15 exit2_price Price
+output 16 exit2_reason Ratio
+output 17 exit2_pnl Notional
+output 18 account_equity Notional
+output 19 account_cash Notional
+inputs 8
+lanes 1
+nodes 41
+input 0 1 0.0
+input 0 1 1.0
+input 0 1 2.0
+input 0 1 3.0
+input 0 1 4.0
+const 0 1 0.0
+input 0 1 5.0
+const 0 1 0.04
+const 0 1 nan
+input 0 1 6.0
+const 0 1 nan
+input 0 1 7.0
+broker 12 0 1 2 3 4 5 6 7 8 9 10 11 19 1.0 0.0 100.0 1.0 100000.0 0.0 0.0002 0.0 0.0 3.0 2.0 0.0 0.0 0.0 1.0 1 100 66 2.0
+slot 1 12 1 1.0
+slot 1 12 1 2.0
+slot 1 12 1 3.0
+slot 1 12 1 4.0
+slot 1 12 1 5.0
+slot 1 12 1 6.0
+slot 1 12 1 7.0
+slot 1 12 1 8.0
+slot 1 12 1 9.0
+slot 1 12 1 10.0
+slot 1 12 1 11.0
+slot 1 12 1 12.0
+slot 1 12 1 13.0
+slot 1 12 1 14.0
+slot 1 12 1 15.0
+slot 1 12 1 16.0
+slot 1 12 1 17.0
+t2p 1 13 2 1 100
+t2p 1 16 2 1 100
+t2p 1 17 2 1 100
+t2p 1 22 2 1 100
+t2p 1 23 2 1 100
+t2p 1 25 2 1 100
+t2p 1 27 2 1 100
+const 0 1 nan
+const 0 1 nan
+cs_account 3 15 37 38 2 4.0 100000.0
+cs_account 3 14 37 38 2 4.0 100000.0
+outputs 20 12 30 14 15 31 32 18 19 20 21 33 34 24 35 26 36 28 29 39 40

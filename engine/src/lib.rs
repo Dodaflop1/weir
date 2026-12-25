@@ -471,7 +471,7 @@ impl Program {
     }
 
     /// Whether this engine reads files of IR `version`: one from [`Program::supported_ir_versions`]'s range that
-    /// isn't reserved for a design this engine doesn't have yet (none is, since IR 18 became adjusted prices).
+    /// isn't reserved for a design this engine doesn't have yet (IR 28 is).
     pub fn reads_ir_version(version: u32) -> bool {
         (ir::MIN_VERSION..=ir::MAX_VERSION).contains(&version) && !ir::RESERVED_VERSIONS.contains(&version)
     }

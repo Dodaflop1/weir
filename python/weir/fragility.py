@@ -12,15 +12,14 @@ it::
     rep.table, rep.breaks, rep.worst, rep.best_share
     rep.result("costs_x2"), rep.program("costs_x2"), rep.curve("drop_best_1")
 
-Every stress leaves the user's rules alone. A stress on costs is a broker
-option (``Strategy._stressed``: the stressed program's rule nodes are the
-baseline's, node for node); a shift rebuilds the bars from finer data
+Every stress leaves the user's rules alone. A stress on costs, the delay and
+the worst fill are broker options (``Strategy._stressed``: the stressed
+program's rule nodes are the baseline's, node for node); a shift rebuilds the bars from finer data
 (``base=``) on a grid moved by a fraction of a bar; dropping the best trades
 rebuilds the baseline's finished equity curve without them.
 
-Phase 1 runs the costs, shift and drop-best stresses. The delay, worst-fill,
-volume-cap and combined rows are listed as "not run" (W0923) until their
-phases. The rows that change the program run through ``weir.sweep``, so each
+The volume-cap row is listed as "not run" (W0923) until its phase, and the
+combined row runs without it. The rows that change the program run through ``weir.sweep``, so each
 is its program run alone, bit for bit, on either engine.
 
 ``research.py`` doesn't import this module and doesn't change: ``weir/__init__``
@@ -49,8 +48,6 @@ _STAT_KEYS = ("sharpe", "sharpe_lo", "sharpe_hi", "trades", "return_pct", "max_d
 # the first bar column of the default aggregation: first open, highest high, lowest low, last close, summed volume
 OHLCV_RULES = {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
 RULES = ("first", "last", "sum", "max", "min")
-NEEDS_DELAY = "needs the delay engine phase (design 0026, phase 2)"
-NEEDS_WORST = "needs the worst-fill engine phase (design 0026, phase 2)"
 NEEDS_CAP = "needs the volume-cap phase (design 0026, phase 4)"
 _DAY = 86_400_000_000  # µs
 
@@ -305,10 +302,11 @@ def _signature(strategy) -> tuple:
 class _Programs:
     """``make`` for the sweeps: a stress name (and a run of the control) -> its program (and its entry column).
 
-    ``recipes``: stress name -> (the costs multiplier, whether it is the control's ``with_entries()`` probe).
+    ``recipes``: stress name -> (``_stressed``'s arguments, empty for the strategy itself, whether it is the control's
+    ``with_entries()`` probe).
     Forked and threaded workers use the programs built here. A program can't be pickled (its function is
     replaced by the strategy at its module's top level), so a spawned worker (the default on Windows and macOS)
-    gets the strategy's module and name and rebuilds each program from the recipe: ``_stressed(costs_x=k)``,
+    gets the strategy's module and name and rebuilds each program from the recipe: ``_stressed(...)``,
     then ``with_entries()``, the same programs bit for bit (checked by their text)."""
 
     def __init__(self, strategy, recipes, programs=None, columns=None):
@@ -318,8 +316,8 @@ class _Programs:
     def _program(self, stress):
         prog = self.programs.get(stress)
         if prog is None:
-            k, probe = self.recipes[stress]
-            prog = self.strategy if k == 1.0 else self.strategy._stressed(costs_x=k)
+            stressed, probe = self.recipes[stress]
+            prog = self.strategy._stressed(**stressed) if stressed else self.strategy
             prog = prog.with_entries() if probe else prog
             self.programs[stress] = prog
         return prog
@@ -528,9 +526,13 @@ def fragility(strategy, data=None, *, base=None, prepare=None, periods: int = 25
     ``strategy``: a ``@strategy``, one instrument or a panel with sleeves (portfolios, signals, futures
     strategies and programs with event inputs are refused). ``data`` and ``**cols``: what ``backtest`` takes.
 
-    The rows, in order: ``baseline``; ``delay_1``, ``worst_fill``, ``volume_cap_10pct`` and ``combined``, listed
-    as not run until their phases (W0923); ``costs_x2`` and ``costs_x3`` (every constant cost multiplied, whole
-    ticks kept whole, and cost series through the broker's scale: ``costs=``, ``()`` turns them off); with
+    The rows, in order: ``baseline``; ``delay_1`` (every order reaches the broker one bar later, a market entry
+    filling at the open after next; a market-on-close isn't late: ``delay=``, 0 turns it off); ``costs_x2`` and
+    ``costs_x3`` (every constant cost multiplied, whole ticks kept whole, and cost series through the broker's
+    scale: ``costs=``, ``()`` turns them off); ``worst_fill`` (every market order and stop fills at the bar's worst
+    price, its high for a buy and its low for a sell, and a bar that reaches both the stop and the target fills
+    the stop: a bound, for a backtest only); ``volume_cap_10pct``, listed as not run until its phase (W0923);
+    ``combined`` (one bar of delay with costs x2); with
     ``base=`` (finer bars of the same instrument, or a long panel of them), ``shift_0`` (the bars rebuilt from
     ``base`` at offset 0, the shift rows' baseline) and ``shift_1/3``, ``shift_2/3`` (the bar boundaries moved
     by those fractions of a bar, rounded down to whole base steps: ``shifts=``); ``drop_best_1`` and
@@ -591,37 +593,36 @@ def fragility(strategy, data=None, *, base=None, prepare=None, periods: int = 25
     notes: dict = {}
     status: dict = {"baseline": STATUS_RAN}
     programs = {"baseline": strategy}
-    if delay:
-        name = f"delay_{int(delay)}"
+    recipes: dict = {"baseline": {}}  # row -> `_stressed`'s arguments (design 0026, §3.1)
+
+    def stress(name, **how):
         order.append(name)
-        status[name], notes[name] = STATUS_NOT_RUN, NEEDS_DELAY
-    mult = {"baseline": 1.0}
-    for k in multipliers:
-        name = costs_name(k)
-        mult[name] = k
-        order.append(name)
+        recipes[name] = how
         try:
-            programs[name] = strategy._stressed(costs_x=k)
+            programs[name] = strategy._stressed(**how)
             status[name] = STATUS_RAN
         except Exception as e:  # noqa: BLE001 - a tick count that isn't whole, a percent at 100, a compile error
             status[name], notes[name] = STATUS_NOT_RUN, f"{type(e).__name__}: {e}"
+
+    if delay:
+        stress(f"delay_{int(delay)}", delay=int(delay))
+    for k in multipliers:
+        stress(costs_name(k), costs_x=k)
     if worst_fill:
-        order.append("worst_fill")
-        status["worst_fill"], notes["worst_fill"] = STATUS_NOT_RUN, NEEDS_WORST
+        stress("worst_fill", worst_fill=True)
     if max_participation is not None:
         name = f"volume_cap_{_number(max_participation * 100)}pct"
         order.append(name)
         status[name], notes[name] = STATUS_NOT_RUN, NEEDS_CAP
     if combined:
-        order.append("combined")
-        status["combined"], notes["combined"] = STATUS_NOT_RUN, NEEDS_DELAY
+        stress("combined", delay=1, costs_x=2)
 
     caught: list = []
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         # the rows that change the program, as one sweep (design 0026, D11)
         names = [n for n in order if status[n] == STATUS_RAN]
-        make = _Programs(strategy, {n: (mult[n], False) for n in names}, programs)
+        make = _Programs(strategy, {n: (recipes[n], False) for n in names}, programs)
         sw = sweep(make, data, settings=[{"stress": n} for n in names], periods=periods, freq=freq,
                    workers=workers, start_method=start_method, engine=engine, columns=cols, keep=0)
         stats: dict = {}
@@ -634,9 +635,11 @@ def fragility(strategy, data=None, *, base=None, prepare=None, periods: int = 25
                 continue
             stats[n] = {c: r[c] for c in _STAT_KEYS}
             if not pd.isna(r["same_as"]):
-                status[n] = STATUS_NO_EFFECT
-                notes[n] = (f"the same program as {names[int(r['same_as'])]}"
-                            + (": the strategy has no costs" if n.startswith("costs_x") else ""))
+                same = names[int(r["same_as"])]
+                if same == "baseline":
+                    status[n] = STATUS_NO_EFFECT
+                notes[n] = f"the same program as {same}" + (": the strategy has no costs" if "costs_x" in recipes[n]
+                                                            else "")
         res0 = sw.result(0)
 
         # shifts (D7)
@@ -649,7 +652,7 @@ def fragility(strategy, data=None, *, base=None, prepare=None, periods: int = 25
                 if n not in rebuilt:
                     status[n], notes[n] = STATUS_NOT_RUN, why.get(n, why.get("*", "not run"))
                     continue
-                one = _Programs(strategy, {"baseline": (1.0, False)}, {"baseline": strategy})
+                one = _Programs(strategy, {"baseline": ({}, False)}, {"baseline": strategy})
                 s1 = sweep(one, rebuilt[n], settings=[{"stress": "baseline"}], periods=periods, freq=freq,
                            workers=1, engine=engine, keep=0)
                 r = s1.table.iloc[0]
@@ -693,10 +696,10 @@ def fragility(strategy, data=None, *, base=None, prepare=None, periods: int = 25
             runs = {"baseline": base_runs}
             for k in drops:
                 runs[drop_name(k)] = drop_runs[k]
-            stressed = [n for n in order if n.startswith("costs_x") and status[n] == STATUS_RAN]
+            stressed = [n for n in names[1:] if status[n] == STATUS_RAN]
             if stressed:
                 probes = {n: programs[n].with_entries() for n in stressed}
-                sc = sweep(_Programs(strategy, {n: (mult[n], True) for n in stressed}, probes, columns), data,
+                sc = sweep(_Programs(strategy, {n: (recipes[n], True) for n in stressed}, probes, columns), data,
                            settings=[{"stress": n, "run": j} for n in stressed for j in range(control)],
                            periods=periods, freq=freq, workers=workers, start_method=start_method, engine=engine,
                            columns=cols, keep=0)
@@ -704,7 +707,7 @@ def fragility(strategy, data=None, *, base=None, prepare=None, periods: int = 25
                 for i, n in enumerate(stressed):
                     runs[n] = sh[i * control:(i + 1) * control]
             for n in order:
-                if status[n] == STATUS_NO_EFFECT and n in stats and n.startswith("costs_x"):
+                if status[n] == STATUS_NO_EFFECT and n in recipes:
                     runs[n] = runs["baseline"]
             for n, v in runs.items():
                 if n in stats:

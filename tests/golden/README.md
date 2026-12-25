@@ -396,6 +396,20 @@ gap at the open on thin bars, so that a part of the position stays and pays.
 The portfolio and capacity files of earlier versions keep the results they had.
 `v27_future` became `v28_future`.
 
+`v29_delay`, `v29_delay_panel` and `v29_worst_fill` are design 0026's stresses
+of the broker (phase 2): IR 29, bits 6 (the delay) and 5 (the worst fill) of
+the flag word. `tests/stressed_golden_program.py` holds their programs and data
+and wrote them once with the Python engine (the Rust engine agreed);
+`tests/test_stressed_broker.py` checks that the files still describe them.
+`v29_delay` has every order three bars late: stop-limit entries that expire or
+are cancelled, a trail with an activation level, a breakeven that moves the
+stop, brackets on the entry's bar, and orders waiting across six splits.
+`v29_delay_panel` is stop-and-reverse with sleeves, two bars late, one
+instrument delisting. `v29_worst_fill` has stop entries, brackets on the
+entry's bar and rests carried by capacity; `save()` refuses such a program, so
+its file was written without it. IR 28 is another design's, so `v28_future`
+stays refused, and `v30_future` is the version newer than this engine reads.
+
 `snapshots/rolling_phase1.weir-state` was written by the Python engine of
 design 0019's phase 1 (main before LUC-103, when only Python ran these ops)
 after 230 rows of `v14_rolling`'s data; `rolling_phase1.ticks` holds the rows

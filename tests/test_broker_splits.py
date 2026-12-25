@@ -1013,6 +1013,7 @@ RESCALED = {
     "pend_trigger": "a level (design 0036)", "best": "a price (design 0036)", "floor": "a level (design 0036)",
     "trail_d": "a distance in modes 1 and 3 (design 0036)", "latched": "per-unit costs (design 0039)",
     "g_skip": "funding per unit (design 0022)", "ref_q": "the open reference's pending factor (design 0021)",
+    "line": "each waiting row's prices, as the pending ones (design 0026's delay)",
 }
 UNCHANGED = {
     # money and counts: a split changes the share count and the price, not the value
@@ -1040,6 +1041,8 @@ UNCHANGED = {
     # design 0038's roll block (bit 12): money, counts, flags and params; a futures chain has no splits (q = 1)
     "roll", "o_roll", "roll_cash", "rolls", "expired", "last_c", "_fill_bar_roll", "rc_given", "rc_spread", "rc",
     "r_arg", "rc_per_contract", "points",
+    # design 0026's stresses (bits 5 and 6): the flag, the delay in bars, where its args and its next row are
+    "worst_fill", "delay", "d_pos", "d_at",
 }
 
 

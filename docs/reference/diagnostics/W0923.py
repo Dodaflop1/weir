@@ -1,4 +1,4 @@
-# A fragility report without finer bars to rebuild from: the shift rows (and the later phases' rows) aren't run.
+# A fragility report without finer bars to rebuild from: the shift rows aren't run.
 import numpy as np
 import pandas as pd
 

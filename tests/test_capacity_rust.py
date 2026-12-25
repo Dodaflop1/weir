@@ -293,8 +293,8 @@ class FlagWord(unittest.TestCase):
                             ("9", "bit 3, financing (design 0022), needs IR 16"),
                             ("3", "bit 1, split adjustment (design 0020), needs IR 18"),
                             ("17", "bit 4, cash dividends (design 0020), needs IR 18"),
-                            ("33", "bit 5, worst fill (design 0026), isn't in any IR"),
-                            ("65", "bit 6, delay (design 0026), isn't in any IR"),
+                            ("33", "bit 5, worst fill (design 0026), needs IR 29"),
+                            ("65", "bit 6, delay (design 0026), needs IR 29"),
                             ("129", "bit 7, entry orders (design 0036), needs IR 19")):
             with self.subTest(word=word):
                 self.assertIn(needs, self.refused(self.edited(17, word)))
