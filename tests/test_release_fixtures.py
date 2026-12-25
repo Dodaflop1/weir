@@ -147,7 +147,8 @@ class TheCheckNoticesChanges(unittest.TestCase):
             return {e: fixtures.problems(self.folder, e, only=[name], exceptions=exceptions) for e in ENGINES}
         # a changed operator, one more output, and a program with calendar fields
         for name, old, new in (("count_windows", "rolling_mean(close, 7)", "rolling_mean(close, 8)"),
-                               ("running_values", '"sum": cumsum(volume),', '"sum": cumsum(volume), "more": volume,'),
+                               ("time_windows", '"sum": rolling_sum(close, "5min"),',
+                                '"sum": rolling_sum(close, "5min"), "more": close,'),
                                ("calendar_fields", "rolling_mean(close, 2)", "rolling_mean(close, 3)")):
             with self.subTest(program=name):
                 for engine, found in problems(name).items():
