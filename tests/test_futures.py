@@ -202,6 +202,7 @@ class Compatibility(unittest.TestCase):
         new.add("p1_explain_W0243")  # design 0038's phase 3: a chain that disagrees with the program's table
         new.add("p1_explain_W0980")  # LUC-165: an old exchange_calendars closes the CME day late
         new.add("p1_explain_W0948")  # LUC-179: a paper run's bars that never came
+        new |= {"p1_explain_W0935", "p1_explain_W0936"}  # design 0028's calendar checks (phase 2)
         self.assertEqual(sorted(set(now) - set(before)), sorted(new))
         self.assertEqual(sorted(set(before) - set(now)), [])
         for name in before:

@@ -1218,6 +1218,51 @@ that gave it. Silence it with
 `warnings.filterwarnings("ignore", message="W0934")`."""
 
 
+_CALENDAR_CHECKS = """Only `weir.check_data(data, bar=..., calendar=...)` reports this, in the report it
+returns (design 0028); a backtest doesn't check the calendar. `ignore={{"{code}"}}`
+leaves it out, and `strict=True` raises a `ValueError` listing every finding."""
+
+
+EXPLANATIONS["W0935"] = """Data check: bars missing against the calendar.
+
+The calendar says which bars to expect: every `bar=` from each session's open
+until its close (13:00 in New York on a half day), none in a break, on a
+holiday or at the weekend, and on "24/7" every one. An instrument is missing
+the expected bars it has no row for, between its first row and its last: the
+time before a listing or after a delisting is not a gap. A row whose prices are
+all missing (NaN) is still a row.
+
+`report.gaps` lists every run of missing bars, the longest first, with its
+first and last bar, how many bars it is and how many whole sessions. A whole
+missing session, on every instrument, is usually a holiday that the calendar
+doesn't know. Bars missing inside a session mean that nothing traded (thin
+stocks have such minutes, and many vendors send no bar for them) or that the
+data has a hole.
+
+""" + _CALENDAR_CHECKS.format(code="W0935")
+
+
+EXPLANATIONS["W0936"] = """Data check: rows that are not a bar of the calendar.
+
+A bar is stamped with its start, so on a calendar with sessions a row belongs
+at the open or a whole number of bars after it, before the close. The finding
+counts two kinds of other rows:
+
+- **outside every session:** bars from before the open or after the close, on a
+  holiday, or after an early close. Data with pre- and post-market bars needs a
+  `Calendar` that has `extended=` sessions, and `hours="extended"`. Bars all
+  one hour off for part of the year were stamped with a fixed UTC offset, not
+  in the exchange's time zone. Bars stamped with their end put one at the close.
+- **not on the bar grid:** 15-minute bars stamped at :07, or a `bar=` that isn't
+  the data's.
+
+A daily bar may be stamped with its session's open or with its date (midnight,
+UTC or in the calendar's time zone). On "24/7", daily bars start at midnight in
+`tz=`, which is UTC unless given.
+
+""" + _CALENDAR_CHECKS.format(code="W0936")
+
+
 EXPLANATIONS["W0918"] = """Runtime warning: an event table that looks wrong.
 
 Weir can't know whether a vendor's `known_at` is honest (design 0023, §3.6),

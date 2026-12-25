@@ -1,4 +1,4 @@
-"""Data checks (design 0028, phase 1): bars that can't exist, and fills on bars where nothing traded.
+"""Data checks (design 0028): bars that can't exist, fills on bars where nothing traded, and gaps.
 
 A strategy or portfolio backtest checks the bars it fills on once, when it
 lays out its data (a sweep shares the layout, so it checks once per layout),
@@ -13,7 +13,11 @@ and its fills after the run:
 Each code warns once per backtest, with the count and the first occurrence.
 A warning never changes an output. ``check_data(data)`` runs the bar checks
 on any data a backtest takes and returns a ``CheckReport`` instead of
-warning, with W0901 (survivor-only panels) and the facts behind it.
+warning, with W0901 (survivor-only panels) and the facts behind it. Given
+``bar=`` and ``calendar=``, it also compares the rows with the calendar:
+
+- **W0935** bars missing between an instrument's first and last row;
+- **W0936** rows that are not a bar of the calendar.
 
 The bar checks are one fused pass that marks *candidate* bars, a superset
 of every bar the three codes report (§3.2); the exact per-code masks then
@@ -34,7 +38,7 @@ from functools import cache, reduce
 
 import numpy as np
 
-from . import engine_py, frames, panel
+from . import calendars, clock, durations, engine_py, frames, panel
 from .diagnostics import _PKG_DIR, WeirWarning
 
 OHLC = ("open", "high", "low", "close")
@@ -42,8 +46,9 @@ VOLUME = "volume"
 BAR_CODES = ("W0930", "W0931", "W0932", "W0933")
 FILL_CODE = "W0934"
 SURVIVOR_CODE = "W0901"
-# the codes `check_data(ignore=)` knows: phase 2 adds W0935 and W0936 (the calendar), already reserved
-CODES = (SURVIVOR_CODE,) + BAR_CODES + (FILL_CODE, "W0935", "W0936")
+CALENDAR_CODES = ("W0935", "W0936")
+# the codes `check_data(ignore=)` knows
+CODES = (SURVIVOR_CODE,) + BAR_CODES + (FILL_CODE,) + CALENDAR_CODES
 
 
 @dataclass(frozen=True)
@@ -463,17 +468,286 @@ def portfolio_fills(bars, dc: DataChecks | None) -> Finding | None:
                   _TAILS["portfolio"])
 
 
+# --- W0935, W0936: the calendar --------------------------------------------------------------------------------
+class BarGrid:
+    """The bars of ``bar`` that ``calendar`` expects around ``[lo, hi]`` (µs), in whole sessions (design 0028,
+    §3.4): each session's ``open + k * bar`` before its close, again from the end of its break; a daily bar is a
+    session. On ``"24/7"`` a session is a day, and its bars start where the local clock reads a multiple of
+    ``bar``, both times when an hour repeats.
+
+    ``starts`` (G,) the bars' starts; ``first`` / ``stop`` (S,) each session's bars, ``starts[first:stop]``;
+    ``parts`` the in-session stretches; ``stamps`` where a bar may be stamped: its start, or for a session's daily
+    bar also the session's date at midnight, UTC or local, as a paper run reads them (design 0034, §14)."""
+
+    def __init__(self, calendar, bar_us: int, hours: str, lo: int, hi: int):
+        day = calendars.DAY_US
+        table = calendars.Table(calendar, "1D", day, hours)
+        self.always, self.has_extended = calendar.kind == "24/7", calendar.has_extended
+        self.hours, self.daily = hours, bar_us == day
+        self.bar = calendars.spec_label("1D" if self.daily else "fixed", bar_us)
+        self.name = calendar.name + (" extended" if hours == "extended" else "")
+        z = calendars.zone(calendar.tz)
+        starts, sizes, dates, parts = [], [], [], []
+        last = min(table.last_year, calendars.local(hi + 3 * day, calendars.UTC).year)
+        for k in range(table._years_near(lo), last + 1):
+            s, e, d, ps, pe, pb = table._piece(k)
+            bounds = np.searchsorted(pb, np.arange(len(s) + 1))  # each session's parts
+            for i in np.flatnonzero((e > lo - day) & (s < hi + day)):
+                own = [(int(ps[j]), int(pe[j])) for j in range(bounds[i], bounds[i + 1])]
+                if self.daily:
+                    at = np.array([int(s[i])], dtype=np.int64)
+                elif self.always:
+                    at = _day_bars(own[0], int(d[i]), bar_us, z)
+                else:
+                    at = np.concatenate([np.arange(a, b, bar_us, dtype=np.int64) for a, b in own])
+                starts.append(at)
+                sizes.append(len(at))
+                dates.append(int(d[i]))
+                parts += own
+        self.starts = np.concatenate(starts) if starts else np.zeros(0, np.int64)
+        self.stop = np.cumsum(np.array(sizes, dtype=np.int64))
+        self.first = self.stop - np.array(sizes, dtype=np.int64)
+        self.parts = np.array(parts, dtype=np.int64).reshape(-1, 2)
+        self.stamps = [self.starts]
+        if self.daily and not self.always:
+            zero = calendars._dt.timedelta(0)
+            self.stamps += [np.array(dates, dtype=np.int64) * day, np.array(
+                [calendars.instant(calendars.EPOCH_DATE + calendars._dt.timedelta(days=d), zero, z) for d in dates],
+                dtype=np.int64)]
+
+    def match(self, us: np.ndarray) -> tuple:
+        """The bar each timestamp stamps (-1: none), and the index in ``stamps`` that the first one matched uses."""
+        at, style = np.full(len(us), -1, dtype=np.int64), np.full(len(us), -1)
+        for k, stamps in enumerate(self.stamps):
+            if len(stamps):
+                j = np.minimum(np.searchsorted(stamps, us), len(stamps) - 1)
+                hit = (at < 0) & (stamps[j] == us)
+                at[hit], style[hit] = j[hit], k
+        found = np.flatnonzero(at >= 0)
+        return at, int(style[found[np.argmin(us[found])]]) if len(found) else 0
+
+    def inside(self, us: np.ndarray) -> np.ndarray:
+        """Whether each timestamp is inside a session (not in its break)."""
+        if not len(self.parts):
+            return np.zeros(len(us), dtype=bool)
+        j = np.searchsorted(self.parts[:, 1], us, side="right")  # the first part that ends after it
+        return (j < len(self.parts)) & (self.parts[np.minimum(j, len(self.parts) - 1), 0] <= us)
+
+
+def _day_bars(part: tuple, date: int, bar_us: int, z) -> np.ndarray:
+    """The starts of a ``"24/7"`` day's bars. On a day whose clocks change, a skipped local time is the first
+    instant after the gap (design 0018, §3.2), and a repeated one counts both times it occurs."""
+    a, b = part
+    if b - a == calendars.DAY_US and calendars._offset(a, z) == calendars._offset(b - 1, z):
+        return np.arange(a, b, bar_us, dtype=np.int64)
+    day = calendars.EPOCH_DATE + calendars._dt.timedelta(days=date)
+    midnight = calendars._dt.datetime(day.year, day.month, day.day)
+    at = set()
+    for us in range(0, calendars.DAY_US, bar_us):
+        tod = calendars._dt.timedelta(microseconds=us)
+        at.add(calendars.instant(day, tod, z))
+        again = calendars._us((midnight + tod).replace(tzinfo=z, fold=1))
+        if calendars.local(again, z).replace(tzinfo=None) == midnight + tod:
+            at.add(again)
+    return np.array(sorted(x for x in at if a <= x < b), dtype=np.int64)
+
+
+@dataclass
+class _Rows:
+    """The rows the calendar checks read: the distinct times ``us`` (T,) sorted or not, each row's index in them
+    ``t`` and instrument ``lane``, the instruments' labels (None for one instrument), the rows' positions ``at``
+    (None: every row), and the zone their timestamps are given in (None: naive)."""
+    us: np.ndarray
+    t: np.ndarray
+    lane: np.ndarray
+    lanes: list | None
+    at: np.ndarray | None
+    tz: object
+
+
+@dataclass(frozen=True)
+class _Expect:
+    """``check_data``'s ``bar=``, ``calendar=``, ``tz=`` and ``hours=``, checked."""
+    calendar: calendars.Calendar
+    bar_us: int
+    hours: str
+
+    @classmethod
+    def of(cls, bar, calendar, tz, hours) -> "_Expect | None":
+        if bar is None:
+            given = [k for k, v in (("calendar=", calendar), ("tz=", tz)) if v is not None]
+            given += ["hours="] if hours != "regular" else []
+            if given:
+                raise ValueError(f"weir.check_data: {' and '.join(given)} {_s(len(given), 'is', 'are')} for the "
+                                 "calendar checks, which need the bars' length too: pass bar=, e.g. bar=\"15min\"")
+            return None
+        if calendar is None:
+            raise ValueError("weir.check_data: bar= needs calendar=, which says when bars are expected: \"24/7\", "
+                             "\"FX\", an exchange code such as \"XNYS\", or a weir.Calendar")
+        try:
+            bar_us = durations.parse(bar)
+        except durations.DurationError as e:
+            raise ValueError(f"weir.check_data: bar={bar!r}: {e.hint}") from None
+        try:
+            cal = calendars.resolve(calendar, "UTC" if tz is None else tz)
+            calendars.Table(cal, "1D", calendars.DAY_US, hours)  # refuses hours= the calendar doesn't have
+        except calendars.CalendarError as e:
+            raise ValueError("weir.check_data: " + "; ".join([str(e), *e.hints])) from None
+        if bar_us > calendars.DAY_US:
+            raise ValueError(f"weir.check_data: bar={bar!r} is longer than a day; the calendar checks read bars of "
+                             "up to one day")
+        if cal.kind == "24/7" and calendars.DAY_US % bar_us:
+            raise ValueError(f"weir.check_data: bar={bar!r} doesn't divide a day evenly, so its bars have no fixed "
+                             "place on a \"24/7\" calendar")
+        return cls(cal, bar_us, hours)
+
+
+def calendar_checks(rows: _Rows, expect: _Expect, where: Where) -> tuple:
+    """W0935 and W0936 on ``rows``: ``(findings, gaps, grid)``. A gap is a run of expected bars that an instrument
+    has no row for, between its first and its last row; ``gaps`` has them all, the longest first."""
+    us, cal, day = rows.us, expect.calendar, calendars.DAY_US
+    lo, hi = (int(us.min()), int(us.max())) if len(us) else (0, 0)
+    try:
+        grid = BarGrid(cal, expect.bar_us, expect.hours, lo, hi)
+    except calendars.CalendarError as e:
+        raise ValueError("weir.check_data: " + "; ".join([str(e), *e.hints])) from None
+    found = []
+    if not len(us):
+        return found, _gaps_frame(rows, grid, 0, *[np.zeros(0, dtype=np.int64)] * 5), grid
+    z, zero = calendars.zone(cal.tz), calendars._dt.timedelta(0)
+    pos, style = grid.match(us)
+    # a session may open the day before its date
+    out = (pos < 0) & ((us < calendars.instant(cal.start, zero, z) - day)
+                       | (us >= calendars.instant(cal.end + calendars._ONE_DAY, zero, z)))
+    if out.any():
+        r = where.first(_input_rows(rows, np.flatnonzero(out[rows.t])))
+        raise ValueError(f"weir.check_data: the row {where.name(r)} is outside the calendar {cal.name}, which covers "
+                         f"{cal.start} to {cal.end}. Use a calendar whose range covers the data "
+                         "(`Calendar(..., start=, end=)`, or `Calendar.exchange(code, start=, end=)`)")
+    off = np.flatnonzero(pos[rows.t] < 0)
+    if len(off):
+        outside = int(np.count_nonzero(~grid.inside(us[rows.t[off]])))
+        found.append(_w0936(_input_rows(rows, off), outside, grid, where))
+    gaps = _find_gaps(rows, grid, np.where(pos >= 0, grid.starts[pos] if len(grid.starts) else us, us), pos)
+    frame = _gaps_frame(rows, grid, style, *gaps)
+    if len(frame):
+        found.append(_w0935(rows, frame, gaps, grid.always))
+    return found, frame, grid
+
+
+def _input_rows(rows: _Rows, r: np.ndarray) -> np.ndarray:
+    return r if rows.at is None else rows.at[r]
+
+
+def _find_gaps(rows: _Rows, grid: BarGrid, us: np.ndarray, pos: np.ndarray) -> tuple:
+    """Every gap: ``(lane, first bar, stop bar, whole sessions, bars in them)``, the longest first, then the
+    earliest. ``us``: each time's bar's start (its own instant when it stamps no bar); ``pos``: its bar or -1.
+
+    Each instrument's bars go between two fences: the bar before the first one expected of it, and the one after
+    the last. A gap is then a jump between neighbours of the same instrument."""
+    N, G = len(rows.lanes) if rows.lanes is not None else 1, len(grid.starts)
+    first, last = np.full(N, np.iinfo(np.int64).max), np.full(N, np.iinfo(np.int64).min)
+    at = us[rows.t]
+    np.minimum.at(first, rows.lane, at)
+    np.maximum.at(last, rows.lane, at)
+    lanes = np.arange(N, dtype=np.int64)
+    keep = pos[rows.t]
+    on = keep >= 0
+    W = G + 2  # a bar's key is its lane's band plus 1 + its position: the fences fit in the band
+    keys = np.sort(np.concatenate([rows.lane[on] * W + keep[on] + 1,
+                                   lanes * W + np.searchsorted(grid.starts, first, side="left"),
+                                   lanes * W + np.searchsorted(grid.starts, last, side="right") + 1]), kind="stable")
+    lane = keys // W
+    jump = np.flatnonzero((keys[1:] - keys[:-1] > 1) & (lane[1:] == lane[:-1]))
+    who, a, b = lane[jump], keys[jump] % W, keys[jump + 1] % W - 1  # the missing bars: starts[a:b]
+    s0 = np.searchsorted(grid.first, a, side="left")  # the sessions wholly inside
+    s1 = np.maximum(np.searchsorted(grid.stop, b, side="right"), s0)
+    ends = np.append(grid.first, G)
+    whole = ends[s1] - ends[s0]
+    order = np.lexsort((who, a, a - b))
+    return tuple(x[order] for x in (who, a, b, s1 - s0, whole))
+
+
+def _gaps_frame(rows: _Rows, grid: BarGrid, style: int, who, a, b, sessions, whole):
+    """``CheckReport.gaps``. Its bars are stamped as the data's are: in the same zone, and for daily bars by the
+    session's open or its date."""
+    import pandas as pd
+
+    def stamps(j):
+        t = pd.to_datetime(grid.stamps[style][j], unit="us", utc=True)
+        return t.tz_localize(None) if rows.tz is None else t.tz_convert(rows.tz)
+    cols = {"from": stamps(a), "to": stamps(b - 1), "bars": b - a, "whole_sessions": sessions}
+    if rows.lanes is not None:
+        names = np.empty(len(who), dtype=object)
+        names[:] = [rows.lanes[j] for j in who]
+        cols = {"instrument": names, **cols}
+    return pd.DataFrame(cols)
+
+
+def _gap(g) -> str:
+    """One row of ``gaps`` in words."""
+    inst = f"{g['instrument']!r} " if "instrument" in g else ""
+    when = f"at {g['from']}" if g["from"] == g["to"] else f"from {g['from']} to {g['to']}"
+    return f"{inst}{when} ({g['bars']:,} {_s(g['bars'], 'bar', 'bars')})"
+
+
+def _w0935(rows: _Rows, frame, gaps: tuple, always: bool) -> Finding:
+    who, a, b, sessions, whole = gaps
+    n, s, w = int((b - a).sum()), int(sessions.sum()), int(whole.sum())
+    k = len(np.unique(who))
+    across = "" if rows.lanes is None else f" across {k:,} {_s(k, 'instrument', 'instruments')}"
+    unit = "day" if always else "session"
+    split = [f"{s:,} whole {_s(s, unit, unit + 's')}"] if s else []
+    split += [f"{n - w:,} {_s(n - w, 'bar', 'bars')} within {unit}s"] if n > w else []
+    first = frame.iloc[int(np.lexsort((who, a))[0])]
+    return Finding("W0935", n, (
+        f"{n:,} expected {_s(n, 'bar is', 'bars are')} missing{across}, first {_gap(first)}: {' and '.join(split)}"), (
+        ("A whole missing session is usually a holiday the calendar doesn't know. " if s and not always else "")
+        + "Missing bars mean no trading, or a hole in the data. Check the vendor"
+        + ("" if always else ", or the calendar's holidays")),
+        np.zeros(0, dtype=np.int64))
+
+
+def _w0936(at: np.ndarray, outside: int, grid: BarGrid, where: Where) -> Finding:
+    n, inside = len(at), len(at) - outside
+    split = [f"{outside:,} {_s(outside, 'starts', 'start')} outside every session"] if outside else []
+    split += [f"{inside:,} {_s(inside, 'is', 'are')} not on the {grid.bar} grid"] if inside else []
+    if grid.always:
+        advice = "Check `bar=` and `tz=`"
+    elif not outside or grid.hours == "extended":
+        advice = "Check `bar=`, and that each bar is stamped with its start"
+    elif grid.has_extended:
+        advice = "Pass `hours=\"extended\"` if the data holds pre- and post-market bars, or check `bar=`"
+    else:
+        advice = ("If the data holds pre- and post-market bars, pass a `Calendar` with `extended=` and "
+                  "`hours=\"extended\"`, or check `bar=`")
+    return Finding("W0936", n, (
+        f"{n:,} {_s(n, 'row is', 'rows are')} off the calendar, first at {where.name(where.first(at))}: "
+        f"{', '.join(split)}"), advice, at)
+
+
 # --- weir.check_data -------------------------------------------------------------------------------------------
+_LONGEST = 10  # the gaps a printed report lists
+
+
 class CheckReport:
     """What ``weir.check_data`` found: ``ok`` (no findings), ``codes``,
     ``findings`` (a ``Finding`` per code), ``facts`` (rows, instruments,
     span, delistings, zero-volume share), and ``rows(code)``, the flagged rows
     as a frame indexed like the input. Printing it shows one line per finding
-    and the facts."""
+    and the facts, and under W0935 the ten longest gaps.
 
-    def __init__(self, findings: list, facts: dict, take):
+    ``gaps`` is W0935's: a frame with a row for each run of missing bars, the
+    longest first, with its ``instrument`` (on a panel), the starts of its
+    first and last missing bar (``from``, ``to``), how many ``bars``, and how
+    many ``whole_sessions`` they include. None without ``bar=``, which the
+    calendar checks need. A missing bar has no row, so ``rows("W0935")`` is
+    empty."""
+
+    def __init__(self, findings: list, facts: dict, take, gaps=None):
         self.findings = findings
         self.facts = facts
+        self.gaps = gaps
         self._take = take
 
     @property
@@ -502,7 +776,16 @@ class CheckReport:
             head += f", {f['instruments']:,} instruments"
         if f.get("start") is not None:
             head += f", {f['start']} to {f['end']}"
-        lines = [head] + [f"  {x.code}  {x.summary}" for x in self.findings]
+        if f.get("calendar") is not None:
+            head += f", calendar {f['calendar']}, bar {f['bar']}"
+        lines = [head]
+        for x in self.findings:
+            lines.append(f"  {x.code}  {x.summary}")
+            if x.code == "W0935" and len(self.gaps) > 1:
+                n = len(self.gaps)
+                lines.append(f"         the {_LONGEST} longest of {n:,} gaps:" if n > _LONGEST else
+                             f"         the {n} gaps, longest first:")
+                lines += [f"           {_gap(g)}" for _, g in self.gaps.head(_LONGEST).iterrows()]
         facts = []
         if f.get("delisted") is not None:
             facts.append(f"delisted {f['delisted']} of {f['instruments']} instruments")
@@ -544,7 +827,8 @@ def _given(src: dict, names: dict, columns) -> None:
                          f"{sorted(map(str, src))}")
 
 
-def check_data(data, *, columns=None, ignore=(), strict=False) -> CheckReport:
+def check_data(data, *, bar=None, calendar=None, tz=None, hours="regular", columns=None, ignore=(),
+               strict=False) -> CheckReport:
     """Check data before (or without) writing a program (design 0028).
 
     ``data`` is anything a backtest takes: one instrument's frame (pandas,
@@ -560,8 +844,19 @@ def check_data(data, *, columns=None, ignore=(), strict=False) -> CheckReport:
     W0931-W0933 (broken bars) and, on a panel, W0901 (probably
     survivor-only), and returns a ``CheckReport``. It doesn't warn: the call
     is the request. ``ignore=`` drops codes from the report; ``strict=True``
-    raises a ``ValueError`` listing every finding instead."""
+    raises a ``ValueError`` listing every finding instead.
+
+    With ``bar=`` (the bars' length, up to a day) and ``calendar=``
+    (``"24/7"``, ``"FX"``, an exchange code such as ``"XNYS"``, or a
+    ``Calendar``) it also runs W0935 (bars missing between an instrument's
+    first and last row; ``report.gaps`` lists them) and W0936 (rows that are
+    not a bar of the calendar). ``calendar=`` has no default. ``tz=`` and
+    ``hours=`` mean what they mean in ``timeframe()``: the time zone of
+    ``"24/7"`` (UTC by default), and ``"extended"`` for a ``Calendar`` that
+    has extended sessions. Bars are stamped with their start; a daily bar on
+    a calendar with sessions may carry its date instead."""
     ignore = _codes(ignore)
+    expect = _Expect.of(bar, calendar, tz, hours)
     names = _column_names(columns)
     kind = panel.kind(data, {})
     view = _panel_view(data, kind, names, columns) if kind is not None else _single_view(data, names, columns)
@@ -573,11 +868,15 @@ def check_data(data, *, columns=None, ignore=(), strict=False) -> CheckReport:
     volume = numeric(src.get(names[VOLUME]), names[VOLUME])
     view.facts["zero_volume"] = (float(np.count_nonzero(~(volume > 0))) / len(volume)
                                  if volume is not None and len(volume) else None)
-    checked = bars(p, view.where)
+    checked, gaps = bars(p, view.where), None
+    if expect is not None:
+        found, gaps, grid = calendar_checks(view.rows(), expect, view.where)
+        checked += found
+        view.facts.update(calendar=grid.name, bar=grid.bar)
     if view.keep is not None:  # a long panel checked without its duplicate pairs: back to the input's rows
         checked = [Finding(f.code, f.count, f.summary, f.advice, view.keep[f.rows]) for f in checked]
     found = sorted((f for f in view.found + checked if f.code not in ignore), key=lambda f: f.code)
-    report = CheckReport(found, view.facts, view.take)
+    report = CheckReport(found, view.facts, view.take, gaps)
     if strict and found:
         raise ValueError("weir.check_data found:\n" + "\n".join(f"  {f.message}" for f in found))
     return report
@@ -586,14 +885,15 @@ def check_data(data, *, columns=None, ignore=(), strict=False) -> CheckReport:
 @dataclass
 class _View:
     """What ``check_data`` reads of its input: the columns by name, how rows are named, the facts, the findings
-    made before the bar checks (W0930, W0901), the rows kept (a long panel without its duplicate pairs) and how
-    to take rows of the input as a frame."""
+    made before the bar checks (W0930, W0901), the rows kept (a long panel without its duplicate pairs), how to
+    take rows of the input as a frame, and the rows the calendar checks read (built when asked for)."""
     src: dict
     where: Where
     facts: dict
     found: list
     keep: np.ndarray | None
     take: object
+    rows: object
 
 
 def _panel_view(data, kind, names: dict, columns) -> _View:
@@ -623,7 +923,10 @@ def _panel_view(data, kind, names: dict, columns) -> _View:
             return data.iloc[rows]
         return _frame({k: long.src[names[k]] for k in OHLC + (VOLUME,) if names[k] in long.src}, rows,
                       long.index[rows])
-    return _View(long.src, Where.of_panel(long, g), facts, found, keep, take)
+
+    def rows():
+        return _Rows(g.times.astype(np.int64), g.t, g.lane, g.lanes, None, getattr(long.level0, "tz", None))
+    return _View(long.src, Where.of_panel(long, g), facts, found, keep, take, rows)
 
 
 def _single_view(data, names: dict, columns) -> _View:
@@ -652,7 +955,15 @@ def _single_view(data, names: dict, columns) -> _View:
         if hasattr(data, "iloc"):
             return data.iloc[rows]
         return _frame({k: src[names[k]] for k in OHLC + (VOLUME,) if names[k] in src}, rows, rows)
-    return _View(src, where, facts, found, None, take)
+
+    def rows():
+        if times is None:
+            raise ValueError("weir.check_data: the calendar checks need the bars' timestamps: a DatetimeIndex, or "
+                             "columns={\"time\": ...} naming their column")
+        at = np.flatnonzero(~np.asarray(times.isna()))
+        us = clock.to_us(times[at], clock_name or "index").astype(np.int64)
+        return _Rows(us, np.arange(len(at)), np.zeros(len(at), dtype=np.intp), None, at, times.tz)
+    return _View(src, where, facts, found, None, take, rows)
 
 
 def _as_times(values):

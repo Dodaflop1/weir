@@ -54,6 +54,8 @@ weir.CheckReport: class
 weir.CheckReport.__getitem__: operator
 weir.CheckReport.codes: attribute, list
 weir.CheckReport.facts: attribute, dict
+weir.CheckReport.facts[bar]: key, with bar=: str
+weir.CheckReport.facts[calendar]: key, with bar=: str
 weir.CheckReport.facts[delisted]: key: number
 weir.CheckReport.facts[end]: key: Timestamp or str
 weir.CheckReport.facts[instruments]: key: number
@@ -68,6 +70,12 @@ weir.CheckReport.findings[].count: attribute, number
 weir.CheckReport.findings[].message: attribute, str
 weir.CheckReport.findings[].rows: attribute, ndarray
 weir.CheckReport.findings[].summary: attribute, str
+weir.CheckReport.gaps: attribute
+weir.CheckReport.gaps[bars]: column
+weir.CheckReport.gaps[from]: column
+weir.CheckReport.gaps[instrument]: column, on a panel
+weir.CheckReport.gaps[to]: column
+weir.CheckReport.gaps[whole_sessions]: column
 weir.CheckReport.ok: attribute, bool
 weir.CheckReport.rows: method
 weir.CheckReport.rows(): gives DataFrame
@@ -2373,10 +2381,14 @@ weir.ceil(): gives weir.Expr
 weir.ceil(x): argument 1, required
 weir.check_data: function
 weir.check_data(): gives weir.CheckReport
+weir.check_data(bar): keyword, default None
+weir.check_data(calendar): keyword, default None
 weir.check_data(columns): keyword, default None
 weir.check_data(data): argument 1, required
+weir.check_data(hours): keyword, default 'regular'
 weir.check_data(ignore): keyword, default ()
 weir.check_data(strict): keyword, default False
+weir.check_data(tz): keyword, default None
 weir.clip: function
 weir.clip(): gives weir.Expr
 weir.clip(hi): argument 3, required

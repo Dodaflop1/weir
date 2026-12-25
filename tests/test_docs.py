@@ -784,6 +784,13 @@ class Reference(unittest.TestCase):
                 f.write("x = 1\n")
             with self.assertRaisesRegex(wr.ExampleError, "without raising or warning W0201"):
                 wr.run_example(path, "W0201")
+            shutil.copy(wr.example_path("W0935"), path)  # `strict=True` raises a ValueError naming its codes
+            with self.assertRaisesRegex(wr.ExampleError, "raised ValueError, not WeirError W0201"):
+                wr.run_example(path, "W0201")
+            kind, report = wr.run_example(wr.example_path("W0935"), "W0935")
+            self.assertEqual(kind, "check")
+            self.assertIn("W0935: 13 expected bars are missing", report)
+            self.assertIn("raises:", wr.diagnostic_page("W0935", self.explanations["W0935"], ("x", kind, report)))
             kind, report = wr.run_example(wr.example_path("W0101"), "W0101")
             self.assertEqual(kind, "error")
             self.assertIn("--> W0101.py:7:12", report)
