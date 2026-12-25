@@ -64,7 +64,7 @@ use account::{AcctBar, Evaluation, Walk, ACCOUNT_OUTPUTS};
 
 use crate::calendar::Timetable;
 use crate::cs::{planted, Bug};
-use crate::kernels::{fractional, Overflow, TickScale, NAN, MAX_TICKS};
+use crate::kernels::{fractional, Overflow, TickScale, LEVEL_SNAP, NAN, MAX_TICKS};
 use crate::snapshot::{Reader, SnapshotError, Writer};
 
 /// The width of `Broker::out`, every output a broker can have at its fixed
@@ -1419,7 +1419,10 @@ impl Broker {
             let stop_mode = if planted(Bug::SplitDividesRatios) && self.stop_mode == 2.0 { 1.0 } else { self.stop_mode };
             self.pend_stop = self.split_arg(self.pend_stop, stop_mode, q, up, overflow, row);
             self.pend_target = self.split_arg(self.pend_target, self.target_mode, q, target_up(ps), overflow, row);
-            self.pend_limit = self.split_level(self.pend_limit, q, stop_up(ps), overflow, row);
+            // a stop-limit's limit takes its stop's rounding, as at a roll (`rescale`): never on its stop's wrong side
+            let stop_limit = !self.pend_trigger.is_nan() && !self.pend_limit.is_nan();
+            let up = if stop_limit { target_up(ps) } else { stop_up(ps) };
+            self.pend_limit = self.split_level(self.pend_limit, q, up, overflow, row);
             self.pend_trigger = self.split_level(self.pend_trigger, q, target_up(ps), overflow, row);
         }
         for j in 0..2 {
@@ -1643,7 +1646,7 @@ impl Broker {
             }
         } else if self.fill_bar_roll {
             if !o.is_nan() {
-                let acct = self.acct.take();
+                let mut acct = self.acct.take();
                 self.roll_open(roll_r, old_open, o, overflow, row);
                 if self.qty != 0.0 && !old_open.is_nan() && (self.pend_exit || (self.pend != 0.0 && !self.rests())) {
                     // a pending exit or reversal replaced the roll (§4.1): the old contract closes at its open here
@@ -1652,10 +1655,19 @@ impl Broker {
                     if self.close(old_open, if reverse { REVERSE } else { EXIT }, NAN, false, overflow, row) && reverse
                         && self.qty == 0.0 && !self.expired {
                         let (side, e) = (self.pend, self.cash);
+                        // the entry's own account rules (the contract limit, the day's trades) need no price of this
+                        // row but its open; the checks of the equity wait for the next row with prices
+                        // (not `min_days`: the row's day only starts on the next row with prices)
+                        self.acct = acct.take();
+                        let days = self.trading_days();
                         self.open(side, o, NAN, e, overflow, row);
+                        self.set_trading_days(days);
+                        self.account_outputs(NAN);
                     }
                 }
-                self.acct = acct;
+                if acct.is_some() {
+                    self.acct = acct;
+                }
             } else {
                 self.rescale(if roll_r.is_nan() { 1.0 } else { roll_r }, false, overflow, row);
                 self.expired = false;
@@ -2003,7 +2015,8 @@ impl Broker {
     /// `sign(r) * min(|r|, max(0, B - u))` with the budget `B = cap * W`: 0
     /// when `W` is NaN, zero or negative (even with no cap, D3), +inf when `W`
     /// is +inf. `r` itself whenever it fits, so an uncapped fill is today's
-    /// quantity bit for bit.
+    /// quantity bit for bit. Room of at most 2^-36 of what the bar has already
+    /// filled is only the rounding of `cap * W` and `u`: none.
     #[inline]
     fn capped(&self, cap: &Capacity, r: f64, w: f64) -> f64 {
         let w = if planted(Bug::NanVolumeNoCap) && w.is_nan() { f64::INFINITY } else { w };
@@ -2018,7 +2031,13 @@ impl Broker {
             // max(0, B - u), and a NaN (inf - inf) is no room
             return 0.0;
         }
-        if r.abs() <= room { r } else { room.copysign(r) }
+        if r.abs() <= room {
+            r
+        } else if room <= u * LEVEL_SNAP {
+            0.0
+        } else {
+            room.copysign(r)
+        }
     }
 
     /// The impact of a fill that brings the bar's filled total to `u` (D8):
@@ -2626,6 +2645,9 @@ impl Broker {
         let mut q = -self.qty;
         if !forced {
             q = self.capped(cap, q, w);
+            if q.abs() >= self.qty.abs() * (1.0 - LEVEL_SNAP) {
+                q = -self.qty; // what the cap would leave is only the rounding of the fills before: a full close
+            }
         }
         if q == 0.0 {
             // due, but nothing fills: the reason and a 0 quantity mark the slot, no price or P&L

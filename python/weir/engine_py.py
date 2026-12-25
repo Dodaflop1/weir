@@ -27,7 +27,7 @@ import numpy as np
 from . import clock
 from . import snapshot as _snap
 from .events import ADJUST
-from .ticks import (MAX_TICKS, NEAREST_TIES_UP, count_to_price, level_to_ticks, price_to_ticks, ticks_to_price,
+from .ticks import (LEVEL_SNAP, MAX_TICKS, NEAREST_TIES_UP, count_to_price, level_to_ticks, price_to_ticks, ticks_to_price,
                     warn_overflow)
 
 NAN = float("nan")
@@ -3955,7 +3955,10 @@ class Broker:
         ps = self.pend if self.pend != 0.0 else (side if self.qty != 0.0 else 1.0)
         self.pend_stop = self._split_arg(self.pend_stop, self.stop_mode, q, True if self.trail else self._stop_up(ps))
         self.pend_target = self._split_arg(self.pend_target, self.target_mode, q, self._target_up(ps))
-        self.pend_limit = self._split_level(self.pend_limit, q, self._stop_up(ps))      # a buy limit: by a fall
+        # a buy limit is reached by a fall; a stop-limit's takes its stop's rounding, as at a roll (`_rescale`), so
+        # the rounding can't put it on the wrong side of the stop
+        stop_limit = not _isnan(self.pend_trigger) and not _isnan(self.pend_limit)
+        self.pend_limit = self._split_level(self.pend_limit, q, self._target_up(ps) if stop_limit else self._stop_up(ps))
         self.pend_trigger = self._split_level(self.pend_trigger, q, self._target_up(ps))  # a buy stop: by a rise
         if self.series:  # design 0039: a latched slippage or half spread is per unit (a price, or ticks rounded up)
             for j in range(2):
@@ -4130,8 +4133,9 @@ class Broker:
         """A row without full prices on a roll or expiry bar: the contract changes all the same. An expiry with no
         bar of the old contract fills at its last close (§3.3); a roll whose new contract has an open but no
         high, low or close trades its legs at the opens, or, when a pending exit or reversal replaces it, closes
-        the old contract at its open (a reversal opening at the new open); its account checks wait for the next
-        row with prices."""
+        the old contract at its open (a reversal opening at the new open). Account rules: the reversal's entry is cut
+        to ``max_contracts`` and counts toward the day's trades here; the checks of the equity wait for the next row
+        with prices."""
         if expire:
             if self.qty != 0.0 and not _isnan(self.last_c):
                 self.pend_exit = False
@@ -4153,7 +4157,13 @@ class Broker:
                         self.pend_exit = False
                         if self._close(old_open, REVERSE if reverse else EXIT, out) and reverse \
                                 and self.qty == 0.0 and not self.expired:
+                            self.acct = acct  # the entry's own rules need no price of this row but its open
+                            if acct:  # not `min_days`: the row's day only starts on the next row with prices
+                                days = self.tdays, self.filled_today
                             self._open(self.pend, o, out)
+                            if acct:
+                                self.tdays, self.filled_today = days
+                                out[self.o_acct:self.o_acct + len(ACCOUNT_OUTPUT_NAMES)] = self._account_outputs(NAN)
                 finally:
                     self.acct = acct
             else:
@@ -4328,7 +4338,8 @@ class Broker:
         """``sign(r) * min(|r|, max(0, B - u))`` with the budget ``B = cap * W``:
         0 when ``W`` is NaN, zero or negative (even with no cap, D3), +inf when
         ``W`` is +inf. ``r`` itself whenever it fits, so an uncapped fill is
-        today's quantity bit for bit."""
+        today's quantity bit for bit. Room of at most 2^-36 of what the bar has
+        already filled is only the rounding of ``cap * W`` and ``u``: none."""
         if W > 0.0:
             budget = math.inf if W == math.inf else self.cap * W
         else:
@@ -4336,7 +4347,9 @@ class Broker:
         room = budget - self.u
         if not room > 0.0:  # max(0, B - u), and a NaN (inf - inf) is no room
             return 0.0
-        return r if abs(r) <= room else math.copysign(room, r)
+        if abs(r) <= room:
+            return r
+        return 0.0 if room <= self.u * LEVEL_SNAP else math.copysign(room, r)
 
     def _impact(self, raw, W, u):
         """The impact of a fill that brings the bar's filled total to ``u``
@@ -4765,6 +4778,8 @@ class Broker:
         if self.capacity:
             if not forced:
                 q = self._capped(q, W)
+                if abs(q) >= abs(self.qty) * (1.0 - LEVEL_SNAP):
+                    q = -self.qty  # what the cap would leave is only the rounding of the fills before: a full close
             if q == 0.0:  # due, but nothing fills: the reason and a 0 quantity mark the slot, no price or P&L
                 self.due = True
                 slot = 5 if self.exits == 0 else 15
@@ -6024,6 +6039,17 @@ def lot_units(u, lot):
     return ticks_to_price(n, scale[0], scale[1])
 
 
+LOT_NOISE = 2.0 ** -20  # of a lot: a difference this small is the rounding of ``units + order``, never an order
+
+
+def lot_noise(d, target, lot) -> bool:
+    """Whether the order ``d``, a ``target`` in whole lots less the units held, is only float noise: the units already
+    are that many lots. A fill leaves ``units + order`` at most half an ulp of the larger one off its lots: under
+    ``LOT_NOISE`` of a lot for positions up to 2^32 lots, while a real order is a lot or more. A target of 0 always
+    trades, so a close is exact. Rust: `portfolio::lot_noise`."""
+    return target != 0.0 and d != 0.0 and lot > 0.0 and abs(d) <= lot * LOT_NOISE  # False for a NaN lot
+
+
 def solve_equity(T, w, c, idx, k, cost, base=None) -> float:
     """The equity left after a rebalance's costs (design 0015, §5.3): the fixed
     point of ``f(x) = T - sum_i cost(i, w_i * x - c_i)`` over the lanes
@@ -6333,7 +6359,10 @@ class Portfolio:
                     # (the order is that position minus the units held), and the buy is dropped below the
                     # minimum notional at the close it was sized at (the lane's mark, before this row marks)
                     if not (_isnan(lot[j]) or lot[j] == 0.0):
-                        qj = lot_units(self.units[j] + qj, lot[j]) - self.units[j]
+                        target = lot_units(self.units[j] + qj, lot[j])
+                        qj = target - self.units[j]
+                        if lot_noise(qj, target, lot[j]):
+                            qj = 0.0
                         if _isnan(qj):
                             self._lot_failed(j)
                     if qj > 0.0 and self.min_notional > 0.0 and abs(self._money(qj, self.mark[j])) < self.min_notional:
@@ -6648,7 +6677,10 @@ class Portfolio:
             # at this close is dropped (the lane keeps its units)
             # (a lane at a price at or below 0 is here only to be closed: its target is 0 units)
             p = self._p(px[i])
-            d = (lot_units((ww[i] * v_after) / p, lot[i]) if p > 0.0 else 0.0) - self.units[i]
+            target = lot_units((ww[i] * v_after) / p, lot[i]) if p > 0.0 else 0.0
+            d = target - self.units[i]
+            if lot_noise(d, target, lot[i]):
+                d = 0.0
             # a lot in use that can't be applied: no order, counted; without a lot a NaN order stays NaN
             lot_nan = _isnan(d) and not (_isnan(lot[i]) or lot[i] == 0.0)
             if lot_nan:

@@ -530,6 +530,16 @@ impl Broker {
         }
     }
 
+    /// The trading days so far, and whether today is one (`min_days`).
+    pub(super) fn trading_days(&self) -> (f64, bool) {
+        (self.ev.tdays, self.ev.filled_today)
+    }
+
+    /// Puts `trading_days` back.
+    pub(super) fn set_trading_days(&mut self, days: (f64, bool)) {
+        (self.ev.tdays, self.ev.filled_today) = days;
+    }
+
     /// §3.2 step 1: an entry fill on the bar at `t` is refused (and counted, W0959) when the last close blocked
     /// entries, and, as the backstop of that decision, when what the close couldn't know refuses it.
     pub(super) fn refuse_entry(&mut self, t: f64) -> bool {
