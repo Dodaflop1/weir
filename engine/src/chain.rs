@@ -236,12 +236,14 @@ impl ChainSpec {
         Ok(t + f64::from(ahead + 1) * self.bar)
     }
 
+    /// The backstop's cutoff: the file's (a session's end), or the deadline when that is earlier (`exit_before=0`:
+    /// the deadline's own session ends after it).
     fn cutoff(&self, k: usize) -> Result<f64, Refusal> {
         let c = self.cutoff[k];
         if c.is_nan() {
             return Err(Refusal::NoCutoff { contract: k });
         }
-        Ok(c)
+        Ok(c.min(self.deadline[k]))
     }
 
     fn roll_instant(&self, k: usize) -> Result<f64, Refusal> {
@@ -628,8 +630,14 @@ impl Stage {
         }
         // 3. a position that can't be rolled in time is closed at the next open (§3.3, `_expire`)
         let s = &mut self.core;
-        if (s.pending.is_some() || n.is_none()) && !s.expire_next && !s.expired && spec.end(t, 2)? > spec.deadline[h] {
-            s.expire_next = true;
+        if !s.expire_next && !s.expired {
+            s.expire_next = if s.pending.is_some() || n.is_none() {
+                spec.end(t, 2)? > spec.deadline[h]
+            } else {
+                // the backstop may still decide a roll at the next bar's close, unless that bar ends at the deadline:
+                // the roll's fill, at the open after it, would come too late (only with `exit_before=0`)
+                spec.end(t, 1)? >= spec.deadline[h]
+            };
         }
         let known = if s.filled_now { s.last_fill.map_or(nan, |p| p.known_at) } else { nan };
         Ok(Some([t, o, hi, lo, c, v, chain_volume, roll, old_open, h as f64, margin_close, expire, known]))

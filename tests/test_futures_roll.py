@@ -672,6 +672,145 @@ class Invariants(unittest.TestCase):
                     self.assertTrue(((px[m] >= lo[m] - slack) & (px[m] <= h[m] + slack)).all())
 
 
+class ExitBeforeZero(unittest.TestCase):
+    """`exit_before=0` (§3.3): the backstop's session ends after the contract's deadline, so the deadline itself is the
+    cutoff. A position the backstop can't roll before the deadline is closed by it, with a live order."""
+
+    ENGINES = ("python", "rust") if weir.engine() == "rust" else ("python",)
+
+    def chain(self, deadline, bar="1h", first_notice=None):
+        """Z26 and H27 around Friday 18 December 2026; Z26's volume is always the larger, so the volume rule never
+        fires. H27 trades on, and so does Z26 when the deadline is its first notice."""
+        tb = table()
+        i = tb.index[tb["contract"] == "NQZ26"][0]
+        tb.loc[i, "last_trade"] = us("2026-12-21 10:00" if first_notice else deadline)
+        if first_notice:
+            tb.loc[i, "first_notice"] = us(deadline)
+        times = grid("2026-12-14 00:00", "2026-12-22 00:00", wf._bar_us(bar))
+        df = make_bars(times, ["NQZ26", "NQH27"], np.random.default_rng(5), last=last_of(tb))
+        df["volume"] = np.where(df["contract"] == "NQZ26", 1000.0, 10.0)
+        return tb, wf.Chain(df, tb)
+
+    def steps(self, s, tb, ch, engine, every=7):
+        """The live steps of ``s``, restored on the other engine now and then."""
+        live, steps = s.live(contracts=tb, engine=engine), []
+        for i in range(len(ch)):
+            if i % every == 3:
+                engine = self.ENGINES[i % len(self.ENGINES)]
+                live = weir.load_state(s, live.state_bytes(), contracts=tb, engine=engine)
+            bars = {ch.contracts[int(ch.k[j])]: {c: float(ch.values[c][j]) for c in wf.RAW}
+                    for j in range(ch.starts[i], ch.starts[i + 1])}
+            steps.append(quiet(live.update, float(ch.times[i]), bars=bars))
+        return [x for x in steps if x is not None]  # None: a row the program doesn't get
+
+    def runs(self, tb, ch, bar="1h"):
+        """A long position always wanted: the backtest and the live steps, the same on both engines."""
+        @strategy(futures=nq(wf.Roll.volume(exit_before=0), bar=bar), size=contracts(1), capital=1_000_000)
+        def hold(open: P, high: P, low: P, close: P) -> Orders:
+            return Orders(entry=1.0)
+        out = []
+        for engine in self.ENGINES:
+            res = quiet(hold.backtest, ch, engine=engine)
+            steps = self.steps(hold, tb, ch, engine)
+            for c in ("position", "cash", "equity", "exit_reason"):
+                np.testing.assert_array_equal(col(res, c), [s.values[c] for s in steps], c)
+            out.append((res, steps))
+        for res, steps in out[1:]:
+            pd.testing.assert_frame_equal(res.bars, out[0][0].bars)
+            self.assertEqual([s.intents for s in steps], [s.intents for s in out[0][1]])
+            self.assertEqual([repr(s.roll) for s in steps], [repr(s.roll) for s in out[0][1]])  # a factor may be NaN
+        return out[0]
+
+    def at(self, res, when):
+        return res.futures.frame.index.get_loc(pd.Timestamp(us(when), unit="us", tz="UTC"))
+
+    def test_a_deadline_at_a_bars_end(self):
+        """The backstop decides at the last bar ending by the deadline, too late to trade before it: the position is
+        closed at that bar's open, the only order at the close before. The chain is in the next contract from the
+        deadline's bar on, and the strategy enters again there."""
+        for deadline, last, after in (("2026-12-18 10:00", "2026-12-18 09:00", "2026-12-18 10:00"),
+                                      ("2026-12-18 16:00", "2026-12-18 15:00", "2026-12-20 17:00")):
+            for notice in (False, True):
+                with self.subTest(deadline=deadline, first_notice=notice):
+                    res, steps = self.runs(*self.chain(deadline, first_notice=notice))
+                    k, n = self.at(res, last), self.at(res, after)
+                    self.assertEqual(n, k + 1)
+                    self.assertEqual(list(res.trades["reason"]), ["expiry"])
+                    self.assertEqual(col(res, "exit_reason")[k], engine_py.EXPIRY)
+                    self.assertEqual(col(res, "exit_price")[k], res.futures.frame["open"].iloc[k])
+                    self.assertEqual(steps[k - 1].intents, [{"type": "market", "side": -1, "qty": 1.0,
+                                                             "reason": "expiry", "contract": "NQZ26"}])
+                    self.assertIsNone(steps[k - 1].roll)
+                    self.assertFalse(np.isnan(col(res, "equity")).any())
+                    self.assertEqual(list(col(res, "position")[k - 1:n + 1]), [1.0, 0.0, 1.0])
+                    r = res.futures.rolls.iloc[0]
+                    self.assertEqual((r["reason"], int(r["filled_row"])), ("backstop", n))
+                    self.assertEqual([(x["side"], x["contract"]) for x in listed(steps[k])], [(1, "NQH27")])
+
+    def test_a_deadline_inside_a_bar(self):
+        """The roll is decided at the last close before the deadline and fills at the open there, before it."""
+        for deadline, bar, fill in (("2026-12-18 08:30", "1h", "2026-12-18 08:00"),
+                                    ("2026-12-18 08:30", "1D", "2026-12-17 17:00")):
+            with self.subTest(bar=bar):
+                res, _ = self.runs(*self.chain(deadline, bar), bar=bar)
+                self.assertEqual((len(res.trades), len(res.futures.rolls)), (0, 1))
+                r = res.futures.rolls.iloc[0]
+                self.assertEqual((r["reason"], int(r["filled_row"])), ("backstop", self.at(res, fill)))
+                self.assertFalse(math.isnan(col(res, "roll_old_price")[int(r["filled_row"])]))
+
+    def test_a_missing_last_bar(self):
+        """Z26 has no 09:00 bar: the close is at its last close, on that row."""
+        tb, _ = self.chain("2026-12-18 10:00")
+        times = grid("2026-12-14 00:00", "2026-12-22 00:00", US_H)
+        df = make_bars(times, ["NQZ26", "NQH27"], np.random.default_rng(5), last=last_of(tb))
+        df["volume"] = np.where(df["contract"] == "NQZ26", 1000.0, 10.0)
+        gone = (df["contract"] == "NQZ26") & (df["t"] == pd.Timestamp(us("2026-12-18 09:00"), unit="us", tz="UTC"))
+        res, _ = self.runs(tb, wf.Chain(df[~gone].reset_index(drop=True), tb))
+        k = self.at(res, "2026-12-18 09:00")
+        self.assertEqual((col(res, "exit_reason")[k], col(res, "exit_price")[k]),
+                         (engine_py.EXPIRY, res.futures.frame["close"].iloc[k - 1]))
+
+    def test_random_chains(self):
+        """No contract is held on a bar that starts at its deadline or later; the engines agree, and live gives the
+        backtest."""
+        expired = 0
+        for seed in range(24):
+            rng = np.random.default_rng(900 + seed)
+            base = random_chain(seed, missing=0.05)
+            tb = table("2026-06", "2028-06")
+            tb["last_trade"] += int(rng.choice([0, -30, 90, 270, 450])) * 60_000_000  # 08:30, 08:00, 10:00, 13:00, 16:00
+            last = last_of(tb)
+            at = np.repeat(np.asarray(base.times, dtype=np.int64), np.diff(base.starts))
+            df = pd.DataFrame({"t": pd.to_datetime(at, unit="us", utc=True),
+                               "contract": [base.contracts[int(k)] for k in base.k],
+                               **{c: base.values[c] for c in wf.RAW}})
+            df = df[[t < last[c] for t, c in zip(at, df["contract"])]].reset_index(drop=True)
+            ch = wf.Chain(df, tb)
+            rule = [wf.Roll.volume(confirm=9, exit_before=0), wf.Roll.volume(exit_before=0),
+                    wf.Roll.before_expiry(days=0, at="16:00", exit_before=0)][seed % 3]
+            s = strategy(futures=nq(rule), size=contracts(1), capital=1_000_000)(random_strategy(seed).fn)
+            with self.subTest(seed=seed):
+                res = [quiet(s.backtest, ch, engine=e) for e in self.ENGINES]
+                for other in res[1:]:
+                    pd.testing.assert_frame_equal(res[0].bars, other.bars)
+                f = res[0].futures.frame
+                late = f.index.as_unit("us").asi8 >= np.asarray(ch.last_trade)[f["_contract"].to_numpy().astype(int)]
+                self.assertFalse(((col(res[0], "position") != 0.0) & late).any())
+                expired += res[0].futures.expired
+                if seed < 6:
+                    steps = self.steps(s, tb, ch, "python", every=300)
+                    np.testing.assert_array_equal(col(res[0], "equity"), [x.values["equity"] for x in steps])
+        self.assertGreater(expired, 5)
+
+    def test_the_saved_file_keeps_its_cutoffs(self):
+        """The engines cap the cutoff themselves: a program's text and fingerprint are what they were."""
+        f = nq(wf.Roll.volume(exit_before=0))
+        stage = wf.ChainStage(f, *wf.table_arrays(wf.program_table(f)))
+        for k in range(1, 5):
+            self.assertEqual(stage.session_cutoff(k) - stage.deadline[k], 7.5 * US_H)
+            self.assertEqual(stage.cutoff(k), stage.deadline[k])
+
+
 class BatchLiveReplay(unittest.TestCase):
     def test_batch_equals_live_and_replay(self):
         for seed in range(4):
