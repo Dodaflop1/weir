@@ -107,12 +107,47 @@ Every translation is compared, in the tests, with a separate interpreter written
 What nobody has checked yet is TradingView itself. These points follow Pine's manual and are **unverified against TradingView**:
 
 - how conditions treat `na` on the first bars, before the indicators have values;
-- the indicators' first values, and what they do after a missing bar (each `weir.ta` function says which convention it follows);
+- the indicators' definitions, listed below;
 - a size in percent of equity: TradingView computes the quantity at the close that decides the trade and rounds it to the symbol's smallest step, and Weir computes it at the fill, so quantities can differ slightly;
 - an entry on the bar that also closes the position, on the same side: Weir closes and doesn't enter again;
 - the bar on which `request.security` first shows a completed value;
 - division by zero, which gives infinity in Weir (and no value for `0 / 0`);
 - margin: a v6 script needs the full price of a position by default, so TradingView can cut or refuse an order for the whole account. Weir places it, and a warning says so (P0903).
+
+### The indicators
+
+The interpreter in the tests computes indicators with the same `weir.ta` functions as the translation, so it can't notice a wrong definition. Each definition was therefore looked up in Pine's reference manual. Only search-result excerpts of the manual could be read, not its pages, so most points stay open.
+
+**Confirmed by an excerpt of the manual:**
+
+- `ta.atr` averages the true range with `ta.rma`, and the first bar's true range is `high - low`;
+- `ta.rma` gives this bar the weight `1 / length`;
+- `ta.kc` is `ta.ema` of the source, with bands from `ta.ema` of the true range or of `high - low`;
+- `ta.highest` and `ta.lowest` ignore `na`, which is one reason the importer refuses a window over a value that is `na` on some bars.
+
+**Only other websites say so:**
+
+- `ta.crossover` and `ta.crossunder`: touching on the bar before counts as a cross, touching on this bar doesn't;
+- `ta.highest` and `ta.lowest` have no value until `length` bars have passed;
+- `ta.rma` starts from the simple average of its first `length` values;
+- `ta.barssince` has no value until its condition has been true once;
+- `ta.stoch` isn't smoothed; `ta.cci` divides by 0.015 times the mean deviation; `ta.rsi` is built on `ta.rma`.
+
+**Not confirmed at all:**
+
+- `ta.ema` starts from its first value, not from a simple average. This also decides the first values of `ta.macd` and `ta.kc`;
+- `ta.rsi` is 100 while the price hasn't moved. The manual's formula, as `weir.ta` records it, would give `na` there;
+- `ta.cci` has no value when all prices in the window are equal;
+- `ta.dmi`: the whole formula, its first values, and what it does when there is no movement;
+- `ta.stdev` and `ta.bb` divide by `length`, and are exactly 0 when all prices in the window are equal;
+- `ta.sma`, `ta.wma`, `ta.dev`, `math.sum`, `ta.change`, `ta.mom` and `ta.roc` on their first bars, and the weights of `ta.wma`;
+- `ta.stoch` when the highest high equals the lowest low (no value here);
+- `ta.percentile_nearest_rank`: how it rounds the rank;
+- `ta.cross`, read as either crossing, with `ta.crossover`'s rule for ties;
+- `ta.valuewhen` returns `na` if the source was `na` on the bar its condition was last true;
+- `ta.cum` and `fixnan` on their first bars, and the bare `ta.tr`, which has no value on the first bar.
+
+To check a script that depends on one of these, compare it with TradingView's own trades, as above.
 
 If a buy and a sell come on the same bar, TradingView fills both, and Weir takes the later one (P0905).
 

@@ -734,6 +734,8 @@ The owner accepted every recommended answer, with one change (8), which follows 
 
 **Tests.** The reference interpreter (`tests/pine_interp.py`) shares only the parser with the importer, and runs each indicator as one live Weir signal per call site, so that a site advances only on the bars where it runs. Compared with it, on data with and without gaps, on both engines: the corpus, random scripts, and the corpus with its words and lines swapped at random. Beyond the trades §9.2 asks for, every variable must hold Pine's value on every bar. The interpreter computes its averages with `weir.ta`, so a window with `na` inside is a point where it can't disagree with the importer; that is why the importer refuses it, and why the random scripts are compared without that refusal. The four hand ports the design expected match bit for bit, ATR Trend with `--partial`.
 
+**Indicator definitions.** The interpreter shares `weir.ta` with the translation, so each definition was looked up by hand in Pine's reference manual. Only search-result excerpts could be read. They confirm `ta.atr`, `ta.rma`'s weight and `ta.kc`; the guide lists what stays open, `ta.ema`'s seed, `ta.rsi` on a flat start and the whole of `ta.dmi` first among them. No definition was found wrong.
+
 **Not done:** coverage on real scripts. `tests/test_pine_real_corpus.py` measures and records them (§9.5); its manifest is empty until the owner has saved the five published scripts (§13, answer 7).
 
 ## 15. Phases 3 and 4, as built
