@@ -327,6 +327,39 @@ class AdjustingPrograms(unittest.TestCase):
                     kernel = weir.load_state(adjusts, live.state_bytes(), engine="python")._stream.adjust_state()
                     self.assertEqual(kernel.q, 2.0)
 
+    def test_a_split_pushed_in_rust_with_no_row_after_it(self):
+        """The memo knows of every row then, but not of the split."""
+        want = adjusts.backtest(BARS, actions=ACTIONS).bars["equity"].tolist()
+        for engine in ENGINES:
+            for start in (0, 1, 2, 3):
+                for again in (False, True):
+                    with self.subTest(engine=engine, start=start, again=again):
+                        first = adjusts.live(engine=engine, clock=lambda: 0.0)
+                        for i in range(start):
+                            equity(first, i)
+                        raw(first, 0, T[1], T[3], 2.0)
+                        live = weir.load_state(adjusts, first.state_bytes(), engine=engine, clock=lambda: 0.0)
+                        if again:
+                            with self.assertWarnsRegex(weir.WeirWarning, "W0219"):
+                                live.event("actions", **PUSH)
+                        self.assertEqual([equity(live, i) for i in range(start, 7)], want[start:])
+                        kernel = weir.load_state(adjusts, live.state_bytes(), engine="python")._stream.adjust_state()
+                        self.assertEqual(kernel.q, 2.0)
+
+    def test_a_late_split_pushed_in_rust_is_asked_about(self):
+        """Effective on a row already processed, whose given `_split` may have had it."""
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                first = adjusts.live(engine=engine, clock=lambda: 0.0)
+                for i in range(5):
+                    equity(first, i, _split=2.0 if i == 3 else 1.0)
+                raw(first, 0, T[4], T[3], 2.0)
+                live = weir.load_state(adjusts, first.state_bytes(), engine=engine, clock=lambda: 0.0)
+                with self.assertRaisesRegex(MissingActionsError, "whether the split of 2"):
+                    equity(live, 5)
+                want = adjusts.backtest(BARS, actions=ACTIONS).bars["equity"].tolist()
+                self.assertEqual([equity(live, 5, _split=1.0), equity(live, 6)], want[5:])
+
     def test_python_to_rust_and_back(self):
         want = adjusts.backtest(BARS, actions=ACTIONS).bars["equity"].tolist()
         for engine in ENGINES:
@@ -378,8 +411,8 @@ class SplitsPushedAgain(unittest.TestCase):
                 with self.subTest(engine=engine, known=known):
                     live = self.handed_over(engine)
                     before = live.state_bytes()
-                    with self.assertRaisesRegex(ValueError, "Rust or C already applied splits of 2 in total. Push only "
-                                                            "actions effective after 2024-06-07"):
+                    with self.assertRaisesRegex(ValueError, "already applied splits of 2 in total that Python has no "
+                                                            "record of. Push only actions effective after 2024-06-07"):
                         live.event("actions", **{**PUSH, "known_at": known})
                     self.assertEqual(live.state_bytes(), before)
                     self.assertEqual([equity(live, i) for i in (5, 6)], want[5:])
@@ -487,10 +520,15 @@ class RestartsByReplay(unittest.TestCase):
                         tables = [{"actions": ACTIONS}] + ([old.event_log] if program is adjusts and n > 1 else [])
                         for table in tables:
                             live = program.live(engine=engine, clock=lambda: 0.0)
-                            log = old.log.set_axis(T[:n])
-                            live.warmup(log if program is hold else log.drop(columns="t", errors="ignore"), **table)
+                            live.warmup(old.log, **table)
                             with self.assertWarnsRegex(weir.WeirWarning, "W0219"):
                                 live.event("actions", **PUSH)
+                            if program is hold and n == 3:  # no times: the split may be older than the log
+                                with self.assertRaisesRegex(MissingActionsError, "whether the split of 2"):
+                                    equity(live, 3)
+                                equity(live, 3, _split=2.0)
+                                self.assertEqual([equity(live, i) for i in range(4, 7)], want[4:])
+                                continue
                             self.assertEqual([equity(live, i) for i in range(n, 7)], want[n:])
 
     def test_sleeves_and_a_portfolio(self):
@@ -518,6 +556,54 @@ class RestartsByReplay(unittest.TestCase):
 
 def price_factor(live, program=adjusts):
     return weir.load_state(program, live.state_bytes(), engine="python")._stream.adjust_state().q
+
+
+class LateSplitsInALog(unittest.TestCase):
+    """The log's `_split` says when each split was applied: one still waiting when the process stopped is still to come
+    after the replay, as it was there."""
+
+    def test_pushed_after_its_row(self):
+        for program in (hold, adjusts):
+            for engine in ENGINES:
+                for n in (5, 6):  # the bars before the restart; the split is pushed after bar 4
+                    with self.subTest(program=program.name, engine=engine, n=n):
+                        old = program.live(engine=engine, clock=lambda: 0.0)
+                        for i in range(5):
+                            equity(old, i)
+                        old.event("actions", **{**PUSH, "known_at": T[4]})
+                        for i in range(5, n):
+                            equity(old, i)
+                        live = program.live(engine=engine, clock=lambda: 0.0)
+                        log = old.log if program is adjusts else old.log.set_axis(T[:n])
+                        live.warmup(log, actions=ACTIONS.assign(known_at=T[4]))
+                        with self.assertWarnsRegex(weir.WeirWarning, "W0219"):
+                            live.event("actions", **{**PUSH, "known_at": T[4]})
+                        for i in range(n, 7):
+                            self.assertEqual(equity(live, i), equity(old, i))
+                        self.assertEqual(live.log["_split"].tolist(), [1.0] * 5 + [2.0, 1.0])
+
+    def test_a_log_that_disagrees_asks(self):
+        live = hold.live()
+        rows = BARS.iloc[:5].assign(_split=[1.0, 1.0, 1.0, 3.0, 1.0])
+        live.warmup(rows, actions=ACTIONS)
+        with self.assertRaisesRegex(MissingActionsError, "whether the split of 2"):
+            equity(live, 5)
+
+    def test_a_log_without_times_and_an_older_split(self):
+        """Two splits, one of them applied by the log's rows: only the other is still to come."""
+        table = pd.concat([ACTIONS, ACTIONS.assign(known_at=T[4], effective=T[5], split=4.0)])
+        want = hold.backtest(BARS, actions=table).bars["equity"].tolist()
+        for engine in ENGINES:
+            for n in (4, 5, 6):
+                with self.subTest(engine=engine, n=n):
+                    old = hold.live(engine=engine)
+                    old.event("actions", **PUSH)
+                    old.event("actions", known_at=T[4], effective=T[5], split=4.0)
+                    for i in range(n):
+                        equity(old, i)
+                    live = hold.live(engine=engine)
+                    live.warmup(old.log, actions=table)
+                    self.assertEqual([equity(live, i) for i in range(n, 7)], want[n:])
 
 
 class SplitsGivenThenPushed(unittest.TestCase):
@@ -641,7 +727,7 @@ class WholeTablesAgain(unittest.TestCase):
                 live = weir.load_state(adjusts, AdjustingPrograms().rust(first, range(5), {3: 2.0}), engine=engine,
                                        clock=lambda: 0.0)
                 before = live.state_bytes()
-                with self.assertRaisesRegex(ValueError, "Rust or C already applied splits of 2 in total"):
+                with self.assertRaisesRegex(ValueError, "already applied splits of 2 in total"):
                     live.warmup(BARS.iloc[5:6], actions=ACTIONS.assign(split=10.0))
                 self.assertEqual(live.state_bytes(), before)
 

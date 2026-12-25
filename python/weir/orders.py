@@ -4371,18 +4371,22 @@ class LiveStrategy(LiveSignal):
         live_splits(self).catch_up(self._row, (None,) if self._row else ())
         if _split_given(data, cols):
             t = _bar_times_us(s, data, cols, required=False)
-            if t is not None and len(t):
-                sp = live_splits(self)
-                split = np.asarray(cols[SPLIT_INPUT] if SPLIT_INPUT in cols else data[SPLIT_INPUT], dtype=np.float64)
-                sp.commit(None, float(t[0]), float(split[0]))
-                for i in (np.flatnonzero(split[1:] != 1.0) + 1).tolist():  # which rows split, for a later push
-                    sp.commit(None, float(t[i - 1]))
-                    sp.commit(None, float(t[i]), float(split[i]))
-                sp.commit(None, float(t[-1]))
-                if table is not None:  # a log replayed with its actions: the later ones are still to come
-                    from .actions import effective_us
-                    ev = _quiet_events(table)
-                    sp.replayed(None, effective_us(ev), np.asarray(ev["split"], dtype=np.float64))
+            sp = live_splits(self)
+            split = np.asarray(cols[SPLIT_INPUT] if SPLIT_INPUT in cols else data[SPLIT_INPUT], dtype=np.float64)
+            from .actions import effective_us
+            ev = None if table is None else _quiet_events(table)
+            acts = ([], []) if ev is None else (effective_us(ev), np.asarray(ev["split"], dtype=np.float64))
+            if t is None and ev is not None and len(split):
+                sp.replay_untimed(split, *acts)
+                sp.took(self._row + len(split))
+            elif t is not None and len(t):  # each row's own `_split` says which of the table's splits it applied
+                sp.seed(None, *acts)
+                sp.replaying = True
+                stream, sp._stream = sp._stream, None  # written once, after the last row
+                for ti, q in zip(t.tolist(), split.tolist()):
+                    sp.commit(None, ti, q)
+                sp.replaying, sp._stream = False, stream
+                sp._dump()
             return out
         if table is None:
             raise MissingActionsError(f"`{s.name}` rescales across splits (design 0020): {SPLIT_NEEDED}")
