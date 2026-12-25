@@ -25,9 +25,62 @@ class PaperBroker:
     """Fills a run's orders exactly as the backtest does: it writes down the model's own fills as executions, in
     design 0031's record. ``commission`` is given where the model has it per fill (portfolios), else left empty.
 
-    ``book``, ``name`` and ``executions()`` are private."""
+    It also has a connector's methods (``Broker``), and takes every order without doing anything with it: a run on paper
+    never calls them. Everything here is private."""
 
     name = book = "paper"
+    secrets: tuple = ()
+
+    def __init__(self):
+        self.received: list = []
+
+    @property
+    def capabilities(self):
+        from .contract import Capabilities
+        return Capabilities()
+
+    def connect(self, secrets, endpoint) -> None:
+        pass
+
+    def instrument(self, name):
+        from .contract import InstrumentInfo
+        return InstrumentInfo(name)
+
+    def submit(self, order) -> None:
+        if all(o.id != order.id for o in self.received):
+            self.received.append(order)
+
+    def cancel(self, order_id) -> None:
+        pass
+
+    def amend(self, order_id, *, qty=None, price=None) -> None:
+        pass
+
+    def cancel_all(self, *, keep_reduce_only=False) -> None:
+        pass
+
+    def poll(self, timeout=0.0) -> list:
+        return []
+
+    def open_orders(self) -> list:
+        return []
+
+    def positions(self) -> dict:
+        return {}
+
+    def account(self):
+        from .contract import Account
+        return Account("0", "0")
+
+    def time(self) -> int:
+        import time
+        return time.time_ns() // 1000
+
+    def heartbeat(self, ttl_s) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
 
     def executions(self, t_us: int, fills) -> list:
         """The rows of ``fills.csv`` for one step's fills."""

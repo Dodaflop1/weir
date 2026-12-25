@@ -1,0 +1,710 @@
+"""The orders of a run at a broker (design 0034, §3.1 steps 0 and 5, §3.3 and §3.5).
+
+The model decides; this sends. It keeps two sets equal, the orders the latest step wants and the orders at the venue,
+by base id, level and quantity. It keeps the *book*, the sum of the run's own executions, and by instrument it asks one
+question: does the book hold what the model holds, or part of it? While it does (*in sync*), the model's orders are
+sent. Once it doesn't, no order is sent that could open anything, and what the book holds and the model doesn't is
+closed. The instrument joins again when both are flat (a portfolio's at the next rebalance).
+
+What an exit, a stop or a target closes is the book's quantity, never the model's. Nothing here reaches the model.
+
+Everything is written down before it is done, so a restart finds what may be at the venue: ``sent``, ``amended``,
+``cancel``, ``not_sent``, ``joined`` and ``apart`` in ``events.csv``, and what came back in ``fills.csv``.
+
+**Private** (design 0042, D2): this path, and what is here, may change in any release.
+Use ``from weir.run import ...``.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field, replace
+from decimal import Decimal
+
+from .contract import Charge, Execution, Notice, Order, OrderUpdate
+from .errors import BrokerError
+from .feed import call
+from .orders import order_id
+from .paper import FILL_COLUMNS, decimal_text
+from .secrets import redact
+from .sources import iso
+
+ZERO = Decimal(0)
+SAME = Decimal("1e-9")  # quantities closer than this, relative to the largest held, are one (design 0031, D9)
+TELL_US = 3_600_000_000  # how often the clocks are compared
+AGAIN_US = 1_000_000  # how long after a call that failed the next one is tried
+AGAIN = 3  # how often within one bar a stop or target the venue dropped is placed again
+
+
+@dataclass
+class _Working:
+    """An order at the venue, as far as the run knows."""
+    order: Order
+    left: Decimal            # what is still to fill
+    cancelling: bool = False
+    since: int = -1          # executions up to this time are out of ``left`` already
+
+    @property
+    def base(self) -> str:
+        return self.order.id.partition(".")[0]
+
+
+@dataclass
+class _Instrument:
+    """What the run knows of one instrument."""
+    name: str
+    joined: bool = False
+    book: Decimal = ZERO
+    model: Decimal = ZERO
+    most: Decimal = ZERO          # the largest position either has had
+    t: int | None = None          # the latest step's time, and when its bar ended
+    end: int = 0
+    wants: list = field(default_factory=list)  # the orders of the latest step
+    rebalancing: bool = False     # a portfolio's: that step is a rebalance
+    dropped: dict = field(default_factory=dict)  # base -> how often the venue ended it since that step
+    refused: set = field(default_factory=set)    # bases it refused since then
+    trouble: str = ""             # why an order couldn't be placed
+    fresh: list = field(default_factory=list)  # (base, time, signed quantity) of the executions since that step's bar
+
+    def flat(self, q: Decimal) -> bool:
+        return abs(q) <= SAME * self.most
+
+    def since(self) -> list:
+        """The executions of the latest step's own orders, on the bar that follows it. A restart may come after them."""
+        bases = {o["id"].partition(".")[0] for o in self.wants}
+        return [f for f in self.fresh if f[1] >= self.end and f[0] in bases]
+
+    def then(self) -> Decimal:
+        """The book as that step found it, which is what the model's position at it compares with."""
+        return self.book - sum((q for _, _, q in self.since()), ZERO)
+
+
+def _sign(q: Decimal) -> int:
+    return (q > 0) - (q < 0)
+
+
+def _side(sign: int) -> str:
+    return "buy" if sign > 0 else "sell"
+
+
+def _text(q: Decimal) -> str:
+    return format(q, "f")
+
+
+def _price(x) -> str | None:
+    return None if x is None else decimal_text(x)
+
+
+class Desk:
+    """One run's orders at its broker. ``run`` is the ``Runner``, or whoever halts one: it gives the time and writes
+    the events and the executions."""
+
+    def __init__(self, broker, run, fingerprint: int, size=None, portfolio=False, cutoff: int = 0,
+                 dedicated: bool = False, halt_on_divergence: bool = False, tolerance: int | None = None,
+                 dead_man: int | None = None):
+        self.broker, self.run, self.fp = broker, run, fingerprint
+        self.size = None if size is None or size.mode != 0.0 else Decimal(decimal_text(abs(size.value)))
+        self.portfolio, self.cutoff, self.dedicated = portfolio, cutoff, dedicated
+        self.halt_on_divergence, self.tolerance, self.dead_man = halt_on_divergence, tolerance, dead_man
+        self.book_name = "sim" if broker.name == "sim" else "paper"
+        self.instruments: dict = {}
+        self.working: dict = {}   # id -> _Working
+        self.sent: dict = {}      # id -> Order, everything the run ever sent
+        self.done: set = set()    # ids the venue is finished with
+        self.unsure: set = set()  # ids sent without an answer
+        self.unsent: set = set()  # ids that were too late to send
+        self.cancelled: set = set()  # ids the run asked to cancel
+        self.executions: dict = {}  # exec_id -> what it said
+        self.outcomes: set = set()
+        self.charges: set = set()
+        self.again = False        # a call failed: look at the venue and try once more,
+        self.again_at = 0         # not before this time
+        self.failed = None        # how it failed, once it was told
+        self.behind = False       # older bars are still coming: nothing is sent for them
+        self.beat = self.told = None
+        self.first_equity = self.session_equity = self.session = None
+
+    def of(self, name) -> _Instrument:
+        x = self.instruments.get(name)
+        if x is None:
+            x = self.instruments[name] = _Instrument(name)
+        return x
+
+    # --- what the venue says (§3.1, step 0) --------------------------------------------------
+    def take(self, events) -> None:
+        """Record the broker's events, bring the books up to date, and the orders that follow them."""
+        rows, touched, again = [], {}, []
+        for e in events:
+            if isinstance(e, Execution):
+                self._execution(e, rows, touched, again)
+            elif isinstance(e, OrderUpdate):
+                self._outcome(e, rows, touched, again)
+            elif isinstance(e, Charge):
+                row = self._row(kind=e.kind, time=iso(e.time_us), instrument=e.instrument, amount=e.amount,
+                                currency=e.currency)
+                if tuple(row) in self.charges:
+                    again.append(e.kind)
+                else:
+                    self.charges.add(tuple(row))
+                    rows.append(row)
+            elif isinstance(e, Notice):
+                self.run._event("notice", detail=redact(f"{e.kind}{': ' if e.detail else ''}{e.detail}"))
+                if e.kind not in ("disconnected", "unreachable"):
+                    self.again, self.again_at = True, 0
+            else:
+                raise BrokerError(f"the connector gave a {type(e).__name__}, which isn't an event")
+        self.run._record(rows)
+        if again:
+            self.run._event("duplicate", detail=f"{len(again)} report{'s' if len(again) > 1 else ''} came again and "
+                            f"changed nothing, the first of {again[0]}")
+        for x in touched.values():
+            if x.trouble and not self.behind:
+                self._trouble(x)
+            if not self.behind:
+                self._arrange(x, between=True)
+
+    def _row(self, **cells) -> list:
+        return [cells.get(c, self.book_name if c == "book" else "") or "" for c in FILL_COLUMNS]
+
+    def _execution(self, e, rows, touched, again) -> None:
+        said = (e.order_id, e.instrument, int(e.time_us), e.side, Decimal(e.qty), Decimal(e.price),
+                None if not e.commission else Decimal(e.commission), e.currency)
+        before = self.executions.get(e.exec_id)
+        if before is not None:
+            if before == said:
+                again.append(e.exec_id)
+                return
+            self.run._record(rows)
+            self.run._halt("executions", f"executions: the venue reported {e.exec_id} again with other values, so the "
+                           "book can't be trusted", e.time_us)
+        order = self.sent.get(e.order_id)
+        rows.append(self._row(kind="fill", time=iso(e.time_us), instrument=e.instrument, order_id=e.order_id,
+                              exec_id=e.exec_id, side=e.side, qty=e.qty, price=e.price, commission=e.commission,
+                              currency=e.currency, order_type=order.type if order else ""))
+        self.executions[e.exec_id] = said
+        if order is None:
+            self.run._event("unexpected", instrument=e.instrument, detail=f"the execution {e.exec_id} is of no order "
+                            "of this run, so its book doesn't count it")
+            return
+        x = self.of(order.instrument)
+        self._fill(x, e.order_id, said)
+        touched[x.name] = x
+
+    def _fill(self, x, oid, said) -> None:
+        q = said[4]
+        signed = q if said[3] == "buy" else -q
+        x.book += signed
+        x.fresh.append((oid.partition(".")[0], said[2], signed))
+        x.most = max(x.most, abs(x.book))
+        self.unsure.discard(oid)
+        w = self.working.get(oid)
+        if w is not None and said[2] > w.since:
+            w.left -= q
+            if w.left <= 0:
+                del self.working[oid]
+                self.done.add(oid)
+
+    def _outcome(self, e, rows, touched, again) -> None:
+        if (e.kind, e.order_id) in self.outcomes:
+            again.append(e.order_id)
+            return
+        if e.kind not in ("cancel", "reject", "expire"):
+            raise BrokerError(f"the connector gave an order the end {e.kind!r}")
+        self.outcomes.add((e.kind, e.order_id))
+        order = self.sent.get(e.order_id)
+        rows.append(self._row(kind=e.kind, time=iso(e.time_us), instrument=e.instrument, order_id=e.order_id,
+                              order_type=order.type if order else "", note=redact(e.note)))
+        w = self.working.pop(e.order_id, None)
+        self.done.add(e.order_id)
+        self.unsure.discard(e.order_id)
+        if order is None:
+            return
+        x = self.of(order.instrument)
+        touched[x.name] = x
+        base = e.order_id.partition(".")[0]
+        if e.kind == "reject":
+            x.refused.add(base)
+            x.trouble = f"the venue refused the {order.reason} order {e.order_id}"
+        elif e.order_id not in self.cancelled:
+            x.dropped[base] = x.dropped.get(base, 0) + 1
+            filled = w is not None and w.left < Decimal(order.qty)
+            if order.reason in ("entry", "rebalance") and not filled or order.reason in ("exit", "account"):
+                x.trouble = f"the venue ended the {order.reason} order {e.order_id} ({e.kind})"
+
+    def _trouble(self, x) -> None:
+        """An order couldn't be placed: the instrument leaves sync, unless nothing was left for it to do."""
+        why, x.trouble = x.trouble, ""
+        reducing = "entry order" not in why and "rebalance order" not in why
+        if x.joined and not (reducing and x.flat(x.book)):
+            self._leave(x, why)
+
+    # --- a step (§3.1, steps 5 and 7) ----------------------------------------------------------
+    def step(self, t: int, ends: dict, orders: list, models: dict, rebalancing: bool = False) -> None:
+        """Take what the model wants after the step at ``t``: ``orders``, as ``book.py`` lists them, and its positions
+        (``models``), of the instruments whose bars ended at ``ends``."""
+        for x in self.instruments.values() if self.portfolio else ():
+            if x.name not in ends:  # no bar, so the model drops its order
+                x.wants, x.rebalancing = [], False
+        for name, position in models.items():
+            x = self.of(name)
+            x.model = Decimal(decimal_text(position)) if position else ZERO
+            x.most = max(x.most, abs(x.model))
+            if name in ends:
+                x.t, x.end, x.wants, x.rebalancing = t, ends[name], [], rebalancing
+                x.dropped, x.refused = {}, set()
+                x.fresh = [f for f in x.fresh if f[1] >= x.end]
+        for o in orders:
+            self.of(o["instrument"]).wants.append(o)
+
+    def settle(self) -> None:
+        """Send what the latest step wants, and cancel the rest. Called again after a call that failed: what was done
+        isn't done twice."""
+        self.again = False
+        try:
+            if self.dedicated:
+                self._compare()
+            for x in list(self.instruments.values()):
+                if x.t is not None:
+                    self._judge(x)
+            todo = [x for x in self.instruments.values() if x.t is not None]
+            # what makes positions smaller goes first
+            for x in sorted(todo, key=lambda x: any(o["reason"] in ("entry", "rebalance") for o in x.wants)):
+                self._arrange(x, between=bool(x.since()))
+        except (ConnectionError, TimeoutError) as e:
+            self._failed(e)
+
+    def retry(self) -> None:
+        """After a call that failed, or a reconnection: ask the venue what it has, then settle."""
+        self.again = False
+        try:
+            self.refresh()
+        except (ConnectionError, TimeoutError) as e:
+            self._failed(e)
+            return
+        self.failed = None
+        self.settle()
+
+    def _failed(self, e) -> None:
+        if str(e) != self.failed:  # told once, however often it is tried
+            self.run._event("notice", detail=redact(f"unreachable: {e}"))
+        self.failed = str(e)
+        self.again, self.again_at = True, self.run._time() + AGAIN_US
+
+    def refresh(self) -> None:
+        """The orders at the venue, asked for."""
+        states = {s.order.id: s for s in call("open_orders", self.broker.open_orders)}
+        now = call("time", self.broker.time)
+        for oid in [i for i in self.working if i not in states]:
+            del self.working[oid]  # its end is still to be told, or was lost
+        for oid, s in states.items():
+            if oid in self.sent and oid not in self.done:
+                order = self.sent[oid] = replace(self.sent[oid], price=s.order.price)  # an amendment may be lost
+                self.working[oid] = _Working(order, Decimal(s.left), oid in self.cancelled, now)
+                self.unsure.discard(oid)
+        for oid in [i for i, w in self.working.items() if w.cancelling]:
+            call("cancel", self.broker.cancel, oid)
+
+    def _mine(self, x) -> list:
+        return [w for w in self.working.values() if w.order.instrument == x.name]
+
+    def _agree(self, x) -> bool:
+        """§3.5: both flat, or the book has the model's side and no more than it."""
+        book = x.then()
+        if x.flat(book):
+            return x.flat(x.model)
+        return _sign(book) == _sign(x.model) and abs(book) <= abs(x.model) + SAME * x.most
+
+    def _judge(self, x) -> None:
+        """Whether an instrument is still in sync at a step, or may join."""
+        if x.trouble:
+            self._trouble(x)
+        if x.joined:
+            if not self._agree(x) and not (self.portfolio and x.rebalancing):
+                self._leave(x, "")
+        elif not self.portfolio and x.flat(x.model) and x.flat(x.book) and not self._mine(x) and not any(
+                o["reason"] == "entry" for o in x.wants):
+            self._join(x, "the model and the book are flat")
+
+    def _join(self, x, why) -> None:
+        if not x.joined:
+            x.joined = True
+            self.run._event("joined", x.t, x.name, why)
+
+    def _leave(self, x, why) -> None:
+        x.joined = False
+        what = f"the model holds {_text(x.model)} and the book {_text(x.book)}" + (f"; {why}" if why else "")
+        self.run._event("apart", x.t, x.name, what)
+        if self.halt_on_divergence:
+            self.run._halt("divergence", f"divergence: {x.name}: {what}", x.t)
+
+    def _compare(self) -> None:
+        """With an account of the run's own, the venue's positions must be the book."""
+        there = call("positions", self.broker.positions)
+        for name in dict.fromkeys([*self.instruments, *there]):
+            x, q = self.of(name), there.get(name, ZERO)
+            if x.joined and abs(q - x.book) > SAME * max(x.most, abs(q)):
+                self._leave(x, f"the venue says it holds {_text(q)}")
+
+    # --- what should be at the venue -----------------------------------------------------------
+    def _wanted(self, x) -> list:
+        """The orders that should be working for ``x`` now, as ``Order``s whose id is this bar's first send."""
+        if self.portfolio:
+            return self._portfolio(x)
+        flat, held = x.flat(x.book), _sign(x.book)
+        opening, closing, resting = [], [], []
+        ends = False  # the model's position is over at the next open
+        for o in x.wants:
+            if o["side"] is None:  # a market-on-close, already over
+                continue
+            side = 1 if o["side"] == "buy" else -1
+            most = o["more"].get("max_qty")
+            if o["reason"] == "entry":
+                against = not flat and side != held
+                ends |= o["type"] == "market" and against
+                if not x.joined or not self._may(x, side):
+                    continue
+                if o["type"] == "market":
+                    q = self.size + (abs(x.book) if against else ZERO)
+                elif x.flat(x.model) and flat:  # a resting entry fills only while flat
+                    q = self.size
+                else:
+                    continue
+                q = q if most is None or most == float("inf") else min(q, Decimal(decimal_text(most)))
+                if q > 0:
+                    opening.append(self._order(o, x, side, q))
+            elif o["type"] == "market":
+                ends = True
+                q = abs(x.book) if most is None or most == float("inf") else min(abs(x.book),
+                                                                               Decimal(decimal_text(most)))
+                if not flat and side != held and q > 0:
+                    closing.append(self._order(o, x, side, q, reduce_only=True))
+            elif o["type"] in ("stop", "limit") and not flat and side != held:
+                resting.append(self._order(o, x, side, abs(x.book), reduce_only=True))
+        if len(resting) == 1:  # nothing to link it to
+            resting = [replace(resting[0], link=None)]
+        if not x.joined and not flat:
+            keeps = ZERO if ends or _sign(x.model) != held else min(abs(x.model), abs(x.book))
+            if keeps == 0:
+                resting = []
+            if not any(self._sendable(x, o) for o in closing) and abs(x.book) - keeps > SAME * x.most:
+                closing = [self._sync(x, abs(x.book) - keeps)]
+        return closing + resting + opening
+
+    def _may(self, x, side) -> bool:
+        """Whether the venue lets this instrument be sold short, where that is what the order would do."""
+        if side > 0 or self.broker.capabilities.short:
+            return True
+        if x.joined and not x.trouble:
+            self._leave(x, "the venue doesn't take short sales")
+        return False
+
+    def _portfolio(self, x) -> list:
+        flat, held = x.flat(x.book), _sign(x.book)
+        o = next(iter(x.wants), None)
+        if o is not None and o["reason"] == "liquidation":
+            return [] if flat else [self._order(o, x, -held, abs(x.book), reduce_only=True)]
+        if x.rebalancing:
+            q = ZERO if o is None else Decimal(decimal_text(o["qty"])) * (1 if o["side"] == "buy" else -1)
+            if not (x.joined and abs(x.book - x.model) <= SAME * x.most):
+                if x.joined and not q:
+                    return []
+                q = x.model + q - x.book
+            if abs(q) <= SAME * x.most:
+                return []
+            smaller = not flat and _sign(q) != held and abs(q) <= abs(x.book)
+            base = order_id(self.fp, x.t, x.name, "rebalance")
+            return [Order(base, x.name, _side(_sign(q)), _text(abs(q)), "market", tif=self.run._tif(x.t),
+                          reduce_only=smaller, reason="rebalance")]
+        if not x.joined and not flat:
+            keeps = min(abs(x.model), abs(x.book)) if _sign(x.model) == held else ZERO
+            if abs(x.book) - keeps > SAME * x.most:
+                return [self._sync(x, abs(x.book) - keeps)]
+        return []
+
+    def _order(self, o, x, side, q, reduce_only=False) -> Order:
+        typ = o["type"]
+        return Order(o["id"], x.name, _side(side), _text(q), typ, _price(o["price"]),
+                     self.run._tif(x.t) if typ == "market" else "gtc", reduce_only, o["link"] if reduce_only and typ != "market" else None, o["reason"],
+                     _price(o["limit"]))
+
+    def _sync(self, x, q) -> Order:
+        return Order(order_id(self.fp, x.t, x.name, "sync"), x.name, _side(-_sign(x.book)), _text(q), "market",
+                     tif=self.run._tif(x.t), reduce_only=True, reason="sync")
+
+    def _sendable(self, x, order) -> bool:
+        """Whether a market order is working, or may still be sent."""
+        return order.id in self.working or (order.id not in self.sent or order.id in self.unsure) and self._in_time(x)
+
+    def _in_time(self, x) -> bool:
+        return self.run._time() <= x.end + self.cutoff
+
+    # --- making it so --------------------------------------------------------------------------
+    def _arrange(self, x, between: bool = False) -> None:
+        """Bring the venue's orders for ``x`` to what is wanted. ``between``: an event came between two steps. The
+        entries are then left as they are, but a flat book has nothing resting."""
+        if x.t is None:
+            return
+        try:
+            if between and x.rebalancing:
+                return
+            all_ = self._wanted(x)
+            wanted = self._timely(x, all_)
+            bases = {o.id.partition(".")[0]: o for o in wanted}
+            for w in self._mine(x):
+                if w.cancelling or w.base in bases:
+                    continue
+                if w.order.reason == "sync" and any(o.reason == "sync" for o in wanted):
+                    bases = {b: o for b, o in bases.items() if o.reason != "sync"}  # one at a time
+                    continue
+                if not self._stays(x, w, between):
+                    self._cancel(w)
+            for base, o in bases.items():
+                if between and not o.reduce_only:
+                    continue
+                w = next((w for w in self._mine(x) if w.base == base and not w.cancelling), None)
+                if w is None:
+                    self._place(x, base, o)
+                elif w.order.type != "market" and not self._same(w, o):
+                    self._change(x, base, w, o)
+            if self.portfolio and x.rebalancing and len(wanted) == len(all_):
+                self._join(x, "a rebalance")
+        except (ConnectionError, TimeoutError) as e:
+            self._failed(e)
+
+    def _stays(self, x, w, between) -> bool:
+        """Whether a working order that the latest step doesn't list is left alone: what is still to fill of the entry
+        of the trade the model is in."""
+        if w.order.reduce_only:
+            return False
+        if self.portfolio:
+            return x.joined and not x.rebalancing
+        over = any(o["type"] == "market" for o in x.wants)
+        if between and x.flat(x.model):
+            return True  # it was sent for this bar, which isn't over
+        return (x.joined and not over and not x.flat(x.book) and abs(x.book) < abs(x.model)
+                and _sign(x.book) == _sign(x.model) == (1 if w.order.side == "buy" else -1))
+
+    @staticmethod
+    def _same(w, o) -> bool:
+        def number(a):
+            return None if a is None else Decimal(a)
+        return (w.left == Decimal(o.qty) and number(w.order.price) == number(o.price)
+                and number(w.order.limit) == number(o.limit) and w.order.type == o.type)
+
+    def _timely(self, x, wanted) -> list:
+        """``wanted`` without the market orders whose time has passed; an exit among them leaves the position to a
+        sync order."""
+        late = [o for o in wanted if o.type == "market" and o.reason != "sync"
+                and (o.id not in self.sent or o.id in self.unsure) and not self._in_time(x)]
+        if not late:
+            return wanted
+        for o in late:
+            if o.id not in self.unsent:
+                self.unsent.add(o.id)
+                self.run._event("not_sent", x.t, x.name, json.dumps({"id": o.id, "reason": o.reason, "qty": o.qty}))
+        if any(o.reduce_only for o in late):
+            if x.joined:
+                self._leave(x, "the exit wasn't sent in time")
+            return [o for o in self._wanted(x) if o not in late]
+        return [o for o in wanted if o not in late]
+
+    def _place(self, x, base, o) -> None:
+        if base in x.refused or x.dropped.get(base, 0) > AGAIN:
+            return
+        once = o.type == "market" and o.reason != "sync" or not o.reduce_only
+        if once and o.id in self.sent and o.id not in self.unsure:
+            return  # an entry, or an exit at the open, is sent once for a bar
+        oid = self._next_id(o)
+        self._send(replace(o, id=oid))
+
+    def _next_id(self, o) -> str:
+        """The id of the next send in this bar: ``base.N``, then ``base.N.1``. One that was sent without an answer, and
+        that the venue doesn't have, is sent again as it was."""
+        k = 0
+        while True:
+            oid = o.id if k == 0 else f"{o.id}.{k}"
+            if oid not in self.sent or oid in self.unsure and self._as_sent(oid, o):
+                return oid
+            k += 1
+
+    def _as_sent(self, oid, o) -> bool:
+        return self.sent[oid] == replace(o, id=oid)
+
+    def _send(self, order) -> None:
+        if order.id not in self.sent:
+            self.run._event("sent", self.of(order.instrument).t, order.instrument,
+                            json.dumps({k: v for k, v in asdict(order).items() if v not in (None, "", False)
+                                        and k != "instrument"}))
+        self.sent[order.id] = order
+        self.unsure.add(order.id)
+        call("submit", self.broker.submit, order)
+        self.unsure.discard(order.id)
+        self.working[order.id] = _Working(order, Decimal(order.qty))
+
+    def _cancel(self, w) -> None:
+        oid = w.order.id
+        if oid not in self.cancelled:
+            self.run._event("cancel", self.of(w.order.instrument).t, w.order.instrument, oid)
+        self.cancelled.add(oid)
+        w.cancelling = True
+        call("cancel", self.broker.cancel, oid)
+
+    def _change(self, x, base, w, o) -> None:
+        """A working order whose level or quantity moved: amended where the venue can, else cancelled and placed
+        under the next id."""
+        if not (self.broker.capabilities.amend and w.order.type == o.type and o.type != "stop_limit"):
+            self._cancel(w)
+            self._place(x, base, o)
+            return
+        change = {k: new for k, new, same in (("qty", o.qty, w.left == Decimal(o.qty)),
+                                              ("price", o.price, Decimal(w.order.price) == Decimal(o.price)))
+                  if not same}
+        self.run._event("amended", x.t, x.name, json.dumps({"id": w.order.id, **change}))
+        call("amend", self.broker.amend, w.order.id, qty=change.get("qty"), price=change.get("price"))
+        w.left = Decimal(o.qty)
+        w.order = self.sent[w.order.id] = replace(w.order, price=o.price)
+
+    # --- between steps -------------------------------------------------------------------------
+    def look(self) -> None:
+        """What has to be done now and then: compare the clocks, tell the venue the run is alive, try again."""
+        now = self.run._time()
+        try:
+            if self.told is None or now - self.told >= TELL_US:
+                self.told = now
+                self.clocks()
+            if self.dead_man is not None and self.broker.capabilities.dead_man and (
+                    self.beat is None or now - self.beat >= self.dead_man // 3):
+                self.beat = now
+                call("heartbeat", self.broker.heartbeat, self.dead_man / 1e6)
+        except (ConnectionError, TimeoutError) as e:
+            self._failed(e)
+        if self.again and not self.behind and now >= self.again_at:
+            self.retry()
+
+    def clocks(self) -> None:
+        """Refuse to trade by a clock that isn't the venue's. Replayed bars have no clock to compare."""
+        if self.tolerance is None:
+            return
+        there, here = call("time", self.broker.time), self.run._time()
+        if abs(there - here) > self.tolerance:
+            raise BrokerError(f"this computer's clock and the venue's are {abs(there - here) / 1e6:.3f} s apart, more "
+                              f"than `clock_tolerance` ({self.tolerance / 1e6:g} s): set the clock right")
+
+    def equity(self, session, limits):
+        """The venue's own equity against the loss limits: the first one reached, as ``(name, value, words)``. Its
+        starts are written down, since a replay can't ask again."""
+        from .limits import lost
+        try:
+            equity = call("account", self.broker.account).equity
+        except (ConnectionError, TimeoutError) as e:
+            self._failed(e)
+            return None
+        value = float(equity)
+        if self.first_equity is None or session != self.session:
+            self.first_equity = value if self.first_equity is None else self.first_equity
+            self.session, self.session_equity = session, value
+            self.run._event("account", detail=json.dumps({"session": session, "equity": equity}))
+        for name, most, start in (("max_loss", limits.max_loss, self.first_equity),
+                                  ("max_session_loss", limits.max_session_loss, self.session_equity)):
+            if most is not None and lost(start, value, most):
+                return name, start - value, (f"{name}: the venue's equity is {value!r}, {start - value!r} below "
+                                             f"{start!r}; the limit is {most!r}")
+        return None
+
+    # --- the halt (§3.4) -----------------------------------------------------------------------
+    def halt(self, flatten: bool, wait_s: float, events, t: int) -> tuple:
+        """Cancel the entries, or with ``flatten`` everything, and close the book. Gives what became of it in words, and
+        whether it was all done; if not, the next start or ``weir halt`` tries again.
+        ``events(seconds)`` is the broker's next events. One instrument's failure doesn't keep the others open."""
+        problems, until = [], self.run._time() + int(wait_s * 1e6)
+        self.behind = True  # nothing follows what comes back
+        ended = False
+        for x in self.instruments.values():
+            x.t = t if x.t is None else x.t
+        for _ in range(int(wait_s / 0.2) + 1):
+            try:
+                call("cancel_all", self.broker.cancel_all, keep_reduce_only=not flatten)
+                ended = True
+            except (ConnectionError, TimeoutError, BrokerError) as e:
+                problems = [str(e)]
+            self.cancelled |= {i for i, w in self.working.items() if flatten or not w.order.reduce_only}
+            if ended or self.run._time() >= until:
+                break
+            self.take(events(0.2))
+        self.take(events(0.0))
+        quiet = int(wait_s / 0.2) + 1  # polls without a word, for a clock that stands still
+        while flatten and self.run._time() <= until and quiet:
+            open_ = [x for x in self.instruments.values() if not x.flat(x.book)]
+            if not open_:
+                break
+            for x in open_:
+                if any(w.order.reason == "sync" and not w.cancelling for w in self._mine(x)):
+                    continue
+                order = self._sync(x, abs(x.book))
+                if order.id.partition(".")[0] in x.refused:
+                    continue
+                try:
+                    self._send(replace(order, id=self._next_id(order)))
+                    problems = [p for p in problems if not p.startswith(x.name)]
+                except (ConnectionError, TimeoutError, BrokerError) as e:
+                    problems = [p for p in problems if not p.startswith(x.name)] + [f"{x.name}: {e}"]
+            got = events(0.2)
+            quiet -= not got
+            self.take(got)
+        held = {x.name: x.book for x in self.instruments.values() if not x.flat(x.book)}
+        out = ["the entries are cancelled" if not flatten else "every order is cancelled"] if ended else [
+            "THE ORDERS COULDN'T BE CANCELLED"]
+        if held:
+            stops = {w.order.instrument for w in self.working.values()
+                     if w.order.type == "stop" and w.order.reduce_only and w.order.id not in self.cancelled}
+            out.append(("STILL OPEN: " if flatten else "open: ") + ", ".join(
+                f"{_text(q)} of {i}" + ("" if flatten or i in stops else " WITHOUT A STOP AT THE VENUE")
+                for i, q in held.items()))
+        else:
+            out.append("the book is flat")
+        return "; ".join(out + problems), ended and not (flatten and held)
+
+    # --- a restart (§3.3) -----------------------------------------------------------------------
+    def restore(self, events: list, fills: list) -> None:
+        """What the record says: the orders sent, the executions, and which instruments were in sync."""
+        for e in events:
+            kind = e["event"]
+            if kind == "sent":
+                order = Order(**{"instrument": e["instrument"], **json.loads(e["detail"])})
+                self.sent[order.id] = order
+                self.unsure.add(order.id)  # until the venue shows it, or a report of it
+            elif kind == "amended":
+                change = json.loads(e["detail"])
+                if "price" in change:
+                    self.sent[change["id"]] = replace(self.sent[change["id"]], price=change["price"])
+            elif kind == "cancel":
+                self.cancelled.add(e["detail"])
+            elif kind == "not_sent":
+                self.unsent.add(json.loads(e["detail"])["id"])
+            elif kind in ("joined", "apart"):
+                self.of(e["instrument"]).joined = kind == "joined"
+            elif kind == "account":
+                was = json.loads(e["detail"])
+                self.session, self.session_equity = was["session"], float(was["equity"])
+                self.first_equity = self.session_equity if self.first_equity is None else self.first_equity
+        for r in fills:
+            row = dict(zip(FILL_COLUMNS, r))
+            oid = row["order_id"]
+            if row["kind"] == "fill":
+                said = (oid, row["instrument"], _us(row["time"]), row["side"], Decimal(row["qty"]),
+                        Decimal(row["price"]), Decimal(row["commission"]) if row["commission"] else None,
+                        row["currency"])
+                self.executions[row["exec_id"]] = said
+                if oid in self.sent:
+                    self._fill(self.of(self.sent[oid].instrument), oid, said)
+            elif row["kind"] in ("cancel", "reject", "expire"):
+                self.outcomes.add((row["kind"], oid))
+                self.done.add(oid)
+                self.unsure.discard(oid)
+            else:
+                self.charges.add(tuple(r))
+
+
+def _us(text: str) -> int:
+    import numpy as np
+    return int(np.datetime64(text.rstrip("Z"), "us").astype("int64"))

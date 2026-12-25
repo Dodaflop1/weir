@@ -10,6 +10,7 @@ scan
 many-instruments
 strategies
 paper-trading
+connectors
 research
 rust-signal
 /rust

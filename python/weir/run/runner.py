@@ -11,6 +11,7 @@ Use ``from weir.run import ...``.
 
 from __future__ import annotations
 
+import contextlib
 import heapq
 import json
 import math
@@ -27,10 +28,14 @@ from . import program as programs
 from . import state
 from .book import STEP_COLUMNS, Book, Rebuild
 from .expected import Grid, Missing, day_name, name_of
+from .contract import BarSource, Broker
 from .follow import FollowBars
-from .errors import DataError, ParityError, Refused
+from .errors import BrokerError, DataError, Halted, ParityError, Refused, WriteError
+from .feed import Feed, call
+from .halting import answered, asked, halted, positions
 from .journal import (BARS_VERSION, FORMAT, MANIFEST, OURS, OVER, Journal, Lock, Reader, begun, day_of, in_warmup,
                       read_manifest, writing)
+from .limits import PURE, Limits, Sessions, Watch
 from .orders import number
 from .paper import PaperBroker
 from .replay import Check, _same, committed_days, feed
@@ -39,6 +44,8 @@ from .sources import CsvBars, check_name, iso
 
 PATIENCE_US = 200_000  # the longest wait for a bar before the runner looks up
 STALL_US = 1_000_000   # a wait longer than it was meant to be by this much: the computer was asleep
+CUTOFF_US = 30_000_000  # the longest a market order may be sent after its decision's close, unless `send_cutoff=` says
+CLOSING_S = 10.0        # how long a halt waits for the venue to cancel and close
 IN_WARMUP = "It is a bar of the warm-up, which starts over each time: put it right there, or take it out"
 
 
@@ -97,6 +104,18 @@ class Runner:
     bar out. ``left_out`` says, in words, what of the bars wasn't used: those that end after the time on the computer's
     clock, and a file's last line without a line ending.
 
+    ``limits`` (``Limits``) are fuses: one that is reached halts the run (W0947, ``Halted``). A halted run is refused
+    until ``clear_halt=True``, which is recorded.
+
+    ``broker`` is ``PaperBroker()`` by default. With a connector, or a ``SimExchange``, the strategy's orders are sent to
+    it, and what it reports goes into ``fills.csv``; the strategy itself still follows its own fills, so the run is still
+    its backtest. An instrument whose account doesn't hold what the strategy holds is left alone until both are flat:
+    only what the strategy doesn't hold is closed. ``on_divergence="halt"`` halts the run instead. ``dedicated=True``
+    says that the account is this run's alone, and compares its positions too. ``send_cutoff`` is how long after its
+    bar's close a market order may still be sent (a tenth of the bar, at most 30 seconds, by default). ``secrets`` is the
+    file with the connector's keys, if not the default one. There is no real money yet: a connector is always asked for
+    its paper account.
+
     ``until_end()`` runs all of the data; ``step()`` one closed step at a time, then ``close()``. On ``FollowBars`` the
     run keeps the time of day: ``forever()`` runs until ``stop()``, and ``until_end()`` takes what the feed has now.
     Bars that were there before the run started are traded like any others. A bar said to have
@@ -108,9 +127,15 @@ class Runner:
 
     def __init__(self, strategy, *, bars, run_dir, broker=None, bar=None, universe=None, deadline=None,
                  clock_tolerance=None, engine: str | None = None, instrument: str | None = None,
-                 source: tuple | None = None, skip_refused: bool = False, calendar=None, warmup=None):
+                 source: tuple | None = None, skip_refused: bool = False, calendar=None, warmup=None, limits=None,
+                 clear_halt: bool = False, send_cutoff=None, on_divergence: str | None = None,
+                 dedicated: bool | None = None, secrets=None):
         self.strategy = strategy
         programs.check(strategy)
+        if limits is not None and not isinstance(limits, Limits):
+            raise TypeError(f"`limits` is a `Limits(...)`, not {type(limits).__name__}")
+        if on_divergence not in (None, "stand_aside", "halt"):
+            raise ValueError(f'`on_divergence` is "stand_aside" or "halt", not {on_divergence!r}')
         self.fingerprint = programs.fingerprint(strategy)
         self.run_dir = os.fspath(run_dir)
         # the manifest of the run to continue, or None for a new one (also where one was killed before its first bar)
@@ -123,14 +148,19 @@ class Runner:
             if was != now:
                 raise Refused(f"{self.run_dir} ran another program: its fingerprint is {was}, `{strategy.name}`'s is "
                               f"{now}. A changed strategy needs a new directory")
-        self.source = bars if isinstance(bars, (CsvBars, FollowBars)) else CsvBars(
-            bars, **({} if old is None else {"tz": old["bars"].get("tz"), "time": old["bars"].get("time")}))
         self.broker = PaperBroker() if broker is None else broker
+        self._paper = isinstance(self.broker, PaperBroker)
+        self._connected = False
+        self.source = bars if isinstance(bars, (CsvBars, FollowBars)) else Feed(bars) if isinstance(
+            bars, BarSource) else CsvBars(
+            bars, **({} if old is None else {"tz": old["bars"].get("tz"), "time": old["bars"].get("time")}))
         if old is not None:
+            self._agree("the broker", old["broker"]["name"], self.broker.name)
             self._agree("the bars' time zone", old["bars"].get("tz"), self.source.tz)
             self._agree("the bars' time column (`time=`)", old["bars"].get("time"), self.source.time_given)
-        if not isinstance(self.broker, PaperBroker):
-            raise TypeError(f"the only broker so far is the paper one, not {type(self.broker).__name__}")
+        if self._paper and any(x is not None for x in (send_cutoff, on_divergence, dedicated)):
+            raise ValueError("`send_cutoff=`, `on_divergence=` and `dedicated=` are for a real broker: on paper the "
+                             "strategy's own fills are the account")
         self.bar_us = programs.bar_us(strategy, bar)
         self.tolerance = durations.parse("2s" if clock_tolerance is None else clock_tolerance, zero=True)
         due = None if deadline is None else durations.parse(deadline, zero=True)
@@ -175,14 +205,17 @@ class Runner:
                                                                                time=self.source.time_given)
             if (self._history.instrument is None) != (self.source.instrument is None):
                 raise DataError("the warm-up's bars and the run's must both name their instruments, or neither")
+        self._limits_of(limits, calendar)
         self._choose(universe, instrument)
         self.inputs = self.source.given(strategy.inputs)
         if old is not None:
             self._agree("the bars' inputs", old["bars"]["inputs"], self.inputs)
+        if not self._paper:
+            self._at_a_broker(send_cutoff, on_divergence, dedicated, secrets, instrument)
         types = dict(strategy.inputs)
         self._categories = [n for n in self.inputs if types[n].is_category]
         self.source.subscribe(strategy.inputs, self.universe if self.source.instrument is not None else None,
-                              self.bar_us or 0, self.name, now=_clock_us())
+                              self.bar_us or 0, self.name, now=self._time())
         try:
             self.live = strategy.live(engine=engine, **({} if self.single else {"universe": self.universe}))
         except ValueError as e:
@@ -195,7 +228,99 @@ class Runner:
                 self.assembler.deadline = float(due)
         elif due is not None:
             raise TypeError("`deadline=` closes a cross-section of several instruments; this run has one")
-        self._start(due, source, skip_refused)
+        try:
+            self._start(due, source, skip_refused, clear_halt)
+        except BaseException:
+            self._disconnect()
+            raise
+
+    def _limits_of(self, limits, calendar) -> None:
+        """The run's limits: a continued run's are its own."""
+        old = self._old
+        if old is not None:
+            own = None if "limits" not in old else Limits._of(old["limits"])
+            if limits is not None and (own is None or own != limits):
+                self._agree("the limits", "none" if own is None else own, limits)
+            limits = own
+        self.limits = limits
+        self._sessions = Sessions(calendar)
+        if limits is None:
+            return
+        limits._fit(self.strategy)
+        if limits._dead_man_us is not None:
+            if calendar is None:
+                raise ValueError("`dead_man` needs `calendar=`, which says when the market is open (`24/7` if always)")
+            if old is not None:
+                return
+            longest = self._sessions.longest_bar(self.bar_us, _clock_us())
+            if limits._dead_man_us <= longest:
+                raise ValueError(f"`dead_man` must be longer than a bar, for which the market is open "
+                                 f"{longest / 60e6:g} minutes: a shorter one halts every run")
+
+    def _at_a_broker(self, send_cutoff, on_divergence, dedicated, secrets, instrument) -> None:
+        """§3.6: what a run at a real broker needs, before anything is written."""
+        from . import checks
+        from .desk import Desk
+        from .secrets import find
+        if not isinstance(self.broker, Broker):
+            checks.venue(self.strategy, self.broker, {}, self.grid)  # which says so
+        if self.bar_us is None:
+            raise Refused("a run at a broker needs `bar=`: an order's time runs from its bar's end")
+        if self.source.instrument is None and instrument is None and self._old is None:
+            raise Refused("these bars don't name their instrument, and the broker needs its name: `instrument=`")
+        checks.program_at_a_broker(self.strategy, self.inputs)
+        if "_delist" in getattr(self.source, "_cols", ()) or "_delist" in getattr(
+                getattr(self.source, "bars", None), "inputs", ()):
+            raise Refused("the bars have a `_delist` column, whose exits are at a close, and a run only sees a bar "
+                          "once it has closed: run it on paper, or leave the column out")
+        cutoff = None if send_cutoff is None else durations.parse(send_cutoff, zero=True)
+        old = None if self._old is None else self._old["broker"]
+        if old is not None:
+            if cutoff is not None:
+                self._agree("`send_cutoff`", old["send_cutoff_us"], cutoff)
+            cutoff = old["send_cutoff_us"]
+            if on_divergence is not None:
+                self._agree("`on_divergence`", old["on_divergence"], on_divergence)
+            if dedicated is not None:
+                self._agree("`dedicated`", old["dedicated"], bool(dedicated))
+            on_divergence, dedicated = old["on_divergence"], old["dedicated"]
+        on_divergence, dedicated = on_divergence or "stand_aside", bool(dedicated)
+        if cutoff is None:
+            cutoff = min(self.bar_us // 10, CUTOFF_US)
+        self._broker_table = {"send_cutoff_us": cutoff, "on_divergence": on_divergence, "dedicated": dedicated}
+        keys = find(self.broker.name, self.broker.secrets, secrets, self.run_dir)
+        self._desk = Desk(self.broker, self, self.fingerprint, getattr(self.strategy, "size", None),
+                          programs.is_portfolio(self.strategy), cutoff, dedicated, on_divergence == "halt",
+                          self.tolerance if self.source.live else None,
+                          None if self.limits is None else self.limits._dead_man_us)
+        if not isinstance(self.source, Feed) or self.source.bars is not self.broker:
+            if hasattr(self.broker, "clock"):
+                raise ValueError("a simulated exchange keeps its own time, so its bars must be the run's too: give the "
+                                 "same object as `bars=` and `broker=`")
+            self._events_from = Feed(self.broker)
+            self._events_from._names, self._events_from._wanted = [], []
+        else:
+            self._events_from = self.source
+        try:
+            call("connect", self.broker.connect, keys, "paper")
+            self._connected = True
+            infos = {i: call("instrument", self.broker.instrument, i) for i in self.universe}
+            checks.venue(self.strategy, self.broker, infos, self.grid)
+            self._desk.clocks()
+        except (ConnectionError, TimeoutError) as e:
+            self._disconnect()
+            raise BrokerError(f"`{self.broker.name}` can't be reached: {e}") from None
+        except BaseException:
+            self._disconnect()
+            raise
+
+    def _disconnect(self) -> None:
+        if self._connected:
+            self._connected = False
+            try:
+                call("close", self.broker.close)
+            except (ConnectionError, TimeoutError, BrokerError):
+                pass  # the run is over either way
 
     # --- the start -----------------------------------------------------------------------
     def _holds_a_run(self) -> bool:
@@ -261,7 +386,7 @@ class Runner:
             raise Refused(f"`{s.name}` trades one instrument and the bars have {len(found)}: give it "
                           f"`sleeves={len(found)}`, or choose one with `universe=`")
 
-    def _start(self, deadline, source, skip_refused) -> None:
+    def _start(self, deadline, source, skip_refused, clear_halt) -> None:
         d = self.run_dir
         with writing(d):
             os.makedirs(d, exist_ok=True)
@@ -276,8 +401,10 @@ class Runner:
                 raise Locked(f"another process has just started a run in {d}")
             self._reset()
             if self._old is not None:
-                self._resume(skip_refused)
+                self._resume(skip_refused, clear_halt)
                 return
+            if clear_halt:
+                raise ValueError(f"there is no halted run in {d} to clear")
             history = self._history
             if history is None and in_warmup(d):
                 raise Refused(f"the run in {d} was stopped in its warm-up, so it starts over: give its warm-up again, "
@@ -304,18 +431,24 @@ class Runner:
                          "tz": self.source.tz, "time": self.source.time_given,
                          "named": self.source.instrument is not None,
                          "instrument": self.name if self.single else None},
-                "broker": {"name": self.broker.name},
+                "broker": {"name": self.broker.name, **({} if self._paper else self._broker_table)},
+                **({} if self.limits is None else {"limits": self.limits._table()}),
                 **({} if history is None else {"warmup": {
                     "bars": history.name,
                     "path": None if history.path is None else programs.relative(history.path, d)}}),
             }, self.inputs, Book(self.strategy, self.fingerprint).columns)
-            self._book = Book(self.strategy, self.fingerprint, self.broker)
+            self._book = Book(self.strategy, self.fingerprint, self.broker if self._paper else None)
             self._check = self._new_check()
+            if isinstance(self.source, Feed):  # so that a restart before the first bar knows which bars to ask for
+                self.now = self._time()
             self._event("start", detail=f"{self.strategy.name} on the {self.engine} engine, broker {self.broker.name}")
             if history is not None:
                 self._warm_up(history)
                 self._say_left_out(history, "the warm-up")
             self._say_left_out(self.source)
+            if not self._paper:
+                self._desk.take(self._events_from.drain())
+                self._desk.retry()
         except BaseException:
             self._abandon()
             raise
@@ -327,7 +460,7 @@ class Runner:
             raise DataError(f"the warm-up's bars have the inputs {given}, and the run's {self.inputs}")
         history.grid = self.grid
         history.subscribe(self.strategy.inputs, self.universe if history.instrument is not None else None,
-                          self.bar_us or 0, self.name, now=_clock_us(), whole=True)
+                          self.bar_us or 0, self.name, now=self._time(), whole=True)
 
     def _warm_up(self, history) -> None:
         """Run the strategy on the bars before the run's own. They are recorded like any others, but ``trades.csv`` and
@@ -348,6 +481,7 @@ class Runner:
                             "other bar is sure to come before it. Add a line break at its end if the file is finished"))
         t, equity, _ = self._account
         self._warm = self._check.warm = t
+        self._new_watch(equity)
         n = self._warm_steps
         self._steps.clear()
         self._journal.sync(True)
@@ -389,7 +523,10 @@ class Runner:
 
     def _new_check(self) -> Check:
         return Check(self.strategy, self.run_dir, inputs=self.inputs, instrument=self.name if self.single else None,
-                     engine=self.engine)
+                     engine=self.engine, paper=self._paper)
+
+    def _new_watch(self, equity) -> None:
+        self._watch = None if self.limits is None else Watch(self.limits, self.strategy, float(equity), self._sessions)
 
     def _reset(self) -> None:
         self._missing = None if self.grid is None else Missing(self.grid, self.universe)
@@ -416,6 +553,12 @@ class Runner:
         self._days: set = set()
         self._day_start = None   # the book as the open day began, until the day's first step is written
         self._unchecked = False  # a step written since the open day was last checked
+        self._new_watch(self.strategy.capital)
+        self._halting = False
+        self._stepped_at = None  # when the last step was taken, for the dead man's timer
+        self._dead_at = None     # and when that runs out
+        self._dog = None
+        self._behind = 0         # bars of the source's history still to take
         self._known: dict = {}     # (instrument, start) -> what the record had of it when the run was continued
         self._closed_run = False
 
@@ -424,7 +567,7 @@ class Runner:
                                      "" if t is None else str(t), instrument, detail]])
 
     # --- continuing a run -----------------------------------------------------------------
-    def _resume(self, skip_refused) -> None:
+    def _resume(self, skip_refused, clear_halt=False) -> None:
         """§3.3: put the files right, take the snapshot, and give the strategy the bars of the journal after it: all of
         them without one. Each step must be what the run wrote; the last one is finished if the run was cut short in
         it."""
@@ -435,6 +578,12 @@ class Runner:
         if failed is not None:
             raise ParityError(f"the run in {d} was stopped by a difference from its backtest, so it can't be "
                               f"continued: {failed}")
+        why = halted(events)
+        if why is not None and not clear_halt:
+            self._finish_the_halt(events)
+            raise Refused(f"the run in {d} is halted ({why}). Say `clear_halt=True` (`--clear-halt`) to go on with it")
+        if why is None and clear_halt:
+            raise ValueError(f"the run in {d} isn't halted: leave `clear_halt=True` (`--clear-halt`) out")
         left_out = {int(e["t"]) for e in events if e["event"] == "left_out" and not e["instrument"]}
         refused = {int(e["t"]): e["detail"] for e in events if e["event"] == "refused"}
         waiting = [t for t in refused if t not in left_out]
@@ -452,10 +601,13 @@ class Runner:
             raise DataError(f"days.csv of {d} has lost a day: {[x for x in days if x not in committed][0]}")
         self._refused = set(refused)
         self._check = self._new_check()
-        self._book = Book(self.strategy, self.fingerprint, self.broker)
+        self._book = Book(self.strategy, self.fingerprint, self.broker if self._paper else None)
         warm = next((e for e in events if e["event"] == "warm"), None)
         if warm is not None:
             self._warm = self._check.warm = int(warm["t"])
+        self._halts = {(int(e["t"]), e["detail"].partition(":")[0]) for e in events if e["event"] == "halt"
+                       and e["t"] and e["detail"].partition(":")[0] in PURE}
+        self._tripped = None  # a limit the last step reached, if the run was killed before it could say so
         torn = []
         if days:
             j.open_day(days[-1], again=True)
@@ -501,9 +653,63 @@ class Runner:
                 self._dropped.add((inst, t))
                 self._event("left_out", t, inst, "the run goes on without this bar")
         self._say_left_out(self.source)
+        if clear_halt:
+            self._event("clear_halt", detail="the run goes on after its halt")
+            answered(d)
+        if not self._paper:
+            self._back_at_the_broker(events)
+        if self._tripped is not None:  # before anything of that step is sent
+            trip = self._tripped
+            self._halt(trip.limit, trip.detail, trip.t)
+        self._asked()
+        if isinstance(self.source, Feed):
+            self._ask_for_missed(events)
+        self._caught_up()
         if refusal is not None:
             self._finish(f"refused: {refusal}")
             raise refusal
+
+    def _finish_the_halt(self, events) -> None:
+        """A runner killed while it halted may have left entries at the venue."""
+        i = max(k for k, e in enumerate(events) if e["event"] == "halt")
+        if not self._paper and not any(e["event"] == "halted" for e in events[i:]):
+            self._desk.restore(events, self._journal.fills.rows)
+            self._desk.behind = True
+            self._desk.take(self._events_from.drain())
+            self._act(any(e["event"] == "flatten" for e in events[i:]), int(events[i]["t"] or 0))
+
+    def _back_at_the_broker(self, events) -> None:
+        """§3.3, step 3: the broker's side as the record has it, then what the venue says. The latest step's orders are
+        sent once the bars the run missed are taken."""
+        desk = self._desk
+        desk.behind = True
+        desk.restore(events, self._journal.fills.rows)
+        if self._latest is not None:
+            self._tell_desk(*self._latest)
+        desk.take(self._events_from.drain())
+        try:
+            desk.refresh()
+        except (ConnectionError, TimeoutError) as e:
+            desk._failed(e)
+
+    def _ask_for_missed(self, events) -> None:
+        """§3.3, step 4: the bars that closed while the run was down, from a connector's history."""
+        began = next((int(e["at"]) for e in events if e["event"] == "start"), 0) - self.bar_us
+        try:
+            missed = self.source.since({i: self._last.get(i, began) for i in self.universe}, self._time())
+        except (ConnectionError, TimeoutError) as e:
+            raise BrokerError(f"`{self.source.name}` can't be reached for the bars since the last one: {e}") from None
+        now = self._time()
+        for b in missed:
+            b.arrived_us = max(now, b.ends_us)
+        self._inbox += missed
+        self._behind = len(missed)
+
+    def _caught_up(self) -> None:
+        """The backlog is over: from here on orders are sent."""
+        if not self._paper and self._desk.behind and not self._behind and not self._halting:
+            self._desk.behind = False
+            self._desk.settle()
 
     def _unclosed(self) -> int:
         """The rows at the journal's end of a cross-section that isn't known to be whole: the Assembler's close is
@@ -557,7 +763,8 @@ class Runner:
         if self.assembler is not None:
             self.assembler.live._live = s.live
         self._book = s.book
-        self._book.broker = self.broker
+        if self._paper:
+            self._book.broker = self.broker
 
     def _written(self, day, held, until):
         """The model's steps of a day as the run wrote them, up to ``until``: ``{t: step}``, as ``_booked`` takes them.
@@ -586,9 +793,10 @@ class Runner:
         snapshot, before = (None, {}) if snapshot is None else snapshot
         start = (self._book.copy(), {})
         trades, fills, whole = [], [], (0, 0)
+        self._latest = None
         if snapshot is not None:  # what the days before it wrote
             trades = [r for r in j.trades.rows if r[2][:10] < snapshot.day]
-            fills = [r for r in j.fills.rows if r[1][:10] < snapshot.day]
+            fills = [r for r in j.fills.rows if r[1][:10] < snapshot.day] if self._paper else []
             self._ledger, whole = list(trades), (len(trades), len(fills))
         for day in days:
             last_day = day == days[-1]
@@ -599,6 +807,8 @@ class Runner:
                 for r in Reader(j.path("steps", f"{day}.csv"), STEP_COLUMNS).read():
                     if r[1] == "step":
                         self._stepped(int(r[0]), float(r[10]), float(r[11]))
+                        if self._watch is not None and int(r[0]) > self._warm:
+                            self._watch.note(int(r[0]), float(r[10]))
                 continue
             held, written = before.get(day, ({}, {}))
             if last_day:  # the live object may be past the day's start already
@@ -623,6 +833,7 @@ class Runner:
                     raise DataError(f"the bars journal of {self.run_dir} doesn't have all the bars of {iso(t)} "
                                     f"({e})") from e
                 n += t not in written
+                self._found_again(t, booked, rows, out)
                 outputs += out.outputs
                 steps += out.steps
                 trades += out.trades
@@ -635,11 +846,23 @@ class Runner:
                           Reader(j.path("outputs", f"{day}.csv"), j.output_columns).read(), outputs)
                 _same("steps", day, STEP_COLUMNS, Reader(j.path("steps", f"{day}.csv"), STEP_COLUMNS).read(), steps)
         self._complete(j.trades, "", trades, whole[0])
-        self._complete(j.fills, "", fills, whole[1])
+        if self._paper:
+            self._complete(j.fills, "", fills, whole[1])
         self._check.resume(days[:-1], self._refused, *start)
         if self._account is not None:
             self._save(days[-1], self._account[0])
         return n, refusal
+
+    def _found_again(self, t, booked, rows, out) -> None:
+        """A step run again at a restart: its limits, and its orders, which are the broker's if it is the last."""
+        if self._tripped is not None:
+            raise ParityError(f"the run went on after {self._tripped.detail}, which should have halted it")
+        if self._watch is not None and t > self._warm:
+            trips = self._watch.step(t, booked, _closes(rows), out.equity)
+            if trips and (t, trips[0].limit) not in self._halts:
+                self._tripped = trips[0]
+        if not self._paper and t > self._warm:
+            self._latest = (t, booked, rows, out)
 
     def _held_units(self) -> dict:
         """A portfolio's units by instrument, which a check goes on from."""
@@ -771,12 +994,16 @@ class Runner:
             while not self._steps:
                 if self._stopping:
                     return None
-                if not self._inbox and not self._fetch(wait):
+                self._look()
+                if not self._inbox and not self._fetch(wait or self._simulated):
                     return None
                 if self._inbox and not self._steps:
                     b = self._inbox.popleft()
                     self._release(b.arrived_us)
                     self._arrive(b)
+                    if self._behind:
+                        self._behind -= 1
+                        self._caught_up()
         except DataError as e:
             self._finish(f"refused: {e}")
             raise
@@ -785,14 +1012,53 @@ class Runner:
             raise
         return self._steps.popleft()
 
+    def _time(self) -> int:
+        """The runner's clock: the time of day; on replayed bars, when the last one arrived; or a simulated source's."""
+        if not self.source.live:
+            return _clock_us() if self.now == -math.inf else int(self.now)
+        clock = getattr(self.source, "clock", None)
+        return _clock_us() if clock is None else clock()
+
+    @property
+    def _simulated(self) -> bool:
+        """Whether time passes only as the source is read."""
+        return getattr(self.source, "clock", None) is not None
+
+    def _look(self) -> None:
+        """What the loop does each time it comes round: say that it did, look for the operator's halt, and hear the
+        broker."""
+        self._lock.beat()
+        if self._dog is not None:
+            self._dog.beat()
+        self._asked()
+        if not self._paper:
+            if self._events_from is not self.source:
+                self._events_from.poll(0.0)
+            self._hear()
+            self._desk.look()
+
+    def _hear(self) -> bool:
+        """§3.1, step 0: the broker's events, before any bar that came with them. Whether there were any."""
+        events = () if self._paper else self._events_from.take()
+        if events:
+            self._desk.take(events)
+        return bool(events)
+
+    def _asked(self) -> None:
+        request = asked(self.run_dir)
+        if request is not None:
+            self._halt("operator", request["why"], flatten=request["flatten"])
+
     def _fetch(self, wait: bool) -> bool:
         """More bars from the source. False when there are none, and, unless ``wait``, when a live feed has none now."""
         if not self.source.live:
             self._inbox += self.source.poll()
             return bool(self._inbox) or self._flush()
-        now = _clock_us()
-        looked = now if self._looked is None else self._looked
+        now = self._time()
+        looked, heard = now if self._looked is None else self._looked, False
         bars = self.source.poll()  # before any deadline is judged: they may have been there in time
+        if self._hear() and not bars:
+            return True
         if not bars:
             self._release(now)
             self._tick(now)
@@ -801,28 +1067,34 @@ class Runner:
                 return True
             looked, patience = now, self._patience(now)
             bars = self.source.poll(patience) if wait else []
-            if _clock_us() - now <= patience * 1e6 + STALL_US:  # it looks all the time while it waits, unless the
-                looked = _clock_us()                            # whole computer was asleep
+            heard = self._hear()
+            if self._simulated or self._time() - now <= patience * 1e6 + STALL_US:  # it looks all the time while it
+                looked = self._time()                            # waits, unless the whole computer was asleep
         if self.source.replaced:
             self._replaced()
         if not bars and not self._held and self._missing is not None and (
                 self.assembler is None or self.assembler._open is None):
             slack = max(self.bar_us, 0 if self.assembler is None else self.assembler.deadline or 0)
-            self._tell_missing(self._missing.closed(int(_clock_us() - slack)))
-        now = max(self.now, _clock_us())
+            self._tell_missing(self._missing.closed(int(self._time() - slack)))
+        now = max(self.now, self._time())
         for b in bars:  # it came since the last look, and not before its end: a run that was busy doesn't make it late
             b.arrived_us = int(max(looked, min(now, b.ends_us)))
         self._looked = now
         self._inbox += bars
         if self._held and self.source.ended and not bars:  # nothing would give it again
-            _follow._pause(self._patience(now))
+            if self._simulated:
+                self._inbox += self.source.poll(self._patience(now))
+            else:
+                _follow._pause(self._patience(now))
             return True
         # what is still open or held stays so: it isn't known to be whole, and is given again when the run goes on
-        return bool(bars) or (wait and not self.source.ended)
+        return bool(bars) or heard or (wait and not self.source.ended)
 
     def _patience(self, now) -> float:
         """How long to wait for a bar, in seconds: until something else is due, and never so long that a stop waits."""
-        due = [now + PATIENCE_US]
+        due = [now + (PATIENCE_US if not self._simulated else 86_400_000_000)]
+        if self._dead_man() is not None:
+            due.append(max(now, self._dead_man()) + 1)
         if self._held:
             due.append(self._held[0][0])
         a = self.assembler
@@ -840,9 +1112,17 @@ class Runner:
         return self._run(wait=True)
 
     def _run(self, wait) -> "Runner":
-        while self._step(wait) is not None:
-            pass
-        self.close()
+        if (self.limits is not None and self.limits._dead_man_us is not None and self.source.live
+                and not self._simulated):
+            from .watchdog import Watchdog
+            self._dog = Watchdog(self.run_dir, self.limits._dead_man_us)
+        try:
+            while self._step(wait) is not None:
+                pass
+            self.close()
+        finally:
+            if self._dog is not None:
+                self._dog.stop()
         return self
 
     def stop(self) -> None:
@@ -892,14 +1172,38 @@ class Runner:
                             f"end ({iso(end)}): it hadn't closed")
 
     def _tick(self, now) -> None:
-        """Move the clock to ``now``, closing on the way a cross-section whose deadline passes."""
+        """Move the clock to ``now``, closing on the way a cross-section whose deadline passes, and halting a run whose
+        dead man's time runs out."""
         a = self.assembler
         if a is not None and a.deadline is not None and a._open is not None:
             due = a._open.opened + a.deadline
             if due < now:
+                self._still_alive(due)
                 self.now = max(self.now, due)
                 a.poll(self.now)
+        self._still_alive(now)
         self.now = max(self.now, now)
+
+    def _dead_man(self):
+        """When the dead man's time runs out, or None."""
+        if self.limits is None or self.limits._dead_man_us is None or self._warm == math.inf:
+            return None
+        if self._stepped_at is None:
+            self._stepped_at = self._time() if self.source.live else self.now
+            self._dead_at = None
+        if self._dead_at is None and self._stepped_at > -math.inf:
+            self._dead_at = self._sessions.due(self._stepped_at, self.limits._dead_man_us)
+        return self._dead_at
+
+    def _still_alive(self, now) -> None:
+        due = self._dead_man()
+        if due is None or due >= now or now == math.inf:
+            if self._stepped_at == -math.inf:  # the first bar of a replay
+                self._stepped_at = None if now == math.inf else now
+            return
+        self.now = max(self.now, due)
+        self._halt("dead_man", f"dead_man: the market was open for {self.limits._dead_man_us / 1e6:g} s without a "
+                   f"finished bar, since {iso(self._stepped_at)}")
 
     def _take(self, b, now) -> None:
         """One bar, after its end: late, repeated, or the model's."""
@@ -976,7 +1280,8 @@ class Runner:
         if self._missing is not None:
             self._tell_missing(self._missing.step(t, rows, [i for i, v in rows.items() if v.get("_delist") == 1.0]))
         if day != self._journal.day:
-            self._end_day()
+            with self._dog or contextlib.nullcontext():
+                self._end_day()
             self._day_start = state.day_start(self._book, self._held_units(), self._journal.trades.mark(),
                                               self._journal.fills.mark())
             self._journal.open_day(day)
@@ -991,21 +1296,126 @@ class Runner:
             step = self._update(t, rows)
         except (KeyError, TypeError, ValueError) as e:
             raise self._refuse(t, e) from e
-        out = self._booked(t, rows, self._as_booked(step))
+        booked = self._as_booked(step)
+        out = self._booked(t, rows, booked)
         self._unchecked = True
-        self._journal.output.write(out.outputs)
-        self._journal.steps.write(out.steps)
-        self._journal.trades.write(out.trades)
-        self._journal.fills.write(out.fills)
+        trips = () if self._watch is None or t <= self._warm else self._watch.step(t, booked, _closes(rows), out.equity)
+        try:
+            if trips:  # said before anything else, so that a crash here can't lose it
+                self._say_halt(trips[0].detail, t, trips[0].limit in ("max_loss", "max_session_loss"))
+            self._journal.output.write(out.outputs)
+            self._journal.steps.write(out.steps)
+            self._journal.trades.write(out.trades)
+            self._journal.fills.write(out.fills)
+        except WriteError as e:
+            if trips:  # it halts all the same; the next start finds the limit again from the bars
+                self._halt(trips[0].limit, trips[0].detail, t, said=True, failure=e)
+            raise
         if self._warm < t:
+            if trips:
+                self._halt(trips[0].limit, trips[0].detail, t, said=True)
+            self._asked()
+            if not self._paper:
+                self._send(t, booked, rows, out)
             self._save(day, t)
+            self._stepped_at, self._dead_at = self.now, None
         self._steps.append(RunStep(_timestamp(t), reason, step))
         return step
+
+    # --- the broker's side ----------------------------------------------------------------
+    def _tell_desk(self, t, booked, rows, out) -> None:
+        if self._book.portfolio:
+            models = {i: float(q) for i, q in self.live._held.items()}
+            rebalancing = any(o["reason"] == "rebalance" for o in out.orders)
+        else:
+            models, rebalancing = {i: s.values["position"] for i, s in booked[0].items()}, False
+        orders = [{"instrument": o.get("instrument", self.name), **o} for o in out.orders]
+        self._desk.step(t, {i: self._end_of(t, i) for i in rows}, orders, models, rebalancing)
+
+    def _end_of(self, t, instrument) -> int:
+        """When a step's bar ended. The Assembler closes a step before the runner notes its last bar."""
+        at = None if self.grid is None else self.grid.bar(t)
+        return t + self.bar_us if at is None else at[1]
+
+    def _send(self, t, booked, rows, out) -> None:
+        """§3.1, steps 5 and 7."""
+        desk = self._desk
+        self._tell_desk(t, booked, rows, out)
+        if desk.behind:
+            return
+        if self.limits is not None and (self.limits.max_loss or self.limits.max_session_loss):
+            trip = desk.equity(self._sessions.of(t), self.limits)
+            if trip is not None:
+                self._halt(trip[0], f"{trip[2]} (read from the venue)", flatten=True)
+        desk.settle()
+        desk.beat = None  # renewed at every step
+        desk.look()
+
+    def _tif(self, t) -> str:
+        """How long a market order decided on the bar at ``t`` is good for: at a session's end, for the next open."""
+        if self.grid is None:
+            return "day"
+        bar = self.grid.bar(t)
+        after = next(self.grid.after(bar[0], self.grid.sessions.bounds()[1]), None)
+        return "opg" if after is None or after[2] != bar[2] and after[0] > bar[1] else "day"
+
+    def _record(self, rows) -> None:
+        self._journal.fills.write(rows)
+
+    # --- the halt (§3.4) ---------------------------------------------------------------------
+    def _say_halt(self, detail, t=None, flatten=False) -> None:
+        self._event("halt", t, "", detail)
+        if flatten and not self._paper:
+            self._event("flatten")
+
+    def _halt(self, limit, detail, t=None, flatten=False, said=False, failure=None) -> None:
+        """Halt the run: say so first, then act, check the open day and stop. Raises ``Halted``, or ``failure``, an
+        error that kept the halt from being written."""
+        if self._halting:  # what comes back while it halts
+            self._event("notice", t, "", detail)
+            return
+        self._halting = True
+        flatten = flatten or limit in ("max_loss", "max_session_loss")
+        try:
+            if not said:
+                self._say_halt(detail, t, flatten)
+            for at, inst, words in positions(self.run_dir, self._halt_table()):
+                self._event("open", at, inst, words)
+        except (WriteError, DataError) as e:  # a full disk must not keep the entries at the venue
+            failure = e
+        done = "" if self._paper else self._act(flatten, self._account[0] if self._account is not None else 0)
+        if self._paper and failure is None:
+            self._event("halted", detail="a paper run: nothing to cancel or close")
+        answered(self.run_dir)
+        warnings.warn(f"W0947: the run was halted by {detail}" + (f". At the broker: {done}" if done else ""),
+                      _warning(), stacklevel=2)
+        if failure is not None:
+            raise failure
+        self._finish("halted")
+        raise Halted(f"the run in {self.run_dir} was halted by {detail}" + (f". At the broker: {done}" if done else "")
+                     + ". `clear_halt=True` (`--clear-halt`) goes on with it")
+
+    def _halt_table(self) -> dict:
+        """What ``positions`` reads of the manifest."""
+        kind = "portfolio" if programs.is_portfolio(self.strategy) else "strategy"
+        return {"program": {"kind": kind}, "run": {"universe": self.universe},
+                "bars": {"instrument": self.name if self.single else None}}
+
+    def _act(self, flatten, t) -> str:
+        def next_events(seconds):
+            self._events_from.poll(seconds)
+            return self._events_from.take()
+        done, finished = self._desk.halt(flatten, CLOSING_S, next_events, t)
+        with contextlib.suppress(WriteError):  # what was said before it stands
+            self._event("halted" if finished else "notice", detail=done)
+        return done
 
     def _booked(self, t, rows, booked):
         out = self._book.step(t, booked, rows)
         if t <= self._warm:
             out.trades, out.fills = [], []
+        if not self._paper:  # those are the broker's own
+            out.fills = []
         self._stepped(t, out.equity, out.cash)
         self._ledger += out.trades
         return out
@@ -1074,7 +1484,8 @@ class Runner:
         try:
             if self._missing is not None:
                 self._tell_missing(self._missing.report())
-            self._end_day()
+            with self._dog or contextlib.nullcontext():
+                self._end_day()
             self._event("stop", detail=f"{len(self._days)} days, {len(self._equity)} steps; {how}")
         finally:
             self._abandon()
@@ -1087,6 +1498,7 @@ class Runner:
                 self._journal.close()
         finally:
             self._lock.release()
+            self._disconnect()
 
     # --- reading it back ------------------------------------------------------------------
     @property
@@ -1147,6 +1559,10 @@ class Runner:
 def _clock_us() -> int:
     """The time of day, in µs since the epoch."""
     return time.time_ns() // 1000
+
+
+def _closes(rows) -> dict:
+    return {i: v["close"] for i, v in rows.items()}
 
 
 def _same_bits(a, b) -> bool:

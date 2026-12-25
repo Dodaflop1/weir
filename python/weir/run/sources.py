@@ -29,12 +29,13 @@ DEFAULTS = {"_delist": 0.0}  # an input a row may leave out: no delisting
 class Bar:
     """One closed bar. ``t_us`` is its start, ``ends_us`` its end (its start, when the run doesn't know how long a bar
     is) and ``arrived_us`` when it was known, in µs since the epoch; ``values`` the program's inputs by name (a
-    ``Time`` input only when the source gives it a column of its own)."""
+    ``Time`` input only when the source gives it a column of its own). A connector leaves the last two out: the runner
+    says them."""
     instrument: str
     t_us: int
     values: dict
-    arrived_us: int
-    ends_us: int
+    arrived_us: int | None = None
+    ends_us: int | None = None
 
 
 def exactly(pd) -> dict:

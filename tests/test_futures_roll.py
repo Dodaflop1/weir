@@ -134,6 +134,7 @@ class Compatibility(unittest.TestCase):
     NEW.add("p1_explain_W0243")  # design 0038's phase 3: a chain that disagrees with the program's contract table
     NEW.add("p1_explain_W0980")  # LUC-165: an old exchange_calendars closes the CME day late
     NEW.add("p1_explain_W0948")  # LUC-179: a paper run's bars that never came
+    NEW.add("p1_explain_W0947")  # design 0034, phase 3: a run that was halted
     # this phase's wording: W0217 no longer concerns futures strategies, W0964 names a position held across a roll
     # with no factor, W0969 the expiry it can end in
     CHANGED = {"p1_explain_W0217", "p1_explain_W0964", "p1_explain_W0969"}
