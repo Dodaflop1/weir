@@ -53,6 +53,13 @@ from . import actions  # noqa: E402  (design 0020: `weir.actions.events`, `unadj
 __version__ = "0.9.0"
 
 
+def __getattr__(name):
+    if name == "reconcile":  # design 0031, §5: the module, made on first use, never a function of its name
+        import importlib
+        return importlib.import_module(".reconcile", __name__)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def engine() -> str:
     """Which engine runs by default: ``"rust"`` if the native library is built, else ``"python"``."""
     from . import engine_rust

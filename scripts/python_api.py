@@ -25,7 +25,7 @@ and which strings an argument accepts.
 **The same on every supported Python, numpy and pandas.** So annotations are left out (they are not enforced, and Python
 versions print them differently), and so is everything a class inherits from Python itself.
 
-``[provisional]`` marks futures and paper trading (design 0042, D5), which may change in a 1.x feature release.
+``[provisional]`` marks futures, paper trading and reconciling fills (design 0042, D5), which may change in a 1.x feature release.
 """
 
 from __future__ import annotations
@@ -59,7 +59,8 @@ PROVISIONAL = " [provisional]"
 # Objects Weir makes for you: their attributes are public, their constructors are not listed.
 MADE_BY_WEIR = {"Signal", "LiveSignal", "IR", "Expr", "Strategy", "Portfolio", "Result", "PanelResult", "PortfolioResult",
                 "SweepResult", "CheckReport", "Timeframe", "TimeTable", "Regression", "ta.Bands", "ta.MACD", "ta.Stoch",
-                "ta.DMI", "run.RunStep", "run.Replay", "run.Comparison"}
+                "ta.DMI", "run.RunStep", "run.Replay", "run.Comparison", "reconcile.Fills",
+                "reconcile.Gap", "reconcile.ProposedCosts", "reconcile.Reconciliation"}
 
 # How one gets an object whose class `weir` doesn't export.
 RETURNED = {
@@ -105,7 +106,7 @@ UNIT = "units.Type"
 
 # What is provisional (design 0042, D5): these names, and everything under them.
 _PROVISIONAL = re.compile(
-    r"^weir\.(futures|run)\b|^weir (run|replay)\b"
+    r"^weir\.(futures|run|reconcile|reconcile_adapters)\b|^weir (run|replay)\b"
     r"|\.with_futures\b|\.per_contract\b"
     r"|[.(](futures|roll_costs|roll_fill)\b"              # an argument or an attribute
     r"|\((contracts)\)$|\(contracts=\.\.\.\)")            # `live(contracts=)`: a futures contract table

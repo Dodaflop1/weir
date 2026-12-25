@@ -24,6 +24,7 @@ exact rules.
 
 from __future__ import annotations
 
+import functools
 import inspect
 import math
 import sys
@@ -32,7 +33,7 @@ from fractions import Fraction
 
 import numpy as np
 
-from . import checks, durations, engine_py, frames, panel
+from . import checks, clock, durations, engine_py, frames, panel, ticks
 from .relative import Tables, extend
 from .compiler import _STATE, MULTI_OUT, LiveSignal, Signal, _ast_loc, _engine
 from .diagnostics import Diagnostic, WeirError
@@ -1934,7 +1935,7 @@ class Strategy(Signal):
         engine program on the chain's contract table)."""
         return LiveStrategy(self, program.stream(), clock)
 
-    def live(self, *, universe=None, engine: str | None = None, clock=None, contracts=None):
+    def live(self, *, universe=None, engine: str | None = None, clock=None, contracts=None, instrument=None):
         """Per-bar intents and expected fills, one bar per ``update``.
 
         A futures strategy (design 0038) runs live on contract bars:
@@ -1950,7 +1951,21 @@ class Strategy(Signal):
         ``clock`` (design 0023, D3): for a signal with an event input, a
         function returning the time now (seconds since the epoch, as
         ``time.time``, the default, or a datetime); an ``update(t)`` it says
-        came before the row's end warns W0919, once."""
+        came before the row's end warns W0919, once.
+
+        ``instrument`` names the market a single instrument's strategy trades,
+        such as ``"EUR_USD"``. It is part of its orders' ids (design 0031),
+        so give it when you send them: without it the strategy's own name is
+        used, and one strategy live on two markets gives both the same ids.
+        The ids need a ``Time`` input, so a strategy without one refuses it."""
+        if instrument is not None and (universe is not None or self.futures is not None):
+            raise TypeError(f"`{self.name}`: `instrument=` names a single instrument's strategy"
+                            + ("; a live panel's instruments are its `universe=`" if universe is not None else ""))
+        if instrument is not None and (not isinstance(instrument, str) or not instrument):
+            raise TypeError(f"`{self.name}`: `instrument=` is a name such as \"EUR_USD\", not {instrument!r}")
+        if instrument is not None and not any(ty.is_time for _, ty in self.inputs):
+            raise TypeError(f"`{self.name}`: `instrument=` names its orders' ids, and without a `Time` input they have none: "
+                            "add one (`t: weir.Time`), or leave `instrument=` out")
         if self.futures is not None:  # design 0038, phase 2: contract bars through the chain stage
             from . import futures
             return futures.live(self, engine, clock, contracts)
@@ -1966,7 +1981,9 @@ class Strategy(Signal):
                                  "broker (design 0004, D7)")
             from .live import LivePanelStrategy
             return LivePanelStrategy(self, program.panel_stream(), universe, clock)
-        return LiveStrategy(self, program.stream(), clock)
+        live = LiveStrategy(self, program.stream(), clock)
+        live._instrument = instrument
+        return live
 
     def __repr__(self) -> str:
         ins = ", ".join(f"{n}: {t.name}" for n, t in self.inputs)
@@ -2720,6 +2737,7 @@ class _Impacts:
         self.seed = prices.seed.row() if prices.seed is not None else None
         self.kept = prices
         self.scratch = [0.0] * len(engine_py.broker_output_names(params))
+        self.read: list = []  # each fill of the last ``bar``: (price before costs, its volume, units filled so far)
         self.series, self.by_series = None, False
         if br.margin and margin is not None:
             br._rates(*margin, self.scratch)  # the rates every close reads
@@ -2787,6 +2805,7 @@ class _Impacts:
             factor = held_units(1.0, self.split, last, t)
             w_open = w_open * factor if factor != 1.0 else w_open
         out, total, u = [], 0.0, 0.0
+        self.read = []
         start = o  # where the bar's path starts for a liquidation: after a resting entry filled inside it, there
         for k, (slot, reason, px, q, side) in enumerate(fills):
             if slot != 1 and k and fills[k - 1][0] == 1 and reason in (engine_py.STOP, engine_py.TARGET):
@@ -2813,6 +2832,7 @@ class _Impacts:
                 raise ValueError(f"res.costs(): fill {k} on bar {t} (price {px!r}) doesn't follow the broker's "
                                  "impact rules; this is a bug in Weir")
             out.append(money)
+            self.read.append((raw, w_open if at_open else w_bar, u))
             # replay the fill on the broker's state: the next liquidation level reads it
             _replay_fill(br, slot, q, px if self.tick is None else self.units(px))
             if slot == 1 and raw != o:
@@ -4086,7 +4106,17 @@ class Step:
     ``flat_at``. An account rule's flatten is an expected fill of kind
     ``"account"``, the flat-by flatten of kind ``"flat_time"``, and a breach
     at the close an intent to flatten at the next open with reason
-    ``"account"``."""
+    ``"account"``.
+
+    When the bars' time is known (a live panel's always; a single
+    instrument's when the strategy has a ``Time`` input), every intent,
+    expected fill and market-on-close has an ``id``, the client order id to
+    send the order under (design 0031, D3): the same in
+    ``backtest(live.log)``, and what ``weir.reconcile`` matches fills by. It
+    is None for an order that was already working when ``load_state``
+    restored the strategy: a snapshot doesn't hold the time it was decided.
+    A single instrument's have its name with ``live(instrument=...)``, else
+    the strategy's."""
     values: dict
     intents: list
     expected_fills: list
@@ -4290,6 +4320,8 @@ def _step(strategy, v: dict) -> "Step":
 
 class LiveStrategy(LiveSignal):
     """A strategy running live. ``capped``, ``clamped`` and ``liquidations`` are private."""
+    _instrument = None  # the market it trades, in its orders' ids
+    _ids = None    # design 0031, D3: an `order_ids.StrategyIds`, made on first use
     capped = 0     # design 0022: entries cut by initial margin on the bars fed so far (W0914)
     clamped = 0    # bars with a margin series value out of range (W0916)
     liquidations = 0
@@ -4309,21 +4341,61 @@ class LiveStrategy(LiveSignal):
         if named and self.signal.splits and SPLIT_INPUT not in named:  # design 0020: derived from pushed actions
             t_split = live_split_time(self.signal, named)
             named = {**named, SPLIT_INPUT: live_splits(self).peek(None, t_split)}
+        time = self._ids_time
+        if time is not None:  # its time, read once: the engine and the ids both use it
+            at = self._names.index(time)
+            if named:
+                t_us = clock.scalar_us(named[time], time) if time in named else math.inf
+            else:
+                t_us = clock.scalar_us(values[at], time) if len(values) == len(self._names) else math.inf
+            if abs(t_us) <= clock.MAX_US:  # a datetime past the year 2255 is taken only as a datetime
+                if named:
+                    named = {**named, time: t_us}
+                else:
+                    values = (*values[:at], t_us, *values[at + 1:])
         row = self._row
+        done = False
         try:
             out = super().update(*values, **named)
+            done = True
         finally:  # the row was taken: also when a warning made an error is raised after it
             if self.signal.splits and self._row != row:
                 if t_split is None and named:
                     t_split = live_split_time(self.signal, named, required=False)
                 if t_split is not None:
                     live_splits(self).commit(None, t_split)
+            if not done and self._row != row:
+                self._order_ids(lost=True)
         v = self.signal._pad_values(out)
         self.capped += int(v["margin_capped"] != 0.0)
         self.clamped += int(v["margin_clamped"] != 0.0)
         self.liquidations += int(v["exit_reason"] == engine_py.LIQUIDATION) + int(
             v["exit2_reason"] == engine_py.LIQUIDATION)
-        return _step(self.signal, v)
+        step = _step(self.signal, v)
+        if time is not None:
+            ids = self._order_ids(fresh=row == 0)
+            ids.step(int(t_us), step, lambda: {n: math.nan if x is None else x for n, x in
+                                            zip(self._names, values or map(named.get, self._names))})
+        return step
+
+    @functools.cached_property
+    def _ids_time(self):
+        """The input that is a bar's time, by which its orders are named; None when they aren't: bars without a time, or
+        a futures chain's (not named yet)."""
+        if self.signal.futures is not None or not self._times:
+            return None
+        return self.signal._time_name or self._names[self._times[0]]
+
+    def _order_ids(self, fresh=False, lost=False):
+        """The ids of its orders, or None without a time. ``fresh``: no bar went before, so none is working yet.
+        ``lost``: it took a bar whose step wasn't seen."""
+        if self._ids_time is None:
+            return None
+        if self._ids is None or lost:
+            from .order_ids import StrategyIds, program_fingerprint
+            fp = program_fingerprint(self.signal) if self._ids is None else self._ids.fp
+            self._ids = StrategyIds(self.signal, fp, self._instrument or self.signal.name, known=fresh and not lost)
+        return self._ids
 
     def event(self, name, /, *, known_at, period=None, revision=None, **fields) -> None:
         """``LiveSignal.event``; for a strategy whose broker splits (design 0020), an ``"actions"`` push is also kept
@@ -4381,9 +4453,15 @@ class LiveStrategy(LiveSignal):
             if s.splits:  # design 0020: `_split` from `actions=`, as a backtest derives it, continuing this live object
                 cols = self._warmup_splits(data, cols)
             seed = _Seed.of(s, self._stream)  # the state this warmup starts from
+            ids = self._order_ids(fresh=self._row == 0)
             out, index, arrays = self._feed(data, cols)
             prices = kept_prices(s, dict(zip([n for n, _ in s.inputs], arrays)),
                                  lambda: _quietly(s._prepare_single, data, cols), _stream_engine(self._stream), seed,
                                  lambda: _replay_feed(s, arrays, cols))
             split = dict(zip([n for n, _ in s.inputs], arrays)).get(Strategy.SPLIT_INPUT)
-            return Result(s._shape(out, index, native=False), s, prices=prices, split=split, seed=seed)
+            result = Result(s._shape(out, index, native=False), s, prices=prices, split=split, seed=seed)
+            if ids is not None:
+                fed = {n: ticks.prices(a, ty.tick) if ty.tick is not None else a
+                       for (n, ty), a in zip(s.inputs, arrays)}
+                ids.feed(fed[self._ids_time], {c: result.bars[c].to_numpy() for c in s.bar_columns}, fed)
+            return result

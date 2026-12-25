@@ -184,7 +184,7 @@ class Runner:
         self.source.subscribe(strategy.inputs, self.universe if self.source.instrument is not None else None,
                               self.bar_us or 0, self.name, now=_clock_us())
         try:
-            self.live = strategy.live(engine=engine, **({} if self.single else {"universe": self.universe}))
+            self.live = strategy.live(engine=engine, **self._who())
         except ValueError as e:
             raise Refused(str(e)) from None
         self.engine = engine or _default_engine()
@@ -419,6 +419,12 @@ class Runner:
         self._known: dict = {}     # (instrument, start) -> what the record had of it when the run was continued
         self._closed_run = False
 
+    def _who(self) -> dict:
+        """What names the live object's instruments, and so its orders' ids: a run's own."""
+        if not self.single:
+            return {"universe": self.universe}
+        return {"instrument": self.name} if any(ty.is_time for _, ty in self.strategy.inputs) else {}
+
     def _event(self, event, t=None, instrument="", detail="") -> None:
         self._journal.events.write([["" if self.now == -math.inf else str(int(self.now)), event,
                                      "" if t is None else str(t), instrument, detail]])
@@ -520,7 +526,8 @@ class Runner:
     def _snapshot(self, days) -> tuple:
         """The run's snapshot, and what the model gave from the start of its day to it, by day: ``{t: step}``, as the
         run wrote it. ``Unusable`` when the files don't go with it."""
-        s = state.read(self.run_dir, self.strategy, self.fingerprint, self.engine, self.single)
+        s = state.read(self.run_dir, self.strategy, self.fingerprint, self.engine, self.single,
+                       self._who().get("instrument"))
         if s.day not in days:
             raise state.Unusable(f"{state.DAY} is of a day that the bars journal doesn't have")
 

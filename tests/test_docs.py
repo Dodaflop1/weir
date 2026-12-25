@@ -716,15 +716,16 @@ class Reference(unittest.TestCase):
     def test_the_public_submodules_and_what_is_private(self):
         wr.check_submodules(self.weir)
         page = wr.submodules_page(self.weir)
-        self.assertEqual(len(wr.SUBMODULES), 8)
+        self.assertEqual(len(wr.SUBMODULES), 10)
         for anchor in ("research.stats", "ta.rsi", "margin.funding_per_bar", "futures.NQ", "calendars.restamp_daily",
-                       "actions.split_column", "run.Runner"):
+                       "actions.split_column", "run.Runner", "reconcile.reconcile",
+                       "reconcile_adapters.ibkr_flex"):
             self.assertIn(f'<span id="{anchor}"></span>', page)
         self.assertIn("NQ = Spec('NQ'", page)
         self.assertIn("| `IR` | everything but `to_text` |", page)
         self.assertIn("| `res.futures` | `names`, `oi_column`, ", page)
         self.assertLessEqual(set(wr.SHOWN_AS), set(wr.PRIVATE_ATTRIBUTES))
-        self.assertEqual(page.count(wr.PROVISIONAL), 2)   # futures and run
+        self.assertEqual(page.count(wr.PROVISIONAL), 4)   # futures, run, reconcile and its adapters
 
     def test_a_stale_submodule_list_fails(self):
         def changed(mod, names):

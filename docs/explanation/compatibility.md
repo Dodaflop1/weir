@@ -30,6 +30,7 @@ These hold for every 1.x release. "The same" means the same to the last digit.
 - **New errors.** Python source that worked is refused only if Weir finds that it was looking into the future. Saved strategies are never checked again.
 - **Futures are provisional.** The commands for futures may change in a feature release, and the changelog will say so. That means `weir.futures`, `futures=`, the options that only work with them, such as `roll_costs=`, and the chain functions in Rust and C. Saved futures strategies, their results and their live state are covered in full.
 - **Paper trading is provisional too.** `weir run`, `weir replay` and `weir.run` may change in a feature release, and the changelog will say so. So may the files a run writes.
+- **So is comparing real fills with the model's.** `weir.reconcile` and `weir.reconcile_adapters` may change in a feature release, and the changelog will say so. Order ids may change in a new version, so reconcile a record with the version that sent its orders.
 - **Old versions of other software.** Weir needs Python 3.11 or newer, numpy 1.24 or newer and pandas 2.0 or newer. A feature release may stop supporting an old version once its own makers have, and the feature release before it will say so. The Rust crate needs Rust 1.66 or newer. A feature release may raise that, to a version at least a year old.
 
 ## Limits

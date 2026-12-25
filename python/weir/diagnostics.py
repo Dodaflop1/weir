@@ -1079,6 +1079,44 @@ data's most common spacing puts settlements on the wrong bars. Give the
 strategy the length of its bars (`bar="1h"`, `bar="1D"`)."""
 
 
+EXPLANATIONS["W0945"] = """Too few fills to estimate a cost.
+
+`Reconciliation.costs()` (`weir.reconcile`, design 0031) turns the slippage
+measured on real fills into a new `Costs`. It refuses below 20 sessions or 30
+fills. The fills of one day share its liquidity and its volatility, so a few
+days say little however many fills they have, and a cost that is too low makes
+every later backtest too good.
+
+Reconcile again when the record is longer. `costs(force=True)` gives the
+estimate anyway: it then warns with this code, and the comment to paste above
+the new `Costs` says that it was forced. `min_sessions=` and `min_fills=` set
+other limits. One session alone is always refused: it has no interval."""
+
+
+EXPLANATIONS["W0946"] = """Runtime warning: the account isn't trading the model.
+
+A reconciliation of real fills with a strategy's own (`weir.reconcile`, design
+0031) found one or both of these:
+
+- executions that match no order of the model: a trade made by hand, another
+  program on the same account, or an order sent without the client order id its
+  intent carries (`intent["id"]`);
+- a position that isn't the model's at a bar's close, by more than one lot: an
+  order the broker filled in part, didn't fill, or filled when the model didn't.
+
+The warning gives how many, and the first of each. It is raised once per
+reconciliation. When none of the record's order ids is the model's, it says so:
+the orders were probably sent under another name (`live(instrument=...)`), by
+another version of the strategy, or on other bars.
+
+Weir changes nothing: the model goes on as if its own fills had happened, so
+its backtest still equals its live run. But from the first such bar on, the
+account trades another position than the one the numbers are about. Look at
+`rec.unexpected` for the executions, at `rec.divergence` for the first bar each
+instrument differs on and why, and at `rec.gap` for what it cost. Bringing the
+account back to the model's position is up to you."""
+
+
 EXPLANATIONS["W0948"] = """Runtime warning: a paper run went on without bars that never came.
 
 With `bar=` and `calendar=`, a run (`weir run`, `weir.run.Runner`; design 0034,

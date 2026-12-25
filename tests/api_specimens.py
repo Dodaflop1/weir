@@ -43,6 +43,10 @@ def crossing(open: Price, high: Price, low: Price, close: Price) -> Orders:
     return Orders(entry=weir.where(fast, 1.0, 0.0), exit=close < lag(close, 8), stop=from_entry(-0.05))
 
 
+def volume_rules(open: Price, high: Price, low: Price, close: Price, volume: Volume) -> Orders:
+    return Orders(entry=weir.where(close > lag(close, 5), 1.0, 0.0), exit=close < lag(close, 8))
+
+
 def simple(n=5):
     @strategy(name="simple", size=units(10))
     def rules(open: Price, high: Price, low: Price, close: Price) -> Orders:
@@ -68,7 +72,8 @@ class Specimens:
 
     def run(self):
         for part in (self.expressions, self.values, self.signals, self.strategies, self.portfolios,
-                     self.events, self.futures, self.research, self.sweeps, self.data, self.paper, self.errors):
+                     self.events, self.futures, self.research, self.sweeps, self.data, self.paper,
+                     self.reconciling, self.errors):
             part()
 
     # --- results ------------------------------------------------------------------------
@@ -678,6 +683,38 @@ class Specimens:
         for event in runner.events:
             ls.keys(f"{name}.events[]", event)
         runner.close()
+
+    # --- reconciling fills ---------------------------------------------------------------------------
+    def reconciling(self):
+        ls = self.list
+        from weir import reconcile as module
+        df = bars(60)[["open", "high", "low", "close"]]
+        broker = module.SimBroker(0.02, unexpected=0.2, partial=0.2)
+        fills = broker.fills(simple(), df)
+        fills.write("records/fills.csv")
+        rec = module.reconcile(simple(), df, module.read_fills("records/fills.csv"))
+        for obj in (broker, fills, rec):
+            ls.object(obj)
+        ls.columns("weir.reconcile.Fills.frame", fills.frame)
+        name = "weir.reconcile.Reconciliation"
+        for table in ("orders", "unexpected", "sync", "positions", "divergence"):
+            ls.columns(f"{name}.{table}", getattr(rec, table))
+        ls.columns(f"{name}.summary()", rec.summary())
+        ls.keys(f"{name}.outcomes", rec.outcomes.to_dict())
+        ls.object(rec.gap)
+        ls.columns("weir.reconcile.Reconciliation.commissions", rec.commissions)
+        ls.columns("weir.reconcile.Reconciliation.financing", rec.financing)
+        prop = rec.costs(min_sessions=2, min_fills=2)
+        ls.object(prop)
+        ls.columns("weir.reconcile.ProposedCosts.table", prop.table)
+        ls.columns("weir.reconcile.ProposedCosts.estimates", prop.estimates)
+        capped = strategy(size=units(10), capacity=weir.Capacity(0.1))(volume_rules)
+        volumes = bars(60)
+        ls.columns("weir.reconcile.Reconciliation.capacity",
+                   module.reconcile(capped, volumes, broker.fills(capped, volumes)).capacity)
+        ls.columns("weir.reconcile.Gap.bars", rec.gap.bars)
+        ls.columns("weir.reconcile.Gap.instruments", rec.gap.instruments)
+        ls.keys("weir.reconcile.Gap.total", rec.gap.total.to_dict())
 
     def errors(self):
         ls = self.list

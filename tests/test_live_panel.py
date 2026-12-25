@@ -37,6 +37,8 @@ from test_panel_strategies import ohlc_panel, panel_case  # noqa: E402
 from weir import (Bool, Category, Orders, Price, Ratio, Time, WeirWarning, cs_demean, cs_rank, cs_zscore, engine_py,  # noqa: E402
                   hour, lag, live as live_mod, panel, rolling_mean, signal, strategy, where)
 from weir.live import Assembler, LivePanel  # noqa: E402
+from weir.run import order_id  # noqa: E402
+from weir.run.program import fingerprint  # noqa: E402
 from weir.orders import Strategy, delist_flags  # noqa: E402
 
 HAS_RUST = weir.engine() == "rust"
@@ -763,11 +765,12 @@ class Strategies(unittest.TestCase):
             st = live.update(T(0), {"A": bar(10.0), "B": bar(20.0)})
             self.assertEqual(st.equity, 30_000.0)
             st = live.update(T(1), {"A": bar(11.0), "B": bar(19.0)})
-            self.assertEqual(st.intents["A"], [{"type": "market", "side": 1, "reason": "entry"}])
+            oid = lambda day, why: order_id(fingerprint(s), T(day).value // 1000, "A", why)  # noqa: E731
+            self.assertEqual(st.intents["A"], [{"type": "market", "side": 1, "reason": "entry", "id": oid(1, "entry")}])
             self.assertEqual(st.intents["B"], [])
             st = live.update(T(2), {"A": {**bar(12.0), "_delist": True}, "B": bar(19.5)})
             self.assertEqual([f["kind"] for f in st["A"].expected_fills], ["entry", "close"])
-            self.assertEqual(st.on_close["A"], [{"type": "market_on_close", "reason": "close"}])
+            self.assertEqual(st.on_close["A"], [{"type": "market_on_close", "reason": "close", "id": oid(2, "close")}])
             self.assertEqual(live.universe, ["B"])  # A delisted
             res = s.backtest(live.log, engine=engine)
             self.assertEqual(list(res.trades["instrument"]), ["A"])

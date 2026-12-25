@@ -207,6 +207,7 @@ mod broker;
 mod calendar;
 mod chain;
 mod chain_api;
+mod client_order_id;
 mod cs;
 mod event_api;
 mod events;
@@ -220,6 +221,7 @@ mod stream;
 
 pub use chain::{ContractBar, Refusal as ChainRefusal, Roll as ChainRoll, RollReason, STAGE_COLUMNS};
 pub use chain_api::{ChainBars, ChainOpenInterest, ChainRun, DEFAULT_CHAIN_BARS, DEFAULT_OPEN_INTEREST};
+pub use client_order_id::order_id;
 pub use event_api::{EventColumns, EventField, EventInput, EventPush, EventRowReason, GlobalEventReason, TakenEvent};
 pub use events::DEFAULT_EVENT_CAPACITY;
 #[doc(hidden)]
