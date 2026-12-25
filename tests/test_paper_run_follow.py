@@ -17,6 +17,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -51,6 +52,16 @@ def lines(df, kind="csv") -> tuple:
                     for r in rows]
     return ",".join(names) + "\n", [",".join(repr(v) if isinstance(v, float) else str(v) for v in r.values()) + "\n"
                                     for r in rows]
+
+
+def rows_so_far(path) -> int:
+    """The rows in an output file that a run may still be writing: its whole lines, less the header. A file that isn't
+    there, or has no whole header yet, has none."""
+    try:
+        with open(path, encoding="utf-8", newline="") as f:
+            return max(f.read().count("\n") - 1, 0)
+    except FileNotFoundError:
+        return 0
 
 
 def flat(df):
@@ -795,7 +806,7 @@ def fast(open: Price, high: Price, low: Price, close: Price) -> Orders:
         command = [sys.executable, "-m", "weir", "run", file, "--bars", f"follow:{path}", "--bar", "1s", "--run", d]
 
         def steps():
-            return sum(len(cells(os.path.join(d, "outputs", n))) for n in os.listdir(os.path.join(d, "outputs"))
+            return sum(rows_so_far(os.path.join(d, "outputs", n)) for n in os.listdir(os.path.join(d, "outputs"))
                        ) if os.path.isdir(os.path.join(d, "outputs")) else 0
         try:
             for how in ((signal.SIGTERM, signal.SIGINT) if os.name != "nt" else (None,)):
@@ -835,7 +846,7 @@ def fast(open: Price, high: Price, low: Price, close: Price) -> Orders:
             p.stdin.write((header + "".join(rows)).encode())
             p.stdin.flush()
             path, limit = os.path.join(d, "outputs", "2024-01-01.csv"), time.monotonic() + 40
-            while not (os.path.exists(path) and len(cells(path)) == 5) and time.monotonic() < limit:
+            while rows_so_far(path) != 5 and time.monotonic() < limit:
                 time.sleep(0.05)
             p.send_signal(how)
             code = p.wait(timeout=40)  # its input stays open
@@ -843,6 +854,20 @@ def fast(open: Price, high: Price, low: Price, close: Price) -> Orders:
             for f in (p.stdin, p.stdout, p.stderr):
                 f.close()
             self.assertEqual((code, err), (0, "stopping after the step in hand\n"))
+
+
+class RowsSoFar(unittest.TestCase):
+    def test_a_file_that_is_still_being_written(self):
+        """Cut after every byte: never an error, and a row counts once its line is whole."""
+        text = "t,signal\n1,0.5\n2,\n3,1.0\n"
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "outputs.csv")
+            self.assertEqual(rows_so_far(path), 0)
+            for n in range(len(text) + 1):
+                with open(path, "w", encoding="utf-8", newline="") as f:
+                    f.write(text[:n])
+                self.assertEqual(rows_so_far(path), sum(n >= end for end in (15, 18, 24)), text[:n])
+            self.assertEqual(rows_so_far(path), len(cells(path)))
 
 
 class PlantedBugs(Live):
