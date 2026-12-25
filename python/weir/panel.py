@@ -573,7 +573,9 @@ def plain_numbers(arr: np.ndarray, name: str) -> np.ndarray:
 def category_codes(values, name: str) -> np.ndarray:
     """A `Category` input as float codes: whole numbers as given, or labels
     (strings and other objects) numbered in sorted order. Missing is NaN."""
-    arr = plain_numbers(np.asarray(values.to_numpy() if hasattr(values, "to_numpy") else values), name)
+    values = frames_.one_column(values, name)
+    arr = frames_.one_column(np.asarray(values.to_numpy() if hasattr(values, "to_numpy") else values), name)
+    arr = plain_numbers(arr, name)
     if arr.dtype.kind in "biuf":
         out = arr.astype(np.float64)
         bad = np.flatnonzero(np.isfinite(out) & (out != np.round(out)) | np.isinf(out))

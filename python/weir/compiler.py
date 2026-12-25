@@ -1745,6 +1745,9 @@ class Signal:
         long = panel.from_long(data, cols) if kind == panel.LONG else panel.from_wide(data, cols)
         g = panel.grid(long)
         self._panel_warnings(g, warn_level)
+        for name, _ in self.inputs:
+            if name in long.src:
+                long.src[name] = frames.one_column(long.src[name], name)
         self._panel_defaults(long, g)
         arrays = []
         for name, ty in self.inputs:

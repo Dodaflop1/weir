@@ -269,8 +269,17 @@ class DataChecks:
         self.where = where
         p = {n: frames.as_float64(src[n], n) for n in names if n in src}
         self.bars = bars(p, where, us, clock)
-        self.volume = numeric(src.get(VOLUME), VOLUME)
-        self.delist = np.asarray(src["_delist"], dtype=float) if "_delist" in src else None
+        try:
+            self.volume = numeric(src.get(VOLUME), VOLUME)
+        except frames.NotOneColumn as e:  # only when the program doesn't read it: it runs, unchecked
+            self.volume = None
+            self.bars.append(Finding(FILL_CODE, 0, f"fills on bars with zero or missing volume were not checked: {e}",
+                                     "This backtest doesn't read that column, so its results are not affected",
+                                     np.zeros(0, dtype=np.intp)))
+        try:
+            self.delist = frames.as_float64(src["_delist"], "_delist") if "_delist" in src else None
+        except frames.NotOneColumn:  # as `volume`: a program that reads it was refused
+            self.delist = None
         self._dry = None
 
     @classmethod
@@ -310,8 +319,11 @@ def numeric(col, name: str):
     an error)."""
     if col is None:
         return None
+    col = frames.one_column(col, name)
     try:
         return frames.as_float64(col, name)
+    except frames.NotOneColumn:
+        raise
     except (TypeError, ValueError):
         return None
 
@@ -631,7 +643,7 @@ def _single_view(data, names: dict, columns) -> _View:
     src, index = frames.source(data)
     _given(src, names, columns)
     clock_name = names.get(_TIME)
-    times = _as_times(frames.time_values(src[clock_name])) if clock_name else (
+    times = _as_times(frames.time_values(frames.one_column(src[clock_name], clock_name))) if clock_name else (
         index if _is_datetime(index) else None)
     where = Where.single(times if times is not None else index)
     facts = {"rows": len(next(iter(src.values()))) if src else 0, "instruments": None, "delisted": None,

@@ -49,6 +49,8 @@ import math
 
 import numpy as np
 
+from .frames import one_column
+
 __all__ = ["funding_per_bar"]
 
 
@@ -123,6 +125,9 @@ def funding_per_bar(events, bars, *, bar, instrument=None):
 
     bar_us = _duration_us(bar, "bar")
     ev = events.reset_index(drop=True)
+    for col in ("known_at", "rate", "mark", "instrument"):
+        if col in ev:
+            one_column(ev[col], col, "the events table")
     for col in ("known_at", "rate"):
         if col not in ev:
             raise KeyError(f"the events need a {col!r} column")
