@@ -532,13 +532,17 @@ def _table_columns(table, name):
 
 
 def _is_date_column(values) -> bool:
+    """Whether a column holds dates: any ``datetime.date`` counts, whichever row it is on."""
     arr = np.asarray(values)
     if arr.dtype.kind == "M":
         return np.datetime_data(arr.dtype)[0] in ("D", "W", "M", "Y")
     if arr.dtype == object and len(arr):
-        first = next((v for v in arr if v is not None and v == v), None)
-        return isinstance(first, _dt.date) and not isinstance(first, _dt.datetime)
+        return any(_is_date_object(v) for v in arr)
     return False
+
+
+def _is_date_object(v) -> bool:
+    return isinstance(v, _dt.date) and not isinstance(v, _dt.datetime)
 
 
 def _aware(values) -> bool:
@@ -567,10 +571,8 @@ def _dates_end(values, tz, name) -> np.ndarray:
         bad = [i for i, v in enumerate(arr) if v is None or (isinstance(v, float) and v != v) or v is pd.NaT]
         if bad:
             raise ValueError(f"`known_at` of `{name}` is missing at row {bad[0]}")
-        if any(isinstance(v, _dt.datetime) for v in arr):
-            arr = np.array([np.datetime64(v) for v in arr])
-        else:
-            arr = np.array([np.datetime64(v, "D") for v in arr])
+        # text keeps its time of day too, to be refused below as a datetime's is
+        arr = np.array([np.datetime64(v.strip() if isinstance(v, str) else v) for v in arr])
     if arr.dtype.kind != "M":
         raise ValueError(f"`known_at` of `{name}` has `dates=\"end\"`, so it must hold dates, not "
                          f"{arr.dtype} values")
@@ -662,13 +664,24 @@ def _known_at(cols, index, decl, name, log=False):
 
 
 def _dates_as_days(values, label):
-    """A column of ``datetime.date`` objects as ``datetime64[D]`` (a date is its midnight, UTC, as
-    ``datetime64[D]`` is); anything else unchanged. A missing date is NaT."""
+    """A column with ``datetime.date`` objects as ``datetime64`` (a date is its midnight, UTC, as ``datetime64[D]``
+    is; a time beside them keeps its time of day); anything else unchanged. A missing date is NaT."""
+    from .clock import to_us
     if not _is_date_column(values) or np.asarray(values).dtype.kind == "M":
         return values
     arr = np.asarray(values, dtype=object)
-    return np.array([np.datetime64("NaT", "D") if v is None or (isinstance(v, float) and v != v)
-                     else np.datetime64(v, "D") for v in arr], dtype="datetime64[D]")
+    import pandas as pd
+    out = np.full(len(arr), np.datetime64("NaT", "us"))
+    kind = np.array(["" if v is None or pd.isna(v) else "date" if _is_date_object(v) else
+                     "text" if isinstance(v, str) else "time" for v in arr], dtype=object)
+    for i in np.flatnonzero(kind == "date"):
+        out[i] = np.datetime64(arr[i], "us")
+    for k in ("text", "time"):  # each together: one conversion per value is slow
+        at = np.flatnonzero(kind == k)
+        if len(at):
+            given = pd.DatetimeIndex(pd.to_datetime([v.strip() for v in arr[at]])) if k == "text" else arr[at]
+            out[at] = to_us(given, label).astype(np.int64).astype("datetime64[us]")
+    return out
 
 
 def _category(values, label, order) -> np.ndarray:
