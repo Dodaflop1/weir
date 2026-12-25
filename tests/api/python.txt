@@ -1080,6 +1080,7 @@ weir.Result.costs()[entry_bar]: column
 weir.Result.costs()[exit_bar]: column
 weir.Result.costs()[impact]: column
 weir.Result.costs()[open]: column
+weir.Result.costs()[roll]: column, with futures= [provisional]
 weir.Result.costs()[rounding]: column
 weir.Result.costs()[slippage]: column
 weir.Result.costs()[spread]: column
