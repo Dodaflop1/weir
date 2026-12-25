@@ -49,8 +49,9 @@ class TrainingFrame:
 
     * ``X``: the features, one column each. A row is bit for bit what ``features`` gives live.
     * ``y``: the labels, a separate frame, one column each.
-    * ``t0``: when each row's features are known, the end of its bar. ``t1``: when each label is known, one column per
-      label.
+    * ``t0``: when each row's features are known, the end of its bar (``bar`` after its start, or its instrument's next
+      row if that comes first; its last row, after its shortest spacing).
+    * ``t1``: when each label is known, one column per label.
     * ``timestamp``, ``instrument`` (None for one instrument): the row.
     * ``X_all``: every row whose features are known, whether or not its labels are. A model predicts these rows.
     * ``censored``: for each label, how many rows it is unknown on because the data ends first (``data_end``), or
@@ -70,6 +71,16 @@ class TrainingFrame:
         order = np.lexsort((rows.lane, rows.t))
         self._start = rows.us[order]
         self._end = self._start + rows.bar
+        # `bar` is the longest bar's length, so `_end` is never early. A bar is also over when its instrument's next one
+        # starts, which is the earliest its features can count as known: where bars differ in length the splits read
+        # that for `t0`, and `_end` for `t1`, so a span is never too short at either end (one length for both would
+        # cancel out of every comparison)
+        gap = rows.ahead(rows.us, 1, np.inf) - rows.us
+        least = np.full(rows.lanes, np.inf)
+        np.minimum.at(least, rows.lane, gap)
+        least[np.isinf(least)] = least.min(initial=np.inf)  # one row alone: the shortest of the others'
+        gap = np.where(np.isinf(gap), least[rows.lane], gap)  # the last row has no next one: its instrument's shortest
+        self._early = (rows.us + np.minimum(rows.bar, gap))[order]
         self._lane = rows.lane[order]
         self._labels = {n: np.asarray(v)[order] for n, (v, _) in y.items()}
         self._known = {n: np.asarray(k)[order] for n, (_, k) in y.items()}
@@ -85,7 +96,7 @@ class TrainingFrame:
         self.X = pd.DataFrame(F[keep], index=self._index[keep], columns=names)
         self.y = pd.DataFrame({n: v[keep] for n, v in self._labels.items()}, index=self._index[keep])
         self.y.attrs[LABELS] = dict(self.horizons)
-        self.t0 = pd.Series(self._times(self._end[keep]), index=self._index[keep], name="t0")
+        self.t0 = pd.Series(self._times(self._early[keep]), index=self._index[keep], name="t0")
         self.t1 = pd.DataFrame({n: self._times(k[keep]) for n, k in self._known.items()}, index=self._index[keep])
         self.timestamp = pd.Series(self._times(self._start[keep]), index=self._index[keep], name="timestamp")
         self._instruments = None if layout.kind is None else layout.g.lanes
@@ -124,7 +135,7 @@ class TrainingFrame:
         """The rows a model is fitted and judged on: ``X``'s, or, for one label, every row where that one is known."""
         if label is None:
             t1 = np.max([k[self._keep] for k in self._known.values()], axis=0)
-            return _View(self.X, None, self._start[self._keep], self._end[self._keep], t1)
+            return _View(self.X, None, self._start[self._keep], self._early[self._keep], t1)
         if label not in self._labels:
             raise ValueError(f"label={label!r} is not one of the labels {list(self._labels)}")
         known = ~np.isnan(self._labels[label])
@@ -133,7 +144,11 @@ class TrainingFrame:
         rows = self._warm & known
         X = self.X_all[at]
         return _View(X, pd.Series(self._labels[label][rows], index=X.index, name=label), self._start[rows],
-                     self._end[rows], self._known[label][rows])
+                     self._early[rows], self._known[label][rows])
+
+    def _ready(self, first: float) -> float:
+        """When the first row to end of those that start at ``first`` does: a model for them must exist by then."""
+        return float(self._early[self._start == first].min())
 
 
 class _View:
@@ -397,7 +412,7 @@ class PurgedWalkForward(_Splitter):
         rows = v.start < s
         if not self.anchored:
             rows &= v.start >= s - self._train
-        known = v.t1 + (bar if self._delay is None else self._delay) <= first + bar
+        known = v.t1 + (bar if self._delay is None else self._delay) <= frame._ready(first)
         return rows & known, int((rows & ~known).sum())
 
     def _folds(self, v: _View, frame: TrainingFrame):
@@ -645,7 +660,7 @@ def walk_forward_predict(ts: TrainingFrame, fit, predict, *, cv, label: str, del
                {"instrument": [ts._instruments[j] for j in ts._lane[ts._warm][test]]}),
             "known_at": ts._times(end[test] + late), **dict(zip(names, np.atleast_2d(p.T))), "window": w,
             "trained_through": through}))
-        span = ts._times(np.array([start[test].min(), start[test].max(), first + bar]))
+        span = ts._times(np.array([start[test].min(), start[test].max(), ts._ready(first)]))
         windows.append({"window": w, "test_start": span[0], "test_end": span[1], "ready_by": span[2],
                         "trained_through": through, "train_rows": len(train), "rows": len(test)})
     if not rows:

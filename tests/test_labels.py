@@ -243,7 +243,7 @@ class EveryOp(unittest.TestCase):
                 @training_set
                 def one(t: Time, close: Price, tick: Price(tick=0.01), g: Category):
                     return TrainingSet({"m": close / lag(close, 1)}, {"y": build(kind, name, t, close, tick, g)})
-                got = [one.frame(panel, engine=e) for e in ENGINES]
+                got = [one.frame(panel, engine=e, bar="1D") for e in ENGINES]
                 h = one.horizons["y"]
                 self.assertGreaterEqual(h, 5 if name == "lag" else 7)
                 for n, rows in (("A", a), ("B", b)):
@@ -490,7 +490,7 @@ class NothingLeaks(unittest.TestCase):
 
     def test_labels_given_as_data_are_refused(self):
         df = bars(80)
-        ts = simple().frame(df)
+        ts = simple().frame(df, bar="1D")
 
         @signal
         def reads(p: Ratio):
@@ -505,7 +505,7 @@ class NothingLeaks(unittest.TestCase):
         self.assertEqual(codes(lambda: reads.live().warmup(ts.y.rename(columns={"fwd": "p"}))), ["W0110"])
         reads.backtest(p=ts.X["mom"])  # a feature is an ordinary column
 
-        panel = simple().frame(long(A=df, B=bars(80, 1)))
+        panel = simple().frame(long(A=df, B=bars(80, 1)), bar="1D")
         y = panel.y.rename(columns={"fwd": "p"})
         self.assertEqual(codes(lambda: reads.backtest(y)), ["W0110"])
         self.assertEqual(codes(lambda: reads.live(universe=["A", "B"]).warmup(y)), ["W0110"])
@@ -584,7 +584,7 @@ class Horizons(unittest.TestCase):
                     "scan": scan(0.0, lambda s: 0.9 * s + r), "used": rolling_std(close / lag(close, 3) - 1, 5)}
         for e in ENGINES:
             pd.testing.assert_frame_equal(f.features.backtest(df, engine=e), g.backtest(df, engine=e), check_exact=True)
-            z = f.frame(df, engine=e)._labels["z"]
+            z = f.frame(df, engine=e, bar="1D")._labels["z"]
             same(z, (df.close / df.close.shift(5) - 1) * df.close.shift(-1))
         self.assertEqual(f.features.saved_ir().split("nodes", 1)[1], g.saved_ir().split("nodes", 1)[1])
 
@@ -612,13 +612,13 @@ class Horizons(unittest.TestCase):
         @training_set
         def g(close: Price):
             return TrainingSet({"m": close / lag(close, 1)}, {"r": cs_rank(fwd_return(close, 5))})
-        first = g.frame(long(A=a, B=b))
+        first = g.frame(long(A=a, B=b), bar="1D")
         t = 20  # a day both trade
         self.assertEqual(known(first, "A", "r")[t], known(first, "B", "r")[t // 2])
         self.assertEqual(known(first, "A", "r")[t], (a.index[t + 10] + pd.Timedelta("1D")).value / 1000)
         later = b.copy()
         later.iloc[t // 2 + 5] *= [100] * 5 if lane(first, "A", "r")[t] == 2 else [0.01] * 5
-        second = g.frame(long(A=a, B=later))  # B's price 10 days on, 5 after A's `lag` would have called it known
+        second = g.frame(long(A=a, B=later), bar="1D")  # B's price 10 days on, 5 after A's `lag` would have called it known
         self.assertNotEqual(lane(first, "A", "r")[t], lane(second, "A", "r")[t])
 
 
@@ -724,7 +724,7 @@ class Refusals(unittest.TestCase):
         with self.assertRaises(TypeError):
             TrainingSet([1], {})
         with self.assertRaises(TypeError):
-            TrainingSet({}, {}).frame(bars(5))
+            TrainingSet({}, {}).frame(bars(5), bar="1D")
 
     def test_an_adjusted_level_is_no_label(self):
         def make():
@@ -811,7 +811,7 @@ class TheRewrite(unittest.TestCase):
                 "scan": scan(0.0, lambda s: 0.5 * s + lead(r, 2)), "scaled": fwd_return(close, 5) / rolling_std(r, 10),
                 "max": weir.rolling_max(lead(close, 5), 5) / close - 1, "clock": lead(weir.hour(t), 1),
                 "week": rolling_mean(lead(r, 2), "7D", t=t), "wait": (lead(t, 1) - t) / weir.days(1)})
-        fr = f.frame(df)
+        fr = f.frame(df, bar="1D")
         y = {n: pd.Series(v, index=df.index) for n, v in fr._labels.items()}
         same(y["lead"], c.shift(-3) / c - 1)
         same(y["two"], c.shift(-5) / o.shift(-2))
@@ -840,7 +840,7 @@ class TheRewrite(unittest.TestCase):
         @training_set
         def f(r: Ratio):
             return TrainingSet({"m": r}, {"ema": ema(lead(r, 1), 3), "mean": rolling_mean(lead(r, 1), 3)})
-        got = f.frame(pd.DataFrame({"r": r}))._labels
+        got = f.frame(pd.DataFrame({"r": r}), bar="1D")._labels
         same(got["ema"], [1.5, 2.75, 5.375, 10.6875, 21.34375, np.nan])  # seeded on r[0] = 1
         shifted = r.shift(-1).ewm(span=3, adjust=False).mean()
         self.assertEqual(shifted.iloc[0], 2.0)                           # the other reading seeds on r[1]
@@ -854,7 +854,7 @@ class TheRewrite(unittest.TestCase):
                 x = x + 1.0
             return TrainingSet({"m": close / lag(close, 1), "past": lag(x, 1)}, {"y": x, "z": cs_rank(x) + 1.0})
         self.assertEqual(f.horizons, {"y": 1, "z": 1})
-        self.assertTrue(np.isfinite(f.frame(bars(20)).y["y"]).all())
+        self.assertTrue(np.isfinite(f.frame(bars(20), bar="1D").y["y"]).all())
 
 
 class Panels(unittest.TestCase):
@@ -869,7 +869,7 @@ class Panels(unittest.TestCase):
                 "led": lead(fwd_return(close, 5), 1), "plain": lead(close, 5) / close - 1,
                 "filled": fillna(lead(close, 5) / close - 1, 0.0), "of_lead": fwd_return(lead(open, 1), 5)})
         for e in ENGINES:
-            fr = f.frame(long(A=a, B=b), engine=e)
+            fr = f.frame(long(A=a, B=b), engine=e, bar="1D")
             same(lane(fr, "A", "c"), a.close.shift(-5) / a.close - 1)
             same(lane(fr, "A", "o"), a.open.shift(-6) / a.open.shift(-1) - 1)
             end = b.close.iloc[-1]
@@ -889,7 +889,7 @@ class Panels(unittest.TestCase):
 
     def test_the_data_end_is_unknown_never_shorter(self):
         df = bars(30)
-        fr = simple().frame(df)
+        fr = simple().frame(df, bar="1D")
         self.assertTrue(np.isnan(fr._labels["fwd"][-6:]).all())
         self.assertTrue(np.isfinite(fr._labels["fwd"][:-6]).all())
         self.assertEqual(fr.censored.loc["fwd"].tolist(), [6, 0])
@@ -901,10 +901,10 @@ class Panels(unittest.TestCase):
         @training_set
         def f(open: Price):
             return TrainingSet({"m": open / lag(open, 1)}, {"y": fwd_return(open, 5)})
-        f.frame(bars(30))  # one instrument never delists
-        f.frame(long(A=bars(30), B=bars(30, 1)))
+        f.frame(bars(30), bar="1D")  # one instrument never delists
+        f.frame(long(A=bars(30), B=bars(30, 1)), bar="1D")
         with self.assertRaisesRegex(ValueError, "delisting bar's close: add an input `close: Price`"):
-            f.frame(long(A=bars(30), B=bars(20, 1)))
+            f.frame(long(A=bars(30), B=bars(20, 1)), bar="1D")
 
     def test_cross_sectional_labels(self):
         """§3.3: the per-instrument part first, then the comparison at the row's timestamp, over the instruments whose
@@ -923,7 +923,7 @@ class Panels(unittest.TestCase):
                 "smooth": rolling_mean(cs_rank(fwd), 3), "lagged": lag(cs_rank(fwd), 2), "led": lead(cs_rank(fwd), 2),
                 "twice": cs_rank(weir.cs_demean(fwd) * lead(close, 1))})
         for e in ENGINES:
-            fr = f.frame(panel, engine=e)
+            fr = f.frame(panel, engine=e, bar="1D")
             y = pd.DataFrame(fr._labels, index=fr._index)
             k = pd.DataFrame(fr._known, index=fr._index)
             at = y.groupby(level=0)
@@ -958,11 +958,11 @@ class Panels(unittest.TestCase):
             week = timeframe("1W", bar="1D")
             return TrainingSet({"m": close / lag(close, 3), "r": cs_rank(close / week.last(close))},
                                {"y": cs_rank(fwd_return(open, 4, 1)), "z": rolling_mean(lead(close, 2), 3)})
-        want = f.frame(panel)
+        want = f.frame(panel, bar="1D")
         for shuffled in (panel.sort_index(level=1, kind="stable", sort_remaining=False),
                          panel.sort_index(level=0, ascending=False)):
             shuffled = shuffled.groupby(level=1, group_keys=False).apply(lambda d: d.sort_index(level=0))
-            got = f.frame(shuffled)
+            got = f.frame(shuffled, bar="1D")
             order = [list(want._instruments).index(i) for i in got._instruments]
             self.assertEqual(order, [0, 1, 2])  # lanes go by first timestamp, then name
             for part in ("X", "y", "t1", "X_all"):
@@ -971,7 +971,7 @@ class Panels(unittest.TestCase):
     def test_a_wide_panel_is_the_same_as_a_long_one(self):
         panel = long(A=bars(40, 1), B=bars(30, 2))
         wide = {c: panel[c].unstack() for c in ("open", "close")}
-        a, b = simple().frame(panel[["open", "close"]]), simple().frame(**wide)
+        a, b = simple().frame(panel[["open", "close"]], bar="1D"), simple().frame(**wide, bar="1D")
         np.testing.assert_array_equal(a.X.to_numpy(), b.X.to_numpy())
         np.testing.assert_array_equal(a.y.to_numpy(), b.y.to_numpy())
 
@@ -987,7 +987,7 @@ class Panels(unittest.TestCase):
         def f(t: Time, open: Price, close: Price):
             return TrainingSet({"m": close / lag(close, 1)},
                                {"y": fwd_return(adjusted(close), 5), "raw": fwd_return(close, 5)})
-        fr = f.frame(df, actions=actions)
+        fr = f.frame(df, actions=actions, bar="1D")
         whole = df["close"].copy()
         whole.iloc[15:] *= 2.0
         np.testing.assert_allclose(fr._labels["y"], whole.shift(-5) / whole - 1, atol=1e-12)
@@ -999,9 +999,9 @@ class Panels(unittest.TestCase):
             c = adjusted(close)
             return TrainingSet({"m": c / lag(c, 1)}, {"raw": fwd_return(close, 5)})
         for e in ENGINES:
-            same(only_features.frame(df, actions=actions, engine=e)._labels["raw"], fr._labels["raw"])
+            same(only_features.frame(df, actions=actions, engine=e, bar="1D")._labels["raw"], fr._labels["raw"])
         # and through a delisting: the close carried is the adjusted one
-        fr = f.frame(long(A=bars(60, 1), B=df), actions=actions.assign(instrument="B"))
+        fr = f.frame(long(A=bars(60, 1), B=df), actions=actions.assign(instrument="B"), bar="1D")
         np.testing.assert_allclose(lane(fr, "B", "y"), whole.shift(-5).fillna(whole.iloc[-1]) / whole - 1, atol=1e-12)
 
     def test_a_vendors_adjusted_price(self):
@@ -1009,7 +1009,7 @@ class Panels(unittest.TestCase):
         def f(open: AdjustedPrice, close: AdjustedPrice):
             return TrainingSet({"m": close / lag(close, 1)}, {"y": fwd_return(open, 3, 1)})
         b = bars(20, 2)
-        fr = f.frame(long(A=bars(30, 1), B=b))
+        fr = f.frame(long(A=bars(30, 1), B=b), bar="1D")
         same(lane(fr, "B", "y"), b.open.shift(-4).fillna(b.close.iloc[-1]) / b.open.shift(-1) - 1)
 
     def test_ticked_prices(self):
@@ -1021,7 +1021,7 @@ class Panels(unittest.TestCase):
                 "y": fwd_return(open, 5, 1), "points": lead(close, 3) - close, "led": lead(close, 3),
                 "top": weir.rolling_max(lead(close, 3), 3) - close, "cs": cs_mean(lead(close, 3) - close)})
         for e in ENGINES:
-            fr = f.frame(long(A=a, B=b), engine=e)
+            fr = f.frame(long(A=a, B=b), engine=e, bar="1D")
             same(lane(fr, "A", "y"), a.open.shift(-6) / a.open.shift(-1) - 1)
             same(lane(fr, "B", "y"), b.open.shift(-6).fillna(b.close.iloc[-1]) / b.open.shift(-1) - 1)
             same(lane(fr, "A", "led"), a.close.shift(-3))
@@ -1050,7 +1050,7 @@ class KnownAt(unittest.TestCase):
 
     def test_nothing_after_known_at_matters(self):
         f, lanes = self.program(), self.data()
-        base = f.frame(long(**lanes))
+        base = f.frame(long(**lanes), bar="1D")
         rng = np.random.default_rng(0)
         index = base._index
         for cut in (22, 30, 38, 45):
@@ -1061,7 +1061,7 @@ class KnownAt(unittest.TestCase):
                 late = df.index + pd.Timedelta("1D") > now
                 df.loc[late, ["open", "close"]] *= rng.uniform(0.3, 3.0, (int(late.sum()), 2))
                 changed[name] = df
-            again = f.frame(long(**changed))
+            again = f.frame(long(**changed), bar="1D")
             for name in f.labels:
                 with self.subTest(label=name, cut=cut):
                     done = base._known[name] <= now.value / 1000
@@ -1073,7 +1073,7 @@ class KnownAt(unittest.TestCase):
     def test_and_what_happens_at_known_at_does(self):
         """Changing the last row a label reads changes it, so no horizon is longer than it has to be."""
         f, lanes = self.program(), self.data()
-        base = f.frame(long(**lanes))
+        base = f.frame(long(**lanes), bar="1D")
         rows = {n: 0 for n in f.labels}
         for i in range(25, 32):
             t = lanes["A"].index[i]
@@ -1082,7 +1082,7 @@ class KnownAt(unittest.TestCase):
                 hit = df.index == t
                 df.loc[hit, "open"] *= 1.7
                 df.loc[hit, "close"] *= 0.6
-            again = f.frame(long(**changed))
+            again = f.frame(long(**changed), bar="1D")
             end = (t + pd.Timedelta("1D")).value / 1000
             for n in f.labels:
                 at = (base._known[n] == end) & np.isfinite(base._labels[n]) & np.isfinite(again._labels[n])
@@ -1092,7 +1092,7 @@ class KnownAt(unittest.TestCase):
 
     def test_the_times_by_hand(self):
         df = bars(20)
-        fr = simple().frame(df)
+        fr = simple().frame(df, bar="1D")
         day = pd.Timedelta("1D")
         self.assertEqual(fr.bar, day)
         self.assertEqual(list(fr.t0), list(df.index[5:14] + day))
@@ -1101,12 +1101,12 @@ class KnownAt(unittest.TestCase):
         self.assertEqual(list(fr.timestamp), list(df.index[5:14]))
         self.assertIsNone(fr.instrument)
         gaps = df.drop(df.index[[8, 9]])
-        fr = simple().frame(gaps)
+        fr = simple().frame(gaps, bar="1D")
         self.assertEqual(fr.t1["fwd"].iloc[0], gaps.index[5 + 6] + day)  # rows, not days
 
     def test_the_bar(self):
         df = bars(30, freq="1h")
-        self.assertEqual(simple().frame(df).bar, pd.Timedelta("1h"))
+        self.assertEqual(simple().frame(df, bar="1h").bar, pd.Timedelta("1h"))
         self.assertEqual(simple().frame(df, bar="30min").t0.iloc[0], df.index[5] + pd.Timedelta("30min"))
         for bad in ("5 hours", 3600, "0s"):
             with self.assertRaises(ValueError):
@@ -1119,32 +1119,32 @@ class KnownAt(unittest.TestCase):
         self.assertEqual(f.frame(sparse).bar, pd.Timedelta("1h"))  # what the program declares, not the spacing
         with self.assertRaisesRegex(ValueError, "declares another bar"):
             f.frame(sparse, bar="2h")
-        with self.assertRaisesRegex(ValueError, "bar="):
-            simple().frame(df.iloc[:1])
+        with self.assertRaisesRegex(ValueError, "needs bar=, the bar's length"):
+            simple().frame(df)  # never guessed from the rows' spacing
 
     def test_rows_need_times(self):
         df = bars(30)
         with self.assertRaisesRegex(ValueError, "needs its rows' times"):
-            simple().frame(open=df.open.to_numpy(), close=df.close.to_numpy())
+            simple().frame(open=df.open.to_numpy(), close=df.close.to_numpy(), bar="1D")
 
         @training_set
         def f(t: Time, close: Price):
             return TrainingSet({"m": close / lag(close, 1)}, {"y": fwd_return(close, 2)})
-        a = f.frame(df)
-        b = f.frame(t=df.index, close=df.close.to_numpy())
+        a = f.frame(df, bar="1D")
+        b = f.frame(t=df.index, close=df.close.to_numpy(), bar="1D")
         np.testing.assert_array_equal(a.X.to_numpy(), b.X.to_numpy())
         self.assertEqual(list(a.t1["y"]), list(b.t1["y"]))
 
 
 class Export(unittest.TestCase):
     def frame(self, **kw):
-        return simple().frame(long(A=bars(60, 1), B=bars(45, 2), C=bars(60, 3).iloc[::2]), **kw)
+        return simple().frame(long(A=bars(60, 1), B=bars(45, 2), C=bars(60, 3).iloc[::2]), **kw, bar="1D")
 
     def test_x_is_the_features_backtest_and_live_bit_for_bit(self):
         lanes = {"A": bars(60, 1), "B": bars(45, 2)}
         ts = simple()
         for e in ENGINES:
-            fr = ts.frame(long(**lanes), engine=e)
+            fr = ts.frame(long(**lanes), engine=e, bar="1D")
             back = ts.features.backtest(long(**lanes), engine=e)
             pd.testing.assert_frame_equal(fr.X_all, back.dropna(), check_exact=True)
             pd.testing.assert_frame_equal(fr.X, back.loc[fr.X.index], check_exact=True)
@@ -1188,8 +1188,8 @@ class Export(unittest.TestCase):
         def f(t: Time, close: Price):
             return TrainingSet({"m": close / lag(close, 1)}, {"y": fwd_return(close, 2)})
         df = bars(30, tz=None)
-        a = f.frame(df)
-        b = f.frame(pl.DataFrame({"t": df.index.to_numpy(), "close": df.close.to_numpy()}))
+        a = f.frame(df, bar="1D")
+        b = f.frame(pl.DataFrame({"t": df.index.to_numpy(), "close": df.close.to_numpy()}), bar="1D")
         np.testing.assert_array_equal(a.y.to_numpy(), b.y.to_numpy())
 
     def test_a_label_brings_its_horizon_to_a_score(self):
@@ -1206,7 +1206,7 @@ class Export(unittest.TestCase):
                 return cs_rank(close / lag(close, n))
             return mom
         panel = long(**{k: bars(120, i) for i, k in enumerate("ABCDE")})
-        y = simple().frame(panel).y["fwd"]
+        y = simple().frame(panel, bar="1D").y["fwd"]
         with warnings.catch_warnings():
             warnings.simplefilter("error", WeirWarning)  # no W0977
             sw = weir.sweep(make, panel, grid={"n": [2, 5]}, score=ic_series(y), workers=1)
@@ -1218,7 +1218,7 @@ class Export(unittest.TestCase):
             return TrainingSet({"r": cs_rank(close)}, {"y": cs_rank(fwd_return(close, 2)), "z": lead(cs_rank(close), 1)})
         with warnings.catch_warnings(record=True) as got:
             warnings.simplefilter("always")
-            f.frame(long(A=bars(30)))
+            f.frame(long(A=bars(30)), bar="1D")
         self.assertEqual([str(w.message)[:5] for w in got], ["W0902"])
         self.assertEqual(got[0].filename, __file__)
 

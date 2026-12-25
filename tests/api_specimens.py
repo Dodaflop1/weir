@@ -601,7 +601,7 @@ class Specimens:
             return weir.TrainingSet(features={"m": close / lag(close, 5) - 1.0},
                                     labels={"y": fwd_return(open, 5, skip=1), "tb": barriers.label})
         ls.held[f"{ls.object(f)}.horizons"] = True   # by the label's name
-        ts = f.frame(panel())
+        ts = f.frame(panel(), bar="1D")
         name = ls.object(ts)
         for part in ("X", "y", "t1", "X_all", "horizons"):   # the user's features and labels
             ls.held[f"{name}.{part}"] = True

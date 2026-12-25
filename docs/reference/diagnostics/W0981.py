@@ -23,6 +23,6 @@ class Halves:
 
 rng = np.random.default_rng(0)
 days = pd.date_range("2024-01-01", periods=300)
-ts = momentum.frame(pd.DataFrame({"close": 100 * np.exp(np.cumsum(rng.normal(0, 0.01, 300)))}, index=days))
+ts = momentum.frame(pd.DataFrame({"close": 100 * np.exp(np.cumsum(rng.normal(0, 0.01, 300)))}, index=days), bar="1D")
 cross_validate(ts, lambda X, y: y.mean(), lambda mean, X: np.full(len(X), mean), cv=Halves(), label="fwd_5",
                metric="mse")

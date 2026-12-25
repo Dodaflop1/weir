@@ -57,7 +57,7 @@ def panel_set():
     def f(open: Price, close: Price):
         return TrainingSet({"m": close / lag(close, 5) - 1, "v": rolling_std(log_return(close), 8)},
                            {"fwd": fwd_return(open, 5, skip=1), "near": fwd_return(close, 1)})
-    return f.frame(long(A=bars(150, 1), B=bars(150, 2).iloc[::2], C=bars(90, 3), D=bars(100, 4, "2024-02-20")))
+    return f.frame(long(A=bars(150, 1), B=bars(150, 2).iloc[::2], C=bars(90, 3), D=bars(100, 4, "2024-02-20")), bar="1D")
 
 
 class KFoldSplits(unittest.TestCase):
@@ -82,7 +82,7 @@ class KFoldSplits(unittest.TestCase):
                         self.assertTrue(((t1[train] < a) | (t0[train] > b + gap)).all())
 
     def test_the_counts_add_up(self):
-        ts = simple().frame(bars(200))
+        ts = simple().frame(bars(200), bar="1D")
         res = cross_validate(ts, fit_mean, predict_mean, cv=PurgedKFold(5, "10D"), label="fwd", metric="mse").scores
         self.assertEqual(res[["train_rows", "test_rows", "purged", "embargoed"]].sum(axis=1).tolist(), [len(ts.X)] * 5)
         # a 6-row label: rows whose span meets the block's are 6 on each side of it
@@ -96,7 +96,7 @@ class KFoldSplits(unittest.TestCase):
                    {"embargo": 0.01}, {"embargo": None}):
             with self.subTest(kw), self.assertRaises(ValueError):
                 PurgedKFold(**kw)
-        ts = simple().frame(bars(20))
+        ts = simple().frame(bars(20), bar="1D")
         with self.assertRaisesRegex(ValueError, "12 folds need"):
             PurgedKFold(12, 0).bind(ts)
         with self.assertRaisesRegex(TypeError, r"bind\(ts\)"):
@@ -144,7 +144,7 @@ class WalkForwardSplits(unittest.TestCase):
         """A window that starts in a gap: its first row, not the calendar's, is when the model is needed."""
         df = bars(100)
         df = df.drop(df.index[60:70])
-        ts = simple(1).frame(df)  # a label known 2 rows later
+        ts = simple(1).frame(df, bar="1D")  # a label known 2 rows later
         (train, test), *_ = PurgedWalkForward("60D", "20D").bind(ts).split()
         self.assertEqual(ts.timestamp.iloc[test[0]], pd.Timestamp("2024-03-11", tz="UTC"))
         # row 59 (29 Feb) is known at the end of 12 March, row 58 at the end of the first test row, a bar too late
@@ -157,9 +157,83 @@ class WalkForwardSplits(unittest.TestCase):
             with self.subTest(kw), self.assertRaises(ValueError):
                 PurgedWalkForward(**{"train": "50D", "test": "20D", **kw})
         with self.assertRaisesRegex(ValueError, "no test window"):
-            PurgedWalkForward("500D", "20D").bind(simple().frame(bars(100)))
+            PurgedWalkForward("500D", "20D").bind(simple().frame(bars(100), bar="1D"))
         with self.assertRaisesRegex(TypeError, "bind"):
             PurgedWalkForward("50D", "20D").get_n_splits()
+
+
+class BarLengths(unittest.TestCase):
+    """The bar's length is declared, never read from the spacing of the rows: where bars differ in length the shortest
+    spacing ends the longer ones too early, and the splits train on labels nobody had yet. Each case knows when its bars
+    really end. ``bar`` is the longest one's length."""
+
+    @staticmethod
+    def cases():
+        daily, hours = bars(100, 1), bars(2400, 2, freq="1h")
+        after = bars(24 * 30, 2, start=daily.index[-1] + DAY, freq="1h")
+        york, months = bars(300, 1, tz=None), bars(120, 1, start="2015-01-01", freq="MS")
+        york.index = pd.date_range("2024-01-01", periods=300, tz="America/New_York")
+        mixed = long(A=daily, B=hours)
+        hour = pd.Timedelta("1h")
+        return {"a daily and an hourly instrument": (mixed, "1D", [t + (DAY if i == "A" else hour) for t, i in mixed.index]),
+                "daily, then hourly": (pd.concat([daily, after]), "1D", [*(daily.index + DAY), *(after.index + hour)]),
+                "New York midnights": (york, "25h", [t + pd.DateOffset(days=1) for t in york.index]),
+                "months": (months, "31D", [t + pd.DateOffset(months=1) for t in months.index])}
+
+    def look(self, data, bar, ends):
+        """The frame, and by row of it when its features and its label really are known, in µs."""
+        ts = simple(2).frame(data, bar=bar)  # a label known 3 rows later
+        end = np.array([t.value / 1000 for t in ends])
+        order = np.lexsort((ts._rows.lane, ts._rows.t))
+        return ts, end[order], ts._rows.ahead(end, 3, np.inf)[order]
+
+    def leaks(self, data, bar, ends) -> dict:
+        ts, end, known = self.look(data, bar, ends)
+        rows = ts._warm & ~np.isnan(ts._labels["fwd"])
+        v, days = ts._view("fwd"), (ts._start[-1] - ts._start[0]) / 86_400e6
+        out = {}
+        for delay in ("bar", "0s"):
+            for half in ("", "12h"):  # windows that start at midnight, and at midday
+                cv = PurgedWalkForward(f"{int(days * 0.4)}D{half}", f"{int(days * 0.1)}D", fit_delay=delay)
+                out[delay + half] = sum(int((known[rows][cv._known(v, ts, s, first)[0]] > end[ts._start == first].min()).sum())
+                                        for s, _, first in cv._windows(ts))
+        for n in (5, 7):
+            out[n] = sum(int(((end[rows][f["train"]] <= known[rows][f["test"]].max())
+                              & (known[rows][f["train"]] >= end[rows][f["test"]].min())).sum())
+                         for f in PurgedKFold(n, 0)._folds(v, ts))
+        return out
+
+    def test_no_label_is_early_and_nothing_leaks(self):
+        for name, case in self.cases().items():
+            with self.subTest(name):
+                ts, end, known = self.look(*case)
+                ok = np.isfinite(ts._known["fwd"]) & np.isfinite(known)
+                self.assertTrue((ts._known["fwd"][ok] >= known[ok]).all())
+                self.assertTrue((ts._end >= end).all())      # when a prediction for the row is stamped
+                self.assertTrue((ts._early <= end).all())    # `t0`
+                self.assertEqual(set(self.leaks(*case).values()), {0})
+
+    def test_monthly_predictions_are_never_stamped_before_the_month_ends(self):
+        from weir.ml import walk_forward_predict
+        data, bar, _ = self.cases()["months"]
+        ts = simple(2).frame(data, bar=bar)
+        pred = walk_forward_predict(ts, fit_mean, predict_mean, cv=PurgedWalkForward("1500D", "200D"), label="fwd").table
+        ends = [t + pd.DateOffset(months=1) for t in ts.X_all.index[-len(pred):]]
+        self.assertTrue((pred["known_at"].to_numpy() >= pd.DatetimeIndex(ends).to_numpy()).all())
+
+    def test_planted_bugs(self):
+        """The shortest spacing as the length, and one length for both ends of a span: both leak on the mixed panel."""
+        data, bar, ends = self.cases()["a daily and an hourly instrument"]
+        self.assertGreater(self.leaks(data, "1h", ends)["bar12h"], 0)
+        real = weir.ml.TrainingFrame.__init__
+
+        def one_length(ts, *a):
+            real(ts, *a)
+            ts._early = ts._end
+        with unittest.mock.patch.object(weir.ml.TrainingFrame, "__init__", one_length):
+            got = self.leaks(data, bar, ends)
+        self.assertGreater(got["0s"], 0)
+        self.assertGreater(got[5], 0)
 
 
 # --- the leaks, on noise ----------------------------------------------------------------------------------------
@@ -192,7 +266,7 @@ class LeaksOnNoise(unittest.TestCase):
         paths = 200 if SLOW else 80
         purged, open_ = [], []
         for seed in range(paths):
-            ts = noise.frame(walk(1500, seed))
+            ts = noise.frame(walk(1500, seed), bar="1D")
             purged.append(nearest_in_time(ts, PurgedKFold(10, embargo=0).bind(ts).split(), 20))
             open_.append(nearest_in_time(ts, Contiguous(10).split(ts.X), 20))
         se = np.std(purged) / np.sqrt(paths)
@@ -218,7 +292,7 @@ class LeaksOnNoise(unittest.TestCase):
         cv = PurgedWalkForward("600D", "60D")
         for seed in range(paths):
             df = walk(2400, 1000 + seed)
-            ts = noise.frame(df)
+            ts = noise.frame(df, bar="1D")
             folds = list(cv.bind(ts).split())
             known.append(neighbours(ts, folds, df["close"]))
             every.append(neighbours(ts, [(np.arange(test[0]), test) for _, test in folds], df["close"]))
@@ -240,7 +314,7 @@ class LeaksOnNoise(unittest.TestCase):
 
         def score():
             return np.mean([nearest_in_time(ts, PurgedKFold(10, embargo=0).bind(ts).split(), 20) for ts in frames])
-        frames = [noise.frame(walk(1500, s)) for s in range(40)]
+        frames = [noise.frame(walk(1500, s), bar="1D") for s in range(40)]
         honest = score()
         with folds_with(lambda v: (v.t0, v.t0)):  # spans that end where they start: no purge
             self.assertGreater(score(), honest + 0.08)
@@ -263,7 +337,7 @@ class ForeignSplitters(unittest.TestCase):
         return res, [w for w in got if issubclass(w.category, WeirWarning)]
 
     def test_the_leaking_rows_are_counted(self):
-        ts = simple().frame(bars(211))  # 200 rows, a label known 6 rows later
+        ts = simple().frame(bars(211), bar="1D")  # 200 rows, a label known 6 rows later
         res, got = self.count(ts, Contiguous(4))
         self.assertEqual(len(got), 1)
         self.assertEqual(got[0].filename, __file__)
@@ -288,14 +362,14 @@ class ForeignSplitters(unittest.TestCase):
         class Gap(Contiguous):
             def split(self, X, y=None, groups=None):
                 yield np.arange(0, 100), np.arange(107, 150)
-        self.assertEqual(self.count(simple().frame(bars(211)), Gap(1))[1], [])
+        self.assertEqual(self.count(simple().frame(bars(211), bar="1D"), Gap(1))[1], [])
 
     def test_boolean_masks(self):
         class Masks(Contiguous):
             def split(self, X, y=None, groups=None):
                 for a, b in super().split(X):
                     yield np.isin(np.arange(len(X)), a), np.isin(np.arange(len(X)), b)
-        ts = simple().frame(bars(100))
+        ts = simple().frame(bars(100), bar="1D")
         a, b = self.count(ts, Contiguous(3)), self.count(ts, Masks(3))
         pd.testing.assert_frame_equal(a[0].scores, b[0].scores)
 
@@ -324,7 +398,7 @@ class AutoEmbargo(unittest.TestCase):
         @training_set
         def f(t: Time, close: Price, volume: Volume):
             return TrainingSet(features(t, close, volume), {"y": fwd_return(close, 1)})
-        ts = f.frame(data, **kw)
+        ts = f.frame(data, **kw, bar="1D")
         with warnings.catch_warnings(record=True) as got:
             warnings.simplefilter("always")
             from weir.ml import _auto_embargo
@@ -416,7 +490,7 @@ class AutoEmbargo(unittest.TestCase):
             return TrainingSet({"e": eps.actual / close}, {"y": fwd_return(close, 1)})
         table = pd.DataFrame({"known_at": [df.index[3] + pd.Timedelta("1h")], "actual": [2.0]})
         with self.assertWarnsRegex(WeirWarning, "W0982.*an event input"):
-            PurgedKFold(3).bind(f.frame(df, eps=table))
+            PurgedKFold(3).bind(f.frame(df, eps=table, bar="1D"))
 
         @training_set
         def g(t: Time, close: Price):
@@ -427,13 +501,13 @@ class AutoEmbargo(unittest.TestCase):
         from weir.ml import _auto_embargo
         with warnings.catch_warnings():
             warnings.simplefilter("error")
-            self.assertEqual(_auto_embargo(g.frame(df, actions=none)), 4 * 86_400e6)
+            self.assertEqual(_auto_embargo(g.frame(df, actions=none, bar="1D")), 4 * 86_400e6)
 
     def test_an_explicit_embargo_reads_nothing_and_says_nothing(self):
         @training_set
         def f(close: Price):
             return TrainingSet({"m": ema(close, 20) / close}, {"y": fwd_return(close, 1)})
-        ts = f.frame(bars(200))
+        ts = f.frame(bars(200), bar="1D")
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             PurgedKFold(3, "5D").bind(ts)
@@ -475,7 +549,7 @@ class CrossValidate(unittest.TestCase):
                                        metric="mae").causal)
 
     def test_the_metrics(self):
-        ts = simple().frame(bars(100))
+        ts = simple().frame(bars(100), bar="1D")
         y = ts.y["fwd"]
         for metric, want in (("accuracy", 0.0), ("mse", None), ("mae", None)):
             res = cross_validate(ts, fit_mean, predict_mean, cv=PurgedKFold(3, 0), label="fwd", metric=metric)
@@ -486,7 +560,7 @@ class CrossValidate(unittest.TestCase):
             self.assertAlmostEqual(res.mean, res.scores["score"].mean())
 
     def test_mistakes(self):
-        ts = simple().frame(bars(100))
+        ts = simple().frame(bars(100), bar="1D")
         kw = {"cv": PurgedKFold(3, 0), "label": "fwd"}
         with self.assertRaisesRegex(ValueError, "metric must be"):
             cross_validate(ts, fit_mean, predict_mean, metric="auc", **kw)

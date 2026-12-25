@@ -1056,7 +1056,7 @@ class TrainingSet:
     def __call__(self, *args):
         self._need_compiled()
         if not _expr._TRACES:
-            raise TypeError(f"`{self.name}` is a training set; use `{self.name}.frame(data)`")
+            raise TypeError(f"`{self.name}` is a training set; use `{self.name}.frame(data, bar=...)`")
         loc = caller_loc()
         report(Diagnostic("W0110", f"the training set `{self.name}` is called inside another program", loc,
                           "its labels don't exist live", [f"`{self.name}.features(...)` gives its features"]))
@@ -1090,8 +1090,10 @@ class TrainingSet:
         and when each label is known. ``data`` and the other arguments are ``backtest``'s, a panel or one instrument;
         the rows need times (a ``DatetimeIndex`` or a ``Time`` input).
 
-        ``bar``: the bar's length (``"1D"``). By default the one the function's own timeframes or event inputs
-        declare, or else the shortest time between two rows of an instrument."""
+        ``bar``: the bar's length (``"1D"``), which says when a row, and so a label, is known. Needed unless the
+        function's own timeframes or event inputs declare it; it is never guessed from the spacing of the rows, which
+        would end the longer bars too early where lengths differ. Give the longest one there (``"31D"`` for monthly
+        bars): the shorter bars then end late, never early."""
         self._need_compiled()
         from .ml import TrainingFrame
         with warnings.catch_warnings(record=True) as caught:
@@ -1150,10 +1152,10 @@ class TrainingSet:
             lane, t, lanes, times = np.zeros(len(us), dtype=np.int64), np.arange(len(us)), 1, len(us)
         us = np.asarray(us, dtype=np.float64)
         rows = Rows(us, 0.0, lane, t, lanes, times, layout)
-        rows.bar = self._bar(rows, bar)
+        rows.bar = self._bar(bar)
         return rows, index, getattr(level, "tz", None)
 
-    def _bar(self, rows: Rows, bar) -> float:
+    def _bar(self, bar) -> float:
         from . import durations
         declared = {float(n.params[4]) for sig in (self.features, self._leaves) for n in sig.ir.nodes if n.op == "tf"}
         declared |= {float(d.bar) for _, d in self.features.event_inputs if d.bar}
@@ -1167,11 +1169,8 @@ class TrainingSet:
             return us
         if declared:
             return declared.pop()
-        us, lane = rows.us[rows.order], rows.lane[rows.order]
-        gaps = np.diff(us)[np.diff(lane) == 0]
-        if not len(gaps):
-            raise ValueError("the bar's length can't be read from one row per instrument: pass bar=\"1D\"")
-        return float(gaps.min())
+        raise ValueError(f"`{self.name}.frame` needs bar=, the bar's length, to know when each label is known: e.g. "
+                         "bar=\"1D\". If the bars differ in length, give the longest (\"31D\" for monthly bars)")
 
 
 def _declared(fn, args) -> tuple:

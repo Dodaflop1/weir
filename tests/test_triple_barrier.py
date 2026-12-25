@@ -87,7 +87,7 @@ def compare(case, df, max_bars, costs=None, tick=None, engine="python", delists=
     panel = long(A=df, Z=other) if delists else None
     seen, real = [], labels._walk
     with unittest.mock.patch.object(labels, "_walk", lambda *a: seen.append(real(*a)) or seen[-1]):
-        fr = ts.frame(panel if delists else df, engine=engine)
+        fr = ts.frame(panel if delists else df, engine=engine, bar="1D")
     got = pd.DataFrame({k: v for k, v in seen[-1].items()},
                        index=(panel if delists else df).index)
     got = got.xs("A", level=1) if delists else got
@@ -163,7 +163,7 @@ class AgainstTheBroker(unittest.TestCase):
         """And its label is the barrier, with the return's sign at the time limit."""
         df = rough(200, 5)
         df["way"] = 1.0
-        a, b = labelled(4, side=False).frame(df), labelled(4).frame(df)
+        a, b = labelled(4, side=False).frame(df, bar="1D"), labelled(4).frame(df, bar="1D")
         for part in ("ret", "bars", "barrier"):
             same(a._labels[part], b._labels[part])
         by = a._labels["barrier"]
@@ -318,7 +318,7 @@ class HandCases(unittest.TestCase):
         def f(open: Price, high: Price, low: Price, close: Price):
             tb = triple_barrier(open, high, low, upper=rolling_std(log_return(close), 3), lower=0.01, max_bars=2)
             return TrainingSet({"one": close / close}, {"y": tb.ret})
-        fr = f.frame(bars(20))
+        fr = f.frame(bars(20), bar="1D")
         self.assertTrue(np.isnan(fr._labels["y"][:3]).all())
         self.assertTrue(np.isfinite(fr._labels["y"][3:17]).all())
         self.assertEqual(fr.censored.loc["y"].sum(), int(np.isinf(fr._known["y"]).sum()))
@@ -340,7 +340,7 @@ class HandCases(unittest.TestCase):
         def f(open: Price, high: Price, low: Price, close: Price, way: Ratio):
             tb = triple_barrier(open, high, low, upper=0.05, lower=0.05, max_bars=3, side=way)
             return TrainingSet({"one": close / close}, {"y": tb.label, "r": tb.ret})
-        fr = f.frame(table([FLAT] * 9, {"way": [0, 1, np.nan, -1, 1, 1, 1, 1, 1]}))
+        fr = f.frame(table([FLAT] * 9, {"way": [0, 1, np.nan, -1, 1, 1, 1, 1, 1]}), bar="1D")
         self.assertEqual([np.isnan(v) for v in fr._labels["y"]], [True, False, True, False, False] + [True] * 4)
         self.assertEqual(fr.censored.loc["y"].tolist(), [4, 0])
 
@@ -409,27 +409,27 @@ class AsLabels(unittest.TestCase):
         df = rough(120, 8)
         df["down"] = df["down"].fillna(0.01)
         f = labelled(6)
-        base = f.frame(df)
+        base = f.frame(df, bar="1D")
         rng, sharp = np.random.default_rng(0), 0
         for cut in range(20, 110, 3):
             now = (df.index[cut] + pd.Timedelta("1D")).value / 1000
             other = df.copy()
             m = rng.uniform(0.5, 2.0, len(df) - cut - 1)
             other.iloc[cut + 1:, :4] = other.iloc[cut + 1:, :4].to_numpy() * m[:, None]
-            again = f.frame(other)
+            again = f.frame(other, bar="1D")
             done = base._known["ret"] <= now
             for name in f.labels:
                 same(again._labels[name][done], base._labels[name][done])
             np.testing.assert_array_equal(again._known["ret"][done], base._known["ret"][done])
             touched = df.copy()
             touched.iloc[cut, :4] *= 1.3
-            again = f.frame(touched)
+            again = f.frame(touched, bar="1D")
             at = np.flatnonzero((base._known["ret"] == now) & np.isfinite(base._labels["ret"]))
             sharp += int((again._labels["ret"][at] != base._labels["ret"][at]).sum())
         self.assertGreater(sharp, 10)
 
     def test_the_bound_and_the_tighter_spans(self):
-        ts = labelled(20).frame(rough(300, 4))
+        ts = labelled(20).frame(rough(300, 4), bar="1D")
         span = (ts.t1["ret"] - ts.t0) / pd.Timedelta("1D")
         self.assertLessEqual(span.max(), 21)
         self.assertLess(span.median(), 6)  # most end early, so fewer rows are purged than a fixed 21
@@ -452,8 +452,8 @@ class AsLabels(unittest.TestCase):
             tb = triple_barrier(adjusted(open), adjusted(high), adjusted(low), upper=up, lower=down, max_bars=5,
                                 costs=Costs(commission_pct=0.1))
             return TrainingSet({"one": close / close}, tb._asdict())
-        a = f.frame(halves, actions=actions)
-        b = f.frame(whole, actions=actions.iloc[:0])
+        a = f.frame(halves, actions=actions, bar="1D")
+        b = f.frame(whole, actions=actions.iloc[:0], bar="1D")
         np.testing.assert_allclose(a._labels["ret"], b._labels["ret"], atol=1e-12)
         same(a._labels["barrier"], b._labels["barrier"])
 
@@ -461,7 +461,7 @@ class AsLabels(unittest.TestCase):
         ts, df = labelled(5, COSTS["percent"]), rough(80, 2)
         real = labels._walk
         with unittest.mock.patch.object(labels, "_walk", side_effect=real) as walk:
-            frames = [ts.frame(df, engine=e) for e in ENGINES]
+            frames = [ts.frame(df, engine=e, bar="1D") for e in ENGINES]
         self.assertEqual(walk.call_count, len(ENGINES))
         for name in ts.labels:
             same(frames[0]._labels[name], frames[-1]._labels[name])
@@ -546,9 +546,9 @@ class Refusals(unittest.TestCase):
             tb = triple_barrier(open, high, low, upper=0.02, lower=0.02, max_bars=5)
             return TrainingSet({"m": open / lag(open, 1)}, {"y": tb.ret})
         a, b = (bars(n)[["open", "high", "low"]] for n in (40, 30))
-        f.frame(a)
+        f.frame(a, bar="1D")
         with self.assertRaisesRegex(ValueError, "add an input `close: Price`"):
-            f.frame(long(A=a, B=b))
+            f.frame(long(A=a, B=b), bar="1D")
 
 
 if __name__ == "__main__":

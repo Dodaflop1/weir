@@ -73,7 +73,7 @@ def panel(d=None):
 class WhatIsPredicted(unittest.TestCase):
     def test_every_row_whose_features_are_known(self):
         """The rows before a delisting and at the data's end, whose labels never came to be known, included."""
-        ts = momentum.frame(panel())
+        ts = momentum.frame(panel(), bar="1D")
         for label in ("fwd", "tb"):
             pred = walk_forward_predict(ts, fit, predict, cv=CV, label=label)
             first = pd.Timestamp("2024-01-01", tz="UTC") + pd.Timedelta("60D")
@@ -86,7 +86,7 @@ class WhatIsPredicted(unittest.TestCase):
             self.assertEqual(pred.windows["rows"].sum(), len(want))
 
     def test_each_model_sees_only_labels_known_in_time(self):
-        ts = momentum.frame(panel())
+        ts = momentum.frame(panel(), bar="1D")
         for fit_delay, delay in (("bar", DAY), ("0s", 0 * DAY), ("4D", 4 * DAY)):
             for label in ("fwd", "tb"):
                 seen = []
@@ -107,14 +107,14 @@ class WhatIsPredicted(unittest.TestCase):
                 self.assertTrue((pred.table["known_at"] >= pred.table["window"].map(pred.windows["ready_by"])).all())
 
     def test_rolling_windows(self):
-        ts = momentum.frame(panel())
+        ts = momentum.frame(panel(), bar="1D")
         pred = walk_forward_predict(ts, lambda X, y: X, lambda X, Z: np.zeros(len(Z)),
                                     cv=PurgedWalkForward("40D", "20D", anchored=False), label="fwd")
         for X, w in zip(pred.models, pred.windows.itertuples()):
             self.assertGreaterEqual(X.index.get_level_values(0).min(), w.test_start - pd.Timedelta("40D"))
 
     def test_the_predictions_are_the_models(self):
-        ts = momentum.frame(panel())
+        ts = momentum.frame(panel(), bar="1D")
         pred = walk_forward_predict(ts, fit, predict, cv=CV, label="fwd")
         for w, model in enumerate(pred.models):
             mine = pred.table[pred.table["window"] == w]
@@ -122,7 +122,7 @@ class WhatIsPredicted(unittest.TestCase):
             np.testing.assert_allclose(mine["p"], predict(model, ts.X_all.loc[index]), rtol=1e-12)
 
     def test_several_values_and_a_delay(self):
-        ts = momentum.frame(bars(150))
+        ts = momentum.frame(bars(150), bar="1D")
         pred = walk_forward_predict(ts, fit, lambda m, X: np.c_[predict(m, X), np.ones(len(X))], cv=CV, label="fwd",
                                     delay="90min")
         self.assertEqual(list(pred.table.columns),
@@ -140,7 +140,7 @@ class WhatIsPredicted(unittest.TestCase):
         np.testing.assert_array_equal(out["p"][shown.index[1:]], shown.iloc[:-1])
 
     def test_no_model_no_prediction(self):
-        ts = momentum.frame(bars(90))
+        ts = momentum.frame(bars(90), bar="1D")
         with self.assertRaisesRegex(ValueError, "no test window"):
             walk_forward_predict(ts, fit, predict, cv=PurgedWalkForward("200D", "20D"), label="fwd")
         early = walk_forward_predict(ts, fit, predict, cv=PurgedWalkForward("5D", "5D"), label="fwd")
@@ -151,7 +151,7 @@ class WhatIsPredicted(unittest.TestCase):
 class Truncation(unittest.TestCase):
     def check(self, make=walk_forward_predict):
         data = lanes()
-        base = {label: make(momentum.frame(panel(data)), fit, predict, cv=CV, label=label).table for label in ("fwd", "tb")}
+        base = {label: make(momentum.frame(panel(data), bar="1D"), fit, predict, cv=CV, label=label).table for label in ("fwd", "tb")}
         rng = np.random.default_rng(0)
         for cut in (61, 75, 84, 100, 108, 120, 139):
             now = data["A"].index[cut] + DAY
@@ -161,7 +161,7 @@ class Truncation(unittest.TestCase):
                 late = df.index + DAY > now
                 df.loc[late, ["open", "high", "low", "close"]] *= rng.uniform(0.5, 2.0, (int(late.sum()), 1))
                 changed[name] = df
-            ts = momentum.frame(panel(changed))
+            ts = momentum.frame(panel(changed), bar="1D")
             for label, want in base.items():
                 got = make(ts, fit, predict, cv=CV, label=label).table
                 a, b = got[got["known_at"] <= now], want[want["known_at"] <= now]
@@ -169,7 +169,7 @@ class Truncation(unittest.TestCase):
                 pd.testing.assert_frame_equal(a, b, check_exact=True)
             # and with the data after it gone, not just changed (C's delisting is then the data's end, or never seen)
             short = {n: df[df.index + DAY <= now] for n, df in data.items()}
-            ts = momentum.frame(panel({n: d for n, d in short.items() if len(d)}))
+            ts = momentum.frame(panel({n: d for n, d in short.items() if len(d)}), bar="1D")
             got = make(ts, fit, predict, cv=CV, label="fwd").table
             want = base["fwd"][base["fwd"]["known_at"] <= now]
             pd.testing.assert_frame_equal(got.reset_index(drop=True), want.reset_index(drop=True), check_exact=True)
@@ -207,7 +207,7 @@ class Truncation(unittest.TestCase):
 
 class Construction(unittest.TestCase):
     def setUp(self):
-        self.pred = walk_forward_predict(momentum.frame(panel()), fit, predict, cv=CV, label="fwd")
+        self.pred = walk_forward_predict(momentum.frame(panel(), bar="1D"), fit, predict, cv=CV, label="fwd")
 
     def test_a_model_that_could_not_have_existed(self):
         p = self.pred
@@ -229,7 +229,7 @@ class Construction(unittest.TestCase):
         self.assertIn("trained on the past alone", repr(p))
 
     def test_other_splitters(self):
-        ts = momentum.frame(bars(200))
+        ts = momentum.frame(bars(200), bar="1D")
 
         class Expanding:
             def __init__(self, gap):
@@ -254,7 +254,7 @@ class Construction(unittest.TestCase):
         pd.testing.assert_frame_equal(a.table, walk_forward_predict(ts, fit, predict, cv=CV, label="fwd").table)
 
     def test_mistakes(self):
-        ts = momentum.frame(bars(200))
+        ts = momentum.frame(bars(200), bar="1D")
         with self.assertRaisesRegex(TypeError, "TrainingFrame"):
             walk_forward_predict(ts.X, fit, predict, cv=CV, label="fwd")
         with self.assertRaisesRegex(ValueError, "not one of the labels"):
@@ -274,7 +274,7 @@ class CrossValidationsPredictions(unittest.TestCase):
 
     def test_refused_as_an_event_input_and_as_a_column(self):
         data = panel()
-        ts = momentum.frame(data)
+        ts = momentum.frame(data, bar="1D")
         for cv in (PurgedKFold(4, 0), CV):  # even walk-forward's: only rows whose label came to be known have one
             oof = cross_validate(ts, fit, predict, cv=cv, label="fwd", metric="mse").predictions
             self.assertIsInstance(oof, OutOfFold)
@@ -295,7 +295,7 @@ class CrossValidationsPredictions(unittest.TestCase):
         self.assertIn("not for trading", repr(oof))
 
     def test_what_they_hold(self):
-        ts = momentum.frame(panel())
+        ts = momentum.frame(panel(), bar="1D")
         res = cross_validate(ts, fit, predict, cv=PurgedKFold(4, 0), label="fwd", metric="mse")
         t = res.predictions.table
         self.assertEqual(list(t.columns), ["p", "y", "fold"])
@@ -307,7 +307,7 @@ class CrossValidationsPredictions(unittest.TestCase):
 class Trading(unittest.TestCase):
     def test_each_prediction_is_visible_on_its_own_row_and_fills_at_the_next_open(self):
         df = bars(150)
-        pred = walk_forward_predict(momentum.frame(df), fit, predict, cv=CV, label="fwd")
+        pred = walk_forward_predict(momentum.frame(df, bar="1D"), fit, predict, cv=CV, label="fwd")
         p = pd.Series(pred.table["p"].to_numpy(), index=pred.table["known_at"] - DAY)
         for e in ENGINES:
             res = follow_one.backtest(df, pred=pred.table, engine=e)
@@ -319,7 +319,7 @@ class Trading(unittest.TestCase):
 
     def test_the_engines_agree_on_a_panel(self):
         data = panel()
-        pred = walk_forward_predict(momentum.frame(data), fit, predict, cv=CV, label="tb")
+        pred = walk_forward_predict(momentum.frame(data, bar="1D"), fit, predict, cv=CV, label="tb")
         got = [follow.backtest(data, pred=pred.table, engine=e) for e in ENGINES]
         self.assertGreater(len(got[0].trades), 10)
         for other in got[1:]:
@@ -329,7 +329,7 @@ class Trading(unittest.TestCase):
         """The design's recipe (§4): a bar ends, the features' signal steps, the window's model predicts, the prediction
         is pushed, the strategy steps. A new model takes over at each window's start."""
         df = bars(150, 7)
-        ts = momentum.frame(df)
+        ts = momentum.frame(df, bar="1D")
         pred = walk_forward_predict(ts, fit, predict, cv=CV, label="tb")
         starts = list(pred.windows["test_start"])
         for e in ENGINES:

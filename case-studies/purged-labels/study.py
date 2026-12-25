@@ -94,7 +94,7 @@ def follow(t: Time, open: Price, high: Price, low: Price, close: Price, pred: Ev
 
 def honest(data: pd.DataFrame, runs: int) -> dict:
     """Purged k-fold, purged walk-forward, and the walk-forward predictions traded, against random entries."""
-    ts = lean.frame(data)
+    ts = lean.frame(data, bar="1D")
     folds = cross_validate(ts, fit, predict, cv=PurgedKFold(10), label="fwd_5", metric=correlation).scores["score"]
     pred = walk_forward_predict(ts, fit, predict, cv=PurgedWalkForward("365D", "90D"), label="fwd_5")
     values = pred.table.set_index([pred.table["known_at"] - pd.Timedelta("1D"), "instrument"])["p"].rename_axis(
@@ -182,7 +182,8 @@ def habits(paths: int, days: int) -> dict:
     cv = PurgedWalkForward("600D", "20D")
     for _ in range(paths):
         walk = 100 * np.exp(np.cumsum(rng.normal(0, 0.01, days)))
-        ts = slow.frame(pd.DataFrame({"close": walk}, index=pd.date_range("2015-01-01", periods=days, tz="UTC")))
+        prices = pd.DataFrame({"close": walk}, index=pd.date_range("2015-01-01", periods=days, tz="UTC"))
+        ts = slow.frame(prices, bar="1D")
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", weir.WeirWarning)      # W0981, which says exactly this
             for name, split in (("shuffled", Shuffled(5)), ("purged", PurgedKFold(5)), ("no_gap", NoGap(cv, ts, "up")),
@@ -207,7 +208,7 @@ def intervals(panels: int, days: int) -> dict:
     out = {"hansen_hodrick": 0, "iid": 0}
     for seed in range(panels):
         data = panel(20, days, 0.0, 5000 + seed)
-        y = scored.frame(data).y["fwd_20"]
+        y = scored.frame(data, bar="1D").y["fwd_20"]
         for how in out:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", weir.WeirWarning)  # W0977 on the second
