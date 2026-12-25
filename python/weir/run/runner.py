@@ -524,7 +524,8 @@ class Runner:
     def _snapshot(self, days) -> tuple:
         """The run's snapshot, and what the model gave from the start of its day to it, by day: ``{t: step}``, as the
         run wrote it. ``Unusable`` when the files don't go with it."""
-        s = state.read(self.run_dir, self.strategy, self.fingerprint, self.engine, self.name if self.single else None)
+        s = state.read(self.run_dir, self.strategy, self.fingerprint, self.engine, self.single,
+                       self.name if self.single else None)
         if s.day not in days:
             raise state.Unusable(f"{state.DAY} is of a day that the bars journal doesn't have")
 

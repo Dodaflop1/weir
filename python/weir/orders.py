@@ -4339,12 +4339,16 @@ class LiveStrategy(LiveSignal):
             named = {**named, SPLIT_INPUT: live_splits(self).peek(None, t_split)}
         time = self._ids_time
         if time is not None:  # its time, read once: the engine and the ids both use it
+            at = self._names.index(time)
             if named:
-                if time in named:
-                    named = {**named, time: clock.scalar_us(named[time], time)}
-            elif len(values) == len(self._names):
-                at = self._names.index(time)
-                values = (*values[:at], clock.scalar_us(values[at], time), *values[at + 1:])
+                t_us = clock.scalar_us(named[time], time) if time in named else math.inf
+            else:
+                t_us = clock.scalar_us(values[at], time) if len(values) == len(self._names) else math.inf
+            if abs(t_us) <= clock.MAX_US:  # a datetime past the year 2255 is taken only as a datetime
+                if named:
+                    named = {**named, time: t_us}
+                else:
+                    values = (*values[:at], t_us, *values[at + 1:])
         row = self._row
         done = False
         try:
@@ -4366,8 +4370,7 @@ class LiveStrategy(LiveSignal):
         step = _step(self.signal, v)
         if time is not None:
             ids = self._order_ids(fresh=row == 0)
-            t = named[time] if named else values[at]
-            ids.step(int(t), step, lambda: {n: math.nan if x is None else x for n, x in
+            ids.step(int(t_us), step, lambda: {n: math.nan if x is None else x for n, x in
                                             zip(self._names, values or map(named.get, self._names))})
         return step
 
