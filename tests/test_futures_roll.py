@@ -139,6 +139,7 @@ class Compatibility(unittest.TestCase):
     CHANGED = {"p1_explain_W0217", "p1_explain_W0964", "p1_explain_W0969"}
     CHANGED |= {"p1_explain_W0220", "p1_explain_W0221"}  # LUC-150: they name where `restated=` really is
     CHANGED.add("p1_explain_W0219")  # design 0020's phase 4, merged since: a dividend pushed twice too
+    CHANGED |= {f"p1_explain_W021{c}" for c in (4, 5, 6)}  # design 0020's phase 5: back-adjusted prices
 
     def test_programs_without_futures_and_futures_signals_are_unchanged(self):
         import futures_roll_compat

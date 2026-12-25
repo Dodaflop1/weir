@@ -8,6 +8,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use crate::cs::{plant, Bug};
+use crate::ir::MAX_VERSION;
 use crate::panel_tests::same;
 use crate::{EventColumns, Program, Stream, TickError};
 
@@ -37,15 +38,15 @@ fn rows(name: &str) -> Vec<(Vec<f64>, Vec<f64>)> {
     }).collect()
 }
 
-/// `v18_adjusted` live, each action pushed just before the first row that can see it, with a snapshot and restore
+/// The golden program `name` (`v18_adjusted`, `v33_back_adjusted`) live, each action pushed just before the first row that can see it, with a snapshot and restore
 /// before row `split`: whether every output matches the golden file.
-fn single_matches(split: usize) -> bool {
-    let p = Program::from_ir(&golden("v18_adjusted.weir-ir")).unwrap();
-    let acts = actions("v18_adjusted.events");
+fn live_matches(name: &str, split: usize) -> bool {
+    let p = Program::from_ir(&golden(&format!("{name}.weir-ir"))).unwrap();
+    let acts = actions(&format!("{name}.events"));
     let mut s = p.stream();
     let mut out = vec![0.0; p.outputs().len()];
     let (mut ok, mut next) = (true, 0);
-    for (r, (ins, want)) in rows("v18_adjusted.golden").iter().enumerate() {
+    for (r, (ins, want)) in rows(&format!("{name}.golden")).iter().enumerate() {
         if r == split {
             s = Stream::restore(&p, &s.snapshot()).unwrap();
         }
@@ -57,6 +58,10 @@ fn single_matches(split: usize) -> bool {
         ok &= out.iter().zip(want).all(|(&a, &b)| same(a, b));
     }
     ok
+}
+
+fn single_matches(split: usize) -> bool {
+    live_matches("v18_adjusted", split)
 }
 
 /// `v18_adjusted`'s backtest: whether it matches the golden file.
@@ -284,4 +289,76 @@ fn a_dividend_before_a_split_on_one_row_is_divided_by_it() {
     let mut s = Stream::restore(&p, &s.snapshot()).unwrap();
     s.update_into(&[T0 + 8.0 * D], &mut out).unwrap(); // the days between have no row
     assert_eq!(out, [8.0, 1.25, 1.0 / 8.0 + 0.25 / 4.0 + 0.125, 2.0 * 4.0 / 1.25]);
+}
+
+/// The offset of back-adjusted prices (phase 5) as an output: channel 4 of an `actions` input with a `gap` field.
+fn gap_text(version: u32) -> String {
+    format!("weir-ir {version}\nsignal gaps\ninput 0 t Time time\noutput 0 g Price\ninputs 1\n\
+             event 0 actions scope instrument bar 0.0 delay 0.0 period 0 revision 0 fields 5\n\
+             field 0 0 effective Time time\nfield 0 1 split Ratio\nfield 0 2 cash Price\nfield 0 3 roll Ratio\n\
+             field 0 4 gap Price\nevprog 0 0\nnodes 1\nadjust 0 2 0.0 4.0\noutputs 1 0\n")
+}
+
+#[test]
+fn hand_case_of_the_gaps() {
+    let p = Program::from_ir(&gap_text(MAX_VERSION)).unwrap();
+    let mut s = p.stream();
+    s.push_event(0, T0 + D, &[T0 - D, 1.0, 0.0, 1.0, 9.0]).unwrap(); // before the data: absorbed
+    s.push_event(0, T0 + D, &[T0 + 3.0 * D, 1.0, 0.0, 1.0, 2.5]).unwrap();
+    s.push_event(0, T0 + D, &[T0 + 3.5 * D, 1.0, 0.0, 1.0, -4.0]).unwrap();
+    let mut got = Vec::new();
+    for i in 0..5 {
+        if i == 3 {
+            s = Stream::restore(&p, &s.snapshot()).unwrap(); // with two rolls pending
+        }
+        let mut out = [0.0];
+        s.update_into(&[T0 + i as f64 * D], &mut out).unwrap();
+        got.push(out[0]);
+    }
+    assert_eq!(got, [0.0, 0.0, 0.0, 2.5, -1.5]);
+    assert_eq!(s.adjust_state().unwrap()[8], -1.5);
+    let e = s.push_event(0, T0 + 5.0 * D, &[T0 + 6.0 * D, 1.0, 0.0, 1.0, f64::NAN]).unwrap_err();
+    assert!(matches!(e, TickError::ActionValue { field: 4, .. }), "{e}");
+    assert!(e.to_string().contains("gap"), "{e}");
+}
+
+#[test]
+fn a_gap_field_needs_its_ir_and_its_channel_the_field() {
+    let needs = format!("needs IR {MAX_VERSION}");
+    for (text, want) in [
+        (gap_text(27), "unknown channel 4"),
+        (gap_text(27).replace("0.0 4.0", "0.0 1.0"), &needs),
+        (gap_text(MAX_VERSION).replace("fields 5", "fields 4").replace("field 0 4 gap Price\n", ""), "has no `gap` field"),
+        (gap_text(MAX_VERSION).replace("0.0 4.0", "0.0 5.0"), "unknown channel 5 (0 to 4)"),
+        (gap_text(MAX_VERSION).replace("gap Price", "gap Ratio"), "isn't an `actions` input"),
+    ] {
+        let e = Program::from_ir(&text).unwrap_err().to_string();
+        assert!(e.contains(want), "{want}: {e}");
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
+fn planted_gap_bugs_are_caught() {
+    let splits = [6, 30, 52, 68, 101];
+    let good = || live_matches("v33_back_adjusted", usize::MAX)
+        && splits.iter().all(|&k| live_matches("v33_back_adjusted", k));
+    assert!(good());
+    for bug in [Bug::GapsNotSaved, Bug::GapAddedWhenTaken, Bug::ActionAppliedWhenVisible, Bug::PendingActionsNotSaved] {
+        plant(Some(bug));
+        let caught = !good();
+        plant(None);
+        assert!(caught, "{bug:?} wasn't caught by v33_back_adjusted");
+    }
+}
+
+#[test]
+fn a_chain_with_gaps_is_refused() {
+    let text = golden("v26_futures_legs.weir-ir").replace("weir-ir 26", &format!("weir-ir {MAX_VERSION}"));
+    Program::from_ir(&text).unwrap();
+    let gaps = text.replace("fields 4\n", "fields 5\n")
+        .replace("field 0 3 roll Ratio\n", "field 0 3 roll Ratio\nfield 0 4 gap Price\n");
+    assert_ne!(gaps, text);
+    let e = Program::from_ir(&gaps).unwrap_err().to_string();
+    assert!(e.contains("rolls by ratio"), "{e}");
 }

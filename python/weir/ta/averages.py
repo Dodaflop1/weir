@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import math
+
 from ..expr import ffill, rolling_mean, rolling_weighted, scan, where
 from ..expr import ema as _ema
 from ..units import Bool
@@ -21,6 +23,13 @@ def seeded(x, n, alpha):
     bars (§3.5)."""
     seed = ffill(rolling_mean(x, n))  # NaN until the first full window, then never NaN
     keep = 1.0 - alpha
+    if x.ty.is_point:  # a back-adjusted price (design 0020, §4.6): the same average, written with differences
+
+        def step(is_seeded, s):
+            return True, where(is_seeded, s + alpha * (x - s), seed)
+
+        _, s = scan((False, math.nan), step, unit=(Bool, x.ty))
+        return s
 
     def step(is_seeded, s):
         return True, where(is_seeded, alpha * x + keep * s, seed)

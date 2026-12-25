@@ -25,7 +25,7 @@ from . import durations
 from .diagnostics import Diagnostic, Loc, WeirError, caller_loc
 from .durations import is_duration as _is_duration
 from .ticks import MAX_TICKS, NEAREST_TIES_UP, ticks_to_price
-from .units import (CASH_ADJ, ERROR, MAX_TICK_PART, SPLIT_ADJ, Bool, Category, Duration, Price, Ratio, Time, Type,
+from .units import (BACK_ADJUSTED, CASH_ADJ, ERROR, MAX_TICK_PART, SPLIT_ADJ, Bool, Category, Duration, Price, Ratio, Time, Type,
                     Volume, decimal_fraction, tick_fits, tick_text)
 
 # ---------------------------------------------------------------------------
@@ -942,6 +942,11 @@ def _literal_type(other: Type, value, adopts: bool, loc, op=None) -> Type:
     """The unit a bare number takes next to a series of unit ``other``."""
     if not adopts or not _is_number(value):
         return Ratio
+    if other.is_point:  # design 0020, §4.6: 0 is a fixed level too, on a price known up to an offset
+        if math.isnan(value) or math.isinf(value):
+            return other
+        _report_once(_adj_level(other, value, op, loc))
+        return ERROR
     if other.adjusted and not _scale_free(value):  # design 0020, D3
         _report_once(_adj_level(other, value, op, loc))  # one call (`ta.stdev`) may compare twice
         return ERROR
@@ -963,6 +968,15 @@ def _adj_level(ty: Type, value, op, loc) -> Diagnostic:
     """W0214: an adjusted quantity next to a fixed number (design 0020, D3, §5)."""
     verb = _ADJ_VERB.get(op, "combined with")
     lit = repr(value) if not isinstance(value, float) or not value.is_integer() or ty.vendor else str(int(value))
+    if ty.is_point:
+        head, why = (("lookahead bias: ", "its offset is the sum of later rolls' gaps") if ty.vendor else
+                     ("", "its offset depends on where the data starts"))
+        return Diagnostic("W0214", f"{head}`{ty.name}` {verb} the fixed level `{lit}`: a back-adjusted level is not a "
+                          "price that traded", loc, why,
+                          ["take a difference first, which has no offset: `p - lag(p, 1) > 5`" if ty.vendor else
+                           f"compare the price that traded: `close {_SYMBOL.get(op, '>')} {lit}`, or `as_traded(p)`",
+                           "or compare two back-adjusted values: `p > ema(p, 50)`; only NaN and ±inf mean the same at "
+                           "every offset"])
     if ty.vendor:
         return Diagnostic("W0214", f"lookahead bias: `{ty.name}` {verb} the fixed level `{lit}`: its scale depends on "
                           "later splits", loc, "on that day the stock never traded at this adjusted price",
@@ -988,6 +1002,10 @@ def _adj_clash(a: Type, b: Type, op, loc) -> bool:
         why = f"the `{raw.name}` traded, the other side is adjusted"
         hint = ("compare like with like: both raw (`close`), both adjusted (`adjusted(close)`), or the adjusted side "
                 "in the shares trading on that row (`as_traded(x)`)")
+        if a.is_point or b.is_point:
+            hint = ("compare like with like: both raw (`close`), or both back-adjusted"
+                    + ("" if a.vendor or b.vendor else " (`adjusted(close, method=\"difference\")`), or the back-adjusted "
+                       "side in the contract trading on that row (`as_traded(x)`)"))
     vendor = a.vendor or b.vendor
     head = "lookahead bias: " if vendor else ""
     what = "compare" if op in _COMPARE else "choose between" if op == "where" else f"use `{sym}` on"
@@ -1028,6 +1046,66 @@ def _time_binary(op: str, a: Expr, b: Expr, loc) -> Expr:
                       f"left is {ta.name}, right is {tb.name}",
                       hints.get(op, ["timestamps can only be subtracted, shifted by a duration and compared; "
                                      "use calendar fields such as `hour(t, tz)` for arithmetic"])))
+    return _poison(loc)
+
+
+# design 0020, §4.6: the functions that may take a back-adjusted price, a price up to an offset. Weights that sum to 1
+# keep the offset, so these are back-adjusted prices too; a spread, a rank or a count drops it.
+_POINT_KEEPS = {"lag", "diff", "ffill", "valuewhen", "ema", "rolling_mean", "expanding_mean", "rolling_min",
+                "rolling_max", "highest", "lowest", "cummax", "cummin", "rolling_median", "rolling_quantile",
+                "rolling_weighted", "rolling_regression", "crossover", "crossunder", "as_float", "first", "last", "max",
+                "min"}
+_POINT_DROPS = {"isnan", "rolling_std", "rolling_var", "expanding_std", "rolling_meandev", "rolling_rank", "rolling_cov",
+                "rolling_corr", "rolling_skew", "rolling_kurt", "bars_since_highest", "bars_since_lowest", "count"}
+# these say why themselves (W0214, W0215, W0216)
+_POINT_REPORTS = {"adjusted", "as_traded", "retick", *("cs_rank", "cs_zscore", "cs_demean", "cs_mean", "cs_sum", "cs_std",
+                                                       "cs_top", "cs_bottom", "cs_count")}
+
+
+def _spread(ty: Type) -> Type:
+    """The unit of a difference or a spread of values of type ``ty``: a back-adjusted price's offset cancels."""
+    return Price if ty.is_point else ty
+
+
+def _point_misuse(what: str, ty: Type, loc) -> Diagnostic:
+    """W0214: a back-adjusted price where its unknown offset doesn't cancel (design 0020, §4.6)."""
+    return Diagnostic("W0214", f"{what} depends on the unknown offset of a `{ty.name}`", loc, f"this is {ty.name}",
+                      ["a ratio, a logarithm or a multiple of it changes with where the data starts (or, on a vendor's "
+                       "series, with later rolls), and it can be negative; its differences don't change",
+                       "take a difference first (`p - lag(p, 1)`, `ema(p, 20) - p` are prices), or adjust by ratio for "
+                       "returns: `adjusted(close)`"])
+
+
+def _point_binary(op: str, a: Expr, b: Expr, loc) -> Expr:
+    """Back-adjusted prices subtract to prices, shift by prices, and compare; nothing else (design 0020, §4.6), as
+    ``_time_binary`` does for instants."""
+    ta, tb = a.ty, b.ty
+    if ta.is_point and tb == ta:
+        if op == "sub":
+            return Expr("sub", (a, b), (), Price, loc)
+        if op in _COMPARE or op in ("min2", "max2"):
+            return Expr(op, (a, b), (), Bool if op in _COMPARE else ta, loc)
+    if op == "sub" and ta.is_point and tb == Price:
+        return Expr("sub", (a, b), (), ta, loc)
+    if op == "add" and {ta.kind, tb.kind} == {"point", "num"} and Price in (ta, tb):
+        return Expr("add", (a, b), (), ta if ta.is_point else tb, loc)
+    sym = _SYMBOL.get(op, op)
+    if ta.is_point and tb == ta:
+        hints = {"add": ["two back-adjusted prices have two offsets: a midpoint is `low + (high - low) / 2`"],
+                 "div": ["a ratio of back-adjusted prices is not causal: divide a difference by a raw price, "
+                         "`(p - lag(p, 1)) / lag(close, 1)`, or adjust by ratio, `adjusted(close)`"]}
+        report(Diagnostic("W0214", f"cannot use `{sym}` on `{ta.name}` and `{tb.name}`: the result depends on the "
+                          "unknown offset", loc, f"both are {ta.name}",
+                          hints.get(op, ["they can only be subtracted, shifted by a price and compared"])))
+        return _poison(loc)
+    if (op in _COMPARE or op in _SAME_UNIT) and _adj_clash(ta, tb, op, loc):
+        return _poison(loc)
+    if ta.is_point and tb.is_point and _adj_clash(ta, tb, op, loc):
+        return _poison(loc)
+    report(Diagnostic("W0214", f"cannot use `{sym}` on `{ta.name}` and `{tb.name}`: the result depends on the unknown "
+                      "offset", loc, f"left is {ta.name}, right is {tb.name}",
+                      ["a back-adjusted price can only be subtracted from another, shifted by a price and compared with "
+                       "another; take a difference first, e.g. `p - lag(p, 1)`"]))
     return _poison(loc)
 
 
@@ -1171,6 +1249,8 @@ def _binary(op: str, a, b, loc) -> Expr:
                           f"{side} side is a condition (bool)",
                           ["use `where(cond, a, b)` to pick values, or `where(cond, 1.0, 0.0)` for a 0/1 series"]))
         return _poison(loc)
+    if a.ty.is_point or b.ty.is_point:
+        return _point_binary(op, _as_float(a, loc), _as_float(b, loc), loc)
     if a.ty.tick is not None or b.ty.tick is not None:
         a, b, tick_op = _tick_operands(op, a, b, multiplier, loc)
         if tick_op is not None:
@@ -1238,6 +1318,9 @@ def _logic(op: str, a, b, loc) -> Expr:
     return Expr(op, (a, b), (), Bool, loc)
 
 
+_POINT_OP = {"neg": "-", "pow": "**"}
+
+
 def _need_series(x, fname, loc, allow_time=False) -> Expr | None:
     if isinstance(x, Expr) and x.ty.is_category:
         report(_category_misuse(loc, f"in `{fname}`"))
@@ -1248,6 +1331,12 @@ def _need_series(x, fname, loc, allow_time=False) -> Expr | None:
                               ["use the elapsed time `t - lag(t, 1)` (a duration), or a calendar field "
                                "such as `hour(t, tz)`"]))
             return None
+        if x.ty.is_point and not allow_time:
+            # a timeframe's accessor may be `so_far.max`; `weir.ta` is built from these functions, which each check
+            name = fname.rsplit(".", 1)[-1]
+            if not fname.startswith("ta.") and name not in _POINT_KEEPS | _POINT_DROPS | _POINT_REPORTS:
+                report(_point_misuse(f"`{_POINT_OP.get(fname, fname)}`", x.ty, loc))
+                return None
         return None if x.ty.is_error else x
     if _is_number(x):
         return _const(x, Ratio, loc)
@@ -1452,6 +1541,10 @@ def _lag(x, k, loc, fname) -> Expr:
     return Expr("lag", (x,), (k,), x.ty, loc)
 
 
+def _rolling_type(op, ty: Type) -> Type:
+    return _spread(ty).pow(2) if op == "rvar" else _spread(ty) if op == "rstd" else ty
+
+
 def _rolling(op, x, n, loc, t=None, fname=None) -> Expr:
     fname = fname or {"rsum": "rolling_sum", "rmean": "rolling_mean", "rvar": "rolling_var", "rstd": "rolling_std",
                       "rmin": "rolling_min", "rmax": "rolling_max"}[op]
@@ -1467,7 +1560,7 @@ def _rolling(op, x, n, loc, t=None, fname=None) -> Expr:
             return _poison(loc)
         if op not in ("rmin", "rmax"):
             x = _as_float(x)
-        return Expr("t" + op, (x, ts), (w,), x.ty.pow(2) if op == "rvar" else x.ty, loc)
+        return Expr("t" + op, (x, ts), (w,), _rolling_type(op, x.ty), loc)
     if t is not None:
         report(Diagnostic("W0207", f"`t=` only applies to time windows, but this `{fname}` counts ticks", loc,
                           "`t=` given", [f"write a duration for a time window, e.g. `{fname}(x, \"5min\", t=t)`, "
@@ -1485,8 +1578,7 @@ def _rolling(op, x, n, loc, t=None, fname=None) -> Expr:
             op = "irsum"
         elif op not in ("rmin", "rmax"):
             x = _as_float(x)
-    ty = x.ty.pow(2) if op == "rvar" else x.ty
-    return Expr(op, (x,), (n,), ty, loc)
+    return Expr(op, (x,), (n,), _rolling_type(op, x.ty), loc)
 
 
 def _where(cond, a, b, loc) -> Expr:
@@ -1810,7 +1902,7 @@ def _stateful_unary(op, fname, x, loc, out=None) -> Expr:
             op = "icumsum"
         elif op in ("expmean", "expstd"):
             x = _as_float(x)
-    return Expr(op, (x,), (), out if out is not None else x.ty, loc)
+    return Expr(op, (x,), (), out if out is not None else _spread(x.ty) if op == "expstd" else x.ty, loc)
 
 
 @_takes_on
@@ -1915,6 +2007,8 @@ def sign(x) -> Expr:
 def vwap(price, volume) -> Expr:
     """Cumulative volume-weighted average price."""
     loc = caller_loc()
+    if isinstance(price, Expr) and price.ty.is_point:
+        return _point_vwap("vwap", price, volume, lambda x: Expr("cumsum", (x,), (), x.ty, loc), loc)
     return _binary("div", _stateful_unary("cumsum", "vwap", _binary("mul", price, volume, loc), loc),
                    _stateful_unary("cumsum", "vwap", volume, loc), loc)
 
@@ -1923,8 +2017,26 @@ def vwap(price, volume) -> Expr:
 def rolling_vwap(price, volume, n, t=None) -> Expr:
     """Volume-weighted average price over the last ``n`` ticks, or a time window."""
     loc = caller_loc()
+    if isinstance(price, Expr) and price.ty.is_point:
+        return _point_vwap("rolling_vwap", price, volume, lambda x: _rolling("rsum", x, n, loc, t), loc)
     return _binary("div", _rolling("rsum", _binary("mul", price, volume, loc), n, loc, t),
                    _rolling("rsum", volume, n, loc, t), loc)
+
+
+def _point_vwap(fname, p, volume, total, loc) -> Expr:
+    """A volume-weighted average of a back-adjusted price: weights that sum to 1, so the average carries the same
+    offset (design 0020, §4.6). The sums ``total`` makes are never seen on their own."""
+    v = _need_series(volume, fname, loc)
+    if v is None:
+        return _poison(loc)
+    if not v.ty.is_num:
+        report(Diagnostic("W0302", f"`{fname}` needs a numeric volume, found {v.ty.name}", loc, v.ty.name, []))
+        return _poison(loc)
+    v = _as_float(v, loc)
+    top, bottom = total(Expr("mul", (p, v), (), Price * v.ty, loc)), total(v)
+    if top.ty.is_error or bottom.ty.is_error:
+        return _poison(loc)
+    return Expr("div", (top, bottom), (), p.ty, loc)
 
 
 # ---------------------------------------------------------------------------
@@ -2076,12 +2188,12 @@ def rolling_rank(x, n, method="average", ascending=True, pct=False, t=None) -> E
 
 def _co_units(kind, y, x, timed) -> Type:
     if kind == CO_COV:
-        return x.ty * y.ty
+        return _spread(x.ty) * _spread(y.ty)
     if kind in (CO_CORR, CO_R2):
         return Ratio
     if kind == CO_SLOPE:
-        return y.ty / (x.ty if x is not None else Duration if timed else Ratio)
-    return y.ty
+        return _spread(y.ty) / (x.ty if x is not None else Duration if timed else Ratio)
+    return _spread(y.ty) if kind == CO_RESIDUAL else y.ty
 
 
 def _co_nodes(fname, kinds, y, x, n, loc, t) -> tuple | None:
@@ -2092,6 +2204,11 @@ def _co_nodes(fname, kinds, y, x, n, loc, t) -> tuple | None:
         x = _numeric_input(x, fname, loc)
     win = _window_of(n, fname, loc, t, minimum=2)
     if y is None or (has_x and x is None) or win is None:
+        return None
+    if has_x and x.ty.is_point and fname == "rolling_regression":
+        report(Diagnostic("W0214", f"`x=` of `rolling_regression` is a `{x.ty.name}`: the intercept is the line's value "
+                          "at x = 0, which depends on the unknown offset", loc, f"x is {x.ty.name}",
+                          ["regress on a difference: `x=p - lag(p, 1)`"]))
         return None
     y = _as_float(y, loc)
     x = _as_float(x, loc) if has_x else None
@@ -2203,7 +2320,7 @@ def rolling_meandev(x, n) -> Expr:
     if x is None or n is None:
         return _poison(loc)
     x = _as_float(x, loc)
-    return Expr("rmdev", (x,), (float(n),), x.ty, loc)
+    return Expr("rmdev", (x,), (float(n),), _spread(x.ty), loc)
 
 
 @_takes_on
@@ -2234,7 +2351,18 @@ def rolling_weighted(x, weights) -> Expr:
     if x is None or ws is None:
         return _poison(loc)
     x = _as_float(x, loc)
-    return Expr("rwsum", (x,), (float(len(ws)), *(float(w) for w in ws)), x.ty, loc)
+    ty = x.ty
+    if ty.is_point:  # design 0020, §4.6: the offset stays with weights that sum to 1, and cancels at 0
+        total, size = math.fsum(map(float, ws)), math.fsum(abs(float(w)) for w in ws)
+        if abs(total) <= 1e-9 * size:
+            ty = Price
+        elif not abs(total - 1.0) <= 1e-9 * size:
+            report(Diagnostic("W0214", f"`rolling_weighted` of a `{ty.name}` with weights that sum to {total:g}: the "
+                              "result depends on the unknown offset", loc, f"this is {ty.name}",
+                              ["give weights that sum to 1 (an average, again back-adjusted) or to 0 (a difference, a "
+                               "price)"]))
+            return _poison(loc)
+    return Expr("rwsum", (x,), (float(len(ws)), *(float(w) for w in ws)), ty, loc)
 
 
 # ---------------------------------------------------------------------------
@@ -2718,7 +2846,8 @@ def scan(init, step, *, unit=None, on=None):
                                ["one of Price, Volume, Notional, Ratio, Bool"]))
             return poison()
         ty = u if u is not None else (Bool if isinstance(v, bool) else Ratio)
-        if ty.adjusted and _is_number(v) and not _scale_free(v):  # design 0020: a fixed start for a scaled state
+        if ty.adjusted and _is_number(v) and (not _scale_free(v) or ty.is_point and v == 0):
+            # design 0020: a fixed start for a scaled state (or for one known up to an offset, §4.6)
             report(_adj_level(ty, v, "where", loc))
             return poison()
         if ty.is_category or ty.is_time:
@@ -2751,6 +2880,11 @@ def scan(init, step, *, unit=None, on=None):
         if not isinstance(o, Expr):
             if isinstance(o, bool) and ty.is_bool:
                 o = _const(o, Bool, loc)
+            elif _is_number(o) and ty.is_point and (math.isnan(o) or math.isinf(o)):
+                o = _const(o, ty, loc)
+            elif _is_number(o) and ty.is_point:
+                report(_adj_level(ty, o, "where", loc))
+                return poison()
             elif _is_number(o) and ty.is_num:
                 o = _const(o, ty, loc)  # a bare number takes the state's unit, like `close - 1`
             elif isinstance(o, bool) or _is_number(o):
@@ -2884,7 +3018,9 @@ def _cs(op: str, x, by, among, params: tuple, loc) -> Expr:
     if ok and x.ty.adjusted:  # design 0020, D3: each instrument has its own adjustment
         report(Diagnostic("W0214", f"`{fname}` of `{x.ty.name}` compares instruments with different adjustments",
                           loc, f"input is {x.ty.name}",
-                          [f"{fname} a ratio, e.g. `{fname}(adjusted(close) / lag(adjusted(close), 252))`",
+                          [f"{fname} a ratio, e.g. `{fname}(adjusted(close) / lag(adjusted(close), 252))`"
+                           if not x.ty.is_point else f"{fname} a ratio of a difference to a price that traded, e.g. "
+                           f"`{fname}((p - lag(p, 20)) / close)`",
                            "each instrument's adjusted level has its own scale, set by its own splits and "
                            "dividends"]))
         ok = False
@@ -3019,8 +3155,13 @@ def adjusted_misplaced(what: str, ty: Type, loc, why: str | None = None) -> Diag
         hints = ["`as_traded(x)` turns it back into a price in the shares trading on that bar",
                  "or use a ratio, which has no scale: `adjusted(close) / lag(adjusted(close), 1)`, or "
                  "`from_entry(-0.02)` for an order level"]
+    if ty.is_point:
+        hints = (["load the contracts' raw prices and a table of their rolls: Weir then derives the adjustment "
+                  "(`adjusted(close, method=\"difference\")`), and the broker trades what traded"] if ty.vendor else
+                 ["`as_traded(x)` turns it back into a price of the contract trading on that bar",
+                  "or use a difference, which has no offset: `p - lag(p, 1)` is a price"])
     noun = "volume" if ty.unadjusted() == Volume else "price"
-    return Diagnostic("W0215", f"{what} is an `{ty.name}`, but it needs a {noun} that traded", loc,
+    return Diagnostic("W0215", f"{what} is {'a' if ty.is_point else 'an'} `{ty.name}`, but it needs a {noun} that traded", loc,
                       why or "adjusted", hints)
 
 
@@ -3087,7 +3228,20 @@ def _adjust_ctx(fname, loc):
     return ctx
 
 
-def adjusted(x, dividends: bool = False) -> Expr:
+def _one_method(ctx, method, loc) -> bool:
+    """A program adjusts its rolls one way, by ratio or by difference: its actions table holds one kind of roll
+    (design 0020, phase 5). False after a W0216."""
+    if ctx.setdefault("method", method) == method:
+        return True
+    if ctx.setdefault("mixed", loc) is not loc:
+        return False  # reported once per program
+    _adj_misuse("a program adjusts by ratio or by difference, not both", loc, f"method=\"{method}\"",
+                ["its `actions` table gives each roll as a ratio (new / old) or as a gap (new - old): use one "
+                 "`method=` in every `adjusted()`, or two programs"])
+    return False
+
+
+def adjusted(x, dividends: bool = False, method: str = "ratio") -> Expr:
     """The adjusted value of a raw price or volume (design 0020): ``x / M(t)`` for a price, ``x · M_split(t)``
     for a volume, where ``M(t)`` is the product of the adjustment factors that have taken effect by the row
     (``1 / q`` for a split of ``q`` new shares per old, ``new / old`` for a roll, and with ``dividends=True``
@@ -3099,6 +3253,12 @@ def adjusted(x, dividends: bool = False) -> Expr:
     is refused (W0214, W0215). ``as_traded(x)`` turns it back into a price in the shares trading on that
     bar.
 
+    ``method="difference"`` is for futures whose rolls are given as price gaps (Panama adjustment): ``x - G(t)``,
+    where ``G(t)`` is the sum of the gaps ``new - old`` of the rolls that have taken effect by the row, starting at 0.
+    Its type is ``back-adjusted price``, a price up to an offset: a difference of two is a ``Price``, a price shifts
+    one, averages of it are back-adjusted prices and two compare, but it has no ratio, logarithm or fixed level
+    (W0214). Its actions table holds difference rolls only.
+
     The program gains an event input, ``actions``: ``backtest(..., actions=table)`` (``weir.actions``) and
     ``live.event("actions", instrument, known_at=..., effective=..., split=...)`` feed it."""
     loc = caller_loc()
@@ -3109,6 +3269,10 @@ def adjusted(x, dividends: bool = False) -> Expr:
     if not isinstance(dividends, (bool, np.bool_)):
         return _adj_misuse(f"`dividends=` of `adjusted` must be True or False, found {dividends!r}", loc,
                            "dividends=", ["`adjusted(close, dividends=True)` adjusts for cash dividends too"])
+    if not isinstance(method, str) or method not in ("ratio", "difference"):
+        return _adj_misuse(f"`method=` of `adjusted` must be \"ratio\" or \"difference\", found {method!r}", loc,
+                           "method=", ["`\"ratio\"` (the default) multiplies by the rolls' new / old; `\"difference\"` "
+                                       "subtracts their gaps, new - old (Panama)"])
     base = x.ty if x.ty.tick is None else Price
     if x.ty.adjusted:
         return _adj_misuse(f"`adjusted` of `{x.ty.name}`: the value is already adjusted", loc, "already adjusted",
@@ -3117,6 +3281,18 @@ def adjusted(x, dividends: bool = False) -> Expr:
     if base not in (Price, Volume):
         return _adj_misuse(f"`adjusted` takes a raw price or volume, found `{x.ty.name}`", loc,
                            f"this is {x.ty.name}", ["a ratio has no scale to adjust: use it as it is"])
+    if method == "difference":
+        if ctx.get("chain"):
+            return _adj_misuse("`adjusted(..., method=\"difference\")` in a program that trades a futures chain", loc,
+                               "method=", ["a chain's rolls are ratios (design 0038): use `adjusted(close)`"])
+        if base == Volume or dividends:
+            what = "of a volume" if base == Volume else "with `dividends=True`"
+            return _adj_misuse(f"`adjusted(..., method=\"difference\")` {what}: it moves futures prices by their rolls' "
+                               "gaps only", loc, "method=", ["a roll leaves the volume alone: use `volume` itself"
+                                                             if base == Volume else "a future pays no dividend: drop "
+                                                             "`dividends=`"])
+    if not _one_method(ctx, method, loc):
+        return _poison(loc)
     if base == Volume and dividends:
         return _adj_misuse("`adjusted(volume, dividends=True)`: a dividend doesn't change the share count", loc,
                            "dividends=True", ["adjust the volume for splits only: `adjusted(volume)`"])
@@ -3124,8 +3300,10 @@ def adjusted(x, dividends: bool = False) -> Expr:
         return _adj_misuse("`adjusted(..., dividends=True)` needs the signal's raw `close: Price` input", loc,
                            "no close", ["a dividend's factor is `1 - D / previous close`, from the instrument's "
                                         "own raw close: add an input `close: Price`"])
-    from .events import ROLL, SPLIT
+    from .events import GAP, ROLL, SPLIT
     x = _as_float(x, loc)
+    if method == "difference":
+        return Expr("sub", (x, _adjust_read(ctx, GAP, Price, loc)), (), BACK_ADJUSTED, loc)
     q = _adjust_read(ctx, SPLIT, Ratio, loc)
     if base == Volume:  # volume / prod q: `adjusted volume`, volume / adj_split
         return Expr("div", (x, q), (), Volume / Type.unit(adj_split=1), loc)
@@ -3141,7 +3319,8 @@ def as_traded(x) -> Expr:
     """An adjusted value as a price in the shares trading on that row (design 0020): ``x`` multiplied by ``M(t)`` raised
     to the exponents it carries, so ``as_traded(ema(adjusted(close), 20))`` is the 20-row EMA across splits as a
     chart drawn on that row shows it. Causal, since ``M(t)`` is known at the row, and accepted wherever a price
-    that traded is (a stop, a fixed level). ``as_traded(adjusted(close))`` is ``close`` up to one rounding: use
+    that traded is (a stop, a fixed level). A back-adjusted price (``method="difference"``) comes back as ``x + G(t)``,
+    in the contract trading on that row. ``as_traded(adjusted(close))`` is ``close`` up to one rounding: use
     ``close`` itself where the raw value is meant."""
     loc = caller_loc()
     ctx = _adjust_ctx("as_traded", loc)
@@ -3151,6 +3330,8 @@ def as_traded(x) -> Expr:
     if x.ty.vendor:
         report(Diagnostic("W0215", f"`as_traded` of `{x.ty.name}`: Weir doesn't know the factors a vendor applied",
                           loc, "adjusted by the vendor",
+                          ["give the contracts' raw prices and a table of their rolls in `actions=`, and derive the "
+                           "adjustment: `adjusted(close, method=\"difference\")`"] if x.ty.is_point else
                           ["give raw prices and `actions=` so Weir can derive the adjustment: "
                            "`weir.actions.unadjust(bars, actions, as_of=...)` turns the vendor's bars back"]))
         return _poison(loc)
@@ -3158,7 +3339,11 @@ def as_traded(x) -> Expr:
         return _adj_misuse(f"`as_traded` of `{x.ty.name}`: nothing to convert", loc, "not adjusted",
                            ["`as_traded(x)` takes a value derived with `adjusted()`; a raw price already is in the "
                             "shares that trade"])
-    from .events import ROLL, SPLIT
+    from .events import GAP, ROLL, SPLIT
+    if x.ty.is_point:
+        if not _one_method(ctx, "difference", loc):
+            return _poison(loc)
+        return Expr("add", (x, _adjust_read(ctx, GAP, Price, loc)), (), Price, loc)
     exps = x.ty.adj()
     out = x
     factors = ((exps.get("adj_split", 0), lambda: _adjust_read(ctx, SPLIT, Ratio, loc), True),

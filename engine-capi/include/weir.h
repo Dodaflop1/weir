@@ -640,7 +640,7 @@ int weir_panel_stream_push_event_raw(WeirPanelStream *s, size_t input, int64_t l
 
 /* The adjust kernel (design 0020) after the last update: *_adjust_state writes [first row's start, product of the
  * splits, product of the rolls, the row's cash, the row's step, the live checks' last close, their exposure,
- * pending actions] (up to `len` values) and returns 1 if the program adjusts, else 0; *_set_adjust_memo writes the
+ * pending actions, sum of the difference rolls' gaps] (up to `len` values) and returns 1 if the program adjusts, else 0; *_set_adjust_memo writes the
  * live checks' memory, which snapshots keep. */
 int weir_stream_adjust_state(const WeirStream *s, double *out, size_t len);
 int weir_stream_set_adjust_memo(WeirStream *s, double prev, double exposed);

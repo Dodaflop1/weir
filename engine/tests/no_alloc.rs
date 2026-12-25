@@ -1093,11 +1093,12 @@ fn adjusted_prices_do_not_allocate() {
         .filter_map(|(name, bytes)| Program::from_bytes(&bytes).ok().map(|p| (name, p)))
         .filter(|(_, p)| p.event_input("actions").is_some() && p.contracts().is_none())
         .collect();
-    assert_eq!(golden.len(), 2); // a futures chain's actions are its stage's: `chain_rows_do_not_allocate`
+    assert_eq!(golden.len(), 4); // `v18_adjusted*` and `v33_back_adjusted*`; a futures chain's actions are its stage's: `chain_rows_do_not_allocate`
     for (name, program) in &golden {
         let (n, k) = (program.inputs().len(), program.outputs().len());
         let actions = program.event_input("actions").unwrap();
         let t_in = program.event_inputs()[actions].time_input();
+        let fields = program.event_inputs()[actions].fields().len(); // 5 with difference rolls (phase 5): the gap
         let rows = WARMUP + TICKS;
         let lanes = 3;
         let mut panel = program.panel_stream();
@@ -1130,10 +1131,11 @@ fn adjusted_prices_do_not_allocate() {
                 let split = [0.5, 1.0, 2.0][rng.below(3)];
                 let cash = [0.0, 0.01][rng.below(2)];
                 let roll = [0.99, 1.0, 1.01][rng.below(3)];
-                let v = [effective, split, cash, roll];
-                stream.push_event(actions, known, &v)?;
+                let gap = [-1.5, 0.0, 2.25][rng.below(3)];
+                let v = &[effective, split, cash, roll, gap][..fields];
+                stream.push_event(actions, known, v)?;
                 for lane in 0..lanes {
-                    panel.push_event(actions, Some(lane), known, &v)?;
+                    panel.push_event(actions, Some(lane), known, v)?;
                 }
             }
             for (i, x) in values.iter_mut().enumerate() {
@@ -1166,7 +1168,7 @@ fn adjusted_prices_do_not_allocate() {
         let mut small = program.stream();
         small.reserve_actions(2).unwrap();
         for i in 0..3 {
-            small.push_event(actions, 1.6e15, &[1.6e15 + 1e12 * (i + 1) as f64, 2.0, 0.0, 1.0]).unwrap();
+            small.push_event(actions, 1.6e15, &[1.6e15 + 1e12 * (i + 1) as f64, 2.0, 0.0, 1.0, 0.5][..fields]).unwrap();
         }
         for (i, x) in values.iter_mut().enumerate() {
             *x = if i == t_in { 1.6e15 } else { 1.0 };

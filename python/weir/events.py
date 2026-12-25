@@ -37,9 +37,10 @@ HELD, AGE, COUNT, ARRIVED, NEWCOUNT, NEWSUM = 0, 1, 2, 3, 4, 5
 ADJUST = 6  # design 0020: the adjust kernel; `n` is its channel, an index into ADJUST_CHANNELS
 # The adjust kernel's channels, in order (design 0020, §4.2): the product of the splits' q (new shares per old) so
 # far, the product of the rolls' ratios (new / old) so far, the cash per share due on the row, and the row's step:
-# q / roll of the splits and rolls due on the row (1 when none), the factor a raw price jumps by is 1 / step.
-ADJUST_CHANNELS = ("split", "roll", "cash", "step")
-SPLIT, ROLL, CASH, STEP = range(len(ADJUST_CHANNELS))
+# q / roll of the splits and rolls due on the row (1 when none), the factor a raw price jumps by is 1 / step. The last
+# (phase 5, IR 33) is the sum of the difference rolls' gaps (new - old) so far, of an input with a `gap` field.
+ADJUST_CHANNELS = ("split", "roll", "cash", "step", "gap")
+SPLIT, ROLL, CASH, STEP, GAP = range(len(ADJUST_CHANNELS))
 KIND_NAMES = ("held", "age", "count", "arrived", "new_count", "new_sum", "adjust")
 PLAIN, AT_OPEN = 0, 1  # visibility: `end(t) >= e`, or `t >= e` (`at_open`)
 SESSION = "session"
@@ -116,6 +117,11 @@ class EventDecl:
     @property
     def restated(self) -> bool:
         return self.vintage == "restated"
+
+    @property
+    def gaps(self) -> bool:
+        """Whether it is the `actions` input of back-adjusted prices, with a `gap` field (design 0020, phase 5)."""
+        return self.actions and self.fields[-1][0] == "gap"
 
     @property
     def session(self) -> bool:

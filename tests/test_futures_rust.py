@@ -82,6 +82,7 @@ class Compatibility(unittest.TestCase):
     NEW |= {"p1_explain_W0948"}  # LUC-179: a paper run's bars that never came
     CHANGED = {"p1_explain_W0220", "p1_explain_W0221"}  # LUC-150: they name where `restated=` really is
     CHANGED.add("p1_explain_W0219")  # design 0020's phase 4, merged since: a dividend pushed twice too
+    CHANGED |= {f"p1_explain_W021{c}" for c in (4, 5, 6)}  # design 0020's phase 5: back-adjusted prices
 
     def test_everything_recorded_before_this_phase_is_unchanged(self):
         import futures_rust_compat

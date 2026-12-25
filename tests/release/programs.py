@@ -398,13 +398,13 @@ def panel_events(t: Time, close: Price, news: Events(score=Ratio, bar="1h"),
             "rank": cs_rank(news.score, among=news.age < hours(12)), "close": rolling_mean(close, 3)}
 
 
-def _actions(rows) -> pd.DataFrame:
+def _actions(rows, **columns) -> pd.DataFrame:
     """The actions table from ``(instrument or None, effective, kind, value, announced)`` rows, in the order they
     were announced."""
     rows = sorted(rows, key=lambda r: r[4])
     df = pd.DataFrame({"instrument": [r[0] for r in rows], "effective": pd.DatetimeIndex([r[1] for r in rows]),
                        "kind": [r[2] for r in rows], "value": [r[3] for r in rows],
-                       "announced": pd.DatetimeIndex([r[4] for r in rows])})
+                       "announced": pd.DatetimeIndex([r[4] for r in rows])}).assign(**columns)
     if rows[0][0] is None:
         df = df.drop(columns="instrument")
     with warnings.catch_warnings():
@@ -1261,3 +1261,26 @@ def _paid_portfolio():
 @portfolio(capital=30_000.0, long_only=False, costs=Costs(commission_pct=0.05), dividends="cash")
 def paid_weights(t: Time, open: Price, close: Price, news: Events(score=Ratio, bar="1h")) -> Weights:
     return Weights(where(news.age < hours(12), news.score / 4.0, 0.0), rebalance=news.arrived)
+
+
+# --- back-adjusted futures prices -----------------------------------------------------------------------------------
+def _rolled_bars():
+    """Daily bars of contracts joined by hand: each roll moves the price by its gap."""
+    w = Whole(33_003)
+    times = _times(70, freq="1D", start="2024-01-02 14:30")
+    bars = _bars(w, 70)
+    for row, gap in ((20, 6.25), (48, -3.5)):
+        for n in ("open", "high", "low", "close"):
+            bars[n][row:] += gap
+    bars["volume"] = _column(w.many(70, 1_000, 9_000))
+    return pd.DataFrame(bars, index=times), {"actions": _actions(
+        [(None, times[20], "roll", 6.25, times[12]), (None, times[48], "roll", -3.5, times[47])], method="difference")}
+
+
+@_add(_rolled_bars)
+@signal
+def back_adjusted(t: Time, high: Price, low: Price, close: Price, volume: Volume):
+    p, bottom = adjusted(close, method="difference"), adjusted(low, method="difference")
+    return {"move": p - lag(p, 1), "trend": ema(p, 5) - rolling_mean(p, 9), "stop": as_traded(rolling_min(bottom, 5)),
+            "atr": ta.atr(adjusted(high, method="difference"), bottom, p, 6), "z": zscore(p, 8),
+            "vwap": as_traded(rolling_vwap(p, volume, 4))}

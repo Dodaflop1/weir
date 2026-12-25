@@ -4469,7 +4469,8 @@ class LiveStrategy(LiveSignal):
             super().event(name, known_at=known_at, period=period, revision=revision, **fields)
         from .actions import DEFAULTS
         f = {**DEFAULTS, **fields}
-        if set(f) - {"effective", "split", "cash", "roll"} or "effective" not in f:
+        # (a back-adjusting program's difference roll has a `gap`, which the event input has checked)
+        if set(f) - {"effective", "split", "cash", "roll", *(["gap"] if adjusted else [])} or "effective" not in f:
             raise TypeError(f"an action has the fields `effective`, `split`, `cash` and `roll`, not {sorted(f)}")
         live_splits(self).push(None, known_at, f["effective"], f["split"], f["cash"], f["roll"], "actions",
                                checked=adjusted)

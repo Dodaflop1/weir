@@ -56,6 +56,8 @@ pub(crate) const ADJUST: u8 = 6;
 /// The adjust kernel's channels: the product of the splits `q`, of the rolls, the cash due on the row, and the row's
 /// step (`q / roll` of the splits and rolls due on it).
 pub(crate) const ADJUST_CHANNELS: usize = 4;
+/// The channel after them (phase 5): the sum `g` of the difference rolls' gaps, of an input with a `gap` field.
+pub(crate) const GAP: u8 = 4;
 /// The snapshot tag of the adjust kernel's state, after its cursor's (design 0020, §6.4).
 pub(crate) const TAG_ADJUST: u8 = 47;
 /// The format byte after `TAG_ADJUST` (Python's `ADJUST_STATE_VERSION`).
@@ -160,6 +162,8 @@ pub(crate) struct Need {
     pub sums: Vec<usize>,
     pub windows: Vec<f64>,
     pub adjust: bool,
+    /// Whether the input it reads has a `gap` field (difference rolls, design 0020, phase 5).
+    pub gaps: bool,
 }
 
 // ------------------------------------------------------------ the adjust kernel (design 0020)
@@ -172,6 +176,9 @@ pub(crate) struct Need {
 /// after it (`D` is per share trading on the row). Due actions are folded in order of `effective`, then in the order taken,
 /// with `*`, `/` and `+` only. Every factor starts at 1 on the lane's first row (its start `first`): an action
 /// effective at or before it is absorbed, whenever it becomes visible.
+///
+/// With `gaps` (phase 5, IR 33) an action has a fifth field, a roll's `gap` in price (new - old, 0 when none), added
+/// into `g`, the offset of the back-adjusted prices; without it `g` stays 0 and a snapshot doesn't hold it.
 ///
 /// `prev` and `exposed` are the memory of the live checks Weir's Python package makes (W0217, W0218): the last raw
 /// close seen and the exposure held into the next row. The engine only keeps them, in snapshots.
@@ -186,8 +193,10 @@ pub(crate) struct Adjust {
     pub r: f64,
     pub d: f64,
     pub s: f64,
+    pub g: f64,
+    pub gaps: bool,
     /// Each with its sequence number in the order taken (not state: a restore numbers them in order).
-    pending: Vec<([f64; 4], u64)>,
+    pending: Vec<([f64; 5], u64)>,
     seq: u64,
     pub prev: f64,
     pub exposed: f64,
@@ -202,9 +211,9 @@ impl Clone for Adjust {
 }
 
 impl Adjust {
-    pub(crate) fn new(capacity: usize, takes: usize) -> Self {
-        Adjust { first: NAN, q: 1.0, r: 1.0, d: 0.0, s: 1.0, pending: Vec::with_capacity(capacity + takes), seq: 0, prev: NAN,
-                 exposed: 0.0, capacity }
+    pub(crate) fn new(capacity: usize, takes: usize, gaps: bool) -> Self {
+        Adjust { first: NAN, q: 1.0, r: 1.0, d: 0.0, s: 1.0, g: 0.0, gaps,
+                 pending: Vec::with_capacity(capacity + takes), seq: 0, prev: NAN, exposed: 0.0, capacity }
     }
 
     /// Room for `capacity` pending actions, and `takes` more taken by one row before it settles. Allocates.
@@ -214,11 +223,15 @@ impl Adjust {
         self.pending.reserve(want.saturating_sub(self.pending.len()));
     }
 
-    /// An action visible from this row: the event's fields `effective`, `split`, `cash`, `roll`.
+    /// An action visible from this row: the event's fields `effective`, `split`, `cash`, `roll` and, with `gaps`, `gap`.
     #[inline]
     pub(crate) fn take(&mut self, fields: &[f64]) {
         if let [e, q, d, roll, ..] = *fields {
-            self.pending.push(([e, q, d, roll], self.seq));
+            let gap = if self.gaps { fields.get(4).copied().unwrap_or(NAN) } else { 0.0 };
+            if planted(Bug::GapAddedWhenTaken) {
+                self.g += gap;
+            }
+            self.pending.push(([e, q, d, roll, gap], self.seq));
             self.seq += 1;
         }
     }
@@ -267,7 +280,15 @@ impl Adjust {
             self.d += a[2];
             self.r *= a[3];
             self.s = self.s * a[1] / a[3];
+            if !planted(Bug::GapAddedWhenTaken) {
+                self.g += a[4];
+            }
         }
+    }
+
+    /// The fields of an action a snapshot holds.
+    fn width(&self) -> usize {
+        if self.gaps { 5 } else { 4 }
     }
 
     /// The pending actions.
@@ -282,6 +303,7 @@ impl Adjust {
             1 => self.r,
             2 => self.d,
             3 => self.s,
+            4 => self.g,
             _ => NAN,
         }
     }
@@ -297,10 +319,13 @@ impl Adjust {
         } else {
             w.usize(self.pending.len());
             for (a, _) in &self.pending {
-                for &v in a {
+                for &v in &a[..self.width()] {
                     w.f64(v);
                 }
             }
+        }
+        if self.gaps {
+            w.f64(if planted(Bug::GapsNotSaved) { 0.0 } else { self.g });
         }
         w.f64(self.prev);
         w.f64(self.exposed);
@@ -316,10 +341,18 @@ impl Adjust {
         self.r = r.f64()?;
         self.d = r.f64()?;
         self.s = r.f64()?;
-        let n = r.len(32)?;
+        let width = self.width();
+        let n = r.len(8 * width)?;
         self.pending.clear();
         for i in 0..n {
-            self.pending.push(([r.f64()?, r.f64()?, r.f64()?, r.f64()?], i as u64));
+            let mut a = [0.0; 5];
+            for v in &mut a[..width] {
+                *v = r.f64()?;
+            }
+            self.pending.push((a, i as u64));
+        }
+        if self.gaps {
+            self.g = r.f64()?;
         }
         self.seq = n as u64;
         r.check(self.pending.iter().all(|(a, _)| !a[0].is_nan()), "a pending action without an effective time")?;
@@ -625,7 +658,7 @@ impl Cursor {
             windows: need.windows.iter().map(|&w| (w, VecDeque::new())).collect(),
             start: shared.then(|| Arrivals::new(n)),
             lanes: if shared { Vec::new() } else { vec![Arrivals::new(n)] },
-            adjust: need.adjust.then(|| Adjust::new(DEFAULT_ACTION_CAPACITY, takes)),
+            adjust: need.adjust.then(|| Adjust::new(DEFAULT_ACTION_CAPACITY, takes, need.gaps)),
         }
     }
 

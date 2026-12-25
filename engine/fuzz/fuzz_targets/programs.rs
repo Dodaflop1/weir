@@ -26,7 +26,8 @@ const TEXTS: &[&str] = golden![
     "v16_margin", "v16_margin_panel", "v19_entry_orders", "v19_entry_orders_panel", "v21_percent_costs",
     "v21_percent_costs_panel", "v22_trade_management", "v22_trade_management_panel", "v23_cost_series",
     "v23_cost_series_panel", "v24_calendar_fields", "v18_splits", "v18_splits_panel", "v18_portfolio_splits",
-    "v33_dividends", "v33_dividends_panel", "v33_portfolio_dividends",
+    "v33_dividends", "v33_dividends_panel", "v33_portfolio_dividends", "v33_back_adjusted",
+    "v33_back_adjusted_panel",
     "v25_account_rules", "v25_account_eod", "v25_account_worst", "v25_account_cases",
 ];
 

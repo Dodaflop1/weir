@@ -211,6 +211,8 @@ class Compatibility(unittest.TestCase):
                 continue
             if name == "p1_explain_W0219":  # design 0020's phase 4, merged since: a dividend pushed twice too
                 continue
+            if name in [f"p1_explain_W021{c}" for c in (4, 5, 6)]:  # design 0020's phase 5: back-adjusted prices
+                continue
             with self.subTest(name=name):
                 self.assertEqual(now[name], before[name])
 
