@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import unittest
 
 import pandas as pd
@@ -91,7 +92,56 @@ class CutRecords(Runs):
             self.assertEqual(reader.read(), [["2", "first\nsecond\nthird"]], cut)
 
 
+    def test_a_stray_quote_is_damage_and_the_file_is_left_alone(self):
+        """A cut last row can be told from it: taken for one, the restart deleted every row after the quote."""
+        frame = pd.DataFrame([{"t": T + i * MINUTE, **bar(i)} for i in range(6)])
+        go = lambda d, n: quiet(lambda: Runner(one, bars=CsvBars(frame.iloc[:n]), run_dir=d,  # noqa: E731
+                                               bar="1min").until_end())
+        for name in ("events.csv", "outputs", "steps", "bars"):
+            for where_ in ("start of a cell", "inside a cell", "last row"):
+                with self.subTest(file=name, where=where_):
+                    d = self.dir()
+                    go(d, 4)
+                    path = os.path.join(d, name)
+                    if os.path.isdir(path):
+                        path = os.path.join(path, os.listdir(path)[0])
+                    with open(path, "rb") as f:
+                        lines = f.read().splitlines(keepends=True)
+                    k = 2 if name == "bars" else 1
+                    k = len(lines) - 1 if where_ == "last row" else k
+                    at = lines[k].index(b",") + (2 if where_ == "inside a cell" else 1)
+                    lines[k] = lines[k][:at] + b'"' + lines[k][at:]
+                    data = b"".join(lines)
+                    with open(path, "wb") as f:
+                        f.write(data)
+                    days = os.path.join(d, "days.csv")
+                    with open(days, "rb") as f:
+                        head = f.readline()
+                    with open(days, "wb") as f:  # as if killed before the day was finished
+                        f.write(head)
+                    with self.assertRaisesRegex(DataError, "was changed after the run wrote it" if name == "bars" else
+                                                f"damaged: line {k + 1} has a quotation mark"):
+                        go(d, 6)
+                    with open(path, "rb") as f:
+                        self.assertEqual(f.read(), data)
+
+    def test_a_long_file_is_read_in_one_pass(self):
+        path = os.path.join(self.tmp, "events.csv")
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write("at,event,t,instrument,detail\n" + '1,refused,2,A,"a, ""b"""\n' * 50_000 + '3,refused,4,A,"cut\nhere\n')
+        start = time.perf_counter()
+        self.assertEqual(len(Reader(path).read()), 50_000)
+        self.assertLess(time.perf_counter() - start, 5.0)
+
+
 class OddLineBreaks(Runs):
+    def test_json_text_sequences(self):
+        path = os.path.join(self.tmp, "feed.jsonl")
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write("".join("\x1e" + json.dumps({"t": T + i * 5 * MINUTE, **bar(i)}) + "\n" for i in range(3)))
+        run = quiet(lambda: Runner(one, bars=FollowBars(path), run_dir=self.dir(), bar="5min").until_end())
+        self.assertEqual(len(run.equity), 3)
+
     def test_a_feed_reads_them_as_text(self):
         for kind in ("jsonl", "csv"):
             for odd in ("\u2028", "\u2029", "\x85", "\x0b", "\x0c", "\x1c"):
@@ -142,7 +192,8 @@ class MidnightTwice(Runs):
                                  ("2025-11-02 04:00", "America/New_York", "2025-11-02 01:00 happens twice")):
             run, error = self.follow(first, 5, zone=zone)
             self.assertIn(why, error)
-            self.assertIn("offset from UTC", error)
+            self.assertIn(f"write all the feed's times with their offset from UTC, such as {why[:16]}-04:00, or in UTC "
+                          "with a Z", error)
             self.assertNotIn("revised", self.events(run))
 
     def test_times_with_their_offset_go_on(self):
@@ -156,7 +207,8 @@ class MidnightTwice(Runs):
             ends = [int(pd.Timestamp(t, tz="UTC").timestamp() * 1e6) for t in
                     ("2025-03-09 05:00", "2025-03-09 06:00", "2025-03-09 06:00:01")]
             run, error = self.follow(None, 0, bar=bar, lines=(lines, ends))
-            self.assertIn("2025-03-09 00:00 never happens in America/Havana", error)
+            self.assertIn("2025-03-09 00:00 never happens in America/Havana: the clocks skip it; that day begins at "
+                          "01:00. Correct the bar's time, or write all", error)
             self.assertNotIn("revised", self.events(run))
             run, error = self.follow(None, 0, bar=bar, lines=(lines[::2], ends[::2]))  # a correct feed
             self.assertEqual((error, len(run.equity)), (None, 2))
@@ -190,15 +242,21 @@ def s(open: Price, high: Price, low: Price, close: Price) -> Orders:
 """)
         with open(os.path.join(self.tmp, "f.csv"), "w", encoding="utf-8") as f:
             f.write("t,open,high,low,close\n2026-01-05 09:00,1,1,1,1\n")
-        p = subprocess.Popen([sys.executable, "-m", "weir", "run", "s.py", "--bars", "follow:f.csv", "--run", "r",
-                              "--bar", "5min"], cwd=self.tmp, env={**os.environ, "PYTHONPATH": PYTHON},
+        for bars in ("f.csv", "-"):  # "-": standard input, which has no line yet
+            with self.subTest(bars=bars):
+                self.stopped(bars)
+
+    def stopped(self, bars):
+        p = subprocess.Popen([sys.executable, "-m", "weir", "run", "s.py", "--bars", f"follow:{bars}", "--run", "r",
+                              "--bar", "5min"], cwd=self.tmp, env={**os.environ, "PYTHONPATH": PYTHON}, stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
-            _, err = p.communicate(timeout=30)
+            p.wait(timeout=30)  # its standard input stays open
         except subprocess.TimeoutExpired:
             p.kill()
             p.communicate()
             self.fail("the run went on after it was asked to stop")
+        _, err = p.communicate()
         self.assertNotIn("Error", err.replace("Exception ignored", ""))
 
 

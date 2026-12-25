@@ -142,6 +142,8 @@ def _run(args, stopping) -> int:
         raise ValueError("`weir run FILE.py` needs `--bars` and `--run`")
     else:
         program, *source = load(args.strategy)
+    if stopping.asked:  # Python drops what a signal raises inside some callbacks, such as an import's
+        raise _Early
     universe = args.universe
     if isinstance(universe, str):
         universe = [x.strip() for x in universe.split(",") if x.strip()]
@@ -152,7 +154,7 @@ def _run(args, stopping) -> int:
                  source=source, skip_refused=args.skip_refused, calendar=args.calendar,
                  warmup=args.warmup, clock_tolerance=given.get("clock_tolerance"))
     stopping.append(run)
-    if stopping.asked:  # Python drops what a signal raises inside some callbacks, such as an import's
+    if stopping.asked:  # dropped the same way while the run was made
         run.close()
         raise _Early
     before = run.equity

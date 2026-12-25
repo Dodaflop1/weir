@@ -207,16 +207,24 @@ class CsvBars:
     def _clock_change(self, v) -> str | None:
         """Why the first of the local times ``v`` that a clock change repeats or skips can't be placed, or None."""
         from zoneinfo import ZoneInfo
+
+        import pandas as pd
         zone = ZoneInfo(self.tz)
         bad = v.notna() & v.dt.tz_localize(zone, ambiguous="NaT", nonexistent="NaT").isna()
         if not bad.any():
             return None
         t = v[bad].iloc[0]
         first = v[bad].iloc[:1].dt.tz_localize(zone, ambiguous=np.array([True]), nonexistent="NaT").iloc[0]
-        why = (f"never happens in {self.tz}: the clocks skip it" if first != first else
-               f"happens twice in {self.tz}, where the clocks go back")
-        return (f"{t:%Y-%m-%d %H:%M} {why}, so it can't say which bar it is: write the times with their offset from "
-                "UTC, such as 2024-11-03 01:30-05:00, or in UTC")
+        if first == first:
+            return (f"{t:%Y-%m-%d %H:%M} happens twice in {self.tz}, where the clocks go back, so it can't say which bar "
+                    f"it is: write all the feed's times with their offset from UTC, such as {t:%Y-%m-%d %H:%M}"
+                    f"{str(first)[-6:]}, or in UTC with a Z")
+        begins = ""
+        if t == t.normalize():
+            day = pd.Timestamp(int(self._day_starts([t.date()])[0]), unit="us", tz="UTC").tz_convert(zone)
+            begins = f"; that day begins at {day:%H:%M}"
+        return (f"{t:%Y-%m-%d %H:%M} never happens in {self.tz}: the clocks skip it{begins}. Correct the bar's time, or "
+                "write all the feed's times with their offset from UTC, or in UTC with a Z")
 
     def _day_starts(self, dates) -> np.ndarray:
         """The first instant of each date in ``tz``: midnight, the first one when the clocks repeat it, and the end of

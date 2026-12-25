@@ -292,7 +292,7 @@ class FollowBars:
             if not line.strip():
                 continue
             try:
-                row = json.loads(line)
+                row = json.loads(line.lstrip("\x1e"))  # RFC 7464 starts each line with one
             except ValueError as e:
                 raise DataError(f"{path} has a line that isn't JSON ({e}): {line[:80]!r}") from None
             if not isinstance(row, dict):

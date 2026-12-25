@@ -48,6 +48,10 @@ PER_DAY = ("bars", "steps", "outputs")
 _DAY = re.compile(r"\d{4}-\d\d-\d\d\.csv")
 # what a run makes before its first bar, in this order
 FIRST_FILES = (".gitignore", MANIFEST, *PER_DAY, "trades.csv", "fills.csv", "closes.csv", "events.csv", "days.csv")
+# a cell and what ends it; the rest of a cell that is still open; a line that starts as an event's row does
+_CELL = re.compile(rb'(?:"(?:[^"]|"")*+"|[^",\n]*+)[,\n]')
+_OPEN = re.compile(rb'(?:[^"]|"")*+')
+_EVENT = re.compile(rb"\n\d*,[a-z][a-z -]*,\d*,")
 OVER = ".starting-over"  # while a run that hadn't begun is cleared away
 SNAPSHOT = ("state.json", "state-day.json", "state.json.tmp", "state-day.json.tmp")  # ``state.py``'s
 OURS = {".lock", ".gitignore"}  # all a directory without a manifest may hold
@@ -367,6 +371,23 @@ class Reader:
         head = ((self.version + "\n" if self.version else "") + _csv([self.columns])).encode("utf-8")
         return len(data) < len(head) and head.startswith(data)
 
+    def _cut_cell(self, data: bytes) -> int:
+        """Where the last row starts, if it was cut inside a cell with line breaks: only a message in ``events.csv`` has
+        them. A quote left open anywhere else is damage, and nothing may be taken off the file for it."""
+        at = start = 0
+        while (cell := _CELL.match(data, at)) is not None:
+            at = cell.end()
+            if data[at - 1:at] == b"\n":
+                start = at
+        rest = data[at + 1:]
+        if (os.path.basename(self.path) != "events.csv" or data[at:at + 1] != b'"' or _OPEN.fullmatch(rest) is None
+                or _EVENT.search(rest)):  # another event after it: that quote was never a message's
+            with open(self.path, "rb") as f:
+                line = f.read(self.at + start).count(b"\n") + 1
+            raise DataError(f"{self.path} is damaged: line {line} has a quotation mark without its pair. The file was "
+                            "left as it is")
+        return start
+
     def read(self) -> list:
         path = self.path
         try:
@@ -375,8 +396,8 @@ class Reader:
                 data = f.read()
             whole = data
             data = data[:data.rfind(b"\n") + 1]
-            while data.count(b'"') % 2:  # cut inside a cell with line breaks: its whole row is left out
-                data = data[:data.rfind(b"\n", 0, -1) + 1]
+            if data.count(b'"') % 2:
+                data = data[:self._cut_cell(data)]
             text = data.decode("utf-8")
         except FileNotFoundError:
             raise DataError(f"{path} is missing") from None
