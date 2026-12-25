@@ -138,7 +138,9 @@ A negative lag (or `shift(-k)`, or `lead`) makes the value at time t depend on
 data from time t+k. In a backtest this silently uses information you would not
 have had when trading, so the strategy looks better than it is. In live trading
 the value does not exist yet. Build signals from past data only; compare them to
-future returns only when *evaluating* the signal, outside the signal itself.""",
+future returns only when *evaluating* the signal, outside the signal itself.
+To train a model on future values, make them labels in a `@weir.training_set`,
+the only place where `lead` is legal.""",
     "W0102": """Lookahead bias: a statistic over the whole sample.
 
 `x.mean()`, `x.std()`, `x.max()` etc. summarise the entire history, including
@@ -1483,3 +1485,69 @@ inputs, the broker checks its stops and targets on them, and the roll stays
 pending; live, the roll's legs are listed again on each of these bars. If the
 wait reaches the old contract's deadline, the position is closed there
 (W0967, reason `expiry`) and the chain moves on to the next contract."""
+
+
+# design 0030 (labels), phase 1: compile time W0108-W0110, runtime W0981 and W0982 (the design's working codes for
+# those two were W0942 and W0943, which design 0025 uses)
+EXPLANATIONS["W0108"] = """Label leak: a value that must be known now is computed from a label.
+
+A label looks ahead: `fwd_return(open, 5, skip=1)` is the return over the
+next rows, known 6 rows later. In a `@weir.training_set` a label is a type of
+its own, and everything computed from it is a label too. So it can't be a
+feature, a signal's output, an order, a portfolio's weight, a filter
+(`among=`), a clock (`on=`), or the width or side of a triple barrier. In a
+pandas frame, where features and labels are columns side by side, one such
+column trains the model on the answer.
+
+`lag` is the way back: `lag(fwd, 6)` of a label known 6 rows later is the
+past return, an ordinary value, and may be a feature. `lag(fwd, 5)` is still
+known one row too late. A label computed across instruments (`cs_rank(fwd)`)
+never becomes an ordinary value, because its rows count one instrument's
+bars and it reads the others': rank a past return instead. Nor does a
+triple-barrier label, which isn't computed by the engine that runs live."""
+
+EXPLANATIONS["W0109"] = """A label whose horizon isn't a fixed number of rows.
+
+Cross-validation drops the training rows whose labels overlap the test rows,
+so it must know how many rows ahead each label looks. That number is fixed
+when the training set is compiled: `lead(x, k)` takes a positive whole
+number, and `triple_barrier` needs `max_bars=`. "The next event"
+(`lead(eps.actual, 1)`) has no such number, and neither has a higher
+timeframe's next bar, whose rows vary with gaps and sessions. A higher
+timeframe can't aggregate a label either: its buckets are spans of time, and
+a label's horizon counts rows. Look ahead on the base rows:
+`lead(close, 5)`, `fwd_return(open, 5, skip=1)`."""
+
+EXPLANATIONS["W0110"] = """A value that can't exist live is used where live needs it.
+
+A training set's labels are known only after their horizon, so a training
+set can't be saved, run live, warmed up, backtested, swept or called inside a
+signal, and its labels (`ts.y`) can't be given to a program as data. Its
+features can: `my_set.features` is an ordinary signal, the one to save and
+to run live beside the model. `my_set.frame(data)` exports both, in separate
+frames.
+
+Predictions from k-fold cross-validation are refused as an event input for
+the same reason: the models that made them were trained on later data. Use
+`weir.ml.walk_forward_predict`, whose models are trained on the past alone."""
+
+EXPLANATIONS["W0981"] = """Runtime warning: a splitter that leaks labels.
+
+A 5-row label shares its prices with the labels of the rows around it. A
+splitter that only looks at positions, such as scikit-learn's `KFold` and
+`TimeSeriesSplit`, leaves rows in the training set whose labels overlap the
+test rows, so the model is scored on answers it has partly seen. On a random
+walk, shuffled k-fold reports about 75% accuracy where the truth is 50%
+(design 0030, §10). The warning counts those training rows, fold by fold;
+the run goes on. `weir.ml.PurgedKFold` and `weir.ml.PurgedWalkForward` drop
+them, and work with scikit-learn through `.bind(ts)`."""
+
+EXPLANATIONS["W0982"] = """Runtime warning: the embargo can't tell how far back a feature looks.
+
+`PurgedKFold(embargo="auto")` drops the training rows after each test block
+for as long as the features look back, which Weir reads from their program.
+Some operators never forget: `ema`, `scan`, `cumsum`, the expanding
+statistics, `ffill`, and what reads an event input. An `ema` counts for the
+rows until a value's weight falls below 1%; the others count only what they
+read on the row itself. The warning names the features and the embargo used.
+Pass `embargo=` (`"30D"`, or 0 for none) to set it yourself."""

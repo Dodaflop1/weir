@@ -38,6 +38,9 @@ _TIME_INPUTS: list[list] = []
 # The `weir.ta` functions called while a signal is traced (innermost signal
 # last), for `explain()` (design 0019, D10).
 _TA_USES: list[set] = []
+# Design 0030: whether `lead` is legal in the function being traced (innermost trace last): a dict while a training
+# set's own function runs (`weir.labels`), None in every signal, strategy and portfolio.
+_TRAINING: list = []
 
 
 def report(diag: Diagnostic) -> None:
@@ -54,7 +57,7 @@ class Expr:
     reference lists) are private."""
 
     __slots__ = ("op", "args", "params", "ty", "loc", "scan", "out_types", "clocks", "dev", "gate", "in_step",
-                 "restated", "level", "coef")
+                 "restated", "level", "coef", "horizon", "pinned", "leads")
     __array_priority__ = 1000  # make numpy scalars defer to our operators
     __hash__ = object.__hash__
 
@@ -79,9 +82,13 @@ class Expr:
         # `level` (design 0038, §3.5): in a futures program, the raw input a value is a contract-level price of
         # (`"low"`), or None. Only a futures program's raw inputs are marked, so nothing else changes.
         _infer_level(self)
+        # `horizon` (design 0030, D1): a label's rows until it is known, 0 for an ordinary value; `pinned`, why `lag`
+        # never lowers it (`"cs"`: it compares instruments), or None; `leads`, whether a `lead` is anywhere below it.
+        _infer_label(self)
 
     def __repr__(self) -> str:
-        return f"<weir series {self.op} : {self.ty.name}>"
+        ty = f"Label[{self.ty.name}, {self.horizon}]" if self.horizon else self.ty.name
+        return f"<weir series {self.op} : {ty}>"
 
     # --- arithmetic -------------------------------------------------------
     def __add__(self, o):
@@ -753,6 +760,30 @@ def _level_coef(e: Expr):
     return None
 
 
+def _infer_label(e: Expr) -> None:
+    """Set ``e``'s label fields (design 0030, D1 and §3.1): the taint spreads through every op, with the largest
+    horizon of the inputs; ``lead`` adds to it, and only ``lag`` takes away from it. The diagnostics are in
+    ``weir.labels``."""
+    e.horizon, e.pinned, e.leads = 0, None, False
+    for a in e.args:
+        if a.leads:
+            e.leads = True
+            e.horizon = max(e.horizon, a.horizon)
+            if a.pinned is not None and e.pinned != "cs":
+                e.pinned = a.pinned
+    op = e.op
+    if op == "lead":
+        e.horizon, e.leads = e.horizon + int(e.params[0]), True
+    elif e.horizon:
+        if op == "lag" and e.pinned is None and not e.in_step:
+            e.horizon = max(0, e.horizon - int(e.params[0]))
+        elif op in CS_OPS:
+            e.pinned = "cs"
+        if e.gate is not None or op == "tf":
+            from . import labels
+            labels.refuse_timeframe(e)
+
+
 def _mark_raw(e: Expr, name: str) -> None:
     """Mark a futures program's raw input ``e`` (design 0038, §3.5): a level of coefficient 1."""
     e.level, e.coef = name, {(): 1.0}
@@ -806,6 +837,10 @@ def _on_clock(on, loc):
         return on._clock
     if getattr(on, "_is_events", False):  # an event input (design 0023): once per event
         return on._clock
+    if isinstance(on, Expr) and on.horizon:  # design 0030, D3
+        from . import labels
+        labels.refuse(on, "`on=`", loc)
+        return None
     report(Diagnostic("W0211", f"`on=` must be a timeframe, an event input or \"bar\", found `{on!r}`", loc, "on=",
                       ['e.g. `day = timeframe("1D", bar="15min")`, then `rolling_mean(x, 20, on=day)`, '
                        'or `on="bar"` for the base rows']))
@@ -1533,9 +1568,18 @@ def lag(x, k: int = 1) -> Expr:
 
 
 def lead(x, k: int = 1) -> Expr:
-    """Always an error: a lead is lookahead by definition."""
+    """Value of ``x`` from ``k`` ticks ahead: lookahead by definition, so an error (W0101) in every signal, strategy
+    and portfolio.
+
+    Only a training set (``@weir.training_set``, design 0030) may look ahead, for its labels: there ``lead(x, k)``,
+    with ``k`` a positive whole number, is a label known ``k`` rows later, which no feature can read (W0108)."""
     loc = caller_loc()
-    report(_lookahead(x, loc, int(k) if isinstance(k, numbers.Integral) else 1))
+    if _TRAINING and _TRAINING[-1] is not None:
+        from . import labels
+        return labels.lead_label(x, k, loc)
+    diag = _lookahead(x, loc, int(k) if isinstance(k, numbers.Integral) else 1)
+    diag.help.append("to train on future values, make them labels in a `@weir.training_set`")
+    report(diag)
     return _poison(loc)
 
 
@@ -2874,6 +2918,10 @@ def _cs(op: str, x, by, among, params: tuple, loc) -> Expr:
     if among is not None:
         among = _need_condition(among, fname, loc)
         if among is None:
+            ok = False
+        elif among.horizon:  # design 0030, D3: who is compared must be known on the row
+            from . import labels
+            labels.refuse(among, "`among=`", loc)
             ok = False
         elif among.op == "const":
             # a constant filter: True keeps everyone (no filter), False / NaN keeps no one

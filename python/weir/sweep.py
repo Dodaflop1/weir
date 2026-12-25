@@ -44,6 +44,7 @@ import numpy as np
 from . import checks, engine_py, frames
 from .compiler import Layout, Signal, _engine
 from .diagnostics import WeirWarning
+from .labels import LabelsNotLive, TrainingSet, live_error
 from .orders import EXIT2_EMPTY, Strategy, roll_fills
 from .portfolio import Portfolio, PortfolioResult
 from .snapshot import fingerprint as _ir_fingerprint
@@ -112,6 +113,8 @@ def _build(make, setting) -> tuple:
         if len(out) != 2 or not isinstance(out[1], dict):
             raise TypeError("make(**setting) must return a program, or (program, {column name: values})")
         out, extra = out
+    if isinstance(out, TrainingSet):
+        raise live_error(out.name, "`weir.sweep`")
     if not isinstance(out, Signal):
         raise TypeError(f"make(**setting) must return a @strategy, @portfolio or @signal (or (program, columns)), "
                         f"not {type(out).__name__}")
@@ -864,6 +867,8 @@ def sweep(make, data=None, *, grid=None, settings=None, reference=None, score=No
         raise ValueError(f"keep= must be a whole number of at least 0, not {keep!r}")
     if chunk is not None and (isinstance(chunk, bool) or not isinstance(chunk, (int, np.integer)) or chunk < 1):
         raise ValueError(f"chunk= must be a whole number of at least 1, not {chunk!r}")
+    if isinstance(make, TrainingSet):
+        raise live_error(make.name, "`weir.sweep`")
     rows, names = _expand(grid, settings)
     ref_row = None
     if reference is not None:
@@ -907,6 +912,8 @@ def sweep(make, data=None, *, grid=None, settings=None, reference=None, score=No
         for i, s in enumerate(rows):
             try:
                 built = _build(make, s)
+            except LabelsNotLive:  # a training set (design 0030): what is swept is wrong, not this setting
+                raise
             except Exception as e:  # noqa: BLE001
                 failed(i, e)
                 continue

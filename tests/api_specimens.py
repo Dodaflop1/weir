@@ -68,7 +68,7 @@ class Specimens:
 
     def run(self):
         for part in (self.expressions, self.values, self.signals, self.strategies, self.portfolios,
-                     self.events, self.futures, self.research, self.sweeps, self.data, self.paper, self.errors):
+                     self.events, self.futures, self.research, self.sweeps, self.training, self.data, self.paper, self.errors):
             part()
 
     # --- results ------------------------------------------------------------------------
@@ -587,6 +587,31 @@ class Specimens:
         frail.program("costs_x2"), frail.result("costs_x2"), frail.curve("costs_x2")
         for part in ("not_run", "control"):   # by the stress's name
             ls.held[f"{name}.{part}"] = True
+
+    def training(self):
+        """A training set, its export and its splits (design 0030)."""
+        from weir.labels import fwd_return
+        from weir.ml import PurgedKFold, PurgedWalkForward, cross_validate
+        ls = self.list
+
+        @weir.training_set(name="training")
+        def f(open: Price, high: Price, low: Price, close: Price):
+            return weir.TrainingSet(features={"m": close / lag(close, 5) - 1.0},
+                                    labels={"y": fwd_return(open, 5, skip=1)})
+        ls.held[f"{ls.object(f)}.horizons"] = True   # by the label's name
+        ts = f.frame(panel())
+        name = ls.object(ts)
+        for part in ("X", "y", "t1", "X_all", "horizons"):   # the user's features and labels
+            ls.held[f"{name}.{part}"] = True
+        for part in ("censored",):
+            ls.columns(f"{name}.{part}", getattr(ts, part))
+        ls.keys(f"{name}.dropped", ts.dropped)
+        ts.to_numpy(), ts.to_arrow()
+        for cv in (PurgedKFold(3, embargo="5D"), PurgedWalkForward("90D", "60D")):
+            ls.object(cv), ls.object(cv.bind(ts))
+        res = cross_validate(ts, lambda X, y: y.mean(), lambda m, X: np.full(len(X), m), cv=PurgedKFold(3), label="y",
+                             metric="mse")
+        ls.columns(f"{ls.object(res)}.scores", res.scores)
 
     def sweeps(self):
         ls = self.list

@@ -2213,6 +2213,32 @@ weir.Timeframe.start: attribute, weir.Expr
 weir.Timeframe.sum: method
 weir.Timeframe.sum(): gives weir.Expr
 weir.Timeframe.sum(x): argument 1, required
+weir.TrainingSet: class
+weir.TrainingSet(features): argument 1, required
+weir.TrainingSet(labels): argument 2, required
+weir.TrainingSet.__call__: operator
+weir.TrainingSet.backtest: method
+weir.TrainingSet.backtest(**kwargs): any more keywords
+weir.TrainingSet.backtest(*args): any more arguments
+weir.TrainingSet.features: attribute
+weir.TrainingSet.frame: method
+weir.TrainingSet.frame(): gives weir.ml.TrainingFrame
+weir.TrainingSet.frame(**cols): any more keywords
+weir.TrainingSet.frame(bar): keyword, default None
+weir.TrainingSet.frame(data): argument 1, default None
+weir.TrainingSet.frame(engine): keyword, default None
+weir.TrainingSet.horizons: attribute
+weir.TrainingSet.labels: attribute
+weir.TrainingSet.live: method
+weir.TrainingSet.live(**kwargs): any more keywords
+weir.TrainingSet.live(*args): any more arguments
+weir.TrainingSet.name: attribute
+weir.TrainingSet.save: method
+weir.TrainingSet.save(**kwargs): any more keywords
+weir.TrainingSet.save(*args): any more arguments
+weir.TrainingSet.warmup: method
+weir.TrainingSet.warmup(**kwargs): any more keywords
+weir.TrainingSet.warmup(*args): any more arguments
 weir.TruncatedSnapshotError: exception (SnapshotError, ValueError)
 weir.TruncatedSnapshotError.got: attribute
 weir.TruncatedSnapshotError.needed: attribute
@@ -2637,6 +2663,13 @@ weir.is_last_bar(x): argument 1, default None
 weir.isnan: function
 weir.isnan(): gives weir.Expr
 weir.isnan(x): argument 1, required
+weir.labels: module
+weir.labels.fwd_return: function
+weir.labels.fwd_return(): gives weir.Expr
+weir.labels.fwd_return(h): argument 2, required
+weir.labels.fwd_return(log): argument 4, default False
+weir.labels.fwd_return(price): argument 1, required
+weir.labels.fwd_return(skip): argument 3, default 0
 weir.lag: function
 weir.lag(): gives weir.Expr
 weir.lag(k): argument 2, default 1
@@ -2708,6 +2741,100 @@ weir.minute_of_day(tz): argument 2, default 'UTC'
 weir.minutes: function
 weir.minutes(): gives weir.Expr
 weir.minutes(n): argument 1, required
+weir.ml: module
+weir.ml.CrossValidation: class
+weir.ml.CrossValidation.causal: attribute, bool
+weir.ml.CrossValidation.mean: attribute, number
+weir.ml.CrossValidation.metric: attribute, str
+weir.ml.CrossValidation.scores: attribute, DataFrame
+weir.ml.CrossValidation.scores[embargoed]: column
+weir.ml.CrossValidation.scores[fold]: column
+weir.ml.CrossValidation.scores[purged]: column
+weir.ml.CrossValidation.scores[score]: column
+weir.ml.CrossValidation.scores[test_end]: column
+weir.ml.CrossValidation.scores[test_rows]: column
+weir.ml.CrossValidation.scores[test_start]: column
+weir.ml.CrossValidation.scores[train_rows]: column
+weir.ml.PurgedKFold: class
+weir.ml.PurgedKFold(embargo): argument 2, default 'auto'
+weir.ml.PurgedKFold(n_splits): argument 1, default 5
+weir.ml.PurgedKFold.bind: method
+weir.ml.PurgedKFold.bind(): gives weir.ml.PurgedKFold.bind()
+weir.ml.PurgedKFold.bind().get_n_splits: method
+weir.ml.PurgedKFold.bind().get_n_splits(X): argument 1, default None
+weir.ml.PurgedKFold.bind().get_n_splits(groups): argument 3, default None
+weir.ml.PurgedKFold.bind().get_n_splits(y): argument 2, default None
+weir.ml.PurgedKFold.bind().split: method
+weir.ml.PurgedKFold.bind().split(X): argument 1, default None
+weir.ml.PurgedKFold.bind().split(groups): argument 3, default None
+weir.ml.PurgedKFold.bind().split(y): argument 2, default None
+weir.ml.PurgedKFold.bind().splitter: attribute, weir.ml.PurgedKFold or weir.ml.PurgedWalkForward
+weir.ml.PurgedKFold.bind(label): argument 2, default None
+weir.ml.PurgedKFold.bind(ts): argument 1, required
+weir.ml.PurgedKFold.causal: attribute
+weir.ml.PurgedKFold.embargo: attribute
+weir.ml.PurgedKFold.get_n_splits: method
+weir.ml.PurgedKFold.get_n_splits(X): argument 1, default None
+weir.ml.PurgedKFold.get_n_splits(groups): argument 3, default None
+weir.ml.PurgedKFold.get_n_splits(y): argument 2, default None
+weir.ml.PurgedKFold.n_splits: attribute
+weir.ml.PurgedKFold.split: method
+weir.ml.PurgedKFold.split(X): argument 1, default None
+weir.ml.PurgedKFold.split(groups): argument 3, default None
+weir.ml.PurgedKFold.split(y): argument 2, default None
+weir.ml.PurgedWalkForward: class
+weir.ml.PurgedWalkForward(anchored): argument 3, default True
+weir.ml.PurgedWalkForward(fit_delay): argument 4, default 'bar'
+weir.ml.PurgedWalkForward(test): argument 2, required
+weir.ml.PurgedWalkForward(train): argument 1, required
+weir.ml.PurgedWalkForward.anchored: attribute
+weir.ml.PurgedWalkForward.bind: method
+weir.ml.PurgedWalkForward.bind(): gives weir.ml.PurgedKFold.bind()
+weir.ml.PurgedWalkForward.bind(label): argument 2, default None
+weir.ml.PurgedWalkForward.bind(ts): argument 1, required
+weir.ml.PurgedWalkForward.causal: attribute
+weir.ml.PurgedWalkForward.fit_delay: attribute
+weir.ml.PurgedWalkForward.get_n_splits: method
+weir.ml.PurgedWalkForward.get_n_splits(X): argument 1, default None
+weir.ml.PurgedWalkForward.get_n_splits(groups): argument 3, default None
+weir.ml.PurgedWalkForward.get_n_splits(y): argument 2, default None
+weir.ml.PurgedWalkForward.split: method
+weir.ml.PurgedWalkForward.split(X): argument 1, default None
+weir.ml.PurgedWalkForward.split(groups): argument 3, default None
+weir.ml.PurgedWalkForward.split(y): argument 2, default None
+weir.ml.PurgedWalkForward.test: attribute
+weir.ml.PurgedWalkForward.train: attribute
+weir.ml.TrainingFrame: class
+weir.ml.TrainingFrame.X: attribute, DataFrame
+weir.ml.TrainingFrame.X_all: attribute, DataFrame
+weir.ml.TrainingFrame.__len__: operator
+weir.ml.TrainingFrame.bar: attribute, Timedelta
+weir.ml.TrainingFrame.censored: attribute, DataFrame
+weir.ml.TrainingFrame.censored[data_end]: column
+weir.ml.TrainingFrame.censored[delisted]: column
+weir.ml.TrainingFrame.dropped: attribute, dict
+weir.ml.TrainingFrame.dropped[features]: key: number
+weir.ml.TrainingFrame.dropped[labels]: key: number
+weir.ml.TrainingFrame.features: attribute, weir.Signal
+weir.ml.TrainingFrame.horizons: attribute, dict
+weir.ml.TrainingFrame.instrument: attribute, Series
+weir.ml.TrainingFrame.name: attribute, str
+weir.ml.TrainingFrame.t0: attribute, Series
+weir.ml.TrainingFrame.t1: attribute, DataFrame
+weir.ml.TrainingFrame.timestamp: attribute, Series
+weir.ml.TrainingFrame.to_arrow: method
+weir.ml.TrainingFrame.to_arrow(): gives tuple
+weir.ml.TrainingFrame.to_numpy: method
+weir.ml.TrainingFrame.to_numpy(): gives tuple
+weir.ml.TrainingFrame.y: attribute, DataFrame
+weir.ml.cross_validate: function
+weir.ml.cross_validate(): gives weir.ml.CrossValidation
+weir.ml.cross_validate(cv): keyword, required
+weir.ml.cross_validate(fit): argument 2, required
+weir.ml.cross_validate(label): keyword, required
+weir.ml.cross_validate(metric): keyword, default 'accuracy'
+weir.ml.cross_validate(predict): argument 3, required
+weir.ml.cross_validate(ts): argument 1, required
 weir.month: function
 weir.month(): gives weir.Expr
 weir.month(t): argument 1, required
@@ -3440,6 +3567,10 @@ weir.trail().activate: attribute
 weir.trail().distance: attribute
 weir.trail(activate): argument 2, default None
 weir.trail(distance): argument 1, required
+weir.training_set: function
+weir.training_set(): gives function
+weir.training_set(fn): argument 1, default None
+weir.training_set(name): keyword, default None
 weir.units: function
 weir.units(): gives weir.units()
 weir.units().point_value: attribute

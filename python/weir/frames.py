@@ -140,6 +140,20 @@ def source(data) -> tuple[dict, object]:
                     "keyword arrays")
 
 
+LABELS = "weir_label_horizon"  # the `attrs` key that marks a training set's labels: {column: horizon in rows}
+
+
+def refuse_labels(name: str, data, cols) -> None:
+    """W0110: a training set's labels (``ts.y``, or a column of it) given to a program as data (design 0030, D3)."""
+    for what, v in (("data", data), *cols.items()):
+        if getattr(v, "attrs", None) and v.attrs.get(LABELS):
+            from .diagnostics import Diagnostic, WeirError
+            raise WeirError([Diagnostic(
+                "W0110", f"`{name}` is given a training set's labels as {'its data' if what == 'data' else f'`{what}`'}",
+                None, "", ["a label is known only after its horizon, so nothing that trades can read it",
+                           "to trade on a model, give the program the model's predictions"])])
+
+
 def time_values(col):
     """A Polars / Arrow timestamp column as numpy ``datetime64`` (UTC, nulls as NaT),
     for ``clock.to_us``; integer microseconds pass through. Other values unchanged."""

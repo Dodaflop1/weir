@@ -1047,7 +1047,8 @@ class LivePanel(EventsMixin):
             return pd.DataFrame(res.T, columns=list(names), index=long.index, copy=False)
 
     def _feed(self, data, events=None):
-        from . import panel
+        from . import frames, panel
+        frames.refuse_labels(self.signal.name, data, events or {})
         if panel.kind(data, {}) != panel.LONG:
             raise TypeError("`warmup` takes a long pandas DataFrame indexed by (timestamp, instrument), "
                             "such as a live panel's `log`")

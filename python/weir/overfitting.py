@@ -33,7 +33,7 @@ from statistics import NormalDist
 import numpy as np
 
 from . import durations
-from .frames import pandas_float64
+from .frames import LABELS, pandas_float64
 from .sums import aligned, dot, matmul
 
 __all__ = [
@@ -1034,7 +1034,8 @@ def ic_series(fwd, method: str = "spearman", *, horizon=None, overlap: str = "ha
     default), ``"skip"`` (the sweep's row, Sharpe ratio and interval, from every
     ``horizon``-th period only, counted from the first finite one) or ``"iid"`` (the interval as if the periods were independent, which
     warns W0977). Without a horizon a sweep warns W0977 and uses the
-    independent interval; ``horizon=1`` says the periods don't overlap.
+    independent interval; ``horizon=1`` says the periods don't overlap. A label
+    of a training set, ``ts.y["fwd_20"]``, brings its own horizon.
 
     The function returned carries ``horizon`` and ``overlap`` as attributes,
     which the sweep reads; a score function of your own may set them too.
@@ -1043,6 +1044,8 @@ def ic_series(fwd, method: str = "spearman", *, horizon=None, overlap: str = "ha
 
     if method not in ("spearman", "pearson"):
         raise ValueError(f"method must be 'spearman' or 'pearson', not {method!r}")
+    if horizon is None:  # a training set's label knows how far it looks ahead (design 0030, D12)
+        horizon = (getattr(fwd, "attrs", None) or {}).get(LABELS, {}).get(getattr(fwd, "name", None))
     horizon = _check_horizon(horizon)
     if overlap not in OVERLAPS:
         raise ValueError(f"overlap= must be one of {', '.join(map(repr, OVERLAPS))}, not {overlap!r}")
