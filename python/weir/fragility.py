@@ -12,14 +12,13 @@ it::
     rep.table, rep.breaks, rep.worst, rep.best_share
     rep.result("costs_x2"), rep.program("costs_x2"), rep.curve("drop_best_1")
 
-Every stress leaves the user's rules alone. A stress on costs, the delay and
-the worst fill are broker options (``Strategy._stressed``: the stressed
+Every stress leaves the user's rules alone. A stress on costs, the delay, the
+worst fill and the volume cap are broker options (``Strategy._stressed``: the stressed
 program's rule nodes are the baseline's, node for node); a shift rebuilds the bars from finer data
 (``base=``) on a grid moved by a fraction of a bar; dropping the best trades
 rebuilds the baseline's finished equity curve without them.
 
-The volume-cap row is listed as "not run" (W0923) until its phase, and the
-combined row runs without it. The rows that change the program run through ``weir.sweep``, so each
+The rows that change the program run through ``weir.sweep``, so each
 is its program run alone, bit for bit, on either engine.
 
 ``research.py`` doesn't import this module and doesn't change: ``weir/__init__``
@@ -39,7 +38,7 @@ from fractions import Fraction
 import numpy as np
 
 from . import engine_py, panel
-from .diagnostics import WeirWarning
+from .diagnostics import WeirError, WeirWarning
 
 STATUS_RAN, STATUS_NO_EFFECT, STATUS_NOT_RUN = "ran", "no effect", "not run"
 COLUMNS = ("status", "note", "sharpe", "sharpe_lo", "sharpe_hi", "trades", "return_pct", "max_drawdown_pct",
@@ -48,7 +47,7 @@ _STAT_KEYS = ("sharpe", "sharpe_lo", "sharpe_hi", "trades", "return_pct", "max_d
 # the first bar column of the default aggregation: first open, highest high, lowest low, last close, summed volume
 OHLCV_RULES = {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
 RULES = ("first", "last", "sum", "max", "min")
-NEEDS_CAP = "needs the volume-cap phase (design 0026, phase 4)"
+NEEDS_VOLUME = "no `volume` input: add `volume: Volume`, in the instrument's units (design 0021, D2)"
 _DAY = 86_400_000_000  # µs
 
 
@@ -511,6 +510,29 @@ def _multipliers(costs) -> list:
     return out
 
 
+def _reason(e) -> str:
+    """Why a stressed program doesn't compile, in one line."""
+    if isinstance(e, WeirError):
+        return "; ".join(f"{d.code}: {d.message}" for d in e.diagnostics)
+    return f"{type(e).__name__}: {e}"
+
+
+def _cap(strategy, max_participation, impact):
+    """The volume-cap row's ``Capacity`` (design 0026, D9), and what it is when the strategy has its own: half its
+    ``max_participation``, with its impact and open reference. A strategy with impact and no cap gets the row's."""
+    from dataclasses import replace
+
+    from .orders import Capacity
+    own = strategy.capacity
+    if own is None:
+        return Capacity(max_participation, impact), None
+    if own.max_participation is None:
+        return replace(own, max_participation=max_participation), "with the strategy's own impact"
+    half = own.max_participation / 2
+    return replace(own, max_participation=half), (f"half the strategy's own cap: at most {half:.3g} of each bar's "
+                                                  "volume")
+
+
 def _data_inputs(strategy) -> list:
     """The input columns a backtest reads from the data (not hidden columns, not times read from the index)."""
     return [n for n, ty in strategy.inputs if not n.startswith("_") and not ty.is_time]
@@ -531,8 +553,10 @@ def fragility(strategy, data=None, *, base=None, prepare=None, periods: int = 25
     ``costs_x3`` (every constant cost multiplied, whole ticks kept whole, and cost series through the broker's
     scale: ``costs=``, ``()`` turns them off); ``worst_fill`` (every market order and stop fills at the bar's worst
     price, its high for a buy and its low for a sell, and a bar that reaches both the stop and the target fills
-    the stop: a bound, for a backtest only); ``volume_cap_10pct``, listed as not run until its phase (W0923);
-    ``combined`` (one bar of delay with costs x2); with
+    the stop: a bound, for a backtest only); ``volume_cap_10pct`` (each bar's fills capped at 10% of its volume,
+    ``Capacity(max_participation, impact)``: ``max_participation=``, None turns it off, and ``impact=``; a strategy
+    with its own ``capacity=`` has its cap halved instead and keeps its impact; without a ``volume`` input the row
+    is not run); ``combined`` (one bar of delay with costs x2, and the volume cap when it can run); with
     ``base=`` (finer bars of the same instrument, or a long panel of them), ``shift_0`` (the bars rebuilt from
     ``base`` at offset 0, the shift rows' baseline) and ``shift_1/3``, ``shift_2/3`` (the bar boundaries moved
     by those fractions of a bar, rounded down to whole base steps: ``shifts=``); ``drop_best_1`` and
@@ -585,6 +609,9 @@ def fragility(strategy, data=None, *, base=None, prepare=None, periods: int = 25
         bad = {c: r for c, r in aggregate.items() if r not in RULES}
         if bad:
             raise ValueError(f"aggregate= rules must be one of {RULES}, not {bad}")
+    if max_participation is not None:
+        from .orders import Capacity
+        Capacity(max_participation, impact).params()  # their ranges
     selected = getattr(strategy, "_selected_among", None)
     if selected is not None and control:
         _warn_selected(selected)
@@ -602,7 +629,7 @@ def fragility(strategy, data=None, *, base=None, prepare=None, periods: int = 25
             programs[name] = strategy._stressed(**how)
             status[name] = STATUS_RAN
         except Exception as e:  # noqa: BLE001 - a tick count that isn't whole, a percent at 100, a compile error
-            status[name], notes[name] = STATUS_NOT_RUN, f"{type(e).__name__}: {e}"
+            status[name], notes[name] = STATUS_NOT_RUN, _reason(e)
 
     if delay:
         stress(f"delay_{int(delay)}", delay=int(delay))
@@ -610,12 +637,23 @@ def fragility(strategy, data=None, *, base=None, prepare=None, periods: int = 25
         stress(costs_name(k), costs_x=k)
     if worst_fill:
         stress("worst_fill", worst_fill=True)
+    cap, no_cap = None, None  # the cap of `combined`, or why it runs without one
     if max_participation is not None:
         name = f"volume_cap_{_number(max_participation * 100)}pct"
-        order.append(name)
-        status[name], notes[name] = STATUS_NOT_RUN, NEEDS_CAP
+        if "volume" not in _data_inputs(strategy):
+            order.append(name)
+            status[name], notes[name] = STATUS_NOT_RUN, NEEDS_VOLUME
+        else:
+            cap, note = _cap(strategy, max_participation, impact)
+            stress(name, capacity=cap)
+            if note is not None and status[name] == STATUS_RAN:
+                notes[name] = note
+        if status[name] == STATUS_NOT_RUN:
+            cap, no_cap = None, f"without the volume cap: {notes[name]}"
     if combined:
-        stress("combined", delay=1, costs_x=2)
+        stress("combined", delay=1, costs_x=2, **({} if cap is None else {"capacity": cap}))
+        if no_cap is not None and status["combined"] == STATUS_RAN:
+            notes["combined"] = no_cap
 
     caught: list = []
     with warnings.catch_warnings(record=True) as caught:
@@ -638,8 +676,8 @@ def fragility(strategy, data=None, *, base=None, prepare=None, periods: int = 25
                 same = names[int(r["same_as"])]
                 if same == "baseline":
                     status[n] = STATUS_NO_EFFECT
-                notes[n] = f"the same program as {same}" + (": the strategy has no costs" if "costs_x" in recipes[n]
-                                                            else "")
+                why = f"the same program as {same}" + (": the strategy has no costs" if "costs_x" in recipes[n] else "")
+                notes[n] = why if notes.get(n) is None else f"{why}; {notes[n]}"
         res0 = sw.result(0)
 
         # shifts (D7)

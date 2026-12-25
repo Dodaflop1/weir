@@ -1775,15 +1775,16 @@ class Strategy(Signal):
                         _resolved_signature=self._resolved_signature, _cost_scale=self._cost_scale,
                         _costs_x=self._costs_x, _delay=self._delay, _worst_fill=self._worst_fill)
 
-    def _stressed(self, costs_x=1, delay=0, worst_fill=False) -> "Strategy":
+    def _stressed(self, costs_x=1, delay=0, worst_fill=False, capacity=None) -> "Strategy":
         """Design 0026, D3: the same rules under a stress on the broker alone. ``costs_x`` multiplies every
         constant cost (``Costs._scaled``) and, through the broker's ``scale``, every cost series and timetable,
         whether the costs are the decorator's or the rules' ``Orders(costs=)``, and a futures strategy's
         ``roll_costs`` (design 0026, §12). ``delay``: every order reaches the broker that many bars later (D4;
         added to a delay the strategy already has). ``worst_fill``: market orders and stops fill at the bar's
-        worst price (D6; a backtest only: ``live()`` and ``save()`` refuse it). The rule nodes are the baseline's,
-        node for node; only the broker line differs. Carried through ``with_entries()``. The volume-cap stress
-        comes with its phase."""
+        worst price (D6; a backtest only: ``live()`` and ``save()`` refuse it). ``capacity``: design 0021's volume
+        cap, in place of the strategy's own (D9); it needs a ``volume`` input. The rule nodes are the baseline's,
+        node for node; only the broker line differs, and with a cap the strategy didn't have, the open reference
+        the broker then reads and the bar's volume among the outputs. Carried through ``with_entries()``."""
         if isinstance(costs_x, bool) or not isinstance(costs_x, (int, float, np.integer, np.floating)) \
                 or not 0 < costs_x < math.inf:
             raise ValueError(f"costs_x must be a finite number above 0, not {costs_x!r}")
@@ -1796,7 +1797,8 @@ class Strategy(Signal):
         k = float(costs_x)
         roll_costs = self.roll_costs._scaled(k) if isinstance(self.roll_costs, Costs) else self.roll_costs
         return Strategy(self.fn, self.name, fills=self.fills, size=self.size, costs=self.costs._scaled(k),
-                        capital=self.capital, sleeves=self.sleeves, capacity=self.capacity, margin=self.margin,
+                        capital=self.capital, sleeves=self.sleeves,
+                        capacity=self.capacity if capacity is None else capacity, margin=self.margin,
                         borrow_pct=self.borrow_pct, cash_pct=self.cash_pct, funding_pct=self.funding_pct,
                         funding_every=self.funding_every, bar=self.bar, account_rules=self.account_rules,
                         annotation_locals=self._annotation_locals, restated=self._restated_arg, futures=self.futures,

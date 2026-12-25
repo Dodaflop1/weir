@@ -35,7 +35,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "python"))
 
 import weir  # noqa: E402
-from weir import (Bool, Costs, Orders, Price, Ratio, Time, Volume, Weights, contracts, ema, lag,  # noqa: E402
+from weir import (Bool, Capacity, Costs, Orders, Price, Ratio, Time, Volume, Weights, contracts, ema, lag,  # noqa: E402
                   notional, percent_of_equity, portfolio, rolling_mean, signal, strategy, units, where)
 from weir import fragility as fr  # noqa: E402  (the module)
 from weir.research import fragility, random_entry_control  # noqa: E402
@@ -676,11 +676,82 @@ class Verdicts(unittest.TestCase):
         df = resample(minutes(3_000, 9, 0.00003, regime=800))
 
         @strategy(size=units(10), account_rules=AccountRules(daily_loss=DailyLoss(1e9), calendar="24/7"), bar="15min")
-        def ruled(open: Price, high: Price, low: Price, close: Price) -> Orders:
+        def ruled(open: Price, high: Price, low: Price, close: Price, volume: Volume) -> Orders:
             return Orders(entry=where(ema(close, 12) > ema(close, 48), 1.0, -1.0), when_in_position="reverse")
         rep = quiet(fragility, ruled, df, periods=365, freq="D", workers=1, drop_best=())
         for n in ("delay_1", "worst_fill", "combined"):
             self.assertEqual(rep.table.at[n, "status"], "ran", n)
+        # design 0037 refuses capacity with account rules, so the cap can't run
+        self.assertIn("not supported", rep.not_run["volume_cap_10pct"])
+        self.assertNotIn("\n", rep.not_run["volume_cap_10pct"])
+        self.assertIsNone(rep.program("combined").capacity)
+
+    def capped(self, capacity=None, size=units(200)):
+        @strategy(name="capped", size=size, costs=Costs(commission_pct=0.02, slippage=0.005), capacity=capacity)
+        def s(open: Price, high: Price, low: Price, close: Price, volume: Volume) -> Orders:
+            return Orders(entry=where(ema(close, 12) > ema(close, 48), 1.0, -1.0), when_in_position="reverse")
+        return s
+
+    def test_the_volume_cap(self):
+        """§3.1 and D9: the row is the strategy with ``Capacity(0.10, impact=0.0)``, and ``combined`` has the cap too."""
+        df = resample(minutes(3_000, 9, 0.00003, regime=800))
+        s = self.capped()
+        for engine in ENGINES:
+            rep, msgs = caught(fragility, s, df, periods=365, freq="D", workers=1, engine=engine, shifts=(), drop_best=(),
+                               control=3)
+            t = rep.table
+            self.assertFalse([m for m in msgs if m.startswith("W0923")])
+            hand = quiet(self.capped(Capacity(0.10, impact=0.0)).backtest, df, engine=engine)
+            self.assertTrue(same(rep.result("volume_cap_10pct").equity, hand.equity))
+            self.assertEqual(t.at["volume_cap_10pct", "sharpe"], quiet(hand.stats, 365, "D")["sharpe"])
+            self.assertIsNone(t.at["volume_cap_10pct", "note"])
+            b = rep.result("volume_cap_10pct").bars  # the cap binds: 200 units against about 750 a bar
+            self.assertGreater(int((b["entry_qty"].abs() < b["entry_req"].abs()).sum()), 3)
+            both = s._stressed(delay=1, costs_x=2, capacity=Capacity(0.10, impact=0.0))
+            self.assertEqual(rep.program("combined").ir.to_text(), both.ir.to_text())
+            self.assertIn(" 65 0.1 ", both.ir.to_text())  # bits 0 and 6
+            self.assertEqual(len(rep.control["volume_cap_10pct"]), 3)
+        five = quiet(fragility, s, df, periods=365, freq="D", workers=1, max_participation=0.05, impact=0.02,
+                     drop_best=(), costs=())
+        self.assertEqual(five.program("volume_cap_5pct").capacity, Capacity(0.05, impact=0.02))
+        off = quiet(fragility, s, df, periods=365, freq="D", workers=1, max_participation=None, drop_best=(), costs=())
+        self.assertFalse([n for n in off.table.index if n.startswith("volume_cap")])
+        self.assertIsNone(off.program("combined").capacity)
+        self.assertIsNone(off.table.at["combined", "note"])
+        for bad in ({"max_participation": 1.5}, {"max_participation": 0.0}, {"impact": -1.0}):
+            with self.assertRaises(ValueError):
+                fragility(s, df, **bad)
+
+    def test_the_strategys_own_cap_is_halved(self):
+        df = resample(minutes(3_000, 9, 0.00003, regime=800))
+        for own, want, says in ((Capacity(0.2, impact=0.03), Capacity(0.1, impact=0.03), "half the strategy's own cap"),
+                                (Capacity(None, impact=0.03), Capacity(0.1, impact=0.03), "the strategy's own impact")):
+            s = self.capped(own)
+            rep = quiet(fragility, s, df, periods=365, freq="D", workers=1, drop_best=(), costs=(), impact=0.5)
+            self.assertEqual(rep.program("volume_cap_10pct").capacity, want)
+            self.assertEqual(rep.program("combined").capacity, want)
+            self.assertIn(says, rep.table.at["volume_cap_10pct", "note"])
+            self.assertEqual(rep.table.at["volume_cap_10pct", "status"], "ran")
+            # the strategy has a cap already: only its broker line differs (D3)
+            a, b = (p.ir.to_text().splitlines() for p in (s, rep.program("volume_cap_10pct")))
+            self.assertEqual(sum(x != y for x, y in zip(a, b)), 1)
+
+    def test_the_rules_under_a_new_cap(self):
+        """D3 with a cap the strategy didn't have: its rule nodes are all there, in order; the program adds what the
+        broker reads for the cap (the open reference), and the volume among its outputs."""
+        s = self.capped()
+        ops = [[(n.op, repr(n.params)) for n in p.ir.nodes if n.op not in ("broker", "slot", "input")]
+               for p in (s, s._stressed(capacity=Capacity(0.1)))]
+        rest = iter(ops[1])
+        self.assertTrue(all(x in rest for x in ops[0]))
+
+    def test_no_volume_input(self):
+        df = resample(minutes(3_000, 9, 0.00003, regime=800))
+        rep, msgs = caught(fragility, ema_cross(), df, periods=365, freq="D", workers=1, drop_best=())
+        self.assertIn("no `volume` input", rep.not_run["volume_cap_10pct"])
+        self.assertIn("without the volume cap: no `volume` input", rep.table.at["combined", "note"])
+        self.assertEqual(rep.table.at["combined", "status"], "ran")
+        self.assertIn("volume_cap_10pct (no `volume` input", [m for m in msgs if m.startswith("W0923")][0])
 
     def test_costs_that_cannot_scale(self):
         df = resample(minutes(3_000, 9, 0.00003, regime=800))
@@ -704,7 +775,6 @@ class Verdicts(unittest.TestCase):
     def test_warnings_once(self):
         """A warning every backtest gives (W0950, capacity at the fill bar) is re-emitted once per distinct
         message, not once per row and control run."""
-        from weir.orders import Capacity
         df = resample(minutes(3_000, 9, 0.00003, regime=800))
 
         @strategy(size=units(10), costs=Costs(commission_per_order=1.0), capacity=Capacity(0.5, open_from="fill_bar"))
@@ -806,12 +876,14 @@ class Machinery(unittest.TestCase):
     def test_programs_pickle_as_a_recipe(self):
         import pickle
         p = fr._Programs(cross, {"baseline": ({}, False), "costs_x3": ({"costs_x": 3.0}, True),
-                                 "combined": ({"delay": 1, "costs_x": 2}, False)},
+                                 "combined": ({"delay": 1, "costs_x": 2}, False),
+                                 "cap": ({"capacity": Capacity(0.1)}, False)},
                          columns=[np.zeros(len(self.bars))])
         q = pickle.loads(pickle.dumps(p))
         self.assertIs(q("baseline"), cross)
         self.assertEqual(q("costs_x3").ir.to_text(), cross._stressed(costs_x=3).with_entries().ir.to_text())
         self.assertEqual(q("combined").ir.to_text(), cross._stressed(delay=1, costs_x=2).ir.to_text())
+        self.assertEqual(q.recipes["cap"], ({"capacity": Capacity(0.1)}, False))
         self.assertEqual(list(q("costs_x3", 0)[1]), [cross.ENTRY_INPUT])
         with self.assertRaisesRegex(TypeError, "top level of a module"):
             pickle.dumps(fr._Programs(ema_cross(), {"baseline": ({}, False)}))

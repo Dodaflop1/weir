@@ -6,7 +6,7 @@ What changed in each release of Weir (`weir-signals` on PyPI and crates.io), wri
 
 ### Added
 
-- **`fragility()` runs three more stresses** ([design 0026](docs/design/0026-fragility.md), phase 2). `delay_1` sends every order to the broker one bar late (`delay=` takes 1 to 64 bars). `worst_fill` fills every market order and stop at the bar's worst price, its high for a buy and its low for a sell. `combined` puts one bar of delay and costs ×2 together. They were listed as "not run". A report now takes longer, because it runs three more backtests, and three more for each random run with `control=`. Turn a row off with `delay=0`, `worst_fill=False` or `combined=False`.
+- **`fragility()` runs four more stresses** ([design 0026](docs/design/0026-fragility.md), phases 2 and 4). `delay_1` sends every order to the broker one bar late (`delay=` takes 1 to 64 bars). `worst_fill` fills every market order and stop at the bar's worst price, its high for a buy and its low for a sell. `volume_cap_10pct` caps each bar's fills at 10% of its volume; it needs a `volume: Volume` input, and halves the cap of a strategy that has its own `capacity=`. `combined` puts one bar of delay, costs ×2 and the volume cap together. They were listed as "not run". A report now takes longer, because it runs up to four more backtests, and up to four more for each random run with `control=`. Turn a row off with `delay=0`, `worst_fill=False`, `max_participation=None` or `combined=False`.
 - **`rep.program("delay_1")` runs live and saves**, as file format 29, which 0.9.0 and older refuse. `rep.program("worst_fill")` runs in a backtest only: `live()` and `save()` refuse it, because it fills at a price known only when the bar has closed.
 
 ## 0.9.0 (December 2026)
