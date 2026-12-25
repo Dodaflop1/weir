@@ -84,6 +84,8 @@ class Compatibility(unittest.TestCase):
     NEW |= {f"p1_explain_{c}" for c in ("W0230", "W0231")}  # design 0036's phase 4: trade state
     NEW |= {f"p1_explain_{c}" for c in ("W0956",)}  # design 0036's phase 5: scaling
     CHANGED = {"p1_explain_W0220", "p1_explain_W0221"}  # LUC-150: they name where `restated=` really is
+    # design 0036's phase 5 adds a paragraph to each: test_scaling checks the rest
+    CHANGED |= {"p1_explain_W0232", "p1_explain_W0405"}
 
     def test_everything_recorded_before_this_phase_is_unchanged(self):
         import futures_rust_compat

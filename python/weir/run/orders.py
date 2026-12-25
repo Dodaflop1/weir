@@ -16,7 +16,8 @@ time a backtest of the log has:
 * a rebalance: its step;
 * a stop, a target, an account level, a carried rest (0021): the entry's anchor, so a stop can go out with its entry. A
   stop, a target or an account level may fill on its entry's own bar, before any bar lists it. Of several targets
-  (0036, phase 5) each is an order of its own, with its leg's number in its reason from the second on;
+  (0036, phase 5) each is an order of its own, with its leg's number in its reason from the second on. One that was 0
+  units until an add made it larger may fill on the add's own bar, before any bar lists it;
 * a market-on-close, a delisting: the bar itself;
 * a strategy's liquidation (0022): the bar before, whose close set the level.
 
@@ -182,7 +183,8 @@ class StrategyOrders:
                 # a limit that is a stop-limit now was asked for anew: its stop must be passed again
                 if reason == "add":
                     reason = f"add{int(step.values['entries'])}"
-                same = was is not None and was["side"] == it["side"] and self.entry[2] == reason and (was["type"], typ) != ("limit", "stop_limit")
+                same = (was is not None and was["side"] == it["side"] and self.entry[2] == reason
+                        and (was["type"], typ) != ("limit", "stop_limit"))
                 anchor = self.entry[0] if same else now
                 entry = (anchor, it, reason)
             elif reason == "exit" and self.resting:

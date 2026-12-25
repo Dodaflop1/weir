@@ -212,6 +212,9 @@ class Compatibility(unittest.TestCase):
                 continue
             if name in ("p1_explain_W0220", "p1_explain_W0221"):  # LUC-150: they name where `restated=` really is
                 continue
+            # design 0036's phase 5 adds a paragraph to each: test_scaling checks the rest
+            if name in ("p1_explain_W0232", "p1_explain_W0405"):
+                continue
             with self.subTest(name=name):
                 self.assertEqual(now[name], before[name])
 

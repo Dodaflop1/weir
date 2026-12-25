@@ -45,8 +45,9 @@ def edit(path, change):
 
 def fills_nobody_listed(run) -> list:
     """The fills whose id is on no order of the bar before. Only these may be: what fills on the bar it is decided on (a
-    market-on-close, the flat-by flatten, a delisting), a strategy's liquidation, and a stop, a target or an account
-    level hit on its entry's own bar."""
+    market-on-close, the flat-by flatten, a delisting), a strategy's liquidation, a stop, a target or an account level
+    hit on its entry's own bar, and a target leg after an add on its bar: one of 0 units until the add made it larger
+    (0036, phase 5)."""
     orders, fills = {}, {}
     for r in day_files(run.run_dir, "steps"):
         if r["kind"] != "step":
@@ -55,8 +56,9 @@ def fills_nobody_listed(run) -> list:
     for t, inst in sorted((int(r["t"]), r["instrument"]) for r in day_files(run.run_dir, "outputs")):
         mine = fills.get((t, inst), [])
         entered = any(f["reason"] == "entry" for f in mine)
-        for f in mine:
+        for k, f in enumerate(mine):
             at_once = f["reason"] in ("close", "flat_time", "delist", "liquidation")
+            at_once |= f["reason"] == "target" and '"leg":' in f["more"] and any(g["reason"] == "add" for g in mine[:k])
             at_once |= entered and f["reason"] in ("stop", "target", "account")
             if f["id"] not in before.get(inst, ()) and not at_once:
                 out.append((t, inst, f["reason"], f["id"]))

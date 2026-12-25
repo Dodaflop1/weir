@@ -16,6 +16,7 @@ IR 32).
 """
 
 import functools
+import hashlib
 import json
 import math
 import os
@@ -447,6 +448,16 @@ class Compatibility(unittest.TestCase):
                 self.assertEqual({n: v for n, v in got[k].items() if n in want[k]},
                                  {n: v for n, v in want[k].items() if n in got[k]})
         self.assertGreater(sum(v["version"] == "weir-ir 31" for v in want.values()), 40)
+
+    def test_the_two_explanations_only_gain_a_paragraph(self):
+        """The older phases' fixtures hold hashes of ``weir explain``: W0232's and W0405's are the old text's still."""
+        from weir.diagnostics import EXPLANATIONS
+        with open(os.path.join(HERE, "fixtures", "account_rules_rust_compat.json")) as f:
+            before = json.load(f)
+        for code, new in (("W0232", "\n\nSo are phase 5's: "), ("W0405", "\n\nAdding to a position and closing it")):
+            old, paragraph = EXPLANATIONS[code].split(new)
+            self.assertNotIn("\n\n", paragraph)
+            self.assertEqual(hashlib.sha256(old.encode()).hexdigest()[:16], before["explain_" + code], code)
 
     def test_scaling_that_changes_nothing(self):
         """Off a tick grid to the bit; on one the average is a float price, so to rounding."""

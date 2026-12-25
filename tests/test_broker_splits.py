@@ -76,6 +76,8 @@ class Compatibility(unittest.TestCase):
                "p2_p1_explain_W0217": None}
     # LUC-150, merged since: W0220's and W0221's explanations name where `restated=` really is
     CHANGED |= {"p2_p1_explain_W0220": None, "p2_p1_explain_W0221": None}
+    # design 0036's phase 5 adds a paragraph to each: test_scaling checks the rest
+    CHANGED |= {"p2_p1_explain_W0232": None, "p2_p1_explain_W0405": None}
     NEW = {"p2_p1_explain_W0219"}  # the one new digest: W0219's explanation (a split pushed twice)
     # design 0038's futures chains and rolls (phases 1 and 2), merged since, add their codes' explanations
     NEW |= {f"p2_p1_explain_W0{c}" for c in (240, 241, 242, 964, 965, 966, 967, 968, 969)}
@@ -1142,7 +1144,8 @@ class FieldList(unittest.TestCase):
     @unittest.skipUnless(os.path.exists(RUST_SRC), "the engine's Rust source is not here (an installed wheel's run)")
     def test_every_rust_field_is_listed(self):
         """The Rust structs, parsed from their source: every field is classified, and every rescaled one exists."""
-        broker = set(rust_fields("broker.rs", "Broker"))
+        # the scaling block's state is a struct of its own there (design 0036, phase 5)
+        broker = set(rust_fields("broker.rs", "Broker")) | set(rust_fields("broker/scaling.rs", "ScaleState"))
         self.assertEqual(sorted(broker - set(RESCALED) - UNCHANGED - RUST_UNCHANGED), [],
                          "a Rust broker field with no decision about splits")
         self.assertEqual(sorted(set(RESCALED) - broker), [], "a rescaled field the Rust broker doesn't have")

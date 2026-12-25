@@ -20,7 +20,8 @@ pub(crate) const SCALING_PARAMS: usize = 5;
 pub(super) const SCALING_ARGS: usize = 4;
 /// Its outputs at their fixed positions: the third and fourth exit slots (price, reason, P&L, units, adverse move
 /// each), then `entries`, `entry_after`, `exit_size`, `leg_merged`, the three legs' units, the second and third
-/// leg's levels, the leg that filled each of the four slots, and the units a futures roll moved. The first two slots' units are capacity's columns, which such a broker never has.
+/// leg's levels, the leg that filled each of the four slots, and the units a futures roll moved. The first two slots'
+/// units are capacity's columns, which such a broker never has.
 pub(super) const SCALING_OUTPUTS: usize = 24;
 const SLOT: usize = 5;
 const O_ENTRIES: usize = O_SCALING + 2 * SLOT;
