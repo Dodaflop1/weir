@@ -447,12 +447,19 @@ class LiveSplits:
     ``effective`` then of the pushes, as ``weir.actions.split_rows`` derives a backtest's column. An instrument's
     first row absorbs what is effective at or before it. Its state is the stream's splits memo (``stream``'s
     ``split_memo``, written on every change), so snapshots keep it and a restored live object goes on deriving from
-    the actions pushed before the snapshot, in either engine."""
+    the actions pushed before the snapshot, in either engine.
+
+    Rust and C don't write the memo, and an ``update`` given ``_split`` without the bar's time can't. ``rows`` is how
+    many rows the memo knows of: when the live object has had more (``catch_up``), its instruments are ``unsure``
+    until their next row. Their last row's time isn't known, so an action due on that row may have been applied
+    already, and ``peek`` refuses to guess."""
 
     def __init__(self, stream=None):
         self.pending: dict = {}  # instrument (None for one) -> [(effective µs, push order, q)]
         self.applied: dict = {}  # instrument -> [(effective µs, q)]: split (or absorbed) on a row already processed
         self.prev: dict = {}     # instrument -> the time of its last row
+        self.rows: int | None = 0  # the live object's rows these know of; None: saved before they were counted
+        self.unsure: set = set()   # instruments with rows these don't know of, until their next row
         self._n = 0
         self._stream = stream
         memo = stream.split_memo if stream is not None else b""
@@ -467,8 +474,8 @@ class LiveSplits:
         state = {"n": self._n,
                  "pending": [[k, e, s, q] for k, acts in self.pending.items() for e, s, q in acts],
                  "applied": [[k, e, q] for k, acts in self.applied.items() for e, q in acts],
-                 "prev": [[k, t] for k, t in self.prev.items()]}
-        self._stream.split_memo = json.dumps(state, separators=(",", ":")).encode()
+                 "prev": [[k, t] for k, t in self.prev.items()], "rows": self.rows, "unsure": list(self.unsure)}
+        self._stream.split_memo = json.dumps(state, separators=(",", ":"), default=_plain).encode()
 
     def _load(self, memo: bytes) -> None:
         """The memo of a restored stream; any memo that isn't one ``_dump`` wrote is a ``CorruptSnapshotError``."""
@@ -483,19 +490,35 @@ class LiveSplits:
             for k, e, q in state["applied"]:
                 applied.setdefault(_key(k), []).append((_finite(e), _finite(q)))
             prev = {_key(k): _finite(t) for k, t in state["prev"]}
+            rows = None if state.get("rows") is None else int(state["rows"])
+            unsure = {_key(k) for k in state.get("unsure", ())}
         except Exception as err:  # noqa: BLE001 - every malformed memo (overflow, recursion, types) is corrupt
             raise CorruptSnapshotError(0, f"the splits memo isn't readable ({type(err).__name__}: {err})") from None
         self._n, self.pending, self.applied, self.prev = n, pending, applied, prev
+        self.rows, self.unsure = rows, unsure
 
     def saved(self) -> tuple:
         """What ``put_back`` returns to: a warmup that is refused leaves the splits as they were."""
         return ({k: list(v) for k, v in self.pending.items()}, {k: list(v) for k, v in self.applied.items()},
-                dict(self.prev), self._n)
+                dict(self.prev), self._n, self.rows, set(self.unsure))
 
     def put_back(self, saved, stream) -> None:
         """Back to ``saved``, on ``stream``, restored from a snapshot of then (its memo with it)."""
-        self.pending, self.applied, self.prev, self._n = saved
+        self.pending, self.applied, self.prev, self._n, self.rows, self.unsure = saved
         self._stream = stream
+
+    def catch_up(self, rows, instruments) -> None:
+        """Before a row: the live object has had ``rows`` rows and ``instruments`` have reported. If these know of
+        fewer, another process (Rust or C) or updates without a time took the others. State saved before 0.9 doesn't
+        say how many it knew of, so it can't rule that out either."""
+        if self.rows != rows:
+            self.unsure.update(instruments)
+        self.rows = rows
+
+    def took(self, rows) -> None:
+        """The live object has now had ``rows`` rows, all of them known here (a cross-section may be empty)."""
+        self.rows = rows
+        self._dump()
 
     def duplicate(self, instrument, effective, split, label) -> bool:
         """Whether an action pushed now repeats a split already pending or already applied (the same instrument,
@@ -564,7 +587,18 @@ class LiveSplits:
     def peek(self, instrument, t_us) -> float:
         """The ``_split`` of ``instrument``'s row at ``t_us``, without committing it: every split pushed and not yet
         applied that is effective by then (one pushed after its own row, late, on the next row); none on the
-        instrument's first row, which absorbs them."""
+        instrument's first row, which absorbs them. An ``unsure`` instrument's row with an action due is refused."""
+        if instrument in self.unsure:
+            due = [a for a in self.pending.get(instrument, ()) if a[0] <= t_us]
+            if due:
+                from .orders import SPLIT_INPUT, MissingActionsError
+                of = "" if instrument is None else f" of `{instrument}`"
+                raise MissingActionsError(
+                    f"can't tell whether the split of {due[0][2]:g} effective at {_iso_us(due[0][0])} is due on the "
+                    f"row{of} at {_iso_us(t_us)}: earlier rows went in without their time, or may have "
+                    f"run in Rust or C, and may have applied it already. Pass `{SPLIT_INPUT}=` with this row (q new shares per old, 1 for "
+                    "none); later rows don't need it")
+            return 1.0
         if self.prev.get(instrument) is None:
             return 1.0
         q = 1.0
@@ -576,6 +610,7 @@ class LiveSplits:
     def commit(self, instrument, t_us) -> None:
         """The row at ``t_us`` was accepted: what is now effective is applied (or absorbed, on the first row)."""
         self.prev[instrument] = t_us
+        self.unsure.discard(instrument)
         if instrument in self.pending:
             done = [a for a in self.pending[instrument] if a[0] <= t_us]
             if done:
@@ -584,9 +619,18 @@ class LiveSplits:
         self._dump()
 
 
+def _plain(k):
+    """An instrument's numpy label (``df["instrument"].unique()``) as the plain value JSON writes, which it equals."""
+    if isinstance(k, np.generic) and isinstance(k.item(), (str, int)):
+        return k.item()
+    raise TypeError(f"an instrument {k!r}")
+
+
 def _key(k):
-    """An instrument as the memo names it: a name, or None for one instrument (JSON keeps both)."""
-    if k is not None and not isinstance(k, (str, int)):
+    """An instrument as the memo names it: a name, a number, a tuple of them, or None for one instrument."""
+    if isinstance(k, list):  # JSON's form of a tuple
+        return tuple(_key(v) for v in k)
+    if k is not None and not isinstance(k, (str, int, float)):
         raise TypeError(f"an instrument {k!r}")
     return k
 
@@ -1202,6 +1246,20 @@ class SplitsMixin:
     """Design 0020, phase 3: a live panel strategy's or portfolio's ``_split`` per instrument, derived from the
     actions pushed (``LiveSplits``) when a row leaves it out."""
 
+    def _check_sleeves(self) -> None:
+        """A program that splits writes its instruments' names in the snapshot: one that can't be is refused here,
+        not after its first row."""
+        if self.signal.splits:
+            import json
+            for inst in self._ever:
+                try:
+                    _key(json.loads(json.dumps(inst, default=_plain)))
+                except (TypeError, ValueError):
+                    raise ValueError(f"instrument {inst!r}: `{self.signal.name}` rescales across splits, and its live "
+                                     "state names each instrument, which must be a string, a number or a tuple of "
+                                     "them") from None
+        super()._check_sleeves()
+
     # --- design 0020, phase 3: each instrument's `_split`, derived when a row leaves it out ----------------------
     _split_used = None  # while a warmup feeds: (the row's time, instrument) -> the `_split` derived for it
 
@@ -1228,6 +1286,8 @@ class SplitsMixin:
         also when a warning made an error is raised after the engine has taken the rows."""
         from .orders import Strategy
         ticks_ = self._ticks
+        if self.signal.splits:
+            self._live_splits().catch_up(ticks_, self._lanes)
         try:
             return super()._update(t, rows)
         finally:
@@ -1290,6 +1350,7 @@ class SplitsMixin:
 
     def _commit_splits(self, rows) -> None:
         if self.signal.splits:  # the rows' `_split` are committed with them
+            self._live_splits().took(self._ticks)
             for inst in rows:
                 self._live_splits().commit(inst, self._last_us)
 
@@ -1309,6 +1370,7 @@ class LivePanelStrategy(SplitsMixin, LivePanel):
             raise ValueError(f"`{self.signal.name}` has {n} sleeves, but the universe has had {len(self._ever)} "
                              f"instruments; each instrument needs a sleeve of its own: use `sleeves="
                              f"{len(self._ever)}` or more")
+        super()._check_sleeves()
 
     def _check_lanes(self, n_lanes: int) -> None:
         if n_lanes > self.signal.sleeves:  # unreachable through the universe check; kept as the engine's guard

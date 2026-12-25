@@ -4306,6 +4306,8 @@ class LiveStrategy(LiveSignal):
             named = {**named, Strategy.TIME_INPUT: named["t"]}
             named.pop("t")
         t_split = None
+        if self.signal.splits:
+            live_splits(self).catch_up(self._row, (None,) if self._row else ())
         if named and self.signal.splits and SPLIT_INPUT not in named:  # design 0020: derived from pushed actions
             t_split = live_split_time(self.signal, named)
             named = {**named, SPLIT_INPUT: live_splits(self).peek(None, t_split)}
@@ -4317,6 +4319,7 @@ class LiveStrategy(LiveSignal):
                 if t_split is None and named:
                     t_split = live_split_time(self.signal, named, required=False)
                 if t_split is not None:
+                    live_splits(self).rows = self._row
                     live_splits(self).commit(None, t_split)
         v = self.signal._pad_values(out)
         self.capped += int(v["margin_capped"] != 0.0)
@@ -4355,6 +4358,7 @@ class LiveStrategy(LiveSignal):
         if table is not None and not s.ir.adjusted:
             from . import actions
             actions.events(table)  # the checks and W0911, once
+        live_splits(self).catch_up(self._row, (None,) if self._row else ())
         if _split_given(data, cols):
             t = _bar_times_us(s, data, cols, required=False)
             if t is not None and len(t):
@@ -4382,6 +4386,8 @@ class LiveStrategy(LiveSignal):
                 cols = self._warmup_splits(data, cols)
             seed = _Seed.of(s, self._stream)  # the state this warmup starts from
             out, index, arrays = self._feed(data, cols)
+            if s.splits and _bar_times_us(s, data, cols, required=False) is not None:  # its rows' times are kept
+                live_splits(self).took(self._row)
             prices = kept_prices(s, dict(zip([n for n, _ in s.inputs], arrays)),
                                  lambda: _quietly(s._prepare_single, data, cols), _stream_engine(self._stream), seed,
                                  lambda: _replay_feed(s, arrays, cols))
