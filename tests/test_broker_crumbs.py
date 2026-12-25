@@ -217,6 +217,40 @@ class RollRows(unittest.TestCase):
                 np.testing.assert_array_equal(left[0][c], left[1][c], c)
             self.assertEqual(left[1]["trades_left"].iat[-1], 1.0)
 
+    def test_trading_days_are_not_counted_there(self):
+        """``min_days``, with neither limit: the row's day only starts on the next row with prices, so the reversal's fill
+        makes no trading day, and never one of the day before. For a roll inside a session (its only fill that day) and
+        for one on a session's first row (closed later the same day)."""
+        import weir.futures as wf
+        import test_futures as tf
+        P = Price(tick=0.25)
+        for roll, decided, filled, out in (
+                (None, "2026-12-10 08:00", "2026-12-10 09:00", "2026-12-11 10:00"),
+                (wf.Roll.before_expiry(at="session_end"), "2026-12-10 15:00", "2026-12-10 17:00", "2026-12-10 20:00")):
+            def rev(open: P, high: P, low: P, close: P) -> Orders:
+                return Orders(entry=where(close == 20000.0, 1.0, where(close == 21000.0, -1.0, 0.0)),
+                              exit=close == 20950.0, when_in_position="reverse")
+            closes = {tf.us("2026-12-09 10:00"): 20000.0, tf.us(decided): 21000.0, tf.us(out): 20950.0}
+            rows = []
+            for t in tf.grid("2026-12-09 08:00", "2026-12-14 15:00", 3_600_000_000):
+                c = closes.get(int(t), 20900.0)
+                o = 20000.0 if t < tf.us(filled) else 21000.0 if t == tf.us(filled) else 20900.0  # a profit of 20,000
+                for name in ("NQZ26", "NQH27"):
+                    gap = int(t) == tf.us(filled) and name == "NQH27"
+                    rows.append((pd.Timestamp(int(t), unit="us", tz="UTC"), name, o, NAN if gap else 21000.0,
+                                 NAN if gap else 20000.0, NAN if gap else c, 1000.0))
+            chain = wf.Chain(pd.DataFrame(rows, columns=["t", "contract", "open", "high", "low", "close", "volume"]),
+                             tf.table())
+            for engine in ENGINES:
+                for days, passes in ((3, False), (2, True)):
+                    s = strategy(rev, futures=tf.nq(roll), size=contracts(1), capital=1_000_000, bar="1h",
+                                 account_rules=AccountRules(calendar=tf.CME, target=1000, min_days=days))
+                    b = quiet(s.backtest, chain, engine=engine).bars
+                    at = b.index.get_loc(pd.Timestamp(tf.us(filled), unit="us", tz="UTC"))
+                    self.assertEqual((b["exit_reason"].iat[at], b["position"].iat[at]), (engine_py.REVERSE, -1.0))
+                    self.assertTrue(np.isnan(b["equity"].iat[at]))
+                    self.assertEqual((b["eval_state"] == engine_py.S_PASSED).any(), passes, (filled, days, engine))
+
 
 if __name__ == "__main__":
     unittest.main()

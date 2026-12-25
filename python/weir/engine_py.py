@@ -4078,8 +4078,11 @@ class Broker:
                         if self._close(old_open, REVERSE if reverse else EXIT, out) and reverse \
                                 and self.qty == 0.0 and not self.expired:
                             self.acct = acct  # the entry's own rules need no price of this row but its open
+                            if acct:  # not `min_days`: the row's day only starts on the next row with prices
+                                days = self.tdays, self.filled_today
                             self._open(self.pend, o, out)
                             if acct:
+                                self.tdays, self.filled_today = days
                                 out[self.o_acct:self.o_acct + len(ACCOUNT_OUTPUT_NAMES)] = self._account_outputs(NAN)
                 finally:
                     self.acct = acct

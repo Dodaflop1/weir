@@ -1650,8 +1650,11 @@ impl Broker {
                         let (side, e) = (self.pend, self.cash);
                         // the entry's own account rules (the contract limit, the day's trades) need no price of this
                         // row but its open; the checks of the equity wait for the next row with prices
+                        // (not `min_days`: the row's day only starts on the next row with prices)
                         self.acct = acct.take();
+                        let days = self.trading_days();
                         self.open(side, o, NAN, e, overflow, row);
+                        self.set_trading_days(days);
                         self.account_outputs(NAN);
                     }
                 }
