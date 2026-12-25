@@ -2569,7 +2569,7 @@ def split_defaults(prog, long, g) -> None:
     out = np.ones(len(long.us))
     for j, name in enumerate(g.lanes):
         rows = g.lane_rows(j)
-        mine = np.ones(len(eff), dtype=bool) if inst is None else inst == name
+        mine = np.ones(len(eff), dtype=bool) if inst is None else panel.named(inst, name)
         out[rows] = actions.split_rows(np.asarray(long.us, dtype=np.float64)[rows], eff[mine], q[mine])
     long.src[SPLIT_INPUT] = out
 
@@ -3904,7 +3904,7 @@ class PanelResult(Tables):
                                        lambda p, rows=rows: pd.Index(level0[rows[p]], name=times.name),
                                        split=None if self._split is None else self._split[rows])
             if len(trades):
-                frames.append(trades.assign(instrument=name))
+                frames.append(panel.with_instrument(trades, name))
             if open_trade is not None:
                 self.open_trades[name] = open_trade
         cols = ["instrument", "entry_bar", "entry_time", "exit_bar", "exit_time", "side", "qty", "entry_price",
@@ -3960,7 +3960,7 @@ class PanelResult(Tables):
         """``Result.costs()`` for every instrument, with an ``instrument`` column, in lane order."""
         import pandas as pd
 
-        frames = [self.instrument(n).costs(exact).assign(instrument=n) for n in self.instruments]
+        frames = [panel.with_instrument(self.instrument(n).costs(exact), n) for n in self.instruments]
         out = pd.concat(frames, ignore_index=True)
         return out[["instrument"] + [c for c in out.columns if c != "instrument"]]
 
@@ -3983,7 +3983,7 @@ class PanelResult(Tables):
             lane = {k: None if v is None else (tuple(x[rows] for x in v) if k == "margin" else v[..., rows])
                     for k, v in inputs.items()}
             split = None if self._split is None else self._split[rows]
-            frames.append(excursions.table(b, lane, s, self.trades[names == name], split,
+            frames.append(excursions.table(b, lane, s, self.trades[panel.named(names, name)], split,
                                            None if self._seed is None else self._seed.lane(name)))
         return pd.concat(frames).sort_index()  # every instrument's rows, back in the trade table's order
 

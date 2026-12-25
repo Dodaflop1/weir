@@ -509,6 +509,30 @@ def lay_out(g: Grid, values: np.ndarray) -> np.ndarray:
     return out.reshape(N, T).T
 
 
+def named(names, name) -> np.ndarray:
+    """Which of ``names`` (an array or an Index of instruments) are ``name``. A tuple is compared as one name: numpy
+    would compare its parts with the array's elements."""
+    if isinstance(name, tuple):
+        return np.fromiter((v == name for v in names), dtype=bool, count=len(names))
+    return np.asarray(names == name)
+
+
+def labels_array(names) -> np.ndarray:
+    """Instruments as a (N,) object array (numpy would make a table of a list of tuples)."""
+    out = np.empty(len(names), dtype=object)
+    for i, v in enumerate(names):
+        out[i] = v
+    return out
+
+
+def with_instrument(df, name):
+    """``df`` with a column ``instrument`` that is ``name`` on every row (pandas would spread a tuple over them)."""
+    if isinstance(name, tuple):
+        import pandas as pd
+        name = pd.Series([name] * len(df), index=df.index, dtype=object)
+    return df.assign(instrument=name)
+
+
 def gather(g: Grid, out: np.ndarray) -> np.ndarray:
     """(k, T, N) dense engine outputs -> (k, R): each long row's cell."""
     lm = out.transpose(0, 2, 1)

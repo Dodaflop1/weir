@@ -1244,6 +1244,7 @@ class SplitsMixin:
         and the ones after the last row stay pending; a strategy that doesn't adjust takes the table only for it.
         The ``_split`` derived for each row joins the long table's columns: the result's trades need it."""
         from .orders import SPLIT_INPUT, _quiet_events
+        from .panel import named
         events = dict(events or {})
         if self.signal.splits and "actions" in events and SPLIT_INPUT not in getattr(data, "columns", ()):
             table = events["actions"] if self.signal.ir.adjusted else events.pop("actions")
@@ -1254,7 +1255,7 @@ class SplitsMixin:
             insts = ev["instrument"].to_numpy() if "instrument" in ev else None
             sp = self._live_splits()
             for inst in ([None] if insts is None else _pandas().unique(insts)):
-                mine = np.ones(len(eff), dtype=bool) if insts is None else insts == inst
+                mine = np.ones(len(eff), dtype=bool) if insts is None else named(insts, inst)
                 sp.seed(inst, eff[mine], q[mine])
         if not self.signal.splits or SPLIT_INPUT in getattr(data, "columns", ()):
             return super()._feed(data, events)

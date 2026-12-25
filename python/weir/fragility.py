@@ -198,7 +198,7 @@ def _panel_drop(res, k, compounding):
     account = res.equity.to_numpy(dtype=float).copy()
     for name in pd.unique(trades["instrument"].iloc[rows]):
         lane = res[name]
-        own = np.flatnonzero(trades["instrument"].to_numpy() == name)
+        own = np.flatnonzero(panel.named(trades["instrument"].to_numpy(), name))
         # the lane's trade table is in the same order as its rows of the panel's (entry time, then lane)
         lt = lane.trades
         key = list(zip(lt["entry_bar"].to_numpy(), lt["exit_bar"].to_numpy()))
