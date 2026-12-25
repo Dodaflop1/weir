@@ -4053,8 +4053,9 @@ class Broker:
         """A row without full prices on a roll or expiry bar: the contract changes all the same. An expiry with no
         bar of the old contract fills at its last close (§3.3); a roll whose new contract has an open but no
         high, low or close trades its legs at the opens, or, when a pending exit or reversal replaces it, closes
-        the old contract at its open (a reversal opening at the new open); its account checks wait for the next
-        row with prices."""
+        the old contract at its open (a reversal opening at the new open). Account rules: the reversal's entry is cut
+        to ``max_contracts`` and counts toward the day's trades here; the checks of the equity wait for the next row
+        with prices."""
         if expire:
             if self.qty != 0.0 and not _isnan(self.last_c):
                 self.pend_exit = False
@@ -4076,7 +4077,10 @@ class Broker:
                         self.pend_exit = False
                         if self._close(old_open, REVERSE if reverse else EXIT, out) and reverse \
                                 and self.qty == 0.0 and not self.expired:
+                            self.acct = acct  # the entry's own rules need no price of this row but its open
                             self._open(self.pend, o, out)
+                            if acct:
+                                out[self.o_acct:self.o_acct + len(ACCOUNT_OUTPUT_NAMES)] = self._account_outputs(NAN)
                 finally:
                     self.acct = acct
             else:

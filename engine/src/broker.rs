@@ -1639,7 +1639,7 @@ impl Broker {
             }
         } else if self.fill_bar_roll {
             if !o.is_nan() {
-                let acct = self.acct.take();
+                let mut acct = self.acct.take();
                 self.roll_open(roll_r, old_open, o, overflow, row);
                 if self.qty != 0.0 && !old_open.is_nan() && (self.pend_exit || (self.pend != 0.0 && !self.rests())) {
                     // a pending exit or reversal replaced the roll (§4.1): the old contract closes at its open here
@@ -1648,10 +1648,16 @@ impl Broker {
                     if self.close(old_open, if reverse { REVERSE } else { EXIT }, NAN, false, overflow, row) && reverse
                         && self.qty == 0.0 && !self.expired {
                         let (side, e) = (self.pend, self.cash);
+                        // the entry's own account rules (the contract limit, the day's trades) need no price of this
+                        // row but its open; the checks of the equity wait for the next row with prices
+                        self.acct = acct.take();
                         self.open(side, o, NAN, e, overflow, row);
+                        self.account_outputs(NAN);
                     }
                 }
-                self.acct = acct;
+                if acct.is_some() {
+                    self.acct = acct;
+                }
             } else {
                 self.rescale(if roll_r.is_nan() { 1.0 } else { roll_r }, false, overflow, row);
                 self.expired = false;
