@@ -1132,6 +1132,21 @@ class WhatTheLogSays(unittest.TestCase):
                         a = b
                     self.assertEqual(self.step(live, 5), 40.0)
 
+    def test_two_splits_of_one_ratio_in_an_older_log(self):
+        """The answer about one is kept beside the guess of the other, over a second restart."""
+        for program, engine, old in self.each():
+            with self.subTest(program=program.name, engine=engine):
+                acts = (3.0, 2, DAYS[1]), (3.0, 1.5, DAYS[1])
+                for i in range(4):
+                    self.step(old, i, **({"_split": 3.0} if i == 2 else {}))
+                live = self.on(program, engine, self.old_logs(old.log)["old"], *acts)
+                with self.assertRaises(MissingActionsError):
+                    self.step(live, 4)
+                n = self.step(live, 4, _split=1.0)
+                live = self.on(program, engine, live.log, *acts)
+                self.assertEqual([self.step(live, 5), self.step(live, 6)], [n, n])
+                self.assertEqual(live._splits.pending.get(None), [])
+
     def test_a_split_given_against_the_one_known(self):
         """1 was given where 2 was due: a reverse split pushed for that row may be why."""
         for program, engine, old in self.each():
@@ -1146,6 +1161,21 @@ class WhatTheLogSays(unittest.TestCase):
                     with self.assertRaisesRegex(MissingActionsError, "whether the split of 0.5"):
                         self.step(live, 4)
                     self.assertEqual(self.step(live, 4, _split=1.0), 10.0)
+
+    def test_names_that_are_tuples(self):
+        """A table with as many rows as a name has parts: numpy compared the parts, and no split was found."""
+        names = [("X", 1), ("Y", 2)]
+        flat = {c: 100.0 for c in ("open", "high", "low", "close")}
+        table = self.table((2.0, 4, DAYS[1]), (2.0, 4, DAYS[1]))
+        table["instrument"] = pd.Series(names, dtype=object)
+        for engine in ENGINES:
+            old, live = (hold_panel.live(universe=names, engine=engine) for _ in range(2))
+            for i in range(3):
+                old.update(DAYS[i], {n: flat for n in names})
+            live.warmup(old.log, actions=table)
+            for i in range(3, 6):
+                step = live.update(DAYS[i], {n: flat for n in names})
+            self.assertEqual([step[n].values["position"] for n in names], [20.0, 20.0])
 
     def test_the_name_of_the_column_is_reserved(self):
         def rules(open: Price, high: Price, low: Price, close: Price, _split_of: Price) -> Orders:

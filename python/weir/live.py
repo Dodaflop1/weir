@@ -734,11 +734,14 @@ class LiveSplits:
         rest, named = given, []
         later = self.named.get(instrument, [])  # splits that rows of this log name: not this row's, unless it does
         doubt = False
-        if of is not None and "?" in of.split():  # copied from an older log, and in doubt there
-            of = None
-        if of:
+        words = of.split() if of else []
+        old = of is None or "?" in words  # an older log's row, or one that was, or an answer: in doubt there
+        if "?" in words:
+            words.remove("?")
+            self.gap[instrument] = t_us
+        if words:
             rest = 1.0
-            for word in of.split():
+            for word in words:
                 e, q = word.lstrip("=").split(":")
                 if e == "?":
                     rest = float(q)
@@ -760,10 +763,10 @@ class LiveSplits:
             doubt = rest != 1.0 and not _fits(product, given)
         due = _without(due, later)
         if rest != 1.0:
-            if doubt or of is None and any(a[0] <= self.gap.get(instrument, -math.inf) for a in due):
+            if doubt or old and any(a[0] <= self.gap.get(instrument, -math.inf) for a in due):
                 done = []  # an earlier row left one of them in doubt
             else:
-                done = _guess(due, rest, math.inf if of else t_us, self.known)
+                done = _guess(due, rest, t_us if old else math.inf, self.known)
             if done:
                 for a in done:
                     self.pending[instrument].remove(a)
@@ -775,7 +778,7 @@ class LiveSplits:
                 self.given.setdefault(instrument, []).append((before, t_us, rest))
                 if due or doubt:
                     self.gap[instrument] = t_us
-        if of is None:
+        if old:
             left = [a for a in _without(self.pending.get(instrument, ()), later) if a[0] <= t_us
                     and self.known.get(a[1], -math.inf) <= t_us]
             if left and _same_product(1.0, [(e, v) for e, _, v in left]):  # as known by then: applied, or no matter
@@ -789,7 +792,7 @@ class LiveSplits:
                 named.append("?")
         self.prev[instrument] = t_us
         self.unsure.pop(instrument, None)
-        return " ".join(named) or (NOT_SAID if of is None else NONE)
+        return " ".join(named) or (NOT_SAID if old else NONE)
 
     def _swapped(self, instrument, eff, q) -> bool:
         """A row names a split that an earlier row's given ``_split`` was taken to hold, before this part of the log was
