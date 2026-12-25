@@ -478,15 +478,18 @@ def shift_u(seed, j):
 def shifted_entries(res, start, u):
     """§17.3 recomputed here, bar by bar: per instrument, each fill's entry on the bar whose decision it
     executes (walking back from the fill to the first bar with prices, i.e. a finite equity), with the side of
-    the quantity filled; with ``u``, moved within the room (the instrument's bars from ``start`` to the last but
-    one, R of them) from offset (bar - start) mod R by 1 + (u mod (R - 1)). Written in time order."""
+    the quantity filled; with ``u``, moved within the room (the instrument's bars from ``start`` that have prices,
+    but for the last of them, R in all) by 1 + (u mod (R - 1)) places, wrapping round; a bar before ``start``
+    counts back from the room's first. Written in time order."""
     entry = np.zeros(len(res.bars))
     filled = ~np.isnan(res.bars["entry_price"].to_numpy())
     qty = res.bars["entry_qty"].to_numpy()
     equity = res.bars["equity"].to_numpy()
     lanes = [res._rows[n] for n in res.instruments] if hasattr(res, "instruments") else [np.arange(len(res.bars))]
     for rows in lanes:
-        R = len(rows) - 1 - start
+        ok = [b for b in range(len(rows)) if not math.isnan(equity[rows[b]])]
+        room = [b for b in ok if b >= start][:-1]
+        R = len(room)
         for b in range(1, len(rows)):
             if not filled[rows[b]]:
                 continue
@@ -494,7 +497,8 @@ def shifted_entries(res, start, u):
             while math.isnan(equity[rows[bar]]):
                 bar -= 1
             if u is not None:
-                bar = start + ((bar - start) % R + 1 + u % (R - 1)) % R
+                place = ok.index(bar) - ok.index(room[0])
+                bar = room[(place % R + 1 + u % (R - 1)) % R]
             entry[rows[bar]] = np.sign(qty[rows[b]])
     return entry
 
