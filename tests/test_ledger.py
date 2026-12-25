@@ -14,6 +14,7 @@ import pickle
 import shutil
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -1253,6 +1254,194 @@ class Unlocking(Held):
 
 
 # =====================================================================================================================
+class Interrupted(Held):
+    """A manifest that isn't replaced after its line: a crash, a full disk, a file another program holds."""
+
+    def failing(self, name):
+        """``os.replace`` onto ``name`` fails, as Windows refuses it while the file is in use."""
+        real = os.replace
+
+        def replace(a, b):
+            if os.path.basename(b) == name:
+                raise PermissionError(13, "Access is denied", b)
+            return real(a, b)
+        return mock.patch.object(ledger.os, "replace", replace)
+
+    def test_an_unlock_gives_its_result_once_it_is_recorded(self):
+        ds = self.hold()
+        with self.failing("manifest.json"), seen() as said:
+            h = ds.unlock(make(), reason="x", who="ab")
+            self.assertEqual(ds.ledger.stats()["holdout"], "spent")
+            with self.assertRaisesRegex(ValueError, "was unlocked on"):
+                self.open().unlock(make(), reason="x", who="ab")
+            ledger._SAID.clear()
+            make(9).backtest(self.open())
+        self.assertEqual([m[:5] for m in said], ["W0928"])
+        self.assertTrue(math.isfinite(h.stats["sharpe"]))
+        self.assertTrue(os.path.exists(os.path.join(self.side, "manifest.next.json")))
+        with seen() as said:
+            ds = self.open()  # the file is free again: the step is finished
+        self.assertEqual(said, [])
+        self.assertFalse(os.path.exists(os.path.join(self.side, "manifest.next.json")))
+        self.assertEqual(ds._manifest["holdouts"][0]["state"], "spent")
+
+    def test_a_disk_that_is_full_for_the_new_manifest_spends_nothing(self):
+        ds = self.hold()
+        before = self.lines()
+        with self.failing("manifest.next.json"), self.assertRaisesRegex(OSError, "nothing is returned"):
+            ds.unlock(make(), reason="x", who="ab")
+        self.assertEqual(self.lines(), before)
+        self.assertTrue(math.isfinite(ds.unlock(make(), reason="x", who="ab").stats["sharpe"]))
+
+    def test_a_crash_while_a_holdout_is_added(self):
+        for how in ("before the last step", "the old file put back", "and rows added since"):
+            with self.subTest(how):
+                ds = self.track()
+                path = os.path.join(self.side, "manifest.json")
+                with open(path, "rb") as f:
+                    old = f.read()
+                with contextlib.redirect_stdout(io.StringIO()):
+                    if how == "before the last step":
+                        with self.failing("manifest.json"):
+                            self.open(holdout=CUT, who="ab")
+                        with self.assertRaisesRegex(ValueError, "after this dataset was opened"):
+                            make().backtest(ds)
+                    else:
+                        self.open(holdout=CUT, who="ab")
+                        with open(path, "wb") as f:
+                            f.write(old)
+                with seen() as said:
+                    ds = self.open(bars(420) if "added" in how else None)
+                # with other rows the manifest can't be made again to the byte, and the ledger says so; it is locked all the same
+                self.assertEqual([m[:5] for m in said], ["W0926"] if "added" in how else [])
+                self.assertEqual(ds.frame().index.max(), pd.Timestamp("2020-09-30"))
+                if "added" not in how:
+                    with seen() as said:
+                        ds.ledger.stats()
+                    self.assertEqual(said, [])
+                with self.assertRaisesRegex(ValueError, "can't be moved"):
+                    self.open(holdout="2020-11-01", who="ab")
+                shutil.rmtree(self.side)
+
+    def test_a_crash_while_tracking_starts(self):
+        with self.failing("manifest.json"):
+            make().backtest(self.track())
+        with seen() as said:
+            self.assertEqual(self.open().ledger.stats()["n_ledger"], 1)
+        self.assertEqual(said, [])
+
+
+class Checkout(Held):
+    @unittest.skipUnless(shutil.which("git"), "git isn't installed")
+    def test_a_windows_checkout_keeps_the_ledger(self):
+        ds = self.track()
+        for f in (3, 5, 9):
+            make(f).backtest(ds)
+        want = ds.ledger.stats()
+        env = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, "GIT_CONFIG_GLOBAL": os.devnull,
+               "GIT_CONFIG_NOSYSTEM": "1"}
+        there = os.path.join(self.dir, "there")
+        with open(os.path.join(self.dir, "plain.txt"), "wb") as f:
+            f.write(b"a\nb\n")
+
+        def git(*args):
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.org", *args], cwd=self.dir, env=env,
+                           check=True, capture_output=True)
+        git("init", "-q"), git("add", "."), git("commit", "-qm", "x")
+        git("clone", "-q", "-c", "core.autocrlf=true", self.dir, there)
+        with open(os.path.join(there, "plain.txt"), "rb") as f:
+            self.assertEqual(f.read(), b"a\r\nb\r\n")  # git does change other files here
+        with seen() as said:
+            copy = weir.dataset(os.path.join(there, "bars.pkl"), loader=pd.read_pickle)
+            self.assertEqual(copy.ledger.stats(), want)
+        self.assertEqual(said, [])
+
+    def test_no_holdout_while_lines_cannot_be_read(self):
+        ds = self.track()
+        for f in (3, 5):
+            make(f).backtest(ds)
+        good = self.lines()
+        for name, lines in (("line ends changed", [x.replace(b"\n", b"\r\n") for x in good]),
+                            ("a line edited", good[:1] + [good[1].replace(b'"rows":', b'"rows":1')] + good[2:]),
+                            ("a line removed", good[:1] + good[2:])):
+            with self.subTest(name), seen():
+                self.put_lines(lines)
+                n = len(self.lines())
+                for _ in range(2):
+                    with self.assertRaisesRegex(ValueError, "holdout is refused: the ledger's"):
+                        self.open(holdout="2021-01-20", who="ab")
+                    self.open().ledger.acknowledge(reason="seen")  # which doesn't say what they read
+                self.assertEqual(sum(b'"holdout"' in x for x in self.lines()), 0)
+                self.assertEqual(len(self.lines()), n + 2)
+
+
+class Copies(Held):
+    def test_pickle(self):
+        ds = self.hold()
+        sw = weir.sweep(make, ds, grid={"fast": [3, 5]}, workers=1)
+        view = pickle.loads(pickle.dumps(ds.between("2020-02-01", "2020-06-01")))
+        copy = pickle.loads(pickle.dumps(ds))
+        make().backtest(copy), make().backtest(view)
+        self.assertEqual(ds.ledger.stats()["looks"], 3)
+        self.assertEqual(copy.fingerprint, ds.fingerprint)
+        self.assertEqual(copy.frame().index.max(), pd.Timestamp("2020-09-30"))
+        self.assertNotIn(np.float64(bars()["close"].iloc[-1]).tobytes(), pickle.dumps(ds))  # no locked row goes along
+        self.assertEqual(pickle.loads(pickle.dumps(sw)).report(draws=50, blocks=4)["n_ledger"], 3)
+        self.assertTrue(math.isfinite(copy.unlock(make(), reason="x", who="ab").stats["sharpe"]))
+        shutil.rmtree(self.side)
+        with contextlib.redirect_stdout(io.StringIO()):
+            ds = weir.dataset(self.path, track=True, holdout=CUT, who="ab", loader=lambda p: pd.read_pickle(p))
+        copy = pickle.loads(pickle.dumps(ds))
+        make().backtest(copy)
+        with self.assertRaisesRegex(ValueError, "loader="):
+            copy.unlock(make(), reason="x", who="ab")
+
+    def test_a_spawned_pool(self):
+        ds = self.track(bars(150))
+        with multiprocessing.get_context("spawn").Pool(2) as pool:
+            got = pool.map(_sharpe, [(ds, f) for f in (3, 5, 9)])
+        self.assertEqual(got, [make(f).backtest(bars(150)).stats(365, "D")["sharpe"] for f in (3, 5, 9)])
+        self.assertEqual(ds.ledger.stats()["looks"], 6)  # three there, and the three just now, recognised
+
+
+def _sharpe(job):
+    ds, fast = job
+    return make(fast).backtest(ds).stats(365, "D")["sharpe"]
+
+
+class LongGrids(Case):
+    def test_more_periods_than_are_kept(self):
+        """Kept, drawn again or drawn on several threads, a period's multipliers are the same."""
+        starts = [int(x) for x in np.arange(700) * 86_400_000_000]
+        want = np.stack([draws_of(9, x) for x in starts])
+        with mock.patch.object(ledger, "_CACHED", 300):
+            m = ledger._Multipliers(9)
+            for part in (slice(0, 100), slice(0, 700), slice(250, 320), slice(400, 700), slice(None, None, -1)):
+                np.testing.assert_array_equal(m.rows(starts[part]), want[part])
+            self.assertEqual(len(m.at), 300)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ds = self.track(bars(310))
+            self.assertIn("bars.pkl has 310 periods, more than Weir keeps random numbers for (300)", out.getvalue())
+            make().backtest(ds)
+            trial = ds._grid().returns(make().backtest(ds._rows.frame).equity)
+        np.testing.assert_allclose(pooled(self), joint_maxima([trial], seed_of(ds)), atol=1e-6)
+
+    def test_each_row_a_period(self):
+        """``freq=None`` is an answer, not the default."""
+        ds = self.track(bars(300, freq="6h"), freq=None)
+        self.assertIsNone(ds._manifest["freq"])
+        make().backtest(ds)
+        self.assertEqual(ds.ledger.trials()["periods"].tolist(), [299])
+        self.open(freq=None)
+        with self.assertRaisesRegex(ValueError, "tracked with freq=None"):
+            self.open(freq="D")
+        shutil.rmtree(self.side)
+        self.assertEqual(self.open(track=True, who="ab")._manifest["freq"], "B")
+        with self.assertRaisesRegex(ValueError, "tracked with freq='B', not None"):
+            self.open(freq=None)
+
+
 class Recognition(Held):
     def kinds(self):
         return [json.loads(x)["kind"] for x in self.lines()]
@@ -1318,6 +1507,94 @@ class Recognition(Held):
             make().backtest(pd.concat([whole[:"2020-09-30"], whole.iloc[310:]]))
         self.assertEqual(len(said), 1)
 
+    def test_the_file_opened_without_its_ledger(self):
+        """A ledger kept elsewhere is found only if ``ledger_dir=`` says where; its rows are recognised all the same."""
+        away = os.path.join(self.dir, "ledgers")
+        self.hold(ledger_dir=away)
+        plain = self.open()
+        self.assertFalse(plain.tracked)
+        self.side = os.path.join(away, "bars.pkl.weir")
+        with seen("W0927") as said:
+            make().backtest(plain)
+            weir.sweep(make, plain, grid={"fast": [3]}, workers=1)
+        self.assertEqual(len(said), 2)
+        make().backtest(plain.between("2020-01-01", "2020-08-01"))
+        self.assertEqual(self.kinds(), ["declare", "untracked", "untracked", "backtest"])
+
+    def test_only_rows_added_since_the_declaration(self):
+        whole = bars(60_000, freq="h")  # so many that the evenly spaced samples miss a few rows at the end
+        old, new = whole.iloc[:59_950], whole.iloc[59_980:59_998]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.track(old, holdout=whole.index[5_000])
+        self.open(whole)
+        with seen("W0927") as said:
+            make(2, 4).backtest(new)
+        self.assertEqual(len(said), 1)
+        shutil.rmtree(self.side)
+        self.track(old)
+        self.open(whole)
+        make(2, 4).backtest(new)
+        self.assertEqual(self.kinds(), ["declare", "revise", "backtest"])
+
+    def test_columns_in_other_shapes(self):
+        df = bars()
+        ds = self.hold(df)
+        four = ["open", "high", "low", "close"]
+        seen_ = df[:"2020-09-30"]
+        shapes = {"series": lambda d: {c: d[c] for c in four}, "arrays": lambda d: {c: d[c].to_numpy() for c in four}}
+        want = make().backtest(ds).equity.to_numpy()
+        sha = ds.ledger.trials()["returns"].iloc[0]
+        for name, shape in shapes.items():
+            for how, run in (("dict", lambda x: make().backtest(x)), ("keywords", lambda x: make().backtest(**x)),
+                             ("sweep", lambda x: weir.sweep(make, x, grid={"fast": [5]}, workers=1).result(0)),
+                             ("sweep columns", lambda x: weir.sweep(make, None, columns=x, grid={"fast": [5]},
+                                                                    workers=1).result(0))):
+                with self.subTest(name, how=how):
+                    with seen("W0927") as said:
+                        np.testing.assert_array_equal(run(shape(seen_)).equity.to_numpy(), want)
+                    self.assertEqual(said, [])
+                    self.assertIn(self.kinds()[-1], ("backtest", "sweep"))
+                    self.assertEqual(ds.ledger.trials()["returns"].iloc[-1], sha)  # the same trial
+                    with seen("W0927") as said:
+                        run(shape(df))
+                    self.assertEqual(len(said), 1)
+                    self.assertEqual(self.kinds()[-1], "untracked")
+        n = len(self.lines())
+        with seen("W0927"):
+            make().backtest(df.reset_index()), make().backtest(df.reset_index(drop=True))
+        self.assertEqual(self.kinds()[n:], ["untracked"] * 2)
+        shutil.rmtree(self.side)
+        long = panel()
+        self.hold(long)
+        wide = {c: long[c].unstack() for c in four}
+        with seen("W0927") as said:
+            make(sleeves=3).backtest(**wide), make(sleeves=3).backtest(wide)
+        self.assertEqual(len(said), 2)
+        make(sleeves=3).backtest(**{c: v[:"2020-09-30"] for c, v in wide.items()})
+        self.assertEqual(self.kinds(), ["declare", "untracked", "untracked", "backtest"])
+
+    def test_the_same_file_under_two_ledgers(self):
+        df = bars()
+        one = self.track(df)
+        away = os.path.join(self.dir, "other")
+        self.hold(df, ledger_dir=away, freq="W")
+        sides = (self.side, os.path.join(away, "bars.pkl.weir"))
+        for k, run in enumerate((lambda: make().backtest(df), lambda: make().backtest(one),
+                                 lambda: weir.sweep(make, one, grid={"fast": [3, 5]}, workers=1, freq="D"),
+                                 lambda: weir.sweep(make, df, grid={"fast": [3, 5]}, workers=2, freq="W")), 1):
+            with seen("W0927") as said:
+                run()
+            self.assertEqual(len(said), 1)
+            got = []
+            for self.side in sides:
+                got.append(self.kinds())
+            self.assertEqual((len(got[0]), got[1]), (k + 1, ["declare"] + ["untracked"] * k))
+        self.assertNotIn("untracked", got[0])
+        self.assertEqual(one.ledger.trials()["periods"].unique().tolist(), [399])
+        both = self.open(ledger_dir=away)
+        self.assertEqual(both.ledger.trials()["periods"].unique().tolist(), [39])  # whole weeks before the holdout
+        self.assertEqual((one.ledger.stats()["n_ledger"], both.ledger.stats()["n_ledger"]), (2, 2))
+
     def test_an_untracked_look_is_a_read(self):
         """A run on a plain frame counts for the late-holdout rule (D6)."""
         whole = bars(420)
@@ -1357,8 +1634,9 @@ class Recognition(Held):
             make().backtest(rounded)
             by_volume.backtest(other[["volume"]])
             renamed.backtest(df[["close"]].rename(columns={"close": "px"}))
-            make().backtest(df.reset_index(drop=True))
-            make().backtest({c: df[c].to_numpy() for c in df})
+            make().backtest(other.reset_index(drop=True))
+            make().backtest({c: other[c].to_numpy() for c in other})
+            make().backtest({c: df[c].to_numpy()[7:] for c in df})  # no times, and not as many rows as the data
             make().backtest(df.set_axis(df.index + pd.Timedelta("1h")))
         self.assertEqual(said, [])
         self.assertEqual(len(self.lines()), n)
@@ -1464,6 +1742,17 @@ class Privacy(Case):
                 "id", "time", "kind", "weir", "data", "rows", "from", "to", "measure", "trial", "runs", "runs_sha256",
                 "who", "reason", "tag", "maxima", "manifest", "change", "was", "seen", "ledger", "without", "problems",
                 "prev", "sha256", "holdout", "programs", "p_max", "trials", "spent", "on"})
+        with open(os.path.join(self.side, ".gitattributes"), "rb") as f:
+            self.assertEqual(f.read(), b"* -text\n")
+
+    def test_a_setting_keeps_no_folder(self):
+        ds = self.track()
+        given = {"/home/alice/secret/client.csv": "client.csv", "C:\\Users\\alice\\x.csv": "x.csv",
+                 "\\\\server\\alice\\x.csv": "x.csv", "file:///home/alice/x.csv": "x.csv", "in:/home/alice/x": "in:x",
+                 "https://example.org/a/b": "https://example.org/a/b", "3/4 of a/b": "3/4 of a/b"}
+        weir.sweep(lambda file: make(), ds, grid={"file": list(given)}, workers=1)
+        with np.load(os.path.join(self.side, "runs", "000002.npz")) as z:
+            self.assertEqual([json.loads(x) for x in z["settings"][:, 0]], list(given.values()))
 
 
 class ShadowRun(unittest.TestCase):

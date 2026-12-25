@@ -42,10 +42,13 @@ import io
 import json
 import math
 import os
+import pickle
 import re
 import secrets
 import threading
+import time
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
@@ -59,6 +62,7 @@ DRAWS = 10_000        # the multiplier draws, B in design 0027 §4.6
 RETURNS = "returns"   # the pool of strategies and portfolios; a scored signal's is named after its score
 COMPARED = 64         # sampled rows compared with a frame's
 SAMPLED = 1024        # rows of a part of the data whose hashes the manifest keeps
+_UNSET = object()     # an argument that wasn't given, where None means something
 _CACHED = 6_500       # periods whose multipliers a process keeps (40 KB each)
 _COLUMNS = 512        # trials per matrix product
 _ACK = ("the counts may be low. `ds.ledger.acknowledge(reason=...)` records that you have seen this and stops the "
@@ -99,8 +103,9 @@ def _short(us) -> str:
 class _Rows:
     """A frame with its rows' times (int64 µs, UTC) and, for a panel, its rows' instruments."""
 
-    def __init__(self, frame, us, instruments=None, time_column=None):
+    def __init__(self, frame, us, instruments=None, time_column=None, untimed: bool = False):
         self.frame, self.us, self.instruments, self.time_column = frame, us, instruments, time_column
+        self.untimed = untimed or frames.frame_kind(frame) is not None  # a result's index doesn't hold the times
 
     @classmethod
     def of(cls, frame, name: str) -> "_Rows":
@@ -160,7 +165,7 @@ class _Rows:
         kind = frames.frame_kind(self.frame)
         if kind is not None:
             return {str(n): c for n, c in frames.frame_columns(self.frame, kind).items() if n != self.time_column}
-        return {str(c): self.frame.iloc[:, j] for j, c in enumerate(self.frame.columns)}
+        return {str(c): self.frame.iloc[:, j] for j, c in enumerate(self.frame.columns) if c != self.time_column}
 
     @property
     def last(self) -> int:
@@ -251,6 +256,7 @@ class _Grid:
         self.freq, self.origin = freq, origin
         self.cut = cut  # the first holdout's start: the ledger's periods end before it, unlocked or not
         self.times = times  # the rows' times, for a frame without an index (Polars, Arrow)
+        self._bins = None  # the last index's bins: every run on the same rows has it
 
     def _timed(self, series):
         import pandas as pd
@@ -280,6 +286,15 @@ class _Grid:
             return series.resample(self.freq, origin=origin if tz is None else origin.tz_localize("UTC").tz_convert(tz))
         return series.resample(self.freq)  # calendar periods: the same wherever the rows start
 
+    def _last(self, e):
+        """``self._resample(e).last()``, with the bins of the last index kept (as ``sweep._Last`` keeps them)."""
+        from .sweep import _Last
+
+        key = (len(e), e.index[0], e.index[-1])
+        if self._bins is None or self._bins[0] != key:
+            self._bins = (key, _Last(self.freq, self._resample))
+        return self._bins[1](e)
+
     def returns(self, equity) -> tuple:
         """``(period starts, returns)`` of an equity curve: the finite ones."""
         import pandas as pd
@@ -288,7 +303,7 @@ class _Grid:
         if not len(e):
             return np.zeros(0, np.int64), np.zeros(0)
         binned = isinstance(e.index, pd.DatetimeIndex) and bool(self.freq)
-        r = (self._resample(e).last() if binned else e).ffill().pct_change()
+        r = (self._last(e) if binned else e).ffill().pct_change()
         gone = e <= 0.0
         if gone.any():  # a ruined account: -100% in the period of its ruin, 0 after it (sweep._ruin_returns)
             p = int(np.flatnonzero((self._resample(gone.astype(float)).max() if binned else gone).to_numpy() > 0)[0])
@@ -353,32 +368,50 @@ class _Multipliers:
         key = np.array([self.seed, int(start) & 0xFFFF_FFFF_FFFF_FFFF], dtype=np.uint64)
         np.random.Generator(np.random.Philox(key=key)).standard_normal(dtype=np.float32, out=out)
 
+    def _fill(self, starts, out) -> None:
+        """Draw each start's row, on every core when there are many: a row depends on nothing but its start."""
+        def some(k):
+            for j in range(k, min(k + 64, len(starts))):
+                self.draw(starts[j], out[j])
+        if len(starts) <= 256 or (os.cpu_count() or 1) < 2:
+            for k in range(0, len(starts), 64):
+                some(k)
+            return
+        with ThreadPoolExecutor(min(8, os.cpu_count())) as pool:
+            list(pool.map(some, range(0, len(starts), 64)))
+
     def rows(self, starts) -> np.ndarray:
         """One row of draws per block start."""
         from .sums import aligned
 
         starts = [int(s) for s in starts]
         with self.lock:
-            new = [s for s in starts if s not in self.at]
-            if len(self.at) + len(new) > _CACHED:
-                out = aligned((len(starts), DRAWS), np.float32)
-                for j, s in enumerate(starts):
-                    self.draw(s, out[j])
-                return out
+            new = [s for s in starts if s not in self.at][:_CACHED - len(self.at)]
             if new:
-                need = len(self.at) + len(new)
+                have, need = len(self.at), len(self.at) + len(new)
                 if self.made is None or need > len(self.made):
-                    more = aligned((max(need, 2 * len(self.at)), DRAWS), np.float32)
-                    if self.at:
-                        more[:len(self.at)] = self.made[:len(self.at)]
+                    more = aligned((min(max(need, 2 * have), _CACHED), DRAWS), np.float32)
+                    if have:
+                        more[:have] = self.made[:have]
                     self.made = more
-                for s in new:
-                    self.draw(s, self.made[len(self.at)])
-                    self.at[s] = len(self.at)
-            at = np.array([self.at[s] for s in starts], dtype=np.int64)
-            if len(at) and at[-1] - at[0] == len(at) - 1 and (np.diff(at) == 1).all():
-                return self.made[at[0]:at[-1] + 1]
-            return self.made[at]
+                self._fill(new, self.made[have:need])
+                self.at.update(zip(new, range(have, need)))
+            at = np.array([self.at.get(s, -1) for s in starts], dtype=np.int64)
+            kept = at >= 0
+            if kept.all():
+                if len(at) and at[-1] - at[0] == len(at) - 1 and (np.diff(at) == 1).all():
+                    return self.made[at[0]:at[-1] + 1]
+                return self.made[at]
+            out = aligned((len(starts), DRAWS), np.float32)  # more periods than are kept: the rest is drawn each time
+            rest = np.flatnonzero(~kept)
+            if kept.any():
+                out[kept] = self.made[at[kept]]
+                drawn = aligned((len(rest), DRAWS), np.float32)
+                self._fill([starts[j] for j in rest], drawn)
+                out[rest] = drawn
+            else:
+                self._fill(starts, out)
+            return out
 
 
 _MULTIPLIERS: dict = {}
@@ -492,7 +525,18 @@ def _replace(path: str, data: bytes) -> None:
         f.write(data)
         f.flush()
         os.fsync(f.fileno())
-    os.replace(tmp, path)
+    _rename(tmp, path)
+
+
+def _rename(old: str, new: str) -> None:
+    """``os.replace``; on Windows, tried for a second while another program (a virus scanner, a backup) has the file."""
+    for wait in (0.02, 0.05, 0.1, 0.2, 0.3, 0.4) if os.name == "nt" else ():
+        try:
+            os.replace(old, new)
+            return
+        except PermissionError:
+            time.sleep(wait)
+    os.replace(old, new)
 
 
 def _pool_file(pool: str) -> str:
@@ -507,10 +551,18 @@ class _Store:
     def __init__(self, path: str):
         self.dir = path
         self.manifest_path = os.path.join(path, "manifest.json")
+        self.pending_path = os.path.join(path, "manifest.next.json")  # a new one, until its line is written
+        self.broken: list = []  # the last ``read``'s lines that are gone or can't be read, acknowledged or not
         self.lines_path = os.path.join(path, "ledger.jsonl")
         self.held = threading.local()
         self._mark = None  # the manifest last seen on disk, and the file's time and size
         self._runs: dict = {}  # a run's rows, once read: file name -> (sha256, rows, errors)
+
+    def __getstate__(self) -> str:
+        return self.dir
+
+    def __setstate__(self, path: str) -> None:
+        self.__init__(path)
 
     @contextlib.contextmanager
     def lock(self):
@@ -555,12 +607,32 @@ class _Store:
             ctx.__exit__(None, None, None)
 
     # --- the manifest ---------------------------------------------------------------------
+    def _manifest_bytes(self) -> bytes | None:
+        """The manifest as the ledger has it. A new one waits in ``manifest.next.json`` while its line is written, and
+        then replaces the old one; if that last step didn't happen (a crash, a file in use), it is done here."""
+        if os.path.exists(self.pending_path):
+            with self._reading():
+                data = _contents(self.pending_path)
+                if data is not None and _sha(data) == self._recorded_manifest():
+                    with contextlib.suppress(OSError):
+                        _rename(self.pending_path, self.manifest_path)
+                    return data
+        return _contents(self.manifest_path)
+
+    def _recorded_manifest(self) -> str | None:
+        """The sha256 of the manifest that the ledger's last word on it names."""
+        for piece in reversed(self._raw().split(b"\n")):
+            line = _parse(piece)
+            if line is not None and "manifest" in line:
+                return line["manifest"]
+        return None
+
     def manifest(self) -> dict | None:
-        try:
-            with open(self.manifest_path, "rb") as f:
-                m = json.loads(f.read())
-        except FileNotFoundError:
+        data = self._manifest_bytes()
+        if data is None:
             return None
+        try:
+            m = json.loads(data)
         except ValueError as e:
             raise ValueError(f"{self._name('manifest.json')} is damaged: {e}") from None
         if m.get("format") != FORMAT:
@@ -570,6 +642,9 @@ class _Store:
 
     def manifest_if_changed(self, manifest) -> dict | None:
         """The manifest on disk if it isn't ``manifest``, else None. Its time and size say when to read it again."""
+        if os.path.exists(self.pending_path):
+            now = self.manifest()
+            return None if now == manifest else now
         try:
             st = os.stat(self.manifest_path)
         except FileNotFoundError:
@@ -621,20 +696,23 @@ class _Store:
         """``(lines, problems)``: every line that can be read, and what is wrong with the files, as text."""
         with self._reading():
             raw = self._raw()
-            manifest = self._sha_of("manifest.json")
+            manifest = self._manifest_bytes()
+            manifest = None if manifest is None else _sha(manifest)
             pools = self._held_now()
         whole, _, torn = raw.rpartition(b"\n")
         pieces = whole.split(b"\n") if whole else []
-        lines, problems = [], []
+        lines, problems, broken = [], [], []
         prev, at, said, held = "", 0, None, {}
         for n, piece in enumerate(pieces, 1):
             line = _parse(piece)
             if line is None:
-                problems.append(f"the ledger's line {n} was edited or damaged")
+                broken.append(f"the ledger's line {n} was edited or damaged")
+                problems.append(broken[-1])
             else:
                 if line.get("prev") != prev:
-                    problems.append(f"the ledger's line {n} doesn't follow line {n - 1}: lines were edited, removed "
-                                    "or reordered" if n > 1 else "the ledger's first lines are missing")
+                    broken.append(f"the ledger's line {n} doesn't follow line {n - 1}: lines were edited, removed "
+                                  "or reordered" if n > 1 else "the ledger's first lines are missing")
+                    problems.append(broken[-1])
                 problems += line.get("problems", ())
                 if line.get("kind") == "acknowledge" and line.get("ledger") == _sha(raw[:at]):
                     problems = []  # seen, and nothing before it has changed since
@@ -649,6 +727,7 @@ class _Store:
             problems.append("the manifest isn't the one the ledger recorded")
         problems += [f"the pooled maxima in maxima/{n} aren't the ones the ledger recorded"
                      for n in sorted(held) if pools.get(n) != held[n]]
+        self.broken = broken
         return lines, problems
 
     def _listing(self, folder: str) -> list:
@@ -667,7 +746,9 @@ class _Store:
     def append(self, line: dict, *, rows=None, maxima=None, manifest=None, files=None) -> dict:
         """Write one line, and first the files it speaks of: ``rows`` (a sweep's, ``(rows, errors, settings)``), then
         ``maxima`` (``{pool: a run's own maxima}``, pooled here), then ``files`` (name -> bytes). ``manifest``, a new
-        one, is written last. If a write fails, the files are put back and the error is raised."""
+        one, is written before the line too, under another name, and takes the old one's place after it. If a write
+        fails, the files are put back and the error is raised. Once the line is written, nothing raises: the run is
+        recorded, so its result must be given."""
         undo: list = []
 
         def put(name: str, data: bytes) -> str:
@@ -702,11 +783,12 @@ class _Store:
                     pooled, sha = self._pooled(file)
                     if sha != held.get(file):  # said here, before this line vouches for the file
                         problems.append(f"the pooled maxima in maxima/{file} weren't the ones the ledger recorded")
-                    held[file] = put(f"maxima/{file}", np.maximum(pooled, own).astype("<f4").tobytes())
+                    now = np.maximum(pooled, own).astype("<f4").tobytes()
+                    held[file] = sha if sha is not None and _sha(now) == sha else put(f"maxima/{file}", now)
                 for name, data in (files or {}).items():
                     put(name, data)
                 if manifest is not None:
-                    line["manifest"] = _sha(self.text(manifest))
+                    line["manifest"] = put(os.path.basename(self.pending_path), self.text(manifest))
                 if problems:
                     line["problems"] = problems
                 line["maxima"] = held
@@ -738,7 +820,8 @@ class _Store:
                                            f"nothing is returned: {e.strerror or e}") from e
                 raise
             if manifest is not None:
-                _replace(self.manifest_path, self.text(manifest))
+                with contextlib.suppress(OSError):  # ``_manifest_bytes`` reads the new one, and tries again
+                    _rename(self.pending_path, self.manifest_path)
         for p in problems if line["kind"] != "acknowledge" else ():
             _warn(f"W0926: {p}; {_ACK}")
         return line
@@ -781,6 +864,14 @@ class _Store:
         return got[1], got[2], None
 
 
+def _contents(path: str) -> bytes | None:
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+
+
 def _now() -> str:
     return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -817,6 +908,7 @@ def _pack(rows, errors, settings) -> bytes:
 
     def text(v) -> str:
         v = v.item() if isinstance(v, np.generic) else v
+        v = _PATHS.sub("", v) if isinstance(v, str) else v
         got = json.dumps(v if isinstance(v, (bool, int, float, str, type(None))) else f"<{type(v).__name__}>")
         return got if len(got) <= 200 else got[:197] + "..."
 
@@ -827,7 +919,9 @@ def _pack(rows, errors, settings) -> bytes:
     return out.getvalue()
 
 
-_PATHS = re.compile(r"(?<![\w:./\\])(?:[A-Za-z]:)?[\\/](?:[^\\/\n'\":,;()]+[\\/])+")
+# the folders of an absolute path: file:///a/b/, /a/b/, C:\a\b\ or \\server\share\, and not those of a web address
+_PATHS = re.compile(r"""file:/+(?:[^\\/\n'\":,;()]+[\\/])*"""
+                    r"""|(?<![\w./\\])(?<!:(?=//))(?:[A-Za-z]:)?[\\/]{1,2}(?:[^\\/\n'\":,;()]+[\\/])+""")
 
 
 def _said(error) -> str:
@@ -847,7 +941,7 @@ def _who(who) -> str:
     return who
 
 
-def dataset(path, *, track: bool = False, holdout=None, freq=None, periods=None, block=None, who=None, tag=None,
+def dataset(path, *, track: bool = False, holdout=None, freq=_UNSET, periods=None, block=None, who=None, tag=None,
             loader=None, ledger_dir=None) -> "Dataset":
     """Open a data file, and with ``track=True`` keep a record of every
     backtest and sweep run on it (design 0027).
@@ -863,7 +957,9 @@ def dataset(path, *, track: bool = False, holdout=None, freq=None, periods=None,
     every trial made on this data. While it is open, a plain frame of its rows
     is recorded too (``weir.ledger.recognise``). Without a ledger, the dataset
     is a plain loader and nothing is written. ``ledger_dir=`` puts the record
-    in another directory, for data that can't be written next to.
+    in another directory, for data that can't be written next to. **Give it
+    every time you open the file:** without it, Weir can't know of that
+    ledger, and opens the file untracked, with the holdout's rows.
 
     ``holdout=``: a time from which every row, on every instrument, is locked
     away, now and as the file grows. No run and no frame of this dataset
@@ -874,7 +970,9 @@ def dataset(path, *, track: bool = False, holdout=None, freq=None, periods=None,
     accident, or without a record.
 
     ``freq``, ``periods``: the period grid of the ledger's statistics, as
-    ``stats()`` takes them (default ``"B"`` and 252). ``block``: periods per
+    ``stats()`` takes them (default ``"B"`` and 252; ``freq=None``: each row
+    is a period). Beyond about 6,500 periods, each run takes longer to record,
+    up to seconds. ``block``: periods per
     multiplier block, for returns that depend on their neighbours (default 1).
     They are fixed when tracking starts. ``who``: your name, handle or
     initials, written in the ledger when tracking starts or a holdout is
@@ -892,27 +990,34 @@ def dataset(path, *, track: bool = False, holdout=None, freq=None, periods=None,
     store = _Store(side)
     manifest = store.manifest()
     if manifest is None and not track:
-        given = [k for k, v in (("holdout", holdout), ("freq", freq), ("periods", periods), ("block", block),
+        given = [k for k, v in (("holdout", holdout), ("freq", None if freq is _UNSET else freq), ("periods", periods),
+                                ("block", block),
                                 ("who", who), ("tag", tag), ("ledger_dir", ledger_dir)) if v is not None]
         if given:
             raise ValueError(f"{given[0]}= is for a tracked dataset, and {name} isn't tracked: add track=True")
     read = _load if loader is None else loader
-    rows = _Rows.of(read(path), name)
+    load = _Load(read, path, name)
+    rows = load()
     if not len(rows):
         raise ValueError(f"{name} has no rows")
     if manifest is None and not track:
         return Dataset._make(name, rows, None, None, None)
     start = None if holdout is None else _moment(holdout, "holdout=")
     if manifest is None:
-        manifest = _declare(store, name, rows, "B" if freq is None else freq, 252 if periods is None else periods,
+        manifest = _declare(store, name, rows, "B" if freq is _UNSET else freq, 252 if periods is None else periods,
                             1 if block is None else block, _who(who), start)
+        long = len(_Grid(manifest["freq"], _us(manifest["origin"])).labels(rows.us, _zone(rows))) // manifest["block"]
+        if long > _CACHED:
+            print(f"{name} has {long:,} periods, more than Weir keeps random numbers for ({_CACHED:,}), so each "
+                  "recorded run draws the rest again, which can take seconds. A longer period (freq=\"D\") is faster")
         said = start is not None
     else:
-        for k, v in (("freq", freq), ("periods", periods), ("block", block)):
-            if v is not None and v != manifest[k]:
+        for k, v in (("freq", freq), ("periods", _UNSET if periods is None else periods),
+                     ("block", _UNSET if block is None else block)):
+            if v is not _UNSET and v != manifest[k]:
                 raise ValueError(f"{name} is tracked with {k}={manifest[k]!r}, not {v!r}: it was fixed when tracking "
                                  f"started, on {manifest['time'][:10]}")
-        manifest = _settle(store, manifest)
+        manifest = _settle(store, manifest, rows)
         starts = [_us(h["start"]) for h in manifest["holdouts"]]
         said = start is not None and not starts
         if start is not None and starts and start not in starts:
@@ -920,11 +1025,21 @@ def dataset(path, *, track: bool = False, holdout=None, freq=None, periods=None,
         _reopen(store, manifest, name, _visible(rows, manifest), ledger_dir is not None)
         if said:
             manifest = _lock_away(store, manifest, name, rows, start, _who(who))
-    ds = Dataset._make(name, _visible(rows, manifest), store, manifest, tag, read=lambda: _Rows.of(read(path), name))
-    _register(ds)
+    ds = Dataset._make(name, _visible(rows, manifest), store, manifest, tag, read=load)
+    _register(ds, rows)
     if said:
         print(ds)
     return ds
+
+
+class _Load:
+    """The file, read again: what ``unlock`` needs."""
+
+    def __init__(self, read, path, name):
+        self.read, self.path, self.name = read, path, name
+
+    def __call__(self) -> _Rows:
+        return _Rows.of(self.read(self.path), self.name)
 
 
 # ----------------------------------------------------------------------------- the holdout
@@ -946,7 +1061,7 @@ def _visible(rows, manifest) -> _Rows:
     return rows.cut(keep)
 
 
-def _hold(manifest, rows, start: int) -> dict:
+def _hold(manifest, rows, start: int, declared: str | None = None) -> dict:
     """The manifest with the rows from ``start`` on locked away."""
     name = manifest["name"]
     held = rows.us >= start
@@ -959,11 +1074,11 @@ def _hold(manifest, rows, start: int) -> dict:
         grid, us, tz = _Grid(manifest["freq"], _us(manifest["origin"])), np.unique(rows.us), _zone(rows)
         at = grid.first_whole(us, start, tz)
         periods = len(grid.labels(us[at:], tz)) if at < len(us) else 0
-    entry = {"start": _iso(start), "state": "locked", "declared": _now(), "rows": int(held.sum()),
+    entry = {"start": _iso(start), "state": "locked", "declared": declared or _now(), "rows": int(held.sum()),
              "to": None if away is None else _iso(away.last), "periods": periods,
              "fingerprint": None if away is None else away.fingerprint()}
     seen = rows.cut(~held)
-    manifest = {**manifest, "holdouts": [*manifest["holdouts"], entry],
+    manifest = {**manifest, "holdouts": [*manifest["holdouts"], entry], "to": _iso(rows.last),
                 "rows": {"visible": len(seen), "holdout": entry["rows"]},
                 "fingerprints": {"visible": seen.fingerprint(), "holdout": entry["fingerprint"],
                                  "all": rows.fingerprint()},
@@ -985,6 +1100,9 @@ def _lock_away(store, manifest, name, rows, start: int, who: str) -> dict:
         if len(now["holdouts"]) != len(manifest["holdouts"]):
             raise ValueError(f"another process has just changed {name}'s holdout: open the dataset again")
         last = _last_read(store.read()[0])
+        if store.broken:
+            raise ValueError(f"a holdout is refused: {store.broken[0]}, so what those runs read of {name} isn't known. "
+                             "Restore ledger.jsonl from a backup or from git first")
         if last is not None and start <= last:
             raise ValueError(f"a holdout from {_short(start)} is refused: a recorded run has read {name} up to "
                              f"{_short(last)}, so those rows are not unseen. It can start after that row")
@@ -1001,18 +1119,26 @@ def _spend(manifest, time: str, last: str) -> dict:
     return {**manifest, "holdouts": [*manifest["holdouts"][:-1], spent]}
 
 
-def _settle(store, manifest) -> dict:
-    """An unlock whose process died after its line and before the manifest: the ledger has it, so it is spent."""
-    held = _locked(manifest)
-    if held is None:
-        return manifest
-    line = next((x for x in reversed(store.read()[0]) if x["kind"] == "unlock"
-                 and x["holdout"]["start"] == held["start"]), None)
-    if line is None:
-        return manifest
-    manifest = _spend(manifest, line["time"], line["to"])
-    with store.lock():
-        _replace(store.manifest_path, store.text(manifest))
+def _settle(store, manifest, rows=None) -> dict:
+    """The manifest with every holdout the ledger declares and every unlock it records, should ``manifest`` have
+    missed one (an older copy of the file was put back): what is locked stays locked, and a look stays the only one."""
+    before = manifest
+    for line in store.read()[0]:
+        entry = line.get("holdout")
+        starts = [h["start"] for h in manifest["holdouts"]]
+        if line["kind"] == "declare" and entry is not None and entry["start"] not in starts:
+            whole = None
+            if rows is not None:
+                with contextlib.suppress(ValueError):
+                    whole = _hold(manifest, rows, _us(entry["start"]), entry["declared"])
+            if whole is None or _sha(store.text(whole)) != line.get("manifest"):  # the file has changed since
+                whole = {**manifest, "holdouts": [*manifest["holdouts"], entry]}
+            manifest = whole
+        elif line["kind"] == "unlock" and _locked(manifest) and starts[-1] == entry["start"]:
+            manifest = _spend(manifest, line["time"], line["to"])
+    if manifest is not before:
+        with store.lock(), contextlib.suppress(OSError):
+            _replace(store.manifest_path, store.text(manifest))
     return manifest
 
 
@@ -1042,6 +1168,8 @@ def _declare(store, name, rows, freq, periods, block, who, start=None) -> dict:
             raise ValueError(f"{what}= must be a whole number of at least 1, not {v!r}")
     os.makedirs(store.dir, exist_ok=True)
     with store.lock():
+        with open(os.path.join(store.dir, ".gitattributes"), "wb") as f:
+            f.write(b"* -text\n")  # git on Windows would change the files' line ends, and so their hashes
         if store.manifest() is not None:
             raise ValueError(f"another process has just started tracking {name}: open the dataset again")
         lines = store.read()[0]
@@ -1057,7 +1185,7 @@ def _declare(store, name, rows, freq, periods, block, who, start=None) -> dict:
             "format": FORMAT, "weir": _version(), "time": _now(), "name": name, "id": secrets.token_hex(8),
             "seed": f"{secrets.randbits(64):016x}", "freq": freq, "periods": int(periods), "block": int(block),
             "origin": _iso(origin), "first": _iso(_Grid(freq, origin).labels(rows.us[rows.us < rows.first + 1], tz)[0]),
-            "from": _iso(rows.first), "rows": {"visible": len(rows)},
+            "from": _iso(rows.first), "to": _iso(rows.last), "rows": {"visible": len(rows)},
             "fingerprints": {"visible": fp, "holdout": None, "all": fp},
             "holdouts": [],
         }
@@ -1183,8 +1311,16 @@ class Dataset:
         self = object.__new__(cls)
         self._rows, self._store, self._manifest = rows, store, manifest
         self._whole = rows if whole is None else whole  # a view's grid is the whole dataset's
-        self._name, self._tag, self._fp, self._read = name, tag, None, read
+        self._name, self._tag, self._fp, self._read, self._grid_ = name, tag, None, read, None
         return self
+
+    def __getstate__(self) -> dict:
+        state = dict(self.__dict__)
+        try:
+            pickle.dumps(self._read)
+        except Exception:  # noqa: BLE001 - a loader= defined in a function: the copy can do all but unlock
+            state["_read"] = None
+        return state
 
     @property
     def name(self) -> str:
@@ -1225,9 +1361,10 @@ class Dataset:
 
     # --- the grid ---------------------------------------------------------------------------
     def _grid(self) -> _Grid:
-        native = frames.frame_kind(self._rows.frame) is not None
-        return _Grid(self._manifest["freq"], _us(self._manifest["origin"]), self._rows.us if native else None,
-                     self._cut())
+        if self._grid_ is None:
+            self._grid_ = _Grid(self._manifest["freq"], _us(self._manifest["origin"]),
+                                self._rows.us if self._rows.untimed else None, self._cut())
+        return self._grid_
 
     def _cut(self) -> int | None:
         """Where the ledger's periods end: at the first holdout, even once it is spent (§4.4)."""
@@ -1263,6 +1400,9 @@ class Dataset:
             raise ValueError(f"{self._name} isn't tracked, so it has no holdout")
         if self._whole is not self._rows:
             raise ValueError(f"{what} is for the whole dataset, not a view of it")
+        if self._read is None:
+            raise ValueError(f"{what} reads the file again, and this copy of the dataset came from another process "
+                             "without its loader=: open it with weir.dataset(path, loader=...)")
 
     def unlock(self, programs, *, reason: str, who=None) -> "Unlock":
         """Read the holdout, once: how ``programs`` do on it (design 0027, §4.4).
@@ -1329,7 +1469,7 @@ class Dataset:
                                  **_about(rows, rows.fingerprint()), "measure": RETURNS, **line,
                                  "trials": [_inline(row) for row, _ in trials]},
                                 maxima=maxima, files=files, manifest=after)
-            self._become(rows, after)
+            self._become(rows, after, rows)
         return Unlock._make(self._name, stats if many else stats[0], p_max, line)
 
     def declare_next_holdout(self, *, who=None) -> None:
@@ -1352,13 +1492,13 @@ class Dataset:
             last = _last_read(store.read()[0])
             start = max(_us(held["last"]), last if last is not None else _us(held["last"])) + 1
             manifest = _lock_away(store, manifest, self._name, rows, start, who)
-            self._become(_visible(rows, manifest), manifest)
+            self._become(_visible(rows, manifest), manifest, rows)
         print(self)
 
-    def _become(self, rows, manifest) -> None:
+    def _become(self, rows, manifest, everything) -> None:
         self._rows = self._whole = rows
-        self._manifest, self._fp = manifest, None
-        _register(self)
+        self._manifest, self._fp, self._grid_ = manifest, None, None
+        _register(self, everything)
 
     def _check_current(self) -> None:
         """A holdout declared since this object was opened, over rows it holds: a run on them would be a look."""
@@ -1404,7 +1544,7 @@ def _look(ledger, manifest, rows, programs, start: int) -> tuple:
     from .sweep import _kind
 
     held = manifest["holdouts"][-1]
-    native = rows.us if frames.frame_kind(rows.frame) is not None else None
+    native = rows.us if rows.untimed else None
     before = _Grid(manifest["freq"], _us(manifest["origin"]), native, _us(manifest["holdouts"][0]["start"]))
     whole = _Grid(manifest["freq"], _us(manifest["origin"]), native)
     read = ledger._read(quiet=True)
@@ -1591,7 +1731,7 @@ class Ledger:
             raw = store._raw()
             whole = raw[:raw.rfind(b"\n") + 1]
             store.append({"kind": "acknowledge", "reason": reason, "seen": problems, "ledger": _sha(whole),
-                          "manifest": store._sha_of("manifest.json"),
+                          "manifest": _sha(store._manifest_bytes() or b""),
                           "maxima": {**dict.fromkeys(lines[-1].get("maxima", {}) if lines else {}),
                                      **store._held_now()},
                           "without": [x["runs"] for x in lines if "runs" in x and store.trials(x)[2]]})
@@ -1732,15 +1872,18 @@ def inside(on: bool = True):
 def enter(program, data, cols=None) -> tuple:
     """``(the rows to run on, the run's recorder or None)``: a dataset's frame, or ``data`` as it is. ``program`` is
     None for a sweep."""
-    if not isinstance(data, Dataset):
-        if not _OPEN or not _LOOKING[0] or _skipped(program):
-            return data, None
-        return data, _recognise(program, data, cols or {})
-    if data._store is None or _skipped(program):
-        return data._rows.frame, None
-    data._check_current()
-    _warn_spent(data)
-    return data._rows.frame, _Recorder(data, program, cols or {})
+    ours = isinstance(data, Dataset)
+    frame = data._rows.frame if ours else data
+    if _skipped(program) or not (_OPEN or (ours and data._store is not None)):
+        return frame, None
+    found, own = [], None
+    if ours and data._store is not None:
+        data._check_current()
+        _warn_spent(data)
+        found, own = [_Recorder(data, program, cols or {})], os.path.realpath(data._store.dir)
+    if _LOOKING[0] and any(key != own for key in _OPEN):  # a file may be open twice, or untracked beside its ledger
+        found += _recognise(program, data._rows if ours else data, cols or {}, own)
+    return frame, None if not found else found[0] if len(found) == 1 else _Several(found)
 
 
 def _skipped(program) -> bool:
@@ -1755,13 +1898,19 @@ _OPEN: dict = {}  # the tracked datasets this process has opened: directory -> a
 _LOOKING = [True]
 
 
-def _register(ds) -> None:
-    """Remember an open dataset: what a frame is compared with, and not its rows."""
-    f = ds._rows.frame
+def _register(ds, everything) -> None:
+    """Remember an open dataset: hashes of sampled rows, to compare a frame with, and every row's time. The samples are
+    of the file as it is now: of the visible rows, of a holdout's, and of those added since the last declaration, which
+    may be few."""
+    f, m = ds._rows.frame, ds._manifest
     empty = _Rows(f.iloc[:0].copy() if frames.frame_kind(f) is None else None, ds._whole.us)
     key = os.path.realpath(ds._store.dir)
     known = key in _OPEN
-    _OPEN[key] = Dataset._make(ds._name, empty, ds._store, ds._manifest, ds._tag)
+    entry = _OPEN[key] = Dataset._make(ds._name, empty, ds._store, m, ds._tag)
+    seen = np.isin(everything.us, ds._rows.us)
+    parts = [everything.cut(keep) for keep in (seen, ~seen, everything.us > _us(m["to"])) if keep.any()]
+    entry._samples = [_sample(part, m["id"]) for part in parts]
+    entry._times = None if everything.instruments is not None else everything.us
     if not _LOOKING[0] and not known:
         ds._store.append(_switched(False))
 
@@ -1792,39 +1941,89 @@ def recognise(on: bool) -> None:
 def _still_open() -> list:
     """The open datasets whose directory is still there, with their manifests as they are now."""
     for key, ds in list(_OPEN.items()):
-        if not os.path.exists(ds._store.manifest_path):
+        if not os.path.exists(ds._store.lines_path):
             del _OPEN[key]
         elif (now := ds._store.manifest_if_changed(ds._manifest)) is not None:
             ds._manifest = now
     return list(_OPEN.values())
 
 
-def _recognise(program, data, cols):
-    """The recorder of a frame that holds rows of an open dataset, or None."""
-    import pandas as pd
-
-    if not isinstance(data, pd.DataFrame) and frames.frame_kind(data) is None:
-        return None
-    try:
-        rows = _Rows.of(data, "the frame")
-    except (ValueError, TypeError):  # no times: nothing to compare
-        return None
-    if not len(rows):
-        return None
+def _recognise(program, data, cols, own=None) -> list:
+    """A recorder for each open dataset whose rows these are, but the one in ``own``."""
+    rows, columns = (data, None) if isinstance(data, _Rows) else _given(data, cols)
+    out = []
     for ds in _still_open():
-        sample, salt = ds._manifest["sample"], ds._manifest["id"]
-        ours = _holds(rows, sample["visible"], salt)
-        if not ours and not ("holdout" in sample and _holds(rows, sample["holdout"], salt)):
+        if os.path.realpath(ds._store.dir) == own:
             continue
-        mine = Dataset._make(ds._name, rows, ds._store, ds._manifest, None, ds._whole)
+        mine = rows
+        if columns is not None:  # no times: the dataset's own, if there are as many rows as it has
+            us = next((x for x in (ds._times, ds._whole.us) if x is not None and len(x) == len(columns)), None)
+            if us is None or ds._times is None:
+                continue
+            mine = _Rows(columns, us, untimed=True)
+        if mine is None or not len(mine) or not any(_holds(mine, x, ds._manifest["id"]) for x in ds._samples):
+            continue
+        run = Dataset._make(ds._name, mine, ds._store, ds._manifest, None, ds._whole)
         held = _locked(ds._manifest)
-        if held is not None and rows.last >= _us(held["start"]):  # they are its rows, and some are locked away
+        past = held is not None and mine.last >= _us(held["start"])  # they are its rows, and some are locked away
+        if past:
             _warn(f"W0927: this frame holds rows of {ds._name}'s locked holdout (from {_short(_us(held['start']))}); "
                   "recorded as an untracked look")
-            return _Recorder(mine, program, cols, untracked=True)
-        _warn_spent(mine)
-        return _Recorder(mine, program, cols)
-    return None
+        else:
+            _warn_spent(run)
+        out.append(_Recorder(run, program, cols, untracked=past))
+    return out
+
+
+def _given(data, cols) -> tuple:
+    """What a run was given, to compare: ``(rows, None)``, or ``(None, a frame of its columns)`` when nothing says
+    their times, or ``(None, None)``. Columns may come as a frame, a dict or keywords."""
+    import pandas as pd
+
+    if isinstance(data, pd.DataFrame) or frames.frame_kind(data) is not None:
+        with contextlib.suppress(ValueError, TypeError):
+            return _Rows.of(data, "the frame"), None
+        if not isinstance(data, pd.DataFrame):
+            kind = frames.frame_kind(data)
+            data = {n: c for n, c in frames.frame_columns(data, kind).items()}
+        elif not isinstance(data.index, pd.MultiIndex):
+            data = {c: data[c].to_numpy() for c in data.columns}
+        else:
+            return None, None
+        cols = {}
+    elif data is not None and not isinstance(data, dict):
+        return None, None
+    given = {str(k): v for k, v in {**(data or {}), **cols}.items()}
+    wide = {k: v for k, v in given.items() if isinstance(v, pd.DataFrame) and isinstance(v.index, pd.DatetimeIndex)}
+    if wide:  # one frame per input, timestamps by instruments
+        first = next(iter(wide.values()))
+        T, N = first.shape
+        index = pd.MultiIndex.from_arrays([first.index.repeat(N), np.tile(np.asarray(first.columns, dtype=object), T)])
+        with contextlib.suppress(ValueError, TypeError):
+            long = pd.DataFrame({k: frames.pandas_float64(v.reindex_like(first)).ravel() for k, v in wide.items()},
+                                index=index).dropna(how="all")
+            return _Rows.of(long, "the frame"), None
+        return None, None
+    columns = {k: v for k, v in given.items() if not isinstance(v, (str, bytes, pd.DataFrame)) and hasattr(v, "__len__")
+               and np.ndim(v) == 1}
+    if not columns:
+        return None, None
+    n = len(next(iter(columns.values())))
+    columns = {k: v for k, v in columns.items() if len(v) == n}
+    index = next((v.index for v in columns.values() if isinstance(v, pd.Series)
+                  and isinstance(v.index, (pd.DatetimeIndex, pd.MultiIndex))), None)
+    with contextlib.suppress(ValueError, TypeError):
+        frame = pd.DataFrame({k: v.to_numpy() if hasattr(v, "to_numpy") else np.asarray(v) for k, v in columns.items()})
+        if index is not None:
+            rows = _Rows.of(frame.set_axis(index), "the frame")
+            rows.untimed = rows.instruments is None
+            return rows, None
+        times = [c for c in frame.columns if frame[c].dtype.kind == "M"]
+        if len(times) == 1:
+            us = clock.to_us(frame[times[0]], times[0]).astype(np.int64)
+            return _Rows(frame, us, time_column=times[0], untimed=True), None
+        return None, frame
+    return None, None
 
 
 def _holds(rows, sample, salt) -> bool:
@@ -1916,9 +2115,9 @@ class _Recorder:
         own per-period returns are those."""
         import pandas as pd
 
-        ds, frame = self.ds, self.ds._rows.frame
+        ds = self.ds
         cut = self.grid.cut
-        same = freq == self.grid.freq and frames.frame_kind(frame) is None and (cut is None or ds._rows.last < cut)
+        same = freq == self.grid.freq and not ds._rows.untimed and (cut is None or ds._rows.last < cut)
         if same and freq:
             off = pd.tseries.frequencies.to_offset(freq)
             anchored = isinstance(off, (pd.offsets.Tick, pd.offsets.Day))
@@ -1977,6 +2176,42 @@ class _Recorder:
         if n > own:
             _warn(f"W0929: this sweep's DSR and p-value count its {own:,} settings; {self.ds.name}'s ledger holds "
                   f"{n:,} trials: see the ledger's figures in report()")
+
+
+class _Several:
+    """One run on rows that several open datasets hold: a line in the ledger of each."""
+
+    def __init__(self, recorders):
+        self.recorders = recorders
+
+    def backtest(self, result) -> None:
+        for r in self.recorders:
+            r.backtest(result)
+
+    def reducer(self, freq):
+        grids = [r.reducer(freq) for r in self.recorders]
+        return _Grids(grids) if any(g is not None for g in grids) else None
+
+    def sweep(self, sw, results, keys) -> None:
+        for k, r in enumerate(self.recorders):
+            own = [None if x is None else {**x, "ledger": x["ledger"][k] if "ledger" in x else None} for x in results]
+            r.sweep(sw, own, keys)
+
+    def report(self) -> dict:
+        return self.recorders[0].report()
+
+    def warn_more(self) -> None:
+        self.recorders[0].warn_more()
+
+
+class _Grids:
+    """Several datasets' ``_Grid``s; None for one whose periods are the sweep's own."""
+
+    def __init__(self, grids):
+        self.grids = grids
+
+    def returns(self, equity) -> list:
+        return [None if g is None else g.returns(equity) for g in self.grids]
 
 
 def _measure(score, horizon) -> str:

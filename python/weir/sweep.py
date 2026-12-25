@@ -275,8 +275,9 @@ class _Last:
     ``last()`` picks, its last non-NaN value, so the result is the same series
     bit for bit. An index out of time order goes to pandas every time."""
 
-    def __init__(self, freq):
+    def __init__(self, freq, resample=None):
         self.freq = freq
+        self.resample = resample or (lambda e: e.resample(freq))  # a dataset's grid has its own (design 0027)
         self.bins: OrderedDict = OrderedDict()
 
     def __call__(self, e):
@@ -285,13 +286,13 @@ class _Last:
         idx = e.index
         n = len(idx)
         if n == 0 or not idx.is_monotonic_increasing:
-            return e.resample(self.freq).last()
+            return self.resample(e).last()
         key = (n, idx.asi8[0], idx.asi8[-1])
         got = self.bins.get(key)
         if got is not None:
             self.bins.move_to_end(key)
         else:
-            pos = pd.Series(np.arange(n, dtype=np.float64), index=idx).resample(self.freq)
+            pos = self.resample(pd.Series(np.arange(n, dtype=np.float64), index=idx))
             first, last = pos.min(), pos.max()
             ok = np.flatnonzero(first.notna().to_numpy())
             got = self.bins[key] = (first.index, ok, first.to_numpy()[ok].astype(np.int64),
@@ -889,7 +890,7 @@ def sweep(make, data=None, *, grid=None, settings=None, reference=None, score=No
     method = _start_method(start_method) if mode == "processes" else None
     cols = dict(columns or {})
     token = uuid.uuid4().hex
-    data, recorder = ledger.enter(None, data)
+    data, recorder = ledger.enter(None, data, cols)
     ctx = _Context(token, make, data, cols, engine, score, periods, freq, keep, mode == "processes")
     if recorder is not None:
         ctx.recorded, ctx.ledger = True, recorder.reducer(freq)

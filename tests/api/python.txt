@@ -2568,7 +2568,7 @@ weir.cumsum(x): argument 1, required
 weir.dataset: function
 weir.dataset(): gives weir.Dataset
 weir.dataset(block): keyword, default None
-weir.dataset(freq): keyword, default None
+weir.dataset(freq): keyword, default chosen by Weir
 weir.dataset(holdout): keyword, default None
 weir.dataset(ledger_dir): keyword, default None
 weir.dataset(loader): keyword, default None
