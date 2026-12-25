@@ -3428,6 +3428,32 @@ impl Broker {
         self.fills(a, overflow, row)
     }
 
+    /// The optional blocks' outputs before a bar's fills, but for scaling's. A broker with none of them doesn't show
+    /// these positions, and leaves them alone: they are most of the row, on every bar.
+    fn reset_blocks(&mut self) {
+        let liq = if self.margin.is_some() { self.liq_shown(NAN) } else { NAN };
+        #[rustfmt::skip]
+        let out = [
+            // design 0022: liq_price (the level for the next bar), maintenance, and this bar's counts
+            liq, NAN, 0.0, 0.0, 0.0,
+            self.cum_funding, self.cum_borrow, self.cum_carry, 0.0,
+            // design 0036: entry_stop, entry_bars_left, stop_limit_refused
+            self.pend_trigger, self.bars_left(), 0.0,
+            // design 0039: entry_adverse, exit_adverse, exit2_adverse, then entry_impact, exit_impact, exit2_impact
+            NAN, NAN, NAN, NAN, NAN, NAN,
+            // design 0036, phase 2: best_price, stop_floor
+            self.best, self.floor,
+            // design 0039, phase 2: the values the bar's fills read, then cost_held, cost_unseen, cost_stale
+            NAN, NAN, NAN, NAN, 0.0, 0.0, 0.0,
+            // design 0037: the account rules' outputs (written below when the broker has them)
+            NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN,
+            // design 0038: roll_old_price, roll_new_price, roll_cost, zero_size
+            NAN, NAN, 0.0, 0.0,
+            // design 0036, phase 3: entry_size, size_invalid, size_zero, cash_short
+            self.entry_size(), 0.0, 0.0, 0.0];
+        self.out[O_MARGIN..O_SCALING].copy_from_slice(&out);
+    }
+
     /// The first half of a bar (§3.1 of design 0036, steps 1 to 4): every fill, the financing and the trade's
     /// running values, from the args known by then (`fill_args`; a `trade` node has no other).
     #[inline]
@@ -3435,31 +3461,13 @@ impl Broker {
         let [o, h, l, c, _, _, _, _, _, on_close, _, open_ref, volume, delisting, _, _, t, borrow_in, funding_in, _, _,
              _, _, s0, s1, s2, s3, t_cost, _, t_acct, roll_r, old_open, expire_in, _, _, _,
              _, _, _, _] = *a;
-        let liq = if self.margin.is_some() { self.liq_shown(NAN) } else { NAN };
         #[rustfmt::skip]
-        let out = [self.qty, self.avg, self.cash, NAN, NAN, NAN, 0.0, NAN, self.pend, 0.0, self.stop, self.target,
-                   NAN, self.pend_limit, 0.0, NAN, 0.0, NAN, NAN, NAN, NAN, 0.0,
-                   // design 0022: liq_price (the level for the next bar), maintenance, and this bar's counts
-                   liq, NAN, 0.0, 0.0, 0.0,
-                   self.cum_funding, self.cum_borrow, self.cum_carry, 0.0,
-                   // design 0036: entry_stop, entry_bars_left, stop_limit_refused
-                   self.pend_trigger, self.bars_left(), 0.0,
-                   // design 0039: entry_adverse, exit_adverse, exit2_adverse, then entry_impact, exit_impact, exit2_impact
-                   NAN, NAN, NAN, NAN, NAN, NAN,
-                   // design 0036, phase 2: best_price, stop_floor
-                   self.best, self.floor,
-                   // design 0039, phase 2: the values the bar's fills read, then cost_held, cost_unseen, cost_stale
-                   NAN, NAN, NAN, NAN, 0.0, 0.0, 0.0,
-                   // design 0037: the account rules' outputs (written below when the broker has them)
-                   NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN,
-                   // design 0038: roll_old_price, roll_new_price, roll_cost, zero_size
-                   NAN, NAN, 0.0, 0.0,
-                   // design 0036, phase 3: entry_size, size_invalid, size_zero, cash_short
-                   self.entry_size(), 0.0, 0.0, 0.0,
-                   // design 0036, phase 5: written below when the broker has them
-                   NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN,
-                   NAN, NAN, NAN, NAN];
-        self.out = out;
+        let base = [self.qty, self.avg, self.cash, NAN, NAN, NAN, 0.0, NAN, self.pend, 0.0, self.stop, self.target,
+                    NAN, self.pend_limit, 0.0, NAN, 0.0, NAN, NAN, NAN, NAN, 0.0];
+        self.out[..O_MARGIN].copy_from_slice(&base);
+        if !(self.in_place && self.n_out <= O_MARGIN) {
+            self.reset_blocks();
+        }
         if self.scaling {
             self.start_bar();
             self.scaling_outputs();

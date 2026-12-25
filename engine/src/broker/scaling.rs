@@ -132,6 +132,7 @@ impl Broker {
 
     #[inline]
     pub(super) fn start_bar(&mut self) {
+        self.out[O_SCALING..].fill(NAN);
         self.sc.added = false;
     }
 
