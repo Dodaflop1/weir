@@ -1,4 +1,5 @@
-"""No futures position is held in a contract at its deadline or later (design 0038, §3.3), in any session calendar.
+"""No futures position is held in a contract at its deadline or later (design 0038, §3.3), in any session calendar, but for
+what §3.3 says remains around missing rows and a roll into a contract that is about to end.
 
 The model here is a plain list of the bars the calendar has, made session by session, part by part. It asks nothing of
 the stage: from the list alone it says which bar is the last that opens before a deadline, and a position in the
