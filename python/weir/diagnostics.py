@@ -457,6 +457,15 @@ or `False`; a `trail(distance)` given as a constant (or `from_entry(r)` with
 a constant `r`) has a distance of at least 0; `Breakeven(moves=)` is
 `"stop"` or `"target"`, and `moves="target"` (today's `breakeven=level`,
 which pins the target) takes no offset.""",
+    "W0233": """A `lot=` that isn't a lot.
+
+`@strategy(lot=...)` (design 0036, D5) is the smallest quantity the venue
+trades: `lot=1` for whole shares, `lot=0.001` for a coin. Every entry's size
+is rounded toward zero to whole lots. It is a positive decimal with at most
+15 places, or the name of a `Volume` input that holds each instrument's lot.
+0, a negative number, NaN and 1/3 aren't lots; leave `lot=` out to trade
+fractions. A strategy on a futures chain trades whole contracts already, so
+its lot is a whole number.""",
     "W0301": """Invalid window or lag.
 
 Windows and lags must be constants known at compile time: a whole number of
@@ -1056,6 +1065,42 @@ the bar is counted apart from fixed-point overflows: `res.margin["clamped"]`,
 `margin_clamped` per bar, `live().clamped`. A NaN is not counted: it falls back
 to the constants silently. An explicit `initial_short` or
 `maintenance_short` wins over the series for shorts."""
+
+
+EXPLANATIONS["W0952"] = """Runtime warning: entries not placed because they had no valid size.
+
+A size given as a series (`Orders(size=risk(x))`, design 0036, D4) is read at
+the close that decides the entry. Where it is NaN (often a warm-up), zero,
+negative or infinite, no order is placed; an entry already resting stays, and
+a reversal keeps the position it would have closed. With
+`size_at="decision"` the quantity itself is worked out there, so the same
+goes for a `percent_of_equity` size on an account with no equity, a `risk`
+size whose stop is at the entry price, and a lot input that isn't a positive
+decimal. `size_invalid` marks the bars; the warning comes once per backtest
+with the count and the first bar."""
+
+
+EXPLANATIONS["W0953"] = """Runtime warning: entries whose size rounded to 0 lots.
+
+With `lot=` (design 0036, D5) every size is rounded toward zero to whole lots:
+$50 of a $60 share in lots of 1 is 0 shares, so nothing is bought. With
+`size_at="decision"` the order is never placed; sized at the fill, it goes out
+and buys nothing. Size larger, or use the venue's own, smaller lot. `size_zero`
+marks the bars; the warning comes once per backtest with the count and the
+first bar."""
+
+
+EXPLANATIONS["W0954"] = """Runtime warning: buys that cost more than the account's cash.
+
+`size_at="decision"` (design 0036, D5) fixes the quantity at the decision
+close. If the price is higher when the order fills, that quantity costs more:
+100% of a $1,000 account at a close of $40 is 25 shares, which cost $1,250 at
+an open of $50. The backtest fills it, as if the account could borrow; a cash
+account's broker would refuse it. It is also counted when the size is larger
+than the account to begin with. Size below 100% (`percent_of_equity(95)`), or
+give the strategy `margin=`, which cuts the entry at the fill. Shorts, and
+contracts with a point value, aren't counted. `cash_short` marks the bars; the
+warning comes once per backtest with the count and the first bar."""
 
 
 EXPLANATIONS["W0955"] = """Runtime warning: stop-limit requests with the limit on the wrong side of the stop.

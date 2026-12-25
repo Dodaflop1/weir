@@ -2,6 +2,15 @@
 
 What changed in each release of Weir (`weir-signals` on PyPI and crates.io), written for people who use it. Design numbers point to the documents in [`docs/design/`](docs/design/). What an upgrade may change, today and from 1.0, is in [Upgrading Weir](docs/explanation/compatibility.md).
 
+## Unreleased
+
+- **Sizing: a size that changes, whole shares, and the size known before the order goes out** ([design 0036](docs/design/0036-order-layer-v2.md), phase 3). Three options, each off unless you ask for it:
+  - `Orders(size=risk(x))` takes a size that changes bar by bar, with any sizing rule. It is read at the close that decides the entry.
+  - `@strategy(lot=1)` rounds every entry down to whole shares or lots. `lot=` can also name an input with each instrument's lot.
+  - `@strategy(size_at="decision")` fixes the quantity when the order is decided, from that close or from the order's own level, instead of at the fill. Live entry intents then carry `qty`, so you know how much to send.
+
+  `res.bars` gains `entry_size`, `size_invalid`, `size_zero` and `cash_short` for these strategies. New warnings: W0952 (entries with no valid size), W0953 (sizes that rounded to 0 lots) and W0954 (a buy that cost more than the cash because the price rose after the size was fixed). W0233 refuses a lot that isn't one. Both engines give the same results bit for bit, live included. These strategies save as **file format 30**, which 0.9.0 and older refuse. Every other strategy keeps its file format and its results.
+
 ## 0.9.0 (December 2026)
 
 Everything merged since 0.8.1, up to 23 December 2026. This release adds paper trading, corrects results, and makes now the changes that could break code, so that 1.x won't have to. It also starts the trial of 1.0 ([design 0042](docs/design/0042-stability.md), D16), which lasts at least eight weeks and until the shadow run, a daily check of one strategy against its backtest, has ended (4 March 2027 at the earliest).

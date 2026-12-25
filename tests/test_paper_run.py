@@ -60,7 +60,7 @@ MIN = 60_000_000
 BAR = dict(open=1.0, high=1.0, low=1.0, close=1.0)
 T0 = 1_704_067_200_000_000  # 2024-01-01
 FEATURES = ("margin", "capacity", "account_rules", "entry_orders", "trade_management", "cost_series", "percent_costs",
-            "splits")
+            "splits", "sizing")
 
 
 def quiet(fn, *args, **kwargs):

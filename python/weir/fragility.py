@@ -171,7 +171,7 @@ def without_best(res, k, periods=252, freq="B"):
     from .orders import PanelResult
     from .research import stats
 
-    compounding = res.strategy.size.mode == 2.0  # percent_of_equity
+    compounding = res.strategy.size_used.mode == 2.0  # percent_of_equity
     pnl = res.trades["pnl"].to_numpy(dtype=float)
     if k == 0:
         return res.equity, stats(res.equity, pnl, res.capital, periods=periods, freq=freq)

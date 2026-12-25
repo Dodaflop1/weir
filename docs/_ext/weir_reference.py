@@ -155,7 +155,7 @@ PRIVATE_ATTRIBUTES: dict[str, tuple] = {
     "Expr": ("op", "args", "params", "ty", "coef", "level", "dev", "gate", "in_step", "clocks", "loc", "out_types",
              "restated", "scan"),
     "Signal": _COMPILED,
-    "Strategy": (*_COMPILED, "costs_used", "DELIST_INPUT", "ENTRY_INPUT", "MARGIN_CLOSE", "ROLL_INPUTS",
+    "Strategy": (*_COMPILED, "costs_used", "size_used", "DELIST_INPUT", "ENTRY_INPUT", "MARGIN_CLOSE", "ROLL_INPUTS",
                  "SPLIT_INPUT", "TIME_INPUT"),
     "Portfolio": (*_COMPILED, "DELIST_INPUT", "SPLIT_INPUT", "TIME_INPUT"),
     "Calendar": (ALL_BUT, "session", "exchange"),   # its constructors, with Calendar(...) itself
