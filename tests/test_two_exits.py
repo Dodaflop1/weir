@@ -584,7 +584,8 @@ class Hand(unittest.TestCase):
             step = live.update(when, rows_)
             if when == t[2]:
                 self.assertEqual([f["kind"] for f in step["A"].expected_fills], ["reverse", "entry", "close"])
-                self.assertEqual(step["A"].on_close, [{"type": "market_on_close", "reason": "close"}])
+                self.assertEqual(step["A"].on_close, [{"type": "market_on_close", "reason": "close",
+                                                       "id": step["A"].expected_fills[2]["id"]}])
         pd.testing.assert_frame_equal(rev.backtest(live.log, engine=engine).trades, res.trades)
 
 

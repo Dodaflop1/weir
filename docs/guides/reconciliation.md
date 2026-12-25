@@ -177,4 +177,6 @@ A fill record is account data.
 
 ## What it can't do yet
 
+A log that begins with a warm-up counts the warm-up too. You never sent its orders, so they show as `real_missed`, and the positions differ until the strategy is next flat.
+
 Strategies that read event inputs or `adjusted()` prices, or trade a futures chain, and portfolios that trade whole lots across a split are refused.
