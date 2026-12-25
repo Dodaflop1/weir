@@ -1227,7 +1227,8 @@ had already run that row, or, for a strategy that reads `at_open`, after the
 row had opened. It isn't dropped: it is applied at the next row, and that
 row's end is its time from then on. `live.late_events` lists it and
 `live.event_log` records it, so a backtest of the live log gives the same
-results. A backtest of the original table sees the event a row earlier.
+results. A backtest of the original table sees the event on the row it belongs
+to.
 
 Push each event as soon as you have it, before the `update` of the row it
 belongs to. If your source publishes with a delay, say so with `delay=` on the

@@ -783,8 +783,9 @@ def _nan(x) -> bool:
 
 def _offset(f, bar: int, step: int) -> int:
     """``f`` of a bar, in µs, rounded down to whole base steps. ``f`` is read as the fraction it was written as (0.7 is
-    7/10, 1/3 a third): the float itself can be a hair below it, and so could its product, a whole step short."""
-    return math.floor(Fraction(f).limit_denominator(10 ** 6) * bar) // step * step
+    7/10, 1/3 a third): the float itself can be a hair below it, and so could its product, a whole step short. At most
+    a bar less one step: a fraction read as 1 would give the bars that weren't moved."""
+    return min(math.floor(Fraction(f).limit_denominator(10 ** 6) * bar) // step * step, bar - step)
 
 
 def _shifts(strategy, data, cols, base, prepare, aggregate, fractions):
