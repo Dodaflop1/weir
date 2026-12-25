@@ -24,6 +24,7 @@ import fixtures  # noqa: E402
 
 ENGINES = ["python", "rust", "saved"] if weir.engine() == "rust" else ["python"]
 RELEASES = os.path.join(HERE, "release")
+RUST_CHECK = os.path.join(HERE, "..", "engine", "tests", "release_fixtures.rs")
 
 
 class ReleaseFixtures(unittest.TestCase):
@@ -197,9 +198,10 @@ class TheCheckNoticesChanges(unittest.TestCase):
         self.assertEqual(len(wrong), 1, wrong)
         self.assertIn("no such program", wrong[0])
 
+    @unittest.skipUnless(os.path.exists(RUST_CHECK), "the engine's Rust source is not here (an installed wheel's run)")
     def test_rust_corrects_the_same_values(self):
         """``engine/tests/release_fixtures.rs`` has its own copy of the list."""
-        with open(os.path.join(HERE, "..", "engine", "tests", "release_fixtures.rs"), encoding="utf-8") as f:
+        with open(RUST_CHECK, encoding="utf-8") as f:
             text = f.read().split("const CORRECTED", 1)[1].split("];", 1)[0]
         rust = {(program, output, int(row)): float(value) for program, output, row, value in
                 re.findall(r'\("([^"]+)", "([^"]+)", (\d+), ([-\d.]+)\)', text)}
