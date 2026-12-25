@@ -7,7 +7,7 @@ still give the saved bits. It is checked too: an entry fails when the source sti
 _SIZING = ("LUC-176", "absent=\"hold\": the others are sized on the whole account when a held instrument has no row "
            "(IR 27)")
 _FUNDING = ("LUC-178", "what is left of a stop or target part-filled at the open pays that bar's funding (IR 27)")
-_VWAP = ("LUC-99", "a bar with no price no longer leaves its volume in `vwap` (design 0042, the fifth exception)")
+_VWAP = ("LUC-191", "a bar with no price no longer leaves its volume in `vwap` (design 0042, after D9)")
 
 EXCEPTIONS = {
     **{("0.8.1", name): _SIZING for name in (

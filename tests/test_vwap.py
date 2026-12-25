@@ -142,6 +142,50 @@ class Vwap(unittest.TestCase):
 
         self.assertEqual(ours, f.ir.to_text())
 
+    def test_a_number_as_the_volume(self):
+        """An equal weight for every bar that has a price, `Price(tick=)` included."""
+        t = pd.date_range("2024-01-02 14:30", periods=7, freq="1min")
+        for unit in (Price, Price(tick=0.25)):
+            @signal
+            def f(t: Time, p: unit):
+                return {"all": vwap(p, 1), "time": rolling_vwap(p, 1, "5min"), "half": vwap(p, 0.5),
+                        "count": rolling_vwap(p, 1, 2)}
+
+            for p in ([100, NAN, NAN, 100, 100, NAN, 100], [100, NAN, 101.5, 99.25, NAN, 98, 102.75]):
+                p = np.array(p, dtype=float)
+                ones, has = np.ones(7), ~np.isnan(p)
+                every = [exact(p, ones, range(i + 1)) if has[i] else NAN for i in range(7)]
+                want = {"all": every, "half": every, "time": [exact(p, ones, range(max(0, i - 4), i + 1))
+                                                              for i in range(7)],
+                        "count": [exact(p, ones, (i - 1, i)) if i and has[i - 1:i + 1].all() else NAN
+                                  for i in range(7)]}
+                for engine in ENGINES:
+                    got = f.backtest(t=t, p=p, engine=engine)
+                    for name, values in want.items():
+                        self.assert_close(got[name], values, f"{unit}, {engine}, {name}")
+
+    def test_a_price_that_is_a_number(self):
+        @signal
+        def f(v: Volume):
+            return vwap(100.0, v)
+        for engine in ENGINES:
+            self.assert_close(f.backtest(v=np.array([3.0, NAN, 5.0]), engine=engine), [100, NAN, 100], engine)
+
+    def test_a_volume_that_is_not_one_is_named(self):
+        """The messages speak of the volume, not of how the average is built."""
+        for unit, code, words in ((weir.Bool, "W0302", "found a condition"), (weir.Category, "W0209", "`Category` in")):
+            for name, build in (("vwap", lambda p, v: vwap(p, v)),
+                                ("rolling_sum", lambda p, v: rolling_vwap(p, v, "5min"))):
+                with self.assertRaises(weir.WeirError) as e:
+                    @signal
+                    def f(t: Time, p: Price, v: unit):
+                        return build(p, v)
+                self.assertEqual(e.exception.codes, [code, code])
+                last = e.exception.diagnostics[-1].message
+                self.assertIn(words, last)
+                self.assertIn(name, last)
+                self.assertNotIn("where", str(e.exception.diagnostics[-1].message))
+
     def test_misuse_is_reported_once(self):
         with self.assertRaises(weir.WeirError) as e:
             @signal

@@ -1912,10 +1912,11 @@ def sign(x) -> Expr:
 
 
 def _priced_volume(price, volume, loc):
-    """``volume`` where ``price`` isn't NaN, else NaN: the volume that a VWAP's denominator counts, so that a bar
-    without a price leaves out both its price and its volume."""
-    if not isinstance(price, Expr) or not isinstance(volume, Expr) or price.ty.is_error or volume.ty.is_error:
-        return volume  # the multiplication reports what is wrong
+    """``volume`` (a series or a number) where ``price`` isn't NaN, else NaN: the volume that a VWAP's denominator
+    counts, so that a bar without a price leaves out both its price and its volume."""
+    if not (isinstance(price, Expr) and price.ty.is_num
+            and (_is_number(volume) or isinstance(volume, Expr) and volume.ty.is_num)):
+        return volume  # a price that is a number is never missing; the callers report anything else
     return _where(Expr("isnan", (price,), (), Bool, loc), float("nan"), volume, loc)
 
 
@@ -1923,7 +1924,7 @@ def _priced_volume(price, volume, loc):
 def vwap(price, volume) -> Expr:
     """Cumulative volume-weighted average price, over the bars that have both a price and a volume.
 
-    A bar where either is NaN gives NaN and counts for nothing: the average carries on past it."""
+    A bar where either is NaN counts for nothing. The result is NaN on it, and carries on past it."""
     loc = caller_loc()
     paid = _binary("mul", price, volume, loc)
     return _binary("div", _stateful_unary("cumsum", "vwap", paid, loc),
@@ -1934,8 +1935,9 @@ def vwap(price, volume) -> Expr:
 def rolling_vwap(price, volume, n, t=None) -> Expr:
     """Volume-weighted average price over the last ``n`` ticks, or a time window.
 
-    A count window is NaN while a price or a volume in it is NaN, as every count window is; a time window skips
-    the bars where either is NaN, price and volume both."""
+    A count window is NaN while a price or a volume in it is NaN, as every count window is. In a time window, a bar
+    where either is NaN counts for nothing, and on such a bar the result is the average of the window's other bars
+    (NaN if none has both)."""
     loc = caller_loc()
     paid = _binary("mul", price, volume, loc)
     if _is_duration(n):
