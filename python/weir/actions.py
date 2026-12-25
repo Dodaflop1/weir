@@ -77,12 +77,12 @@ _TIME_OF_DAY = re.compile(r":|\dT\d|\d\s*[ap]m\b|\d{4}-\d\d?-\d\d? \d", re.IGNOR
 
 
 def _is_date(v) -> bool:
-    """Whether one value is a date, not a time: a ``datetime.date``, a ``datetime64`` in days, or text of
-    ten characters, such as ``"2024-01-03"`` or ``"01/03/2024"``."""
+    """Whether one value is a date, not a time: a ``datetime.date``, a ``datetime64`` in days, or text with no
+    time of day, such as ``"2024-01-03"`` or ``"1/3/2024"``."""
     if isinstance(v, np.datetime64):
         return np.datetime_data(v.dtype)[0] in ("D", "W", "M", "Y")
     if isinstance(v, str):
-        return len(v.strip()) == 10
+        return bool(v.strip()) and not _TIME_OF_DAY.search(v)
     return isinstance(v, _dt.date) and not isinstance(v, _dt.datetime)
 
 
@@ -109,12 +109,9 @@ def _instants(values, tz, what, at) -> np.ndarray:
                       "date" if _is_date(v) else "text" if isinstance(v, str) else
                       "aware" if getattr(v, "tzinfo", None) is not None else "time"
                       for v, gone in zip(s, missing)], dtype=object)
-    for i in np.flatnonzero(kinds == "text"):
-        if s.iloc[i].strip().lower() in ("nat", "nan"):
+    for i in np.flatnonzero((kinds == "date") | (kinds == "text")):
+        if isinstance(s.iloc[i], str) and s.iloc[i].strip().lower() in ("nat", "nan"):
             raise ValueError(f"timestamp input `{what}` has missing values (NaT) at row {i}")
-    texts = np.array([isinstance(v, str) for v in s], dtype=bool) & ~missing
-    if (kinds[texts] == "text").any() and not any(_TIME_OF_DAY.search(v) for v in s[texts]):
-        kinds[texts] = "text"  # "01/14/2024" beside "1/3/2024": one column of text is read one way
     rows = {k: np.flatnonzero(kinds == k) for k in ("number", "date", "text", "aware", "time")}
     if len(rows["number"]):  # microseconds, as Weir's engines take them
         out[rows["number"]] = np.asarray(s.iloc[rows["number"]].tolist(), dtype=np.float64)
@@ -124,10 +121,9 @@ def _instants(values, tz, what, at) -> np.ndarray:
                              f"`weir.actions.events(table, tz=\"America/New_York\")` (a date means the "
                              f"{'start' if at == 'start' else 'end'} of that local day)")
         text = [i for i in rows["date"] if isinstance(s.iloc[i], str)]
-        timed = [i for i in rows["text"] if _TIME_OF_DAY.search(s.iloc[i])]
-        if text and timed:
+        if text and len(rows["text"]):
             raise ValueError(f"`{what}` is text that mixes dates (row {int(text[0])}: {s.iloc[text[0]]!r}) and times "
-                             f"(row {int(timed[0])}: {s.iloc[timed[0]]!r}): a date means the "
+                             f"(row {int(rows['text'][0])}: {s.iloc[rows['text'][0]]!r}): a date means the "
                              f"{'start' if at == 'start' else 'end'} of its day, so give a time on every row, or "
                              "`datetime.date` and `datetime` objects, which can be told apart")
         days = np.empty(len(s), dtype="datetime64[D]")
