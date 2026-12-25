@@ -60,7 +60,8 @@ recorded with this branch (``python tests/events_rust_compat.py`` and those two
 fields of the 76 entries kept); ``test_events_rust.Compatibility`` checks every
 other digest against the file recorded on main, and these against it.
 
-**Changed once, on 25 December 2026, with the owner's approval:** the output digests of the programs that have a
+**Changed once, on 25 December 2026, with the owner's approval:** the output, trade and
+snapshot digests of the programs that have a
 window of equal values, whose mean and spread are now exact (design 0019, §13). Texts, fingerprints and every other
 digest are as recorded.
 """

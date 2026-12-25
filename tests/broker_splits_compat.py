@@ -33,7 +33,8 @@ test compares its environment's set::
 The data go through no libm call (integer draws, ``*``, ``/`` and rounding), so
 the digests are the same bits on every platform.
 
-**Changed once, on 25 December 2026, with the owner's approval:** the output digests of the programs that have a
+**Changed once, on 25 December 2026, with the owner's approval:** the output, trade and
+snapshot digests of the programs that have a
 window of equal values, whose mean and spread are now exact (design 0019, §13). Texts, fingerprints and every other
 digest are as recorded.
 """

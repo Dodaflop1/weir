@@ -38,7 +38,8 @@ The cases:
   W0208, W0209, W0204 and the order checks), under ``error_*``;
 - the text of every ``weir explain`` entry, under ``explain_*``.
 
-**Changed once, on 25 December 2026, with the owner's approval:** the output digests of the programs that have a
+**Changed once, on 25 December 2026, with the owner's approval:** the output, trade and
+snapshot digests of the programs that have a
 window of equal values, whose mean and spread are now exact (design 0019, §13). Texts, fingerprints and every other
 digest are as recorded.
 """

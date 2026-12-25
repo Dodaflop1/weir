@@ -108,6 +108,49 @@ class FlatWindows(unittest.TestCase):
         for engine in ENGINES:
             self.assert_exact(flat.backtest(**HISTORY, engine=engine).iloc[FIRST:], engine)
 
+    def test_a_regression_on_a_y_that_moves_then_stops(self):
+        """Many cent prices, since the running mean of `y` is off on only some of them: 7 rows that move, then 17
+        that don't. Windows of 14: at 5 the running mean happens to be exact."""
+        @signal
+        def f(t: Time, x: Price, y: Price):
+            out = {}
+            for name, w in (("count", 14), ("time", "14min")):
+                fit = rolling_regression(y, w)
+                on_x = rolling_regression(y, w, x=x)
+                out.update({f"{name}_fitted": fit.fitted, f"{name}_residual": fit.residual,
+                            f"{name}_x_fitted": on_x.fitted, f"{name}_x_intercept": on_x.intercept,
+                            f"{name}_x_residual": on_x.residual, f"{name}_intercept": fit.intercept})
+            return out
+
+        g = np.random.default_rng(7)
+        price = g.integers(1, 30_001, 400) / 100
+        moving = np.round(price[:, None] * (1 + g.normal(0, 0.01, (400, 7))), 2)
+        y = np.c_[moving, np.repeat(price[:, None], 17, axis=1)].ravel()
+        x = np.round(50 + g.normal(size=len(y)), 2)
+        t = pd.date_range("2024-01-01", periods=len(y), freq="1min")
+        flat_rows = np.flatnonzero(np.arange(len(y)) % 24 >= 7 + 13)
+        for engine in ENGINES:
+            got = f.backtest(t=t, x=x, y=y, engine=engine).iloc[flat_rows]
+            for name in got:
+                want = 0.0 if name.endswith("residual") else y[flat_rows]
+                np.testing.assert_array_equal(got[name], want, err_msg=f"{engine} {name}")
+
+    def test_a_price_that_stops_has_no_zscore_at_any_length(self):
+        """The running deviation kept a tiny remainder after the price stopped, so `zscore` was a number there."""
+        for n in (20, 50, 100, 200):
+            @signal
+            def f(x: Price):
+                return {"z": zscore(x, n), "std": rolling_std(x, n)}
+
+            g = np.random.default_rng(n)
+            for _ in range(5):
+                moving = np.round(100 + np.cumsum(g.normal(0, 0.3, 3 * n + 7)), 2)
+                x = np.r_[moving, np.full(2 * n, moving[-1])]
+                for engine in ENGINES:
+                    got = f.backtest(x=x, engine=engine).iloc[len(moving) + n - 2:]
+                    self.assertTrue(got["z"].isna().all(), (engine, n))
+                    self.assertFalse(got["std"].any(), (engine, n))
+
     def test_a_nan_in_the_window(self):
         """A count window is NaN while it holds one, and flat again after; a time window skips it."""
         x = np.r_[25.1, 24.8, np.full(4, 25.92), NAN, np.full(6, 25.92)]

@@ -25,7 +25,8 @@ to 1 with the sleeve flat (no trade changes). The branch gives the same 23
 digests. With the old ``or`` patched back in (``test_delisting_rule.ored``),
 every digest still equals the first fixture; ``Compatibility`` checks both.
 
-**Changed once, on 25 December 2026, with the owner's approval:** the output digests of the programs that have a
+**Changed once, on 25 December 2026, with the owner's approval:** the output, trade and
+snapshot digests of the programs that have a
 window of equal values, whose mean and spread are now exact (design 0019, §13). Texts, fingerprints and every other
 digest are as recorded.
 """
