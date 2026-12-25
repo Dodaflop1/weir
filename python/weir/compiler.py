@@ -1603,6 +1603,7 @@ class Signal:
         self._program(eng)  # the program first, as before: an engine that rejects it says so before the data is read
         layout = self._prepare_single(data, cols)
         out = self._run(layout, eng)
+        self._data_warnings(layout)
         self._adjust_warnings(layout, out)
         return self._shape(out, layout.index)
 
@@ -1722,6 +1723,7 @@ class Signal:
         arrays, index, src = self._read(data, cols)
         layout = Layout(None, arrays, index, events=None if tables is None else [("global", tb) for tb in tables])
         layout.cache["actions"] = actions
+        layout.cache["given"] = checks.given(self.name, self.inputs, src, index, arrays)
         if self._fills_bars:
             clock_name = checks.bar_clock([n for n, ty in self.inputs if ty.is_time], self._time_name, src, index)
             us = arrays[[n for n, _ in self.inputs].index(clock_name)] if clock_name is not None else None
@@ -1760,6 +1762,7 @@ class Signal:
         # the long layout (LUC-57): the present cells only, timestamp-major, never a timestamps x instruments grid
         columns, t, lane, cells = panel.to_engine(g, arrays)
         layout = Layout(kind, columns, None, long, g, engine=(t, lane, cells))
+        layout.cache["given"] = checks.given_panel(self.inputs, long, g)
         if self._fills_bars:
             layout.cache["checks"] = checks.DataChecks(long.src, self._price_inputs(), checks.Where.of_panel(long, g))
         if tables is not None:
@@ -1777,9 +1780,18 @@ class Signal:
     def _data_warnings(self, layout: "Layout") -> None:
         """W0930-W0933, from the checks made when ``layout`` was laid out, warned after the engine has run (with
         W0934, which reads the run). A sweep warns from them for each setting that shares the layout, as each
-        setting run alone would."""
+        setting run alone would. Before them, how the data was laid out: W0937-W0939 and W0983."""
+        if not self._entries_from_probe:
+            self._given_warnings(layout.cache["given"], layout.kind is None)
         dc = layout.cache.get("checks")
         for f in dc.bars if dc is not None else ():
+            checks.warn(f)
+
+    _entries_from_probe = False  # a strategy's `with_entries()` runs, whose own backtest has already warned
+
+    def _given_warnings(self, found, one: bool) -> None:
+        """The findings of ``checks.given``, and W0938 for ``one`` instrument's data."""
+        for f in found + ([checks.alone(self)] if one and not self._on_chain else []):
             checks.warn(f)
 
     @staticmethod
@@ -2556,7 +2568,8 @@ class LiveSignal(EventsMixin):
         tables = None
         if self._events is not None:
             cols, tables = self.signal._split_events(cols, single=True)
-        arrays, index = self.signal._columns(data, cols)
+        arrays, index, src = self.signal._read(data, cols)
+        found = checks.given(self.signal.name, self.signal.inputs, src, index, arrays)
         if self.signal.ir.splits:
             from .orders import check_split_column
             check_split_column(self.signal, arrays)
@@ -2576,6 +2589,7 @@ class LiveSignal(EventsMixin):
                 self._log[n] += ticks.prices(arr, ty.tick).tolist() if ty.tick is not None else list(map(float, arr))
         if tables is not None:
             self._sync()
+        self.signal._given_warnings(found, True)
         return out, index, arrays
 
 

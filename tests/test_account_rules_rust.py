@@ -69,12 +69,15 @@ class Compatibility(unittest.TestCase):
         new.add("explain_W0243")  # design 0038's phase 3: a chain that disagrees with the program's table
         new.add("explain_W0980")  # LUC-165: an old exchange_calendars closes the CME day late
         new.add("explain_W0948")  # LUC-179: a paper run's bars that never came
+        new |= {f"explain_W0{c}" for c in (937, 938, 939, 983)}  # how a table is laid out: rows back in time, one instrument, units
         self.assertEqual(sorted(set(now) ^ set(before)), sorted(new))
         now = {k: v for k, v in now.items() if k not in new}
         # and rewords W0217's (its warning now covers rolls only: the broker rescales across splits)
         changed = sorted(k for k in before if now[k] != before[k])
         # LUC-150, merged since: W0220's and W0221's explanations name where `restated=` really is
-        self.assertEqual(changed, ["explain_W0217", "explain_W0220", "explain_W0221"])
+        # and the data checks' say that a signal skips them
+        self.assertEqual(changed, ["explain_W0217", "explain_W0220", "explain_W0221"]
+                         + [f"explain_W0{c}" for c in (930, 931, 932, 933)])
         before = {k: v for k, v in before.items() if k not in changed}
         for k, d in before.items():
             with self.subTest(k=k):

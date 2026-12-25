@@ -17,6 +17,18 @@ import math
 import numpy as np
 
 MAX_US = 2.0 ** 53
+# What whole numbers that aren't microseconds are usually mistaken for: (from, below, the unit, how pandas reads it).
+# As microseconds, all but the last would be within 49 days of 1970: 4.2e12 is milliseconds up to 2103.
+UNITS = ((1.9e7, 2.2e7, "dates such as 20240101", 'format="%Y%m%d"'),
+         (0.0, 1e10, "seconds since 1970", 'unit="s"'),
+         (1e10, 4.2e12, "milliseconds since 1970", 'unit="ms"'),
+         (1e17, math.inf, "nanoseconds since 1970", 'unit="ns"'))
+
+
+def unit_of(top: float) -> tuple | None:
+    """What whole-number times whose largest size is ``top`` look like, as ``(the unit, how pd.to_datetime reads
+    it)``, or None when they can be microseconds since 1970 (the limits ``weir run`` refuses, design 0034)."""
+    return next(((what, how) for low, high, what, how in UNITS if low <= top < high), None)
 
 
 def check_timezone(tz) -> str | None:
@@ -54,8 +66,11 @@ def to_us(values, name="t") -> np.ndarray:
     bad = ~np.isfinite(arr) | (arr != np.floor(arr)) | (np.abs(arr) > MAX_US)
     if bad.any():
         i = int(np.argmax(bad))
+        unit = unit_of(abs(arr[i]))
+        hint = "" if unit is None or math.isinf(arr[i]) else (
+            f". They look like {unit[0]}: convert them with `pd.to_datetime(..., {unit[1]})`")
         raise ValueError(f"timestamp input `{name}` must be whole microseconds since the epoch; "
-                         f"row {i} is {arr[i]!r}")
+                         f"row {i} is {arr[i]!r}{hint}")
     return arr
 
 

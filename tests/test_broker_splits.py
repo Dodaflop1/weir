@@ -76,6 +76,7 @@ class Compatibility(unittest.TestCase):
                "p2_p1_explain_W0217": None}
     # LUC-150, merged since: W0220's and W0221's explanations name where `restated=` really is
     CHANGED |= {"p2_p1_explain_W0220": None, "p2_p1_explain_W0221": None}
+    CHANGED |= {f"p2_p1_explain_W0{c}": None for c in (930, 931, 932, 933)}  # and the data checks' say that a signal skips them
     NEW = {"p2_p1_explain_W0219"}  # the one new digest: W0219's explanation (a split pushed twice)
     # design 0038's futures chains and rolls (phases 1 and 2), merged since, add their codes' explanations
     NEW |= {f"p2_p1_explain_W0{c}" for c in (240, 241, 242, 964, 965, 966, 967, 968, 969)}
@@ -84,6 +85,7 @@ class Compatibility(unittest.TestCase):
     NEW.add("p2_p1_explain_W0243")  # design 0038's phase 3: a chain that disagrees with the program's table
     NEW.add("p2_p1_explain_W0980")  # LUC-165: an old exchange_calendars closes the CME day late
     NEW.add("p2_p1_explain_W0948")  # LUC-179: a paper run's bars that never came
+    NEW |= {f"p2_p1_explain_W0{c}" for c in (937, 938, 939, 983)}  # how a table is laid out: rows back in time, one instrument, units
 
     def test_programs_without_the_bit_are_unchanged(self):
         """Every digest recorded on main before phase 3 (``broker_splits_compat.py``): IR versions, saved texts,

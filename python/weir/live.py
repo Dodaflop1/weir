@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from . import clock, durations, ticks
+from . import checks, clock, durations, ticks
 from .panel import LIVE_LABEL
 from .snapshot import WrongProgramError
 
@@ -1061,6 +1061,7 @@ class LivePanel(EventsMixin):
         T = g.presence.shape[0]
         rows_of = g.rows
         feed = _EventFeed(self, events or {}, set(long.instruments)) if self._events is not None else None
+        found = checks.given_panel(self.signal.inputs, long, g)
         for ti in range(T):
             lanes = np.flatnonzero(g.presence[ti])
             longrows = rows_of[ti, lanes]
@@ -1078,6 +1079,7 @@ class LivePanel(EventsMixin):
                 res[:, r] = out[long.instruments[r]]
         if feed is not None:
             feed.rest()
+        self.signal._given_warnings(found, False)
         return res, long
 
     @property

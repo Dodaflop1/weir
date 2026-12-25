@@ -202,12 +202,15 @@ class Compatibility(unittest.TestCase):
         new.add("p1_explain_W0243")  # design 0038's phase 3: a chain that disagrees with the program's table
         new.add("p1_explain_W0980")  # LUC-165: an old exchange_calendars closes the CME day late
         new.add("p1_explain_W0948")  # LUC-179: a paper run's bars that never came
+        new |= {f"p1_explain_W0{c}" for c in (937, 938, 939, 983)}  # how a table is laid out: rows back in time, one instrument, units
         self.assertEqual(sorted(set(now) - set(before)), sorted(new))
         self.assertEqual(sorted(set(before) - set(now)), [])
         for name in before:
             if name == "p1_explain_W0217":  # phase 2 says a futures strategy never warns (test_futures_roll checks it)
                 continue
             if name in ("p1_explain_W0220", "p1_explain_W0221"):  # LUC-150: they name where `restated=` really is
+                continue
+            if name in {f"p1_explain_W0{c}" for c in (930, 931, 932, 933)}:  # and the data checks' say that a signal skips them
                 continue
             with self.subTest(name=name):
                 self.assertEqual(now[name], before[name])

@@ -1,0 +1,334 @@
+"""How a table is laid out (design 0028, §11): rows back in time (W0937 and its error), one instrument's data for a
+program about several (W0938), several instruments in one table (W0939) and the unit of whole-number times (W0983).
+Every check is tried on data it must report and on the valid data nearest to it, and no output changes."""
+
+import os
+import sys
+import unittest
+import warnings
+
+import numpy as np
+import pandas as pd
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "python"))
+
+import weir  # noqa: E402
+from weir import (Category, Events, Orders, Price, Ratio, Time, WeirWarning, Weights, adjusted,  # noqa: E402
+                  cs_demean, cs_rank, ema, lag, portfolio, rolling_mean, signal, strategy, units, where, year)
+
+ENGINES = ["python"] + (["rust"] if weir.engine() == "rust" else [])
+CODES = ("W0937", "W0938", "W0939", "W0983")
+
+
+def recorded(fn, *args, **kw):
+    """(the result, the codes of this file's warnings, their messages)."""
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        out = fn(*args, **kw)
+    text = [str(x.message) for x in w if issubclass(x.category, WeirWarning) and str(x.message)[:5] in CODES]
+    return out, [t[:5] for t in text], text
+
+
+def bars(n=60, seed=0, start="2024-01-02", freq="D", tz=None):
+    g = np.random.default_rng(seed)
+    c = 100.0 * np.exp(np.cumsum(g.normal(0.0, 0.01, n)))
+    o = np.r_[100.0, c[:-1]]
+    return pd.DataFrame({"open": o, "high": np.maximum(o, c), "low": np.minimum(o, c), "close": c},
+                        index=pd.date_range(start, periods=n, freq=freq, tz=tz))
+
+
+def table(names=("A", "B")):
+    """Several instruments as `reset_index()` leaves them: ordinary columns."""
+    long = pd.concat({k: bars(seed=i) for i, k in enumerate(names)}, names=["instrument", "timestamp"])
+    return long.swaplevel().sort_index()
+
+
+@signal
+def average(close: Price) -> Price:
+    return rolling_mean(close, 3)
+
+
+@signal
+def rank(close: Price) -> Ratio:
+    return cs_rank(close)
+
+
+@signal
+def timed(t: Time, close: Price) -> Price:
+    return rolling_mean(close, "5D")
+
+
+@strategy(size=units(1))
+def cross(open: Price, high: Price, low: Price, close: Price) -> Orders:
+    up = close > ema(close, 5)
+    return Orders(entry=up, exit=~up)
+
+
+@strategy(size=units(1), sleeves=2)
+def sleeved(open: Price, high: Price, low: Price, close: Price) -> Orders:
+    up = close > ema(close, 5)
+    return Orders(entry=up, exit=~up)
+
+
+@portfolio
+def book(open: Price, high: Price, low: Price, close: Price) -> Weights:
+    return Weights(cs_demean(close / rolling_mean(close, 5)))
+
+
+class BackInTime(unittest.TestCase):
+    def test_newest_first_is_refused(self):
+        b = bars()
+        for prog in (average, cross):
+            for engine in ENGINES:
+                with self.assertRaisesRegex(ValueError, "the data is newest first, from 2024-03-01 00:00:00 down to "
+                                                        "2024-01-02 00:00:00.*sort_index"):
+                    prog.backtest(b[::-1], engine=engine)
+                live = prog.live(engine=engine)
+                before = live.state_bytes()
+                with self.assertRaisesRegex(ValueError, "newest first"):
+                    live.warmup(b[::-1])
+                self.assertEqual(live.state_bytes(), before)
+        with self.assertRaisesRegex(ValueError, "newest first"):
+            average.backtest(b.iloc[[2, 1, 0]])
+        with self.assertRaisesRegex(ValueError, "newest first"):  # a missing time doesn't hide it
+            average.backtest(b.iloc[::-1].set_index(b.index[::-1].insert(0, pd.NaT)[:-1]))
+
+    def test_a_sweep_reports_the_error(self):
+        def make(n):
+            @strategy(size=units(1))
+            def s(open: Price, high: Price, low: Price, close: Price) -> Orders:
+                return Orders(entry=close > ema(close, n), exit=close < ema(close, n))
+            return s
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            try:
+                errors = list(weir.sweep(make, bars()[::-1], grid={"n": [3, 5]}, workers=1).table["error"])
+            except Exception as e:  # noqa: BLE001 - every setting failed
+                errors = [str(e)]
+        self.assertTrue(errors and all("newest first" in e for e in errors), errors)
+
+    def test_some_rows_back_warn_once_with_the_first(self):
+        b = bars().iloc[[0, 1, 3, 2, 4, 5, 7, 6, 8]]
+        for prog in (average, cross):
+            for engine in ENGINES:
+                _, codes, text = recorded(prog.backtest, b, engine=engine)
+                self.assertEqual(codes, ["W0937"])
+                self.assertIn("2 rows are earlier than the row before them, first at 2024-01-04 00:00:00 (after "
+                              "2024-01-05 00:00:00)", text[0])
+                _, codes, _ = recorded(prog.live(engine=engine).warmup, b)
+                self.assertEqual(codes, ["W0937"])
+        self.assertEqual(recorded(average.backtest, bars().iloc[[1, 0]])[1], ["W0937"])  # two rows: not an error
+
+    def test_local_times_across_a_clock_change(self):
+        """Hourly bars stamped in local time without a zone step back once: they still run."""
+        local = bars(48, start="2024-11-02 05:00", freq="h", tz="UTC").tz_convert("America/New_York")
+        self.assertEqual(recorded(average.backtest, local)[1], [])  # with their zone they are in order
+        naive = local.tz_localize(None)
+        out, codes, _ = recorded(average.backtest, naive)
+        self.assertEqual(codes, [])  # 01:00 comes twice: equal, not back
+        half = bars(96, start="2024-11-02 05:00", freq="30min", tz="UTC").tz_convert("America/New_York")
+        out, codes, text = recorded(average.backtest, half.tz_localize(None))
+        self.assertEqual(codes, ["W0937"])  # 01:30, then 01:00 again
+        self.assertIn("1 row is earlier", text[0])
+        np.testing.assert_array_equal(out.to_numpy(), average.backtest(half).to_numpy())
+
+    def test_valid_order_is_silent(self):
+        b = bars()
+        for data in (b, b.iloc[:1], b.iloc[:0], b.iloc[[0, 1, 1, 2]], b.reset_index(drop=True),
+                     b.reset_index(drop=True)[::-1], {"close": b.close.to_numpy()[::-1]}):
+            self.assertEqual(recorded(average.backtest, data)[1], [])
+
+    def test_a_time_input_keeps_its_own_error(self):
+        d = bars()[::-1]
+        with self.assertRaisesRegex(ValueError, "timestamp input `t` goes backwards at row 1"):
+            timed.backtest(d)
+
+    def test_check_data(self):
+        b = bars()
+        self.assertTrue(weir.check_data(b).ok)
+        rep = weir.check_data(b[::-1])
+        self.assertEqual((rep.codes, rep["W0937"].count), (["W0937"], 59))
+        self.assertIn("newest first, from 2024-03-01 00:00:00 down to 2024-01-02 00:00:00", str(rep))
+        swapped = b.iloc[[0, 1, 3, 2, 4]]
+        rep = weir.check_data(swapped)
+        pd.testing.assert_frame_equal(rep.rows("W0937"), swapped.iloc[[3]])
+        self.assertTrue(weir.check_data(swapped, ignore="W0937").ok)
+        with self.assertRaisesRegex(ValueError, "W0937"):
+            weir.check_data(swapped, strict=True)
+        column = swapped.rename_axis("when").reset_index()
+        self.assertEqual(weir.check_data(column, columns={"time": "when"}).codes, ["W0937"])
+        column.loc[1, "when"] = pd.NaT  # a missing time is not a step back, and rows keep their numbers
+        rep = weir.check_data(column, columns={"time": "when"})
+        self.assertEqual(rep["W0937"].rows.tolist(), [3])
+
+
+class Instruments(unittest.TestCase):
+    def test_one_instrument_for_a_program_about_several(self):
+        for engine in ENGINES:
+            _, codes, text = recorded(rank.backtest, bars(), engine=engine)
+            self.assertEqual(codes, ["W0938"])
+            self.assertIn("`rank` compares instruments (`cs_rank`)", text[0])
+            _, codes, text = recorded(sleeved.backtest, bars(), engine=engine)
+            self.assertEqual(codes, ["W0938"])
+            self.assertIn("only 1 of the 2 sleeves is used", text[0])
+            self.assertEqual(recorded(book.backtest, bars(), engine=engine)[1], ["W0938"])
+
+    def test_programs_and_panels_that_are_silent(self):
+        long = table()
+        for prog in (rank, sleeved, book):
+            self.assertEqual(recorded(prog.backtest, long)[1], [])
+        self.assertEqual(recorded(rank.backtest, table(("A",)))[1], [])  # a panel of one, on purpose
+        self.assertEqual(recorded(cross.backtest, bars())[1], [])
+
+        @strategy(size=units(1), sleeves=1)
+        def one(open: Price, high: Price, low: Price, close: Price) -> Orders:
+            return Orders(entry=close > 0.0 * close)
+        self.assertEqual(recorded(one.backtest, bars())[1], [])
+
+    def test_an_instrument_column(self):
+        flat = table().reset_index()
+        for data in (flat, flat.astype({"instrument": "category"}), flat.assign(instrument=[1, 2] * 60)):
+            for engine in ENGINES:
+                _, codes, text = recorded(average.backtest, data, engine=engine)
+                self.assertEqual(codes, ["W0939"])
+                self.assertIn("holds 2 instruments", text[0])
+        self.assertEqual(recorded(average.live().warmup, flat)[1], ["W0939"])
+        self.assertEqual(sorted(recorded(rank.backtest, flat)[1]), ["W0938", "W0939"])
+        many = table(tuple("ABCDE")).reset_index()
+        self.assertIn("holds 5 instruments (A, B, C, ...)", recorded(average.backtest, many)[2][0])
+
+    def test_instrument_columns_that_are_silent(self):
+        self.assertEqual(recorded(average.backtest, bars().assign(instrument="A"))[1], [])
+        some = bars().assign(instrument=["A", None] * 30)  # a missing name is not another instrument
+        self.assertEqual(recorded(average.backtest, some)[1], [])
+
+        @signal
+        def reads(close: Price, instrument: Category) -> Ratio:
+            return where(instrument == 1, close, 0.0 * close) / close
+        flat = table().reset_index().assign(instrument=[1, 2] * 60)
+        self.assertEqual(recorded(reads.backtest, flat)[1], [])
+
+    def test_other_frames(self):
+        flat = table().reset_index()
+        try:
+            import polars as pl
+        except ImportError:
+            self.skipTest("needs polars")
+        data = pl.DataFrame({"instrument": flat.instrument.to_list(), "close": flat.close.to_numpy()})
+        self.assertEqual(recorded(average.backtest, data)[1], ["W0939"])
+
+
+class Units(unittest.TestCase):
+    N = 20
+    DAY = 86400
+
+    def times(self, scale):
+        return (1704153600 + np.arange(self.N) * self.DAY) * scale
+
+    def test_seconds_milliseconds_and_dates(self):
+        close = bars(self.N).close.to_numpy()
+        dates = np.array([int(d.strftime("%Y%m%d")) for d in pd.date_range("2024-01-02", periods=self.N)])
+        for t, what in ((self.times(1), "look like seconds since 1970"),
+                        (self.times(1000), "look like milliseconds since 1970"),
+                        (dates, "look like dates such as 20240101")):
+            for given in (t, t.astype(float), list(map(int, t))):
+                for engine in ENGINES:
+                    _, codes, text = recorded(timed.backtest, t=given, close=close, engine=engine)
+                    self.assertEqual(codes, ["W0983"])
+                    self.assertIn(what, text[0])
+            self.assertEqual(recorded(timed.live().warmup, t=t, close=close)[1], ["W0983"])
+
+    def test_right_units_are_silent_and_agree(self):
+        b = bars(self.N)
+        want = timed.backtest(b).to_numpy()
+        us = self.times(10 ** 6)
+        for t in (us, us.astype(float), b.index, b.index.to_series().reset_index(drop=True),
+                  b.index.tz_localize("UTC")):
+            out, codes, _ = recorded(timed.backtest, t=t, close=b.close.to_numpy())
+            self.assertEqual(codes, [])
+            np.testing.assert_array_equal(np.asarray(out), want)
+        old = bars(self.N, start="1970-01-01")  # real dates near 1970
+        self.assertEqual(recorded(timed.backtest, old)[1], [])
+        self.assertEqual(recorded(timed.backtest, t=[], close=[])[1], [])
+
+    def test_panels(self):
+        def long(scale, name="key"):
+            index = pd.MultiIndex.from_product([self.times(scale), ["A", "B"]])
+            return pd.DataFrame({"close": np.arange(2.0 * self.N) + 1.0}, index=index)
+        for scale, want in ((1, ["W0983"]), (1000, ["W0983"]), (10 ** 6, [])):
+            _, codes, text = recorded(timed.backtest, long(scale))
+            self.assertEqual(codes, want)
+            live = timed.live(universe=["A", "B"])
+            self.assertEqual(recorded(live.warmup, long(scale))[1], want)
+        self.assertEqual(recorded(average.backtest, long(1))[1], [])  # it reads no time: any order key will do
+        dated = long(10 ** 6)
+        dated["t"] = np.repeat(self.times(1), 2)
+        self.assertEqual(recorded(timed.backtest, dated)[1], ["W0983"])
+
+    def test_event_and_actions_tables(self):
+        @signal
+        def latest(t: Time, ev: Events(v=Ratio, bar="1D")) -> Ratio:
+            return ev.v
+        data = pd.DataFrame({"x": 0.0}, index=pd.date_range("2024-01-02", periods=6))
+        when = pd.to_datetime(["2024-01-04 09:00", "2024-01-06 09:00"])
+        for scale, first, want in ((1, 2.0, ["W0983"]), (1000, 2.0, ["W0983"]), (10 ** 6, np.nan, []),
+                                   (None, np.nan, [])):
+            known = when if scale is None else ((when - pd.Timestamp("1970-01-01")) // pd.Timedelta("1s")) * scale
+            ev = pd.DataFrame({"known_at": known, "v": [1.0, 2.0]})
+            for engine in ENGINES:
+                out, codes, text = recorded(latest.backtest, data, ev=ev, engine=engine)
+                np.testing.assert_equal(out.iloc[0], first)  # in 1970, the last event is known from the start
+                self.assertEqual(codes, want)
+            if want:
+                self.assertIn("times of `known_at` of `ev` look like", text[0])
+            self.assertEqual(recorded(latest.live().warmup, data, ev=ev)[1], want)
+
+        @signal
+        def split_adjusted(t: Time, close: Price) -> Ratio:
+            a = adjusted(close)
+            return a / lag(a, 1)
+        for effective, want in ((pd.Timestamp("2024-01-05"), []), (1704412800, ["W0983"])):
+            actions = pd.DataFrame({"effective": [effective], "kind": ["split"], "value": [2.0]})
+            self.assertEqual(recorded(split_adjusted.backtest, bars(9), actions=actions)[1], want)
+
+    def test_ticks_counted_from_zero_only_warn(self):
+        @signal
+        def years(t: Time) -> Ratio:
+            return year(t)
+        out, codes, _ = recorded(years.backtest, t=np.arange(5))
+        self.assertEqual((list(np.asarray(out)), codes), ([1970.0] * 5, ["W0983"]))
+
+    def test_the_error_names_the_unit(self):
+        close = np.ones(self.N)
+        with self.assertRaisesRegex(ValueError, r"whole microseconds.*nanoseconds since 1970.*unit=\"ns\""):
+            timed.backtest(t=self.times(10 ** 9), close=close)
+        with self.assertRaisesRegex(ValueError, r"row 0 is .*seconds since 1970.*unit=\"s\""):
+            timed.backtest(t=self.times(1) + 0.5, close=close)
+        with self.assertRaises(ValueError) as e:
+            timed.backtest(t=np.full(self.N, np.nan), close=close)
+        self.assertNotIn("look like", str(e.exception))
+
+
+class Once(unittest.TestCase):
+    def test_a_sweep_warns_once_per_code(self):
+        def make(n):
+            @strategy(size=units(1), sleeves=2)
+            def s(open: Price, high: Price, low: Price, close: Price) -> Orders:
+                return Orders(entry=close > ema(close, n), exit=close < ema(close, n))
+            return s
+        flat = table().reset_index().assign(timestamp=0)
+        _, codes, _ = recorded(weir.sweep, make, flat, grid={"n": [3, 5, 8]}, workers=1)
+        self.assertEqual(sorted(codes), ["W0938", "W0939"])
+
+    def test_outputs_do_not_change(self):
+        """The same rows with and without what a check reports give the same bits."""
+        flat = table().reset_index()
+        for engine in ENGINES:
+            a = recorded(cross.backtest, flat, engine=engine)[0].equity.to_numpy()
+            b = recorded(cross.backtest, flat.drop(columns="instrument"), engine=engine)[0].equity.to_numpy()
+            np.testing.assert_array_equal(a, b)
+
+
+if __name__ == "__main__":
+    unittest.main()

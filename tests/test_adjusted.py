@@ -306,6 +306,7 @@ class Compatibility(unittest.TestCase):
         account += ["explain_W0243"]  # design 0038's phase 3: a chain that disagrees with the program's table
         account += ["explain_W0980"]  # LUC-165: an old exchange_calendars closes the CME day late
         account += ["explain_W0948"]  # LUC-179: a paper run's bars that never came
+        account += [f"explain_W0{c}" for c in (937, 938, 939, 983)]  # how a table is laid out: rows back in time, one instrument, units
         self.assertEqual(sorted(set(now) - set(before)),
                          sorted(["explain_W0214", "explain_W0215", "explain_W0216", "explain_W0217", "explain_W0218",
                                  "explain_W0219", "explain_W0911"] + account))  # W0219: phase 3
@@ -318,7 +319,8 @@ class Compatibility(unittest.TestCase):
                         now[k][f] = d.get(f)
         changed = [k for k in before if now[k] != before[k]
                    and k != "explain_W0501"  # LUC-119 and LUC-142 reword W0501's explanation
-                   and k not in ("explain_W0220", "explain_W0221")]  # LUC-150: they name the real `restated=`
+                   and k not in ("explain_W0220", "explain_W0221")  # LUC-150: they name the real `restated=`
+                   and k not in [f"explain_W0{c}" for c in (930, 931, 932, 933)]]  # and the data checks' say that a signal skips them
         self.assertEqual(changed, [])
 
     def test_a_program_without_adjusted_has_no_actions_input(self):
