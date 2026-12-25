@@ -100,8 +100,10 @@ def _instants(values, tz, what, at) -> np.ndarray:
     for i, v in enumerate(given):  # one by one: a `datetime64` in days keeps its unit, and is a date
         s[i] = v
     s = pd.Series(s, dtype=object)
-    missing = s.isna().to_numpy() | s.map(lambda v: isinstance(v, str) and not v.strip()).to_numpy()
+    missing = s.isna().to_numpy() | s.map(lambda v: isinstance(v, str) and not v.strip()).to_numpy(dtype=bool)
     out = np.full(len(s), np.nan)
+    if missing.all():  # an empty table too
+        return out
     kinds = np.array(["" if gone else
                       "number" if isinstance(v, (int, float, np.integer, np.floating)) and not isinstance(v, bool) else
                       "date" if _is_date(v) else "text" if isinstance(v, str) else

@@ -104,6 +104,11 @@ class ActionsTables(unittest.TestCase):
         self.assertEqual(table["known_at"].tolist(), [us("2024-01-03 10:00")] * 2)
         self.assertEqual(table["effective"].tolist(), [us("2024-01-05")] * 2)
 
+    def test_an_empty_table(self):
+        for empty in ([], np.array([], dtype="datetime64[D]"), pd.Series([], dtype=object)):
+            table = weir.actions.events({"kind": [], "value": [], "announced": empty, "effective": empty}, tz=NY)
+            self.assertEqual(len(table["known_at"]), 0)
+
     def test_missing_text_is_named_as_missing(self):
         for missing in ("NaT", "nan"):
             with self.assertRaisesRegex(ValueError, "`announced` has missing values .* at row 1"):
