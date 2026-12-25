@@ -364,6 +364,7 @@ weir.Orders(funding): keyword, default None
 weir.Orders(initial_margin): keyword, default None
 weir.Orders(maintenance_margin): keyword, default None
 weir.Orders(open_volume): keyword, default None
+weir.Orders(size): keyword, default None
 weir.Orders(stop): keyword, default None
 weir.Orders(target): keyword, default None
 weir.Orders(when_in_position): keyword, default 'ignore'
@@ -385,6 +386,7 @@ weir.Orders.open_volume: attribute
 weir.Orders.replace: method
 weir.Orders.replace(): gives weir.Orders
 weir.Orders.replace(**kw): any more keywords
+weir.Orders.size: attribute
 weir.Orders.stop: attribute
 weir.Orders.target: attribute
 weir.Orders.when_in_position: attribute
@@ -399,6 +401,7 @@ weir.PanelResult.bars[borrow]: column
 weir.PanelResult.bars[borrow_refused]: column
 weir.PanelResult.bars[carry]: column
 weir.PanelResult.bars[cash]: column
+weir.PanelResult.bars[cash_short]: column, with size_at=
 weir.PanelResult.bars[cost_half_spread]: column, with costs given over time
 weir.PanelResult.bars[cost_half_spread_pct]: column, with costs given over time
 weir.PanelResult.bars[cost_held]: column, with costs given over time
@@ -412,6 +415,7 @@ weir.PanelResult.bars[entry_limit]: column
 weir.PanelResult.bars[entry_price]: column
 weir.PanelResult.bars[entry_qty]: column
 weir.PanelResult.bars[entry_req]: column
+weir.PanelResult.bars[entry_size]: column, with size_at=
 weir.PanelResult.bars[entry_stop]: column
 weir.PanelResult.bars[equity]: column
 weir.PanelResult.bars[exit2_pnl]: column
@@ -434,6 +438,8 @@ weir.PanelResult.bars[next_exit]: column
 weir.PanelResult.bars[on_close]: column
 weir.PanelResult.bars[open_volume]: column, with capacity=
 weir.PanelResult.bars[position]: column
+weir.PanelResult.bars[size_invalid]: column, with size_at=
+weir.PanelResult.bars[size_zero]: column, with size_at=
 weir.PanelResult.bars[stop]: column
 weir.PanelResult.bars[stop_floor]: column, with a trailing stop
 weir.PanelResult.bars[stop_limit_refused]: column
@@ -954,6 +960,7 @@ weir.Result.bars[borrow]: column
 weir.Result.bars[borrow_refused]: column
 weir.Result.bars[carry]: column
 weir.Result.bars[cash]: column
+weir.Result.bars[cash_short]: column, with size_at=
 weir.Result.bars[cost_half_spread]: column, with costs given over time
 weir.Result.bars[cost_held]: column, with costs given over time
 weir.Result.bars[cost_slippage]: column, with costs given over time
@@ -971,6 +978,7 @@ weir.Result.bars[entry_limit]: column
 weir.Result.bars[entry_price]: column
 weir.Result.bars[entry_qty]: column
 weir.Result.bars[entry_req]: column
+weir.Result.bars[entry_size]: column, with size_at=
 weir.Result.bars[entry_stop]: column
 weir.Result.bars[equity]: column
 weir.Result.bars[eval_day]: column, with account_rules=
@@ -1010,6 +1018,8 @@ weir.Result.bars[rule_cut]: column, with account_rules=
 weir.Result.bars[rule_fill]: column, with account_rules=
 weir.Result.bars[rule_level]: column, with account_rules=
 weir.Result.bars[rule_refused]: column, with account_rules=
+weir.Result.bars[size_invalid]: column, with size_at=
+weir.Result.bars[size_zero]: column, with size_at=
 weir.Result.bars[stop]: column
 weir.Result.bars[stop_floor]: column, with a trailing stop
 weir.Result.bars[stop_limit_refused]: column
@@ -1536,6 +1546,7 @@ weir.Strategy.live().update().intents[stop account][type]: key: str
 weir.Strategy.live().update().intents[stop entry][expires_after]: key: number
 weir.Strategy.live().update().intents[stop entry][participation]: key, with capacity=: number
 weir.Strategy.live().update().intents[stop entry][price]: key: number
+weir.Strategy.live().update().intents[stop entry][qty]: key, with size_at=: number
 weir.Strategy.live().update().intents[stop entry][reason]: key: str
 weir.Strategy.live().update().intents[stop entry][side]: key: number
 weir.Strategy.live().update().intents[stop entry][type]: key: str
@@ -1598,6 +1609,7 @@ weir.Strategy.live().update().values[borrow]: key: number
 weir.Strategy.live().update().values[borrow_refused]: key: number
 weir.Strategy.live().update().values[carry]: key: number
 weir.Strategy.live().update().values[cash]: key: number
+weir.Strategy.live().update().values[cash_short]: key, with size_at=: number
 weir.Strategy.live().update().values[cost_half_spread]: key, with costs given over time: number
 weir.Strategy.live().update().values[cost_held]: key, with costs given over time: number
 weir.Strategy.live().update().values[cost_slippage]: key, with costs given over time: number
@@ -1615,6 +1627,7 @@ weir.Strategy.live().update().values[entry_limit]: key: number
 weir.Strategy.live().update().values[entry_price]: key: number
 weir.Strategy.live().update().values[entry_qty]: key: number
 weir.Strategy.live().update().values[entry_req]: key: number
+weir.Strategy.live().update().values[entry_size]: key, with size_at=: number
 weir.Strategy.live().update().values[entry_stop]: key: number
 weir.Strategy.live().update().values[equity]: key: number
 weir.Strategy.live().update().values[eval_day]: key, with account_rules=: number
@@ -1651,6 +1664,8 @@ weir.Strategy.live().update().values[rule_cut]: key, with account_rules=: number
 weir.Strategy.live().update().values[rule_fill]: key, with account_rules=: number
 weir.Strategy.live().update().values[rule_level]: key, with account_rules=: number
 weir.Strategy.live().update().values[rule_refused]: key, with account_rules=: number
+weir.Strategy.live().update().values[size_invalid]: key, with size_at=: number
+weir.Strategy.live().update().values[size_zero]: key, with size_at=: number
 weir.Strategy.live().update().values[stop]: key: number
 weir.Strategy.live().update().values[stop_floor]: key, with a trailing stop: number
 weir.Strategy.live().update().values[stop_limit_refused]: key: number
@@ -1934,6 +1949,7 @@ weir.Strategy.live(universe=...).warmup: method
 weir.Strategy.live(universe=...).warmup(): gives weir.PanelResult
 weir.Strategy.live(universe=...).warmup(**events): any more keywords
 weir.Strategy.live(universe=...).warmup(data): argument 1, required
+weir.Strategy.lot: attribute
 weir.Strategy.margin: attribute
 weir.Strategy.name: attribute, str
 weir.Strategy.output_names: attribute, list
@@ -1950,6 +1966,7 @@ weir.Strategy.saved_ir: method
 weir.Strategy.saved_ir(): gives str
 weir.Strategy.saved_ir(contracts): argument 1, default None [provisional]
 weir.Strategy.size: attribute, weir.units()
+weir.Strategy.size_at: attribute, str
 weir.Strategy.sleeve: attribute, number
 weir.Strategy.sleeves: attribute, number
 weir.Strategy.splits: attribute, bool
@@ -3292,12 +3309,14 @@ weir.strategy(fn): argument 1, default None
 weir.strategy(funding_every): keyword, default None
 weir.strategy(funding_pct): keyword, default None
 weir.strategy(futures): keyword, default None [provisional]
+weir.strategy(lot): keyword, default None
 weir.strategy(margin): keyword, default None
 weir.strategy(name): keyword, default None
 weir.strategy(restated): keyword, default None
 weir.strategy(roll_costs): keyword, default None [provisional]
 weir.strategy(roll_fill): keyword, default 'legs' [provisional]
 weir.strategy(size): keyword, default None
+weir.strategy(size_at): keyword, default 'fill'
 weir.strategy(sleeves): keyword, default None
 weir.strategy(splits): keyword, default False
 weir.sweep: function

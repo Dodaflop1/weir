@@ -261,6 +261,8 @@ pub(crate) enum Bug {
     NonPositivePriceTraded,
     /// `percent_of_equity()` sized from a negative cash balance, flipping the entry's side (LUC-128).
     SizedFromNegativeEquity,
+    /// A quantity fixed at the decision (`size_at="decision"`, design 0036 phase 3) sized again at the fill.
+    DecidedSizeRecomputed,
     /// `notional()` / `percent_of_equity()` sized at a price at or below 0, or one whose division overflows, and
     /// `risk()` at a distance whose division overflows (the old division): an infinite or side-flipped entry
     /// instead of none (LUC-111).

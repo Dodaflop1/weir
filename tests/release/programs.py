@@ -1233,3 +1233,28 @@ def trails_from_entries_below_zero(open: QUARTER, high: QUARTER, low: QUARTER, c
     return Orders(entry=side, exit=leave, stop=trail(from_entry(0.125), activate=from_entry(0.0625)),
                   breakeven=Breakeven(from_entry(0.09375), moves="stop", offset=from_entry(0.03125)),
                   target=from_entry(0.3125))
+
+
+def _sized(seed, n):
+    def data():
+        w = Whole(seed)
+        bars = _blank(_bars(w, n), (23, 24))
+        side = _sides(w, n, 3)
+        size = [(v, 0, -4)[0 if k > 5 else k // 3] for v, k in zip(w.many(n, 20, 400), w.many(n, 0, 60))]
+        return pd.DataFrame({**bars, "side": side, "money": _column(size), "lots": _column([5] * n)},
+                            index=_times(n)), {}
+    return data
+
+
+@_add(_sized(401, 160))
+@strategy(size_at="decision", lot="lots", costs=Costs(slippage=0.03125), capital=10_000.0)
+def sized_at_the_decision(open: Price, high: Price, low: Price, close: Price, side: Ratio, money: Ratio,
+                          lots: Volume) -> Orders:
+    return Orders(entry=side, entry_type=stop(where(side > 0.0, high, low)), expire=2, stop=from_entry(-0.0625),
+                  target=from_entry(0.09375), size=risk(money))
+
+
+@_add(_sized(402, 160))
+@strategy(size=percent_of_equity(50), lot=1, costs=Costs(slippage=0.03125), capital=10_000.0)
+def whole_shares(open: Price, high: Price, low: Price, close: Price, side: Ratio) -> Orders:
+    return Orders(entry=side, when_in_position="reverse", stop=from_entry(-0.0625))

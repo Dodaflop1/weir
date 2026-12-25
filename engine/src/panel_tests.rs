@@ -71,9 +71,10 @@ pub(crate) fn read_golden(name: &str) -> (Program, Panel, Cells) {
     (program, p, cells)
 }
 
-const GOLDENS: [&str; 12] = ["v7_panel_cs", "v7_panel_ticked", "v8_panel_strategy", "v9_portfolio", "v10_panel_reverse",
+const GOLDENS: [&str; 13] = ["v7_panel_cs", "v7_panel_ticked", "v8_panel_strategy", "v9_portfolio", "v10_panel_reverse",
                              "v9_portfolio_lots", "v11_portfolio_ticks", "v15_capacity_panel", "v16_margin_panel",
-                             "v19_entry_orders_panel", "v21_percent_costs_panel", "v22_trade_management_panel"];
+                             "v19_entry_orders_panel", "v21_percent_costs_panel", "v22_trade_management_panel",
+                             "v30_sizing_panel"];
 /// Panel goldens whose timetables cover only their own dates (design 0039, phase 2): checked by `check_goldens`,
 /// but not run on the random panels the others are (whose rows would fall outside those timetables).
 const DATED_GOLDENS: [&str; 1] = ["v23_cost_series_panel"];

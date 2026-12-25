@@ -84,6 +84,7 @@ class Compatibility(unittest.TestCase):
     NEW.add("p2_p1_explain_W0243")  # design 0038's phase 3: a chain that disagrees with the program's table
     NEW.add("p2_p1_explain_W0980")  # LUC-165: an old exchange_calendars closes the CME day late
     NEW.add("p2_p1_explain_W0948")  # LUC-179: a paper run's bars that never came
+    NEW |= {f"p2_p1_explain_{c}" for c in ("W0233", "W0952", "W0953", "W0954")}  # design 0036's phase 3: sizing
 
     def test_programs_without_the_bit_are_unchanged(self):
         """Every digest recorded on main before phase 3 (``broker_splits_compat.py``): IR versions, saved texts,
@@ -1013,6 +1014,8 @@ RESCALED = {
     "pend_trigger": "a level (design 0036)", "best": "a price (design 0036)", "floor": "a level (design 0036)",
     "trail_d": "a distance in modes 1 and 3 (design 0036)", "latched": "per-unit costs (design 0039)",
     "g_skip": "funding per unit (design 0022)", "ref_q": "the open reference's pending factor (design 0021)",
+    "pend_size": "times q for units and contracts, unchanged for money and percents (design 0036, phase 3)",
+    "pend_qty": "times q, toward zero to the lot (design 0036, phase 3)",
 }
 UNCHANGED = {
     # money and counts: a split changes the share count and the price, not the value
@@ -1040,6 +1043,8 @@ UNCHANGED = {
     # design 0038's roll block (bit 12): money, counts, flags and params; a futures chain has no splits (q = 1)
     "roll", "o_roll", "roll_cash", "rolls", "expired", "last_c", "_fill_bar_roll", "rc_given", "rc_spread", "rc",
     "r_arg", "rc_per_contract", "points",
+    # design 0036's sizing (bit 14): params, and the lot, which is the venue's (100 shares stay 100 shares)
+    "sizing", "size_series", "at_decision", "o_size", "z_arg", "pend_lot",
 }
 
 

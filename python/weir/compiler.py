@@ -176,6 +176,11 @@ FUTURES_IR_VERSION = 26
 # of an exit part-filled at the open pays the bar's funding (LUC-178). Such a program is IR 27 by `save()` and
 # `to_text()` alike, whatever else it has; every other program keeps its version and its text.
 CORRECTED_IR_VERSION = 27
+# IR 28 and 29 belong to other designs. IR 30 adds brokers with sizing (design 0036, phase 3): bit 14 of the flag word,
+# two params (whether the size is a series, whether the quantity is fixed at the decision), two args (the size, the
+# lot) and four outputs (`entry_size`, `size_invalid`, `size_zero`, `cash_short`). Such a program is IR 30 by `save()`
+# and `to_text()` alike, whatever else it has; every other program keeps its version and its text.
+SIZING_IR_VERSION = 30
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
@@ -411,8 +416,11 @@ class IR:
         ``weir.futures.program_table``, by default). A portfolio with
         ``absent="hold"`` (LUC-176) and a strategy with capacity, funding and
         a stop, target or breakeven (LUC-178) are IR 27, whatever else they
-        have."""
-        if self.corrected:  # LUC-176, LUC-178
+        have. A strategy with a size series, ``size_at="decision"`` or
+        ``lot=`` (design 0036, phase 3) is IR 30, whatever else it has."""
+        if self.sizing:
+            lines = [f"weir-ir {SIZING_IR_VERSION}", *self.declarations()]
+        elif self.corrected:  # LUC-176, LUC-178
             lines = [f"weir-ir {CORRECTED_IR_VERSION}", *self.declarations()]
         elif self.futures is not None:  # design 0038, phase 3: a futures program is IR 26, whatever else it has
             lines = [f"weir-ir {FUTURES_IR_VERSION}", *self.declarations()]
@@ -670,6 +678,11 @@ class IR:
     def account_rules(self) -> bool:
         """Whether the program has a broker with account rules (design 0037; IR 25 since its phase 2)."""
         return any(n.op == "broker" and engine_py.broker_account(n.params) for n in self.walk())
+
+    @cached_property
+    def sizing(self) -> bool:
+        """Whether the program has a broker with design 0036's sizing block (phase 3; IR 30)."""
+        return any(n.op == "broker" and engine_py.broker_sizing(n.params) for n in self.walk())
 
     @cached_property
     def corrected(self) -> bool:
@@ -1539,7 +1552,7 @@ class Signal:
             return self.ir.to_text(table)
         try:
             self._check_saveable()
-            return self._saved_text(FUTURES_IR_VERSION, table)
+            return self._saved_text(SIZING_IR_VERSION if self.ir.sizing else FUTURES_IR_VERSION, table)
         except WeirError:
             return self.ir.to_text(table)
 
@@ -2108,12 +2121,14 @@ class Signal:
         ``futures=`` is), or the spec's listing from 2000 to 2035 on its
         calendar. A portfolio with ``absent="hold"`` (LUC-176) and a strategy
         with capacity, funding and a stop, target or breakeven (LUC-178) are
-        IR 27, whatever else they have."""
+        IR 27, and a strategy with a size series, ``size_at="decision"`` or
+        ``lot=`` (design 0036, phase 3) is IR 30, whatever else they have."""
         self._check_saveable()
         table = self._saved_table(contracts)
         if self.ir.derived:
             return self._calendar_saved_text(table)
-        version = (CORRECTED_IR_VERSION if self.ir.corrected
+        version = (SIZING_IR_VERSION if self.ir.sizing
+                   else CORRECTED_IR_VERSION if self.ir.corrected
                    else FUTURES_IR_VERSION if self.ir.futures is not None
                    else ACCOUNT_RULES_IR_VERSION if self.ir.account_rules
                    else COST_SERIES_IR_VERSION if self.ir.cost_series
@@ -2171,7 +2186,8 @@ class Signal:
         ``derived``) among the declarations, where the fingerprint doesn't read them."""
         from . import __version__
         from . import calendars as cals
-        version = (CORRECTED_IR_VERSION if self.ir.corrected  # LUC-176, LUC-178: IR 27
+        version = (SIZING_IR_VERSION if self.ir.sizing  # design 0036, phase 3: IR 30
+                   else CORRECTED_IR_VERSION if self.ir.corrected  # LUC-176, LUC-178: IR 27
                    else FUTURES_IR_VERSION if self.ir.futures is not None  # design 0038: IR 26
                    else ACCOUNT_RULES_IR_VERSION if self.ir.account_rules else CALENDAR_IR_VERSION)  # 0037: IR 25
         lines = [f"weir-ir {version}", f"writer weir-signals {__version__}",

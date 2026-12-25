@@ -80,6 +80,7 @@ class Compatibility(unittest.TestCase):
     NEW = {"p1_explain_W0243"}  # this phase's: a chain that disagrees with the program's contract table
     NEW |= {"p1_explain_W0980"}  # LUC-165: an old exchange_calendars closes the CME day late
     NEW |= {"p1_explain_W0948"}  # LUC-179: a paper run's bars that never came
+    NEW |= {f"p1_explain_{c}" for c in ("W0233", "W0952", "W0953", "W0954")}  # design 0036's phase 3: sizing
     CHANGED = {"p1_explain_W0220", "p1_explain_W0221"}  # LUC-150: they name where `restated=` really is
 
     def test_everything_recorded_before_this_phase_is_unchanged(self):

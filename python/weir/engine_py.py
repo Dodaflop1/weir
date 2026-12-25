@@ -3128,19 +3128,23 @@ FLAG_ROLL = 4096
 # bit 13: a stop or target that fills only in part at the open leaves the rest paying the bar's funding (LUC-178, IR
 # 27). No params, args or outputs. Without it (a program saved before) that bar charges the rest nothing.
 FLAG_REST_FUNDING = 8192
+# bit 14: design 0036's sizing (phase 3, IR 30): two params (whether the size is a series, read from the block's
+# first arg in place of param 2; whether the quantity is fixed at the decision close, D5), two args (the size, the
+# lot: a constant NaN without one) and four outputs (`SIZING_OUTPUT_NAMES`).
+FLAG_SIZING = 16384
 FLAG_KNOWN = (FLAG_CAPACITY | FLAG_SPLIT | FLAG_MARGIN | FLAG_FINANCING | FLAG_ENTRY_ORDERS | FLAG_PERCENT_COSTS
-              | FLAG_MANAGEMENT | FLAG_COST_SERIES | FLAG_ACCOUNT | FLAG_ROLL | FLAG_REST_FUNDING)
-FLAG_RESERVED = ~((1 << 14) - 1)  # bits 14 and up must be 0 (bit 4 belongs to design 0020, 5 and 6 to 0026)
+              | FLAG_MANAGEMENT | FLAG_COST_SERIES | FLAG_ACCOUNT | FLAG_ROLL | FLAG_REST_FUNDING | FLAG_SIZING)
+FLAG_RESERVED = ~((1 << 15) - 1)  # bits 15 and up must be 0 (bit 4 belongs to design 0020, 5 and 6 to 0026)
 FLAG_ORDER = (FLAG_CAPACITY, FLAG_SPLIT, FLAG_MARGIN, FLAG_FINANCING, FLAG_ENTRY_ORDERS, FLAG_PERCENT_COSTS,
-              FLAG_MANAGEMENT, FLAG_COST_SERIES, FLAG_ACCOUNT, FLAG_ROLL, FLAG_REST_FUNDING)
+              FLAG_MANAGEMENT, FLAG_COST_SERIES, FLAG_ACCOUNT, FLAG_ROLL, FLAG_REST_FUNDING, FLAG_SIZING)
 CAPACITY_PARAMS = 21             # 15 + the tick pair + the flag word + 3
 # design 0022 (§5.1): each set bit's params, args and outputs follow in bit order
 BLOCK_PARAMS = {FLAG_CAPACITY: 3, FLAG_SPLIT: 0, FLAG_MARGIN: 6, FLAG_FINANCING: 5, FLAG_ENTRY_ORDERS: 2,
                 FLAG_PERCENT_COSTS: 4, FLAG_MANAGEMENT: 5, FLAG_COST_SERIES: 10, FLAG_ACCOUNT: 18, FLAG_ROLL: 9,
-                FLAG_REST_FUNDING: 0}
+                FLAG_REST_FUNDING: 0, FLAG_SIZING: 2}
 BLOCK_ARGS = {FLAG_CAPACITY: 3, FLAG_SPLIT: 1, FLAG_MARGIN: 2, FLAG_FINANCING: 3, FLAG_ENTRY_ORDERS: 2,
               FLAG_PERCENT_COSTS: 0, FLAG_MANAGEMENT: 2, FLAG_ACCOUNT: 1, FLAG_ROLL: 3,
-              FLAG_REST_FUNDING: 0}
+              FLAG_REST_FUNDING: 0, FLAG_SIZING: 2}
 CAPACITY_OUTPUT_NAMES = BROKER_OUTPUTS[18:22]
 # margin (bit 2): the level for the next bar, the requirement at the close, and per-bar counts: an entry cut by
 # initial margin (W0914), a margin series value clamped (W0916), the deficit forgiven (deficit="forgive")
@@ -3190,6 +3194,10 @@ RULE_LEVEL = ACCOUNT_OUTPUT_NAMES.index("rule_level")
 # design 0038, phase 2 (bit 12): a roll's legs on its fill bar (the old contract's fill, the new one's, the roll's
 # costs in money: commissions and adverse moves), NaN and 0 elsewhere, and an entry whose size rounded to 0 contracts
 ROLL_OUTPUT_NAMES = ("roll_old_price", "roll_new_price", "roll_cost", "zero_size")
+# design 0036, phase 3 (bit 14): the quantity decided for the entry waiting or resting now (signed, NaN with
+# `size_at="fill"` or without one), then per bar: an entry not placed because its size was no size (W0952), an entry
+# rounded to 0 lots (W0953), a decision-sized buy that cost more than the cash (W0954)
+SIZING_OUTPUT_NAMES = ("entry_size", "size_invalid", "size_zero", "cash_short")
 S_WAIT, S_ACTIVE, S_PAUSED, S_FAILED, S_PASSED = 0.0, 1.0, 2.0, 3.0, 4.0
 ACCOUNT_STATES = {S_WAIT: "not started", S_ACTIVE: "active", S_PAUSED: "paused", S_FAILED: "failed",
                   S_PASSED: "passed"}
@@ -3273,6 +3281,12 @@ def broker_account(params) -> bool:
 def broker_roll(params) -> bool:
     """Whether a broker trades futures rolls (design 0038, phase 2: flag bit 12)."""
     return bool(broker_flags(params) & FLAG_ROLL)
+
+
+def broker_sizing(params) -> bool:
+    """Whether a broker has design 0036's sizing block: a size series, sizing at the decision, or lots (phase 3:
+    flag bit 14)."""
+    return bool(broker_flags(params) & FLAG_SIZING)
 
 
 def broker_rest_funding(params) -> bool:
@@ -3372,13 +3386,16 @@ def broker_output_names(params) -> tuple:
         names += ACCOUNT_OUTPUT_NAMES
     if broker_roll(params):
         names += ROLL_OUTPUT_NAMES
+    if broker_sizing(params):
+        names += SIZING_OUTPUT_NAMES
     return names
 
 
 def broker_outputs(params) -> int:
     """The broker's output count: 15 or 18 (two exit slots), plus 4 with capacity, 5 with margin, 4 with
     financing, 3 with entry orders, one per slot (2 or 3) with a cost bit (3 more with capacity too), 2 with trade
-    management, then with cost series one per field it gives and 3 counts, and 16 with account rules."""
+    management, then with cost series one per field it gives and 3 counts, 16 with account rules, 4 with futures
+    rolls and 4 with sizing (design 0036, phase 3)."""
     if not broker_flags(params):
         return TWO_EXIT_OUTPUTS if broker_two_exits(params) else ONE_EXIT_OUTPUTS
     return len(broker_output_names(params))
@@ -3605,6 +3622,17 @@ class Broker:
     fill bar, the path after the fill), the stop is floored at the entry
     price plus the offset for the rest of the trade.
 
+    Sizing (design 0036, phase 3, flag bit 14). The size may be a series, read
+    at the decision close and kept with the order (D4): a value that is NaN,
+    0, negative or infinite places no order. With sizing at the decision (D5,
+    §3.6) the quantity itself is fixed at that close, priced at the close for
+    a market entry and at its own level for a resting one (a stop-limit: the
+    stop), each moved by the adverse costs known there; ``percent_of_equity``
+    reads that close's equity. A lot, also read at the decision, rounds the
+    quantity toward zero (``lot_units``), at the decision or, sized at the
+    fill, after the size; a quantity of 0 lots places nothing. The volume cap
+    and the initial margin still cut at the fill, as without it.
+
     The arithmetic order (``gross = (qty * pv) * (px - avg)``, ``pnl = gross -
     commission``) is part of the specification: the Rust kernel mirrors it."""
 
@@ -3617,8 +3645,8 @@ class Broker:
             raise ValueError(f"broker flag word {flags}: only bits 0 (capacity, design 0021), 1 (splits, design "
                              "0020), 2 (margin) and 3 (financing, design 0022), 7 (entry orders, design 0036), 8 "
                              "(percent costs, design 0039), 9 (trade management, design 0036), 10 (cost series, "
-                             "design 0039), 11 (account rules, design 0037), 12 (futures rolls, design 0038) and 13 (funding "
-                             "on a part-filled exit's rest, LUC-178) are supported")
+                             "design 0039), 11 (account rules, design 0037), 12 (futures rolls, design 0038), 13 (funding "
+                             "on a part-filled exit's rest, LUC-178) and 14 (sizing, design 0036) are supported")
         self.rest_funding = bool(flags & FLAG_REST_FUNDING)
         if self.rest_funding and not (flags & FLAG_CAPACITY and flags & FLAG_FINANCING):
             raise ValueError("broker flag bit 13 (funding on a part-filled exit's rest) needs capacity and financing")
@@ -3825,6 +3853,18 @@ class Broker:
                                  "(design 0038, phase 2)")
             self.rc_given, self.rc_spread = given == 1.0, mode == 1.0
             self.rc = (adv, rate, unit, order, fsum, off)
+        # design 0036, phase 3: whether the size is a series and whether the quantity is fixed at the decision; the
+        # waiting entry's size, lot and decided quantity
+        self.sizing = bool(flags & FLAG_SIZING)
+        self.size_series = self.at_decision = False
+        self.o_size = names.index("entry_size") if self.sizing else -1
+        self.pend_size = self.pend_lot = self.pend_qty = NAN
+        if self.sizing:
+            at, self.z_arg = self.blocks[FLAG_SIZING]
+            ser, dec = (float(x) for x in params[at:at + 2])
+            if ser not in (0.0, 1.0) or dec not in (0.0, 1.0):
+                raise ValueError(f"broker: invalid sizing block {params[at:at + 2]}")
+            self.size_series, self.at_decision = ser == 1.0, dec == 1.0
 
     def _price(self, px):
         return count_to_price(px, *self.tick) if self.tick else px
@@ -3877,6 +3917,10 @@ class Broker:
         self.pend_target = self._split_arg(self.pend_target, self.target_mode, q, self._target_up(ps))
         self.pend_limit = self._split_level(self.pend_limit, q, self._stop_up(ps))      # a buy limit: by a fall
         self.pend_trigger = self._split_level(self.pend_trigger, q, self._target_up(ps))  # a buy stop: by a rise
+        if self.sizing:  # design 0036, phase 3: a quantity read or decided before the split is in the old shares
+            if self.size_series and self.size_mode == 0.0:
+                self.pend_size = self.pend_size * q
+            self.pend_qty = lot_units(self.pend_qty * q, self.pend_lot)
         if self.series:  # design 0039: a latched slippage or half spread is per unit (a price, or ticks rounded up)
             for j in range(2):
                 if self.kinds[j] == 1.0:
@@ -4213,18 +4257,24 @@ class Broker:
         return ((a * self.pv) * abs(self._price(px))) * self.c_rate + a * self.c_unit + self.c_order
 
     def _size(self, side, px, stop):
-        q = self._size_units(side, px, stop)
+        """The quantity sized at the fill, from the size and the lot read at the decision (design 0036, D4, D5)."""
+        size = self.pend_size if self.size_series else self.size_value
+        return self._whole_lots(self._size_units(side, px, stop, size, self.cash), self.pend_lot)
+
+    def _whole_lots(self, q, lot):
+        """``q`` toward zero to whole contracts (design 0038, D7) and to whole lots (design 0036, §3.6: 0015 D8's
+        rule); itself for a broker with neither."""
         if self.roll and not _isnan(q):  # design 0038, D7: whole contracts, rounded toward zero
             q = float(math.trunc(q)) if abs(q) < math.inf else q
-        return q
+        return lot_units(q, lot) if self.sizing and abs(q) < math.inf else q
 
-    def _size_units(self, side, px, stop):
+    def _size_units(self, side, px, stop, size, equity):
         m = self.size_mode
         if m == 0.0:
-            return side * self.size_value
+            return side * size
         if m == 1.0 or m == 2.0:
-            value = self.size_value if m == 1.0 else self.size_value * self.cash
-            if m == 2.0 and self.cash <= 0.0 and not self.margin:
+            value = size if m == 1.0 else size * equity
+            if m == 2.0 and equity <= 0.0 and not self.margin:
                 # LUC-128: no equity to take a percentage of (the negative one flipped the side); with margin,
                 # the initial-margin cut already refuses it, and counts it (design 0022, D8)
                 return NAN
@@ -4240,8 +4290,69 @@ class Broker:
         dist = self._price(abs(delta)) * self.pv
         if not dist > 0.0:
             return NAN
-        q = self.size_value / dist
+        q = size / dist
         return side * q if abs(q) < math.inf else NAN  # LUC-111: a subnormal distance overflows: no entry
+
+    # --- design 0036, phase 3: sizes and lots read at the decision close (D4, D5, §3.6) ----------
+    def _sized(self, side, raw, stop_in, args, c, out):
+        """This close's size for an entry on ``side`` that will fill near ``raw`` (its level, or the close for a
+        market entry), as ``(size, lot, quantity)`` to keep with the order, or None when it places nothing: the
+        size is NaN, 0, negative or infinite, or the lot isn't one (W0952), or the quantity rounds to 0 lots
+        (W0953). The quantity is NaN when the fill sizes it."""
+        size = args[self.z_arg] if self.size_series else self.size_value
+        lot = args[self.z_arg + 1]
+        bad_lot = not (_isnan(lot) or lot == 0.0) and lot_scale(lot) is None
+        if bad_lot or (self.size_series and not 0.0 < size < math.inf):
+            out[self.o_size + 1] = 1.0
+            return None
+        if not self.at_decision:
+            return size, lot, NAN
+        q = self._decided(side, raw, stop_in, size, args, c)
+        if not 0.0 < side * q < math.inf:
+            out[self.o_size + 1] = 1.0
+            return None
+        q = self._whole_lots(q, lot)
+        if self.acct and not _isnan(q):  # design 0037, §9: the contract limit after the lot, toward zero to the lot
+            q = self._whole_lots(self._contract_cut(q), lot)
+        if _isnan(q):  # more lots than a double counts
+            out[self.o_size + 1] = 1.0
+            return None
+        if q == 0.0:
+            self._zero_lots(out)
+            return None
+        return size, lot, q
+
+    def _decided(self, side, raw, stop_in, size, args, c):
+        """§3.6: the quantity at the decision close, before lots: the entry's price ``raw`` moved by the adverse costs
+        known at this close (a cost series' value just latched; a timetable's at this bar), the equity marked at
+        this close, and for ``risk()`` the stop priced from that price as the fill prices it."""
+        if self.series:
+            self.v_fill = self._field_values(args)
+        px = self._fill_price(raw, side * self._adverse(raw))
+        if self.tick and _isnan(px):
+            return NAN
+        stop = self._entry_stop(stop_in, side, px, raw) if self.size_mode == 3.0 else NAN
+        equity = self._equity_at(c)
+        if self.size_mode == 2.0 and not equity > 0.0:
+            return NAN  # nothing to take a percentage of, with margin too: the order can't be sized
+        return self._size_units(side, px, stop, size, equity)
+
+    def _zero_lots(self, out) -> None:
+        """An entry whose quantity is 0 lots (W0953), or 0 whole contracts (design 0038, D7)."""
+        out[self.o_size + 2] = 1.0
+        if self.roll:
+            out[self.o_roll + 3] = 1.0
+
+    def _cash_short(self, q, fill, comm) -> bool:
+        """D5: whether a buy sized at the decision costs more at its fill than the account's cash (W0954). Without
+        margin, and not for contracts, which are margined and not paid for (a point value other than 1, or a
+        futures chain)."""
+        return (q > 0.0 and not self.margin and not self.roll and self.pv == 1.0
+                and q * self._price(fill) + comm > self.cash)
+
+    def _entry_size(self) -> float:
+        """``entry_size``: the quantity decided for the entry waiting or resting now, NaN without one."""
+        return self.pend_qty if self.at_decision and self.pend != 0.0 else NAN
 
     # --- design 0021: the volume cap and price impact (§3.1) ---------------------
     def _capped(self, r, W):
@@ -4612,7 +4723,7 @@ class Broker:
         px = self._fill_price(raw, side * a)
         valid = not (self.tick and _isnan(px))
         stop = self._entry_stop(self.pend_stop, side, px, raw) if valid and self.size_mode == 3.0 else NAN
-        q = self._size(side, px, stop) if valid else NAN
+        q = (self.pend_qty if self.at_decision else self._size(side, px, stop)) if valid else NAN
         return px, valid, stop, q, a
 
     def _open(self, side, raw, out, W=NAN):
@@ -4623,6 +4734,10 @@ class Broker:
             q = self._contract_cut(q)
             if self.roll and not _isnan(q):  # design 0038, D7: the cut rounds toward zero, to whole contracts
                 q = float(math.trunc(q))
+            if self.sizing:  # design 0036, phase 3: and to whole lots
+                q = lot_units(q, self.pend_lot)
+        if self.sizing and q == 0.0:
+            self._zero_lots(out)
         if self.margin and valid and not _isnan(q):
             q = self._margin_cut(q, px, out)  # design 0022, §3.3: after the size, before the volume cap
             if self.roll:  # design 0038, D7: the cut rounds toward zero, to whole contracts
@@ -4645,6 +4760,8 @@ class Broker:
                     out[21] = out[21] + self._impact_money(q, imp)
         if not _isnan(q) and q != 0.0:
             comm = self._comm(q, fill)
+            if self.at_decision and self._cash_short(q, fill, comm):
+                out[self.o_size + 3] = 1.0
             self.cash = self.cash - comm
             self.qty, self.avg, self.entry_comm = q, fill, comm
             self.roll_cash, self.rolls = 0.0, 0.0
@@ -4793,6 +4910,9 @@ class Broker:
         roll_r, old_open, expire = 1.0, NAN, False
         if self.roll:  # design 0038: the roll's legs, its costs, an entry rounded to 0 contracts
             out += [NAN, NAN, 0.0, 0.0]
+        if self.sizing:  # design 0036, phase 3: entry_size, size_invalid, size_zero, cash_short
+            out += [self._entry_size(), 0.0, 0.0, 0.0]
+        if self.roll:
             roll_r, old_open = args[self.r_arg], args[self.r_arg + 1]
             expire = args[self.r_arg + 2] == 1.0
             # a roll's fill bar: a factor other than 1, the old contract's open, or the next contract held after an
@@ -4805,6 +4925,8 @@ class Broker:
         if _isnan(o) or _isnan(h) or _isnan(l) or _isnan(c):
             if self.roll:
                 self._roll_skipped(roll_r, old_open, o, expire, out)
+            if self.sizing:
+                out[self.o_size] = self._entry_size()  # a roll or an expiry can drop the entry on a row without prices
             out[9] = 1.0 if self.pend_exit else 0.0
             if self.financing:  # a skipped bar charges nothing; its funding goes to the next stepped bar (§3.2)
                 funding_in = args[self.blocks[FLAG_FINANCING][1] + 2]
@@ -5056,10 +5178,14 @@ class Broker:
                 pass  # design 0039, D4: no entry without a valid cost, nor with one older than max_age
             elif resting_type:  # a limit, stop or stop-limit rests even while in a position, and fills once flat
                 if self._placing(True):
-                    self._place_rest(side, limit_in, args, out, stop_in, target_in)
+                    self._place_rest(side, limit_in, args, out, stop_in, target_in, c)
             elif held == 0.0 or (self.policy == 1.0 and held != side):
                 if self._placing(False):
-                    self.pend, self.pend_stop, self.pend_target = side, stop_in, target_in
+                    sized = self._sized(side, c, stop_in, args, c, out) if self.sizing else ()
+                    if sized is not None:  # design 0036, D4: an entry without a size is not placed (a reversal too)
+                        self.pend, self.pend_stop, self.pend_target = side, stop_in, target_in
+                        if sized:
+                            self.pend_size, self.pend_lot, self.pend_qty = sized
                 elif held != 0.0 and self._armed():
                     # design 0037: a reversal whose new leg the account rules refuse still closes the position, as a
                     # market exit at the next open (the trade limit: a pause or the flat window has flattened it)
@@ -5094,6 +5220,8 @@ class Broker:
             out[self.o_best], out[self.o_best + 1] = self.best, self.floor
         if self.acct:
             out[self.o_acct:self.o_acct + len(ACCOUNT_OUTPUT_NAMES)] = self._account_outputs(equity)
+        if self.sizing:
+            out[self.o_size] = self._entry_size()
         return out
 
     def _fill_bar_exits(self, path, seg, start, o, h, l, out, w_open, w_bar, u_open):
@@ -5168,7 +5296,7 @@ class Broker:
             return o if o >= stop else (stop if h >= stop else NAN)
         return o if o <= stop else (stop if l <= stop else NAN)
 
-    def _place_rest(self, side, limit_in, args, out, stop_in, target_in) -> None:
+    def _place_rest(self, side, limit_in, args, out, stop_in, target_in, c) -> None:
         """This close's resting entry request (§3.2): levels on the grid the way price must move to reach them
         (a buy stop up, a buy limit down; the stop first, then the limit), a NaN level places nothing, and a
         stop-limit whose limit is on the wrong side of its stop places nothing and is counted (W0955), unless
@@ -5192,6 +5320,11 @@ class Broker:
         # 0014's rule (NaN places nothing), so a stop-limit with an infinite cap off a grid is a plain stop
         if (self.stop_type != 0.0 and not abs(stop) < math.inf) or (self.entry_type != 0.0 and _isnan(lim)):
             return
+        if self.sizing:  # design 0036, §3.6: sized at its own level (a stop-limit at its stop)
+            sized = self._sized(side, lim if self.stop_type == 0.0 else stop, stop_in, args, c, out)
+            if sized is None:
+                return
+            self.pend_size, self.pend_lot, self.pend_qty = sized
         self.pend, self.pend_limit, self.pend_trigger = side, lim, stop
         self.pend_stop, self.pend_target, self.age = stop_in, target_in, 0.0
 
@@ -5787,6 +5920,9 @@ class Broker:
             w.f64(self.rolls)
             w.f64(self.last_c)
             w.bool(self.expired)
+        if self.sizing:  # design 0036, phase 3: the waiting entry's size, lot and decided quantity
+            for x in (self.pend_size, self.pend_lot, self.pend_qty):
+                w.f64(x)
 
     def _series_fields(self) -> list:
         return [j for j, k in enumerate(self.kinds) if k in (1.0, 2.0)]
@@ -5824,6 +5960,11 @@ class Broker:
             self.expired = r.bool()
             r.check(self.rolls >= 0.0 and self.rolls == math.floor(self.rolls) and self.rolls < 2.0 ** 53,
                     "a broker's roll count out of range")
+        if self.sizing:
+            self.pend_size, self.pend_lot, self.pend_qty = r.f64(), r.f64(), r.f64()
+            # a waiting entry's decided quantity is on its side and finite (0 only after a split), as Rust checks
+            r.check(not self.at_decision or self.pend == 0.0
+                    or (0.0 <= self.pend * self.pend_qty < math.inf), "a broker's decided size out of range")
 
     _MARGIN_STATE = ("i_l", "i_s", "m_l", "m_s")  # the rates read at the last close
     _FINANCING_STATE = ("fin", "t_prev", "g_skip", "cum_funding", "cum_borrow", "cum_carry")

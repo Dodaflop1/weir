@@ -134,16 +134,16 @@ fn streams_mismatch(count: usize, seed: u64) -> Option<String> {
 #[test]
 #[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn the_programs_include_two_exit_brokers() {
-    // IR 10 is IR 9 plus brokers with two exit slots: the generator writes it only for them (one kind in 24 is a
-    // plain strategy since design 0037 added the account kind: 360 programs)
-    let n = programs(360, 42).iter().filter(|(_, p)| p.ir_version() == 10).count();
+    // IR 10 is IR 9 plus brokers with two exit slots: the generator writes it only for them (one kind in 26 is a
+    // plain strategy since design 0036's phase 3 added the sizing kinds: 400 programs)
+    let n = programs(400, 42).iter().filter(|(_, p)| p.ir_version() == 10).count();
     assert!(n >= 15, "only {n} programs with a broker with two exit slots");
 }
 
 #[test]
 #[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn a_restored_stream_continues_bit_for_bit() {
-    if let Some(m) = streams_mismatch(240, 42) {
+    if let Some(m) = streams_mismatch(260, 42) {
         panic!("{m}");
     }
 }

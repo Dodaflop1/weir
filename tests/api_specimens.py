@@ -21,7 +21,8 @@ from weir import (Bool, Calendar, Events, Orders, Price, Ratio, Time, Volume, We
 # option -> the golden program that uses it (tests/*_golden_program.py)
 FEATURES = {"capacity=": "capacity", "margin=": "margin", "account_rules=": "account_rules",
             "a resting entry": "entry_orders", "a trailing stop": "trade_management",
-            "percent costs": "percent_costs", "costs given over time": "cost_series", "splits=True": "splits"}
+            "percent costs": "percent_costs", "costs given over time": "cost_series", "splits=True": "splits",
+            "size_at=": "sizing"}
 USER = dict.fromkeys   # `USER(["values"], True)`: attributes that hold the user's own names
 
 

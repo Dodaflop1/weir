@@ -77,9 +77,12 @@ use crate::stream::run_row;
 /// `_expire`) and four outputs. IR 27 marks two corrections, so that a
 /// program saved before keeps its results (design 0042, D9): a portfolio's
 /// absent rule 2 (LUC-176, `portfolio::HOLD_WHOLE_VERSION`) and bit 13 of the
-/// broker's flag word (LUC-178, `broker::REST_FUNDING_VERSION`).
+/// broker's flag word (LUC-178, `broker::REST_FUNDING_VERSION`). IR 28 and 29 belong to other designs
+/// (`RESERVED_VERSIONS`). IR 30 adds brokers with sizing (design 0036, phase 3, `broker::SIZING_VERSION`): bit 14 of
+/// the flag word, two more params (whether the size is a series, whether the quantity is fixed at the decision), two
+/// more args (the size, the lot) and four more outputs.
 pub(crate) const MIN_VERSION: u32 = 1;
-pub(crate) const MAX_VERSION: u32 = 27;
+pub(crate) const MAX_VERSION: u32 = 30;
 
 /// The first version with futures chains (design 0038, phase 3): the `chain` section and the broker's roll block
 /// (bit 12 of its flag word, `broker::ROLL_VERSION`).
@@ -88,9 +91,8 @@ pub(crate) const CHAIN_VERSION: u32 = 26;
 /// The first version whose saved files carry calendar fields (LUC-119): `derived`, `zone` and `sessions`
 /// declaration lines, and `label` lines naming the outputs.
 pub(crate) const CALENDAR_VERSION: u32 = 24;
-/// Versions between `MIN_VERSION` and `MAX_VERSION` this engine doesn't read: numbers other designs hold (none
-/// since design 0020's phase 2 took IR 18).
-pub(crate) const RESERVED_VERSIONS: [u32; 0] = [];
+/// Versions between `MIN_VERSION` and `MAX_VERSION` this engine doesn't read: numbers other designs hold.
+pub(crate) const RESERVED_VERSIONS: [u32; 2] = [28, 29];
 
 /// The first version with adjusted prices: `adjust` and the `actions` input (design 0020, phase 2).
 pub(crate) const ADJUSTED_VERSION: u32 = 18;
@@ -1582,7 +1584,9 @@ fn tick_scale(op: &str, p: &str, q: &str, ln: usize) -> Res<TickScale> {
 /// timetable, which names one of `timetables`) and one arg per series field,
 /// then `t` with a timetable; and bit 11, account rules (design 0037 phase 2,
 /// IR 25): 18 more params (`tables` holds the calendar table they name, and
-/// `extra` a `flatby` table) and one arg (the bar's time). Any other bit is refused: one this file's IR can't have
+/// `extra` a `flatby` table) and one arg (the bar's time); and bit 14, sizing (design 0036 phase 3, IR 30): 2 more
+/// params (whether the size is a series, whether the quantity is fixed at the decision) and 2 more args (the size,
+/// the lot). Any other bit is refused: one this file's IR can't have
 /// says which IR it needs, a reserved one is refused as such.
 fn make_flagged_broker(args: &[usize], tokens: &[&str], version: u32, ln: usize, tables: &[Table], extra: &Sections)
                        -> Res<Op> {
@@ -1640,8 +1644,13 @@ fn make_flagged_broker(args: &[usize], tokens: &[&str], version: u32, ln: usize,
         rest = more;
     }
     if flags & broker::FLAG_ROLL != 0 {
-        let (mine, _) = rest.split_at(broker::ROLL_PARAMS);
+        let (mine, more) = rest.split_at(broker::ROLL_PARAMS);
         blocks.roll = Some(broker::RollBlock::new(mine).map_err(|e| perr(ln, e))?);
+        rest = more;
+    }
+    if flags & broker::FLAG_SIZING != 0 {
+        let (mine, _) = rest.split_at(broker::SIZING_PARAMS);
+        blocks.sizing = Some(broker::Sizing::new(mine).map_err(|e| perr(ln, e))?);
     }
     blocks.rest_funding = flags & broker::FLAG_REST_FUNDING != 0; // LUC-178: no params, args or outputs
     let b = Broker::with_blocks(args, &params, scale, blocks).map_err(|e| perr(ln, e))?;
