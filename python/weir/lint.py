@@ -1397,7 +1397,7 @@ class _Flow(_Rules):
         """The ``resample(...)`` whose aggregate a value is, unless it was moved to after its bin; or None."""
         if depth > self.DEPTH or node is None:
             return None
-        aggregated = False
+        aggregated = None                               # the aggregate nearest the bins
         while True:
             name = _method(node)
             if name in ("stack", "melt"):               # its rows aren't the bins any more
@@ -1407,11 +1407,11 @@ class _Flow(_Rules):
                 if k is None or self.negative(k) is None:
                     return None
             elif name == "resample":
-                if not aggregated or self.closes_first(node):
-                    return None
+                if aggregated in (None, "first") or self.closes_first(node):
+                    return None                         # a bin's first value is known when it begins
                 return node
             elif name in _AGGREGATES:
-                aggregated = True
+                aggregated = name
             elif name in ("DataFrame", "Series") and node.args and self.is_pandas(node.func.value):
                 return self.bins(node.args[0], depth + 1)
             elif name in ("reindex", "asfreq", "join", "merge"):
@@ -1429,7 +1429,7 @@ class _Flow(_Rules):
                 if not aggregated:
                     return self.bins(given[1], depth + 1)
                 if _method(given[1]) == "resample":     # r = x.resample("D"); r.last()
-                    return None if self.closes_first(given[1]) else given[1]
+                    return None if aggregated == "first" or self.closes_first(given[1]) else given[1]
                 return self.bins(given[1], depth + 1)
             else:
                 return None
@@ -1444,7 +1444,10 @@ class _Flow(_Rules):
         return _const(rule) if isinstance(_const(rule), str) else None
 
     def closes_first(self, resample) -> bool:
-        """``label="right", closed="left"``: the label is the first instant after the bin."""
+        """``label="right", closed="left"``: the label is the first instant after the bin. Also True for
+        ``resample(**rule)``, whose label the text doesn't show."""
+        if any(k.arg is None for k in resample.keywords):
+            return True
         if _const(_kw(resample, "label")) != "right":
             return False
         closed, rule = _const(_kw(resample, "closed")), self.rule_of(resample)
@@ -1455,9 +1458,12 @@ class _Flow(_Rules):
         if depth > self.DEPTH:
             return False
         for part in _chain(node):
+            if isinstance(part, ast.BinOp):
+                return self.is_aggregate(part.left, depth + 1) or self.is_aggregate(part.right, depth + 1)
             if _method(part) in ("resample", "groupby", "date_range", "bdate_range"):
                 return True
-            if isinstance(part, ast.Call) and _method(part) in ("DataFrame", "Series", "date_range"):
+            if isinstance(part, ast.Call) and (_method(part) or getattr(part.func, "id", None)) in (
+                    "DataFrame", "Series", "date_range"):
                 return not part.args or any(self.is_aggregate(a, depth + 1) for a in (
                     *part.args[:1], *(k.value for k in part.keywords if k.arg == "index")))
             if isinstance(part, ast.Name):
@@ -1474,7 +1480,12 @@ class _Flow(_Rules):
 
     def finer(self, bins, other, node, stored=None) -> bool:
         """Whether the bins are put on rows finer than they are, as far as the text shows: on the rows that were
-        resampled, or on rows whose gaps are then filled. Another table may well be at the bins' own frequency."""
+        resampled, or on rows whose gaps are then filled. Another table may well be at the bins' own frequency, and one
+        called ``daily`` is, for daily bins."""
+        rule, called = self.rule_of(bins) or "", set(_words(_root(other) or ""))
+        if re.fullmatch(r"1?[DB]", rule) and "daily" in called or rule.startswith("W") and "weekly" in called or \
+                re.fullmatch(r"MS?|ME", rule) and "monthly" in called:
+            return False
         if self.made_of(bins.func.value) & self.made_of(other):
             return True
         child = node

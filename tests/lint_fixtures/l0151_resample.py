@@ -1,5 +1,6 @@
 """L0151: a resampled value joined back at its bin's label. Read by tests/test_lint.py, never run."""
 import pandas as pd
+from pandas import DataFrame
 
 df = pd.read_csv("bars.csv")
 other = pd.read_csv("other.csv")
@@ -36,6 +37,9 @@ a = df.join(known, rsuffix="_day")  # expect: none
 a = df["close"].resample("D", label="right", closed="left").last().reindex(df.index)  # expect: none
 a = df["close"].resample("4h", label="right").last().reindex(df.index)  # expect: none
 
+a = df["open"].resample("D").first().reindex(df.index, method="ffill")  # expect: none
+a = bars["open"].first().reindex(df.index)  # expect: none
+
 # --- never joined onto finer rows
 a = daily.ffill()  # expect: none
 a = df["close"].resample("D").last().dropna()  # expect: none
@@ -47,6 +51,14 @@ days = df.resample("D").agg({"close": "last"})
 days["volume"] = df["volume"].resample("D").sum()  # expect: none
 table = pd.DataFrame()
 table["volume"] = df["volume"].resample("D").sum()  # expect: none
+yearly = ((1 + df["ret"]).resample("YE").prod() - 1).reset_index()
+yearly["percent"] = yearly["ret"] * 100  # expect: none
+daily_bars = pd.read_csv("daily.csv")
+a = df["close"].resample("D").last().reindex(daily_bars.index).ffill()  # expect: none
+named = DataFrame(df["volume"].resample("D").sum())
+named["close"] = df["close"].resample("D").last().ffill()  # expect: none
+rule = dict(rule="D", label="right", closed="left")
+a = df["close"].resample(**rule).last().reindex(df.index)  # expect: none
 parts = {}
 parts["volume"] = df["volume"].resample("D").sum()  # expect: none
 a = df["close"].resample("h").ffill()  # expect: none
