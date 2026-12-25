@@ -538,8 +538,12 @@ class LiveSplits:
         time or None, its actions the engine still holds)}``, says what is left. A split kept here that the engine
         no longer holds was applied by those rows; one it holds is still to come."""
         for k, (last, acts) in held.items():
-            left = [(e, q) for e, q in acts if q != 1.0]
-            gone = [(e, q) for e, _, q in self.pending.pop(k, ()) if (e, q) not in left]
+            mine = [(e, q) for e, _, q in self.pending.pop(k, ())]
+            left: list = []
+            for a in acts:  # a table given twice is in the engine twice: no more of a split than were known here
+                if a[1] != 1.0 and left.count(a) < max(1, mine.count(a)):
+                    left.append(a)
+            gone = [a for a in mine if a not in left]
             if gone:
                 self.applied.setdefault(k, []).extend(gone)
             if left:
@@ -557,9 +561,8 @@ class LiveSplits:
         for k, (_, acts) in held.items():
             known = [(e, q) for e, _, q in self.pending.get(k, ())] + list(self.applied.get(k, ()))
             for a in acts:
-                if a in known:
-                    known.remove(a)
-                elif a[1] != 1.0:
+                if a[1] != 1.0 and a not in known:  # not counted: a table given twice is in the engine twice
+                    known.append(a)
                     self.pending.setdefault(k, []).append((a[0], self._n, a[1]))
                     self._n += 1
                     if a[0] <= self.prev.get(k, -math.inf):  # a row that gave its own `_split` may have had it: ask
@@ -816,9 +819,9 @@ def _sources(live, instrument) -> tuple:
 
 def _held(src) -> list:
     """The actions ``(effective, split)`` an event source holds that its adjust kernel hasn't applied, queued or
-    waiting for their ``effective``."""
+    waiting for their ``effective``; not those its first row absorbs."""
     return [(float(e), float(q)) for e, q in [(a[0], a[1]) for a in src.adjust.pending]
-            + [(ev[3][0], ev[3][1]) for ev in src.queue]]
+            + [(ev[3][0], ev[3][1]) for ev in src.queue] if not e <= src.adjust.first]
 
 
 def held_actions(live) -> dict:
@@ -915,10 +918,10 @@ def _splits(live):
 
 
 def _applied_elsewhere(eff, q, label, extra, last) -> ValueError:
-    return ValueError(f"the split of {q:g} for `{label}` effective at {_iso_us(eff)} may have been applied already: this "
-                      f"state has already applied splits of {extra:g} in total that Python has no record of. Push only "
-                      f"actions effective after {_iso_us(last)}; those already announced are kept. If this split was really missed, replay "
-                      "the history with `warmup()`")
+    return ValueError(f"the split of {q:g} for `{label}` effective at {_iso_us(eff)} may have been applied already: "
+                      f"this state has already applied splits of {extra:g} in total that Python has no record of. Push "
+                      f"only actions effective after {_iso_us(last)}; those already announced are kept. If this split "
+                      "was really missed, replay the history with `warmup()`")
 
 
 def _plain(k):

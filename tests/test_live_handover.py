@@ -360,6 +360,45 @@ class AdjustingPrograms(unittest.TestCase):
                 want = adjusts.backtest(BARS, actions=ACTIONS).bars["equity"].tolist()
                 self.assertEqual([equity(live, 5, _split=1.0), equity(live, 6)], want[5:])
 
+    def test_a_split_before_the_first_row_is_not_asked_about(self):
+        """Pushed in Rust after that row: the engine ignores it, and so does the account."""
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                first = adjusts.live(engine=engine, clock=lambda: 0.0)
+                for i in range(2):
+                    equity(first, i)
+                raw(first, 0, T[1], T[0], 5.0)
+                live = weir.load_state(adjusts, first.state_bytes(), engine=engine, clock=lambda: 0.0)
+                equity(live, 2)
+                equity(live, 3)
+                self.assertEqual(live.log["_split"].tolist(), [1.0, 1.0])
+
+    def test_a_table_given_twice_then_saved(self):
+        """A warmup in parts, each with the same table: the engine holds the split twice, the account has it once."""
+        long = pd.concat([BARS.assign(instrument=n) for n in ("A", "B")]).set_index("instrument", append=True)
+        long = long.sort_index()
+        late = {"known_at": [T[1]], "effective": [T[5]]}
+        for program in (adjusts, adjusts_panel, half_adjusted):
+            for engine in ENGINES:
+                with self.subTest(program=program.name, engine=engine):
+                    panel = program is not adjusts
+                    data = long[["open", "close"]] if program is half_adjusted else long if panel else BARS
+                    table = ACTIONS.assign(**late, **({"instrument": "A"} if panel else {}))
+                    days = data.index.get_level_values(0)
+                    more = {"universe": ["A", "B"]} if panel else {}
+                    live = program.live(engine=engine, clock=lambda: 0.0, **more)
+                    live.warmup(data[days < T[3]], actions=table)
+                    live.warmup(data[(days >= T[3]) & (days < T[5])], actions=table)
+                    more = {**more, "instruments": ["A", "B"], "t": T[4]} if panel else {}
+                    live = weir.load_state(program, live.state_bytes(), engine=engine, clock=lambda: 0.0, **more)
+                    for i in (5, 6):
+                        if panel:
+                            live.update(T[i], {n: data.loc[(T[i], n)].to_dict() for n in "AB"})
+                        else:
+                            equity(live, i)
+                    used = live.log["_split"]
+                    self.assertEqual((used.unstack()["A"] if panel else used).tolist(), [2.0, 1.0])
+
     def test_python_to_rust_and_back(self):
         want = adjusts.backtest(BARS, actions=ACTIONS).bars["equity"].tolist()
         for engine in ENGINES:
@@ -746,6 +785,48 @@ class WholeTablesAgain(unittest.TestCase):
                     self.assertEqual(live.update(T[6], {n: row(6) for n in "AB"}).equity, want)
                     stream = weir.live._python_stream(live)[0]
                     self.assertEqual([stream.adjust_state(k).q for k in (0, 1)], [6.0, 0.5])
+
+
+class TheEngineHasASplitTwice(unittest.TestCase):
+    """State saved before the engine was kept from a second copy: a later split, held twice there and once here."""
+
+    def test_a_row_in_rust_then_python(self):
+        late = {**PUSH, "effective": T[5]}
+        for engine in ENGINES:
+            for start in (3, 4, 5):
+                with self.subTest(engine=engine, start=start):
+                    first = adjusts.live(engine=engine, clock=lambda: 0.0)
+                    for i in range(2):
+                        equity(first, i)
+                    first.event("actions", **late)
+                    raw(first, 0, T[1], T[5], 2.0)
+                    state = AdjustingPrograms().rust(first, range(2, start), {})
+                    live = weir.load_state(adjusts, state, engine=engine, clock=lambda: 0.0)
+                    for i in range(start, 7):
+                        equity(live, i)
+                    self.assertEqual(live.log["_split"].tolist(), [1.0] * (5 - start) + [2.0, 1.0])
+
+    def test_a_split_really_given_twice(self):
+        """A table with the row twice splits twice, as in a backtest, also across a restore."""
+        table = pd.concat([ACTIONS, ACTIONS])
+        want = adjusts.backtest(BARS, actions=table).bars["equity"].tolist()
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                first = adjusts.live(engine=engine, clock=lambda: 0.0)
+                first.warmup(BARS.iloc[:2], actions=table)
+                state = AdjustingPrograms().rust(first, range(2, 3), {})
+                live = weir.load_state(adjusts, state, engine=engine, clock=lambda: 0.0)
+                self.assertEqual([equity(live, i) for i in range(3, 7)], want[3:])
+
+    def test_a_log_with_its_table_then_saved(self):
+        """The same rows with and without a save in between."""
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                live = adjusts.live(engine=engine, clock=lambda: 0.0)
+                live.warmup(BARS.iloc[:3].assign(_split=1.0), actions=ACTIONS)
+                saved = weir.load_state(adjusts, live.state_bytes(), engine=engine, clock=lambda: 0.0)
+                self.assertEqual([equity(live, i) for i in range(3, 7)], [equity(saved, i) for i in range(3, 7)])
+                self.assertEqual(live.log["_split"].tolist()[-4:], [2.0, 1.0, 1.0, 1.0])
 
 
 class SeveralSplits(unittest.TestCase):
