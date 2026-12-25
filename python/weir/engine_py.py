@@ -6097,6 +6097,10 @@ def lot_noise(d, target, lot) -> bool:
     return target != 0.0 and d != 0.0 and lot > 0.0 and abs(d) <= lot * LOT_NOISE  # False for a NaN lot
 
 
+ORDER_NOISE = 2.0 ** -40  # of an instrument's share of the account's size: money this small is the rounding of the
+# account's sums, never an order. On random portfolios the rounding stays below 1e-14 and real orders start at 1e-11
+
+
 def solve_equity(T, w, c, idx, k, cost, base=None) -> float:
     """The equity left after a rebalance's costs (design 0015, §5.3): the fixed
     point of ``f(x) = T - sum_i cost(i, w_i * x - c_i)`` over the lanes
@@ -6150,7 +6154,8 @@ class Portfolio:
          (long only, ``max_gross <= 1``) the buys are scaled by one factor
          when the cash after the sells can't pay for them (W0906):
          ``k = (cash - F) / (needed - F)``, with ``F`` the buys' per-order
-         commissions, which don't shrink with the quantity.
+         commissions, which don't shrink with the quantity. Cash that is only
+         rounding (``ORDER_NOISE``) buys nothing.
     At the close:
       2. a delisting lane holding units closes at the close (``delist_*``);
       3. each present lane with a non-NaN close marks to it; equity is cash
@@ -6198,6 +6203,7 @@ class Portfolio:
         self.mark: list = []      # the last non-NaN close; NaN before the first
         self.pending: list = []   # the order waiting for the next open (units, signed)
         self.pend_comm: list = []  # its commission, with cost_basis="pre_trade"
+        self.pend_lot: list = []  # with absent="last_close", the lot it was sized with (0: none)
         self.missed: list = []
         # per-lane scratch, sized with the lanes
         self._w: list = []
@@ -6207,6 +6213,7 @@ class Portfolio:
         self._comm: list = []
         self._idx: list = []
         self._lot: list = []
+        self._dust = 0.0  # `ORDER_NOISE` of the account's size on this decision (times a weight: `_noise`)
         # account
         self.cash = float(capital)
         self.last_t = NAN
@@ -6222,7 +6229,8 @@ class Portfolio:
         """Grow to ``n`` lanes; each new lane holds nothing and has no mark."""
         while self.n < n:
             for arr, v in ((self.units, 0.0), (self.mark, NAN), (self.pending, 0.0), (self.pend_comm, 0.0),
-                           (self.missed, 0.0), (self._w, 0.0), (self._c, 0.0), (self._px, NAN), (self._q, 0.0),
+                           (self.pend_lot, 0.0), (self.missed, 0.0), (self._w, 0.0), (self._c, 0.0),
+                           (self._px, NAN), (self._q, 0.0),
                            (self._comm, 0.0), (self._idx, 0), (self._lot, NAN)):
                 arr.append(v)
             self.n += 1
@@ -6233,7 +6241,9 @@ class Portfolio:
     # the account: cash, the last timestamp, the costs and borrow so far, the
     # stopped and liquidating flags, and the scaled, clipped and shortfall
     # counters. The scratch arrays (`_w` ... `_idx`) are rewritten before they
-    # are read on every row, so they are not state.
+    # are read on every row, so they are not state. With absent="last_close" (never
+    # live from Python) and an order waiting that was sized in lots, 2 is added to
+    # the stopped flag and each lane's lot follows the counters.
     _LANE = ("units", "mark", "pending", "pend_comm", "missed")
 
     def save(self, w) -> None:
@@ -6243,10 +6253,15 @@ class Portfolio:
                 w.f64(getattr(self, name)[j])
         for v in (self.cash, self.last_t, self.costs, self.borrowed):
             w.f64(v)
-        w.bool(self.stopped)
+        lots = [self.pend_lot[j] if self.pending[j] != 0.0 else 0.0 for j in range(self.n)]
+        kept = any(v != 0.0 for v in lots)
+        w.u8(int(self.stopped) + 2 * kept)
         w.bool(self.liquidating)
         for v in (self.scaled, self.clipped, self.shortfalls):
             w.u64(v)
+        if kept:
+            for v in lots:
+                w.f64(v)
 
     def load(self, r, lanes: int) -> None:
         """Load into a fresh portfolio of ``lanes`` lanes (the stream's); another count is corrupt."""
@@ -6256,8 +6271,12 @@ class Portfolio:
             for name in self._LANE:
                 getattr(self, name)[j] = r.f64()
         self.cash, self.last_t, self.costs, self.borrowed = r.f64(), r.f64(), r.f64(), r.f64()
-        self.stopped, self.liquidating = r.bool(), r.bool()
+        flags = r.u8()
+        r.check(flags <= (3 if self.last_close else 1), "a flag that is neither 0 nor 1")
+        self.stopped, self.liquidating = flags & 1 == 1, r.bool()
         self.scaled, self.clipped, self.shortfalls = r.u64(), r.u64(), r.u64()
+        if flags & 2:
+            self.pend_lot[:] = [r.f64() for _ in range(n)]
 
     # --- pieces --------------------------------------------------------------------
     def _p(self, x) -> float:
@@ -6288,7 +6307,7 @@ class Portfolio:
         px = self._px[i]
         if not self._p(px) > 0.0:
             q, side = self._closing(i)
-        elif d == 0.0:
+        elif d == 0.0 or self._noise(i, d):
             return 0.0
         else:
             q = abs(d) / self._p(px)
@@ -6300,12 +6319,18 @@ class Portfolio:
         px = self._px[i]
         if not self._p(px) > 0.0:
             q, side = self._closing(i)
-        elif d == 0.0:
+        elif d == 0.0 or self._noise(i, d):
             return 0.0
         else:
             q = abs(d) / self._p(px)
             side = 1.0 if d > 0.0 else -1.0
         return self._comm_at(q, self._p(px + side * self.adv))
+
+    def _noise(self, i, d) -> bool:
+        """Whether an order for ``d`` of money in lane ``i`` is only float noise: the lane is at its target already, and
+        the target, its weight's share of the account's sum, is rounded as that sum is. No order is sent for it and it costs nothing. A target of
+        0 always trades, so a close is exact."""
+        return self._w[i] != 0.0 and abs(d) <= self._dust * abs(self._w[i])
 
     def _closing(self, i) -> tuple:
         """The units and the side of closing lane ``i``: the only order at a price at or below 0 (LUC-173), where a
@@ -6394,7 +6419,13 @@ class Portfolio:
             need = needed.value()
             if any_buy and need - self.cash > SHORTFALL_TOL * need:
                 f = fixed.value()
-                k = (self.cash - f) / (need - f) if self.cash > f else 0.0
+                size = _Neumaier()  # the account's size, which the cash was rounded on (not what the buys need)
+                size.add(abs(self.cash))
+                for j in range(n):
+                    if self.units[j] != 0.0:
+                        size.add(abs(self._money(self.units[j], self.mark[j])))
+                spare = self.cash - f
+                k = spare / (need - f) if spare > ORDER_NOISE * size.value() else 0.0  # noise: the cash has run out
                 self.shortfalls += 1
         for j in range(n):
             if q[j] > 0.0:
@@ -6573,11 +6604,12 @@ class Portfolio:
             oj[nl:] = acct
 
     def _lots(self, present, lot) -> list:
-        """Each lane's lot on this row: its ``lot`` arg if present, else NaN
-        (fractional: an absent lane's arg isn't read). Scratch, sized with the lanes."""
+        """Each lane's lot on this row: its ``lot`` arg if present. An absent lane's arg isn't read: with
+        ``absent="last_close"``, where it can still trade, its lot is the one its order was sized with; else 0
+        (fractional). Scratch, sized with the lanes."""
         lots = self._lot
         for j in range(self.n):
-            lots[j] = lot[j] if present[j] else NAN
+            lots[j] = lot[j] if present[j] else self.pend_lot[j]
         return lots
 
     def _rebalancing(self, present, reb) -> bool:
@@ -6627,6 +6659,7 @@ class Portfolio:
         ww, cv, px, q, comm, idx = self._w, self._c, self._px, self._q, self._comm, self._idx
         part = 0  # participating lanes, in lane order, go to idx[:part]
         clipped = False
+        self._dust = 0.0
         most = _Neumaier()  # LUC-173: the equity plus every holding's size, at least what the targets are sized on
         most.add(equity)
         for j in range(n):
@@ -6687,6 +6720,7 @@ class Portfolio:
                     held.add(v)
         if equity <= 0.0:
             return NAN  # a bust account doesn't rebalance (step 6 liquidates it)
+        self._dust = ORDER_NOISE * most.value()
         T, base = equity - held.value(), None
         closes = unpriced  # with nothing to size with, the targets of 0 still close
         if self.whole and not unpriced:  # LUC-176; a row with a price at or below 0 keeps LUC-173's rule
@@ -6726,10 +6760,11 @@ class Portfolio:
             p = self._p(px[i])
             target = lot_units((ww[i] * v_after) / p, lot[i]) if p > 0.0 else 0.0
             d = target - self.units[i]
-            if lot_noise(d, target, lot[i]):
+            whole = not (_isnan(lot[i]) or lot[i] == 0.0)
+            if lot_noise(d, target, lot[i]) if whole else self._noise(i, self._money(d, px[i])):
                 d = 0.0
             # a lot in use that can't be applied: no order, counted; without a lot a NaN order stays NaN
-            lot_nan = _isnan(d) and not (_isnan(lot[i]) or lot[i] == 0.0)
+            lot_nan = _isnan(d) and whole
             if lot_nan:
                 self._lot_failed(i)
             if lot_nan or (d != 0.0 and self.min_notional > 0.0
@@ -6742,6 +6777,7 @@ class Portfolio:
             else:
                 self.pending[i] = d
                 self.pend_comm[i] = comm[i] if self.pre_trade else 0.0
+                self.pend_lot[i] = lot[i] if self.last_close and whole else 0.0
         return traded.value() / equity
 
 
