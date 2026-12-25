@@ -2651,6 +2651,7 @@ FILL_BAR_COSTS = ("res.costs() can't split the impact of a stop or target that f
                   "(Costs(slippage_pct=...)) or costs given over time (a series or by_time) each fill's adverse "
                   "move is in the bars and res.costs() works")
 COST_PARTS = ("commission", "slippage", "spread", "impact", "rounding")
+ROLL_PART = "roll"  # after them, on a futures strategy: what the trade paid to roll (design 0038)
 
 
 def _raw_price(slot, reason, side, o, c, lv) -> float:
@@ -2858,7 +2859,9 @@ def cost_table(b, strategy, prices=None, exact=False, times=None, split=None):
     parts sum exactly, one fill at a time (slow on long runs); otherwise in floats, with numpy. A trade whose exit
     no column shows (``roll_fills``) has blank costs. ``split``: each
     bar's split, for a broker that rescales across them (design 0020): an exit pays on the shares it closed, those
-    after the splits. 0022's liquidation fee is not a cost here: ``res.margin`` reports it."""
+    after the splits. A futures strategy has one more part, ``roll``, before ``total``: what the trade paid to roll,
+    both legs together (the bars' ``roll_cost``, as the trade table's ``roll_costs`` sums it). 0022's liquidation fee
+    is not a cost here: ``res.margin`` reports it."""
     import pandas as pd
 
     params = next(n for n in strategy.ir.nodes if n.op == "broker").params
@@ -2941,6 +2944,13 @@ def cost_table(b, strategy, prices=None, exact=False, times=None, split=None):
     if len(unknown):
         last_exit[unknown], is_open[unknown] = unknown_at, False
     order = np.r_[np.flatnonzero(~is_open), np.flatnonzero(is_open)]
+    names = COST_PARTS
+    if "roll_cost" in b:  # design 0038: a trade's rolls are those after its entry's bar, up to its exit's
+        names += (ROLL_PART,)
+        paid_to_roll = np.asarray(b["roll_cost"], dtype=float)
+        spans = [paid_to_roll[int(t[e]) + 1:n if live else int(x) + 1]
+                 for e, x, live in zip(entries, last_exit, is_open)]
+        rolled = [[x for x in s.tolist() if x == x] for s in spans]
     if exact:
         rows = [dict.fromkeys(COST_PARTS, Fraction(0)) for _ in range(n_tr)]
         s_amt, h_amt, fs, fh, pv = amounts[0], amounts[1], Fraction(bc["fs"]), Fraction(bc["fh"]), Fraction(bc["pv"])
@@ -2963,8 +2973,11 @@ def cost_table(b, strategy, prices=None, exact=False, times=None, split=None):
             for p_name, v in (("commission", comm), ("slippage", slip), ("spread", spread), ("impact", imp),
                               ("rounding", paid - slip - spread - imp)):
                 row[p_name] += v
-        parts = {p_name: [rows[k][p_name] for k in order] for p_name in COST_PARTS}
-        parts["total"] = [sum((rows[k][p_name] for p_name in COST_PARTS), Fraction(0)) for k in order]
+        if ROLL_PART in names:
+            for row, costs in zip(rows, rolled):
+                row[ROLL_PART] = sum(map(Fraction, costs), Fraction(0))
+        parts = {p_name: [rows[k][p_name] for k in order] for p_name in names}
+        parts["total"] = [sum((rows[k][p_name] for p_name in names), Fraction(0)) for k in order]
         values = {k: pd.Series(v, dtype=object) for k, v in parts.items()}
     else:
         aq = np.abs(q)
@@ -2984,14 +2997,16 @@ def cost_table(b, strategy, prices=None, exact=False, times=None, split=None):
         per = {"commission": comm, "slippage": slip, "spread": spread, "impact": imp,
                "rounding": paid - slip - spread - imp}
         values = {k: np.bincount(trade, weights=v, minlength=n_tr)[order] for k, v in per.items()}
-        values["total"] = sum(values[k] for k in COST_PARTS)
+        if ROLL_PART in names:
+            values[ROLL_PART] = np.array([float(sum(rolled[k])) for k in order], dtype=float)
+        values["total"] = sum(values[k] for k in names)
     out = pd.DataFrame({"entry_bar": t[entries][order].astype(np.int64),
                         "exit_bar": np.where(is_open, -1, last_exit)[order].astype(np.int64),
                         "open": is_open[order]})
-    for k in COST_PARTS + ("total",):
+    for k in names + ("total",):
         out[k] = values[k]
     if len(unknown):
-        out.loc[np.isin(order, unknown), [*COST_PARTS, "total"]] = math.nan
+        out.loc[np.isin(order, unknown), [*names, "total"]] = math.nan
     return out
 
 
@@ -3733,7 +3748,8 @@ class Result(Tables):
     def costs(self, exact: bool = False):
         """What each trade paid in costs (design 0039, §4): a row per trade, the closed ones in exit order and
         then the one still open (``open``), with ``commission``, ``slippage``, ``spread``, ``impact`` (design
-        0021), ``rounding`` (a tick grid's round-up of each fill's cost) and their ``total``, in money.
+        0021), ``rounding`` (a tick grid's round-up of each fill's cost), on a futures strategy ``roll`` (what the
+        trade paid to roll, both legs together), and their ``total``, in money.
         ``exact=True`` gives them as Fractions, which sum exactly (``cost_table``), and is slow on long runs (tens
         of seconds at a million bars, where floats take a fraction of a second). They come from the bars (and,
         for a capacity strategy without percent costs, the open and close the backtest kept). 0022's liquidation
