@@ -71,12 +71,12 @@ pub(crate) fn read_golden(name: &str) -> (Program, Panel, Cells) {
     (program, p, cells)
 }
 
-const GOLDENS: [&str; 12] = ["v7_panel_cs", "v7_panel_ticked", "v8_panel_strategy", "v9_portfolio", "v10_panel_reverse",
+pub(crate) const GOLDENS: [&str; 12] = ["v7_panel_cs", "v7_panel_ticked", "v8_panel_strategy", "v9_portfolio", "v10_panel_reverse",
                              "v9_portfolio_lots", "v11_portfolio_ticks", "v15_capacity_panel", "v16_margin_panel",
                              "v19_entry_orders_panel", "v21_percent_costs_panel", "v22_trade_management_panel"];
 /// Panel goldens whose timetables cover only their own dates (design 0039, phase 2): checked by `check_goldens`,
 /// but not run on the random panels the others are (whose rows would fall outside those timetables).
-const DATED_GOLDENS: [&str; 1] = ["v23_cost_series_panel"];
+pub(crate) const DATED_GOLDENS: [&str; 1] = ["v23_cost_series_panel"];
 
 /// The batch schedule: (k, lanes, rows) outputs.
 pub(crate) fn batch(p: &Program, d: &Panel) -> Vec<f64> {
@@ -231,7 +231,7 @@ fn random_panel(p: &Program, seed: u64) -> Panel {
 
 /// `random_panel`, with whole numbers in every value input when `ints` (for
 /// IR 5 fixed-point programs, whose inputs declare no tick).
-fn random_panel_of(p: &Program, seed: u64, ints: bool) -> Panel {
+pub(crate) fn random_panel_of(p: &Program, seed: u64, ints: bool) -> Panel {
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let lanes = 1 + rng.below(12) as usize;
     let rows = [0, 1, 5, 40, 90][rng.below(5) as usize];
@@ -290,7 +290,7 @@ pub(crate) fn assert_same(a: &[f64], b: &[f64], what: &str) {
 
 /// `cs` programs written by Python's compiler (each a `signal.save()` body):
 /// the goldens' programs, and two with a scan and a cs op inside a where.
-fn cs_programs() -> Vec<Program> {
+pub(crate) fn cs_programs() -> Vec<Program> {
     let mut v: Vec<Program> = GOLDENS.iter().map(|n| read_golden(n).0).collect();
     // {"x": cs_zscore(scan(0, lambda p: p * 0.5 + a)), "y": where(cs_top(a, 2, by=s), cs_count(a), -a)}
     // over (a: Ratio, s: Category)
@@ -304,7 +304,7 @@ fn cs_programs() -> Vec<Program> {
 
 /// Programs without `cs` ops (for D2): a mix of stateful kernels (input 2
 /// of `RICH` is the time windows' timestamp), and fixed point.
-fn plain_programs() -> Vec<(Program, bool)> {
+pub(crate) fn plain_programs() -> Vec<(Program, bool)> {
     vec![(Program::from_ir(crate::tests::RICH).unwrap().with_time_inputs(&[2]).unwrap(), false),
          (Program::from_ir(crate::tests::TICKED).unwrap(), true)]
 }
@@ -592,7 +592,7 @@ fn planted_stale_new_lane_is_caught() {
 
 /// The golden panel strategy: inputs (open, high, low, close, _delist); the
 /// broker's 15 outputs, then the account's equity (15) and cash (16).
-fn strategy_program() -> Program {
+pub(crate) fn strategy_program() -> Program {
     read_golden("v8_panel_strategy").0
 }
 
@@ -603,7 +603,7 @@ const N_SLEEVES: usize = 6;
 /// A random OHLC panel for the strategy: up to 6 lanes listing and delisting
 /// at random rows (a delisting row has `_delist` set), random gaps, random
 /// walks with consistent bars, a few NaN opens.
-fn strategy_panel(seed: u64) -> Panel {
+pub(crate) fn strategy_panel(seed: u64) -> Panel {
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let lanes = 1 + rng.below(N_SLEEVES as u64) as usize;
     let rows = [1, 12, 50, 90][rng.below(4) as usize];
@@ -736,7 +736,7 @@ fn the_account_is_the_sum_of_the_sleeves() {
 
 #[test]
 #[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
-fn strategy_panels_cover_delistings_gaps_and_pending_orders() {
+pub(crate) fn strategy_panels_cover_delistings_gaps_and_pending_orders() {
     let p = strategy_program();
     let (mut delist_closes, mut gaps_pending) = (0, 0);
     for seed in 0..60 {

@@ -56,63 +56,94 @@ pub(crate) fn plan(ir: &Ir) -> (Vec<usize>, usize) {
     (slot, count)
 }
 
-/// Run `ir` over `t` rows. The caller has checked the shapes: one column of
-/// length `t` per input, and `out` holds `outputs * t` values, output j at
-/// `out[j * t .. (j + 1) * t]`.
-pub(crate) fn run(ir: &Ir, inputs: &[&[f64]], t: usize, out: &mut [f64]) -> Overflow {
-    run_blocked(ir, inputs, t, out, BLOCK)
+/// The column schedule's state between two calls (design 0032, D3): the
+/// kernels, and the block buffers, which are only scratch. A call starts
+/// from the state the previous one left, so a history cut into chunks at any
+/// rows runs exactly as in one call: a chunk's end is a block's end.
+#[derive(Clone, Debug)]
+pub(crate) struct Run {
+    ops: Vec<Op>,
+    slot: Vec<usize>,
+    bufs: Vec<Vec<f64>>,
 }
 
-/// `run` with a given block size (the tests vary it; results never depend on it).
-pub(crate) fn run_blocked(ir: &Ir, inputs: &[&[f64]], t: usize, out: &mut [f64], block: usize) -> Overflow {
-    let mut ops = ir.ops.clone(); // fresh kernel state for this run
-    one_lane(&mut ops); // one instrument: a portfolio of one lane, always present
-    let mut overflow = Overflow::default();
-    let block = block.clamp(1, t.max(1));
-    let (slot, n_bufs) = plan(ir);
-    let mut bufs: Vec<Vec<f64>> = vec![vec![0.0f64; block]; n_bufs];
-    let mut start = 0;
-    while start < t {
-        let end = (start + block).min(t);
-        let len = end - start;
-        for i in 0..ops.len() {
-            if matches!(ops[i], Op::Input(_) | Op::Slot(_)) {
-                continue; // read in place / filled in by its multi-output node
-            }
-            // Move this node's output buffers out of `bufs`, so the argument
-            // columns can be borrowed from it (they are never the same buffer).
-            let mut mine = take_outputs(&ops[i], i, &slot, &mut bufs);
-            {
-                let col = |j: usize| -> &[f64] {
-                    match &ir.ops[j] {
-                        Op::Input(c) => &inputs[*c][start..end],
-                        _ => &bufs[slot[j]][..len],
+impl Run {
+    pub(crate) fn new(ir: &Ir) -> Run {
+        let mut ops = ir.ops.clone(); // fresh kernel state for this run
+        one_lane(&mut ops); // one instrument: a portfolio of one lane, always present
+        let (slot, n_bufs) = plan(ir);
+        Run { ops, slot, bufs: vec![Vec::new(); n_bufs] }
+    }
+
+    /// The next `t` rows of `ir`, the program this run was made for. The
+    /// caller has checked the shapes: one column of length `t` per input, and
+    /// `out` holds `outputs * t` values, output j at `out[j * t .. (j + 1) *
+    /// t]`. Overflows are reported at this call's rows.
+    pub(crate) fn run(&mut self, ir: &Ir, inputs: &[&[f64]], t: usize, out: &mut [f64]) -> Overflow {
+        self.run_blocked(ir, inputs, t, out, BLOCK)
+    }
+
+    /// `run` with a given block size (the tests vary it; results never depend on it).
+    pub(crate) fn run_blocked(&mut self, ir: &Ir, inputs: &[&[f64]], t: usize, out: &mut [f64], block: usize)
+                              -> Overflow {
+        if planted(Bug::BatchRunStartsAfresh) {
+            *self = Run::new(ir);
+        }
+        let mut overflow = Overflow::default();
+        let block = block.clamp(1, t.max(1));
+        let Run { ops, slot, bufs } = self;
+        for b in bufs.iter_mut().filter(|b| b.len() < block) {
+            b.resize(block, 0.0);
+        }
+        let mut start = 0;
+        while start < t {
+            let end = (start + block).min(t);
+            let len = end - start;
+            for i in 0..ops.len() {
+                if matches!(ops[i], Op::Input(_) | Op::Slot(_)) {
+                    continue; // read in place / filled in by its multi-output node
+                }
+                // Move this node's output buffers out of `bufs`, so the argument
+                // columns can be borrowed from it (they are never the same buffer).
+                let mut mine = take_outputs(&ops[i], i, slot, bufs);
+                {
+                    let col = |j: usize| -> &[f64] {
+                        match &ir.ops[j] {
+                            Op::Input(c) => &inputs[*c][start..end],
+                            _ => &bufs[slot[j]][..len],
+                        }
+                    };
+                    let mut outs: Vec<&mut [f64]> = mine.iter_mut().map(|o| &mut o[..len]).collect();
+                    match &ops[i] {
+                        // a calendar field (LUC-119) reads its timestamp input in place
+                        Op::Cal(c) => c.fill(&inputs[c.src][start..end], &mut outs[0][..]),
+                        _ => eval_node(&mut ops[i], &col, &mut outs, len, &mut overflow, start),
                     }
-                };
-                let mut outs: Vec<&mut [f64]> = mine.iter_mut().map(|o| &mut o[..len]).collect();
-                match &ops[i] {
-                    // a calendar field (LUC-119) reads its timestamp input in place
-                    Op::Cal(c) => c.fill(&inputs[c.src][start..end], &mut outs[0][..]),
-                    _ => eval_node(&mut ops[i], &col, &mut outs, len, &mut overflow, start),
+                }
+                for (j, o) in mine.into_iter().enumerate() {
+                    bufs[slot[i + j]] = o;
                 }
             }
-            for (j, o) in mine.into_iter().enumerate() {
-                bufs[slot[i + j]] = o;
+            for (j, &o) in ir.outputs.iter().enumerate() {
+                let dst = &mut out[j * t + start..j * t + end];
+                let src = match &ir.ops[o] {
+                    Op::Input(c) => &inputs[*c][start..end],
+                    _ => &bufs[slot[o]][..len],
+                };
+                for (d, &x) in dst.iter_mut().zip(src) {
+                    *d = output(x); // every NaN as one NaN (LUC-137)
+                }
             }
+            start = end;
         }
-        for (j, &o) in ir.outputs.iter().enumerate() {
-            let dst = &mut out[j * t + start..j * t + end];
-            let src = match &ir.ops[o] {
-                Op::Input(c) => &inputs[*c][start..end],
-                _ => &bufs[slot[o]][..len],
-            };
-            for (d, &x) in dst.iter_mut().zip(src) {
-                *d = output(x); // every NaN as one NaN (LUC-137)
-            }
-        }
-        start = end;
+        overflow
     }
-    overflow
+}
+
+/// `Run` over `t` rows in one call, with a given block size (the tests vary it).
+#[cfg(test)]
+pub(crate) fn run_blocked(ir: &Ir, inputs: &[&[f64]], t: usize, out: &mut [f64], block: usize) -> Overflow {
+    Run::new(ir).run_blocked(ir, inputs, t, out, block)
 }
 
 /// How many columns node `op` writes: k for a scan, the broker or the portfolio, else 1.

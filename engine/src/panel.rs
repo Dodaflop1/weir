@@ -9,7 +9,10 @@
 //!   rows, gathered into one contiguous slice per lane, through the same
 //!   `batch::eval_node` as a single instrument; a `cs` node runs row by row
 //!   over the grid, gathering the present lanes, calling `cs_row` and
-//!   scattering one value back to each.
+//!   scattering one value back to each. The schedule runs in blocks of grid
+//!   rows (design 0032, D4): each lane's kernel state, a `cs_account`'s held
+//!   values and the portfolio carry from one block to the next, and from one
+//!   call of a `Run` to the next, exactly as from one row to the next.
 //! - **Row** (`Rows`, behind `PanelStream`): one call per grid row. A lane's
 //!   nodes between two `cs` nodes run through `stream::run_range`, the same
 //!   code a single-instrument tick runs; at a `cs` node every present lane's
@@ -121,35 +124,40 @@ impl Layout {
         self.present.as_ref().map_or(true, |p| p[k])
     }
 
-    /// The layout of a dense lane-major presence mask (`presence[l * t + r]`).
-    fn dense(presence: &[bool], n: usize, t: usize) -> Layout {
+    /// The layout of the grid rows `at` of a dense lane-major presence mask
+    /// (`presence[l * t + r]`); a step's row counts from `at.start`.
+    fn dense(presence: &[bool], n: usize, t: usize, at: std::ops::Range<usize>) -> Layout {
         let step_all = planted(Bug::AbsentStepsNan);
-        let mut steps: Vec<usize> = Vec::with_capacity(if step_all { n * t } else { presence.iter().filter(|&&p| p).count() });
+        let present_at = |l: usize, r: usize| presence[l * t + at.start + r];
+        let len = at.end - at.start;
+        let mut steps: Vec<usize> = Vec::with_capacity(if step_all { n * len } else {
+            (0..n).map(|l| presence[l * t + at.start..l * t + at.end].iter().filter(|&&p| p).count()).sum()
+        });
         let mut off = vec![0usize; n + 1];
         for l in 0..n {
-            steps.extend((0..t).filter(|&r| step_all || presence[l * t + r]));
+            steps.extend((0..len).filter(|&r| step_all || present_at(l, r)));
             off[l + 1] = steps.len();
         }
         let present = step_all.then(|| steps.iter().enumerate().map(|(k, &r)| {
             let l = off.partition_point(|&o| o <= k) - 1;
-            presence[l * t + r]
+            present_at(l, r)
         }).collect());
         Layout { steps, off, present }
     }
 
-    /// The layout of a long panel: cell i at grid row `row[i]` of lane
-    /// `lane[i]`, timestamp-major (checked by the caller: `row` never
+    /// The layout of `t` grid rows of a long panel, from row `r0`: cell i at
+    /// grid row `row[i]` of lane `lane[i]`, timestamp-major (checked by the caller: `row` never
     /// decreases, every cell in range and at most once). A counting sort by
     /// lane keeps each lane's cells in row order. Also returns each cell's
     /// step, `pos[i]`, so that `run_long` gathers the inputs and scatters
     /// the outputs in cell order: the timestamp-major side is read and
     /// written in order, and only the lane-major side jumps (LUC-71).
-    fn long(row: &[usize], lane: &[usize], n: usize, t: usize) -> (Layout, Vec<usize>) {
+    fn long(row: &[usize], lane: &[usize], n: usize, r0: usize, t: usize) -> (Layout, Vec<usize>) {
         let off_by_one = planted(Bug::LongLaneOffByOne);
         let lane_of = |i: usize| if off_by_one { lane[i.saturating_sub(1)] } else { lane[i] };
         if planted(Bug::AbsentStepsNan) {
             // every lane steps on every grid row: dense, but only ever planted in the tests
-            let pos: Vec<usize> = (0..row.len()).map(|i| lane_of(i) * t + row[i]).collect();
+            let pos: Vec<usize> = (0..row.len()).map(|i| lane_of(i) * t + row[i] - r0).collect();
             let mut present = vec![false; n * t];
             for &k in &pos {
                 present[k] = true;
@@ -173,7 +181,7 @@ impl Layout {
         let mut pos = vec![0usize; row.len()];
         for i in 0..row.len() {
             let k = &mut cursor[lane_of(i)];
-            steps[*k] = row[i];
+            steps[*k] = row[i] - r0;
             pos[i] = *k;
             *k += 1;
         }
@@ -181,171 +189,286 @@ impl Layout {
     }
 }
 
-/// The batch schedule over a dense panel. `inputs[c][l * rows + r]` is input
-/// c of lane l at grid row r, `presence[l * rows + r]` whether lane l has
-/// that row, and `out[(j * lanes + l) * rows + r]` gets output j (NaN where
-/// absent). The caller has checked the shapes and the timestamps.
-pub(crate) fn run(ir: &Ir, inputs: &[&[f64]], presence: &[bool], lanes: usize, rows: usize, out: &mut [f64])
-                  -> PanelOverflow {
-    let (n, t) = (lanes, rows);
-    let layout = Layout::dense(presence, n, t);
-    // input columns gathered lane after lane (NaN where a lane steps while absent)
-    let compact: Vec<Vec<f64>> = inputs
-        .iter()
-        .map(|c| {
-            let mut v = Vec::with_capacity(layout.steps.len());
-            for l in 0..n {
-                v.extend((layout.off[l]..layout.off[l + 1]).map(|k| {
-                    if layout.present(k) { c[l * t + layout.steps[k]] } else { NAN }
-                }));
+/// Cells per block of the batch schedule (at least one grid row), chosen by
+/// measurement against no blocks (`bench/results.md`). Results never depend on it.
+pub(crate) const BLOCK_CELLS: usize = 1 << 18;
+
+/// The batch schedule's state between two blocks, and between two calls
+/// (design 0032, D3 and D4): each lane's kernels, and the state of the
+/// cross-lane nodes. The rest is scratch, kept so that a block allocates
+/// little.
+#[derive(Clone, Debug)]
+pub(crate) struct Run {
+    /// Fresh kernel state, copied for each new lane.
+    fresh: Vec<Op>,
+    lane_ops: Vec<Vec<Op>>,
+    /// By node: the cross-lane state of a `cs_account` or a portfolio.
+    cross: Vec<CrossState>,
+    slot: Vec<usize>,
+    bufs: Vec<Vec<f64>>,
+    compact: Vec<Vec<f64>>,
+    scratch: Scratch,
+    block: CsBlock,
+    folio: FolioBlock,
+}
+
+/// A node's state that belongs to the panel, not to a lane.
+#[derive(Clone, Debug)]
+enum CrossState {
+    None,
+    /// `cs_account`: each lane's latest non-NaN value, NaN until it has one.
+    Held(Vec<f64>),
+    Portfolio(Box<Portfolio>),
+}
+
+impl Run {
+    pub(crate) fn new(ir: &Ir, lanes: usize) -> Run {
+        let (slot, n_bufs) = plan(ir);
+        let cross = ir.ops.iter().map(|op| match op {
+            Op::Cs(Cs { op: CsOp::Account { .. }, .. }) => CrossState::Held(Vec::new()),
+            Op::Portfolio(p) => CrossState::Portfolio(p.clone()),
+            _ => CrossState::None,
+        }).collect();
+        let mut run = Run { fresh: ir.ops.clone(), lane_ops: Vec::new(), cross, slot, bufs: vec![Vec::new(); n_bufs],
+                            compact: vec![Vec::new(); ir.width()], scratch: Scratch::default(),
+                            block: CsBlock::new(0), folio: FolioBlock::default() };
+        run.add_lanes(lanes);
+        run
+    }
+
+    pub(crate) fn lanes(&self) -> usize {
+        self.lane_ops.len()
+    }
+
+    /// `more` lanes after the others, each with fresh state.
+    pub(crate) fn add_lanes(&mut self, more: usize) {
+        let n = self.lanes() + more;
+        self.lane_ops.resize_with(n, || self.fresh.clone());
+        for c in &mut self.cross {
+            match c {
+                CrossState::None => {}
+                CrossState::Held(h) => h.resize(n, NAN),
+                CrossState::Portfolio(p) => p.add_lanes(n),
             }
-            v
-        })
-        .collect();
-    let (bufs, slot, overflow) = execute(ir, &layout, &compact, n, t, None);
-    for (j, &o) in ir.outputs.iter().enumerate() {
-        let src = column(ir, o, &compact, &bufs, &slot);
-        for l in 0..n {
-            let dst = &mut out[(j * n + l) * t..(j * n + l + 1) * t];
-            dst.fill(NAN);
-            for k in layout.off[l]..layout.off[l + 1] {
-                if layout.present(k) {
-                    dst[layout.steps[k]] = output(src[k]); // every NaN as one NaN (LUC-137)
+        }
+        self.scratch.resize(n);
+        self.block = CsBlock::new(n);
+        self.folio = FolioBlock::default(); // sized on use
+    }
+
+    /// The next `rows` grid rows of a dense panel. `inputs[c][l * rows + r]`
+    /// is input c of lane l at grid row r, `presence[l * rows + r]` whether
+    /// lane l has that row, and `out[(j * lanes + l) * rows + r]` gets output
+    /// j (NaN where absent). The caller has checked the shapes and the
+    /// timestamps.
+    pub(crate) fn run_dense(&mut self, ir: &Ir, inputs: &[&[f64]], presence: &[bool], rows: usize, out: &mut [f64],
+                            block_cells: usize) -> PanelOverflow {
+        let (n, t) = (self.lanes(), rows);
+        let mut overflow = PanelOverflow::default();
+        let step = (block_cells / n.max(1)).max(1);
+        let mut r0 = 0;
+        while r0 < t {
+            let r1 = (r0 + step).min(t);
+            let layout = Layout::dense(presence, n, t, r0..r1);
+            // input columns gathered lane after lane (NaN where a lane steps while absent)
+            for (v, c) in self.compact.iter_mut().zip(inputs) {
+                v.clear();
+                v.reserve_exact(layout.steps.len());
+                for l in 0..n {
+                    v.extend((layout.off[l]..layout.off[l + 1]).map(|k| {
+                        if layout.present(k) { c[l * t + r0 + layout.steps[k]] } else { NAN }
+                    }));
+                }
+            }
+            self.execute(ir, &layout, r0, r1 - r0, &mut overflow, None);
+            for (j, &o) in ir.outputs.iter().enumerate() {
+                let src = column(ir, o, &self.compact, &self.bufs, &self.slot);
+                for l in 0..n {
+                    let dst = &mut out[(j * n + l) * t + r0..(j * n + l) * t + r1];
+                    dst.fill(NAN);
+                    for k in layout.off[l]..layout.off[l + 1] {
+                        if layout.present(k) {
+                            dst[layout.steps[k]] = output(src[k]); // every NaN as one NaN (LUC-137)
+                        }
+                    }
+                }
+            }
+            r0 = r1;
+        }
+        overflow
+    }
+
+    /// The next `rows` grid rows of a long panel: `cells` present cells, cell
+    /// i at grid row `row[i]` (from 0 at each call) of lane `lane[i]`,
+    /// timestamp-major. `inputs[c][i]` is input c of cell i. `select` lists
+    /// the outputs to store, by position in `ir.outputs` (`None`: every
+    /// output): `out[m * cells + i]` gets output `select[m]` of cell i. The
+    /// run itself doesn't depend on the selection: every node runs on the
+    /// same buffers, and only the scatter below reads it, so a stored output
+    /// has the same bits. Memory is proportional to a block's cells, never to
+    /// `lanes * rows`. The caller has checked the shapes, the cells, the
+    /// timestamps and the selection. `absent`, if given, gets the portfolio's
+    /// fills in absent lanes, by grid row, then lane. Overflows and fills
+    /// name this call's rows.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_long(&mut self, ir: &Ir, inputs: &[&[f64]], row: &[usize], lane: &[usize], rows: usize,
+                           select: Option<&[usize]>, out: &mut [f64], mut absent: Option<&mut Vec<AbsentFill>>,
+                           block_cells: usize) -> PanelOverflow {
+        if planted(Bug::BatchRunStartsAfresh) {
+            *self = Run::new(ir, self.lanes());
+        }
+        let renumbered = planted(Bug::ChunkRenumbersLanes).then(|| by_arrival(lane, self.lanes()));
+        let lane = renumbered.as_deref().unwrap_or(lane);
+        let (n, cells) = (self.lanes(), row.len());
+        let mut overflow = PanelOverflow::default();
+        let all: Vec<usize>;
+        let select = match select {
+            Some(sel) => sel,
+            None => {
+                all = (0..ir.outputs.len()).collect();
+                &all
+            }
+        };
+        let shifted = planted(Bug::SelectedOutputShifted);
+        let (mut r0, mut i0) = (0, 0);
+        while r0 < rows {
+            // a block: at least one grid row, whole rows, and the rows without a cell after them
+            let mut i1 = (i0 + block_cells.max(1)).min(cells);
+            while i1 < cells && row[i1] == row[i1 - 1] {
+                i1 += 1;
+            }
+            let r1 = if i1 < cells { row[i1] } else { rows };
+            let (layout, pos) = Layout::long(&row[i0..i1], &lane[i0..i1], n, r0, r1 - r0);
+            // input columns gathered lane after lane, in cell order (NaN where a lane steps while absent)
+            for (v, c) in self.compact.iter_mut().zip(inputs) {
+                v.clear();
+                v.resize(layout.steps.len(), NAN);
+                for (&k, &x) in pos.iter().zip(&c[i0..i1]) {
+                    v[k] = x;
+                }
+            }
+            self.execute(ir, &layout, r0, r1 - r0, &mut overflow, absent.as_deref_mut());
+            for (m, &j) in select.iter().enumerate() {
+                let j = if shifted { select[(m + 1) % select.len()] } else { j };
+                let src = column(ir, ir.outputs[j], &self.compact, &self.bufs, &self.slot);
+                let dst = &mut out[m * cells + i0..m * cells + i1];
+                if planted(Bug::LongScatterNextStep) {
+                    for (d, &k) in dst.iter_mut().zip(&pos) {
+                        *d = output(src[(k + 1) % layout.steps.len()]);
+                    }
+                    continue;
+                }
+                for (d, &k) in dst.iter_mut().zip(&pos) {
+                    *d = output(src[k]); // every NaN as one NaN (LUC-137)
+                }
+            }
+            (r0, i0) = (r1, i1);
+        }
+        overflow
+    }
+
+    /// The batch schedule proper on one block of `t` grid rows, the first
+    /// being row `r0` of the call: node by node over the layout's steps, from
+    /// `compact` (the block's inputs) into `bufs`, both lane after lane.
+    fn execute(&mut self, ir: &Ir, layout: &Layout, r0: usize, t: usize, overflow: &mut PanelOverflow,
+               mut absent: Option<&mut Vec<AbsentFill>>) {
+        let (steps, off) = (&layout.steps[..], &layout.off[..]);
+        let Run { lane_ops, cross, slot, bufs, compact, scratch, block, folio, .. } = self;
+        for b in bufs.iter_mut().filter(|b| b.len() < steps.len()) {
+            b.clear();
+            b.resize(steps.len(), 0.0);
+        }
+        for i in 0..ir.ops.len() {
+            match &ir.ops[i] {
+                Op::Input(_) | Op::Slot(_) => continue,
+                Op::Cal(c) => {
+                    // a calendar field (LUC-119): its timestamp input's gathered column, cell by cell
+                    let mut mine = std::mem::take(&mut bufs[slot[i]]);
+                    c.fill(&compact[c.src], &mut mine[..steps.len()]);
+                    bufs[slot[i]] = mine;
+                }
+                Op::Cs(c) => {
+                    let mut mine = std::mem::take(&mut bufs[slot[i]]);
+                    {
+                        let col = |j: usize| column(ir, j, compact, bufs, slot);
+                        let args = (col(c.x), c.by.map(col), c.among.map(col));
+                        let held = match &mut cross[i] {
+                            CrossState::Held(h) => &mut h[..],
+                            _ => &mut [],
+                        };
+                        block.run(c, args, &mut mine, layout, t, scratch, held);
+                    }
+                    bufs[slot[i]] = mine;
+                }
+                Op::Portfolio(p) => {
+                    let mut mine = take_outputs(&ir.ops[i], i, slot, bufs);
+                    if let CrossState::Portfolio(state) = &mut cross[i] {
+                        let col = |j: usize| column(ir, j, compact, bufs, slot);
+                        let args: Vec<&[f64]> = p.args().iter().map(|&a| col(a)).collect();
+                        folio.run(state, &args, &mut mine, layout, r0, t, overflow, absent.as_deref_mut());
+                    }
+                    for (j, o) in mine.into_iter().enumerate() {
+                        bufs[slot[i + j]] = o;
+                    }
+                }
+                op => {
+                    let mut mine = take_outputs(op, i, slot, bufs);
+                    for (l, ops) in lane_ops.iter_mut().enumerate() {
+                        let (a, b) = (off[l], off[l + 1]);
+                        if a == b {
+                            continue;
+                        }
+                        let col = |j: usize| -> &[f64] { &column(ir, j, compact, bufs, slot)[a..b] };
+                        let mut outs: Vec<&mut [f64]> = mine.iter_mut().map(|o| &mut o[a..b]).collect();
+                        let mut local = Overflow::default();
+                        eval_node(&mut ops[i], &col, &mut outs, b - a, &mut local, 0);
+                        if local.count > 0 {
+                            overflow.add(local.count, r0 + steps[a + local.first_row], l);
+                        }
+                    }
+                    for (j, o) in mine.into_iter().enumerate() {
+                        bufs[slot[i + j]] = o;
+                    }
                 }
             }
         }
     }
-    overflow
 }
 
-/// The batch schedule over a long panel: `cells` present cells, cell i at
-/// grid row `row[i]` of lane `lane[i]`, timestamp-major. `inputs[c][i]` is
-/// input c of cell i. `select` lists the outputs to store, by position in
-/// `ir.outputs` (`None`: every output): `out[m * cells + i]` gets output
-/// `select[m]` of cell i. The run itself doesn't depend on the selection:
-/// every node runs on the same buffers, and only the scatter below reads
-/// it, so a stored output has the same bits. Memory is proportional to the
-/// cells, never to `lanes * rows`. The caller has checked the shapes, the
-/// cells, the timestamps and the selection. `absent`, if given, gets the
-/// portfolio's fills in absent lanes, by grid row, then lane.
+/// The planted bug of design 0032, §4: the lanes numbered in the order a chunk first shows them.
+fn by_arrival(lane: &[usize], n: usize) -> Vec<usize> {
+    let mut number = vec![ABSENT; n];
+    let mut next = 0;
+    lane.iter().map(|&l| {
+        if number[l] == ABSENT {
+            number[l] = next;
+            next += 1;
+        }
+        number[l]
+    }).collect()
+}
+
+/// The batch schedule over a whole dense panel, in one call (see `Run::run_dense`).
+pub(crate) fn run(ir: &Ir, inputs: &[&[f64]], presence: &[bool], lanes: usize, rows: usize, out: &mut [f64])
+                  -> PanelOverflow {
+    Run::new(ir, lanes).run_dense(ir, inputs, presence, rows, out, BLOCK_CELLS)
+}
+
+/// The batch schedule over a whole long panel, in one call (see `Run::run_long`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_long(ir: &Ir, inputs: &[&[f64]], row: &[usize], lane: &[usize], lanes: usize, rows: usize,
                        select: Option<&[usize]>, out: &mut [f64], absent: Option<&mut Vec<AbsentFill>>)
                        -> PanelOverflow {
-    let (n, t, cells) = (lanes, rows, row.len());
-    let (layout, pos) = Layout::long(row, lane, n, t);
-    // input columns gathered lane after lane, in cell order (NaN where a lane steps while absent)
-    let compact: Vec<Vec<f64>> = inputs
-        .iter()
-        .map(|c| {
-            let mut v = vec![NAN; layout.steps.len()];
-            for (&k, &x) in pos.iter().zip(c.iter()) {
-                v[k] = x;
-            }
-            v
-        })
-        .collect();
-    let (bufs, slot, overflow) = execute(ir, &layout, &compact, n, t, absent);
-    let all: Vec<usize>;
-    let select = match select {
-        Some(sel) => sel,
-        None => {
-            all = (0..ir.outputs.len()).collect();
-            &all
-        }
-    };
-    let shifted = planted(Bug::SelectedOutputShifted);
-    for (m, &j) in select.iter().enumerate() {
-        let j = if shifted { select[(m + 1) % select.len()] } else { j };
-        let src = column(ir, ir.outputs[j], &compact, &bufs, &slot);
-        let dst = &mut out[m * cells..(m + 1) * cells];
-        if planted(Bug::LongScatterNextStep) {
-            for (d, &k) in dst.iter_mut().zip(&pos) {
-                *d = output(src[(k + 1) % src.len()]);
-            }
-            continue;
-        }
-        for (d, &k) in dst.iter_mut().zip(&pos) {
-            *d = output(src[k]); // every NaN as one NaN (LUC-137)
-        }
-    }
-    overflow
+    Run::new(ir, lanes).run_long(ir, inputs, row, lane, rows, select, out, absent, BLOCK_CELLS)
 }
 
-/// Node `o`'s column in the lane-after-lane layout: a gathered input, or its buffer.
+/// Node `o`'s column in the lane-after-lane layout: a gathered input, or its
+/// buffer (which may be longer than the block's steps).
 fn column<'a>(ir: &Ir, o: usize, compact: &'a [Vec<f64>], bufs: &'a [Vec<f64>], slot: &[usize]) -> &'a [f64] {
     match &ir.ops[o] {
         Op::Input(k) => &compact[*k],
         _ => &bufs[slot[o]],
     }
-}
-
-/// The batch schedule proper, node by node over the layout's steps: the
-/// node buffers (lane after lane, like `compact`), the buffer of each node,
-/// and the overflows.
-fn execute(ir: &Ir, layout: &Layout, compact: &[Vec<f64>], n: usize, t: usize,
-           mut absent: Option<&mut Vec<AbsentFill>>) -> (Vec<Vec<f64>>, Vec<usize>, PanelOverflow) {
-    let (steps, off) = (&layout.steps[..], &layout.off[..]);
-    let (slot, n_bufs) = plan(ir);
-    let mut bufs: Vec<Vec<f64>> = (0..n_bufs).map(|_| vec![0.0f64; steps.len()]).collect();
-    let mut lane_ops: Vec<Vec<Op>> = (0..n).map(|_| ir.ops.clone()).collect(); // fresh state per lane
-    let mut overflow = PanelOverflow::default();
-    let mut scratch = Scratch::default();
-    scratch.resize(n);
-    let mut block = CsBlock::new(n);
-    for i in 0..ir.ops.len() {
-        match &ir.ops[i] {
-            Op::Input(_) | Op::Slot(_) => continue,
-            Op::Cal(c) => {
-                // a calendar field (LUC-119): its timestamp input's gathered column, cell by cell
-                let mut mine = std::mem::take(&mut bufs[slot[i]]);
-                c.fill(&compact[c.src], &mut mine);
-                bufs[slot[i]] = mine;
-            }
-            Op::Cs(c) => {
-                let mut mine = std::mem::take(&mut bufs[slot[i]]);
-                {
-                    let col = |j: usize| column(ir, j, compact, &bufs, &slot);
-                    let args = (col(c.x), c.by.map(col), c.among.map(col));
-                    block.run(c, args, &mut mine, layout, t, &mut scratch);
-                }
-                bufs[slot[i]] = mine;
-            }
-            Op::Portfolio(p) => {
-                let mut mine = take_outputs(&ir.ops[i], i, &slot, &mut bufs);
-                {
-                    let col = |j: usize| column(ir, j, compact, &bufs, &slot);
-                    let args: Vec<&[f64]> = p.args().iter().map(|&a| col(a)).collect();
-                    let mut state = (**p).clone(); // fresh state for this run
-                    state.add_lanes(n);
-                    run_portfolio(&mut state, &args, &mut mine, layout, t, &mut overflow, absent.as_deref_mut());
-                }
-                for (j, o) in mine.into_iter().enumerate() {
-                    bufs[slot[i + j]] = o;
-                }
-            }
-            op => {
-                let mut mine = take_outputs(op, i, &slot, &mut bufs);
-                for l in 0..n {
-                    let (a, b) = (off[l], off[l + 1]);
-                    if a == b {
-                        continue;
-                    }
-                    let col = |j: usize| -> &[f64] { &column(ir, j, compact, &bufs, &slot)[a..b] };
-                    let mut outs: Vec<&mut [f64]> = mine.iter_mut().map(|o| &mut o[a..b]).collect();
-                    let mut local = Overflow::default();
-                    eval_node(&mut lane_ops[l][i], &col, &mut outs, b - a, &mut local, 0);
-                    if local.count > 0 {
-                        overflow.add(local.count, steps[a + local.first_row], l);
-                    }
-                }
-                for (j, o) in mine.into_iter().enumerate() {
-                    bufs[slot[i + j]] = o;
-                }
-            }
-        }
-    }
-    (bufs, slot, overflow)
 }
 
 /// The batch schedule's portfolio node: every grid row goes through
@@ -361,88 +484,102 @@ fn execute(ir: &Ir, layout: &Layout, compact: &[Vec<f64>], n: usize, t: usize,
 /// Overflows (a tick, or a lot the node can't apply, design 0015 §14) go to
 /// `panel_overflow` with the `(row, lane)` they happened at, and fills in
 /// absent lanes, which have no cell to scatter to, to `absent`.
-fn run_portfolio(state: &mut Portfolio, args: &[&[f64]], mine: &mut [Vec<f64>], layout: &Layout, t: usize,
-                 panel_overflow: &mut PanelOverflow, mut absent: Option<&mut Vec<AbsentFill>>) {
-    const B: usize = PORTFOLIO_BLOCK_ROWS;
-    let (steps, off) = (&layout.steps[..], &layout.off[..]);
-    let (n, n_args, n_out) = (state.lanes(), state.args().len(), portfolio::N_OUT);
-    let mut cursor: Vec<usize> = off[..n].to_vec();
-    // a block's cells, lane-major: cell (l, rr) at l * B + rr; arg a at (a * n + l) * B + rr, output m likewise
-    let mut pos = vec![ABSENT; n * B];
-    let mut block_args = vec![NAN; n_args * n * B];
-    let mut block_out = vec![NAN; n_out * n * B];
-    let mut present = vec![false; n];
-    let mut row_args = vec![NAN; n_args * n];
-    let mut out = vec![NAN; n * n_out];
-    let mut overflow = Overflow::default();
-    let mut r0 = 0;
-    while r0 < t {
-        let r1 = (r0 + B).min(t);
-        pos.fill(ABSENT);
-        // gather: lane by lane, reading each lane's next rows in order
-        for l in 0..n {
-            let mut k = cursor[l];
-            while k < off[l + 1] && steps[k] < r1 {
-                let r = steps[k];
-                if layout.present(k) {
-                    pos[l * B + r - r0] = k;
-                    for (a, c) in args.iter().enumerate() {
-                        block_args[(a * n + l) * B + r - r0] = c[k];
-                    }
-                }
-                k += 1;
-            }
-            cursor[l] = k;
-        }
-        // each row of the block through `portfolio_row`; an absent lane's args are stale (not read)
-        for rr in 0..r1 - r0 {
+#[derive(Clone, Debug, Default)]
+struct FolioBlock {
+    /// A block's cells, lane-major: cell (l, rr) at l * B + rr.
+    pos: Vec<usize>,
+    /// Arg a of a cell at (a * n + l) * B + rr, output m likewise.
+    args: Vec<f64>,
+    out: Vec<f64>,
+}
+
+impl FolioBlock {
+    /// `t` grid rows, the first being row `at` of the call.
+    #[allow(clippy::too_many_arguments)]
+    fn run(&mut self, state: &mut Portfolio, args: &[&[f64]], mine: &mut [Vec<f64>], layout: &Layout, at: usize,
+           t: usize, panel_overflow: &mut PanelOverflow, mut absent: Option<&mut Vec<AbsentFill>>) {
+        const B: usize = PORTFOLIO_BLOCK_ROWS;
+        let (steps, off) = (&layout.steps[..], &layout.off[..]);
+        let (n, n_args, n_out) = (state.lanes(), state.args().len(), portfolio::N_OUT);
+        let mut cursor: Vec<usize> = off[..n].to_vec();
+        self.pos.resize(n * B, ABSENT);
+        self.args.resize(n_args * n * B, NAN);
+        self.out.resize(n_out * n * B, NAN);
+        let FolioBlock { pos, args: block_args, out: block_out } = self;
+        let mut present = vec![false; n];
+        let mut row_args = vec![NAN; n_args * n];
+        let mut out = vec![NAN; n * n_out];
+        let mut overflow = Overflow::default();
+        let mut r0 = 0;
+        while r0 < t {
+            let r1 = (r0 + B).min(t);
+            pos.fill(ABSENT);
+            // gather: lane by lane, reading each lane's next rows in order
             for l in 0..n {
-                present[l] = pos[l * B + rr] != ABSENT;
-                if present[l] {
-                    for a in 0..n_args {
-                        row_args[a * n + l] = block_args[(a * n + l) * B + rr];
+                let mut k = cursor[l];
+                while k < off[l + 1] && steps[k] < r1 {
+                    let r = steps[k];
+                    if layout.present(k) {
+                        pos[l * B + r - r0] = k;
+                        for (a, c) in args.iter().enumerate() {
+                            block_args[(a * n + l) * B + r - r0] = c[k];
+                        }
+                    }
+                    k += 1;
+                }
+                cursor[l] = k;
+            }
+            // each row of the block through `portfolio_row`; an absent lane's args are stale (not read)
+            for rr in 0..r1 - r0 {
+                for l in 0..n {
+                    present[l] = pos[l * B + rr] != ABSENT;
+                    if present[l] {
+                        for a in 0..n_args {
+                            row_args[a * n + l] = block_args[(a * n + l) * B + rr];
+                        }
+                    }
+                }
+                let before = overflow.count;
+                portfolio_row(state, &present, &row_args, &mut out, &mut overflow, at + r0 + rr);
+                if overflow.count > before {
+                    let lane = state.take_overflow_lane().unwrap_or(0);
+                    panel_overflow.add(overflow.count - before, at + r0 + rr, lane);
+                }
+                for l in 0..n {
+                    if present[l] {
+                        for m in 0..n_out {
+                            block_out[(m * n + l) * B + rr] = out[l * n_out + m];
+                        }
+                    }
+                }
+                if let Some(fills) = absent.as_deref_mut() {
+                    state.take_absent_fills(&present, &mut out, at + r0 + rr, fills);
+                }
+            }
+            // scatter: output by output, lane by lane, in order
+            for (m, o) in mine.iter_mut().enumerate() {
+                for l in 0..n {
+                    for rr in 0..r1 - r0 {
+                        let k = pos[l * B + rr];
+                        if k != ABSENT {
+                            o[k] = block_out[(m * n + l) * B + rr];
+                        }
                     }
                 }
             }
-            let before = overflow.count;
-            portfolio_row(state, &present, &row_args, &mut out, &mut overflow, r0 + rr);
-            if overflow.count > before {
-                let lane = state.take_overflow_lane().unwrap_or(0);
-                panel_overflow.add(overflow.count - before, r0 + rr, lane);
-            }
-            for l in 0..n {
-                if present[l] {
-                    for m in 0..n_out {
-                        block_out[(m * n + l) * B + rr] = out[l * n_out + m];
-                    }
-                }
-            }
-            if let Some(fills) = absent.as_deref_mut() {
-                state.take_absent_fills(&present, &mut out, r0 + rr, fills);
-            }
+            r0 = r1;
         }
-        // scatter: output by output, lane by lane, in order
-        for (m, o) in mine.iter_mut().enumerate() {
-            for l in 0..n {
-                for rr in 0..r1 - r0 {
-                    let k = pos[l * B + rr];
-                    if k != ABSENT {
-                        o[k] = block_out[(m * n + l) * B + rr];
-                    }
-                }
-            }
-        }
-        r0 = r1;
     }
 }
 
-/// Rows per block of the portfolio's batch schedule (`run_portfolio`).
+/// Rows per block of the portfolio's batch schedule (`FolioBlock`).
 const PORTFOLIO_BLOCK_ROWS: usize = 16;
 
 /// The batch schedule's `cs` node: rows go through `cs_row` one by one, but
 /// the lanes' values are transposed into row order a block of rows at a
 /// time, reading each lane's slice in order, so the gather and the scatter
 /// stay in cache however many lanes there are.
+#[derive(Clone, Debug)]
 struct CsBlock {
     n: usize,
     x: Vec<f64>,
@@ -465,19 +602,19 @@ impl CsBlock {
 
     /// Node `c` over every grid row: `args` are its gathered argument columns
     /// (lane after lane, at the layout's steps), `mine` its output column in
-    /// the same layout.
+    /// the same layout. `held`: a `cs_account`'s, each lane's latest non-NaN
+    /// value so far (NaN before its first), empty for the others.
+    #[allow(clippy::too_many_arguments)]
     fn run(&mut self, c: &Cs, args: (&[f64], Option<&[f64]>, Option<&[f64]>), mine: &mut [f64], layout: &Layout,
-           t: usize, scratch: &mut Scratch) {
+           t: usize, scratch: &mut Scratch, held: &mut [f64]) {
         let (x, by, among) = args;
         let (steps, off) = (&layout.steps[..], &layout.off[..]);
         let other_row = planted(Bug::CsReadsOtherRow);
         let n = self.n;
-        // `cs_account`: each lane's latest non-NaN value, from fresh (NaN) at the first row
         let account = match c.op {
             CsOp::Account { n, sleeve } => Some((n, f64::from_bits(sleeve))),
             _ => None,
         };
-        let mut held = vec![NAN; if account.is_some() { n } else { 0 }];
         let mut cursor: Vec<usize> = off[..n].to_vec();
         let mut r0 = 0;
         while r0 < t {
@@ -528,7 +665,7 @@ impl CsBlock {
                             *h = x;
                         }
                     }
-                    scratch.account(&held, n_sleeves, sleeve);
+                    scratch.account(held, n_sleeves, sleeve);
                 } else {
                     scratch.row(c);
                 }

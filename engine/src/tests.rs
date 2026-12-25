@@ -264,7 +264,7 @@ pub(crate) const TICKED: &str = "weir-ir 5\ninputs 2\nnodes 8\ninput 0 1 0.0\nir
 
 /// Deterministic test data: `n` columns of `t` values with NaNs, infinities and
 /// (for `ticked`) whole tick counts, some near 2^53 so sums overflow.
-fn columns(n: usize, t: usize, seed: u64, ticked: bool) -> Vec<Vec<f64>> {
+pub(crate) fn columns(n: usize, t: usize, seed: u64, ticked: bool) -> Vec<Vec<f64>> {
     let mut s = seed | 1;
     let mut next = move || {
         s ^= s << 13;

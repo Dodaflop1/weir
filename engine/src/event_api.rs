@@ -1392,7 +1392,7 @@ impl Program {
         }
         let mut widened: Vec<&[f64]> = inputs.to_vec();
         widened.extend(ev_cols.iter().map(|c| &c[..]));
-        let o = batch::run(ir, &widened, t, out);
+        let o = batch::Run::new(ir).run(ir, &widened, t, out);
         Ok(Overflows { count: o.count, first_row: (o.count > 0).then_some(o.first_row) })
     }
 
@@ -1438,7 +1438,7 @@ impl Program {
                          events: &[EventColumns], select: Option<&[usize]>, actions: usize, out: &mut [f64],
                          absent: Option<&mut Vec<AbsentFill>>) -> Result<PanelOverflows, TickError> {
         let ir = &self.inner.ir;
-        self.check_panel_long(inputs, row, lane, lanes, rows, select, out.len())?;
+        self.check_panel_long(inputs, row, lane, lanes, rows, select, out.len(), &[])?;
         if events.len() != ir.events.len() {
             return Err(TickError::EventTables { expected: ir.events.len(), got: events.len() });
         }

@@ -125,6 +125,11 @@ pub(crate) enum Bug {
     LongScatterNextStep,
     /// A `cs` node of the batch schedule reads each lane's previous row (another timestamp) instead of this one.
     CsReadsOtherRow,
+    // a backtest in chunks (design 0032, §4)
+    /// A `BatchRun` or `PanelBatchRun` starts every call with fresh kernels.
+    BatchRunStartsAfresh,
+    /// A `PanelBatchRun` numbers each chunk's lanes in the order the chunk first shows them.
+    ChunkRenumbersLanes,
     // output selection on the long layout (design 0017, phase 5)
     /// A selected output is written to the next selected output's column.
     SelectedOutputShifted,
