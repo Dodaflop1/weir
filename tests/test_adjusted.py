@@ -322,7 +322,8 @@ class Compatibility(unittest.TestCase):
         changed = [k for k in before if now[k] != before[k]
                    and k != "explain_W0501"  # LUC-119 and LUC-142 reword W0501's explanation
                    and k not in ("explain_W0220", "explain_W0221")  # LUC-150: they name the real `restated=`
-                   and k not in ("explain_W0232", "explain_W0405")]  # design 0036's phase 5 adds a paragraph to each: test_scaling checks the rest
+                   # design 0036's phase 5 adds a paragraph to each: test_scaling checks the rest
+                   and k not in ("explain_W0232", "explain_W0405")]
         self.assertEqual(changed, [])
 
     def test_a_program_without_adjusted_has_no_actions_input(self):

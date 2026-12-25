@@ -1116,7 +1116,7 @@ def rust_fields(path, name) -> list:
     import re
     with open(os.path.join(HERE, "..", "engine", "src", path), encoding="utf-8") as f:
         src = f.read()
-    body = re.search(r"pub(?:\(crate\))? struct %s \{(.*?)\n\}" % name, src, re.S).group(1)
+    body = re.search(r"pub(?:\((?:crate|super)\))? struct %s \{(.*?)\n\}" % name, src, re.S).group(1)
     return re.findall(r"^\s+(?:pub(?:\(crate\))? )?(\w+):", body, re.M)
 
 
