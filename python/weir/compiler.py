@@ -387,6 +387,11 @@ class IR:
         from .events import ADJUST
         return any(n.op == "ev" and int(n.params[1]) == ADJUST for n in self.nodes)
 
+    @cached_property
+    def gaps(self) -> bool:
+        """Whether the `actions` input has a `gap` field, for back-adjusted prices (design 0020, phase 5): IR 33."""
+        return any(spec.decl.gaps for spec in self.events)
+
     def to_text(self, table=None) -> str:
         """Serialised form read by the Rust engine. One node per line:
         ``<op> <nargs> <args...> <nparams> <params...>``. A ``scan`` line is
@@ -418,8 +423,9 @@ class IR:
         ``absent="hold"`` (LUC-176) and a strategy with capacity, funding and
         a stop, target or breakeven (LUC-178) are IR 27, whatever else they
         have. A broker or portfolio paid cash dividends (design 0020, phase
-        4) is IR 33, whatever else it has."""
-        if self.dividends:  # design 0020, phase 4
+        4) and a program with back-adjusted prices (its phase 5) are IR 33,
+        whatever else they have."""
+        if self.dividends or self.gaps:  # design 0020, phases 4 and 5
             lines = [f"weir-ir {DIVIDENDS_IR_VERSION}", *self.declarations()]
         elif self.corrected:  # LUC-176, LUC-178
             lines = [f"weir-ir {CORRECTED_IR_VERSION}", *self.declarations()]
@@ -1023,6 +1029,7 @@ def _adjusted_return(name, ty, loc) -> Diagnostic:
 # design 0020: the event input a program that adjusts prices reads, and its fields (§4.2)
 ACTIONS = "actions"
 ACTION_FIELDS = (("effective", Time), ("split", Ratio), ("cash", Price), ("roll", Ratio))
+GAP_FIELD = ("gap", Price)  # phase 5: a difference roll's new - old, in a program with back-adjusted prices (IR 33)
 
 
 def _futures_arg(futures):
@@ -1298,7 +1305,7 @@ class Signal:
         from . import expr as _expr
         close = next((c for (n, ty), c in zip(inputs, columns) if n == "close" and (ty == Price or ty.tick is not None)),
                      None)
-        ctx = {"k": len(decls), "close": close, "uses": [], "cache": {}}
+        ctx = {"k": len(decls), "close": close, "uses": [], "cache": {}, "chain": self.futures is not None}
         _expr._ADJUST.append(ctx)
         try:
             out, trace_diags = self._trace(args, ret_ty, where)
@@ -1348,10 +1355,12 @@ class Signal:
 
     def _actions_decl(self, inputs, ctx):
         """The `actions` event input (design 0020, §4.2): fields `effective`, `split`, `cash` and `roll`; visible
-        from the first row starting at or after `known_at` (`bar` 0), per instrument."""
-        from .events import EventDecl
+        from the first row starting at or after `known_at` (`bar` 0), per instrument. With back-adjusted prices
+        (phase 5) it has a fifth, `gap`."""
+        from .events import GAP, EventDecl
         t = next(i for i, (n, ty) in enumerate(inputs) if ty is not None and ty.is_time and not n.startswith("_"))
-        return EventDecl(ACTIONS, ACTION_FIELDS, 0.0, None, None, 0.0, "instrument", False, False, None, None, None,
+        fields = ACTION_FIELDS + ((GAP_FIELD,) if ("read", GAP) in ctx["cache"] else ())
+        return EventDecl(ACTIONS, fields, 0.0, None, None, 0.0, "instrument", False, False, None, None, None,
                          t, ctx["uses"][0], real_midnights=True, actions=True)
 
     def _event_decls(self, where, inputs) -> list:
@@ -1679,7 +1688,7 @@ class Signal:
                 table = table.frame
             elif decl.actions:  # design 0020: the actions table, or the event input it becomes
                 from . import actions
-                table = actions.events(table)
+                table = actions.for_program(actions.events(table), decl, self.name)
             tables.append(events.prepare(decl, table, single=single))
         return cols, tables
 
@@ -1863,9 +1872,9 @@ class Signal:
         close = self._adjust_close()
         exposed = self._exposed_outputs()
         bad_rows, across_rows = [], []
-        for p, c, (_, roll, cash, step) in zip(present, cols, lanes):
+        for p, c, (_, roll, cash, step, gap) in zip(present, cols, lanes):
             if self.ir.splits:  # design 0020, phase 3: the broker splits on its bar; only a roll is left (W0217)
-                step = actions.lane_roll_steps(roll)
+                step = actions.lane_roll_steps(roll, gap)
             ccol = None if close is None else self._close_prices(c[close[0]], close[1])
             hcol = self._exposure([np.asarray(out[j])[out_of[p]] for j in exposed]) if exposed else None
             bad, across = actions.lane_checks(cash, step, ccol, hcol)
@@ -1917,11 +1926,11 @@ class Signal:
         return layout.cache["adjust"]
 
     def _rust_channels(self, layout: "Layout", present):
-        """Design 0020: each lane's adjust kernel channels from the Rust engine, ``[None, roll, cash, step]`` per
-        lane (what the checks read), from a backtest of a program of three `adjust` reads over the `actions` input
+        """Design 0020: each lane's adjust kernel channels from the Rust engine, ``[None, roll, cash, step, gap]``
+        per lane (what the checks read; ``gap`` None without a `gap` field), from a backtest of a program of `adjust` reads over the `actions` input
         and the time input it joins; None if the Rust engine refuses it (a row over the capacity)."""
         from . import engine_rust
-        from .events import ADJUST, CASH, ROLL, STEP
+        from .events import ADJUST, CASH, GAP, ROLL, STEP
         if self.ir.futures is not None:  # design 0038: a chain's roll may have no factor, which only a chain takes
             return None
         k = next(i for i, spec in enumerate(self.ir.events) if spec.decl.actions)
@@ -1932,8 +1941,9 @@ class Signal:
             decl = copy.copy(spec.decl)
             decl.t_input = 0
             nodes = [Node("ev", (), (0.0, float(ADJUST), -1.0, float(c), 0.0), ty)
-                     for c, ty in ((CASH, Price), (STEP, Ratio), (ROLL, Ratio))]
-            mini = IR([self.ir.inputs[spec.decl.t_input]], nodes, [0, 1, 2], events=[EventSpec(decl, spec.nodes)])
+                     for c, ty in ((CASH, Price), (STEP, Ratio), (ROLL, Ratio))
+                     + (((GAP, Price),) if decl.gaps else ())]
+            mini = IR([self.ir.inputs[spec.decl.t_input]], nodes, list(range(len(nodes))), events=[EventSpec(decl, spec.nodes)])
             prog = self.__dict__["_channels_program"] = engine_rust.RustProgram(mini)
         tcol = [layout.arrays[self.ir.events[k].decl.t_input]]
         ev = {"events": [layout.events[k]], "actions": layout.cache.get("actions")}
@@ -1948,7 +1958,7 @@ class Signal:
             if "reserve_actions" in str(e):
                 return None
             raise
-        return [[None, out[2][p], out[0][p], out[1][p]] for p in present]
+        return [[None, out[2][p], out[0][p], out[1][p], out[3][p] if len(out) > 3 else None] for p in present]
 
     def _run(self, layout: "Layout", eng, outputs=None, absent_fills=None) -> np.ndarray:
         """``backtest``'s second step: the engine's raw outputs, (k, T) for one
@@ -2136,7 +2146,7 @@ class Signal:
         table = self._saved_table(contracts)
         if self.ir.derived:
             return self._calendar_saved_text(table)
-        version = (DIVIDENDS_IR_VERSION if self.ir.dividends  # design 0020, phase 4
+        version = (DIVIDENDS_IR_VERSION if self.ir.dividends or self.ir.gaps  # design 0020, phases 4 and 5
                    else CORRECTED_IR_VERSION if self.ir.corrected
                    else FUTURES_IR_VERSION if self.ir.futures is not None
                    else ACCOUNT_RULES_IR_VERSION if self.ir.account_rules
@@ -2195,7 +2205,7 @@ class Signal:
         ``derived``) among the declarations, where the fingerprint doesn't read them."""
         from . import __version__
         from . import calendars as cals
-        version = (DIVIDENDS_IR_VERSION if self.ir.dividends  # design 0020, phase 4: IR 33
+        version = (DIVIDENDS_IR_VERSION if self.ir.dividends or self.ir.gaps  # design 0020, phases 4 and 5: IR 33
                    else CORRECTED_IR_VERSION if self.ir.corrected  # LUC-176, LUC-178: IR 27
                    else FUTURES_IR_VERSION if self.ir.futures is not None  # design 0038: IR 26
                    else ACCOUNT_RULES_IR_VERSION if self.ir.account_rules else CALENDAR_IR_VERSION)  # 0037: IR 25
@@ -2468,7 +2478,7 @@ class LiveSignal(EventsMixin):
         now = self._events.now() if self._events is not None else None
         # The engine rejects a timestamp older than the last one before any kernel runs (#3).
         outs = self.signal.output_names
-        r0 = self._stream.adjust_state().r if self._watch and self.signal.ir.splits else None
+        r0 = self._stream.adjust_state().rolled() if self._watch and self.signal.ir.splits else None
         run = self._stream.update if outs is None else self._stream.update_all
         try:
             out = run(values)
@@ -2485,7 +2495,7 @@ class LiveSignal(EventsMixin):
                 self._log[n].append(v)
         if self._watch:
             st = self._stream.adjust_state()
-            step = st.s if r0 is None else float(_actions().roll_steps(r0, st.r)[0])  # design 0020, phase 3
+            step = st.s if r0 is None else float(_actions().roll_steps(r0, st.rolled())[0])  # design 0020, phase 3
             self._watch_row(st, st.d, step, values, [out[self.signal.output_names[j]]
                                                      for j in self.signal._exposed_outputs()], self._row - 1)
         if self._events is not None:
@@ -2587,13 +2597,13 @@ class LiveSignal(EventsMixin):
         if self.signal.ir.splits:
             from .orders import check_split_column
             check_split_column(self.signal, arrays)
-        r0 = self._stream.adjust_state().r if self._watch and self.signal.ir.splits else None
+        r0 = self._stream.adjust_state().rolled() if self._watch and self.signal.ir.splits else None
         # the engine checks the timestamps continue from the last tick
         out = (self._stream.feed(arrays) if tables is None
                else self._stream.feed(arrays, [("global", tb) for tb in tables]))
         if self._watch:  # design 0020: each row fed, as `update` checks it
             st, exposed = self._stream.adjust_state(), self.signal._exposed_outputs()
-            for r, (d, step, roll) in enumerate(self._stream.adjust_fed):
+            for r, (d, step, *roll) in enumerate(self._stream.adjust_fed):
                 if r0 is not None:  # design 0020, phase 3: a broker that splits is exposed to the rolls alone
                     step, r0 = float(_actions().roll_steps(r0, roll)[0]), roll
                 self._watch_row(st, d, step, [c[r] for c in arrays], [out[j][r] for j in exposed], self._row)

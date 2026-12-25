@@ -81,11 +81,16 @@ class _AdjustState:
         self._get, self._set = get, set_memo
 
     def _state(self):
-        buf = (ctypes.c_double * 8)()
-        self._get(buf, 8)
+        buf = (ctypes.c_double * 9)()
+        self._get(buf, 9)
         return list(buf)
 
-    r = property(lambda self: self._state()[2])  # the product of the rolls (design 0020, phase 3's W0217)
+    def rolled(self) -> tuple:
+        """The product of the rolls and the sum of their gaps (``engine_py.AdjustState.rolled``, for W0217)."""
+        st = self._state()
+        return st[2], st[8]
+
+    r = property(lambda self: self._state()[2])
     d = property(lambda self: self._state()[3])
     s = property(lambda self: self._state()[4])
     pending_count = property(lambda self: int(self._state()[7]))
@@ -985,7 +990,7 @@ class RustStream:
         out = np.empty((self._n_out, T))
         pos = [0] * len(ends)
         adjust = self.adjust_state()
-        self.adjust_fed = np.empty((T, 3)) if adjust is not None else None  # design 0020: each row's (D, step, R)
+        self.adjust_fed = np.empty((T, 4)) if adjust is not None else None  # design 0020: each row's (D, step, R, G)
         try:
             for t in range(T):
                 for k, h in enumerate(ends):
@@ -993,7 +998,7 @@ class RustStream:
                 out[:, t] = self.update_all([c[t] for c in cols])
                 if adjust is not None:
                     st = adjust._state()
-                    self.adjust_fed[t] = (st[3], st[4], st[2])
+                    self.adjust_fed[t] = (st[3], st[4], st[2], st[8])
             for k in range(len(ends)):
                 self._push_table(k, events[k][1], pos[k], np.inf)
         except BaseException:

@@ -340,7 +340,17 @@ Fix: compare the price that traded (`close > 5`), turn the adjusted value
 into the shares trading on that row first
 (`as_traded(ema(adjusted(close), 20)) > 5`), or use a ratio
 (`cs_rank(adjusted(close) / lag(adjusted(close), 252))`). For a vendor's
-series, load raw prices and an actions table (`weir.actions.unadjust`).""",
+series, load raw prices and an actions table (`weir.actions.unadjust`).
+
+A back-adjusted futures price (`adjusted(close, method="difference")`, or a
+vendor's `close: BackAdjustedPrice`) is a price moved by the sum of the rolls'
+gaps, an offset that depends on where the data starts (a vendor's: on later
+rolls). Two of them subtract to a price and compare, a price shifts one, and
+an average (`ema`, `rolling_mean`, `vwap`) is one again. This error is
+anything whose answer changes with the offset: a ratio or return, `log`, a
+multiple, a sum, and every fixed level, 0 included. Use a difference
+(`p - lag(p, 1)`), divide it by a price that traded
+(`(p - lag(p, 20)) / close`), or adjust by ratio (`adjusted(close)`).""",
     "W0215": """An adjusted quantity where a price that traded is needed (design 0020).
 
 The broker trades real prices and real share counts. An adjusted level is in
@@ -362,6 +372,9 @@ at an adjusted level fills at a price that never traded. Refused:
 - `as_traded(x)` of a vendor's series (`AdjustedPrice` as supplied): Weir
   doesn't know its factors; give raw prices and `actions=` instead.
 
+A back-adjusted futures price (`adjusted(close, method="difference")`, or a
+vendor's `BackAdjustedPrice`) is refused in the same places.
+
 Allowed: ratios built from adjusted values, which have no scale, anywhere a
 ratio is taken: `from_entry(r)`, `trail(from_entry(r))`, `entry=`.
 
@@ -375,6 +388,10 @@ is known at the row; or set the level relative to the fill, `from_entry(-0.02)`.
 - `dividends=` is `True` or `False`, and only for prices (a dividend doesn't
   change the share count). `adjusted(x, dividends=True)` needs the signal's
   raw `close: Price` input: a dividend's factor is `1 - D / previous close`.
+- `method=` is `"ratio"` (the default) or `"difference"`, which moves futures
+  prices by their rolls' gaps: not for a volume, with `dividends=True` or in a
+  program that trades a futures chain. One program uses one method: its
+  actions table holds one kind of roll.
 - `as_traded(x)` needs a value derived with `adjusted()`.
 - A signal that adjusts needs exactly one `Time` input (an action is applied on
   the first row at or after its effective time), and none of its inputs may be

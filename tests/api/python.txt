@@ -5,6 +5,7 @@
 weir: command
 weir.AdjustedPrice: unit
 weir.AdjustedVolume: unit
+weir.BackAdjustedPrice: unit
 weir.Bool: unit
 weir.Breakeven: class
 weir.Breakeven(moves): argument 2, default 'stop'
@@ -2343,6 +2344,7 @@ weir.actions.unadjust(volumes): keyword, default ()
 weir.adjusted: function
 weir.adjusted(): gives weir.Expr
 weir.adjusted(dividends): argument 2, default False
+weir.adjusted(method): argument 3, default 'ratio'
 weir.adjusted(x): argument 1, required
 weir.as_float: function
 weir.as_float(): gives weir.Expr

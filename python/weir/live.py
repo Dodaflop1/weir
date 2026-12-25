@@ -51,8 +51,11 @@ def _check_action(values, known, label) -> None:
     """A live action (design 0020): ``weir.actions.validate``'s checks, as a backtest's table passes them, and W0911
     when it was announced after it took effect. Raises before anything changes."""
     from . import actions
-    effective, split, cash, roll = values
-    actions.validate(effective, split, cash, roll, lambda _: f"an action of `{label}`")
+    effective, split, cash, roll, *gap = values
+    where = lambda _: f"an action of `{label}`"  # noqa: E731
+    actions.validate(effective, split, cash, roll, where, *gap)
+    if gap:
+        actions.only_gaps(split, cash, roll, where)
     if known > effective:
         warnings.warn(actions.late_warning(f"an action of `{label}` was"), _warning(), stacklevel=5)
 
@@ -175,8 +178,10 @@ class LiveEvents:
         decl = self.decls[k]
         declared = [f for f, _ in decl.fields]
         if decl.actions:  # design 0020: a split, a dividend or a roll; the other fields keep their defaults
-            from .actions import DEFAULTS
-            fields = {**DEFAULTS, **fields}
+            from .actions import DEFAULTS, GAP_DEFAULT, method_error
+            fields = {**DEFAULTS, **(GAP_DEFAULT if decl.gaps else {}), **fields}
+            if not decl.gaps and "gap" in fields:
+                raise TypeError(method_error(self.signal.name))
         unknown = [f for f in fields if f not in declared]
         if unknown:
             raise TypeError(f"event input `{name}` has no field {unknown[0]!r}; its fields: {declared}")
@@ -683,7 +688,7 @@ class _EventFeed:
             table = tables[name]
             if decl.actions:  # design 0020: the actions table in either form, as a backtest takes it
                 from . import actions
-                table = actions.events(table)
+                table = actions.for_program(actions.events(table), decl, sig.name)
             tb = events.prepare(decl, table, single=False)
             if decl.scope != "global":
                 if tb.instruments is None:
@@ -954,7 +959,7 @@ class LivePanel(EventsMixin):
             presence[idx] = True
         # design 0020, phase 3: each lane's product of the rolls before the row (a broker that splits warns W0217 for
         # rolls alone); a new lane's is 1
-        r_before = ({inst: self._stream.adjust_state(self._lane[inst]).r for inst in present if inst in self._lane}
+        r_before = ({inst: self._stream.adjust_state(self._lane[inst]).rolled() for inst in present if inst in self._lane}
                     if self._watch and self.signal.ir.splits else {})
         if self._events is None:
             out = self._stream.update(values, presence)  # rejects a cross-section before changing anything
@@ -992,7 +997,7 @@ class LivePanel(EventsMixin):
             st = self._stream.adjust_state(lane)
             step = st.s
             if sig.ir.splits:  # design 0020, phase 3: the broker splits on its bar; only a roll is left (W0217)
-                step = float(actions.roll_steps(self._r_before.get(inst, 1.0), st.r)[0])
+                step = float(actions.roll_steps(self._r_before.get(inst, (1.0, 0.0)), st.rolled())[0])
             bad, across = actions.watch(st, st.d, step, c, e)
             at = f"`{inst}`'s row at {_iso_us(t_us)}"
             if bad:
@@ -1349,7 +1354,8 @@ class SplitsMixin:
                 super().event(name, instrument, known_at=known_at, period=period, revision=revision, **fields)
             from .actions import DEFAULTS
             f = {**DEFAULTS, **fields}
-            unknown = [k for k in f if k not in ("effective", "split", "cash", "roll")]
+            unknown = [k for k in f if k not in ("effective", "split", "cash", "roll")
+                       and not (k == "gap" and adjusted)]  # a back-adjusting program's difference roll
             if unknown or "effective" not in f:
                 raise TypeError(f"an action has the fields `effective`, `split`, `cash` and `roll`, not {sorted(f)}")
             self._live_splits().push(instrument, known_at, f["effective"], f["split"], f["cash"], f["roll"], label,

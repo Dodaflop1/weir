@@ -2055,13 +2055,18 @@ class AdjustState:
     anchored at the first row (§4.3) and the data's first row is already in the shares of every action before it.
     The column and row schedules both step this class, so their bits agree.
 
+    With ``gaps`` (phase 5, IR 33) an action has a fifth field, ``gap``: a difference roll's new - old in price (0 when
+    none), added into ``g``, the offset of the back-adjusted prices. Without it ``g`` stays 0 and a snapshot doesn't
+    hold it.
+
     ``prev`` and ``exposed`` are the live checks' memory (``actions.watch``, W0217 and W0218): the last raw close
     seen and whether a position or an order was held into the next row. Only a live stream's checks write them; a
     snapshot keeps them, so the checks continue after a restore as the backtest's do."""
 
-    __slots__ = ("first", "q", "r", "d", "s", "pending", "prev", "exposed", "capacity")
+    __slots__ = ("first", "q", "r", "d", "s", "g", "gaps", "pending", "prev", "exposed", "capacity")
 
-    def __init__(self, capacity=None):
+    def __init__(self, capacity=None, gaps=False):
+        self.g, self.gaps = 0.0, gaps
         self.first, self.q, self.r, self.d, self.s, self.pending = NAN, 1.0, 1.0, 0.0, 1.0, []
         self.prev, self.exposed = NAN, 0.0
         # design 0020, §6.1: the pending actions it may hold after a row (`reserve_actions`; not state, as in Rust)
@@ -2073,7 +2078,7 @@ class AdjustState:
         return sum(1 for a in self.pending if not a[0] <= t) + sum(1 for e in more if not e <= t)
 
     def take(self, fields) -> None:
-        self.pending.append([float(fields[0]), float(fields[1]), float(fields[2]), float(fields[3])])
+        self.pending.append([float(v) for v in fields[:5 if self.gaps else 4]])
 
     def settle(self, t) -> None:
         """The row starting at ``t``: apply what is due."""
@@ -2099,9 +2104,15 @@ class AdjustState:
             self.d += a[2]
             self.r *= a[3]
             self.s = self.s * a[1] / a[3]
+            if self.gaps:
+                self.g += a[4]
 
     def read(self, channel) -> float:
-        return (self.q, self.r, self.d, self.s)[int(channel)]
+        return (self.q, self.r, self.d, self.s, self.g)[int(channel)]
+
+    def rolled(self) -> tuple:
+        """The rolls so far, their product and the sum of their gaps: what W0217 compares (``actions.roll_steps``)."""
+        return self.r, self.g
 
     def save(self, w) -> None:
         w.u8(TAG_ADJUST)
@@ -2115,6 +2126,8 @@ class AdjustState:
         for a in self.pending:
             for v in a:
                 w.f64(v)
+        if self.gaps:
+            w.f64(self.g)
         w.f64(self.prev)
         w.f64(self.exposed)
 
@@ -2128,7 +2141,10 @@ class AdjustState:
                 "released, so its snapshots don't carry over between builds)"))
         self.first = r.f64()
         self.q, self.r, self.d, self.s = r.f64(), r.f64(), r.f64(), r.f64()
-        self.pending = [[r.f64() for _ in range(4)] for _ in range(r.len(32))]
+        width = 5 if self.gaps else 4
+        self.pending = [[r.f64() for _ in range(width)] for _ in range(r.len(8 * width))]
+        if self.gaps:
+            self.g = r.f64()
         r.check(all(not _isnan(a[0]) for a in self.pending), "a pending action without an effective time")
         self.prev, self.exposed = r.f64(), r.f64()
 
@@ -2161,29 +2177,29 @@ class EventReads:
     ``e <= t[r]`` (``at_open``). ``fields`` are the events' inputs (each field, then ``e``, then ``period``),
     which the adjust kernel reads (design 0020)."""
 
-    def __init__(self, e, node_cols, t, h, fields=None, capacity=None, event=0):
+    def __init__(self, e, node_cols, t, h, fields=None, capacity=None, event=0, gaps=False):
         self.e, self.node_cols, self.fields = e, node_cols, fields
         self.bound = (np.asarray(h, dtype=np.float64), np.asarray(t, dtype=np.float64))
         self.vis = [np.searchsorted(e, b, side="right") for b in self.bound]
         self._adjust = None
-        self.capacity, self.event = capacity, event
+        self.capacity, self.event, self.gaps = capacity, event, gaps
 
     def _adjust_columns(self) -> tuple:
         """The adjust kernel's channels on every row (``AdjustState``, stepped as the row schedule does). A row
         that leaves more pending actions than the capacity raises ``ActionsFull`` (its ``row`` the lane's row), as
         live refuses that update."""
         if self._adjust is None:
-            st, f = AdjustState(self.capacity), self.fields
-            out = ([], [], [], [])
+            st, f = AdjustState(self.capacity, self.gaps), self.fields
+            out = ([], [], [], [], [])
             prev = 0
             for r, (v, t) in enumerate(zip(self.vis[0].tolist(), self.bound[1].tolist())):
                 for i in range(prev, v):
-                    st.take((f[0][i], f[1][i], f[2][i], f[3][i]))
+                    st.take([c[i] for c in f[:5]])
                 prev = v
                 st.settle(t)
                 if len(st.pending) > st.capacity:
                     raise ActionsFull(self.event, None, r, st.capacity)
-                for c in range(4):
+                for c in range(5):
                     out[c].append(st.read(c))
             self._adjust = out
         return self._adjust
@@ -2268,7 +2284,7 @@ class EventCursor:
     later (D7). Its reads agree with ``EventReads`` bit for bit."""
 
     def __init__(self, nodes, overflow, sums, windows, adjust=False, shared=False):
-        self.adjust = AdjustState() if adjust else None  # design 0020: the adjust kernel reads this cursor's events
+        self.adjust = AdjustState(gaps=adjust == "gaps") if adjust else None  # design 0020: the adjust kernel reads this cursor's events
         self.rows = _Rows(nodes, overflow)
         self.last_e, self.count, self.h = NAN, 0, NAN
         self.sum_nodes = sorted(sums)
@@ -2653,7 +2669,7 @@ def _event_reads(ir, events, lane_cols, labels, actions=None) -> list:
                     shared = node_cols
             t = np.asarray(cols[decl.t_input], dtype=np.float64)
             h = _lane_horizons(decl, t, labels[lane])
-            out[lane][k] = EventReads(table.e, node_cols, t, h, table.columns, actions, k)
+            out[lane][k] = EventReads(table.e, node_cols, t, h, table.columns, actions, k, decl.gaps)
     return out
 
 
@@ -2675,7 +2691,7 @@ def adjust_lanes(ir, events, lane_cols, actions=None) -> list:
 
 def event_read_needs(ir) -> dict:
     """``{(k, mode): (newsum nodes, count windows, adjust)}``: which cursors a row schedule needs, and what they keep
-    (``adjust``: whether the adjust kernel of design 0020 reads it)."""
+    (``adjust``: whether the adjust kernel of design 0020 reads it, ``"gaps"`` with difference rolls)."""
     need: dict = {}
     for n in ir.nodes:
         if n.op == "ev":
@@ -2687,7 +2703,7 @@ def event_read_needs(ir) -> dict:
             if kind == 2 and w != 0.0:
                 windows.add(w)
             if kind == ADJUST:  # design 0020: the adjust kernel
-                need[(k, mode)] = (sums, windows, True)
+                need[(k, mode)] = (sums, windows, "gaps" if ir.events[k].decl.gaps else True)
     return need
 
 
@@ -7464,14 +7480,14 @@ class PyStream:
         out = np.empty((len(self.ir.outputs), T))
         pos = [0] * len(ends)
         adjust = self.adjust_state() if self.events is not None else None
-        self.adjust_fed = np.empty((T, 3)) if adjust is not None else None  # design 0020: each row's (D, step, R)
+        self.adjust_fed = np.empty((T, 4)) if adjust is not None else None  # design 0020: each row's (D, step, R, G)
         for t in range(T):
             for k, (_, h) in enumerate(ends):
                 pos[k] = self._push_table(k, events[k][1], pos[k], h[t])
             vals = self._run([c[t] for c in columns], [(float(tt[t]), float(h[t])) for tt, h in ends])
             out[:, t] = [vals[o] for o in self.ir.outputs]
             if adjust is not None:
-                self.adjust_fed[t] = (adjust.d, adjust.s, adjust.r)
+                self.adjust_fed[t] = (adjust.d, adjust.s, adjust.r, adjust.g)
         for k in range(len(ends)):
             self._push_table(k, events[k][1], pos[k], math.inf)
         if T:

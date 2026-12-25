@@ -1,0 +1,64 @@
+# design 0020's back-adjusted prices (IR 33) on a panel: each instrument's own rolls
+weir-ir 33
+writer weir-signals 0.9.0
+signal v33_back_adjusted
+input 0 t Time time
+input 1 close Price
+input 2 high Price
+input 3 low Price
+input 4 volume Volume
+output 0 move Price
+output 1 trend Price
+output 2 above Bool
+output 3 range Price
+output 4 spread Price
+output 5 z Ratio
+output 6 vwap Price
+output 7 lvl Price
+output 8 mid Price
+inputs 5
+event 0 actions scope instrument bar 0.0 delay 0.0 period 0 revision 0 fields 5
+field 0 0 effective Time time
+field 0 1 split Ratio
+field 0 2 cash Price
+field 0 3 roll Ratio
+field 0 4 gap Price
+evprog 0 0
+nodes 36
+input 0 1 1.0
+adjust 0 2 0.0 4.0
+sub 2 0 1 0
+lag 1 2 1 1.0
+sub 2 2 3 0
+ema 1 2 1 5.0
+rmean 1 2 1 8.0
+sub 2 5 6 0
+rmean 1 2 1 4.0
+gt 2 2 8 0
+input 0 1 2.0
+sub 2 10 1 0
+rmax 1 11 1 4.0
+input 0 1 3.0
+sub 2 13 1 0
+rmin 1 14 1 4.0
+sub 2 12 15 0
+rstd 1 2 1 4.0
+rmean 1 2 1 6.0
+sub 2 2 18 0
+rstd 1 2 1 6.0
+div 2 19 20 0
+input 0 1 4.0
+mul 2 2 22 0
+rsum 1 23 1 5.0
+rsum 1 22 1 5.0
+div 2 24 25 0
+add 2 26 1 0
+rmin 1 14 1 5.0
+add 2 28 1 0
+sub 2 11 14 0
+const 0 1 2.0
+div 2 30 31 0
+add 2 14 32 0
+add 2 33 1 0
+sub 2 34 0 0
+outputs 9 4 7 9 16 17 21 27 29 35

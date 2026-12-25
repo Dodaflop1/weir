@@ -1784,7 +1784,7 @@ pub unsafe extern "C" fn weir_stream_reserve_actions(s: *mut CStream, n: usize) 
 
 /// The adjust kernel after the last update (design 0020, `Stream::adjust_state`): writes `[first row's start,
 /// product of the splits, product of the rolls, the row's cash, the row's step, the live checks' last close, their
-/// exposure, pending actions]` into `out` (up to `len` values). Returns 1 if the program adjusts, 0 if it doesn't (or
+/// exposure, pending actions, sum of the difference rolls' gaps]` into `out` (up to `len` values). Returns 1 if the program adjusts, 0 if it doesn't (or
 /// for a null handle). Weir's Python package reads it for its live checks (W0217, W0218).
 ///
 /// # Safety
@@ -1816,7 +1816,7 @@ pub unsafe extern "C" fn weir_stream_set_adjust_memo(s: *mut CStream, prev: f64,
     r.unwrap_or(0)
 }
 
-fn write_adjust(state: Option<[f64; 8]>, out: *mut f64, len: usize) -> i32 {
+fn write_adjust(state: Option<[f64; 9]>, out: *mut f64, len: usize) -> i32 {
     match state {
         Some(v) => {
             if !out.is_null() {

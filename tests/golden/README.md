@@ -410,6 +410,13 @@ adds margin and financing to the capacity broker; `v33_dividends_panel`
 `v33_dividends` to catch them. The number is provisional
 (`ir::MAX_VERSION` says how to change it); `v28_future` became `v34_future`.
 
+`v33_back_adjusted` (`.golden`) and `v33_back_adjusted_panel`
+(`.panel-golden`) are design 0020's back-adjusted futures prices (phase 5):
+IR 33, whose `actions` input has a fifth field, `gap` (a roll's new price
+minus the old one), and whose `adjust` op reads channel 4, the sum of the
+gaps. Program and data in `tests/back_adjusted_golden_program.py`; their
+`.events` lines have five fields after `known_at`.
+
 `snapshots/rolling_phase1.weir-state` was written by the Python engine of
 design 0019's phase 1 (main before LUC-103, when only Python ran these ops)
 after 230 rows of `v14_rolling`'s data; `rolling_phase1.ticks` holds the rows
