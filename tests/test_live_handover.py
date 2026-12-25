@@ -645,6 +645,23 @@ class LateSplitsInALog(unittest.TestCase):
                     self.assertEqual([equity(live, i) for i in range(n, 7)], want[n:])
 
 
+    def test_a_split_from_before_an_untimed_log_is_asked_about(self):
+        """Pushed after the replay: the log's first row absorbs it, or it is late, and the log can't tell which."""
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                old = hold.live(engine=engine)
+                old.event("actions", **PUSH)
+                for i in range(4):
+                    equity(old, i)
+                live = hold.live(engine=engine)
+                live.warmup(old.log, actions=ACTIONS)
+                live.event("actions", known_at=T[4], effective=T[0], split=4.0)
+                with self.assertRaisesRegex(MissingActionsError, "whether the split of 4"):
+                    equity(live, 4)
+                want = hold.backtest(BARS, actions=ACTIONS).bars["equity"].tolist()
+                self.assertEqual([equity(live, 4, _split=1.0), equity(live, 5), equity(live, 6)], want[4:])
+
+
 class SplitsGivenThenPushed(unittest.TestCase):
     """A row that gave its `_split` applied it: pushing that split afterwards doesn't apply it again."""
 

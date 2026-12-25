@@ -701,7 +701,9 @@ class LiveSplits:
         if len(ends) == 1 and not self.pending.get(None):
             end = ends.pop()
             self.applied.setdefault(None, []).extend(acts[:end])
-            self.prev[None] = acts[end - 1][0]  # the last row was at or after it
+            # the last row was at or after it; when the first one was isn't known, so a split pushed later that is
+            # effective by then may be one it absorbs: `peek` asks
+            self.prev[None] = self.gap[None] = acts[end - 1][0]
             self.unsure.pop(None, None)
         else:
             self.unsure[None] = None
