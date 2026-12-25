@@ -1283,8 +1283,8 @@ class PlantedBugs(unittest.TestCase):
 
     def test_the_anchor_dropped(self):
         """Actions effective before the first row applied instead of absorbed: the oracle."""
-        def init(self, capacity=None, real=engine_py.AdjustState.__init__):
-            real(self, capacity)
+        def init(self, capacity=None, gaps=False, real=engine_py.AdjustState.__init__):
+            real(self, capacity, gaps)
             self.first = -math.inf
         with mock.patch.object(engine_py.AdjustState, "__init__", init):
             self.assertNotEqual(kernel_mismatches(N_RANDOM), [])
@@ -1385,8 +1385,10 @@ class Actions(unittest.TestCase):
             wa.events(acts.assign(value=[0.01, -1, 0.05, 0.26, 0.05]), tz="UTC")
         with self.assertRaises(ValueError):
             wa.events(acts.assign(kind="merger"), tz="UTC")
-        with self.assertRaises(ValueError):
-            wa.events(acts.assign(kind="roll", method="difference"), tz="UTC")
+        with self.assertRaises(ValueError):  # a difference is a roll's (phase 5: tests/test_back_adjusted.py)
+            wa.events(acts.assign(method="difference"), tz="UTC")
+        self.assertEqual(list(wa.events(acts.assign(kind="roll", method="difference"), tz="UTC")["gap"]),
+                         [0.01, 0.05, 0.05, 0.26, 0.05])
         self.assertIs(wa.events(ev), ev)
 
     def test_w0911(self):
