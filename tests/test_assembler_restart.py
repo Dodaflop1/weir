@@ -1,0 +1,47 @@
+"""An ``Assembler`` on a live panel that already has rows: from a warmup, or restored from a snapshot."""
+
+import os
+import sys
+import unittest
+import warnings
+
+import numpy as np
+import pandas as pd
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
+
+import weir  # noqa: E402
+from weir import Price, signal  # noqa: E402
+
+ENGINES = ["python"] + (["rust"] if weir.engine() == "rust" else [])
+T = pd.date_range("2024-06-03", periods=4, freq="1D", tz="UTC")
+
+
+@signal
+def last(close: Price) -> Price:
+    return close
+
+
+class AssemblerAfterRows(unittest.TestCase):
+    def test_a_tick_the_panel_already_had_is_late(self):
+        """It opened its old timestamp again: the next good tick then raised, and was lost."""
+        index = pd.MultiIndex.from_product([T[:3], ["A", "B"]])
+        for engine in ENGINES:
+            warm = last.live(universe=["A", "B"], engine=engine)
+            warm.warmup(pd.DataFrame({"close": np.arange(6.0)}, index=index))
+            restored = weir.load_state(last, warm.state_bytes(), universe=["A", "B"], engine=engine,
+                                       instruments=warm.instruments, t=T[2])
+            for name, live in (("warmup", warm), ("restored", restored)):
+                with self.subTest(engine=engine, start=name):
+                    asm = live.assembler()
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always")
+                        self.assertEqual(asm.push("A", T[2], close=4.0), [])
+                    self.assertIn("W0903", str(caught[0].message))
+                    self.assertEqual(asm.push("A", T[3], close=10.0), [])
+                    closed, = asm.push("B", T[3], close=11.0)
+                    self.assertEqual((closed.reason, closed.values), ("complete", {"A": 10.0, "B": 11.0}))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -120,6 +120,7 @@ Made now so that 1.x won't have to break anything ([design 0042](docs/design/004
 - **An assembler refuses a price off its tick grid at `push`.** It was refused when the timestamp closed, and the other instruments' rows were lost with it.
 - **Single-instrument live takes `None` as a blank**, as a backtest and a live panel do.
 - **`first`, `latest` and `period_ago` no longer allocate as their first periods arrive** on the Rust engine, and a cloned stream keeps the room its original reserved for events, actions and open interest.
+- **An assembler treats a tick that a `warmup` or a restored panel already had as late.** It raised an error on the next good tick, which was then lost, so that instrument was missing from its bar. Now the old tick is dropped with the usual warning (W0903). A restored panel needs `t=` for this, as before.
 
 #### Futures
 

@@ -1684,9 +1684,10 @@ class Assembler:
 
     def _is_late(self, us) -> bool:
         """A tick is late when its timestamp has closed: at or before the last
-        closed one, or before the open one (whose first tick closed every
+        closed one (or the live panel's last cross-section, from a warmup or
+        a restore), or before the open one (whose first tick closed every
         earlier timestamp, by the watermark rule)."""
-        return us <= self._last or (self._open is not None and us < self._open.us)
+        return us <= max(self._last, self.live._last_us) or (self._open is not None and us < self._open.us)
 
     def _drop(self, inst, t, row, now) -> None:
         tick = LateTick(inst, t, row, now)
