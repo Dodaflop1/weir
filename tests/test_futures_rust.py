@@ -87,6 +87,7 @@ class Compatibility(unittest.TestCase):
     CHANGED |= {f"p1_explain_W{c:04}" for c in (105, 212, 301, 401, 402, 501, 934, 240)}
     CHANGED |= {"p1_explain_W0903"}  # W0903: a tick the live panel already had
     CHANGED |= {"p1_explain_W0209"}  # W0209 says when a Category column must hold codes
+    CHANGED |= {"p1_explain_W0977"}  # it says when `deflated_sharpe` has too few blocks
 
     def test_everything_recorded_before_this_phase_is_unchanged(self):
         import futures_rust_compat

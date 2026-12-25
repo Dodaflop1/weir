@@ -15,6 +15,7 @@ import os
 import sys
 import time
 import unittest
+import warnings
 from statistics import NormalDist
 from typing import ClassVar
 
@@ -23,6 +24,7 @@ import pandas as pd
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
 
+from weir import WeirWarning
 from weir import overfitting as ov
 from weir.research import (
     choice,
@@ -163,6 +165,29 @@ class KnownDistributions(unittest.TestCase):
         self.assertEqual(d10["dsr"], d["dsr"])
         self.assertAlmostEqual(d10["dsr_serial"], psr(sr0, lrv), places=10)
         self.assertAlmostEqual(d10["dsr_eff"], psr(d10["expected_max"]), places=10)
+
+    def test_fewer_than_ten_blocks_give_no_answer(self):
+        """So few blocks call noise significant: the four statistics that read them are NaN, and W0977 says why, at
+        the caller's line. Ten blocks, or `block=1`, change nothing."""
+        blank = {"p_max", "n_eff", "dsr_eff", "dsr_serial"}
+        X = np.random.default_rng(5).standard_normal((200, 4)) * 0.01
+        for T, block in ((199, 20), (30, 4), (90, 60), (60, 60), (40, 100)):
+            with self.assertWarnsRegex(WeirWarning, f"W0977: {T} periods are too few for blocks of {block}: .*"
+                                                    f"Use at least {10 * block} periods") as w:
+                d = deflated_sharpe(X[:T], draws=200, block=block)
+            self.assertEqual(w.filename, __file__)
+            self.assertEqual({k for k in d if isinstance(d[k], float) and math.isnan(d[k])}, blank)
+            self.assertEqual({k: d[k] for k in ("dsr", "sr0", "best", "sharpe_best")},
+                             {k: v for k, v in deflated_sharpe(X[:T], draws=200).items()
+                              if k in ("dsr", "sr0", "best", "sharpe_best")})
+            with self.assertWarnsRegex(WeirWarning, "so n_eff is NaN"):
+                self.assertTrue(math.isnan(effective_trials(X[:T], draws=200, block=block)["n_eff"]))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            for T, block in ((200, 20), (30, 3), (30, 1), (200, 1)):
+                d = deflated_sharpe(X[:T], draws=200, block=block)
+                self.assertFalse(any(math.isnan(d[k]) for k in blank))
+                self.assertFalse(math.isnan(effective_trials(X[:T], draws=200, block=block)["n_eff"]))
 
     def test_p_max_counts_the_observed_statistic(self):
         # (1 + #{M_b >= best}) / (B + 1): never 0, even when no draw reaches the best.
