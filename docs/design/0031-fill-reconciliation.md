@@ -301,16 +301,21 @@ The owner accepted every recommended answer to the questions this section asked,
 What the build settled where the design left room, or where `main` had moved on since:
 
 1. **The id's rules are 0034's** (§13, item 4 there), which came first: a bar's own timestamp as the anchor, and the reason `account_level` for an account rule's level. The live layer, a paper run and a reconciliation use one piece of code, `weir.run.orders`.
-2. **Which live orders have an id.** A live panel's and a portfolio's always. A single instrument's when the strategy has a `Time` input, since nothing else says when a bar was; they name the strategy, as a run without `instrument=` does. A futures chain's don't yet. A market-on-close has one too.
+2. **Which live orders have an id.** A live panel's and a portfolio's always. A single instrument's when the strategy has a `Time` input, since nothing else says when a bar was; `live(instrument=)` and `load_state(instrument=)` name its market, as a run's `instrument=` does; without it the strategy's name is used. A futures chain's don't yet. A market-on-close has one too.
 3. **After `load_state` an order that was already working has the id `None`,** never a guess: a snapshot holds no times, and D12 leaves its format alone. After `warmup` every id is known.
 4. **A price before costs** is read from the log by the broker's own rules (`orders._raw_price`, and `_Impacts`, which makes §3.4's check for 0021). A stop or target that filled on its entry's own bar has a level no column holds; there it is the fill's price less the constant or recorded adverse move, which is exact. With `capacity=` and no percent costs such a strategy is refused, as `res.costs()` refuses it.
-5. **What the record doesn't give is not given, not zero,** as 0034 has it (§13, item 7). Without commissions the gap takes the model's rates, and without any financing charge the model's charges; `rec.assumed` and the text say so.
-6. **The account's currency** is the only one the record names. With several, `reconcile(currency=)` must say which. Rows that name none are in the account's.
+5. **What the record doesn't give is not given, not zero,** as 0034 has it (§13, item 7). Without commissions the gap takes the model's rates, and for each kind of financing the record has no row of, the model's charges. A deficit forgiven (0022) has no kind, and is the same on both sides; `rec.assumed` and the text say so.
+6. **The account's currency** is never inferred from the amounts, since fees are often paid in another: when the record names any, `reconcile(currency=)` must say which is the account's. Rows that name none are in it.
 7. **An order's quantity on two fills of the model** (a reversal, a rest of several bars): each execution stands against the bar its send could fill on, by its suffix, then against the model's fills in order.
-8. **`reconcile(instrument=)`** names a single instrument's bars, as a run's does.
+8. **`reconcile(instrument=)`** names a single instrument's bars, as a run's does. Ids made without the market's name are then recognised too. A record none of whose instruments the log has is refused, naming both.
 9. **D7 with a percent cost (0039, built since):** the proposal is one amount per unit, so `slippage_pct` and `half_spread_pct` become 0 in it, and the table says so and says when a percent fits the fills better. The forms 0039 D10 adds to `rec.costs()` aren't built.
-10. **Financing** is a table per day, instrument and kind, with the setting each kind depends on. The forgiven part of a deficit (0022) is counted in the gap's financing term.
+10. **Financing** is a table per day, instrument and kind, with the setting each kind depends on.
 11. **Adapters.** Alpaca's activities and Binance's trades don't carry the client id, so both take the file of orders too. Binance's documents give the commission of a futures trade with either sign, so it is read from the income history. IBKR's Flex times need `tz=`, and a cancelled trade is refused. OANDA's client id is kept as sent. None was checked on a real account's export.
 12. **`weir_signals::order_id`** writes nothing and returns 0 for a count of a million or more, which 21 bytes can't hold.
+
+13. **`reconcile(start=)`**, for a log that begins with a warm-up: orders that were over by then are left out, and until then the account is taken to have done what the model did. So a paper run's record, which begins after its warm-up, still gives no gap.
+14. **The log's reach.** Executions and charges from before its first bar (or `start`) or after its last are left out and counted, never booked on the nearest bar. An execution dated more than 2 seconds before its order was decided brings a warning without a code, since none is allocated for it.
+15. **The interval with uneven sizes.** §7.2 measured D7's bound on mildly uneven sizes. With strongly uneven ones, or few sessions, the 95% interval held the truth in 92 to 93% of trials (a review of this build). The formula is D7's, unchanged; the guide says so.
+16. **Provisional.** Both modules are listed so, as paper trading is.
 
 Not supported yet, each refused with the reason: programs with event inputs or `adjusted()` prices (their log alone doesn't give the backtest), futures chains, and portfolios in whole lots across a split (the cash in lieu).

@@ -14,6 +14,9 @@ order under it.
 
 Everything here happens after the fact and on this computer. Real fills never reach the strategy, nothing here sends an
 order or opens a connection, and no broker's key is needed or read.
+
+**Provisional** (design 0042): the names in ``__all__`` are public, but they may change in a 1.x feature release, with a
+changelog entry. So may the record's format.
 """
 
 from __future__ import annotations

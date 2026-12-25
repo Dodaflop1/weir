@@ -11,6 +11,9 @@ dividend, a deposit) is counted in ``fills.skipped``.
 ``universe`` maps the broker's symbols to yours: a list of your names (``"EURUSD"`` finds ``EUR_USD``), or a dict from
 the broker's name to yours. ``book`` labels the rows, and ``strict_private=True`` refuses a file git would add, as for
 ``read_fills``.
+
+**Provisional** (design 0042): the names in ``__all__`` are public, but they may change in a 1.x feature release, with a
+changelog entry.
 """
 
 from __future__ import annotations

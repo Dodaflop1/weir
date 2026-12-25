@@ -957,7 +957,7 @@ class OneInstrument(unittest.TestCase):
         new = weir.load_state(fx, old.state_bytes(), instrument="EUR_USD")
         want = {r["order_id"] for r in fx_traded(log, "EUR_USD")[0]}
         got = {r["order_id"] for r in fx_traded(log.iloc[9:], live=new)[0]}
-        self.assertLessEqual(got, want)
+        self.assertLessEqual(got - {None}, want)   # the first was decided before the restart
         self.assertGreater(len(got), 10)
 
     def test_a_panel_named_otherwise(self):

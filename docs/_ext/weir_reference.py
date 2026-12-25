@@ -140,9 +140,11 @@ SUBMODULES: list[tuple[str, str, list[str] | None]] = [
       "check_continuous"]),
     ("run", PROVISIONAL + "Paper trading. The names below, `weir run` and `weir replay` may change in a 1.x feature "
      "release, with a changelog entry. So may the files a run writes.", None),
-    ("reconcile", "Real fills against the model's. `weir.reconcile` is the module: its function is "
+    ("reconcile", PROVISIONAL + "Real fills against the model's; it may change in a 1.x feature release, with a "
+     "changelog entry. `weir.reconcile` is the module: its function is "
      "`weir.reconcile.reconcile`.", None),
-    ("reconcile_adapters", "Files exported from a broker, as a fill record for `weir.reconcile`.", None),
+    ("reconcile_adapters", PROVISIONAL + "Files exported from a broker, as a fill record for `weir.reconcile`; it "
+     "may change in a 1.x feature release, with a changelog entry.", None),
 ]
 
 # How a private module's docstring says so.

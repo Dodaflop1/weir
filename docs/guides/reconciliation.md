@@ -4,6 +4,8 @@ A backtest assumes what a fill costs. This compares the assumption with what a b
 
 It needs three things: the strategy, the bars it traded on, and a **fill record**, a CSV file of the broker's executions on your computer. Weir never asks a broker for them: nothing here connects to a network or reads a key.
 
+**This is provisional.** `weir.reconcile` and `weir.reconcile_adapters` may still change in a 1.x feature release, with a changelog entry.
+
 ## The order id
 
 A fill is matched to the model's order by a client order id. Every intent of a live panel or portfolio carries one, and so does every expected fill: send each order under the id of the bar you send it on. Most brokers accept one (`client_order_id`, `newClientOrderId`, `clientExtensions.id`, `orderRef`).
@@ -49,7 +51,20 @@ entry w91evjjt3ec11e.0
 
 The part before the dot names the order, the number after it how many bars later it is sent again. So a stop you send again on every bar has a new id each time, which brokers that refuse a used id need, and is still one order in the report. If you must send an order twice within one bar, add a count: `ID.1`.
 
-An id is the same in the backtest of the bars, so nothing else has to be written down. After `load_state`, an order that was already working has the id `None`: a snapshot doesn't hold the time it was decided. Rebuild the live object with `warmup(log)` instead and it has them all. A strategy on a single instrument has ids when it has a `Time` input, and they name the strategy, not the instrument. To compute an id yourself, use `weir.reconcile.order_id`, or `weir_signals::order_id` in Rust.
+An id is the same in the backtest of the bars, so nothing else has to be written down. After `load_state`, an order that was already working has the id `None`: a snapshot doesn't hold the time it was decided. Rebuild the live object with `warmup(log)` instead and it has them all. To compute an id yourself, use `weir.reconcile.order_id`, or `weir_signals::order_id` in Rust.
+
+**A strategy on a single instrument** has ids when it has a `Time` input. Say which market it trades, by the name your fill record has:
+
+```python
+@strategy(size=units(1000))
+def trend(t: weir.Time, open: Price, high: Price, low: Price, close: Price) -> Orders:
+    return Orders(entry=where(close > lag(close, 1), 1.0, 0.0), exit=close < lag(close, 1))
+
+
+euro = trend.live(instrument="EUR_USD")   # later: reconcile(trend, bars, fills, instrument="EUR_USD")
+```
+
+Without it the ids are made with the strategy's name, so the same strategy live on two markets gives both the same ids, and a broker may refuse the second order. Give `load_state` the same name after a restart.
 
 ## The fill record
 
@@ -68,6 +83,8 @@ fill,2026-01-05T15:30:01.090Z,AAA,w7n3e8v1x0ahtd.0,88140,sell,60,50.11,0.21
 - **Optional:** `commission`, `amount` (of a charge; positive is a cost), `currency`, `order_type`, `bid` and `ask` (the quote when you sent the order), `book` (a label of yours, such as `paper` or `live`) and `note`.
 
 A [paper run](paper-trading.md) writes this file itself (`fills.csv`). An order filled in three pieces is three rows. A line Weir can't use is refused, with its number and the reason.
+
+Take care with a spreadsheet: it can shorten a long `exec_id` or rewrite the times when it saves. Weir refuses what it can recognise.
 
 ## The report
 
@@ -102,7 +119,7 @@ BBB           203  0.0308  0.0281  0.0335
 ```
 
 - **`rec.orders`** has one row per order of the model: what it asked for, what the model and the broker filled, at what price, and how it ended (`full`, `partial`, `over`, `real_missed`, `model_missed`, `both_missed`).
-- **`a`** is what a unit really cost: how far the real price was from the price before costs (the open, the stop's level, the close), against you. It is the number that `Costs(slippage=, half_spread=)` stands for. `low` and `high` are its 95% interval, from resampling whole days, since the fills of one day move together.
+- **`a`** is what a unit really cost: how far the real price was from the price before costs (the open, the stop's level, the close), against you. It is the number that `Costs(slippage=, half_spread=)` stands for. `low` and `high` are its 95% interval, from resampling whole days, since the fills of one day move together. With order sizes that differ a lot, or few days, it is a little too narrow: it then holds the true cost about 92 to 93 times in 100, not 95.
 - **`rec.summary(by=...)`** takes `"instrument"`, `"time_of_day"`, `"kind"`, `"side"`, `"participation"`, or a list of them.
 - **`rec.positions`** and **`rec.divergence`**: the real position beside the model's at every close, and where they first differ.
 
@@ -123,7 +140,13 @@ gap           666.84
 Name: gap, dtype: float64
 ```
 
-The model's equity less that of an account with the real fills, split exactly into four causes: `price` (the same orders, filled at other prices), `commission`, `quantity` (units one side held and the other didn't) and `financing`. `rec.gap.bars` has them at every bar. If the record gives no commissions or no charges, the model's are taken and the report says so.
+The model's equity less that of an account with the real fills, split exactly into four causes: `price` (the same orders, filled at other prices), `commission`, `quantity` (units one side held and the other didn't) and `financing`. `rec.gap.bars` has them at every bar. What the record doesn't give, the model's is taken for, and the report says so: the commissions, and each of funding, borrow and interest by itself. The two sides are compared kind by kind, so a broker that calls its borrow cost interest shows it as extra interest.
+
+If the record names currencies, say which one the account is in, `currency="USD"`. Weir doesn't guess: a fee can be paid in another one, such as BNB. Amounts in any other are left out and counted.
+
+**If the log begins with a warm-up,** say when you began to send orders: `reconcile(..., start="2026-01-12 14:30")`. Orders from before are left out, and your account is taken to hold then what the model holds. Without `start=` they count as orders your broker missed.
+
+Rows from before the log's first bar, or after its last, are left out and counted (`rec.outside`). Fills dated before their order was decided bring a warning: usually the record's times aren't in UTC.
 
 ## Putting the measured cost in the next backtest
 
@@ -176,7 +199,5 @@ A fill record is account data.
 - `rec.to_markdown()` is the report as text without money amounts or quantities, so you can share it. `to_markdown(redact=False)` has them.
 
 ## What it can't do yet
-
-A log that begins with a warm-up counts the warm-up too. You never sent its orders, so they show as `real_missed`, and the positions differ until the strategy is next flat.
 
 Strategies that read event inputs or `adjusted()` prices, or trade a futures chain, and portfolios that trade whole lots across a split are refused.
