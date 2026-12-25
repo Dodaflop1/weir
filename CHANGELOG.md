@@ -13,6 +13,7 @@ Everything merged since 0.8.1, up to 23 December 2026. This release adds paper t
 - every portfolio;
 - every strategy with `capacity=`, funding (`funding_pct=` or `Orders(funding=)`) and a stop, target or breakeven;
 - anything that uses the CME calendar (`CMES`, also called `CME`, `CBOT`, `COMEX` or `NYMEX`), once you upgrade `exchange_calendars` to 4.13.3 or later. That includes futures strategies and signals that don't set `calendar=`. Another exchange's calendar can have changed too;
+- every signal, strategy or portfolio that uses `vwap()`, or `rolling_vwap()` over a time window (`"5min"`), even if no price is ever missing. `rolling_vwap()` over a number of bars is not affected;
 - a program that takes a power of a constant, negative or `-0.0`, whose result is too large for a float. This is rare.
 
 **Throw one kind of state away yourself, because Weir can't tell that it is wrong:** state that Rust or C saved with 0.8.0 or 0.8.1 for a futures program that uses the time or a calendar. All other live state saved by 0.8.1 still loads, and so does the state of an old program file in Rust and C.
@@ -37,6 +38,7 @@ Everything merged since 0.8.1, up to 23 December 2026. This release adds paper t
 - A `Category` column of numbers with blanks, or dates passed as a wide table.
 - Anything that uses the CME calendar (daily or weekly bars, `session_close`, account rules, futures), once `exchange_calendars` is upgraded.
 - A saved futures program that uses the time or a calendar and ran from Rust or C.
+- `vwap()`, or `rolling_vwap()` over a time window, where a price can be missing on a bar that has a volume. That includes a price that is still warming up, such as `vwap(rolling_mean(close, 20), volume)`.
 - `fragility(base=)`, when your bars don't start on a whole multiple of their length.
 - A power too large for a float, of a negative number or `-0.0`: on the Python engine, and on both engines when it is a power of a constant.
 - A live panel where `_delist` can be blank.
@@ -138,6 +140,7 @@ Made now so that 1.x won't have to break anything ([design 0042](docs/design/004
 
 #### Input data, calendars and operators
 
+- **`vwap()` is right after a missing price, and so is `rolling_vwap()` over a time window.** When a bar had a volume but no price, its volume was counted without its price, which pulled the average towards 0. With `vwap()` this lasted for the rest of the run; with `rolling_vwap()` it lasted until the bar left the window. Now such a bar counts for nothing. **You are affected if** the price you pass can be blank on a bar that has a volume. That happens on clean data too, when the price is itself still warming up: `vwap(rolling_mean(close, 20), volume)` on a price that is always 100 gave 53.66 on the 41st bar and 95.25 on the 400th; it now gives 100. Where no price is missing, results are the same bit for bit, and `rolling_vwap()` over a number of bars was always right. Program files saved before keep the old answer until you save them again from Python. Live state saved from Python for these programs has to start again (see Upgrading, point 1).
 - **A backtest reads a `Category` column of numbers with blanks as those numbers** when pandas stores it with the `object` type, such as `[5, 7, None]`, as live does. It numbered them 0, 1, ... instead. This changes the results of a backtest that compares such a column with a code (`sector == 7`): a single instrument, a long panel, a `Category` event field, and a wide panel whose blanks are `pd.NA` or `NaT` (with `None` or NaN it already read the numbers). Grouping with `by=` gives the same groups. Such a column with a fractional or infinite number, or one a float can't hold exactly (some whole numbers past 2^53), is now refused. Float and integer columns and text labels are not affected.
 - **A date input in a wide panel is read correctly whatever unit pandas stores it in.** This is about an extra `Time` input, such as an expiry, passed as a wide DataFrame or as one date per instrument. Dates stored in seconds or milliseconds gave a wrong date without an error, and dates stored in nanoseconds, which pandas before 3 always makes, were refused. Long panels and single instruments were not affected.
 - **Daily CME bars from an exchange calendar close at 16:00 Chicago time.** The `calendars` extra now needs `exchange_calendars` 4.13.3 or later, and so numpy 1.26.4 or later. Earlier versions end the `CMES` day at 17:00, so a day's close appeared one bar late, on the first bar of the next session. To upgrade, run `pip install -U "weir-signals[calendars]"`. Live state saved with `CMES` before the upgrade is then refused (`WrongProgramError`): restart those streams by replaying their history.

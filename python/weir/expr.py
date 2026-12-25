@@ -1911,20 +1911,36 @@ def sign(x) -> Expr:
     return _unary_num("sign", x, caller_loc(), out=Ratio)
 
 
+def _priced_volume(price, volume, loc):
+    """``volume`` where ``price`` isn't NaN, else NaN: the volume that a VWAP's denominator counts, so that a bar
+    without a price leaves out both its price and its volume."""
+    if not isinstance(price, Expr) or not isinstance(volume, Expr) or price.ty.is_error or volume.ty.is_error:
+        return volume  # the multiplication reports what is wrong
+    return _where(Expr("isnan", (price,), (), Bool, loc), float("nan"), volume, loc)
+
+
 @_takes_on
 def vwap(price, volume) -> Expr:
-    """Cumulative volume-weighted average price."""
+    """Cumulative volume-weighted average price, over the bars that have both a price and a volume.
+
+    A bar where either is NaN gives NaN and counts for nothing: the average carries on past it."""
     loc = caller_loc()
-    return _binary("div", _stateful_unary("cumsum", "vwap", _binary("mul", price, volume, loc), loc),
-                   _stateful_unary("cumsum", "vwap", volume, loc), loc)
+    paid = _binary("mul", price, volume, loc)
+    return _binary("div", _stateful_unary("cumsum", "vwap", paid, loc),
+                   _stateful_unary("cumsum", "vwap", _priced_volume(price, volume, loc), loc), loc)
 
 
 @_takes_on
 def rolling_vwap(price, volume, n, t=None) -> Expr:
-    """Volume-weighted average price over the last ``n`` ticks, or a time window."""
+    """Volume-weighted average price over the last ``n`` ticks, or a time window.
+
+    A count window is NaN while a price or a volume in it is NaN, as every count window is; a time window skips
+    the bars where either is NaN, price and volume both."""
     loc = caller_loc()
-    return _binary("div", _rolling("rsum", _binary("mul", price, volume, loc), n, loc, t),
-                   _rolling("rsum", volume, n, loc, t), loc)
+    paid = _binary("mul", price, volume, loc)
+    if _is_duration(n):
+        volume = _priced_volume(price, volume, loc)
+    return _binary("div", _rolling("rsum", paid, n, loc, t), _rolling("rsum", volume, n, loc, t), loc)
 
 
 # ---------------------------------------------------------------------------
