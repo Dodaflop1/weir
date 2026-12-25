@@ -2,6 +2,14 @@
 
 What changed in each release of Weir (`weir-signals` on PyPI and crates.io), written for people who use it. Design numbers point to the documents in [`docs/design/`](docs/design/). What an upgrade may change, today and from 1.0, is in [Upgrading Weir](docs/explanation/compatibility.md).
 
+## Not yet released
+
+### Added
+
+- **Real fills against the model's** ([design 0031](docs/design/0031-fill-reconciliation.md), phases 1 to 4; [guide](docs/guides/reconciliation.md)). `weir.reconcile` compares a broker's executions, from a CSV file on your computer, with the backtest of the bars the strategy traded on. It gives the slippage by instrument, time of day and kind of order with its interval, the orders that filled in part or not at all, and the difference between the model's account and yours, split exactly into price, commission, quantity and financing. It warns W0946 when the account isn't trading the model. `rec.costs()` proposes the measured slippage as a new `Costs`, and refuses with W0945 when there are too few fills. Nothing is changed for you, nothing connects to a broker, and no key is needed. `weir.reconcile_adapters` reads exports from Alpaca, OANDA, Binance and IBKR; it was tested on made-up files only.
+- **Every live intent and expected fill has an `id`**, the client order id to send the order under: a new key in a strategy's dicts, and a new field of a portfolio's `Intent` and `Fill`. A strategy on a single instrument has it when it has a `Time` input. After `load_state`, an order that was already working has the id `None`; after `warmup` they all have one.
+- **Rust:** `weir_signals::order_id` gives the same ids.
+
 ## 0.9.0 (December 2026)
 
 Everything merged since 0.8.1, up to 23 December 2026. This release adds paper trading, corrects results, and makes now the changes that could break code, so that 1.x won't have to. It also starts the trial of 1.0 ([design 0042](docs/design/0042-stability.md), D16), which lasts at least eight weeks and until the shadow run, a daily check of one strategy against its backtest, has ended (4 March 2027 at the earliest).

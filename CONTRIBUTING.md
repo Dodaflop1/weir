@@ -13,6 +13,8 @@
 | `python/weir/timeframes.py` | Higher timeframes (design 0018): `timeframe()`, its accessors and clocks |
 | `python/weir/events.py` | Event inputs (design 0023): `Events`, the event clock and its accessors, event tables and the rows' ends |
 | `python/weir/run/` | Paper trading (design 0034): the runner's loop, the run directory and `weir replay`; Python around the live objects, no engine code |
+| `python/weir/reconcile.py`, `reconcile_adapters.py` | Real fills against the model's (design 0031): the fill record, the matching, the report, and brokers' exported files. No network, no keys |
+| `python/weir/order_ids.py` | The client order ids on a live object's intents and fills; the rules are in `run/orders.py`, and `engine/src/client_order_id.rs` gives the same ids |
 | `python/weir/calendars.py` | Calendars for timeframes (design 0018): `Calendar`, `"FX"`, the `exchange_calendars` adapter, and the bucket tables both engines read |
 | `engine/src/lib.rs` | `weir-signals`, the engine's public Rust API: `Program`, `Stream`, `LoadError`, `TickError` (design 0006) |
 | `engine/src/kernels.rs` | Rust kernels, mirroring `engine_py.py` operation for operation (private, like every module below) |
