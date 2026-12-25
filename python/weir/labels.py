@@ -350,8 +350,9 @@ def triple_barrier(open, high, low, *, upper, lower, max_bars, side=None, costs=
                         ["the trade is walked over the base rows: pass the inputs `open`, `high` and `low`"])
             return bad
         if not _is_price(p.ty) or p.ty != ty:
-            return refused(f"`triple_barrier` takes the bars' open, high and low, found {', '.join(q.ty.name for q in prices)}",
-                           "prices", ["three prices of one unit, on one tick grid"])
+            found = ", ".join(q.ty.name for q in prices)
+            return refused(f"`triple_barrier` takes the bars' open, high and low, found {found}", "prices",
+                           ["three prices of one unit, on one tick grid"])
     widths = []
     for name, w in (("upper", upper), ("lower", lower)):
         if isinstance(w, Expr):
@@ -450,7 +451,8 @@ def _walk(spec: _Barriers, rows: "Rows", o, h, l, c, up, lo, side) -> dict:
     nothing, as in the broker; one at the entry, at the last bar held or at the time limit leaves the trade unknown."""
     order, tick = rows.order, spec.tick
     n = rows.R
-    o, h, l, up, lo, side = (np.broadcast_to(np.asarray(x, dtype=np.float64), (n,))[order] for x in (o, h, l, up, lo, side))
+    o, h, l, up, lo, side = (np.broadcast_to(np.asarray(x, dtype=np.float64), (n,))[order]
+                             for x in (o, h, l, up, lo, side))
     c = np.full(n, np.nan) if c is None else np.asarray(c, dtype=np.float64)[order]
     lane = rows.lane[order]
     last = (rows.start + rows.count - 1)[lane]
@@ -670,7 +672,8 @@ class _Rewrite:
 
 class _Part:
     """A column a label's program reads or gives: ``kind`` is ``"leaf"`` (a causal value, output ``index`` of the
-    leaves' signal), ``"barrier"`` (a triple barrier's output), ``"lane"`` (a label computed on each instrument's own rows, then moved back ``horizon`` rows),
+    leaves' signal), ``"barrier"`` (a triple barrier's output), ``"lane"`` (a label computed on each instrument's own
+    rows, then moved back ``horizon`` rows),
     ``"cs"`` (computed at the row, across instruments, §3.3) or ``"shift"`` (a cross-sectional label ``horizon`` rows
     ahead)."""
 

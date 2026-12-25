@@ -83,7 +83,8 @@ class Expr:
         # (`"low"`), or None. Only a futures program's raw inputs are marked, so nothing else changes.
         _infer_level(self)
         # `horizon` (design 0030, D1): a label's rows until it is known, 0 for an ordinary value; `pinned`, why `lag`
-        # never lowers it (`"cs"`: it compares instruments; `"barrier"`: a triple barrier), or None; `leads`, whether a `lead` is anywhere below it.
+        # never lowers it (`"cs"`: it compares instruments; `"barrier"`: a triple barrier), or None; `leads`, whether a
+        # `lead` is anywhere below it.
         _infer_label(self)
 
     def __repr__(self) -> str:

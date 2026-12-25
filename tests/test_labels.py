@@ -406,6 +406,66 @@ class NothingLeaks(unittest.TestCase):
                 return TrainingSet({"m": smooth(lead(close, 2))}, {"y": lead(close, 2) / close})
         self.assertEqual(codes(make), ["W0108"])
 
+    def test_odd_routes_into_a_feature(self):
+        """Values that hide the label's size, or that Python copies."""
+        import copy
+        for name, f in {"times zero": lambda c: lead(c, 1) * 0 + c, "to the power 0": lambda c: (lead(c, 1) / c) ** 0,
+                        "is it missing": lambda c: where(isnan(lead(c, 1)), 1.0, 0.0),
+                        "copied": lambda c: copy.copy(lead(c, 1)), "deep-copied": lambda c: copy.deepcopy(lead(c, 1) / c),
+                        }.items():
+            with self.subTest(name):
+                def make():
+                    @training_set
+                    def g(close: Price):
+                        return TrainingSet({"x": f(close)}, {"y": lead(close, 1) / close})
+                self.assertEqual(codes(make), ["W0108"])
+
+    def test_odd_routes_into_a_program(self):
+        x = self.steal()
+
+        def scans(c):
+            return scan(0.0, lambda s: s + x / c)
+
+        def built(c):
+            return expr.Expr("lead", (c,), (1,), c.ty, None) / c
+
+        def resampled(c):
+            return timeframe("1W", bar="1D").last(x) / c
+        for name, f, want in (("in a scan's step", scans, "W0108"), ("a node built by hand", built, "W0108"),
+                              ("in a timeframe", resampled, "W0109")):
+            with self.subTest(name):
+                def make():
+                    @signal
+                    def thief(t: Time, open: Price, high: Price, low: Price, close: Price):
+                        return f(close)
+                self.assertEqual(codes(make), [want])
+        gap = self.steal(lambda a, c: abs(a - c))
+
+        def costs():
+            @strategy(size=units(1))
+            def thief(t: Time, open: Price, high: Price, low: Price, close: Price) -> Orders:
+                return Orders(entry=1.0, costs=weir.Costs(slippage=gap))
+        self.assertEqual(codes(costs), ["W0108"])
+
+        def returned():
+            @strategy(size=units(1))
+            def thief(open: Price, high: Price, low: Price, close: Price):
+                return TrainingSet({"m": close / close}, {"y": lead(close, 1) / close})
+        self.assertEqual(codes(returned)[0], "W0101")
+
+    def test_the_features_composed_into_a_signal_stay_causal(self):
+        """``my_set.features(...)`` inlines them, as any signal; a ``lead`` handed to it is still W0101."""
+        ts = simple()
+
+        def make(shift):
+            @signal
+            def uses(open: Price, close: Price):
+                return ts.features(open, lead(close, 1) if shift else close)["mom"]
+            return uses
+        df = bars(40)
+        same(make(False).backtest(df), ts.features.backtest(df)["mom"])
+        self.assertEqual(codes(lambda: make(True)), ["W0101"])
+
     def test_a_training_set_is_not_a_program(self):
         ts = simple()
         df = bars(50)
@@ -807,7 +867,7 @@ class Panels(unittest.TestCase):
             return TrainingSet({"one": close / close}, {
                 "c": fwd_return(close, 5), "o": fwd_return(open, 5, skip=1), "log": fwd_return(close, 5, log=True),
                 "led": lead(fwd_return(close, 5), 1), "plain": lead(close, 5) / close - 1,
-                "filled": fillna(lead(close, 5) / close - 1, 0.0), "of lead".replace(" ", "_"): fwd_return(lead(open, 1), 5)})
+                "filled": fillna(lead(close, 5) / close - 1, 0.0), "of_lead": fwd_return(lead(open, 1), 5)})
         for e in ENGINES:
             fr = f.frame(long(A=a, B=b), engine=e)
             same(lane(fr, "A", "c"), a.close.shift(-5) / a.close - 1)
@@ -1035,8 +1095,8 @@ class KnownAt(unittest.TestCase):
         fr = simple().frame(df)
         day = pd.Timedelta("1D")
         self.assertEqual(fr.bar, day)
-        pd.testing.assert_series_equal(fr.t0, pd.Series(df.index[5:14] + day, index=df.index[5:14], name="t0"),
-                                       check_freq=False)
+        self.assertEqual(list(fr.t0), list(df.index[5:14] + day))
+        self.assertEqual(list(fr.t0.index), list(df.index[5:14]))
         self.assertEqual(list(fr.t1["fwd"]), list(df.index[11:20] + day))
         self.assertEqual(list(fr.timestamp), list(df.index[5:14]))
         self.assertIsNone(fr.instrument)

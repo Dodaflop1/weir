@@ -30,9 +30,9 @@ import numpy as np
 from . import checks, clock, engine_py, events, frames, panel, ticks
 from .diagnostics import _PKG_DIR, Diagnostic, Loc, WeirError, WeirWarning
 from .live import EventsMixin
-from .expr import (_TA_USES, _TIME_INPUTS, _TRACES, _TRAINING, CALENDAR_FIELDS, CO_KINDS, INTERPOLATIONS, OPERATORS_0040,
-                   RANK_METHODS, ROLLING_0019, TIMEZONES, Expr, _as_float, _poison, _public_name, _tick_mismatch,
-                   _tick_size_error, report)
+from .expr import (_TA_USES, _TIME_INPUTS, _TRACES, _TRAINING, CALENDAR_FIELDS, CO_KINDS, INTERPOLATIONS,
+                   OPERATORS_0040, RANK_METHODS, ROLLING_0019, TIMEZONES, Expr, _as_float, _poison, _public_name,
+                   _tick_mismatch, _tick_size_error, report)
 from .units import ANNOTATION_TYPES, Price, Ratio, Time, Type, tick_text
 
 IR_VERSION = 6  # 6: panel programs (cs_* ops, `lanes 1`); 5: fixed point; other programs still use v4

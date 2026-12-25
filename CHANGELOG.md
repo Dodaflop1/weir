@@ -2,6 +2,15 @@
 
 What changed in each release of Weir (`weir-signals` on PyPI and crates.io), written for people who use it. Design numbers point to the documents in [`docs/design/`](docs/design/). What an upgrade may change, today and from 1.0, is in [Upgrading Weir](docs/explanation/compatibility.md).
 
+## Unreleased
+
+### Added
+
+- **Training sets for models, whose labels can't leak** ([design 0030](docs/design/0030-labels.md)). `@weir.training_set` compiles one function that returns `TrainingSet(features={...}, labels={...})`. Inside it, `lead` is allowed and gives a **label**, a type that everything computed from it takes on. A label in a feature, an order, a filter or a signal is a compile error (W0108, W0109, W0110). `lead` in a signal is still W0101. The features are an ordinary signal, the one to save and to run live beside the model.
+- **`weir.labels`**: `fwd_return`, the return over the next bars, and `triple_barrier`, the outcome of the trade each row would place (target, stop or time limit), by the broker's own fill rules, with meta-labels through `side=`. Instruments that delist keep their labels.
+- **`weir.ml`**: `my_set.frame(data)` exports features and labels in separate frames, with the time each label is known. `PurgedKFold` and `PurgedWalkForward` drop the training rows whose labels overlap the test rows, and work with scikit-learn. `cross_validate` counts the leaking rows of any other splitter (W0981). `walk_forward_predict` gives a model's predictions as an event input that a strategy can backtest and run live.
+- **`ic_series(ts.y["fwd_20"])` knows its horizon.** A label brings it along, so a sweep scored on one needs no `horizon=`.
+
 ## 0.9.0 (December 2026)
 
 Everything merged since 0.8.1, up to 23 December 2026. This release adds paper trading, corrects results, and makes now the changes that could break code, so that 1.x won't have to. It also starts the trial of 1.0 ([design 0042](docs/design/0042-stability.md), D16), which lasts at least eight weeks and until the shadow run, a daily check of one strategy against its backtest, has ended (4 March 2027 at the earliest).

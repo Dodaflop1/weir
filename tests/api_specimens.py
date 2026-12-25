@@ -591,7 +591,7 @@ class Specimens:
     def training(self):
         """A training set, its export and its splits (design 0030)."""
         from weir.labels import fwd_return, triple_barrier
-        from weir.ml import PurgedKFold, PurgedWalkForward, cross_validate
+        from weir.ml import PurgedKFold, PurgedWalkForward, cross_validate, walk_forward_predict
         ls = self.list
 
         @weir.training_set(name="training")
@@ -608,12 +608,18 @@ class Specimens:
         for part in ("censored",):
             ls.columns(f"{name}.{part}", getattr(ts, part))
         ls.keys(f"{name}.dropped", ts.dropped)
-        ts.to_numpy(), ts.to_arrow()
+        ts.to_numpy()   # `to_arrow()` needs pyarrow, which the listing's workflow doesn't install
         for cv in (PurgedKFold(3, embargo="5D"), PurgedWalkForward("90D", "60D")):
             ls.object(cv), ls.object(cv.bind(ts))
         res = cross_validate(ts, lambda X, y: y.mean(), lambda m, X: np.full(len(X), m), cv=PurgedKFold(3), label="y",
                              metric="mse")
         ls.columns(f"{ls.object(res)}.scores", res.scores)
+        ls.columns(f"{ls.object(res.predictions)}.table", res.predictions.table)
+        pred = walk_forward_predict(ts, lambda X, y: y.mean(), lambda m, X: np.full(len(X), m),
+                                    cv=PurgedWalkForward("90D", "60D"), label="y")
+        name = ls.object(pred)
+        ls.columns(f"{name}.table", pred.table)
+        ls.columns(f"{name}.windows", pred.windows)
 
     def sweeps(self):
         ls = self.list

@@ -87,6 +87,10 @@ This is the strategy I tried to run live on Alpaca. I built the bull flag rule f
 
 I planted a lookahead bug in a strategy's data preparation: one line read a daily table's local dates as UTC, so each day's close was known five hours early. On a random walk, where nothing can be predicted, it showed a Sharpe ratio of 1.79. Weir's compiler couldn't see it, because the leak was in a column built in pandas before the rule saw it. A replay check found it: change only the data after a cutoff and see whether any earlier decision moves. Earlier decisions moved only for cutoffs between 19:00 and midnight, which pointed at the clock. After the fix, the Sharpe ratio is −0.22 and none of 200 checks on fresh data moved a past decision. Four more planted leaks show which checks catch what: the compiler refuses three of them when they're written in a rule, and one, a column delivered with the future already baked in, passes everything. The check, `replay_check.py`, works on any pipeline. **[Read the case study →](case-studies/lookahead-replay/)** or **[explore it interactively →](https://dodaflop1.github.io/weir/lookahead-replay/)**
 
+### Case study: do the splits find an edge that is there, and none where there is none?
+
+I made up 48 small markets, half with a weak but real edge and half with none, to check Weir's tools for training models. The honest splits measured the edge at its true size and found nothing where there was nothing. The usual habits found an edge in pure noise: shuffled cross-validation called the direction of a random walk 72% of the time. **[Read the case study →](case-studies/purged-labels/)**
+
 ---
 
 ## Why I built this
@@ -423,6 +427,7 @@ repos:
 | Composition | calling a `@signal` inside another inlines it, with its units checked |
 | Several outputs | `return {"z": z, "entry": z < -2}`: `backtest` returns a DataFrame and `update` a dict; work shared between outputs is computed once. Annotate with `-> {"z": Ratio, "entry": Bool}` to have the units checked |
 | Portfolios | `@portfolio(capital=, costs=, fills=, long_only=, max_gross=, cash_buffer=, borrow_pct=, min_notional=)` returning `Weights(w, rebalance=, lot=)`; a `PortfolioResult`; `.live(universe=)` steps with `intents`, `expected_fills`, `delist_closes` (see [Portfolios](#portfolios-target-weights-and-shared-cash)) |
+| Models | `@training_set` returning `TrainingSet(features=, labels=)`; `lead` and `weir.labels` (`fwd_return`, `triple_barrier`) for labels; `.frame(data)`, `.features`; `weir.ml`: `PurgedKFold`, `PurgedWalkForward`, `cross_validate`, `walk_forward_predict` (see [Training a model](#training-a-model-labels-that-cant-leak)) |
 | Strategies | `@strategy` returning `Orders(entry=, entry_type=limit(price) / stop(price) / stop_limit(stop, limit), expire=, cancel=, exit=, exit_on_close=, stop= (a level or `trail(distance, activate=)`), target=, breakeven= (a level or `Breakeven(trigger, offset=)`), exits_on_fill_bar=, when_in_position=, frozen=)`; sizing `units`, `contracts`, `notional`, `percent_of_equity`, `risk`; `Costs(commission_pct=, commission_per_unit=, commission_per_order=, slippage=, half_spread=, slippage_ticks=, half_spread_ticks=, slippage_pct=, half_spread_pct=, max_age=)`, costs by time of day (`by_time`) or from a column (`Orders(costs=)`); `res.costs()`; `res.excursions(data)`; `from_entry(r)`; `sleeves=n` for many instruments (see below); `account_rules=AccountRules(calendar=, tz=, daily_loss=DailyLoss(...), max_drawdown=MaxDrawdown(...), max_contracts=, max_trades_per_day=, flat_by=, target=, min_days=, max_day_share=, on_pass=, path=, start=)` from `weir.account_rules`, with `res.evaluation` (see [Prop-firm evaluation rules](#prop-firm-evaluation-rules)) |
 | Evaluation (may look ahead) | `weir.research.forward_returns`, `weir.research.information_coefficient`, `weir.research.stats`, `weir.research.random_entry_control` (does a strategy's timing beat random entries with the same exits and costs?), `weir.research.fragility` (which small, realistic stresses break it?); overfitting statistics on a returns matrix: `deflated_sharpe`, `effective_trials`, `pbo`, `walk_forward`, `random_settings`, `ic_series`; `weir.sweep` to run the search (see [Research](#research-is-the-best-setting-luck)) |
 
@@ -1012,6 +1017,64 @@ rep.breaks            # ["costs_x2", "shift_1/3", ...]
 - **Verdicts.** A row *breaks* when its Sharpe reaches zero, and *weakens* when it stays positive but its 95% interval now includes zero. If the baseline's interval already includes zero, the report says that "holds" only means the point estimate stays positive.
 - **With `control=300`**, each row also ranks the stressed strategy against random entries under the same stress, with the same random draws for every row. A Sharpe that crosses zero but still beats the random runs means the costs eat a real edge; one that falls to the middle means the stress removed the edge itself.
 - **Warnings.** W0923 lists every stress that wasn't run, or had no effect (a strategy with no costs), and why; W0924 says when the bars rebuilt from `base=` don't reproduce `data`'s backtest. One `@strategy`, one instrument or a panel with sleeves; portfolios, signals, futures strategies and programs with event inputs are refused for now.
+
+## Training a model: labels that can't leak
+
+A model is trained on what came next: the return over the following week, or whether a price reached a target before a stop. In pandas those future values sit in the same frame as the features, and nothing stops one from slipping into the other. `@weir.training_set` keeps them apart ([design 0030](docs/design/0030-labels.md)). One function gives both, and it is the only place where `lead`, a value from the future, is allowed. What comes out of `lead` is a **label**. Anything computed from a label is one too, and a feature that reads one is a compile error:
+
+```python
+import weir
+from weir import Price, TrainingSet, lag, log_return, rolling_std, training_set
+from weir.labels import fwd_return, triple_barrier
+
+@training_set
+def momentum(open: Price, high: Price, low: Price, close: Price):
+    vol = rolling_std(log_return(close), 20)
+    return TrainingSet(
+        features={"mom_20": close / lag(close, 20) - 1, "vol_20": vol},
+        labels={"fwd_5": fwd_return(open, 5, skip=1),        # enter at the next open, hold 5 bars
+                "tb": triple_barrier(open, high, low, upper=2 * vol, lower=2 * vol, max_bars=10).label})
+
+ts = momentum.frame(df_long)     # one instrument or a panel; ts.X, ts.y, and when each label is known (ts.t1)
+```
+
+- **The features are an ordinary signal.** `momentum.features` is the program that made `ts.X`. It backtests, saves and runs live like any other, and its numbers live are those the model was trained on, bit for bit. The training set itself can't be saved or run live (W0110).
+- **`ts.X` and `ts.y` are separate frames on purpose.** Joining them by hand is how a label ends up among the features, and Weir can't see it happen.
+- **`triple_barrier`** labels each row with the outcome of the trade a Weir strategy would place there: entered at the next open, with its stop, target and time limit filled by the broker's own rules. With `side=`, it says whether that side's trade made money (meta-labels).
+- **Delisted instruments keep their labels**, ending at the last close. A label the data ends too early to know is missing, never cut short, and `ts.censored` counts those rows.
+
+**Splits.** A 5-day label shares most of its days with its neighbours' labels, so an ordinary cross-validation trains on part of the answer. `PurgedKFold` and `PurgedWalkForward` drop the training rows whose labels overlap the test rows:
+
+```python
+import numpy as np
+from weir.ml import PurgedKFold, PurgedWalkForward, cross_validate, walk_forward_predict
+
+def fit(X, y):                   # any library: scikit-learn, LightGBM, PyTorch
+    return np.linalg.lstsq(np.c_[np.ones(len(X)), X], y, rcond=None)[0]
+
+def predict(model, X):
+    return np.c_[np.ones(len(X)), X] @ model
+
+res = cross_validate(ts, fit, predict, cv=PurgedKFold(5), label="fwd_5", metric="mse")   # res.scores, one row per fold
+```
+
+With scikit-learn, pass `cv=PurgedKFold(5).bind(ts)`. Its own splitters (`KFold`, `TimeSeriesSplit`) don't know when a label is known: `cross_validate` accepts them, and warns with the number of training rows that leak (W0981). K-fold trains on later data too, so use it to choose a model, never as a backtest.
+
+**Trading on a model.** `walk_forward_predict` fits a model per window on the labels known by then, and gives its predictions as an event input. Each is visible from the end of its own row, so an order it triggers fills at the next open:
+
+```python
+from weir import Events, Orders, Ratio, Time, strategy, units, where
+
+pred = walk_forward_predict(ts, fit, predict, cv=PurgedWalkForward("120D", "60D"), label="fwd_5")
+
+@strategy(size=units(10), sleeves=10)
+def follow(t: Time, open: Price, high: Price, low: Price, close: Price, pred: Events(p=Ratio, bar="1D")) -> Orders:
+    return Orders(entry=where(pred.p > 0.001, 1.0, 0.0), exit=pred.p < 0.0)
+
+follow.backtest(df_long, pred=pred.table)
+```
+
+Live, step `momentum.features.live()`, predict with the last window's model (`pred.models[-1]`), push the prediction with `live.event("pred", known_at=..., p=...)`, then update the strategy. The backtest predicts every row it would have predicted live, those just before a delisting included. Cross-validation's own predictions are refused as an input (W0110). A [synthetic study](case-studies/purged-labels/) checks all of this on data where the truth is known.
 
 ## Running a signal from Rust
 

@@ -1,0 +1,24 @@
+Means over 24 panels each, of 40 instruments and 900 days, with standard errors:
+
+                                                planted edge           no edge
+purged k-fold, correlation (planted: 0.03)     0.033 ± 0.003     0.002 ± 0.004
+purged walk-forward, daily correlation         0.033 ± 0.003     0.004 ± 0.003
+  its yearly information ratio                   3.33 ± 0.32       0.34 ± 0.29
+traded, yearly Sharpe ratio, no costs            1.53 ± 0.18       0.21 ± 0.13
+  random entries, the median run's              -0.06 ± 0.03       0.02 ± 0.04
+  percent of random runs beaten                       91 ± 4            58 ± 6
+
+On random walks, calling the next 20 days' direction (the truth is 50%):
+  shuffled k-fold                    72.4% ± 0.3%
+  purged k-fold                      49.9% ± 0.5%
+  walk-forward, no gap               52.9% ± 0.4%
+  purged walk-forward                50.1% ± 0.4%
+
+A signal with no edge, scored on 20-day returns: how often its 95% interval excludes zero:
+  taking days as independent         57.0%
+  reading the overlap                 6.0%
+
+PASS: the planted edge is found
+PASS: none is found where there is none
+PASS: purged splits read 50% on random walks
+PASS: the habits report an edge on noise

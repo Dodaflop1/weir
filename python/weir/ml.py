@@ -18,9 +18,11 @@ import numpy as np
 from . import durations
 from .diagnostics import WeirWarning
 from .engine_py import _user_stacklevel
-from .frames import LABELS
+from .events import LOG_MARK
+from .frames import LABELS, OUT_OF_FOLD
 
-__all__ = ["TrainingFrame", "PurgedKFold", "PurgedWalkForward", "cross_validate", "CrossValidation"]
+__all__ = ["TrainingFrame", "PurgedKFold", "PurgedWalkForward", "cross_validate", "CrossValidation", "OutOfFold",
+           "walk_forward_predict", "Predictions"]
 
 
 def _duration(x, what: str) -> float:
@@ -462,10 +464,10 @@ class CrossValidation:
     """The scores of :func:`cross_validate`. ``scores``: one row per fold, with its test rows' first and last
     timestamp, the rows trained on, tested, purged and embargoed, and the ``score``. ``mean``: the folds' mean score.
     ``causal``: whether every fold was trained on the past alone. K-fold isn't: it is for choosing models and
-    settings, and no strategy could have earned its scores."""
+    settings, and no strategy could have earned its scores. ``predictions``: an :class:`OutOfFold`."""
 
-    def __init__(self, scores, metric, causal):
-        self.scores, self.metric, self.causal = scores, metric, causal
+    def __init__(self, scores, metric, causal, predictions):
+        self.scores, self.metric, self.causal, self.predictions = scores, metric, causal, predictions
 
     @property
     def mean(self) -> float:
@@ -474,6 +476,21 @@ class CrossValidation:
     def __repr__(self) -> str:
         how = "trained on the past alone" if self.causal else "trained on later data too: for choosing, not a backtest"
         return f"<CrossValidation: {self.metric} {self.mean:.4g} over {len(self.scores)} folds, {how}>"
+
+
+class OutOfFold:
+    """Cross-validation's predictions, to look at and to score, never to trade: no program takes them as an input
+    (W0110). ``table``: one row per test row, with the prediction ``p``, the label ``y`` and the ``fold``."""
+
+    def __init__(self, table):
+        table.attrs[OUT_OF_FOLD] = True
+        self.table = table
+
+    def __len__(self) -> int:
+        return len(self.table)
+
+    def __repr__(self) -> str:
+        return f"<OutOfFold: {len(self.table)} predictions, for judging a model, not for trading>"
 
 
 def cross_validate(ts: TrainingFrame, fit, predict, *, cv, label: str, metric="accuracy") -> CrossValidation:
@@ -497,7 +514,7 @@ def cross_validate(ts: TrainingFrame, fit, predict, *, cv, label: str, metric="a
         cv = cv.splitter
     folds = list(cv._folds(v, ts)) if isinstance(cv, _Splitter) else _foreign(cv, v, ts)
     import pandas as pd
-    out = []
+    out, kept = [], []
     y = v.y.to_numpy()
     for k, f in enumerate(folds):
         train, test = f["train"], f["test"]
@@ -506,19 +523,135 @@ def cross_validate(ts: TrainingFrame, fit, predict, *, cv, label: str, metric="a
                              "shorter embargo or more data")
         model = fit(v.X.iloc[train], v.y.iloc[train])
         p = _predicted(predict(model, v.X.iloc[test]), len(test))
+        kept.append(pd.DataFrame({"p": p, "y": y[test], "fold": k}, index=v.X.index[test]))
         when = ts._times(np.array([v.start[test].min(), v.start[test].max()]))
         out.append({"fold": k, "test_start": when[0], "test_end": when[1], "train_rows": len(train),
                     "test_rows": len(test), "purged": f["purged"], "embargoed": f["embargoed"],
                     "score": float(score(y[test], p))})
     causal = getattr(cv, "causal", False) if isinstance(cv, _Splitter) else False
     return CrossValidation(pd.DataFrame(out), metric if isinstance(metric, str) else getattr(metric, "__name__", "score"),
-                           causal)
+                           causal, OutOfFold(pd.concat(kept)))
 
 
-def _predicted(p, n: int) -> np.ndarray:
+def _predicted(p, n: int, several: bool = False) -> np.ndarray:
     p = np.asarray(p, dtype=np.float64)
     if p.ndim == 2 and p.shape[1] == 1:
         p = p[:, 0]
-    if p.shape != (n,):
-        raise ValueError(f"predict returned an array of shape {p.shape} for {n} rows: one value per row is needed")
+    if p.shape[:1] != (n,) or p.ndim != 1 and not (several and p.ndim == 2 and p.shape[1]):
+        raise ValueError(f"predict returned an array of shape {p.shape} for {n} rows: one value per row is needed"
+                         f"{', or one row of values' if several else ''}")
     return p
+
+
+# ---------------------------------------------------------------------------
+# Predictions as an input (D10)
+# ---------------------------------------------------------------------------
+class Predictions:
+    """Walk-forward predictions, from :func:`walk_forward_predict`, that a strategy reads as an event input::
+
+        @strategy(...)
+        def follow(t: Time, open: Price, high: Price, low: Price, close: Price,
+                   pred: Events(p=Ratio, bar="1D")) -> Orders:
+            return Orders(entry=where(pred.p > 0.01, 1.0, 0.0), exit=pred.p < 0.0)
+
+        follow.backtest(data, pred=predictions.table)
+
+    * ``table``: the event table. One row per row of the test windows whose features are known: ``instrument`` (a
+      panel's), ``known_at``, the prediction ``p`` (``p0``, ``p1``, ... when the model gives several), the ``window``
+      and ``trained_through``, when the last label its model was trained on was known.
+    * ``windows``: one row per test window: its first and last row, ``ready_by`` (the end of its first row, when the model
+      must exist), ``trained_through``, and the rows trained on and predicted.
+    * ``models``: each window's model. The last one is the one to run live.
+
+    Making one checks that every model was trained, ``fit_delay`` included, on labels known by its window's
+    ``ready_by``, and that no prediction is known before it."""
+
+    def __init__(self, table, windows, models=(), fit_delay="0s"):
+        delay = _timedelta(_duration(fit_delay, "fit_delay="))
+        late = windows[windows["trained_through"] + delay > windows["ready_by"]]
+        if len(late):
+            w = late.iloc[0]
+            raise ValueError(f"window {w['window']}'s model was trained on labels known until {w['trained_through']}, but "
+                             f"its first prediction is due by {w['ready_by']}: it could not have existed. Use "
+                             "`PurgedWalkForward`, or leave a gap as long as the label's horizon")
+        ready = table["window"].map(windows.set_index("window")["ready_by"])
+        early = table[~(table["known_at"] >= ready)]
+        if len(early):
+            raise ValueError(f"a prediction of window {early['window'].iloc[0]} is stamped {early['known_at'].iloc[0]}, "
+                             "before its window's first row has ended")
+        through = table["window"].map(windows.set_index("window")["trained_through"])
+        if not (table["trained_through"] == through).all():
+            raise ValueError("the table's `trained_through` is not its window's")
+        self.table, self.windows, self.models = table, windows, list(models)
+
+    def __len__(self) -> int:
+        return len(self.table)
+
+    def __repr__(self) -> str:
+        return f"<Predictions: {len(self.table)} rows in {len(self.windows)} windows, each model trained on the past alone>"
+
+
+def walk_forward_predict(ts: TrainingFrame, fit, predict, *, cv, label: str, delay="0s") -> Predictions:
+    """Fit a model per walk-forward window and predict its rows, as a live run would have: :class:`Predictions`, an
+    event input for a strategy.
+
+    ``fit(X, y)`` gets the window's training rows, those whose ``label`` was known in time (see
+    :class:`PurgedWalkForward`), and returns a model; ``predict(model, X)`` gives one value per row, or one row of
+    values. **Every** row of the window whose features are known is predicted, those whose label never came to be
+    known included: leaving them out would tell the backtest that a delisting is coming.
+
+    A prediction is known at the end of its row plus ``delay`` (how long the model takes). A strategy decides with it
+    at that row's close, and its order fills at the next open.
+
+    ``cv``: a :class:`PurgedWalkForward`, or another splitter whose folds train on the past, one bar before the first
+    test row at the latest. One that leaks warns W0981 and is then refused."""
+    import pandas as pd
+    if not isinstance(ts, TrainingFrame):
+        raise TypeError(f"walk_forward_predict takes a TrainingFrame (`training_set.frame(data)`), not "
+                        f"{type(ts).__name__}")
+    if isinstance(cv, BoundSplits):
+        cv = cv.splitter
+    if isinstance(cv, PurgedKFold):
+        raise ValueError("PurgedKFold trains on data after its test rows, so no strategy could have had its predictions: "
+                         "use PurgedWalkForward")
+    late = _duration(delay, "delay=")
+    v, bar = ts._view(label), ts._rows.bar
+    start, end = ts._start[ts._warm], ts._end[ts._warm]
+    plan = []  # (training rows of v, first row's start, the window's rows of X_all)
+    if isinstance(cv, PurgedWalkForward):
+        fit_delay = bar if cv._delay is None else cv._delay
+        for s, e, first in cv._windows(ts):
+            train, _ = cv._known(v, ts, s, first)
+            plan.append((np.flatnonzero(train), first, np.flatnonzero((start >= s) & (start < e))))
+    else:
+        fit_delay = bar
+        for f in _foreign(cv, v, ts):
+            a, b = v.start[f["test"]].min(), v.start[f["test"]].max()
+            plan.append((f["train"], float(a), np.flatnonzero((start >= a) & (start <= b))))
+    names, rows, windows, models = None, [], [], []
+    for train, first, test in plan:
+        if not len(train) or not len(test):  # no model yet, or nothing to predict
+            continue
+        model = fit(v.X.iloc[train], v.y.iloc[train])
+        p = _predicted(predict(model, ts.X_all.iloc[test]), len(test), several=True)
+        got = ["p"] if p.ndim == 1 else [f"p{j}" for j in range(p.shape[1])]
+        if names not in (None, got):
+            raise ValueError(f"predict returned {len(got)} values per row, and {len(names)} in the window before")
+        names, w = got, len(models)
+        models.append(model)
+        through = ts._times(np.array([v.t1[train].max()]))[0]
+        rows.append(pd.DataFrame({
+            **({} if ts._instruments is None else
+               {"instrument": [ts._instruments[j] for j in ts._lane[ts._warm][test]]}),
+            "known_at": ts._times(end[test] + late), **dict(zip(names, np.atleast_2d(p.T))), "window": w,
+            "trained_through": through}))
+        span = ts._times(np.array([start[test].min(), start[test].max(), first + bar]))
+        windows.append({"window": w, "test_start": span[0], "test_end": span[1], "ready_by": span[2],
+                        "trained_through": through, "train_rows": len(train), "rows": len(test)})
+    if not rows:
+        raise ValueError("no test window with rows to train on: the first training window covers the data, or no label "
+                         "is known before the first test row")
+    table = pd.concat(rows, ignore_index=True)
+    # as in a live run's event log: these are times, not dates, even where every bar ends at midnight
+    table[LOG_MARK] = table["known_at"]
+    return Predictions(table, pd.DataFrame(windows), models, _timedelta(fit_delay))

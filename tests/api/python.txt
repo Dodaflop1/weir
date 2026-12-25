@@ -2764,6 +2764,7 @@ weir.ml.CrossValidation: class
 weir.ml.CrossValidation.causal: attribute, bool
 weir.ml.CrossValidation.mean: attribute, number
 weir.ml.CrossValidation.metric: attribute, str
+weir.ml.CrossValidation.predictions: attribute, weir.ml.OutOfFold
 weir.ml.CrossValidation.scores: attribute, DataFrame
 weir.ml.CrossValidation.scores[embargoed]: column
 weir.ml.CrossValidation.scores[fold]: column
@@ -2773,6 +2774,34 @@ weir.ml.CrossValidation.scores[test_end]: column
 weir.ml.CrossValidation.scores[test_rows]: column
 weir.ml.CrossValidation.scores[test_start]: column
 weir.ml.CrossValidation.scores[train_rows]: column
+weir.ml.OutOfFold: class
+weir.ml.OutOfFold.__len__: operator
+weir.ml.OutOfFold.table: attribute, DataFrame
+weir.ml.OutOfFold.table[fold]: column
+weir.ml.OutOfFold.table[p]: column
+weir.ml.OutOfFold.table[y]: column
+weir.ml.Predictions: class
+weir.ml.Predictions(fit_delay): argument 4, default '0s'
+weir.ml.Predictions(models): argument 3, default ()
+weir.ml.Predictions(table): argument 1, required
+weir.ml.Predictions(windows): argument 2, required
+weir.ml.Predictions.__len__: operator
+weir.ml.Predictions.models: attribute
+weir.ml.Predictions.table: attribute
+weir.ml.Predictions.table[instrument]: column
+weir.ml.Predictions.table[known_at]: column
+weir.ml.Predictions.table[p]: column
+weir.ml.Predictions.table[reported_known_at]: column
+weir.ml.Predictions.table[trained_through]: column
+weir.ml.Predictions.table[window]: column
+weir.ml.Predictions.windows: attribute
+weir.ml.Predictions.windows[ready_by]: column
+weir.ml.Predictions.windows[rows]: column
+weir.ml.Predictions.windows[test_end]: column
+weir.ml.Predictions.windows[test_start]: column
+weir.ml.Predictions.windows[train_rows]: column
+weir.ml.Predictions.windows[trained_through]: column
+weir.ml.Predictions.windows[window]: column
 weir.ml.PurgedKFold: class
 weir.ml.PurgedKFold(embargo): argument 2, default 'auto'
 weir.ml.PurgedKFold(n_splits): argument 1, default 5
@@ -2841,7 +2870,6 @@ weir.ml.TrainingFrame.t0: attribute, Series
 weir.ml.TrainingFrame.t1: attribute, DataFrame
 weir.ml.TrainingFrame.timestamp: attribute, Series
 weir.ml.TrainingFrame.to_arrow: method
-weir.ml.TrainingFrame.to_arrow(): gives tuple
 weir.ml.TrainingFrame.to_numpy: method
 weir.ml.TrainingFrame.to_numpy(): gives tuple
 weir.ml.TrainingFrame.y: attribute, DataFrame
@@ -2853,6 +2881,14 @@ weir.ml.cross_validate(label): keyword, required
 weir.ml.cross_validate(metric): keyword, default 'accuracy'
 weir.ml.cross_validate(predict): argument 3, required
 weir.ml.cross_validate(ts): argument 1, required
+weir.ml.walk_forward_predict: function
+weir.ml.walk_forward_predict(): gives weir.ml.Predictions
+weir.ml.walk_forward_predict(cv): keyword, required
+weir.ml.walk_forward_predict(delay): keyword, default '0s'
+weir.ml.walk_forward_predict(fit): argument 2, required
+weir.ml.walk_forward_predict(label): keyword, required
+weir.ml.walk_forward_predict(predict): argument 3, required
+weir.ml.walk_forward_predict(ts): argument 1, required
 weir.month: function
 weir.month(): gives weir.Expr
 weir.month(t): argument 1, required
