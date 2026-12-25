@@ -186,7 +186,7 @@ class NumbersOfLabels(unittest.TestCase):
         def by_kind(t: Time, x: Ratio, e: Events(kind=Category, bar="1h")) -> Ratio:
             return cs_sum(x, by=e.kind)
         bars = long(pd.DataFrame({"x": [1.0, 2.0]}, index=T[:2]))
-        table = pd.DataFrame({"known_at": [T[0], T[0]], "instrument": ["A", "B"], "kind": ["tech", "oil"]})
+        table = pd.DataFrame({"known_at": [T[0] + pd.Timedelta(minutes=30)] * 2, "instrument": ["A", "B"], "kind": ["tech", "oil"]})
         for engine in ENGINES:
             with self.subTest(engine=engine):
                 self.assertEqual(bits(by_kind.backtest(bars, e=table, engine=engine)).tolist(), [1.0, 1.0, 2.0, 2.0])
@@ -311,7 +311,8 @@ class LaterRows(unittest.TestCase):
         """1 and "1" are two groups; a date in a later row made them one, by numbering every label by its text."""
         index = pd.MultiIndex.from_product([T[:3], ["A", "B"]])
         df = pd.DataFrame({"x": [1.0, 3.0, 1.0, 3.0, 1.0, 3.0],
-                           "c": pd.Series([1, "1", 1, "1", dt.date(2024, 1, 3), 1], dtype=object).to_numpy()}, index=index)
+                           "c": pd.Series([1, "1", 1, "1", dt.date(2024, 1, 3), 1], dtype=object).to_numpy()},
+                          index=index)
         for engine in ENGINES:
             with self.subTest(engine=engine):
                 self.assertEqual(bits(grouped.backtest(df.iloc[:4], engine=engine)).tolist(), [0.0] * 4)
