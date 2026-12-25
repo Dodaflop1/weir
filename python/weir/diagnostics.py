@@ -256,7 +256,11 @@ integer codes or labels. The codes are names, not quantities: adding,
 averaging or lagging them has no meaning. A Category can be compared with
 `==` and `!=` (with another Category or a whole-number code) and passed as
 `by=` to a cross-sectional operator, e.g. `cs_demean(x, by=sector)`. If the
-values really are numbers, declare the input as `Ratio`.""",
+values really are numbers, declare the input as `Ratio`.
+
+A column compared with a number, or returned as an output, must hold codes:
+map text labels to whole numbers of your own first. Two columns compared with
+each other must both hold codes, or both labels. Grouping takes any column.""",
     "W0210": """A fixed-point tick size out of range.
 
 `Price(tick=...)` takes a tick that is a fraction p/q in lowest terms with p

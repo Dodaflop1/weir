@@ -143,6 +143,7 @@ class Compatibility(unittest.TestCase):
     # the documentation check before 0.9.0 corrects these explanations
     CHANGED |= {f"p1_explain_W{c:04}" for c in (105, 212, 301, 401, 402, 501, 934, 240)}
     CHANGED |= {"p1_explain_W0903"}  # W0903: a tick the live panel already had
+    CHANGED |= {"p1_explain_W0209"}  # W0209 says when a Category column must hold codes
 
     def test_programs_without_futures_and_futures_signals_are_unchanged(self):
         import futures_roll_compat

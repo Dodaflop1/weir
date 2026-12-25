@@ -812,12 +812,21 @@ class _EventFeed:
                            f"{'; missing ' + repr(missing[0]) if missing else '; unknown ' + repr(unknown[0])}")
         self.live = live
         self.tables, self.pos = [], []
+        prepared = []
         for name, decl in sig.event_inputs:
             table = tables[name]
             if decl.actions:  # design 0020: the actions table in either form, as a backtest takes it
                 from . import actions
                 table = actions.events(table)
-            tb = events.prepare(decl, table, single=False)
+            prepared.append(events.prepare(decl, table, single=False))
+        from . import categories
+        bars = {n: [math.nan] for n, _ in sig.inputs}  # a row's labels are refused one by one, as `update` does
+        categories.check(sig, None, bars, prepared, live=True)
+        for (name, decl), tb in zip(sig.event_inputs, prepared):
+            for j, labels in (tb.labels or {}).items():  # numbered here, they would not match a later warmup's or push's
+                raise TypeError(f"Category input `{decl.fields[j][0]}` of `{name}` holds labels such as "
+                                f"{categories._some_label(labels)!r}: {LIVE_LABEL}")
+        for (name, decl), tb in zip(sig.event_inputs, prepared):
             if decl.scope != "global":
                 if tb.instruments is None:
                     raise KeyError(f"event input `{name}` is per instrument on a panel: its table needs an "

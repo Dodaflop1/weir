@@ -107,9 +107,9 @@ class Compatibility(unittest.TestCase):
             now[k] = before[k]
         changed = [k for k in before if now[k] != before[k]]
         # LUC-150, merged since: W0220's and W0221's explanations name where `restated=` really is
-        # the documentation check before 0.9.0 corrects these explanations
+        # the documentation check before 0.9.0 corrects these explanations; W0209 says when a Category must hold codes
         # W0913 names liquidations too (0022 §13); W0903: a tick the live panel already had
-        reworded = {f"p1_explain_W{c:04}" for c in (105, 212, 301, 401, 402, 501, 934, 903, 913)}
+        reworded = {f"p1_explain_W{c:04}" for c in (105, 209, 212, 301, 401, 402, 501, 934, 903, 913)}
         self.assertEqual(sorted(changed), sorted({"p1_explain_W0217", "p1_explain_W0220", "p1_explain_W0221"} | reworded))
         self.assertTrue(any(k.startswith("adj_strategy") and v["warned"] != wsha("") for k, v in now.items()))
 

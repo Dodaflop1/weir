@@ -331,7 +331,8 @@ class Compatibility(unittest.TestCase):
                    and k != "explain_W0501"  # LUC-119 and LUC-142 reword W0501's explanation
                    and k != "explain_W0913"  # W0913 names liquidations too (0022 §13)
                    and k not in ("explain_W0220", "explain_W0221",  # LUC-150: they name the real `restated=`
-                                 "explain_W0903")]  # W0903: a tick the live panel already had
+                                 "explain_W0903",  # W0903: a tick the live panel already had
+                                 "explain_W0209")]  # W0209 says when a Category column must hold codes
         self.assertEqual(changed, [])
 
     def test_a_program_without_adjusted_has_no_actions_input(self):

@@ -546,12 +546,24 @@ def category_error(name: str, row: int, value) -> ValueError:
                       f"{np.float64(value)!r}")
 
 
+def unwrapped(arr: np.ndarray) -> np.ndarray:
+    """An object column with each 0-d numpy array (``np.array(1.0)``) as the one value it holds, as live reads it."""
+    if arr.dtype != object or not any(isinstance(v, np.ndarray) and v.ndim == 0 for v in arr):
+        return arr
+    out = arr.copy()
+    for i, v in enumerate(arr):
+        if isinstance(v, np.ndarray) and v.ndim == 0:
+            out[i] = v[()]
+    return out
+
+
 def plain_numbers(arr: np.ndarray, name: str) -> np.ndarray:
     """An object column holding only numbers (``True`` and ``Decimal`` too, not text) and blanks as float64, the codes
     live reads in the same values; any other column, one with a label in it included, unchanged. A number float64
     would round is refused: two codes must not become one."""
     if arr.dtype != object:
         return arr
+    arr = unwrapped(arr)
     import pandas as pd
     blank = np.asarray(pd.isna(arr), dtype=bool)
     if not all(isinstance(v, _NUMBERS) and not isinstance(v, np.timedelta64) for v in arr[~blank]):
@@ -572,7 +584,7 @@ def plain_numbers(arr: np.ndarray, name: str) -> np.ndarray:
 
 def category_codes(values, name: str) -> np.ndarray:
     """A `Category` input as float codes: whole numbers as given, or labels
-    (strings and other objects) numbered in sorted order. Missing is NaN."""
+    (strings and other objects) numbered in sorted order, or as they come when they have none. Missing is NaN."""
     values = frames_.one_column(values, name)
     arr = frames_.one_column(np.asarray(values.to_numpy() if hasattr(values, "to_numpy") else values), name)
     arr = plain_numbers(arr, name)
@@ -585,8 +597,11 @@ def category_codes(values, name: str) -> np.ndarray:
     import pandas as pd
     try:
         codes, _ = pd.factorize(pd.Series(arr, dtype=object), sort=True)
-    except TypeError:  # labels of mixed types: number them by their text
-        codes, _ = pd.factorize(pd.Series([None if pd.isna(v) else str(v) for v in arr], dtype=object), sort=True)
+    except TypeError:  # types with no order between them, such as a date beside a number: as they come
+        try:
+            codes, _ = pd.factorize(pd.Series(arr, dtype=object), sort=False)
+        except TypeError:  # labels that can't be hashed: number them by their text
+            codes, _ = pd.factorize(pd.Series([None if pd.isna(v) else str(v) for v in arr], dtype=object), sort=True)
     out = codes.astype(np.float64)
     out[codes < 0] = np.nan
     return out
