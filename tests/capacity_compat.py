@@ -34,6 +34,11 @@ way (the earlier entries came out unchanged):
   under phase 1's placeholder header, which the fingerprint skips), outputs,
   trades and live snapshot are phase 1's. Phase 2 must reproduce them on both
   engines, and a phase-1 snapshot must restore (``test_capacity.Compatibility``).
+
+**Changed once, on 25 December 2026, with the owner's approval:** the output, trade and
+snapshot digests of the programs that have a
+window of equal values, whose mean and spread are now exact (design 0019, §13). Texts, fingerprints and every other
+digest are as recorded.
 """
 
 import json

@@ -1738,7 +1738,9 @@ def crossunder(a, b) -> Expr:
 
 @_takes_on
 def zscore(x, n, t=None) -> Expr:
-    """``(x - rolling_mean(x, n)) / rolling_std(x, n)``, a dimensionless ratio. ``n`` may be a time window."""
+    """``(x - rolling_mean(x, n)) / rolling_std(x, n)``, a dimensionless ratio. ``n`` may be a time window.
+
+    NaN on a window of equal values (0 / 0)."""
     loc = caller_loc()
     return _binary("div", _binary("sub", x, _rolling("rmean", x, n, loc, t), loc), _rolling("rstd", x, n, loc, t),
                    loc)
