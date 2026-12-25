@@ -1085,6 +1085,8 @@ class LivePanel(EventsMixin):
         if feed is not None:
             feed.rest()
         self.signal._given_warnings(found, False, told=self._told)
+        if T:  # W0983 reads how a column begins: only the first history does
+            self._told.add("W0983")
         return res, long
 
     @property

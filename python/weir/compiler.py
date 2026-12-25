@@ -2599,6 +2599,8 @@ class LiveSignal(EventsMixin):
         if tables is not None:
             self._sync()
         self.signal._given_warnings(found, True, index, self._told)
+        if out.shape[1]:  # W0983 reads how a column begins: only the first history does
+            self._told.add("W0983")
         return out, index, arrays
 
 

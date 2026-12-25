@@ -1294,8 +1294,10 @@ numbers look like, and the dates Weir read. Convert the times first, with
 `pd.to_datetime(pd.Series(t).astype(str), format="%Y%m%d")`. Numbers given as
 text are checked too, and so is the `known_at` of `live.event(...)`.
 
-Numbers that only count ticks from 0 look the same. If yours do, nothing is
-wrong. Nanoseconds are too large to be microseconds, so they are refused with
+Times counted from 0 are fine, and the check is silent when the first is less
+than a day from 0 in the unit it suspects, or when the last would be before
+1990 in it. A `known_at` gets only the second rule. A count that starts higher
+can look the same. If yours does, nothing is wrong. Nanoseconds are too large to be microseconds, so they are refused with
 an error that says so.
 
 Any backtest makes this check, a signal's too, and so does a live `warmup`. It

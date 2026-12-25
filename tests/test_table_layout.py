@@ -440,12 +440,43 @@ class Units(unittest.TestCase):
             self.assertEqual(recorded(split, splitting.live())[1], want)
         self.assertEqual(recorded(latest.live().event, "ev", known_at=pd.Timestamp("2024-01-02"), v=1.0)[1], [])
 
-    def test_ticks_counted_from_zero_only_warn(self):
+    def test_times_counted_from_zero_are_silent(self):
+        from weir import checks
+
         @signal
         def years(t: Time) -> Ratio:
             return year(t)
-        out, codes, _ = recorded(years.backtest, t=np.arange(5))
-        self.assertEqual((list(np.asarray(out)), codes), ([1970.0] * 5, ["W0983"]))
+        for t in (np.arange(5), [1, 2, 3], np.arange(5) * 1_000_000, np.arange(3000) * 1_000_000,
+                  np.arange(1, 3000) * 60_000_000 - 60_000_000 + 1):
+            out, codes, _ = recorded(years.backtest, t=t)
+            self.assertEqual((set(np.asarray(out)), codes), ({1970.0}, []))
+        for step in (1, 1000, 1_000_000, 60_000_000, 3_600_000_000, 86_400_000_000):  # every length
+            for n in range(1, 3001):
+                ends = np.array([0.0, (n - 1) * step])
+                self.assertIsNone(checks.units("t", ends, ends), (step, n))
+        live = years.live()
+        self.assertEqual(recorded(lambda: [live.warmup(t=np.arange(k, k + 100) * 1_000_000)
+                                           for k in range(0, 3000, 100)])[1], [])  # fed in parts, too
+
+    def test_what_the_rules_keep_and_give_up(self):
+        def codes(first, last, scale=1):
+            t = np.linspace(first, last, 5).round() * scale
+            return recorded(timed.backtest, t=t, close=np.ones(5))[1]
+        for scale in (1, 1000):
+            self.assertEqual(codes(-252_460_800, 1704153600, scale), ["W0983"])  # daily bars since 1962
+            self.assertEqual(codes(86_400, 1704153600, scale), ["W0983"])  # since 2 January 1970
+            self.assertEqual(codes(631_152_000, 631_152_005, scale), ["W0983"])  # 1990
+            self.assertEqual(codes(631_151_900, 631_151_999, scale), [])  # all before 1990
+            self.assertEqual(codes(0, 1704153600, scale), [])  # a 0 placeholder first
+        self.assertEqual(codes(19870105, 19870109), ["W0983"])  # dates say what they are, in any year
+
+        @signal
+        def latest(t: Time, ev: Events(v=Ratio, bar="1D")) -> Ratio:
+            return ev.v
+        data = pd.DataFrame({"x": 0.0}, index=pd.date_range("2024-01-02", periods=6))
+        for known, want in (([0, 1704153600], ["W0983"]), ([0, 5], [])):  # known too early is lookahead: no 0 rule
+            ev = pd.DataFrame({"known_at": known, "v": [1.0, 2.0]})
+            self.assertEqual(recorded(latest.backtest, data, ev=ev)[1], want)
 
     def test_the_error_names_the_unit(self):
         close = np.ones(self.N)
