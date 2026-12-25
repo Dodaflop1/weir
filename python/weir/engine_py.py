@@ -6154,7 +6154,8 @@ class Portfolio:
          (long only, ``max_gross <= 1``) the buys are scaled by one factor
          when the cash after the sells can't pay for them (W0906):
          ``k = (cash - F) / (needed - F)``, with ``F`` the buys' per-order
-         commissions, which don't shrink with the quantity.
+         commissions, which don't shrink with the quantity. Cash that is only
+         rounding (``ORDER_NOISE``) buys nothing.
     At the close:
       2. a delisting lane holding units closes at the close (``delist_*``);
       3. each present lane with a non-NaN close marks to it; equity is cash
@@ -6405,7 +6406,13 @@ class Portfolio:
             need = needed.value()
             if any_buy and need - self.cash > SHORTFALL_TOL * need:
                 f = fixed.value()
-                k = (self.cash - f) / (need - f) if self.cash > f else 0.0
+                size = _Neumaier()  # the account's size, which the cash was rounded on (not what the buys need)
+                size.add(abs(self.cash))
+                for j in range(n):
+                    if self.units[j] != 0.0:
+                        size.add(abs(self._money(self.units[j], self.mark[j])))
+                spare = self.cash - f
+                k = spare / (need - f) if spare > ORDER_NOISE * size.value() else 0.0  # noise: the cash has run out
                 self.shortfalls += 1
         for j in range(n):
             if q[j] > 0.0:

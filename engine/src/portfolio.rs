@@ -709,7 +709,16 @@ impl Portfolio {
             let need = needed.value();
             if any_buy && need - self.cash > SHORTFALL_TOL * need {
                 let f = fixed.value();
-                k = if self.cash > f { (self.cash - f) / (need - f) } else { 0.0 };
+                // the account's size, which the cash was rounded on (not what the buys need)
+                let mut size = Neumaier::default();
+                size.add(self.cash.abs());
+                for j in 0..n {
+                    if self.units[j] != 0.0 {
+                        size.add(self.money(self.units[j], self.mark[j]).abs());
+                    }
+                }
+                let spare = self.cash - f;
+                k = if spare > ORDER_NOISE * size.value() { spare / (need - f) } else { 0.0 }; // noise: no cash is left
                 self.shortfalls += 1;
             }
         }

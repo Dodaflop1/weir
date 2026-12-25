@@ -21,10 +21,11 @@ D = Decimal
 NOTHING = D(10) ** -13  # relative: the prices and weights are doubles, so they carry a rounding of 1e-16 themselves
 
 
-def frame(o, c, w, names=None, **more):
+def frame(o, c, w, days=None, **more):
     """A panel from (rows, instruments) arrays; an instrument has no row where its open is NaN."""
     T, N = c.shape
-    index = pd.MultiIndex.from_product([pd.date_range("2024-01-01", periods=T), names or [f"X{j}" for j in range(N)]])
+    days = pd.date_range("2024-01-01", periods=T) if days is None else days
+    index = pd.MultiIndex.from_product([days, [f"X{j}" for j in range(N)]])
     df = pd.DataFrame({"open": o.ravel(), "close": c.ravel(), "w": np.broadcast_to(w, (T, N)).ravel(),
                        **{k: np.broadcast_to(v, (T, N)).ravel() for k, v in more.items()}}, index=index)
     return df[df["open"].notna()]
@@ -68,7 +69,7 @@ def ledger(o, c, w, capital, order_fee=0.0, pct=0.0, buffer=0.0, at_close=False,
         k = D(1)
         if buys and need - cash > D("1e-12") * need:
             spare = cash - fee * len(buys)
-            size = need + sum((u * m for u, m in zip(units, mark) if u), D(0))
+            size = abs(cash) + sum((u * m for u, m in zip(units, mark) if u), D(0))
             k = spare / (need - fee * len(buys)) if spare > NOTHING * size else D(0)
         for j in buys:
             q = orders[j] if k == 1 else whole(units[j] + orders[j] * k) - units[j]
@@ -130,7 +131,7 @@ def random_case(seed, gaps=False):
         w = np.eye(N)[(np.arange(T) // 5) % N]
     if gaps:
         off = g.random((T, N)) < 0.15
-        off[0] = False
+        off[[0, -1]] = False  # everyone is there at the end: nobody is delisted
         o, c = np.where(off, np.nan, o), np.where(off, np.nan, c)
     return o, c, np.broadcast_to(w, (T, N)), dict(
         capital=float(10.0 ** g.integers(3, 9)), order_fee=float(g.choice([0.0, 1.0])), pct=float(g.choice([0.0, 0.1])))
@@ -139,24 +140,23 @@ def random_case(seed, gaps=False):
 class Against(unittest.TestCase):
     def agree(self, o, c, w, lot=None, last_close=False, at_close=False, buffer=0.0, **kw):
         """The engines' fills are the ledger's, one for one, and so is the equity."""
+        rows = ~np.isnan(o).all(axis=1)  # a day without a row for anyone isn't a row of the panel
+        o, c, w, days = o[rows], c[rows], w[rows], pd.date_range("2024-01-01", periods=len(c))[rows]
         with localcontext() as ctx:
             ctx.prec = 60
             fills, equity = ledger(o, c, w, lot=lot, last_close=last_close, at_close=at_close, buffer=buffer, **kw)
-        # bars without a row for anyone aren't rows of the panel
-        rows = np.flatnonzero(~np.isnan(o).all(axis=1))
         book = make(lot=lot, cash_buffer=buffer, fills="close" if at_close else "tradingview",
                     absent="last_close" if last_close else "hold", **kw)
-        days = pd.date_range("2024-01-01", periods=len(c))
         for engine in ENGINES:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                res = book.backtest(frame(o, c, w), engine=engine)
+                res = book.backtest(frame(o, c, w, days=days), engine=engine)
             f = res.fills
             got = sorted(zip(f["time"], f["instrument"], f["qty"], f["price"]))
             want = sorted((days[t], f"X{j}", float(q), float(p)) for t, j, q, p in fills)
             self.assertEqual([x[:2] for x in got], [x[:2] for x in want], engine)
             np.testing.assert_allclose([x[2:] for x in got], [x[2:] for x in want], rtol=1e-7)
-            np.testing.assert_allclose(res.equity, [float(equity[t]) for t in rows], rtol=1e-9)
+            np.testing.assert_allclose(res.equity, [float(x) for x in equity], rtol=1e-9)
         return fills
 
 
@@ -191,6 +191,55 @@ class FullyInvested(Against):
                 step = live.update(day, {"X0": {"open": o[t, 0], "close": c[t, 0], "w": 1.0}})
                 sent += len(step.intents)
             self.assertEqual(sent, 1)
+
+
+class NoCashLeft(Against):
+    def test_a_sale_that_waits_for_its_row(self):
+        """A is to be sold for B on a day A has no row: there is no money, so B is bought two days later, not then."""
+        g = np.random.default_rng(4)
+        seen = 0
+        for _ in range(150):
+            c = 100.0 * np.exp(np.cumsum(g.normal(0.0, 0.05, (8, 2)), axis=0))
+            o = np.r_[c[:1], c[:-1]]  # A is bought at the close it was sized at: all the cash is spent
+            w = np.eye(2)[[0, 0, 1, 1, 1, 1, 1, 1]]
+            o[3, 0] = c[3, 0] = np.nan  # the day the orders of row 2 fill
+            for engine in ENGINES:
+                res = make(capital=1000.0, cash_buffer=0.0).backtest(frame(o, c, w), engine=engine)
+                f = res.fills
+                bought = f[f["instrument"] == "X1"]
+                sold = f[(f["instrument"] == "X0") & (f["qty"] < 0.0)]
+                self.assertEqual(sold["time"].iloc[0], pd.Timestamp("2024-01-06"))
+                self.assertEqual(bought["time"].iloc[0], sold["time"].iloc[0])
+                self.assertEqual(bought["price"].iloc[0], o[5, 1])
+                self.assertGreater(bought["qty"].iloc[0], 1.0)
+                seen += 1
+        self.assertEqual(seen, 150 * len(ENGINES))
+
+    def test_random_portfolios_with_missing_rows(self):
+        for seed in range(160):
+            o, c, w, kw = random_case(1000 + seed, gaps=True)
+            with self.subTest(seed=seed):
+                self.agree(o, c, w, last_close=True, at_close=seed % 3 == 0, buffer=0.0 if seed % 5 else 0.01, **kw)
+
+    def test_a_little_cash_still_buys(self):
+        """One dollar left of a million is money: it buys a dollar's worth."""
+        c = np.full((4, 2), 100.0)
+        o = c.copy()
+        o[2, 0] = c[2, 0] = np.nan
+        w = np.array([[0.999999, 0.0], [0.0, 1.0], [0.0, 1.0], [0.0, 1.0]])
+        for engine in ENGINES:
+            f = make(capital=1e6, cash_buffer=0.0).backtest(frame(o, c, w), engine=engine).fills
+            first = f[f["instrument"] == "X1"].iloc[0]
+            self.assertEqual(first["time"], pd.Timestamp("2024-01-03"))
+            self.assertAlmostEqual(first["qty"], 0.01, places=9)
+
+    def test_a_price_that_explodes(self):
+        """Cash is measured against the account, not against what the buy would cost: $1,000 buys what it can."""
+        c = np.array([[10.0], [1e15], [1e15]])
+        for engine in ENGINES:
+            f = make(capital=1000.0, cash_buffer=0.0).backtest(frame(c, c, 1.0), engine=engine).fills
+            self.assertEqual(f["time"].iloc[0], pd.Timestamp("2024-01-02"))
+            self.assertAlmostEqual(f["qty"].iloc[0] * 1e15, 1000.0, places=6)
 
 
 class RealOrders(unittest.TestCase):
