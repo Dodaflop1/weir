@@ -2582,7 +2582,33 @@ def session_close(t, at=None, tz="UTC", *, bar, calendar=None) -> Expr:
     tod = _calendar("time_of_day", t, tz, loc)
     if at_us is None or bar_us is None or tod.ty.is_error:
         return _poison(loc)
-    return _first_today(t, _binary("ge", _binary("add", tod, bar_us, loc), at_us, loc), tz, loc)
+    from .calendars import changes_clocks
+    if bar_us >= 86_400_000_000.0 or not changes_clocks(tz):
+        # a bar of days ends at the same local time, however long the day; and without clock changes, start plus bar is
+        # the end: such a program keeps its text, and so its fingerprint
+        return _first_today(t, _binary("ge", _binary("add", tod, bar_us, loc), at_us, loc), tz, loc)
+    return _close_across_changes(t, at_us, bar_us, tz, loc)
+
+
+def _close_across_changes(t, at_us, bar_us, tz, loc) -> Expr:
+    """``session_close(t, at, tz, bar=)`` in a zone whose clocks change: the first bar of each local day whose end, the
+    local time at ``t + bar``, reaches ``at``. The first, also when an hour repeats and ``at`` comes twice."""
+    from .clock import later
+    end = later(tz, bar_us)
+    if end not in TIMEZONES:
+        TIMEZONES.append(end)
+
+    def field(f):
+        return Expr("cal", (t,), (float(CALENDAR_FIELDS.index(f)), float(TIMEZONES.index(end))), Ratio, loc)
+    d = _calendar("local_date", t, tz, loc)
+    tod = _binary("add", _binary("mul", _binary("sub", field("local_date"), d, loc), 86_400_000_000.0, loc),
+                  field("time_of_day"), loc)      # from the bar's own day: past 24:00 when the bar ends on the next
+    reached = _binary("ge", tod, at_us, loc)
+    # the last day on which a bar has reached `at`: today's date once one has, at most yesterday's before
+    last = Expr("cummax", (_where(reached, d, _binary("sub", d, 1.0, loc), loc),), (), Ratio, loc)
+    last = _lag(last, 1, loc, "lag")
+    done = _where(Expr("isnan", (last,), (), Bool, loc), False, _binary("ge", last, d, loc), loc)
+    return _logic("and", reached, Expr("not", (done,), (), Bool, loc), loc)
 
 
 def _calendar_close(t, at, tz, bar, calendar, loc) -> Expr:

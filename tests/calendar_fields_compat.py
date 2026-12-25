@@ -180,6 +180,14 @@ def cases():
 _CALENDAR_STRATEGIES = None
 
 
+def before_the_fix():
+    """Programs compiled inside this context have ``session_close(t, at, tz, bar=)`` as every version up to 0.8.1
+    wrote it: the bar's wall-clock start plus ``bar``, a bar off across a clock change (design 0042, after D9). The
+    files saved then hold that form, so the records made then are checked against it."""
+    from unittest import mock
+    return mock.patch("weir.calendars.changes_clocks", lambda tz: False)
+
+
 def newly_saved(test, name, key, want, now) -> bool:
     """For the earlier compatibility fixtures: True, after checking it, where an entry shows LUC-119's one intended
     change. ``margin_compat``'s ``timed*`` strategies read ``weekday`` and ``hour``; main refused to save them

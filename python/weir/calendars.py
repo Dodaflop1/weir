@@ -54,6 +54,7 @@ import re
 import numpy as np
 
 from . import durations
+from .clock import zone_and_shift
 
 UTC = _dt.timezone.utc
 EPOCH = _dt.datetime(1970, 1, 1, tzinfo=UTC)
@@ -1357,21 +1358,29 @@ def _zone_offsets(tz: str):
     return got
 
 
+def changes_clocks(tz: str) -> bool:
+    """Whether the zone's UTC offset changes between 1969 and 2101."""
+    return len(_zone_offsets(tz)[0]) > 1
+
+
 def zone_lines(tz: str, local_id: int) -> list:
     """A calendar field's zone as a saved file carries it (LUC-119): ``zone <id> <name> <lo> <hi> <n>`` and one
     ``offset <from> <µs>`` line per change of the zone's UTC offset over ``[lo, hi)``, the first at ``lo``. The
     range is a ``"24/7"`` calendar's in that zone, 1970-01-01 to 2099-12-31 local time, as a ``tz=`` timetable's
     (design 0039, D5); the offsets are the timetables' own (``_zone_offsets``, from ``zoneinfo``), so the Rust
     engine computes each field from them with no time-zone database and agrees with :func:`clock.calendar_field`
-    bit for bit inside the range."""
+    bit for bit inside the range. A zone of :func:`clock.later` has its zone's range and offsets, shifted."""
+    name = tz
+    tz, shift = zone_and_shift(name)
     z = zone(tz)
     zero = _dt.timedelta(0)
     lo, hi = instant(DEFAULT_START, zero, z), instant(DEFAULT_END + _ONE_DAY, zero, z)
     a, o = _zone_offsets(tz)
+    a, o = a - shift, o + shift
     j = int(np.searchsorted(a, lo, side="right")) - 1
     k = int(np.searchsorted(a, hi, side="left"))
     offsets = [(lo, int(o[j]))] + [(int(a[i]), int(o[i])) for i in range(j + 1, k)]
-    return [f"zone {local_id} {tz} {lo} {hi} {len(offsets)}"] + [f"offset {f} {u}" for f, u in offsets]
+    return [f"zone {local_id} {name} {lo} {hi} {len(offsets)}"] + [f"offset {f} {u}" for f, u in offsets]
 
 
 def session_lines(key: str, local_id: int) -> list:

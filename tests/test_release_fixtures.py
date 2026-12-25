@@ -150,7 +150,7 @@ class TheCheckNoticesChanges(unittest.TestCase):
         for name, old, new in (("count_windows", "rolling_mean(close, 7)", "rolling_mean(close, 8)"),
                                ("time_windows", '"sum": rolling_sum(close, "5min"),',
                                 '"sum": rolling_sum(close, "5min"), "more": close,'),
-                               ("calendar_fields", "rolling_mean(close, 2)", "rolling_mean(close, 3)")):
+                               ("session_hours", '"two_hours": h2.last(close)', '"two_hours": h2.last(high)')):
             with self.subTest(program=name):
                 for engine, found in problems(name).items():
                     self.assertEqual(len(found), engine != "saved", found)

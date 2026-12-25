@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import math
+import re
 
 import numpy as np
 
@@ -163,6 +164,22 @@ def check_order(us: np.ndarray, name="t", after: float | None = None) -> None:
             raise time_error(name, i, us[i - 1], us[i])
 
 
+def later(tz: str, us: float) -> str:
+    """The name of the "zone" whose wall clock at ``t`` is ``tz``'s at ``t + us``: the local time a bar of ``us`` ends
+    at, a clock change inside the bar included. To the engines, and in a saved file, it is a zone like any other:
+    ``tz``'s offsets, each ``us`` more and in force ``us`` earlier."""
+    return f"{tz}+{int(us)}us"
+
+
+def zone_and_shift(name: str) -> tuple:
+    """``(tz, us)`` of a name :func:`later` made; ``(name, 0)`` for a plain zone (no IANA name ends like that)."""
+    m = _LATER.fullmatch(name)
+    return (m.group(1), int(m.group(2))) if m else (name, 0)
+
+
+_LATER = re.compile(r"(.+)\+(\d+)us")
+
+
 def calendar_field(field: str, tz: str, us: np.ndarray) -> np.ndarray:
     """A calendar field of float-microsecond timestamps in time zone ``tz``.
     The single implementation behind both backtests and live updates."""
@@ -176,7 +193,8 @@ def calendar_field(field: str, tz: str, us: np.ndarray) -> np.ndarray:
         return end if field == "session_end" else end - np.asarray(us, dtype=np.float64)
 
     # always zoneinfo's rules (older pandas would pick pytz for a string), so every install agrees
-    local = pd.to_datetime(np.asarray(us, dtype=np.float64).astype(np.int64), unit="us", utc=True).tz_convert(
+    tz, shift = zone_and_shift(tz)
+    local = pd.to_datetime(np.asarray(us, dtype=np.float64).astype(np.int64) + shift, unit="us", utc=True).tz_convert(
         ZoneInfo(tz))
     if field == "year":
         out = local.year

@@ -12,9 +12,11 @@ import unittest
 
 HERE = os.path.dirname(__file__)
 sys.path.insert(0, os.path.join(HERE, "..", "python"))
+sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "fixtures"))
 
 import weir  # noqa: E402
+from calendar_fields_compat import before_the_fix  # noqa: E402
 from make_v060_snapshots import programs  # noqa: E402
 
 ENGINES = ["python", "rust"] if weir.engine() == "rust" else ["python"]
@@ -37,11 +39,18 @@ class Snapshots060(unittest.TestCase):
                 self.assertIn("warmup", str(e.exception))
 
     def test_another_time_zone_is_refused_and_explained(self):
-        s = programs()["ny_close"]
+        """`session_close` has another text since (design 0042, after D9), so its 0.6.0 snapshot is just another program's;
+        the explanation is checked on the text it had."""
+        state = bytes.fromhex(FIXTURE["programs"]["ny_close"]["state"])
+        for engine in ENGINES:
+            with self.assertRaises(weir.WrongProgramError):
+                weir.load_state(programs()["ny_close"], state, engine=engine)
+        with before_the_fix():
+            s = programs()["ny_close"]
         for engine in ENGINES:
             with self.subTest(engine=engine):
                 with self.assertRaises(weir.WrongProgramError) as e:
-                    weir.load_state(s, bytes.fromhex(FIXTURE["programs"]["ny_close"]["state"]), engine=engine)
+                    weir.load_state(s, state, engine=engine)
                 self.assertIn("saved by Weir 0.6.0", str(e.exception))
                 self.assertIn("warmup", str(e.exception))
 
