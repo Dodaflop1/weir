@@ -433,6 +433,17 @@ struct CoMoments {
 
 const MAX_RUN: u64 = MAX_COUNTER as u64;
 
+/// `sqrt(a * b)` for positive `a` and `b`, by their own roots where the product is too small for a float.
+#[inline(always)]
+fn geometric(a: f64, b: f64) -> f64 {
+    let p = a * b;
+    if p >= f64::MIN_POSITIVE {
+        p.sqrt()
+    } else {
+        a.sqrt() * b.sqrt()
+    }
+}
+
 impl CoMoments {
     fn new() -> Self {
         CoMoments { k: 0, px: NAN, py: NAN, mx: 0.0, my: 0.0, cxx: 0.0, cyy: 0.0, cxy: 0.0, lx: NAN, ly: NAN, rx: 0, ry: 0 }
@@ -592,13 +603,20 @@ impl CoMoments {
                 return NAN;
             }
             if kind == CO_CORR {
-                let c = cxy / (cxx * cyy).sqrt();
+                let c = cxy / geometric(cxx, cyy);
                 if planted(Bug::CorrNotClamped) {
                     return c;
                 }
                 return c.clamp(-1.0, 1.0); // NaN stays NaN, as Python's comparisons leave it
             }
-            let r2 = cxy * cxy / (cxx * cyy);
+            let p = cxx * cyy;
+            let r2 = if p >= f64::MIN_POSITIVE {
+                cxy * cxy / p
+            } else {
+                // the product is too small for a float, though r2 isn't
+                let c = cxy / geometric(cxx, cyy);
+                c * c
+            };
             if planted(Bug::R2NotClamped) {
                 return r2;
             }

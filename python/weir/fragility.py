@@ -781,6 +781,12 @@ def _nan(x) -> bool:
     return isinstance(x, float) and math.isnan(x)
 
 
+def _offset(f, bar: int, step: int) -> int:
+    """``f`` of a bar, in µs, rounded down to whole base steps. ``f`` is read as the fraction it was written as (0.7 is
+    7/10, 1/3 a third): the float itself can be a hair below it, and so could its product, a whole step short."""
+    return math.floor(Fraction(f).limit_denominator(10 ** 6) * bar) // step * step
+
+
 def _shifts(strategy, data, cols, base, prepare, aggregate, fractions):
     """(why each shift row isn't run: {row or "*": reason}, the rebuilt data of each row that can run)."""
     import pandas as pd
@@ -821,7 +827,7 @@ def _shifts(strategy, data, cols, base, prepare, aggregate, fractions):
     origin = times.min()
     why, out = {}, {}
     for f, n in zip([0.0] + fractions, names):
-        off = (int(f * bar) // step) * step
+        off = _offset(f, bar, step)
         if f and off == 0:
             why[n] = f"a {_fraction(f)} bar rounds to 0 steps of base="
             continue

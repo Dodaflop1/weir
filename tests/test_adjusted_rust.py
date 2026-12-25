@@ -88,6 +88,7 @@ class Compatibility(unittest.TestCase):
         account.add("p1_explain_W0243")  # design 0038's phase 3: a chain that disagrees with the program's table
         account.add("p1_explain_W0980")  # LUC-165: an old exchange_calendars closes the CME day late
         account.add("p1_explain_W0948")  # LUC-179: a paper run's bars that never came
+        account |= {"p1_explain_W0917", "p1_explain_W0919"}  # the documentation check before 0.9.0: two live warnings had no explanation
         self.assertEqual(sorted(set(now) ^ set(before)), sorted(account))
         now = {k: v for k, v in now.items() if k not in account}
         import calendar_fields_compat
@@ -106,7 +107,9 @@ class Compatibility(unittest.TestCase):
             now[k] = before[k]
         changed = [k for k in before if now[k] != before[k]]
         # LUC-150, merged since: W0220's and W0221's explanations name where `restated=` really is
-        self.assertEqual(changed, ["p1_explain_W0217", "p1_explain_W0220", "p1_explain_W0221", "p1_explain_W0501"])
+        # the documentation check before 0.9.0 corrects these explanations
+        reworded = {f"p1_explain_W{c:04}" for c in (105, 212, 301, 401, 402, 501, 934)}
+        self.assertEqual(sorted(changed), sorted({"p1_explain_W0217", "p1_explain_W0220", "p1_explain_W0221"} | reworded))
         self.assertTrue(any(k.startswith("adj_strategy") and v["warned"] != wsha("") for k, v in now.items()))
 
 

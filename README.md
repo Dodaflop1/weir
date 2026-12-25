@@ -217,7 +217,7 @@ Strategy and portfolio backtests also check the bars they fill on ([design 0028]
 | **Two independent implementations agree** | A readable pure-Python reference engine mirrors the Rust engine operation for operation. | Rust and Python must match bit for bit on every random signal without `log`/`exp`/`pow` (libm may differ by an ulp there), and on random strategies, panels and portfolios. Planted bugs as small as one rounding step are caught. |
 | **Restarts continue bit for bit** | A snapshot holds every kernel's state, and both engines write the same bytes. | A stream saved at a random tick and restored continues exactly as one that never stopped, on random programs of every kind; each engine restores the other's snapshots; every changed byte and every truncation is refused. |
 | **The tick path doesn't allocate or panic** (Rust) | State is fixed-size, chosen when the program loads. | A counting allocator on random programs of every kind, and `cargo fuzz` targets run weekly. Two documented exceptions: a time window holding more points than it ever has (reserve them at start-up), and a live panel adding an instrument. |
-| **Matches pandas semantics** | Same window, warm-up, `ddof` and NaN conventions as `rolling(n)`, `ewm(span=n, adjust=False)`, `shift` etc. | Every operator against pandas on data with NaNs. |
+| **Matches pandas semantics** | Same window, warm-up, `ddof` and NaN conventions as `rolling(n)`, `ewm(span=n, adjust=False, ignore_na=True)`, `shift` etc. | Every operator against pandas on data with NaNs. |
 | **Numerically stable** | See below. | Rolling std at 1e6 ± 1e-3 over 200k ticks vs exact two-pass: **9e-14** relative error (pandas: **5e-3**). |
 
 **What the guarantees don't cover:**
@@ -248,7 +248,7 @@ Through the Python binding Weir is about **430× faster** per tick. Inside the e
 | `mean_rev` | 10,000,000 | 416 ms | 301 ms | 1.4× | **4.5e-06** | 5.5e-15 |
 | `vwap_dev` | 10,000,000 | 613 ms | 357 ms | 1.7× | 3.6e-10 | 3.3e-10 |
 
-Honest reading: on whole-history backtests Weir is only modestly faster than pandas, whose rolling functions are already compiled C. The large win is **live updates**, plus **accuracy on long series**: pandas' rolling std error grows with series length, while Weir's stays at machine precision. (`vwap_dev` errors are similar for both because they are dominated by the conditioning of the signal itself.)
+Honest reading: on whole-history backtests Weir is only modestly faster than pandas, whose rolling functions are already compiled C. The large win is **live updates**, plus **accuracy on long series**: pandas' rolling std error grows with series length, while Weir's stays at machine precision. The exception is a value about 10⁸ times larger than the usual spread, such as a bad tick: once it has left the window, `rolling_std` and `rolling_var` can be 5% off or, after a larger one, meaningless, until the next exact recompute, at most `n - 1` bars later. At 10⁶ times the error is below 0.001%. (`vwap_dev` errors are similar for both because they are dominated by the conditioning of the signal itself.)
 
 **Against Polars and Numba** (six signals, including an EMA crossover, UT Bot's `scan` trailing stop and a multi-output signal; measured on a different machine): live, Weir is still about 100–450× faster per tick than recomputing a trailing buffer with pandas or Polars. But **a hand-written Numba streaming loop is faster than Weir**. Called once per tick from Python it is 2–3.5× faster. In a compiled loop it is anywhere from about the same speed to 30× faster, and the gap is largest on simple recursive signals such as `ema_cross` and `ut_bot`. On batch rolling statistics, Weir, Polars and Numba are within about 1.3× of each other. Over Numba, Weir gives you accuracy on long series, one definition for backtest and live, and lookahead and unit checks at compile time, not raw speed. Full results and the write-up are in [bench/results.md](bench/results.md).
 
@@ -300,8 +300,9 @@ live state: 87 floats (696 bytes), O(1) work per tick
 - **`scan`**: the step's state-dependent part compiles to a small nested program (the loop body) with a feedback register per state variable; everything state-free is computed outside it. A recurrence can't be computed a column at a time, so both schedules run the body row by row through the same `tick`, which is why backtest and live still agree bit for bit.
 - **Units**: rational exponents over the base dimensions `price` and `volume`. `sqrt(rolling_var(close, n))` is a price again, `price * volume` is notional, and `price / price` is a ratio. Bare numbers take the unit of the other operand in `+ - < where` and are dimensionless in `* /`.
 
-**NaN semantics.** The rules are the same in both engines and match pandas defaults:
+**NaN semantics.** The rules are the same in both engines and match pandas defaults, except for `ewm(span=)`, which skips a NaN as pandas does with `ignore_na=True`:
 - Windowed operators return NaN until they are full, and while any NaN is inside the window. Time windows instead skip NaNs, as pandas' `rolling("5min")` does (see [Time windows](#time-windows)).
+- An infinite value makes `rolling_sum`, `rolling_mean`, `rolling_var` and `rolling_std` over a number of bars NaN while it is in the window, and for up to `n - 1` bars after it has left. Time windows are right again as soon as it leaves.
 - `rolling_count(cond, n)` follows the window rule above: NaN for the first `n - 1` ticks and while a NaN `cond` is in the window.
 - `bars_since(cond)` is NaN until `cond` has been true once, and on a tick where `cond` is NaN. A NaN tick does not reset the count but still counts as a tick that passed: `[True, NaN, False]` gives `[0, NaN, 2]`.
 - `cumsum`/`cummax`/`ema` return NaN at a NaN tick and leave their state unchanged. `scan` does the same when any state-free value its step reads is NaN, so warm-up can't poison the state.
@@ -328,7 +329,7 @@ To my knowledge, no other tool combines all five of these.
 
 ## Installation
 
-Requires Python ≥ 3.11 (for precise error spans) and numpy. Polars and pyarrow are optional (see [Input data](#input-data-pandas-polars-arrow)).
+Requires Python ≥ 3.11 (for precise error spans), numpy ≥ 1.24 and pandas ≥ 2.0; pip installs both libraries. Polars and pyarrow are optional (see [Input data](#input-data-pandas-polars-arrow)).
 
 ```bash
 pip install weir-signals    # then: import weir
@@ -370,7 +371,7 @@ export PYTHONPATH=python
 
 python examples/quickstart.py
 python -m unittest discover -s tests
-python bench/bench.py
+pip install -r bench/requirements.txt && python bench/bench.py
 ```
 
 ### Command line
@@ -380,6 +381,8 @@ Installing Weir gives you a `weir` command (`python -m weir` also works without 
 ```bash
 weir explain W0101            # long-form explanation of an error code
 weir check strategy.py        # exit code 1 if any @signal in the file fails to compile
+weir run strategy.py --bars bars.csv --run runs/demo   # paper trading: see the guide, docs/guides/paper-trading.md
+weir replay runs/demo         # check that the run's backtest gives the same results
 ```
 
 `weir check` makes lookahead a build failure: run it in CI or a pre-commit hook, and a signal that reads the future can't be merged. It works by importing the file, so it **runs the file's top-level code** (everything except the `if __name__ == "__main__":` block). Only check files you trust. Within a file it stops at the first failing signal, and that signal's report lists all of its errors.
@@ -432,7 +435,7 @@ repos:
 
 - **No copy when there's nothing to convert.** A column that is already float64, with no nulls, in one chunk is handed to the engine in place (a NaN value is data, not a null, so it doesn't stop this). Anything else (integers, float32, booleans, nulls, several chunks) is converted once, with nulls becoming NaN.
 - **Timestamps** for a `Time` input come from the column of that name: a Polars `Datetime` or Arrow `timestamp` in any unit (`s`, `ms`, `us`, `ns`) and any time zone, read as the instant it denotes (sub-microsecond parts are floored, as for pandas). A naive timestamp is taken as UTC. They are validated exactly as for pandas: a null is an error (like NaT) and they must never go backwards. Polars and Arrow frames have no index, so the timestamp must be a column.
-- **Results come back in the input's own library.** A signal returns a `polars.Series` (or a `polars.DataFrame` for several outputs) for Polars input, and a `pyarrow.Array` (or `pyarrow.Table`) for Arrow input. A strategy's `Result` (`bars`, `trades`, `equity`) is **always pandas**, whatever the input, because its statistics and trade list are built on pandas; its `bars` then have a plain integer index.
+- **Results come back in the input's own library.** A signal returns a `polars.Series` (or a `polars.DataFrame` for several outputs) for Polars input, and a `pyarrow.Array` (or `pyarrow.Table`) for Arrow input. A strategy's `Result` (`bars`, `trades`, `equity`) is **always pandas**, whatever the input, because its statistics and trade list are built on pandas; its `bars` then have a plain integer index, so `stats()` counts each bar as one period: pass `periods=`, the number of bars in a year.
 
 Polars and pyarrow are optional: Weir never imports them itself, it only recognises their objects when you pass them. `pip install "weir-signals[polars]"` or `"weir-signals[arrow]"` installs them alongside Weir.
 
@@ -500,7 +503,7 @@ def daily_trend(t: Time, close: Price) -> Bool:
 - **The developing bar has its own name.** `day.so_far.max(high)` is today's high so far, including this bar. It can't pass for a completed bar: an indicator on the daily clock that reads it is error W0213.
 - **Indicators on the daily clock.** Every value has a clock. `lag`, `rolling_*`, `ema`, `scan`, `bars_since` and time windows whose inputs tick on `day` step once per day: `lag(day.last(close), 1)` is the day before yesterday's close, and `rolling_mean(d_close, "30d")` spans 30 days by label. Stateless combinations (`close > d_close`) run on every bar and read the held value. A stateful op whose input mixes clocks (`rolling_mean(day.last(close) - close, 20)`: 20 of what?) is error W0211 until you write `on=day` or `on="bar"`.
 - **`bar=` is a declaration about the data.** A backtest checks that no two rows are closer than `bar` and raises otherwise, and live rejects such an update. Bars that straddle a boundary (15-minute bars stamped at :07, or hourly bars at :00 on a 09:30 open) warn W0909.
-- **Calendars.** The default, `"24/7"`, closes days at 00:00 UTC and weeks on Monday 00:00 UTC; `tz=` gives local days, weeks and months instead (`timeframe("1D", tz="America/New_York", bar="1h")`: 23-, 24- or 25-hour days). Exchanges come from the optional `exchange_calendars` package (`pip install weir-signals[calendars]`), with their holidays and half days; `"FX"` is built in; `Calendar` describes your own:
+- **Calendars.** The default, `"24/7"`, closes days at 00:00 UTC and weeks on Monday 00:00 UTC; `tz=` gives local days, weeks and months instead (`timeframe("1D", tz="America/New_York", bar="1h")`: 23-, 24- or 25-hour days). Exchanges come from the optional `exchange_calendars` package (`pip install "weir-signals[calendars]"`), with their holidays and half days; `"FX"` is built in; `Calendar` describes your own:
 
   ```python
   from weir import Calendar, timeframe
@@ -565,7 +568,7 @@ Weir enforces the timing once the time stamps and the declaration are right. It 
 
 - **A date is not a time.** `pd.to_datetime("2024-10-24")` is midnight, so a report published after that day's close is seen all day before it came out. Keep dates as dates and declare what they mean: `Events(..., dates="end", tz="America/New_York")` reads a date as the end of that day in New York. A column of dates without it is refused, and so is a column of several times all at midnight, since that is usually dates in disguise; if your data really was published at midnight, declare `real_midnights=True`.
 - **A 16:00 stamp on a value published at 16:15.** The VIX and index options close at 16:15 New York time, after stocks. Stamped 16:00, the value leaks into the 16:00 bar. Stamp the real time, or use `dates="end"`.
-- **Daily stock bars end at the close, not at midnight.** Declare `bar="session", calendar="XNYS"` (holidays and half days need `pip install weir-signals[calendars]`), and stamp each day's bar at its open with `weir.calendars.restamp_daily(bars, "XNYS")`. A report at 16:05 on day D is then seen on day D+1's bar and fills at the open of D+2, as it would live.
+- **Daily stock bars end at the close, not at midnight.** Declare `bar="session", calendar="XNYS"` (holidays and half days need `pip install "weir-signals[calendars]"`), and stamp each day's bar at its open with `weir.calendars.restamp_daily(bars, "XNYS")`. A report at 16:05 on day D is then seen on day D+1's bar and fills at the open of D+2, as it would live.
 - **Restated figures.** A vendor's "latest" table holds revised figures stamped with the first report's date. Say which kind of table you have: `vintage="pit"` (each revision is a later row) or `vintage="restated"`, whose values can't reach an order (W0220) unless you opt in with `restated="allow"`, which marks every result as not point in time.
 - Vendors' times are used as given, never rounded. `bar=` must be the bars' real length: bars closer together than `bar=` are refused, but a `bar=` shorter than the real spacing can't be detected, so getting it right is yours.
 
@@ -732,7 +735,7 @@ live.save_state("mean_rev.weir-state")                # or live.state_bytes()
 
 # ... after a restart (or in another process)
 live = weir.load_state(mean_rev, "mean_rev.weir-state")   # continues exactly where it stopped
-live.update(close=101.7)
+live.update(close=101.7, vol=310)
 
 panel.save_state("momentum.weir-state")               # a live panel: keep its lane order too
 lanes = panel.instruments
@@ -809,10 +812,10 @@ step.missed           # instruments whose intents got no fill (no bar at this op
 step.delist_closes    # positions closed at this close: pass _delist=True on an instrument's last bar
 step.equity, step.cash, step.account, step["BTCUSDT"]   # the account, and every per-instrument output
 
+top_quintile.backtest(live.log)                         # reproduces every step bit for bit, intents included
 live.save_state("top_quintile.weir-state")              # pending intents included
 live = weir.load_state(top_quintile, "top_quintile.weir-state", universe=universe,
                        instruments=lanes, t=last_t)     # the next step reports their fills
-top_quintile.backtest(live.log)                         # reproduces every step bit for bit, intents included
 ```
 
 - **The quantities come from the backtest's code.** An intent is the portfolio node's `order` output (signed units, sized at the close from the solved equity) and the target weight it came from, so `backtest(live.log)` reproduces every intent bit for bit. A bust account's liquidation is an intent too (`reason="liquidation"`), for every instrument still held, absent ones included; one that can't fill is sent again. Comparing `expected_fills` with the exchange's fills measures slippage.
@@ -969,7 +972,7 @@ sw = weir.sweep(make, btc_15m, settings=random_settings(space, n=2_000, seed=1),
                 reference={"key": 1.0, "atr_period": 10}, periods=365, freq="D", workers=4, keep=20)
 sw.table          # one row per setting: its parameters, stats() (not adjusted for selection), fingerprint, same_as, error
 sw.returns        # per-period returns, one column per setting: the input of the statistics above
-sw.best(); sw.result(17); sw.program(17).save("best.weir-ir"); sw.curve(17)
+sw.best(); sw.result(17); sw.program(17).save("best.weir-ir"); sw.curve(sw.best().name)
 sw.report(train="365D", test="90D")   # N, distinct programs and trials, N_eff, best, reference percentile,
                                       # DSR, dsr_eff, p_max, PBO, walk-forward
 ```
@@ -1034,7 +1037,7 @@ use weir_signals::Program;
 let program = Program::load("mean_rev.weir-ir")?;   // or Program::from_ir(include_str!("mean_rev.weir-ir"))?
 let close = program.input_index("close").unwrap();   // resolve names once, at start-up
 let mut stream = program.stream();
-let z: f64 = stream.update(&[101.5])?;               // one tick: the same bits as `backtest` and `live` in Python
+let z: f64 = stream.update(&[101.5, 300.0])?;        // one tick (close, vol): the same bits as `backtest` and `live` in Python
 ```
 
 The type, unit and lookahead checks stay in one place, the Python compiler; Rust only runs the result. Timestamp inputs are declared in the file, so a tick whose time goes backwards is a `TickError`, not a wrong value. Signals with calendar fields (`hour(t, tz)`, `session_open`, ...) save too: the file carries each time zone's UTC offsets for 1970 to 2099 (and a calendar's sessions over that calendar's own range), and Rust computes the fields from them, bit for bit as Python does within those dates. Panel signals with `cs_*` operators save like any other; Rust runs them over many instruments with `Program::backtest_panel` and `PanelStream`. To try a saved file without writing Rust, the `weir-run` example binary runs it on a file of columns:
@@ -1086,7 +1089,7 @@ Weir 0.9 is a working core, not a finished product. The priorities below come fr
 - [x] **On crates.io** as [`weir-signals`](https://crates.io/crates/weir-signals), from 0.4.0, released together with PyPI under the same version ([#6](https://github.com/Dodaflop1/weir/issues/6), [design](docs/design/0006-rust-api.md)).
 
 - [x] **Higher timeframes, phase 1**, released in 0.5.0 ([design 0018](docs/design/0018-timeframes.md)): `timeframe("1D", bar="15min")`, completed and `so_far` bars, indicators on the daily clock, for the 24/7 UTC calendar on the Python engine (see [Higher timeframes](#higher-timeframes)).
-- [x] **Higher timeframes, phase 2**, released in 0.5.0 ([design 0018](docs/design/0018-timeframes.md)): calendars: `"24/7"` in any time zone, `"FX"`, exchange calendars through `exchange_calendars` (`pip install weir-signals[calendars]`: NYSE holidays and half days, CME days labelled by the day they end), `Calendar` objects, and `"month"`, on the Python engine (see [Higher timeframes](#higher-timeframes)).
+- [x] **Higher timeframes, phase 2**, released in 0.5.0 ([design 0018](docs/design/0018-timeframes.md)): calendars: `"24/7"` in any time zone, `"FX"`, exchange calendars through `exchange_calendars` (`pip install "weir-signals[calendars]"`: NYSE holidays and half days, CME days labelled by the day they end), `Calendar` objects, and `"month"`, on the Python engine (see [Higher timeframes](#higher-timeframes)).
 - [x] **Higher timeframes, phase 3**, released in 0.5.0 ([design 0018](docs/design/0018-timeframes.md)): the Rust engine and saved programs (IR 12): `engine="auto"` sends timeframe signals to Rust, `save()` writes their calendars, and snapshots work, on both engines (see [Higher timeframes](#higher-timeframes)).
 - [x] **Higher timeframes, phase 4**, released in 0.5.0 ([design 0018](docs/design/0018-timeframes.md)): `day.fresh` for cross-sections on panels (IR 13), on both engines, with a strategy and a portfolio example (see [Higher timeframes](#higher-timeframes)).
 - [x] **Higher timeframes, phase 5**, released in 0.5.0 ([design 0018](docs/design/0018-timeframes.md)): the validation in the [TradingView case study](case-studies/tradingview-strategies/#a-daily-trend-filter-the-0000-label): a daily trend filter on BTC, SPY and NQ, correct against the naive pandas join.
@@ -1132,7 +1135,7 @@ Weir 0.9 is a working core, not a finished product. The priorities below come fr
 
 **Later**
 - [ ] **Parameter sweeps'** last phase ([design 0017](docs/design/0017-parameter-sweeps.md), phase 6): shared parameter-invariant work, if a profile shows it matters.
-- [ ] **JIT compilation** with Cranelift ([#1](https://github.com/Dodaflop1/weir/issues/1)): backtests are already ~1.5× pandas and live updates ~30 ns, so speed is the least-felt limitation.
+- **Not planned: JIT compilation** with Cranelift ([#1](https://github.com/Dodaflop1/weir/issues/1), [design 0001](docs/design/0001-jit.md)): backtests are already ~1.5× pandas and live updates ~30 ns, so speed is the least-felt limitation.
 - [ ] An optional standalone `.weir` syntax for non-Python deployments.
 
 The full list, with acceptance criteria, is on the [project board](https://github.com/users/Dodaflop1/projects/1).

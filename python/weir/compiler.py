@@ -1109,7 +1109,8 @@ class Signal:
                 got = anns.get(p.name)
                 what = "has no unit annotation" if got is None else f"has an unknown annotation `{getattr(got, '__name__', got)}`"
                 diags.append(Diagnostic("W0402", f"input `{p.name}` {what}", loc, "needs a unit",
-                                        [f"annotate it, e.g. `{p.name}: Price` (one of Price, Volume, Notional, Ratio, Bool)"]))
+                                        [f"annotate it, e.g. `{p.name}: Price` (one of Price, Volume, Notional, Ratio, Bool, Time "
+                                         "for timestamps, or Category for group labels)"]))
             elif (err := _tick_size_error(ty, loc, f"`{p.name}: {ty.name}`")) is not None:
                 diags.append(err)
             inputs.append((p.name, ty))

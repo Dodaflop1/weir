@@ -171,8 +171,8 @@ is true on the first bar of each day whose end (its start plus the bar
 length) reaches 16:00, so it is known when that bar opens. Its counterpart
 `session_open(t, "09:30", tz)` marks the first bar at or after the open. A
 day that closes early has no bar reaching 16:00, so its session close does
-not fire: Weir has no exchange calendar, and will not infer one from the
-data's future.""",
+not fire. `session_close(t, bar="1h", calendar="XNYS")` takes each session's
+close from an exchange calendar instead, half days included.""",
     "W0106": """Lookahead bias: a market-on-close exit decided from the bar's own data.
 
 `Orders(exit_on_close=...)` fills at this bar's close, so the order has to
@@ -292,7 +292,7 @@ spec must also be a whole number of bars.
 
 The calendar is "24/7" (the default; `tz=` sets its zone, UTC by default),
 "FX", an exchange code read through the optional `exchange_calendars` package
-(`pip install weir-signals[calendars]`), or a `weir.Calendar`. `tz=` applies to
+(`pip install "weir-signals[calendars]"`), or a `weir.Calendar`. `tz=` applies to
 "24/7" only: other calendars carry their own zone. `hours="extended"` needs a
 calendar that defines extended hours (`Calendar(..., extended=...)`).
 
@@ -463,7 +463,9 @@ Windows and lags must be constants known at compile time: a whole number of
 ticks, or for a time window a duration such as "5min", "30s", "250ms" or
 `minutes(5)` (at least one microsecond). A count window's live state then has a
 fixed size; a time window's holds the ticks inside it. `rolling_count`,
-`rolling_meandev` and `rolling_weighted` take a whole number of ticks only.
+`rolling_meandev`, `rolling_weighted`, `rolling_skew`, `rolling_kurt`,
+`bars_since_highest` and `bars_since_lowest` take a whole number of ticks
+only.
 
 Also raised for the other constant arguments of the rolling operators (design
 0019): a `q` of `rolling_quantile` outside 0 to 1 or given as a series, an
@@ -500,9 +502,10 @@ rows. A `cs_*` operator on the state would need every instrument to step
 together, which is not supported yet. Apply the `cs_*` operator to the value
 `scan` returns, outside the step; a `cs_*` value computed outside the step can
 be read inside it.""",
-    "W0401": """A signal must return a single series expression.""",
+    "W0401": """A signal must return a series expression, or a dict of them for several outputs.""",
     "W0402": """Every signal input needs a unit annotation (Price, Volume, Notional,
-Ratio or Bool), so the compiler can check how the inputs are combined.""",
+Ratio, Bool, Time for timestamps, or Category for group labels), so the
+compiler can check how the inputs are combined.""",
     "W0403": """The returned series does not have the declared unit.""",
     "W0404": """A signal called inside another signal with the wrong arguments.
 
@@ -557,9 +560,7 @@ runs with no Python in the process. A strategy with
 fills at the open by the fill bar's own volume, which trades after the open.
 That lookahead is for backtests that measure it; `live()` refuses it, and a
 saved file would run live from Rust or C, where nothing could. Save the
-strategy with the default `open_from="decision"`. A program with adjusted
-prices (design 0020, phase 1) can't be saved either: only the Python engine
-runs `adjusted()` and `as_traded()` so far.
+strategy with the default `open_from="decision"`.
 
 Until IR 24 this code also refused calendar fields (`hour(t, tz)`,
 `weekday`, `local_date`, `session_open`, `session_close`, ...). Since LUC-119
@@ -1207,9 +1208,9 @@ how many were forced (delisting closes and liquidations) and the first one.
 It reads the fill bar's volume after the run, as a report, never as a fill
 rule, so it is not lookahead.
 
-Without `capacity=`, pass `capacity=Capacity(...)` to refuse such fills
-(design 0021). With it, fills inside a bar or at its close on such a bar are
-already refused (W0912) and never counted here: what is left are open fills,
+Without `capacity=`, pass `capacity=Capacity(...)` to refuse such fills inside
+a bar or at its close, though not at the open (design 0021). With it, they are
+refused (W0912) and never counted here: what is left are open fills,
 sized by the decision bar's volume (0021 D1), and forced closes, which
 `capacity=` doesn't refuse. Drop the bars if no trade could have happened
 there. Pre-market bars with volume 0 are normal; they matter only when a fill
@@ -1217,6 +1218,38 @@ lands on one. Once per backtest; in a sweep, once per code with the settings
 that gave it. Silence it with
 `warnings.filterwarnings("ignore", message="W0934")`."""
 
+
+EXPLANATIONS["W0917"] = """Runtime warning: an event or a split pushed live too late for its row.
+
+A live signal or strategy uses an event (design 0023) at the first row that
+ends at or after the time it became known. This one was pushed after `update`
+had already run that row, or, for a strategy that reads `at_open`, after the
+row had opened. It isn't dropped: it is applied at the next row, and that
+row's end is its time from then on. `live.late_events` lists it and
+`live.event_log` records it, so a backtest of the live log gives the same
+results. A backtest of the original table sees the event a row earlier.
+
+Push each event as soon as you have it, before the `update` of the row it
+belongs to. If your source publishes with a delay, say so with `delay=` on the
+event input, and the backtest will wait for it too.
+
+A split (`live.event("actions", ...)`) pushed after the row it takes effect on
+gives the same warning. The broker then splits on the next row, and
+`live.log`'s `_split` says so; pass `_split=` on the split's own `update` to
+split on its bar."""
+
+EXPLANATIONS["W0919"] = """Runtime warning: `update` was called before its row had ended.
+
+A row of a program with event inputs (design 0023) sees every event known by
+the row's end: its start plus `bar=`, or the session's close. Live, the clock
+said that the row hadn't ended yet when `update` was called. An event published
+between the two is visible on that row in a backtest and wasn't live, so the
+two can differ.
+
+Call `update` once the bar has closed. For daily bars of a market with
+sessions, declare `bar="session", calendar="XNYS"` (or your exchange), so that
+a day ends at the market's close and not at midnight. The warning is given once
+per live object."""
 
 EXPLANATIONS["W0918"] = """Runtime warning: an event table that looks wrong.
 
@@ -1376,7 +1409,8 @@ longer held.
 
 Carry the adjusted price instead, which has no jump at a roll, and convert at
 the end: `as_traded(lag(adjusted(low), 5))` is the same level when no roll
-happened in the window, and that level in today's contract when one did.
+happened in the window, and that level in today's contract when one did. It
+needs an input `t: Time`.
 What one row makes of its own prices can be carried: a comparison (`lag(close
 < open, 5)`), a ratio (`(close - open) / open`) or a range (`high - low`),
 which a roll changes by at most its factor, with no jump. For volume, use the
