@@ -168,7 +168,8 @@ pub(crate) struct Need {
 /// the actions visible but not yet effective, and the factors so far. An action (`effective`, split `q`, cash `D`,
 /// `roll`) is taken when it becomes visible and is due on the first row starting at or after its `effective` time:
 /// on that row `q` and `roll` multiply into their products and into the row's step (`q / roll`), and the cash
-/// amounts are summed into the row's `D`. Due actions are folded in order of `effective`, then in the order taken,
+/// amounts are summed into the row's `D`, each first divided by the `q` of the splits due on the row that take effect
+/// after it (`D` is per share trading on the row). Due actions are folded in order of `effective`, then in the order taken,
 /// with `*`, `/` and `+` only. Every factor starts at 1 on the lane's first row (its start `first`): an action
 /// effective at or before it is absorbed, whenever it becomes visible.
 ///
@@ -244,6 +245,19 @@ impl Adjust {
                 Ordering::Equal
             }).then(i.cmp(j))
         });
+        // each cash amount in the row's shares: divided by the splits due on the row that take effect after it
+        let (mut later, mut at) = (1.0, 1.0); // the splits after the action, and those at its own time and after
+        let mut next = f64::NAN;
+        for (a, _) in self.pending.iter_mut().take(due).rev() {
+            if a[0] != next {
+                later = at;
+            }
+            next = a[0];
+            at *= a[1];
+            if a[2] != 0.0 {
+                a[2] /= later;
+            }
+        }
         let first = self.first;
         for (a, _) in self.pending.drain(..due) {
             if a[0] <= first {

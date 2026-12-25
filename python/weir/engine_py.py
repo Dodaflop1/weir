@@ -2047,7 +2047,9 @@ class AdjustState:
     the factors so far. An action (its fields: ``effective``, ``split`` q, ``cash`` D, ``roll``) is taken when it
     becomes visible (design 0023's rule) and is due on the first row starting at or after its ``effective`` time:
     on that row q and roll multiply into their products and into the row's step (q / roll), and the cash amounts
-    are summed into the row's D. The due actions are folded in order of ``effective``, then in the order taken
+    are summed into the row's D, which is per share trading on the row: an amount is first divided by the q of each
+    split due on the row that takes effect after it, in other shares than its own day's (one taking effect with it is
+    in the same shares). The due actions are folded in order of ``effective``, then in the order taken
     (``e``, sequence), with ``*``, ``/`` and ``+`` only. Every factor starts at 1 on the lane's first row (its
     start ``first``): an action effective at or before it is absorbed, whenever it becomes visible, so ``M`` is
     anchored at the first row (§4.3) and the data's first row is already in the shares of every action before it.
@@ -2081,6 +2083,14 @@ class AdjustState:
         if due:
             self.pending = [a for a in self.pending if not a[0] <= t]
             due.sort(key=lambda a: a[0])  # stable: the order taken breaks ties
+            later = at = 1.0  # the splits taking effect after the action, and those at its own time and after
+            for i in range(len(due) - 1, -1, -1):
+                a = due[i]
+                if i + 1 == len(due) or a[0] < due[i + 1][0]:
+                    later = at
+                at *= a[1]
+                if a[2] != 0.0:
+                    a[2] = a[2] / later
         self.d, self.s = 0.0, 1.0
         for a in due:
             if a[0] <= self.first:  # effective before the data starts: its first row already trades after it

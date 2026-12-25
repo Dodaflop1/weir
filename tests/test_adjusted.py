@@ -52,15 +52,16 @@ sys.path.insert(0, HERE)
 import weir  # noqa: E402
 from weir import (AdjustedPrice, AdjustedVolume, Bool, Breakeven, Capacity, Orders, Price, Ratio, Time,  # noqa: E402
                   Volume, WeirError, WeirWarning, adjusted, as_traded, clip, cs_demean, cs_rank, cs_top, cs_zscore,
-                  ema, engine_py, from_entry, lag, limit, load_state, log, maximum, minimum, retick, rolling_max,
+                  ema, engine_py, from_entry, isnan, lag, limit, load_state, log, maximum, minimum, retick, rolling_max,
                   rolling_mean, rolling_min, rolling_std, rolling_var, scan, signal, stop, stop_limit, strategy, ta,
-                  trail, units, where)
+                  trail, units, valuewhen, where)
 from weir import actions as wa  # noqa: E402
 from weir import events as wev  # noqa: E402
 from weir import expr as wexpr  # noqa: E402
 from test_guarantees import same  # noqa: E402
 
 N_RANDOM = int(os.environ.get("WEIR_ADJUSTED_N", "40"))
+ENGINES = ("python", "rust") if weir.engine() == "rust" else ("python",)
 T0 = 1_791_000_000_000_000.0  # 2026-10-03 (µs)
 D = 86_400_000_000.0
 H = 3_600_000_000.0
@@ -210,7 +211,8 @@ def oracle(t, acts) -> tuple:
     effective`` and ``t >= known_at`` (visible from the row's start: the `actions` input's `bar` is 0); effective at
     or before the first row's start, it is absorbed, whenever it is due; otherwise q and roll multiply in, the cash
     adds and the row's step S multiplies by q / roll, folded in order of ``effective``, then ``known_at``, then the
-    table's order."""
+    table's order. The cash is per share trading on the row: each amount over the q of the splits due on the row that
+    take effect after it."""
     tb = table(acts)
     eff = np.asarray(tb["effective"], dtype=np.float64)
     known = np.asarray(tb["known_at"], dtype=np.float64)
@@ -225,7 +227,11 @@ def oracle(t, acts) -> tuple:
             i = order[j]
             if eff[i] > t[0]:
                 q *= float(tb["split"].iloc[i])
-                d += float(tb["cash"].iloc[i])
+                after = 1.0
+                for k in reversed(order):
+                    if due[k] == due[i] and eff[k] > eff[i]:
+                        after *= float(tb["split"].iloc[k])
+                d += float(tb["cash"].iloc[i]) / after
                 r *= float(tb["roll"].iloc[i])
                 s = s * float(tb["split"].iloc[i]) / float(tb["roll"].iloc[i])
             j += 1
@@ -1815,6 +1821,147 @@ class SameRowSplitAndDividend(unittest.TestCase):
         self.assertAlmostEqual(out[3], 1.0, delta=1e-15)
         old_basis = 4.0 * 2.0 / (1.0 - 1.0 / 10.0) / 10.0  # D against the old shares' close: a fake 11% loss
         self.assertNotAlmostEqual(out[3], old_basis, delta=1e-3)
+
+
+class DividendBeforeASplitOnOneRow(unittest.TestCase):
+    """A dividend whose own day has no row folds into the next one. A split that took effect in between leaves more (or
+    fewer) shares there, so the dividend per share is divided by it: it counts on the shares of its own day."""
+
+    t = T0 + np.arange(7) * D + 14.5 * H
+
+    @staticmethod
+    def ret():
+        @signal
+        def f(t: Time, close: Price) -> {"ret": Ratio, "factor": Ratio}:
+            a = adjusted(close, dividends=True)
+            return {"ret": a / lag(a, 1) - 1, "factor": (adjusted(close) / lag(adjusted(close), 1)) / (a / lag(a, 1))}
+        return f
+
+    def frame(self, close, keep=None):
+        df = pd.DataFrame({"close": close}, index=pd.DatetimeIndex([ts(u) for u in self.t]))
+        return df if keep is None else df[np.asarray(keep)]
+
+    def acts(self, *rows, **cols):
+        """``(row, kind, value)``"""
+        return pd.DataFrame({"effective": [ts(self.t[i]) for i, _, _ in rows], "kind": [k for _, k, _ in rows],
+                             "value": [v for _, _, v in rows], **cols})
+
+    def outs(self, df, acts):
+        out = [run(self.ret(), df, acts, engine=e) for e in ENGINES]
+        for o in out[1:]:
+            self.assertTrue(same(o, out[0]))
+        return out[0]
+
+    def test_the_repro(self):
+        # $10; ex $1 on row 3 (which has no bar): $9; 2-for-1 on row 4: $4.50. Nothing gained or lost
+        close, acts = [10.0, 10, 10, 9, 4.5, 4.5, 4.5], self.acts((3, "dividend", 1.0), (4, "split", 2.0))
+        np.testing.assert_allclose(self.outs(self.frame(close), acts)[1:, 0], 0.0, atol=1e-15)
+        missing = self.outs(self.frame(close, np.array([1, 1, 1, 0, 1, 1, 1], dtype=bool)), acts)
+        np.testing.assert_allclose(missing[1:, 0], 0.0, atol=1e-15)  # +12.5% on the split's row before the fix
+
+    def test_hand_cases(self):
+        gap = np.array([1, 1, 1, 0, 0, 0, 1], dtype=bool)  # rows 3 to 5 have no bar: everything folds into row 6
+        for rows_, d in (
+                (((3, "dividend", 1.0), (4, "split", 2.0)), 1.0 / 2),
+                (((4, "split", 2.0), (3, "dividend", 1.0)), 1.0 / 2),  # the table's order doesn't matter
+                (((3, "dividend", 0.5), (4, "split", 0.1)), 0.5 / 0.1),  # a reverse split
+                (((3, "dividend", 1.0), (4, "split", 2.0), (5, "split", 4.0)), 1.0 / 8),
+                (((3, "dividend", 1.0), (4, "split", 2.0), (5, "dividend", 0.25)), 1.0 / 2 + 0.25),
+                (((3, "split", 2.0), (4, "dividend", 0.25)), 0.25),  # after the split: in its shares already
+                (((4, "dividend", 0.25), (4, "split", 2.0)), 0.25),  # with it: per new share (§11)
+                (((4, "split", 2.0), (4, "dividend", 0.25)), 0.25),
+                (((3, "dividend", 1.0), (4, "roll", 1.25)), 1.0),  # a roll leaves it alone
+                (((3, "dividend", 1.0), (3, "dividend", 0.5), (4, "split", 2.0)), 1.0 / 2 + 0.5 / 2)):
+            with self.subTest(rows=rows_):
+                q = np.prod([v for _, k, v in rows_ if k == "split"])
+                roll = np.prod([v for _, k, v in rows_ if k == "roll"])
+                out = self.outs(self.frame([20.0] * 7, gap), self.acts(*rows_))
+                self.assertAlmostEqual(out[-1, 1], 1.0 - d / (20.0 * roll / q), delta=1e-14)
+
+    def test_w0218_reads_the_same_cash(self):
+        # $6 on a $10 share is a real dividend; the 2-for-1 after it makes the previous close $5, below $6
+        df = self.frame([10.0, 10, 10, 4, 2, 2, 2], np.array([1, 1, 1, 0, 1, 1, 1], dtype=bool))
+        acts = self.acts((3, "dividend", 6.0), (4, "split", 2.0))
+        for e in ENGINES:
+            out, w = caught("W0218", lambda: self.ret().backtest(df, actions=acts, engine=e))
+            self.assertEqual(w, [])
+            self.assertAlmostEqual(float(out["ret"].iloc[3]), 0.0, delta=1e-15)
+            _, w = caught("W0218", lambda: self.ret().backtest(df, engine=e, actions=self.acts(
+                (3, "dividend", 11.0), (4, "split", 2.0))))
+            self.assertEqual(len(w), 1)
+
+    def random_case(self, seed):
+        """Daily raw closes with every day present, dividends and splits on days of their own, and the same with days
+        dropped so that each gap holds one dividend, its first action: with the rows and without, each dividend's
+        previous close is then the same."""
+        rng = np.random.default_rng(15_000 + seed)
+        n = 60
+        t = T0 + np.arange(n) * D
+        kinds, keep = {}, np.ones(n, dtype=bool)
+        i = 3
+        while i < n - 8:
+            size = int(rng.integers(1, 4))
+            kinds[i] = ("dividend", float(rng.uniform(0.05, 0.5)))
+            for j in range(i + 1, i + 1 + size):
+                kinds[j] = ("split", float(rng.choice(SPLITS[2:])))
+            keep[i:i + int(rng.integers(0, size + 1))] = False
+            i += size + int(rng.integers(2, 5))
+        raw, q = 20.0 * np.exp(np.cumsum(rng.normal(0, 0.03, n))), 1.0
+        for j in range(n):
+            q *= kinds[j][1] if j in kinds and kinds[j][0] == "split" else 1.0
+            raw[j] /= q
+        when = list(kinds)
+        rng.shuffle(when)
+        acts = pd.DataFrame({"effective": [ts(t[j]) for j in when], "kind": [kinds[j][0] for j in when],
+                             "value": [kinds[j][1] * (raw[j - 1] / 20.0 if kinds[j][0] == "dividend" else 1.0)
+                                       for j in when]})
+        return pd.DataFrame({"close": raw}, index=pd.DatetimeIndex([ts(u) for u in t])), keep, acts
+
+    def test_missing_rows_change_nothing(self):
+        @signal
+        def f(t: Time, close: Price) -> Ratio:
+            a = adjusted(close, dividends=True)
+            return a / valuewhen(isnan(lag(close, 1)), a)  # since the first row
+        folded = 0
+        for seed in range(N_RANDOM):
+            df, keep, acts = self.random_case(seed)
+            whole, less = run(f, df, acts, engine="python"), run(f, df[keep], acts, engine="python")
+            np.testing.assert_allclose(less, whole[keep], rtol=1e-12, err_msg=str(seed))
+            for e in ENGINES:
+                self.assertTrue(same(run(f, df[keep], acts, engine=e), less), seed)
+            folded += int((~keep).sum())
+            # and `unadjust` stays its inverse: the vendor's series is the adjusted one, scaled to end at the raw close
+            vendor = whole * df["close"].iloc[-1] / whole[-1]
+            back = wa.unadjust(pd.DataFrame({"close": vendor[keep]}, index=df.index[keep]), acts, as_of=df.index[-1])
+            np.testing.assert_allclose(back["close"], df["close"][keep], rtol=1e-11, err_msg=str(seed))
+        self.assertGreater(folded, 50)
+
+    def test_live_in_any_order_and_across_snapshots(self):
+        sig = self.ret()
+        for seed in range(N_RANDOM // 4):
+            df, keep, acts = self.random_case(seed)
+            df, ev = df[keep], table(acts.assign(announced=df.index[0] - pd.Timedelta("1D")))
+            want = run(sig, df, acts)
+            with quiet():
+                early = sig.backtest(df, actions=ev, reserve_actions=100).to_numpy(dtype=np.float64)
+            self.assertTrue(same(early, want), seed)
+            for first in ENGINES:
+                for second in ENGINES:
+                    rng = np.random.default_rng(seed)
+                    with quiet():
+                        live = sig.live(clock=lambda: 1e18, engine=first)
+                        live.reserve_actions(100)
+                        for j in rng.permutation(len(ev)):  # all announced before the data
+                            live.event("actions", known_at=int(ev["known_at"].iloc[j]),
+                                       effective=ts(ev["effective"].iloc[j]), split=float(ev["split"].iloc[j]),
+                                       cash=float(ev["cash"].iloc[j]))
+                        got = []
+                        for r in range(len(df)):
+                            if r == len(df) // 2:
+                                live = load_state(sig, live.state_bytes(), clock=lambda: 1e18, engine=second)
+                                live.reserve_actions(100)
+                            got.append(list(live.update(t=df.index[r], close=float(df["close"].iloc[r])).values()))
+                    self.assertTrue(same(np.array(got, dtype=float), want), (seed, first, second))
 
 
 class AbsorbedBeforeTheData(unittest.TestCase):
