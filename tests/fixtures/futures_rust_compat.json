@@ -8495,7 +8495,7 @@
  ],
  "fs_daily_fills": "455d7830e90b677178de5eb2dd6b5bf4bfa5e5bb946e6c4a0c563458f546a1a3",
  "fs_daily_trades": "17f5f35a64b6f056a2cff3bb5ddc9cc8f1e95d78df477b5bcb2e4e56d47820e3",
- "fs_default_0_daily_loss_bars": "92f2ebf1b2cb3e12fbce674ee464ab956650446fcf69280ca0d92e053c96abcc",
+ "fs_default_0_daily_loss_bars": "c23538e735ed9b24e41f5e596a7531f88273c106dc4e2ec7e4679598966c918f",
  "fs_default_0_daily_loss_counts": [
   0,
   0,
@@ -8551,7 +8551,7 @@
  ],
  "fs_default_0_spread_fills": "c2a1688943bc0a63e838df6fe7efff465db8bed1c3d9f905959a66c2678b2b25",
  "fs_default_0_spread_trades": "8f66192d0d90d71ae4062b2edc78b6abdb1d980dca1a27c320a7d19ec587fad3",
- "fs_default_1_daily_loss_bars": "bc69f9e4ba88adad38a2e52385a3ba044aa819205c15af78e5cebf89ec4aa74e",
+ "fs_default_1_daily_loss_bars": "f2e5d02249e3014eb0093e160474f55b78dac68d41b298e8ce12dc2de0932555",
  "fs_default_1_daily_loss_counts": [
   0,
   0,
@@ -8607,7 +8607,7 @@
  ],
  "fs_default_1_spread_fills": "5519c9534c187162b1bdd6072f0b3b780cc8f613d61dbb3105a2aa2d4b593e42",
  "fs_default_1_spread_trades": "4e829dffaa816de5db3b76ad8354c906869a90630c5db8a54adb90f256b04448",
- "fs_default_2_daily_loss_bars": "ebe224efc1f657f61088e5198f9a548cd08632754b2f01edececc95a60fe8622",
+ "fs_default_2_daily_loss_bars": "4fd6073426cb782fb1f8645a8e4a0a125fff6b561d2fc031ed745819cd306013",
  "fs_default_2_daily_loss_counts": [
   0,
   0,
@@ -8671,7 +8671,7 @@
  ],
  "fs_expiry_fills": "1e82b665ba5fc85e1e88dba4c890638643501cede6b5916360fdf6a7166ceee4",
  "fs_expiry_trades": "0f943edc109522f5d70fc0182f814abb1e97e6a7a21efc36c027d88dda9e0f12",
- "fs_oi_0_daily_loss_bars": "71def0a09b1eb50f3666a6ed7406145e1caff0657636144eda27a709138a1120",
+ "fs_oi_0_daily_loss_bars": "69b4c69d97a245dc60f6c6df42f94a199784ae402ce523f1b2d36b5ea1c2685d",
  "fs_oi_0_daily_loss_counts": [
   0,
   0,
@@ -8727,7 +8727,7 @@
  ],
  "fs_oi_0_spread_fills": "2d351efb31c1f668c3c43c952899d355f21b6fca66d8e7396c26f33ef7137384",
  "fs_oi_0_spread_trades": "d73407ad78aae154cf7f68bef365339b4295ffc64b8bd8c99678b7fac56c34e4",
- "fs_oi_1_daily_loss_bars": "5c87a17b41fb29956abf464bc156e0007341a5cd44eb73f48cf187512f2b2506",
+ "fs_oi_1_daily_loss_bars": "5fc85478459810b06dc5a44bbe84ebb256e3f2a71e8bc2404151efd0ae0a2328",
  "fs_oi_1_daily_loss_counts": [
   0,
   0,
@@ -8783,7 +8783,7 @@
  ],
  "fs_oi_1_spread_fills": "0c94753cd2fada56891a11f8be525e9dc8d3a687d3771b60dc6e2e2168c49ee6",
  "fs_oi_1_spread_trades": "2b7a7c207cd9f456d344a4045bf836567c88b21a5199d33de0f2eb9538c3428f",
- "fs_oi_2_daily_loss_bars": "8cc2c6c31ba58d63ca44e550fe9ae5b0001fd89a56fc92a9e66676407d73b637",
+ "fs_oi_2_daily_loss_bars": "452566ecf74eb4bf6c2da763db678cd40704a593ccb8cc1dd1f5817820cb84a3",
  "fs_oi_2_daily_loss_counts": [
   0,
   0,
@@ -8839,7 +8839,7 @@
  ],
  "fs_oi_2_spread_fills": "edea70cdaab64b869bc53c5c5a6b73955f7428de114bfd56dc959f6d60ca3564",
  "fs_oi_2_spread_trades": "9406e843342fa865ee715c93c6c343b77b977d45e1d395b617cb8a5387df3995",
- "fs_session_end_0_daily_loss_bars": "5045ab20afdf69e1954238b4fd3312e74359733d2ed4e63d6b7e6dbbcb63067f",
+ "fs_session_end_0_daily_loss_bars": "1c7496fcd7a275080dd486f4b4010ca22fedccb877f0afeed8fe1f4f73f9f496",
  "fs_session_end_0_daily_loss_counts": [
   0,
   0,
@@ -8895,7 +8895,7 @@
  ],
  "fs_session_end_0_spread_fills": "42dd9390ab0f25f4c7b43d2dda9386d1f1e598ac8a8fa9e5144aa3f731f7362c",
  "fs_session_end_0_spread_trades": "5d7a0ab8595df4cdb82cbd07802ddb6eb51dba74aba66230fca89a02781fe2ba",
- "fs_session_end_1_daily_loss_bars": "358922fddc5211ea55d16a9bebc51d60030cd23356e31f57207ef1ab894f4d02",
+ "fs_session_end_1_daily_loss_bars": "8fba4e4c1c58d9d990d52936a04e381ae53605059363cdcd0fac099d68aa3537",
  "fs_session_end_1_daily_loss_counts": [
   0,
   0,
@@ -8951,7 +8951,7 @@
  ],
  "fs_session_end_1_spread_fills": "1db4206dfb427d7c55065ef058f33e9fa78c4a3ec588b9952e80304e290ada7d",
  "fs_session_end_1_spread_trades": "6037de4baadbb4f0b7b0d222f1cb478a4b6d71e89b14624b265121a39103b26e",
- "fs_session_end_2_daily_loss_bars": "e539413f96ae977f8e9fe317576ad9308a645e3f38c3b5d9b468988dbcf6e568",
+ "fs_session_end_2_daily_loss_bars": "960434642c9aadcf735f75f922cef11e54ad2d1baef97182a60b7701a62a8cec",
  "fs_session_end_2_daily_loss_counts": [
   0,
   0,
@@ -9007,7 +9007,7 @@
  ],
  "fs_session_end_2_spread_fills": "c2a1688943bc0a63e838df6fe7efff465db8bed1c3d9f905959a66c2678b2b25",
  "fs_session_end_2_spread_trades": "c92ee3de2f932229a52830cafd4e9c7bce3bba751aee3eaa1a4796a406ee46c2",
- "fs_volume_0_daily_loss_bars": "c1c37757a7011236a33b5e9fc38494a77a4e8c7a81c7659b5306815352f5f1e9",
+ "fs_volume_0_daily_loss_bars": "c3fbf7a628c16f0010184e7a33312cbd23ec803205a002c0429bf39e0ec5b100",
  "fs_volume_0_daily_loss_counts": [
   0,
   0,
@@ -9063,7 +9063,7 @@
  ],
  "fs_volume_0_spread_fills": "ab470409e9538ba3dbc58b20e19aef68ce5f10f6ffabd43aa1cfa9385babae1b",
  "fs_volume_0_spread_trades": "c6dcdbaa935390c4a8015504dd5872fa12d479dd49013e5f16c32bd38d1b22c4",
- "fs_volume_1_daily_loss_bars": "2437c4b47c02619946d1bd95e53e4cf6b8f7eb89f697d97063f5e9898c40c00f",
+ "fs_volume_1_daily_loss_bars": "ed2b27faa0140dfe1daaaade15c1477a5f8f9783f6ca38b5877dc3e06cc7f267",
  "fs_volume_1_daily_loss_counts": [
   0,
   0,
@@ -9119,7 +9119,7 @@
  ],
  "fs_volume_1_spread_fills": "c2a1688943bc0a63e838df6fe7efff465db8bed1c3d9f905959a66c2678b2b25",
  "fs_volume_1_spread_trades": "3eb1fd3d6a8f405c9b84728a6f2367243308e4991e6ae23d60f0d6b30f7a819f",
- "fs_volume_2_daily_loss_bars": "656bd049a18726679441881eb5b9ecd149f309ee0dd2aa1417207bf13780e4b0",
+ "fs_volume_2_daily_loss_bars": "7716a5a67bf4c75817f96d35b61f8c9da5073c1c8b8f4f3b465cff9021c85e80",
  "fs_volume_2_daily_loss_counts": [
   0,
   0,

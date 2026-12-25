@@ -49,8 +49,6 @@ KNOWN = {
     "a reversal whose exit reaches a limit": 25,
     # after a gap in the data, flat_by closes a position at the open or refuses an entry (README, the same place)
     "a bar later than the next one": 30,
-    # after a day's last bar the level listed is still that day's; the next bar has the new day's daily floor
-    "the account level of a day that is over": 15,
     # the held contract has no bar where it expires: the backtest closes it at its last close
     "an expiry without an open": 15,
     # the account level in the new contract is an estimate, and no liquidation level is given
@@ -351,9 +349,6 @@ class FuturesRuns(unittest.TestCase):
             return "a rule on a new position's own bar"
         if "roll" in kinds and (ruled or any(f[0] == "account" for f in got)):
             return "a rule after the roll"
-        if prev.evaluation is not None and step.evaluation["day"] != prev.evaluation["day"] and (
-                ruled or any(f[0] == "account" for f in got)):
-            return "the account level of a day that is over"
         if kinds == ["reverse"]:
             return "a reversal whose exit reaches a limit"
         if (kinds[:1] == ["flat_time"] and step.values["flat_gap"] != 0.0) or (

@@ -31,6 +31,11 @@ environment produces, as phase 1's does.
 snapshot digests of the programs that have a
 window of equal values, whose mean and spread are now exact (design 0019, §13). Texts, fingerprints and every other
 digest are as recorded.
+
+**And on the same day, with the owner's approval:** the `bars` and `live` digests of `acct_3`, `acct_5`,
+`acct_31`, `acct_43` and `acct_47`, whose `rule_level` on a trading day's last bar, with
+a position held overnight, is now the next day's (design 0042, "the account stop after a day's last bar"). No other
+output, trade or verdict of theirs changed.
 """
 
 import hashlib

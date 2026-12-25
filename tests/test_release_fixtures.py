@@ -9,6 +9,7 @@ or made again: change the code, or ask the owner for an exception."""
 
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -170,7 +171,45 @@ class TheCheckNoticesChanges(unittest.TestCase):
         wrong = fixtures.problems(self.folder, "python", exceptions={("0.8.1", "no_such"): ("LUC-0", "a test")})
         self.assertIn("no such program", wrong[0])
 
+    def test_a_corrected_value(self):
+        """It is the only value that may differ from the saved ones, it must be the one given, and it fails once the
+        program gives the saved value."""
+        name, key = "account_rules_end", ("0.8.1", "account_rules_end", "rule_level")
+        reason, rows = fixtures.CORRECTED[key]
+
+        def problems(rows):
+            return [fixtures.problems(self.folder, e, only=[name], corrected={key: (reason, rows)} if rows else {})
+                    for e in ENGINES]
+        self.assertEqual(problems(rows), [[]] * len(ENGINES))
+        with open(self.path(name + ".data"), encoding="utf-8") as f:
+            saved = fixtures.read_data(f.read())["outputs"]
+        with open(self.path(name + ".weir-ir"), encoding="utf-8") as f:
+            column = [x.split()[2] for x in f if x.startswith("output ")].index("rule_level")
+        first = min(rows)
+        for wrong in ({}, {r: v for r, v in rows.items() if r != first}, {**rows, first: rows[first] + 1.0},
+                      {**rows, first + 1: 1.0}):
+            for found in problems(wrong):
+                self.assertTrue(any("outputs differ from row" in p for p in found), (wrong, found))
+        for found in problems({**rows, first: saved[first, column]}):
+            self.assertIn("take it out of exceptions.py", "".join(found))
+        wrong = fixtures.problems(self.folder, "python", only=None, exceptions=fixtures.EXCEPTIONS,
+                                  corrected={**fixtures.CORRECTED, ("0.8.1", "no_such", "stop"): ("a test", {0: 1.0})})
+        self.assertEqual(len(wrong), 1, wrong)
+        self.assertIn("no such program", wrong[0])
+
+    def test_rust_corrects_the_same_values(self):
+        """``engine/tests/release_fixtures.rs`` has its own copy of the list."""
+        with open(os.path.join(HERE, "..", "engine", "tests", "release_fixtures.rs"), encoding="utf-8") as f:
+            text = f.read().split("const CORRECTED", 1)[1].split("];", 1)[0]
+        rust = {(program, output, int(row)): float(value) for program, output, row, value in
+                re.findall(r'\("([^"]+)", "([^"]+)", (\d+), ([-\d.]+)\)', text)}
+        self.assertEqual(rust, {(f"{version}/{name}", output, row): value for (version, name, output), (_, rows)
+                                in fixtures.CORRECTED.items() for row, value in rows.items()})
+
     def test_every_exception_says_why(self):
+        for (version, _, _), (reason, rows) in fixtures.CORRECTED.items():
+            self.assertIn(version, fixtures.releases())
+            self.assertTrue(reason.strip() and rows)
         for (version, _), (issue, reason) in fixtures.EXCEPTIONS.items():
             self.assertIn(version, fixtures.releases())
             self.assertRegex(issue, r"^LUC-\d+$")

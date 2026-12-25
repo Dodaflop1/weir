@@ -351,13 +351,13 @@
   "warned": "5b8d0878c74f8fd7"
  },
  "acct_3": {
-  "bars": "013602ade90d2b34",
-  "evaluation": "abdef7f74411e46b",
-  "live": "9f1bb5b9fe9953cc",
-  "live_warned": "e3b0c44298fc1c14",
-  "reasons": "f063c82156adb9df",
+  "bars": "465db850ce2eaee4",
   "trades": "c70fafa05abe5547",
-  "warned": "72caf31624783cf6"
+  "reasons": "f063c82156adb9df",
+  "evaluation": "abdef7f74411e46b",
+  "warned": "72caf31624783cf6",
+  "live": "886925d15dad8cde",
+  "live_warned": "e3b0c44298fc1c14"
  },
  "acct_30": {
   "bars": "c55e2c8a51f6a7d1",
@@ -369,13 +369,13 @@
   "warned": "2e711017e5266582"
  },
  "acct_31": {
-  "bars": "4a356afb92a20903",
-  "evaluation": "d329cfd6cad14562",
-  "live": "2bd9e494de0bc73d",
-  "live_warned": "e3b0c44298fc1c14",
-  "reasons": "de634de6f4db5181",
+  "bars": "1d1553b26bb76d10",
   "trades": "8719f9ca3fb9743f",
-  "warned": "b15314d8f1e29626"
+  "reasons": "de634de6f4db5181",
+  "evaluation": "d329cfd6cad14562",
+  "warned": "b15314d8f1e29626",
+  "live": "c1bb3061ce786cc2",
+  "live_warned": "e3b0c44298fc1c14"
  },
  "acct_32": {
   "bars": "d1b35c733a6479ea",
@@ -486,13 +486,13 @@
   "warned": "6b1749066bf50972"
  },
  "acct_43": {
-  "bars": "6569bcbbdbf159f5",
-  "evaluation": "e6a56966461cb7fa",
-  "live": "96a352f54c21bb73",
-  "live_warned": "e3b0c44298fc1c14",
-  "reasons": "6938321def043c1b",
+  "bars": "97a56fd60f4aacac",
   "trades": "6df1ac34cee2d627",
-  "warned": "e2d18788e9f57faf"
+  "reasons": "6938321def043c1b",
+  "evaluation": "e6a56966461cb7fa",
+  "warned": "e2d18788e9f57faf",
+  "live": "73f9838bc2f3946d",
+  "live_warned": "e3b0c44298fc1c14"
  },
  "acct_44": {
   "bars": "5bd3cd50ab9c627d",
@@ -522,22 +522,22 @@
   "warned": "18c5f25672b36428"
  },
  "acct_47": {
-  "bars": "02c8d3a4bf2d8438",
-  "evaluation": "e7c49bc3fa79653b",
-  "live": "369d10f50fda6a40",
-  "live_warned": "e3b0c44298fc1c14",
-  "reasons": "36265ab0552288f3",
+  "bars": "4aecddc579302955",
   "trades": "e7c3ae840b3af669",
-  "warned": "cef7dd39412666ab"
+  "reasons": "36265ab0552288f3",
+  "evaluation": "e7c49bc3fa79653b",
+  "warned": "cef7dd39412666ab",
+  "live": "f7fa6c2cfe9c8c70",
+  "live_warned": "e3b0c44298fc1c14"
  },
  "acct_5": {
-  "bars": "e37b53d6782bbbc5",
-  "evaluation": "c0cb5f26d57abd4d",
-  "live": "fdf3c64e2163f459",
-  "live_warned": "e3b0c44298fc1c14",
-  "reasons": "a2b644a3c5f0f592",
+  "bars": "38f6aae1f8ac19ab",
   "trades": "073311b2cce4e6a2",
-  "warned": "ad93c49bf70403d4"
+  "reasons": "a2b644a3c5f0f592",
+  "evaluation": "c0cb5f26d57abd4d",
+  "warned": "ad93c49bf70403d4",
+  "live": "330e43d856d27fab",
+  "live_warned": "e3b0c44298fc1c14"
  },
  "acct_6": {
   "bars": "239d92c63b1124b5",
