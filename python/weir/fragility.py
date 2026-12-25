@@ -98,23 +98,49 @@ def verdict(s0, l0, s, lo, ruined=False) -> str:
 
 
 # ----------------------------------------------------------------------------- drop-best (§3.4)
+def _filled(equity, capital):
+    """``equity`` with each blank bar at the last value before it (``capital`` before the first), and which bars have
+    one. A blank bar then changes nothing, and the next bar with an equity takes the whole change since."""
+    eq = np.asarray(equity, dtype=float)
+    ok = np.isfinite(eq)
+    if ok.all():
+        return eq, ok
+    last = np.maximum.accumulate(np.where(ok, np.arange(len(eq)), -1))
+    return np.where(last < 0, capital, eq[last]), ok
+
+
 def attribute(equity, capital, entry_bar, exit_bar, pnl) -> list:
     """Each closed trade's share of each bar's equity change (design 0026, §3.4, step 2): a list, per trade, of
     (first bar, increments over its bars). ``Δ[t] = equity[t] - equity[t-1]`` (capital before bar 0). A bar's
     change belongs to the trade open on it. On a bar where trades close, each gets its P&L less what it has
     earned so far, and the trade that opens there (and stays open) gets the rest; a trade that opens and closes
-    on one bar gets its P&L. So each trade's increments sum to its P&L, and every bar's parts sum to ``Δ``."""
-    eq = np.asarray(equity, dtype=float)
+    on one bar gets its P&L. So each trade's increments sum to its P&L, and every bar's parts sum to ``Δ``.
+
+    A bar with no equity (no close) changes nothing: what happened there is in the next bar that has one, and so is a
+    trade that opened or closed there. A trade that closed after the last such bar keeps only what it had earned by
+    then, which is all the equity shows of it."""
+    eq, ok = _filled(equity, capital)
     prev = np.r_[capital, eq[:-1]]
     delta = eq - prev
     e = np.asarray(entry_bar, dtype=np.int64)
     x = np.asarray(exit_bar, dtype=np.int64)
     p = np.asarray(pnl, dtype=float)
+    shown = np.ones(len(e), dtype=bool)  # the trade's close is in the equity
+    if not ok.all():
+        at = np.r_[np.flatnonzero(ok), len(eq)]  # each bar's place: itself, or the next bar with an equity
+        e, x = at[np.searchsorted(at, e)], at[np.searchsorted(at, x)]
+        shown = x < len(eq)
+        e, x = np.minimum(e, len(eq) - 1), np.minimum(x, len(eq) - 1)
     order = np.lexsort((x, e))  # by entry bar, then exit bar
     closing: dict = {}  # bar -> what the trades closing there take of its change
     out: list = [None] * len(e)
     for j in order:
         a, b = int(e[j]), int(x[j])
+        if not shown[j]:
+            parts = delta[a:b + 1].copy()
+            parts[0] = delta[a] - closing.get(a, 0.0)
+            out[j] = (a, parts)
+            continue
         if a == b:
             parts = np.array([p[j]])
         else:
@@ -138,8 +164,9 @@ def best(pnl, k, order=None) -> np.ndarray:
 def rebuild(equity, capital, drop, compounding) -> np.ndarray:
     """The equity without the dropped parts (design 0026, §3.4, steps 4 and 5): with compounding sizing each
     bar's return becomes ``(Δ - drop) / prev``, else the money is subtracted. It stops at the first bar where the
-    baseline or the rebuilt equity is at or below zero, and later bars keep that value."""
-    eq = np.asarray(equity, dtype=float)
+    baseline or the rebuilt equity is at or below zero, and later bars keep that value. A bar with no equity has
+    none here either, and doesn't stop the bars after it."""
+    eq, ok = _filled(equity, capital)
     prev = np.r_[capital, eq[:-1]]
     d = (eq - prev) - drop
     if compounding:
@@ -150,6 +177,8 @@ def rebuild(equity, capital, drop, compounding) -> np.ndarray:
     stop = np.flatnonzero((eq <= 0.0) | (out <= 0.0))
     if len(stop) and stop[0] + 1 < len(out):
         out[stop[0] + 1:] = out[stop[0]]
+    if not ok.all():
+        out[~ok] = np.nan
     return out
 
 
@@ -210,8 +239,8 @@ def _panel_drop(res, k, compounding):
         eq = lane.equity.to_numpy(dtype=float)
         drop = _lane_drop(eq, lane.capital, lt, np.array(mine, dtype=np.int64))
         new = rebuild(eq, lane.capital, drop, compounding)
-        old_ff = pd.Series(eq, index=lane.equity.index).reindex(res.equity.index, method="ffill")
-        new_ff = pd.Series(new, index=lane.equity.index).reindex(res.equity.index, method="ffill")
+        old_ff = pd.Series(eq, index=lane.equity.index).reindex(res.equity.index, method="ffill").ffill()
+        new_ff = pd.Series(new, index=lane.equity.index).reindex(res.equity.index, method="ffill").ffill()
         account = account - (old_ff.fillna(lane.capital).to_numpy() - new_ff.fillna(lane.capital).to_numpy())
     return pd.Series(account, index=res.equity.index, name="equity"), rows
 
