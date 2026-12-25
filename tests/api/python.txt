@@ -2816,7 +2816,6 @@ weir.ml.PurgedKFold.bind().split(X): argument 1, default None
 weir.ml.PurgedKFold.bind().split(groups): argument 3, default None
 weir.ml.PurgedKFold.bind().split(y): argument 2, default None
 weir.ml.PurgedKFold.bind().splitter: attribute, weir.ml.PurgedKFold or weir.ml.PurgedWalkForward
-weir.ml.PurgedKFold.bind(label): argument 2, default None
 weir.ml.PurgedKFold.bind(ts): argument 1, required
 weir.ml.PurgedKFold.causal: attribute
 weir.ml.PurgedKFold.embargo: attribute
@@ -2837,7 +2836,6 @@ weir.ml.PurgedWalkForward(train): argument 1, required
 weir.ml.PurgedWalkForward.anchored: attribute
 weir.ml.PurgedWalkForward.bind: method
 weir.ml.PurgedWalkForward.bind(): gives weir.ml.PurgedKFold.bind()
-weir.ml.PurgedWalkForward.bind(label): argument 2, default None
 weir.ml.PurgedWalkForward.bind(ts): argument 1, required
 weir.ml.PurgedWalkForward.causal: attribute
 weir.ml.PurgedWalkForward.fit_delay: attribute

@@ -167,8 +167,8 @@ class Shuffled:
 class NoGap:
     """Walk-forward trained on every row before the test window: ``TimeSeriesSplit``, by dates."""
 
-    def __init__(self, like: PurgedWalkForward, ts, label):
-        self.folds = [test for _, test in like.bind(ts, label).split()]
+    def __init__(self, like: PurgedWalkForward, ts):
+        self.folds = [test for _, test in like.bind(ts).split()]
 
     def split(self, X, y=None, groups=None):
         for test in self.folds:
@@ -186,7 +186,7 @@ def habits(paths: int, days: int) -> dict:
         ts = slow.frame(prices, bar="1D")
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", weir.WeirWarning)      # W0981, which says exactly this
-            for name, split in (("shuffled", Shuffled(5)), ("purged", PurgedKFold(5)), ("no_gap", NoGap(cv, ts, "up")),
+            for name, split in (("shuffled", Shuffled(5)), ("purged", PurgedKFold(5)), ("no_gap", NoGap(cv, ts)),
                                 ("walk_forward", cv)):
                 scored = cross_validate(ts, neighbours, vote, cv=split, label="up")
                 oof = scored.predictions.table

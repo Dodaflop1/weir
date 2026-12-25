@@ -64,15 +64,24 @@ def panel_set():
 class KFoldSplits(unittest.TestCase):
     def test_against_the_rule_row_by_row(self):
         ts = panel_set()
-        t0, times = ts.t0.to_numpy(), ts.timestamp.to_numpy()
-        for label, t1 in ((None, ts.t1.max(axis=1).to_numpy()), ("near", ts.t1["near"].to_numpy())):
+        for label in (None, "near"):  # `ts.X`, and one label's own rows, which are more
+            v = ts._view(label)
+            t0, t1 = (pd.DatetimeIndex(ts._times(x)).to_numpy() for x in (v.start, v.t1))
+            if label is None:
+                np.testing.assert_array_equal(t0, ts.t0.to_numpy())
+                np.testing.assert_array_equal(t1, ts.t1.max(axis=1).to_numpy())
+            else:
+                self.assertGreater(len(v.X), len(ts.X))
+            times = t0
             for n, embargo in ((3, "0s"), (5, 0), (5, "7D"), (10, "3D"), (4, "auto")):
                 with self.subTest(n=n, embargo=embargo, label=label):
                     gap = pd.Timedelta(0) if embargo in (0, "0s") else \
                         pd.Timedelta(embargo) if embargo != "auto" else pd.Timedelta("16D")  # B: 8 rows, 2 days each
-                    folds = list(PurgedKFold(n, embargo).bind(ts, label).split(ts.X))
+                    cv = PurgedKFold(n, embargo)
+                    folds = (list(cv.bind(ts).split(ts.X)) if label is None else
+                             [(f["train"], f["test"]) for f in cv._folds(v, ts)])
                     self.assertEqual(len(folds), n)
-                    np.testing.assert_array_equal(np.sort(np.concatenate([b for _, b in folds])), np.arange(len(ts.X)))
+                    np.testing.assert_array_equal(np.sort(np.concatenate([b for _, b in folds])), np.arange(len(v.X)))
                     blocks = np.array_split(np.unique(times), n)
                     for (train, test), block in zip(folds, blocks):
                         self.assertEqual(set(times[test]), set(block))  # whole timestamps, in one run
@@ -105,7 +114,7 @@ class KFoldSplits(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "TrainingFrame"):
             PurgedKFold(5).bind(ts.X)
         with self.assertRaisesRegex(ValueError, "not one of the labels"):
-            PurgedKFold(2).bind(ts, "other")
+            cross_validate(ts, fit_mean, predict_mean, cv=PurgedKFold(2), label="other")
         with self.assertRaisesRegex(ValueError, "pass `ts.X` whole"):
             next(PurgedKFold(2, 0).bind(ts).split(ts.X.iloc[1:]))
         self.assertEqual(PurgedKFold(7).get_n_splits(), 7)
@@ -418,7 +427,7 @@ class ForeignSplitters(unittest.TestCase):
             self.skipTest("scikit-learn is not installed")
         ts = panel_set()
         for cv in (PurgedKFold(5, "8D"), PurgedWalkForward("40D", "20D")):
-            bound = cv.bind(ts, "fwd")
+            bound = cv.bind(ts)
             got = cross_val_score(LinearRegression(), ts.X, ts.y["fwd"], cv=bound, scoring="neg_mean_squared_error")
             self.assertEqual(len(got), bound.get_n_splits())
             want = [-np.mean((LinearRegression().fit(ts.X.iloc[a], ts.y["fwd"].iloc[a]).predict(ts.X.iloc[b])

@@ -152,8 +152,8 @@ class TrainingFrame:
 
 
 class _View:
-    """Rows with their spans, in µs: ``start`` the bar's start, after which its features are known, and ``t1`` when its
-    label is. ``labels``: those that must be known for a row to be here, which the embargo looks back over."""
+    """Rows with their spans, in µs: ``start`` the bar's start, after which its features are known, and ``t1`` when the
+    last of ``labels`` is, those that must be known for a row to be here."""
 
     __slots__ = ("X", "y", "start", "t1", "labels")
 
@@ -370,17 +370,14 @@ class _Earliest:
 # Splits (D8, D9)
 # ---------------------------------------------------------------------------
 class _Splitter:
-    def bind(self, ts: TrainingFrame, label: str | None = None) -> "BoundSplits":
+    def bind(self, ts: TrainingFrame) -> "BoundSplits":
         """These splits of ``ts``'s rows, as a scikit-learn ``cv=``: ``cross_val_score(model, ts.X, ts.y["tb"],
-        cv=PurgedKFold(5).bind(ts))``. Each row's span ends when its last label is known, or ``label``'s."""
+        cv=PurgedKFold(5).bind(ts))``. Each row's span ends when the last of its labels is known, whichever you learn:
+        ``ts.X`` holds the rows where all of them are, so a row's being there tells that they were. To count one label
+        alone, on every row where that one is known, use :func:`cross_validate`."""
         if not isinstance(ts, TrainingFrame):
             raise TypeError(f"bind() takes a TrainingFrame (`training_set.frame(data)`), not {type(ts).__name__}")
-        view = ts._view()
-        if label is not None:
-            if label not in ts._known:
-                raise ValueError(f"label={label!r} is not one of the labels {list(ts._known)}")
-            view.t1 = ts._known[label][ts._keep]  # its rows are still those where every label is known: `view.labels`
-        return BoundSplits(self, view, ts)
+        return BoundSplits(self, ts._view(), ts)
 
     def split(self, X=None, y=None, groups=None):
         raise TypeError(f"{type(self).__name__} needs the rows' times: use `.bind(ts)`, which splits `ts.X`")

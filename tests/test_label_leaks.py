@@ -108,26 +108,35 @@ def changed(panel, where, seed):
     return out
 
 
-def moved(before, after, rows, label=None) -> int:
-    """How many of ``rows`` (index entries) have another label, or features, or are gone."""
-    parts = [(before.y[label], after.y[label])] if label else [(before.X, after.X)]
-    n = 0
-    for a, b in parts:
-        a, b = a.loc[rows].to_numpy(), b.reindex(rows).to_numpy()
-        same = np.isclose(a, b, rtol=1e-7, atol=1e-10)
-        n += int((~(same if same.ndim == 1 else same.all(axis=1))).sum())
-    return n
+def moved(a, b, rows) -> int:
+    """How many of ``rows`` (index entries) are not the same in ``a`` and ``b``, or are gone."""
+    same = np.isclose(a.loc[rows].to_numpy(), b.reindex(rows).to_numpy(), rtol=1e-7, atol=1e-10)
+    return int((~(same if same.ndim == 1 else same.all(axis=1))).sum())
 
 
-def true_known(ts, label, panel, end) -> np.ndarray:
-    """When each row of ``ts.y[label]`` really came to be known: the true end of the last row it reads, the shortest
+def true_known(ts, label, index, panel, end) -> np.ndarray:
+    """When ``label`` really came to be known on the rows ``index``: the true end of the last row it reads, the shortest
     of those that start then for a cross-section (never too late, or the detector would cry wolf)."""
-    last = pd.DatetimeIndex(ts.t1[label]) - DAY
+    last = pd.DatetimeIndex(ts._times(pd.Series(ts._known[label], index=ts._index).reindex(index).to_numpy())) - DAY
     length = pd.Series(end - panel.index.get_level_values(0), index=panel.index)
     if label == "rank":
         return (last + pd.TimedeltaIndex(length.groupby(level=0).min().reindex(last))).to_numpy()
-    own = pd.MultiIndex.from_arrays([last, ts.X.index.get_level_values(1)])
+    own = pd.MultiIndex.from_arrays([last, index.get_level_values(1)])
     return (last + pd.TimedeltaIndex(length.reindex(own))).to_numpy()
+
+
+def data(ts, label):
+    """``(features, labels)`` a model may be trained on: ``ts.X`` and ``ts.y``, or one label's own rows."""
+    if label is None:
+        return ts.X, ts.y
+    v = ts._view(label)  # what `cross_validate` and `walk_forward_predict` read
+    return v.X, v.y
+
+
+def splits(cv, ts, label):
+    if label is None:
+        return list(cv.bind(ts).split())
+    return [(f["train"], f["test"]) for f in cv._folds(ts._view(label), ts)]
 
 
 def leaks_in_splits(seeds) -> dict:
@@ -136,23 +145,25 @@ def leaks_in_splits(seeds) -> dict:
     for seed in seeds:
         panel, end = random_panel(seed)
         ts = frame(panel)
-        start = ts.X.index.get_level_values(0).to_numpy()
-        ends = pd.Series(end, index=panel.index).reindex(ts.X.index).to_numpy()
-        label = LABELS[seed % len(LABELS)]
-        known = true_known(ts, label, panel, end)
+        label = [None, *LABELS][seed % (len(LABELS) + 1)]  # None: `bind(ts)`, for a library that takes `ts.X`
+        X, y = data(ts, label)
+        start = X.index.get_level_values(0).to_numpy()
+        ends = pd.Series(end, index=panel.index).reindex(X.index).to_numpy()
+        known = np.max([true_known(ts, n, X.index, panel, end) for n in ([label] if label else LABELS)], axis=0)
         for kind, cv in (("kfold", PurgedKFold(3)), ("kfold, embargo 0", PurgedKFold(3, embargo=0)),
                          ("walk-forward", PurgedWalkForward("20D", "8D")),
                          ("walk-forward", PurgedWalkForward("20D", "8D", fit_delay="0s")),
                          ("walk-forward", PurgedWalkForward("21D12h", "8D", anchored=False, fit_delay="0s"))):
-            for k, (train, test) in enumerate(cv.bind(ts, label).split()):
+            for k, (train, test) in enumerate(splits(cv, ts, label)):
                 a, b = ends[test].min(), known[test].max()
                 hidden = np.asarray(end > a) & (np.asarray(end <= b) | (kind == "walk-forward"))
                 after = frame(changed(panel, hidden, 1000 * seed + k))
                 # without an embargo the rows after the test block read its bars, which is what `embargo=0` asks for
                 rows = train if kind != "kfold, embargo 0" else train[start[train] < start[test].min()]
-                n = moved(ts, after, ts.X.index[rows], label)
+                other_X, other_y = data(after, label)
+                n = moved(y, other_y, X.index[rows])
                 if kind != "kfold, embargo 0":
-                    n += moved(ts, after, ts.X.index[rows])
+                    n += moved(X, other_X, X.index[rows])
                 got[kind] += n > 0
                 got["splits"] += 1
     return got
@@ -178,7 +189,7 @@ def leaks_at_the_end(seeds) -> dict:
             ranked = [ts._view("scaled").y.groupby(level=0).size() for ts in (cut, whole)]
             full = ranked[0].index[ranked[0] == ranked[1].reindex(ranked[0].index)]
             rows = {"rank": cut.y.index[cut.y.index.get_level_values(0).isin(full)]}
-            bad = sum(moved(cut, whole, rows.get(name, cut.y.index), name) for name in LABELS)
+            bad = sum(moved(cut.y[name], whole.y[name], rows.get(name, cut.y.index)) for name in LABELS)
             p = predictions(cut)
             got["labels"] += bad > 0
             got["predictions"] += not np.allclose(p, whole_p.reindex(p.index), rtol=1e-9, atol=1e-12)
@@ -188,7 +199,7 @@ def leaks_at_the_end(seeds) -> dict:
 
 class NoLeak(unittest.TestCase):
     def test_no_split_trains_on_a_price_that_the_test_labels_wait_for(self):
-        got = leaks_in_splits(range(24))
+        got = leaks_in_splits(range(28))
         self.assertGreater(got.pop("splits"), 300)
         self.assertEqual(got, {"kfold": 0, "kfold, embargo 0": 0, "walk-forward": 0})
 
@@ -218,12 +229,7 @@ class PlantedLeaks(unittest.TestCase):
             v.t1 = v.t1 - self._rows.bar  # what one length for both ends of a span comes to
             return v
         with unittest.mock.patch.object(ml.TrainingFrame, "_view", late):
-            def bound(self, ts, label=None):
-                v = ts._view()
-                v.t1 = ts._known[label][ts._keep] - ts._rows.bar
-                return ml.BoundSplits(self, v, ts)
-            with unittest.mock.patch.object(ml._Splitter, "bind", bound):
-                got = leaks_in_splits(range(0, 12, 2))
+            got = leaks_in_splits(range(0, 12, 2))
         self.assertGreater(got["kfold, embargo 0"], 0)
         self.assertGreater(got["walk-forward"], 0)
 
