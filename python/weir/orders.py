@@ -2612,8 +2612,8 @@ def split_value(value, name: str, row: int) -> float:
 def live_splits(live):
     """A live object's ``weir.live.LiveSplits`` (design 0020, phase 3), made on first use."""
     if getattr(live, "_splits", None) is None:
-        from .live import LiveSplits
-        live._splits = LiveSplits(live._stream)  # a restored stream's memo, if any
+        from .live import splits_of
+        live._splits = splits_of(live, live._row)  # a restored stream's memo, if any
     return live._splits
 
 
@@ -4313,15 +4313,17 @@ class LiveStrategy(LiveSignal):
         t_split = None
         if named and self.signal.splits and SPLIT_INPUT not in named:  # design 0020: derived from pushed actions
             t_split = live_split_time(self.signal, named)
-            named = {**named, SPLIT_INPUT: live_splits(self).peek(None, t_split)}
+            named = {**named, SPLIT_INPUT: live_splits(self).peek(None, t_split, self._row, self._row > 0)}
         row = self._row
         try:
             out = super().update(*values, **named)
         finally:  # the row was taken: also when a warning made an error is raised after it
             if self.signal.splits and self._row != row:
-                if t_split is None and named:
-                    t_split = live_split_time(self.signal, named, required=False)
+                if t_split is None:  # positional values too: a `Time` input is among them
+                    t_split = live_split_time(self.signal, named or dict(zip(self._names, values)), required=False)
                 if t_split is not None:
+                    live_splits(self).catch_up(row, (None,) if row else ())
+                    live_splits(self).took(self._row)
                     live_splits(self).commit(None, t_split)
         v = self.signal._pad_values(out)
         self.capped += int(v["margin_capped"] != 0.0)
@@ -4340,6 +4342,9 @@ class LiveStrategy(LiveSignal):
         if live_splits(self).duplicate(None, fields.get("effective"), fields.get("split", 1.0), "actions"):
             return  # W0219: not pushed to the event input either, so `event_log` replays what live did
         if adjusted:
+            self._events.parse(name, None, known_at, period, revision, fields)  # its checks come first
+            if live_splits(self).absorbed(None, fields.get("effective"), fields.get("split", 1.0), self, "actions"):
+                return
             super().event(name, known_at=known_at, period=period, revision=revision, **fields)
         from .actions import DEFAULTS
         f = {**DEFAULTS, **fields}
@@ -4360,6 +4365,7 @@ class LiveStrategy(LiveSignal):
         if table is not None and not s.ir.takes_actions:
             from . import actions
             actions.events(table)  # the checks and W0911, once
+        live_splits(self).catch_up(self._row, (None,) if self._row else ())
         if _split_given(data, cols):
             t = _bar_times_us(s, data, cols, required=False)
             if t is not None and len(t):
@@ -4374,7 +4380,7 @@ class LiveStrategy(LiveSignal):
         sp.seed(None, effective_us(ev), np.asarray(ev["split"], dtype=np.float64))
         q = np.ones(len(t))
         for i, ti in enumerate(t):
-            q[i] = sp.peek(None, float(ti))
+            q[i] = sp.peek(None, float(ti), sp.rows, False, warmup=True)
             sp.commit(None, float(ti))
         return {**out, SPLIT_INPUT: q}
 
@@ -4387,6 +4393,8 @@ class LiveStrategy(LiveSignal):
                 cols = self._warmup_splits(data, cols)
             seed = _Seed.of(s, self._stream)  # the state this warmup starts from
             out, index, arrays = self._feed(data, cols)
+            if s.splits and _bar_times_us(s, data, cols, required=False) is not None:  # its rows' times are kept
+                live_splits(self).took(self._row)
             prices = kept_prices(s, dict(zip([n for n, _ in s.inputs], arrays)),
                                  lambda: _quietly(s._prepare_single, data, cols), _stream_engine(self._stream), seed,
                                  lambda: _replay_feed(s, arrays, cols))

@@ -1,0 +1,725 @@
+"""A live object that goes on from rows it didn't see: state that Rust or C ran on (they give ``_split`` themselves and
+don't write the splits memo), and updates without the bar's time.
+
+A split is applied once or the row is refused, never skipped or applied twice in silence."""
+
+import json
+import os
+import random
+import sys
+import unittest
+import warnings
+
+import numpy as np
+import pandas as pd
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
+
+import weir  # noqa: E402
+from weir import (Orders, Price, Time, Weights, adjusted, lag, portfolio, strategy, units, where)  # noqa: E402
+from weir.orders import MissingActionsError  # noqa: E402
+
+ENGINES = ["python"] + (["rust"] if weir.engine() == "rust" else [])
+T = pd.date_range("2024-06-03", periods=7, freq="1D", tz="UTC")
+PX = np.array([100.0, 101.0, 102.0, 51.0, 52.0, 53.0, 54.0])  # a 2-for-1 split on the fourth bar
+BARS = pd.DataFrame({"open": PX, "high": PX + 1.0, "low": PX - 1.0, "close": PX}, index=T)
+ACTIONS = pd.DataFrame({"known_at": [T[1]], "effective": [T[3]], "split": [2.0], "cash": [0.0], "roll": [1.0]})
+PUSH = {"known_at": T[1], "effective": T[3], "split": 2.0}
+
+
+@strategy(size=units(10), splits=True)
+def hold(open: Price, high: Price, low: Price, close: Price) -> Orders:
+    return Orders(where(close > 0.0 * close, 1.0, 0.0))
+
+
+@strategy(size=units(10), splits=True, sleeves=2)
+def hold_panel(open: Price, high: Price, low: Price, close: Price) -> Orders:
+    return Orders(where(close > 0.0 * close, 1.0, 0.0))
+
+
+@portfolio(splits=True)
+def half(open: Price, close: Price) -> Weights:
+    return Weights(where(close > 0.0 * close, 0.5, 0.0))
+
+
+def row(i):
+    return BARS.iloc[i].to_dict()
+
+
+def equity(live, i, **more):
+    return live.update(t=T[i], **row(i), **more).values["equity"]
+
+
+def elsewhere(program, engine, rows, state=None):
+    """The state after ``rows`` (every input, ``_split`` included) run as a Rust or C process runs them: on the
+    engine's stream itself, which keeps the memo it was given and writes none."""
+    prog = program._program(weir.compiler._engine(engine, program.ir))
+    stream = prog.stream() if state is None else prog.restore(state)
+    for r in rows:
+        stream.update_all([float(v) for v in r])
+    return stream.snapshot()
+
+
+class SplitsAfterAHandover(unittest.TestCase):
+    def setUp(self):
+        self.want = hold.backtest(BARS, actions=ACTIONS).bars["equity"].tolist()
+
+    def test_a_split_due_on_the_first_row_after_rust_is_not_skipped(self):
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                state = elsewhere(hold, engine, [[*BARS.iloc[i], 1.0] for i in range(3)])
+                live = weir.load_state(hold, state, engine=engine)
+                live.event("actions", **PUSH)
+                with self.assertRaisesRegex(MissingActionsError, "Pass `_split=`"):
+                    equity(live, 3)
+                got = [equity(live, 3, _split=2.0)] + [equity(live, i) for i in range(4, 7)]
+                self.assertEqual(got, self.want[3:])
+
+    def test_a_split_due_later_needs_nothing_more(self):
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                live = weir.load_state(hold, elsewhere(hold, engine, [[*BARS.iloc[i], 1.0] for i in range(2)]),
+                                       engine=engine)
+                live.event("actions", **PUSH)
+                self.assertEqual([equity(live, i) for i in range(2, 7)], self.want[2:])
+
+    def test_a_split_rust_applied_is_not_applied_again(self):
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                live = hold.live(engine=engine)
+                for i in range(2):
+                    equity(live, i)
+                live.event("actions", **PUSH)
+                rows = [[*BARS.iloc[i], 2.0 if i == 3 else 1.0] for i in range(2, 5)]
+                live = weir.load_state(hold, elsewhere(hold, engine, rows, live.state_bytes()), engine=engine)
+                with self.assertRaises(MissingActionsError):
+                    equity(live, 5)
+                live = weir.load_state(hold, live.state_bytes(), engine=engine)  # still unsure after a restart
+                with self.assertRaises(MissingActionsError):
+                    equity(live, 5)
+                self.assertEqual([equity(live, 5, _split=1.0), equity(live, 6)], self.want[5:])
+
+    def test_rows_without_their_time(self):
+        def updates(live):
+            for i in range(3):
+                live.update(**row(i), _split=1.0)
+
+        def positions(live):
+            for i in range(3):
+                live.update(*BARS.iloc[i], 1.0)
+
+        def warmup(live):
+            live.warmup(BARS.iloc[:3].assign(_split=1.0).reset_index(drop=True))
+
+        for engine in ENGINES:
+            for feed in (updates, positions, warmup):
+                with self.subTest(engine=engine, feed=feed.__name__):
+                    live = hold.live(engine=engine)
+                    feed(live)
+                    live.event("actions", **PUSH)
+                    with self.assertRaises(MissingActionsError):
+                        equity(live, 3)
+                    got = [equity(live, 3, _split=2.0)] + [equity(live, i) for i in range(4, 7)]
+                    self.assertEqual(got, self.want[3:])
+
+    def test_a_panel_and_a_portfolio(self):
+        long = pd.concat([BARS.assign(instrument=n) for n in ("A", "B")]).set_index("instrument", append=True)
+        long = long.sort_index()
+        table = ACTIONS.assign(instrument="A")
+        long.loc[(slice(None), "B"), :] = 100.0  # B has no split
+        for program, names in ((hold_panel, ["open", "high", "low", "close"]), (half, ["open", "close"])):
+            want = program.backtest(long[names], actions=table).bars
+            for engine in ENGINES:
+                with self.subTest(program=program.name, engine=engine):
+                    first = program.live(universe=["A", "B"], engine=engine)
+                    rows = [{n: long.loc[(t, n), names].to_dict() for n in ("A", "B")} for t in T]
+                    for i in range(3):
+                        first.update(T[i], {n: {**r, "_split": 1.0} for n, r in rows[i].items()})
+                    first._stream.split_memo = b""  # as Rust and C leave it
+                    live = weir.load_state(program, first.state_bytes(), universe=["A", "B"], engine=engine,
+                                           instruments=first.instruments, t=T[2])
+                    live.event("actions", "A", **PUSH)
+                    with self.assertRaisesRegex(MissingActionsError, "of `A`"):
+                        live.update(T[3], rows[3])
+                    rows[3]["A"]["_split"] = 2.0
+                    for i in range(3, 7):
+                        step = live.update(T[i], rows[i])
+                        got = step.equity
+                        col = "account_equity" if program is hold_panel else "equity"
+                        self.assertEqual(got, want.loc[(T[i], "B"), col])
+
+    def test_an_empty_cross_section_is_no_gap(self):
+        live = hold_panel.live(universe=["A"])
+        live.event("actions", "A", **PUSH)
+        live.update(T[0], {"A": row(0)})
+        live.update(T[1], {"A": row(1)})
+        live.update(T[2], {})
+        live = weir.load_state(hold_panel, live.state_bytes(), universe=["A"], instruments=["A"], t=T[2])
+        self.assertEqual(live.update(T[3], {"A": row(3)})["A"].values["position"], 20.0)
+
+    def test_state_saved_by_0_8_1(self):
+        """Its memo doesn't count rows: it loads, and only a split due on the very first row needs ``_split``."""
+        for engine in ENGINES:
+            for stop in range(1, 7):
+                with self.subTest(engine=engine, stop=stop):
+                    live = hold.live(engine=engine)
+                    for i in range(stop):
+                        if i == 1:
+                            live.event("actions", **PUSH)
+                        equity(live, i)
+                    memo = json.loads(live._stream.split_memo)
+                    del memo["rows"], memo["unsure"]
+                    live._stream.split_memo = json.dumps(memo, separators=(",", ":")).encode()
+                    live = weir.load_state(hold, live.state_bytes(), engine=engine)
+                    if stop == 1:
+                        live.event("actions", **PUSH)
+                    if stop == 3:
+                        with self.assertRaises(MissingActionsError):
+                            equity(live, 3)
+                    got = [equity(live, i, **({"_split": 2.0} if i == stop == 3 else {})) for i in range(stop, 7)]
+                    self.assertEqual(got, self.want[stop:])
+
+
+class RoundTrips(unittest.TestCase):
+    """Python runs to bar ``a``, Rust to bar ``b``, then Python again, for every ``a <= b`` around a split: each step is
+    the backtest's, or the row is refused and, given its ``_split``, is the backtest's."""
+
+    SPLIT = [1.0, 1.0, 1.0, 2.0, 1.0, 1.0, 1.0]
+
+    def check(self, step, want, a, b):
+        refused = []
+        for i in range(b, 7):
+            try:
+                got = step(i, False)
+            except MissingActionsError:
+                refused.append(i)
+                got = step(i, True)
+            self.assertEqual(got, want[i], (a, b, i))
+        self.assertIn(refused, ([], [b]))
+        # due by the first row after rows Python didn't see, and not applied before them: the one case it can't know
+        self.assertEqual(refused, [b] if a <= 3 <= b < 7 and a < b else [])
+
+    def test_one_instrument(self):
+        want = hold.backtest(BARS, actions=ACTIONS).bars["equity"].tolist()
+        for engine in ENGINES:
+            for a in range(8):
+                for b in range(a, 8):
+                    live = hold.live(engine=engine)
+                    if a == 0:
+                        live.event("actions", **PUSH)
+                    for i in range(a):
+                        if i == 0:
+                            live.event("actions", **PUSH)
+                        equity(live, i)
+                    rows = [[*BARS.iloc[i], self.SPLIT[i]] for i in range(a, b)]
+                    live = weir.load_state(hold, elsewhere(hold, engine, rows, live.state_bytes()), engine=engine)
+                    with self.subTest(engine=engine, a=a, b=b):
+                        self.check(lambda i, give: equity(live, i, **({"_split": self.SPLIT[i]} if give else {})),
+                                   want, a, b)
+
+    def test_sleeves_and_a_portfolio(self):
+        """Two instruments, one with the split; the engine's own panel stream runs the middle, as Rust does."""
+        names = ["A", "B"]
+        for program, cols in ((hold_panel, ["open", "high", "low", "close"]), (half, ["open", "close"])):
+            long = pd.concat([BARS.assign(instrument=n) for n in names]).set_index("instrument", append=True)
+            long = long.sort_index()[cols]
+            long.loc[(slice(None), "B"), :] = 100.0
+            col = "account_equity" if program is hold_panel else "equity"
+            want = program.backtest(long, actions=ACTIONS.assign(instrument="A")).bars[col].xs("B", level=1).tolist()
+            rows = [{n: long.loc[(t, n)].to_dict() for n in names} for t in T]
+            inputs = [n for n, _ in program.inputs]
+            for engine in ENGINES:
+                for a in range(1, 8):
+                    for b in range(a, 8):
+                        live = program.live(universe=names, engine=engine)
+                        live.event("actions", "A", **PUSH)
+                        for i in range(a):
+                            live.update(T[i], rows[i])
+                        stream = live._stream
+                        for i in range(a, b):
+                            full = [{**rows[i][n], "_split": self.SPLIT[i] if n == "A" else 1.0, "_delist": 0.0}
+                                    for n in names]
+                            stream.update(np.array([[r[c] for c in inputs] for r in full]), np.ones(2, dtype=bool))
+                        live = weir.load_state(program, stream.snapshot(), universe=names, engine=engine,
+                                               instruments=names, t=T[b - 1])
+
+                        def step(i, give):
+                            r = {n: dict(v) for n, v in rows[i].items()}
+                            if give:
+                                r["A"]["_split"] = self.SPLIT[i]
+                            return live.update(T[i], r).equity
+                        with self.subTest(program=program.name, engine=engine, a=a, b=b):
+                            self.check(step, want, a, b)
+
+
+class InstrumentNames(unittest.TestCase):
+    """A row must never be taken and its step then lost because the snapshot can't write an instrument's name."""
+
+    def test_numpy_labels_and_tuples_run_and_restore(self):
+        for names in (np.array([1, 2]), np.array(["A", "B"]), [("X", 1), ("Y", 2)]):
+            for engine in ENGINES:
+                with self.subTest(names=str(names), engine=engine):
+                    names = list(names)
+                    live = hold_panel.live(universe=names, engine=engine)
+                    live.update(T[0], {n: row(0) for n in names})
+                    live.event("actions", names[0], **PUSH)
+                    live = weir.load_state(hold_panel, live.state_bytes(), universe=names, engine=engine,
+                                           instruments=live.instruments, t=T[0])
+                    for i in range(1, 4):
+                        step = live.update(T[i], {n: row(i) for n in names})
+                    self.assertEqual([step[n].values["position"] for n in names], [20.0, 10.0])
+
+    def test_other_labels_are_refused_before_a_row(self):
+        with self.assertRaisesRegex(ValueError, "its live state names each instrument"):
+            hold_panel.live(universe=[pd.Timestamp("2024-01-01")])
+        live = hold_panel.live(universe=["A"])
+        with self.assertRaisesRegex(ValueError, "its live state names each instrument"):
+            live.add(pd.Timestamp("2024-01-01"))
+        self.assertEqual(live.universe, ["A"])
+
+
+@strategy(size=units(10))
+def adjusts(t: Time, open: Price, high: Price, low: Price, close: Price) -> Orders:
+    a = adjusted(close)
+    return Orders(where(a / lag(a, 1) < 100.0, 1.0, 1.0))
+
+
+@strategy(size=units(10), sleeves=2)
+def adjusts_panel(t: Time, open: Price, high: Price, low: Price, close: Price) -> Orders:
+    a = adjusted(close)
+    return Orders(where(a / lag(a, 1) < 100.0, 1.0, 1.0))
+
+
+def raw(live, k, known, eff, q, lane=None):
+    """An action pushed to the engine alone, as ``Stream::push_event`` or ``weir_stream_push_event`` does."""
+    stamp = lambda t: float(pd.Timestamp(t).as_unit("us").value // 1000)  # noqa: E731
+    values = [stamp(eff), q, 0.0, 1.0, float("nan"), float("nan"), stamp(known), float("nan")]
+    if lane is None:
+        live._stream.push_event(k, stamp(known), values)
+    else:
+        live._stream.push_event(k, lane, stamp(known), values)
+
+
+class AdjustingPrograms(unittest.TestCase):
+    """The engine holds these programs' actions itself, so after a handover nothing has to be asked: a split announced
+    to Rust before it is applied once, and pushing it again is a repeat."""
+
+    def rust(self, live, rows, given, program=adjusts):
+        """Bars ``rows`` as Rust runs them, on the stream of ``live``, with the ``_split`` of ``given``."""
+        for i in rows:
+            v = {**row(i), "t": float(T[i].as_unit("us").value // 1000), "_split": given.get(i, 1.0)}
+            live._stream.update_all([float(v[n]) for n, _ in program.inputs])
+        return live._stream.snapshot()
+
+    def test_a_split_announced_to_rust_is_applied_once(self):
+        want = adjusts.backtest(BARS, actions=ACTIONS).bars["equity"].tolist()
+        for engine in ENGINES:
+            for start in (2, 3, 4, 6):  # the bar Python goes on from
+                with self.subTest(engine=engine, start=start):
+                    first = adjusts.live(engine=engine, clock=lambda: 0.0)
+                    raw(first, 0, T[1], T[3], 2.0)
+                    state = self.rust(first, range(start), {3: 2.0})
+                    live = weir.load_state(adjusts, state, engine=engine, clock=lambda: 0.0)
+                    if start <= 3:
+                        with self.assertWarnsRegex(weir.WeirWarning, "W0219"):
+                            live.event("actions", **PUSH)
+                    self.assertEqual([equity(live, i) for i in range(start, 7)], want[start:])
+                    kernel = weir.load_state(adjusts, live.state_bytes(), engine="python")._stream.adjust_state()
+                    self.assertEqual(kernel.q, 2.0)
+
+    def test_a_split_pushed_in_rust_with_no_row_after_it(self):
+        """The memo knows of every row then, but not of the split."""
+        want = adjusts.backtest(BARS, actions=ACTIONS).bars["equity"].tolist()
+        for engine in ENGINES:
+            for start in (0, 1, 2, 3):
+                for again in (False, True):
+                    with self.subTest(engine=engine, start=start, again=again):
+                        first = adjusts.live(engine=engine, clock=lambda: 0.0)
+                        for i in range(start):
+                            equity(first, i)
+                        raw(first, 0, T[1], T[3], 2.0)
+                        live = weir.load_state(adjusts, first.state_bytes(), engine=engine, clock=lambda: 0.0)
+                        if again:
+                            with self.assertWarnsRegex(weir.WeirWarning, "W0219"):
+                                live.event("actions", **PUSH)
+                        self.assertEqual([equity(live, i) for i in range(start, 7)], want[start:])
+                        kernel = weir.load_state(adjusts, live.state_bytes(), engine="python")._stream.adjust_state()
+                        self.assertEqual(kernel.q, 2.0)
+
+    def test_a_late_split_pushed_in_rust_is_asked_about(self):
+        """Effective on a row already processed, whose given `_split` may have had it."""
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                first = adjusts.live(engine=engine, clock=lambda: 0.0)
+                for i in range(5):
+                    equity(first, i, _split=2.0 if i == 3 else 1.0)
+                raw(first, 0, T[4], T[3], 2.0)
+                live = weir.load_state(adjusts, first.state_bytes(), engine=engine, clock=lambda: 0.0)
+                with self.assertRaisesRegex(MissingActionsError, "whether the split of 2"):
+                    equity(live, 5)
+                want = adjusts.backtest(BARS, actions=ACTIONS).bars["equity"].tolist()
+                self.assertEqual([equity(live, 5, _split=1.0), equity(live, 6)], want[5:])
+
+    def test_a_split_before_the_first_row_is_not_asked_about(self):
+        """Pushed in Rust after that row: the engine ignores it, and so does the account."""
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                first = adjusts.live(engine=engine, clock=lambda: 0.0)
+                for i in range(2):
+                    equity(first, i)
+                raw(first, 0, T[1], T[0], 5.0)
+                live = weir.load_state(adjusts, first.state_bytes(), engine=engine, clock=lambda: 0.0)
+                equity(live, 2)
+                equity(live, 3)
+                self.assertEqual(live.log["_split"].tolist(), [1.0, 1.0])
+
+    def test_a_table_given_twice_then_saved(self):
+        """A warmup in parts, each with the same table: the engine holds the split twice, the account has it once."""
+        long = pd.concat([BARS.assign(instrument=n) for n in ("A", "B")]).set_index("instrument", append=True)
+        long = long.sort_index()
+        late = {"known_at": [T[1]], "effective": [T[5]]}
+        for program in (adjusts, adjusts_panel, half_adjusted):
+            for engine in ENGINES:
+                with self.subTest(program=program.name, engine=engine):
+                    panel = program is not adjusts
+                    data = long[["open", "close"]] if program is half_adjusted else long if panel else BARS
+                    table = ACTIONS.assign(**late, **({"instrument": "A"} if panel else {}))
+                    days = data.index.get_level_values(0)
+                    more = {"universe": ["A", "B"]} if panel else {}
+                    live = program.live(engine=engine, clock=lambda: 0.0, **more)
+                    live.warmup(data[days < T[3]], actions=table)
+                    live.warmup(data[(days >= T[3]) & (days < T[5])], actions=table)
+                    more = {**more, "instruments": ["A", "B"], "t": T[4]} if panel else {}
+                    live = weir.load_state(program, live.state_bytes(), engine=engine, clock=lambda: 0.0, **more)
+                    for i in (5, 6):
+                        if panel:
+                            live.update(T[i], {n: data.loc[(T[i], n)].to_dict() for n in "AB"})
+                        else:
+                            equity(live, i)
+                    used = live.log["_split"]
+                    self.assertEqual((used.unstack()["A"] if panel else used).tolist(), [2.0, 1.0])
+
+    def test_python_to_rust_and_back(self):
+        want = adjusts.backtest(BARS, actions=ACTIONS).bars["equity"].tolist()
+        for engine in ENGINES:
+            for a in range(1, 7):
+                for b in range(a, 7):
+                    with self.subTest(engine=engine, a=a, b=b):
+                        live = adjusts.live(engine=engine, clock=lambda: 0.0)
+                        live.event("actions", **PUSH)
+                        for i in range(a):
+                            equity(live, i)
+                        live = weir.load_state(adjusts, self.rust(live, range(a, b), {3: 2.0}), engine=engine,
+                                               clock=lambda: 0.0)
+                        self.assertEqual([equity(live, i) for i in range(b, 7)], want[b:])
+
+    def test_a_panel(self):
+        long = pd.concat([BARS.assign(instrument=n) for n in ("A", "B")]).set_index("instrument", append=True)
+        long = long.sort_index()
+        want = adjusts_panel.backtest(long, actions=ACTIONS.assign(instrument="A")).bars["position"].unstack()
+        for engine in ENGINES:
+            for start in (2, 3):
+                with self.subTest(engine=engine, start=start):
+                    first = adjusts_panel.live(universe=["A", "B"], engine=engine, clock=lambda: 0.0)
+                    for i in range(start):
+                        first.update(T[i], {n: {**row(i), "_split": 1.0} for n in "AB"})
+                        if i == 1:
+                            raw(first, 0, T[1], T[3], 2.0, lane=0)
+                    first._stream.split_memo = b""
+                    live = weir.load_state(adjusts_panel, first.state_bytes(), universe=["A", "B"], engine=engine,
+                                           instruments=["A", "B"], t=T[start - 1], clock=lambda: 0.0)
+                    for i in range(start, 7):
+                        step = live.update(T[i], {n: row(i) for n in "AB"})
+                        self.assertEqual([step[n].values["position"] for n in "AB"], want.iloc[i].tolist())
+
+
+class SplitsPushedAgain(unittest.TestCase):
+    """A program that adjusts prices, told again of a split that Rust applied without Python knowing it: the engine
+    would apply it to the prices once more, so the push is refused."""
+
+    def handed_over(self, engine, start=5):
+        first = adjusts.live(engine=engine, clock=lambda: 0.0)
+        raw(first, 0, T[1], T[3], 2.0)
+        state = AdjustingPrograms().rust(first, range(start), {3: 2.0})
+        return weir.load_state(adjusts, state, engine=engine, clock=lambda: 0.0)
+
+    def test_a_split_rust_applied_is_refused(self):
+        want = adjusts.backtest(BARS, actions=ACTIONS).bars["equity"].tolist()
+        for engine in ENGINES:
+            for known in (T[0], T[1]):  # T[0]: the engine alone would say that `known_at` went back
+                with self.subTest(engine=engine, known=known):
+                    live = self.handed_over(engine)
+                    before = live.state_bytes()
+                    with self.assertRaisesRegex(ValueError, "already applied splits of 2 in total that Python has no "
+                                                            "record of. Push only actions effective after 2024-06-07"):
+                        live.event("actions", **{**PUSH, "known_at": known})
+                    self.assertEqual(live.state_bytes(), before)
+                    self.assertEqual([equity(live, i) for i in (5, 6)], want[5:])
+
+    def test_a_later_split_is_still_taken(self):
+        table = pd.concat([ACTIONS, ACTIONS.assign(known_at=T[5], effective=T[6], split=4.0)])
+        want = adjusts.backtest(BARS, actions=table).bars["equity"].tolist()
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                live = self.handed_over(engine)
+                live.event("actions", known_at=T[5], effective=T[6], split=4.0)
+                self.assertEqual([equity(live, i) for i in (5, 6)], want[5:])
+
+    def test_a_late_split_python_alone_knows_of_is_taken(self):
+        """Nothing ran elsewhere: a split pushed after its row still applies on the next one (W0917)."""
+        for engine in ENGINES:
+            with self.subTest(engine=engine), warnings.catch_warnings(record=True) as seen:
+                warnings.simplefilter("always")
+                live = adjusts.live(engine=engine, clock=lambda: 0.0)
+                live.event("actions", **PUSH)
+                for i in range(5):
+                    equity(live, i)
+                live.event("actions", known_at=T[4], effective=T[2], split=3.0)
+                equity(live, 5)
+                self.assertEqual(live.log["_split"].tolist(), [1.0, 1.0, 1.0, 2.0, 1.0, 3.0])
+                self.assertTrue(any("W0917" in str(w.message) for w in seen))
+
+    def test_a_split_before_the_first_row_is_absorbed(self):
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                live = adjusts.live(engine=engine, clock=lambda: 0.0)
+                for i in range(2):
+                    equity(live, i)
+                live.event("actions", known_at=T[0], effective=T[0], split=5.0)
+                equity(live, 2)
+                self.assertEqual(live.log["_split"].tolist(), [1.0] * 3)
+                live.event("actions", known_at=T[2], effective=T[3], split=2.0)
+                with self.assertWarnsRegex(weir.WeirWarning, "W0219"):
+                    live.event("actions", known_at=T[2], effective=T[0], split=5.0)
+                equity(live, 3)
+                kernel = weir.load_state(adjusts, live.state_bytes(), engine="python")._stream.adjust_state()
+                self.assertEqual(kernel.q, 2.0)
+
+    def test_a_panel(self):
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                first = adjusts_panel.live(universe=["A", "B"], engine=engine, clock=lambda: 0.0)
+                for i in range(5):
+                    first.update(T[i], {n: {**row(i), "_split": 2.0 if (i, n) == (3, "B") else 1.0} for n in "AB"})
+                    if i == 1:
+                        raw(first, 0, T[1], T[3], 2.0, lane=1)
+                first._stream.split_memo = b""
+                live = weir.load_state(adjusts_panel, first.state_bytes(), universe=["A", "B"], engine=engine,
+                                       instruments=["A", "B"], t=T[4], clock=lambda: 0.0)
+                with self.assertRaisesRegex(ValueError, "of `B`.*already applied splits of 2 in total"):
+                    live.event("actions", "B", **PUSH)
+
+
+@strategy(size=units(10), sleeves=3)
+def adjusts_three(t: Time, open: Price, high: Price, low: Price, close: Price) -> Orders:
+    a = adjusted(close)
+    return Orders(where(a / lag(a, 1) < 100.0, 1.0, 1.0))
+
+
+@portfolio
+def half_adjusted(t: Time, open: Price, close: Price) -> Weights:
+    a = adjusted(close)
+    return Weights(where(a / lag(a, 1) < 100.0, 0.5, 0.5))
+
+
+class FirstCallAfterARestore(unittest.TestCase):
+    def test_a_row_with_its_own_split_leaves_the_others_known(self):
+        """The first call after a restore gives `_split` for every row: the memo is read before it, not after, so the
+        instruments it leaves out aren't taken for ones that ran elsewhere."""
+        for program in (adjusts_three, half_adjusted, hold_panel):
+            names = ["open", "close"] if program is half_adjusted else ["open", "high", "low", "close"]
+            rows = lambda i: {n: row(i)[n] for n in names}  # noqa: B023, E731
+            for engine in ENGINES:
+                with self.subTest(program=program.name, engine=engine):
+                    live = program.live(universe=["A", "B"], engine=engine, clock=lambda: 0.0)
+                    live.event("actions", "B", **PUSH)
+                    for i in range(2):
+                        live.update(T[i], {"A": rows(i), "B": rows(i)})
+                    live = weir.load_state(program, live.state_bytes(), universe=["A", "B"], engine=engine,
+                                           instruments=live.instruments, t=T[1], clock=lambda: 0.0)
+                    live.update(T[2], {"A": {**rows(2), "_split": 1.0}})
+                    live.update(T[3], {"A": {**rows(3), "_split": 1.0}, "B": rows(3)})
+                    self.assertEqual(live.log["_split"].unstack()["B"].tolist()[-1], 2.0)
+
+
+class SeveralSplits(unittest.TestCase):
+    def test_all_due_are_named_and_their_product_is_right(self):
+        table = pd.concat([ACTIONS, ACTIONS.assign(split=3.0)], ignore_index=True)
+        want = hold.backtest(BARS, actions=table).bars["position"].tolist()
+        for engine in ENGINES:
+            live = weir.load_state(hold, elsewhere(hold, engine, [[*BARS.iloc[i], 1.0] for i in range(3)]),
+                                   engine=engine)
+            live.event("actions", **PUSH)
+            live.event("actions", **{**PUSH, "split": 3.0})
+            with self.assertRaisesRegex(MissingActionsError, "which of the splits of 2 .* and 3 .* the product of "):
+                equity(live, 3)
+            got = [live.update(t=T[i], **row(i), **({"_split": 6.0} if i == 3 else {})).values["position"]
+                   for i in range(3, 7)]
+            self.assertEqual(got, want[3:])
+
+    def test_a_split_pushed_after_the_first_row(self):
+        """Rust applied it and ran to bar 4, Python ran bar 5: pushed then, it may not be applied again."""
+        want = hold.backtest(BARS, actions=ACTIONS).bars["equity"].tolist()
+        for engine in ENGINES:
+            rows = [[*BARS.iloc[i], 2.0 if i == 3 else 1.0] for i in range(5)]
+            live = weir.load_state(hold, elsewhere(hold, engine, rows), engine=engine)
+            self.assertEqual(equity(live, 5), want[5])
+            live = weir.load_state(hold, live.state_bytes(), engine=engine)
+            live.event("actions", **PUSH)
+            with self.assertRaisesRegex(MissingActionsError, "still due"):
+                equity(live, 6)
+            self.assertEqual(equity(live, 6, _split=1.0), want[6])
+
+
+class TimesAndText(unittest.TestCase):
+    def test_positional_values_give_the_time(self):
+        for engine in ENGINES:
+            live = adjusts.live(engine=engine, clock=lambda: 0.0)
+            for i in range(3):
+                v = {**row(i), "t": T[i], "_split": 1.0}
+                live.update(*[v[n] for n, _ in adjusts.inputs])
+            self.assertEqual((live._splits.rows, dict(live._splits.unsure)), (3, {}))
+            live.event("actions", **PUSH)
+            self.assertEqual(live.update(t=T[3], **row(3)).values["position"], 20.0)
+
+    def test_a_warmup_says_to_feed_the_row_first(self):
+        want = hold.backtest(BARS, actions=ACTIONS).bars["equity"].tolist()
+        for engine in ENGINES:
+            state = elsewhere(hold, engine, [[*BARS.iloc[i], 1.0] for i in range(3)])
+            live = weir.load_state(hold, state, engine=engine)
+            with self.assertRaisesRegex(MissingActionsError, "Feed this row first, .* through `update`"):
+                live.warmup(BARS.iloc[3:], actions=ACTIONS)
+            self.assertEqual(live.state_bytes(), state)
+            self.assertEqual(equity(live, 3, _split=2.0), want[3])
+            res = live.warmup(BARS.iloc[4:], actions=ACTIONS)
+            self.assertEqual(res.bars["equity"].tolist(), want[4:])
+
+    def test_the_memo_is_in_lane_order(self):
+        names = [f"I{i}" for i in range(9, -1, -1)]
+
+        @strategy(size=units(1), splits=True, sleeves=10)
+        def ten(open: Price, high: Price, low: Price, close: Price) -> Orders:
+            return Orders(1.0)
+        live = ten.live(universe=names)
+        live.update(T[0], {n: {**row(0), "_split": 1.0} for n in names})
+        live._stream.split_memo = b""
+        live = weir.load_state(ten, live.state_bytes(), universe=names, instruments=live.instruments, t=T[0])
+        live.update(T[1], {"I3": row(1)})
+        self.assertEqual(json.loads(live._stream.split_memo)["unsure"], [n for n in live.instruments if n != "I3"])
+
+
+class ManyInstruments(unittest.TestCase):
+    def test_add_checks_only_the_new_name(self):
+        live = half.live(universe=[f"I{i}" for i in range(50)])
+        seen = []
+        check = live._check_names
+        live._check_names = lambda names: (seen.append(list(names)), check(names))
+        for i in range(50, 60):
+            live.add(f"I{i}")
+        self.assertEqual(seen, [[f"I{i}"] for i in range(50, 60)])
+
+
+class AssemblersAfterAHandover(unittest.TestCase):
+    def live(self, engine):
+        live = hold_panel.live(universe=["A", "B"], engine=engine)
+        for i in range(3):
+            live.update(T[i], {n: {**row(i), "_split": 1.0} for n in "AB"})
+        live._stream.split_memo = b""
+        live = weir.load_state(hold_panel, live.state_bytes(), universe=["A", "B"], instruments=["A", "B"], t=T[2],
+                               engine=engine)
+        live.event("actions", "A", **PUSH)
+        return live
+
+    def test_the_row_can_be_pushed_again_with_its_split(self):
+        for engine in ENGINES:
+            for how in ("complete", "watermark", "deadline"):
+                with self.subTest(engine=engine, how=how):
+                    now = [0.0]
+                    live = self.live(engine)
+                    asm = live.assembler(deadline="2s", clock=lambda: now[0])
+                    self.assertEqual(asm.push("A", T[3], row(3)), [])
+                    with self.assertRaises(MissingActionsError):
+                        if how == "complete":
+                            asm.push("B", T[3], row(3))
+                        elif how == "watermark":
+                            asm.push("B", T[4], row(4))
+                        else:
+                            now[0] = 5.0
+                            asm.poll()
+                    self.assertEqual((asm.closes, asm.poll()), ([], []))
+                    closed, = asm.push("A", T[3], {**row(3), "_split": 2.0})
+                    self.assertEqual((closed.reason, closed.values["A"].values["position"]), (how, 20.0))
+                    asm.push("B", T[4], row(4))
+                    closed, = asm.push("A", T[4], row(4))
+                    self.assertEqual((closed.reason, closed.late), ("complete", []))
+
+    def test_a_row_is_not_refused_for_what_the_open_one_settles(self):
+        for engine in ENGINES:
+            asm = self.live(engine).assembler()
+            asm.push("A", T[3], {**row(3), "_split": 2.0})
+            closed, = asm.push("A", T[4], row(4))
+            self.assertEqual((closed.reason, closed.values["A"].values["position"]), ("watermark", 20.0))
+
+    def test_a_tick_reported_twice_is_still_an_error(self):
+        asm = self.live(ENGINES[-1]).assembler()
+        asm.push("B", T[3], row(3))
+        with self.assertRaisesRegex(ValueError, "twice"):
+            asm.push("B", T[3], row(3))
+
+
+class RandomHandovers(unittest.TestCase):
+    """Random splits, several on a bar too, and random handovers between Python and an engine stream run alone: every
+    step is the backtest's, or the row is refused and is the backtest's once told its ``_split``."""
+
+    def test_every_step_is_the_backtests(self):
+        asked = checked = 0
+        for seed in range(150):
+            r = random.Random(seed)
+            program, engine = r.choice([hold, adjusts]), r.choice(ENGINES)
+            acts = sorted((r.randrange(1, 7), r.choice([2.0, 3.0, 0.5, 4.0])) for _ in range(r.randint(1, 4)))
+            acts = list(dict.fromkeys(acts))  # the same split twice is a repeat, live
+            table = pd.DataFrame({"known_at": [T[0]] * len(acts), "effective": [T[i] for i, _ in acts],
+                                  "split": [q for _, q in acts], "cash": 0.0, "roll": 1.0})
+            res = program.backtest(BARS, actions=table)
+            want, given = res.bars["position"].tolist(), {i: 1.0 for i in range(7)}
+            for i, q in acts:
+                given[i] *= q
+            kw = {"clock": lambda: 0.0} if program is adjusts else {}
+            live = program.live(engine=engine, **kw)
+            told = r.random() < 0.7  # Python hears of the splits at the start, or after the first handover
+            todo = [(T[i], q) for i, q in acts]
+
+            def tell(live):
+                for eff, q in todo:
+                    live.event("actions", known_at=T[0], effective=eff, split=q)
+                todo.clear()
+            if told or program is adjusts:
+                tell(live)
+            i = 0
+            while i < 7:
+                n = r.randint(1, 3)
+                if r.random() < 0.5:  # Rust
+                    for j in range(i, min(7, i + n)):
+                        v = {**row(j), "t": float(T[j].as_unit("us").value // 1000), "_split": given[j]}
+                        out = live._stream.update_all([float(v[c]) for c, _ in program.inputs])
+                        self.assertEqual(out[0], want[j])
+                    engine = r.choice(ENGINES)
+                    live = weir.load_state(program, live._stream.snapshot(), engine=engine, **kw)
+                else:
+                    tell(live)
+                    for j in range(i, min(7, i + n)):
+                        try:
+                            got = live.update(t=T[j], **row(j))
+                        except MissingActionsError:
+                            self.assertIs(program, hold)
+                            asked += 1
+                            got = live.update(t=T[j], **row(j), _split=given[j])
+                        self.assertEqual(got.values["position"], want[j], (seed, program.name, j, acts))
+                        checked += 1
+                i += n
+        self.assertGreater(checked, 300)
+        self.assertGreater(asked, 20)
+
+
+if __name__ == "__main__":
+    unittest.main()
