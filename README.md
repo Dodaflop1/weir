@@ -878,7 +878,7 @@ step.expected_fills             # what the backtest filled on this bar
 - **Adding to a trade, and selling it in pieces** ([design 0036](docs/design/0036-order-layer-v2.md), phase 5).
 
   ```python
-  from weir import Orders, Price, Ratio, ema, from_entry, lag, leg, part, risk, strategy, where
+  from weir import Orders, Price, ema, from_entry, lag, leg, part, risk, strategy, where
 
   @strategy(size=risk(100), lot=1, capital=10_000)
   def pullbacks(open: Price, high: Price, low: Price, close: Price) -> Orders:

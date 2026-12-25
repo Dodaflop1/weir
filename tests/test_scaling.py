@@ -534,6 +534,76 @@ class Corpus(unittest.TestCase):
                     b["equity"], b["cash"] + np.where(b["position"] != 0.0, b["position"] * (df["close"] - b["avg_price"]),
                                                       0.0))).all())
 
+    def test_the_daily_limit_on_the_path(self):
+        """0037 with adds, parts and legs, on the fills alone: walking each bar's path with them, the account's equity stays
+        above the day's floor until an ``account`` flatten, and has reached it there."""
+        flattened = 0
+        for seed in range(7_300, 7_300 + 9 * 24, 9):
+            sp = draw(seed)
+            while sp["block"] != "account":
+                seed += 1
+                sp = draw(seed)
+            sp["rules"] = AccountRules(daily_loss=DailyLoss(6.0 + seed % 5 * 5.0), max_contracts=40, calendar="24/7")
+            s = ts.build(sp, "none")
+            df = ts.frame(np.random.default_rng(seed + 7), 300, sp)
+            df.index = pd.date_range("2024-01-01", periods=len(df), freq="1h", tz="UTC")
+            b = quiet(s.backtest, df, engine="python").bars
+            with self.subTest(seed=seed):
+                flattened += self.on_the_path(sp, df, b)
+        self.assertGreater(flattened, 60)
+
+    def on_the_path(self, sp, df, b) -> int:
+        from weir.scaling import bar_fills
+        slip, n, rows = sp["tick"] or 0.01, 0, b.to_dict("records")
+        for t in range(1, len(df)):
+            o, h, lo, c = df[["open", "high", "low", "close"]].to_numpy()[t]
+            if o != o:
+                continue
+            q, avg, cash, floor = (rows[t - 1]["position"], rows[t - 1]["avg_price"], rows[t - 1]["cash"],
+                                   rows[t]["daily_floor"])
+            walk, breached = Walk(ts.path(o, h, lo, c)), False
+
+            def lowest(to):
+                """The lowest equity from here to arc ``to``."""
+                pts = [walk.px] + [p for p, a in zip(walk.pts, walk.ends) if walk.at < a <= to]
+                return min(cash + q * (p - avg) for p in pts) if q else cash
+            for f in bar_fills(rows[t]):
+                raw = f.price - slip * float(np.sign(f.qty))
+                kind = {-1: "entry"}.get(f.slot, f.reason)
+                if kind in (engine_py.EXIT, engine_py.REVERSE) or (kind == "entry" and sp["entry"] == "market"):
+                    arc = 0.0
+                elif kind in (engine_py.CLOSE, engine_py.FLAT_TIME):
+                    arc = walk.ends[-1]
+                elif kind == engine_py.ACCOUNT_EXIT:
+                    # at the level on the way down (up for a short), or where the walk is when a fill passed it
+                    equity = cash + q * (walk.px - avg)
+                    arc = walk.at if equity <= floor + 1e-6 else walk.reach(raw, q < 0)[0]
+                else:
+                    rising = (kind == engine_py.TARGET) == (q > 0) if kind != "entry" else raw > walk.px
+                    hit = walk.reach(raw - 1e-9 if rising else raw + 1e-9, rising)
+                    self.assertIsNotNone(hit, (t, f))
+                    arc = hit[0]
+                if q and arc > walk.at:
+                    pts = [p for p, a in zip(walk.pts, walk.ends) if walk.at < a < arc]
+                    for p in pts:
+                        self.assertGreater(cash + q * (p - avg), floor - 1e-6, (t, f))
+                walk.go(arc, raw)
+                if kind == engine_py.ACCOUNT_EXIT:
+                    gap = slip * abs(q) + 1e-6  # on a grid the level is rounded by less than a tick
+                    self.assertLessEqual(cash + q * (raw - avg), floor + gap, (t, f))
+                    n, breached = n + 1, True
+                fee = abs(f.qty) * f.price * 0.0004 + 0.5
+                if kind == "entry":
+                    avg = f.price if not q else (q * avg + f.qty * f.price) / (q + f.qty)
+                    cash, q = cash - fee, q + f.qty
+                else:
+                    cash += -f.qty * (f.price - avg) - fee
+                    q = 0.0 if abs(q + f.qty) < 1e-9 * abs(f.qty) else q + f.qty
+            if q and not breached:
+                self.assertGreater(lowest(walk.ends[-1]), floor - 1e-6, t)
+            self.assertAlmostEqual(cash, rows[t]["cash"], places=6)
+        return n
+
     def test_the_tables(self):
         """``trades``, ``trades_by_entry``, ``costs``, ``excursions`` and a sweep agree about the money."""
         for sp, s, df, res in corpus()[::2]:
@@ -1249,6 +1319,24 @@ class PlantedBugs(unittest.TestCase):
 
     def test_the_rest_kept_after_a_breach(self):
         self.caught_by("test_account_rules", "_post_part", lambda b, raw, out: b._post_fill(raw))
+
+    def test_the_account_level_of_the_position_before_the_add(self):
+        """The level kept from before the bar's fills, and no level at all: the walk along the path finds both."""
+        real = engine_py.Broker._account_event
+
+        def old_level(b, side, walk, hi):
+            q, avg = b.qty, b.avg
+            if b.exits or b.added:
+                b.qty = q / 2.0
+            try:
+                return real(b, side, walk, hi)
+            finally:
+                b.qty, b.avg = q, avg
+        for bug in (old_level, lambda b, side, walk, hi: (None, None, 0.0, nan, [])):
+            result = unittest.TestResult()
+            with mock.patch.object(engine_py.Broker, "_account_event", bug):
+                Corpus("test_the_daily_limit_on_the_path").run(result)
+            self.assertTrue(result.failures or result.errors)
 
     def test_an_add_over_the_contract_limit(self):
         real = engine_py.Broker._contract_cut
