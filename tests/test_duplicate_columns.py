@@ -2,6 +2,7 @@
 by the same error on both engines and at every way in. (The Rust engine read the first half of the two columns'
 interleaved values, silently.) A repeated column that the program doesn't read stays harmless."""
 
+import datetime as dt
 import os
 import sys
 import unittest
@@ -331,6 +332,31 @@ class EventAndActionTables(unittest.TestCase):
             self.refused("instrument", "the actions table",
                          lambda: smooth.backtest(panel(), actions=doubled(lanes, "instrument"), engine=engine))
             pd.testing.assert_series_equal(smooth.backtest(bars(), actions=doubled(raw, "note"), engine=engine), want)
+
+    def test_every_column_an_actions_table_is_read_by(self):
+        """Each is refused when it is there twice, by its name, whatever library the table is from; and the dates are
+        still read by their own type: one timestamp for the whole column, or a date among times."""
+        try:
+            import pyarrow as pa
+        except ImportError:
+            pa = None
+        day, at = dt.date(2024, 1, 10), dt.datetime(2024, 1, 8, 9, 30)
+        table = pd.DataFrame({"effective": [day, day], "kind": ["split", "dividend"], "value": [2.0, 0.5],
+                              "announced": [day, at], "instrument": ["A", "B"], "method": ["ratio", "ratio"]})
+        made = [doubled]
+        if pa is not None:
+            text = table.assign(effective="2024-01-10", announced="2024-01-08")
+            made.append(lambda _, name: pa.table([pa.array(text[c].tolist()) for c in (*text, name)],
+                                                 names=[*text, name]))
+        for form in made:
+            for name in table:
+                self.refused(name, "the actions table", lambda: weir.actions.events(form(table, name), tz="UTC"))
+        got = weir.actions.events(doubled(table.assign(note="x"), "note"), tz="UTC")
+        ends = [pd.Timestamp("2024-01-11"), pd.Timestamp(at)]  # a date is the end of its day, a time itself
+        self.assertEqual(got["known_at"].tolist(), [int(t.timestamp()) * 10 ** 6 for t in ends])
+        once = {"effective": pd.Timestamp("2024-01-10", tz="UTC"), "kind": ["split", "dividend"], "value": [2.0, 0.5]}
+        got = weir.actions.events(once, tz="UTC")
+        self.assertEqual(got["effective"].tolist(), [pd.Timestamp("2024-01-10").timestamp() * 1e6] * 2)
 
     def test_arrow_tables(self):
         try:
