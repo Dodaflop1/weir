@@ -74,7 +74,8 @@ class Compatibility(unittest.TestCase):
         # and rewords W0217's (its warning now covers rolls only: the broker rescales across splits)
         changed = sorted(k for k in before if now[k] != before[k])
         # LUC-150, merged since: W0220's and W0221's explanations name where `restated=` really is
-        self.assertEqual(changed, ["explain_W0217", "explain_W0220", "explain_W0221"])
+        # W0209 says when a Category column must hold codes
+        self.assertEqual(changed, ["explain_W0209", "explain_W0217", "explain_W0220", "explain_W0221"])
         before = {k: v for k, v in before.items() if k not in changed}
         for k, d in before.items():
             with self.subTest(k=k):
