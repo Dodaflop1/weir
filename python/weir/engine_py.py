@@ -2795,25 +2795,37 @@ def warn_session_close(ir, values_of) -> None:
     bars stamped at midnight or at the close), or none's end (``t + bar``) reaches its session's close
     (``bar=`` shorter than the rows' spacing). A slice of data that spans no close (one morning) doesn't
     warn. ``values_of(col)`` gives a column's present values, flattened."""
+    judge_session_close((bar, key, session_close_facts(values_of(col), values_of(src), bar))
+                        for col, src, bar, key in session_close_bars(ir))
+
+
+def session_close_facts(left, t, bar) -> tuple | None:
+    """What W0244 reads of some rows: ``(whether one is inside a session, whether one's bar reaches its close, the
+    first time, the last)``, or None without rows. ``left``: the time left to each row's session close."""
+    left, t = np.asarray(left, dtype=np.float64), np.asarray(t, dtype=np.float64)
+    t = t[~np.isnan(t)]
+    if not len(t):
+        return None
+    inside = ~np.isnan(left)
+    return bool(inside.any()), bool((inside & (left <= bar)).any()), float(t.min()), float(t.max())
+
+
+def judge_session_close(found) -> None:
+    """W0244, once, from ``(bar, calendar key, session_close_facts(...))`` of each ``session_close``."""
     import warnings
     from .calendars import session_table
     from .diagnostics import WeirWarning
-    for col, src, bar, key in session_close_bars(ir):
-        left = np.asarray(values_of(col), dtype=np.float64)
-        t = np.asarray(values_of(src), dtype=np.float64)
-        t = t[~np.isnan(t)]
-        if not len(t):
+    for bar, key, facts in found:
+        if facts is None or facts[1]:
             continue
-        inside = ~np.isnan(left)
-        if (inside & (left <= bar)).any():
-            continue
-        lo, hi = float(t.min()), float(t.max()) + bar
+        inside, _, first, last = facts
+        lo, hi = first, last + bar
         _, ends, _ = session_table(key).arrays(lo, hi)
         if not ((ends > lo) & (ends <= hi)).any():
             continue                                  # the data spans no session close: nothing to judge
         name = key.rsplit("@", 1)[0]
         what = ("no row is inside a session of the calendar (daily bars stamped at midnight or at the close, "
-                "say)" if not inside.any() else
+                "say)" if not inside else
                 "no row's bar reaches its session's close (`bar=` shorter than the rows' spacing?)")
         warnings.warn(f"W0244: `session_close(..., calendar={name!r})` never fires in this backtest, though the "
                       f"data spans a session close: {what}. It is true on the bar whose end, its start plus "
@@ -2902,46 +2914,61 @@ def warn_straddling(ir, columns, presence=None, rows=None, labels=None, key=None
     ``labels`` (R,) their long rows and ``key`` (R,) their grid order (row,
     then lane): the first straddling cell in that order is reported, as on
     the grid."""
-    seen = set()
-    for n in ir.nodes:
-        if n.op != "tf":
-            continue
-        _, _, period, origin, bar = n.params[:5]
-        tid = n.params[5] if len(n.params) > 5 else -1.0
-        i = int(ir.nodes[n.args[1]].params[0])
-        if (i, period, origin, bar, tid) in seen:
-            continue
-        seen.add((i, period, origin, bar, tid))
+    for i, params in straddling_clocks(ir):
         us = np.asarray(columns[i], dtype=np.float64)
         names = None if labels is None else np.asarray(labels)  # a long panel's cells
         if presence is not None:
             us = us[presence]
             names = None if rows is None else np.asarray(rows)[presence]
-        if not len(us):
-            continue
-        if tid < 0.0:
-            r = np.fmod(us - origin, period)
-            r = np.where(r < 0.0, r + period, r)
-            bad = np.flatnonzero(period - r < bar)
-        else:
-            from .calendars import get_table
-            starts, ends = get_table(int(tid)).part_arrays(float(us.min()), float(us.max()) + bar)
-            j = np.searchsorted(ends, us, side="right")           # the first in-session part ending after t
-            inside = j < len(ends)
-            jj = np.minimum(j, len(ends) - 1)
-            nxt = np.where(starts[jj] <= us, ends[jj], starts[jj])  # its end if t is in it, else its start
-            bad = np.flatnonzero(inside & (nxt < us + bar))
+        bad = straddling_rows(params, us)
         if key is not None and len(bad):
             bad = bad[np.argsort(np.asarray(key)[bad], kind="stable")]
         if len(bad):
-            import warnings
-            from .diagnostics import WeirWarning
-            from .timeframes import clock_label
-            warnings.warn(f"W0909: {len(bad)} base bar(s) straddle a {clock_label(n.params)} boundary "
-                          f"(first at row {int(bad[0] if names is None else names[bad[0]])}): a bar of `bar=` {bar:.0f} us starting there ends after "
-                          "the bucket's boundary. It counts in the bucket of its start and closes it; align the bars "
-                          "with the buckets, or check `bar=`", WeirWarning, stacklevel=5)
+            say_straddling(params, len(bad), int(bad[0] if names is None else names[bad[0]]), 6)
             return
+
+
+def straddling_clocks(ir) -> list:
+    """``(input index, the `tf` node's params)`` of each clock W0909 checks, once each."""
+    seen, out = set(), []
+    for n in ir.nodes:
+        if n.op != "tf":
+            continue
+        i = int(ir.nodes[n.args[1]].params[0])
+        key = (i, *n.params[2:5], n.params[5] if len(n.params) > 5 else -1.0)
+        if key not in seen:
+            seen.add(key)
+            out.append((i, n.params))
+    return out
+
+
+def straddling_rows(params, us) -> np.ndarray:
+    """The positions of the bars in ``us`` that straddle a boundary of a `tf` node's clock (W0909)."""
+    _, _, period, origin, bar = params[:5]
+    tid = params[5] if len(params) > 5 else -1.0
+    if not len(us):
+        return np.zeros(0, dtype=np.intp)
+    if tid < 0.0:
+        r = np.fmod(us - origin, period)
+        r = np.where(r < 0.0, r + period, r)
+        return np.flatnonzero(period - r < bar)
+    from .calendars import get_table
+    starts, ends = get_table(int(tid)).part_arrays(float(us.min()), float(us.max()) + bar)
+    j = np.searchsorted(ends, us, side="right")           # the first in-session part ending after t
+    inside = j < len(ends)
+    jj = np.minimum(j, len(ends) - 1)
+    nxt = np.where(starts[jj] <= us, ends[jj], starts[jj])  # its end if t is in it, else its start
+    return np.flatnonzero(inside & (nxt < us + bar))
+
+
+def say_straddling(params, count, first, stacklevel) -> None:
+    import warnings
+    from .diagnostics import WeirWarning
+    from .timeframes import clock_label
+    warnings.warn(f"W0909: {count} base bar(s) straddle a {clock_label(params)} boundary (first at row {first}): a "
+                  f"bar of `bar=` {params[4]:.0f} us starting there ends after the bucket's boundary. It counts in the "
+                  "bucket of its start and closes it; align the bars with the buckets, or check `bar=`", WeirWarning,
+                  stacklevel=stacklevel)
 
 
 def make_stateful(op, params):
@@ -6913,6 +6940,16 @@ def row_cells(t, lane, present: list, T: int) -> list:
     return [[(int(lane[k]), int(pos[k])) for k in at[e - c:e]] for e, c in zip(ends, counts)]
 
 
+def _keep(kept, key, make):
+    """What ``make()`` gives, fresh, or, for a backtest in chunks (design 0032), the one ``kept`` holds under
+    ``key`` since the first call."""
+    if kept is None:
+        return make()
+    if key not in kept:
+        kept[key] = make()
+    return kept[key]
+
+
 class PyProgram:
     """Executes an IR program (see ``compiler.IR``). ``text`` is the program's
     text as the Rust engine loads it (a saved signal's IR 7 / 8, else
@@ -7024,14 +7061,24 @@ class PyProgram:
             warn_overflow(overflow.count, overflow.first, self.ir.lots)
         return out
 
+    def batch_run(self) -> "PyBatchRun":
+        """``batch`` in several calls (design 0032, D3): see ``PyBatchRun``."""
+        return PyBatchRun(self)
+
+    def panel_batch_run(self, lanes: int) -> "PyPanelBatchRun":
+        """``batch_panel_long`` in several calls, over ``lanes`` instruments: see ``PyPanelBatchRun``."""
+        return PyPanelBatchRun(self, lanes)
+
     def _run(self, lane_cols, Ts, labels, overflow, row_lanes, events=None, actions=None,
-             absent_fills=None) -> list:
+             absent_fills=None, kept=None) -> list:
         """The column schedule proper, node by node over every lane.
         ``lane_cols[l]`` are lane l's input columns (its present rows only),
         ``Ts[l]`` their length, ``labels[l]`` maps a position to the row
         reported in overflow warnings (identity when None). ``row_lanes[t]``
         lists the (lane, position) pairs present at grid row t, in lane order;
-        only cs nodes read it. Returns one (n_outputs, T_l) array per lane."""
+        only cs nodes read it. ``kept`` (a backtest in chunks, design 0032): one dict per lane and one for the
+        panel, last, that hold the kernels between calls; None starts every node fresh. Returns one
+        (n_outputs, T_l) array per lane."""
         ir = self.ir
         N = len(lane_cols)
         cols = [[None] * len(ir.nodes) for _ in range(N)]
@@ -7046,17 +7093,19 @@ class PyProgram:
                     cols[lane][i] = reads[lane][int(node.params[0])].column(node.params)
                 continue
             if node.op in CS_OPS:
-                self._cs_column(i, node, cols, Ts, row_lanes)
+                self._cs_column(i, node, cols, Ts, row_lanes, None if kept is None else kept[-1])
                 continue
             if node.op == PORTFOLIO:
-                self._portfolio_column(i, node, cols, Ts, row_lanes, overflow, labels, absent_fills)
+                self._portfolio_column(i, node, cols, Ts, row_lanes, overflow, labels, absent_fills,
+                                       None if kept is None else kept[-1])
                 continue
             for lane in range(N):
-                self._column(i, node, cols[lane], lane_cols[lane], Ts[lane], overflow, labels[lane])
+                more = {} if kept is None else {"kept": kept[lane]}
+                self._column(i, node, cols[lane], lane_cols[lane], Ts[lane], overflow, labels[lane], **more)
         return [_outputs(np.array([c[o] for o in ir.outputs], dtype=np.float64).reshape(len(ir.outputs), T))
                 for c, T in zip(cols, Ts)]
 
-    def _cs_column(self, i, node, cols, Ts, row_lanes) -> None:
+    def _cs_column(self, i, node, cols, Ts, row_lanes, kept=None) -> None:
         """A cs node: each grid row gathers the present lanes, runs ``cs_row``
         and scatters one value back to each lane."""
         N = len(cols)
@@ -7064,7 +7113,8 @@ class PyProgram:
         xa, ba, aa = node.args
         res = [[NAN] * T for T in Ts]
         x, by, among, present = [NAN] * N, [NAN] * N, [NAN] * N, [False] * N
-        held = [NAN] * N  # cs_account: each lane's latest non-NaN value
+        held = _keep(kept, i, list)  # cs_account: each lane's latest non-NaN value
+        held += [NAN] * (N - len(held))
         for pairs in row_lanes:
             for j, p in pairs:
                 c = cols[j]
@@ -7083,13 +7133,14 @@ class PyProgram:
         for lane in range(N):
             cols[lane][i] = res[lane]
 
-    def _portfolio_column(self, i, node, cols, Ts, row_lanes, overflow, labels, absent_fills=None) -> None:
+    def _portfolio_column(self, i, node, cols, Ts, row_lanes, overflow, labels, absent_fills=None,
+                          kept=None) -> None:
         """The portfolio node (design 0015): every grid row runs ``Portfolio.row``
         over all lanes, reading the present lanes' args, and scatters each
         present lane's outputs into the node and its slots; a fill in an
         absent lane goes to ``absent_fills``, if given."""
         N = len(cols)
-        k = Portfolio(node.params, overflow)
+        k = _keep(kept, i, lambda: Portfolio(node.params, overflow))
         k.add_lanes(N)
         n_out = node.n_out
         res = [[[NAN] * T for _ in range(n_out)] for T in Ts]
@@ -7121,7 +7172,7 @@ class PyProgram:
             cols[lane][i:i + n_out] = res[lane]
 
     @staticmethod
-    def _column(i, node, cols, columns, T, overflow, rows) -> None:
+    def _column(i, node, cols, columns, T, overflow, rows, kept=None) -> None:
         """Node ``i`` over one lane's full column (the single-instrument column schedule)."""
         label = (lambda t: t) if rows is None else rows.__getitem__
         if node.op == "input":
@@ -7131,11 +7182,11 @@ class PyProgram:
             cols[i] = [node.params[0]] * T
             return
         if node.gate is not None:
-            PyProgram._gated_column(i, node, cols, T, overflow, label)
+            PyProgram._gated_column(i, node, cols, T, overflow, label, kept)
             return
         if node.n_out > 1 or node.op == "scan":
             # multi-output kernels (e.g. a scan's recurrence) step row by row
-            k = make_multi(node, overflow)
+            k = _keep(kept, i, lambda: make_multi(node, overflow))
             args = [cols[a] for a in node.args]
             outs = [[NAN] * T for _ in range(node.n_out)]
             for t in range(T):
@@ -7148,7 +7199,7 @@ class PyProgram:
             return
         if node.op == "slot":
             return  # filled in by the multi-output node before it
-        f = _node_fn(node.op, node.params, overflow)
+        f = _keep(kept, i, lambda: _node_fn(node.op, node.params, overflow))
         args = [cols[a] for a in node.args]
         if node.op in CHECKED:
             cols[i] = [overflow.at(label(t), f, *values) for t, values in enumerate(zip(*args))]
@@ -7164,7 +7215,7 @@ class PyProgram:
             cols[i] = [f(a0[t], a1[t], a2[t]) for t in range(T)]
 
     @staticmethod
-    def _gated_column(i, node, cols, T, overflow, label) -> None:
+    def _gated_column(i, node, cols, T, overflow, label, kept=None) -> None:
         """A node on a higher timeframe (design 0018, D7): it steps only on the
         rows where its gate is true, with the same kernel as every other
         schedule, and holds its output (NaN before its first step) in between."""
@@ -7172,10 +7223,10 @@ class PyProgram:
         args = [cols[a] for a in node.args]
         n_out = node.n_out
         multi = n_out > 1 or node.op == "scan"
-        k = make_multi(node, overflow) if multi else _node_fn(node.op, node.params, overflow)
+        k = _keep(kept, i, lambda: make_multi(node, overflow) if multi else _node_fn(node.op, node.params, overflow))
         checked = node.op in CHECKED
         outs = [[NAN] * T for _ in range(n_out)]
-        held = [NAN] * n_out
+        held = _keep(kept, ("held", i), lambda: [NAN] * n_out)
         for t in range(T):
             if gate_open(gate[t]):
                 if overflow is not None:
@@ -7189,6 +7240,8 @@ class PyProgram:
                     held = [k(*values)]
             for j in range(n_out):
                 outs[j][t] = held[j]
+        if kept is not None:
+            kept[("held", i)] = held
         cols[i:i + n_out] = outs
 
     def feed_events(self, columns: list[np.ndarray], events) -> np.ndarray:
@@ -7210,6 +7263,106 @@ class PyProgram:
     def restore_panel(self, data) -> "PyPanelStream":
         """A live panel with the state in ``data``, a snapshot of a panel stream of this program."""
         return PyPanelStream.restore(self, data)
+
+
+class PyBatchRun:
+    """``PyProgram.batch`` in several calls (design 0032, D3), the reference for ``weir_signals::BatchRun``: each
+    ``run`` takes the next rows and runs the same column code over them, from the kernels the call before left.
+    However the rows are cut, the outputs have the bits of one call with all of them. ``rows`` counts the rows so
+    far, and ``overflows`` is ``(count, first row)`` over all of them, for the caller to warn with at the end."""
+
+    def __init__(self, program: PyProgram):
+        self.program = program
+        self.rows = 0
+        self._overflow = _Overflow() if program.ir.counts_overflow else None
+        self._last = {}  # each timestamp input's last value
+        self._kept = [{}, {}]
+
+    def run(self, columns) -> np.ndarray:
+        ir = self.program.ir
+        if ir.events:
+            raise ValueError("this program has event inputs, which a backtest in chunks doesn't take yet")
+        cols = [np.asarray(c, dtype=np.float64) for c in columns]
+        T = len(cols[0]) if cols else 0
+        for i in _time_inputs(ir):
+            _check_continues(cols[i], ir.inputs[i][0], self._last.get(i), np.arange(self.rows, self.rows + T))
+        self._last.update({i: float(cols[i][-1]) for i in _time_inputs(ir) if T})
+        labels = [range(self.rows, self.rows + T)]
+        row_lanes = [[(0, t)] for t in range(T)] if ir.lanes else None
+        out = self.program._run([[c.tolist() for c in cols]], [T], labels, self._overflow, row_lanes,
+                                kept=self._kept)[0]
+        self.rows += T
+        return out
+
+    @property
+    def overflows(self) -> tuple:
+        return (0, None) if self._overflow is None else (self._overflow.count, self._overflow.first)
+
+
+class PyPanelBatchRun:
+    """``PyProgram.batch_panel_long`` in several calls (design 0032, D3 and D4), the reference for
+    ``weir_signals::PanelBatchRun``. ``run`` takes the next ``rows`` grid rows, ``t`` counting from 0 at each call.
+    A chunk never splits a timestamp, and a lane is the same instrument in every call: both are the caller's to
+    keep. ``cells`` counts the cells so far; ``overflows`` is ``(count, the first one's cell)``."""
+
+    def __init__(self, program: PyProgram, lanes: int):
+        self.program = program
+        self.lanes = lanes
+        self.cells = 0
+        self._overflow = _Overflow() if program.ir.counts_overflow else None
+        self._last = [{} for _ in range(lanes)]
+        self._kept = [{} for _ in range(lanes + 1)]
+
+    def add_lanes(self, n: int) -> None:
+        """``n`` lanes after the ones it has, each with fresh state."""
+        self.lanes += n
+        self._last += [{} for _ in range(n)]
+        self._kept[-1:-1] = [{} for _ in range(n)]
+
+    def run(self, columns, t, lane, rows: int, absent_fills=None) -> np.ndarray:
+        ir = self.program.ir
+        if ir.events:
+            raise ValueError("this program has event inputs, which a backtest in chunks doesn't take yet")
+        t, lane = np.asarray(t, dtype=np.intp), np.asarray(lane, dtype=np.intp)
+        cols = [np.asarray(c, dtype=np.float64) for c in columns]
+        present = lane_cells(lane, self.lanes)
+        for i in _time_inputs(ir):
+            for j, p in enumerate(present):
+                _check_continues(cols[i][p], ir.inputs[i][0], self._last[j].get(i), self.cells + p, j)
+        for i in _time_inputs(ir):
+            for j, p in enumerate(present):
+                if len(p):
+                    self._last[j][i] = float(cols[i][p[-1]])
+        lane_cols = [[c[p].tolist() for c in cols] for p in present]
+        labels = [(self.cells + p).tolist() for p in present]
+        row_lanes = row_cells(t, lane, present, rows) if ir.lanes else None
+        outs = self.program._run(lane_cols, [len(p) for p in present], labels, self._overflow, row_lanes,
+                                 absent_fills=absent_fills, kept=self._kept)
+        out = np.full((len(ir.outputs), len(t)), OUTPUT_NAN)
+        for j, p in enumerate(present):
+            out[:, p] = outs[j]
+        self.cells += len(t)
+        return out
+
+    overflows = PyBatchRun.overflows
+
+
+def _time_inputs(ir) -> list:
+    return [i for i, (_, ty) in enumerate(ir.inputs) if ty.is_time]
+
+
+def _check_continues(us, name, last, rows, lane=None) -> None:
+    """A chunk's timestamps, which must not go back, from ``last`` (the previous chunk's last one) on; ``rows``
+    are their numbers in the whole run."""
+    if lane is not None:
+        name = f"{name}` of lane `{lane}"
+    us = np.asarray(us, dtype=np.float64)
+    if np.isnan(us).any():
+        raise clock.time_nan_error(name, int(rows[np.argmax(np.isnan(us))]))
+    prev = np.concatenate([[-np.inf if last is None else last], us[:-1]])
+    back = np.flatnonzero(us < prev)
+    if len(back):
+        raise clock.time_error(name, int(rows[back[0]]), prev[back[0]], us[back[0]])
 
 
 class PyStream:
