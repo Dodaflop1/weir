@@ -17,7 +17,6 @@ import subprocess
 import sys
 import tempfile
 import textwrap
-import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -569,12 +568,16 @@ class Library(unittest.TestCase):
                  "    return f{i}(a, b, c)\n\n")
         source = "".join(block.replace("{i}", str(i)) for i in range(1000))
         self.assertEqual(source.count("\n"), 10_000)
-        best = float("inf")
-        for _ in range(3):
-            start = time.process_time()
-            found = lint_source(source)
-            best = min(best, time.process_time() - start)
-        self.assertEqual(len(found), 2000)
+        # in an interpreter of its own: the coverage workflow's tracing would be timed too
+        timed = ("import sys, time\nfrom weir.lint import lint_source\nsource = sys.stdin.read()\n"
+                 "for _ in range(3):\n    start = time.process_time()\n    found = lint_source(source)\n"
+                 "    print(time.process_time() - start, len(found))\n")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("COV")}
+        env["PYTHONPATH"] = os.path.dirname(os.path.dirname(os.path.abspath(weir.__file__)))
+        res = subprocess.run([sys.executable, "-c", timed], input=source, capture_output=True, text=True, env=env)
+        runs = [line.split() for line in res.stdout.splitlines()]
+        self.assertEqual([n for _, n in runs], ["2000"] * 3, res.stderr)
+        best = min(float(seconds) for seconds, _ in runs)
         self.assertLess(best, 1.0)
 
 
