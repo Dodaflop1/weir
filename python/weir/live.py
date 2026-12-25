@@ -1219,7 +1219,7 @@ class LivePanel(EventsMixin):
                 level0 = pd.Index(self._log_t)
             else:
                 level0 = pd.DatetimeIndex([])
-            insts = pd.Index(self._log_inst, dtype=object)
+            insts = pd.Index(self._log_inst, dtype=object, tupleize_cols=False)
             index = pd.MultiIndex.from_arrays([level0, insts], names=["timestamp", "instrument"])
             cols = {}
             for name, ty in self.signal.inputs:
@@ -1452,6 +1452,17 @@ class SplitsMixin:
                 raise split_error(f" of `{inst}`", q)
         return values, logged
 
+    def state_bytes(self) -> bytes:
+        """``LivePanel.state_bytes``. The state of a program that splits names its instruments, and finds them again by
+        comparing: a name that holds NaN equals nothing, so it is refused here."""
+        def nan(v):
+            return any(map(nan, v)) if isinstance(v, tuple) else isinstance(v, float) and math.isnan(v)
+        for inst in self._ever if self.signal.splits else ():
+            if nan(inst):
+                raise ValueError(f"instrument {inst!r} holds NaN, which equals nothing: a saved state couldn't find its "
+                                 "splits again. Give it another name")
+        return super().state_bytes()
+
     def _live_splits(self) -> "LiveSplits":
         if self._splits is None:
             self._splits = splits_of(self, self._ticks)  # a restored stream's memo, if any
@@ -1482,6 +1493,7 @@ class SplitsMixin:
         and the ones after the last row stay pending; a strategy that doesn't adjust takes the table only for it.
         The ``_split`` derived for each row joins the long table's columns: the result's trades need it."""
         from .orders import SPLIT_INPUT, _quiet_events
+        from .panel import named
         events = dict(events or {})
         if self.signal.splits and "actions" in events and SPLIT_INPUT not in getattr(data, "columns", ()):
             table = events["actions"] if self.signal.ir.takes_actions else events.pop("actions")
@@ -1492,7 +1504,7 @@ class SplitsMixin:
             insts = ev["instrument"].to_numpy() if "instrument" in ev else None
             sp = self._live_splits()
             for inst in ([None] if insts is None else _pandas().unique(insts)):
-                mine = np.ones(len(eff), dtype=bool) if insts is None else insts == inst
+                mine = np.ones(len(eff), dtype=bool) if insts is None else named(insts, inst)
                 sp.seed(inst, eff[mine], q[mine])
         if not self.signal.splits or SPLIT_INPUT in getattr(data, "columns", ()):
             return super()._feed(data, events)

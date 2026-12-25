@@ -201,7 +201,7 @@ def _panel_drop(res, k, compounding):
     account = res.equity.to_numpy(dtype=float).copy()
     for name in pd.unique(trades["instrument"].iloc[rows]):
         lane = res[name]
-        own = np.flatnonzero(trades["instrument"].to_numpy() == name)
+        own = np.flatnonzero(panel.named(trades["instrument"].to_numpy(), name))
         # the lane's trade table is in the same order as its rows of the panel's (entry time, then lane)
         lt = lane.trades
         key = list(zip(lt["entry_bar"].to_numpy(), lt["exit_bar"].to_numpy()))
@@ -843,8 +843,8 @@ def _shifts(strategy, data, cols, base, prepare, aggregate, fractions):
             parts = []
             for k, g in groups.items():
                 b = rebuild_bars(g, bar, off, origin, rules)
-                b.index = pd.MultiIndex.from_arrays([b.index, np.full(len(b), k, dtype=object)],
-                                                    names=data.index.names)
+                each = pd.Index(panel.labels_array([k] * len(b)), dtype=object, tupleize_cols=False)
+                b.index = pd.MultiIndex.from_arrays([b.index, each], names=data.index.names)
                 parts.append(b)
             frame = pd.concat(parts).sort_index(level=0, kind="stable")
         else:

@@ -899,6 +899,7 @@ def visibility(decl, table, t, *, lanes=None, lane=None, labels=None):
     after the last row. A single instrument's frame also has ``bar``, the position of ``visible_on`` in the data
     (-1 for none)."""
     import pandas as pd
+    from .panel import labels_array
     name = f"t` of event input `{decl.name}"
     t = np.asarray(t, dtype=np.float64)
     panel = lane is not None
@@ -918,7 +919,7 @@ def visibility(decl, table, t, *, lanes=None, lane=None, labels=None):
             continue
         r, o, ends = _rows_of(decl, tb, tj, name)
         cols["row"].append(tb.rows)
-        cols["instrument"].append(np.full(len(tb), inst, dtype=object))
+        cols["instrument"].append(labels_array([inst] * len(tb)))
         cols["lane"].append(np.full(len(tb), j, dtype=np.int64))
         cols["known_at"].append(tb.known_at)
         cols["e"].append(tb.e)

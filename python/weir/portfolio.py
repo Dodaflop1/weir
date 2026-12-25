@@ -774,14 +774,14 @@ class PortfolioResult(Tables):
             rows.append(pd.DataFrame({
                 "_t": self._t[r], "_phase": phase, "_side": np.where(qty[r] < 0, 0, 1), "_lane": self._lane[r],
                 "time": b.index.get_level_values(0)[r] if isinstance(b.index, pd.MultiIndex) else r,
-                "instrument": np.asarray(self.instruments, dtype=object)[self._lane[r]],
+                "instrument": panel.labels_array(self.instruments)[self._lane[r]],
                 "qty": qty[r], "price": b[p].to_numpy()[r], "cost": b[c].to_numpy()[r], "reason": reason}))
         if len(absent):
             t, lane, qty, price, cost, reason = zip(*absent)
             rows.append(pd.DataFrame({
                 "_t": np.array(t, dtype=np.int64), "_phase": 1 if at_close else 0,
                 "_side": np.where(np.array(qty) < 0, 0, 1), "_lane": np.array(lane, dtype=np.int64),
-                "time": self._times[list(t)], "instrument": np.asarray(self.instruments, dtype=object)[list(lane)],
+                "time": self._times[list(t)], "instrument": panel.labels_array(self.instruments)[list(lane)],
                 "qty": qty, "price": price, "cost": cost,
                 "reason": np.array([engine_py.FILL_REASONS.get(x, "?") for x in reason], dtype=object)}))
         cols = ["time", "instrument", "qty", "price", "cost", "reason"]

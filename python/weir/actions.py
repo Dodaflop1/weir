@@ -42,6 +42,7 @@ import warnings
 import numpy as np
 
 from .diagnostics import WeirWarning
+from .panel import named
 
 __all__ = ["events", "unadjust", "split_column", "from_factor"]
 
@@ -364,11 +365,11 @@ def unadjust(bars, actions, as_of, *, prices=("open", "high", "low", "close"), v
     inst_level = long.index.get_level_values(1)
     close_all = out["close"].to_numpy(dtype=np.float64) if "close" in out else None
     for inst in pd.unique(inst_level):
-        rows = np.flatnonzero(np.asarray(inst_level == inst))
+        rows = np.flatnonzero(named(inst_level, inst))
         t = _times_us(long.index.get_level_values(0)[rows])
         order = np.argsort(t, kind="stable")
         rows, t = rows[order], t[order]
-        mine = ev if single or "instrument" not in ev else ev[ev["instrument"].to_numpy() == inst]
+        mine = ev if single or "instrument" not in ev else ev[named(ev["instrument"].to_numpy(), inst)]
         if not len(mine):
             continue
         k_price = np.ones(len(rows))  # what the vendor multiplied each row's prices by, for the actions done so far
@@ -452,11 +453,11 @@ def split_column(bars, actions, *, tz: str | None = None):
     eff_all = effective_us(ev, tz)
     q_all = np.asarray(ev["split"], dtype=np.float64)
     for inst in pd.unique(inst_level):
-        rows = np.flatnonzero(np.asarray(inst_level == inst))
+        rows = np.flatnonzero(named(inst_level, inst))
         order = np.argsort(t_all[rows], kind="stable")
         rows = rows[order]
         mine = (np.ones(len(ev), dtype=bool) if single or "instrument" not in ev
-                else ev["instrument"].to_numpy() == inst)
+                else named(ev["instrument"].to_numpy(), inst))
         out[rows] = split_rows(t_all[rows], eff_all[mine], q_all[mine])
     return pd.Series(out, index=bars.index, name="_split")
 
