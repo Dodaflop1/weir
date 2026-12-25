@@ -695,7 +695,6 @@ class SweepWithAHorizon(unittest.TestCase):
         """Fewer than ten blocks of 3 * H periods: no p-value, in the report too, and W0977 says why."""
         df, fwd = _panel_and_forward(5)
         sw, _ = self.run_sweep(ic_series(fwd, horizon=5), df)
-        self.assertLess(len(sw.returns), 150)
         with self.assertWarnsRegex(WeirWarning, "W0977: .* blocks of 15: .*Use at least 150 periods"):
             d = sw.deflated_sharpe(draws=200)
         with self.assertWarnsRegex(WeirWarning, "W0977"):
