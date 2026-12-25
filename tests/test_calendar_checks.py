@@ -269,13 +269,157 @@ class BreaksAndExtendedHours(unittest.TestCase):
         idx = join(day("2026-12-23", "20:00", open="04:00"), day(HALF, "17:00", open="04:00"))
         rep = weir.check_data(frame(idx), bar="30min", calendar=cal)
         self.assertEqual(rep["W0936"].count, len(idx) - 13 - 7)
-        self.assertIn('Pass `hours="extended"`', rep["W0936"].advice)
+        self.assertIn('bars, pass `hours="extended"`', rep["W0936"].advice)
         rep = weir.check_data(frame(idx), bar="30min", calendar=cal, hours="extended")
         self.assertTrue(rep.ok, rep)
         self.assertIn("extended, bar 30min", repr(rep))
         # a calendar with no extended sessions: the advice doesn't name an argument it would refuse
         rep = weir.check_data(frame(idx), bar="30min", calendar=nyse())
         self.assertIn("pass a `Calendar` with `extended=`", rep["W0936"].advice)
+
+
+class CommonMistakes(unittest.TestCase):
+    """The advice names the mistake (the review of phase 2)."""
+
+    DAYS = [f"2026-06-0{k}" for k in range(1, 6)]
+    EXTENDED = "pre- and post-market"
+
+    def advice(self, idx, bar, **kw):
+        rep = weir.check_data(frame(idx), bar=bar, calendar=nyse(**kw))
+        return rep["W0936"].advice
+
+    def test_local_times_without_a_zone(self):
+        idx = join(*(day(d) for d in self.DAYS))
+        self.assertIn("Times without a time zone are read as UTC", self.advice(idx.tz_localize(None), "30min"))
+        self.assertNotIn("without a time zone", self.advice(idx + pd.Timedelta("7min"), "30min"))
+        rep = weir.check_data(frame(pd.date_range("2026-06-01 00:07", periods=9, freq="1h")), bar="1h", calendar="24/7")
+        self.assertIn("read as UTC", rep["W0936"].advice)
+
+    def test_daily_bars_stamped_at_the_close(self):
+        idx = pd.DatetimeIndex([ts(f"{d} 16:00") for d in self.DAYS])
+        rep = weir.check_data(frame(idx), bar="1D", calendar=nyse())
+        self.assertEqual(rep["W0936"].count, 5)
+        self.assertEqual(rep["W0936"].advice, "Stamp a daily bar with its session's date or its open, not its close")
+        self.assertNotIn("holiday the calendar doesn't know", rep["W0935"].message)  # the sessions have their rows
+        self.assertNotIn(self.EXTENDED, self.advice(idx, "1D", extended=("04:00", "20:00")))
+
+    def test_bars_stamped_with_their_end(self):
+        advice = self.advice(CHRISTMAS + pd.Timedelta("30min"), "30min")
+        self.assertIn("Stamp a bar with its start, not its end", advice)
+        self.assertIn(self.EXTENDED, advice)
+
+    def test_clock_hour_bars(self):
+        """10:00 to 15:00 in New York: none is on the grid from 09:30, and the message says where it starts."""
+        idx = join(*(day(d, freq="1h", open="10:00") for d in self.DAYS))
+        rep = weir.check_data(frame(idx), bar="1h", calendar=nyse())
+        self.assertEqual(rep["W0936"].count, 30)
+        self.assertIn("counted from the session's open", rep["W0936"].advice)
+        self.assertNotIn(self.EXTENDED, rep["W0936"].advice)
+        for words in ("Bars on the clock hour", "Local times without a time zone", "Bars stamped with their end"):
+            self.assertIn(words, EXPLANATIONS["W0936"])
+
+
+class SecondRows(unittest.TestCase):
+    def test_a_date_and_an_open_for_one_session(self):
+        idx = pd.DatetimeIndex(["2026-01-05 00:00", "2026-01-05 14:30", "2026-01-06"])
+        rep = weir.check_data(frame(idx), bar="1D", calendar=nyse())
+        self.assertEqual(rep.codes, ["W0936"])
+        self.assertEqual(rep["W0936"].rows.tolist(), [1])
+        self.assertEqual(rep["W0936"].message, "W0936: 1 row is off the calendar, first at 2026-01-05 14:30:00: "
+                                               "1 is a second row for a session. Keep one row for each session")
+
+    def test_beside_repeats_and_other_rows(self):
+        """Two rows at one time are W0930's alone; a Saturday is counted apart."""
+        same = pd.DatetimeIndex(["2026-01-05", "2026-01-05", "2026-01-06"])
+        self.assertEqual(weir.check_data(frame(same), bar="1D", calendar=nyse()).codes, ["W0930"])
+        idx = pd.DatetimeIndex(["2026-01-05", "2026-01-05", "2026-01-05 14:30", "2026-01-06", "2026-01-10"])
+        rep = weir.check_data(frame(idx), bar="1D", calendar=nyse())
+        self.assertEqual(rep["W0930"].rows.tolist(), [1])
+        self.assertEqual(rep["W0936"].rows.tolist(), [2, 4])
+        self.assertIn("1 starts outside every session, 1 is a second row for a session", rep["W0936"].summary)
+
+    def test_a_panel(self):
+        """Per instrument: A by date and B by open is one row each; C has both."""
+        by_date, by_open = pd.DatetimeIndex(["2026-01-05", "2026-01-06"]), pd.DatetimeIndex(["2026-01-05 14:30"])
+        for a in (by_date, by_date[:1]):  # A's last bar and B's first are then the same session
+            self.assertTrue(weir.check_data(panel(A=a, B=by_open), bar="1D", calendar=nyse()).ok)
+        df = panel(A=by_date, B=by_open, C=by_date.append(by_open).sort_values())
+        for d in (df, df.sort_index(level=[1, 0])):
+            rep = weir.check_data(d, bar="1D", calendar=nyse())
+            self.assertEqual(rep.rows("W0936").index.tolist(), [(by_open[0], "C")])
+
+
+class HolidayAdvice(unittest.TestCase):
+    """"Usually a holiday" only when no instrument has a row in the session."""
+
+    def test_a_panel(self):
+        cal, words = nyse(holidays=()), "holiday the calendar doesn't know"
+        rep = weir.check_data(panel(A=CHRISTMAS, B=CHRISTMAS), bar="30min", calendar=cal)
+        self.assertIn("A session that every instrument is missing is usually a " + words, rep["W0935"].advice)
+        rep = weir.check_data(panel(A=CHRISTMAS, B=CHRISTMAS.delete(range(13, 20))),
+                              bar="30min", calendar=nyse())  # only B misses the 24th
+        self.assertEqual(rep.gaps["whole_sessions"].tolist(), [1])
+        self.assertNotIn(words, rep["W0935"].advice)
+        off = join(CHRISTMAS[:13], CHRISTMAS[13:20] + pd.Timedelta("7min"), CHRISTMAS[20:])  # bars, but off the grid
+        self.assertNotIn(words, weir.check_data(panel(A=off, B=off), bar="30min", calendar=nyse())["W0935"].advice)
+
+    def test_overnight_sessions_touch(self):
+        """FX's Tuesday opens when Monday closes: a row at Tuesday's open is not Monday's."""
+        week = pd.date_range(ts("2026-06-07 17:00"), ts("2026-06-12 17:00"), freq="4h", inclusive="left")
+        one = panel(A=week.delete(range(6, 12)), B=week.delete(range(6, 12)))
+        self.assertIn("every instrument is missing", weir.check_data(one, bar="4h", calendar="FX")["W0935"].advice)
+
+
+class SizesAndZones(unittest.TestCase):
+    def test_an_oversized_grid_is_refused(self):
+        """Two rows ten years apart at one bar a second: refused before anything of that size is built."""
+        idx = pd.DatetimeIndex([ts("2015-01-05 09:30"), ts("2025-01-06 09:30")])
+        with mock.patch.object(checks, "_day_bars", side_effect=AssertionError("built")):
+            with self.assertRaisesRegex(ValueError, "about 31[0-9],[0-9,]+ expected bars, too many"):
+                weir.check_data(frame(idx), bar="1s", calendar="24/7")
+        with self.assertRaisesRegex(ValueError, "too many to check in one call"):
+            weir.check_data(frame(idx), bar="1s", calendar=nyse())
+        self.assertEqual(weir.check_data(frame(idx), bar="1h", calendar="24/7").codes[0], "W0935")
+        with mock.patch.object(checks, "_MAX_BARS", 10):  # about as many bars as the data has times: never refused
+            busy = pd.date_range("2026-01-01", periods=5000, freq="1min", tz="UTC")
+            self.assertTrue(weir.check_data(frame(busy), bar="1min", calendar="24/7").ok)
+
+    @staticmethod
+    def walk(zone, start, stop, minutes) -> pd.DatetimeIndex:
+        """The bars of a zone, minute by minute: where the local clock reads a multiple, or has just skipped one."""
+        z, out, before = ZoneInfo(zone), [], None
+        t, end = (dt.datetime.fromisoformat(x).replace(tzinfo=dt.timezone.utc) for x in (start, stop))
+        while t < end:
+            now = t.astimezone(z).replace(tzinfo=None)
+            now = (now - dt.datetime(1970, 1, 1)) // dt.timedelta(minutes=1)
+            if now % minutes == 0 or (before is not None and now > before + 1
+                                      and now // minutes > before // minutes):
+                out.append(t)
+            t, before = t + dt.timedelta(minutes=1), now
+        return pd.DatetimeIndex(out)
+
+    def test_every_kind_of_clock_change(self):
+        """St John's until 2011 changed at 00:01, back into the day before; Samoa skipped 30 December 2011; Cuba
+        repeats midnight and Beirut skips it; Lord Howe moves by half an hour."""
+        for zone, start, stop in (("America/St_Johns", "2010-11-05", "2010-11-10"),
+                                  ("America/St_Johns", "2010-03-12", "2010-03-16"),
+                                  ("Pacific/Apia", "2011-12-28", "2012-01-02"),
+                                  ("America/Havana", "2026-10-30", "2026-11-03"),
+                                  ("Asia/Beirut", "2026-03-27", "2026-03-31"),
+                                  ("Australia/Lord_Howe", "2026-04-03", "2026-04-07"),
+                                  ("Australia/Lord_Howe", "2026-10-02", "2026-10-06"),
+                                  (NY, "2026-03-07", "2026-03-10"), (NY, "2026-10-31", "2026-11-03")):
+            for minutes in (1, 15, 60, 240):
+                with self.subTest(zone=zone, start=start, minutes=minutes):
+                    idx = self.walk(zone, start, stop, minutes)
+                    kw = {"bar": f"{minutes}min", "calendar": "24/7", "tz": zone}
+                    self.assertTrue(weir.check_data(frame(idx), **kw).ok)
+                    k = len(idx) // 2
+                    self.assertEqual(weir.check_data(frame(idx.delete(k)), **kw).gaps["from"].tolist(), [idx[k]])
+
+    def test_a_skipped_date_has_no_daily_bar(self):
+        idx = pd.DatetimeIndex(["2011-12-28", "2011-12-29", "2011-12-31", "2012-01-01"]).tz_localize("Pacific/Apia")
+        self.assertTrue(weir.check_data(frame(idx), bar="1D", calendar="24/7", tz="Pacific/Apia").ok)
 
 
 # --- a reference, bar by bar -------------------------------------------------------------------------------

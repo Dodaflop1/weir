@@ -1233,9 +1233,10 @@ time before a listing or after a delisting is not a gap. A row whose prices are
 all missing (NaN) is still a row.
 
 `report.gaps` lists every run of missing bars, the longest first, with its
-first and last bar, how many bars it is and how many whole sessions. A whole
-missing session, on every instrument, is usually a holiday that the calendar
-doesn't know. Bars missing inside a session mean that nothing traded (thin
+first and last bar, how many bars it is and how many whole sessions. A session
+that every instrument is missing is usually a holiday that the calendar doesn't
+know; one that only some are missing is a hole in their data, or a day they
+didn't trade. Bars missing inside a session mean that nothing traded (thin
 stocks have such minutes, and many vendors send no bar for them) or that the
 data has a hole.
 
@@ -1245,19 +1246,32 @@ data has a hole.
 EXPLANATIONS["W0936"] = """Data check: rows that are not a bar of the calendar.
 
 A bar is stamped with its start, so on a calendar with sessions a row belongs
-at the open or a whole number of bars after it, before the close. The finding
-counts two kinds of other rows:
+at the open or a whole number of bars after it, before the close. The usual
+mistakes:
+
+- **Local times without a time zone.** Weir reads them as UTC, so 09:30 in New
+  York becomes 04:30 or 05:30 there. Give them their zone first:
+  `data.tz_localize("America/New_York")`.
+- **Bars stamped with their end.** A session's last bar is then at the close,
+  where no bar starts. Move the timestamps back by one bar.
+- **Bars on the clock hour.** Hourly bars at 10:00, 11:00, ... are not on New
+  York's grid, which starts at the open: 09:30, 10:30, ... Such bars are all
+  reported. Build them again from the open, or from shorter bars.
+
+The finding counts three kinds of rows:
 
 - **outside every session:** bars from before the open or after the close, on a
   holiday, or after an early close. Data with pre- and post-market bars needs a
   `Calendar` that has `extended=` sessions, and `hours="extended"`. Bars all
   one hour off for part of the year were stamped with a fixed UTC offset, not
-  in the exchange's time zone. Bars stamped with their end put one at the close.
+  in the exchange's time zone.
 - **not on the bar grid:** 15-minute bars stamped at :07, or a `bar=` that isn't
   the data's.
+- **a second row for a session:** daily bars only, one stamped with the date and
+  another with the open. Two rows at the same time are W0930's.
 
 A daily bar may be stamped with its session's open or with its date (midnight,
-UTC or in the calendar's time zone). On "24/7", daily bars start at midnight in
+UTC or in the calendar's time zone), but not with its close. On "24/7", daily bars start at midnight in
 `tz=`, which is UTC unless given.
 
 """ + _CALENDAR_CHECKS.format(code="W0936")
