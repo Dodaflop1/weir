@@ -58,6 +58,7 @@ from .diagnostics import WeirWarning
 __all__ = ["recognise"]
 
 FORMAT = 1
+NEXT = ".next"        # a file written before the ledger line that names it; it takes its place after the line
 DRAWS = 10_000        # the multiplier draws, B in design 0027 §4.6
 RETURNS = "returns"   # the pool of strategies and portfolios; a scored signal's is named after its score
 COMPARED = 64         # sampled rows compared with a frame's
@@ -420,9 +421,17 @@ _MULTIPLIERS: dict = {}
 def _multipliers(seed: int) -> _Multipliers:
     got = _MULTIPLIERS.get(seed)
     if got is None:
-        _MULTIPLIERS.clear()  # one dataset's at a time: 100 MB for ten years of days
-        got = _MULTIPLIERS[seed] = _Multipliers(seed)
+        got = _Multipliers(seed)
+    else:
+        del _MULTIPLIERS[seed]
+    _MULTIPLIERS[seed] = got  # the last used is last
     return got
+
+
+def _forget_multipliers() -> None:
+    """Keep the datasets used last, while together they are no more than one may have: 40 KB for each block."""
+    while len(_MULTIPLIERS) > 1 and sum(len(m.at) for m in list(_MULTIPLIERS.values())) > _CACHED:
+        _MULTIPLIERS.pop(next(iter(_MULTIPLIERS)), None)
 
 
 def _block_starts(us, block: int, grid, first: int) -> np.ndarray:
@@ -457,6 +466,7 @@ def _maxima(trials, seed: int, block: int, grid=None, first: int = 0) -> np.ndar
             else:
                 np.add.at(Z[:, n], np.searchsorted(starts, key), z)
         np.maximum(out, _grid_projections(Z, starts, mult.rows, _CACHED).max(axis=0), out=out)
+    _forget_multipliers()
     return out
 
 
@@ -551,8 +561,9 @@ class _Store:
     def __init__(self, path: str):
         self.dir = path
         self.manifest_path = os.path.join(path, "manifest.json")
-        self.pending_path = os.path.join(path, "manifest.next.json")  # a new one, until its line is written
-        self.broken: list = []  # the last ``read``'s lines that are gone or can't be read, acknowledged or not
+        self.pending_path = self.manifest_path + NEXT  # a new one, until its line is written
+        self.broken: list = []  # the last ``read``'s signs that lines are gone or can't be read, acknowledged or not
+        self.extra: list = []  # and the files that no line names
         self.lines_path = os.path.join(path, "ledger.jsonl")
         self.held = threading.local()
         self._mark = None  # the manifest last seen on disk, and the file's time and size
@@ -608,7 +619,7 @@ class _Store:
 
     # --- the manifest ---------------------------------------------------------------------
     def _manifest_bytes(self) -> bytes | None:
-        """The manifest as the ledger has it. A new one waits in ``manifest.next.json`` while its line is written, and
+        """The manifest as the ledger has it. A new one waits in ``manifest.json.next`` while its line is written, and
         then replaces the old one; if that last step didn't happen (a crash, a file in use), it is done here."""
         if os.path.exists(self.pending_path):
             with self._reading():
@@ -618,6 +629,19 @@ class _Store:
                         _rename(self.pending_path, self.manifest_path)
                     return data
         return _contents(self.manifest_path)
+
+    def _file(self, name: str, sha: str | None) -> bytes | None:
+        """A file as the ledger has it: ``sha`` is its recorded hash. As for the manifest, one whose last step didn't
+        happen is still under its other name, and that step is done here."""
+        path = os.path.join(self.dir, *name.split("/"))
+        data = _contents(path)
+        if sha is not None and (data is None or _sha(data) != sha):
+            waiting = _contents(path + NEXT)
+            if waiting is not None and _sha(waiting) == sha:
+                with contextlib.suppress(OSError):
+                    _rename(path + NEXT, path)
+                return waiting
+        return data
 
     def _recorded_manifest(self) -> str | None:
         """The sha256 of the manifest that the ledger's last word on it names."""
@@ -698,7 +722,8 @@ class _Store:
             raw = self._raw()
             manifest = self._manifest_bytes()
             manifest = None if manifest is None else _sha(manifest)
-            pools = self._held_now()
+            names = {f"{d}/{n}" for d, end in (("runs", ".npz"), ("maxima", ".f32")) for n in self._listing(d)
+                     if n.endswith(end)}
         whole, _, torn = raw.rpartition(b"\n")
         pieces = whole.split(b"\n") if whole else []
         lines, problems, broken = [], [], []
@@ -714,6 +739,10 @@ class _Store:
                                   "or reordered" if n > 1 else "the ledger's first lines are missing")
                     problems.append(broken[-1])
                 problems += line.get("problems", ())
+                broken += line.get("broken", ())
+                names.discard(line.get("runs"))
+                for name in line.get("extra", ()):
+                    names.discard(name)
                 if line.get("kind") == "acknowledge" and line.get("ledger") == _sha(raw[:at]):
                     problems = []  # seen, and nothing before it has changed since
                 said = line.get("manifest", said)
@@ -725,8 +754,18 @@ class _Store:
             problems.append(f"the ledger's last line was cut off ({len(torn)} bytes) and is left out")
         if manifest != said:
             problems.append("the manifest isn't the one the ledger recorded")
-        problems += [f"the pooled maxima in maxima/{n} aren't the ones the ledger recorded"
-                     for n in sorted(held) if pools.get(n) != held[n]]
+        with self._reading():
+            for n in sorted(held):
+                names.discard(f"maxima/{n}")
+                data = self._file(f"maxima/{n}", held[n])
+                if (None if data is None else _sha(data)) != held[n]:  # edited, or the lines of later runs are gone
+                    broken.append(f"the pooled maxima in maxima/{n} aren't the ones the ledger recorded")
+                    problems.append(broken[-1])
+        self.extra = sorted(names)
+        if names:
+            broken.append(f"no line of the ledger names {self.extra[0]}"
+                          + (f" and {len(names) - 1} more" if len(names) > 1 else "") + ": lines were removed")
+            problems.append(broken[-1])
         self.broken = broken
         return lines, problems
 
@@ -745,20 +784,27 @@ class _Store:
 
     def append(self, line: dict, *, rows=None, maxima=None, manifest=None, files=None) -> dict:
         """Write one line, and first the files it speaks of: ``rows`` (a sweep's, ``(rows, errors, settings)``), then
-        ``maxima`` (``{pool: a run's own maxima}``, pooled here), then ``files`` (name -> bytes). ``manifest``, a new
-        one, is written before the line too, under another name, and takes the old one's place after it. If a write
-        fails, the files are put back and the error is raised. Once the line is written, nothing raises: the run is
+        ``maxima`` (``{pool: a run's own maxima}``, pooled here), then ``files`` (name -> bytes), then ``manifest``, a
+        new one. They are written under other names, and take their places after the line, so a run that is cut short
+        before its line changes nothing. If a write fails, they are removed and the error is raised. Once the line is written, nothing raises: the run is
         recorded, so its result must be given."""
-        undo: list = []
+        made: list = []
+        staged: list = []
 
-        def put(name: str, data: bytes) -> str:
+        def put(name: str, data: bytes, now: bool = False) -> str:
             path = os.path.join(self.dir, *name.split("/"))
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            old = None
-            with contextlib.suppress(FileNotFoundError), open(path, "rb") as f:
-                old = f.read()
-            undo.append((path, old))
-            _replace(path, data)
+            if now:  # a program's text: the same program has the same one
+                if not os.path.exists(path):
+                    made.append(path)
+                    _replace(path, data)
+                return _sha(data)
+            made.append(path + NEXT)
+            staged.append(path)
+            with open(path + NEXT, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
             return _sha(data)
 
         with self.lock():
@@ -766,7 +812,7 @@ class _Store:
             before = _parse(last)
             if before is None:  # none yet, or edited (its reader says so): the numbering still goes on
                 before = {"id": self._raw()[:size].count(b"\n"), "maxima": self._held_now()} if last else {}
-            problems = []
+            problems, broken = [], []
             if torn:
                 problems.append(f"the ledger's line {before.get('id', 0) + 1} was cut off ({torn} bytes) and was "
                                 "dropped")
@@ -777,20 +823,25 @@ class _Store:
             try:
                 if rows is not None:
                     name = f"runs/{n:06d}.npz"
+                    if os.path.exists(os.path.join(self.dir, *name.split("/"))):
+                        broken.append(f"{name} was there before the ledger's line {n}: lines were removed")
                     line["runs"], line["runs_sha256"] = name, put(name, _pack(*rows))
                 for pool, own in (maxima or {}).items():
                     file = _pool_file(pool)
-                    pooled, sha = self._pooled(file)
+                    pooled, sha = self._pooled(file, held.get(file))
                     if sha != held.get(file):  # said here, before this line vouches for the file
-                        problems.append(f"the pooled maxima in maxima/{file} weren't the ones the ledger recorded")
+                        broken.append(f"the pooled maxima in maxima/{file} weren't the ones the ledger recorded")
                     now = np.maximum(pooled, own).astype("<f4").tobytes()
                     held[file] = sha if sha is not None and _sha(now) == sha else put(f"maxima/{file}", now)
                 for name, data in (files or {}).items():
-                    put(name, data)
+                    put(name, data, now=True)
                 if manifest is not None:
-                    line["manifest"] = put(os.path.basename(self.pending_path), self.text(manifest))
+                    line["manifest"] = put("manifest.json", self.text(manifest))
+                problems += broken
                 if problems:
                     line["problems"] = problems
+                if broken:
+                    line["broken"] = [*line.get("broken", ()), *broken]
                 line["maxima"] = held
                 line["prev"] = _sha(last) if last else ""
                 text = _seal(line)
@@ -809,19 +860,16 @@ class _Store:
                 finally:
                     os.close(fd)
             except BaseException as e:
-                for path, old in reversed(undo):
+                for path in made:
                     with contextlib.suppress(OSError):
-                        if old is None:
-                            os.remove(path)
-                        else:
-                            _replace(path, old)
+                        os.remove(path)
                 if isinstance(e, OSError):
                     raise OSError(e.errno, f"the ledger in {os.path.basename(self.dir)} couldn't be written, so "
                                            f"nothing is returned: {e.strerror or e}") from e
                 raise
-            if manifest is not None:
-                with contextlib.suppress(OSError):  # ``_manifest_bytes`` reads the new one, and tries again
-                    _rename(self.pending_path, self.manifest_path)
+            for path in staged:
+                with contextlib.suppress(OSError):  # ``_file`` and ``_manifest_bytes`` read the new one, and try again
+                    _rename(path + NEXT, path)
         for p in problems if line["kind"] != "acknowledge" else ():
             _warn(f"W0926: {p}; {_ACK}")
         return line
@@ -829,12 +877,10 @@ class _Store:
     def _held_now(self) -> dict:
         return {n: self._sha_of(f"maxima/{n}") for n in sorted(self._listing("maxima")) if n.endswith(".f32")}
 
-    def _pooled(self, file: str) -> tuple:
+    def _pooled(self, file: str, sha: str | None = None) -> tuple:
         """``(the pooled maxima, the file's sha256)``; nothing pooled yet, or a file of another size, is -inf."""
-        try:
-            with open(os.path.join(self.dir, "maxima", file), "rb") as f:
-                data = f.read()
-        except FileNotFoundError:
+        data = self._file(f"maxima/{file}", sha)
+        if data is None:
             return np.full(DRAWS, -np.inf, dtype=np.float32), None
         if len(data) != 4 * DRAWS:
             return np.full(DRAWS, -np.inf, dtype=np.float32), _sha(data)
@@ -848,11 +894,7 @@ class _Store:
             return rows, [None] * len(rows), None
         if "runs" not in line:
             return np.zeros(0, dtype=_ROW), [], None
-        try:
-            with open(os.path.join(self.dir, *line["runs"].split("/")), "rb") as f:
-                data = f.read()
-        except FileNotFoundError:
-            data = b""
+        data = self._file(line["runs"], line["runs_sha256"]) or b""
         if _sha(data) != line["runs_sha256"]:
             return np.zeros(0, dtype=_ROW), [], (f"{line['runs']} {'was edited' if data else 'is missing'}: the "
                                                  f"trials of the ledger's line {line['n']} are left out")
@@ -908,7 +950,7 @@ def _pack(rows, errors, settings) -> bytes:
 
     def text(v) -> str:
         v = v.item() if isinstance(v, np.generic) else v
-        v = _PATHS.sub("", v) if isinstance(v, str) else v
+        v = _no_folders(v) if isinstance(v, str) else v
         got = json.dumps(v if isinstance(v, (bool, int, float, str, type(None))) else f"<{type(v).__name__}>")
         return got if len(got) <= 200 else got[:197] + "..."
 
@@ -924,12 +966,27 @@ _PATHS = re.compile(r"""file:/+(?:[^\\/\n'\":,;()]+[\\/])*"""
                     r"""|(?<![\w./\\])(?<!:(?=//))(?:[A-Za-z]:)?[\\/]{1,2}(?:[^\\/\n'\":,;()]+[\\/])+""")
 
 
+_RELATIVE = re.compile(r"(?<![\w:/\\.~-])(?:[\w.~-]+[\\/])+(?=[\w.-]*\.[A-Za-z]\w{0,4}\b)")  # a/b/ of a/b/c.csv
+_FROM_ROOT = re.compile(r"\s*(?:file:|~|\.{1,2}[\\/]|[\\/]|[A-Za-z]:[\\/])")
+_FILE = re.compile(r"[^\\/]*\.[A-Za-z]\w{0,4}\s*$")
+_QUOTED = re.compile(r"'([^'\n]*)'|\"([^\"\n]*)\"")
+
+
+def _no_folders(text: str) -> str:
+    """A setting or a message without the folders of any path in it (design 0027, D2). A text that is a path (it starts
+    like one, or it has slashes and ends in a file name) is cut to its last part, whatever its folders are called."""
+    last = re.split(r"[\\/]", text.rstrip("\\/ "))[-1]
+    if _FROM_ROOT.match(text) or ("://" not in text and _FILE.fullmatch(last) and last != text.strip()):
+        return last
+    return _RELATIVE.sub("", _PATHS.sub("", text))
+
+
 def _said(error) -> str:
-    """A setting's error as the file keeps it: its first line (a Weir report's next lines quote the source), and no
-    folder of a path (design 0027, D2)."""
+    """A setting's error as the file keeps it: its first line (a Weir report's next lines quote the source)."""
     lines = [x.strip() for x in (error or "").split("\n") if x.strip()]
     text = " ".join(lines[:2]) if lines and lines[0].endswith(":") else "".join(lines[:1])
-    return _PATHS.sub("", text)[:300]
+    text = _QUOTED.sub(lambda m: m[0][0] + _no_folders(m[0][1:-1]) + m[0][0], text)  # as Python quotes a file's name
+    return _RELATIVE.sub("", _PATHS.sub("", text))[:300]
 
 
 # ----------------------------------------------------------------------------- the dataset
@@ -1099,10 +1156,12 @@ def _lock_away(store, manifest, name, rows, start: int, who: str) -> dict:
         now = store.manifest()
         if len(now["holdouts"]) != len(manifest["holdouts"]):
             raise ValueError(f"another process has just changed {name}'s holdout: open the dataset again")
-        last = _last_read(store.read()[0])
-        if store.broken:
-            raise ValueError(f"a holdout is refused: {store.broken[0]}, so what those runs read of {name} isn't known. "
-                             "Restore ledger.jsonl from a backup or from git first")
+        lines = store.read()[0]
+        last = _last_read(lines)
+        gone = store.broken + [p for p in (store.trials(x)[2] for x in lines) if p]
+        if gone:
+            raise ValueError(f"a holdout is refused: {gone[0]}, so what was read of {name} isn't known. Restore "
+                             f"{os.path.basename(store.dir)} from a backup or from git first")
         if last is not None and start <= last:
             raise ValueError(f"a holdout from {_short(start)} is refused: a recorded run has read {name} up to "
                              f"{_short(last)}, so those rows are not unseen. It can start after that row")
@@ -1173,7 +1232,7 @@ def _declare(store, name, rows, freq, periods, block, who, start=None) -> dict:
         if store.manifest() is not None:
             raise ValueError(f"another process has just started tracking {name}: open the dataset again")
         lines = store.read()[0]
-        if [x["kind"] for x in lines] not in ([], ["declare"]):
+        if [x["kind"] for x in lines] not in ([], ["declare"]) or store.broken:
             raise ValueError(f"{store._name('ledger.jsonl')} has records but no manifest.json beside it: put it back, "
                              "or move the directory away to start a new ledger")
         if lines:  # a declaration cut short before its manifest: start again
@@ -1235,8 +1294,8 @@ def _hashes(rows, at, salt: str, names=None) -> dict:
     dataset's id, so equal values in two datasets don't look alike."""
     out = {}
     for name, column in rows.columns().items():
-        if names is not None and name not in names:
-            continue
+        if (names is not None and name not in names) or getattr(getattr(column, "dtype", None), "kind", "") == "M":
+            continue  # a time says when, not what
         x = _values(column)
         if x is not None:
             key = salt.encode()
@@ -1244,12 +1303,14 @@ def _hashes(rows, at, salt: str, names=None) -> dict:
     return out
 
 
-def _matches(rows, sample: dict, salt: str) -> tuple:
+def _matches(rows, sample: dict, salt: str, telling: bool = False) -> tuple:
     """``(sampled rows found in these rows by time and instrument, how many of them hold the same values)``, of up to
     ``COMPARED`` of them, evenly spaced. Columns
-    are compared by name; one that is constant over the sample says nothing, and is left out."""
+    are compared by name; one that is constant over the sample says nothing, and is left out. ``telling``: a column whose sampled values are mostly different must be among them."""
     told = {n: h for n, h in sample["columns"].items() if len(set(h)) > 1}
     shared = [n for n in rows.columns() if n in told]
+    if telling and not any(2 * len(set(told[n])) > len(told[n]) for n in shared):
+        return 0, 0  # flags, hours, ranks: other data can hold the same ones by chance, or by the calendar
     if not shared or (rows.instruments is not None) != ("instrument" in sample):
         return 0, 0
     t = np.asarray(sample["t"], dtype=np.int64)
@@ -1728,9 +1789,11 @@ class Ledger:
         store = self._store
         with store.lock():
             lines, _, problems = self._read(quiet=True)
+            broken, extra = store.broken, store.extra
             raw = store._raw()
             whole = raw[:raw.rfind(b"\n") + 1]
-            store.append({"kind": "acknowledge", "reason": reason, "seen": problems, "ledger": _sha(whole),
+            store.append({"kind": "acknowledge", "reason": reason, "seen": problems, **({"broken": broken} if broken else {}),
+                          **({"extra": extra} if extra else {}), "ledger": _sha(whole),
                           "manifest": _sha(store._manifest_bytes() or b""),
                           "maxima": {**dict.fromkeys(lines[-1].get("maxima", {}) if lines else {}),
                                      **store._held_now()},
@@ -1809,7 +1872,8 @@ class Ledger:
             row = every[pick[np.argmax(every["sharpe"][pick])]] if len(pick) else None
         M = None
         if tag is None:
-            pooled, _ = self._store._pooled(_pool_file(measure))
+            file = _pool_file(measure)
+            pooled, _ = self._store._pooled(file, lines[-1].get("maxima", {}).get(file) if lines else None)
             M = pooled.astype(np.float64) if np.isfinite(pooled).all() else None
         looks = [x for x in lines if x["kind"] in LOOKS and (tag is None or x.get("tag") == tag)]
         out = {"program": None, "sharpe": math.nan, "periods": 0, "measure": measure, "tag": tag}
@@ -2028,7 +2092,7 @@ def _given(data, cols) -> tuple:
 
 def _holds(rows, sample, salt) -> bool:
     """Whether the rows are the sampled ones: most of those found by time and instrument have the same values."""
-    found, same = _matches(rows, sample, salt)
+    found, same = _matches(rows, sample, salt, telling=True)
     return found > 0 and 2 * same >= found
 
 
@@ -2184,18 +2248,37 @@ class _Several:
     def __init__(self, recorders):
         self.recorders = recorders
 
-    def backtest(self, result) -> None:
+    def _each(self, write) -> None:
+        """``write(k, recorder)`` for each. A run that one ledger has counted gives its result, though another couldn't
+        be written; that one's W0926 says so."""
         for r in self.recorders:
-            r.backtest(result)
+            if not r.untracked:
+                r.ds._check_current()  # all of them before any is written
+        failed = []
+        for k, r in enumerate(self.recorders):
+            try:
+                write(k, r)
+            except OSError as e:
+                failed.append((r, e))
+        if len(failed) == len(self.recorders):
+            raise failed[0][1]
+        for r, e in failed:
+            self.recorders.remove(r)
+            _warn(f"W0926: this run is not in {r.ds.name}'s ledger in {r.ds._store.dir} (but in another of "
+                  f"the file's ledgers): {e.strerror or e}; that ledger's counts are low")
+
+    def backtest(self, result) -> None:
+        self._each(lambda k, r: r.backtest(result))
 
     def reducer(self, freq):
         grids = [r.reducer(freq) for r in self.recorders]
         return _Grids(grids) if any(g is not None for g in grids) else None
 
     def sweep(self, sw, results, keys) -> None:
-        for k, r in enumerate(self.recorders):
-            own = [None if x is None else {**x, "ledger": x["ledger"][k] if "ledger" in x else None} for x in results]
-            r.sweep(sw, own, keys)
+        def write(k, r):
+            r.sweep(sw, [None if x is None else {**x, "ledger": x["ledger"][k] if "ledger" in x else None}
+                         for x in results], keys)
+        self._each(write)
 
     def report(self) -> dict:
         return self.recorders[0].report()

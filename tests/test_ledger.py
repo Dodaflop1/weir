@@ -898,7 +898,12 @@ class Opening(Case):
         os.remove(os.path.join(self.side, "manifest.json"))
         with self.assertRaisesRegex(ValueError, "no manifest.json"):
             self.track()
-        self.put_lines(self.lines()[:1])  # a declaration cut short before its manifest: made again
+        self.put_lines(self.lines()[:1])
+        with self.assertRaisesRegex(ValueError, "no manifest.json"):
+            self.track()  # its maxima say there were runs
+        shutil.rmtree(self.side)
+        self.track()
+        os.remove(os.path.join(self.side, "manifest.json"))  # a declaration cut short before its manifest: made again
         self.assertTrue(self.track().tracked)
         with seen() as said:
             self.open()
@@ -1278,19 +1283,26 @@ class Interrupted(Held):
             make(9).backtest(self.open())
         self.assertEqual([m[:5] for m in said], ["W0928"])
         self.assertTrue(math.isfinite(h.stats["sharpe"]))
-        self.assertTrue(os.path.exists(os.path.join(self.side, "manifest.next.json")))
+        self.assertTrue(os.path.exists(os.path.join(self.side, "manifest.json.next")))
         with seen() as said:
             ds = self.open()  # the file is free again: the step is finished
         self.assertEqual(said, [])
-        self.assertFalse(os.path.exists(os.path.join(self.side, "manifest.next.json")))
+        self.assertFalse(os.path.exists(os.path.join(self.side, "manifest.json.next")))
         self.assertEqual(ds._manifest["holdouts"][0]["state"], "spent")
 
     def test_a_disk_that_is_full_for_the_new_manifest_spends_nothing(self):
         ds = self.hold()
         before = self.lines()
-        with self.failing("manifest.next.json"), self.assertRaisesRegex(OSError, "nothing is returned"):
+
+        def full(path, mode="r", *a, **k):
+            if "w" in mode and os.path.basename(path) == "manifest.json.next":
+                raise OSError(28, "No space left on device")
+            return open(path, mode, *a, **k)
+        with mock.patch.object(ledger, "open", full, create=True), \
+                self.assertRaisesRegex(OSError, "nothing is returned"):
             ds.unlock(make(), reason="x", who="ab")
         self.assertEqual(self.lines(), before)
+        self.assertEqual([n for _, _, names in os.walk(self.side) for n in names if n.endswith(".next")], [])
         self.assertTrue(math.isfinite(ds.unlock(make(), reason="x", who="ab").stats["sharpe"]))
 
     def test_a_crash_while_a_holdout_is_added(self):
@@ -1375,6 +1387,76 @@ class Checkout(Held):
                 self.assertEqual(len(self.lines()), n + 2)
 
 
+    def test_no_holdout_after_lines_were_cut_from_the_end(self):
+        """The files the missing lines named are the sign."""
+        def trades():
+            for f in (3, 5, 9):
+                make(f).backtest(self.open())
+
+        def sweep():
+            weir.sweep(make, self.open(), grid={"fast": [3, 5]}, workers=1)
+        for name, runs, keep in (("all of them", trades, 1), ("some", trades, 2), ("a sweep", sweep, 1)):
+            for then in (lambda: None, lambda: make(11).backtest(self.open()),
+                         lambda: weir.sweep(make, self.open(), grid={"fast": [12]}, workers=1),
+                         lambda: self.open().ledger.acknowledge(reason="seen")):
+                with self.subTest(name), seen("W0926") as said:
+                    self.track()
+                    runs()
+                    good = self.lines()
+                    self.put_lines(good[:keep])
+                    for _ in range(2):  # at once, and after another run has written over the traces, or a reader's note
+                        n = len(self.lines())
+                        with self.assertRaisesRegex(ValueError, "a holdout is refused.*isn't known"):
+                            self.open(holdout="2021-01-20", who="ab")
+                        self.assertEqual(len(self.lines()), n)
+                        then()
+                    self.put_lines(good)
+                self.assertTrue(said)
+                shutil.rmtree(self.side)
+
+    def test_a_run_killed_before_its_line_leaves_no_sign(self):
+        """What it wrote waits under another name, so the ledger is whole and a holdout can still be declared."""
+        ds = self.track(bars().iloc[:300])
+        make().backtest(ds)
+        M = pooled(self)
+
+        class Killed(BaseException):
+            pass
+
+        def write(fd, data):
+            raise Killed
+        for run in (lambda: make(9).backtest(ds), lambda: weir.sweep(make, ds, grid={"fast": [2, 4]}, workers=1)):
+            with mock.patch.object(ledger.os, "write", write), mock.patch.object(ledger.os, "remove"), \
+                    self.assertRaises(Killed):
+                run()
+        self.assertTrue(os.path.exists(os.path.join(self.side, "runs", "000003.npz.next")))
+        np.testing.assert_array_equal(pooled(self), M)
+        with seen() as said, contextlib.redirect_stdout(io.StringIO()):
+            self.open(bars(), holdout=bars().index[300], who="ab").ledger.stats()
+        self.assertEqual(said, [])
+
+    def test_a_file_in_use_after_the_line(self):
+        """Its last step waits; every reader and the next run have it all the same."""
+        ds = self.track()
+        real = os.replace
+
+        def replace(a, b):
+            if b.endswith((".npz", ".f32")):
+                raise PermissionError(13, "Access is denied", b)
+            return real(a, b)
+        runs = [ds._grid().returns(make(f).backtest(bars(400)).equity) for f in (3, 5, 9)]
+        before = len(self.lines())
+        with mock.patch.object(ledger.os, "replace", replace), mock.patch.object(ledger.time, "sleep"), seen() as said:
+            weir.sweep(make, ds, grid={"fast": [3, 5]}, workers=1, freq="D")
+            make(9).backtest(ds)
+            self.assertEqual(ds.ledger.stats()["n_ledger"], 3)
+        self.assertEqual(len(self.lines()), before + 2)
+        with seen() as said2:
+            self.assertEqual(ds.ledger.stats()["n_ledger"], 3)
+        self.assertEqual(said + said2, [])
+        np.testing.assert_allclose(pooled(self), joint_maxima(runs, seed_of(ds)), atol=1e-6)
+
+
 class Copies(Held):
     def test_pickle(self):
         ds = self.hold()
@@ -1426,6 +1508,20 @@ class LongGrids(Case):
             make().backtest(ds)
             trial = ds._grid().returns(make().backtest(ds._rows.frame).equity)
         np.testing.assert_allclose(pooled(self), joint_maxima([trial], seed_of(ds)), atol=1e-6)
+
+    def test_several_datasets_keep_theirs(self):
+        first, second = ledger._multipliers(101), ledger._multipliers(102)
+        day = 86_400_000_000
+        with mock.patch.object(ledger, "_CACHED", 50):
+            for m in (first, second):
+                m.rows([k * day for k in range(20)])
+            ledger._forget_multipliers()
+            self.assertIs(ledger._multipliers(101), first)
+            self.assertIs(ledger._multipliers(102), second)
+            ledger._multipliers(103).rows([k * day for k in range(20)])
+            ledger._forget_multipliers()  # more than one may have: the one used longest ago goes
+        self.assertEqual(list(ledger._MULTIPLIERS)[-2:], [102, 103])
+        self.assertNotIn(101, ledger._MULTIPLIERS)
 
     def test_each_row_a_period(self):
         """``freq=None`` is an answer, not the default."""
@@ -1641,6 +1737,58 @@ class Recognition(Held):
         self.assertEqual(said, [])
         self.assertEqual(len(self.lines()), n)
 
+    def test_a_flag_that_agrees_is_not_the_data(self):
+        """Other prices beside another random 0/1 column, or beside the same calendar column."""
+        @signal
+        def scaled(px: Price, risk: Ratio) -> Ratio:
+            return risk
+
+        @signal
+        def other(close: Price, risk: Ratio) -> Ratio:
+            return risk
+        for k in range(20):
+            rng = np.random.default_rng(k)
+            df = bars(400)
+            ours = pd.DataFrame({"px": df["close"], "risk": rng.integers(0, 2, 400).astype(float),
+                                 "weekday": df.index.dayofweek.astype(float)})
+            self.hold(ours)
+            theirs = bars(400, seed=k + 50)[["close"]].assign(risk=rng.integers(0, 2, 400).astype(float))
+            with seen("W0927") as said:
+                other.backtest(theirs), other.backtest(theirs.assign(risk=ours["risk"]))
+                other.backtest(theirs.assign(risk=ours["weekday"], weekday=ours["weekday"]))
+            self.assertEqual(said, [])
+            self.assertEqual(self.kinds(), ["declare"])
+            with seen("W0927") as said:
+                scaled.backtest(ours)
+            self.assertEqual(len(said), 1)
+            shutil.rmtree(self.side)
+
+    def test_one_ledger_that_cannot_be_written(self):
+        df = bars()
+        one = self.track(df)
+        two = self.track(df, ledger_dir=os.path.join(self.dir, "other"))
+        real = ledger._Store.append
+
+        def broken(*stores):
+            def append(store, *a, **k):
+                if store.dir in stores:
+                    raise OSError(28, "No space left on device")
+                return real(store, *a, **k)
+            return mock.patch.object(ledger._Store, "append", append)
+        a, b = one._store.dir, two._store.dir
+        for down in (a, b):
+            for run in (lambda: make().backtest(one), lambda: weir.sweep(make, df, grid={"fast": [3, 5]}, workers=1)):
+                with broken(down), seen("W0926") as said:
+                    got = run()
+                self.assertEqual(len(said), 1)
+                self.assertIn(f"this run is not in bars.pkl's ledger in {down} (but in another of", said[0])
+                self.assertIn("No space left on device", said[0])
+                if isinstance(got, weir.SweepResult):
+                    self.assertGreaterEqual(got.report(draws=50, blocks=4)["n_ledger"], 2)
+        self.assertEqual((one.ledger.stats()["looks"], two.ledger.stats()["looks"]), (2, 2))
+        with broken(a, b), self.assertRaises(OSError):  # counted nowhere: no result
+            make().backtest(df)
+
     def test_weirs_own_runs_are_not_recognised(self):
         ds = self.track()
         frame = ds.frame()
@@ -1745,11 +1893,19 @@ class Privacy(Case):
         with open(os.path.join(self.side, ".gitattributes"), "rb") as f:
             self.assertEqual(f.read(), b"* -text\n")
 
+    def test_an_error_keeps_no_folder(self):
+        for text, want in (("OSError: [Errno 2] No such file: '/home/al/my, dir/x.csv'", "OSError: [Errno 2] No such file: 'x.csv'"),
+                           ("ValueError: bad clients/acme/a.csv, or ../k/z.csv", "ValueError: bad a.csv, or z.csv"),
+                           ("ValueError: BTC/USD isn't at https://a.org/b/c.html", "ValueError: BTC/USD isn't at https://a.org/b/c.html")):
+            self.assertEqual(ledger._said(text), want)
+
     def test_a_setting_keeps_no_folder(self):
         ds = self.track()
         given = {"/home/alice/secret/client.csv": "client.csv", "C:\\Users\\alice\\x.csv": "x.csv",
                  "\\\\server\\alice\\x.csv": "x.csv", "file:///home/alice/x.csv": "x.csv", "in:/home/alice/x": "in:x",
-                 "https://example.org/a/b": "https://example.org/a/b", "3/4 of a/b": "3/4 of a/b"}
+                 "https://example.org/a/b": "https://example.org/a/b", "3/4 of a/b": "3/4 of a/b",
+                 "../clients/acme/a.csv": "a.csv", "clients/acme/a.csv": "a.csv", "~/acme/a.csv": "a.csv",
+                 "/home/al/my, dir/x.csv": "x.csv", "BTC/USD": "BTC/USD", "clients/acme": "clients/acme"}
         weir.sweep(lambda file: make(), ds, grid={"file": list(given)}, workers=1)
         with np.load(os.path.join(self.side, "runs", "000002.npz")) as z:
             self.assertEqual([json.loads(x) for x in z["settings"][:, 0]], list(given.values()))

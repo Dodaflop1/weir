@@ -947,7 +947,9 @@ Each line of a ledger holds the hash of the line before it, and of the
 files it speaks of (design 0027, D10). They no longer agree, or the last line
 was cut off, as when a process is killed or a disk fills up. The message says
 which: a line that was edited, removed or moved, a line cut off, the pooled
-maxima, the manifest, or a sweep's file under `runs/`.
+maxima, the manifest, a sweep's file under `runs/`, or a file that no line
+names, which means lines were removed. A file open under two ledgers also
+gives it when a run could be written in one of them and not in the other.
 
 What was lost can't be counted, so the ledger's figures may be too
 favourable: they count fewer trials than were made. Restore the files from a
