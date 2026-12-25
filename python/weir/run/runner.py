@@ -421,7 +421,9 @@ class Runner:
 
     def _who(self) -> dict:
         """What names the live object's instruments, and so its orders' ids: a run's own."""
-        return {"instrument": self.name} if self.single else {"universe": self.universe}
+        if not self.single:
+            return {"universe": self.universe}
+        return {"instrument": self.name} if any(ty.is_time for _, ty in self.strategy.inputs) else {}
 
     def _event(self, event, t=None, instrument="", detail="") -> None:
         self._journal.events.write([["" if self.now == -math.inf else str(int(self.now)), event,
@@ -525,7 +527,7 @@ class Runner:
         """The run's snapshot, and what the model gave from the start of its day to it, by day: ``{t: step}``, as the
         run wrote it. ``Unusable`` when the files don't go with it."""
         s = state.read(self.run_dir, self.strategy, self.fingerprint, self.engine, self.single,
-                       self.name if self.single else None)
+                       self._who().get("instrument"))
         if s.day not in days:
             raise state.Unusable(f"{state.DAY} is of a day that the bars journal doesn't have")
 

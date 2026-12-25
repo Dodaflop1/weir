@@ -1956,12 +1956,16 @@ class Strategy(Signal):
         ``instrument`` names the market a single instrument's strategy trades,
         such as ``"EUR_USD"``. It is part of its orders' ids (design 0031),
         so give it when you send them: without it the strategy's own name is
-        used, and one strategy live on two markets gives both the same ids."""
+        used, and one strategy live on two markets gives both the same ids.
+        The ids need a ``Time`` input, so a strategy without one refuses it."""
         if instrument is not None and (universe is not None or self.futures is not None):
             raise TypeError(f"`{self.name}`: `instrument=` names a single instrument's strategy"
                             + ("; a live panel's instruments are its `universe=`" if universe is not None else ""))
         if instrument is not None and (not isinstance(instrument, str) or not instrument):
             raise TypeError(f"`{self.name}`: `instrument=` is a name such as \"EUR_USD\", not {instrument!r}")
+        if instrument is not None and not any(ty.is_time for _, ty in self.inputs):
+            raise TypeError(f"`{self.name}`: `instrument=` names its orders' ids, and without a `Time` input they have none: "
+                            "add one (`t: weir.Time`), or leave `instrument=` out")
         if self.futures is not None:  # design 0038, phase 2: contract bars through the chain stage
             from . import futures
             return futures.live(self, engine, clock, contracts)

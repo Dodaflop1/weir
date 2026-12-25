@@ -403,6 +403,7 @@ class _Model:
             self._raws(lane)
         self.times = sorted({t for lane in self.lanes.values() for t in lane.t})
         self.start, self.before = start, set()  # the bases of the orders that were over by then
+        self.held: list = []  # (instrument, position): what the model held at ``start``
         if start is not None:
             self._begin(start)
         self.named = {str(name): lane for name, lane in self.lanes.items()}  # as a record names them
@@ -429,8 +430,14 @@ class _Model:
 
     def _begin(self, start) -> None:
         """Leave out what happened before ``start`` (µs): a warm-up's orders, which nobody sent."""
+        if self.times and start > self.times[-1]:
+            raise ValueError(f"`start` is {iso(start)}, after the log's last bar ({iso(self.times[-1])}): there is nothing "
+                             "to compare. A time without a zone is read as UTC")
         for lane in self.lanes.values():
             i = bisect_left(lane.t, start)
+            q = float(lane.position[i - 1]) if i else 0.0
+            if q and q == q:
+                self.held.append((str(lane.name), q))
             keep = []
             for o in lane.orders:
                 early = [f for f in o.fills if f.bar < i]
@@ -1036,9 +1043,10 @@ class Reconciliation:
 
     # --- the money the record gives -------------------------------------------------------
     def _money(self, rows) -> None:
-        ours = lambda r: r.currency in ("", self.currency)  # noqa: E731
+        # nothing is nothing in any currency
+        ours = lambda r: r.currency.upper() in ("", self.currency) or not (r.amount or r.commission)  # noqa: E731
         self._ours = ours
-        self.left_out = sum(not ours(r) and (r.amount is not None or r.commission is not None) for r in rows)
+        self.left_out = sum(not ours(r) for r in rows)
         # commissions charged apart from the fills: only then is a fill's blank one 0. A single adjustment beside fills
         # that have theirs says nothing of the blank ones
         self._charged = any(r.kind == "commission" and ours(r) for r in rows) and not any(
@@ -1601,6 +1609,9 @@ class Reconciliation:
                          "No single commission rate of `Costs` gives the commissions paid.")
         if self.left_out:
             notes.append(f"{self.left_out} rows are in another currency and are left out of the gap.")
+        if m.held:
+            notes.append(f"The model held a position in {len(m.held)} instrument{'s' * (len(m.held) > 1)} at `start=`, "
+                         "and the account is taken to have held the same.")
         if self._early_fills:
             notes.append(f"{len(self._early_fills)} executions are dated before their order was decided: check the "
                          "record's time zone.")
@@ -1859,11 +1870,55 @@ def _zone_of(program) -> str:
 def _currency(rows, given) -> str:
     """The account's currency. Rows that name none are in it; one a row does name is never taken for it unasked, since
     a fee can be paid in another (BNB)."""
-    named = sorted({r.currency for r in rows if r.commission or r.amount} - {""})
+    if given is not None and not isinstance(given, str):
+        raise TypeError(f"`currency=` is a name such as \"USD\", not {given!r}")
+    if given is not None and not given.strip():
+        raise ValueError("`currency=` is empty: give the account's, such as \"USD\"")
+    named = sorted({r.currency.upper() for r in rows if r.commission or r.amount} - {""})
     if given is None and named:
         raise ValueError(f"the record has amounts in {', '.join(named)}: say which currency the account is in, "
                          f"`currency=\"USD\"`. Amounts in any other are left out")
-    return given or ""
+    return (given or "").strip().upper()
+
+
+def _warn(text) -> None:
+    warnings.warn(text, WeirWarning, stacklevel=engine_py._user_stacklevel())
+
+
+def _warn_left_out(rec) -> None:
+    """Amounts in another currency: a fee in BNB, or a ``currency=`` that isn't the account's."""
+    if not rec.left_out:
+        return
+    money = [r.currency.upper() for r in rec._rows if r.commission or r.amount]
+    others = ", ".join(sorted(set(money) - {"", rec.currency}))
+    n = rec.left_out
+    _warn(f"{n} amount{'s are' if n > 1 else ' is'} in {others}, not {rec.currency}, and {'are' if n > 1 else 'is'} left "
+          "out of the gap" + ("" if {"", rec.currency} & set(money) else
+                              f". The record has no amount in {rec.currency}: is it the account's currency?"))
+
+
+def _warn_held(model) -> None:
+    """A ``start=`` at which the model isn't flat: what the account held then isn't in the record."""
+    if not model.held:
+        return
+    shown = ", ".join(f"{q:g} of {name!r}" for name, q in model.held[:3])
+    more = len(model.held) - 3
+    _warn(f"at `start=` the model holds {shown}" + (f" and {more} more" if more > 0 else "") + ", and the account is taken "
+          "to hold the same. If it didn't, the positions and the gap are wrong: start where the model is flat")
+
+
+def _strangers(rec) -> str:
+    """What to add to W0946 when the record has order ids and the model knows none of them."""
+    m = rec._model
+    ids = {r.order_id.partition(".")[0] for r in rec._executions} - {""}
+    if not ids or len(rec.sync) or not any(o.fills for o in m.orders.values()):
+        return ""
+    also = _strategy_named(m)
+    if any(also.get(i, i) in m.orders or also.get(i, i) in m.before for i in ids):
+        return ""
+    name = f"`live(instrument=...)` had another name than {m.single!r}, " if m.single is not None else ""
+    return (f". None of the record's order ids is the model's: maybe {name}the strategy was changed since, or these aren't "
+            "the bars it traded on")
 
 
 def reconcile(strategy, log, fills, *, tz=None, buckets="30min", match="id", book=None, level=0.95, seed=0,
@@ -1877,9 +1932,11 @@ def reconcile(strategy, log, fills, *, tz=None, buckets="30min", match="id", boo
     ``match``: ``"id"`` joins an execution to its order by the client order id alone. ``"id_then_nearest"`` also gives
     an execution without an id to the nearest order (same instrument and side, within one bar, the nearest quantity);
     those are counted apart. ``tz`` and ``buckets`` cut the time of day (by default the zone of the program's calendar,
-    else UTC). ``book`` picks one of the record's books. ``currency`` is the account's, needed when the record names one.
+    else UTC). ``book`` picks one of the record's books. ``currency`` is the account's, needed when the record names one;
+    amounts in any other are left out, with a warning.
     ``start`` is when the orders began to be sent, for a log that begins with a warm-up: earlier orders are left out, and
-    the account is taken to hold then what the model holds.
+    the account is taken to hold then what the model holds, with a warning unless that is nothing. A time without a zone
+    is UTC.
     ``level`` is the intervals' and ``seed`` their bootstrap's: the same input gives the same report.
 
     Warns W0946, once, when executions match no order or a real position isn't the model's."""
@@ -1910,7 +1967,9 @@ def reconcile(strategy, log, fills, *, tz=None, buckets="30min", match="id", boo
                          level=level, seed=seed, currency=_currency(rows, currency))
     loose = [(r.time, str(r.instrument)) for r in rec._unexpected]
     apart = [(_micro(r.time), str(r.instrument)) for r in rec.divergence.itertuples()]
-    warn_not_the_model(strategy.name, loose, apart)
+    warn_not_the_model(strategy.name, loose, apart, _strangers(rec))
+    _warn_held(model)
+    _warn_left_out(rec)
     if rec._early_fills:
         t, inst, decided = min(rec._early_fills)
         n = len(rec._early_fills)
@@ -1920,9 +1979,10 @@ def reconcile(strategy, log, fills, *, tz=None, buckets="30min", match="id", boo
     return rec
 
 
-def warn_not_the_model(name, unexpected, diverged) -> None:
+def warn_not_the_model(name, unexpected, diverged, hint="") -> None:
     """W0946, for a finished record and for a run: ``unexpected`` and ``diverged`` are ``(time in µs, instrument)`` of
-    the executions no order matches and of each instrument's first position that isn't the model's. **Private.**"""
+    the executions no order matches and of each instrument's first position that isn't the model's. ``hint`` is added at
+    the end. **Private.**"""
     parts = []
     if unexpected:
         t, inst = min(unexpected)
@@ -1934,7 +1994,7 @@ def warn_not_the_model(name, unexpected, diverged) -> None:
         n = len(diverged)
         parts.append(f"the position isn't the model's in {n} instrument{'s' * (n > 1)}, first {inst!r} at {iso(t)}")
     if parts:
-        warnings.warn(f"W0946: the account isn't trading `{name}`: {'; '.join(parts)}", WeirWarning,
+        warnings.warn(f"W0946: the account isn't trading `{name}`: {'; '.join(parts)}{hint}", WeirWarning,
                       stacklevel=engine_py._user_stacklevel())
 
 

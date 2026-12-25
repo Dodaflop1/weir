@@ -1105,7 +1105,9 @@ A reconciliation of real fills with a strategy's own (`weir.reconcile`, design
   order the broker filled in part, didn't fill, or filled when the model didn't.
 
 The warning gives how many, and the first of each. It is raised once per
-reconciliation.
+reconciliation. When none of the record's order ids is the model's, it says so:
+the orders were probably sent under another name (`live(instrument=...)`), by
+another version of the strategy, or on other bars.
 
 Weir changes nothing: the model goes on as if its own fills had happened, so
 its backtest still equals its live run. But from the first such bar on, the

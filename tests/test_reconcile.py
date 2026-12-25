@@ -1,5 +1,6 @@
 """Design 0031, phase 1: real fills against the model's. Simulated and hand-written fills only; no network, no keys."""
 
+import collections
 import csv
 import importlib
 import io
@@ -859,11 +860,29 @@ class TheGap(unittest.TestCase):
         only = [{**usd, "currency": "BNB"}, bnb]
         with self.assertRaisesRegex(ValueError, "in BNB: say which"):
             reconcile(hand, log, record(only))
-        rec = reconcile(hand, log, record(only), currency="USDT")
+        with self.assertWarnsRegex(weir.WeirWarning, r"^2 amounts are in BNB, not USDT, and are left out of the gap\. The "
+                                                     r"record has no amount in USDT: is it"):
+            rec = reconcile(hand, log, record(only), currency="USDT")
         self.assertEqual((rec.left_out, rec.assumed, rec.gap.total["commission"]), (2, ["commission"], 0.0))
-        rec = reconcile(hand, log, record([usd, bnb]), currency="USD")
-        self.assertEqual((rec.left_out, rec.assumed), (1, ["commission"]))
-        self.assertAlmostEqual(rec.gap.total["commission"], 0.1, places=12)
+        for name in ("USD", "usd", " Usd "):
+            with self.assertWarnsRegex(weir.WeirWarning, r"^1 amount is in BNB, not USD, and is left out of the gap$"):
+                rec = reconcile(hand, log, record([usd, bnb]), currency=name)
+            self.assertEqual((rec.currency, rec.left_out, rec.assumed), ("USD", 1, ["commission"]))
+            self.assertAlmostEqual(rec.gap.total["commission"], 0.1, places=12)
+        # one the record hasn't: said, not silently a gap of 0
+        with self.assertWarnsRegex(weir.WeirWarning, "are in BNB, USD, not EUR, .*no amount in EUR"):
+            reconcile(hand, log, record([usd, bnb]), currency="EUR")
+        for bad, error in (("", ValueError), (" ", ValueError), (5, TypeError)):
+            with self.assertRaisesRegex(error, "currency="):
+                reconcile(hand, log, record([usd, bnb]), currency=bad)
+        # nothing is nothing in any currency: a commission of 0 is given, not left out
+        free = [{**usd, "commission": "0"}, {**bnb, "commission": "0"}]
+        for kw in ({}, {"currency": "USD"}, {"currency": "EUR"}):
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                rec = reconcile(hand, log, record(free), **kw)
+            self.assertEqual((rec.left_out, rec.assumed), (0, []))
+            self.assertEqual(rec.gap.total["commission"], -1.0)   # the model's: 200 units at 0.005
 
     def test_financing(self):
         name, s, df = next(c for c in CASES if c[0] == "margin")
@@ -938,6 +957,44 @@ class OneInstrument(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"fills are of 'EUR_USD', and this log's orders are named 'fx', after the "
                                                 r"strategy: pass `instrument='EUR_USD'`.*live\(instrument"):
             reconcile(fx, log, record(rows))
+
+    def test_named_otherwise_live(self):
+        """Everything misses: W0946 says why it may be. With one id of the model's, or a record without ids, it doesn't."""
+        log = fx_log()
+        rows, _ = fx_traded(log, "EUR_USD")
+        rows = [{**r, "instrument": "EURUSD"} for r in rows]
+        with self.assertWarnsRegex(weir.WeirWarning, r"^W0946: .*None of the record's order ids is the model's: maybe "
+                                                     r"`live\(instrument=...\)` had another name than 'EURUSD'"):
+            rec = reconcile(fx, log, record(rows), instrument="EURUSD")
+        self.assertEqual((rec.outcomes["full"], rec.outcomes["unexpected"]), (0, len(rows)))
+        mine = {**fx_traded(log, "EURUSD")[0][0], "instrument": "EURUSD"}
+        for other in ([mine, *rows[1:]], [{**r, "order_id": ""} for r in rows]):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                reconcile(fx, log, record(other), instrument="EURUSD")
+            self.assertTrue(any(str(w.message).startswith("W0946") for w in caught))
+            self.assertFalse(any("None of the record's" in str(w.message) for w in caught))
+        # a panel's are named by its bars: nothing about `live(instrument=)`
+        df = flip_log(1)
+        strange = [{**dict(zip(R.FILL_COLUMNS, c)), "order_id": f"w{k:013}.0"} for k, c in
+                   enumerate(SimBroker().fills(flips, df)._cells())]
+        with self.assertWarnsRegex(weir.WeirWarning, "None of the record's order ids is the model's: maybe the strategy was"):
+            reconcile(flips, df, record(strange))
+
+    def test_no_time_no_name(self):
+        """Without a ``Time`` input there is no id to name: refused, and a run of one goes on and restarts as before."""
+        with self.assertRaisesRegex(TypeError, "`hand`: `instrument=` names its orders' ids.*`Time` input they have none"):
+            hand.live(instrument="X")
+        with self.assertRaisesRegex(TypeError, "`Time` input"):
+            weir.load_state(hand, hand.live().state_bytes(), instrument="X")
+        log = hand_log(ROUND_TRIP)
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Runner(hand, bars=log, run_dir=os.path.join(tmp, "r"), instrument="X")
+            n = 0
+            while run.step() is not None:
+                n += 1
+            run.close()
+            self.assertEqual(n, len(log))
 
     def test_two_markets(self):
         """Named, they share no id; not named, they share them all."""
@@ -1029,26 +1086,83 @@ class Start(unittest.TestCase):
 
     def test_only_what_was_sent(self):
         """Over the corpus: the record from a time on, against the log with its warm-up. Every order full, no gap."""
+        level_of = lambda x: x.index.get_level_values(0)  # noqa: E731
+        seen = collections.Counter()
         for name, s, df in CASES:
-            level = df.index.get_level_values(0)
-            times = level.unique().sort_values()
+            times = level_of(df).unique().sort_values()
             if len(times) < 9:
                 continue
             start = times[len(times) // 2]
             us = start.value // 1000
             f = SimBroker().fills(s, df)
             later = Fills([r for r in f.rows if r.time >= us])
-            with warnings.catch_warnings():
-                warnings.simplefilter("error", weir.WeirWarning)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", weir.WeirWarning)
                 rec = reconcile(s, df, later, start=start)
+            # the model's own position then, and nothing else, is warned of
+            before = rec.positions[level_of(rec.positions) < start]["model"].groupby(level="instrument").last()
+            self.assertEqual(sorted(rec._model.held), sorted((str(k), v) for k, v in before.items() if v), name)
+            self.assertEqual([str(w.message)[:28] for w in caught], ["at `start=` the model holds "] * bool(rec._model.held),
+                             name)
+            seen[isinstance(s, weir.Portfolio), bool(rec._model.held)] += 1
             self.assertLessEqual(set(rec.orders["status"]), {"full", "both_missed"}, name)
             self.assertTrue(all(x == 0 for e in rec.gap._exact for x in e[3]), name)
             self.assertEqual((rec.outside, len(rec.divergence)), (0, 0), name)
             self.assertTrue((rec.orders["time"] >= start).all(), name)
             # the whole record: what was before is left out, and counted
-            whole = reconcile(s, df, f, start=start)
+            whole = quiet(reconcile, s, df, f, start=start)
             self.assertEqual(whole.outside, len(f.rows) - len(later.rows), name)
             self.assertTrue(whole.gap.total.equals(rec.gap.total), name)
+        self.assertEqual(len(seen), 4, seen)   # portfolios and strategies, flat and not
+
+    def test_a_portfolio_started_flat(self):
+        """The model holds 49.5 of A and none of B at ``start``; the account held nothing: the report can't know, and says
+        what it took."""
+        @portfolio(capital=1000.0)
+        def half(open: Price, close: Price) -> Weights:
+            return Weights(weir.where(close > 0.0, weir.where(open < 11.0, 0.5, 0.0), 0.0))
+
+        t = pd.date_range("2024-01-01", periods=5, freq="1min", tz="UTC")
+        df = pd.DataFrame([[p, p, 0.0] for k in range(5) for p in ((10.0, 12.0) if k < 3 else (12.0, 12.0))],
+                          columns=["open", "close", "_delist"], index=pd.MultiIndex.from_product([t, ["A", "B"]], names=["t", "i"]))
+        f = Fills([r for r in SimBroker().fills(half, df).rows if r.time >= t[3].value // 1000])
+        with self.assertWarnsRegex(weir.WeirWarning, r"^at `start=` the model holds 49.5 of 'A', and the account is taken to "
+                                                     r"hold the same\. If it didn't,.*start where the model is flat$"):
+            rec = reconcile(half, df, f, start=t[3])
+        self.assertIn("held a position in 1 instrument at `start=`", rec.to_markdown())
+        self.assertNotIn("49.5", rec.to_markdown())
+
+    def test_where_the_model_is_flat(self):
+        log = hand_log(ROUND_TRIP)
+        t = log.index
+        flat = [k for k, q in enumerate(hand.backtest(log).bars["position"]) if q == 0.0]
+        self.assertEqual(flat[:2], [0, 3])
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            reconcile(hand, log, SimBroker().fills(hand, log), start=t[0])
+            reconcile(hand, log, record([]), start=t[4])
+        with self.assertWarnsRegex(weir.WeirWarning, "holds 100 of 'hand', and"):
+            reconcile(hand, log, record([]), start=t[2])
+
+    def test_after_the_log(self):
+        log = hand_log(ROUND_TRIP)
+        quiet(reconcile, hand, log, record([]), start=log.index[-1])
+        for late in (log.index[-1] + pd.Timedelta("1us"), "2031-01-01"):
+            with self.assertRaisesRegex(ValueError, "`start` is .*, after the log's last bar .*nothing to compare"):
+                reconcile(hand, log, record([]), start=late)
+
+    def test_decided_before_filled_after(self):
+        """As the guide says: it is compared, so it is missed when nobody sent it."""
+        log = hand_log(ROUND_TRIP)
+        rec = quiet(reconcile, hand, log, record([]), start=log.index[1])
+        self.assertEqual(rec.orders["status"].iloc[0], "real_missed")
+        self.assertLess(rec.orders["decided"].iloc[0], log.index[1])
+
+    def test_no_zone_is_utc(self):
+        log = hand_log(ROUND_TRIP).tz_convert("America/New_York")
+        a, b = (quiet(reconcile, hand, log, record([]), start=s) for s in
+                (log.index[2], str(log.index[2].tz_convert("UTC").tz_localize(None))))
+        self.assertEqual(a._model.start, b._model.start)
 
     def test_without_it_they_are_missed(self):
         df = flip_log(4)

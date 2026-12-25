@@ -64,7 +64,7 @@ def trend(t: weir.Time, open: Price, high: Price, low: Price, close: Price) -> O
 euro = trend.live(instrument="EUR_USD")   # later: reconcile(trend, bars, fills, instrument="EUR_USD")
 ```
 
-Without it the ids are made with the strategy's name, so the same strategy live on two markets gives both the same ids, and a broker may refuse the second order. Give `load_state` the same name after a restart.
+A strategy without a `Time` input refuses `instrument=`, since its orders have no ids. Without `instrument=` the ids are made with the strategy's name, so the same strategy live on two markets gives both the same ids, and a broker may refuse the second order. Give `load_state` the same name after a restart.
 
 ## The fill record
 
@@ -142,9 +142,11 @@ Name: gap, dtype: float64
 
 The model's equity less that of an account with the real fills, split exactly into four causes: `price` (the same orders, filled at other prices), `commission`, `quantity` (units one side held and the other didn't) and `financing`. `rec.gap.bars` has them at every bar. What the record doesn't give, the model's is taken for, and the report says so: the commissions, and each of funding, borrow and interest by itself. The two sides are compared kind by kind, so a broker that calls its borrow cost interest shows it as extra interest.
 
-If the record names currencies, say which one the account is in, `currency="USD"`. Weir doesn't guess: a fee can be paid in another one, such as BNB. Amounts in any other are left out and counted.
+If the record names currencies, say which one the account is in, `currency="USD"`. Weir doesn't guess: a fee can be paid in another one, such as BNB. Amounts in any other are left out, with a warning.
 
-**If the log begins with a warm-up,** say when you began to send orders: `reconcile(..., start="2026-01-12 14:30")`. Orders from before are left out, and your account is taken to hold then what the model holds. Without `start=` they count as orders your broker missed.
+**If the log begins with a warm-up,** say when you began to send orders: `reconcile(..., start="2026-01-12 14:30")`. A time without a zone is UTC, whatever the log's zone. Orders from before are left out. Without `start=` they count as orders your broker missed.
+
+Start where the model is flat if you can. Your account is taken to hold what the model holds at that time, and Weir warns if that isn't nothing: if your account was flat instead, the positions and the gap are wrong. An order the model decided before `start` and filled after it is still compared, so it counts as missed if you didn't send it.
 
 Rows from before the log's first bar, or after its last, are left out and counted (`rec.outside`). Fills dated before their order was decided bring a warning: usually the record's times aren't in UTC.
 
