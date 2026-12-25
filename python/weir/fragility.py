@@ -560,7 +560,8 @@ def fragility(strategy, data=None, *, base=None, prepare=None, periods: int = 25
     taken from a sweep."""
     import pandas as pd
 
-    from .research import _entry_column, _entry_plan, _ranked, _warn_selected
+    from .evaluation import entry_plan
+    from .research import _entry_column, _ranked, _warn_selected
     from .sweep import sweep
 
     _check_strategy(strategy)
@@ -679,7 +680,7 @@ def fragility(strategy, data=None, *, base=None, prepare=None, periods: int = 25
         # the control under stress (D13)
         control_cols: dict = {}
         if control:
-            plan, _ = _entry_plan(res0, start)
+            plan, _ = entry_plan(res0, start)
             rng = np.random.default_rng(seed)
             columns = [_entry_column(plan, rng, res0, data, cols) for _ in range(control)]
             probe = strategy.with_entries()
