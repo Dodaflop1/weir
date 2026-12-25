@@ -4182,7 +4182,8 @@ class Broker:
         high, low or close trades its legs at the opens, or, when a pending exit or reversal replaces it, closes
         the old contract at its open (a reversal opening at the new open). Account rules: the reversal's entry is cut
         to ``max_contracts`` and counts toward the day's trades here; the checks of the equity wait for the next row
-        with prices."""
+        with prices. Where the position closed here and none is open, the equity is the cash, whatever the prices: there
+        may be no later row to count the exit on."""
         if expire:
             if self.qty != 0.0 and not _isnan(self.last_c):
                 self.pend_exit = False
@@ -4217,6 +4218,8 @@ class Broker:
                 self._rescale(1.0 if _isnan(roll_r) else roll_r, False)
                 self.expired = False
         out[0], out[1], out[2] = self.qty, self.avg, self.cash
+        if self.exits and self.qty == 0.0:
+            out[3] = self.cash
         out[8], out[10], out[11], out[13] = self.pend, self.stop, self.target, self.pend_limit
         if self._fill_bar_roll or expire:  # the levels in force from here on: the new contract's, or none once closed
             if self.margin:

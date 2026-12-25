@@ -152,6 +152,100 @@ class Hand(unittest.TestCase):
                     self.assertEqual((b["margin_capped"], b["maintenance"]), (0.0, 0.0))
 
 
+class EquityWhereThePositionCloses(unittest.TestCase):
+    """A position that closes on a row without all its prices leaves cash, which needs no price: the row's equity is the
+    cash. The data may end there, and nothing else would count the exit."""
+
+    def both(self, s, chain, tb):
+        """The backtest, the same on each engine and as the live steps."""
+        results = [quiet(s.backtest, chain, engine=e) for e in ENGINES]
+        for other in results[1:]:
+            same(results[0], other)
+        for e in ENGINES:
+            live = s.live(contracts=tb, engine=e)
+            steps = [quiet(live.update, t, bars=b) for t, b in rows_of(chain)]
+            np.testing.assert_array_equal(results[0].bars["equity"], [x.values["equity"] for x in steps if x is not None])
+        return results[0]
+
+    def expiring(self, gone):
+        """Hourly bars of 21,000 up to Z26's last hour that ends by its deadline, whose ``gone`` prices are missing."""
+        tb = table().iloc[[1]].reset_index(drop=True)
+        times = grid("2026-12-17 12:30", "2026-12-18 07:30", US_H)
+        bars = [(pd.Timestamp(int(t), unit="us", tz="UTC"), "NQZ26", 21000.0, 21000.0, 21000.0, 21000.0, 1.0) for t in times]
+        df = pd.DataFrame(bars, columns=["t", "contract", "open", "high", "low", "close", "volume"])
+        df.loc[len(df) - 1, gone] = nan
+        return tb, wf.Chain(df, tb)
+
+    def test_an_expiry_on_the_last_row(self):
+        """Two contracts at $50 each way: 200 dollars, all of them in the statistics."""
+        for gone in (["high"], ["close"], ["open", "high", "low", "close"]):
+            for kw in ({}, {"margin": Margin.per_contract(initial=100, maintenance=90)}):
+                with self.subTest(gone=gone, margin=bool(kw)):
+                    s = strategy(futures=nq(), size=contracts(2), capital=10_000,
+                                 costs=Costs(commission_per_unit=50.0), **kw)(hold)
+                    tb, chain = self.expiring(gone)
+                    res = self.both(s, chain, tb)
+                    self.assertEqual(list(res.trades["reason"]), ["expiry"])
+                    self.assertEqual((res.bars["cash"].iloc[-1], res.bars["equity"].iloc[-1]), (9_800.0, 9_800.0))
+                    self.assertAlmostEqual(res.stats()["return_pct"], -2.0)
+                    self.assertAlmostEqual(res.stats()["max_drawdown_pct"], -2.0)
+
+    def test_a_flat_row_without_prices_still_has_no_equity(self):
+        s = strategy(futures=nq(), size=contracts(2), capital=10_000)(hold)
+        tb, chain = self.expiring(["high"])
+        log = quiet(feed_live, s, chain)[0].log
+        res = quiet(s.backtest, then_a_blank_row(log, len(log) - 1))
+        self.assertEqual(list(np.isnan(res.bars["equity"].iloc[-2:])), [False, True])
+
+    def test_an_exit_that_replaces_a_roll(self):
+        """Sold at Z26's open on the row where H27, held from then on, has an open and no close; the data ends there."""
+        rows = hand_case_rows(fill_old=20900.0)[:FILL + 1]
+        rows[FILL] = two(flat(20900), (21110, nan, nan, nan))
+
+        @strategy(futures=nq(), size=contracts(1), capital=100_000, costs=Costs(commission_per_unit=5.0))
+        def s(open: P, high: P, low: P, close: P) -> Orders:
+            return Orders(entry=where(close == 19990, 1.0, 0.0), exit=close == 21000)
+        res = self.both(s, hand_chain(rows), table())
+        self.assertEqual(res.bars["equity"].iloc[-1], 100_000 + 20 * 900 - 10)
+        self.assertAlmostEqual(res.stats()["return_pct"], 17.99)
+
+    def test_a_reversal_there_has_no_equity(self):
+        """The new position has no close to be valued at."""
+        rows = hand_case_rows()[:FILL + 1]
+        rows[FILL] = two(flat(20900), (21110, nan, nan, nan))
+
+        @strategy(futures=nq(), size=contracts(1), capital=100_000)
+        def s(open: P, high: P, low: P, close: P) -> Orders:
+            return Orders(entry=where(close == 19990, 1.0, where(close == 21000, -1.0, 0.0)), when_in_position="reverse")
+        res = self.both(s, hand_chain(rows), table())
+        self.assertEqual(res.bars["position"].iloc[-1], -1.0)
+        self.assertTrue(math.isnan(res.bars["equity"].iloc[-1]))
+
+    def test_the_account_rules_days(self):
+        """The rules read no equity on a row without prices: the day's table is the last row's that has them."""
+        rules = AccountRules(calendar=CME, daily_loss=DailyLoss(3000.0))
+        s = strategy(futures=nq(), size=contracts(2), capital=10_000, bar="1h", account_rules=rules,
+                     costs=Costs(commission_per_unit=50.0))(hold)
+        tb, chain = self.expiring(["close"])
+        days = self.both(s, chain, tb).evaluation.days
+        self.assertFalse(days[["start_balance", "end_balance", "pnl"]].isna().any().any())
+        self.assertEqual(days["end_balance"].iloc[-1], 9_900.0)
+
+    def test_random_entries_take_no_row_without_prices(self):
+        """Such a row has an equity now, but the strategy still decides nothing on it."""
+        from weir.evaluation import decides, entry_plan
+        from weir.sweep import _shift_plan
+        s = strategy(futures=nq(), size=contracts(1), capital=100_000)(hold)
+        tb, chain = self.expiring(["close"])
+        res = quiet(s.backtest, chain)
+        last = len(res.bars) - 1
+        self.assertFalse(math.isnan(res.bars["equity"].iloc[last]))
+        self.assertEqual(list(np.flatnonzero(~decides(res))), [last])
+        (room, _), = entry_plan(res, 0)[0]
+        self.assertEqual(list(room), list(range(last - 1)))
+        self.assertEqual(list(_shift_plan(res, 0, 3)[0][1]), list(range(last - 1)))
+
+
 # --- random chains -------------------------------------------------------------------------------------------------
 def gapped_chain(seed, base):
     """Hourly bars (one in three) of 3 to 5 contracts moved to start near ``base``, some missing; at a roll's fill both
@@ -237,6 +331,9 @@ class RandomChains(unittest.TestCase):
             for other in results[1:]:
                 same(results[0], other, seed)
             bars, frame = results[0].bars, results[0].futures.frame
+            closed = (~np.isnan(bars["exit_price"]) & (bars["position"] == 0.0)).to_numpy()
+            blank = closed & frame[["open", "high", "low", "close"]].isna().any(axis=1).to_numpy()
+            np.testing.assert_array_equal(bars["equity"][blank], bars["cash"][blank])
             np.testing.assert_array_equal(live.log.index, frame.index)
             for row in bare_rows(frame):
                 after = quiet(s.backtest, then_a_blank_row(live.log, row), engine=ENGINES[seed % len(ENGINES)]).bars

@@ -1676,6 +1676,9 @@ impl Broker {
         self.out[0] = self.qty;
         self.out[1] = self.avg;
         self.out[2] = self.cash;
+        if self.exits > 0 && self.qty == 0.0 {
+            self.out[3] = self.cash; // closed here: no later row may count the exit
+        }
         self.out[8] = self.pend;
         self.out[10] = self.stop;
         self.out[11] = self.target;
