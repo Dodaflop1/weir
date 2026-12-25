@@ -1,6 +1,6 @@
 # Design: cross-sectional research operators and a quantile-spread report (LUC-85)
 
-Status: **Approved (owner, 11 Dec 2026)**, with every recommended answer to §8's questions accepted; the answers are recorded there. Proposed in LUC-85 (8 December 2026) and revised the same day after review. Nothing here is built yet. A throwaway prototype (§9, not committed) checked the bucket rule against case study 2 and pandas, compared three winsorising rules on outliers, and measured the regression solve against exact arithmetic.
+Status: **Approved (owner, 11 Dec 2026)**, with every recommended answer to §8's questions accepted; the answers are recorded there. Proposed in LUC-85 (8 December 2026) and revised the same day after review. **Phases 1 to 3 are built** (IR 28; [§11](#11-phases-1-to-3-as-built)); phase 4, the report and case study 2, is not. A throwaway prototype (§9, not committed) checked the bucket rule against case study 2 and pandas, compared three winsorising rules on outliers, and measured the regression solve against exact arithmetic.
 
 It extends [design 0004](0004-cross-sectional.md) (`cs_*`, `Category`, `by=`, `among=`), feeds [design 0015](0015-portfolio-broker.md)'s `@portfolio`, and shares the regression conventions of the approved [design 0019](0019-indicators.md) (§3.2 there; on branch `luc-80-indicators-design` until it merges).
 
@@ -429,3 +429,19 @@ The error grows like 1 / min(Dⱼ/Cⱼⱼ), as the last column shows. The pivot 
 - **Pooled panel regressions over a rolling window** (time × instruments).
 - **Point-in-time sector or index-membership data.** Weir takes it as an input and doesn't supply it (0004 §7).
 - **`cs_*` inside `scan` steps** (W0306, as today), and "as of" cross-sections with stale values (0004 D3).
+
+## 11. Phases 1 to 3 as built
+
+The operators, the regression, their Rust kernels and IR 28. IR N is 28, and the codes are the ones §2's D11 names. What the text above left open, or what the build made concrete:
+
+- **The hidden outputs (D9)** come after the signal's own, in the program and so in a saved file: a Rust or C user sees them, named `_cs_check0`, `_cs_check1`, and so on. A program has them when it uses `min_count=` above 1, `cs_bucket`, `cs_winsorize` with a tail above 0, or a regression, and an output reads the result. `min_count=1` compiles to the operator alone.
+- **Groups are counted from their members' rows.** Every member's row holds its group's size *n*, so the rows holding *n*, over *n*, are the number of groups. No group key is needed.
+- **A group below a regression's floor has the status NaN**, a collinear one 0, a fitted one 1. That is how W0921 and W0922 are told apart.
+- **An infinite exposure fails the pivot test** (its variation is NaN), so its group is counted under W0922, whose message says so. An infinite *y* gives NaN outputs with status 1, and no warning.
+- **r² with one exposure is clamped to at most 1**, as design 0019's amendment does for `rolling_regression`: on an exact fit the unclamped value can be 1 + 1 ulp.
+- **`cs_std` of members that are all the same infinity is 0**, by "exactly 0.0 when every member is equal". pandas gives NaN.
+- **W0228 also covers a bucket passed to any function that takes numbers** (`rolling_mean(bucket, 3)`, a branch of `where`), and an ordering against a series. A bucket's type equals `Category`, so it can be returned as one and a sweep can vary `k`.
+- **`live.short_groups` and `live.collinear`** are on a live panel and start at 0 again after a restore: they are not in the snapshot. Live doesn't warn.
+- **The regression's oracle** (§6.1) scales its tolerance by the group's largest residual. A group with as many members as the fit has coefficients has none, so there the spread of *y* is the scale.
+- **Planted bugs** also cover the shift of an absorbed group, the r² clamp and the floor with groups. "Members summed in value order" is caught by cross-sections made for `cs_std`'s squares and the regression's moments, in the golden panel and in the Python tests.
+- **Speed** is in [`bench/results.md`](../../bench/results.md).

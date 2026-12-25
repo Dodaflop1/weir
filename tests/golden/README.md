@@ -396,6 +396,14 @@ gap at the open on thin bars, so that a part of the position stays and pays.
 The portfolio and capacity files of earlier versions keep the results they had.
 `v27_future` became `v28_future`.
 
+`v28_panel_cs_research` holds every op of IR 28 (design 0024): `cs_quantile`,
+`cs_std`, `cs_winsorize`, `cs_bucket` and `cs_reg`, on twelve instruments that
+list, delist and miss bars, written by `tests/cs_research_golden_program.py`
+(`.panel-golden`), and on the first of them alone (`.golden`). Its last outputs, `_cs_check0` and so on, are the group sizes
+and the regressions' status that a Python backtest reads for W0921 and W0922.
+Every planted bug of `engine/src/cs_tests.rs` must be caught by it or by a hand
+case there. `v28_future` became `v29_future`.
+
 `snapshots/rolling_phase1.weir-state` was written by the Python engine of
 design 0019's phase 1 (main before LUC-103, when only Python ran these ops)
 after 230 rows of `v14_rolling`'s data; `rolling_phase1.ticks` holds the rows

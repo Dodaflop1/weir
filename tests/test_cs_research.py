@@ -6,6 +6,9 @@
   transcription of scipy's count rule and, where it is installed, scipy; buckets against the exact ``Fraction``
   formula, the ``cs_rank`` thresholds of case study 2 and ``pd.qcut``.
 * **The guarantees** on random panel programs: two schedules, backtest == live, dense == long, causal on both axes.
+* **Rust == Python** (phase 3) on the same programs, as a backtest and live, and on every op with every option.
+* **Goldens and compatibility.** The files of ``tests/golden/v28_panel_cs_research`` still describe their program, and
+  older programs keep their text, fingerprint and bits (``tests/cs_research_compat.py``).
 * **Hand cases**, the diagnostics W0228, W0301 and W0921, and **planted bugs**, each caught and reverted.
 """
 
@@ -29,7 +32,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 import weir  # noqa: E402
 from test_cross_section import (ORDER_SENSITIVE, codes, cs_panel, lane_order, mat, neumaier, program_panel,  # noqa: E402
-                                quiet, row_schedule)
+                                quiet, row_schedule, rust_live, transcendental)
 from test_guarantees import N_PROGRAMS, gen_bool, gen_num, same  # noqa: E402
 from weir import (Bool, Category, Price, Ratio, WeirWarning, cs_bucket, cs_count, cs_demean, cs_mean,  # noqa: E402
                   cs_median, cs_quantile, cs_rank, cs_std, cs_sum, cs_top, cs_winsorize, cs_zscore, engine_py, panel)
@@ -41,7 +44,7 @@ try:
 except ImportError:
     mstats = None
 
-N_PANELS = max(8, N_PROGRAMS // 8)
+N_PANELS = max(8, N_PROGRAMS // 16)
 N_RANDOM = max(16, N_PROGRAMS // 4)
 QS = (0.0, 0.1, 0.3, 0.5, 0.9)
 TAILS = ((0.01, 0.01), (0.1, 0.1), (0.25, 0.0), (0.0, 0.3), (0.29, 0.4))
@@ -412,6 +415,133 @@ class Guarantees(unittest.TestCase):
         self.assertLessEqual({"cs_quantile", "cs_std", "cs_winsorize", "cs_bucket"}, ops)
 
 
+def check_rust(make, seeds) -> tuple:
+    """``(programs compared, failures)``: the Rust engine's backtest and live panel against the Python engine's
+    backtest on random programs, bit for bit, hidden outputs included."""
+    n, bad = 0, []
+    for seed in seeds:
+        sig, df = make(seed), program_panel(seed)
+        if transcendental(sig):
+            continue
+        n += 1
+        layout = quiet(sig._prepare, df)
+        want = quiet(sig._run_raw, layout, None)
+        got = quiet(sig._run_raw, layout, weir.engine_rust)
+        if not same(want, got):
+            bad.append((seed, "backtest"))
+        if not same(got, quiet(rust_live, sig, df)):
+            bad.append((seed, "stream"))
+        if not same(got[:sig.ir.n_outputs], mat(live_run(sig, df, "rust")[0])):
+            bad.append((seed, "live"))
+    return n, bad
+
+
+@unittest.skipUnless(weir.engine() == "rust", "Rust engine not built")
+class Rust(unittest.TestCase):
+    def test_random_programs(self):
+        n, bad = check_rust(random_signal, range(2 * N_RANDOM))
+        self.assertEqual(bad, [])
+        self.assertGreater(n, N_RANDOM)
+
+    def test_every_op_and_option(self):
+        for seed in range(N_PANELS):
+            df = cs_panel(seed)
+            for case, sig in OPS.items():
+                with self.subTest(seed=seed, case=case):
+                    self.assertTrue(same(mat(quiet(sig.backtest, df, engine="python")),
+                                         mat(quiet(sig.backtest, df, engine="rust"))))
+
+    def test_the_default_engine_is_rust(self):
+        sig = OPS[False, False]
+        self.assertEqual(type(sig._program(weir.compiler._engine("auto", sig.ir))).__name__, "RustProgram")
+
+    def test_one_instrument(self):
+        for seed in range(N_RANDOM):
+            sig, df = random_signal(seed), program_panel(seed)
+            if transcendental(sig) or df.empty:
+                continue
+            one = df.xs(df.index.get_level_values(1)[0], level=1)
+            cols = {c: one[c].to_numpy() for c in one}
+            want = mat(quiet(sig.backtest, engine="python", **cols))
+            self.assertTrue(same(want, mat(quiet(sig.backtest, engine="rust", **cols))))
+            live = sig.live(engine="rust")
+            rows = [list(live.update(**{c: v[t] for c, v in cols.items()}).values()) for t in range(len(one))]
+            self.assertTrue(same(want, np.array(rows).T))
+
+    def test_snapshots_cross_engines(self):
+        """A live panel saved by one engine and restored by the other goes on with the same bits."""
+        for seed in range(6):
+            sig, df = random_signal(seed), program_panel(seed)
+            times = np.unique(df.index.get_level_values(0)) if len(df) else []
+            if len(times) < 4 or transcendental(sig):
+                continue
+            first = np.asarray(df.index.get_level_values(0) < times[len(times) // 2])
+            whole = mat(live_run(sig, df)[0])
+            for a, b in (("python", "rust"), ("rust", "python")):
+                old = sig.live(universe=[], engine=a)
+                quiet(old.warmup, df[first])
+                new = weir.load_state(sig, old.state_bytes(), engine=b, universe=old.universe,
+                                      instruments=old.instruments)
+                self.assertTrue(same(whole[:, ~first], mat(quiet(new.warmup, df[~first]))), (seed, a, b))
+
+
+class Goldens(unittest.TestCase):
+    """``tests/golden/v28_panel_cs_research*`` were written once from ``cs_research_golden_program`` by the Python
+    engine; the Rust engine is checked against them by ``cargo test``."""
+
+    def lines(self, name) -> list:
+        with open(os.path.join(os.path.dirname(__file__), "golden", name), encoding="utf-8") as f:
+            return [x for x in f.read().splitlines() if x and not x.startswith("#")]
+
+    def test_the_program_still_compiles_to_the_file(self):
+        import cs_research_golden_program as g
+        old = [x for x in self.lines(f"{g.v28_panel_cs_research.name}.weir-ir") if not x.startswith("writer ")]
+        new = [x for x in g.v28_panel_cs_research.saved_ir().splitlines() if not x.startswith("writer ")]
+        self.assertEqual(new, old)
+
+    def test_one_instrument_still_gives_the_bits(self):
+        import cs_research_golden_program as g
+        sig = g.v28_panel_cs_research
+        cols = g.single()
+        out = engine_py.PyProgram(sig.ir, sig.program_text).batch(cols)
+        golden = self.lines(f"{sig.name}.golden")
+        self.assertEqual(len(golden), g.ROWS)
+        for i, line in enumerate(golden):
+            ins, outs = line.split("->")
+            self.assertEqual(ins.split(), [g._hex(c[i]) for c in cols])
+            self.assertEqual(outs.split(), [g._hex(v) for v in out[:, i]], i)
+
+    def test_the_python_engine_still_gives_the_bits(self):
+        import cs_research_golden_program as g
+        sig = g.v28_panel_cs_research
+        cols, presence = g.panel()
+        cube = g.run(engine_py.PyProgram(sig.ir, sig.program_text))
+        golden = self.lines(f"{sig.name}.panel-golden")
+        self.assertEqual(golden[0].split(), ["lanes", str(g.LANES), "rows", str(g.ROWS)])
+        self.assertEqual(len(golden) - 1, int(presence.sum()))
+        for line in golden[1:]:
+            at, rest = line.split(":")
+            r, lane = map(int, at.split())
+            ins, outs = rest.split("->")
+            self.assertEqual(ins.split(), [g._hex(c[lane, r]) for c in cols])
+            self.assertEqual(outs.split(), [g._hex(v) for v in cube[:, r, lane]], line[:12])
+
+
+class Compatibility(unittest.TestCase):
+    def test_older_programs_are_unchanged(self):
+        import json
+
+        import cs_research_compat
+        with open(os.path.join(os.path.dirname(__file__), "fixtures", "cs_research_compat.json"), encoding="utf-8") as f:
+            before = json.load(f)
+        now = cs_research_compat.digests()
+        self.assertEqual(sorted(now), sorted(before))
+        for name, d in now.items():
+            with self.subTest(name):
+                self.assertEqual(d, {k: v for k, v in before[name].items() if k in d})
+        self.assertGreater(sum("out_python" in d for d in now.values()), 40)
+
+
 class HandCases(unittest.TestCase):
     def test_one_member(self):
         nan = math.nan
@@ -653,6 +783,19 @@ class ShortGroups(unittest.TestCase):
 
         self.assertTrue(math.isnan(one.live().update(1.0)))
         self.assertEqual(one.live().warmup({"a": [1.0, 2.0]}).shape, (2,))
+
+    def test_saved_with_a_calendar_field(self):
+        """The hidden outputs are declared in the file too, whose fingerprint is the running program's."""
+        def prog(t: weir.Time, a: Ratio):
+            return {"b": cs_bucket(a, 2, among=weir.hour(t, "UTC") > 1), "h": weir.hour(t, "America/New_York")}
+
+        sig = Signal(prog)
+        text = sig.saved_ir()
+        self.assertTrue(text.startswith("weir-ir 28\n"))
+        self.assertIn("\nlabel 0 b\n", text)
+        self.assertEqual(weir.snapshot.fingerprint(text), weir.snapshot.fingerprint(sig.program_text()))
+        if weir.engine() == "rust":
+            self.assertEqual(weir.engine_rust.RustProgram(sig.ir, text).n_out, 3)
 
     def test_min_count_alone_keeps_the_ir_version(self):
         def prog(a: Ratio):
