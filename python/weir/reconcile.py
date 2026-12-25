@@ -926,7 +926,7 @@ class Reconciliation:
 
     def __init__(self, model, fills, rows, *, book, tz, buckets, match, level, seed, currency):
         self.program, self.fills, self.book, self.tz = model.program, fills, book, tz
-        self._level, self._seed, self._buckets, self._match = level, seed, buckets, match
+        self._confidence, self._seed, self._buckets, self._match = level, seed, buckets, match
         self.currency = currency
         self._model, self._rows = model, rows
         self._executions = [r for r in rows if r.kind == "fill"]
@@ -1309,7 +1309,7 @@ class Reconciliation:
         w, a, bps = (filled[c].to_numpy() for c in ("q_real", "a", "a_bps"))
         mean, se, sessions = _mean(filled["session"], w, a, self._seed)
         mean_bps, se_bps, _ = _mean(filled["session"], w, bps, self._seed)
-        t = _t(sessions, 0.5 + self._level / 2)
+        t = _t(sessions, 0.5 + self._confidence / 2)
         asked = o[o["requested"].notna() & (o["requested"] > 0)]
         total = asked["requested"].sum()
         counts = o["status"].value_counts()
@@ -1435,7 +1435,7 @@ class Reconciliation:
                     + (f", book `{self.book}`" if self.book else "") + f". Times are in {self.tz}.", ""]
         out += ["## Outcomes", "", _table(["orders", "count"], [(k, str(v)) for k, v in self.outcomes.items()]), ""]
         out += ["## Slippage", "", "The adverse move from the price before costs, in basis points, weighted by quantity, "
-                f"with its {self._level:.0%} interval.", ""]
+                f"with its {self._confidence:.0%} interval.", ""]
         head = ["orders", "fills", "sessions", "mean", "median", "low", "high", "filled, model", "filled, real"]
         for by in (None, "instrument", "time_of_day", "kind", "side"):
             rows = [[str(k), *(str(int(r[c])) for c in ("orders", "fills", "sessions")),

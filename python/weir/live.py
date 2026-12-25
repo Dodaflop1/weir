@@ -1499,8 +1499,10 @@ class LivePortfolio(SplitsMixin, LivePanel):
             out = self._checked_update(t, rows)
         except BaseException:
             if self._ticks != ticks_:  # a warning made an error, raised after the engine took the rows
+                was = self._stopped
                 self._read_state()
-                self._ids.go_on(int(self._last_us), self._sent, self._stopped)
+                at = int(self._last_us)
+                self._ids.go_on(at, self._sent, self._stopped, stopped_at=None if was else (at, 0))
             raise
         names = self.signal.output_names
         nl = len(PORTFOLIO_LANE_OUTPUTS)

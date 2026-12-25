@@ -53,7 +53,7 @@ def more(d: dict) -> str:
     return json.dumps(d, sort_keys=True, separators=(",", ":")) if d else ""
 
 
-INTENT_FIELDS = ("type", "side", "reason", "qty", "price", "limit", "id")  # "id": the live layer's own (0031)
+INTENT_FIELDS = ("type", "side", "reason", "qty", "price", "limit")
 AT_CLOSE = ("close", "flat_time")
 LEVEL = "account_level"  # the id's reason for the account level: a flatten decided on its anchor bar is `account` too
 
@@ -161,6 +161,7 @@ class StrategyOrders:
         if any(u["kind"] != "entry" for u in step.unfilled):
             self.resting = True
         for it in step.intents:
+            it = {k: v for k, v in it.items() if k != "id"}  # the live layer's own (0031), which a backtest's hasn't
             reason, typ = it["reason"], it["type"]
             if reason == "entry":
                 was = self.entry[1] if self.entry is not None else None
