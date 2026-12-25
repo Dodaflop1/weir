@@ -1962,9 +1962,10 @@ class SweepResult:
         with prices before the fill), with the side of the quantity filled,
         rerun with ``with_entries()``. In each of ``runs`` runs, **one shared circular
         shift** moves every sampled setting's entries forward by the same
-        number of bars, wrapping round in the room (per instrument, the bars
-        from ``start`` to the last but one, *R* of them; an entry before
-        ``start`` wraps to the end): run *j* draws one number *u* from
+        number of bars with prices, wrapping round in the room (per instrument,
+        the bars from ``start`` on that have prices, but for the last of them,
+        *R* in all; an entry before ``start`` wraps to the end). ``start``
+        counts all rows, blank ones included. Run *j* draws one number *u* from
         (``seed``, *j*) and the shift is 1 + (*u* mod (*R* − 1)), never 0. So the
         random settings keep their real entries' number (less the rare entry
         wrapped onto a later one's bar), sides, spacing and
