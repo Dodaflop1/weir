@@ -199,8 +199,7 @@ def without_best(res, k, periods=252, freq="B"):
     """(the equity rebuilt without the ``k`` best closed trades, ``stats()`` of it): design 0026, §3.4. ``res`` is
     a ``Result`` or a ``PanelResult`` with sleeves; ``k = 0`` is the baseline's own statistics."""
     from .orders import PanelResult
-    from .relative import from_opening
-    from .research import stats
+    from .relative import from_opening, stats
 
     compounding = res.strategy.size.mode == 2.0  # percent_of_equity
     pnl = res.trades["pnl"].to_numpy(dtype=float)

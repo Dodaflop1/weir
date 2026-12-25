@@ -46,6 +46,7 @@ from .compiler import Layout, Signal, _engine
 from .diagnostics import WeirWarning
 from .orders import EXIT2_EMPTY, Strategy, roll_fills
 from .portfolio import Portfolio, PortfolioResult
+from .relative import from_opening, resampled
 from .snapshot import fingerprint as _ir_fingerprint
 
 STATS = ("sharpe", "sharpe_lo", "sharpe_hi", "return_pct", "max_drawdown_pct", "trades", "win_rate_pct",
@@ -273,7 +274,7 @@ def _period_map(index, freq) -> np.ndarray:
     if not (isinstance(index, pd.DatetimeIndex) and freq):
         return np.arange(T, dtype=np.int64)
     order = np.argsort(index.asi8, kind="stable")
-    first = pd.Series(np.arange(T, dtype=float), index=index[order]).resample(freq).min().to_numpy()
+    first = resampled(pd.Series(np.arange(T, dtype=float), index=index[order]), freq, "min").to_numpy()
     ok = ~np.isnan(first)
     pos, starts = np.flatnonzero(ok), first[ok].astype(np.int64)
     out = np.empty(T, dtype=np.int64)
@@ -301,14 +302,14 @@ class _Last:
         idx = e.index
         n = len(idx)
         if n == 0 or not idx.is_monotonic_increasing:
-            return e.resample(self.freq).last()
+            return resampled(e, self.freq, "last")
         key = (n, idx.asi8[0], idx.asi8[-1])
         got = self.bins.get(key)
         if got is not None:
             self.bins.move_to_end(key)
         else:
-            pos = pd.Series(np.arange(n, dtype=np.float64), index=idx).resample(self.freq)
-            first, last = pos.min(), pos.max()
+            pos = pd.Series(np.arange(n, dtype=np.float64), index=idx)
+            first, last = resampled(pos, self.freq, "min"), resampled(pos, self.freq, "max")
             ok = np.flatnonzero(first.notna().to_numpy())
             got = self.bins[key] = (first.index, ok, first.to_numpy()[ok].astype(np.int64),
                                     last.to_numpy()[ok].astype(np.int64))
@@ -345,7 +346,7 @@ def period_returns(equity, freq, last=None):
 
     e = equity
     if isinstance(e.index, pd.DatetimeIndex) and freq:
-        e = e.resample(freq).last() if last is None else last(e)
+        e = resampled(e, freq, "last") if last is None else last(e)
     return e.ffill().pct_change()
 
 
@@ -547,7 +548,6 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
     ``absent_fills``: a portfolio's fills in instruments without a row."""
     import pandas as pd
 
-    from .relative import from_opening
     from .research import _stats
 
     if isinstance(prog, Portfolio):

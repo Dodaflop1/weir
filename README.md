@@ -305,6 +305,7 @@ live state: 87 floats (696 bytes), O(1) work per tick
 **NaN semantics.** The rules are the same in both engines and match pandas defaults, except for `ewm(span=)`, which skips a NaN as pandas does with `ignore_na=True` but is NaN on that bar, where pandas repeats the last value:
 - Windowed operators return NaN until they are full, and while any NaN is inside the window. Time windows instead skip NaNs, as pandas' `rolling("5min")` does (see [Time windows](#time-windows)).
 - An infinite value makes `rolling_sum`, `rolling_mean`, `rolling_var`, `rolling_std` and `zscore` over a number of bars NaN while it is in the window, and for up to `n - 1` bars after it has left. Time windows are right again as soon as it leaves.
+- An infinite value makes `cumsum`, `expanding_mean` and `expanding_std` NaN for the rest of the run, from the next bar at the latest; in pandas, `cumsum()` stays infinite and `expanding()` skips the value.
 - `rolling_count(cond, n)` follows the window rule above: NaN for the first `n - 1` ticks and while a NaN `cond` is in the window.
 - `bars_since(cond)` is NaN until `cond` has been true once, and on a tick where `cond` is NaN. A NaN tick does not reset the count but still counts as a tick that passed: `[True, NaN, False]` gives `[0, NaN, 2]`.
 - `cumsum`/`cummax`/`ema` return NaN at a NaN tick and leave their state unchanged. `scan` does the same when any state-free value its step reads is NaN, so warm-up can't poison the state.
