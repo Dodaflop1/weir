@@ -1782,17 +1782,25 @@ class Signal:
         W0934, which reads the run). A sweep warns from them for each setting that shares the layout, as each
         setting run alone would. Before them, how the data was laid out: W0937-W0939 and W0983."""
         if not self._entries_from_probe:
-            self._given_warnings(layout.cache["given"], layout.kind is None)
+            self._given_warnings(layout.cache["given"], layout.kind is None, layout.index)
         dc = layout.cache.get("checks")
         for f in dc.bars if dc is not None else ():
             checks.warn(f)
 
     _entries_from_probe = False  # a strategy's `with_entries()` runs, whose own backtest has already warned
 
-    def _given_warnings(self, found, one: bool) -> None:
-        """The findings of ``checks.given``, and W0938 for ``one`` instrument's data."""
-        for f in found + ([checks.alone(self)] if one and not self._on_chain else []):
-            checks.warn(f)
+    def _given_warnings(self, found, one: bool, index=None, told: set | None = None) -> None:
+        """The findings of ``checks.given``, and W0938 for ``one`` instrument's data, indexed by ``index``. ``told``:
+        the codes a live object has shown, which it doesn't repeat at every ``warmup``. Rows back in time are the
+        data's, not the set-up's: W0937 is shown each time."""
+        told = set() if told is None else told
+        if one and not self._on_chain and "W0938" not in told:
+            found = found + [checks.safely(checks.alone, self, checks._is_datetime(index))]
+        for f in found:
+            if f is not None and f.code not in told:
+                checks.warn(f)
+                if f.code != "W0937":
+                    told.add(f.code)
 
     @staticmethod
     def _lane_events(decl, table, g, warn_level):
@@ -2416,6 +2424,7 @@ class LiveSignal(EventsMixin):
             from .orders import SPLIT_INPUT, split_value
             self._checked += [(i, split_value) for i, n in enumerate(self._names) if n == SPLIT_INPUT]
         self._converts = bool(self._times or self._ticks or self._checked)
+        self._told: set = set()  # the codes about how its data is laid out that a warmup has shown
         self._row = 0
         self._events = None
         self._watch = signal.ir.adjusted  # design 0020: the runtime checks, on each row (W0217, W0218)
@@ -2589,7 +2598,7 @@ class LiveSignal(EventsMixin):
                 self._log[n] += ticks.prices(arr, ty.tick).tolist() if ty.tick is not None else list(map(float, arr))
         if tables is not None:
             self._sync()
-        self.signal._given_warnings(found, True)
+        self.signal._given_warnings(found, True, index, self._told)
         return out, index, arrays
 
 

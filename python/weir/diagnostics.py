@@ -1223,14 +1223,17 @@ EXPLANATIONS["W0937"] = """Runtime warning: some rows go back in time.
 Weir reads one instrument's rows from top to bottom. After a row that is
 earlier than the one before it, an average or a signal can use data from its
 own future. The warning gives the count and the first such row. Sort the data
-by time before the backtest, for example with `data.sort_index()`.
+by time before the backtest, for example with
+`data.sort_index(kind="stable")`, which keeps rows with equal times in order.
+If the table holds several instruments, sorting isn't enough: index it by time
+and instrument (`weir explain W0939`).
 
 Bars stamped in local time go back one hour when the clocks do. Use UTC times,
 or an index with a time zone.
 
-If every row is earlier than the one before it, the data is newest first, as
-some vendors send it. A backtest refuses such data with a `ValueError`, when
-it has more than two rows. `weir.check_data` reports it under this code. A
+If the times never increase from row to row, the data is newest first, as some
+vendors send it. A backtest refuses such data with a `ValueError`, when it has
+more than two different times. `weir.check_data` reports it under this code. A
 program with a `Time` input refuses any step back, and so does a panel.
 
 A plain date column, or data without a pandas `DatetimeIndex` (Polars, Arrow,
@@ -1251,10 +1254,12 @@ capital, `capital / n`, so with one instrument the rest is never used.
 Usually the data holds several instruments, but as an ordinary table. Weir
 takes several instruments as a pandas DataFrame indexed by time and
 instrument: `data.set_index(["timestamp", "instrument"])`, with the names of
-your own columns. If you meant to run one instrument, nothing is wrong.
+your own columns, or `data.set_index("instrument", append=True)` when the
+times are the index already. If you meant to run one instrument, nothing is wrong.
 
 Any backtest makes this check, a signal's too, and so does a live `warmup`. It
-warns once per backtest and never changes a result. Silence it with
+warns once per backtest, and once per live object. It never changes a result.
+Silence it with
 `warnings.filterwarnings("ignore", message="W0938")`."""
 
 
@@ -1267,30 +1272,35 @@ mixes their prices.
 
 Index the table by time and instrument, and each instrument runs on its own:
 `data.set_index(["timestamp", "instrument"])`, with the names of your own
-columns. If the table really is one series, such as futures contracts joined
+columns, or `data.set_index("instrument", append=True)` when the times are the
+index already. If the table really is one series, such as futures contracts joined
 end to end with the contract's name beside each bar, nothing is wrong.
 
 Any backtest makes this check, a signal's too, and so does a live `warmup`. It
-warns once per backtest and never changes a result. Silence it with
+warns once per backtest, and once per live object. It never changes a result.
+Silence it with
 `warnings.filterwarnings("ignore", message="W0939")`."""
 
 
 EXPLANATIONS["W0983"] = """Runtime warning: whole-number times that look like another unit.
 
 Weir reads a time given as a whole number as microseconds since 1970. Times in
-seconds or milliseconds, or dates such as 20240101, then all fall in the first
-weeks of 1970. `year(t)` gives 1970, and a window of five days covers
+seconds or milliseconds, or dates such as 20240101 or 202401010930, then all
+fall in 1970. `year(t)` gives 1970, and a window of five days covers
 everything. In an event or actions table it is worse: a `known_at` in 1970
 makes every event known from the first bar. The warning names the unit the
-numbers look like, and the dates Weir read. Convert the times first:
-`pd.to_datetime(t, unit="s")`, or `unit="ms"`, or `format="%Y%m%d"`.
+numbers look like, and the dates Weir read. Convert the times first, with
+`pd.to_datetime(t, unit="s")` or `unit="ms"`. For dates written as numbers, use
+`pd.to_datetime(pd.Series(t).astype(str), format="%Y%m%d")`. Numbers given as
+text are checked too, and so is the `known_at` of `live.event(...)`.
 
 Numbers that only count ticks from 0 look the same. If yours do, nothing is
 wrong. Nanoseconds are too large to be microseconds, so they are refused with
 an error that says so.
 
 Any backtest makes this check, a signal's too, and so does a live `warmup`. It
-warns once per backtest and never changes a result. Silence it with
+warns once per backtest, and once per live object. It never changes a result.
+Silence it with
 `warnings.filterwarnings("ignore", message="W0983")`."""
 
 

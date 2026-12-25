@@ -6,6 +6,7 @@ import os
 import sys
 import unittest
 import warnings
+from unittest import mock
 
 import numpy as np
 import pandas as pd
@@ -93,6 +94,30 @@ class BackInTime(unittest.TestCase):
             average.backtest(b.iloc[[2, 1, 0]])
         with self.assertRaisesRegex(ValueError, "newest first"):  # a missing time doesn't hide it
             average.backtest(b.iloc[::-1].set_index(b.index[::-1].insert(0, pd.NaT)[:-1]))
+
+    def test_repeated_times_do_not_hide_newest_first(self):
+        b = bars(400)[::-1]
+        for data in (pd.concat([b.iloc[:10], b.iloc[[9]], b.iloc[10:]]), b.iloc[[0, 0, 1, 1, 2]], b.iloc[[0, 1, 2, 2]]):
+            with self.assertRaisesRegex(ValueError, "newest first"):
+                average.backtest(data)
+            self.assertIn("newest first", str(weir.check_data(data)["W0937"]))
+        self.assertEqual(recorded(average.backtest, b.iloc[[0, 0, 1, 1]])[1], ["W0937"])  # two different times
+        self.assertEqual(recorded(average.backtest, b.iloc[[0, 0, 0]])[1], [])
+
+    def test_the_advice_is_a_stable_sort(self):
+        """Following it keeps rows with equal times in order."""
+        b = bars(300)
+        data = b.assign(row=np.arange(300.0)).set_axis(b.index[np.arange(300) // 3])[150:]
+        data = pd.concat([data, b.assign(row=-1.0)[:3]])
+        text = recorded(average.backtest, data)[2][0]
+        self.assertIn('`data.sort_index(kind="stable")`', text)
+        rows = data.sort_index(kind="stable").row.to_numpy()[3:]
+        self.assertTrue(np.all(np.diff(rows) > 0))
+        with self.assertRaisesRegex(ValueError, r'data\.sort_index\(kind="stable"\)'):
+            average.backtest(b[::-1])
+        column = b.iloc[[1, 0, 2]].rename_axis("when").reset_index()
+        found = weir.check_data(column, columns={"time": "when"})["W0937"]
+        self.assertIn('`data.sort_values("when", kind="stable")`', found.advice)
 
     def test_a_sweep_reports_the_error(self):
         def make(n):
@@ -198,6 +223,83 @@ class Instruments(unittest.TestCase):
         many = table(tuple("ABCDE")).reset_index()
         self.assertIn("holds 5 instruments (A, B, C, ...)", recorded(average.backtest, many)[2][0])
 
+    def test_the_advice_runs(self):
+        """With the times as the index, and as a column; and no advice to sort a table of several instruments."""
+        dated = table().reset_index("instrument")
+        call = '`data.set_index("instrument", append=True)`'
+        want = average.backtest(table())
+        for prog, data in ((average, dated), (rank, dated)):
+            for text in recorded(prog.backtest, data)[2]:
+                self.assertIn(call, text)
+        np.testing.assert_array_equal(average.backtest(dated.set_index("instrument", append=True)), want)
+        flat = dated.reset_index()
+        self.assertIn('`data.set_index(["timestamp", "instrument"])`', recorded(average.backtest, flat)[2][0])
+        np.testing.assert_array_equal(average.backtest(flat.set_index(["timestamp", "instrument"])), want)
+        stacked = dated.sort_values("instrument", kind="stable")
+        _, codes, text = recorded(average.backtest, stacked)
+        self.assertEqual(codes, ["W0937", "W0939"])
+        for t in [text[0], weir.check_data(stacked)["W0937"].advice]:
+            self.assertIn(call, t)
+            self.assertNotIn("sort", t)
+        with self.assertRaisesRegex(ValueError, "newest first.*several instruments.*append=True") as e:
+            average.backtest(dated[::-1])
+        self.assertIn('data.set_index("instrument", append=True).sort_index(kind="stable")', str(e.exception))
+        average.backtest(dated[::-1].set_index("instrument", append=True).sort_index(kind="stable"))
+
+    def test_odd_instrument_values_never_stop_a_run(self):
+        class NoName:
+            def __str__(self):
+                raise RuntimeError("no name")
+
+        class NoHash:
+            __hash__ = None
+        close = np.arange(6.0) + 1.0
+        want = average.backtest(close=close)
+        odd = ["AAPL", np.array("AAPL"), 7, {"a": 1}, [{"a": i} for i in range(6)], [[i] for i in range(6)],
+               [NoName() for _ in range(6)], [NoHash() for _ in range(6)], np.ones((6, 2)), [pd.NaT] * 6]
+        for v in odd:
+            for data in ({"close": close, "instrument": v}, None):
+                with self.subTest(v=type(v).__name__):
+                    out, codes, _ = recorded(average.backtest, data) if data else recorded(
+                        average.backtest, close=close, instrument=v)
+                    self.assertEqual(codes, [])
+                    np.testing.assert_array_equal(out, want)
+        try:
+            import polars as pl
+            import pyarrow as pa
+        except ImportError:
+            return
+        for v in odd[4:6]:
+            for data in (pl.DataFrame({"close": close, "instrument": v}), pa.table({"close": close, "instrument": v})):
+                out, codes, _ = recorded(average.backtest, data)
+                self.assertEqual(codes, [])
+                np.testing.assert_array_equal(np.asarray(out), want)
+
+    def test_a_check_that_fails_is_no_finding(self):
+        """Every check, not only the instruments': the run goes on, with the same bits."""
+        from weir import checks
+        want = timed.backtest(bars()).to_numpy()
+        us = (bars().index - pd.Timestamp("1970-01-01")) // pd.Timedelta("1us")
+        for name in ("_instruments", "units", "w0937", "alone"):
+            with mock.patch.object(checks, name, side_effect=RuntimeError("planted")) as planted:
+                out, codes, _ = recorded(timed.backtest, t=us, close=bars().close.to_numpy())
+                np.testing.assert_array_equal(out, want)
+                recorded(average.backtest, bars().iloc[[1, 0, 2]])
+                recorded(rank.backtest, bars())
+                self.assertTrue(planted.called)
+                self.assertEqual(codes, [])
+
+    def test_the_names_in_a_numpy_text_column(self):
+        """Counted by comparing when they are few: the same count and first names as from Python objects."""
+        g = np.random.default_rng(0)
+        for k in (1, 2, 3, 8, 9, 40):
+            names = np.array([f"S{i}" for i in range(k)])[g.integers(0, k, 5000)]
+            for late in (names, np.concatenate([np.repeat(names[:1], 2000), names])):
+                close = np.ones(len(late))
+                got = recorded(average.backtest, close=close, instrument=late)[2]
+                self.assertEqual(got, recorded(average.backtest, close=close, instrument=late.astype(object))[2])
+                self.assertEqual(len(got), int(k > 1))
+
     def test_instrument_columns_that_are_silent(self):
         self.assertEqual(recorded(average.backtest, bars().assign(instrument="A"))[1], [])
         some = bars().assign(instrument=["A", None] * 30)  # a missing name is not another instrument
@@ -292,6 +394,52 @@ class Units(unittest.TestCase):
             actions = pd.DataFrame({"effective": [effective], "kind": ["split"], "value": [2.0]})
             self.assertEqual(recorded(split_adjusted.backtest, bars(9), actions=actions)[1], want)
 
+    def test_dates_with_a_time_and_text(self):
+        when = pd.date_range("2024-01-02 09:30", periods=self.N, freq="D")
+        want = timed.backtest(bars(self.N).set_axis(when)).to_numpy()
+        close = bars(self.N).close.to_numpy()
+        for how in ("%Y%m%d%H%M", "%Y%m%d%H%M%S"):
+            t = np.array([int(x) for x in when.strftime(how)])
+            _, codes, text = recorded(timed.backtest, t=t, close=close)
+            self.assertEqual(codes, ["W0983"])
+            self.assertIn("look like dates such as 2024", text[0])
+            self.assertIn(f'`pd.to_datetime(pd.Series(...).astype(str), format="{how}")`', text[0])
+            fixed = pd.to_datetime(pd.Series(t).astype(str), format=how)
+            np.testing.assert_array_equal(np.asarray(timed.backtest(t=fixed, close=close)), want)
+        text = [str(x) for x in self.times(1)]
+        for t in (text, np.array(text), pd.Series(text), pd.Series(text, dtype=object)):
+            _, codes, said = recorded(timed.backtest, t=t, close=close)
+            self.assertEqual(codes, ["W0983"])
+            self.assertIn('`pd.to_datetime(pd.to_numeric(...), unit="s")`', said[0])
+            self.assertEqual(pd.Series(pd.to_datetime(pd.to_numeric(t), unit="s"))[0], pd.Timestamp("2024-01-02"))
+        self.assertEqual(recorded(timed.backtest, t=[str(x) for x in self.times(10 ** 6)], close=close)[1], [])
+        real = np.arange(self.N) * 86_400_000_000 + 19_900_800_000_000  # daily from 19 August 1970
+        self.assertEqual(recorded(timed.backtest, t=real, close=close)[1], [])
+
+    def test_a_pushed_event(self):
+        """`live.event(known_at=...)`, once per live object, for a signal, a panel and a strategy that splits."""
+        @signal
+        def latest(t: Time, ev: Events(v=Ratio, bar="1D")) -> Ratio:
+            return ev.v
+
+        @strategy(size=units(1), splits=True)
+        def splitting(t: Time, open: Price, high: Price, low: Price, close: Price) -> Orders:
+            return Orders(entry=close > 0.0 * close)
+        t0 = 1704153600
+        for scale, want in ((1, ["W0983"]), (1000, ["W0983"]), (10 ** 6, [])):
+            def push(live, *who, known=scale):
+                for i in range(3):
+                    live.event("ev", *who, known_at=(t0 + i) * known, v=1.0)
+            self.assertEqual(recorded(push, latest.live())[1], want)
+            self.assertEqual(recorded(push, latest.live(universe=["A"]), "A")[1], want)
+
+            def split(live, known=scale):
+                for i in range(2):
+                    live.event("actions", known_at=(t0 + i) * known, effective=pd.Timestamp("2024-02-01") +
+                               pd.Timedelta(days=i), split=2.0)
+            self.assertEqual(recorded(split, splitting.live())[1], want)
+        self.assertEqual(recorded(latest.live().event, "ev", known_at=pd.Timestamp("2024-01-02"), v=1.0)[1], [])
+
     def test_ticks_counted_from_zero_only_warn(self):
         @signal
         def years(t: Time) -> Ratio:
@@ -308,9 +456,34 @@ class Units(unittest.TestCase):
         with self.assertRaises(ValueError) as e:
             timed.backtest(t=np.full(self.N, np.nan), close=close)
         self.assertNotIn("look like", str(e.exception))
+        with self.assertRaises(ValueError) as e:  # no date in seconds: only not a whole number
+            timed.backtest(t=np.arange(self.N) + 0.5, close=close)
+        self.assertNotIn("look like", str(e.exception))
 
 
 class Once(unittest.TestCase):
+    def test_a_live_object_says_it_once(self):
+        """However many times it is fed; but rows back in time are each data's own."""
+        b, flat = bars(), table().reset_index()
+
+        def feed(live, data, n=2):
+            for i in range(0, 20, n):
+                live.warmup(data.iloc[i:i + n])
+        self.assertEqual(recorded(feed, rank.live(), b, 1)[1], ["W0938"])
+        self.assertEqual(recorded(feed, average.live(), flat)[1], ["W0939"])
+        seconds = b.reset_index(drop=True).assign(t=1704153600 + np.arange(len(b)) * 86400)
+        self.assertEqual(recorded(feed, timed.live(), seconds)[1], ["W0983"])
+        long = pd.concat({"A": seconds.set_index("t")}, names=["instrument", "t"]).swaplevel()
+        self.assertEqual(recorded(feed, timed.live(universe=["A"]), long)[1], ["W0983"])
+        self.assertEqual(recorded(feed, average.live(), b.iloc[::-1])[1], ["W0937"] * 10)
+
+        with warnings.catch_warnings():  # a warmup refused by a warning made an error has not said it yet
+            warnings.simplefilter("error")
+            live = rank.live()
+            for _ in range(2):
+                with self.assertRaisesRegex(WeirWarning, "W0938"):
+                    live.warmup(b)
+
     def test_a_sweep_warns_once_per_code(self):
         def make(n):
             @strategy(size=units(1), sleeves=2)

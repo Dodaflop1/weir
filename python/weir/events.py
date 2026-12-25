@@ -723,8 +723,9 @@ def prepare(decl: EventDecl, table, *, single: bool) -> EventTable:
     E = len(known)
     if E and not log:  # events stamped in seconds are all in 1970: visible from the first row
         from . import checks
-        checks.warn(checks.units(f"known_at` of `{name}", cols["known_at"] if "known_at" in cols else index,
-                                 np.array([known.min(), known.max()])))
+        raw = cols["known_at"] if "known_at" in cols else index
+        ends = np.array([known.min(), known.max()])
+        checks.warn(checks.safely(checks.units, f"known_at` of `{name}", raw, ends, True))
     reported = known
     if log:
         reported = np.asarray(_known_at({"known_at": cols[LOG_MARK]}, None, decl, name, log), dtype=np.float64)

@@ -17,18 +17,37 @@ import math
 import numpy as np
 
 MAX_US = 2.0 ** 53
-# What whole numbers that aren't microseconds are usually mistaken for: (from, below, the unit, how pandas reads it).
-# As microseconds, all but the last would be within 49 days of 1970: 4.2e12 is milliseconds up to 2103.
-UNITS = ((1.9e7, 2.2e7, "dates such as 20240101", 'format="%Y%m%d"'),
-         (0.0, 1e10, "seconds since 1970", 'unit="s"'),
-         (1e10, 4.2e12, "milliseconds since 1970", 'unit="ms"'),
-         (1e17, math.inf, "nanoseconds since 1970", 'unit="ns"'))
+# What whole numbers that aren't microseconds are usually mistaken for: (from, below, the unit, how pandas reads it,
+# the first of 1990 in it). As microseconds, all but nanoseconds would be in 1970.
+_DATES = ((1.9e7, 2.2e7, "dates such as 20240101", "%Y%m%d"),
+          (1.9e11, 2.2e11, "dates such as 202401010930", "%Y%m%d%H%M"),
+          (1.9e13, 2.2e13, "dates such as 20240101093000", "%Y%m%d%H%M%S"))
+_UNITS = ((0.0, 1e10, "seconds since 1970", 'unit="s"', 631_152_000.0),
+          (1e10, 4.2e12, "milliseconds since 1970", 'unit="ms"', 631_152_000_000.0),  # up to 2103
+          (1e17, math.inf, "nanoseconds since 1970", 'unit="ns"', 0.0))
 
 
-def unit_of(top: float) -> tuple | None:
-    """What whole-number times whose largest size is ``top`` look like, as ``(the unit, how pd.to_datetime reads
-    it)``, or None when they can be microseconds since 1970 (the limits ``weir run`` refuses, design 0034)."""
-    return next(((what, how) for low, high, what, how in UNITS if low <= top < high), None)
+def unit_of(*times, modern=False) -> tuple | None:
+    """What whole-number ``times`` (of a column: its first and last) look like, as ``(the unit, the call that
+    converts it)``, or None when they can be microseconds since 1970. Dates must read as dates at both ends.
+    ``modern``: seconds and milliseconds only when they give a date from 1990 on."""
+    top = max(map(abs, times))
+    for low, high, what, how in _DATES:
+        if low <= top < high and _reads(top, how):
+            # as text: pandas 3 warns that it will read whole numbers with a format as times since 1970
+            call = f'pd.to_datetime(pd.Series(...).astype(str), format="{how}")'
+            return (what, call) if all(_reads(x, how) for x in times) else None
+    return next(((what, f"pd.to_datetime(..., {how})") for low, high, what, how, since in _UNITS
+                 if low <= top < high and (not modern or top >= since)), None)
+
+
+def _reads(x: float, how: str) -> bool:
+    """Whether the digits of ``x`` are a date written as ``how``."""
+    try:
+        _dt.datetime.strptime(str(int(x)), how)
+    except ValueError:
+        return False
+    return True
 
 
 def check_timezone(tz) -> str | None:
@@ -66,9 +85,9 @@ def to_us(values, name="t") -> np.ndarray:
     bad = ~np.isfinite(arr) | (arr != np.floor(arr)) | (np.abs(arr) > MAX_US)
     if bad.any():
         i = int(np.argmax(bad))
-        unit = unit_of(abs(arr[i]))
-        hint = "" if unit is None or math.isinf(arr[i]) else (
-            f". They look like {unit[0]}: convert them with `pd.to_datetime(..., {unit[1]})`")
+        unit = unit_of(arr[i], modern=True) if math.isfinite(arr[i]) else None
+        hint = "" if unit is None else (
+            f". They look like {unit[0]}: convert them with `{unit[1]}`")
         raise ValueError(f"timestamp input `{name}` must be whole microseconds since the epoch; "
                          f"row {i} is {arr[i]!r}{hint}")
     return arr
