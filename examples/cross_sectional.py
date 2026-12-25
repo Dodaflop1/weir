@@ -10,8 +10,11 @@ and delist during the sample, so the universe changes over time. The signal:
 
 It then runs the same signal live: each stock's daily bar arrives as its own
 tick, in a random order, and an Assembler closes each day once every listed
-stock has reported (design 0004, D6). The live log, re-run as a backtest,
-gives the live values bit for bit, and they equal the backtest above.
+stock has reported, or 2 seconds after the day's first tick (design 0004, D6).
+The ticks are replayed, so the 2 seconds are counted on the feed's own clock,
+not on the computer's: a slow computer gives the same result. The live log,
+re-run as a backtest, gives the live values bit for bit, and they equal the
+backtest above.
 
 Run it with `python examples/cross_sectional.py`. The backtest uses the default
 engine choice (`engine="auto"`), so it runs on whichever engine supports panels.
@@ -99,13 +102,16 @@ def run_live(panel, out):
     first = panel.index.get_level_values("instrument")[times == times.min()]
     last_day = panel.reset_index().groupby("instrument")["timestamp"].max()
     live = sector_momentum.live(universe=list(first))
-    asm = live.assembler(expect="universe", deadline="2s")   # wait for every listed stock, at most 2s
+    now = 0.0                                                # the replayed feed's time, in seconds
+    # Wait for every listed stock, at most 2s. On a real feed leave `clock=` out: it is the computer's own clock.
+    asm = live.assembler(expect="universe", deadline="2s", clock=lambda: now)
     rng = np.random.default_rng(1)
     for day, today in panel.groupby(level="timestamp"):
         today = today.droplevel("timestamp")
         for inst in today.index.difference(live.universe):
             live.add(inst)                                      # a listing, announced before its first bar
-        for inst in rng.permutation(today.index):               # ticks arrive in any order
+        for inst in rng.permutation(today.index):               # ticks arrive in any order,
+            now += 0.04                                         # 40 ms apart: a day's 40 are in after 1.6s
             bar = today.loc[inst]
             for step in asm.push(inst, day, close=bar.close, volume=bar.volume, sector=codes[bar.sector]):
                 pass                                            # step.values: {stock: outputs}; act on them here
