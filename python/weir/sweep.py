@@ -91,16 +91,30 @@ def _expand(grid, settings) -> tuple[list[dict], list]:
 _NUMBERS = (int, float, np.integer, np.floating)
 
 
+def _same_value(x, y) -> bool:
+    """Whether two parameters are equal, with ``0.0`` and ``-0.0`` told apart (LUC-188): as numbers, and inside
+    tuples, lists, dicts and arrays. Any other object is compared by its own ``==``."""
+    if x is y:
+        return True
+    if not bool(x == y):
+        return False
+    if isinstance(x, np.ndarray) and isinstance(y, np.ndarray):
+        x, y = x.tolist(), y.tolist()  # one element: a larger array's == has no single answer
+    if isinstance(x, _NUMBERS) and isinstance(y, _NUMBERS):
+        return x != 0 or math.copysign(1.0, x) == math.copysign(1.0, y)
+    if isinstance(x, (tuple, list)) and isinstance(y, (tuple, list)):
+        return all(map(_same_value, x, y))
+    if isinstance(x, dict) and isinstance(y, dict):
+        return all(_same_value(v, y[k]) for k, v in x.items())
+    return True
+
+
 def _same_setting(a: dict, b: dict) -> bool:
     if a.keys() != b.keys():
         return False
     for k in a:
-        x, y = a[k], b[k]
-        if x is y:
-            continue
         try:
-            if bool(x == y) and not (isinstance(x, _NUMBERS) and isinstance(y, _NUMBERS) and x == 0
-                                     and math.copysign(1.0, x) != math.copysign(1.0, y)):  # 0.0 and -0.0 (LUC-188)
+            if _same_value(a[k], b[k]):
                 continue
         except Exception:  # noqa: BLE001 - values that don't compare (arrays): different
             return False

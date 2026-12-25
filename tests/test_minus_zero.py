@@ -207,6 +207,25 @@ class Programs(unittest.TestCase):
         sw = weir.sweep(make, df, grid={"zero": [0.0]}, reference={"zero": 0}, workers=1)
         self.assertEqual((len(sw.table), sw.reference), (1, 0))
 
+    def test_a_reference_inside_a_container(self):
+        from weir.sweep import _same_setting
+        nan, grid = math.nan, np.array([0.0, 1.0])
+        forms = (lambda z: z, lambda z: (z, 1), lambda z: [1, z], lambda z: {"a": z}, lambda z: {"a": [(z, 2)]},
+                 lambda z: np.array([z]), lambda z: np.float64(z), lambda z: (np.array(z), "x"))
+        for i, form in enumerate(forms):
+            with self.subTest(form=i):
+                self.assertTrue(_same_setting({"p": form(0.0)}, {"p": form(0.0)}))
+                self.assertTrue(_same_setting({"p": form(-0.0)}, {"p": form(-0.0)}))
+                self.assertFalse(_same_setting({"p": form(0.0)}, {"p": form(-0.0)}))
+                self.assertFalse(_same_setting({"p": form(-0.0)}, {"p": form(0)}))
+        for x, y, equal in ((1, 1.0, True), (0, 0.0, True), (0, False, True), ("a", "a", True), (None, None, True),
+                            ((1, 2), (1, 2.0), True), ((1, 2), [1, 2], False), ((1,), (1, 2), False), (1, 2, False),
+                            ({"a": 1}, {"a": 1}, True), ({"a": 1}, {"b": 1}, False), (nan, nan, True),
+                            ((nan,), (nan,), True), (nan, float("nan"), False), (grid, grid, True),
+                            (grid, grid.copy(), False), ("0", 0, False)):
+            with self.subTest(x=x, y=y):
+                self.assertEqual(_same_setting({"p": x}, {"p": y}), equal)
+
 
 class _Unshared(dict):
     """A lowerer's table of nodes that never finds one: every expression gets nodes of its own."""

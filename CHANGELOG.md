@@ -13,8 +13,8 @@ Everything merged since 0.8.1, up to 23 December 2026. This release adds paper t
 - every portfolio;
 - every strategy with `capacity=`, funding (`funding_pct=` or `Orders(funding=)`) and a stop, target or breakeven;
 - anything that uses the CME calendar (`CMES`, also called `CME`, `CBOT`, `COMEX` or `NYMEX`), once you upgrade `exchange_calendars` to 4.13.3 or later. That includes futures strategies and signals that don't set `calendar=`. Another exchange's calendar can have changed too;
-- a program that takes a power of a constant, negative or `-0.0`, whose result is too large for a float. This is rare.
-- a program that has both a `0.0` and a `-0.0` among its constants. This is rare; the entry under Fixed says how to get one without writing it.
+- a program that takes a power of a constant, negative or `-0.0`, whose result is too large for a float (this is rare);
+- a program that has both a `0.0` and a `-0.0` among its constants or parameters: for example one that compares with both `t` and `-t` when `t` is `0.0` (not `0`).
 
 **Throw one kind of state away yourself, because Weir can't tell that it is wrong:** state that Rust or C saved with 0.8.0 or 0.8.1 for a futures program that uses the time or a calendar. All other live state saved by 0.8.1 still loads, and so does the state of an old program file in Rust and C.
 
@@ -40,7 +40,7 @@ Everything merged since 0.8.1, up to 23 December 2026. This release adds paper t
 - A saved futures program that uses the time or a calendar and ran from Rust or C.
 - `fragility(base=)`, when your bars don't start on a whole multiple of their length.
 - A power too large for a float, of a negative number or `-0.0`: on the Python engine, and on both engines when it is a power of a constant.
-- A program that has both a `0.0` and a `-0.0` among its constants, if it divides by one of them.
+- A program that has both a `0.0` and a `-0.0` among its constants or parameters, if it divides by one of them; and a sweep that has one in `reference=` and the other in its grid.
 - A live panel where `_delist` can be blank.
 - Live orders: a portfolio's after a `warmup()`, a futures strategy's after a roll on an incomplete bar, and `step.unfilled` with `capacity=`.
 
@@ -146,7 +146,7 @@ Made now so that 1.x won't have to break anything ([design 0042](docs/design/004
 - **Nullable pandas columns (`Float64`, `Int64`) with missing values work before pandas 3 too**, in backtests, `pbo` and `walk_forward`: a missing value is NaN, as it already was with pandas 3. They raised an error.
 - **A backtest refuses an event table with an infinite `revision`**, as it does a missing or fractional one and as live does. Only tables that use infinity as a revision number are affected; it was compared as a number.
 - **An infinite power has the right sign on the Python engine.** With an odd whole exponent, a power of a negative number or of `-0.0` that is too large for a float gave `inf` instead of `-inf`: `x ** -1` at `-0.0`, for example, or `x ** 3` at `-1e200`. The Rust engine, which runs by default, was always right, so results change only on the Python engine. Saved programs and snapshots are not affected. One exception: such a power of a constant written in the program, like `-0.0`, is worked out when the program is compiled, so there the result and the fingerprint change on both engines, and live state saved before is refused.
-- **A `-0.0` stays `-0.0` when the program also has a `0.0`, and the other way round.** The two are equal, so the compiler kept only the one it met first. It matters when you divide by it: for `x = 1`, `1.0 / where(x > 0, -0.0, 1.0)` gave `inf` instead of `-inf`, on both engines, because of the 0 in `x > 0`. The same went for the initial values and steps of `scan`, and for a sweep's `reference=`. **You are affected if** a program has both. You can get a `-0.0` without writing one: `-threshold` when `threshold` is `0.0`, or `0.0 * -1`. Such a program has a new fingerprint, even if its results stay the same, so live state saved before is refused (`WrongProgramError`): replay the history with `warmup()`. Saved program files keep their old results until you save them again. No other program changes.
+- **A `-0.0` stays `-0.0` when the program also has a `0.0`, and the other way round.** The two are equal, so the compiler kept only the one it met first. It matters when you divide by it: for `x = 1`, `1.0 / where(x > 0, -0.0, 1.0)` gave `inf` instead of `-inf`, on both engines, because of the 0 in `x > 0`. The same went for the initial values and steps of `scan`. **You are affected if** a program has both, among its constants or parameters. You can get a `-0.0` without writing one: `-t` when `t` is `0.0` (not `0`), or `0.0 * -1`. Such a program can have a new fingerprint, even if its results stay the same. Live state saved before is then refused (`WrongProgramError`): replay the history with `warmup()`. Saved program files keep their old results until you save them again. In a sweep, a `reference=` of `0.0` no longer matches a grid value of `-0.0`, or the reverse; it gets its own row and counts as a trial. No other program or sweep changes.
 
 #### Reports and sweeps
 
