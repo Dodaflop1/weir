@@ -926,9 +926,54 @@ impl Slots<f64> {
     }
 }
 
+/// How many of the latest values are equal (NaN left out; `-0.0` equals `0.0`).
+/// A window is flat when the run covers it: its mean is then the value itself
+/// and its spread exactly 0, where the running sums can be an ulp off (design
+/// 0019, §13). Not in a snapshot: `load` counts it again from the window.
+#[derive(Clone, Copy, Debug)]
+struct Run {
+    last: f64,
+    len: usize,
+}
+
+impl Run {
+    fn new() -> Self {
+        Run { last: NAN, len: 0 }
+    }
+    #[inline(always)]
+    fn push(&mut self, x: f64) {
+        self.len = if x == self.last { self.len + 1 } else { 1 };
+        self.last = x;
+    }
+    /// Whether the latest `k` values are one finite value.
+    #[inline(always)]
+    fn covers(&self, k: usize) -> bool {
+        self.len >= k && self.last.is_finite()
+    }
+    fn count(newest_first: impl Iterator<Item = f64>) -> Self {
+        let mut run = Run::new();
+        for v in newest_first.filter(|v| !v.is_nan()) {
+            if run.len > 0 && v != run.last {
+                break;
+            }
+            if run.len == 0 {
+                run.last = v;
+            }
+            run.len += 1;
+        }
+        run
+    }
+    /// The run of a ring whose next slot to write is `head`, from its written slots.
+    fn of_ring(written: &[f64], head: usize) -> Self {
+        let head = head.min(written.len());
+        Run::count(written[..head].iter().rev().chain(written[head..].iter().rev()).copied())
+    }
+}
+
 /// Rolling sum / mean. NaN until `n` values have been seen or while a NaN is
 /// inside the window. Compensated add/remove plus an exact recompute every `n`
-/// ticks, so floating-point drift stays bounded (amortised O(1)).
+/// ticks, so floating-point drift stays bounded (amortised O(1)). The mean of a
+/// flat window is its value (`Run`).
 #[derive(Clone, Debug)]
 pub struct RollSum {
     n: usize,
@@ -938,11 +983,12 @@ pub struct RollSum {
     count: usize,
     nans: usize,
     acc: Neumaier,
+    run: Run,
 }
 
 impl RollSum {
     pub fn new(n: usize, mean: bool) -> Self {
-        RollSum { n, mean, buf: Slots::new(n, 0.0), head: 0, count: 0, nans: 0, acc: Neumaier::default() }
+        RollSum { n, mean, buf: Slots::new(n, 0.0), head: 0, count: 0, nans: 0, acc: Neumaier::default(), run: Run::new() }
     }
     #[inline(always)]
     pub fn step(&mut self, x: f64) -> f64 {
@@ -962,6 +1008,7 @@ impl RollSum {
             self.nans += 1;
         } else {
             self.acc.add(x);
+            self.run.push(x);
         }
         self.head += 1;
         if self.head == n {
@@ -978,6 +1025,9 @@ impl RollSum {
         }
         if self.count < n || self.nans > 0 {
             return NAN;
+        }
+        if self.mean && self.run.covers(n) {
+            return self.run.last + 0.0; // -0.0 becomes 0.0, as in a sum
         }
         let s = self.acc.value();
         if self.mean {
@@ -1001,6 +1051,7 @@ impl RollSum {
         self.count = r.usize()?;
         self.nans = r.usize()?;
         check_ring(r, self.buf.written(), self.head, self.count, self.nans)?;
+        self.run = Run::of_ring(self.buf.written(), self.head);
         self.acc.load(r)
     }
 }
@@ -1008,7 +1059,8 @@ impl RollSum {
 /// Rolling sample variance / std (ddof = 1): Welford add/remove on values
 /// shifted by a pivot (so the running mean stays small and keeps its digits,
 /// even for prices like 1e6 moving by 1e-3), with an exact two-pass recompute
-/// every `n` ticks that also re-centres the pivot.
+/// every `n` ticks that also re-centres the pivot. Exactly 0 on a flat window
+/// (`Run`).
 #[derive(Clone, Debug)]
 pub struct RollVar {
     n: usize,
@@ -1021,11 +1073,13 @@ pub struct RollVar {
     pivot: f64,
     mean: f64,
     m2: f64,
+    run: Run,
 }
 
 impl RollVar {
     pub fn new(n: usize, std: bool) -> Self {
-        RollVar { n, std, buf: Slots::new(n, 0.0), head: 0, count: 0, nans: 0, k: 0, pivot: NAN, mean: 0.0, m2: 0.0 }
+        RollVar { n, std, buf: Slots::new(n, 0.0), head: 0, count: 0, nans: 0, k: 0, pivot: NAN, mean: 0.0, m2: 0.0,
+                  run: Run::new() }
     }
     #[inline(always)]
     fn add(&mut self, x: f64) {
@@ -1098,6 +1152,7 @@ impl RollVar {
             self.nans += 1;
         } else {
             self.add(x);
+            self.run.push(x);
         }
         self.head += 1;
         if self.head == n {
@@ -1108,6 +1163,9 @@ impl RollVar {
         }
         if self.count < n || self.nans > 0 {
             return NAN;
+        }
+        if self.run.covers(n) {
+            return 0.0;
         }
         let mut v = self.m2 / (n - 1) as f64;
         if v < 0.0 {
@@ -1141,6 +1199,7 @@ impl RollVar {
         self.mean = r.f64()?;
         self.m2 = r.f64()?;
         let window = check_ring(r, self.buf.written(), self.head, self.count, self.nans)?;
+        self.run = Run::of_ring(self.buf.written(), self.head);
         r.check(self.k == window.len() - self.nans, "a value count that doesn't match the window")
     }
 
@@ -1156,7 +1215,7 @@ impl RollVar {
         while i < xs.len() {
             if n >= 2 && self.count == n && self.nans == 0 {
                 debug_assert_eq!(self.k, n);
-                let (pivot, mut mean, mut m2, mut head) = (self.pivot, self.mean, self.m2, self.head);
+                let (pivot, mut mean, mut m2, mut head, mut run) = (self.pivot, self.mean, self.m2, self.head, self.run);
                 // the window is full, so every slot is written
                 let buf = self.buf.written_mut();
                 // stop before the tick that wraps the head (it recomputes) and at a NaN
@@ -1170,19 +1229,20 @@ impl RollVar {
                     mean -= d / kr;
                     m2 -= d * (old - mean);
                     buf[head] = x;
+                    run.push(x);
                     let x = x - pivot;
                     let d = x - mean;
                     mean += d / ka;
                     m2 += d * (x - mean);
                     head += 1;
                     let mut v = m2 / dn;
-                    if v < 0.0 {
+                    if v < 0.0 || run.covers(n) {
                         v = 0.0;
                     }
                     out[i] = if self.std { v.sqrt() } else { v };
                     i += 1;
                 }
-                (self.mean, self.m2, self.head) = (mean, m2, head);
+                (self.mean, self.m2, self.head, self.run) = (mean, m2, head, run);
                 if i == xs.len() {
                     break;
                 }
@@ -1512,6 +1572,7 @@ pub struct TimeSum {
     pinf: usize,
     ninf: usize,
     since: usize,
+    run: Run,
 }
 
 /// The time windows clone with the room they had (`reserve`), so a cloned
@@ -1528,7 +1589,7 @@ impl TimeSum {
         self.dq.reserve(n.saturating_sub(self.dq.len()));
     }
     pub fn new(w: f64, mean: bool) -> Self {
-        TimeSum { w, mean, dq: VecDeque::new(), acc: Neumaier::default(), pinf: 0, ninf: 0, since: 0 }
+        TimeSum { w, mean, dq: VecDeque::new(), acc: Neumaier::default(), pinf: 0, ninf: 0, since: 0, run: Run::new() }
     }
     #[inline(always)]
     pub fn step(&mut self, x: f64, t: f64) -> f64 {
@@ -1551,6 +1612,9 @@ impl TimeSum {
         }
         if !x.is_nan() {
             self.dq.push_back((t, x));
+            if self.mean {
+                self.run.push(x);
+            }
             if x == f64::INFINITY {
                 self.pinf += 1;
             } else if x == f64::NEG_INFINITY {
@@ -1573,6 +1637,9 @@ impl TimeSum {
         let n = self.dq.len();
         if n == 0 || (self.pinf > 0 && self.ninf > 0) {
             return NAN;
+        }
+        if self.mean && self.run.covers(n) {
+            return self.run.last + 0.0;
         }
         let s = if self.pinf > 0 {
             f64::INFINITY
@@ -1602,6 +1669,7 @@ impl TimeSum {
         self.pinf = r.usize()?;
         self.ninf = r.usize()?;
         self.since = r.usize()?;
+        self.run = Run::count(self.dq.iter().rev().map(|p| p.1));
         let count = |v: f64| self.dq.iter().filter(|p| p.1 == v).count();
         r.check(self.pinf == count(f64::INFINITY) && self.ninf == count(f64::NEG_INFINITY),
                 "infinity counts that don't match the window")?;
@@ -1612,7 +1680,7 @@ impl TimeSum {
 /// Sample variance / std (ddof = 1) over a time window: Welford add/remove on
 /// values shifted by a pivot, recomputed exactly (two-pass, re-centred) on the
 /// same schedule as `TimeSum`. NaN with fewer than two values, or while an
-/// infinity is in the window.
+/// infinity is in the window; exactly 0 on a flat window (`Run`).
 #[derive(Debug)]
 pub struct TimeVar {
     w: f64,
@@ -1624,6 +1692,7 @@ pub struct TimeVar {
     pivot: f64,
     mean: f64,
     m2: f64,
+    run: Run,
 }
 
 impl Clone for TimeVar {
@@ -1638,7 +1707,7 @@ impl TimeVar {
         self.dq.reserve(n.saturating_sub(self.dq.len()));
     }
     pub fn new(w: f64, std: bool) -> Self {
-        TimeVar { w, std, dq: VecDeque::new(), inf: 0, since: 0, k: 0, pivot: NAN, mean: 0.0, m2: 0.0 }
+        TimeVar { w, std, dq: VecDeque::new(), inf: 0, since: 0, k: 0, pivot: NAN, mean: 0.0, m2: 0.0, run: Run::new() }
     }
     #[inline(always)]
     fn add(&mut self, x: f64) {
@@ -1710,6 +1779,7 @@ impl TimeVar {
         }
         if !x.is_nan() {
             self.dq.push_back((t, x));
+            self.run.push(x);
             if x.is_finite() {
                 self.add(x);
             } else {
@@ -1723,6 +1793,9 @@ impl TimeVar {
         }
         if self.inf > 0 || self.k < 2 {
             return NAN;
+        }
+        if self.run.covers(self.k) {
+            return 0.0;
         }
         let mut v = self.m2 / (self.k - 1) as f64;
         if v < 0.0 {
@@ -1753,6 +1826,7 @@ impl TimeVar {
         self.pivot = r.f64()?;
         self.mean = r.f64()?;
         self.m2 = r.f64()?;
+        self.run = Run::count(self.dq.iter().rev().map(|p| p.1));
         let finite = self.dq.iter().filter(|p| p.1.is_finite()).count();
         r.check(self.k == finite && self.inf == self.dq.len() - finite, "value counts that don't match the window")?;
         r.check(self.since < self.dq.len().max(1), "a recompute counter out of range")

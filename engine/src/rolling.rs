@@ -611,7 +611,8 @@ impl CoMoments {
         if kind == CO_SLOPE {
             return slope;
         }
-        let ybar = self.my + self.py;
+        // y constant in the window: exactly its value
+        let ybar = if self.ry >= kk { self.ly + 0.0 } else { self.my + self.py };
         if kind == CO_INTERCEPT && has_x {
             return ybar - slope * (self.mx + self.px);
         }
@@ -1066,7 +1067,8 @@ impl Ring {
 }
 
 /// Mean absolute deviation around the window's mean (Pine's `ta.dev`, §3.3):
-/// two compensated passes over the ring, oldest first. O(n).
+/// two compensated passes over the ring, oldest first. O(n). Exactly 0 on a flat
+/// window (§13).
 #[derive(Clone, Debug)]
 pub struct RollMeanDev {
     r: Ring,
@@ -1085,6 +1087,9 @@ impl RollMeanDev {
         let Ring { n, buf, head, .. } = &self.r;
         let (n, head, buf) = (*n, *head, buf.written()); // full: every slot written
         let oldest_first = buf[head..].iter().chain(&buf[..head]);
+        if x.is_finite() && buf.iter().all(|&v| v == x) {
+            return 0.0;
+        }
         let mut s = Neumaier::default();
         for &v in oldest_first.clone() {
             s.add(v);

@@ -384,10 +384,47 @@ def _check_ring(r, buf, head, count, nans) -> list:
     return window
 
 
+class _Run:
+    """How many of the latest values are equal (NaN left out; ``-0.0`` equals ``0.0``). A window is flat when
+    the run covers it: its mean is then the value itself and its spread exactly 0, where the running sums can
+    be an ulp off (design 0019, §13). Not in a snapshot: ``load`` counts it again from the window's values."""
+    __slots__ = ("last", "len")
+
+    def __init__(self):
+        self.last = NAN
+        self.len = 0
+
+    def push(self, x):
+        self.len = self.len + 1 if x == self.last else 1
+        self.last = x
+
+    def covers(self, k) -> bool:
+        """Whether the latest ``k`` values are one finite value."""
+        return self.len >= k and math.isfinite(self.last)
+
+    def count(self, newest_first) -> None:
+        self.last, self.len = NAN, 0
+        for v in newest_first:
+            if _isnan(v):
+                continue
+            if self.len and v != self.last:
+                return
+            if not self.len:
+                self.last = v
+            self.len += 1
+
+
+def _newest_first(buf, head, count):
+    """The ``count`` values of a ring whose next slot to write is ``head``."""
+    n = len(buf)
+    return (buf[(head - 1 - i) % n] for i in range(count))
+
+
 class RollSum:
     """Rolling sum of the last n values. NaN until n values seen or while a NaN
     is in the window. Compensated add/remove, with an exact recompute every n
-    ticks so floating-point drift stays bounded (amortised O(1))."""
+    ticks so floating-point drift stays bounded (amortised O(1)). The mean of a
+    flat window is its value (``_Run``)."""
 
     def __init__(self, n, mean=False):
         self.n = n
@@ -397,6 +434,7 @@ class RollSum:
         self.count = 0
         self.nans = 0
         self.acc = _Neumaier()
+        self.run = _Run()
 
     def step(self, x):
         n = self.n
@@ -413,6 +451,7 @@ class RollSum:
             self.nans += 1
         else:
             self.acc.add(x)
+            self.run.push(x)
         self.head += 1
         if self.head == n:
             self.head = 0
@@ -424,6 +463,8 @@ class RollSum:
                 self.acc = acc
         if self.count < n or self.nans > 0:
             return NAN
+        if self.mean and self.run.covers(n):
+            return self.run.last + 0.0  # -0.0 becomes 0.0, as in a sum
         s = self.acc.value()
         return s / n if self.mean else s
 
@@ -439,11 +480,13 @@ class RollSum:
         self.head, self.count, self.nans = r.u64(), r.u64(), r.u64()
         _check_ring(r, self.buf, self.head, self.count, self.nans)
         self.acc.load(r)
+        self.run.count(_newest_first(self.buf, self.head, self.count))
 
 
 class RollVar:
     """Rolling sample variance (ddof=1): Welford add/remove on values shifted by
-    a pivot, with an exact two-pass recompute (and re-centring) every n ticks."""
+    a pivot, with an exact two-pass recompute (and re-centring) every n ticks.
+    Exactly 0 on a flat window (``_Run``)."""
 
     def __init__(self, n, std=False):
         self.n = n
@@ -456,6 +499,7 @@ class RollVar:
         self.pivot = NAN
         self.mean = 0.0
         self.m2 = 0.0
+        self.run = _Run()
 
     def _add(self, x):
         if self.k == 0:
@@ -492,6 +536,7 @@ class RollVar:
             self.nans += 1
         else:
             self._add(x)
+            self.run.push(x)
         self.head += 1
         if self.head == n:
             self.head = 0
@@ -499,6 +544,8 @@ class RollVar:
                 self._recompute()
         if self.count < n or self.nans > 0:
             return NAN
+        if self.run.covers(n):
+            return 0.0
         v = self.m2 / (n - 1)
         if v < 0.0:
             v = 0.0
@@ -539,6 +586,7 @@ class RollVar:
         self.pivot, self.mean, self.m2 = r.f64(), r.f64(), r.f64()
         window = _check_ring(r, self.buf, self.head, self.count, self.nans)
         r.check(self.k == len(window) - self.nans, "a value count that doesn't match the window")
+        self.run.count(_newest_first(self.buf, self.head, self.count))
 
 
 class RollExt:
@@ -840,7 +888,8 @@ def half_pow(y):
 class TimeSum:
     """Sum or mean over a time window. Finite values use Neumaier add/remove,
     infinities are counted; an exact recompute runs whenever as many steps have
-    passed as the window holds values (amortised O(1))."""
+    passed as the window holds values (amortised O(1)). The mean of a flat
+    window is its value (``_Run``)."""
 
     def __init__(self, w, mean=False):
         self.w = w
@@ -850,6 +899,7 @@ class TimeSum:
         self.pinf = 0
         self.ninf = 0
         self.since = 0
+        self.run = _Run()
 
     def step(self, x, t):
         if _isnan(t):
@@ -866,6 +916,8 @@ class TimeSum:
                 self.acc.add(-v)
         if not _isnan(x):
             dq.append((t, x))
+            if self.mean:
+                self.run.push(x)
             if x == _INF:
                 self.pinf += 1
             elif x == -_INF:
@@ -883,6 +935,8 @@ class TimeSum:
         n = len(dq)
         if n == 0 or (self.pinf and self.ninf):
             return NAN
+        if self.mean and self.run.covers(n):
+            return self.run.last + 0.0
         s = _INF if self.pinf else (-_INF if self.ninf else self.acc.value())
         return s / n if self.mean else s
 
@@ -899,11 +953,13 @@ class TimeSum:
         r.check(self.pinf == sum(1 for _, v in self.dq if v == _INF)
                 and self.ninf == sum(1 for _, v in self.dq if v == -_INF), "infinity counts that don't match the window")
         r.check(self.since < max(len(self.dq), 1), "a recompute counter out of range")
+        self.run.count(v for _, v in reversed(self.dq))
 
 
 class TimeVar:
     """Sample variance / std (ddof=1) over a time window (see ``RollVar``).
-    NaN with fewer than two values or while an infinity is in the window."""
+    NaN with fewer than two values or while an infinity is in the window,
+    exactly 0 on a flat window (``_Run``)."""
 
     def __init__(self, w, std=False):
         self.w = w
@@ -915,6 +971,7 @@ class TimeVar:
         self.pivot = NAN
         self.mean = 0.0
         self.m2 = 0.0
+        self.run = _Run()
 
     _add = RollVar._add
     _remove = RollVar._remove
@@ -954,6 +1011,7 @@ class TimeVar:
                 self.inf -= 1
         if not _isnan(x):
             dq.append((t, x))
+            self.run.push(x)
             if math.isfinite(x):
                 self._add(x)
             else:
@@ -964,6 +1022,8 @@ class TimeVar:
             self._recompute()
         if self.inf or self.k < 2:
             return NAN
+        if self.run.covers(self.k):
+            return 0.0
         v = self.m2 / (self.k - 1)
         if v < 0.0:
             v = 0.0
@@ -983,6 +1043,7 @@ class TimeVar:
         finite = sum(1 for _, v in self.dq if math.isfinite(v))
         r.check(self.k == finite and self.inf == len(self.dq) - finite, "value counts that don't match the window")
         r.check(self.since < max(len(self.dq), 1), "a recompute counter out of range")
+        self.run.count(v for _, v in reversed(self.dq))
 
 
 class TimeExt:
@@ -1332,7 +1393,7 @@ class _CoMoments:
         slope = cxy / cxx
         if kind == 2:
             return slope
-        ybar = self.my + self.py
+        ybar = self.ly + 0.0 if self.ry >= k else self.my + self.py  # y constant: exactly its value
         if kind == 3 and has_x:
             return ybar - slope * (self.mx + self.px)
         fitted = ybar + slope * ((x - self.px) - self.mx)
@@ -1563,7 +1624,8 @@ class _Ring:
 
 class RollMeanDev(_Ring):
     """Mean absolute deviation around the window's mean (Pine's ``ta.dev``;
-    design 0019, §3.3): two compensated passes over the ring, oldest first. O(n)."""
+    design 0019, §3.3): two compensated passes over the ring, oldest first. O(n).
+    Exactly 0 on a flat window (design 0019, §13)."""
 
     def __init__(self, n):
         self._setup(int(n))
@@ -1572,6 +1634,8 @@ class RollMeanDev(_Ring):
         if not self.push(x):
             return NAN
         n, buf, head = self.n, self.buf, self.head
+        if math.isfinite(x) and all(v == x for v in buf):
+            return 0.0
         s = _Neumaier()
         for i in range(n):
             s.add(buf[(head + i) % n])

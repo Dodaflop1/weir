@@ -27,6 +27,10 @@ programs below use only integer draws, ``*``, ``/`` and rounding::
     git worktree add /tmp/before c6e67e5
     cp tests/adjusted_rust_compat.py /tmp/before/tests/
     cd /tmp/before && python scripts/build_engine.py && python tests/adjusted_rust_compat.py > adjusted_rust_compat.json
+
+**Changed once, on 25 December 2026, with the owner's approval:** the output digests of the programs that have a
+window of equal values, whose mean and spread are now exact (design 0019, §13). Texts, fingerprints and every other
+digest are as recorded.
 """
 
 import hashlib

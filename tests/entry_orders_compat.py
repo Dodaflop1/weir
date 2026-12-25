@@ -27,6 +27,10 @@ Data are integer random walks over 1024 (``two_exits_compat.bars``), so the
 digests are the same bits on every machine; snapshot digests make NaNs
 canonical before the checksum (``capacity_compat._snapshot``), and programs
 with ``log`` / ``exp`` / ``pow`` record only their texts.
+
+**Changed once, on 25 December 2026, with the owner's approval:** the output digests of the programs that have a
+window of equal values, whose mean and spread are now exact (design 0019, §13). Texts, fingerprints and every other
+digest are as recorded.
 """
 
 import json

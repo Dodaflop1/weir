@@ -31,6 +31,10 @@ positive quiet NaN before hashing (``_bars``), as LUC-137's engines do since
 recorded again on ``471cfc4`` with that digest, the same code. Against the
 first recording, only ``time3``'s two output digests changed (its output holds
 a negative NaN on main before LUC-137).
+
+**Changed once, on 25 December 2026, with the owner's approval:** the output digests of the programs that have a
+window of equal values, whose mean and spread are now exact (design 0019, §13). Texts, fingerprints and every other
+digest are as recorded.
 """
 
 import json

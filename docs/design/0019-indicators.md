@@ -358,3 +358,16 @@ Three throwaway scripts, about 300 lines, outside the repository:
 The owner approved keeping all three departures (10 December 2026): RSI's 100 is what TradingView's RSI indicator shows, CCI's NaN is the true 0 / 0 where the manual's ±66.67 comes from rounding, and the NaN rule is §3.5's, the same as Pine's documented "na values are ignored" for the recursive averages.
 
 **D10, as built.** The goldens (`tests/golden/ta/`, with `signatures.golden` for the defaults) pin every definition on main, so any change is deliberate and reviewed. Until the first release that ships `weir.ta`, a definition may still be corrected by re-pinning its goldens, with the owner's approval. From that release on, D10 applies in full: the goldens are never regenerated (an IR-only diff with unchanged output digests may be re-pinned with the owner's approval), and a definition found wrong keeps its output, warns W0920 and has a new convention name for the correction.
+
+## 13. Amendment: windows of equal values (25 December 2026, approved)
+
+**The fault.** A sum of n equal values, divided by n, can be one unit in the last digit away from the value, and a variance updated tick by tick can keep a remainder when a moving series goes flat. The mean of a flat window was therefore not always its value. `x - rolling_mean(x, n)` wasn't 0 there while the standard deviation was, so `zscore` was infinite; `rolling_meandev` measured that same last digit, so `ta.cci` was ±66.67, the value §12 chose NaN over because "the mean is exact".
+
+**The rule.** When every value in a window is one finite value, `rolling_mean` is that value, `rolling_var`, `rolling_std` and `rolling_meandev` are exactly 0, and `rolling_regression`'s `fitted` and `intercept` are the value of a flat `y`, with a `residual` of 0. Count and time windows alike. `zscore` and `ta.cci` are then 0 / 0, NaN, as pandas' `(x - mean) / std` is.
+
+- **How.** As the co-moments do (§11, amendment 2), a kernel counts the run of equal values among the latest it took. When the run covers the window, the output is the exact one. The running sums don't change, so every other window keeps its bits.
+- **Snapshots.** The run isn't saved: `load` counts it again from the window's values, so the layout is the same and older states load.
+- **Zeros and infinities** stay as they were: the mean of a window of `-0.0` is `0.0`, and a count window of infinities is NaN.
+- **Not covered,** because they are weighted or cross-sectional formulas, not the mean of a window: `ema`, `rolling_weighted` (so `ta.wma`), `rolling_vwap` and `cs_mean` can still be a last digit away from a value that never changes.
+
+It is an exception to 0042's D9, which lists what changed in the recorded files.
