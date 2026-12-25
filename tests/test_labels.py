@@ -35,7 +35,7 @@ from weir import (AdjustedPrice, Bool, Category, Events, Orders, Price, Ratio, T
                   timeframe, training_set, units, where)
 from weir import compiler, expr  # noqa: E402
 from weir.diagnostics import WeirError, WeirWarning  # noqa: E402
-from weir.labels import fwd_return  # noqa: E402
+from weir.labels import fwd_return, triple_barrier  # noqa: E402
 
 ENGINES = ["python"] + (["rust"] if weir.engine() == "rust" else [])
 
@@ -71,8 +71,15 @@ def bars(n, seed=0, start="2024-01-01", freq="D", tz="UTC"):
                         index=pd.date_range(start, periods=n, freq=freq, tz=tz))
 
 
+def gone(df):
+    """``df``, an instrument that delists on its last row: the data says so, or nothing does."""
+    return df.assign(_delist=np.r_[np.zeros(len(df) - 1), 1.0])
+
+
 def long(**lanes):
     df = pd.concat(lanes, names=["instrument", "timestamp"]).swaplevel()
+    if "_delist" in df:
+        df["_delist"] = df["_delist"].fillna(0.0)
     return df.sort_index(level=0, kind="stable", sort_remaining=False)
 
 
@@ -236,7 +243,7 @@ class EveryOp(unittest.TestCase):
         """Every op but the ones a panel's label can't be compared by eye: values, on two instruments, one of which
         delists, engine against engine, and known seven rows later at the least."""
         a, b = bars(60, 1), bars(45, 2)
-        panel = long(A=a.assign(g=1), B=b.assign(g=2))
+        panel = long(A=a.assign(g=1), B=gone(b.assign(g=2)))
         panel["tick"] = panel["close"].round(2)
         for name, kind in self.names.items():
             with self.subTest(op=name):
@@ -778,12 +785,14 @@ class TheRewrite(unittest.TestCase):
                 x = data.normal(0, 1, (n, 2)).round(data.integers(1, 4))
                 x[data.random((n, 2)) < 0.08] = np.nan
                 lanes[name] = pd.DataFrame(x, columns=["a", "b"], index=pd.date_range("2024-01-01", periods=n))
+            lanes["B"] = gone(lanes["B"])
             lanes["C"] = lanes["C"][np.random.default_rng(seed + 1).random(70) < 0.6]  # C has gaps
             for e in ENGINES:
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore", RuntimeWarning)
                     got = f.frame(long(**lanes), engine=e, bar="1D")
                     for name, df in lanes.items():
+                        df = df[["a", "b"]]
                         padded = pd.concat([df, pd.DataFrame(np.nan, columns=df.columns, index=pd.date_range(
                             "2030-01-01", periods=longest))])
                         want = g.backtest(padded, engine=e).to_numpy()[longest:].copy()
@@ -869,7 +878,7 @@ class Panels(unittest.TestCase):
                 "led": lead(fwd_return(close, 5), 1), "plain": lead(close, 5) / close - 1,
                 "filled": fillna(lead(close, 5) / close - 1, 0.0), "of_lead": fwd_return(lead(open, 1), 5)})
         for e in ENGINES:
-            fr = f.frame(long(A=a, B=b), engine=e, bar="1D")
+            fr = f.frame(long(A=a, B=gone(b)), engine=e, bar="1D")
             same(lane(fr, "A", "c"), a.close.shift(-5) / a.close - 1)
             same(lane(fr, "A", "o"), a.open.shift(-6) / a.open.shift(-1) - 1)
             end = b.close.iloc[-1]
@@ -901,15 +910,48 @@ class Panels(unittest.TestCase):
         @training_set
         def f(open: Price):
             return TrainingSet({"m": open / lag(open, 1)}, {"y": fwd_return(open, 5)})
-        f.frame(bars(30), bar="1D")  # one instrument never delists
-        f.frame(long(A=bars(30), B=bars(30, 1)), bar="1D")
+        f.frame(bars(30), bar="1D")
+        f.frame(long(A=bars(30), B=bars(20, 1)), bar="1D")  # rows that stop are no delisting
         with self.assertRaisesRegex(ValueError, "delisting bar's close: add an input `close: Price`"):
-            f.frame(long(A=bars(30), B=bars(20, 1)), bar="1D")
+            f.frame(long(A=bars(30), B=gone(bars(20, 1))), bar="1D")
+
+    def test_only_the_data_says_that_an_instrument_delisted(self):
+        """Rows that stop may be a halt, a download that failed or a session that hasn't come yet. Without `_delist` the last
+        labels are unknown, never shorter."""
+        a, b = bars(40, 1), bars(25, 2)
+
+        @training_set
+        def f(open: Price, high: Price, low: Price, close: Price):
+            tb = triple_barrier(open, high, low, upper=1.0, lower=0.9, max_bars=5)
+            return TrainingSet({"one": close / close}, {"y": fwd_return(close, 5), "tb": tb.ret})
+        for e in ENGINES:
+            fr = f.frame(long(A=a, B=b), engine=e, bar="1D")
+            same(lane(fr, "B", "y"), b.close.shift(-5) / b.close - 1)
+            self.assertTrue(np.isinf(known(fr, "B", "y")[-5:]).all())
+            self.assertTrue(np.isnan(lane(fr, "B", "tb")[-6:]).all())
+            self.assertEqual(fr.censored.loc["y"].to_dict(), {"data_end": 10, "delisted": 0})
+        ends = b.close.shift(-5).fillna(b.close.iloc[-1]) / b.close - 1
+        one = f.frame(gone(b), bar="1D")  # one instrument, too
+        same(one._labels["y"], ends)
+        same(f.frame(b, _delist=gone(b)["_delist"].to_numpy(), bar="1D")._labels["y"], ends)
+        panel = long(A=a, B=gone(b))
+        blank = panel.assign(_delist=panel["_delist"].where(panel["_delist"] == 1.0))  # a blank is no delisting, as live
+        wide = {c: panel[c].unstack() for c in ("open", "high", "low", "close", "_delist")}
+        for data, kw in ((panel, {}), (blank, {}), (panel.assign(_delist=panel["_delist"] == 1.0), {}), (None, wide)):
+            fr = f.frame(data, bar="1D", **kw)
+            same(lane(fr, "B", "y"), ends)
+            same(lane(fr, "A", "y"), a.close.shift(-5) / a.close - 1)
+        early = panel.copy()
+        early.loc[(b.index[10], "B"), "_delist"] = 1.0
+        with self.assertRaisesRegex(ValueError, "`_delist` is set on row .* of 'B', which has later rows"):
+            f.frame(early, bar="1D")
+        with self.assertRaisesRegex(ValueError, "`_delist` is set on row 0, which has later rows"):
+            f.frame(b.assign(_delist=1.0), bar="1D")
 
     def test_cross_sectional_labels(self):
         """§3.3: the per-instrument part first, then the comparison at the row's timestamp, over the instruments whose
         label is known there."""
-        lanes = {"A": bars(50, 1), "B": bars(50, 2).iloc[::2], "C": bars(30, 3), "D": bars(40, 4, start="2024-01-11")}
+        lanes = {"A": bars(50, 1), "B": bars(50, 2).iloc[::2], "C": gone(bars(30, 3)), "D": bars(40, 4, start="2024-01-11")}
         panel = long(**lanes)
         panel["g"] = panel.index.get_level_values(1).map({"A": 1, "B": 1, "C": 2, "D": 2})
 
@@ -1001,7 +1043,7 @@ class Panels(unittest.TestCase):
         for e in ENGINES:
             same(only_features.frame(df, actions=actions, engine=e, bar="1D")._labels["raw"], fr._labels["raw"])
         # and through a delisting: the close carried is the adjusted one
-        fr = f.frame(long(A=bars(60, 1), B=df), actions=actions.assign(instrument="B"), bar="1D")
+        fr = f.frame(long(A=bars(60, 1), B=gone(df)), actions=actions.assign(instrument="B"), bar="1D")
         np.testing.assert_allclose(lane(fr, "B", "y"), whole.shift(-5).fillna(whole.iloc[-1]) / whole - 1, atol=1e-12)
 
     def test_a_vendors_adjusted_price(self):
@@ -1009,7 +1051,7 @@ class Panels(unittest.TestCase):
         def f(open: AdjustedPrice, close: AdjustedPrice):
             return TrainingSet({"m": close / lag(close, 1)}, {"y": fwd_return(open, 3, 1)})
         b = bars(20, 2)
-        fr = f.frame(long(A=bars(30, 1), B=b), bar="1D")
+        fr = f.frame(long(A=bars(30, 1), B=gone(b)), bar="1D")
         same(lane(fr, "B", "y"), b.open.shift(-4).fillna(b.close.iloc[-1]) / b.open.shift(-1) - 1)
 
     def test_ticked_prices(self):
@@ -1021,7 +1063,7 @@ class Panels(unittest.TestCase):
                 "y": fwd_return(open, 5, 1), "points": lead(close, 3) - close, "led": lead(close, 3),
                 "top": weir.rolling_max(lead(close, 3), 3) - close, "cs": cs_mean(lead(close, 3) - close)})
         for e in ENGINES:
-            fr = f.frame(long(A=a, B=b), engine=e, bar="1D")
+            fr = f.frame(long(A=a, B=gone(b)), engine=e, bar="1D")
             same(lane(fr, "A", "y"), a.open.shift(-6) / a.open.shift(-1) - 1)
             same(lane(fr, "B", "y"), b.open.shift(-6).fillna(b.close.iloc[-1]) / b.open.shift(-1) - 1)
             same(lane(fr, "A", "led"), a.close.shift(-3))
@@ -1046,7 +1088,7 @@ class KnownAt(unittest.TestCase):
         return f
 
     def data(self):
-        return {"A": bars(60, 1), "B": bars(60, 2).iloc[::2], "C": bars(40, 3)}
+        return {"A": bars(60, 1), "B": bars(60, 2).iloc[::2], "C": gone(bars(40, 3))}
 
     def test_nothing_after_known_at_matters(self):
         f, lanes = self.program(), self.data()
@@ -1095,7 +1137,7 @@ class KnownAt(unittest.TestCase):
         fr = simple().frame(df, bar="1D")
         day = pd.Timedelta("1D")
         self.assertEqual(fr.bar, day)
-        self.assertEqual(list(fr.t0), list(df.index[5:14] + day))
+        self.assertEqual(list(fr.t0), list(df.index[5:14]))  # a span opens with its row
         self.assertEqual(list(fr.t0.index), list(df.index[5:14]))
         self.assertEqual(list(fr.t1["fwd"]), list(df.index[11:20] + day))
         self.assertEqual(list(fr.timestamp), list(df.index[5:14]))
@@ -1107,7 +1149,7 @@ class KnownAt(unittest.TestCase):
     def test_the_bar(self):
         df = bars(30, freq="1h")
         self.assertEqual(simple().frame(df, bar="1h").bar, pd.Timedelta("1h"))
-        self.assertEqual(simple().frame(df, bar="30min").t0.iloc[0], df.index[5] + pd.Timedelta("30min"))
+        self.assertEqual(simple().frame(df, bar="30min").t1["fwd"].iloc[0], df.index[11] + pd.Timedelta("30min"))
         for bad in ("5 hours", 3600, "0s"):
             with self.assertRaises(ValueError):
                 simple().frame(df, bar=bad)

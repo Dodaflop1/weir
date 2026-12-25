@@ -20,7 +20,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, "..", "python"), HERE]
 
 import weir  # noqa: E402
-from test_labels import ENGINES, bars, codes, long  # noqa: E402
+from test_labels import ENGINES, bars, codes, gone, long  # noqa: E402
 from weir import (Events, Orders, Price, Ratio, Time, TrainingSet, lag, log_return, rolling_std, signal,  # noqa: E402
                   strategy, training_set, units, where)
 from weir import ml  # noqa: E402
@@ -63,7 +63,7 @@ def follow_one(t: Time, open: Price, high: Price, low: Price, close: Price, pred
 
 def lanes():
     """To the end, sparse, delisted inside a test window, and listed late."""
-    return {"A": bars(160, 1), "B": bars(160, 2).iloc[::2], "C": bars(111, 3), "D": bars(100, 4, start="2024-03-01")}
+    return {"A": bars(160, 1), "B": bars(160, 2).iloc[::2], "C": gone(bars(111, 3)), "D": bars(100, 4, start="2024-03-01")}
 
 
 def panel(d=None):
@@ -87,7 +87,7 @@ class WhatIsPredicted(unittest.TestCase):
 
     def test_each_model_sees_only_labels_known_in_time(self):
         ts = momentum.frame(panel(), bar="1D")
-        for fit_delay, delay in (("bar", DAY), ("0s", 0 * DAY), ("4D", 4 * DAY)):
+        for fit_delay, delay in (("bar", 0 * DAY), ("0s", 0 * DAY), ("4D", 4 * DAY)):
             for label in ("fwd", "tb"):
                 seen = []
                 cv = PurgedWalkForward("60D", "20D", fit_delay=fit_delay)
@@ -99,12 +99,12 @@ class WhatIsPredicted(unittest.TestCase):
                     t1 = known[X.index]
                     self.assertEqual(t1.max(), w.trained_through)
                     self.assertLessEqual(w.trained_through + delay, w.ready_by)
-                    self.assertEqual(w.ready_by, w.test_start + DAY)
+                    self.assertEqual(w.ready_by, w.test_start)
                     # and all of those: nothing known in time is left out
                     ok = ts._warm & np.isfinite(ts._labels[label]) & (ts._start < w.test_start.value / 1000) & (
                         ts._known[label] <= (w.ready_by - delay).value / 1000)
                     self.assertEqual(len(X), int(ok.sum()))
-                self.assertTrue((pred.table["known_at"] >= pred.table["window"].map(pred.windows["ready_by"])).all())
+                self.assertTrue((pred.table["known_at"] > pred.table["window"].map(pred.windows["ready_by"])).all())
 
     def test_rolling_windows(self):
         ts = momentum.frame(panel(), bar="1D")
@@ -170,9 +170,10 @@ class Truncation(unittest.TestCase):
             # and with the data after it gone, not just changed (C's delisting is then the data's end, or never seen)
             short = {n: df[df.index + DAY <= now] for n, df in data.items()}
             ts = momentum.frame(panel({n: d for n, d in short.items() if len(d)}), bar="1D")
-            got = make(ts, fit, predict, cv=CV, label="fwd").table
-            want = base["fwd"][base["fwd"]["known_at"] <= now]
-            pd.testing.assert_frame_equal(got.reset_index(drop=True), want.reset_index(drop=True), check_exact=True)
+            for label, want in base.items():
+                got = make(ts, fit, predict, cv=CV, label=label).table
+                want = want[want["known_at"] <= now]
+                pd.testing.assert_frame_equal(got.reset_index(drop=True), want.reset_index(drop=True), check_exact=True)
 
     def test_what_comes_after_a_row_changes_nothing_up_to_it(self):
         self.check()
@@ -186,7 +187,7 @@ class Truncation(unittest.TestCase):
                  "before its window's first row"),
                 ("only where the label is known", "np.flatnonzero((start >= s) & (start < e))",
                  "np.flatnonzero((start >= s) & (start < e) & ~np.isnan(ts._labels[label][ts._warm]))", None),
-                ("trained on what isn't known", "train, _ = cv._known(v, ts, s, first)", "train = v.start < s",
+                ("trained on what isn't known", "train, _ = cv._known(v, s, first)", "train = v.start < s",
                  "could not have existed")):
             with self.subTest(name):
                 self.assertEqual(source.count(right), 1)
@@ -211,7 +212,7 @@ class Construction(unittest.TestCase):
 
     def test_a_model_that_could_not_have_existed(self):
         p = self.pred
-        Predictions(p.table, p.windows, p.models, "1D")
+        Predictions(p.table, p.windows, p.models)
         with self.assertRaisesRegex(ValueError, "could not have existed"):
             Predictions(p.table, p.windows, p.models, "3D")
         w, t = p.windows.copy(), p.table.copy()

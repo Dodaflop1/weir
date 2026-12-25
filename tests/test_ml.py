@@ -8,6 +8,7 @@ working fails the test, and so does an adversary that stopped being one. **The e
 hand, on a daily feature, a weekly one, and an instrument with gaps.
 """
 
+import copy
 import os
 import sys
 import unittest
@@ -21,11 +22,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, "..", "python"), HERE]
 
 import weir  # noqa: E402
-from test_labels import bars, long, simple  # noqa: E402
+from test_labels import bars, gone, long, simple  # noqa: E402
 from weir import (Events, Price, Time, TrainingSet, Volume, cs_rank, cs_zscore, ema, lag, lead, log_return,  # noqa: E402
                   rolling_mean, rolling_std, scan, timeframe, training_set)
 from weir.diagnostics import WeirWarning  # noqa: E402
-from weir.labels import fwd_return  # noqa: E402
+from weir.labels import fwd_return, triple_barrier  # noqa: E402
 from weir.ml import CrossValidation, PurgedKFold, PurgedWalkForward, cross_validate  # noqa: E402
 
 SLOW = os.environ.get("WEIR_SLOW") == "1"
@@ -57,7 +58,7 @@ def panel_set():
     def f(open: Price, close: Price):
         return TrainingSet({"m": close / lag(close, 5) - 1, "v": rolling_std(log_return(close), 8)},
                            {"fwd": fwd_return(open, 5, skip=1), "near": fwd_return(close, 1)})
-    return f.frame(long(A=bars(150, 1), B=bars(150, 2).iloc[::2], C=bars(90, 3), D=bars(100, 4, "2024-02-20")), bar="1D")
+    return f.frame(long(A=bars(150, 1), B=bars(150, 2).iloc[::2], C=gone(bars(90, 3)), D=bars(100, 4, "2024-02-20")), bar="1D")
 
 
 class KFoldSplits(unittest.TestCase):
@@ -76,10 +77,10 @@ class KFoldSplits(unittest.TestCase):
                     for (train, test), block in zip(folds, blocks):
                         self.assertEqual(set(times[test]), set(block))  # whole timestamps, in one run
                         a, b = t0[test].min(), t1[test].max()
-                        want = [i for i in range(len(t0)) if times[i] not in block and not (t0[i] <= b and t1[i] >= a)
-                                and not (b < t0[i] <= b + gap)]
+                        want = [i for i in range(len(t0)) if times[i] not in block and not (t0[i] < b and t1[i] > a)
+                                and not (b <= t0[i] < b + gap)]
                         np.testing.assert_array_equal(train, want)
-                        self.assertTrue(((t1[train] < a) | (t0[train] > b + gap)).all())
+                        self.assertTrue(((t1[train] <= a) | (t0[train] >= b + gap)).all())
 
     def test_the_counts_add_up(self):
         ts = simple().frame(bars(200), bar="1D")
@@ -114,12 +115,12 @@ class KFoldSplits(unittest.TestCase):
 class WalkForwardSplits(unittest.TestCase):
     def test_against_the_rule_row_by_row(self):
         ts = panel_set()
-        t0, times, bar = ts.t0.to_numpy(), ts.timestamp.to_numpy(), DAY
+        t0, times = ts.t0.to_numpy(), ts.timestamp.to_numpy()
         t1 = ts.t1.max(axis=1).to_numpy()
         grid = np.unique(ts._start)
         first = pd.Timestamp("2024-01-01", tz="UTC")
         for anchored in (True, False):
-            for fit_delay, delay in (("bar", bar), ("0s", pd.Timedelta(0)), ("3D", pd.Timedelta("3D"))):
+            for fit_delay, delay in (("bar", pd.Timedelta(0)), ("0s", pd.Timedelta(0)), ("3D", pd.Timedelta("3D"))):
                 with self.subTest(anchored=anchored, fit_delay=fit_delay):
                     cv = PurgedWalkForward("40D", "15D", anchored, fit_delay)
                     got = list(cv.bind(ts).split(ts.X))
@@ -127,7 +128,7 @@ class WalkForwardSplits(unittest.TestCase):
                     while s <= pd.Timestamp(int(grid[-1]), unit="us", tz="UTC"):
                         e = s + pd.Timedelta("15D")
                         test = [i for i in range(len(t0)) if s <= times[i] < e]
-                        train = [i for i in range(len(t0)) if times[i] < s and t1[i] + delay <= s + bar
+                        train = [i for i in range(len(t0)) if times[i] < s and t1[i] + delay <= s
                                  and (anchored or times[i] >= s - pd.Timedelta("40D"))]  # A has a row every day
                         if test and train:
                             want.append((train, test))
@@ -149,8 +150,8 @@ class WalkForwardSplits(unittest.TestCase):
         self.assertEqual(ts.timestamp.iloc[test[0]], pd.Timestamp("2024-03-11", tz="UTC"))
         # row 59 (29 Feb) is known at the end of 12 March, row 58 at the end of the first test row, a bar too late
         self.assertEqual(ts.timestamp.iloc[train[-1]], pd.Timestamp("2024-02-27", tz="UTC"))
-        (train, _), *_ = PurgedWalkForward("60D", "20D", fit_delay="0s").bind(ts).split()
-        self.assertEqual(ts.timestamp.iloc[train[-1]], pd.Timestamp("2024-02-28", tz="UTC"))
+        (train, _), *_ = PurgedWalkForward("60D", "20D", fit_delay="12D").bind(ts).split()
+        self.assertEqual(ts.timestamp.iloc[train[-1]], pd.Timestamp("2024-02-25", tz="UTC"))
 
     def test_bad_arguments(self):
         for kw in ({"train": 100}, {"test": "3 months"}, {"train": "0s"}, {"fit_delay": "a bar"}, {"fit_delay": -1}):
@@ -175,7 +176,16 @@ class BarLengths(unittest.TestCase):
         york.index = pd.date_range("2024-01-01", periods=300, tz="America/New_York")
         mixed = long(A=daily, B=hours)
         hour = pd.Timedelta("1h")
-        return {"a daily and an hourly instrument": (mixed, "1D", [t + (DAY if i == "A" else hour) for t, i in mixed.index]),
+        weekdays = daily.index[daily.index.dayofweek < 5]
+        session = bars(7 * len(weekdays), 2)
+        session.index = pd.DatetimeIndex([d + h * hour for d in weekdays for h in range(14, 21)])
+        stock = long(A=daily, B=session)  # an hour's bar is the session's last, and the next one 18 or 66 hours away
+        once = session.iloc[6::7]
+        auction = long(A=daily, B=once)  # and no spacing shows how short these are
+        true = lambda p: [t + (DAY if i == "A" else hour) for t, i in p.index]
+        return {"a daily instrument and a stock's hours": (stock, "1D", true(stock)),
+                "a daily instrument and an hour a day": (auction, "1D", true(auction)),
+                "a daily and an hourly instrument": (mixed, "1D", [t + (DAY if i == "A" else hour) for t, i in mixed.index]),
                 "daily, then hourly": (pd.concat([daily, after]), "1D", [*(daily.index + DAY), *(after.index + hour)]),
                 "New York midnights": (york, "25h", [t + pd.DateOffset(days=1) for t in york.index]),
                 "months": (months, "31D", [t + pd.DateOffset(months=1) for t in months.index])}
@@ -195,7 +205,7 @@ class BarLengths(unittest.TestCase):
         for delay in ("bar", "0s"):
             for half in ("", "12h"):  # windows that start at midnight, and at midday
                 cv = PurgedWalkForward(f"{int(days * 0.4)}D{half}", f"{int(days * 0.1)}D", fit_delay=delay)
-                out[delay + half] = sum(int((known[rows][cv._known(v, ts, s, first)[0]] > end[ts._start == first].min()).sum())
+                out[delay + half] = sum(int((known[rows][cv._known(v, s, first)[0]] > end[ts._start == first].min()).sum())
                                         for s, _, first in cv._windows(ts))
         for n in (5, 7):
             out[n] = sum(int(((end[rows][f["train"]] <= known[rows][f["test"]].max())
@@ -210,7 +220,7 @@ class BarLengths(unittest.TestCase):
                 ok = np.isfinite(ts._known["fwd"]) & np.isfinite(known)
                 self.assertTrue((ts._known["fwd"][ok] >= known[ok]).all())
                 self.assertTrue((ts._end >= end).all())      # when a prediction for the row is stamped
-                self.assertTrue((ts._early <= end).all())    # `t0`
+                self.assertTrue((ts._start < end).all())     # `t0`
                 self.assertEqual(set(self.leaks(*case).values()), {0})
 
     def test_monthly_predictions_are_never_stamped_before_the_month_ends(self):
@@ -225,14 +235,15 @@ class BarLengths(unittest.TestCase):
         """The shortest spacing as the length, and one length for both ends of a span: both leak on the mixed panel."""
         data, bar, ends = self.cases()["a daily and an hourly instrument"]
         self.assertGreater(self.leaks(data, "1h", ends)["bar12h"], 0)
-        real = weir.ml.TrainingFrame.__init__
+        real = weir.ml.TrainingFrame._view
 
-        def one_length(ts, *a):
-            real(ts, *a)
-            ts._early = ts._end
-        with unittest.mock.patch.object(weir.ml.TrainingFrame, "__init__", one_length):
+        def one_length(ts, label=None):
+            v = real(ts, label)
+            v.t1 = v.t1 - ts._rows.bar  # `t1 >= end` of a bar this long is `t1 - bar >= start`
+            return v
+        with unittest.mock.patch.object(weir.ml.TrainingFrame, "_view", one_length):
             got = self.leaks(data, bar, ends)
-        self.assertGreater(got["0s"], 0)
+        self.assertGreater(got["0s12h"], 0)
         self.assertGreater(got[5], 0)
 
 
@@ -308,7 +319,7 @@ class LeaksOnNoise(unittest.TestCase):
             real = PurgedKFold._folds
 
             def bug(self, v, frame):
-                w = type(v)(v.X, v.y, v.start, *change(v))
+                w = type(v)(v.X, v.y, v.start, change(v), v.labels)
                 return real(self, w, frame)
             return unittest.mock.patch.object(PurgedKFold, "_folds", bug)
 
@@ -316,10 +327,10 @@ class LeaksOnNoise(unittest.TestCase):
             return np.mean([nearest_in_time(ts, PurgedKFold(10, embargo=0).bind(ts).split(), 20) for ts in frames])
         frames = [noise.frame(walk(1500, s), bar="1D") for s in range(40)]
         honest = score()
-        with folds_with(lambda v: (v.t0, v.t0)):  # spans that end where they start: no purge
+        with folds_with(lambda v: v.start):  # spans that end where they start: no purge
             self.assertGreater(score(), honest + 0.08)
         real = PurgedWalkForward._known
-        with unittest.mock.patch.object(PurgedWalkForward, "_known", lambda self, v, f, s, first: (v.start < s, 0)):
+        with unittest.mock.patch.object(PurgedWalkForward, "_known", lambda self, v, s, first: (v.start < s, 0)):
             res = unittest.TestResult()
             WalkForwardSplits("test_against_the_rule_row_by_row").run(res)
             self.assertTrue(res.failures)
@@ -352,10 +363,10 @@ class ForeignSplitters(unittest.TestCase):
         ts = panel_set()
         v, rng = ts._view("fwd"), np.random.default_rng(0)
         for _ in range(5):
-            test = rng.random(len(v.t0)) < 0.1
-            train = ~test & (rng.random(len(v.t0)) < 0.5)
+            test = rng.random(len(v.start)) < 0.1
+            train = ~test & (rng.random(len(v.start)) < 0.5)
             a, b = np.flatnonzero(train), np.flatnonzero(test)
-            want = ((v.t0[a, None] <= v.t1[None, b]) & (v.t1[a, None] >= v.t0[None, b])).any(axis=1)
+            want = ((v.start[a, None] < v.t1[None, b]) & (v.t1[a, None] > v.start[None, b])).any(axis=1)
             np.testing.assert_array_equal(_overlapping(v, a, b), want)
 
     def test_a_splitter_that_leaves_a_gap_is_quiet(self):
@@ -363,6 +374,32 @@ class ForeignSplitters(unittest.TestCase):
             def split(self, X, y=None, groups=None):
                 yield np.arange(0, 100), np.arange(107, 150)
         self.assertEqual(self.count(simple().frame(bars(211), bar="1D"), Gap(1))[1], [])
+
+    def test_what_is_no_splitter_is_said_so(self):
+        from weir.ml import walk_forward_predict
+        ts = simple().frame(bars(100), bar="1D")
+        for cv in (5, None, "kfold", PurgedKFold, [(np.arange(50), np.arange(60, 70))]):
+            with self.subTest(cv=cv):
+                with self.assertRaisesRegex(TypeError, r"cv= must be a splitter, such as PurgedKFold\(5\)"):
+                    cross_validate(ts, fit_mean, predict_mean, cv=cv, label="fwd")
+                with self.assertRaisesRegex(TypeError, "cv= must be a splitter"):
+                    walk_forward_predict(ts, fit_mean, predict_mean, cv=cv, label="fwd")
+
+    def test_a_deep_copy(self):
+        ts = panel_set()
+        want = [f for f in PurgedKFold(4).bind(ts).split()]
+        for new in (copy.deepcopy(ts), copy.deepcopy([ts, ts])[1]):
+            for part in ("X", "y", "X_all", "t1", "censored"):
+                pd.testing.assert_frame_equal(getattr(new, part), getattr(ts, part))
+            self.assertIsNot(new.X, ts.X)
+            for a, b in zip(want, PurgedKFold(4).bind(new).split()):
+                np.testing.assert_array_equal(np.concatenate(a), np.concatenate(b))
+            with self.assertRaisesRegex(weir.WeirError, "W0110"):  # its labels are still labels
+                simple().features.backtest(new.y, open=1.0, close=1.0)
+            new.X.iloc[:] = 0.0
+            new.dropped["features"] = -1
+            self.assertGreater(ts.X.abs().to_numpy().sum(), 0.0)
+            self.assertGreaterEqual(ts.dropped["features"], 0)
 
     def test_boolean_masks(self):
         class Masks(Contiguous):
@@ -481,6 +518,61 @@ class AutoEmbargo(unittest.TestCase):
                 self.assertIn(str(pd.Timedelta(want)), said[0])
         weight = (1 - 2 / 21) ** np.array([45, 46, 47])  # the ema's 47 rows are where the weight falls below 1%
         self.assertTrue(weight[2] < 0.01 < weight[1] or weight[1] < 0.01 < weight[0])
+
+    def label_look(self, labels, data, label=None):
+        @training_set
+        def f(t: Time, open: Price, high: Price, low: Price, close: Price):
+            return TrainingSet({"m": close / lag(close, 1)}, labels(open, high, low, close, t))
+        ts = f.frame(data, bar="1D")
+        with warnings.catch_warnings(record=True) as got:
+            warnings.simplefilter("always")
+            from weir.ml import _auto_embargo
+            us = _auto_embargo(ts, None if label is None else (label,))
+        return pd.Timedelta(int(us), "us"), [str(w.message) for w in got]
+
+    def test_labels_look_back_too(self):
+        """By hand, in rows of a day: what a label reads before its own row. The feature reads one."""
+        def barrier(o, h, lo, c, width):
+            return triple_barrier(o, h, lo, upper=width, lower=2 * width, max_bars=5).ret
+        for want, f in {
+                1: lambda o, h, lo, c, t: {"y": fwd_return(c, 5)},
+                20: lambda o, h, lo, c, t: {"y": fwd_return(c, 5) / rolling_std(log_return(c), 20)},  # the review's
+                12: lambda o, h, lo, c, t: {"y": barrier(o, h, lo, c, 2 * rolling_std(log_return(c), 12))},
+                9: lambda o, h, lo, c, t: {"y": cs_rank(fwd_return(c, 5) / rolling_mean(c, 10) * c)},
+                7: lambda o, h, lo, c, t: {"y": rolling_mean(lead(log_return(c), 2), 9)},   # 8 rows back, from 2 ahead,
+                6: lambda o, h, lo, c, t: {"y": rolling_mean(lead(c, 3), 10) / c},         # and a return reads one more
+                4: lambda o, h, lo, c, t: {"y": lag(fwd_return(c, 5), 4)},
+                2: lambda o, h, lo, c, t: {"y": lead(rolling_mean(c, 6), 3) / c},
+                13: lambda o, h, lo, c, t: {"y": lead(cs_rank(fwd_return(c, 2) / lag(c, 15) * c), 2)}}.items():
+            with self.subTest(want):
+                self.assertEqual(self.label_look(f, bars(120)), (pd.Timedelta(want, "D"), []))
+        # a delisting's carried close is no look back, and a sparse instrument's rows are days apart
+        panel = long(A=bars(90, 1), B=gone(bars(80, 2).iloc[::3]))
+        self.assertEqual(self.label_look(lambda o, h, lo, c, t: {"y": fwd_return(o, 5)}, panel), (pd.Timedelta("3D"), []))
+        got = self.label_look(lambda o, h, lo, c, t: {"y": fwd_return(c, 5) / rolling_mean(c, 10) * c}, panel)
+        self.assertEqual(got, (pd.Timedelta("27D"), []))
+        # each label alone, and all of them
+        two = lambda o, h, lo, c, t: {"near": fwd_return(c, 1), "far": fwd_return(c, 1) / rolling_std(log_return(c), 30)}
+        self.assertEqual(self.label_look(two, bars(120), "near")[0], pd.Timedelta("1D"))
+        self.assertEqual(self.label_look(two, bars(120), "far")[0], pd.Timedelta("30D"))
+        self.assertEqual(self.label_look(two, bars(120))[0], pd.Timedelta("30D"))
+
+    def test_a_label_that_never_forgets_warns(self):
+        got, said = self.label_look(lambda o, h, lo, c, t: {"y": fwd_return(c, 5) / ema(c, 20) * c}, bars(200))
+        self.assertEqual(got, pd.Timedelta("46D"))
+        self.assertEqual(len(said), 1)
+        self.assertIn("W0982: embargo=\"auto\" of `f` can't tell how far back these labels look: `y` (ema)", said[0])
+        for op, y in {"ema": lambda c: ema(lead(c, 2), 20) / c, "ffill": lambda c: weir.ffill(lead(c, 2)) / c,
+                      "scan": lambda c: scan(0.0, lambda s: 0.9 * s + lead(c, 1) / c)}.items():
+            with self.subTest(op):
+                _, said = self.label_look(lambda o, h, lo, c, t: {"y": y(c)}, bars(200))
+                self.assertIn(f"these labels look: `y` ({op})", said[0])
+
+        @training_set
+        def both(close: Price):
+            return TrainingSet({"m": ema(close, 9) / close}, {"y": fwd_return(close, 5) / ema(close, 20) * close})
+        with self.assertWarnsRegex(WeirWarning, r"these features and labels look: `m` \(ema\); `y` \(ema\)"):
+            PurgedKFold(3).bind(both.frame(bars(200), bar="1D"))
 
     def test_an_event_input_warns_and_adjusted_prices_do_not(self):
         df = bars(60)

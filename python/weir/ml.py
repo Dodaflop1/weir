@@ -49,13 +49,13 @@ class TrainingFrame:
 
     * ``X``: the features, one column each. A row is bit for bit what ``features`` gives live.
     * ``y``: the labels, a separate frame, one column each.
-    * ``t0``: when each row's features are known, the end of its bar (``bar`` after its start, or its instrument's next
-      row if that comes first; its last row, after its shortest spacing).
-    * ``t1``: when each label is known, one column per label.
+    * ``t0``: where each row's span opens, for the splits: the start of its bar. Its features are known some time after
+      it, at the bar's end, which the data doesn't give where bars differ in length.
+    * ``t1``: when each label is known, one column per label: ``bar`` after the start of the last row it reads.
     * ``timestamp``, ``instrument`` (None for one instrument): the row.
     * ``X_all``: every row whose features are known, whether or not its labels are. A model predicts these rows.
-    * ``censored``: for each label, how many rows it is unknown on because the data ends first (``data_end``), or
-      because the instrument delists first (``delisted``).
+    * ``censored``: for each label, how many rows it is unknown on because the instrument's rows end first
+      (``data_end``), or because it delists first (``delisted``, from the data's ``_delist`` column).
     * ``dropped``: the rows left out of ``X`` and ``y``: ``features``, where a feature is missing (warm-up), and
       ``labels``, where the features are known and a label isn't.
     * ``horizons``, ``bar``, ``features`` (the signal that made ``X``).
@@ -63,24 +63,19 @@ class TrainingFrame:
     ``X``, ``y``, ``t0``, ``t1``, ``timestamp`` and ``instrument`` have the same rows: those where every feature and
     every label is known."""
 
-    def __init__(self, training_set, layout, rows, index, tz, X, y):
+    def __init__(self, training_set, layout, rows, index, tz, X, y, leaves):
         import pandas as pd
         self.name, self.features, self.horizons = training_set.name, training_set.features, training_set.horizons
         self.bar = _timedelta(rows.bar)
         self._layout, self._rows, self._tz, self._lookback = layout, rows, tz, None
+        self._plan, self._leaves = training_set._plan, (training_set._leaves.ir, *leaves)
         order = np.lexsort((rows.lane, rows.t))
         self._start = rows.us[order]
+        # `bar` is the longest bar's length, so `_end` is never early, and `t1` is made of it. Nothing in the data says how
+        # early a bar can end: the next row may be a night away from a session's last bar, and an instrument with one
+        # row a day may have one-hour bars. So a span opens at the row's start, strictly: the splits compare `t1 > start`
+        # where bars of one length would give `t1 >= end`, and keep the same rows there
         self._end = self._start + rows.bar
-        # `bar` is the longest bar's length, so `_end` is never early. A bar is also over when its instrument's next one
-        # starts, which is the earliest its features can count as known: where bars differ in length the splits read
-        # that for `t0`, and `_end` for `t1`, so a span is never too short at either end (one length for both would
-        # cancel out of every comparison)
-        gap = rows.ahead(rows.us, 1, np.inf) - rows.us
-        least = np.full(rows.lanes, np.inf)
-        np.minimum.at(least, rows.lane, gap)
-        least[np.isinf(least)] = least.min(initial=np.inf)  # one row alone: the shortest of the others'
-        gap = np.where(np.isinf(gap), least[rows.lane], gap)  # the last row has no next one: its instrument's shortest
-        self._early = (rows.us + np.minimum(rows.bar, gap))[order]
         self._lane = rows.lane[order]
         self._labels = {n: np.asarray(v)[order] for n, (v, _) in y.items()}
         self._known = {n: np.asarray(k)[order] for n, (_, k) in y.items()}
@@ -96,7 +91,7 @@ class TrainingFrame:
         self.X = pd.DataFrame(F[keep], index=self._index[keep], columns=names)
         self.y = pd.DataFrame({n: v[keep] for n, v in self._labels.items()}, index=self._index[keep])
         self.y.attrs[LABELS] = dict(self.horizons)
-        self.t0 = pd.Series(self._times(self._early[keep]), index=self._index[keep], name="t0")
+        self.t0 = pd.Series(self._times(self._start[keep]), index=self._index[keep], name="t0")
         self.t1 = pd.DataFrame({n: self._times(k[keep]) for n, k in self._known.items()}, index=self._index[keep])
         self.timestamp = pd.Series(self._times(self._start[keep]), index=self._index[keep], name="timestamp")
         self._instruments = None if layout.kind is None else layout.g.lanes
@@ -108,6 +103,15 @@ class TrainingFrame:
             {"data_end": [int((np.isinf(k) & ~gone).sum()) for k in self._known.values()],
              "delisted": [int((np.isinf(k) & gone).sum()) for k in self._known.values()]}, index=list(self._known))
         self.dropped = {"features": int((~self._warm).sum()), "labels": int((self._warm & ~known).sum())}
+
+    def __deepcopy__(self, memo):
+        """A copy with frames of its own. The compiled programs and the data's layout are shared: nothing changes them."""
+        import copy
+        new = object.__new__(type(self))
+        memo[id(self)] = new
+        shared = ("features", "_layout", "_rows", "_plan", "_leaves", "_lookback")
+        new.__dict__.update((k, v if k in shared else copy.deepcopy(v, memo)) for k, v in self.__dict__.items())
+        return new
 
     def _times(self, us):
         import pandas as pd
@@ -135,7 +139,7 @@ class TrainingFrame:
         """The rows a model is fitted and judged on: ``X``'s, or, for one label, every row where that one is known."""
         if label is None:
             t1 = np.max([k[self._keep] for k in self._known.values()], axis=0)
-            return _View(self.X, None, self._start[self._keep], self._early[self._keep], t1)
+            return _View(self.X, None, self._start[self._keep], t1, tuple(self._labels))
         if label not in self._labels:
             raise ValueError(f"label={label!r} is not one of the labels {list(self._labels)}")
         known = ~np.isnan(self._labels[label])
@@ -144,24 +148,21 @@ class TrainingFrame:
         rows = self._warm & known
         X = self.X_all[at]
         return _View(X, pd.Series(self._labels[label][rows], index=X.index, name=label), self._start[rows],
-                     self._early[rows], self._known[label][rows])
-
-    def _ready(self, first: float) -> float:
-        """When the first row to end of those that start at ``first`` does: a model for them must exist by then."""
-        return float(self._early[self._start == first].min())
+                     self._known[label][rows], (label,))
 
 
 class _View:
-    """Rows with their spans, in µs: ``start`` the bar's start, ``t0`` its end, ``t1`` when the label is known."""
+    """Rows with their spans, in µs: ``start`` the bar's start, after which its features are known, and ``t1`` when its
+    label is. ``labels``: those that must be known for a row to be here, which the embargo looks back over."""
 
-    __slots__ = ("X", "y", "start", "t0", "t1")
+    __slots__ = ("X", "y", "start", "t1", "labels")
 
-    def __init__(self, X, y, start, t0, t1):
-        self.X, self.y, self.start, self.t0, self.t1 = X, y, start, t0, t1
+    def __init__(self, X, y, start, t1, labels):
+        self.X, self.y, self.start, self.t1, self.labels = X, y, start, t1, labels
 
 
 # ---------------------------------------------------------------------------
-# How far back the features look (§3.5)
+# How far back the features and labels look (§3.5)
 # ---------------------------------------------------------------------------
 # where each windowed op keeps its number of rows, or its span of time, in its params
 _ROWS = {"rsum": 0, "rmean": 0, "rvar": 0, "rstd": 0, "rmin": 0, "rmax": 0, "rcount": 0, "irsum": 0, "rmdev": 0,
@@ -171,40 +172,123 @@ _FORGOTTEN = 0.01  # an average's row counts until its weight falls below this
 
 
 class _Lookback:
-    """Each feature's lookback in time, per instrument: the longest time, over the rows, from the start of the earliest
-    row a feature reads to the row's own (§3.5). ``us`` is the largest; ``unbounded`` maps a feature to the ops in it
-    that never forget."""
+    """Each feature's and label's lookback in time, per instrument: the longest time, over the rows, from the start of
+    the earliest row it reads to the row's own (§3.5). ``us`` maps each to it, and ``unbounded`` those with ops that
+    never forget to these ops.
+
+    A label's is as much a leak as a feature's: the return over a trailing volatility, on a row after the test block,
+    reads the bars that the test labels end on."""
 
     def __init__(self, frame: TrainingFrame):
-        self.rows, self.layout = frame._rows, frame._layout
-        r = self.rows
-        self.us_lm, self.lane = r.us[r.order], r.lane[r.order]
-        self.first = r.start[self.lane]  # each cell's instrument's first cell
-        self.cell = np.arange(r.R)
-        ir = frame.features.ir
+        rows, own = frame._rows, _Reach(frame._rows, 0)
+        program = _Earliest(frame.features.ir, own, frame._layout)
+        reads = dict(zip(frame.features.output_names, program.outputs))
+        ir, layout, values = frame._leaves
+        parts = _label_reads(frame._plan, rows, _Earliest(ir, own, layout).outputs, values)
+        reads.update((name, parts[p]) for name, (_, p) in frame._plan.labels.items())
+        self.us = {name: float((own.us - e).max(initial=0.0)) for name, (e, _) in reads.items()}
+        self.unbounded = {name: sorted(never) for name, (_, never) in reads.items() if never}
+
+
+def _label_reads(plan, rows, leaves: list, values) -> list:
+    """Per part of ``plan`` (``labels.LabelPlan``), ``(the start of the earliest row it reads, the ops in it that never
+    forget)``, by the same steps as ``LabelPlan.run``."""
+    from .labels import DEAD, _Column
+    out: list = []
+    flat = _Reach(rows, 0)
+    for part in plan.parts:
+        h = part.horizon
+        if part.kind == "leaf":
+            out.append(leaves[part.index])
+            continue
+        if part.kind == "barrier":  # prices from the row to the trade's last one; the widths and the side on the row
+            read = [(k, out[p]) for k, p in enumerate(part.inputs) if isinstance(p, _Column)]
+            early = [flat.from_here(e) if k < 4 else e for k, (e, _) in read]
+            out.append((np.minimum.reduce(early), frozenset().union(*(n for _, (_, n) in read))))
+            continue
+        at = flat if part.kind == "cs" else _Reach(rows, h)
+        if part.kind == "shift":
+            early, never = out[part.inputs[0]]
+            out.append((at.padded(early, 0)[at.row >= h], never))
+            continue
+        given, dead, close = [], None, None
+        for k, p in enumerate(part.inputs):
+            if p == DEAD:
+                dead = k
+                given.append((np.full(len(at.us), np.inf), frozenset()))
+            else:
+                p, late = p if isinstance(p, tuple) else (p, 0)
+                given.append((at.padded(out[p][0], late), out[p][1]))
+        if dead is not None:
+            def close(k, part=part, at=at):  # the row whose close an instrument's end carries: its last one with a close
+                e = at.padded(np.asarray(values[plan.parts[part.inputs[k]].index])[rows.order], 0)
+                last = np.maximum.accumulate(np.where(np.isnan(e), -1, at.cell))
+                past = (at.row >= rows.count[at.lane]) & (last >= at.first)
+                return np.where(past, given[k][0][last], np.inf)
+        early, never = _Earliest(part.ir, at, None, given, dead, close).outputs[0]
+        out.append((early[at.row >= h], never))
+    return out
+
+
+class _Reach:
+    """The rows by instrument, each followed by ``pad`` more, as the programs of the labels run on them: ``us`` each
+    cell's start (infinite past the last row), ``row`` its number on its instrument, ``first`` its instrument's first
+    cell."""
+
+    def __init__(self, rows, pad: int):
+        self.rows, self.count = rows, rows.count + pad
+        self.start = np.concatenate([[0], np.cumsum(self.count)])[:-1].astype(np.int64)
+        self.lane, self.row = rows._spread(pad)
+        self.first, self.cell = self.start[self.lane], np.arange(len(self.lane))
+        self.us = self.padded(rows.us[rows.order], 0)
+
+    def padded(self, x, late: int) -> np.ndarray:
+        """``x``, one value per row of the data by instrument, ``late`` rows after its own; infinite elsewhere."""
+        out = np.full(len(self.lane), np.inf)
+        out[(self.row >= late) & (self.row < self.rows.count[self.lane] + late)] = x
+        return out
+
+    def from_here(self, early) -> np.ndarray:
+        """The earliest of each cell's and every later one's on its instrument."""
+        low = np.empty_like(early)
+        for s, n in zip(self.start, self.count):
+            low[s:s + n] = np.minimum.accumulate(early[s:s + n][::-1])[::-1]
+        return low
+
+
+class _Earliest:
+    """The start of the earliest row that each output of a program reads, per cell, and the ops in it that never forget:
+    ``outputs``. ``given``: the same for the program's inputs, when they were computed from other rows. ``dead`` and
+    ``close``: the input that is true past a delisting, and what the close carried there reads."""
+
+    def __init__(self, ir, at: _Reach, layout, given=None, dead=None, close=None):
+        self.at, self.rows, self.layout, self.given = at, at.rows, layout, given
+        self.us_lm, self.first, self.cell = at.us, at.first, at.cell
         self.nodes, self.closed = ir.nodes, {}
+        carried = {} if dead is None else {
+            n.args[1]: int(ir.nodes[ir.nodes[n.args[1]].args[0]].params[0]) for n in ir.nodes
+            if n.op == "where" and ir.nodes[n.args[0]].op == "input" and int(ir.nodes[n.args[0]].params[0]) == dead}
         early: list = []
         never: list = []  # per node, the names of the ops below it with no end to their memory
-        for n in ir.nodes:
-            e, names = self._node(n, early)
+        for i, n in enumerate(ir.nodes):
+            if i in carried:
+                e, names = close(carried[i]), ()
+            elif n.op == "input" and given is not None:
+                e, names = given[int(n.params[0])]
+            else:
+                e, names = self._node(n, early)
             early.append(e)
             never.append(frozenset().union(names, *(never[a] for a in n.args)))
-        names = list(frame.features.output_names)
-        spans = [float((self.us_lm - early[o]).max(initial=0.0)) for o in ir.outputs]
-        self.us = max(spans, default=0.0)
-        self.unbounded = {f: sorted(never[o]) for f, o in zip(names, ir.outputs) if never[o]}
+        self.outputs = [(early[o], never[o]) for o in ir.outputs]
 
     def _back(self, early, cell):
         """The earliest time read by any row from ``cell`` on, up to the row that asks."""
-        low = np.empty_like(early)
-        for s, n in zip(self.rows.start, self.rows.count):
-            low[s:s + n] = np.minimum.accumulate(early[s:s + n][::-1])[::-1]
-        return low[cell]
+        return self.at.from_here(early)[cell]
 
     def _within(self, us: float):
         """Each cell's first row less than ``us`` before it."""
         out = np.empty(len(self.cell), dtype=np.int64)
-        for s, n in zip(self.rows.start, self.rows.count):
+        for s, n in zip(self.at.start, self.at.count):
             t = self.us_lm[s:s + n]
             out[s:s + n] = s + np.minimum(np.searchsorted(t, t - us, "right"), np.arange(n))
         return out
@@ -295,7 +379,7 @@ class _Splitter:
         if label is not None:
             if label not in ts._known:
                 raise ValueError(f"label={label!r} is not one of the labels {list(ts._known)}")
-            view.t1 = ts._known[label][ts._keep]
+            view.t1 = ts._known[label][ts._keep]  # its rows are still those where every label is known: `view.labels`
         return BoundSplits(self, view, ts)
 
     def split(self, X=None, y=None, groups=None):
@@ -311,8 +395,8 @@ class BoundSplits:
         self._folds = list(splitter._folds(view, frame))
 
     def split(self, X=None, y=None, groups=None):
-        if X is not None and len(X) != len(self._view.t0):
-            raise ValueError(f"these splits are of the training frame's {len(self._view.t0)} rows, and X has {len(X)}: "
+        if X is not None and len(X) != len(self._view.start):
+            raise ValueError(f"these splits are of the training frame's {len(self._view.start)} rows, and X has {len(X)}: "
                              "pass `ts.X` whole")
         for f in self._folds:
             yield f["train"].copy(), f["test"].copy()
@@ -321,7 +405,7 @@ class BoundSplits:
         return len(self._folds)
 
     def __repr__(self) -> str:
-        return f"<{self.splitter!r} on {len(self._view.t0)} rows>"
+        return f"<{self.splitter!r} on {len(self._view.start)} rows>"
 
 
 class PurgedKFold(_Splitter):
@@ -333,7 +417,8 @@ class PurgedKFold(_Splitter):
     and **embargoed** when it starts within ``embargo`` after it. All of a panel's instruments at a timestamp are on
     the same side.
 
-    ``embargo``: a duration (``"5D"``), 0 for none, or ``"auto"``: how far back the features look, in time.
+    ``embargo``: a duration (``"5D"``), 0 for none, or ``"auto"``: how far back the features and
+    the labels look, in time (a return divided by a trailing volatility looks back over it).
 
     **It trains on the future**: every block but the last is judged by a model fitted on later rows too. Use it to
     compare models and settings, never as a backtest; :class:`PurgedWalkForward` trains on the past alone."""
@@ -353,15 +438,15 @@ class PurgedKFold(_Splitter):
         return self.n_splits
 
     def _folds(self, v: _View, frame: TrainingFrame):
-        embargo = _auto_embargo(frame) if self._embargo is None else self._embargo
+        embargo = _auto_embargo(frame, v.labels) if self._embargo is None else self._embargo
         times = np.unique(v.start)
         if len(times) < self.n_splits:
             raise ValueError(f"{self.n_splits} folds need at least as many timestamps, and there are {len(times)}")
         for block in np.array_split(times, self.n_splits):
             test = (v.start >= block[0]) & (v.start <= block[-1])
-            a, b = v.t0[test].min(), v.t1[test].max()
-            purged = ~test & (v.t0 <= b) & (v.t1 >= a)
-            held = ~test & (v.t0 > b) & (v.t0 <= b + embargo)
+            a, b = block[0], v.t1[test].max()
+            purged = ~test & (v.start < b) & (v.t1 > a)
+            held = ~test & (v.start >= b) & (v.start < b + embargo)
             yield {"train": np.flatnonzero(~(test | purged | held)), "test": np.flatnonzero(test),
                    "purged": int(purged.sum()), "embargoed": int(held.sum())}
 
@@ -371,11 +456,13 @@ class PurgedWalkForward(_Splitter):
 
     Test windows of ``test`` follow each other from ``train`` after the data's first row; the last may be shorter.
     Both are durations (``"730D"``). The training rows are the earlier ones (``anchored=True``) or those of the last
-    ``train`` before the window, and of these only the rows whose label was known, ``fit_delay`` before the end of the
-    window's first row: a 20-row label from the day before the window ends inside it.
+    ``train`` before the window, and of these only the rows whose label was known when the window's first row began: a
+    20-row label from the day before the window ends inside it.
 
-    ``fit_delay``: how long fitting takes. ``"bar"``, the default, is one bar: the model is fitted on what was known
-    at the end of the row before its first prediction. ``"0s"`` assumes fitting takes no time."""
+    ``fit_delay``: how long fitting takes. ``"bar"``, the default, is that first row's own bar: the model is fitted
+    while it lasts, on what was known when it began, and is there for its prediction. A duration (``"2D"``) asks for
+    labels known that long before the row began. ``"0s"`` is the same as ``"bar"``: the data doesn't say when a bar
+    ends where lengths differ, so no label known during the first row's bar is trained on."""
 
     causal = True
 
@@ -384,7 +471,7 @@ class PurgedWalkForward(_Splitter):
         self._train, self._test = _duration(train, "train="), _duration(test, "test=")
         if not self._train or not self._test:
             raise ValueError("train= and test= must be longer than nothing")
-        self._delay = None if isinstance(fit_delay, str) and fit_delay == "bar" else _duration(fit_delay, "fit_delay=")
+        self._delay = 0.0 if isinstance(fit_delay, str) and fit_delay == "bar" else _duration(fit_delay, "fit_delay=")
 
     def __repr__(self) -> str:
         return (f"PurgedWalkForward(train={self.train!r}, test={self.test!r}, anchored={self.anchored}, "
@@ -405,21 +492,20 @@ class PurgedWalkForward(_Splitter):
                 yield s, s + self._test, float(grid[a])
             s += self._test
 
-    def _known(self, v: _View, frame: TrainingFrame, s: float, first: float) -> tuple:
+    def _known(self, v: _View, s: float, first: float) -> tuple:
         """``(the training rows, how many were left out as not yet known)`` of the window from ``s``, whose first row
         starts at ``first``."""
-        bar = frame._rows.bar
         rows = v.start < s
         if not self.anchored:
             rows &= v.start >= s - self._train
-        known = v.t1 + (bar if self._delay is None else self._delay) <= frame._ready(first)
+        known = v.t1 + self._delay <= first
         return rows & known, int((rows & ~known).sum())
 
     def _folds(self, v: _View, frame: TrainingFrame):
         found = False
         for s, e, first in self._windows(frame):
             test = (v.start >= s) & (v.start < e)
-            train, purged = self._known(v, frame, s, first)
+            train, purged = self._known(v, s, first)
             if test.any() and train.any():
                 found = True
                 yield {"train": np.flatnonzero(train), "test": np.flatnonzero(test), "purged": purged, "embargoed": 0}
@@ -428,23 +514,29 @@ class PurgedWalkForward(_Splitter):
                              "label is known before the first test row")
 
 
-def _auto_embargo(frame: TrainingFrame) -> float:
+def _auto_embargo(frame: TrainingFrame, labels=None) -> float:
+    """How far back the features and ``labels`` (all of them by default) look, in µs."""
     if frame._lookback is None:
         frame._lookback = _Lookback(frame)
     back = frame._lookback
-    if back.unbounded:
-        who = "; ".join(f"`{f}` ({', '.join(ops)})" for f, ops in back.unbounded.items())
-        warnings.warn(f"W0982: embargo=\"auto\" of `{frame.name}` can't tell how far back these features look: {who}. "
-                      f"The embargo used is {_timedelta(back.us)}; pass embargo= to set it", WeirWarning,
+    names = [*frame.features.output_names, *(frame._labels if labels is None else labels)]
+    us = max((back.us[n] for n in names), default=0.0)
+    unbounded = [n for n in names if n in back.unbounded]
+    if unbounded:
+        who = "; ".join(f"`{n}` ({', '.join(back.unbounded[n])})" for n in unbounded)
+        what = " and ".join(w for w, some in (("features", set(unbounded) - set(frame._labels)),
+                                              ("labels", set(unbounded) & set(frame._labels))) if some)
+        warnings.warn(f"W0982: embargo=\"auto\" of `{frame.name}` can't tell how far back these {what} look: {who}. "
+                      f"The embargo used is {_timedelta(us)}; pass embargo= to set it", WeirWarning,
                       stacklevel=_user_stacklevel())
-    return back.us
+    return us
 
 
 def _overlapping(v: _View, train, test) -> np.ndarray:
     """Which rows of ``train`` have a span that meets that of a row of ``test`` other than themselves: the test
     spans that have started by the row's end, less those that had ended before its start."""
-    begun = np.searchsorted(np.sort(v.t0[test]), v.t1[train], "right")
-    over = np.searchsorted(np.sort(v.t1[test]), v.t0[train], "left")
+    begun = np.searchsorted(np.sort(v.start[test]), v.t1[train], "left")
+    over = np.searchsorted(np.sort(v.t1[test]), v.start[train], "right")
     return begun > over
 
 
@@ -525,8 +617,7 @@ def cross_validate(ts: TrainingFrame, fit, predict, *, cv, label: str, metric="a
         raise ValueError(f"metric must be one of {', '.join(map(repr, METRICS))} or a function, not {metric!r}")
     score = metric if callable(metric) else METRICS[metric]
     v = ts._view(label)
-    if isinstance(cv, BoundSplits):
-        cv = cv.splitter
+    cv = _splitter(cv)
     folds = list(cv._folds(v, ts)) if isinstance(cv, _Splitter) else _foreign(cv, v, ts)
     import pandas as pd
     out, kept = [], []
@@ -546,6 +637,15 @@ def cross_validate(ts: TrainingFrame, fit, predict, *, cv, label: str, metric="a
     causal = getattr(cv, "causal", False) if isinstance(cv, _Splitter) else False
     return CrossValidation(pd.DataFrame(out), metric if isinstance(metric, str) else getattr(metric, "__name__", "score"),
                            causal, OutOfFold(pd.concat(kept)))
+
+
+def _splitter(cv):
+    if isinstance(cv, BoundSplits):
+        cv = cv.splitter
+    if isinstance(cv, (type, str)) or not callable(getattr(cv, "split", None)):
+        raise TypeError("cv= must be a splitter, such as PurgedKFold(5), PurgedWalkForward(\"730D\", \"90D\") or an object "
+                        f"with scikit-learn's `split(X, y, groups)`, not {cv!r}")
+    return cv
 
 
 def _predicted(p, n: int, several: bool = False) -> np.ndarray:
@@ -574,8 +674,8 @@ class Predictions:
     * ``table``: the event table. One row per row of the test windows whose features are known: ``instrument`` (a
       panel's), ``known_at``, the prediction ``p`` (``p0``, ``p1``, ... when the model gives several), the ``window``
       and ``trained_through``, when the last label its model was trained on was known.
-    * ``windows``: one row per test window: its first and last row, ``ready_by`` (the end of its first row, when the model
-      must exist), ``trained_through``, and the rows trained on and predicted.
+    * ``windows``: one row per test window: its first and last row, ``ready_by`` (the start of its first row: the
+      model is fitted on what was known by then), ``trained_through``, and the rows trained on and predicted.
     * ``models``: each window's model. The last one is the one to run live.
 
     Making one checks that every model was trained, ``fit_delay`` included, on labels known by its window's
@@ -590,7 +690,7 @@ class Predictions:
                              f"its first prediction is due by {w['ready_by']}: it could not have existed. Use "
                              "`PurgedWalkForward`, or leave a gap as long as the label's horizon")
         ready = table["window"].map(windows.set_index("window")["ready_by"])
-        early = table[~(table["known_at"] >= ready)]
+        early = table[~(table["known_at"] > ready)]
         if len(early):
             raise ValueError(f"a prediction of window {early['window'].iloc[0]} is stamped {early['known_at'].iloc[0]}, "
                              "before its window's first row has ended")
@@ -618,28 +718,27 @@ def walk_forward_predict(ts: TrainingFrame, fit, predict, *, cv, label: str, del
     A prediction is known at the end of its row plus ``delay`` (how long the model takes). A strategy decides with it
     at that row's close, and its order fills at the next open.
 
-    ``cv``: a :class:`PurgedWalkForward`, or another splitter whose folds train on the past, one bar before the first
-    test row at the latest. One that leaks warns W0981 and is then refused."""
+    ``cv``: a :class:`PurgedWalkForward`, or another splitter whose folds train on the past, on labels known when
+    the first test row begins. One that leaks warns W0981 and is then refused."""
     import pandas as pd
     if not isinstance(ts, TrainingFrame):
         raise TypeError(f"walk_forward_predict takes a TrainingFrame (`training_set.frame(data)`), not "
                         f"{type(ts).__name__}")
-    if isinstance(cv, BoundSplits):
-        cv = cv.splitter
+    cv = _splitter(cv)
     if isinstance(cv, PurgedKFold):
         raise ValueError("PurgedKFold trains on data after its test rows, so no strategy could have had its predictions: "
                          "use PurgedWalkForward")
     late = _duration(delay, "delay=")
-    v, bar = ts._view(label), ts._rows.bar
+    v = ts._view(label)
     start, end = ts._start[ts._warm], ts._end[ts._warm]
     plan = []  # (training rows of v, first row's start, the window's rows of X_all)
     if isinstance(cv, PurgedWalkForward):
-        fit_delay = bar if cv._delay is None else cv._delay
+        fit_delay = cv._delay
         for s, e, first in cv._windows(ts):
-            train, _ = cv._known(v, ts, s, first)
+            train, _ = cv._known(v, s, first)
             plan.append((np.flatnonzero(train), first, np.flatnonzero((start >= s) & (start < e))))
     else:
-        fit_delay = bar
+        fit_delay = 0.0
         for f in _foreign(cv, v, ts):
             a, b = v.start[f["test"]].min(), v.start[f["test"]].max()
             plan.append((f["train"], float(a), np.flatnonzero((start >= a) & (start <= b))))
@@ -660,7 +759,7 @@ def walk_forward_predict(ts: TrainingFrame, fit, predict, *, cv, label: str, del
                {"instrument": [ts._instruments[j] for j in ts._lane[ts._warm][test]]}),
             "known_at": ts._times(end[test] + late), **dict(zip(names, np.atleast_2d(p.T))), "window": w,
             "trained_through": through}))
-        span = ts._times(np.array([start[test].min(), start[test].max(), ts._ready(first)]))
+        span = ts._times(np.array([start[test].min(), start[test].max(), first]))
         windows.append({"window": w, "test_start": span[0], "test_end": span[1], "ready_by": span[2],
                         "trained_through": through, "train_rows": len(train), "rows": len(test)})
     if not rows:

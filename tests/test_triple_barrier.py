@@ -23,7 +23,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, "..", "python"), HERE]
 
 import weir  # noqa: E402
-from test_labels import ENGINES, bars, codes, error, lane, long, same  # noqa: E402
+from test_labels import ENGINES, bars, codes, error, gone, lane, long, same  # noqa: E402
 from weir import (Costs, Orders, Price, Ratio, Time, TrainingSet, adjusted, cs_rank, from_entry, lag, lead,  # noqa: E402
                   log_return, rolling_mean, rolling_std, signal, strategy, timeframe, training_set, units, where)
 from weir import labels  # noqa: E402
@@ -84,7 +84,7 @@ def compare(case, df, max_bars, costs=None, tick=None, engine="python", delists=
     offset of non-overlapping entries. Returns the barriers seen."""
     ts = labelled(max_bars, costs, tick)
     other = rough(len(df) + 40, 999, tick)  # trades on to the data's end
-    panel = long(A=df, Z=other) if delists else None
+    panel = long(A=gone(df), Z=other) if delists else None
     seen, real = [], labels._walk
     with unittest.mock.patch.object(labels, "_walk", lambda *a: seen.append(real(*a)) or seen[-1]):
         fr = ts.frame(panel if delists else df, engine=engine, bar="1D")
@@ -293,6 +293,7 @@ class HandCases(unittest.TestCase):
     def test_a_delisting_inside_the_horizon(self):
         a = table([FLAT, FLAT, (100, 102, 98, 97)])
         z = table([FLAT] * 9)
+        a = gone(a)
         got, fr = outcome(None, panel=long(A=a, Z=z))
         self.assertEqual((got["label"], got["bars"], got["barrier"]), (-1, 1, 2))
         self.assertAlmostEqual(got["ret"], -0.03)
@@ -305,7 +306,7 @@ class HandCases(unittest.TestCase):
         self.assertTrue(np.isnan(got["ret"]))
         self.assertEqual(fr.censored["delisted"].tolist(), [1] * 4)
         hit = table([FLAT, FLAT, (100, 106, 98, 97)])  # the last bar's levels come before its close
-        self.assertEqual(outcome(None, panel=long(A=hit, Z=z))[0]["barrier"], 1)
+        self.assertEqual(outcome(None, panel=long(A=gone(hit), Z=z))[0]["barrier"], 1)
 
     def test_missing_bars_and_widths(self):
         gone = (np.nan,) * 4
@@ -430,7 +431,7 @@ class AsLabels(unittest.TestCase):
 
     def test_the_bound_and_the_tighter_spans(self):
         ts = labelled(20).frame(rough(300, 4), bar="1D")
-        span = (ts.t1["ret"] - ts.t0) / pd.Timedelta("1D")
+        span = (ts.t1["ret"] - ts.t0 - ts.bar) / pd.Timedelta("1D")
         self.assertLessEqual(span.max(), 21)
         self.assertLess(span.median(), 6)  # most end early, so fewer rows are purged than a fixed 21
         from weir.ml import PurgedKFold
@@ -548,7 +549,7 @@ class Refusals(unittest.TestCase):
         a, b = (bars(n)[["open", "high", "low"]] for n in (40, 30))
         f.frame(a, bar="1D")
         with self.assertRaisesRegex(ValueError, "add an input `close: Price`"):
-            f.frame(long(A=a, B=b), bar="1D")
+            f.frame(long(A=a, B=gone(b)), bar="1D")
 
 
 if __name__ == "__main__":

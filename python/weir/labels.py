@@ -25,7 +25,7 @@ import warnings
 
 import numpy as np
 
-from . import panel, ticks
+from . import frames, panel, ticks
 from . import expr as _expr
 from .compiler import Layout, Signal, _adjusted_output, _engine, lower
 from .diagnostics import Diagnostic, WeirError, WeirWarning, caller_loc
@@ -198,9 +198,10 @@ def fwd_return(price, h: int, skip: int = 0, log: bool = False) -> Expr:
     * ``fwd_return(close, h)`` is the close-to-close return of the research literature. No order gets it: a signal
       computed at a close fills at the next open.
 
-    When an instrument of a panel delists inside the horizon, the return ends at the delisting bar's close (from the
-    ``close`` input), so instruments that disappear keep their labels. When the data ends first, the label is
-    unknown (NaN), never a shorter return; ``frame().censored`` counts those rows."""
+    When an instrument delists inside the horizon, the return ends at the delisting bar's close (from the ``close``
+    input). The data must say so, in a ``_delist`` column that is 1 on the instrument's last row: an instrument whose
+    rows just stop may be delisted, halted or missing from the download. Where they stop with no ``_delist``, the
+    label is unknown (NaN), never a shorter return; ``frame().censored`` counts those rows."""
     loc = caller_loc()
     if isinstance(skip, bool) or not isinstance(skip, numbers.Integral) or skip < 0:
         return _no_horizon(f"`skip=` of `fwd_return` must be a whole number of rows, at least 0, found `{skip!r}`", loc,
@@ -312,8 +313,9 @@ def triple_barrier(open, high, low, *, upper, lower, max_bars, side=None, costs=
     * ``entry="close", path="close"``: the book's own version, for replication: entered at the row's close and tested
       on closes alone. No order fills like that, so don't trade a model trained on it.
 
-    A trade still open when an instrument delists closes at its last close. One still open when the data ends is unknown
-    (NaN), and so is a row where a width or the side is missing."""
+    A trade still open when an instrument delists (a ``_delist`` column that is 1 on its last row) closes at its last
+    close. One still open when the instrument's rows end without it is unknown (NaN), and so is a row where a width or
+    the side is missing."""
     from .orders import _diag
     loc = caller_loc()
     if not (_expr._TRAINING and _expr._TRAINING[-1] is not None):
@@ -833,19 +835,17 @@ class LabelPlan:
 
 class Rows:
     """The rows of the data, by instrument: ``us`` (R,) each long row's start, ``bar`` the bar's length, ``lane`` and
-    ``t`` each row's instrument and grid row, ``delisted`` (N,) whether each instrument's rows end before the
-    data's. Per-instrument work runs on rows numbered from each instrument's own first one."""
+    ``t`` each row's instrument and grid row, ``delisted`` (N,) whether the data says that each instrument
+    delists on its last row (its ``_delist`` column): rows that stop prove nothing, since the data may just be cut there. Per-instrument work runs on rows numbered from each instrument's own first one."""
 
-    def __init__(self, us, bar, lane, t, lanes: int, times: int, layout: Layout):
+    def __init__(self, us, bar, lane, t, lanes: int, times: int, layout: Layout, delisted=None):
         self.us, self.bar, self.lane, self.t = us, bar, lane, t
         self.lanes, self.times, self.layout = lanes, times, layout
         self.R = len(us)
         self.order = np.lexsort((us, lane))  # lane after lane, each in time order
         self.count = np.bincount(lane, minlength=lanes)
         self.start = np.concatenate([[0], np.cumsum(self.count)])[:-1].astype(np.int64)
-        self.last_t = np.full(lanes, -1, dtype=np.int64)
-        np.maximum.at(self.last_t, lane, t)
-        self.delisted = self.last_t < times - 1
+        self.delisted = np.zeros(lanes, dtype=bool) if delisted is None else delisted
         self.pos = np.empty(self.R, dtype=np.int64)  # each long row's number on its own instrument
         self.pos[self.order] = np.arange(self.R) - np.repeat(self.start, self.count)
 
@@ -1093,13 +1093,16 @@ class TrainingSet:
         ``bar``: the bar's length (``"1D"``), which says when a row, and so a label, is known. Needed unless the
         function's own timeframes or event inputs declare it; it is never guessed from the spacing of the rows, which
         would end the longer bars too early where lengths differ. Give the longest one there (``"31D"`` for monthly
-        bars): the shorter bars then end late, never early."""
+        bars): the shorter bars then end late, never early.
+
+        A ``_delist`` column that is 1 on an instrument's last row says that it delisted there, which is what lets
+        its last labels end at that bar's close. Without it they are unknown: rows that stop may mean anything."""
         self._need_compiled()
         from .ml import TrainingFrame
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             X, layout = self._outputs(self.features, data, cols, engine)
-            leaves, _ = self._outputs(self._leaves, data, cols, engine)
+            leaves, leaves_layout = self._outputs(self._leaves, data, cols, engine)
         said = set()
         for w in caught:  # both programs read the data: each warning once
             if (w.category, str(w.message)) not in said:
@@ -1110,7 +1113,7 @@ class TrainingSet:
             raise ValueError(f"`{self.name}`: an instrument delists, and `fwd_return` ends its return at the delisting "
                              "bar's close: add an input `close: Price` (adjusted as the return's price is)")
         y = self._plan.run(rows, leaves, _engine(engine))
-        return TrainingFrame(self, layout, rows, labels, tz, X, y)
+        return TrainingFrame(self, layout, rows, labels, tz, X, y, (leaves_layout, leaves))
 
     @staticmethod
     def _outputs(sig: Signal, data, cols, engine):
@@ -1151,9 +1154,31 @@ class TrainingSet:
                                  "DataFrame with a DatetimeIndex, or add an input `t: Time`")
             lane, t, lanes, times = np.zeros(len(us), dtype=np.int64), np.arange(len(us)), 1, len(us)
         us = np.asarray(us, dtype=np.float64)
-        rows = Rows(us, 0.0, lane, t, lanes, times, layout)
+        rows = Rows(us, 0.0, lane, t, lanes, times, layout, self._delistings(layout, data, cols, us, lane, lanes))
         rows.bar = self._bar(bar)
         return rows, index, getattr(level, "tz", None)
+
+    def _delistings(self, layout, data, cols, us, lane, lanes: int) -> np.ndarray:
+        """(N,): whether each instrument delists on its last row, as the data's ``_delist`` column says (the one a
+        strategy reads). A blank isn't a delisting, as live."""
+        from .orders import Strategy
+        name = Strategy.DELIST_INPUT
+        src = layout.long.src if layout.kind is not None else {**frames.source(data)[0], **cols}
+        gone = np.zeros(lanes, dtype=bool)
+        if name not in src:
+            return gone
+        flag = frames.as_float64(src[name], name)
+        flag = ~np.isnan(flag) & (flag != 0.0)
+        last = np.full(lanes, -np.inf)
+        np.maximum.at(last, lane, us)
+        early = np.flatnonzero(flag & (us < last[lane]))
+        if len(early):
+            who = f" of {layout.g.lanes[lane[early[0]]]!r}" if layout.kind is not None else ""
+            raise ValueError(f"`{self.name}`: `{name}` is set on row {early[0]}{who}, which has later rows: it is 1 on an "
+                             "instrument's last row and 0 on every other. An instrument listed again is another one: "
+                             "give it a name of its own")
+        gone[lane[flag]] = True
+        return gone
 
     def _bar(self, bar) -> float:
         from . import durations
