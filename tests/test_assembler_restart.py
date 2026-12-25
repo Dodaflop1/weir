@@ -43,5 +43,28 @@ class AssemblerAfterRows(unittest.TestCase):
                     self.assertEqual((closed.reason, closed.values), ("complete", {"A": 10.0, "B": 11.0}))
 
 
+    def test_a_warmup_while_a_timestamp_is_open(self):
+        """The warmup had it: the open rows are late, and the next timestamp's ticks are all kept."""
+        index = pd.MultiIndex.from_product([T[:3], ["A", "B"]])
+        history = pd.DataFrame({"close": np.arange(6.0)}, index=index)
+        for engine in ENGINES:
+            for how in ("push", "poll", "flush"):
+                with self.subTest(engine=engine, how=how):
+                    live = last.live(universe=["A", "B"], engine=engine)
+                    asm = live.assembler()
+                    asm.push("A", T[2], close=4.0)
+                    live.warmup(history)
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always")
+                        got = asm.push("B", T[2], close=5.0) if how == "push" else getattr(asm, how)()
+                    self.assertEqual((got, asm.open), ([], None))
+                    self.assertEqual(len(caught), 2 if how == "push" else 1)
+                    self.assertTrue(all("the live panel already had" in str(w.message) for w in caught))
+                    self.assertEqual(asm.push("A", T[3], close=10.0), [])
+                    closed, = asm.push("B", T[3], close=11.0)
+                    self.assertEqual((closed.reason, closed.values), ("complete", {"A": 10.0, "B": 11.0}))
+                    self.assertEqual(len(closed.late), len(caught))
+
+
 if __name__ == "__main__":
     unittest.main()

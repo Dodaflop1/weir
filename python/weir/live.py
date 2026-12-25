@@ -1246,7 +1246,7 @@ class SplitsMixin:
         from .orders import SPLIT_INPUT, _quiet_events
         events = dict(events or {})
         if self.signal.splits and "actions" in events and SPLIT_INPUT not in getattr(data, "columns", ()):
-            table = events["actions"] if self.signal.ir.adjusted else events.pop("actions")
+            table = events["actions"] if self.signal.ir.takes_actions else events.pop("actions")
             ev = _quiet_events(table)
             from .actions import effective_us
             eff = effective_us(ev)
@@ -1273,7 +1273,7 @@ class SplitsMixin:
         adjust prices (then only ``_split`` reads it)."""
         if name == "actions" and self.signal.splits:
             label = f"actions` of `{instrument}"
-            adjusted = self.signal.ir.adjusted
+            adjusted = self.signal.ir.takes_actions
             if self._live_splits().duplicate(instrument, fields.get("effective"), fields.get("split", 1.0), label):
                 return  # W0219: not pushed to the event input either, so `event_log` replays what live did
             if adjusted:
@@ -1601,7 +1601,8 @@ class Assembler:
     timestamp open.
 
     A tick for a timestamp that has closed is **late**: it is dropped (its
-    instrument is absent at that timestamp, for its own state too), added to
+    instrument is absent at that timestamp, for its own state too, unless the
+    live panel already had the row, from a warmup or a restore), added to
     ``late`` and to the next closed step's ``late``, passed to ``on_late``,
     and warned about as W0903. ``clock`` (default ``time.monotonic``) returns
     seconds; pass a fake one in tests.
@@ -1643,6 +1644,7 @@ class Assembler:
         row = {**(row or {}), **values}
         us = _us(t, "t")
         now = self.clock()
+        self._pass(now)
         expiring = self._open is not None and self._due(now)
         late = self._is_late(us) or (expiring and us == self._open.us)
         if not late:
@@ -1665,13 +1667,25 @@ class Assembler:
 
     def poll(self, now=None) -> list:
         """Close the open timestamp if its deadline has passed. ``now`` defaults to ``clock()``."""
-        return self._expire(self.clock() if now is None else now)
+        now = self.clock() if now is None else now
+        self._pass(now)
+        return self._expire(now)
 
     def flush(self, now=None) -> list:
         """Close the open timestamp now, whatever has reported (the end of a feed)."""
+        now = self.clock() if now is None else now
+        self._pass(now)
         if self._open is None:
             return []
-        return [self._close("flush", self.clock() if now is None else now)]
+        return [self._close("flush", now)]
+
+    def _pass(self, now) -> None:
+        """The live panel went past the open timestamp by itself (a warmup): its rows are late."""
+        o = self._open
+        if o is not None and o.us <= self.live._last_us:
+            self._open = None
+            for inst, row in o.rows.items():
+                self._drop(inst, o.t, row, now)
 
     def _due(self, now) -> bool:
         """Has the open timestamp's deadline passed?"""
@@ -1693,9 +1707,13 @@ class Assembler:
         tick = LateTick(inst, t, row, now)
         self.late.append(tick)
         self._pending_late.append(tick)
-        warnings.warn(f"W0903: late tick dropped: {inst!r} at {t!r} arrived after that timestamp closed, so "
-                      f"{inst!r} is absent there (its own state too); see `Assembler.late`",
-                      _warning(), stacklevel=3)
+        if self._last < _us(t, "t") <= self.live._last_us:  # this assembler never closed it
+            why = ("is for a timestamp the live panel already had, from a warmup or a restore, so this row isn't used; "
+                   "see `Assembler.late`")
+        else:
+            why = (f"arrived after that timestamp closed, so {inst!r} is absent there (its own state too); see "
+                   "`Assembler.late`")
+        warnings.warn(f"W0903: late tick dropped: {inst!r} at {t!r} {why}", _warning(), stacklevel=3)
         if self.on_late is not None:
             self.on_late(tick)
 

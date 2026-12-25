@@ -2474,7 +2474,7 @@ def _splitting(prog) -> bool:
 def split_bar_cols(prog, cols) -> dict:
     """``cols`` without the actions table of a program that splits but doesn't adjust (it isn't an input there:
     only ``_split`` is derived from it)."""
-    if not cols or not _splitting(prog) or prog.ir.adjusted or "actions" not in cols:
+    if not cols or not _splitting(prog) or prog.ir.takes_actions or "actions" not in cols:
         return cols
     return {k: v for k, v in cols.items() if k != "actions"}
 
@@ -2500,7 +2500,7 @@ def split_single(prog, data, cols) -> dict:
     if not _splitting(prog):
         return cols
     table = cols.get("actions")
-    if table is not None and not prog.ir.adjusted:
+    if table is not None and not prog.ir.takes_actions:
         from . import actions
         actions.events(table)  # the checks and W0911, once
     out = split_bar_cols(prog, cols)
@@ -2542,7 +2542,7 @@ def split_panel(prog, data, cols) -> dict:
     if not _splitting(prog):
         return cols
     table = cols.get("actions")
-    if table is not None and not prog.ir.adjusted:
+    if table is not None and not prog.ir.takes_actions:
         from . import actions
         actions.events(table)
     out = split_bar_cols(prog, cols)
@@ -4331,7 +4331,7 @@ class LiveStrategy(LiveSignal):
         strategy doesn't adjust prices (then only ``_split`` reads it)."""
         if name != "actions" or not self.signal.splits:
             return super().event(name, known_at=known_at, period=period, revision=revision, **fields)
-        adjusted = self.signal.ir.adjusted
+        adjusted = self.signal.ir.takes_actions
         if live_splits(self).duplicate(None, fields.get("effective"), fields.get("split", 1.0), "actions"):
             return  # W0219: not pushed to the event input either, so `event_log` replays what live did
         if adjusted:
@@ -4352,7 +4352,7 @@ class LiveStrategy(LiveSignal):
         s = self.signal
         table = cols.get("actions")
         out = split_bar_cols(s, cols)
-        if table is not None and not s.ir.adjusted:
+        if table is not None and not s.ir.takes_actions:
             from . import actions
             actions.events(table)  # the checks and W0911, once
         if _split_given(data, cols):

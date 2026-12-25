@@ -383,7 +383,7 @@ class IR:
 
     @property
     def takes_actions(self) -> bool:
-        """Whether the program has an actions table, which only IR 18 declares: also when nothing reads it, because
+        """Whether the program has an actions table, which only IR 18 or later can declare: also when nothing reads it, because
         the result of ``adjusted()`` isn't used."""
         return self.adjusted or any(s.decl.actions for s in self.events)
 

@@ -635,6 +635,10 @@ timestamp closed is late: it is dropped, so its instrument is absent at that
 timestamp, for its own state (`lag`, windows, its broker) too, exactly as the
 log records it. `backtest(live.log)` therefore still equals live.
 
+A tick is also late when the live panel already had its timestamp, from a
+`warmup` or a restore (`load_state` with `t=`): the feed repeated a bar, and
+the row isn't used again.
+
 Each late tick is in `Assembler.late`, in the next closed step's `late`, and
 passed to `on_late`. If ticks are often late, raise the deadline, or check the
 feed's clocks: the watermark rule closes a timestamp as soon as any
