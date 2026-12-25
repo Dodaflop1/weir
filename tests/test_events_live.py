@@ -44,13 +44,14 @@ sys.path.insert(0, HERE)
 
 import weir  # noqa: E402
 from weir import (Bool, Category, Orders, Price, Ratio, Time, Weights, WeirWarning, cs_sum, engine_py,  # noqa: E402
-                  as_float, hours, lag, load_state, portfolio, scan, signal, strategy, where)
+                  adjusted, as_float, ema, hours, lag, load_state, portfolio, scan, signal, strategy, where)
 from weir import events as wev  # noqa: E402
 from weir.events import Events  # noqa: E402
 from weir.snapshot import WrongProgramError  # noqa: E402
 from test_events import (D, H, MIN, T0, panel_program, python_engine, program_bar, random_events, random_panel,  # noqa: E402
                          random_program, random_rows, same)
 
+ENGINES = ["python"] + (["rust"] if weir.engine() == "rust" else [])
 N_RANDOM = int(os.environ.get("WEIR_EVENTS_LIVE_N", "60"))
 NAN = float("nan")
 LATER = 1e10  # a clock reading after every row's end: seconds since the epoch, in 2286
@@ -121,10 +122,10 @@ def arrivals(rng, e, ends, late_p) -> np.ndarray:
     return np.maximum.accumulate(np.minimum(slot, len(ends))) if len(slot) else slot
 
 
-def drive(sig, t, x, ev, rng, late_p=0.0, split=None, open_p=0.0):
+def drive(sig, t, x, ev, rng, late_p=0.0, split=None, open_p=0.0, from_log=None):
     """Run ``sig`` live over rows ``t`` / ``x``, pushing the events of ``ev`` as they arrive (``Pushes``),
-    restarting from a snapshot before row ``split`` if given. Returns (outputs (k, T), [(log, event log)] of each
-    live object, the last live object)."""
+    restarting from a snapshot before row ``split`` if given, or by replaying the logs on the engine ``from_log``.
+    Returns (outputs (k, T), [(log, event log)] of each live object, the last live object)."""
     decl = sig.ir.events[0].decl
     tb = wev.prepare(decl, ev, single=True)
     order = tb.rows
@@ -136,7 +137,10 @@ def drive(sig, t, x, ev, rng, late_p=0.0, split=None, open_p=0.0):
     live = sig.live(clock=clock)
     logs, outs, i = [], [], 0
     for r in range(len(t) + 1):
-        if r == split:
+        if r == split and from_log:
+            old, live = live, sig.live(engine=from_log, clock=clock)
+            live.warmup(old.log, **old.event_log)
+        elif r == split:
             snap = live.state_bytes()
             logs.append((live.log, live.event_log["ev"]))
             live = load_state(sig, snap, clock=clock)
@@ -240,6 +244,21 @@ class Replay(unittest.TestCase):
                 self.assertTrue(same(got, whole))
                 self.assertTrue(same(got, want))
 
+    def test_restarts_from_the_logs_continue_exactly(self):
+        """An object made from the logs before any row takes every push the first one takes, and gives the same."""
+        for seed in range(N_RANDOM):
+            sig, t, x, ev, rng = live_case(seed)
+            split = int(np.random.default_rng(seed).integers(1, len(t) + 1))
+            with quiet():
+                whole, _, a = drive(sig, t, x, ev, np.random.default_rng(seed), late_p=0.5, open_p=0.15)
+                for engine in ENGINES:
+                    with self.subTest(seed=seed, split=split, engine=engine):
+                        got, _, b = drive(sig, t, x, ev, np.random.default_rng(seed), late_p=0.5, split=split,
+                                          open_p=0.15, from_log=engine)
+                        self.assertTrue(same(got, whole))
+                        pd.testing.assert_frame_equal(a.event_log["ev"].drop(columns="seq"),
+                                                      b.event_log["ev"].drop(columns="seq"))
+
     def test_warmup_equals_the_backtest_and_replays_a_log(self):
         for seed in range(N_RANDOM):
             sig, t, x, ev, rng = live_case(seed)
@@ -284,8 +303,63 @@ class Replay(unittest.TestCase):
         self.assertGreater(reordered, 0)
 
 
+class RestartFromTheLogs(unittest.TestCase):
+    """The log of a late event has the time it was used at; the last push was at the time pushed. A replay must refuse
+    what the first object refuses, and nothing more."""
+
+    def test_an_event_known_before_a_late_ones_row_ended(self):
+        for scope in (None, "instrument", "global"):
+            @signal
+            def s(t: Time, ev: Events(v=Ratio, bar="1h", delay="5min", **({"scope": scope} if scope else {}))) -> Ratio:
+                return ev.v
+            for engine in ENGINES:
+                with self.subTest(scope=scope, engine=engine), quiet():
+                    kw = {"clock": lambda: LATER, "engine": engine, **({"universe": ["A"]} if scope else {})}
+                    inst = ("A",) if scope == "instrument" else ()
+                    row = (lambda lv, h: lv.update(T0 + h * H, {"A": {}})["A"]) if scope else \
+                        (lambda lv, h: lv.update(t=T0 + h * H))
+                    first = s.live(**kw)
+                    row(first, 0), row(first, 1)
+                    first.event("ev", *inst, known_at=int(T0 + 1.5 * H), v=1.0)    # late: used at the next row's end
+                    row(first, 2)
+                    again = s.live(**kw)
+                    again.warmup(first.log, **first.event_log)
+                    again = load_state(s, again.state_bytes(), clock=lambda: LATER,
+                                       **({"universe": ["A"], "instruments": again.instruments} if scope else {}))
+                    for lv in (first, again):
+                        with self.assertRaisesRegex(ValueError, "went back"):
+                            lv.event("ev", *inst, known_at=int(T0 + 1.4 * H), v=9.0)
+                        lv.event("ev", *inst, known_at=int(T0 + 2.5 * H), v=2.0)
+                        self.assertEqual(row(lv, 3), 2.0)
+
+    def test_an_action_after_one_no_row_has_taken(self):
+        """The log keeps an action pushed late that no row has taken, with a time after the last row. Another late one
+        goes before it in the queue, and the state saved then loads, on either engine."""
+        @signal
+        def s(t: Time, open: Price, high: Price, low: Price, close: Price) -> Ratio:
+            return adjusted(close) / ema(adjusted(close), 3)
+        day = pd.date_range("2024-06-03", periods=6, freq="1D", tz="UTC")
+        bar = {n: 100.0 for n in ("open", "high", "low", "close")}
+        for engine in ENGINES:
+            with self.subTest(engine=engine), quiet():
+                first = s.live(engine=engine, clock=lambda: LATER)
+                for d in day[:3]:
+                    first.update(t=d, **bar)
+                push = {"known_at": day[1], "effective": day[2], "split": 2.0}
+                first.event("actions", **push)
+                again = s.live(engine=engine, clock=lambda: LATER)
+                again.warmup(first.log, **first.event_log)
+                for known, effective, q in ((day[1], day[2], 3.0), (day[2], day[4], 5.0)):
+                    for lv in (first, again):
+                        lv.event("actions", known_at=known, effective=effective, split=q)
+                    for other in ENGINES:
+                        again = load_state(s, again.state_bytes(), engine=other, clock=lambda: LATER)
+                for d in day[3:]:
+                    self.assertEqual(first.update(t=d, **bar), again.update(t=d, **bar))
+
+
 # --- panels -----------------------------------------------------------------------------------------------------
-def drive_panel(sig, df, names, ev, rng, late_p=0.0, split=None, open_p=0.0):
+def drive_panel(sig, df, names, ev, rng, late_p=0.0, split=None, open_p=0.0, from_log=None):
     """A live panel over the long frame ``df``, pushing the events of ``ev`` (per instrument or global) as they
     arrive (``Pushes``), restarting from a snapshot before cross-section ``split`` if given (events of
     instruments that haven't reported included). Returns ({(t_us, instrument): outputs}, [(log, event log)])."""
@@ -300,7 +374,10 @@ def drive_panel(sig, df, names, ev, rng, late_p=0.0, split=None, open_p=0.0):
     got, logs, i = {}, [], 0
     by_t = {g: df.xs(pd.Timestamp(int(g), unit="us"), level=0) for g in grid}
     for r in range(len(grid) + 1):
-        if r == split:
+        if r == split and from_log:
+            old, live = live, sig.live(universe=names, engine=from_log, clock=clock)
+            live.warmup(old.log, **old.event_log)
+        elif r == split:
             snap = live.state_bytes()
             logs.append((live.log, live.event_log["ev"]))
             live = load_state(sig, snap, universe=names, instruments=live.instruments, listing=live.listing,
@@ -373,6 +450,26 @@ class Panels(unittest.TestCase):
 
     def test_global_late_events_and_restarts_replay(self):
         self.check("global", 0.3, split_too=True)
+
+    def test_global_late_events_and_restarts_from_the_logs(self):
+        """As ``Replay.test_restarts_from_the_logs_continue_exactly`` (an instrument's own events wait, outside the
+        log, while it has no row)."""
+        for seed in range(max(6, N_RANDOM // 2)):
+            sig = panel_program(seed, "global")
+            bar = program_bar(sig)
+            df, names = random_panel(seed + 7, bar)
+            grid = np.unique(df.index.get_level_values(0).to_numpy().astype("datetime64[us]").astype(np.int64)
+                             .astype(float))
+            rng = np.random.default_rng(seed)
+            ev = random_events(rng, grid, bar, period=sig.ir.events[0].decl.period)
+            split = int(rng.integers(1, len(grid) + 1))
+            with quiet():
+                want, _, _ = drive_panel(sig, df, names, ev, np.random.default_rng(seed), 0.5)
+                for engine in ENGINES:
+                    with self.subTest(seed=seed, split=split, engine=engine):
+                        got, _, _ = drive_panel(sig, df, names, ev, np.random.default_rng(seed), 0.5, split,
+                                                from_log=engine)
+                        self.assertTrue(same_keyed(got, want))
 
 
 # --- hand cases ---------------------------------------------------------------------------------------------------
