@@ -16,6 +16,7 @@ engines read:
 from __future__ import annotations
 
 import sys
+from collections import Counter
 
 import numpy as np
 
@@ -69,7 +70,7 @@ def frame_columns(data, kind: str) -> dict:
     names = data.schema.names
     out = dict(zip(names, data.columns))
     if len(out) < len(names):
-        out.update({name: Repeated(names.count(name)) for name in out if names.count(name) > 1})
+        out.update({name: Repeated(n) for name, n in Counter(names).items() if n > 1})
     return out
 
 
@@ -154,7 +155,7 @@ def as_float64(col, name: str) -> np.ndarray:
             col = col.cast(pl.Float64)
         except Exception as e:
             raise TypeError(f"input `{name}` has polars type {col.dtype}, which is not numeric") from e
-        return np.ascontiguousarray(col.to_numpy(), dtype=np.float64)  # nulls -> NaN
+        return np.ascontiguousarray(one_column(col.to_numpy(), name), dtype=np.float64)  # nulls -> NaN; not a struct
     if lib == ARROW:
         import pyarrow as pa
         import pyarrow.compute as pc

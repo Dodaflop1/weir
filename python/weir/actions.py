@@ -63,6 +63,25 @@ def _columns(table) -> dict:
     return frames.Columns(cols, "the actions table")
 
 
+def _pandas_frame(cols):
+    """An Arrow or Polars table's columns, or a dict's, as a pandas DataFrame: times keep their zone, and a repeated
+    column, which nothing reads, is left out."""
+    import pandas as pd
+
+    from . import frames
+    from .events import _source_zone
+    out = {}
+    for name in cols:
+        try:
+            col = cols[name]
+        except frames.NotOneColumn:
+            continue
+        zone = _source_zone(col)
+        values = pd.Series(_values(frames.time_values(col)))
+        out[name] = values if zone is None else values.dt.tz_localize("UTC").dt.tz_convert(zone)
+    return pd.DataFrame(out)
+
+
 def is_event_table(table) -> bool:
     """Whether ``table`` is already in the event input's form (``events()``'s output, or a live event log): it has
     ``known_at`` and ``effective`` and no ``kind``."""
@@ -172,7 +191,8 @@ def events(table, *, tz: str | None = None):
     effective time warns W0911: it applies late, when it was known.
 
     A table already in the event input's form (or a live event log) is returned as it is, after the same checks
-    (``validate``) and the same W0911; it must have every field (``KeyError`` otherwise)."""
+    (``validate``) and the same W0911; it must have every field (``KeyError`` otherwise). One that isn't a pandas
+    DataFrame is returned as one, since every reader of this function's result takes that."""
     import pandas as pd
     if is_event_table(table):
         cols = _columns(table)
@@ -187,7 +207,9 @@ def events(table, *, tz: str | None = None):
         fields = [np.asarray(_values(cols[f]), dtype=np.float64) for f in ("split", "cash", "roll")]
         validate(effective, *fields, _table_row)
         _warn_late(known, effective)
-        return table
+        if "instrument" in cols:
+            cols["instrument"]  # one column, or refused by name
+        return table if isinstance(table, pd.DataFrame) else _pandas_frame(cols)
     cols = _columns(table)
     for need in ("effective", "kind", "value"):
         if need not in cols:

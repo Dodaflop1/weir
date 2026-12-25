@@ -351,6 +351,95 @@ class EventAndActionTables(unittest.TestCase):
         self.refused("value", "the actions table", lambda: smooth.backtest(bars(), actions=twice(raw, "value")))
 
 
+@strategy(size=units(10), sleeves=2, splits=True)
+def split_sleeves(open: Price, high: Price, low: Price, close: Price):
+    return Orders(entry=close > 0 * close)
+
+
+@portfolio(splits=True)
+def split_halves(open: Price, close: Price):
+    return Weights(weir.where(close > 0, 0.5, 0.0), rebalance=close > 0)
+
+
+class SplitsPerInstrument(unittest.TestCase):
+    """An actions table already in the event form, for a panel whose broker splits and that adjusts nothing."""
+
+    def setUp(self):
+        raw = pd.DataFrame({"effective": pd.to_datetime(["2024-01-20 14:30", "2024-02-10 14:30"], utc=True),
+                            "kind": "split", "value": [2.0, 3.0], "instrument": ["A", "B"]})
+        self.form = weir.actions.events(raw)
+        self.form["known_at"] = pd.to_datetime(self.form["known_at"], unit="us", utc=True).dt.tz_convert("Asia/Tokyo")
+
+    def runs(self, table, engine):
+        for prog in (split_sleeves, split_halves):
+            yield quiet(prog.backtest, panel(), actions=table, engine=engine).equity
+            yield quiet(prog.live(universe=["A", "B"], engine=engine).warmup, panel(), actions=table).equity
+
+    def same(self, table):
+        for engine in ENGINES:
+            for got, want in zip(self.runs(table, engine), self.runs(self.form, engine), strict=True):
+                pd.testing.assert_series_equal(got, want)
+        pd.testing.assert_series_equal(weir.actions.split_column(panel(), table),
+                                       weir.actions.split_column(panel(), self.form))
+
+    def test_each_instrument_gets_its_own(self):
+        q = weir.actions.split_column(panel(), self.form)
+        self.assertEqual([q.xs(n, level=1).prod() for n in "AB"], [2.0, 3.0])
+
+    def test_arrow(self):
+        try:
+            import pyarrow as pa
+        except ImportError:
+            self.skipTest("pyarrow isn't installed")
+        table = pa.Table.from_pandas(self.form, preserve_index=False)
+        self.same(table)
+        self.same(table.to_batches()[0])
+        back = weir.actions.events(table)
+        self.assertEqual(back["known_at"].tolist(), self.form["known_at"].tolist())  # with their zone
+        self.assertEqual(str(back["known_at"].dt.tz), "Asia/Tokyo")
+        note = table.append_column("note", pa.array(["x", "y"])).append_column("note", pa.array(["x", "y"]))
+        self.same(note)  # nothing reads it
+        with self.assertRaisesRegex(ValueError, "^the actions table has 2 columns named `instrument`"):
+            split_sleeves.backtest(panel(), actions=table.append_column("instrument", table["instrument"]))
+
+    def test_polars_and_a_dict(self):
+        self.same({c: self.form[c].tolist() for c in self.form})
+        try:
+            import polars as pl
+        except ImportError:
+            self.skipTest("polars isn't installed")
+        self.same(pl.DataFrame({c: self.form[c].tolist() for c in self.form}))
+
+    def test_a_repeated_column_is_named(self):
+        for engine in ENGINES:
+            for name in ("instrument", "split", "effective", "known_at"):
+                for prog in (split_sleeves, split_halves):
+                    for f in (lambda **kw: prog.backtest(panel(), engine=engine, **kw),
+                              lambda **kw: prog.live(universe=["A", "B"], engine=engine).warmup(panel(), **kw)):
+                        with self.assertRaisesRegex(ValueError, f"^the actions table has 2 columns named `{name}`"):
+                            quiet(f, actions=doubled(self.form, name))
+        with self.assertRaisesRegex(ValueError, "^the events table has 2 columns named `instrument`"):
+            events = pd.DataFrame({"known_at": self.form["known_at"], "rate": 0.1, "mark": 1.0,
+                                   "instrument": ["A", "B"]})
+            weir.margin.funding_per_bar(doubled(events, "instrument"), panel(), bar="1D")
+
+
+class Structs(unittest.TestCase):
+    def test_a_polars_struct_is_several_columns(self):
+        try:
+            import polars as pl
+        except ImportError:
+            self.skipTest("polars isn't installed")
+        df = bars()
+        two = pl.DataFrame({"a": df["close"].to_numpy(), "b": df["open"].to_numpy()}).to_struct("s")
+        for engine in ENGINES:
+            for f in (lambda: average.backtest(close=two, engine=engine),
+                      lambda: average.backtest(pl.DataFrame({"close": two}), engine=engine),
+                      lambda: average.live(engine=engine).warmup(close=two)):
+                with self.assertRaisesRegex(ValueError, "^input `close` must be a single column, found an array"):
+                    f()
+
+
 class Checks(unittest.TestCase):
     def test_check_data_names_a_repeated_volume_or_time(self):
         with self.assertRaisesRegex(ValueError, "^the data has 2 columns named `volume`"):
