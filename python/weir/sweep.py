@@ -104,9 +104,10 @@ def _same_setting(a: dict, b: dict) -> bool:
     return True
 
 
-def _build(make, setting) -> tuple:
-    """``make(**setting)`` as (program, extra columns)."""
-    with ledger.inside():  # a factory's own backtests are not trials (design 0027, D3)
+def _build(make, setting, recorded: bool = False) -> tuple:
+    """``make(**setting)`` as (program, extra columns). ``recorded``: for a sweep in a dataset's ledger (design 0027),
+    so a backtest the factory makes is part of it."""
+    with ledger.inside(recorded):
         out = make(**setting)
     extra = {}
     if isinstance(out, tuple):
@@ -661,7 +662,8 @@ class _Context:
     def __init__(self, token, make, data, cols, engine, score, periods, freq, keep, local_top):
         self.token, self.make, self.data, self.cols, self.engine = token, make, data, cols, engine
         self.score, self.periods, self.freq, self.keep, self.local_top = score, periods, freq, keep, local_top
-        self.ledger = None  # on a tracked dataset (design 0027) whose periods aren't the sweep's: its grid
+        self.recorded = False  # on a tracked dataset (design 0027)
+        self.ledger = None  # and its grid, when its periods aren't the sweep's
 
 
 _CONTEXTS: dict = {}
@@ -700,7 +702,7 @@ def _key(sharpe, row):
 def _run_one(ctx, row, setting, built, threshold) -> dict:
     """One setting: build (unless given), lay out (shared), run, reduce."""
     try:
-        prog, extra = built if built is not None else _build(ctx.make, setting)
+        prog, extra = built if built is not None else _build(ctx.make, setting, ctx.recorded)
         layout = _layout(ctx, prog, extra, _digest(extra))
         sel = _outputs(prog, layout)  # a panel stores only the columns the reduction reads (phase 5)
         absent = prog._absent_fills() if isinstance(prog, Portfolio) else None
@@ -753,7 +755,6 @@ def _gathered(row, capture, fn, *args) -> tuple:
     return out, [(row, WeirWarning, m) for m in found]
 
 
-@ledger.inside()
 def _run_chunk(token, items, threshold, capture):
     """A worker's task: a few settings, with each setting's warnings as (row, category, message)."""
     ctx = _CONTEXTS[token]
@@ -891,7 +892,7 @@ def sweep(make, data=None, *, grid=None, settings=None, reference=None, score=No
     data, recorder = ledger.enter(None, data)
     ctx = _Context(token, make, data, cols, engine, score, periods, freq, keep, mode == "processes")
     if recorder is not None:
-        ctx.ledger = recorder.reducer(freq)
+        ctx.recorded, ctx.ledger = True, recorder.reducer(freq)
     n = len(rows)
     errs: list = [None] * n
     same_as: list = [None] * n
@@ -915,7 +916,7 @@ def sweep(make, data=None, *, grid=None, settings=None, reference=None, score=No
     try:
         for i, s in enumerate(rows):
             try:
-                built = _build(make, s)
+                built = _build(make, s, ctx.recorded)
             except Exception as e:  # noqa: BLE001
                 failed(i, e)
                 continue
@@ -976,7 +977,7 @@ def _take(ctx, got, assembly, results, errs, errors, rows):
         i = res["row"]
         if "error" in res:
             if errors == "raise":  # the setting alone, here, raises the real exception
-                prog, extra = _build(ctx.make, rows[i])
+                prog, extra = _build(ctx.make, rows[i], ctx.recorded)
                 with ledger.inside():
                     prog.backtest(ctx.data, engine=ctx.engine, **{**ctx.cols, **extra})
                 raise RuntimeError(f"setting {i} {rows[i]} failed: {res['error']}")
@@ -1822,7 +1823,7 @@ class SweepResult:
     def _built(self, i):
         if not 0 <= i < len(self.settings):
             raise IndexError(f"no setting {i}; the sweep has {len(self.settings)}")
-        return _build(self._make, self.settings[i])
+        return _build(self._make, self.settings[i], self._recorder is not None)
 
     def program(self, i):
         """Setting *i*'s compiled program: ``.save(path)``, ``.live()``, ``.backtest(other_data)``.

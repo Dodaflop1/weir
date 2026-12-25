@@ -209,7 +209,8 @@ def _values(column) -> np.ndarray | None:
     """A column as Weir reads it (float64, one NaN), or None if it can't."""
     dtype = getattr(column, "dtype", None)
     if getattr(dtype, "kind", None) == "M":  # a time input: whole µs, as the engines get it
-        t = np.asarray(column if getattr(dtype, "tz", None) is None else column.dt.tz_convert("UTC").dt.tz_localize(None))
+        naive = getattr(dtype, "tz", None) is None
+        t = np.asarray(column if naive else column.dt.tz_convert("UTC").dt.tz_localize(None))
         out = t.astype("datetime64[us]").astype(np.int64).astype(np.float64)
         out[np.isnat(t)] = np.nan
         return out
@@ -775,7 +776,8 @@ class _Store:
         got = self._runs.get(line["runs"])
         if got is None or got[0] != line["runs_sha256"]:
             with np.load(io.BytesIO(data), allow_pickle=False) as z:
-                got = self._runs[line["runs"]] = (line["runs_sha256"], z["rows"], [e or None for e in z["errors"].tolist()])
+                errors = [e or None for e in z["errors"].tolist()]
+                got = self._runs[line["runs"]] = (line["runs_sha256"], z["rows"], errors)
         return got[1], got[2], None
 
 
@@ -815,14 +817,25 @@ def _pack(rows, errors, settings) -> bytes:
 
     def text(v) -> str:
         v = v.item() if isinstance(v, np.generic) else v
-        got = json.dumps(v) if isinstance(v, (bool, int, float, str, type(None))) else json.dumps(f"<{type(v).__name__}>")
+        got = json.dumps(v if isinstance(v, (bool, int, float, str, type(None))) else f"<{type(v).__name__}>")
         return got if len(got) <= 200 else got[:197] + "..."
 
     table = np.array([[text(s[k]) if k in s else "" for k in names] for s in settings], dtype=np.str_)
     out = io.BytesIO()
-    np.savez_compressed(out, rows=rows, errors=np.array([(e or "")[:500] for e in errors], dtype=np.str_),
+    np.savez_compressed(out, rows=rows, errors=np.array([_said(e) for e in errors], dtype=np.str_),
                         parameters=np.array([str(n) for n in names], dtype=np.str_), settings=table)
     return out.getvalue()
+
+
+_PATHS = re.compile(r"(?<![\w:./\\])(?:[A-Za-z]:)?[\\/](?:[^\\/\n'\":,;()]+[\\/])+")
+
+
+def _said(error) -> str:
+    """A setting's error as the file keeps it: its first line (a Weir report's next lines quote the source), and no
+    folder of a path (design 0027, D2)."""
+    lines = [x.strip() for x in (error or "").split("\n") if x.strip()]
+    text = " ".join(lines[:2]) if lines and lines[0].endswith(":") else "".join(lines[:1])
+    return _PATHS.sub("", text)[:300]
 
 
 # ----------------------------------------------------------------------------- the dataset
@@ -834,8 +847,8 @@ def _who(who) -> str:
     return who
 
 
-def dataset(path, *, track: bool = False, holdout=None, freq=None, periods=None, block=None, who=None, tag=None, loader=None,
-            ledger_dir=None) -> "Dataset":
+def dataset(path, *, track: bool = False, holdout=None, freq=None, periods=None, block=None, who=None, tag=None,
+            loader=None, ledger_dir=None) -> "Dataset":
     """Open a data file, and with ``track=True`` keep a record of every
     backtest and sweep run on it (design 0027).
 
@@ -848,9 +861,9 @@ def dataset(path, *, track: bool = False, holdout=None, freq=None, periods=None,
     ledger. Once it exists, ``weir.dataset(path)`` is enough: every run on the
     dataset is recorded, and ``ds.ledger.stats()`` and ``sw.report()`` count
     every trial made on this data. While it is open, a plain frame of its rows
-    is recorded too (``weir.ledger.recognise``). Without a ledger, the dataset is a plain loader
-    and nothing is written. ``ledger_dir=`` puts the record in another
-    directory, for data that can't be written next to.
+    is recorded too (``weir.ledger.recognise``). Without a ledger, the dataset
+    is a plain loader and nothing is written. ``ledger_dir=`` puts the record
+    in another directory, for data that can't be written next to.
 
     ``holdout=``: a time from which every row, on every instrument, is locked
     away, now and as the file grows. No run and no frame of this dataset
@@ -865,7 +878,8 @@ def dataset(path, *, track: bool = False, holdout=None, freq=None, periods=None,
     multiplier block, for returns that depend on their neighbours (default 1).
     They are fixed when tracking starts. ``who``: your name, handle or
     initials, written in the ledger when tracking starts or a holdout is
-    declared (or set ``WEIR_WHO``). ``tag``: a label for the runs made through this object.
+    declared (or set ``WEIR_WHO``). ``tag``: a label for the runs made through
+    this object.
 
     Pass the dataset where a frame goes: ``strategy.backtest(ds)``,
     ``weir.sweep(make, ds, ...)``. Results are the same as on ``ds.frame()``,
@@ -878,8 +892,8 @@ def dataset(path, *, track: bool = False, holdout=None, freq=None, periods=None,
     store = _Store(side)
     manifest = store.manifest()
     if manifest is None and not track:
-        given = [k for k, v in (("holdout", holdout), ("freq", freq), ("periods", periods), ("block", block), ("who", who), ("tag", tag),
-                                ("ledger_dir", ledger_dir)) if v is not None]
+        given = [k for k, v in (("holdout", holdout), ("freq", freq), ("periods", periods), ("block", block),
+                                ("who", who), ("tag", tag), ("ledger_dir", ledger_dir)) if v is not None]
         if given:
             raise ValueError(f"{given[0]}= is for a tracked dataset, and {name} isn't tracked: add track=True")
     read = _load if loader is None else loader
@@ -1043,7 +1057,8 @@ def _declare(store, name, rows, freq, periods, block, who, start=None) -> dict:
             "format": FORMAT, "weir": _version(), "time": _now(), "name": name, "id": secrets.token_hex(8),
             "seed": f"{secrets.randbits(64):016x}", "freq": freq, "periods": int(periods), "block": int(block),
             "origin": _iso(origin), "first": _iso(_Grid(freq, origin).labels(rows.us[rows.us < rows.first + 1], tz)[0]),
-            "from": _iso(rows.first), "rows": {"visible": len(rows)}, "fingerprints": {"visible": fp, "holdout": None, "all": fp},
+            "from": _iso(rows.first), "rows": {"visible": len(rows)},
+            "fingerprints": {"visible": fp, "holdout": None, "all": fp},
             "holdouts": [],
         }
         manifest["sample"] = {"visible": _sample(rows, manifest["id"])}
@@ -1421,7 +1436,9 @@ def _look(ledger, manifest, rows, programs, start: int) -> tuple:
             p_max = math.nan
     there = rows.cut(rows.us >= start)
     declared = None if held["to"] is None else there.us <= _us(held["to"])
-    same = None if declared is None else bool(declared.any()) and there.cut(declared).fingerprint() == held["fingerprint"]
+    same = None
+    if declared is not None:
+        same = bool(declared.any()) and there.cut(declared).fingerprint() == held["fingerprint"]
     line = {"holdout": {"start": held["start"], "to": _iso(there.last), "rows": len(there),
                         "data": there.fingerprint(), "declared": held["fingerprint"], "as_declared": same},
             "programs": told, "p_max": None if p_max is None else _plain(p_max)}
@@ -1529,7 +1546,8 @@ class Ledger:
             rows.append({"time": pd.Timestamp(line["time"]), "kind": line["kind"], "data": line.get("data", "")[:16],
                          "rows": line.get("rows"), "from": _stamp(line.get("from")), "to": _stamp(line.get("to")),
                          "measure": line.get("measure"), "trials": len(tr), "counted": int(tr["counted"].sum()),
-                         "spent": bool(line.get("spent", False)), "tag": line.get("tag"), "who": line.get("who"), "reason": line.get("reason"),
+                         "spent": bool(line.get("spent", False)), "tag": line.get("tag"), "who": line.get("who"),
+                         "reason": line.get("reason"),
                          "weir": line.get("weir")})
         out = pd.DataFrame(rows, index=pd.Index([x["id"] for x in lines], name="entry"),
                            columns=["time", "kind", "data", "rows", "from", "to", "measure", "trials", "counted",
@@ -1701,14 +1719,14 @@ _INSIDE = threading.local()
 
 
 @contextlib.contextmanager
-def inside():
+def inside(on: bool = True):
     """Runs made in here belong to a run that is recorded as a whole (a sweep's settings, a control's runs), or rerun
-    a recorded one: they record nothing (design 0027, D3)."""
-    _INSIDE.depth = getattr(_INSIDE, "depth", 0) + 1
+    a recorded one: they record nothing (design 0027, D3). With ``on`` False, nothing changes."""
+    _INSIDE.depth = getattr(_INSIDE, "depth", 0) + bool(on)
     try:
         yield
     finally:
-        _INSIDE.depth -= 1
+        _INSIDE.depth -= bool(on)
 
 
 def enter(program, data, cols=None) -> tuple:

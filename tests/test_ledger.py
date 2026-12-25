@@ -347,7 +347,7 @@ class SameBits(Case):
         """The period returns on the grid are ``weir.sweep``'s, bit for bit, ruined accounts included."""
         from weir.sweep import _period_map, _ruin_returns, period_returns
         rng = np.random.default_rng(3)
-        for freq in ("D", "B", "W", "7h", "ME", None):
+        for freq in ("D", "B", "W", "7h", "MS", None):
             for ruined in (False, True):
                 with self.subTest(freq=freq, ruined=ruined):
                     idx = pd.date_range("2020-01-01 05:00", periods=900, freq="5h")
@@ -475,11 +475,14 @@ class Counting(Case):
         def factory(fast):
             make(fast + 1).backtest(ds)
             return make(fast)
-        for workers in (1, "threads:2", 2):
+        for workers in (1, "threads:2", *([2] if sys.platform.startswith("linux") else [])):  # spawn can't send a closure
             n = len(self.lines())
             weir.sweep(factory, ds, grid={"fast": [3, 5]}, workers=workers)
             self.assertEqual(len(self.lines()) - n, 1)
         self.assertEqual(ds.ledger.stats()["n_ledger"], 2)
+        n = len(self.lines())  # a sweep of other data is no cover: what its factory runs on this data is recorded
+        weir.sweep(factory, bars(seed=9), grid={"fast": [3, 5]}, workers=1)
+        self.assertEqual(len(self.lines()) - n, 2)
 
     def test_scores_have_pools_of_their_own(self):
         df = panel(200, names=tuple("ABCDEF"))
@@ -1426,6 +1429,19 @@ class Privacy(Case):
         ds = self.track(who="somebody")
         make().backtest(ds)
         weir.sweep(make, ds, grid={"fast": [3, 5]}, workers=1)
+
+        def fails(how):
+            if how == "path":
+                raise OSError(2, "No such file or directory", os.path.join(self.dir, "some file.csv"))
+
+            @signal
+            def the_users_own_source(close: Price) -> Ratio:
+                return weir.lead(close, 1) / close
+            return the_users_own_source
+        weir.sweep(fails, ds, grid={"how": ["path", "compile"]}, workers=1, score=lambda x: x)
+        errors = ds.ledger.trials()["error"].dropna().tolist()
+        self.assertIn("some file.csv", errors[0])
+        self.assertIn("W0101", errors[1])
         self.open(bars(410))
         with contextlib.redirect_stdout(io.StringIO()):
             held = self.open(bars(450), holdout=bars(450).index[430], who="somebody")
@@ -1438,7 +1454,9 @@ class Privacy(Case):
                 if name.endswith(".npz"):
                     with np.load(io.BytesIO(data)) as z:
                         data = b"".join(z[k].tobytes() for k in z)
-                for secret in (os.path.abspath(self.dir), os.path.realpath(self.dir), host):
+                    self.assertNotIn(self.dir.encode("utf-32-le"), data)
+                    self.assertNotIn("weir.lead".encode("utf-32-le"), data)  # numpy's strings
+                for secret in (os.path.abspath(self.dir), os.path.realpath(self.dir), host, "weir.lead"):
                     self.assertNotIn(secret.encode(), data, name)
         for x in map(json.loads, self.lines()):
             self.assertEqual("who" in x, x["kind"] in ("declare", "unlock"))
