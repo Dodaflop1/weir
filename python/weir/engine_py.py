@@ -6577,7 +6577,8 @@ class PortfolioOne:
 
 
 # --- cross-sectional ops (design 0004, phase 2) -------------------------------
-CS_OPS = {"cs_rank", "cs_mean", "cs_demean", "cs_zscore", "cs_count", "cs_top", "cs_bottom", "cs_sum", "cs_account"}
+CS_OPS = {"cs_rank", "cs_mean", "cs_demean", "cs_zscore", "cs_count", "cs_top", "cs_bottom", "cs_sum", "cs_account",
+          "cs_quantile", "cs_std", "cs_winsorize", "cs_bucket"}
 ACCOUNT = "cs_account"
 
 
@@ -6640,13 +6641,52 @@ def _lane_sum(x, lanes):
     return acc.value()
 
 
+SNAP_TOL = NEAREST_RANK_TOL  # 8 * 2^-52
+
+
+def snap_floor(v) -> int:
+    """``floor(v)``, but the whole number just above ``v`` when ``v`` is within a few ulps below it (design 0024,
+    §3.2): ``0.29 * 100`` is 28.999999999999996 and gives 29. ``quantile_of``'s tolerance, with ``floor`` as the
+    fallback instead of ``ceil``."""
+    r = math.floor(v + 0.5)
+    return r if abs(v - r) <= SNAP_TOL * max(v, 1.0) else math.floor(v)
+
+
+def _cs_sorted(x, lanes) -> list:
+    """The members in total order, ``(value, lane)``: -0.0 before +0.0 (design 0024, D9)."""
+    return sorted(lanes, key=lambda j: (_tkey(x[j]), j))
+
+
 def _cs_group(op, params, x, lanes, out) -> None:
     """One group of the cross-section: ``lanes`` (in lane order) are its members."""
     n = len(lanes)
     if op == "cs_count":
         for j in lanes:
             out[j] = float(n)
-    elif op in ("cs_sum", "cs_mean", "cs_demean", "cs_zscore"):
+    elif op == "cs_quantile":
+        v = quantile_of([x[j] for j in _cs_sorted(x, lanes)], params[0], int(params[1]))
+        for j in lanes:
+            out[j] = v
+    elif op == "cs_winsorize":
+        order = _cs_sorted(x, lanes)
+        lo = x[order[snap_floor(params[0] * n)]]
+        hi = x[order[n - 1 - snap_floor(params[1] * n)]]
+        for j in lanes:
+            out[j] = _min2(_max2(x[j], lo), hi)
+    elif op == "cs_bucket":
+        b = int(params[0])
+        order = _cs_sorted(x, lanes)
+        i = 0
+        while i < n:
+            k = i + 1
+            while k < n and x[order[k]] == x[order[i]]:
+                k += 1
+            twice = i + 1 + k  # twice the average rank of positions i..k-1, a whole number
+            v = float((b * twice + 2 * n - 1) // (2 * n))  # ceil(b * rank / n)
+            for m in range(i, k):
+                out[order[m]] = v
+            i = k
+    elif op in ("cs_sum", "cs_mean", "cs_demean", "cs_zscore", "cs_std"):
         total = _lane_sum(x, lanes)
         if op == "cs_sum":
             for j in lanes:
@@ -6659,15 +6699,22 @@ def _cs_group(op, params, x, lanes, out) -> None:
         elif op == "cs_demean":
             for j in lanes:
                 out[j] = x[j] - mean
-        else:  # cs_zscore: two-pass sample std, squares summed in lane order
+        else:  # cs_zscore, cs_std: two-pass sample std, squares summed in lane order
             ddof = int(params[0])
             if n <= ddof or all(x[j] == x[lanes[0]] for j in lanes):
+                if op == "cs_std" and n > ddof:  # no spread is a spread of exactly 0
+                    for j in lanes:
+                        out[j] = 0.0
                 return  # too few values, or zero spread (exactly: a mean of equal values may round off them)
             acc = _Neumaier()
             for j in lanes:
                 d = x[j] - mean
                 acc.add(d * d)
             sd = _sqrt(acc.value() / (n - ddof))
+            if op == "cs_std":
+                for j in lanes:
+                    out[j] = sd
+                return
             if not (sd > 0.0):
                 return  # the squares underflowed
             for j in lanes:

@@ -457,6 +457,15 @@ or `False`; a `trail(distance)` given as a constant (or `from_entry(r)` with
 a constant `r`) has a distance of at least 0; `Breakeven(moves=)` is
 `"stop"` or `"target"`, and `moves="target"` (today's `breakeven=level`,
 which pins the target) takes no offset.""",
+    "W0228": """A bucket used as a number, or compared with a label it never has.
+
+`cs_bucket(x, k)` numbers the instruments' quantile buckets from 1 (the lowest
+values) to k (the highest). A bucket is a label, a `Category` whose labels are
+ordered: compare it with a whole number from 1 to k (`== 5`, `>= 4`), or pass it
+as `by=`. `== 0` never holds, because Weir counts from 1 where pandas'
+`qcut(labels=False)` counts from 0. Arithmetic on a label has no meaning
+(`bucket * 0.2`): use `cs_rank(x, pct=True)` for a number, or
+`where(bucket == 5, 1.0, 0.0)` to turn a bucket into weights.""",
     "W0301": """Invalid window or lag.
 
 Windows and lags must be constants known at compile time: a whole number of
@@ -1235,6 +1244,23 @@ before it came out. Declare `dates="end", tz="America/New_York"` (a date is
 then the end of that local day), build the real times in pandas, or, for data
 really published at midnight, `Events(..., real_midnights=True)`."""
 
+
+EXPLANATIONS["W0921"] = """Runtime warning: groups of instruments too small for a cross-sectional op.
+
+Two cases, each warned once per backtest with the number of groups and the
+first timestamp:
+
+* **Fewer members than `min_count`:** every instrument of the group gets NaN.
+  `cs_bucket(x, k)` needs k instruments unless `min_count=` says otherwise,
+  since fewer can't fill k buckets.
+* **`cs_winsorize` with nothing to clip:** a tail of `q` clips `floor(q * n)` of
+  `n` values, which is none when `q * n` is below 1 (1% of 20 instruments). The
+  values pass through unchanged.
+
+A few such groups at the start of the data are normal. Many mean that the
+groups are too fine for the universe: use fewer buckets or a coarser `by=`, a
+larger tail, or a lower `min_count=`. A live panel doesn't warn: it counts them in
+`live.short_groups`."""
 
 EXPLANATIONS["W0920"] = """Compile-time warning: a `weir.ta` definition found wrong.
 

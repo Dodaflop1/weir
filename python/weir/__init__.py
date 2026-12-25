@@ -35,6 +35,7 @@ from .expr import (bars_since_highest, bars_since_lowest, both, ceil, crossover,
                    highest, lowest, rolling_kurt, rolling_skew, valuewhen)
 from .expr import (cs_bottom, cs_count, cs_demean, cs_mean, cs_rank, cs_sum, cs_top, cs_zscore, has_next, is_last_bar,
                    will_delist)
+from .expr import cs_bucket, cs_median, cs_quantile, cs_std, cs_winsorize
 from .expr import (day_of_month, days, hour, hours, local_date, microseconds, milliseconds, minute, minute_of_day,
                    minutes, month, seconds, session_close, session_open, weekday, year)
 from .orders import (Breakeven, Capacity, Costs, Margin, Orders, PanelResult, Result, Strategy, contracts, from_entry,
@@ -77,6 +78,7 @@ __all__ = [
     "year", "month", "day_of_month", "weekday", "hour", "minute", "minute_of_day", "local_date",
     "session_open", "session_close", "timeframe", "Timeframe", "Calendar", "TimeTable", "by_time", "Events",
     "cs_rank", "cs_mean", "cs_demean", "cs_zscore", "cs_count", "cs_sum", "cs_top", "cs_bottom",
+    "cs_quantile", "cs_median", "cs_std", "cs_winsorize", "cs_bucket",
     "has_next", "is_last_bar", "will_delist",
     "strategy", "Strategy", "Orders", "Costs", "Capacity", "Margin", "Result", "PanelResult", "from_entry", "limit",
     "stop", "stop_limit", "trail", "Breakeven", "units", "contracts", "notional", "percent_of_equity", "risk",

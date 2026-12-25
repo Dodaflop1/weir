@@ -16,7 +16,8 @@ ordinary unit, so ``price / duration`` is a speed.
 
 Group keys for cross-sectional operators (design 0004), such as a sector, are
 the ``category`` kind: integer codes that can only be compared for equality and
-passed as ``by=``. Arithmetic on them is a compile-time error (W0209).
+passed as ``by=``. Arithmetic on them is a compile-time error (W0209). A bucket
+of ``cs_bucket`` (design 0024) is a category whose labels 1 to k are ordered.
 
 Adjusted prices (design 0020) carry four more base dimensions that users never
 write: ``adj_split``, ``adj_cash``, ``adj_roll`` and ``adj_vendor``. Each
@@ -67,14 +68,18 @@ class Type:
 
     Everything on it is private; ``Price(tick=...)`` makes one with a tick."""
 
-    __slots__ = ("kind", "dims", "tick")
+    __slots__ = ("kind", "dims", "tick", "ordinal")
 
-    def __init__(self, kind: str, dims: tuple = (), *, tick: Fraction | None = None):
+    def __init__(self, kind: str, dims: tuple = (), *, tick: Fraction | None = None, ordinal: int | None = None):
         if tick is not None and (kind != "num" or dims != (("price", 1),) or tick <= 0):
             raise ValueError("a positive tick is only valid on Price")
         self.kind = kind  # "num" | "bool" | "time" | "category" | "error"
         self.dims = dims  # tuple of (base, Fraction) with non-zero exponents, sorted
         self.tick = tick
+        # design 0024, D4: the number of buckets of a `cs_bucket` (its labels are 1 .. ordinal), None for every other
+        # type. It only decides which comparisons are allowed (W0228): two types that differ in it alone are equal,
+        # so a bucket is returned as a `Category` and a sweep may vary `k`.
+        self.ordinal = ordinal
 
     def __call__(self, *, tick) -> "Type":
         if self.adjusted:  # design 0020, W0215: an adjusted price is on no grid
