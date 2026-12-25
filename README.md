@@ -1042,9 +1042,10 @@ ts = momentum.frame(df_long, bar="1D")   # one instrument or a panel; ts.X, ts.y
 - **`ts.X` and `ts.y` are separate frames on purpose.** Joining them by hand is how a label ends up among the features, and Weir can't see it happen.
 - **`triple_barrier`** labels each row with the outcome of the trade a Weir strategy would place there: entered at the next open, with its stop, target and time limit filled by the broker's own rules. With `side=`, it says whether that side's trade made money (meta-labels).
 - **`bar=` is the length of a bar.** A label is known when the last bar it reads ends, and the data gives only when bars start. Weir doesn't guess it. If bars differ in length, give the longest (`"31D"` for monthly bars, `"25h"` for days that follow a clock change): a label may then count as known a little late, never early. It can be left out when the function's own timeframes or event inputs already declare it.
-- **Delisted instruments keep their labels**, ending at the last close. A label the data ends too early to know is missing, never cut short, and `ts.censored` counts those rows.
+- **Delisted instruments keep their labels if the data says they delisted**: a `_delist` column that is 1 on an instrument's last row and 0 elsewhere, the one strategies read. Their last labels then end at that row's close. Rows that just stop prove nothing (a halt, a failed download, a session still to come), so without the column those labels are missing, never cut short. `ts.censored` counts the missing ones.
+- **A backtest differs here.** Without the column, it takes an instrument whose rows stop early as delisted and closes its position.
 
-**Splits.** A 5-day label shares most of its days with its neighbours' labels, so an ordinary cross-validation trains on part of the answer. `PurgedKFold` and `PurgedWalkForward` drop the training rows whose labels overlap the test rows:
+**Splits.** A 5-day label shares most of its days with its neighbours' labels, so an ordinary cross-validation trains on part of the answer. `PurgedKFold` and `PurgedWalkForward` drop the training rows whose labels overlap the test rows. `PurgedKFold` also leaves out the rows after each test block for as long as the features and labels look back:
 
 ```python
 import numpy as np

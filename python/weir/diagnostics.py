@@ -1540,12 +1540,13 @@ walk, shuffled k-fold reports about 75% accuracy where the truth is 50%
 the run goes on. `weir.ml.PurgedKFold` and `weir.ml.PurgedWalkForward` drop
 them, and work with scikit-learn through `.bind(ts)`."""
 
-EXPLANATIONS["W0982"] = """Runtime warning: the embargo can't tell how far back a feature looks.
+EXPLANATIONS["W0982"] = """Runtime warning: the embargo can't tell how far back a feature or label looks.
 
 `PurgedKFold(embargo="auto")` drops the training rows after each test block
-for as long as the features look back, which Weir reads from their program.
+for as long as the features and the labels look back, which Weir reads from
+their programs (a return divided by a trailing volatility looks back over it).
 Some operators never forget: `ema`, `scan`, `cumsum`, the expanding
 statistics, `ffill`, and what reads an event input. An `ema` counts for the
 rows until a value's weight falls below 1%; the others count only what they
-read on the row itself. The warning names the features and the embargo used.
-Pass `embargo=` (`"30D"`, or 0 for none) to set it yourself."""
+read on the row itself. The warning names the features and labels, and
+the embargo used. Pass `embargo=` (`"30D"`, or 0 for none) to set it yourself."""
