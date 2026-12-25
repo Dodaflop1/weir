@@ -1628,6 +1628,7 @@ class Assembler:
         self._open: _Open | None = None
         self._last = -math.inf  # the last closed timestamp, us
         self._pending_late: list = []
+        self._unreported: list = []  # (LateTick, why it is late), until `_report`
 
     @property
     def expected(self) -> list:
@@ -1645,13 +1646,13 @@ class Assembler:
         row = {**(row or {}), **values}
         us = _us(t, "t")
         now = self.clock()
-        dropped = self._pass(now)
+        self._pass(now)
         try:
-            return self._push(inst, t, us, row, now, dropped)
+            return self._push(inst, t, us, row, now)
         finally:  # once the new tick is kept: a warning made an error, or `on_late`, may raise
-            self._report(dropped)
+            self._report()
 
-    def _push(self, inst, t, us, row, now, dropped) -> list:
+    def _push(self, inst, t, us, row, now) -> list:
         expiring = self._open is not None and self._due(now)
         late = self._is_late(us) or (expiring and us == self._open.us)
         if not late:
@@ -1659,7 +1660,7 @@ class Assembler:
             # anything changes, and doesn't take the timestamp's other rows with it
         steps = self._expire(now)
         if late:
-            dropped.append(self._drop(inst, t, row, now))
+            self._drop(inst, t, row, now)
             return steps
         if self._open is not None and us > self._open.us:
             steps.append(self._close("watermark", now))
@@ -1675,25 +1676,26 @@ class Assembler:
     def poll(self, now=None) -> list:
         """Close the open timestamp if its deadline has passed. ``now`` defaults to ``clock()``."""
         now = self.clock() if now is None else now
-        self._report(self._pass(now))
+        self._pass(now)
+        self._report()
         return self._expire(now)
 
     def flush(self, now=None) -> list:
         """Close the open timestamp now, whatever has reported (the end of a feed)."""
         now = self.clock() if now is None else now
-        self._report(self._pass(now))
+        self._pass(now)
+        self._report()
         if self._open is None:
             return []
         return [self._close("flush", now)]
 
-    def _pass(self, now) -> list:
-        """The live panel went past the open timestamp by itself (a warmup): its rows are late. They are returned, to
-        ``_report``."""
+    def _pass(self, now) -> None:
+        """The live panel went past the open timestamp by itself (a warmup): its rows are late."""
         o = self._open
-        if o is None or o.us > self.live._last_us:
-            return []
-        self._open = None
-        return [self._drop(inst, o.t, row, now) for inst, row in o.rows.items()]
+        if o is not None and o.us <= self.live._last_us:
+            self._open = None
+            for inst, row in o.rows.items():
+                self._drop(inst, o.t, row, now)
 
     def _due(self, now) -> bool:
         """Has the open timestamp's deadline passed?"""
@@ -1711,8 +1713,8 @@ class Assembler:
         earlier timestamp, by the watermark rule)."""
         return us <= max(self._last, self.live._last_us) or (self._open is not None and us < self._open.us)
 
-    def _drop(self, inst, t, row, now) -> tuple:
-        """Record a late tick; returns it and why, for ``_report``."""
+    def _drop(self, inst, t, row, now) -> None:
+        """Record a late tick; ``_report`` then warns of it."""
         tick = LateTick(inst, t, row, now)
         self.late.append(tick)
         self._pending_late.append(tick)
@@ -1722,10 +1724,11 @@ class Assembler:
         else:
             why = (f"arrived after that timestamp closed, so {inst!r} is absent there (its own state too); see "
                    "`Assembler.late`")
-        return tick, why
+        self._unreported.append((tick, why))
 
-    def _report(self, dropped) -> None:
+    def _report(self) -> None:
         """Warn of the late ticks ``_drop`` recorded; called by the public methods themselves, for the stack level."""
+        dropped, self._unreported = self._unreported, []
         for tick, why in dropped:
             warnings.warn(f"W0903: late tick dropped: {tick.instrument!r} at {tick.t!r} {why}", _warning(), stacklevel=3)
             if self.on_late is not None:
