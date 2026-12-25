@@ -32,6 +32,7 @@ Everything merged since 0.8.1, up to 23 December 2026. This release adds paper t
 
 - A portfolio that holds an instrument with no row at a rebalance.
 - A strategy with `capacity=`, funding and a stop, target or breakeven.
+- A panel whose instruments are named with tuples.
 - A price or a fill at 0 or below, or `Margin.per_contract` at a price so low that the run warned W0916.
 - A strategy or portfolio that applies splits from an actions table with `known_at` and `effective` columns.
 - A `Category` column of numbers with blanks, or dates passed as a wide table.
@@ -40,7 +41,6 @@ Everything merged since 0.8.1, up to 23 December 2026. This release adds paper t
 - `fragility(base=)`, when your bars don't start on a whole multiple of their length.
 - A power too large for a float, of a negative number or `-0.0`: on the Python engine, and on both engines when it is a power of a constant.
 - A live panel where `_delist` can be blank.
-- A panel whose instruments are named with tuples.
 - Live orders: a portfolio's after a `warmup()`, a futures strategy's after a roll on an incomplete bar, and `step.unfilled` with `capacity=`.
 
 In other cases the account was right but the reports weren't: the trades, the figures in `stats()` that count them, `res.costs()` and `res.excursions()`. That happened with splits, with futures rolls, after a second `warmup()`, and with `absent="last_close"`. Some confidence intervals and benchmark figures can differ in their last few digits.
