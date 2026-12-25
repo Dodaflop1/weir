@@ -110,19 +110,24 @@ class FirstPeriod(unittest.TestCase):
 
     def test_sweeps_and_fragility(self):
         from weir.fragility import without_best
-        df = hours(8, 3)
-        for make, data in ((lambda size: one(size), df), (lambda size: one(size, sleeves=3), panel_of(8)),
+        df = hours(8, 6)  # like panel_of(9), its worst drawdown starts in the first day: `research.stats` differs
+        for make, data in ((lambda size: one(size), df), (lambda size: one(size, sleeves=3), panel_of(9)),
                            (lambda size: portfolio(book().fn, name=f"p{size}", capital=100_000.0 + size,
-                                                   long_only=False), panel_of(8))):
+                                                   long_only=False), panel_of(9))):
             sw = quiet(weir.sweep, make, data, grid={"size": [50, 100, 300]}, workers=1, freq="D", periods=252)
             for i, size in enumerate((50, 100, 300)):
-                want = quiet(make(size).backtest(data).stats, freq="D", periods=252)
+                res = make(size).backtest(data)
+                want = quiet(res.stats, freq="D", periods=252)
+                plain = quiet(research.stats, res.equity, res.trades["pnl"].to_numpy(dtype=float), res.capital, freq="D")
+                self.assertLess(want["max_drawdown_pct"], plain["max_drawdown_pct"])
                 self.assertEqual(sw.table["max_drawdown_pct"].iat[i], want["max_drawdown_pct"])
                 self.assertEqual(sw.table["sharpe"].iat[i], want["sharpe"])
-        res = one().backtest(df)
-        self.assertEqual(quiet(without_best, res, 0)[1], quiet(res.stats))
-        e, st = quiet(without_best, res, 1)
-        self.assertAlmostEqual(st["max_drawdown_pct"], worst(res.capital, e, "B"), places=9)
+        for res in (one().backtest(df), one(sleeves=3).backtest(panel_of(9))):
+            self.assertEqual(quiet(without_best, res, 0)[1], quiet(res.stats))
+            for k in (0, 1):
+                e, st = quiet(without_best, res, k)
+                self.assertAlmostEqual(st["max_drawdown_pct"], worst(res.capital, e, "B"), places=9)
+                self.assertLess(st["max_drawdown_pct"], quiet(research.stats, e, [], res.capital)["max_drawdown_pct"])
 
 
 class Parts(unittest.TestCase):
