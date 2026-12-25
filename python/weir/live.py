@@ -701,10 +701,10 @@ class LiveSplits:
     def _explains(self, instrument, eff, q) -> bool:
         """Whether a split is in the ``_split`` that the row it falls on gave: that row's factor no other action
         explains is then ``q`` smaller. A ``_split`` is the whole row's, so every split effective after the row before
-        it and by its time is in it."""
+        it and by its time is in it. Not for a row in doubt: another split may explain it, and ``peek`` asks."""
         rows = self.given.get(instrument, [])
         for i, (a, b, left) in enumerate(rows):
-            if a < eff <= b and _part(q, left):
+            if a < eff <= b and b > self.gap.get(instrument, -math.inf) and _part(q, left):
                 left = left / q
                 rows[i:i + 1] = [] if math.isclose(left, 1.0, rel_tol=1e-9) else [(a, b, left)]
                 return True
@@ -765,7 +765,12 @@ class LiveSplits:
         if of is None:
             left = [a for a in self.pending.get(instrument, ()) if a[0] <= t_us
                     and self.known.get(a[1], -math.inf) <= t_us]
-            if left and not _same_product(1.0, [(e, v) for e, _, v in left]):
+            if left and _same_product(1.0, [(e, v) for e, _, v in left]):  # as known by then: applied, or no matter
+                for a in left:
+                    self.pending[instrument].remove(a)
+                    named.append(_word(a[0], a[2]))
+                self.applied.setdefault(instrument, []).extend((e, q) for e, _, q in left)
+            elif left:
                 self.gap[instrument] = t_us
             if any(a[0] <= self.gap.get(instrument, -math.inf) for a in self.pending.get(instrument, ())):
                 named.append("?")
@@ -851,13 +856,13 @@ class LiveSplits:
         before = self.prev.get(instrument)
         if self.replaying and before is not None:
             return self._replay(instrument, before, t_us, given, of)
-        asked = instrument in self.unsure or before is None
         if before is None and instrument not in self.unsure:
             self.first[instrument] = t_us
         if given is not None and (instrument in self.unsure or before is not None
                                   and before <= self.gap.get(instrument, -math.inf)):
             self.settled[instrument] = t_us
         due = sorted(a for a in self.pending.get(instrument, ()) if a[0] <= t_us)
+        asked = bool(due) and (instrument in self.unsure or due[0][0] <= self.gap.get(instrument, -math.inf))
         words = []
         if before is None and instrument in self.unsure:
             before = -2.0 ** 53  # there were rows, at times not known
@@ -865,7 +870,6 @@ class LiveSplits:
             product = math.prod(q for _, _, q in due)
             here = due
             if given is not None and not math.isclose(given, product, rel_tol=1e-9):
-                asked = asked or bool(due) and due[0][0] <= self.gap.get(instrument, -math.inf)
                 here = (_guess(due, given, math.inf, {}) or []) if given != 1.0 else []
                 left = 1.0 if here or given == 1.0 else given
                 if not here and not asked and due and _part(product, given):
@@ -876,6 +880,9 @@ class LiveSplits:
             words = [_word(e, q) for e, _, q in here] + ["=" + _word(a[0], a[2]) for a in due if a not in here] + words
             for e, _, q in (a for a in due if a not in here):  # applied before: perhaps by a `_split` given then
                 self._explains(instrument, e, q)
+            if asked and here and given is not None and given != 1.0:
+                words.append("?")  # the answer fits these, but may be for a split not pushed yet
+                self.gap[instrument] = t_us
         self.prev[instrument] = t_us
         if instrument in self.unsure:
             del self.unsure[instrument]

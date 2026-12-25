@@ -1063,6 +1063,32 @@ class WhatTheLogSays(unittest.TestCase):
                     self.step(live, 7)
                     self.assertEqual(live.log["_split"].tolist()[-1], 1.0)
 
+    def test_an_answer_that_fits_two_splits(self):
+        """Asked about one split, 2 is given; then another 2 is pushed for that row: the answer may have been for it."""
+        for program, engine, old in self.each():
+            with self.subTest(program=program.name, engine=engine):
+                act = 2.0, 1, DAYS[2]
+                for i in range(4):  # an old log, whose table says that a split known early was never applied
+                    self.step(old, i)
+                live = self.on(program, engine, self.old_logs(old.log)["old"], act)
+                with self.assertRaises(MissingActionsError):
+                    self.step(live, 4)
+                self.step(live, 4, _split=2.0)
+                self.push(live, 2.0, 4, DAYS[5])
+                with self.assertRaisesRegex(MissingActionsError, "whether the split of 2"):
+                    self.step(live, 5)
+
+    def test_a_split_and_its_reverse_on_one_row_of_an_old_log(self):
+        """Their product is 1 and shows nothing, and it makes no difference: they are done."""
+        for program, engine, old in self.each():
+            with self.subTest(program=program.name, engine=engine):
+                acts = (4.0, 1, DAYS[0]), (0.25, 1, DAYS[1])
+                for i in range(3):
+                    self.step(old, i)
+                live = self.on(program, engine, self.old_logs(old.log)["old"], *acts)
+                self.assertEqual(live._splits.pending.get(None), [])
+                self.assertEqual(self.step(live, 3), 10.0)
+
     def test_a_split_given_for_two_with_one_not_pushed_yet(self):
         for program, engine, old in self.each():
             acts = (2.0, 3, DAYS[1]), (3.0, 3, DAYS[4] + HOUR)
