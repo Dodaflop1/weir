@@ -671,10 +671,17 @@ def _dates_as_days(values, label):
         return values
     arr = np.asarray(values, dtype=object)
     import pandas as pd
-    return np.array([np.datetime64("NaT", "us") if v is None or pd.isna(v) else
-                     np.datetime64(v, "us") if _is_date_object(v) else
-                     np.datetime64(int(to_us(_index(pd.Series([v])), label)[0]), "us") for v in arr],
-                    dtype="datetime64[us]")
+    out = np.full(len(arr), np.datetime64("NaT", "us"))
+    kind = np.array(["" if v is None or pd.isna(v) else "date" if _is_date_object(v) else
+                     "text" if isinstance(v, str) else "time" for v in arr], dtype=object)
+    for i in np.flatnonzero(kind == "date"):
+        out[i] = np.datetime64(arr[i], "us")
+    for k in ("text", "time"):  # each together: one conversion per value is slow
+        at = np.flatnonzero(kind == k)
+        if len(at):
+            given = pd.DatetimeIndex(pd.to_datetime([v.strip() for v in arr[at]])) if k == "text" else arr[at]
+            out[at] = to_us(given, label).astype(np.int64).astype("datetime64[us]")
+    return out
 
 
 def _category(values, label, order) -> np.ndarray:

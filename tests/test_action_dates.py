@@ -74,6 +74,41 @@ class ActionsTables(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "`announced` is text that mixes dates .* and times"):
             actions(["2024-01-03", "2024-02-01 09:30"], [DATE, DATE])
 
+    def test_dates_in_any_text_form(self):
+        """Text dates are read together, in one format, as pandas finds it from the first."""
+        for texts, days in ((["01/03/2024", "01/14/2024"], ["2024-01-03", "2024-01-14"]),
+                            (["2024/01/03"], ["2024-01-03"]), (["03-01-2024"], ["2024-03-01"]),
+                            (["2024.01.03"], ["2024-01-03"]), (["Jan 3 2024"], ["2024-01-03"]),
+                            (["13/02/2024", "01/03/2024"], ["2024-02-13", "2024-03-01"])):
+            with self.subTest(texts=texts), warnings.catch_warnings():
+                warnings.simplefilter("ignore")  # pandas says it reads 13/02/2024 with the day first
+                table = actions(texts, texts)
+                self.assertEqual(table["effective"].tolist(), [us(d) for d in days])
+                self.assertEqual(table["known_at"].tolist(),
+                                 [us(str(np.datetime64(d) + 1)) for d in days])
+
+    def test_text_dates_of_different_lengths(self):
+        table = actions([DATE, DATE], ["1/3/2024", "01/14/2024"])
+        self.assertEqual(table["effective"].tolist(), [us("2024-01-03"), us("2024-01-14")])
+
+    def test_unadjust_as_of_text(self):
+        bars = pd.DataFrame({"close": [1.0, 2.0]}, index=pd.date_range("2024-01-01", periods=2, tz="UTC"))
+        table = actions([dt.date(2023, 1, 1)], [dt.date(2024, 1, 2)])
+        for as_of in ("2024-01-03", "01/03/2024", "Jan 3 2024"):
+            with self.subTest(as_of=as_of):
+                self.assertEqual(weir.actions.unadjust(bars, table, as_of=as_of, tz=NY)["close"].tolist(), [2.0, 4.0])
+
+    def test_one_timestamp_for_every_row(self):
+        table = weir.actions.events({"kind": ["split"] * 2, "value": [2.0, 3.0], "announced": pd.Timestamp("2024-01-03 10:00"),
+                                     "effective": pd.Timestamp("2024-01-05")}, tz=NY)
+        self.assertEqual(table["known_at"].tolist(), [us("2024-01-03 10:00")] * 2)
+        self.assertEqual(table["effective"].tolist(), [us("2024-01-05")] * 2)
+
+    def test_missing_text_is_named_as_missing(self):
+        for missing in ("NaT", "nan"):
+            with self.assertRaisesRegex(ValueError, "`announced` has missing values .* at row 1"):
+                actions(["2024-01-03", missing], [DATE, DATE])
+
     def test_a_later_row_changes_no_earlier_result(self):
         """The reported case: a split announced on its ex-date, and years of rows after it."""
         @signal
@@ -148,7 +183,8 @@ class EventTables(unittest.TestCase):
         times = [dt.datetime(2024, 1, 3, 1), dt.datetime(2024, 1, 4, 1)]
         late = dt.datetime(2024, 1, 2, 5)
         for periods, want in (([dt.date(2024, 1, 1), late], ["2024-01-01", "2024-01-02 05:00"]),
-                              ([late, dt.date(2024, 1, 3)], ["2024-01-02 05:00", "2024-01-03"])):
+                              ([late, dt.date(2024, 1, 3)], ["2024-01-02 05:00", "2024-01-03"]),
+                              ([dt.date(2024, 1, 1), "2024-01-02"], ["2024-01-01", "2024-01-02"])):
             table = weir.events.prepare(f.event_inputs[0][1], {"known_at": times, "v": [1.0, 2.0],
                                                                "period": column(periods)}, single=True)
             self.assertEqual(table.columns[-1], [us(w, "UTC") for w in want])
