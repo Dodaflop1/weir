@@ -22,6 +22,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "python"))
 sys.path.insert(0, HERE)
 
 import weir  # noqa: E402
+from lost_ids import restarted  # noqa: E402
 from before_ir27 import before_ir27  # noqa: E402
 from test_guarantees import same  # noqa: E402
 from test_margin import live_rows  # noqa: E402
@@ -212,7 +213,7 @@ class PortfolioRandom(unittest.TestCase):
                     back = weir.load_state(pf, lv.state_bytes(), universe=lv.universe, instruments=lv.instruments,
                                            engine=ENGINES[ENGINES.index(engine) - 1])
                     more = quiet(feed, lv, secs[half:])
-                    self.assertEqual(repr(quiet(feed, back, secs[half:])), repr(more))
+                    self.assertEqual(restarted(quiet(feed, back, secs[half:]), more), repr(more))
                     self.assertEqual(back.state_bytes(), lv.state_bytes())
                     self.assertIsNone(step_mismatch(steps + more, quiet(pf.backtest, df, engine=engine)))
 

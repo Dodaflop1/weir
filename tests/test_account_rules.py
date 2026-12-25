@@ -443,8 +443,8 @@ class MoreHand(unittest.TestCase):
         rows = [bar(18000, sig=1), bar(18000, 18010, 17990, 18000), bar(18000, 18000, 17940, 17960), bar(17960)]
         s, df, _ = hand(rows, utc(daily_loss=DailyLoss(1000)))
         _, steps = quiet(live_steps, s, df)
-        self.assertIn({"type": "stop", "side": -1, "price": 17950.0, "qty": 10.0, "reason": "account"},
-                      steps[1].intents)
+        self.assertIn({"type": "stop", "side": -1, "price": 17950.0, "qty": 10.0, "reason": "account",
+                       "id": "wfz0kwew2qr7m8.1"}, steps[1].intents)   # 0031: its entry's bar, sent a bar later
         view = dict(steps[1].evaluation)
         self.assertTrue(math.isnan(view.pop("dd_threshold")))  # no drawdown rule
         self.assertEqual(view, {"state": "active", "day": 1, "day_pnl": 0.0, "daily_floor": 49000.0, "level": 17950.0,
@@ -454,7 +454,8 @@ class MoreHand(unittest.TestCase):
         rules = AccountRules(calendar=CME, flat_by=before_close("50min"))
         s, df, _ = hand([bar(18000, sig=1), bar(18000), bar(18000)], rules, times=chicago("2024-03-05", 12, 3))
         _, steps = quiet(live_steps, s, df)
-        self.assertEqual(steps[2].on_close, [{"type": "market_on_close", "reason": "flat_time"}])
+        self.assertEqual(steps[2].on_close, [{"type": "market_on_close", "reason": "flat_time",
+                                              "id": steps[2].expected_fills[0]["id"]}])
         self.assertEqual([f["kind"] for f in steps[2].expected_fills], ["flat_time"])
 
     def test_19_costs_and_excursions(self):
