@@ -2552,7 +2552,8 @@ def _derived_rows(name, t, effective, ev, mine=slice(None)) -> np.ndarray:
     """The broker's input ``name`` on one lane's rows at ``t``, from the ``mine`` rows of the event table ``ev``."""
     from . import actions
     if name == CASH_INPUT:
-        return actions.cash_rows(t, effective[mine], np.asarray(ev["cash"], dtype=np.float64)[mine])
+        return actions.cash_rows(t, effective[mine], *(np.asarray(ev[f], dtype=np.float64)[mine]
+                                                       for f in ("cash", "split")))
     return actions.split_rows(t, effective[mine], np.asarray(ev["split"], dtype=np.float64)[mine])
 
 

@@ -445,6 +445,50 @@ class Column(unittest.TestCase):
         self.assertEqual(got.tolist(), [0.0, 0.0, 0.1 + 0.2, 0.3])
         self.assertEqual(got.name, "_cash")
 
+    def test_a_dividend_and_then_a_split_on_missing_bars(self):
+        # 100 shares, $1 each on the 8th: $100, whether or not the 8th has a bar before the 9th's 2-for-1
+        @weir.strategy(size=weir.units(100), dividends="cash")
+        def s(t: weir.Time, open: Price, high: Price, low: Price, close: Price, go: Ratio) -> Orders:
+            return Orders(entry=go)
+        idx = pd.date_range("2026-01-05", periods=8, freq="1D", tz="UTC")
+        px = np.array([10.0, 10, 10, 9, 4.5, 4.5, 4.5, 4.5])
+        whole = pd.DataFrame({"t": idx, "open": px, "high": px, "low": px, "close": px, "go": [1.0] + [0.0] * 7},
+                             index=idx)
+
+        def acts(*rows_):
+            return pd.DataFrame({"effective": [idx[i] for i, _, _ in rows_], "kind": [k for _, k, _ in rows_],
+                                 "value": [v for _, _, v in rows_], "announced": idx[0] - pd.Timedelta("1D")})
+        both = ((3, "dividend", 1.0), (4, "split", 2.0))
+        for rows_, gone, column, paid in (
+                (both, [], 1.0, 100.0), (both, [3], 0.5, 100.0), (both[::-1], [3], 0.5, 100.0),
+                (both, [3, 4], 0.5, 100.0),
+                (((3, "dividend", 1.0), (4, "split", 0.1)), [3], 10.0, 100.0),  # a reverse split
+                ((*both, (5, "split", 4.0), (5, "dividend", 0.125)), [3, 4], 0.25, 200.0),  # 100 x 1 + 800 x 0.125
+                (((3, "split", 2.0), (4, "dividend", 0.25)), [3], 0.25, 50.0),  # the split came first
+                (((4, "split", 2.0), (4, "dividend", 0.25)), [3], 0.25, 50.0)):  # with it: per new share (§11)
+            with self.subTest(rows=rows_, gone=gone):
+                df, table = whole.drop(whole.index[gone]), acts(*rows_)
+                got = actions.cash_column(df, table)
+                self.assertEqual(got[got != 0.0].tolist(), [column])
+                want = s.backtest(df, actions=table)
+                for e in ENGINES:
+                    self.assertTrue(same(s.backtest(df, actions=table, engine=e).bars, want.bars))
+                self.assertEqual(want.bars["cash"].iloc[-1], 10_000.0 + paid)
+                self.assertEqual(want.open_trade["dividends"], paid)
+                for e in ENGINES:
+                    self.assertEqual(s.live(engine=e).warmup(df, actions=table).bars["cash"].tolist(),
+                                     want.bars["cash"].tolist())
+                    for order in (rows_, rows_[::-1]):  # pushed live in any order, across a snapshot
+                        live, cash = s.live(engine=e), []
+                        for n, (t, r) in enumerate(df.iterrows()):
+                            if n == 1:
+                                for i, k, v in order:
+                                    live.event("actions", known_at=idx[1], effective=idx[i],
+                                               **{"cash" if k == "dividend" else k: v})
+                                live = weir.load_state(s, live.state_bytes(), engine=ENGINES[0])
+                            cash.append(live.update(**r.to_dict()).values["cash"])
+                        self.assertEqual(cash, want.bars["cash"].tolist())
+
     def test_it_is_the_signals_dividend(self):
         # `adjusted(close, dividends=True)` divides by the D the adjust kernel sums on the row: with every action
         # announced in time, the broker is paid the same number, bit for bit
@@ -467,7 +511,8 @@ class Column(unittest.TestCase):
             layout = quiet(d._prepare_single, b, {"actions": acts})
             eff = actions.effective_us(actions.events(acts))
             kernel = d._adjust_lanes(layout)[4][0][2]  # the lane's D on each row
-            got = actions.cash_rows(actions._times_us(b.index), eff, actions.events(acts)["cash"])
+            ev = actions.events(acts)
+            got = actions.cash_rows(actions._times_us(b.index), eff, ev["cash"], ev["split"])
             self.assertTrue(same(got, kernel), seed)
             n += int((got != 0.0).sum())
         self.assertGreater(n, 60)

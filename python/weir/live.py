@@ -615,12 +615,16 @@ class LiveSplits:
 
     def peek_cash(self, instrument, t_us) -> float:
         """The ``_cash`` of ``instrument``'s row at ``t_us``, as ``peek`` gives its ``_split``: the dividends pushed and
-        not yet paid that are effective by then, summed; none on the instrument's first row."""
+        not yet paid that are effective by then, summed, each over the splits pushed that take effect after it by then
+        (``weir.actions.cash_rows``); none on the instrument's first row."""
         d = 0.0
         if self.prev.get(instrument) is not None:
-            for eff, _, v in sorted(self.cash_pending.get(instrument, ())):
-                if eff <= t_us:
-                    d = d + v
+            from .actions import splits_later
+            due = sorted([(eff, n, v, 1.0) for eff, n, v in self.cash_pending.get(instrument, ()) if eff <= t_us]
+                         + [(eff, n, 0.0, q) for eff, n, q in self.pending.get(instrument, ()) if eff <= t_us])
+            for (_, _, v, _), q in zip(due, splits_later([a[0] for a in due], [a[3] for a in due])):
+                if v != 0.0:
+                    d = d + v / q
         return d
 
     def derive(self, name, instrument, t_us) -> float:
