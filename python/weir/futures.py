@@ -198,7 +198,9 @@ class Roll:
     """When to roll (design 0038, D2, §3.3). Every rule decides at a bar's close from what is known then, trades
     at the next open, never rolls back, and has a backstop: if it hasn't fired by the end of the session
     ``exit_before`` sessions before the one holding the contract's deadline, the roll is decided at the last bar
-    ending by then (W0964).
+    ending by then (W0964). With ``exit_before=0`` that is the last bar ending by the deadline itself, and a
+    position is closed (W0967) rather than rolled when the roll would fill at the deadline or after it. With 1 or
+    more, a roll that would is decided one bar earlier: a deadline between two sessions, or at an open.
 
     - ``Roll.before_expiry(days=8, at="08:30")`` (the default): on the calendar date ``days`` before the last
       trade (the trading date before it if it isn't one), at the first bar whose end reaches ``at`` in the
@@ -487,6 +489,7 @@ class _Sessions:
         self.opens: list = []
         self.closes: list = []
         self.labels: list = []
+        self.breaks: dict = {}  # close -> its session's break, (start, end), if it has one
 
     def _load(self, year: int) -> None:
         if year in self.years:
@@ -497,6 +500,7 @@ class _Sessions:
         self.labels = [r[0] for r in rows]
         self.opens = [r[1] for r in rows]
         self.closes = [r[2] for r in rows]
+        self.breaks.update({s[1]: (s[2], s[3]) for s in new if s[2] is not None})
 
     def _around(self, us) -> None:
         y = (_dt.datetime(1970, 1, 1) + _dt.timedelta(microseconds=int(us))).year
@@ -513,6 +517,16 @@ class _Sessions:
         if i >= len(self.closes):
             raise ValueError(f"the calendar has no session after {_iso(us)}")
         return i
+
+    def next_open(self, us: float) -> float:
+        """``us`` itself inside a session, else when trading starts again after it: at the next session's open, or the
+        end of the break. ``us`` too where the calendar has no later session."""
+        try:
+            i = self.first_closing_after(us)
+        except ValueError:
+            return us
+        start, end = self.breaks.get(self.closes[i], (math.inf, -math.inf))
+        return float(max(us, self.opens[i], end if start <= us else us))
 
     def first_closing_at_or_after(self, us) -> int:
         self._around(us)
@@ -577,8 +591,13 @@ class ChainStage:
 
     # -- the table's instants ------------------------------------------------------------------------------------
     def cutoff(self, k: int) -> float:
-        """The backstop's cutoff (§3.3): the end of the session ``exit_before`` sessions before the session that
-        holds the contract's deadline."""
+        """The backstop's cutoff (§3.3): ``session_cutoff``, or the deadline when that is earlier (``exit_before=0``:
+        the deadline's own session ends after it)."""
+        return min(self.session_cutoff(k), float(self.deadline[k]))
+
+    def session_cutoff(self, k: int) -> float:
+        """The end of the session ``exit_before`` sessions before the session that holds the contract's deadline, as a
+        saved program's file has it."""
         if k not in self._cutoff:
             i = self.sessions.first_closing_at_or_after(self.deadline[k])
             j = i - self.rule.exit_before
@@ -608,6 +627,42 @@ class ChainStage:
             else:
                 self._instant[k] = float(cals.instant(day, _dt.timedelta(microseconds=self.rule.at_us), self.zone))
         return self._instant[k]
+
+    def later_open(self, t, k: int, ahead: int) -> float:
+        """When the bar ``ahead`` bars after the one at ``t`` starts: 1, where a roll decided at this row's close fills;
+        2, where one decided at the next close would. Bars start inside the calendar's sessions, so the night, the
+        weekend or a holiday may come between two. Any time from contract ``k``'s deadline on may stand for a later
+        one."""
+        s = self.sessions
+        for _ in range(ahead):
+            if self.daily:
+                i = s.first_closing_after(t)  # first: it may load more of the calendar
+                t = float(s.closes[i])
+            else:
+                t = t + self.bar
+            if t >= self.deadline[k]:
+                break
+            t = s.next_open(t)
+        return t
+
+    def must_roll(self, t, k: int) -> bool:
+        """Whether the backstop decides the roll of contract ``k`` at this row's close (§3.3): the next bar would end
+        after the cutoff, or, where the deadline comes between two sessions or at an open, a roll decided at the next
+        close would fill too late."""
+        cutoff, deadline = self.cutoff(k), self.deadline[k]
+        if self.end(t, 1) > cutoff:
+            return True
+        if cutoff < deadline:
+            return bool(self.later_open(t, k, 2) >= deadline)
+        return bool(self.end(self.later_open(t, k, 1)) > deadline)  # `exit_before=0`: the next bar, after a break too
+
+    def last_chance(self, t, k: int, waiting: bool) -> bool:
+        """Whether the bar after the row at ``t`` is the last on which contract ``k`` can be closed before its deadline
+        (§3.3). ``waiting``: a roll's fill waits, or there is no next contract; then the bar after that one must also
+        end by the deadline. Otherwise the backstop may still decide a roll at the next bar's close, if its fill, at
+        the open after it, comes before the deadline."""
+        at = self.later_open(t, k, 2)
+        return bool(at >= self.deadline[k] or (waiting and self.end(at) > self.deadline[k]))
 
     def _next(self, k: int):
         return k + 1 if k + 1 < len(self.names) else None
@@ -702,6 +757,7 @@ class ChainStage:
         nan = math.nan
         roll, old_open = 1.0, nan
         after_expiry = False  # design 0038, phase 2: a fill after an expiry, flagged for the broker (`_expire` 2)
+        filled = False
         # 1. the fill of a pending roll, at the first row where both contracts have an open (§3.2)
         if self.pending is not None:
             ho = hb[0] if hb is not None else nan
@@ -712,7 +768,7 @@ class ChainStage:
                     raise ValueError(f"a roll decided at {_iso(p['t'])} is known at {_iso(p['known_at'])}, after "
                                      f"its fill bar at {_iso(t)}: the chain's bars are closer than bar={self.f.bar!r}")
                 old_open = ho if not self.expired else nan
-                after_expiry = self.expired
+                after_expiry, filled = self.expired, True
                 roll = p["r"]
                 p.update(fill_row=self.row, fill_t=t, effective=t)
                 self.rolls.append(p)
@@ -732,6 +788,8 @@ class ChainStage:
         nv = nb[4] if nb is not None else nan
         chain_volume = nan if (math.isnan(v) and math.isnan(nv)) else (0.0 if math.isnan(v) else v) + \
             (0.0 if math.isnan(nv) else nv)
+        if t >= self.deadline[h] and not filled and not self.expired:
+            self.expire_next = True  # rows missing up to the deadline: closed on the first one after them
         expire = 1.0 if self.expire_next else (2.0 if after_expiry else 0.0)
         if self.expire_next:
             self.expire_next, self.expired = False, True
@@ -740,7 +798,7 @@ class ChainStage:
         if self.pending is None and n is not None:
             fired = self._rule(t, h, n, hb, nb)
             self.wanted = self.wanted or fired
-            backstop = self.end(t, 1) > self.cutoff(h)   # the next bar would end after the cutoff
+            backstop = self.must_roll(t, h)
             if self.wanted or backstop:
                 self._check_next(n, t)
                 nc = nb[3] if nb is not None else nan
@@ -753,8 +811,7 @@ class ChainStage:
                     self.deferred += 1
                     self.first_deferred = self.row if self.first_deferred is None else self.first_deferred
         # 3. a position that can't be rolled in time is closed at the next open (§3.3, `_expire`)
-        if (self.pending is not None or n is None) and not self.expire_next and not self.expired \
-                and self.end(t, 2) > self.deadline[h]:
+        if not self.expire_next and not self.expired and self.last_chance(t, h, self.pending is not None or n is None):
             self.expire_next = True
         return {"t": t, "open": o, "high": hi, "low": lo, "close": c, "volume": v, "chain_volume": chain_volume,
                 "_roll": roll, "_roll_old_open": old_open, "_contract": float(h), "_margin_close": margin_close,
@@ -1185,7 +1242,7 @@ def chain_lines(futures: Futures, names, last, first, calendar_id: int) -> list:
         if any(ch.isspace() for ch in name) or not name:
             raise ValueError(f"a contract's name can't hold a space: {name!r}")
         try:
-            cutoff = stage.cutoff(k)
+            cutoff = stage.session_cutoff(k)
         except ValueError:
             cutoff = math.nan
         inst = math.nan
@@ -1432,7 +1489,7 @@ def warn_strategy(name: str, r: StageRun) -> None:
         k = r.expired
         _warn(f"W0967: `{name}`: {k} position{'s' if k > 1 else ''} closed at expiry (the first on row "
               f"{r.first_expired}): the contract couldn't be rolled before its deadline (no next contract in the "
-              "table, or a roll's fill still waiting for an open), so the broker closed it at the open of the last "
+              "table, a roll's fill still waiting for an open, or no roll decided in time with `exit_before=0`), so the broker closed it at the open of the last "
               "bar that ends by the deadline, and no entry fills until the chain holds the next contract")
 
 
@@ -1860,11 +1917,10 @@ class LiveChain:
 
     def _due(self, out) -> bool:
         """Whether the row after this one (``out``, the stage's columns) is the last the held contract can trade, or
-        that row has passed, with a roll still waiting or no next contract: the stage's own test (``expire_next``), a
-        function of the row alone, so both engines and a restored object give the same."""
+        that row has passed, with a roll still waiting, no next contract, or no time left to roll: the stage's own
+        test (``last_chance``), a function of the row alone, so both engines and a restored object give the same."""
         k = int(out["_contract"])
-        return ((self.roll is not None or k + 1 == len(self._names))
-                and bool(self.stage.end(out["t"], 2) > self.stage.deadline[k]))
+        return self.stage.last_chance(out["t"], k, self.roll is not None or k + 1 == len(self._names))
 
     def _step(self, step, out, filled):
         from .engine_py import after_entry
@@ -1883,7 +1939,7 @@ class LiveChain:
         given = step.intents
         # §3.3: on the held contract's last bar the broker closes the position at the open, unless it rolls there
         expiry = {"type": "market", "side": -1 if q > 0 else 1, "qty": abs(q), "reason": "expiry", "contract": held}
-        if due and roll is None:  # no next contract: nothing else to do for the position, and none to enter
+        if due and roll is None:  # no next contract, or no time to roll into it: nothing else to do for the position, and none to enter
             given = [{k: x for k, x in expiry.items() if k != "contract"}] if held_on and not flatten else [
                 it for it in given if it["reason"] != "entry"]
         # a roll of the position: its legs, its levels in the old contract until they fill, then in the new one

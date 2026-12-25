@@ -352,7 +352,9 @@ class EvaluationReport:
     trading day of the evaluation: its trading date, the balance at the start and end (equity, open trades
     included), the day's P&L, the lowest equity marked on its bars, the entries filled, the daily floor and the
     drawdown threshold at its end, the state at its end, and the flags: entries refused, entries cut, flat-by
-    flattens, ambiguous bars and bars where the bar's path missed a rule the other order reaches (W0961).
+    flattens, ambiguous bars and bars where the bar's path missed a rule the other order reaches (W0961). A futures
+    exit on a row without all its prices (an expiry, say) counts from the next row that has them: if the data ends
+    there, neither the verdict nor ``days`` has it, though ``res.equity`` does.
 
     ``strategy`` is private."""
 
@@ -431,7 +433,7 @@ class EvaluationReport:
         rows = []
         for d in np.unique(day[day > 0]):
             at = np.flatnonzero(day == d)
-            stepped = at[~np.isnan(b["equity"][at])]
+            stepped = at[~np.isnan(b["day_pnl"][at])]  # not a row without prices, where only an exit gave an equity
             i0, i1 = int(at[0]), int(stepped[-1]) if len(stepped) else int(at[-1])
             end = float(b["equity"][i1])
             lows = b["eval_low"][at]

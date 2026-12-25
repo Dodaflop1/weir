@@ -56,6 +56,16 @@ def information_coefficient(signal_values, fwd_returns, method: str = "spearman"
 information_coefficient._original = _correlation
 
 
+def decides(res) -> np.ndarray:
+    """Whether each row of a result has prices, so that the strategy decides on it. A row without has no equity, but for
+    a futures position closed on it (its contract's expiry, or an exit where it rolls), whose equity is the cash."""
+    out = np.isfinite(res.bars["equity"].to_numpy(dtype=float))
+    chain = getattr(res, "futures", None)
+    if chain is not None:
+        out &= np.isfinite(chain.frame[["open", "high", "low", "close"]].to_numpy(dtype=float)).all(axis=1)
+    return out
+
+
 def entry_plan(res, start: int) -> tuple[list, int]:
     """``research._entry_plan`` with two corrections. Each entry's side is taken from the quantity filled, which a
     trade that closes on its entry's bar has too. And an entry may go only on a row that has prices, up to the last
@@ -64,7 +74,7 @@ def entry_plan(res, start: int) -> tuple[list, int]:
     draws the same random entries."""
     plan, total = research._entry_plan(res, start)
     filled = ~np.isnan(res.bars["entry_price"].to_numpy(dtype=float))
-    priced = np.isfinite(res.bars["equity"].to_numpy(dtype=float))
+    priced = decides(res)
     side = np.sign(res.bars["entry_qty"].to_numpy(dtype=float))
     if not hasattr(res, "instruments"):
         lanes = [(None, np.arange(len(res.bars)))]

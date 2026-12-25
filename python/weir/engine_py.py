@@ -2475,7 +2475,7 @@ class EventSource:
         self.cursors = [EventCursor(spec.nodes, overflow, *needs[(k, mode)], shared=shared)
                         if (k, mode) in needs else None for mode in (0, 1)]
         self.h = -math.inf          # the end of the last row taken
-        self.last_known = -math.inf  # the last known_at pushed
+        self.last_known = -math.inf  # the last known_at pushed (an event log's `reported_known_at`)
         self.revisions: dict = {}   # period -> the highest revision pushed: one number per period, as D6 checks
         self.flagged: list = []     # events the last row made late for `at_open`
 
@@ -2487,12 +2487,24 @@ class EventSource:
         """Queue a checked event; returns whether it is late."""
         e = known_at + self.delay
         late = e <= self.h
-        self.queue.append([NAN if late else e, seq, known_at, list(values)])
-        self.last_known = known_at
+        ev = [NAN if late else e, seq, known_at, list(values)]
+        # an action of an event log that no row had taken is on time here, with a time after the last row's end: a late
+        # one pushed after it goes before it, with the other late events, and an on-time one in order of `e`
+        i = len(self.queue)
+        while i and not _isnan(self.queue[i - 1][0]) and (late or self.queue[i - 1][0] > e):
+            i -= 1
+        self.queue.insert(i, ev)
+        # an event log's `known_at` of a late event is the time it was used at: the last push is the time pushed
+        self.last_known = max(self.last_known, self._pushed_at(ev))
         p, rev = values[self.n_fields], values[self.n_fields + 1]
         if not _isnan(rev):
             self.revisions[p] = max(rev, self.revisions.get(p, -math.inf))
         return late
+
+    def _pushed_at(self, ev) -> float:
+        """The ``known_at`` a queued event was pushed with: the time the vendor gave, unless none is kept."""
+        reported = ev[3][self.n_fields + 2]
+        return ev[2] if _isnan(reported) else reported
 
     def add_lane(self) -> None:
         for c in self.cursors:
@@ -2595,9 +2607,11 @@ class EventSource:
                 r.check(queue and (prev is None or _isnan(prev[0])), "a late event out of place")
             else:
                 r.check(prev is None or _isnan(prev[0]) or prev[0] <= e, "queued events out of order")
-            if queue and prev is not None:
-                r.check(prev[2] <= known_at, "queued events out of order")
-            out.append([e, seq, known_at, values])
+            ev = [e, seq, known_at, values]
+            if queue and prev is not None:  # late events of an event log keep its times, those pushed after it theirs
+                r.check(prev[2] <= known_at or (_isnan(e) and self._pushed_at(prev) <= self._pushed_at(ev)),
+                        "queued events out of order")
+            out.append(ev)
         return out
 
     def save(self, w) -> None:
@@ -2622,7 +2636,7 @@ class EventSource:
         self.last_known = r.f64()
         self.queue = self._load_events(r, True)
         self.opened = self._load_events(r, False)
-        r.check(all(ev[2] <= self.last_known for ev in self.queue), "a queued event after the last push")
+        r.check(all(self._pushed_at(ev) <= self.last_known for ev in self.queue), "a queued event after the last push")
         pairs = [(r.f64(), r.f64()) for _ in range(r.len(16))]
         r.check(all(a[0] < b[0] for a, b in zip(pairs, pairs[1:])), "revisions out of order")
         self.revisions = dict(pairs)
@@ -4168,7 +4182,8 @@ class Broker:
         high, low or close trades its legs at the opens, or, when a pending exit or reversal replaces it, closes
         the old contract at its open (a reversal opening at the new open). Account rules: the reversal's entry is cut
         to ``max_contracts`` and counts toward the day's trades here; the checks of the equity wait for the next row
-        with prices."""
+        with prices. Where the position closed here and none is open, the equity is the cash, whatever the prices: there
+        may be no later row to count the exit on."""
         if expire:
             if self.qty != 0.0 and not _isnan(self.last_c):
                 self.pend_exit = False
@@ -4203,6 +4218,8 @@ class Broker:
                 self._rescale(1.0 if _isnan(roll_r) else roll_r, False)
                 self.expired = False
         out[0], out[1], out[2] = self.qty, self.avg, self.cash
+        if self.exits and self.qty == 0.0:
+            out[3] = self.cash
         out[8], out[10], out[11], out[13] = self.pend, self.stop, self.target, self.pend_limit
         if self._fill_bar_roll or expire:  # the levels in force from here on: the new contract's, or none once closed
             if self.margin:
