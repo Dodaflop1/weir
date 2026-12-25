@@ -191,7 +191,7 @@ class Truncation(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(source.count(right), 1)
                 space = {"__name__": "weir.ml", "__package__": "weir", "__file__": ml.__file__}
-                exec(compile(source.replace(right, wrong), "planted", "exec"), space)
+                exec(compile(source.replace(right, wrong), "<planted>", "exec"), space)
                 planted = space["walk_forward_predict"]
 
                 def make(ts, *a, **kw):

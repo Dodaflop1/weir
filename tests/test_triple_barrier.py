@@ -193,7 +193,7 @@ class AgainstTheBroker(unittest.TestCase):
             with self.subTest(bug=name):
                 self.assertEqual(source.count(right), 1, "the walk changed: write the bug again")
                 space = dict(vars(labels))
-                exec(compile(source.replace(right, wrong), "planted", "exec"), space)
+                exec(compile(source.replace(right, wrong), "<planted>", "exec"), space)
                 with unittest.mock.patch.object(labels, "_walk", space["_walk"]):
                     with self.assertRaises((AssertionError, KeyError)):
                         for seed in (1, 2):
@@ -208,7 +208,7 @@ class AgainstTheBroker(unittest.TestCase):
             with self.subTest(bug=name):
                 self.assertEqual(source.count(right), 1, "the walk changed: write the bug again")
                 space = dict(vars(labels))
-                exec(compile(source.replace(right, wrong), "planted", "exec"), space)
+                exec(compile(source.replace(right, wrong), "<planted>", "exec"), space)
                 with unittest.mock.patch.object(labels, "_walk", space["_walk"]), self.assertRaises(AssertionError):
                     for seed in (1, 2, 4):
                         compare(self, rough(150, seed, 0.05), 5, TICKED["rounded"], 0.05)
