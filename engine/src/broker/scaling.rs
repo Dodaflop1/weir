@@ -497,8 +497,9 @@ impl Broker {
         let Walk { path, mut seg, mut start } = *walk;
         let side = if self.qty > 0.0 { 1.0 } else { -1.0 };
         let hi = if path[1] == bar.h { 1 } else { 2 };
-        // a position held from the open is never closed by the bar's close alone (`tv_exit_fill`)
-        let held = if seg == 0 && start == path[0] { [path[0], path[1], path[2], path[0]] } else { path };
+        // a position held from the open is never closed by the bar's close alone (`tv_exit_fill`). That holds until an
+        // add inside the bar: it can give units to a leg that had none, which the path has passed already
+        let mut held = if seg == 0 && start == path[0] { [path[0], path[1], path[2], path[0]] } else { path };
         let mut add_seg = if add.is_nan() { None } else if add == bar.o { Some(0) } else { Some(path_segment(&path, add)) };
         let mut u_open = if start == bar.o && seg == 0 { self.qty } else { 0.0 };
         let mut reached = false;
@@ -550,6 +551,9 @@ impl Broker {
                     self.open(s, add, NAN, e, overflow, row);
                 }
                 fill = add;
+                if at > 0 && !planted(Bug::HeldFromOpenAfterAdd) {
+                    held = path;
+                }
             } else if account {
                 let done = self.close_units(fill, ACCOUNT_EXIT, f64::INFINITY, overflow, row);
                 if done {
@@ -667,7 +671,22 @@ impl Broker {
         self.out[O_MERGED] = 0.0;
     }
 
-    /// The scaling state after the bar: the entries, the pending part and the legs still working.
+    /// The working leg that the price reaches first of those not in `taken`, as `next_leg` takes them (one without a
+    /// level last).
+    fn next_by_reach(&self, side: f64, taken: &[bool; 3]) -> Option<usize> {
+        let mut best: Option<(f64, usize)> = None;
+        for i in (0..self.scale.legs).filter(|&i| !taken[i] && self.leg_works(i)) {
+            let level = self.leg_level(i);
+            let far = if level.is_finite() { side * level } else { f64::INFINITY };
+            if best.map_or(true, |(b, _)| far < b) {
+                best = Some((far, i));
+            }
+        }
+        best.map(|(_, i)| i)
+    }
+
+    /// The scaling state after the bar: the entries, the pending part and the legs still working. Each leg's units are
+    /// what it would sell when reached: the legs nearer to the price sell first, and none more than is left.
     pub(super) fn show_scaling(&mut self) {
         self.out[O_ENTRIES] = self.sc.entries;
         self.out[O_EXIT_SIZE] = if self.pend_exit { self.sc.part_qty } else { NAN };
@@ -675,14 +694,18 @@ impl Broker {
         if n == 1 {
             return;
         }
-        let mut left = self.qty.abs();
-        for i in 0..n {
-            let works = self.leg_works(i);
+        let (mut left, side) = (self.qty.abs(), if self.qty > 0.0 { 1.0 } else { -1.0 });
+        let mut taken = [false; 3];
+        while let Some(i) = self.next_by_reach(side, &taken) {
             let qty = self.sc.leg_qty[i];
             let units = if i + 1 == n || left < qty { left } else { qty };
-            self.out[O_LEG_QTY + i] = if works { units } else { NAN };
-            if works {
-                left -= units;
+            self.out[O_LEG_QTY + i] = units;
+            left -= units;
+            taken[i] = true;
+        }
+        for (i, &works) in taken.iter().enumerate().take(n) {
+            if !works {
+                self.out[O_LEG_QTY + i] = NAN;
             }
             let level = if works { self.leg_level(i) } else { NAN };
             self.out[if i == 0 { 11 } else { O_LEG_LEVEL + i - 1 }] = level;

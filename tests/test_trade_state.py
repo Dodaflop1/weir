@@ -809,6 +809,44 @@ class Hand(unittest.TestCase):
         self.assertIsNone(engine_py.trade_region(nodes[:4]))  # no `trade` node
 
 
+class WhileFlat(unittest.TestCase):
+    """What the README and ``Trade`` say of a comparison with a value that is NaN while flat."""
+
+    def entries(self, entry, stop_=None, size=units(1), column="entry_price"):
+        def rules(open: Price, high: Price, low: Price, close: Price, trade: Trade) -> Orders:
+            return Orders(entry=entry(trade), exit=trade.bars >= 5.0,
+                          stop=from_entry(-0.5) if stop_ is None else stop_(close, trade))
+        c = 100.0 + np.arange(40.0) % 7.0
+        df = pd.DataFrame({"open": c, "high": c + 1.0, "low": c - 1.0, "close": c})
+        out = [int(quiet(Strategy(rules, "flat", size=size).backtest, df, engine=e).bars[column].count())
+               for e in ENGINES]
+        self.assertEqual(len(set(out)), 1)
+        return out[0]
+
+    def test_it_is_nan_so_an_entry_never_holds(self):
+        from weir import both, either
+        for never, does in ((lambda t: ~(t.bars >= 3.0), lambda t: either(~t.in_position, t.bars < 3.0)),
+                            (lambda t: where(t.in_position & (t.open_profit < 0.0), 0.0, 1.0),
+                             lambda t: where(both(t.in_position, t.open_profit < 0.0), 0.0, 1.0))):
+            self.assertEqual(self.entries(never), 0)
+            self.assertGreater(self.entries(does), 3)
+
+    def test_a_stop_that_is_nan_while_flat(self):
+        from weir import both
+
+        def nan_stop(close, t):
+            return where(t.open_r > 1.0, close * 0.95, close * 0.9)
+
+        def says(close, t):
+            return where(both(t.in_position, t.open_r > 1.0), close * 0.95, close * 0.9)
+        always = lambda t: 1.0  # noqa: E731
+        self.assertGreater(self.entries(always, nan_stop), 3)  # it buys,
+        self.assertEqual(self.entries(always, nan_stop, column="stop"), 0)  # and never has a stop
+        self.assertEqual(self.entries(always, nan_stop, risk(10)), 0)
+        self.assertGreater(self.entries(always, says, column="stop"), 20)
+        self.assertGreater(self.entries(always, says, risk(10)), 3)
+
+
 class Checks(unittest.TestCase):
     def refused(self, fn, code, **kw):
         with self.assertRaises(WeirError) as e:

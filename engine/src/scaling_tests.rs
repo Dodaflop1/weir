@@ -99,8 +99,26 @@ fn resting_adds() -> Option<String> {
                                                  (ENTRIES, 2.0), (LEG1, 50.0), (LEG1 + 2, 100.0)]))
 }
 
+/// A leg without units until an add inside the bar gives it some fills only on the rest of the bar's path.
+fn after_an_add() -> Option<String> {
+    let run = |last: [f64; 4]| {
+        let mut b = broker(&params(2.0, 1.0, 0.0), [2.0, 0.0, 2.0, 2.0, 0.0]);
+        let mut step = |[o, h, l, c]: [f64; 4], entry: f64, limit: f64, x: f64| {
+            b.step(&[o, h, l, c, entry, 0.0, -0.5, 0.05, limit, 0.0, NAN, x, NAN, 0.5, NAN]);
+            b.outputs().to_vec()
+        };
+        step([100.0; 4], 1.0, 99.0, 0.0);
+        step([100.0, 100.0, 99.0, 100.0], 0.0, NAN, 0.0);
+        step([100.0; 4], 1.0, 99.0, 0.5);
+        step(last, 0.0, NAN, 0.0)
+    };
+    differs("the level passed before the add", &run([105.0, 105.0, 99.0, 100.0]), &[(0, 200.0), (4, 99.0), (5, NAN)])
+        .or_else(|| differs("the close passes it", &run([100.0, 104.2, 95.0, 104.0]),
+                            &[(0, 100.0), (4, 99.0), (5, 99.0 * 1.05), (6, 2.0)]))
+}
+
 fn hand_mismatch() -> Option<String> {
-    average().or_else(four_exits).or_else(once).or_else(resting_adds)
+    average().or_else(four_exits).or_else(once).or_else(resting_adds).or_else(after_an_add)
 }
 
 /// The golden's strategy with a daily loss limit of 20 on closed trades only, on its data: the exit that reaches the
@@ -156,7 +174,7 @@ fn the_scaling_goldens_hold() {
 #[cfg_attr(miri, ignore = "re-runs its checks with a bug planted: over 2 minutes under Miri")]
 fn planted_scaling_bugs_are_caught() {
     for bug in [Bug::AddAverageReordered, Bug::EntryCommissionOnFirstPart, Bug::LegFillsTwice, Bug::LegsNotResizedByAdd,
-                Bug::LevelsKeptAfterAdd, Bug::AddBeforeTheStop, Bug::AddKeptAfterExit] {
+                Bug::LevelsKeptAfterAdd, Bug::AddBeforeTheStop, Bug::AddKeptAfterExit, Bug::HeldFromOpenAfterAdd] {
         assert_caught(bug, hand_mismatch);
     }
     for bug in [Bug::AddAverageReordered, Bug::EntryCommissionOnFirstPart, Bug::LegsNotResizedByAdd,

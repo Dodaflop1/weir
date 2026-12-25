@@ -481,7 +481,9 @@ So are phase 5's: `pyramiding=` is a whole number from 1 (no adds) to 16; a
 list of targets has 1 to 3 legs; a fraction given as a constant, in
 `part(x)` or `leg(level, x)`, is above 0 and at most 1. A series of fractions
 is read bar by bar instead: `part(x)` closes nothing where `x` is NaN or not
-above 0, and everything where it is 1 or more.""",
+above 0, and everything where it is 1 or more. The last target closes whatever
+is left, so it takes no fraction: `target=[leg(a, 0.5), leg(b)]`. A condition
+isn't a fraction: `part(where(cond, 0.5, 0.0))`.""",
     "W0233": """A `lot=` that isn't a lot.
 
 `@strategy(lot=...)` (design 0036, D5) is the smallest quantity the venue
@@ -587,7 +589,7 @@ Adding to a position and closing it in parts (`pyramiding=`, `part()`, a
 whose initial margin is checked on an account without a position. Several
 targets are refused with `breakeven=level`, which moves the one target to the
 entry price: `Breakeven(trigger, moves="stop")` moves the stop instead. In a
-list, each target is a `leg(level, fraction)`; the last needs no fraction.""",
+list, each target is a `leg(level, fraction)`, and the last a `leg(level)`.""",
 }
 
 

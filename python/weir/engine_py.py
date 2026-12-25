@@ -5882,7 +5882,8 @@ class Broker:
         path, seg, start = walk
         side = 1.0 if self.qty > 0.0 else -1.0
         hi = 1 if path[1] == bar.h else 2
-        # a position held from the open is never closed by the bar's close alone (``tv_exit_fill``)
+        # a position held from the open is never closed by the bar's close alone (``tv_exit_fill``). That holds until an
+        # add inside the bar: it can give units to a leg that had none, which the path has passed already
         held = (path[0], path[1], path[2], path[0]) if seg == 0 and start == path[0] else path
         add_seg = -1
         if not _isnan(add):
@@ -5927,6 +5928,8 @@ class Broker:
                         and not (self.acct and level and self._refuse_entry(t)):
                     self._open(self.pend, add, bar.out)
                 fill = add
+                if k > 0:
+                    held = path
             elif account:
                 if self._close(fill, ACCOUNT_EXIT, bar.out):
                     self.a_fill = fill
@@ -6022,21 +6025,32 @@ class Broker:
             out += [NAN] * (2 * self.legs - 1) + [0.0] * (self.legs + 1)
         return out + ([NAN] if self.roll else [])
 
+    def _legs_by_reach(self, side) -> list:
+        """The working legs in the order the price reaches them, as ``_next_leg`` takes them; those without a level
+        last."""
+        def far(i):
+            level = self._leg_level(i)
+            return side * level if math.isfinite(level) else math.inf
+        return sorted((i for i in range(self.legs) if self._leg_works(i)), key=far)
+
     def _show_scaling(self, out) -> None:
-        """The scaling state after the bar: the entries, the pending part and the legs still working."""
+        """The scaling state after the bar: the entries, the pending part and the legs still working. Each leg's units
+        are what it would sell when reached: the legs nearer to the price sell first, and none more than is left."""
         at = self.o_scale
         out[at] = self.entries
         out[at + 2] = self.part_qty if self.pend_exit else NAN
         n = self.legs
         if n == 1:
             return
-        left = abs(self.qty)
+        left, side = abs(self.qty), 1.0 if self.qty > 0.0 else -1.0
+        for i in self._legs_by_reach(side):
+            units = min(self.leg_qty[i], left) if i < n - 1 else left
+            out[at + 4 + i] = units
+            left = left - units
         for i in range(n):
             works = self._leg_works(i)
-            units = min(self.leg_qty[i], left) if i < n - 1 else left
-            out[at + 4 + i] = units if works else NAN
-            if works:
-                left = left - units
+            if not works:
+                out[at + 4 + i] = NAN
             level = self._leg_level(i) if works else NAN
             if i == 0:
                 out[11] = level

@@ -31,7 +31,8 @@ sys.path.insert(0, HERE)
 
 from test_paper_run import CommandLine  # noqa: E402
 from test_paper_run import (ENGINES, PYTHON, Runs, arriving, bars, bits, cells, cross, day_files,  # noqa: E402
-                            feature_cases, panel_cases, quiet, random_cases, spacing, unsynced, us)
+                            feature_cases, panel_cases, quiet, random_cases, spacing, unsynced, us,
+                            utc, with_delist)
 from test_paper_run_restarts import QUARTER, Killed, killed_at, pair, record, two  # noqa: E402
 import weir  # noqa: E402
 from weir.run import CsvBars, DataError, FollowBars, Refused, Runner, replay  # noqa: E402
@@ -199,6 +200,19 @@ class TheRunIsTheReplay(Live):
 
     def test_killed_on_the_way(self):
         self.check(random_cases()[6:8] + panel_cases()[3::6], kills=3)
+
+
+    def test_scaling_killed_on_the_way(self):
+        """Adds, parts and target legs (design 0036, phase 5) through a run that is killed and continued, on both
+        engines, and through its replay."""
+        import scaling_golden_program as g
+        import test_scaling
+        cases = [("scaling", g.strategy(), utc(g.frame()))] * 2
+        for sp, s, df, _ in [c for c in test_scaling.corpus() if "t" not in c[2]][:8]:
+            cases.append((f"scaling{sp['seed']}", s, df))
+        s = g.panel_strategy()
+        cases.append(("scaling panel", s, utc(with_delist(s, g.panel_frame()))))
+        self.check(cases, kills=3)
 
 
 class Clock(Live):

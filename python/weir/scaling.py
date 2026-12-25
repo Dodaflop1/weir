@@ -46,7 +46,7 @@ def leg(level, fraction=None) -> Leg:
     """``Orders(target=[leg(level, x), leg(level)])``: take profit in up to
     3 pieces (design 0036, D14). Each leg is a target of its own, a price or
     ``from_entry(r)``, that closes the fraction ``x`` of the position when it
-    is reached; the last leg closes what is left, so its fraction is not used.
+    is reached; the last leg closes what is left and takes no fraction.
     The quantities are fixed when the position opens, and again when it adds,
     rounded toward zero to the lot; a leg that rounds to 0 is merged into the
     next one (W0956). Each leg fills once. The stop closes whatever is left."""
@@ -62,6 +62,11 @@ def _constant(x) -> bool:
 
 
 def _fraction(x, what) -> bool:
+    if x is None or isinstance(x, (bool, np.bool_)):
+        _bad(f"{what} has {'no fraction' if x is None else f'the fraction {bool(x)}'}", what,
+             "the fraction is how much of the position to close, a number or a `Ratio` series: `0.5` is half; for a "
+             "condition, `where(condition, 0.5, 0.0)`, or `exit=condition` to close everything (design 0036, D14)")
+        return False
     if _constant(x) and not 0.0 < x <= 1.0:
         _bad(f"{what} has the fraction {x!r}", what, "a constant fraction of the position is above 0 and at most 1: "
              "`0.5` is half (design 0036, D14)")
@@ -93,7 +98,7 @@ def check(strategy, o) -> bool:
         for i, x in enumerate(legs):
             if not isinstance(x, Leg):
                 report(Diagnostic("W0405", f"`target=` is a list, but its item {i + 1} is `{type(x).__name__}`", None,
-                                  "target", ["write each target of a list as `leg(level, fraction)`"]))
+                                  "target", ["write each target of a list as `leg(level, fraction)`, and the last as `leg(level)`"]))
                 return False
             if x.level is None or (i < len(legs) - 1 and x.fraction is None):
                 missing = "level" if x.level is None else "fraction"
@@ -103,6 +108,13 @@ def check(strategy, o) -> bool:
                 return False
             if i < len(legs) - 1 and not _fraction(x.fraction, "leg()"):
                 return False
+        last = legs[-1].fraction
+        if last is not None and not (len(legs) == 1 and _constant(last) and last == 1.0):
+            _bad("the last leg of `target=` has a fraction" if len(legs) > 1 else "the only leg of `target=` has a "
+                 "fraction", "target", "the last leg closes whatever is left, so it takes no fraction: write "
+                 "`leg(level)`. To keep some of the position past the last target, there is only the stop and `exit=` "
+                 "(design 0036, D14)")
+            return False
     if not uses(o):
         return True
     for given, what in ((strategy.capacity, "capacity="), (strategy.margin, "margin=")):
@@ -413,14 +425,22 @@ def step_fills(v, adverse=False) -> list:
     return out
 
 
-def legs(v) -> list:
-    """The target legs still working after the bar, as (their number from 1, level, units)."""
+def legs(v, held) -> list:
+    """The target legs with something to sell of ``held``, the position less a part that closes first, as (their number
+    from 1, level, units). The columns count from the position, the nearest leg first, and so does this."""
+    side = 1.0 if v["position"] > 0.0 else -1.0
     out = []
     for i, level in enumerate(("target", "target2", "target3")):
         qty = f"{level}_qty"
         if qty in v and not math.isnan(v[qty]) and not math.isnan(v[level]):
-            out.append((i + 1, v[level], v[qty]))
-    return out
+            out.append((side * v[level], i + 1, v[level], v[qty]))
+    kept = []
+    for _, i, level, qty in sorted(out):
+        qty = min(qty, held)
+        held -= qty
+        if qty > engine_py.CRUMB * abs(v["position"]):  # less is a float's dust, which the leg before took along
+            kept.append((i, level, qty))
+    return sorted(kept)
 
 
 def flat_time(v) -> bool:

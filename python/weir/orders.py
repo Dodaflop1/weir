@@ -945,9 +945,17 @@ class Trade:
 
     Every field is a series, as of the bar's close, after the bar's fills. The
     orders the rules return then fill on the next bar at the earliest. While
-    flat, prices, ``bars`` and the open profit are NaN, so a comparison with
-    them is false. ``exit_on_close=`` and ``open_volume=`` are used during the
-    bar's fills and can't read the trade (W0230): use ``exit=``."""
+    flat, prices, ``bars`` and the open profit are NaN, and so is a comparison
+    with them, as everywhere in Weir. For ``exit=`` that changes nothing, but
+    an entry that is NaN while flat never buys (``entry=~(trade.bars >= 3.0)``),
+    and a stop that is NaN when the entry is decided opens the trade without
+    one (``stop=where(trade.open_r > 1.0, a, b)``; with ``risk()`` nothing is
+    bought). Say what holds while flat, with ``either()`` and ``both()``:
+    ``entry=either(~trade.in_position, trade.bars < 3.0)``,
+    ``stop=where(both(trade.in_position, trade.open_r > 1.0), a, b)``.
+
+    ``exit_on_close=`` and ``open_volume=`` are used during the bar's fills
+    and can't read the trade (W0230): use ``exit=``."""
 
     _is_trade_type = True
 
@@ -4581,11 +4589,17 @@ def intents(v: dict, cap=None, pyramiding=1) -> list:
 
     With ``pyramiding=``, ``part()`` or several target legs (design 0036,
     phase 5), the levels of a position held stay listed beside an add, whose
-    reason is ``"add"``; a part carries ``qty`` and the brackets for the rest;
-    each leg is a target of its own ``qty``, with its number, ``leg``. When
-    an add fills, the model's stop and legs cover the larger position from
-    that fill on: raise their quantities as soon as it fills, not at the
+    reason is ``"add"``. A part carries ``qty``, and the stop, the targets and
+    the account level beside it are for what it leaves. Each leg is a target
+    with its number, ``leg``, and the ``qty`` it sells when the price gets
+    there, the nearer legs first; one with nothing left to sell isn't listed.
+    When an add fills, the model's stop and legs cover the larger position
+    from that fill on: raise their quantities as soon as it fills, not at the
     bar's close.
+
+    Send every exit as reduce-only (it can close the position, never open
+    another). The stop and the targets are each for units the others also
+    close, so whichever fills leaves the rest with more than is held.
     ``pyramiding`` is the strategy's: a resting entry on a full position's
     side waits until flat, as any entry."""
     side = int(v["next_entry"])
@@ -4627,16 +4641,19 @@ def intents(v: dict, cap=None, pyramiding=1) -> list:
         out.append({"type": "market", "side": -1 if v["position"] > 0 else 1, "reason": "exit", **more})
     if v["position"] != 0.0 and not flatten and (v["next_exit"] != 1.0 or (scaled and not math.isnan(v["exit_size"]))):
         close_side = -1 if v["position"] > 0 else 1
-        legs = scaling.legs(v) if scaled else []
+        held = abs(v["position"])
+        if scaled and not math.isnan(v["exit_size"]):
+            held -= v["exit_size"]  # the part closes at the next open, before anything else can fill
+        legs = scaling.legs(v, held) if scaled else []
         for kind in ("stop", "target"):
             if kind == "target" and legs:
                 out += [{"type": "limit", "side": close_side, "price": px, "qty": q, "reason": "target", "leg": i}
                         for i, px, q in legs]
             elif not math.isnan(v[kind]):
                 out.append({"type": "stop" if kind == "stop" else "limit", "side": close_side, "price": v[kind],
-                            "qty": abs(v["position"]), "reason": kind, **level})
+                            "qty": held, "reason": kind, **level})
         if not math.isnan(v.get("rule_level", math.nan)):  # design 0037: the account level, an always-active stop
-            out.append({"type": "stop", "side": close_side, "price": v["rule_level"], "qty": abs(v["position"]),
+            out.append({"type": "stop", "side": close_side, "price": v["rule_level"], "qty": held,
                         "reason": "account"})
     return out
 
