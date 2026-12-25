@@ -616,6 +616,23 @@ class Live(unittest.TestCase):
             self.assertEqual(sum("W0917" in m and "a dividend of" in m for m in w), 1, w)
             self.assertEqual(s.backtest(live.log).bars["cash"].tolist(), got)
 
+    def test_pushed_after_a_later_split_was_applied(self):
+        # $0.50 on 100 shares, pushed once they are 200: $50 on the next row, not $100; also across a snapshot
+        s, df, idx, _ = live_case()
+        for first in ENGINES:
+            for second in ENGINES:
+                live = s.live(engine=first)
+                got, _ = caught(feed, live, df, idx, range(10), [(8, 8, SPLIT)])
+                live = weir.load_state(s, live.state_bytes(), engine=second)
+                more, w = caught(feed, live, df, idx, range(10, 12), [(10, 6, DIV)])
+                self.assertEqual(got + more, [10_000.0] * 10 + [10_050.0] * 2)
+                self.assertEqual(sum("W0917" in m and "a dividend of" in m for m in w), 1, w)
+                self.assertEqual(live.log["_cash"].tolist(), [0.25, 0.0])
+        # one that took effect with the split, or after it, is per new share
+        for eff in (8, 9):
+            got, _ = caught(feed, s.live(), df, idx, range(12), [(8, 8, SPLIT), (10, eff, {"cash": 0.25})])
+            self.assertEqual(got[-1], 10_050.0)
+
     def test_passed_on_its_update(self):
         s, df, idx, _ = live_case()
         for engine in ENGINES:

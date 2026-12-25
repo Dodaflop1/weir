@@ -565,7 +565,8 @@ class LiveSplits:
         late = prev is not None and eff <= prev
         if late and d != 0.0:
             warnings.warn(f"W0917: a dividend of `{label}` effective at {_iso_us(eff)} was pushed after that row was "
-                          "processed: the broker pays it on the next row, on the shares held then, and `live.log`'s "
+                          "processed: the broker pays it on the next row, on the position held then, counted in the "
+                          "shares of its own day, and `live.log`'s "
                           "`_cash` says so (pass `_cash=` on the ex-date's own update to pay it on its bar)", _warning(),
                           stacklevel=4)
         if late and q != 1.0:
@@ -616,12 +617,14 @@ class LiveSplits:
     def peek_cash(self, instrument, t_us) -> float:
         """The ``_cash`` of ``instrument``'s row at ``t_us``, as ``peek`` gives its ``_split``: the dividends pushed and
         not yet paid that are effective by then, summed, each over the splits pushed that take effect after it by then
-        (``weir.actions.cash_rows``); none on the instrument's first row."""
+        (``weir.actions.cash_rows``), for one pushed late those already applied too: it counts on the shares of its own
+        day. None on the instrument's first row."""
         d = 0.0
         if self.prev.get(instrument) is not None:
             from .actions import splits_later
             due = sorted([(eff, n, v, 1.0) for eff, n, v in self.cash_pending.get(instrument, ()) if eff <= t_us]
-                         + [(eff, n, 0.0, q) for eff, n, q in self.pending.get(instrument, ()) if eff <= t_us])
+                         + [(eff, n, 0.0, q) for eff, n, q in self.pending.get(instrument, ()) if eff <= t_us]
+                         + [(eff, -1, 0.0, q) for eff, q in self.applied.get(instrument, ())])
             for (_, _, v, _), q in zip(due, splits_later([a[0] for a in due], [a[3] for a in due])):
                 if v != 0.0:
                     d = d + v / q
