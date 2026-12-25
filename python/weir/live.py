@@ -26,6 +26,7 @@ log.
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import datetime as _dt
 import math
@@ -278,6 +279,23 @@ class LiveEvents:
             self._waiting[k].append([instrument, float(known_at), [float(v) for v in values[:4]], False])
             self._cache = None
 
+    def aside(self, k, end, rows) -> None:
+        """Actions of a program that calls ``adjusted()`` without using it (``_only_splits``), pushed or from a warmup's
+        table: ``rows`` of ``(instrument, known_at, values)``. The engine isn't given them, since only the broker's
+        ``_split`` reads them, so they are logged here: each once, however often a table lists it, and one that comes
+        after a row whose ``end`` had reached it with the time after that row's, as the engine applies a late event."""
+        log = self._log[k]
+        have = collections.Counter((r[0], *r[3][:4]) for r in log)
+        for inst, known, values in rows:
+            values = [float(v) for v in values]
+            key = (inst, *values[:4])
+            if have[key]:
+                have[key] -= 1
+                continue
+            e = float(known) + self.decls[k].delay
+            log.append((inst, end + 1.0 if e <= end else e, len(log), values))  # `end`: NaN before the first row
+        self._cache = None
+
     # --- after a push or an update ------------------------------------------------------
     def sync(self, stream, instrument_of) -> None:
         """Read what the engine did (``drain_events``): report the late events (W0917) and log the events taken,
@@ -413,7 +431,7 @@ class EventsMixin:
         effective per instrument, 8 until then. An ``update`` that would leave more is refused (a ``ValueError``)
         and changes nothing; ``backtest(..., reserve_actions=n)`` refuses the same row. Call it at start-up: a
         restored live object starts again at 8."""
-        if not self.signal.ir.adjusted:
+        if not self.signal.ir.takes_actions:
             raise TypeError(f"`{self.signal.name}` doesn't adjust prices: it has no actions to reserve room for")
         if isinstance(n, bool) or not isinstance(n, (int, np.integer)) or n < 1:
             raise ValueError(f"`reserve_actions` takes a whole number of actions, at least 1, not {n!r}")
@@ -674,8 +692,9 @@ class LiveSplits:
         extra = state.q / math.prod(v for _, v in known)
         raise _applied_elsewhere(eff, q, label, extra, last)
 
-    def push(self, instrument, known_at, effective, split, cash, roll, label, checked=False) -> None:
-        """One action. ``checked``: the engine's event input has already parsed and checked it."""
+    def push(self, instrument, known_at, effective, split, cash, roll, label, checked=False):
+        """One action. ``checked``: the engine's event input has already parsed and checked it; if not, it is returned as
+        ``LiveEvents.aside`` takes it."""
         stamp = lambda v: _pandas().Timestamp(v)  # noqa: E731
         eff = _event_value(stamp(effective) if isinstance(effective, str) else effective, _time_type(), label,
                            "effective")
@@ -686,12 +705,13 @@ class LiveSplits:
             _check_action([eff, q, d, r], known, label)
             checks.pushed_unit(label, known_at, known, self.told)
         q = _number(split, label, "split")
+        row = None if checked else (instrument, known, [eff, q, d, r, NAN, NAN, known, NAN])
         if q == 1.0:
-            return
+            return row
         if eff <= self.first.get(instrument, -math.inf) or self._explains(instrument, eff, q):
             self.applied.setdefault(instrument, []).append((eff, q))  # absorbed, or in the `_split` its row gave
             self._dump()
-            return
+            return row
         self._doubt(instrument, eff, q)
         prev = self.prev.get(instrument)
         # one from before rows these don't know of isn't late for certain: `peek` asks
@@ -702,6 +722,7 @@ class LiveSplits:
         self.pending.setdefault(instrument, []).append((eff, self._n, q))
         self._n += 1
         self._dump()
+        return row
 
     def contradicts(self, instrument, effective, split, label) -> None:
         """Refuse a split pushed for a row that gave its own ``_split``, when that has no room for it: a row's ``_split``
@@ -1064,6 +1085,22 @@ def known_us(ev) -> np.ndarray:
     return np.asarray(to_us(ev["known_at"], "known_at"), dtype=np.float64) if len(ev) else np.zeros(0)
 
 
+def _only_splits(signal) -> bool:
+    """Whether ``signal`` has an actions table that only its broker's ``_split`` reads: it calls ``adjusted()`` and
+    doesn't use the result, and has ``splits=True``."""
+    return getattr(signal, "splits", False) and signal.ir.takes_actions and not signal.ir.adjusted
+
+
+def set_aside(live, k, tb):
+    """A warmup's prepared table ``tb`` for event input ``k`` as the engine gets it: empty for the actions of such a
+    program (``_only_splits``), which ``event_log`` then lists."""
+    if not live._events.decls[k].actions or not _only_splits(live.signal):
+        return tb
+    live._events.aside(k, float(live._stream.event_end), [
+        (None if tb.instruments is None else tb.instruments[i], tb.known_at[i], tb.values(i)) for i in range(len(tb))])
+    return tb.subset([])
+
+
 def held_actions(live) -> dict:
     """``LiveSplits.settle``'s ``held``, from the engine's state of a live object whose program adjusts prices: the
     actions pushed that its adjust kernels haven't applied, queued or waiting for their ``effective``."""
@@ -1233,7 +1270,7 @@ class _EventFeed:
                                   f"with no rows and not in the universe ({', '.join(orphans[:5])}): they are never "
                                   "visible", _warning(), stacklevel=4)
                 tb = tb.subset(keep)
-            self.tables.append((decl, tb))
+            self.tables.append((decl, set_aside(live, len(self.tables), tb)))
             self.pos.append(0)
 
     def until(self, t, rows) -> None:
@@ -1964,8 +2001,10 @@ class SplitsMixin:
             unknown = [k for k in f if k not in ("effective", "split", "cash", "roll")]
             if unknown or "effective" not in f:
                 raise TypeError(f"an action has the fields `effective`, `split`, `cash` and `roll`, not {sorted(f)}")
-            self._live_splits().push(instrument, known_at, f["effective"], f["split"], f["cash"], f["roll"], label,
-                                     checked=adjusted)
+            pushed = self._live_splits().push(instrument, known_at, f["effective"], f["split"], f["cash"], f["roll"],
+                                              label, checked=adjusted)
+            if _only_splits(self.signal):
+                self._events.aside(self._events.input(name), float(self._stream.event_end), [pushed])
             return
         super().event(name, instrument, known_at=known_at, period=period, revision=revision, **fields)
 

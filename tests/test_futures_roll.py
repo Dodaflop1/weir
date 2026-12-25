@@ -943,6 +943,20 @@ class BatchLiveReplay(unittest.TestCase):
         np.testing.assert_array_equal(got, np.asarray(batch, dtype=np.float64))
         np.testing.assert_array_equal(np.asarray(ret.backtest(lv.log), dtype=np.float64), got)
 
+    def test_a_pushed_action_is_refused(self):
+        """The chain's rolls are the only actions, also when nothing uses the adjusted price."""
+        @strategy(futures=nq(), size=contracts(1), capital=1_000_000)
+        def unread(t: Time, open: P, high: P, low: P, close: P) -> Orders:
+            a = adjusted(close)  # noqa: F841
+            return Orders(entry=1.0)
+
+        @strategy(futures=nq(), size=contracts(1), capital=1_000_000)
+        def read(t: Time, open: P, high: P, low: P, close: P) -> Orders:
+            return Orders(entry=where(adjusted(close) / lag(adjusted(close), 1) > 0.0, 1.0, 0.0))
+        for s in (unread, read):
+            with self.assertRaisesRegex(ValueError, "actions are the chain's rolls"):
+                s.live(contracts=table()).event("actions", known_at=us("2026-12-10"), effective=us("2026-12-10"), split=2.0)
+
     def test_an_adjusted_price_nothing_uses(self):
         """The strategy runs as it does without the line: a backtest, live, its log, a sweep, and a signal."""
         def rules(unused):

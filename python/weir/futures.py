@@ -2001,7 +2001,7 @@ class LiveChain:
         return out
 
     def event(self, name, /, **kw) -> None:
-        if self._actions is not None and name == self.program.event_inputs[self._actions][0]:
+        if name == "actions" and _takes_actions(self.program):
             raise ValueError(f"`{self.program.name}`'s actions are the chain's rolls: the stage pushes them")
         return self._inner.event(name, **kw)
 

@@ -4436,8 +4436,11 @@ class LiveStrategy(LiveSignal):
         f = {**DEFAULTS, **fields}
         if set(f) - {"effective", "split", "cash", "roll"} or "effective" not in f:
             raise TypeError(f"an action has the fields `effective`, `split`, `cash` and `roll`, not {sorted(f)}")
-        live_splits(self).push(None, known_at, f["effective"], f["split"], f["cash"], f["roll"], "actions",
-                               checked=adjusted)
+        pushed = live_splits(self).push(None, known_at, f["effective"], f["split"], f["cash"], f["roll"], "actions",
+                                        checked=adjusted)
+        from .live import _only_splits
+        if _only_splits(self.signal):
+            self._events.aside(self._events.input(name), float(self._stream.event_end), [pushed])
 
     def _stream_used(self) -> bool:
         """Whether the stream has had a row, or a push."""

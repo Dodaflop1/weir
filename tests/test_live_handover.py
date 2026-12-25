@@ -1455,5 +1455,174 @@ class RandomHandovers(unittest.TestCase):
         self.assertGreater(asked, 20)
 
 
+# `adjusted()` is computed and nothing uses it: the program has an actions table, but only `_split` reads it
+@strategy(size=units(10), splits=True)
+def unused(t: Time, open: Price, high: Price, low: Price, close: Price) -> Orders:
+    a = adjusted(close)  # noqa: F841
+    return Orders(1.0)
+
+
+@strategy(size=units(10), splits=True, sleeves=2)
+def unused_panel(t: Time, open: Price, high: Price, low: Price, close: Price) -> Orders:
+    a = adjusted(close)  # noqa: F841
+    return Orders(1.0)
+
+
+@portfolio(splits=True)
+def unused_half(t: Time, open: Price, close: Price) -> Weights:
+    a = adjusted(close)  # noqa: F841
+    return Weights(0.5)
+
+
+class AnAdjustedPriceNothingUses(unittest.TestCase):
+    """``event_log`` lists each action of such a program once, pushed or from a table, so that a restart by replay goes
+    on like the run that never stopped. A push was missing from it, and a table given to two warmups was in it twice."""
+
+    def both(self, program, check):
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                check(Runs(program, engine))
+
+    def restarts(self, run):
+        for after in range(6):  # pushed before the split's bar, on it, or late
+            live = run.new()
+            for i in range(6):
+                if i == after:
+                    run.push(live)
+                run.step(live, i)
+            log = live.event_log["actions"]
+            self.assertEqual(len(log), len(run.names))
+            again = run.new()
+            again.warmup(live.log, **live.event_log)
+            pd.testing.assert_frame_equal(again.event_log["actions"], log)
+            self.assertEqual(run.held(again, 6), run.held(live, 6), after)
+            if after <= 3:
+                self.assertEqual(run.bars(live.log, live.event_log["actions"]), run.bars(run.data(0, 7), run.table()))
+
+    def before_the_split(self, run):
+        """The reviewed case: the split is announced, the run restarts, then the split's bar comes."""
+        live = run.new()
+        run.push(live)
+        for i in range(3):
+            run.step(live, i)
+        again = run.new()
+        again.warmup(live.log, **live.event_log)
+        for i in (3, 4):
+            self.assertEqual(run.held(again, i), run.held(live, i))
+
+    def tables(self, run):
+        """The whole table with each part of the history, and pushed before too: once in the log."""
+        for pushed in (False, True):
+            live = run.new()
+            if pushed:
+                run.push(live)
+            live.warmup(run.data(0, 2), actions=run.table())
+            live.warmup(run.data(2, 5), actions=run.table())
+            self.assertEqual(len(live.event_log["actions"]), len(run.names))
+            again = run.new()
+            again.warmup(live.log, **live.event_log)
+            self.assertEqual(run.held(again, 5), run.held(live, 5))
+
+    def refused(self, run):
+        """A push that is refused, and a warmup that is, leave the log as it was."""
+        live = run.new()
+        run.step(live, 0)
+        run.step(live, 1)
+        with self.assertRaises(ValueError):
+            run.push(live, split=-2.0)
+        with self.assertRaises(ValueError):
+            live.warmup(run.data(0, 2), actions=run.table())  # it goes back in time
+        self.assertEqual(len(live.event_log["actions"]), 0)
+
+    def test_a_strategy(self):
+        for check in (self.restarts, self.before_the_split, self.tables, self.refused):
+            self.both(unused, check)
+
+    def test_a_panel(self):
+        for check in (self.restarts, self.before_the_split, self.tables, self.refused):
+            self.both(unused_panel, check)
+
+    def test_a_portfolio(self):
+        for check in (self.restarts, self.before_the_split, self.tables, self.refused):
+            self.both(unused_half, check)
+
+    def test_room_for_actions(self):
+        """As a backtest takes ``reserve_actions=``."""
+        for engine in ENGINES:
+            unused.backtest(BARS, actions=ACTIONS, reserve_actions=9, engine=engine)
+            live = unused.live(engine=engine)
+            live.reserve_actions(9)
+            live.warmup(BARS.iloc[:3], actions=ACTIONS)
+            with self.assertRaisesRegex(TypeError, "doesn't adjust prices"):
+                hold.live(engine=engine).reserve_actions(9)
+
+    def test_random_restarts(self):
+        """Two runs with the same rows and pushes, one restarted at random from its logs or its saved state."""
+        for seed in range(60):
+            r = random.Random(seed)
+            run = Runs(r.choice([unused, unused_panel, unused_half]), r.choice(ENGINES))
+            acts = sorted({(r.randrange(1, 7), r.choice([2.0, 3.0, 0.5])) for _ in range(r.randint(1, 3))})
+            told = {q: r.randrange(0, 7) for q in acts}
+            live, other, whole = run.new(), run.new(), True
+            for i in range(7):
+                for (at, q), when in told.items():
+                    if when == i:
+                        for x in (live, other):
+                            run.push(x, effective=T[at], split=q)
+                if r.random() < 0.4 and i:
+                    if whole and r.random() < 0.7:
+                        again = run.new()
+                        again.warmup(other.log, **other.event_log)
+                        other = again
+                    else:
+                        other, whole = run.restored(other), False
+                self.assertEqual(run.held(other, i), run.held(live, i), (seed, i, acts, told))
+
+
+class Runs:
+    """One program on ``BARS`` (each of a panel's instruments), whatever its kind."""
+
+    def __init__(self, program, engine):
+        self.program, self.engine = program, engine
+        self.names = (None,) if program is unused else ("A", "B")
+
+    def new(self):
+        more = {} if self.program is unused else {"universe": ["A", "B"]}
+        return self.program.live(engine=self.engine, **more)
+
+    def restored(self, live):
+        more = {} if self.program is unused else {"universe": ["A", "B"], "instruments": list(live._lanes)}
+        return weir.load_state(self.program, live.state_bytes(), engine=self.engine, **more)
+
+    def push(self, live, **more):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # W0917: late
+            for name in self.names:
+                live.event("actions", *([] if name is None else [name]), **{**PUSH, **more})
+
+    def step(self, live, i):
+        return live.update(t=T[i], **row(i)) if self.program is unused else live.update(T[i], {n: row(i) for n in "AB"})
+
+    def held(self, live, i):
+        """The position of each instrument after bar ``i``."""
+        out = self.step(live, i)
+        if self.program is unused:
+            return out.values["position"]
+        return [out.values[n]["units"] if self.program is unused_half else out.steps[n].values["position"] for n in "AB"]
+
+    def data(self, a, b):
+        bars = BARS.iloc[a:b]
+        return bars if self.program is unused else pd.concat(
+            {n: bars for n in "AB"}, names=["i", "t"]).swaplevel().sort_index()
+
+    def table(self):
+        return ACTIONS if self.program is unused else pd.concat(
+            [ACTIONS.assign(instrument=n) for n in "AB"], ignore_index=True)
+
+    def bars(self, data, table):
+        bars = self.program.backtest(data, actions=table, engine=self.engine).bars
+        return bars["units" if self.program is unused_half else "position"].tolist()
+
+
 if __name__ == "__main__":
     unittest.main()

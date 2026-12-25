@@ -2627,6 +2627,8 @@ class LiveSignal(EventsMixin):
         tables = None
         if self._events is not None:
             cols, tables = self.signal._split_events(cols, single=True)
+            from .live import set_aside
+            tables = [set_aside(self, k, tb) for k, tb in enumerate(tables)]
         arrays, index, src = self.signal._read(data, cols)
         categories.check(self.signal, arrays, src, tables, live=True)
         found = checks.given(self.signal.name, self.signal.inputs, src, index, arrays)
