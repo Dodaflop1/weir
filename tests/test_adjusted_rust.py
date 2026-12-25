@@ -106,7 +106,8 @@ class Compatibility(unittest.TestCase):
             now[k] = before[k]
         changed = [k for k in before if now[k] != before[k]]
         # LUC-150, merged since: W0220's and W0221's explanations name where `restated=` really is
-        self.assertEqual(changed, ["p1_explain_W0217", "p1_explain_W0220", "p1_explain_W0221", "p1_explain_W0501"])
+        self.assertEqual(changed, ["p1_explain_W0217", "p1_explain_W0220", "p1_explain_W0221", "p1_explain_W0501",
+                                   "p1_explain_W0913"])  # W0913 names liquidations too (0022 §13)
         self.assertTrue(any(k.startswith("adj_strategy") and v["warned"] != wsha("") for k, v in now.items()))
 
 
