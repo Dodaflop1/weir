@@ -33,7 +33,7 @@ from fractions import Fraction
 import numpy as np
 
 from . import checks, durations, engine_py, frames, panel
-from .relative import Tables, extend, from_opening
+from .relative import Tables, extend, from_opening, stats
 from .compiler import _STATE, MULTI_OUT, LiveSignal, Signal, _ast_loc, _engine
 from .diagnostics import Diagnostic, WeirError
 from .expr import Expr, adjusted_misplaced, report
@@ -3891,7 +3891,6 @@ class Result(Tables):
         series of them) moves alpha; a constant rate leaves beta and
         correlation as they are, and one that varies (a series, or merged
         periods) moves them slightly. Design 0025, ``weir.relative``."""
-        from .research import stats
         base = stats(self.equity, self.trades["pnl"].to_numpy(), self.capital, periods=periods, freq=freq)
         base = from_opening(base, self.equity, self.capital if self._seed is None else self._seed.opening(), freq)
         return _point_in_time(self.strategy, extend(base, self.equity, benchmark, periods, freq, rf))
@@ -4098,7 +4097,6 @@ class PanelResult(Tables):
         a sleeve's own is in ``res[name].stats()``. ``max_drawdown_pct`` counts
         from the opening equity. ``benchmark=`` and ``rf=``
         compare the account with a benchmark, as in ``Result.stats``."""
-        from .research import stats
         base = stats(self.equity, self.trades["pnl"].to_numpy(dtype=float), self.capital, periods=periods, freq=freq)
         base = from_opening(base, self.equity, self.capital if self._seed is None else self._seed.opening(), freq)
         return _point_in_time(self.strategy, extend(base, self.equity, benchmark, periods, freq, rf))

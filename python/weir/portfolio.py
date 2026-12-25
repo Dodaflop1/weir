@@ -44,7 +44,7 @@ from .compiler import _STATE, MULTI_OUT, PORTFOLIO_OP, Signal, _ast_loc, _engine
 from .diagnostics import Diagnostic, WeirError, WeirWarning
 from .expr import Expr, report
 from .orders import Costs, _adverse_cost, _percent_costs, delist_flags
-from .relative import Tables, extend, from_opening
+from .relative import Tables, extend, from_opening, stats
 from .units import Bool, Notional, Price, Ratio, Time, Volume
 
 OUTPUTS = engine_py.PORTFOLIO_OUTPUTS
@@ -860,7 +860,6 @@ class PortfolioResult(Tables):
         the opening equity, unlike there. ``benchmark=`` and ``rf=``
         compare the account with a benchmark, as in ``Result.stats``."""
         from .orders import _point_in_time
-        from .research import stats
         base = stats(self.equity, self.trades["pnl"].to_numpy(dtype=float), self.capital, periods=periods, freq=freq)
         base = from_opening(base, self.equity, self.capital if self._opening is None else self._opening(), freq)
         return _point_in_time(self.portfolio, extend(base, self.equity, benchmark, periods, freq, rf))
