@@ -3,7 +3,7 @@
 
 use crate::broker::{self, Broker};
 use crate::calendar::{self, CalField, FlatBy, Table, Timetable};
-use crate::cs::{Cs, CsOp};
+use crate::cs::{self, Cs, CsOp};
 use crate::events::{Bar, EvRead, EventDecl, FieldDecl, Need, Periods, ADJUST, ADJUST_CHANNELS, AGE, ARRIVED, COUNT,
                     HELD, LIMIT,
                     MAX_PERIODS_AGO, NEW_COUNT, NEW_SUM, TAG_PERIODS};
@@ -77,9 +77,16 @@ use crate::stream::run_row;
 /// `_expire`) and four outputs. IR 27 marks two corrections, so that a
 /// program saved before keeps its results (design 0042, D9): a portfolio's
 /// absent rule 2 (LUC-176, `portfolio::HOLD_WHOLE_VERSION`) and bit 13 of the
-/// broker's flag word (LUC-178, `broker::REST_FUNDING_VERSION`).
+/// broker's flag word (LUC-178, `broker::REST_FUNDING_VERSION`). IR 28 adds
+/// the cross-sectional research ops (design 0024, `CS_RESEARCH_VERSION`):
+/// `cs_quantile`, `cs_std`, `cs_winsorize` and `cs_bucket`, with the three
+/// args of every `cs_*` op, and `cs_reg`, a regression with
+/// `(y, by, among, absorb, x1 .. xp)`.
 pub(crate) const MIN_VERSION: u32 = 1;
-pub(crate) const MAX_VERSION: u32 = 27;
+pub(crate) const MAX_VERSION: u32 = 28;
+
+/// The first version with `CS_RESEARCH_OPS` (design 0024, phase 3).
+pub(crate) const CS_RESEARCH_VERSION: u32 = 28;
 
 /// The first version with futures chains (design 0038, phase 3): the `chain` section and the broker's roll block
 /// (bit 12 of its flag word, `broker::ROLL_VERSION`).
@@ -107,6 +114,13 @@ pub(crate) const DECLS_VERSION: u32 = 7;
 /// The cross-sectional ops of IR 6 (design 0004).
 const CS_OPS: [&str; 9] =
     ["cs_rank", "cs_mean", "cs_demean", "cs_zscore", "cs_count", "cs_top", "cs_bottom", "cs_sum", "cs_account"];
+
+/// The cross-sectional ops of IR 28 (design 0024).
+const CS_RESEARCH_OPS: [&str; 5] = ["cs_quantile", "cs_std", "cs_winsorize", "cs_bucket", "cs_reg"];
+
+fn is_cs(op: &str) -> bool {
+    CS_OPS.contains(&op) || CS_RESEARCH_OPS.contains(&op)
+}
 
 /// The first version with `cs_account` (design 0004, phase 5).
 pub(crate) const ACCOUNT_VERSION: u32 = 8;
@@ -710,7 +724,7 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, versio
         if np > line.len() {
             return Err(perr(ln, format!("{np} params is more than the line holds")));
         }
-        if scope.event && (matches!(head, "broker" | "portfolio" | "tf") || CS_OPS.contains(&head)) {
+        if scope.event && (matches!(head, "broker" | "portfolio" | "tf") || is_cs(head)) {
             return Err(perr(ln, format!("`{head}` in an event program: an event program steps once per event, \
                                          on its fields alone (W0224)")));
         }
@@ -799,11 +813,16 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, versio
             } else {
                 let params: Vec<f64> = tokens.map(|p| p?.parse().map_err(|_| perr(ln, "bad param")))
                     .collect::<Res<_>>()?;
-                if CS_OPS.contains(&head) {
+                if is_cs(head) {
                     if depth > 0 {
                         return Err(perr(ln, format!("`{head}` inside a scan body: a scan steps per lane (W0306)")));
                     }
-                    make_cs(head, &args, &params, &ops, ln)?
+                    if CS_RESEARCH_OPS.contains(&head) && version < CS_RESEARCH_VERSION {
+                        return Err(perr(ln, format!("`{head}` needs IR {CS_RESEARCH_VERSION} or later (this file is \
+                                                     IR {version})")));
+                    }
+                    if head == "cs_reg" { make_cs_reg(&args, &params, &ops, ln)? }
+                    else { make_cs(head, &args, &params, &ops, ln)? }
                 } else if head == "portfolio" {
                     if depth > 0 {
                         return Err(perr(ln, "`portfolio` inside a scan body: a scan steps per lane"));
@@ -1491,7 +1510,9 @@ fn parse_flatby(ln: usize, line: &str, lines: &mut Lines, id: usize, tables: &[T
 
 /// A `cs_*` node: three args `(x, by, among)`, where an empty slot is a
 /// constant NaN, and its parameters: `pct` (0 or 1) for `cs_rank`, `n` for
-/// `cs_top` / `cs_bottom`, `ddof` for `cs_zscore`, none for the others.
+/// `cs_top` / `cs_bottom`, `ddof` for `cs_zscore`, none for the others. IR 28's
+/// (design 0024): `q` and the interpolation for `cs_quantile`, `ddof` for
+/// `cs_std`, the two tails for `cs_winsorize` and `k` for `cs_bucket`.
 fn make_cs(op: &str, args: &[usize], params: &[f64], ops: &[Op], ln: usize) -> Res<Op> {
     if args.len() != 3 {
         return Err(perr(ln, format!("`{op}` takes 3 args (x, by, among), got {}", args.len())));
@@ -1516,6 +1537,27 @@ fn make_cs(op: &str, args: &[usize], params: &[f64], ops: &[Op], ln: usize) -> R
         "cs_count" => none().map(|()| CsOp::Count)?,
         "cs_sum" => none().map(|()| CsOp::Sum)?,
         "cs_zscore" => CsOp::Zscore { ddof: whole(0.0)? },
+        "cs_std" => match params {
+            [ddof] if *ddof == 1.0 => CsOp::Std { ddof: 1 },
+            _ => return Err(perr(ln, "`cs_std` takes one parameter, `ddof`, which is 1")),
+        },
+        "cs_quantile" => match params {
+            [q, interp] if (0.0..=1.0).contains(q) && (0.0..=5.0).contains(interp) && interp.fract() == 0.0 => {
+                CsOp::Quantile { q: q.to_bits(), interp: *interp as u8 }
+            }
+            _ => return Err(perr(ln, "`cs_quantile` takes two parameters: `q` from 0 to 1, and an interpolation from \
+                                     0 to 5")),
+        },
+        "cs_winsorize" => match params {
+            [lower, upper] if (0.0..0.5).contains(lower) && (0.0..0.5).contains(upper) => {
+                CsOp::Winsorize { lower: lower.to_bits(), upper: upper.to_bits() }
+            }
+            _ => return Err(perr(ln, "`cs_winsorize` takes two parameters, its tails: each at least 0 and below 0.5")),
+        },
+        "cs_bucket" => match whole(2.0)? {
+            k if k <= 1000 => CsOp::Bucket(k),
+            k => return Err(perr(ln, format!("`cs_bucket` makes at most 1000 buckets, got {k}"))),
+        },
         "cs_top" => CsOp::Top(whole(1.0)?),
         "cs_bottom" => CsOp::Bottom(whole(1.0)?),
         "cs_account" => match params {
@@ -1531,7 +1573,37 @@ fn make_cs(op: &str, args: &[usize], params: &[f64], ops: &[Op], ln: usize) -> R
         other => return Err(perr(ln, format!("unknown op `{other}`"))),
     };
     Ok(Op::Cs(Cs { op: cs_op, x: args[0], by: slot(args[1]), among: slot(args[2]), args: [args[0], args[1], args[2]],
-                   held: NAN }))
+                   more: Box::default(), absorbs: false, held: NAN }))
+}
+
+/// `cs_reg` (design 0024, §5.2): args `(y, by, among, absorb, x1 .. xp)`, an
+/// empty slot a constant NaN, and params `(kind, i, p, min)`.
+fn make_cs_reg(args: &[usize], params: &[f64], ops: &[Op], ln: usize) -> Res<Op> {
+    let whole = |v: f64, lo: f64, hi: f64| v >= lo && v <= hi && v.fract() == 0.0;
+    let [kind, i, p, min] = *params else {
+        return Err(perr(ln, format!("`cs_reg` takes 4 parameters (kind, i, p, min), got {}", params.len())));
+    };
+    if !whole(kind, 0.0, f64::from(cs::REG_STATUS)) {
+        return Err(perr(ln, format!("`cs_reg`: unknown kind {kind} (0 to {})", cs::REG_STATUS)));
+    }
+    if !whole(p, 1.0, cs::MAX_EXPOSURES as f64) {
+        return Err(perr(ln, format!("`cs_reg` takes 1 to {} exposures, got p = {p}", cs::MAX_EXPOSURES)));
+    }
+    if !whole(i, 0.0, p - 1.0) {
+        return Err(perr(ln, format!("`cs_reg`: exposure {i} is not one of its {p}")));
+    }
+    if !whole(min, p + 1.0, 1e9 - 1.0) {
+        return Err(perr(ln, format!("`cs_reg`: the least number of members must be a whole number of at least p + 1 = \
+                                     {}, got {min}", p + 1.0)));
+    }
+    if args.len() != 4 + p as usize {
+        return Err(perr(ln, format!("`cs_reg` on {p} exposures takes {} args (y, by, among, absorb, x1 .. xp), got {}",
+                                    4 + p as usize, args.len())));
+    }
+    let slot = |a: usize| -> Option<usize> { (!matches!(ops[a], Op::Const(c) if c.is_nan())).then_some(a) };
+    let op = CsOp::Reg { kind: kind as u8, i: i as u8, p: p as u8, min: min as usize };
+    Ok(Op::Cs(Cs { op, x: args[0], by: slot(args[1]), among: slot(args[2]), args: [args[0], args[1], args[2]],
+                   more: args[3..].into(), absorbs: slot(args[3]).is_some(), held: NAN }))
 }
 
 /// An integer IR parameter: `Ok` if it fits in an `i64`, `Err(negative)` if
@@ -2448,7 +2520,7 @@ pub(crate) fn args_of(op: &Op) -> Vec<usize> {
         Op::Where(c, a, b) => vec![*c, *a, *b],
         Op::Scan(s) => s.caps.clone(),
         Op::Broker(b) => b.args().to_vec(),
-        Op::Cs(c) => c.args.to_vec(),
+        Op::Cs(c) => c.args.iter().chain(&c.more).copied().collect(),
         Op::Portfolio(p) => p.args().to_vec(),
         Op::Tf(_, x, t) | Op::When(_, x, t) | Op::Per(_, x, t) => vec![*x, *t],
         Op::Co(_, y, x, t) => std::iter::once(*y).chain(std::iter::once(*x)).chain(*t).collect(),

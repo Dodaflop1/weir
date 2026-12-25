@@ -502,7 +502,7 @@ fn each_kind_is_covered() {
     assert!(account >= 20, "only {account} generated programs have a broker with account rules");
     assert!(flatby >= 5, "only {flatby} generated programs have a flat-by table");
     for op in ["scan", "trsum", "trstd", "trmax", "tema", "broker", "cs_rank", "cs_account", "portfolio", "irsum", "p2t", "lag",
-               "rstd", "rmin"] {
+               "rstd", "rmin", "cs_quantile", "cs_std", "cs_winsorize", "cs_bucket", "cs_reg"] {
         assert!(seen.contains(op), "no generated program uses `{op}`");
     }
 }

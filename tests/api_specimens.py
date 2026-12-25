@@ -127,12 +127,12 @@ class Specimens:
             day = timeframe("1W", bar="1D")
             fit = weir.rolling_regression(close, 5)
             found.update(expr=close, rolling=close.rolling(5), ewm=close.ewm(span=5, adjust=False),
-                         day=day, so_far=day.so_far, fit=fit, eps=eps,
+                         day=day, so_far=day.so_far, fit=fit, across=weir.cs_regression(close, open), eps=eps,
                          bands=weir.ta.bb(close, 5), macd=weir.ta.macd(close), kd=weir.ta.stoch_kd(high, low, close),
                          dmi=weir.ta.dmi(high, low, close), ohlc=day.ohlc(open, high, low, close),
                          sizes=[limit(close), stop(close), stop_limit(close, close), trail(close)])
             return close / day.last(close) + eps.latest(eps.actual)
-        for key in ("expr", "rolling", "ewm", "day", "so_far", "fit", "eps", "bands", "macd", "kd", "dmi"):
+        for key in ("expr", "rolling", "ewm", "day", "so_far", "fit", "across", "eps", "bands", "macd", "kd", "dmi"):
             ls.object(found[key])
         for order_type in found["sizes"]:
             ls.object(order_type)
@@ -172,7 +172,8 @@ class Specimens:
                     w.month(t), w.day_of_month(t), w.weekday(t), w.hour(t), w.minute(t), w.minute_of_day(t), w.local_date(t),
                     w.session_open(t, "09:30"), w.session_close(t, "16:00", bar="1h"),
                     w.cs_rank(x), w.cs_mean(x), w.cs_demean(x), w.cs_zscore(x), w.cs_count(up), w.cs_sum(x), w.cs_top(x, 1),
-                    w.cs_bottom(x, 1), w.has_next(), w.is_last_bar(), w.will_delist(1),
+                    w.cs_bottom(x, 1), w.cs_quantile(x, 0.5), w.cs_median(x), w.cs_std(x), w.cs_winsorize(x, 0.1),
+                    w.cs_bucket(x, 5), w.cs_regression(x, raw).slope, w.cs_residual(x, raw), w.has_next(), w.is_last_bar(), w.will_delist(1),
                     x.diff(), raw.pct_change(), x.ewm(span=5, adjust=False).mean(), x.ffill(), x.fillna(0.0), x.isna(),
                     x.notna(), x.lag(), x.shift(1), x.round(), x.where(up),
                     five.corr(x), five.cov(x), five.kurt(), five.max(), five.mean(), five.median(), five.min(),

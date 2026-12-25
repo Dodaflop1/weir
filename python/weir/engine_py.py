@@ -6577,7 +6577,8 @@ class PortfolioOne:
 
 
 # --- cross-sectional ops (design 0004, phase 2) -------------------------------
-CS_OPS = {"cs_rank", "cs_mean", "cs_demean", "cs_zscore", "cs_count", "cs_top", "cs_bottom", "cs_sum", "cs_account"}
+CS_OPS = {"cs_rank", "cs_mean", "cs_demean", "cs_zscore", "cs_count", "cs_top", "cs_bottom", "cs_sum", "cs_account",
+          "cs_quantile", "cs_std", "cs_winsorize", "cs_bucket", "cs_reg"}
 ACCOUNT = "cs_account"
 
 
@@ -6632,6 +6633,18 @@ def cs_slots(nodes, node) -> tuple[bool, bool]:
     return given(node.args[1]), given(node.args[2])
 
 
+def cs_node_row(nodes, node, col, present) -> list:
+    """One timestamp of a cs node: ``col(a)`` gives the lanes' values of node ``a``."""
+    has_by, has_among = cs_slots(nodes, node)
+    y, by, among = node.args[:3]
+    y, by, among = col(y), col(by) if has_by else None, col(among) if has_among else None
+    if node.op != "cs_reg":
+        return cs_row(node.op, node.params, y, by, among, present)
+    absorb = nodes[node.args[3]]
+    absorb = None if absorb.op == "const" and _isnan(absorb.params[0]) else col(node.args[3])
+    return cs_reg_row(node.params, y, by, among, absorb, [col(a) for a in node.args[4:]], present)
+
+
 def _lane_sum(x, lanes):
     """Neumaier sum of ``x`` over ``lanes``, in lane order (the windows' compensation)."""
     acc = _Neumaier()
@@ -6640,13 +6653,52 @@ def _lane_sum(x, lanes):
     return acc.value()
 
 
+SNAP_TOL = NEAREST_RANK_TOL  # 8 * 2^-52
+
+
+def snap_floor(v) -> int:
+    """``floor(v)``, but the whole number just above ``v`` when ``v`` is within a few ulps below it (design 0024,
+    §3.2): ``0.29 * 100`` is 28.999999999999996 and gives 29. ``quantile_of``'s tolerance, with ``floor`` as the
+    fallback instead of ``ceil``."""
+    r = math.floor(v + 0.5)
+    return r if abs(v - r) <= SNAP_TOL * max(v, 1.0) else math.floor(v)
+
+
+def _cs_sorted(x, lanes) -> list:
+    """The members in total order, ``(value, lane)``: -0.0 before +0.0 (design 0024, D9)."""
+    return sorted(lanes, key=lambda j: (_tkey(x[j]), j))
+
+
 def _cs_group(op, params, x, lanes, out) -> None:
     """One group of the cross-section: ``lanes`` (in lane order) are its members."""
     n = len(lanes)
     if op == "cs_count":
         for j in lanes:
             out[j] = float(n)
-    elif op in ("cs_sum", "cs_mean", "cs_demean", "cs_zscore"):
+    elif op == "cs_quantile":
+        v = quantile_of([x[j] for j in _cs_sorted(x, lanes)], params[0], int(params[1]))
+        for j in lanes:
+            out[j] = v
+    elif op == "cs_winsorize":
+        order = _cs_sorted(x, lanes)
+        lo = x[order[snap_floor(params[0] * n)]]
+        hi = x[order[n - 1 - snap_floor(params[1] * n)]]
+        for j in lanes:
+            out[j] = _min2(_max2(x[j], lo), hi)
+    elif op == "cs_bucket":
+        b = int(params[0])
+        order = _cs_sorted(x, lanes)
+        i = 0
+        while i < n:
+            k = i + 1
+            while k < n and x[order[k]] == x[order[i]]:
+                k += 1
+            twice = i + 1 + k  # twice the average rank of positions i..k-1, a whole number
+            v = float((b * twice + 2 * n - 1) // (2 * n))  # ceil(b * rank / n)
+            for m in range(i, k):
+                out[order[m]] = v
+            i = k
+    elif op in ("cs_sum", "cs_mean", "cs_demean", "cs_zscore", "cs_std"):
         total = _lane_sum(x, lanes)
         if op == "cs_sum":
             for j in lanes:
@@ -6659,15 +6711,22 @@ def _cs_group(op, params, x, lanes, out) -> None:
         elif op == "cs_demean":
             for j in lanes:
                 out[j] = x[j] - mean
-        else:  # cs_zscore: two-pass sample std, squares summed in lane order
+        else:  # cs_zscore, cs_std: two-pass sample std, squares summed in lane order
             ddof = int(params[0])
             if n <= ddof or all(x[j] == x[lanes[0]] for j in lanes):
+                if op == "cs_std" and n > ddof:  # no spread is a spread of exactly 0
+                    for j in lanes:
+                        out[j] = 0.0
                 return  # too few values, or zero spread (exactly: a mean of equal values may round off them)
             acc = _Neumaier()
             for j in lanes:
                 d = x[j] - mean
                 acc.add(d * d)
             sd = _sqrt(acc.value() / (n - ddof))
+            if op == "cs_std":
+                for j in lanes:
+                    out[j] = sd
+                return
             if not (sd > 0.0):
                 return  # the squares underflowed
             for j in lanes:
@@ -6722,6 +6781,149 @@ def cs_row(op, params, x, by, among, present) -> list:
     for lanes in groups.values():
         _cs_group(op, params, x, lanes, out)
     return out
+
+
+# --- cross-sectional regression (design 0024, §3.4) -------------------------------
+REG_SLOPE, REG_INTERCEPT, REG_FITTED, REG_RESIDUAL, REG_R2, REG_STATUS = range(6)
+PIVOT_TOL = 2.0 ** -26  # a pivot at or below this share of its exposure's variation is collinear
+
+
+def cs_reg_row(params, y, by, among, absorb, xs, present) -> list:
+    """One timestamp of a cross-sectional regression of ``y`` on the exposures ``xs`` over N lanes. A lane is a
+    member as in ``cs_row``, and also needs every exposure, and ``absorb`` if given, to be non-NaN. Lanes outside
+    get NaN."""
+    N = len(y)
+    out = [NAN] * N
+    groups: dict = {}
+    for j in range(N):
+        if not present[j] or _isnan(y[j]) or any(_isnan(x[j]) for x in xs):
+            continue
+        if among is not None and (_isnan(among[j]) or among[j] == 0.0):
+            continue
+        if absorb is not None and _isnan(absorb[j]):
+            continue
+        g = None
+        if by is not None:
+            g = by[j]
+            if _isnan(g):
+                continue
+            g = g + 0.0  # -0.0 and 0.0 are one group
+        groups.setdefault(g, []).append(j)
+    for lanes in groups.values():
+        _cs_reg_group(params, y, absorb, xs, lanes, out)
+    return out
+
+
+def _cs_reg_group(params, y, absorb, xs, lanes, out) -> None:
+    """One group's fit, in design 0024's fixed order: ``lanes`` (in lane order) are its members."""
+    kind, which, p, least = (int(v) for v in params)
+    n = len(lanes)
+    if absorb is None:
+        parts = [lanes]
+    else:  # each absorb group has its own intercept
+        by_part: dict = {}
+        for j in lanes:
+            by_part.setdefault(absorb[j] + 0.0, []).append(j)
+        parts = list(by_part.values())
+    if n < max(least, len(parts) + p):
+        return
+    # 1. Shift by the part's first member, then centre: a constant exposure centres to exact zeros.
+    yc, xc, ybar = {}, [{} for _ in range(p)], {}
+    line = []  # each exposure's mean, for the intercept (one part only)
+    for part in parts:
+        py = y[part[0]]
+        my = _shifted_mean(y, py, part)
+        for j in part:
+            yc[j] = (y[j] - py) - my
+            ybar[j] = my + py
+        for x, c in zip(xs, xc):
+            px = x[part[0]]
+            mx = _shifted_mean(x, px, part)
+            for j in part:
+                c[j] = (x[j] - px) - mx
+            line.append(mx + px)
+    # 2. The centred moments, each summed in lane order.
+    C = [[_lane_dot(xc[a], xc[b], lanes) for b in range(a + 1)] for a in range(p)]
+    c = [_lane_dot(xc[a], yc, lanes) for a in range(p)]
+    # 3. LDL' without square roots.
+    L, D = [[0.0] * p for _ in range(p)], [0.0] * p
+    for j in range(p):
+        s = 0.0
+        for k in range(j):
+            s += L[j][k] * L[j][k] * D[k]
+        D[j] = C[j][j] - s
+        if not (D[j] > PIVOT_TOL * C[j][j]):  # collinear (or an infinite exposure)
+            if kind == REG_STATUS:
+                for m in lanes:
+                    out[m] = 0.0
+            return
+        for i in range(j + 1, p):
+            s = 0.0
+            for k in range(j):
+                s += L[i][k] * L[j][k] * D[k]
+            L[i][j] = (C[i][j] - s) / D[j]
+    # 4. Forward, diagonal, back.
+    beta = [0.0] * p
+    for i in range(p):
+        s = 0.0
+        for k in range(i):
+            s += L[i][k] * beta[k]
+        beta[i] = c[i] - s
+    for i in range(p):
+        beta[i] = beta[i] / D[i]
+    for i in range(p - 1, -1, -1):
+        s = 0.0
+        for k in range(i + 1, p):
+            s += L[k][i] * beta[k]
+        beta[i] -= s
+    # 5. The outputs.
+    if kind in (REG_FITTED, REG_RESIDUAL):
+        for j in lanes:
+            acc = _Neumaier()
+            for b, x in zip(beta, xc):
+                acc.add(b * x[j])
+            fitted = ybar[j] + acc.value()
+            out[j] = fitted if kind == REG_FITTED else y[j] - fitted
+        return
+    if kind == REG_SLOPE:
+        v = beta[which]
+    elif kind == REG_INTERCEPT:
+        acc = _Neumaier()
+        for b, m in zip(beta, line):
+            acc.add(b * m)
+        v = ybar[lanes[0]] - acc.value()
+    elif kind == REG_R2:
+        cyy = _lane_dot(yc, yc, lanes)
+        if cyy <= 0.0:
+            v = NAN
+        elif p == 1:
+            v = _div(c[0] * c[0], C[0][0] * cyy)
+        else:
+            acc = _Neumaier()
+            for b, m in zip(beta, c):
+                acc.add(b * m)
+            v = acc.value() / cyy
+        v = 0.0 if v < 0.0 else 1.0 if v > 1.0 else v
+    else:
+        v = 1.0
+    for j in lanes:
+        out[j] = v
+
+
+def _shifted_mean(x, pivot, lanes):
+    """The mean of ``x - pivot`` over ``lanes``, summed in lane order."""
+    acc = _Neumaier()
+    for j in lanes:
+        acc.add(x[j] - pivot)
+    return acc.value() / len(lanes)
+
+
+def _lane_dot(a, b, lanes):
+    """The sum of ``a * b`` over ``lanes``, in lane order."""
+    acc = _Neumaier()
+    for j in lanes:
+        acc.add(a[j] * b[j])
+    return acc.value()
 
 
 # --- snapshots (design 0006, D7): which kernel's state follows each node --------
@@ -6781,10 +6983,8 @@ class _Rows:
             if node.op == ACCOUNT:
                 self.fns.append(AccountOne(node.params))
             elif node.op in CS_OPS:  # one instrument: a cross-section of one lane
-                has_by, has_among = cs_slots(nodes, node)
-                op, params = node.op, node.params
-                self.fns.append(lambda x, b, a, op=op, params=params, hb=has_by, ha=has_among:
-                                cs_row(op, params, [x], [b] if hb else None, [a] if ha else None, [True])[0])
+                self.fns.append(lambda *vals, node=node:
+                                cs_node_row(nodes, node, dict(zip(node.args, ([v] for v in vals))).get, [True])[0])
             elif node.op in ("input", "const", "slot", "ev"):  # an `ev` read is bound to its cursor by the stream
                 self.fns.append(None)
             elif multi:
@@ -7060,23 +7260,21 @@ class PyProgram:
         """A cs node: each grid row gathers the present lanes, runs ``cs_row``
         and scatters one value back to each lane."""
         N = len(cols)
-        has_by, has_among = cs_slots(self.ir.nodes, node)
-        xa, ba, aa = node.args
+        nodes = self.ir.nodes
         res = [[NAN] * T for T in Ts]
-        x, by, among, present = [NAN] * N, [NAN] * N, [NAN] * N, [False] * N
+        present = [False] * N
+        args = {a: [NAN] * N for a in node.args}  # an empty slot is a constant, which `cs_node_row` doesn't read
         held = [NAN] * N  # cs_account: each lane's latest non-NaN value
         for pairs in row_lanes:
             for j, p in pairs:
                 c = cols[j]
-                x[j], present[j] = c[xa][p], True
-                if has_by:
-                    by[j] = c[ba][p]
-                if has_among:
-                    among[j] = c[aa][p]
+                present[j] = True
+                for a, vals in args.items():
+                    vals[j] = c[a][p]
             if node.op == ACCOUNT:
-                r = account_row(node.params, x, present, held)
+                r = account_row(node.params, args[node.args[0]], present, held)
             else:
-                r = cs_row(node.op, node.params, x, by if has_by else None, among if has_among else None, present)
+                r = cs_node_row(nodes, node, args.__getitem__, present)
             for j, p in pairs:
                 res[j][p] = r[j]
                 present[j] = False
@@ -7487,7 +7685,6 @@ class PyPanelStream:
         self._lanes: list = []
         nodes = ir.nodes
         self._kind = []  # per node: "input", "const", "slot", "cs", "account", "multi" or "fn"
-        self._cs = {}
         for i, node in enumerate(nodes):
             if node.op in ("input", "const", "slot"):
                 self._kind.append(node.op)
@@ -7495,7 +7692,6 @@ class PyPanelStream:
                 self._kind.append("account")
             elif node.op in CS_OPS:
                 self._kind.append("cs")
-                self._cs[i] = cs_slots(nodes, node)
             elif node.op == "ev":
                 self._kind.append("ev")
             elif node.op == PORTFOLIO:
@@ -7838,15 +8034,11 @@ class PyPanelStream:
                     lanes[j].vals[i:i + node.n_out] = out[j]
                 continue
             if kind == "cs" or kind == "account":
-                x = [lanes[j].vals[node.args[0]] if presence[j] else NAN for j in range(N)]
-                if kind == "account":
-                    r = account_row(node.params, x, presence, self._held[i])
-                else:
-                    has_by, has_among = self._cs[i]
-                    by = [lanes[j].vals[node.args[1]] if presence[j] else NAN for j in range(N)] if has_by else None
-                    among = ([lanes[j].vals[node.args[2]] if presence[j] else NAN for j in range(N)]
-                             if has_among else None)
-                    r = cs_row(node.op, node.params, x, by, among, presence)
+                def col(a):
+                    return [lanes[j].vals[a] if presence[j] else NAN for j in range(N)]
+
+                r = (account_row(node.params, col(node.args[0]), presence, self._held[i]) if kind == "account" else
+                     cs_node_row(self.ir.nodes, node, col, presence))
                 for j in present:
                     lanes[j].vals[i] = r[j]
                 continue

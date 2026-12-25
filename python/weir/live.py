@@ -727,6 +727,10 @@ class LivePanel(EventsMixin):
         self._events = LiveEvents(signal, clock) if signal.event_inputs else None
         self._listed: list = []  # instruments with events queued before they reported: the stream's listings
         self._watch = signal.ir.adjusted  # design 0020: the runtime checks of each instrument (W0217, W0218)
+        # design 0024: the groups with too few members for a cross-sectional op so far, and those whose regression had
+        # collinear exposures, which a backtest warns of (W0921, W0922); not in a snapshot, so a restored panel
+        # counts from 0
+        self.short_groups = self.collinear = 0
         if hasattr(stream, "reserve_lanes"):
             stream.reserve_lanes(len(names))
 
@@ -789,6 +793,7 @@ class LivePanel(EventsMixin):
         return logs, {"_universe": dict(self._universe), "_ever": set(self._ever), "_lane": dict(self._lane),
                       "_lanes": list(self._lanes), "_listed": list(self._listed), "_last_us": self._last_us,
                       "_last_t": self._last_t, "_ticks": self._ticks, "_time_given": set(self._time_given),
+                      "short_groups": self.short_groups, "collinear": self.collinear,
                       "_log_cache": None}
 
     # --- one cross-section --------------------------------------------------------
@@ -902,6 +907,8 @@ class LivePanel(EventsMixin):
             out = self._stream.update(values, presence, listings)
             self._listed = [inst for inst in self._listed if inst not in set(new)]
         self._r_before = r_before
+        if self.signal.ir.hidden:  # design 0024, D9: counted, then dropped
+            out = self._count_groups(out, presence)
         # accepted: commit the lanes, the clock and the log
         for inst in order[len(self._lanes):]:
             self._lane[inst] = len(self._lanes)
@@ -914,6 +921,16 @@ class LivePanel(EventsMixin):
         if self._watch:
             self._watch_rows(t_us, present, cols, out, lane_of)
         return {inst: out[lane_of[inst]] for inst in present}
+
+    def _count_groups(self, out, presence):
+        """Design 0024, D11: add this cross-section's groups that a cross-sectional op couldn't serve to
+        ``short_groups`` and ``collinear``, and give the outputs without the hidden ones that count them."""
+        from . import cs_checks
+        n = self.signal.ir.n_outputs
+        short, collinear = cs_checks.count(self.signal.ir, out[presence, n:].T)
+        self.short_groups += short
+        self.collinear += collinear
+        return out[:, :n]
 
     def _watch_rows(self, t_us, present, cols, out, lane_of) -> None:
         """Design 0020: W0218 and W0217 for each instrument of this cross-section, as ``LiveSignal`` checks a row
@@ -1054,7 +1071,7 @@ class LivePanel(EventsMixin):
         long = panel.from_long(data, {})
         g = panel.grid(long)
         level0 = long.level0
-        k = len(self.signal.ir.outputs)
+        k = self.signal.ir.n_outputs
         res = np.full((k, len(long)), NAN)
         cols = list(data.columns)
         arrays = {c: data[c].to_numpy() for c in cols}

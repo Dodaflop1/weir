@@ -18,6 +18,7 @@ import math
 import numbers
 import re
 from fractions import Fraction
+from typing import NamedTuple
 
 import numpy as np
 
@@ -38,6 +39,9 @@ _TIME_INPUTS: list[list] = []
 # The `weir.ta` functions called while a signal is traced (innermost signal
 # last), for `explain()` (design 0019, D10).
 _TA_USES: list[set] = []
+# The cross-sectional ops of the signal being traced (innermost last) whose groups may hold too few members, or a
+# singular regression, to do what they say: a `CsCheck` each (design 0024, D9 and D11; W0921, W0922).
+_CS_CHECKS: list[list] = []
 
 
 def report(diag: Diagnostic) -> None:
@@ -510,7 +514,8 @@ STATEFUL = {"lag", "rsum", "rmean", "rvar", "rstd", "rmin", "rmax", "ema", "cums
 _TIMED = {"trsum", "trmean", "trvar", "trstd", "trmin", "trmax", "tema", "trord", "trco"}
 # Ops that always run on the base rows, whatever clocks their inputs read.
 _BASE_ONLY = {"input", "cal", "broker", "portfolio", "cs_account", "cs_rank", "cs_mean", "cs_demean", "cs_zscore",
-              "cs_count", "cs_top", "cs_bottom", "cs_sum", "ev"}
+              "cs_count", "cs_top", "cs_bottom", "cs_sum", "cs_quantile", "cs_std", "cs_winsorize", "cs_bucket",
+              "cs_reg", "ev"}
 _PUBLIC = {"lag": "lag", "rsum": "rolling_sum", "rmean": "rolling_mean", "rvar": "rolling_var", "rstd": "rolling_std",
            "rmin": "rolling_min", "rmax": "rolling_max", "ema": "ema", "cumsum": "cumsum", "cummax": "cummax",
            "cummin": "cummin", "expmean": "expanding_mean", "expstd": "expanding_std", "ffill": "ffill",
@@ -846,8 +851,18 @@ def _unary_bool_not(x: Expr, loc) -> Expr:
     return x if x.ty.is_error else Expr("not", (x,), (), Bool, loc)
 
 
-def _category_misuse(loc, what: str, label: str = "this is a category") -> Diagnostic:
-    """W0209: a `Category` (group codes such as a sector) used as a number."""
+def _bucket_misuse(loc, message: str, label: str, k: int) -> Diagnostic:
+    """W0228: a bucket of `cs_bucket` used as anything but a label from 1 to k (design 0024, D4)."""
+    return Diagnostic("W0228", message, loc, label,
+                      [f"a bucket is a label from 1 (the lowest) to {k} (the highest): compare it, `bucket == {k}`, or "
+                       "pass it as `by=`; pandas' `qcut(labels=False)` counts from 0",
+                       "a bucket is a label: use `cs_rank(x, pct=True)` for a number"])
+
+
+def _category_misuse(loc, what: str, label: str = "this is a category", ty: Type | None = None) -> Diagnostic:
+    """W0209: a `Category` (group codes such as a sector) used as a number; W0228 when ``ty`` is a bucket's."""
+    if ty is not None and ty.ordinal is not None:
+        return _bucket_misuse(loc, f"cannot use a bucket {what}", "this is a bucket, not a number", ty.ordinal)
     return Diagnostic("W0209", f"cannot use a `Category` {what}", loc, label,
                       ["a Category holds group codes (a sector, a country): it can only be compared with `==` / `!=` "
                        "and passed as `by=` to a `cs_*` operator",
@@ -1126,6 +1141,11 @@ def retick(x, tick, rounding=None) -> Expr:
 def _category_binary(op: str, a, b, loc) -> Expr:
     """`==` / `!=` between categories, or a category and a whole-number code; anything else is W0209."""
     sym = _SYMBOL.get(op, op)
+    ordinal = next((v.ty.ordinal for v in (a, b) if isinstance(v, Expr) and v.ty.ordinal is not None), None)
+    if ordinal is not None:
+        out = _bucket_binary(op, a, b, ordinal, loc)
+        if out is not None:
+            return out
     if op not in ("eq", "ne"):
         report(_category_misuse(loc, f"with `{sym}`", "a category is a group code, not a number"))
         return _poison(loc)
@@ -1147,6 +1167,31 @@ def _category_binary(op: str, a, b, loc) -> Expr:
             report(Diagnostic("W0209", f"a `Category` code must be a whole number, found `{v!r}`", loc,
                               "not a category code", ["categories are integer codes, e.g. `sector == 3`"]))
             return _poison(loc)
+    return Expr(op, tuple(sides), (), Bool, loc)
+
+
+def _bucket_binary(op: str, a, b, k: int, loc) -> Expr | None:
+    """A bucket with a constant, or in arithmetic or an ordering (design 0024, §3.3): W0228 unless it is compared
+    with a whole constant from 1 to k. None for ``==`` / ``!=`` between two series, a `Category`'s own rule."""
+    sym = _SYMBOL.get(op, op)
+    for v in (a, b):
+        if isinstance(v, Expr) and v.ty.is_error:
+            return _poison(loc)
+    if op not in _COMPARE:
+        report(_bucket_misuse(loc, f"cannot use a bucket with `{sym}`", "arithmetic on a label", k))
+        return _poison(loc)
+    other = b if isinstance(a, Expr) else a
+    if isinstance(other, Expr):
+        if op in ("eq", "ne"):
+            return None
+        report(_bucket_misuse(loc, f"a bucket can only be ordered (`{sym}`) against a whole number, not a series",
+                              "ordered against a series", k))
+        return _poison(loc)
+    if not _is_number(other) or not (1 <= other <= k and float(other).is_integer()):
+        report(_bucket_misuse(loc, f"a bucket of {k} is a whole number from 1 to {k}, never `{other!r}`",
+                              f"compared with {other!r}", k))
+        return _poison(loc)
+    sides = [v if isinstance(v, Expr) else Expr("const", (), (float(v),), Category, loc) for v in (a, b)]
     return Expr(op, tuple(sides), (), Bool, loc)
 
 
@@ -1240,7 +1285,7 @@ def _logic(op: str, a, b, loc) -> Expr:
 
 def _need_series(x, fname, loc, allow_time=False) -> Expr | None:
     if isinstance(x, Expr) and x.ty.is_category:
-        report(_category_misuse(loc, f"in `{fname}`"))
+        report(_category_misuse(loc, f"in `{fname}`", ty=x.ty))
         return None
     if isinstance(x, Expr):
         if x.ty.is_time and not allow_time:
@@ -1503,7 +1548,8 @@ def _where(cond, a, b, loc) -> Expr:
                           f"condition is {cond.ty.name}", ["compare first, e.g. `where(x > 0, a, b)`"]))
         return _poison(loc)
     if any(isinstance(v, Expr) and v.ty.is_category for v in (a, b)):
-        report(_category_misuse(loc, "as a branch of `where`"))
+        ty = next(v.ty for v in (a, b) if isinstance(v, Expr) and v.ty.is_category)
+        report(_category_misuse(loc, "as a branch of `where`", ty=ty))
         return _poison(loc)
     a, b = _lift_pair(a, b, loc, literal_adopts_unit=True, op="where")
     if a is None or b is None or a.ty.is_error or b.ty.is_error:
@@ -1991,13 +2037,15 @@ def _flag(value, fname, what, loc) -> bool | None:
 
 def _quantile_q(q, fname, loc) -> float | None:
     if isinstance(q, Expr):
+        op = "cs_quantile" if fname.startswith("cs_") else "rolling_quantile"
         report(Diagnostic("W0301", f"`q` of `{fname}` must be a constant, not a series", loc, "series q",
                           ["the quantile is fixed at compile time; for several quantiles, write one "
-                           "`rolling_quantile` each"]))
+                           f"`{op}` each"]))
         return None
     if not _is_number(q) or not 0.0 <= float(q) <= 1.0:
         report(Diagnostic("W0301", f"`q` of `{fname}` must be a number from 0 to 1, found `{q!r}`", loc, f"q = {q!r}",
-                          ["e.g. `rolling_quantile(x, 50, 0.9)` for the 90th percentile"]))
+                          [f"e.g. `{'cs_quantile(x, 0.9)' if fname.startswith('cs_') else 'rolling_quantile(x, 50, 0.9)'}` "
+                           "for the 90th percentile"]))
         return None
     return float(q)
 
@@ -2812,11 +2860,21 @@ def scan(init, step, *, unit=None, on=None):
 # ---------------------------------------------------------------------------
 # Every cs node has three args: the value, the group key (`by=`) and the
 # filter (`among=`). An empty `by` or `among` slot is a constant NaN.
-CS_OPS = ("cs_rank", "cs_mean", "cs_demean", "cs_zscore", "cs_count", "cs_top", "cs_bottom", "cs_sum")
+CS_OPS = ("cs_rank", "cs_mean", "cs_demean", "cs_zscore", "cs_count", "cs_top", "cs_bottom", "cs_sum",
+          "cs_quantile", "cs_std", "cs_winsorize", "cs_bucket", "cs_reg")
+# The ops design 0024 added: IR 28.
+CS_0024 = frozenset({"cs_quantile", "cs_std", "cs_winsorize", "cs_bucket", "cs_reg"})
 # Ops that only compare values: on a ticked price they read the tick counts,
 # which order exactly like the prices. The others do arithmetic, so they
 # convert to a plain `Price` first (see design 0004, "Ticked prices").
-_CS_ORDER_ONLY = {"cs_rank", "cs_count", "cs_top", "cs_bottom"}
+_CS_ORDER_ONLY = {"cs_rank", "cs_count", "cs_top", "cs_bottom", "cs_bucket"}
+# Ops whose result is a member's value: a ticked price stays on its grid (design 0024, §3.1 and §3.2; a quantile
+# only with an interpolation that selects).
+_CS_SELECTS = {"cs_winsorize", "cs_quantile"}
+MAX_BUCKETS = 1000
+MAX_EXPOSURES = 16
+# `cs_reg`'s params: (kind, exposure, p, min), args (y, by, among, absorb, x1 .. xp)
+REG_KINDS = ("slope", "intercept", "fitted", "residual", "r2", "status")
 
 
 def _tf_in_step(outputs, states):
@@ -2853,63 +2911,147 @@ def _cs_in_step(outputs, states):
     return found
 
 
-def _cs(op: str, x, by, among, params: tuple, loc) -> Expr:
-    fname = op
+class CsCheck(NamedTuple):
+    """What a backtest reads to count the groups an op couldn't serve (design 0024, D9 and D11): the op's
+    ``result`` (the check counts only if an output reads it), the public name, the kind of check, the node of the
+    group's member count and, for each kind, its bound: ``CHECK_SHORT``, the ``min_count``; ``CHECK_CLIP``, the
+    ``min_count`` of a ``cs_winsorize`` and its non-zero tails; ``CHECK_FIT``, a regression's least number of members,
+    its exposures and whether it absorbs groups, with its ``status`` node: 1 for a fit, 0 for collinear exposures
+    (W0922), NaN for a group below its floor."""
+    result: Expr
+    name: str
+    kind: int
+    count: Expr
+    bound: tuple
+    status: Expr | None = None
+
+
+CHECK_SHORT, CHECK_CLIP, CHECK_FIT = 0, 1, 2
+
+
+def _add_check(check: CsCheck) -> None:
+    if _CS_CHECKS:
+        _CS_CHECKS[-1].append(check)
+
+
+def _cs_group_key(fname: str, by, loc, what: str = "by"):
+    """``by=`` (or ``absorb=``) as a `Category` series; None after reporting why it isn't one."""
+    if isinstance(by, Expr) and by.ty.is_error:
+        return None
+    if not isinstance(by, Expr) or not by.ty.is_category:
+        got = by.ty.name if isinstance(by, Expr) else type(by).__name__
+        report(Diagnostic("W0209", f"`{what}=` of `{fname}` must be a `Category` input, found {got}", loc,
+                          f"{what}= is {got}",
+                          ["declare the group key as an input `sector: Category` (integer codes or labels)"]))
+        return None
+    return by
+
+
+def _cs_among(fname: str, among, loc):
+    """``(ok, among, nobody)``: the filter as a condition (None when it keeps everyone), and whether it keeps no one."""
+    among = _need_condition(among, fname, loc)
+    if among is None:
+        return False, None, False
+    if among.op == "const":
+        # a constant filter: True keeps everyone (no filter), False / NaN keeps no one
+        return True, None, among.params[0] != 1.0
+    return True, among, False
+
+
+def _cs_adjusted(fname: str, x: Expr, loc) -> bool:
+    """W0214 (design 0020, D3) if ``x`` is an adjusted level: each instrument has its own adjustment."""
+    if not x.ty.adjusted:
+        return False
+    report(Diagnostic("W0214", f"`{fname}` of `{x.ty.name}` compares instruments with different adjustments",
+                      loc, f"input is {x.ty.name}",
+                      [f"{fname} a ratio, e.g. `{fname}(adjusted(close) / lag(adjusted(close), 252))`",
+                       "each instrument's adjusted level has its own scale, set by its own splits and "
+                       "dividends"]))
+    return True
+
+
+def _min_count(fname: str, min_count, floor: int, loc) -> int | None:
+    """``min_count=`` as a whole number of at least ``floor``, the op's arithmetic minimum (W0301 otherwise)."""
+    n = _window(min_count, fname, loc, minimum=1, what="`min_count`")
+    if n is not None and n < floor:
+        report(Diagnostic("W0301", f"`min_count` of `{fname}` must be at least {floor}, found {n}", loc,
+                          f"min_count = {n}", [f"with fewer than {floor} members `{fname}` is NaN whatever "
+                                               "`min_count` says; leave it out, or raise it"]))
+        return None
+    return n
+
+
+def _cs(op: str, x, by, among, params: tuple, loc, min_count=None, name: str | None = None) -> Expr:
+    fname = name or op
     x = _need_series(x, fname, loc)
     ok = x is not None
     if ok and x.ty.is_bool and op != "cs_count":
         report(Diagnostic("W0302", f"`{fname}` needs a numeric series, found a condition (bool)", loc, "bool",
                           ["use `where(cond, 1.0, 0.0)` to turn a condition into numbers"]))
         ok = False
-    nan = None
-    if by is not None:
-        if isinstance(by, Expr) and by.ty.is_error:
-            ok = False
-        elif not isinstance(by, Expr) or not by.ty.is_category:
-            what = by.ty.name if isinstance(by, Expr) else type(by).__name__
-            report(Diagnostic("W0209", f"`by=` of `{fname}` must be a `Category` input, found {what}", loc,
-                              f"by= is {what}",
-                              ["declare the group key as an input `sector: Category` (integer codes or labels)"]))
-            ok = False
+    nan = False
+    if by is not None and _cs_group_key(fname, by, loc) is None:
+        ok = False
     if among is not None:
-        among = _need_condition(among, fname, loc)
-        if among is None:
-            ok = False
-        elif among.op == "const":
-            # a constant filter: True keeps everyone (no filter), False / NaN keeps no one
-            if among.params[0] == 1.0:
-                among = None
-            else:
-                nan = True
-    if ok and x.ty.adjusted:  # design 0020, D3: each instrument has its own adjustment
-        report(Diagnostic("W0214", f"`{fname}` of `{x.ty.name}` compares instruments with different adjustments",
-                          loc, f"input is {x.ty.name}",
-                          [f"{fname} a ratio, e.g. `{fname}(adjusted(close) / lag(adjusted(close), 252))`",
-                           "each instrument's adjusted level has its own scale, set by its own splits and "
-                           "dividends"]))
+        known, among, nan = _cs_among(fname, among, loc)
+        ok = ok and known
+    if min_count is not None:
+        min_count = _min_count(fname, min_count, 2 if op in ("cs_zscore", "cs_std") else 1, loc)
+        ok = ok and min_count is not None
+    if ok and _cs_adjusted(fname, x, loc):
         ok = False
     if not ok:
         return _poison(loc)
-    if op in _CS_ORDER_ONLY:
+    raw = x
+    if op == "cs_bucket":
+        ty = Type("category", ordinal=int(params[0]))
+    elif op in _CS_ORDER_ONLY:
         ty = Bool if op in ("cs_top", "cs_bottom") else Ratio
+    elif op in _CS_SELECTS and (op != "cs_quantile" or INTERPOLATIONS[int(params[1])] in _SELECTING):
+        ty = x.ty
     else:
         x = _as_float(x, loc)
         ty = Ratio if op == "cs_zscore" else x.ty
     if nan:
         return Expr("const", (), (float("nan"),), ty, loc)
-    empty_by = Expr("const", (), (float("nan"),), Category, loc)
-    empty_among = Expr("const", (), (float("nan"),), Bool, loc)
-    return Expr(op, (x, by if by is not None else empty_by, among if among is not None else empty_among),
-                params, ty, loc)
+    slots = _cs_slots(by, among, loc)
+    out = Expr(op, (x, *slots), params, ty, loc)
+    short = min_count is not None and min_count > 1  # a group always has a member
+    clips = tuple(t for t in params if t > 0.0) if op == "cs_winsorize" else ()
+    if not (short or clips):
+        return out
+    # `raw`: the count reads what the op was given, so it is one node with a `cs_count(x)` written beside it
+    count = Expr("cs_count", (raw, *slots), (), Ratio, loc)
+    if short:
+        out = _at_least(count, min_count, out, loc)
+        _add_check(CsCheck(out, fname, CHECK_SHORT, count, (min_count,)))
+    if clips:
+        _add_check(CsCheck(out, fname, CHECK_CLIP, count, (min_count or 1, *clips)))
+    return out
 
 
-def cs_rank(x, *, by=None, among=None, pct: bool = False) -> Expr:
+def _cs_slots(by, among, loc) -> tuple:
+    """The ``by`` and ``among`` args of a cs node: an empty slot is a constant NaN."""
+    return (by if by is not None else Expr("const", (), (float("nan"),), Category, loc),
+            among if among is not None else Expr("const", (), (float("nan"),), Bool, loc))
+
+
+def _at_least(count: Expr, n: int, out: Expr, loc) -> Expr:
+    """``where(count >= n, out, NAN)`` (design 0024, D2): what ``min_count=`` compiles to."""
+    enough = Expr("ge", (count, Expr("const", (), (float(n),), Ratio, loc)), (), Bool, loc)
+    return Expr("where", (enough, out, Expr("const", (), (float("nan"),), out.ty, loc)), (), out.ty, loc)
+
+
+def cs_rank(x, *, by=None, among=None, pct: bool = False, min_count=None) -> Expr:
     """Rank of each instrument's ``x`` among the instruments at the same timestamp
     (1 = smallest), ties averaged like pandas ``rank(method="average")``.
     ``pct=True`` gives ``rank / count``. A ratio.
 
     * ``by=`` (a ``Category`` input such as a sector) ranks within each group.
     * ``among=`` (a condition) keeps only the instruments where it is true.
+    * ``min_count=n``, on every ``cs_*`` function, gives NaN in a group with
+      fewer than ``n`` instruments (a sector with one instrument has
+      ``pct=True`` rank 1.0 without it). A backtest counts them (W0921).
 
     Instruments with NaN ``x``, a NaN group, or ``among`` false or NaN are left
     out of the cross-section and get NaN."""
@@ -2917,59 +3059,400 @@ def cs_rank(x, *, by=None, among=None, pct: bool = False) -> Expr:
     if not isinstance(pct, bool):
         report(Diagnostic("W0301", f"`pct=` of `cs_rank` must be True or False, found `{pct!r}`", loc, "pct=", []))
         return _poison(loc)
-    return _cs("cs_rank", x, by, among, (1.0 if pct else 0.0,), loc)
+    return _cs("cs_rank", x, by, among, (1.0 if pct else 0.0,), loc, min_count)
 
 
-def cs_mean(x, *, by=None, among=None) -> Expr:
+def cs_mean(x, *, by=None, among=None, min_count=None) -> Expr:
     """Mean of ``x`` over the instruments at the same timestamp (per group with
     ``by=``), summed in lane order with compensation. Keeps the unit; a ticked
     price becomes a plain ``Price`` (a mean of ticks is usually off the grid)."""
-    return _cs("cs_mean", x, by, among, (), caller_loc())
+    return _cs("cs_mean", x, by, among, (), caller_loc(), min_count)
 
 
-def cs_demean(x, *, by=None, among=None) -> Expr:
+def cs_demean(x, *, by=None, among=None, min_count=None) -> Expr:
     """``x - cs_mean(x)`` with the same ``by=`` and ``among=``. Keeps the unit (a plain ``Price`` for a ticked one)."""
-    return _cs("cs_demean", x, by, among, (), caller_loc())
+    return _cs("cs_demean", x, by, among, (), caller_loc(), min_count)
 
 
-def cs_zscore(x, *, by=None, among=None) -> Expr:
+def cs_zscore(x, *, by=None, among=None, min_count=None) -> Expr:
     """``(x - cs_mean(x)) / std`` across instruments, with the sample std
     (``ddof=1``, like pandas). Fewer than 2 instruments or zero spread gives
     NaN. A ratio."""
-    return _cs("cs_zscore", x, by, among, (1.0,), caller_loc())
+    return _cs("cs_zscore", x, by, among, (1.0,), caller_loc(), min_count)
 
 
-def cs_count(x, *, by=None, among=None) -> Expr:
+def cs_count(x, *, by=None, among=None, min_count=None) -> Expr:
     """How many instruments are in the cross-section (per group with ``by=``):
     present, with non-NaN ``x``, and passing ``among=``. A ratio."""
-    return _cs("cs_count", x, by, among, (), caller_loc())
+    return _cs("cs_count", x, by, among, (), caller_loc(), min_count)
 
 
-def cs_sum(x, *, by=None, among=None) -> Expr:
+def cs_sum(x, *, by=None, among=None, min_count=None) -> Expr:
     """Sum of ``x`` over the instruments at the same timestamp (per group with
     ``by=``), in lane order with compensation. Keeps the unit (a plain
     ``Price`` for a ticked one); NaN for an empty cross-section."""
-    return _cs("cs_sum", x, by, among, (), caller_loc())
+    return _cs("cs_sum", x, by, among, (), caller_loc(), min_count)
 
 
-def _cs_select(op, x, n, by, among, loc) -> Expr:
+def _cs_select(op, x, n, by, among, loc, min_count) -> Expr:
     n = _window(n, op, loc, minimum=1, what="count `n`")
     if n is None:
         return _poison(loc)
-    return _cs(op, x, by, among, (float(n),), loc)
+    return _cs(op, x, by, among, (float(n),), loc, min_count)
 
 
-def cs_top(x, n, *, by=None, among=None) -> Expr:
+def cs_top(x, n, *, by=None, among=None, min_count=None) -> Expr:
     """True for the ``n`` instruments with the largest ``x`` at each timestamp
     (per group with ``by=``), false for the rest of the cross-section. Ties are
     broken by lane order (the order instruments first appear), so exactly
     ``min(n, count)`` are selected. NaN outside the cross-section."""
-    return _cs_select("cs_top", x, n, by, among, caller_loc())
+    return _cs_select("cs_top", x, n, by, among, caller_loc(), min_count)
 
 
-def cs_bottom(x, n, *, by=None, among=None) -> Expr:
+def cs_bottom(x, n, *, by=None, among=None, min_count=None) -> Expr:
     """True for the ``n`` instruments with the smallest ``x``; see ``cs_top``."""
-    return _cs_select("cs_bottom", x, n, by, among, caller_loc())
+    return _cs_select("cs_bottom", x, n, by, among, caller_loc(), min_count)
+
+
+# --- design 0024: quantiles, spread, winsorising and buckets across instruments ---------------------------------
+def _cs_quantile(fname, x, q, interpolation, by, among, min_count, loc) -> Expr:
+    q = _quantile_q(q, fname, loc)
+    interp = _choice(interpolation, INTERPOLATIONS, fname, "interpolation", loc)
+    if q is None or interp is None:
+        return _poison(loc)
+    return _cs("cs_quantile", x, by, among, (q, float(interp)), loc, min_count, fname)
+
+
+def cs_quantile(x, q, interpolation="linear", *, by=None, among=None, min_count=None) -> Expr:
+    """The ``q`` quantile (0 to 1) of ``x`` over the instruments at the same
+    timestamp (per group with ``by=``), the same value for each of them, as
+    pandas' ``groupby(...).quantile(q)``.
+
+    ``interpolation`` is ``rolling_quantile``'s: ``"linear"`` (the default),
+    ``"lower"``, ``"higher"``, ``"nearest"``, ``"midpoint"`` or
+    ``"nearest_rank"``. The modes that select a value keep a ticked price's
+    tick; ``"linear"`` and ``"midpoint"`` give a plain ``Price``. ``by=``,
+    ``among=`` and ``min_count=`` are ``cs_rank``'s."""
+    return _cs_quantile("cs_quantile", x, q, interpolation, by, among, min_count, caller_loc())
+
+
+def cs_median(x, *, by=None, among=None, min_count=None) -> Expr:
+    """Median of ``x`` over the instruments at the same timestamp (per group
+    with ``by=``): ``cs_quantile(x, 0.5)``."""
+    return _cs_quantile("cs_median", x, 0.5, "linear", by, among, min_count, caller_loc())
+
+
+def cs_std(x, *, by=None, among=None, min_count=None) -> Expr:
+    """Sample standard deviation of ``x`` (``ddof=1``, like pandas) over the
+    instruments at the same timestamp (per group with ``by=``): the one
+    ``cs_zscore`` divides by. NaN with fewer than 2 instruments, exactly 0 when
+    they are all equal. Keeps the unit (a plain ``Price`` for a ticked one)."""
+    return _cs("cs_std", x, by, among, (1.0,), caller_loc(), min_count)
+
+
+def cs_winsorize(x, q=0.01, *, lower=None, upper=None, by=None, among=None, min_count=None) -> Expr:
+    """``x`` with its extreme values across instruments pulled in: the ``floor(q * n)``
+    lowest of the ``n`` instruments (per group with ``by=``) are raised to the
+    next value up, and as many of the highest lowered to the next one down.
+
+    ``lower=`` and ``upper=`` set the two tails apart. Each tail is a fraction
+    in [0, 0.5), and the two must sum to less than 1; 0 leaves that side alone.
+    The rule is ``scipy.stats.mstats.winsorize``'s, except that a product a
+    rounding error below a whole number counts as that number: ``0.29 * 100``
+    clips 29 values, not 28. Both bounds are values in the group, so an outlier
+    can't move them, and a ticked price stays on its grid.
+
+    With ``q * n < 1`` nothing is clipped (1% of 20 values is less than one
+    value), and the values pass through; a backtest counts those groups
+    (W0921).
+
+    Other rules are compositions:
+
+    * ``clip(x, cs_quantile(x, q), cs_quantile(x, 1 - q))`` is pandas' idiom. Its
+      bounds are interpolated, so one value of 1e6 among 19 normal ones is
+      clipped to 8.1e5 at ``q=0.01``.
+    * ``clip(x, m - 3 * s, m + 3 * s)`` with ``m = cs_mean(x)`` and ``s = cs_std(x)``
+      clips at 3 standard deviations. The outlier widens the band it is measured
+      with: the same value is clipped to 7.2e5.
+    * ``clip(x, med - z * mad, med + z * mad)`` with ``med = cs_median(x)`` and
+      ``mad = cs_median(abs(x - med))`` is the median and its absolute deviation."""
+    loc = caller_loc()
+    tails = []
+    for what, v in (("lower", lower), ("upper", upper)):
+        if v is None:
+            what, v = "q", q
+        if not _is_number(v) or not 0.0 <= float(v) < 0.5:
+            found = "a series" if isinstance(v, Expr) else f"`{v!r}`"
+            if not tails or tails[-1] is not None or what != "q":  # one report for a bad `q`
+                report(Diagnostic("W0301", f"`{what}` of `cs_winsorize` must be a fraction of the instruments, from 0 "
+                                           f"up to 0.5, found {found}", loc, f"{what} = {found}",
+                                  ["a tail is a fraction, not a percentage: `cs_winsorize(x, 0.01)` clips 1% on "
+                                   "each side"]))
+            tails.append(None)
+        else:
+            tails.append(float(v))
+    if None in tails:
+        return _poison(loc)
+    return _cs("cs_winsorize", x, by, among, tuple(tails), loc, min_count)
+
+
+def cs_bucket(x, k=5, *, by=None, among=None, min_count=None) -> Expr:
+    """The quantile bucket of each instrument's ``x`` among the instruments at the
+    same timestamp (per group with ``by=``): 1 for the lowest up to ``k`` for the
+    highest. ``cs_bucket(-x, k)`` numbers them the other way round.
+
+    Bucket ``b`` holds the instruments whose ``cs_rank(x, pct=True)`` is above
+    ``(b - 1) / k`` and at most ``b / k``, so ``cs_bucket(x, 5) == 5`` is
+    ``cs_rank(x, pct=True) > 0.8``. Equal values always share a bucket (pandas'
+    ``qcut`` raises on many of those). Without ties the buckets' sizes differ by
+    at most one, and the top one may be the larger; with ties a bucket can be
+    empty.
+
+    ``min_count=`` is ``k`` unless given: a group with fewer instruments than
+    buckets is NaN, and a backtest counts them (W0921).
+
+    A bucket is a ``Category``, a label: use it as ``by=`` (``cs_bucket(mom, 5,
+    by=cs_bucket(size, 3))`` is a double sort) or compare it with a whole number
+    from 1 to ``k``. Arithmetic on it is W0228."""
+    loc = caller_loc()
+    k = _window(k, "cs_bucket", loc, what="number of buckets `k`")
+    if k is not None and not 2 <= k <= MAX_BUCKETS:
+        report(Diagnostic("W0301", f"`cs_bucket` makes 2 to {MAX_BUCKETS} buckets, found {k}", loc, f"k = {k}",
+                          ["for a finer order use `cs_rank(x, pct=True)`"]))
+        k = None
+    if k is None:
+        return _poison(loc)
+    return _cs("cs_bucket", x, by, among, (float(k),), loc, k if min_count is None else min_count)
+
+
+def _exposure(fname: str, x, loc) -> Expr | None:
+    """One exposure of a regression as a float series (a `Bool` is a 0/1 dummy), None after reporting."""
+    if isinstance(x, Expr) and x.ty.is_category and x.ty.ordinal is None:
+        report(Diagnostic("W0209", f"cannot use a `Category` as an exposure of `{fname}`", loc, "this is a category",
+                          ["for an intercept per group with shared slopes, use `absorb=sector`; for a separate "
+                           "regression in each group, `by=sector`"]))
+        return None
+    x = _need_series(x, fname, loc)
+    if x is None or _cs_adjusted(fname, x, loc):
+        return None
+    return _as_float(x, loc)
+
+
+def _structures(exprs) -> list:
+    """For each of ``exprs``, ``(key, constant)``: two expressions written the same way have equal keys, and
+    ``constant`` says whether the value is known when the signal compiles."""
+    from . import engine_py
+    pure = {*engine_py.UNARY, *engine_py.BINARY, "where", "pow", "t2p", "p2t", "imul"}
+    keys, memo = {}, {}
+    stack = [(e, False) for e in exprs]
+    while stack:
+        e, ready = stack.pop()
+        if id(e) in memo:
+            continue
+        if not ready:
+            stack.append((e, True))
+            stack.extend((a, False) for a in e.args)
+            continue
+        own = id(e) if e.scan is not None else tuple(map(repr, e.params))
+        key = (e.op, own, tuple(memo[id(a)][0] for a in e.args), None if e.gate is None else id(e.gate))
+        const = e.op == "const" or (e.op in pure and all(memo[id(a)][1] for a in e.args))
+        memo[id(e)] = (keys.setdefault(key, len(keys)), const)
+    return [memo[id(e)] for e in exprs]
+
+
+def _collinear(fname: str, y: Expr, xs: list, loc) -> bool:
+    """W0226: exposures collinear by construction, whatever the data (design 0024, D11). True if reported."""
+    (ykey, _), *found = _structures([y, *xs])
+    seen: dict = {}
+    for i, (key, const) in enumerate(found):
+        if const:
+            what, label = f"exposure {i} of `{fname}` is a constant", "a constant exposure"
+            hint = "the regression already has an intercept, which takes up any constant: leave this exposure out"
+        elif key == ykey:
+            what, label = f"exposure {i} of `{fname}` is `y` itself", "y among its own exposures"
+            hint = "regressing a series on itself leaves a residual of 0: leave it out of the exposures"
+        elif key in seen:
+            what, label = f"exposures {seen[key]} and {i} of `{fname}` are the same series", "the same exposure twice"
+            hint = "two equal exposures have no slopes of their own: leave one out"
+        else:
+            seen[key] = i
+            continue
+        report(Diagnostic("W0226", what, loc, label, [hint]))
+        return True
+    return False
+
+
+class CsRegression:
+    """The fit of ``cs_regression``: ``.residual``, ``.fitted``, ``.intercept``,
+    ``.r2``, ``.slope`` with one exposure and ``.slopes`` (in the order given)
+    with several, each a series."""
+
+    __slots__ = ("_name", "_y", "_xs", "_slots", "_least", "_empty", "_absorbs", "_nodes", "_loc")
+
+    def __init__(self, name, y, xs, slots, least, empty, absorbs, loc):
+        self._name, self._y, self._xs, self._slots, self._least = name, y, xs, slots, least
+        self._empty, self._absorbs, self._loc = empty, absorbs, loc
+        self._nodes: dict = {}
+
+    def _node(self, kind: str, i: int = 0) -> Expr:
+        if (kind, i) in self._nodes:
+            return self._nodes[kind, i]
+        loc = self._loc
+        if self._y is None:  # already reported
+            out = _poison(loc)
+        else:
+            y, xs = self._y, self._xs
+            ty = y.ty / xs[i].ty if kind == "slope" else Ratio if kind in ("r2", "status") else y.ty
+            if self._empty:
+                out = Expr("const", (), (float("nan"),), ty, loc)
+            else:
+                params = (float(REG_KINDS.index(kind)), float(i), float(len(xs)), float(self._least))
+                out = Expr("cs_reg", (y, *self._slots, *xs), params, ty, loc)
+                if kind != "status":
+                    _add_check(CsCheck(out, self._name, CHECK_FIT, self._members(),
+                                       (self._least, len(xs), self._absorbs), self._node("status")))
+        self._nodes[kind, i] = out
+        return out
+
+    def _members(self) -> Expr:
+        """The number of members of each group: instruments where ``y`` and every exposure are there."""
+        if "count" not in self._nodes:
+            loc, v = self._loc, self._y
+            by, among, absorb = self._slots
+            for x in (*self._xs, *([absorb] if self._absorbs else [])):
+                v = Expr("where", (Expr("isnan", (x,), (), Bool, loc),
+                                   Expr("const", (), (float("nan"),), self._y.ty, loc), v), (), self._y.ty, loc)
+            self._nodes["count"] = Expr("cs_count", (v, by, among), (), Ratio, loc)
+        return self._nodes["count"]
+
+    @property
+    def residual(self) -> Expr:
+        """``y - fitted``, in the unit of ``y``."""
+        return self._node("residual")
+
+    @property
+    def fitted(self) -> Expr:
+        """The fit's value at each instrument's own exposures, in the unit of ``y``."""
+        return self._node("fitted")
+
+    @property
+    def intercept(self) -> Expr:
+        """The fit's value where every exposure is 0, in the unit of ``y``. W0301 with ``absorb=``, which has one
+        intercept per group."""
+        if self._absorbs:
+            loc = caller_loc()
+            report(Diagnostic("W0301", f"`.intercept` of `{self._name}` with `absorb=` isn't one number", loc,
+                              "one intercept per absorbed group",
+                              ["each `absorb=` group has its own intercept: use `.fitted` or `.residual`, or `by=` "
+                               "for a separate regression in each group"]))
+            return _poison(loc)
+        return self._node("intercept")
+
+    @property
+    def r2(self) -> Expr:
+        """The share of ``y``'s variation the exposures explain, a ratio from 0 to 1; with ``absorb=``, of its
+        variation within the groups."""
+        return self._node("r2")
+
+    @property
+    def slope(self) -> Expr:
+        """``y`` per unit of the one exposure; use ``slopes[i]`` with several."""
+        if self._xs is not None and len(self._xs) != 1:
+            loc = caller_loc()
+            report(Diagnostic("W0301", f"`.slope` of a `{self._name}` on {len(self._xs)} exposures", loc,
+                              "which slope?", ["use `.slopes[i]`, in the order of the exposures"]))
+            return _poison(loc)
+        return self._node("slope")
+
+    @property
+    def slopes(self) -> tuple:
+        """The slope of each exposure, in the order given: ``y`` per unit of that exposure."""
+        return tuple(self._node("slope", i) for i in range(len(self._xs) if self._xs is not None else MAX_EXPOSURES))
+
+    def __repr__(self) -> str:
+        return "<weir CsRegression: residual, fitted, intercept, r2, slope, slopes>"
+
+
+def _cs_fit(fname: str, y, x, by, among, absorb, min_count, loc) -> CsRegression:
+    failed = CsRegression(fname, None, None, None, None, None, absorb is not None, loc)
+    many = isinstance(x, (list, tuple))
+    given = list(x) if many else [x]
+    if not given:
+        report(Diagnostic("W0301", f"`{fname}` needs at least one exposure", loc, "no exposures",
+                          ["to take out the mean alone, use `cs_demean(y)`"]))
+        return failed
+    if len(given) > MAX_EXPOSURES:
+        report(Diagnostic("W0227", f"`{fname}` takes at most {MAX_EXPOSURES} exposures, found {len(given)}", loc,
+                          f"{len(given)} exposures",
+                          ["for an intercept per sector or country, use `absorb=sector` instead of one 0/1 exposure "
+                           "per group"]))
+        return failed
+    y = _numeric_input(y, fname, loc)
+    ok = y is not None and not _cs_adjusted(fname, y, loc)
+    xs = [_exposure(fname, v, loc) for v in given]
+    ok = ok and all(v is not None for v in xs)  # not `in`: a series has no truth value
+    for what, key in (("by", by), ("absorb", absorb)):
+        if key is not None and _cs_group_key(fname, key, loc, what) is None:
+            ok = False
+    empty = False
+    if among is not None:
+        known, among, empty = _cs_among(fname, among, loc)
+        ok = ok and known
+    least = len(xs) + 1
+    if min_count is not None:
+        least = _min_count(fname, min_count, least, loc)
+        ok = ok and least is not None
+    if not ok:
+        return failed
+    if by is not None and absorb is not None:
+        (a, _), (b, _) = _structures([by, absorb])
+        if a == b:
+            report(Diagnostic("W0229", f"`by=` and `absorb=` of `{fname}` are the same groups", loc,
+                              "the same Category twice",
+                              ["`by=` already fits each group on its own, with its own intercept, so `absorb=` does "
+                               "nothing: leave out `absorb=` for slopes of each group's own, or `by=` for shared "
+                               "ones"]))
+            return failed
+    y = _as_float(y, loc)
+    if _collinear(fname, y, xs, loc):
+        return failed
+    slots = (*_cs_slots(by, among, loc), absorb if absorb is not None else
+             Expr("const", (), (float("nan"),), Category, loc))
+    return CsRegression(fname, y, xs, slots, least, empty, absorb is not None, loc)
+
+
+def cs_regression(y, x, *, by=None, among=None, absorb=None, min_count=None) -> CsRegression:
+    """Ordinary least squares of ``y`` on ``x`` across the instruments at the same
+    timestamp, with an intercept. ``x`` is one series or a list of up to 16; a
+    condition counts as 0 or 1.
+
+    Returns a handle: ``.residual``, ``.fitted``, ``.intercept``, ``.r2``, and
+    ``.slope`` for one exposure or ``.slopes[i]`` for several.
+    ``cs_residual(y, x)`` is ``cs_regression(y, x).residual``.
+
+    * ``by=`` (a ``Category``) fits each group on its own.
+    * ``absorb=`` (a ``Category``) gives each group its own intercept and shares
+      the slopes: sector fixed effects. The only instrument of its group has a
+      residual of exactly 0. A sector column that holds today's sectors for all of
+      history is lookahead that Weir can't see.
+    * ``among=`` (a condition) keeps only the instruments where it is true.
+    * ``min_count=`` raises the least number of instruments, which is one more
+      than the exposures (with ``absorb=``, the exposures plus the groups). A
+      smaller group is NaN, and a backtest counts it (W0921).
+
+    An instrument with NaN ``y``, any NaN exposure, or outside ``among=`` is left
+    out of the fit and gets NaN. Exposures that are collinear at a timestamp give
+    NaN there, and a backtest counts them (W0922). An infinite value gives NaN for
+    its whole group."""
+    return _cs_fit("cs_regression", y, x, by, among, absorb, min_count, caller_loc())
+
+
+def cs_residual(y, x, *, by=None, among=None, absorb=None, min_count=None) -> Expr:
+    """What is left of ``y`` after a regression on ``x`` across the instruments at
+    the same timestamp: ``cs_regression(y, x, ...).residual``, in the unit of
+    ``y``. For example, momentum with the market and size taken out, neutral to
+    sectors: ``cs_residual(mom, [beta, size], absorb=sector)``."""
+    return _cs_fit("cs_residual", y, x, by, among, absorb, min_count, caller_loc()).residual
 
 
 # Lookahead along the instrument axis (survivorship): W0107.

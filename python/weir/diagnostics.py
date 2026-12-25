@@ -457,6 +457,34 @@ or `False`; a `trail(distance)` given as a constant (or `from_entry(r)` with
 a constant `r`) has a distance of at least 0; `Breakeven(moves=)` is
 `"stop"` or `"target"`, and `moves="target"` (today's `breakeven=level`,
 which pins the target) takes no offset.""",
+    "W0226": """Regression exposures that are collinear whatever the data.
+
+`cs_regression(y, x)` and `cs_residual(y, x)` fit a slope for each exposure and
+an intercept. That has no single answer when an exposure is a constant (the
+intercept already takes it up), or the same series given twice, and regressing
+`y` on itself always leaves 0. Leave the exposure out. Exposures that turn out
+collinear only on some data are W0922, a warning at run time.""",
+    "W0227": """A cross-sectional regression on more than 16 exposures.
+
+`cs_regression` and `cs_residual` take at most 16 exposures, so that a live
+update never allocates memory. Many exposures are often one 0/1 column per
+sector or country: `absorb=sector` gives each group its own intercept instead,
+for any number of groups.""",
+    "W0228": """A bucket used as a number, or compared with a label it never has.
+
+`cs_bucket(x, k)` numbers the instruments' quantile buckets from 1 (the lowest
+values) to k (the highest). A bucket is a label, a `Category` whose labels are
+ordered: compare it with a whole number from 1 to k (`== 5`, `>= 4`), or pass it
+as `by=`. `== 0` never holds, because Weir counts from 1 where pandas'
+`qcut(labels=False)` counts from 0. Arithmetic on a label has no meaning
+(`bucket * 0.2`): use `cs_rank(x, pct=True)` for a number, or
+`where(bucket == 5, 1.0, 0.0)` to turn a bucket into weights.""",
+    "W0229": """The same groups given as both `by=` and `absorb=`.
+
+`by=sector` fits a separate regression in each sector, with its own intercept
+and slopes. `absorb=sector` gives each sector its own intercept and shares the
+slopes. Within one sector there is only one group to absorb, so both together
+are `by=` alone: keep the one you mean.""",
     "W0301": """Invalid window or lag.
 
 Windows and lags must be constants known at compile time: a whole number of
@@ -1235,6 +1263,39 @@ before it came out. Declare `dates="end", tz="America/New_York"` (a date is
 then the end of that local day), build the real times in pandas, or, for data
 really published at midnight, `Events(..., real_midnights=True)`."""
 
+
+EXPLANATIONS["W0921"] = """Runtime warning: groups of instruments too small for a cross-sectional op.
+
+Three cases, the first two in one warning, each warned once per backtest with the number of groups and the
+first timestamp:
+
+* **Fewer members than `min_count`:** every instrument of the group gets NaN.
+  `cs_bucket(x, k)` needs k instruments unless `min_count=` says otherwise,
+  since fewer can't fill k buckets.
+* **Too few members for a regression:** `cs_regression` needs one more
+  instrument than it has exposures, or with `absorb=` as many as the exposures
+  and the groups together. Every instrument of the group gets NaN.
+* **`cs_winsorize` with nothing to clip:** a tail of `q` clips `floor(q * n)` of
+  `n` values, which is none when `q * n` is below 1 (1% of 20 instruments). The
+  values pass through unchanged.
+
+A few such groups at the start of the data are normal. Many mean that the
+groups are too fine for the universe: use fewer buckets or a coarser `by=`, a
+larger tail, or a lower `min_count=`. A live panel doesn't warn: it counts them in
+`live.short_groups`."""
+
+EXPLANATIONS["W0922"] = """Runtime warning: a cross-sectional regression with collinear exposures.
+
+On some timestamps the exposures of `cs_regression` or `cs_residual` don't
+determine their slopes: one is the same for every instrument of the group, or
+(almost) a combination of the others. Every instrument of the group gets NaN,
+rather than huge slopes fitted to rounding errors. An infinite exposure is
+counted here too. The warning gives the number of groups and the first
+timestamp, once per backtest; a live panel counts them in `live.collinear`.
+
+Typical causes are a market-wide series used as an exposure (`cs_mean(x)` is
+one number for every instrument), an exposure constant within each `absorb=`
+group, and a 0/1 exposure that is all 0 on some days."""
 
 EXPLANATIONS["W0920"] = """Compile-time warning: a `weir.ta` definition found wrong.
 

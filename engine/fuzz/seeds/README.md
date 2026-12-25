@@ -28,6 +28,10 @@ same program as `long_windows` in `engine/tests/common/mod.rs`). Loading it
 reserved 8 to 16 GB a kernel and aborted under `-rss_limit_mb=2048`
 (LUC-107); now its windows grow only as they fill.
 
+`from_ir/cs_research` is a whole program too (IR 28, design 0024):
+`tests/golden/v28_panel_cs_research.weir-ir`, for the parser's checks of the
+cross-sectional research ops' params and of a regression's args.
+
 `from_ir/events_v17` and `from_ir/events_v17_panel` are whole programs too
 (IR 17, design 0023): `tests/golden/v17_events.weir-ir` (two event inputs, one
 with periods, revisions and a delay, a ticked field, every accessor, `evper`)
