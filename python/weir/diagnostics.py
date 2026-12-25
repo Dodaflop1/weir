@@ -927,6 +927,51 @@ out-of-sample series is that short. A score function of your own can set
 design 0025 uses that.)"""
 
 
+EXPLANATIONS["W0925"] = """Runtime warning: a tracked dataset's rows changed since they were last recorded.
+
+A dataset opened with `weir.dataset(path, track=True)` keeps the fingerprint
+of its rows in its ledger (design 0027, §4.1). The file now holds other rows:
+a vendor revised a value, a column was added or renamed, or the file was
+written in a format that rounds. The dataset opens all the same, and the
+ledger records the new fingerprint. Trials made on either version count,
+since they were tries at the same question.
+
+If the change is a surprise, find out what changed before you run anything.
+Rows added after the last one are not a revision and don't warn. A change of
+file format that keeps every value keeps the fingerprint."""
+
+
+EXPLANATIONS["W0926"] = """Runtime warning: a dataset's ledger is damaged.
+
+Each line of a ledger holds the hash of the line before it, and of the
+files it speaks of (design 0027, D10). They no longer agree, or the last line
+was cut off, as when a process is killed or a disk fills up. The message says
+which: a line that was edited, removed or moved, a line cut off, the pooled
+maxima, the manifest, or a sweep's file under `runs/`.
+
+What was lost can't be counted, so the ledger's figures may be too
+favourable: they count fewer trials than were made. Restore the files from a
+backup or from git if you can. Otherwise `ds.ledger.acknowledge(reason=...)`
+writes down that you have seen it, and why it happened, and the warning stops
+until something else changes. The reason stays in the ledger."""
+
+
+EXPLANATIONS["W0929"] = """Runtime warning: the sweep's own statistics count only its settings.
+
+The sweep ran on a tracked dataset (`weir.dataset`), whose ledger holds more
+trials than this sweep made: earlier sweeps, or single backtests. The sweep's
+deflated Sharpe ratio, effective number of trials and max-statistic p-value
+count its own settings alone, as they always have, so they don't know about
+the rest of the search (design 0027, §1). In a simulation of ten sweeps on
+returns with no edge, stopping at the first one that looked good, 41% found a
+p-value below 0.05.
+
+`sw.report()` also gives the figures that count every trial on the data:
+`dsr_ledger`, `n_eff_ledger` and `p_max_ledger`. `ds.ledger.stats()` gives
+them for the best trial of all. They are valid for one look: a p-value read
+after every sweep, to decide when to stop, is still too favourable."""
+
+
 EXPLANATIONS["W0980"] = """Runtime warning: an old `exchange_calendars` ends the CME day an hour late.
 
 A `CMES` calendar (or `CME`, `CBOT`, `COMEX` or `NYMEX`, which are the same

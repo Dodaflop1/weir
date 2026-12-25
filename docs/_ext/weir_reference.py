@@ -110,7 +110,7 @@ GROUPS: list[tuple[str, str, list[str]]] = [
     ("Position sizing", "", ["units", "contracts", "notional", "percent_of_equity", "risk"]),
     ("Portfolios", "", ["portfolio", "Portfolio", "Weights", "PortfolioResult"]),
     ("Research and data checks", "",
-     ["sweep", "SweepResult", "Returns", "check_data", "CheckReport", "research"]),
+     ["sweep", "SweepResult", "dataset", "Dataset", "Returns", "check_data", "CheckReport", "research"]),
     ("Errors and snapshots", "",
      ["WeirError", "WeirWarning", "EngineWarning", "explain_error", "SnapshotError", "WrongProgramError",
       "WrongKindError", "UnsupportedVersionError", "CorruptSnapshotError", "TruncatedSnapshotError"]),

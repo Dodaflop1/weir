@@ -58,7 +58,7 @@ PROVISIONAL = " [provisional]"
 
 # Objects Weir makes for you: their attributes are public, their constructors are not listed.
 MADE_BY_WEIR = {"Signal", "LiveSignal", "IR", "Expr", "Strategy", "Portfolio", "Result", "PanelResult", "PortfolioResult",
-                "SweepResult", "CheckReport", "Timeframe", "TimeTable", "Regression", "ta.Bands", "ta.MACD", "ta.Stoch",
+                "SweepResult", "Dataset", "CheckReport", "Timeframe", "TimeTable", "Regression", "ta.Bands", "ta.MACD", "ta.Stoch",
                 "ta.DMI", "run.RunStep", "run.Replay", "run.Comparison"}
 
 # How one gets an object whose class `weir` doesn't export.
@@ -88,6 +88,7 @@ RETURNED = {
     "futures.StageRun": "weir.Result.futures",
     "fragility.FragilityReport": "weir.research.fragility()",
     "account_rules.EvaluationReport": "weir.Result.evaluation",
+    "ledger.Ledger": "weir.Dataset.ledger",
     "checks.Finding": "weir.CheckReport.findings[]",
     "diagnostics.Diagnostic": "weir.WeirError.diagnostics[]",
     "diagnostics.Loc": "weir.WeirError.diagnostics[].loc",

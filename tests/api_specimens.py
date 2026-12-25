@@ -68,7 +68,8 @@ class Specimens:
 
     def run(self):
         for part in (self.expressions, self.values, self.signals, self.strategies, self.portfolios,
-                     self.events, self.futures, self.research, self.sweeps, self.data, self.paper, self.errors):
+                     self.events, self.futures, self.research, self.sweeps, self.datasets, self.data, self.paper,
+                     self.errors):
             part()
 
     # --- results ------------------------------------------------------------------------
@@ -623,6 +624,24 @@ class Specimens:
         for k in scored.walk_forward(train=100, test=40)["stats"]:
             if f"{name}.walk_forward()[stats][{k}]" not in ls.facts:
                 ls.facts.put(f"{name}.walk_forward()[stats][{k}]", "key, for a signal")
+
+    def datasets(self):
+        ls = self.list
+        bars().to_csv("tracked.csv")
+        ds = weir.dataset("tracked.csv", track=True, freq="D", periods=365, who="ab")
+        ls.object(ds)
+        ds.frame(), ds.between("2023-12-01", "2024-03-01")
+        simple().backtest(ds)
+        sw = weir.sweep(simple, ds, grid={"n": [3, 8]}, workers=1)
+        plain = weir.sweep(simple, ds.frame(), grid={"n": [3, 8]}, workers=1).report(draws=50, blocks=4)
+        report = sw.report(draws=50, blocks=4)
+        for k in report.index.difference(plain.index):
+            ls.facts.put(f"weir.SweepResult.report()[{k}]", "key, on a tracked dataset")
+        name = ls.object(ds.ledger)
+        ls.columns(f"{name}.entries()", ds.ledger.entries(), index=True)
+        ls.columns(f"{name}.trials()", ds.ledger.trials())
+        ls.keys(f"{name}.stats()", ds.ledger.stats())
+        ds.ledger.acknowledge(reason="a look")
 
     # --- data --------------------------------------------------------------------------------------
     def data(self):

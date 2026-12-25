@@ -27,7 +27,7 @@ from functools import cached_property
 
 import numpy as np
 
-from . import checks, clock, engine_py, events, frames, panel, ticks
+from . import checks, clock, engine_py, events, frames, ledger, panel, ticks
 from .diagnostics import _PKG_DIR, Diagnostic, Loc, WeirError, WeirWarning
 from .live import EventsMixin
 from .expr import (_TA_USES, _TIME_INPUTS, _TRACES, CALENDAR_FIELDS, CO_KINDS, INTERPOLATIONS, OPERATORS_0040,
@@ -1594,17 +1594,18 @@ class Signal:
         value). Each instrument runs on its own rows with its own state, and
         the result is indexed by (timestamp, instrument)."""
         self._reject_universe(cols)
+        data, recorder = ledger.enter(self, data, cols)  # a tracked dataset (design 0027)
         if (chain := self._chain_backtest(data, engine, cols)) is not None:
             return chain[0]
         kind = panel.kind(data, self._bar_cols(cols))
         if kind is not None:
-            return self._backtest_panel(kind, data, cols, engine)
+            return ledger.done(recorder, self._backtest_panel(kind, data, cols, engine))
         eng = _engine(engine, self.ir)
         self._program(eng)  # the program first, as before: an engine that rejects it says so before the data is read
         layout = self._prepare_single(data, cols)
         out = self._run(layout, eng)
         self._adjust_warnings(layout, out)
-        return self._shape(out, layout.index)
+        return ledger.done(recorder, self._shape(out, layout.index))
 
     def _chain_backtest(self, data, engine, cols):
         """Design 0038: a futures program runs on a `weir.futures.Chain` (``(result,)``), and a chain needs a

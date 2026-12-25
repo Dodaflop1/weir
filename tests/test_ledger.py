@@ -1,0 +1,998 @@
+"""Tracked datasets and the trial ledger (design 0027, §7.1): fingerprints, the same bits, what is a trial, the pooled
+maxima against the joint draws, the statistics against a plain reference, the files' integrity, and the calibration.
+
+Everything runs on synthetic data in temporary directories, with sockets disabled: nothing leaves the machine."""
+
+import contextlib
+import hashlib
+import io
+import json
+import math
+import multiprocessing
+import os
+import pickle
+import shutil
+import socket
+import struct
+import sys
+import tempfile
+import unittest
+import warnings
+from statistics import NormalDist
+from unittest import mock
+
+import numpy as np
+import pandas as pd
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
+sys.path.insert(0, os.path.dirname(__file__))
+
+import weir  # noqa: E402
+from weir import (Orders, Price, Ratio, WeirWarning, Weights, cs_rank, ema, lag, ledger, notional, overfitting,  # noqa: E402
+                  portfolio, signal, strategy, sums, where)
+
+DRAWS = ledger.DRAWS
+ENGINES = ["python"] + (["rust"] if weir.engine() == "rust" else [])
+_PATCH = None
+
+
+def setUpModule():
+    global _PATCH
+
+    def refused(*a, **k):
+        raise AssertionError("the ledger opened a socket")
+    _PATCH = mock.patch.object(socket, "socket", refused)
+    _PATCH.start()
+
+
+def tearDownModule():
+    _PATCH.stop()
+
+
+# --- data and programs ---------------------------------------------------------------------------------------------
+def bars(n=400, seed=0, start="2020-01-01", freq="D"):
+    close = 100 * np.exp(np.cumsum(np.random.default_rng(seed).normal(0, 0.01, n)))
+    open_ = np.r_[100.0, close[:-1]]
+    return pd.DataFrame({"open": open_, "high": np.maximum(open_, close) * 1.003,
+                         "low": np.minimum(open_, close) * 0.997, "close": close, "volume": np.full(n, 1000.0)},
+                        index=pd.date_range(start, periods=n, freq=freq, name="time"))
+
+
+def panel(n=300, names=("A", "B", "C")):
+    return pd.concat({k: bars(n, seed=j) for j, k in enumerate(names)}, names=["instrument"]).swaplevel().sort_index()
+
+
+def make(fast=5, slow=20, sleeves=None):
+    if fast < 0:
+        raise ValueError("no such window")
+
+    @strategy(size=notional(5_000), capital=10_000, sleeves=sleeves)
+    def rules(open: Price, high: Price, low: Price, close: Price) -> Orders:
+        up = ema(close, fast) > ema(close, slow)
+        return Orders(entry=where(up, 1.0, -1.0), when_in_position="reverse")
+    return rules
+
+
+def flat():
+    @strategy(size=notional(5_000), capital=10_000)
+    def never(open: Price, high: Price, low: Price, close: Price) -> Orders:
+        return Orders(entry=close < 0.0)
+    return never
+
+
+def score_of(n=5):
+    @signal
+    def momentum(close: Price) -> Ratio:
+        return close / lag(close, n) - 1.0
+    return momentum
+
+
+def book():
+    @portfolio(capital=10_000)
+    def pf(open: Price, close: Price) -> Weights:
+        return Weights(cs_rank(close / lag(close, 5)) / 4.0, rebalance=True)
+    return pf
+
+
+@contextlib.contextmanager
+def seen(code=None):
+    """The messages of Weir's warnings, or of one code's."""
+    out = []
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        yield out
+    out += [str(w.message) for w in caught if issubclass(w.category, WeirWarning)
+            and (code is None or str(w.message).startswith(code))]
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.path = os.path.join(self.dir, "bars.pkl")
+        self.side = self.path + ".weir"
+
+    def write(self, df):
+        df.to_pickle(self.path)
+
+    def open(self, df=None, **kw):
+        if df is not None:
+            self.write(df)
+        kw.setdefault("loader", pd.read_pickle)
+        return weir.dataset(self.path, **kw)
+
+    def track(self, df=None, **kw):
+        kw = {"freq": "D", "periods": 365, "who": "ab", **kw}
+        return self.open(bars() if df is None else df, track=True, **kw)
+
+    def lines(self):
+        with open(os.path.join(self.side, "ledger.jsonl"), "rb") as f:
+            return f.read().splitlines(keepends=True)
+
+    def put_lines(self, lines):
+        with open(os.path.join(self.side, "ledger.jsonl"), "wb") as f:
+            f.write(b"".join(lines))
+
+
+# --- a plain reference -----------------------------------------------------------------------------------------------
+_N, _GAMMA = NormalDist(), 0.5772156649015329
+
+
+def draws_of(seed, start):
+    return np.random.Generator(np.random.Philox(key=np.array([seed, int(start) % 2 ** 64], dtype=np.uint64))).standard_normal(
+        DRAWS, dtype=np.float32)
+
+
+def joint_maxima(trials, seed, block=1, grid=None, first=None):
+    """The maxima over every trial at once, §4.6 written plainly: one matrix of the grid's periods."""
+    grid = sorted({t for us, _ in trials for t in us}) if grid is None else list(grid)
+    at = {t: i for i, t in enumerate(grid)}
+    p0 = 0 if first is None else at[first]
+    Z = np.zeros((len(grid), len(trials)))
+    for n, (us, r) in enumerate(trials):
+        z = (r - r.mean()) / (r.std(ddof=1) * math.sqrt(len(r) * (len(r) - 1)))
+        for t, x in zip(us, z):
+            i = at[t]
+            Z[p0 + (i - p0) // block * block, n] += x
+    G = np.stack([draws_of(seed, t) for t in grid])
+    return (G.T.astype(np.float64) @ Z).max(axis=1)
+
+
+def reference(trials, chosen, M):
+    """§4.6's figures from the matrix of distinct trials."""
+    sr = np.array([r.mean() / r.std(ddof=1) for _, r in trials])
+    n, V = len(sr), np.var(sr, ddof=1)
+
+    def e(k):
+        return (1 - _GAMMA) * _N.inv_cdf(1 - 1 / k) + _GAMMA * _N.inv_cdf(1 - 1 / (k * math.e))
+
+    r = trials[chosen][1]
+    s, T, d = r.mean() / r.std(ddof=1), len(r), r - r.mean()
+    skew, kurt = (d ** 3).mean() / (d ** 2).mean() ** 1.5, (d ** 4).mean() / (d ** 2).mean() ** 2
+
+    def psr(against):
+        return _N.cdf((s - against) * math.sqrt(T - 1) / math.sqrt(1 - skew * s + (kurt - 1) / 4 * s * s))
+
+    lo, hi, target = 2.0, float(n), M.mean()
+    if target <= math.sqrt(V) * e(2):
+        lo = hi = 1.0
+    elif target >= math.sqrt(V) * e(n):
+        lo = hi
+    for _ in range(100):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if math.sqrt(V) * e(max(mid, 1.0001)) < target else (lo, mid)
+    return {"n_ledger": n, "V_ledger": V, "dsr_ledger": psr(math.sqrt(V) * e(n)), "dsr_eff_ledger": psr(M.mean()),
+            "n_eff_ledger": (lo + hi) / 2, "p_max_ledger": (1 + (M >= s).sum()) / (len(M) + 1)}
+
+
+def by_hand(ds, kind, trials, block=1, **line):
+    """Record hand-made returns as one run, as the entry points would."""
+    rec = ledger._Recorder(ds, None, {})
+    rows = np.array([ledger._row(None, None, t) for t in trials], dtype=ledger._ROW)
+    rec._write(kind, "returns", [t for t, r in zip(trials, rows) if r["counted"]], block,
+               rows=(rows, [None] * len(rows), [{"n": i} for i in range(len(rows))]), **line)
+    return rec
+
+
+def pooled(case, pool="returns"):
+    return np.fromfile(os.path.join(case.side, "maxima", f"{pool}.f32"), dtype="<f4")
+
+
+def seed_of(ds):
+    return int(ds._manifest["seed"], 16)
+
+
+# =====================================================================================================================
+class Fingerprints(Case):
+    def fp(self, frame):
+        return ledger._Rows.of(frame, "x").fingerprint()
+
+    def test_by_hand(self):
+        df = pd.DataFrame({"b": [1.0, float("nan")], "a": [2, 3]},
+                          index=pd.DatetimeIndex(["1970-01-01 00:00:01", "1970-01-01 00:00:02"]))
+        def part(b):
+            return struct.pack("<Q", len(b)) + b
+        nan = struct.pack("<Q", 0x7FF8000000000000)
+        want = (part(struct.pack("<2q", 1_000_000, 2_000_000)) + part(b"a") + part(struct.pack("<2d", 2, 3))
+                + part(b"b") + part(struct.pack("<d", 1) + nan))
+        self.assertEqual(self.fp(df), hashlib.sha256(want).hexdigest())
+        idx = pd.MultiIndex.from_arrays([df.index, ["Z", "é"]])
+        want = (part(struct.pack("<2q", 1_000_000, 2_000_000)) + part(struct.pack("<2i", 0, 1))
+                + part("Z\0é".encode()) + part(b"a") + part(struct.pack("<2d", 2, 3)) + part(b"b")
+                + part(struct.pack("<d", 1) + nan))
+        self.assertEqual(self.fp(df.set_axis(idx)), hashlib.sha256(want).hexdigest())
+
+    def test_what_keeps_it(self):
+        df = bars(50)
+        df.iloc[3, 3] = float("nan")
+        df["note"] = ["x"] * 25 + ["é"] * 25
+        want = self.fp(df)
+        other = df.copy()
+        payload = np.frombuffer(struct.pack("<Q", 0xFFF8000000000123), dtype="<f8")[0]
+        values = other["close"].to_numpy(copy=True)
+        values[3] = payload
+        self.assertEqual(self.fp(other.assign(close=values)), want)
+        self.assertEqual(self.fp(df[df.columns[::-1]]), want)
+        self.assertEqual(self.fp(pickle.loads(pickle.dumps(df))), want)
+        self.assertEqual(self.fp(df.set_axis(df.index.tz_localize("UTC").tz_convert("Asia/Tokyo"))), want)
+        self.assertEqual(self.fp(df.set_axis(df.index.as_unit("ns"))), want)
+        long = panel(20)
+        self.assertEqual(self.fp(long), self.fp(long.set_axis(long.index.set_levels(
+            pd.CategoricalIndex(long.index.levels[1]), level=1))))
+
+    def test_other_libraries(self):
+        df = bars(50)
+        want = self.fp(df)
+        with contextlib.suppress(ImportError):
+            import pyarrow as pa
+            table = pa.Table.from_pandas(df.reset_index(), preserve_index=False)
+            self.assertEqual(self.fp(table), want)
+            self.assertEqual(self.fp(table.cast(pa.schema([f if f.name != "time" else pa.field("time", pa.timestamp("ms"))
+                                                           for f in table.schema]))), want)
+        with contextlib.suppress(ImportError):
+            import polars as pl
+            self.assertEqual(self.fp(pl.DataFrame({c: df.reset_index()[c].to_numpy() for c in df.reset_index()})), want)
+
+    def test_what_changes_it(self):
+        df = panel(20)
+        base = self.fp(df)
+        bit = df.copy()
+        bit.iloc[7, 3] = np.nextafter(bit.iloc[7, 3], 1e9)
+        times = df.index.get_level_values(0).to_series().reset_index(drop=True)
+        times[5] += pd.Timedelta("1us")
+        moved = df.set_axis(pd.MultiIndex.from_arrays([times, df.index.get_level_values(1)]))
+        for name, other in {"one bit": bit, "a renamed column": df.rename(columns={"close": "Close"}),
+                            "a microsecond": moved, "float32": df.astype("float32"),
+                            "a relabelled instrument": df.rename(index={"C": "D"}, level=1),
+                            "a row gone": df.iloc[:-1]}.items():
+            with self.subTest(name):
+                self.assertNotEqual(self.fp(other), base)
+
+    def test_a_slice_holds_nothing_else(self):
+        """A panel's slice keeps no label of the rows it left out."""
+        rows = ledger._Rows.of(panel(20), "x")
+        cut = rows.cut((rows.us < rows.us[30]) & (rows.instruments != "B"))
+        self.assertEqual(list(cut.frame.index.levels[1]), ["A", "C"])
+        self.assertEqual(cut.frame.index.levels[0].max(), cut.frame.index.get_level_values(0).max())
+        self.assertEqual(cut.fingerprint(), ledger._Rows.of(cut.frame, "x").fingerprint())
+
+
+# =====================================================================================================================
+class SameBits(Case):
+    def equal(self, a, b):
+        if isinstance(a, (pd.Series, pd.DataFrame)):
+            (pd.testing.assert_series_equal if isinstance(a, pd.Series) else pd.testing.assert_frame_equal)(
+                a, b, check_exact=True)
+            return
+        pd.testing.assert_frame_equal(a.bars, b.bars, check_exact=True)
+        pd.testing.assert_series_equal(a.equity, b.equity, check_exact=True)
+        pd.testing.assert_frame_equal(a.trades, b.trades, check_exact=True)
+
+    def test_backtests(self):
+        one, many = bars(), panel()
+        for name, df, prog in (("signal", one, score_of()), ("panel signal", many, score_of()), ("strategy", one, make()),
+                               ("sleeves", many, make(sleeves=3)), ("portfolio", many, book()),
+                               ("one-instrument portfolio", one, book())):
+            ds = self.track(df)
+            before = len(self.lines())
+            for engine in ENGINES:
+                with self.subTest(name, engine=engine):
+                    self.equal(prog.backtest(ds, engine=engine), prog.backtest(ds.frame(), engine=engine))
+                    self.equal(prog.backtest(ds, engine=engine), prog.backtest(df, engine=engine))
+            self.assertEqual(len(self.lines()) - before, 2 * len(ENGINES))
+            shutil.rmtree(self.side)
+
+    def test_other_frames(self):
+        """A Polars or Arrow dataset runs as that frame does, and its trial is the pandas one's."""
+        df = bars()
+        want = ledger._Recorder(self.track(df), make(), {}).grid.returns(make().backtest(df).equity)
+        shutil.rmtree(self.side)
+        kinds = {}
+        with contextlib.suppress(ImportError):
+            import pyarrow as pa
+            kinds["arrow"] = pa.Table.from_pandas(df.reset_index(), preserve_index=False)
+        with contextlib.suppress(ImportError):
+            import polars as pl
+            kinds["polars"] = pl.DataFrame({c: df.reset_index()[c].to_numpy() for c in df.reset_index()})
+        for name, frame in kinds.items():
+            with self.subTest(name):
+                ds = weir.dataset(self.path, track=True, freq="D", periods=365, who="ab", loader=lambda p, f=frame: f)
+                self.equal(make().backtest(ds), make().backtest(frame))
+                self.assertIs(type(ds.frame()), type(frame))
+                got = ds.ledger.trials().iloc[0]
+                self.assertEqual(got["returns"], hashlib.sha256(want[1].tobytes()).hexdigest()[:16])
+                self.assertEqual(got["periods"], len(want[1]))
+                weir.sweep(make, ds, grid={"fast": [5]}, workers=1, freq=None)
+                self.assertEqual(ds.ledger.trials()["returns"].nunique(), 1)
+                shutil.rmtree(self.side)
+
+    def test_sweeps(self):
+        ds = self.track(bars(2000, freq="6h"))
+        for how in ({"periods": 365, "freq": "D"}, {}):
+            for workers in (1, 2, "threads:2"):
+                with self.subTest(workers=workers, **how):
+                    kw = {"grid": {"fast": [3, 5, 9], "slow": [20, 40]}, "workers": workers, **how}
+                    a, b = weir.sweep(make, ds, **kw), weir.sweep(make, ds.frame(), **kw)
+                    pd.testing.assert_frame_equal(a.table, b.table, check_exact=True)
+                    pd.testing.assert_frame_equal(a.returns, b.returns, check_exact=True)
+        # whatever the sweep's own periods, the ledger's are the dataset's: six distinct trials
+        self.assertEqual(ds.ledger.stats()["n_ledger"], 6)
+        for s in ({"fast": 3, "slow": 20}, {"fast": 9, "slow": 40}):  # a backtest of a setting is the same trial
+            make(**s).backtest(ds)
+        self.assertEqual(ds.ledger.stats()["n_ledger"], 6)
+        self.assertEqual(ds.ledger.stats()["n_all"], 6)
+
+    def test_the_grids_returns_are_stats_own(self):
+        """The period returns on the grid are ``weir.sweep``'s, bit for bit, ruined accounts included."""
+        from weir.sweep import _period_map, _ruin_returns, period_returns
+        rng = np.random.default_rng(3)
+        for freq in ("D", "B", "W", "7h", "ME", None):
+            for ruined in (False, True):
+                with self.subTest(freq=freq, ruined=ruined):
+                    idx = pd.date_range("2020-01-01 05:00", periods=900, freq="5h")
+                    e = pd.Series(1000 + np.cumsum(rng.normal(0, 5, 900)), index=idx)
+                    e.iloc[:3] = np.nan
+                    if ruined:
+                        e.iloc[600:] -= 5000
+                    want = period_returns(e, freq)
+                    if ruined:
+                        want = _ruin_returns(want, e, _period_map(idx, freq))
+                    origin = ledger._start_of_day(int(idx.as_unit("us").asi8[0]), None)
+                    us, r = ledger._Grid(freq, origin).returns(e)
+                    want = want[np.isfinite(want)]
+                    np.testing.assert_array_equal(r, want.to_numpy())
+                    np.testing.assert_array_equal(us, want.index.as_unit("us").asi8)
+
+    def test_public_statistics_are_unchanged(self):
+        """The ledger's helpers leave 0017's draws alone: figures recorded before it existed."""
+        R = np.random.default_rng(5).normal(0.0003, 0.01, (400, 12))
+        X, _, _, mom = overfitting._prepare(R)
+        got = overfitting._null_maxima(X, draws=1000, block=1, seed=3, moments=mom)
+        rng, want = np.random.default_rng(3), []
+        Z = (X - X.mean(0)) / (X.std(0, ddof=1) * math.sqrt(400 * 399))
+        for _ in range(2):
+            want.append((rng.standard_normal((500, 400), dtype=np.float32) @ Z.astype(np.float32)).max(axis=1))
+        np.testing.assert_allclose(got, np.concatenate(want), atol=1e-6)
+
+
+# =====================================================================================================================
+class Counting(Case):
+    def test_repeats_count_once(self):
+        ds = self.track()
+        make().backtest(ds)
+        make().backtest(ds)
+        got = ds.ledger.stats()
+        self.assertEqual((got["n_ledger"], got["n_all"], got["looks"]), (1, 1, 2))
+
+    def test_programs_that_trade_alike_are_one_trial(self):
+        ds = self.track()
+
+        def twin(x):
+            @strategy(size=notional(5_000), capital=10_000)
+            def rules(open: Price, high: Price, low: Price, close: Price) -> Orders:
+                return Orders(entry=where(ema(close, 5) > ema(close, 20), x, -x),
+                              when_in_position="reverse")
+            return rules
+        weir.sweep(twin, ds, grid={"x": [1.0, 2.0]}, workers=1)
+        got = ds.ledger.stats()
+        self.assertEqual((got["n_ledger"], got["n_all"]), (1, 2))
+
+    def test_the_64_bit_fingerprint_never_merges(self):
+        """Trials are told apart by the sha256 of their returns: a collision of 0017's fingerprint changes nothing."""
+        ds = self.track()
+        with mock.patch.object(overfitting, "_fingerprints", lambda R: np.zeros(R.shape[1], dtype=np.uint64)), \
+                mock.patch("weir.sweep._ir_fingerprint", lambda text: 7):
+            for f in (3, 5, 9):
+                make(f).backtest(ds)
+            self.assertEqual(ds.ledger.stats()["n_ledger"], 3)
+            self.assertEqual(ds.ledger.stats()["n_all"], 3)
+
+    def test_a_sweep_is_one_line(self):
+        ds = self.track()
+        before = len(self.lines())
+        sw = weir.sweep(make, ds, grid={"fast": [3, 4, 5, 6, -1], "slow": [20, 25, 30, 40]}, workers=1, freq="D")
+        self.assertEqual(len(self.lines()) - before, 1)
+        sw.result(3), sw.curve(int(sw.best().name)), sw.program(2)
+        sw.walk_forward(train=100, test=50)
+        sw.random_entry_control(runs=3, sample=4, workers=1)
+        self.assertEqual(len(self.lines()) - before, 1)
+        tr = ds.ledger.trials()
+        self.assertEqual(len(tr), 20)
+        failed = tr["error"].notna()
+        self.assertEqual(int(failed.sum()), 4)
+        self.assertIn("no such window", tr["error"][failed].iloc[0])
+        self.assertFalse(tr["counted"][failed].any())
+        got = ds.ledger.stats()
+        self.assertEqual((got["n_ledger"], got["n_all"], got["looks"]), (16, 20, 1))
+        with np.load(os.path.join(self.side, "runs", "000002.npz"), allow_pickle=False) as z:
+            self.assertEqual(z["parameters"].tolist(), ["fast", "slow"])
+            self.assertEqual(z["settings"][5].tolist(), ["4", "25"])
+
+    def test_what_is_not_counted(self):
+        ds = self.track(panel())
+        score_of().backtest(ds)  # a signal without a score: a run, with no Sharpe ratio
+        got = ds.ledger.stats()
+        self.assertEqual((got["n_ledger"], got["n_all"], got["looks"]), (0, 1, 1))
+        self.assertTrue(math.isnan(got["p_max_ledger"]))
+        shutil.rmtree(self.side)
+        ds = self.track()
+        flat().backtest(ds)
+        got = ds.ledger.stats()
+        self.assertEqual((got["n_ledger"], got["n_all"]), (0, 1))
+        before = self.lines()
+        with self.assertRaises(KeyError):
+            make().backtest(self.track(bars().drop(columns="low")))
+        self.assertEqual([json.loads(x)["kind"] for x in self.lines()[len(before):]], ["revise"])
+        ds = self.open(bars())
+        before = self.lines()
+        with self.assertRaises(ValueError):
+            weir.sweep(make, ds, grid={"fast": [3, -1]}, workers=1, errors="raise")
+        self.assertEqual(self.lines(), before)
+
+    def test_the_random_entry_control_adds_no_trials(self):
+        ds = self.track()
+        make().backtest(ds)
+        n = len(self.lines())
+        weir.research.random_entry_control(make(), ds, runs=300)
+        self.assertEqual(len(self.lines()) - n, 1)  # its real backtest: a repeat
+        got = ds.ledger.stats()
+        self.assertEqual((got["n_ledger"], got["n_all"], got["looks"]), (1, 1, 2))
+
+    def test_fragilitys_stresses_are_not_trials(self):
+        ds = self.track(panel(), freq="B")
+        rep = weir.research.fragility(make(sleeves=3), ds, costs=(2,), control=2, workers=1)
+        rep.result("baseline")
+        got = ds.ledger.stats()
+        self.assertEqual((got["n_ledger"], got["n_all"], got["looks"]), (1, 1, 1))
+        self.assertEqual(rep.table.at["baseline", "sharpe"],
+                         weir.research.fragility(make(sleeves=3), ds.frame(), costs=(2,), workers=1)
+                         .table.at["baseline", "sharpe"])
+
+    def test_a_factorys_own_backtests_are_not_trials(self):
+        ds = self.track()
+
+        def factory(fast):
+            make(fast + 1).backtest(ds)
+            return make(fast)
+        for workers in (1, "threads:2", 2):
+            n = len(self.lines())
+            weir.sweep(factory, ds, grid={"fast": [3, 5]}, workers=workers)
+            self.assertEqual(len(self.lines()) - n, 1)
+        self.assertEqual(ds.ledger.stats()["n_ledger"], 2)
+
+    def test_scores_have_pools_of_their_own(self):
+        df = panel(200, names=tuple("ABCDEF"))
+        ds = self.track(df)
+        wide = df["close"].unstack()
+        for h in (1, 5):
+            weir.sweep(score_of, ds, grid={"n": [3, 5, 8]}, workers=1,
+                       score=weir.research.ic_series(wide.shift(-h) / wide - 1, horizon=h))
+        book().backtest(ds)
+        self.assertEqual(sorted(os.listdir(os.path.join(self.side, "maxima"))),
+                         ["ic_h1.f32", "ic_h5.f32", "returns.f32"])
+        self.assertEqual(ds.ledger.stats()["n_ledger"], 1)
+        self.assertEqual(ds.ledger.stats(measure="ic_h5")["n_ledger"], 3)
+        self.assertEqual(ds.ledger.stats(measure="ic_h5")["n_all"], ds.ledger.stats()["n_all"])
+        with self.assertRaisesRegex(ValueError, "'ic_h1', 'ic_h5', 'returns'"):
+            ds.ledger.stats(measure="nope")
+
+    def test_tags_and_programs(self):
+        ds = self.track()
+        trend = self.open(tag="trend")
+        make(3).backtest(ds)
+        for f in (5, 9):
+            make(f).backtest(trend)
+        got = ds.ledger.stats(tag="trend")
+        self.assertEqual((got["tag"], got["n_ledger"], got["n_all"], got["looks"]), ("trend", 2, 2, 2))
+        self.assertTrue(math.isnan(got["p_max_ledger"]) and math.isnan(got["n_eff_ledger"]))
+        self.assertFalse(math.isnan(got["dsr_ledger"]))
+        self.assertEqual(ds.ledger.stats()["n_ledger"], 3)
+        self.assertEqual(ds.ledger.stats(make(9))["program"], ds.ledger.trials()["program"].iloc[2])
+        with self.assertRaisesRegex(ValueError, "no counted trial of `rules`"):
+            ds.ledger.stats(make(11))
+        with self.assertRaisesRegex(ValueError, "no run in the ledger has the tag"):
+            ds.ledger.stats(tag="other")
+
+
+# =====================================================================================================================
+class Statistics(Case):
+    def trials(self, ds, n, seed=0, a=0, b=None, rho=0.5):
+        """Hand-made trials on the grid's periods [a, b)."""
+        us = ds._grid().labels(ds._rows.us)[a:b]
+        rng = np.random.default_rng(seed)
+        common = rng.normal(0, 0.01, len(us))
+        return [(us, math.sqrt(rho) * common + math.sqrt(1 - rho) * rng.normal(0.0002, 0.01, len(us)))
+                for _ in range(n)]
+
+    def test_the_pool_is_the_joint_draws(self):
+        """Runs in any order, repeats, one-trial runs and views: the pooled maxima are those of one matrix of every
+        trial, at every block size."""
+        for block in (1, 10):
+            with self.subTest(block=block):
+                ds = self.track(bars(300), block=block)
+                runs = [self.trials(ds, 40, 1, rho=0.9), self.trials(ds, 1, 2), self.trials(ds, 7, 3, 113, 240),
+                        self.trials(ds, 1, 4, 55), self.trials(ds, 40, 1, rho=0.9)]
+                every = [t for run in runs[:4] for t in run]
+                labels = ds._grid().labels(ds._rows.us).tolist()
+                want = joint_maxima(every, seed_of(ds), block, labels, labels[0])
+                for order in ([0, 1, 2, 3, 4], [3, 4, 2, 1]):
+                    for k in order:
+                        by_hand(ds, "sweep", runs[k])
+                    np.testing.assert_allclose(pooled(self), want, atol=1e-6)
+                    shutil.rmtree(os.path.join(self.side, "maxima"))
+                with seen():
+                    self.assertEqual(ds.ledger.stats()["n_ledger"], 49)
+                shutil.rmtree(self.side)
+
+    def test_a_views_run_uses_its_own_periods(self):
+        ds = self.track(bars(1200, freq="8h"), block=7)
+        view = ds.between("2020-03-05 08:00", "2020-11-02")
+        got = []
+        for d in (ds, view):
+            res = make().backtest(d)
+            got.append(d._grid().returns(res.equity))
+        labels = ds._grid().labels(ds._rows.us).tolist()
+        self.assertLessEqual(set(got[1][0].tolist()), set(labels))
+        np.testing.assert_allclose(pooled(self), joint_maxima(got, seed_of(ds), 7, labels, labels[0]), atol=1e-6)
+        tr = ds.ledger.trials()
+        self.assertEqual(tr["periods"].tolist(), [399, len(got[1][1])])
+        self.assertTrue(np.isfinite(tr["sharpe"]).all())
+        self.assertEqual(ds.ledger.stats(make())["periods"], 399)  # the program's longest
+        self.assertEqual(json.loads(self.lines()[2])["from"], "2020-03-05T08:00:00.000000Z")
+
+    def test_the_grid_grows(self):
+        """Rows appended to the file leave every period's multipliers and the stored maxima as they were."""
+        for block in (1, 4):
+            with self.subTest(block=block):
+                whole = bars(420)
+                ds = self.track(whole.iloc[:301], block=block)
+                make().backtest(ds)
+                first, kept = ds._grid().returns(make().backtest(ds).equity), pooled(self)
+                mult = ledger._multipliers(seed_of(ds))
+                starts = ledger._block_starts(first[0], block, **(ds._blocks("returns", block) or
+                                                                  {"grid": None, "first": 0}))
+                before = mult.rows(np.unique(starts)).copy()
+                with seen() as said:
+                    ds = self.open(whole)
+                self.assertEqual(said, [])  # rows added at the end aren't a revision
+                self.assertEqual(json.loads(self.lines()[-1])["change"], "appended")
+                np.testing.assert_array_equal(pooled(self), kept)
+                res = make(9).backtest(ds)
+                second = ds._grid().returns(res.equity)
+                ledger._MULTIPLIERS.clear()
+                again = ledger._block_starts(first[0], block, **(ds._blocks("returns", block) or
+                                                                 {"grid": None, "first": 0}))
+                np.testing.assert_array_equal(again, starts)
+                np.testing.assert_array_equal(ledger._multipliers(seed_of(ds)).rows(np.unique(starts)), before)
+                labels = ds._grid().labels(ds._rows.us).tolist()
+                np.testing.assert_allclose(pooled(self), joint_maxima([first, second], seed_of(ds), block, labels,
+                                                                      labels[0]), atol=1e-6)
+                shutil.rmtree(self.side)
+
+    def test_known_answers(self):
+        ds = self.track(bars(300))
+        a, b, c = self.trials(ds, 30, 1), self.trials(ds, 5, 2, 100, 220), self.trials(ds, 1, 3)
+        by_hand(ds, "sweep", a)
+        by_hand(ds, "sweep", b + a[:3])  # with repeats
+        by_hand(ds, "backtest", c)
+        every = a + b + c
+        M = joint_maxima(every, seed_of(ds))
+        sr = [r.mean() / r.std(ddof=1) for _, r in every]
+        got = ds.ledger.stats()
+        for k, v in reference(every, int(np.argmax(sr)), M).items():
+            self.assertAlmostEqual(got[k], v, delta=1e-5 * max(1, abs(v)) if k != "p_max_ledger" else 2e-4, msg=k)
+        self.assertEqual(got["looks"], 3)
+        # a chosen trial, on the view: with the length and the moments of its own periods
+        k = 30 + int(np.argmax(sr[30:35]))
+        read = ds.ledger._read()
+        row = read[1][2][0][k - 30]
+        got = ds.ledger._stats(read, chosen=row)
+        self.assertEqual(got["periods"], 120)
+        for name, v in reference(every, k, M).items():
+            self.assertAlmostEqual(got[name], v, delta=1e-5 * max(1, abs(v)) if name != "p_max_ledger" else 2e-4,
+                                   msg=name)
+
+    def test_the_report(self):
+        ds = self.track()
+        with seen("W0929") as said:
+            sw = weir.sweep(make, ds, grid={"fast": [3, 5, 9]}, workers=1, periods=365, freq="D")
+            alone = sw.report(draws=200, blocks=4)
+        self.assertEqual(said, [])  # the ledger holds nothing else
+        for f in (15, 17):
+            make(f).backtest(ds)
+        weir.sweep(make, ds, grid={"slow": [50, 60]}, workers=1, periods=365, freq="D")
+        with seen("W0929") as said:
+            rep = sw.report(draws=200, blocks=4)
+            sw.deflated_sharpe(draws=50)
+        self.assertEqual(len(said), 2)
+        self.assertIn("count its 3 settings; bars.pkl's ledger holds 7 trials", said[0])
+        self.assertEqual((rep["trials"], rep["n_ledger"], rep["n_all"], rep["looks"]), (3, 7, 7, 4))
+        self.assertEqual({k: rep[k] for k in ("dsr", "p_max", "n_eff", "best")},
+                         {k: alone[k] for k in ("dsr", "p_max", "n_eff", "best")})  # the sweep's own are as they were
+        want = ds.ledger.stats(sw.program(int(rep["best"])))
+        for k in ("dsr_ledger", "p_max_ledger", "n_eff_ledger", "dsr_eff_ledger"):
+            self.assertEqual(rep[k], want[k])
+        self.assertTrue(any("valid for one look; the ledger has 4 so far" in n for n in rep["notes"]))
+        plain = weir.sweep(make, ds.frame(), grid={"fast": [3]}, workers=1).report(draws=50, blocks=4)
+        self.assertNotIn("n_ledger", plain.index)
+
+
+# =====================================================================================================================
+class Integrity(Case):
+    def setUp(self):
+        super().setUp()
+        self.ds = self.track()
+        for f in (3, 5, 9):
+            make(f).backtest(self.ds)
+        weir.sweep(make, self.ds, grid={"fast": [4, 6]}, workers=1)
+
+    def said(self):
+        with seen("W0926") as said:
+            self.ds.ledger.stats()
+        return said
+
+    def test_a_whole_ledger_says_nothing(self):
+        self.assertEqual(self.said(), [])
+
+    def test_damage(self):
+        good = self.lines()
+        maxima = os.path.join(self.side, "maxima", "returns.f32")
+        with open(maxima, "rb") as f:
+            kept = f.read()
+        edited = good[2].replace(b'"trades":', b'"trades":1')
+        self.assertNotEqual(edited, good[2])
+        for name, lines, says in (
+                ("an edited line", good[:2] + [edited] + good[3:], "line 3 was edited"),
+                ("the last line edited", good[:-1] + [good[-1].replace(b'"rows":', b'"rows":1')], "line 5 was edited"),
+                ("a removed line", good[:2] + good[3:], "line 3 doesn't follow line 2"),
+                ("two swapped lines", good[:2] + [good[3], good[2]] + good[4:], "line 3 doesn't follow line 2"),
+                ("the first line removed", good[1:], "first lines are missing")):
+            with self.subTest(name):
+                self.put_lines(lines)
+                self.assertTrue(any(says in s for s in self.said()), self.said())
+                self.put_lines(good)
+                self.assertEqual(self.said(), [])
+        with open(maxima, "wb") as f:
+            f.write(np.full(DRAWS, -9, dtype="<f4").tobytes())
+        self.assertTrue(any("maxima/returns.f32" in s for s in self.said()))
+        # the next run doesn't vouch for it
+        with seen("W0926") as said:
+            make(11).backtest(self.ds)
+        self.assertEqual(len(said), 1)
+        self.assertTrue(any("maxima/returns.f32" in s for s in self.said()))
+        self.put_lines(good)
+        with open(maxima, "wb") as f:
+            f.write(kept)
+        for name in ("runs/000005.npz", "manifest.json"):
+            path = os.path.join(self.side, *name.split("/"))
+            with open(path, "rb") as f:
+                data = f.read()
+            with open(path, "wb") as f:
+                f.write(data[:-1] + b" ")
+            self.assertTrue(self.said(), name)
+            with open(path, "wb") as f:
+                f.write(data)
+        self.assertEqual(self.said(), [])
+
+    def test_a_torn_line(self):
+        good = self.lines()
+        self.put_lines(good[:-1] + [good[-1][:-30]])
+        self.assertIn("cut off", self.said()[0])
+        with seen():
+            self.assertEqual(self.ds.ledger.stats()["n_ledger"], 3)  # the sweep's line is lost
+        with seen("W0926") as said:
+            make(12).backtest(self.ds)
+        self.assertTrue(any("line 5 was cut off" in x for x in said), said)
+        self.assertEqual(json.loads(self.lines()[-1])["id"], 5)
+        self.assertTrue(self.said())  # still said, until acknowledged
+        self.ds.ledger.acknowledge(reason="the machine lost power")
+        self.assertEqual(self.said(), [])
+        make(13).backtest(self.ds)
+        self.assertEqual(self.said(), [])
+
+    def test_acknowledge(self):
+        good = self.lines()
+        os.remove(os.path.join(self.side, "runs", "000005.npz"))
+        os.remove(os.path.join(self.side, "maxima", "returns.f32"))
+        self.put_lines(good[:1] + good[2:])
+        self.assertGreater(len(self.said()), 1)
+        with self.assertRaisesRegex(ValueError, "reason="):
+            self.ds.ledger.acknowledge(reason=" ")
+        self.ds.ledger.acknowledge(reason="restored from an old copy")
+        self.assertEqual(self.said(), [])
+        last = json.loads(self.lines()[-1])
+        self.assertEqual((last["kind"], last["reason"]), ("acknowledge", "restored from an old copy"))
+        make(14).backtest(self.ds)
+        self.assertEqual(self.said(), [])
+        lines = self.lines()
+        self.put_lines(lines[:1] + lines[2:])  # something else changes: said again
+        self.assertTrue(self.said())
+
+    def test_after_an_edited_last_line_the_numbers_go_on(self):
+        good = self.lines()
+        self.put_lines(good[:-1] + [good[-1].replace(b'"rows":', b'"rows":1')])
+        make(20).backtest(self.ds)
+        self.assertEqual(json.loads(self.lines()[-1])["id"], 6)
+        self.assertTrue(os.path.exists(os.path.join(self.side, "runs", "000005.npz")))
+        self.assertEqual(sum("line 5 was edited" in s for s in self.said()), 1)
+
+    def test_a_write_that_fails_gives_no_result(self):
+        real = os.write
+        before, maxima = self.lines(), pooled(self)
+        runs = sorted(os.listdir(os.path.join(self.side, "runs")))
+
+        def full(fd, data):
+            real(fd, data[:50])
+            raise OSError(28, "No space left on device")
+        for run in (lambda: make(30).backtest(self.ds),
+                    lambda: weir.sweep(make, self.ds, grid={"fast": [31, 32]}, workers=1)):
+            for how in (full, lambda fd, data: real(fd, data[:50])):
+                got = None
+                with mock.patch.object(ledger.os, "write", how), self.assertRaisesRegex(OSError, "nothing is returned"):
+                    got = run()
+                self.assertIsNone(got)
+                self.assertEqual(self.lines(), before)
+                np.testing.assert_array_equal(pooled(self), maxima)
+                self.assertEqual(sorted(os.listdir(os.path.join(self.side, "runs"))), runs)
+        self.assertEqual(self.said(), [])
+
+    def test_the_line_is_written_before_the_result_is_given(self):
+        n, order = len(self.lines()), []
+        real = ledger._Store.append
+
+        def append(store, *a, **k):
+            order.append("line")
+            return real(store, *a, **k)
+        with mock.patch.object(ledger._Store, "append", append):
+            make(33).backtest(self.ds)
+            order.append("result")
+        self.assertEqual(order, ["line", "result"])
+        self.assertEqual(len(self.lines()), n + 1)
+
+
+def _writer(path, offset, n):
+    ds = weir.dataset(path, loader=pd.read_pickle)
+    for k in range(n):
+        make(3 + offset + 2 * k, 200).backtest(ds)
+
+
+class Concurrency(Case):
+    def test_two_processes(self):
+        ds = self.track(bars(120))
+        ctx = multiprocessing.get_context("spawn" if os.name == "nt" or sys.platform == "darwin" else "fork")
+        workers = [ctx.Process(target=_writer, args=(self.path, k, 50)) for k in range(2)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join(300)
+            self.assertEqual(w.exitcode, 0)
+        lines = [json.loads(x) for x in self.lines()]
+        self.assertEqual([x["id"] for x in lines], list(range(1, 102)))
+        with seen() as said:
+            got = ds.ledger.stats()
+        self.assertEqual(said, [])
+        self.assertEqual((got["n_all"], got["looks"]), (100, 100))
+        every = [ds._grid().returns(make(3 + k, 200).backtest(ds.frame()).equity) for k in range(100)]
+        np.testing.assert_allclose(pooled(self), joint_maxima(every, seed_of(ds)), atol=1e-6)
+
+
+# =====================================================================================================================
+class Opening(Case):
+    def test_untracked_writes_nothing(self):
+        ds = self.open(bars())
+        self.assertFalse(ds.tracked)
+        make().backtest(ds), weir.sweep(make, ds.between("2020-02-01", "2020-12-01"), grid={"fast": [3]}, workers=1)
+        self.assertEqual(os.listdir(self.dir), ["bars.pkl"])
+        with self.assertRaisesRegex(ValueError, "isn't tracked"):
+            ds.ledger
+        for kw in ({"freq": "D"}, {"who": "x"}, {"tag": "x"}):
+            with self.assertRaisesRegex(ValueError, "add track=True"):
+                self.open(**kw)
+
+    def test_who(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("WEIR_WHO", None)
+            with self.assertRaisesRegex(ValueError, "WEIR_WHO"):
+                self.track(who=None)
+            self.assertFalse(os.path.exists(self.side))
+            os.environ["WEIR_WHO"] = "cd"
+            self.track(who=None)
+        self.assertEqual(json.loads(self.lines()[0])["who"], "cd")
+
+    def test_the_grid_is_fixed(self):
+        self.track(block=3)
+        ds = self.open(track=True, freq="D", periods=365, block=3)
+        self.assertTrue(ds.tracked)
+        for k, v in (("freq", "B"), ("periods", 252), ("block", 1)):
+            with self.assertRaisesRegex(ValueError, f"tracked with {k}="):
+                self.open(**{k: v})
+
+    def test_revised_data(self):
+        df = bars()
+        ds = self.track(df)
+        make().backtest(ds)
+        old, changed = ds.fingerprint, df.copy()
+        changed.iloc[50, 3] += 0.5
+        with seen("W0925") as said:
+            new = self.open(changed)
+        self.assertEqual(len(said), 1)
+        self.assertIn(old, said[0])
+        self.assertIn(new.fingerprint, said[0])
+        with seen("W0925") as said:
+            new = self.open()
+        self.assertEqual(said, [])  # once: the ledger has the new one
+        make().backtest(new)
+        self.assertEqual(new.ledger.stats()["n_ledger"], 2)
+        self.assertEqual(new.ledger.entries()["kind"].tolist(), ["declare", "backtest", "revise", "backtest"])
+
+    def test_ledger_dir(self):
+        """A ledger kept elsewhere is refused on other data, and follows a revision of its own."""
+        away = os.path.join(self.dir, "ledgers")
+        os.mkdir(away)
+        self.track(ledger_dir=away)
+        self.assertEqual(os.listdir(away), ["bars.pkl.weir"])
+        self.assertFalse(os.path.exists(self.side))
+        fp = self.open(ledger_dir=away).fingerprint
+        with self.assertRaisesRegex(ValueError, f"other data.*{fp}") as e:
+            self.open(bars(seed=9), ledger_dir=away)
+        self.assertIn(ledger._Rows.of(bars(seed=9), "").fingerprint()[:16], str(e.exception))
+        df = bars()
+        df.iloc[7, 3] += 1
+        with seen("W0925") as said:
+            self.open(df, ledger_dir=away)
+        self.assertEqual(len(said), 1)
+
+    def test_files(self):
+        df = bars(60)
+        csv = os.path.join(self.dir, "b.csv")
+        df.to_csv(csv)
+        want = self.open(df).fingerprint
+        self.assertEqual(weir.dataset(csv).fingerprint, want)  # pandas writes every digit
+        with contextlib.suppress(ImportError):
+            import pyarrow  # noqa: F401
+            pq = os.path.join(self.dir, "b.parquet")
+            df.to_parquet(pq)
+            self.assertEqual(weir.dataset(pq).fingerprint, want)
+        with self.assertRaisesRegex(ValueError, "loader="):
+            weir.dataset(self.path)
+        with self.assertRaisesRegex(ValueError, "no timestamps"):
+            self.open(df.reset_index(drop=True))
+        with self.assertRaisesRegex(TypeError, "not a pandas"):
+            weir.dataset(self.path, loader=lambda p: 3)
+
+    def test_the_frame_is_a_copy(self):
+        ds = self.track()
+        f = ds.frame()
+        f.iloc[0, 0] = -1.0
+        self.assertNotEqual(ds.frame().iloc[0, 0], -1.0)
+        self.assertEqual(ds.fingerprint, ledger._Rows.of(ds.frame(), "").fingerprint()[:16])
+
+    def test_a_manifest_that_is_gone(self):
+        ds = self.track()
+        make().backtest(ds)
+        os.remove(os.path.join(self.side, "manifest.json"))
+        with self.assertRaisesRegex(ValueError, "no manifest.json"):
+            self.track()
+        self.put_lines(self.lines()[:1])  # a declaration cut short before its manifest: made again
+        self.assertTrue(self.track().tracked)
+        with seen() as said:
+            self.open()
+        self.assertEqual(said, [])
+
+    def test_views(self):
+        ds = self.track(panel())
+        v = ds.between("2020-02-01", "2020-03-01")
+        f = v.frame()
+        t = f.index.get_level_values(0)
+        self.assertEqual((t.min(), t.max()), (pd.Timestamp("2020-02-01"), pd.Timestamp("2020-02-29")))
+        self.assertEqual(len(v.between("2020-02-10", "2021-01-01")), 3 * 20)
+        with self.assertRaisesRegex(ValueError, "no rows"):
+            ds.between("1999-01-01", "1999-02-01")
+
+
+# =====================================================================================================================
+class Privacy(Case):
+    def test_what_the_files_hold(self):
+        ds = self.track(who="somebody")
+        make().backtest(ds)
+        weir.sweep(make, ds, grid={"fast": [3, 5]}, workers=1)
+        self.open(bars(410))
+        ds.ledger.acknowledge(reason="a look")
+        host = socket.gethostname()
+        for folder, _, names in os.walk(self.side):
+            for name in names:
+                with open(os.path.join(folder, name), "rb") as f:
+                    data = f.read()
+                if name.endswith(".npz"):
+                    with np.load(io.BytesIO(data)) as z:
+                        data = b"".join(z[k].tobytes() for k in z)
+                for secret in (os.path.abspath(self.dir), os.path.realpath(self.dir), host):
+                    if len(secret) > 3:
+                        self.assertNotIn(secret.encode(), data, name)
+        for x in map(json.loads, self.lines()):
+            self.assertEqual("who" in x, x["kind"] in ("declare", "unlock"))
+            self.assertLessEqual(set(x), {
+                "id", "time", "kind", "weir", "data", "rows", "from", "to", "measure", "trial", "runs", "runs_sha256",
+                "who", "reason", "tag", "maxima", "manifest", "change", "was", "seen", "ledger", "without", "problems",
+                "prev", "sha256"})
+
+
+class ShadowRun(unittest.TestCase):
+    def test_research_is_untouched(self):
+        """The bull-flag shadow run hashes research.py: this design doesn't edit it."""
+        with open(weir.research.__file__, "rb") as f:
+            self.assertEqual(hashlib.sha256(f.read().replace(b"\r\n", b"\n")).hexdigest(), RESEARCH_SHA256)
+
+
+RESEARCH_SHA256 = "4e84ec5d89e76247c95b9298e7f195cdcdab1bf3ceb7582fb52cf744da2a267b"
+
+
+# =====================================================================================================================
+class Calibration(unittest.TestCase):
+    """§5.2 at 1,000 repetitions: ten sweeps of twenty settings with no edge, and a researcher who stops at the first
+    whose own p-value is below 5%. The ledger's p-value, read once after all ten, rejects at its stated rate."""
+
+    REPS, T, SWEEPS, SETTINGS, B = 1000, 500, 10, 20, 2000
+
+    def rates(self, within, between, seed):
+        rng = np.random.default_rng(seed)
+        G = sums.aligned((self.T, self.B), np.float32)
+        rng.standard_normal(dtype=np.float32, out=G)
+        stopped = once = 0
+        many = 10  # repetitions per matrix product: small products crawl when several tests share the cores
+        for _ in range(self.REPS // many):
+            shape = (self.T, many, self.SWEEPS, self.SETTINGS)
+            r = rng.standard_normal(shape, dtype=np.float32) * math.sqrt(1 - within)
+            own = rng.standard_normal(shape[:3], dtype=np.float32)[..., None]
+            shared = rng.standard_normal((self.T, many, 1, 1), dtype=np.float32)
+            r += math.sqrt(within) * (math.sqrt(1 - between) * own + math.sqrt(between) * shared)
+            mean, sd = r.mean(axis=0), r.std(axis=0, ddof=1)
+            sr = mean / sd
+            Z = (r - mean) / (sd * math.sqrt(self.T * (self.T - 1)))
+            Y = overfitting._grid_projections(Z.reshape(self.T, -1), np.arange(self.T), lambda s: G, self.T)
+            M = Y.reshape(*shape[1:], self.B).max(axis=2)  # each sweep's own maxima
+            for k in range(many):
+                stopped += any((1 + np.count_nonzero(M[k, j] >= sr[k, j].max())) / (self.B + 1) < 0.05
+                               for j in range(self.SWEEPS))
+                got = overfitting._ledger_statistics(sr[k].reshape(-1), M[k].max(axis=0).astype(np.float64),
+                                                     (float(sr[k].max()), self.T, 0.0, 3.0))
+                once += got["p_max_ledger"] < 0.05
+        return stopped / self.REPS, once / self.REPS
+
+    def test_independent(self):
+        self.check(0.0, 0.0, 11)
+
+    def test_correlated_within(self):
+        self.check(0.8, 0.0, 12)
+
+    def test_correlated_between(self):
+        self.check(0.8, 0.5, 13, stops=0.2)  # §5.2 measured 26% here, 41% in the other two
+
+    def check(self, within, between, seed, stops=0.3):
+        stopped, once = self.rates(within, between, seed)
+        self.assertLessEqual(abs(once - 0.05), 3 * math.sqrt(0.05 * 0.95 / self.REPS), (stopped, once))
+        self.assertGreater(stopped, stops, (stopped, once))
+
+
+if __name__ == "__main__":
+    unittest.main()

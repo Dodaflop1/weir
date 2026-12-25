@@ -99,6 +99,68 @@ weir.Costs.max_age: attribute
 weir.Costs.slippage: attribute
 weir.Costs.slippage_pct: attribute
 weir.Costs.slippage_ticks: attribute
+weir.Dataset: class
+weir.Dataset.__len__: operator
+weir.Dataset.between: method
+weir.Dataset.between(): gives weir.Dataset
+weir.Dataset.between(end): argument 2, required
+weir.Dataset.between(start): argument 1, required
+weir.Dataset.fingerprint: attribute, str
+weir.Dataset.frame: method
+weir.Dataset.frame(): gives DataFrame
+weir.Dataset.ledger: attribute, weir.Dataset.ledger
+weir.Dataset.ledger.acknowledge: method
+weir.Dataset.ledger.acknowledge(): gives nothing
+weir.Dataset.ledger.acknowledge(reason): keyword, required
+weir.Dataset.ledger.entries: method
+weir.Dataset.ledger.entries(): gives DataFrame
+weir.Dataset.ledger.entries()[counted]: column
+weir.Dataset.ledger.entries()[data]: column
+weir.Dataset.ledger.entries()[from]: column
+weir.Dataset.ledger.entries()[kind]: column
+weir.Dataset.ledger.entries()[measure]: column
+weir.Dataset.ledger.entries()[reason]: column
+weir.Dataset.ledger.entries()[rows]: column
+weir.Dataset.ledger.entries()[tag]: column
+weir.Dataset.ledger.entries()[time]: column
+weir.Dataset.ledger.entries()[to]: column
+weir.Dataset.ledger.entries()[trials]: column
+weir.Dataset.ledger.entries()[weir]: column
+weir.Dataset.ledger.entries()[who]: column
+weir.Dataset.ledger.entries().index[entry]: index
+weir.Dataset.ledger.stats: method
+weir.Dataset.ledger.stats(): gives dict
+weir.Dataset.ledger.stats()[V_ledger]: key: number
+weir.Dataset.ledger.stats()[dsr_eff_ledger]: key: number
+weir.Dataset.ledger.stats()[dsr_ledger]: key: number
+weir.Dataset.ledger.stats()[looks]: key: number
+weir.Dataset.ledger.stats()[measure]: key: str
+weir.Dataset.ledger.stats()[n_all]: key: number
+weir.Dataset.ledger.stats()[n_eff_ledger]: key: number
+weir.Dataset.ledger.stats()[n_ledger]: key: number
+weir.Dataset.ledger.stats()[p_max_ledger]: key: number
+weir.Dataset.ledger.stats()[periods]: key: number
+weir.Dataset.ledger.stats()[program]: key: str
+weir.Dataset.ledger.stats()[sharpe]: key: number
+weir.Dataset.ledger.stats()[since]: key: Timestamp
+weir.Dataset.ledger.stats()[tag]: key
+weir.Dataset.ledger.stats(measure): keyword, default None
+weir.Dataset.ledger.stats(program): argument 1, default None
+weir.Dataset.ledger.stats(tag): keyword, default None
+weir.Dataset.ledger.trials: method
+weir.Dataset.ledger.trials(): gives DataFrame
+weir.Dataset.ledger.trials()[counted]: column
+weir.Dataset.ledger.trials()[entry]: column
+weir.Dataset.ledger.trials()[error]: column
+weir.Dataset.ledger.trials()[measure]: column
+weir.Dataset.ledger.trials()[periods]: column
+weir.Dataset.ledger.trials()[program]: column
+weir.Dataset.ledger.trials()[returns]: column
+weir.Dataset.ledger.trials()[sharpe]: column
+weir.Dataset.ledger.trials()[tag]: column
+weir.Dataset.ledger.trials()[trades]: column
+weir.Dataset.name: attribute, str
+weir.Dataset.tracked: attribute, bool
 weir.Duration: unit
 weir.EngineWarning: exception (RuntimeWarning, Warning)
 weir.Events: class
@@ -2050,19 +2112,27 @@ weir.SweepResult.report()[control_percentile]: key, with control_runs=: number
 weir.SweepResult.report()[control_sample]: key, with control_runs=: number
 weir.SweepResult.report()[dsr]: key: number
 weir.SweepResult.report()[dsr_eff]: key: number
+weir.SweepResult.report()[dsr_eff_ledger]: key, on a tracked dataset
+weir.SweepResult.report()[dsr_ledger]: key, on a tracked dataset
 weir.SweepResult.report()[dsr_serial]: key, for a signal
 weir.SweepResult.report()[errors]: key: number
 weir.SweepResult.report()[horizon]: key, for a signal
+weir.SweepResult.report()[looks]: key, on a tracked dataset
 weir.SweepResult.report()[median_sharpe]: key: number
+weir.SweepResult.report()[n_all]: key, on a tracked dataset
 weir.SweepResult.report()[n_eff]: key: number
+weir.SweepResult.report()[n_eff_ledger]: key, on a tracked dataset
+weir.SweepResult.report()[n_ledger]: key, on a tracked dataset
 weir.SweepResult.report()[notes]: key: list
 weir.SweepResult.report()[p_max]: key: number
+weir.SweepResult.report()[p_max_ledger]: key, on a tracked dataset
 weir.SweepResult.report()[pbo]: key: number
 weir.SweepResult.report()[programs]: key: number
 weir.SweepResult.report()[reference]: key: number
 weir.SweepResult.report()[reference_percentile]: key: number
 weir.SweepResult.report()[reference_sharpe]: key: number
 weir.SweepResult.report()[settings]: key: number
+weir.SweepResult.report()[since]: key, on a tracked dataset
 weir.SweepResult.report()[trials]: key: number
 weir.SweepResult.report()[walk_forward_ci]: key, with train= and test=: tuple
 weir.SweepResult.report()[walk_forward_picks]: key, with train= and test=: number
@@ -2449,6 +2519,17 @@ weir.cumprod(x): argument 1, required
 weir.cumsum: function
 weir.cumsum(): gives weir.Expr
 weir.cumsum(x): argument 1, required
+weir.dataset: function
+weir.dataset(): gives weir.Dataset
+weir.dataset(block): keyword, default None
+weir.dataset(freq): keyword, default None
+weir.dataset(ledger_dir): keyword, default None
+weir.dataset(loader): keyword, default None
+weir.dataset(path): argument 1, required
+weir.dataset(periods): keyword, default None
+weir.dataset(tag): keyword, default None
+weir.dataset(track): keyword, default False
+weir.dataset(who): keyword, default None
 weir.day_of_month: function
 weir.day_of_month(): gives weir.Expr
 weir.day_of_month(t): argument 1, required
