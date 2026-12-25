@@ -1977,7 +1977,8 @@ impl Broker {
     /// `sign(r) * min(|r|, max(0, B - u))` with the budget `B = cap * W`: 0
     /// when `W` is NaN, zero or negative (even with no cap, D3), +inf when `W`
     /// is +inf. `r` itself whenever it fits, so an uncapped fill is today's
-    /// quantity bit for bit.
+    /// quantity bit for bit. Room of at most 2^-36 of what the bar has already
+    /// filled is only the rounding of `cap * W` and `u`: none.
     #[inline]
     fn capped(&self, cap: &Capacity, r: f64, w: f64) -> f64 {
         let w = if planted(Bug::NanVolumeNoCap) && w.is_nan() { f64::INFINITY } else { w };
@@ -1992,7 +1993,13 @@ impl Broker {
             // max(0, B - u), and a NaN (inf - inf) is no room
             return 0.0;
         }
-        if r.abs() <= room { r } else { room.copysign(r) }
+        if r.abs() <= room {
+            r
+        } else if room <= u * LEVEL_SNAP {
+            0.0
+        } else {
+            room.copysign(r)
+        }
     }
 
     /// The impact of a fill that brings the bar's filled total to `u` (D8):

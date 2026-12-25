@@ -4258,7 +4258,8 @@ class Broker:
         """``sign(r) * min(|r|, max(0, B - u))`` with the budget ``B = cap * W``:
         0 when ``W`` is NaN, zero or negative (even with no cap, D3), +inf when
         ``W`` is +inf. ``r`` itself whenever it fits, so an uncapped fill is
-        today's quantity bit for bit."""
+        today's quantity bit for bit. Room of at most 2^-36 of what the bar has
+        already filled is only the rounding of ``cap * W`` and ``u``: none."""
         if W > 0.0:
             budget = math.inf if W == math.inf else self.cap * W
         else:
@@ -4266,7 +4267,9 @@ class Broker:
         room = budget - self.u
         if not room > 0.0:  # max(0, B - u), and a NaN (inf - inf) is no room
             return 0.0
-        return r if abs(r) <= room else math.copysign(room, r)
+        if abs(r) <= room:
+            return r
+        return 0.0 if room <= self.u * LEVEL_SNAP else math.copysign(room, r)
 
     def _impact(self, raw, W, u):
         """The impact of a fill that brings the bar's filled total to ``u``

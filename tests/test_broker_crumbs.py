@@ -99,15 +99,15 @@ class Lots(unittest.TestCase):
             pd.testing.assert_frame_equal(res[0].bars, res[-1].bars)
 
 
-def capped(size, cap, **kw):
+def capped(size, cap, policy="ignore", **kw):
     def s(open: Price, high: Price, low: Price, close: Price, volume: Volume, e: Ratio, x: Ratio) -> Orders:
-        return Orders(entry=e, exit=x == 1.0, **({"stop": from_entry(-0.02)} if "margin" in kw else {}))
+        return Orders(entry=e, exit=x == 1.0, when_in_position=policy, **({"stop": from_entry(-0.02)} if "margin" in kw else {}))
     return strategy(s, size=units(size), capital=10_000.0, capacity=Capacity(cap),
                     costs=Costs(commission_per_order=1.0), **kw)
 
 
 class Caps(unittest.TestCase):
-    """Capped exits that add up to the position end it."""
+    """Capped exits that add up to the position end it, and a fill that takes the whole cap leaves no room."""
 
     @staticmethod
     def frame(volume, n=16):
@@ -143,6 +143,43 @@ class Caps(unittest.TestCase):
                 res = capped(0.6 * scale * (1 + 1e-9), 0.3).backtest(self.frame(scale), engine=engine)
                 self.assertEqual(res.trades["exit_fills"].iat[0], 3)
                 self.assertAlmostEqual(res.bars["exit_qty"].iat[5] / scale, -0.6e-9, delta=1e-12)
+
+    def reversal(self, size, cap, volume=100.0):
+        """Bought with room to spare, reversed on a bar whose cap is ``cap * volume``, then short again; the price falls."""
+        px = [100.0] * 6 + [50.0] * 2
+        df = pd.DataFrame({k: px for k in ("open", "high", "low", "close")}, index=days(8))
+        df = df.assign(volume=[1e300, 1e300, volume] + [1e300] * 5, e=[1.0, 0, -1.0, 0, -1.0, 0, 0, 0], x=0.0)
+        s = capped(size, cap, "reverse")
+        return s, df
+
+    def test_a_reversal_whose_close_takes_the_whole_cap(self):
+        """0.07 * 100 is 7.000000000000001, so closing 7 left room for 8.9e-16 units: a short of that size opened for
+        $1, and the real short, two bars later, was ignored. 0.08 * 100 is 8."""
+        for size, cap, equity in ((7, 0.07, 10_347.0), (8, 0.08, 10_397.0)):
+            s, df = self.reversal(size, cap)
+            for engine in ENGINES:
+                with self.subTest(size=size, engine=engine):
+                    res = s.backtest(df, engine=engine)
+                    self.assertEqual(list(res.bars["position"]), [0.0, size, size, 0.0, 0.0, -size, -size, -size])
+                    self.assertEqual(res.equity.iloc[-1], equity)
+                    live = s.live(engine=engine)
+                    steps = [live.update(**{k: r[k] for k in df}) for r in df.to_dict("records")]
+                    self.assertEqual([x.values["equity"] for x in steps], list(res.equity))
+                    self.assertEqual([f["kind"] for f in steps[3].expected_fills if f["qty"]], ["reverse"])
+
+    def test_reversals_at_every_exact_cap(self):
+        """The new position is the cap's exact room, or none. A real room of a billionth of the close is still used."""
+        for scale in (1e-9, 1.0, 1e9):
+            for pct in (1, 3, 7, 14, 29, 55, 57, 58):
+                for volume in (100, 300, 700, 1100, 2300):
+                    held = pct * volume / 100
+                    s, df = self.reversal(held * scale, pct / 100, volume * scale)
+                    pos = s.backtest(df, engine=ENGINES[-1]).bars["position"].to_numpy()
+                    self.assertEqual((pos[3], pos[5]), (0.0, -held * scale), (scale, pct, volume))
+            s, df = self.reversal(7 * scale, 0.07, 100 * scale * (1 + 1e-9))
+            for engine in ENGINES:
+                pos = s.backtest(df, engine=engine).bars["position"].iat[3]
+                self.assertAlmostEqual(pos / (7e-9 * scale), -1.0, delta=1e-5)
 
     def test_with_margin_and_sleeves(self):
         df = pd.concat({n: self.frame(1.0) for n in "AB"}, names=["instrument", "t"]).swaplevel().sort_index()
