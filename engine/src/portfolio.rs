@@ -198,6 +198,8 @@ pub(crate) struct Portfolio {
     pending: Vec<f64>,
     /// Its commission, with `cost_basis="pre_trade"`.
     pend_comm: Vec<f64>,
+    /// With `absent="last_close"`, the lot it was sized with (0: none).
+    pend_lot: Vec<f64>,
     missed: Vec<f64>,
     // per-lane scratch
     w: Vec<f64>,
@@ -206,7 +208,7 @@ pub(crate) struct Portfolio {
     q: Vec<f64>,
     q_comm: Vec<f64>,
     idx: Vec<usize>,
-    /// Each lane's lot on this row (NaN when absent).
+    /// Each lane's lot on this row (an absent lane's: its order's).
     lot: Vec<f64>,
     /// `ORDER_NOISE` of the account's size on this decision (times a weight: `noise`); scratch, not state.
     dust: f64,
@@ -313,6 +315,7 @@ impl Portfolio {
             mark: Vec::new(),
             pending: Vec::new(),
             pend_comm: Vec::new(),
+            pend_lot: Vec::new(),
             missed: Vec::new(),
             w: Vec::new(),
             c: Vec::new(),
@@ -444,6 +447,7 @@ impl Portfolio {
             self.mark.push(m);
             self.pending.push(p);
             self.pend_comm.push(pc);
+            self.pend_lot.push(0.0);
             self.missed.push(mi);
             self.w.push(0.0);
             self.c.push(0.0);
@@ -472,8 +476,9 @@ impl Portfolio {
     /// Room for `n` lanes in total, so that adding them doesn't allocate.
     pub(crate) fn reserve(&mut self, n: usize) {
         let more = n.saturating_sub(self.n);
-        for v in [&mut self.units, &mut self.mark, &mut self.pending, &mut self.pend_comm, &mut self.missed,
-                  &mut self.w, &mut self.c, &mut self.px, &mut self.q, &mut self.q_comm, &mut self.lot] {
+        for v in [&mut self.units, &mut self.mark, &mut self.pending, &mut self.pend_comm, &mut self.pend_lot,
+                  &mut self.missed, &mut self.w, &mut self.c, &mut self.px, &mut self.q, &mut self.q_comm,
+                  &mut self.lot] {
             v.reserve(more);
         }
         self.idx.reserve(more);
@@ -492,7 +497,9 @@ impl Portfolio {
     /// Its state for a snapshot (design 0015, §5.5): the lane count, then
     /// each lane's `units`, `mark`, `pending`, `pend_comm` and `missed`, then
     /// the account. The scratch arrays are not state: every row writes them
-    /// before reading them.
+    /// before reading them. With `absent="last_close"` and an order waiting
+    /// that was sized in lots, 2 is added to the stopped flag and each lane's
+    /// lot follows the counters.
     pub(crate) fn save(&self, w: &mut Writer) {
         w.usize(self.n);
         for j in 0..self.n {
@@ -503,10 +510,17 @@ impl Portfolio {
         for v in [self.cash, self.last_t, self.costs, self.borrowed] {
             w.f64(v);
         }
-        w.bool(self.stopped);
+        let lot = |j: usize| if self.pending[j] != 0.0 { self.pend_lot[j] } else { 0.0 };
+        let kept = (0..self.n).any(|j| lot(j) != 0.0);
+        w.u8(u8::from(self.stopped) + 2 * u8::from(kept));
         w.bool(self.liquidating);
         for v in [self.scaled, self.clipped, self.shortfalls] {
             w.u64(v);
+        }
+        if kept {
+            for j in 0..self.n {
+                w.f64(lot(j));
+            }
         }
     }
 
@@ -524,10 +538,17 @@ impl Portfolio {
         for v in [&mut self.cash, &mut self.last_t, &mut self.costs, &mut self.borrowed] {
             *v = r.f64()?;
         }
-        self.stopped = r.bool()?;
+        let flags = r.u8()?;
+        r.check(flags <= if self.last_close { 3 } else { 1 }, "a flag that is neither 0 nor 1")?;
+        self.stopped = flags & 1 == 1;
         self.liquidating = r.bool()?;
         for v in [&mut self.scaled, &mut self.clipped, &mut self.shortfalls] {
             *v = r.u64()?;
+        }
+        if flags & 2 == 2 {
+            for v in &mut self.pend_lot[..n] {
+                *v = r.f64()?;
+            }
         }
         Ok(())
     }
@@ -1008,6 +1029,7 @@ impl Portfolio {
             } else {
                 self.pending[i] = d;
                 self.pend_comm[i] = if self.pre_trade { self.q_comm[i] } else { 0.0 };
+                self.pend_lot[i] = if self.last_close && whole { lot } else { 0.0 };
             }
         }
         traded.value() / equity
@@ -1089,8 +1111,9 @@ pub(crate) fn portfolio_row(state: &mut Portfolio, present: &[bool], args: &[f64
             oj.fill(NAN);
             oj[REASON] = 0.0;
         }
-        // each lane's lot on this row: an absent lane's arg isn't read (fractional)
-        s.lot[j] = if present[j] { args[LOT * n + j] } else { NAN };
+        // each lane's lot on this row. An absent lane's arg isn't read: with `absent="last_close"`, where it can still
+        // trade, its lot is the one its order was sized with
+        s.lot[j] = if present[j] { args[LOT * n + j] } else { s.pend_lot[j] };
     }
 
     // 1. the open

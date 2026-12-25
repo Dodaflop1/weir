@@ -1084,7 +1084,7 @@ RUST_UNCHANGED = {"args", "n_args", "arg_pos", "out", "packed", "out_pos", "in_p
 PF_RESCALED = {"units": "times q, rounded toward zero to the lot (cash in lieu)",
                "pending": "times q, rounded toward zero to the lot", "mark": "divided by q"}
 PF_UNCHANGED = {
-    "cash", "costs", "borrowed", "pend_comm", "missed", "scaled", "clipped", "shortfalls", "stopped", "liquidating",
+    "cash", "costs", "borrowed", "pend_comm", "pend_lot", "missed", "scaled", "clipped", "shortfalls", "stopped", "liquidating",
     "last_t", "n", "adv", "at_close", "borrow_rate", "buffer", "c_order", "c_rate", "c_unit", "cash_account",
     "last_close", "whole", "long_only", "max_gross", "min_notional", "pre_trade", "tick", "split", "overflow", "row_of",
     # per-row scratch, rewritten before it is read

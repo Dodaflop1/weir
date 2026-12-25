@@ -14,7 +14,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "python"))
 
 import weir  # noqa: E402
-from weir import Bool, Costs, Price, Ratio, Volume, Weights, portfolio  # noqa: E402
+from weir import Costs, Price, Ratio, Volume, Weights, compiler, portfolio  # noqa: E402
+from weir.engine_py import PORTFOLIO_OUTPUTS  # noqa: E402
 
 ENGINES = ["python"] + (["rust"] if weir.engine() == "rust" else [])
 D = Decimal
@@ -242,6 +243,69 @@ class NoCashLeft(Against):
             self.assertAlmostEqual(f["qty"].iloc[0] * 1e15, 1000.0, places=6)
 
 
+class LotsWithoutARow(Against):
+    def test_a_scaled_buy_is_whole_lots(self):
+        """A opens 40% up, so the cash pays for less of B, which has no row that day and is bought at its last close."""
+        o = np.array([[10.0, 10.0], [14.0, np.nan], [14.0, 10.0]])
+        c = np.array([[10.0, 10.0], [14.0, np.nan], [14.0, 10.0]])
+        for lot, qty in ((1.0, 41.0), (0.5, 41.5), (None, 41.0 + 2.0 / 3.0)):
+            for engine in ENGINES:
+                f = make(lot=lot, capital=1000.0, cash_buffer=0.0, absent="last_close").backtest(
+                    frame(o, c, 0.5), engine=engine).fills
+                got = f[(f["instrument"] == "X1") & (f["time"] == pd.Timestamp("2024-01-02"))]["qty"].iloc[0]
+                self.assertAlmostEqual(got, qty, places=9)
+
+    def test_random_portfolios(self):
+        """Every position is a whole number of lots, and every fill the ledger's."""
+        for seed in range(160):
+            o, c, w, kw = random_case(2000 + seed, gaps=True)
+            lot = float((1.0, 0.1, 0.001, 100.0)[seed % 4])
+            while kw["capital"] / np.nanmin(c) > 1e9 * lot:  # within the 2^32 lots that lots are exact for (§14)
+                lot *= 1000.0
+            with self.subTest(seed=seed):
+                fills = self.agree(o, c, w, lot=lot, last_close=True, at_close=seed % 5 == 0, **kw)
+                self.assertTrue(all((q / D(str(lot))) % 1 == 0 for _, _, q, _ in fills))
+
+    def test_a_lot_of_its_own_day(self):
+        """A lot series: the absent instrument keeps the lot of the day its order was decided."""
+        @portfolio(capital=1000.0, cash_buffer=0.0, absent="last_close")
+        def book(open: Price, close: Price, w: Ratio, lot: Volume) -> Weights:
+            return Weights(w, lot=lot)
+        o = np.array([[10.0, 10.0], [14.0, np.nan], [14.0, 10.0]])
+        df = frame(o, o, 0.5, lot=np.array([[1.0, 5.0], [1.0, 1.0], [1.0, 1.0]]))
+        for engine in ENGINES:
+            f = book.backtest(df, engine=engine).fills
+            self.assertEqual(f[f["instrument"] == "X1"]["qty"].iloc[0], 40.0)
+
+    def test_a_snapshot_keeps_it(self):
+        """A stream saved between the decision and the fill, and restored in either engine, fills whole lots. Python
+        refuses such a portfolio live, so the engines' own streams are driven here."""
+        book = make(lot=1.0, capital=1000.0, cash_buffer=0.0, absent="last_close")
+        programs = [book._program(compiler._engine(e, book.ir)) for e in ENGINES]
+        names = [n for n, _ in book.inputs]
+
+        def row(*opens):
+            v = {"w": 0.5, "_delist": 0.0}
+            return np.array([[v.get(n, np.nan if o is None else o) for n in names] for o in opens])
+        qty = PORTFOLIO_OUTPUTS.index("fill_qty")
+        for a in programs:
+            for b in programs:
+                live = a.panel_stream()
+                live.update(row(10.0, 10.0), np.array([True, True]))
+                data = live.snapshot()
+                again = b.restore_panel(data)
+                self.assertEqual(again.snapshot(), data)
+                for s in (live, again):
+                    s.update(row(14.0, None), np.array([True, False]))  # B's order fills at its last close
+                    out = s.update(row(14.0, 10.0), np.array([True, True]))
+                    # what it bought is sold again: it had no row at the decision
+                    self.assertEqual(np.asarray(out)[1, qty], -41.0)
+                self.assertEqual(live.snapshot(), again.snapshot())
+        idle = programs[0].panel_stream()  # nothing is added while no such order waits
+        idle.update(row(10.0, 10.0) * [n != "w" for n in names], np.array([True, True]))
+        self.assertEqual(len(idle.snapshot()), len(data) - 8 * 2)
+
+
 class RealOrders(unittest.TestCase):
     """What isn't noise is still sent, however small next to the account."""
 
@@ -249,7 +313,8 @@ class RealOrders(unittest.TestCase):
         c = np.full((len(w), 1), price)
         out = []
         for engine in ENGINES:
-            f = make(capital=capital, cash_buffer=0.0, **kw).backtest(frame(c, c, np.reshape(w, (-1, 1))), engine=engine)
+            f = make(capital=capital, cash_buffer=0.0, **kw).backtest(frame(c, c, np.reshape(w, (-1, 1))),
+                                                                      engine=engine)
             out.append(f.fills["qty"].tolist())
         for x in out[1:]:
             self.assertEqual(x, out[0])

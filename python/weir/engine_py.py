@@ -6203,6 +6203,7 @@ class Portfolio:
         self.mark: list = []      # the last non-NaN close; NaN before the first
         self.pending: list = []   # the order waiting for the next open (units, signed)
         self.pend_comm: list = []  # its commission, with cost_basis="pre_trade"
+        self.pend_lot: list = []  # with absent="last_close", the lot it was sized with (0: none)
         self.missed: list = []
         # per-lane scratch, sized with the lanes
         self._w: list = []
@@ -6228,7 +6229,8 @@ class Portfolio:
         """Grow to ``n`` lanes; each new lane holds nothing and has no mark."""
         while self.n < n:
             for arr, v in ((self.units, 0.0), (self.mark, NAN), (self.pending, 0.0), (self.pend_comm, 0.0),
-                           (self.missed, 0.0), (self._w, 0.0), (self._c, 0.0), (self._px, NAN), (self._q, 0.0),
+                           (self.pend_lot, 0.0), (self.missed, 0.0), (self._w, 0.0), (self._c, 0.0),
+                           (self._px, NAN), (self._q, 0.0),
                            (self._comm, 0.0), (self._idx, 0), (self._lot, NAN)):
                 arr.append(v)
             self.n += 1
@@ -6239,7 +6241,9 @@ class Portfolio:
     # the account: cash, the last timestamp, the costs and borrow so far, the
     # stopped and liquidating flags, and the scaled, clipped and shortfall
     # counters. The scratch arrays (`_w` ... `_idx`) are rewritten before they
-    # are read on every row, so they are not state.
+    # are read on every row, so they are not state. With absent="last_close" (never
+    # live from Python) and an order waiting that was sized in lots, 2 is added to
+    # the stopped flag and each lane's lot follows the counters.
     _LANE = ("units", "mark", "pending", "pend_comm", "missed")
 
     def save(self, w) -> None:
@@ -6249,10 +6253,15 @@ class Portfolio:
                 w.f64(getattr(self, name)[j])
         for v in (self.cash, self.last_t, self.costs, self.borrowed):
             w.f64(v)
-        w.bool(self.stopped)
+        lots = [self.pend_lot[j] if self.pending[j] != 0.0 else 0.0 for j in range(self.n)]
+        kept = any(v != 0.0 for v in lots)
+        w.u8(int(self.stopped) + 2 * kept)
         w.bool(self.liquidating)
         for v in (self.scaled, self.clipped, self.shortfalls):
             w.u64(v)
+        if kept:
+            for v in lots:
+                w.f64(v)
 
     def load(self, r, lanes: int) -> None:
         """Load into a fresh portfolio of ``lanes`` lanes (the stream's); another count is corrupt."""
@@ -6262,8 +6271,12 @@ class Portfolio:
             for name in self._LANE:
                 getattr(self, name)[j] = r.f64()
         self.cash, self.last_t, self.costs, self.borrowed = r.f64(), r.f64(), r.f64(), r.f64()
-        self.stopped, self.liquidating = r.bool(), r.bool()
+        flags = r.u8()
+        r.check(flags <= (3 if self.last_close else 1), "a flag that is neither 0 nor 1")
+        self.stopped, self.liquidating = flags & 1 == 1, r.bool()
         self.scaled, self.clipped, self.shortfalls = r.u64(), r.u64(), r.u64()
+        if flags & 2:
+            self.pend_lot[:] = [r.f64() for _ in range(n)]
 
     # --- pieces --------------------------------------------------------------------
     def _p(self, x) -> float:
@@ -6591,11 +6604,12 @@ class Portfolio:
             oj[nl:] = acct
 
     def _lots(self, present, lot) -> list:
-        """Each lane's lot on this row: its ``lot`` arg if present, else NaN
-        (fractional: an absent lane's arg isn't read). Scratch, sized with the lanes."""
+        """Each lane's lot on this row: its ``lot`` arg if present. An absent lane's arg isn't read: with
+        ``absent="last_close"``, where it can still trade, its lot is the one its order was sized with; else 0
+        (fractional). Scratch, sized with the lanes."""
         lots = self._lot
         for j in range(self.n):
-            lots[j] = lot[j] if present[j] else NAN
+            lots[j] = lot[j] if present[j] else self.pend_lot[j]
         return lots
 
     def _rebalancing(self, present, reb) -> bool:
@@ -6763,6 +6777,7 @@ class Portfolio:
             else:
                 self.pending[i] = d
                 self.pend_comm[i] = comm[i] if self.pre_trade else 0.0
+                self.pend_lot[i] = lot[i] if self.last_close and whole else 0.0
         return traded.value() / equity
 
 
