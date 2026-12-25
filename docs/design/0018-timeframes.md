@@ -114,7 +114,7 @@ The single condition behind steps 2 and 5 gives a rule that can be checked witho
 | `start`, `end` | the completed bucket's bounds | `Time` |
 | `date` | its trading date (days since the epoch, like `local_date`) | `Ratio` |
 
-`day.so_far` has the same value accessors (`first` to `ohlc`). `mean`, `vwap` and the like are compositions (`day.sum(px * vol) / day.sum(vol)`), and they tick on `day`.
+`day.so_far` has the same value accessors (`first` to `ohlc`). `mean`, `vwap` and the like are compositions (`day.sum(px * vol) / day.sum(vol)`), and they tick on `day`. Where `px` can be missing on a bar that has a volume, write `day.sum(where(isnan(px), float("nan"), vol))` in the denominator, or that volume is counted without its price.
 
 ### 3.5 Clocks
 
