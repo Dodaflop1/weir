@@ -474,6 +474,16 @@ class Units(unittest.TestCase):
             for n in range(1, 3001):
                 ends = np.array([0.0, (n - 1) * step])
                 self.assertIsNone(checks.units("t", ends, ends), (step, n))
+        for step in (1_000_000, 60_000_000, 3_600_000_000, 86_400_000_000):  # each bar's end: the first is one step
+            for n in range(2, 3001, 7):
+                t = np.arange(1.0, n + 1) * step
+                self.assertIsNone(checks.units("t", t, t), (step, n))
+        t = np.arange(1, 101) * 60_000_000
+        self.assertEqual(recorded(years.backtest, t=t)[1], [])
+        self.assertEqual(recorded(years.backtest, t=np.repeat(t, 2))[1], [])  # every time twice
+        long = pd.DataFrame({"t": np.repeat(t, 2)}, index=pd.MultiIndex.from_product([t, ["A", "B"]]))
+        self.assertEqual(recorded(years.backtest, long)[1], [])
+        self.assertEqual(recorded(years.backtest, long.drop(columns="t").assign(x=1.0))[1], [])
         live = years.live()
         self.assertEqual(recorded(lambda: [live.warmup(t=np.arange(k, k + 100) * 1_000_000)
                                            for k in range(0, 3000, 100)])[1], [])  # fed in parts, too
@@ -484,7 +494,9 @@ class Units(unittest.TestCase):
             return recorded(timed.backtest, t=t, close=np.ones(5))[1]
         for scale in (1, 1000):
             self.assertEqual(codes(-252_460_800, 1704153600, scale), ["W0983"])  # daily bars since 1962
-            self.assertEqual(codes(86_400, 1704153600, scale), ["W0983"])  # since 2 January 1970
+            days = pd.bdate_range("1970-01-02", "2024-01-02")  # a common first day: its number is one step from 0
+            t = np.asarray((days - pd.Timestamp("1970-01-01")) // pd.Timedelta("1s")) * scale
+            self.assertEqual(recorded(timed.backtest, t=t, close=np.ones(len(t)))[1], ["W0983"])
             self.assertEqual(codes(631_152_000, 631_152_005, scale), ["W0983"])  # 1990
             self.assertEqual(codes(631_151_900, 631_151_999, scale), [])  # all before 1990
             self.assertEqual(codes(0, 1704153600, scale), [])  # a 0 placeholder first
@@ -494,7 +506,8 @@ class Units(unittest.TestCase):
         def latest(t: Time, ev: Events(v=Ratio, bar="1D")) -> Ratio:
             return ev.v
         data = pd.DataFrame({"x": 0.0}, index=pd.date_range("2024-01-02", periods=6))
-        for known, want in (([0, 1704153600], ["W0983"]), ([0, 5], [])):  # known too early is lookahead: no 0 rule
+        for known, want in (([0, 1704153600], ["W0983"]), ([700_000_000, 1704153600], ["W0983"]), ([0, 5], [])):
+            # known too early is lookahead: only the 1990 rule
             ev = pd.DataFrame({"known_at": known, "v": [1.0, 2.0]})
             self.assertEqual(recorded(latest.backtest, data, ev=ev)[1], want)
 

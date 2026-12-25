@@ -369,6 +369,11 @@ def units(name: str, raw, us, event: bool = False) -> Finding | None:
     unit = clock.unit_of(us[-1]) if event else clock.unit_of(us[0], us[-1])
     if unit is None:
         return None
+    # each bar's end, counted from 0: the first is one step, in whole seconds (2 January 1970 in seconds isn't)
+    if not event and us[0] > 0 and us[0] % 1_000_000 == 0:
+        later = us[us > us[0]]
+        if len(later) and us[0] <= later.min() - us[0]:
+            return None
     import pandas as pd
     call = unit[1]
     if came == "text":
@@ -393,7 +398,8 @@ def pushed_unit(label: str, known_at, us: float, told: set) -> None:
 
 
 def _numbers(raw) -> str | None:
-    """"number" or "float" for times that came as numbers, "text" as text of numbers, None as dates (text of dates isn't read)."""
+    """"number" or "float" for times that came as numbers, "text" as text of numbers, None as dates
+    (text of dates isn't read)."""
     kind = getattr(getattr(raw, "dtype", None), "kind", None)  # pandas and numpy: no copy
     if kind is None or kind == "O":
         a = np.asarray(frames.time_values(raw))
@@ -447,7 +453,7 @@ def _panel_units(name: str, col) -> Finding | None:
     if not len(col) or not _numbers(col):
         return None
     us = clock.to_us(frames.time_values(col), name)
-    return units(name, col, np.array([us.min(), us.max()]))
+    return units(name, col, np.unique(us))
 
 
 def alone(prog, dated: bool) -> Finding | None:
