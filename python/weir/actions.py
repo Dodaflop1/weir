@@ -71,54 +71,65 @@ def is_event_table(table) -> bool:
     return "known_at" in cols and "effective" in cols and "kind" not in cols
 
 
-def _is_dates(values) -> bool:
-    """A column of dates: ``datetime.date`` objects, ``datetime64[D]``, or strings with no time of day."""
-    arr = np.asarray(values.to_numpy() if hasattr(values, "to_numpy") else list(values))
-    if arr.dtype.kind == "M":
-        return np.datetime_data(arr.dtype)[0] in ("D", "W", "M", "Y")
-    present = [v for v in arr.tolist() if v is not None and not (isinstance(v, float) and v != v)]
-    if not present:
-        return False
-    if all(isinstance(v, _dt.date) and not isinstance(v, _dt.datetime) for v in present):
-        return True
-    return all(isinstance(v, str) and len(v.strip()) == 10 for v in present)
+def _is_date(v) -> bool:
+    """Whether one value is a date, not a time: a ``datetime.date``, a ``datetime64`` in days, or text with no time of
+    day."""
+    if isinstance(v, np.datetime64):
+        return np.datetime_data(v.dtype)[0] in ("D", "W", "M", "Y")
+    if isinstance(v, str):
+        return len(v.strip()) == 10
+    return isinstance(v, _dt.date) and not isinstance(v, _dt.datetime)
 
 
 def _instants(values, tz, what, at) -> np.ndarray:
-    """``values`` as float µs (NaN where missing). Dates need ``tz``: ``at="start"`` reads a date as the start of
-    that local day (an action's effective date: pre-market bars on the ex-date trade in new shares), ``at="end"``
-    as its end (an announcement date, as design 0023 D2 reads a date). Naive times are UTC, or local times in
-    ``tz`` when it is given."""
+    """``values`` as float µs (NaN where missing), each read by its own type, so no row changes how another is read.
+    Dates need ``tz``: ``at="start"`` reads a date as the start of that local day (an action's effective date:
+    pre-market bars on the ex-date trade in new shares), ``at="end"`` as its end (an announcement date, as design 0023
+    D2 reads a date). Naive times are UTC, or local times in ``tz`` when it is given; numbers are microseconds."""
     import pandas as pd
 
     from . import calendars as cals
     from .clock import dates_to_us, to_us
-    s = pd.Series(values.to_numpy() if hasattr(values, "to_numpy") else list(values), dtype=object)
+    given = list(values.to_numpy() if hasattr(values, "to_numpy") else values)
+    s = np.empty(len(given), dtype=object)
+    for i, v in enumerate(given):  # one by one: a `datetime64` in days keeps its unit, and is a date
+        s[i] = v
+    s = pd.Series(s, dtype=object)
     missing = s.isna().to_numpy() | s.map(lambda v: isinstance(v, str) and not v.strip()).to_numpy()
     out = np.full(len(s), np.nan)
-    if missing.all():
-        return out
-    present = s[~missing]
-    if all(isinstance(v, (int, float, np.integer, np.floating)) and not isinstance(v, bool) for v in present):
-        out[~missing] = np.asarray(present.tolist(), dtype=np.float64)  # microseconds, as Weir's engines take them
-        return out
-    if _is_dates(present):
+    kinds = np.array(["" if gone else
+                      "number" if isinstance(v, (int, float, np.integer, np.floating)) and not isinstance(v, bool) else
+                      "date" if _is_date(v) else "text" if isinstance(v, str) else
+                      "aware" if getattr(v, "tzinfo", None) is not None else "time"
+                      for v, gone in zip(s, missing)], dtype=object)
+    rows = {k: np.flatnonzero(kinds == k) for k in ("number", "date", "text", "aware", "time")}
+    if len(rows["number"]):  # microseconds, as Weir's engines take them
+        out[rows["number"]] = np.asarray(s.iloc[rows["number"]].tolist(), dtype=np.float64)
+    if len(rows["date"]):
         if tz is None:
             raise ValueError(f"`{what}` holds dates: say which time zone a date is in, "
                              f"`weir.actions.events(table, tz=\"America/New_York\")` (a date means the "
                              f"{'start' if at == 'start' else 'end'} of that local day)")
-        days = pd.to_datetime(present.astype(str)).to_numpy().astype("datetime64[D]")
+        text = [i for i in rows["date"] if isinstance(s.iloc[i], str)]
+        if text and len(rows["text"]):
+            raise ValueError(f"`{what}` is text that mixes dates (row {int(text[0])}: {s.iloc[text[0]]!r}) and times "
+                             f"(row {int(rows['text'][0])}: {s.iloc[rows['text'][0]]!r}): a date means the "
+                             f"{'start' if at == 'start' else 'end'} of its day, so give a time on every row, or "
+                             "`datetime.date` and `datetime` objects, which can be told apart")
+        days = np.array([np.datetime64(str(v).strip(), "D") if not isinstance(v, np.datetime64) else
+                         v.astype("datetime64[D]") for v in s.iloc[rows["date"]]], dtype="datetime64[D]")
         if at == "end":
-            out[~missing] = dates_to_us(days, tz, at="end")
+            out[rows["date"]] = dates_to_us(days, tz, at="end")
         else:
             z = cals.zone(tz)
-            out[~missing] = [float(cals.instant(d.astype(_dt.date), _dt.timedelta(0), z)) for d in days]
-        return out
-    stamps = pd.to_datetime(present.tolist())
-    idx = pd.DatetimeIndex(stamps)
-    if idx.tz is None:
-        idx = idx.tz_localize(tz if tz is not None else "UTC", nonexistent="shift_forward", ambiguous="NaT")
-    out[~missing] = to_us(idx, what)
+            out[rows["date"]] = [float(cals.instant(d.astype(_dt.date), _dt.timedelta(0), z)) for d in days]
+    for kind in ("text", "aware", "time"):
+        if not len(rows[kind]):
+            continue
+        idx = pd.DatetimeIndex(pd.to_datetime(s.iloc[rows[kind]].tolist(), utc=kind == "aware"))
+        if idx.tz is None:
+            idx = idx.tz_localize(tz if tz is not None else "UTC", nonexistent="shift_forward", ambiguous="NaT")
+        out[rows[kind]] = to_us(idx, what)
     return out
 
 
@@ -180,8 +191,8 @@ def events(table, *, tz: str | None = None):
                            f"`split`, `cash` and `roll` (and `instrument` on a panel); missing `{missing[0]}`. A "
                            "table with `kind` and `value` columns instead is converted, with the other fields at "
                            f"their defaults {DEFAULTS}")
-        known = _instants(pd.Series(_values(cols["known_at"])), tz, "known_at", "end")
-        effective = _instants(pd.Series(_values(cols["effective"])), tz, "effective", "start")
+        known = _instants(_values(cols["known_at"]), tz, "known_at", "end")
+        effective = _instants(_values(cols["effective"]), tz, "effective", "start")
         fields = [np.asarray(_values(cols[f]), dtype=np.float64) for f in ("split", "cash", "roll")]
         validate(effective, *fields, _table_row)
         _warn_late(known, effective)
@@ -205,10 +216,10 @@ def events(table, *, tz: str | None = None):
         i = int(wrong[0])
         raise ValueError(f"{_table_row(i)} has value {frame['value'].iloc[i]!r}: every value is finite and positive "
                          "(a split's new shares per old, a dividend's cash per share, a roll's new / old)")
-    effective = _instants(frame["effective"], tz, "effective", "start")
+    effective = _instants(_values(cols["effective"]), tz, "effective", "start")
     known = effective.copy()
     if "announced" in frame:
-        announced = _instants(frame["announced"], tz, "announced", "end")
+        announced = _instants(_values(cols["announced"]), tz, "announced", "end")
         known = np.where(np.isnan(announced), effective, announced)
     out = {}
     if "instrument" in frame:
@@ -228,7 +239,7 @@ def effective_us(ev, tz: str | None = None) -> np.ndarray:
     import pandas as pd
     col = ev["effective"]
     if isinstance(getattr(col, "dtype", None), pd.DatetimeTZDtype) or np.asarray(_values(col)).dtype.kind == "M":
-        return _instants(pd.Series(_values(col)), tz, "effective", "start")
+        return _instants(_values(col), tz, "effective", "start")
     return np.asarray(col, dtype=np.float64)
 
 

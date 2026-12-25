@@ -57,6 +57,15 @@ def _check_action(values, known, label) -> None:
         warnings.warn(actions.late_warning(f"an action of `{label}` was"), _warning(), stacklevel=5)
 
 
+def _refuse_date(value, field, label) -> None:
+    """A live action's time given as a date: a backtest reads one only with ``tz=``, which a push doesn't have."""
+    from .actions import _is_date
+    if _is_date(value):
+        raise ValueError(f"`{field}` of `{label}` is a date ({value!s}), not a time: push the time itself. In a "
+                         "backtest's table, `weir.actions.events(table, tz=...)` reads an `effective` date as the start "
+                         "of that local day, and an `announced` date as its end")
+
+
 def _us(value, name: str) -> float:
     """A timestamp as float microseconds, converted the way a backtest converts
     the timestamp level of a long frame (so the two agree to the bit)."""
@@ -176,6 +185,8 @@ class LiveEvents:
         declared = [f for f, _ in decl.fields]
         if decl.actions:  # design 0020: a split, a dividend or a roll; the other fields keep their defaults
             from .actions import DEFAULTS
+            _refuse_date(fields.get("effective"), "effective", name if instrument is None else f"{name}` of "
+                         f"`{instrument}")
             fields = {**DEFAULTS, **fields}
         unknown = [f for f in fields if f not in declared]
         if unknown:
@@ -502,6 +513,7 @@ class LiveSplits:
         effective time and q): warned W0219, and ignored, so a split pushed twice (again after a restore, or after
         a warmup whose table had it) never applies twice. Values that don't parse are left to the push's checks,
         but for text that isn't a time: refused here, before the action is queued anywhere."""
+        _refuse_date(effective, "effective", label)
         stamp = _pandas().Timestamp(effective) if isinstance(effective, str) else effective
         try:
             eff = _event_value(stamp, _time_type(), label, "effective")
@@ -526,6 +538,7 @@ class LiveSplits:
         eff = _event_value(stamp(effective) if isinstance(effective, str) else effective, _time_type(), label,
                            "effective")
         if not checked:
+            _refuse_date(known_at, "known_at", label)
             q, d, r = (_number(v, label, f) for v, f in ((split, "split"), (cash, "cash"), (roll, "roll")))
             known = _us(stamp(known_at) if isinstance(known_at, str) else known_at, f"known_at` of `{label}")
             _check_action([eff, q, d, r], known, label)

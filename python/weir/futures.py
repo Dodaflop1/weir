@@ -325,6 +325,11 @@ def _instants(values, what) -> np.ndarray:
     out = np.full(len(s), np.nan)
     present = s.notna().to_numpy()
     if present.any():
+        number = present & s.map(lambda v: isinstance(v, (int, float, np.integer, np.floating))
+                                 and not isinstance(v, bool)).to_numpy(dtype=bool)
+        out[number] = np.asarray(s[number].tolist(), dtype=np.float64)  # microseconds, also beside datetimes
+        present = present & ~number
+    if present.any():
         idx = pd.DatetimeIndex(pd.to_datetime(s[present].tolist()))
         if idx.tz is None:
             idx = idx.tz_localize("UTC")
