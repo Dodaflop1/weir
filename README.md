@@ -418,12 +418,12 @@ weir explain L0102                                               # what a code m
 | L0152 | `merge_asof` with `direction="forward"` or `"nearest"` |
 | L0153 | A scaler or model fitted before the data is split into training and test sets |
 
-**A clean run doesn't mean the code has no lookahead.** The linter finds common patterns written in common ways, and `weir explain L0100` lists what it can't see. Polars code is covered where its method names are the same as pandas'. We ran it on public code and had each warning judged in context by AI readers, not by a person:
+**A clean run doesn't mean the code has no lookahead.** The linter finds common patterns written in common ways, and `weir explain L0100` lists what it can't see. Polars code is covered where its method names are the same as pandas'. We ran it on public code and had two AI readers, not people, judge each warning separately:
 
-- **Is a warning right?** On 97 files of trading research, 40 of 41 warnings were. Many of those were copies of one another. Among 40 different warnings from 379 files, 35 were right (88%), and among 40 from libraries and textbooks, 30 were (75%).
-- **Does it matter?** Between a quarter and a third of the warnings reached a feature, a signal, a model or an evaluation. The rest were labels, charts and teaching examples.
-- **What does it miss?** It found 14 of the 45 mistakes that mattered in those 97 files.
-- **L0151 is the weakest rule.** On files chosen for `resample`, 10 of 27 warnings were right. Most of the others were weekly or monthly bins joined onto daily rows, where the label is usually safe.
+- **Is a warning right?** Both readers agreed that it was for 237 of 329 (72%). It depends on the rule: L0101, L0105 and L0153 were right at least 94% of the time, and L0103, L0104 and L0152 about 80%.
+- **L0102 and L0151 are often wrong.** L0102 was right in 23 of 76: it can't tell a price history from a table of patients or of one day's stocks. L0151 was right in 3 of 12.
+- **Does it matter?** About a third of the warnings reached a feature, a signal, a model or an evaluation. The rest were wrong, or were labels, charts and teaching examples.
+- **What does it miss?** It found 14 of the 45 mistakes that mattered in 97 files that were read line by line.
 
 Silence a finding with `# weir: ignore[L0102]` on its line, or `# weir: ignore-file[L0102]` at the top of a file. `[tool.weir.lint]` in `pyproject.toml` takes `select`, `ignore`, `exclude` and `notes = false`. From Python, `weir.lint.lint_paths(["research/"])` gives the findings as objects.
 

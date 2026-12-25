@@ -1,6 +1,6 @@
 # Design: `weir lint`, a lookahead linter for pandas research (LUC-91)
 
-Status: **Approved (owner, 11 Dec 2026)**, with every recommended answer to §10's questions accepted. Phases 1 and 2 are built (§11 and §12); phase 3 is not. The measurements in §7 come from a throwaway prototype run on public notebooks and scripts. Neither the prototype nor any of that code is committed; the corpus is described by link.
+Status: **Approved (owner, 11 Dec 2026)**, with every recommended answer to §10's questions accepted. Phases 1 and 2 are built (§11 and §12); phase 3 is not. §13 measures each rule: only L0101 and L0105 reach the 80% bound. The measurements in §7 come from a throwaway prototype run on public notebooks and scripts. Neither the prototype nor any of that code is committed; the corpus is described by link.
 
 ## 1. Problem
 
@@ -518,5 +518,63 @@ The second set of queries:
 - [todhm/pattern-finder: `weinstein_stage.py`](https://github.com/todhm/pattern-finder/blob/c386e3801e4f9956332b8127d141ee0ca76d9873/backtester/strategy/adapters/weinstein_stage.py)
 - [srikarnadella/sp500-screener: `screener.py`](https://github.com/srikarnadella/sp500-screener/blob/0d7bf32e97779a2f7cc9e4578b2082cb5a5183a3/screener.py)
 - [MingJunKo/rs-engine: `rs_engine.py`](https://github.com/MingJunKo/rs-engine/blob/539893e5393d6a2ad6e85fb11b1e606d4c2def39/rs_engine.py)
+
+</details>
+
+## 13. Independent evidence for each rule
+
+A fresh sample, asked for after §11 and §12, to say how far each rule can be trusted. The linter was frozen at `c24c626` and no rule changed while measuring or since.
+
+**The method was written down before the first search:**
+
+- **Lists** from GitHub's code search: one *neutral* list, from queries on trading research that name none of the patterns, and one for each rule. One file an owner over all lists, no owner from §7, §11 or §12, no tests, and only repositories with a licence file. Each list was ordered by SHA-256 and fixed before any file was fetched.
+- **Reading** a list in order until it gave 40 warnings, or to its end.
+- **Repeated code counted once**, within a file and between files, and at most three warnings a rule from one owner.
+- **Two AI readers judged every warning separately**, without each other's view or the author's. No person did. A warning counts as correct only if both said so.
+
+L0102, L0105 and L0151 fell short of 40, so a second search added files for them under the same rules. That was decided from the counts, before anything was judged. 798 files were read, and 329 warnings from 226 owners were judged. The rows below include the neutral list's warnings.
+
+| Rule | Judged | Correct | 95% lower bound | At least 80%? | Readers disagreed | Actionable |
+|---|---:|---:|---:|---|---:|---:|
+| L0101 | 50 | 47 (94%) | 83.5% | **yes** | 0 | 6 |
+| L0105 | 33 | 33 (100%) | 89.4% | **yes** | 0 | 6 |
+| L0153 | 25 | 24 (96%) | 79.6% | no, by a hair | 0 | 23 |
+| L0103 | 53 | 43 (81%) | 68.0% | no | 4 | 33 |
+| L0104 | 40 | 33 (82%) | 67.2% | no | 0 | 16 |
+| L0152 | 40 | 31 (78%) | 61.5% | no | 2 | 14 |
+| L0102 | 76 | 23 (30%) | 20.2% | no | 5 | 14 |
+| L0151 | 12 | 3 (25%) | 5.5% | no | 0 | 3 |
+| **All** | **329** | **237 (72%)** | **66.9%** | **no** | **11** | **115** |
+| Neutral list only | 40 | 33 (82%) | 67.2% | no | 3 | 21 |
+
+Counting the 11 disputed warnings as correct changes no answer in the "at least 80%" column.
+
+- **L0102 fails where the rows aren't a time series:** patients, basketball players, houses, one day's stocks. Its searches found a lot of such code, so 30% is harsher than trading research deserves; but on the neutral list, which is trading research, it was right in 5 of 10. The syntax doesn't show what a row is.
+- **L0151:** five of its nine wrong warnings are week, month or quarter bins on daily rows, which §3 flags on purpose. Without them it was right in 3 of 7. Only 12 warnings turned up in 119 files, so the figure is rough.
+- **L0152 and L0104** are wrong mostly on keys and rows that aren't times (battery charge, genome position, classification thresholds), and L0104 also where the window is shifted afterwards, so that it lands once complete (3).
+- **L0103** is wrong mostly where nothing is left to fill (7 of 10, 3 of them disputed).
+- **§12's 35 of 35 for L0104 and 10 of 10 for L0152 were too kind.** One reader judged them, and counted at least two windows whose rows weren't times as correct.
+
+The files, with their commits, are in [`0029-evidence-files.txt`](0029-evidence-files.txt). The lists' SHA-256 are `bc39ce2cab06337504732e05727b524efa6d048078e14c14845449b9a4085865` and, for the second search, `7e3cc6f0f0b16734ada09e3f968fdfd986e3727d7794232332ea956936e5ff45`.
+
+<details><summary>Queries</summary>
+
+The first search:
+
+- neutral: `pandas backtest strategy close returns signal language:python`; `pandas trading strategy moving average close language:"Jupyter Notebook"`; `pandas stock features model predict close volume language:python`; `pandas stock prediction close volume features language:"Jupyter Notebook"`; `pandas momentum factor returns portfolio close language:python`; `pandas pairs trading spread close language:"Jupyter Notebook"`
+- L0101: `close shift(-1) signal pandas language:python`; `close shift(-1) pandas stock language:"Jupyter Notebook"`
+- L0102: `close mean() std() zscore spread pandas stock language:python`; `"- df.mean()) / df.std()" stock close language:"Jupyter Notebook"`; `fillna(df.mean()) stock close pandas language:python`
+- L0103: `bfill() close stock pandas language:python`; `fillna method="bfill" close stock language:"Jupyter Notebook"`; `interpolate() close price pandas returns language:python`
+- L0104: `rolling center=True price volume pandas language:python`; `rolling center=True stock price language:"Jupyter Notebook"`
+- L0105: `date shift(-1) last bar session pandas close language:python`; `"dt.date.shift(-1)" close language:python`; `"date.shift(-1)" pandas language:"Jupyter Notebook"`
+- L0151: `resample last reindex method="ffill" close ema language:python`; `resample("4h") agg reindex ffill close language:python`; `resample("D") merge_asof daily close intraday language:python`; `resample("W") last reindex ffill close language:"Jupyter Notebook"`
+- L0152: `merge_asof direction="forward" timestamp price language:python`; `merge_asof direction="nearest" timestamp price language:python`; `merge_asof direction language:"Jupyter Notebook"`
+- L0153: `StandardScaler fit_transform train_test_split close stock language:python`; `MinMaxScaler fit_transform close train_size lstm stock language:python`; `MinMaxScaler fit_transform Close stock lstm language:"Jupyter Notebook"`
+
+The second search (two L0102 queries were refused by GitHub's parser, and two for L0151 failed):
+
+- L0102: `(x - x.mean()) / x.std() returns factor pandas language:python`; `min max normalize (df - df.min()) / (df.max() - df.min()) price language:python`; `stats.zscore close returns pandas language:python`; `quantile(0.95) volume close dataframe filter language:python`; `normalize mean std returns price series language:"Jupyter Notebook"`
+- L0105: `shift(-1) dt.date last bar of day intraday language:python`; `index.date shift(-1) end of day close intraday language:python`; `next_date shift(-1) dataframe trading language:python`; `"timestamp"].shift(-1) price bars language:python`; `date shift(-1) trades holding period language:"Jupyter Notebook"`
+- L0151: `resample 1D last reindex(df.index, method="ffill") language:python`; `htf resample agg reindex ffill trend language:python`; `df_4h resample reindex df.index ffill rsi language:python`; `daily resample("D") last df["daily"] ffill intraday language:python`; `weekly resample("W") reindex ffill sma daily language:python`; `resample("1h") last merge_asof 5min close language:python`; `higher timeframe resample 1h ema reindex method ffill language:python`; `resample("ME") last reindex ffill momentum weights language:python`; `resample("M") last reindex method ffill signal positions language:python`; `daily_close resample reindex ffill minute language:python`; `resample reindex ffill language:"Jupyter Notebook"`; `resample("W-FRI") reindex ffill language:"Jupyter Notebook"`; `multi timeframe resample ffill join close language:"Jupyter Notebook"`
 
 </details>
