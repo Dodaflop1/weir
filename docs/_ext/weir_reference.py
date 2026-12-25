@@ -16,7 +16,7 @@ are not committed, so they can't go stale:
   export in no group, a name in two groups, or a group naming something that
   isn't exported fails the build. Each entry has a permanent anchor, its name
   (``/reference/operators/#ema``, D14).
-* **Submodules:** the public names of the nine public submodules
+* **Submodules:** the public names of the ten public submodules
   (``SUBMODULES``), and what is private (``PRIVATE_ATTRIBUTES``; design
   0042, D1 and D2). A name that is gone, a module whose
   ``__all__`` says otherwise, or a module of the package that is neither public
@@ -119,7 +119,7 @@ GROUPS: list[tuple[str, str, list[str]]] = [
 
 PROVISIONAL = "**Provisional.** "   # how a provisional submodule's intro starts
 
-# The nine public submodules (design 0042, Appendix A, and `run` and `reconcile`, added later): (module, intro, public names).
+# The ten public submodules (design 0042, Appendix A, and three added later): (module, intro, public names).
 # `None` means its `__all__`.
 SUBMODULES: list[tuple[str, str, list[str] | None]] = [
     ("research", "Judging a signal or a backtest, outside `@signal`.",
@@ -142,6 +142,7 @@ SUBMODULES: list[tuple[str, str, list[str] | None]] = [
      "release, with a changelog entry. So may the files a run writes.", None),
     ("reconcile", "Real fills against the model's. `weir.reconcile` is the module: its function is "
      "`weir.reconcile.reconcile`.", None),
+    ("reconcile_adapters", "Files exported from a broker, as a fill record for `weir.reconcile`.", None),
 ]
 
 # How a private module's docstring says so.

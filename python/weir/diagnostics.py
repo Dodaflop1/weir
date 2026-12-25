@@ -1079,6 +1079,20 @@ data's most common spacing puts settlements on the wrong bars. Give the
 strategy the length of its bars (`bar="1h"`, `bar="1D"`)."""
 
 
+EXPLANATIONS["W0945"] = """Too few fills to estimate a cost.
+
+`Reconciliation.costs()` (`weir.reconcile`, design 0031) turns the slippage
+measured on real fills into a new `Costs`. It refuses below 20 sessions or 30
+fills. The fills of one day share its liquidity and its volatility, so a few
+days say little however many fills they have, and a cost that is too low makes
+every later backtest too good.
+
+Reconcile again when the record is longer. `costs(force=True)` gives the
+estimate anyway: it then warns with this code, and the comment to paste above
+the new `Costs` says that it was forced. `min_sessions=` and `min_fills=` set
+other limits. One session alone is always refused: it has no interval."""
+
+
 EXPLANATIONS["W0946"] = """Runtime warning: the account isn't trading the model.
 
 A reconciliation of real fills with a strategy's own (`weir.reconcile`, design

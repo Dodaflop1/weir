@@ -2785,6 +2785,7 @@ weir.reconcile.Fills.frame[side]: column
 weir.reconcile.Fills.frame[time]: column
 weir.reconcile.Fills.revisions: attribute, number
 weir.reconcile.Fills.sha256: attribute, str
+weir.reconcile.Fills.skipped: attribute, dict
 weir.reconcile.Fills.write: method
 weir.reconcile.Fills.write(): gives nothing
 weir.reconcile.Fills.write(path): argument 1, required
@@ -2810,9 +2811,51 @@ weir.reconcile.Gap.total[gap]: key: number
 weir.reconcile.Gap.total[price]: key: number
 weir.reconcile.Gap.total[quantity]: key: number
 weir.reconcile.PrivacyWarning: exception (UserWarning, Warning)
+weir.reconcile.ProposedCosts: class
+weir.reconcile.ProposedCosts.capacity: attribute
+weir.reconcile.ProposedCosts.costs: attribute, weir.Costs
+weir.reconcile.ProposedCosts.estimates: attribute, DataFrame
+weir.reconcile.ProposedCosts.estimates[a]: column
+weir.reconcile.ProposedCosts.estimates[a_bps]: column
+weir.reconcile.ProposedCosts.estimates[fills]: column
+weir.reconcile.ProposedCosts.estimates[high]: column
+weir.reconcile.ProposedCosts.estimates[low]: column
+weir.reconcile.ProposedCosts.estimates[miss_per_unit]: column
+weir.reconcile.ProposedCosts.estimates[miss_percent]: column
+weir.reconcile.ProposedCosts.estimates[sessions]: column
+weir.reconcile.ProposedCosts.provenance: attribute, str
+weir.reconcile.ProposedCosts.table: attribute, DataFrame
+weir.reconcile.ProposedCosts.table[current]: column
+weir.reconcile.ProposedCosts.table[estimate]: column
+weir.reconcile.ProposedCosts.table[high]: column
+weir.reconcile.ProposedCosts.table[low]: column
+weir.reconcile.ProposedCosts.table[note]: column
+weir.reconcile.ProposedCosts.table[proposed]: column
 weir.reconcile.Reconciliation: class
 weir.reconcile.Reconciliation.assumed: attribute, list
 weir.reconcile.Reconciliation.book: attribute, str
+weir.reconcile.Reconciliation.capacity: attribute
+weir.reconcile.Reconciliation.capacity[a]: column
+weir.reconcile.Reconciliation.capacity[a_model]: column
+weir.reconcile.Reconciliation.capacity[fill_model]: column
+weir.reconcile.Reconciliation.capacity[fill_real]: column
+weir.reconcile.Reconciliation.capacity[orders]: column
+weir.reconcile.Reconciliation.capacity[over]: column
+weir.reconcile.Reconciliation.capacity[partial]: column
+weir.reconcile.Reconciliation.capacity[real_missed]: column
+weir.reconcile.Reconciliation.commissions: attribute, DataFrame
+weir.reconcile.Reconciliation.commissions[current]: column
+weir.reconcile.Reconciliation.commissions[implied]: column
+weir.reconcile.Reconciliation.commissions[largest_miss]: column
+weir.reconcile.Reconciliation.commissions[reproduces]: column
+weir.reconcile.Reconciliation.costs: method
+weir.reconcile.Reconciliation.costs(): gives weir.reconcile.ProposedCosts
+weir.reconcile.Reconciliation.costs(by): argument 3, default None
+weir.reconcile.Reconciliation.costs(force): keyword, default False
+weir.reconcile.Reconciliation.costs(level): argument 2, default 0.95
+weir.reconcile.Reconciliation.costs(min_fills): keyword, default 30
+weir.reconcile.Reconciliation.costs(min_sessions): keyword, default 20
+weir.reconcile.Reconciliation.costs(pick): argument 1, default 'upper'
 weir.reconcile.Reconciliation.currency: attribute, str
 weir.reconcile.Reconciliation.divergence: attribute, DataFrame
 weir.reconcile.Reconciliation.divergence[cause]: column
@@ -2821,6 +2864,11 @@ weir.reconcile.Reconciliation.divergence[model]: column
 weir.reconcile.Reconciliation.divergence[real]: column
 weir.reconcile.Reconciliation.divergence[time]: column
 weir.reconcile.Reconciliation.fills: attribute, weir.reconcile.Fills
+weir.reconcile.Reconciliation.financing: attribute, DataFrame
+weir.reconcile.Reconciliation.financing[difference]: column
+weir.reconcile.Reconciliation.financing[model]: column
+weir.reconcile.Reconciliation.financing[rate]: column
+weir.reconcile.Reconciliation.financing[recorded]: column
 weir.reconcile.Reconciliation.gap: attribute, weir.reconcile.Gap
 weir.reconcile.Reconciliation.left_out: attribute, number
 weir.reconcile.Reconciliation.orders: attribute, DataFrame
@@ -2960,6 +3008,31 @@ weir.reconcile.reconcile(match): keyword, default 'id'
 weir.reconcile.reconcile(seed): keyword, default 0
 weir.reconcile.reconcile(strategy): argument 1, required
 weir.reconcile.reconcile(tz): keyword, default None
+weir.reconcile_adapters: module
+weir.reconcile_adapters.alpaca_activities: function
+weir.reconcile_adapters.alpaca_activities(book): keyword, default ''
+weir.reconcile_adapters.alpaca_activities(orders): keyword, default None
+weir.reconcile_adapters.alpaca_activities(path): argument 1, required
+weir.reconcile_adapters.alpaca_activities(strict_private): keyword, default False
+weir.reconcile_adapters.alpaca_activities(universe): keyword, default None
+weir.reconcile_adapters.binance_trades: function
+weir.reconcile_adapters.binance_trades(book): keyword, default ''
+weir.reconcile_adapters.binance_trades(income): keyword, default None
+weir.reconcile_adapters.binance_trades(orders): keyword, default None
+weir.reconcile_adapters.binance_trades(path): argument 1, required
+weir.reconcile_adapters.binance_trades(strict_private): keyword, default False
+weir.reconcile_adapters.binance_trades(universe): keyword, default None
+weir.reconcile_adapters.ibkr_flex: function
+weir.reconcile_adapters.ibkr_flex(book): keyword, default ''
+weir.reconcile_adapters.ibkr_flex(path): argument 1, required
+weir.reconcile_adapters.ibkr_flex(strict_private): keyword, default False
+weir.reconcile_adapters.ibkr_flex(tz): keyword, required
+weir.reconcile_adapters.ibkr_flex(universe): keyword, default None
+weir.reconcile_adapters.oanda_transactions: function
+weir.reconcile_adapters.oanda_transactions(book): keyword, default ''
+weir.reconcile_adapters.oanda_transactions(path): argument 1, required
+weir.reconcile_adapters.oanda_transactions(strict_private): keyword, default False
+weir.reconcile_adapters.oanda_transactions(universe): keyword, default None
 weir.research: module
 weir.research.choice: class
 weir.research.choice(options): argument 1, required

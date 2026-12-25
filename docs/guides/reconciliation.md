@@ -125,6 +125,49 @@ Name: gap, dtype: float64
 
 The model's equity less that of an account with the real fills, split exactly into four causes: `price` (the same orders, filled at other prices), `commission`, `quantity` (units one side held and the other didn't) and `financing`. `rec.gap.bars` has them at every bar. If the record gives no commissions or no charges, the model's are taken and the report says so.
 
+## Putting the measured cost in the next backtest
+
+```python
+proposal = rec.costs()
+print(proposal.table[["current", "estimate", "high", "proposed"]].round(4))
+print(proposal.provenance)
+```
+
+```text
+             current  estimate   high  proposed
+field                                          
+slippage        0.01    0.0289  0.031     0.031
+half_spread     0.00       NaN    NaN     0.000
+# measured 2026-01-05..2026-02-03 (30 sessions, 397 fills, book "sim"): slippage 0.0288754 per unit,
+#   95% upper 0.0309579 (estimate + t(29) x session-bootstrap SE, 10000 resamples, seed 0);
+#   fills sha256 6e13e42a8548af84; weir.reconcile 1
+```
+
+`proposal.costs` is a new `Costs`. **Weir never puts it into a strategy itself:** write it into your code, with the comment above it. The strategy is then another program, with another fingerprint and other order ids.
+
+- **It proposes the upper end of the interval,** not the mean, because a cost that is too low makes every later backtest too good. `pick="estimate"` proposes the mean.
+- **It refuses below 20 days or 30 fills** (W0945). `force=True` gives the number anyway, and the comment then says so.
+- **The whole move becomes `slippage`,** and `half_spread` becomes 0, unless the record has the quote (`bid` and `ask`) of every fill. With prices on a tick grid the proposal is whole ticks, rounded up. A cost measured below 0 is proposed as 0.
+- **With `capacity=`,** the price impact is measured beside the slippage and proposed as `proposal.capacity`, and `rec.capacity` compares what the broker filled with the volume cap.
+- **Commissions aren't estimated,** since your broker's price list says what they are. `rec.commissions` tells you which of the three rates in `Costs` gives the ones you paid.
+
+`rec.financing` puts the funding, borrow fees and interest you were charged beside the model's, per day.
+
+## Files from a broker
+
+`weir.reconcile_adapters` turns a file you exported yourself into a fill record:
+
+| Function | The export |
+|---|---|
+| `alpaca_activities(path, orders=)` | account activities and orders, as JSON |
+| `oanda_transactions(path)` | v20 transactions, as JSON |
+| `binance_trades(path, orders=, income=)` | `myTrades` (spot) or `userTrades` (futures), with `allOrders` and the futures income history, as JSON |
+| `ibkr_flex(path, tz=)` | a Flex query as XML: trades at the level of detail Execution, with the audit trail fields for your order ids |
+
+Alpaca's and Binance's fills name an order by the broker's number only, so give the file of orders too: it has both ids. Without it, `reconcile(..., match="id_then_nearest")` matches a fill to the nearest order of the same instrument and side, and counts those apart. `universe=` maps the broker's symbols to yours. `fills.skipped` counts what a record has no place for, such as dividends.
+
+These were written from the brokers' published formats and tested on made-up files, not on a real account's. Compare the first record with your statement.
+
 ## Keep it private
 
 A fill record is account data.

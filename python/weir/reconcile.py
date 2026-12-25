@@ -33,12 +33,14 @@ from fractions import Fraction
 import numpy as np
 
 from . import calendars, clock, engine_py, panel
-from .diagnostics import WeirWarning
+from .diagnostics import Diagnostic, WeirError, WeirWarning
 from .overfitting import _t_quantile
 from .run.orders import LEVEL, PortfolioOrders, StrategyOrders, order_id
 from .run.paper import FILL_COLUMNS
+from .sums import matmul
 
-__all__ = ["reconcile", "read_fills", "order_id", "Fills", "Reconciliation", "Gap", "SimBroker", "PrivacyWarning"]
+__all__ = ["reconcile", "read_fills", "order_id", "Fills", "Reconciliation", "Gap", "ProposedCosts",
+           "SimBroker", "PrivacyWarning"]
 
 VERSION = "# weir-fills 1"
 OUTCOMES = ("cancel", "reject", "expire")
@@ -174,11 +176,12 @@ def _text(x) -> str:
 
 class Fills:
     """A fill record, checked: ``frame`` (its rows, as text), ``duplicates`` and ``revisions`` (how many rows were
-    dropped as repeated, or replaced an earlier one), ``books``, and ``sha256``, a hash of what the rows say, the same
-    whatever their order in the file. ``write(path)`` writes it as a record. ``rows`` is private."""
+    dropped as repeated, or replaced an earlier one), ``skipped`` (what an adapter left out of a broker's export,
+    and how often), ``books``, and ``sha256``, a hash of what the rows say, the same whatever their order in the file. ``write(path)`` writes it as a record. ``rows`` is private."""
 
     def __init__(self, rows, duplicates=0, revisions=0):
         self.rows, self.duplicates, self.revisions = rows, duplicates, revisions
+        self.skipped: dict = {}
         self.books = sorted({r.book for r in rows})
 
     @classmethod
@@ -592,6 +595,10 @@ class _Model:
                 if f.code == engine_py.LIQUIDATION:
                     f.cost += dec(fee * ((aq * bc["pv"]) * abs(f.pf)))
             if impacts is not None:
+                if late and any(f.code in (engine_py.STOP, engine_py.TARGET) for f in exits):
+                    raise ValueError(f"`{p.name}` can't be reconciled yet: with `capacity=`, a stop or target that fills "
+                                     "on its entry's own bar has a price before costs that no column holds. With percent "
+                                     "costs (`Costs(slippage_pct=...)`) it has one")
                 money = impacts.bar(t, [(f.slot, f.code, f.pf, f.qf, 1.0 if f.qf > 0 else -1.0) for f in here])
                 for f, (raw, volume, u), paid in zip(here, impacts.read, money, strict=True):
                     f.raw = dec(raw) * tick if tick is not None else dec(raw)
@@ -819,7 +826,7 @@ def _resampled(sums, seed, resamples) -> np.ndarray:
     """``resamples`` draws of whole sessions, with replacement: each one's sums. ``sums``: a row per session."""
     n = len(sums)
     draws = np.random.default_rng(seed).multinomial(n, np.full(n, 1.0 / n), size=resamples)
-    return draws @ sums
+    return matmul(draws.astype(np.float64), sums)
 
 
 def _by_session(sessions, *columns) -> np.ndarray:
@@ -845,6 +852,28 @@ def _mean(sessions, w, a, seed=0, resamples=RESAMPLES) -> tuple:
     return mean, float(np.std(draws[:, 0] / draws[:, 1], ddof=1)), len(sums)
 
 
+def _solve(sums) -> tuple:
+    """``(s0, k)`` of 0021's fit ``a = s0 + k * x`` by weighted least squares, from (…, 5) sums of ``w``, ``wx``,
+    ``wxx``, ``wa`` and ``wxa``; NaN where every ``x`` is the same."""
+    w, wx, wxx, wa, wxa = np.moveaxis(np.asarray(sums, dtype=float), -1, 0)
+    det = w * wxx - wx * wx
+    with np.errstate(divide="ignore", invalid="ignore"):
+        k = np.where(det > 1e-12 * w * wxx, (w * wxa - wx * wa) / det, NAN)
+        return (wa - k * wx) / w, k
+
+
+def _impact_fit(sessions, w, a, x, seed=0, resamples=RESAMPLES) -> tuple:
+    """``((s0, its error), (k, its error), sessions)`` with ``x`` the price times the root of the participation: ``s0``
+    in price units, ``k`` a fraction of the price (0021)."""
+    w, a, x = (np.asarray(v, dtype=float) for v in (w, a, x))
+    sums = _by_session(sessions, w, w * x, w * x * x, w * a, w * x * a)
+    s0, k = _solve(sums.sum(axis=0))
+    if len(sums) < 2 or k != k:
+        return (float(s0), NAN), (float(k), NAN), len(sums)
+    many = [v[np.isfinite(v)] for v in _solve(_resampled(sums, seed, resamples))]
+    return (float(s0), float(np.std(many[0], ddof=1))), (float(k), float(np.std(many[1], ddof=1))), len(sums)
+
+
 # --- the report ----------------------------------------------------------------------------
 PARTICIPATION = ((0.01, "0-1%"), (0.02, "1-2%"), (0.05, "2-5%"), (0.10, "5-10%"), (0.25, "10-25%"),
                  (math.inf, "above 25%"))
@@ -853,7 +882,8 @@ GROUPS = ("instrument", "time_of_day", "kind", "side", "participation")
 
 
 def _bucket(p) -> str:
-    return "" if p != p else next(name for top, name in PARTICIPATION if p <= top)
+    # an order cut at the cap is at it, whatever its last bit
+    return "" if p != p else next(name for top, name in PARTICIPATION if p <= top * (1.0 + 1e-9))
 
 
 class Gap:
@@ -888,6 +918,10 @@ class Reconciliation:
     - ``assumed``: what the record doesn't give and the gap therefore takes as the model's (``commission``,
       ``financing``), and ``left_out``, the money amounts in another currency.
     - ``program``, ``fills``, ``book``, ``tz`` and ``currency``: what was compared, and how.
+    - ``costs()``: the measured slippage as a new ``Costs``, to write into the strategy by hand (``ProposedCosts``).
+    - ``capacity``: for a strategy with ``capacity=``, what the broker filled against the volume cap. ``commissions``:
+      which commission rate the record's commissions fit. ``financing``: funding, borrow and interest per day, recorded
+      and the model's.
     - ``to_markdown()``: the report as text, without money amounts or quantities unless ``redact=False``."""
 
     def __init__(self, model, fills, rows, *, book, tz, buckets, match, level, seed, currency):
@@ -1286,6 +1320,109 @@ class Reconciliation:
                 "fill_real": asked["q_real"].sum() / total if total else NAN,
                 **{s: int(counts.get(s, 0)) for s in STATUSES}, "nearest": int((o["match"] == "nearest").sum())}
 
+    # --- against 0021's capacity model (§3.6) ------------------------------------------------------
+    @property
+    def capacity(self):
+        """For a strategy with ``capacity=``, by the model's participation: how much of what was asked for each side
+        filled, the shares of orders that ended ``partial``, ``over`` or ``real_missed``, and the adverse move measured
+        beside the model's. Else None. An order the model gave no fill has no participation and isn't in it."""
+        import pandas as pd
+        if self._model.portfolio or self.program.capacity is None:
+            return None
+        o = self.orders.assign(bucket=[_bucket(p) for p in self.orders["participation"]],
+                               model=self.orders["a"] - self.orders["err"])
+        rows = {}
+        for _, name in PARTICIPATION:
+            g = o[o["bucket"] == name]
+            if len(g):
+                asked = g["requested"].sum()
+                priced = g[g["err"].notna()]
+                w = priced["q_real"].sum()
+                rows[name] = [len(g), g["q_model"].sum() / asked, g["q_real"].sum() / asked,
+                              *(float((g["status"] == s).mean()) for s in ("partial", "over", "real_missed")),
+                              *((priced[c] * priced["q_real"]).sum() / w if w else NAN for c in ("a", "model"))]
+        return pd.DataFrame.from_dict(rows, orient="index", columns=list(CAPACITY_COLUMNS)).rename_axis("participation")
+
+    # --- financing (D10) -----------------------------------------------------------------------------
+    @property
+    def financing(self):
+        """The charges the record gives beside the model's (0022), per UTC day, instrument (``""``: the whole account) and
+        kind, positive for a cost: ``model``, ``recorded``, their ``difference``, and ``rate``, the setting of the
+        strategy it depends on. Shown only: a charge that differs day after day points at that rate or series, and
+        nothing estimates it."""
+        import pandas as pd
+        m = self._model
+        rows: dict = {}
+
+        def put(t, name, kind, at, amount):
+            rows.setdefault((t // DAY_US, str(name), kind), [ZERO, ZERO])[at] += amount
+
+        for name, lane in m.lanes.items() if not m.portfolio else ():
+            for column, kind in (("funding", "funding"), ("borrow", "borrow"), ("carry", "interest")):
+                x = lane.cols[column]
+                for i in np.flatnonzero(np.diff(x, prepend=0.0) != 0.0).tolist():
+                    put(lane.t[i], name, kind, 0, dec(x[i]) - (dec(x[i - 1]) if i else ZERO))
+        for j, t in enumerate(m.times) if m.portfolio else ():
+            paid = self._account_financing(j)
+            if paid:
+                put(t, ACCOUNT, "borrow", 0, paid)
+        for r in self._rows:
+            if r.kind in FINANCING and self._ours(r):
+                put(r.time, r.instrument, r.kind, 1, r.amount)
+        keys = sorted(rows)
+        index = pd.MultiIndex.from_arrays([_utc([k[0] * DAY_US for k in keys]), [k[1] for k in keys],
+                                           [k[2] for k in keys]], names=["day", "instrument", "kind"])
+        return pd.DataFrame([(float(a), float(b), float(b - a), FINANCING_RATES[k[2]]) for k in keys for a, b in [rows[k]]],
+                            columns=["model", "recorded", "difference", "rate"], index=index)
+
+    # --- commissions (D8) ---------------------------------------------------------------------------
+    @property
+    def commissions(self):
+        """The commissions the record gives, against each of ``Costs``' three rates: ``current``, the strategy's;
+        ``implied``, the rate that would charge the same in all; ``largest_miss``, the most it is then off on one order;
+        and ``reproduces``, whether that is a cent or less. A commission is a contract, so nothing estimates it: edit
+        ``Costs`` by hand. None when the record gives no commission per fill."""
+        import pandas as pd
+        m = self._model
+        paid = []
+        for parts, o in ((self._parts[o.base], o) for o in m.orders.values() if o.execs):
+            given = [r.commission for r in o.execs if r.commission is not None and self._ours(r)]
+            if len(given) == len(o.execs):
+                fills = sum(1 for _, q, _ in parts if q)
+                paid.append((float(sum(given)), m.pv * float(sum(money for _, _, money in parts)) / 100.0,
+                             float(sum(q for _, q, _ in parts)), fills))
+        if not paid:
+            return None
+        c, *bases = np.array(paid, dtype=float).T
+        rows = []
+        for name, basis in zip(RATES, bases):
+            rate = c.sum() / basis.sum()
+            miss = float(np.abs(c - rate * basis).max())
+            rows.append((float(getattr(m.costs, name)), rate, miss, miss <= 0.01 + 1e-9))
+        return pd.DataFrame(rows, index=list(RATES), columns=["current", "implied", "largest_miss", "reproduces"])
+
+    # --- feeding the costs back (D7, D8) --------------------------------------------------------------
+    def costs(self, pick="upper", level=0.95, by=None, *, min_sessions=20, min_fills=30, force=False) -> "ProposedCosts":
+        """The measured slippage as a new ``Costs``, to read and then write into the strategy's code by hand: nothing
+        here changes the strategy, a file or a default.
+
+        ``pick="upper"`` proposes the upper end of the one-sided interval at ``level``, the careful choice for a cost;
+        ``"estimate"`` the mean itself, which is too low half the time. The whole adverse move becomes ``slippage`` (with
+        a ``bid`` and ``ask`` on every fill, the half spread is their mean and the slippage the rest), in whole ticks
+        rounded up on a tick grid, and 0 where it was measured below 0. With ``capacity=``, ``impact`` is fitted beside
+        it. ``by`` adds each group's own estimate to ``estimates``; what is proposed is always for all fills, since a
+        strategy has one ``Costs``.
+
+        Refused (W0945) below ``min_sessions`` sessions or ``min_fills`` fills, unless ``force=True``, which warns and
+        says so in ``provenance``."""
+        if pick not in ("upper", "estimate"):
+            raise ValueError(f'pick={pick!r}: use "upper" or "estimate"')
+        if not 0.5 < level < 1.0:
+            raise ValueError(f"level must be between 0.5 and 1, not {level!r}")
+        if by is not None and by not in GROUPS:
+            raise ValueError(f"by={by!r}: use {', '.join(map(repr, GROUPS))}")
+        return _propose(self, pick, level, by, min_sessions, min_fills, force)
+
     # --- the text --------------------------------------------------------------------------------
     def to_markdown(self, redact=True) -> str:
         """The report as Markdown: counts, rates and basis points. ``redact=False`` adds the money amounts and
@@ -1305,6 +1442,12 @@ class Reconciliation:
                      *(_num(r[c]) for c in ("a_bps", "a_bps_median", "low_bps", "high_bps")),
                      *(_rate(r[c]) for c in ("fill_model", "fill_real"))] for k, r in self.summary(by).iterrows()]
             out += [_table([by or "", *head], rows), ""]
+        table = self.capacity
+        if table is not None and len(table):
+            out += ["## Against the capacity model", "", "By the part of the bar's volume the model's order was.", "",
+                    _table(["participation", "orders", "filled, model", "filled, real", "partial", "over", "missed"],
+                           [[k, str(int(r["orders"])), *(_rate(r[c]) for c in CAPACITY_COLUMNS[1:6])]
+                            for k, r in table.iterrows()]), ""]
         out += ["## Positions", ""]
         if len(self.divergence):
             out += ["The first bar each instrument's real position differs from the model's:", ""]
@@ -1327,6 +1470,11 @@ class Reconciliation:
         notes = []
         if self.assumed:
             notes.append(f"The record doesn't give the {' or the '.join(self.assumed)}: the gap takes the model's.")
+        rates = self.commissions
+        if rates is not None:
+            good = [f"`{k}`" for k in rates.index if rates.loc[k, "reproduces"]]
+            notes.append(f"The commissions paid are what {' or '.join(good)} alone would charge." if good else
+                         "No single commission rate of `Costs` gives the commissions paid.")
         if self.left_out:
             notes.append(f"{self.left_out} rows are in another currency and are left out of the gap.")
         if self.unpriced:
@@ -1346,6 +1494,185 @@ ORDER_COLUMNS = ("id", "instrument", "reason", "kind", "side", "decided", "time"
 FLOATS = ORDER_COLUMNS[ORDER_COLUMNS.index("requested"):]
 SUMMARY_COLUMNS = ("orders", "fills", "sessions", "a", "a_median", "low", "high", "a_bps", "a_bps_median", "low_bps",
                    "high_bps", "fill_model", "fill_real", *STATUSES, "nearest")
+
+
+CAPACITY_COLUMNS = ("orders", "fill_model", "fill_real", "partial", "over", "real_missed", "a", "a_model")
+FINANCING_RATES = {"funding": "funding", "borrow": "borrow_pct", "interest": "cash_pct", "fee": ""}
+RATES = ("commission_pct", "commission_per_unit", "commission_per_order")
+
+
+# --- feeding the costs back (D8) ------------------------------------------------------------------
+class ProposedCosts:
+    """Measured costs, for you to put in the strategy's code (``Reconciliation.costs``): ``costs``, a new ``Costs`` with
+    everything else as it was; ``capacity``, a new ``Capacity`` with the measured ``impact`` (None without
+    ``capacity=``); ``table``, each field as it is now, as measured and as proposed; ``provenance``, a comment to paste
+    above them; and ``estimates``, the measured move for all fills and by group."""
+
+    def __init__(self, costs, capacity, table, provenance, estimates):
+        self.costs, self.capacity, self.table = costs, capacity, table
+        self.provenance, self.estimates = provenance, estimates
+
+    def __repr__(self) -> str:
+        return f"<weir proposed costs: {self.costs!r}" + (f", {self.capacity!r}>" if self.capacity is not None else ">")
+
+
+ESTIMATE_COLUMNS = ("fills", "sessions", "a", "low", "high", "a_bps", "miss_per_unit", "miss_percent")
+
+
+def _measure(o, level, seed) -> dict:
+    """One group's row of ``estimates``. ``low`` and ``high`` are one-sided bounds. The two misses are how far, in price
+    units, the fills are from one cost per unit and from one percent of the price."""
+    w, a, raw = (o[c].to_numpy(dtype=float) for c in ("q_real", "a", "raw"))
+    mean, se, sessions = _mean(o["session"], w, a, seed)
+    t = _t(sessions, level)
+    share = float(np.sum(w * a * raw) / np.sum(w * raw * raw)) if len(w) else NAN
+    miss = lambda fit: math.sqrt(float(np.sum(w * (a - fit) ** 2) / np.sum(w))) if len(w) else NAN  # noqa: E731
+    return {"fills": len(o), "sessions": sessions, "a": mean, "low": mean - t * se, "high": mean + t * se,
+            "a_bps": float(np.sum(w * o["a_bps"]) / np.sum(w)) if len(w) else NAN, "miss_per_unit": miss(mean),
+            "miss_percent": miss(share * raw)}
+
+
+def _quoted(rec, o) -> tuple:
+    """``(quantity, half spread)`` arrays of the executions behind ``o``'s rows, None when one has no quote."""
+    qty, half = [], []
+    for base in o["id"]:
+        for r in rec._model.orders[base].execs:
+            if r.bid is None or r.ask is None:
+                return None
+            qty.append(float(r.qty))
+            half.append(float((r.ask - r.bid) / 2))
+    return (np.array(qty), np.array(half)) if qty else None
+
+
+def _propose(rec, pick, level, by, min_sessions, min_fills, force) -> ProposedCosts:
+    import dataclasses
+
+    import pandas as pd
+
+    from .orders import SERIES_COST_FIELDS, Costs
+    m, seed = rec._model, rec._seed
+    x = pd.Series(rec._x, index=rec.orders.index)
+    o = rec.orders.assign(participation=[_bucket(p) for p in rec.orders["participation"]])
+    o = o[o["a"].notna()]
+    enough = lambda n, s: n >= min_fills and s >= min_sessions  # noqa: E731
+    whole = _measure(o, level, seed)
+    n, sessions = whole["fills"], whole["sessions"]
+    few = None
+    if not enough(n, sessions):
+        few = (f"W0945: {n} fill{'s' * (n != 1)} in {sessions} session{'s' * (sessions != 1)} "
+               f"{'are' if n != 1 else 'is'} too few to estimate a cost")
+        if not force or sessions < 2:
+            raise WeirError([Diagnostic(
+                "W0945", few.removeprefix("W0945: "), None, "",
+                [f"it takes {max(min_sessions, 2)} sessions and {min_fills} fills: a day's fills move together, so many "
+                 "fills in a few days say little",
+                 "reconcile again when the record is longer" + ("" if sessions < 2 else
+                                                                ", or pass `force=True` to see the estimate anyway")])])
+        warnings.warn(few, WeirWarning, stacklevel=engine_py._user_stacklevel())
+    rows = {"all": whole}
+    if by is not None:
+        for name, g in sorted(o.groupby(by, sort=False), key=lambda g: (g[0] != FIRST_BAR, str(g[0]))):
+            rows[name] = _measure(g, level, seed)
+            if not force and not enough(rows[name]["fills"], rows[name]["sessions"]):
+                rows[name].update(dict.fromkeys(ESTIMATE_COLUMNS[2:], NAN))
+    estimates = pd.DataFrame.from_dict(rows, orient="index", columns=list(ESTIMATE_COLUMNS))
+
+    t = _t(sessions, level)
+    total, fields, says = (whole["a"], whole["low"], whole["high"]), {}, []
+    capacity = None if m.portfolio else m.program.capacity
+    fit = o[x[o.index].notna()] if capacity is not None else o[:0]
+    if capacity is not None and len(fit):
+        (s0, s_se), (k, k_se), _ = _impact_fit(fit["session"], fit["q_real"], fit["a"], x[fit.index], seed)
+        if k == k:
+            total = (s0, s0 - t * s_se, s0 + t * s_se)
+            fields["impact"] = (capacity.impact, k, k - t * k_se, k + t * k_se)
+        else:  # every fill was the same part of its bar: the two can't be told apart
+            k = capacity.impact
+            rest, se, _ = _mean(fit["session"], fit["q_real"], fit["a"] - k * x[fit.index], seed)
+            total = (rest, rest - t * se, rest + t * se)
+            fields["impact"] = (k, NAN, NAN, NAN)
+            says.append(f"impact {k!r} kept, not measured: every fill was the same part of its bar")
+
+    now = m.costs
+    tick = m.tick
+    amount = lambda name: (NAN if now._kind(name) != "constant" else  # noqa: E731
+                           float(dec(getattr(now, name)) + (tick or 0) * getattr(now, f"{name}_ticks")))
+    quotes = _quoted(rec, o)
+    half = (0.0, 0.0, 0.0)
+    if quotes is not None:
+        mean = float(np.sum(quotes[0] * quotes[1]) / np.sum(quotes[0]))
+        half = (mean,) * 3
+        fields["half_spread"] = (amount("half_spread"), *half)
+    else:
+        fields["half_spread"] = (amount("half_spread"), NAN, NAN, NAN)
+    fields["slippage"] = (amount("slippage"), *(a - b for a, b in zip(total, half)))
+
+    at = 1 if pick == "estimate" else 3
+    table, proposed = [], {}
+
+    def field(name, value, note=""):
+        """What is proposed for ``name``: at least 0, whole ticks on a grid."""
+        if value < 0.0:
+            note = f"measured {value:.6g}, floored at 0"
+            says.append(f"{name} {note}")
+            value = 0.0
+        if tick is not None and name != "impact":
+            ticks = math.ceil(dec(value) / tick - Fraction(1, 10 ** 9))
+            proposed[f"{name}_ticks"] = ticks
+            value, note = float(ticks * tick), note or f"{ticks} tick{'s' * (ticks != 1)}"
+        else:
+            proposed[name] = value
+        table.append((name, *fields[name], value, note))
+
+    better = whole["miss_percent"] < 0.99 * whole["miss_per_unit"]
+    field("slippage", fields["slippage"][at], "" if not better else
+          f"a percent of the price, {whole['a_bps'] / 100:.4g}%, is closer to the fills than one amount per unit")
+    if quotes is not None:
+        field("half_spread", fields["half_spread"][at])
+    else:
+        table.append(("half_spread", *fields["half_spread"], 0.0, "in slippage: the record has no quotes"
+                      if not any(r.bid is not None for r in rec._executions) else
+                      "in slippage: not every fill has a quote"))
+    for name in ("slippage_pct", "half_spread_pct"):
+        if now._kind(name) != "constant" or getattr(now, name):
+            table.append((name, NAN if now._kind(name) != "constant" else float(getattr(now, name)), NAN, NAN, NAN, 0.0,
+                          "in slippage"))
+    if "impact" in fields:
+        kept = fields["impact"][1] != fields["impact"][1]
+        if kept:
+            table.append(("impact", *fields["impact"], capacity.impact, "kept: not measured"))
+        else:
+            field("impact", fields["impact"][at])
+            capacity = dataclasses.replace(capacity, impact=proposed.pop("impact"))
+    values = {**now._values(), **dict.fromkeys(SERIES_COST_FIELDS, 0.0), "slippage_ticks": 0, "half_spread_ticks": 0,
+              "max_age": None, **proposed}
+    frame = pd.DataFrame(table, columns=["field", "current", "estimate", "low", "high", "proposed", "note"]
+                         ).set_index("field")
+    return ProposedCosts(Costs(**values), capacity, frame,
+                         _provenance(rec, o, whole, fields, pick, level, says, few), estimates)
+
+
+def _provenance(rec, o, whole, fields, pick, level, says, few) -> str:
+    """D8's comment: what was measured, on what, and how."""
+    days = sorted(set(o["session"]))
+    nearest = int((o["match"] == "nearest").sum())
+    lines = [f"measured {days[0]}..{days[-1]} ({whole['sessions']} sessions, {whole['fills']} fills"
+             + (f", book \"{rec.book}\"" if rec.book else "") + f"): slippage {fields['slippage'][1]:.6g} per unit,",
+             f"  {level:.0%} upper {fields['slippage'][3]:.6g} (estimate + t({whole['sessions'] - 1}) x session-bootstrap "
+             f"SE, {RESAMPLES} resamples, seed {rec._seed});"]
+    if "impact" in fields and fields["impact"][1] == fields["impact"][1]:
+        lines.append(f"  impact {fields['impact'][1]:.6g}, {level:.0%} upper {fields['impact'][3]:.6g} (fitted together);")
+    if fields["half_spread"][1] == fields["half_spread"][1]:
+        lines.append(f"  half spread {fields['half_spread'][1]:.6g}, the mean of the quotes;")
+    lines += [f"  {s};" for s in says]
+    if pick == "estimate":
+        lines.append("  the estimate is proposed, not the upper bound;")
+    if nearest:
+        lines.append(f"  {nearest} orders matched without an id;")
+    if few is not None:
+        lines.append(f"  {few} (forced);")
+    lines.append(f"  fills sha256 {rec.fills.sha256[:16]}; weir.reconcile 1")
+    return "\n".join("# " + line for line in lines)
 
 
 def _status(o) -> str:
