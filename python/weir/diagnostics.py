@@ -956,6 +956,21 @@ writes down that you have seen it, and why it happened, and the warning stops
 until something else changes. The reason stays in the ledger."""
 
 
+EXPLANATIONS["W0928"] = """Runtime warning: a run read a holdout that has been unlocked.
+
+The dataset had a holdout, rows that no run could read until
+`ds.unlock(program, reason=...)` tested one program on them, once (design
+0027, §4.4). That has happened, so the rows are part of `ds.frame()` again.
+Whatever is chosen from now on was chosen by someone who could have seen
+them: results over those periods are in sample, like the rest.
+
+This is expected when you deploy the program and want its indicators warm, or
+study what went wrong. It is not a second test. For one, call
+`ds.declare_next_holdout()`, which locks the rows still to come. To research
+without reading the old holdout, use `ds.between(start, end)`. The warning is
+given once per process, and the ledger marks each such run."""
+
+
 EXPLANATIONS["W0929"] = """Runtime warning: the sweep's own statistics count only its settings.
 
 The sweep ran on a tracked dataset (`weir.dataset`), whose ledger holds more

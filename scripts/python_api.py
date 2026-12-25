@@ -89,6 +89,7 @@ RETURNED = {
     "fragility.FragilityReport": "weir.research.fragility()",
     "account_rules.EvaluationReport": "weir.Result.evaluation",
     "ledger.Ledger": "weir.Dataset.ledger",
+    "ledger.Unlock": "weir.Dataset.unlock()",
     "checks.Finding": "weir.CheckReport.findings[]",
     "diagnostics.Diagnostic": "weir.WeirError.diagnostics[]",
     "diagnostics.Loc": "weir.WeirError.diagnostics[].loc",

@@ -952,7 +952,7 @@ w = walk_forward(returns, train="365D", test="90D")   # w["returns"], w["windows
 - **Fast enough for large searches:** 20,000 settings × 10 years of business days take 4.2 s for `deflated_sharpe` (10,000 draws) and 4.0 s for `pbo` (4 vCPUs).
 - **For signals,** `ic_series(fwd, horizon=h)` turns a panel signal into its cross-sectional IC per timestamp, a series the statistics treat like returns. `h` is how many periods `fwd` looks ahead (`forward_returns(p, 20)` is 20). Consecutive ICs against 20-day returns share 19 of their 20 days, so a sweep uses the horizon: the Sharpe interval is Hansen–Hodrick's (5–8% false positives on no-edge signals at a nominal 5%, against 36–60% for an interval that treats the days as independent), walk-forward trains only on the periods known at each window's start, PBO leaves out the periods next to its block boundaries, and `p_max` draws its multipliers in blocks of 3h (it then reads about 8% at a nominal 5%; `dsr_serial`, which the report adds, is the conservative reading). Walk-forward doesn't compound the scores into an equity curve: `walk_forward(..., score=True)`, which a signal sweep uses, splices the picks' ICs and reads them as the sweep's table does (`sharpe`, its interval, and `score_mean`, the mean out-of-sample IC). Without a horizon the sweep warns W0977. See [design 0030 §14](docs/design/0030-labels.md#14-phase-2-as-built-luc-147).
 
-These numbers are **not** in `stats()`, whose Sharpe ratio and interval are unadjusted for selection. The calibration and timings are in [design 0017 §12](docs/design/0017-parameter-sweeps.md#12-phase-1-as-built).
+These numbers are **not** in `stats()`, whose Sharpe ratio and interval are unadjusted for selection. They count the settings of one search: to count every search made on the same data, [track the dataset](#every-trial-on-the-data-tracked-datasets-and-a-locked-holdout). The calibration and timings are in [design 0017 §12](docs/design/0017-parameter-sweeps.md#12-phase-1-as-built).
 
 ### Running the search: `weir.sweep`
 
@@ -1012,6 +1012,38 @@ rep.breaks            # ["costs_x2", "shift_1/3", ...]
 - **Verdicts.** A row *breaks* when its Sharpe reaches zero, and *weakens* when it stays positive but its 95% interval now includes zero. If the baseline's interval already includes zero, the report says that "holds" only means the point estimate stays positive.
 - **With `control=300`**, each row also ranks the stressed strategy against random entries under the same stress, with the same random draws for every row. A Sharpe that crosses zero but still beats the random runs means the costs eat a real edge; one that falls to the middle means the stress removed the edge itself.
 - **Warnings.** W0923 lists every stress that wasn't run, or had no effect (a strategy with no costs), and why; W0924 says when the bars rebuilt from `base=` don't reproduce `data`'s backtest. One `@strategy`, one instrument or a panel with sleeves; portfolios, signals, futures strategies and programs with event inputs are refused for now.
+
+### Every trial on the data: tracked datasets and a locked holdout
+
+The statistics above count the settings of one sweep. They don't count the sweeps before it, or the ideas tried once and dropped. In a simulation with no edge anywhere, a researcher who ran up to ten sweeps and stopped at the first good p-value found one 41% of the time instead of 5%. `weir.dataset` keeps the count for you, in a directory next to the data file ([design 0027](docs/design/0027-holdout-and-ledger.md)):
+
+```python
+ds = weir.dataset("data/btc_15m.csv", track=True,    # creates data/btc_15m.csv.weir/
+                  holdout="2025-04-01",              # every row from here on is locked
+                  freq="D", periods=365, who="lb")   # the periods to count, as stats() takes them; your initials
+
+def trend(fast=10, slow=50):
+    @strategy(size=percent_of_equity(100), costs=Costs(commission_pct=0.04), capital=10_000.0)
+    def rules(open: Price, high: Price, low: Price, close: Price) -> Orders:
+        return Orders(entry=where(ema(close, fast) > ema(close, slow), 1.0, -1.0), when_in_position="reverse")
+    return rules
+
+trend(20, 100).backtest(ds)                          # recorded, and the same result as on ds.frame()
+sw = weir.sweep(trend, ds, grid={"fast": [5, 10, 20], "slow": [50, 100]}, freq="D", periods=365, workers=1)
+sw.report()                                          # the sweep's figures, then the ledger's: n_ledger, dsr_ledger, p_max_ledger
+ds.ledger.stats()                                    # the best trial so far, against every trial on this data
+ds.ledger.entries()                                  # one row per run
+
+h = ds.unlock(sw.program(4), reason="best of the only sweep", who="lb")   # once, and it can't be undone
+h.stats                                              # stats() on the holdout's periods alone
+```
+
+- **What counts as a trial.** Every backtest and every setting of a sweep on the dataset. Trials with identical returns count once, and one that never trades isn't counted. A sweep's reruns (`sw.result(i)`), the random-entry control's runs, and the stresses of `fragility` choose nothing, so they don't count.
+- **`p_max_ledger` is valid for one look.** It asks whether the best of all the trials so far beats what the best of that many would do with no edge, with their correlations. Read once at the end, it rejects at its stated rate. Read after every sweep, to decide when to stop, it still finds an edge that isn't there 11 to 15% of the time. The holdout is the answer to that.
+- **The holdout** is the last part of the data, from a time you declare at the start. No backtest, sweep or `ds.frame()` holds one of its rows until `ds.unlock(...)`, which tests a program (or a short list) on it once and records who, when, why and the result. Rows added to the file later are locked too. A holdout can't be moved, and is refused if a recorded run has already read any of it. When it is declared, Weir prints the smallest Sharpe ratio it could tell from zero: with one year of days, about 2.
+- **It keeps you honest; it doesn't lock the file.** You can still open the file in pandas, edit the record or delete it. Edits show (W0926), because each line of the ledger holds the hash of the one before. Commit the directory to git for a record of when each line existed.
+- **What the directory holds.** Fingerprints of the data and of the programs, each trial's Sharpe ratio and trade count, the settings of each sweep, the time of each run, the reasons and the name you give, and the full program you unlock the holdout for. It never holds the name of the machine, a full path, or your returns. Nothing is sent anywhere. If you commit it to a public repository, you publish all of that.
+- **Files:** Parquet, CSV with the timestamps first, or anything with `loader=`, a function that returns a pandas, Polars or Arrow frame. Use `ledger_dir=` for data you can't write next to, and `ds.between(start, end)` for part of it.
 
 ## Running a signal from Rust
 

@@ -3,10 +3,11 @@
 ``weir.dataset(path, track=True, ...)`` opens a data file and keeps a record
 next to it, in ``<path>.weir/``, of every backtest and sweep run on it:
 
-    manifest.json      the declaration: the dataset's id and seed, its period grid, its fingerprints
+    manifest.json      the declaration: the dataset's id and seed, its period grid, its fingerprints, its holdout
     ledger.jsonl       one line per run, append-only; each line holds the hash of the one before it
     runs/<id>.npz      a sweep's rows, one per setting, and its parameters
     maxima/<pool>.f32  the pooled null maxima of every trial recorded so far, one file per measure
+    unlocked/<fp>.weir-ir  the programs the holdout was unlocked for
 
 The statistics of design 0017 (the deflated Sharpe ratio, the effective
 number of trials, the max-statistic p-value) can then count every trial made
@@ -17,6 +18,10 @@ The entry points (``backtest``, ``weir.sweep``) call ``enter`` at their top,
 which gives the rows to run and a recorder, and ``done`` before they return.
 The rows are exactly ``ds.frame()``'s, so the results are the same bits.
 Nothing here is read by an engine, and nothing leaves the machine.
+
+A **holdout** is the rows from a declared time on. While it is locked, a
+``Dataset`` drops them as it loads the file, before anything can run on them;
+``ds.unlock(program, reason=)`` reads them once, and the ledger says so.
 
 **Private** (design 0042, D2): this path, and what is here, may change in any release. Use ``from weir import ...``.
 """
@@ -231,8 +236,9 @@ class _Grid:
     with the bins anchored where the dataset's first tracked rows put them, so a view's periods are the grid's.
     Sent to a sweep's workers when the sweep's own periods are other ones."""
 
-    def __init__(self, freq, origin, times=None):
+    def __init__(self, freq, origin, times=None, cut=None):
         self.freq, self.origin = freq, origin
+        self.cut = cut  # the first holdout's start: the ledger's periods end before it, unlocked or not
         self.times = times  # the rows' times, for a frame without an index (Polars, Arrow)
 
     def _timed(self, series):
@@ -241,6 +247,17 @@ class _Grid:
         if self.times is not None and not isinstance(series.index, pd.DatetimeIndex) and len(series) == len(self.times):
             return pd.Series(series.to_numpy(), index=pd.DatetimeIndex(self.times.astype("datetime64[us]")))
         return series
+
+    def _before(self, series):
+        """The series before the holdout: what a run on the rows it may read has, bit for bit."""
+        series = self._timed(series)
+        if self.cut is None:
+            return series
+        try:
+            us = clock.to_us(series.index)
+        except (ValueError, TypeError):
+            return series
+        return series if not len(us) or us.max() < self.cut else series[us < self.cut]
 
     def _resample(self, series):
         import pandas as pd
@@ -256,7 +273,9 @@ class _Grid:
         """``(period starts, returns)`` of an equity curve: the finite ones."""
         import pandas as pd
 
-        e = self._timed(equity).astype(float)
+        e = self._before(equity).astype(float)
+        if not len(e):
+            return np.zeros(0, np.int64), np.zeros(0)
         binned = isinstance(e.index, pd.DatetimeIndex) and bool(self.freq)
         r = (self._resample(e).last() if binned else e).ffill().pct_change()
         gone = e <= 0.0
@@ -265,8 +284,12 @@ class _Grid:
             r.iloc[p], r.iloc[p + 1:] = -1.0, 0.0
         return self.series(r)
 
+    def score(self, r) -> tuple:
+        """The same of a signal's score, which is per period already."""
+        return self.series(self._before(r))
+
     def series(self, r) -> tuple:
-        """The same of a series that is per period already."""
+        """The same of returns that are on the grid already."""
         r = self._timed(r)
         values = r.to_numpy(dtype=np.float64)
         try:
@@ -287,6 +310,20 @@ class _Grid:
         index = index if tz is None else index.tz_localize("UTC").tz_convert(tz)
         got = self._resample(pd.Series(0.0, index=index)).last().index
         return clock.to_us(got).astype(np.int64)
+
+    def first_whole(self, us, start: int, tz=None) -> int:
+        """The position, in the sorted times ``us``, of the first row of the first period that has no row before
+        ``start``; ``len(us)`` if there is none."""
+        import pandas as pd
+
+        i = int(np.searchsorted(us, start))
+        if not self.freq or i in (0, len(us)):
+            return i
+        index = pd.DatetimeIndex(us.astype("datetime64[us]"))
+        index = index if tz is None else index.tz_localize("UTC").tz_convert(tz)
+        firsts = self._resample(pd.Series(np.arange(len(us), dtype=float), index=index)).min().dropna().to_numpy()
+        k = int(np.searchsorted(firsts, i))
+        return int(firsts[k]) if k < len(firsts) else len(us)
 
 
 # ----------------------------------------------------------------------------- the multipliers
@@ -461,6 +498,7 @@ class _Store:
         self.manifest_path = os.path.join(path, "manifest.json")
         self.lines_path = os.path.join(path, "ledger.jsonl")
         self.held = threading.local()
+        self._mark = None  # the manifest last seen on disk, and the file's time and size
         self._runs: dict = {}  # a run's rows, once read: file name -> (sha256, rows, errors)
 
     @contextlib.contextmanager
@@ -518,6 +556,17 @@ class _Store:
             raise ValueError(f"{self._name('manifest.json')} is in format {m.get('format')}; this Weir reads format "
                              f"{FORMAT}")
         return m
+
+    def manifest_if_changed(self, manifest) -> dict | None:
+        """The manifest on disk if it isn't ``manifest``, else None. Its time and size say when to read it again."""
+        try:
+            st = os.stat(self.manifest_path)
+        except FileNotFoundError:
+            return None
+        mark = (st.st_mtime_ns, st.st_size, st.st_ino)
+        if self._mark is None or self._mark[0] != mark:
+            self._mark = (mark, self.manifest())
+        return None if self._mark[1] == manifest else self._mark[1]
 
     def _name(self, file: str) -> str:
         return f"{os.path.basename(self.dir)}/{file}"
@@ -775,7 +824,7 @@ def _who(who) -> str:
     return who
 
 
-def dataset(path, *, track: bool = False, freq=None, periods=None, block=None, who=None, tag=None, loader=None,
+def dataset(path, *, track: bool = False, holdout=None, freq=None, periods=None, block=None, who=None, tag=None, loader=None,
             ledger_dir=None) -> "Dataset":
     """Open a data file, and with ``track=True`` keep a record of every
     backtest and sweep run on it (design 0027).
@@ -792,12 +841,20 @@ def dataset(path, *, track: bool = False, freq=None, periods=None, block=None, w
     and nothing is written. ``ledger_dir=`` puts the record in another
     directory, for data that can't be written next to.
 
+    ``holdout=``: a time from which every row, on every instrument, is locked
+    away, now and as the file grows. No run and no frame of this dataset
+    holds one until ``ds.unlock(program, reason=)``, which happens once and is
+    recorded. Declare it at the start: a holdout is refused if a recorded run
+    has read any of its rows. It can't be moved. Weir can't stop you from
+    reading the file yourself; it makes sure no backtest or sweep does so by
+    accident, or without a record.
+
     ``freq``, ``periods``: the period grid of the ledger's statistics, as
     ``stats()`` takes them (default ``"B"`` and 252). ``block``: periods per
     multiplier block, for returns that depend on their neighbours (default 1).
     They are fixed when tracking starts. ``who``: your name, handle or
-    initials, written in the ledger when tracking starts (or set
-    ``WEIR_WHO``). ``tag``: a label for the runs made through this object.
+    initials, written in the ledger when tracking starts or a holdout is
+    declared (or set ``WEIR_WHO``). ``tag``: a label for the runs made through this object.
 
     Pass the dataset where a frame goes: ``strategy.backtest(ds)``,
     ``weir.sweep(make, ds, ...)``. Results are the same as on ``ds.frame()``,
@@ -810,7 +867,7 @@ def dataset(path, *, track: bool = False, freq=None, periods=None, block=None, w
     store = _Store(side)
     manifest = store.manifest()
     if manifest is None and not track:
-        given = [k for k, v in (("freq", freq), ("periods", periods), ("block", block), ("who", who), ("tag", tag),
+        given = [k for k, v in (("holdout", holdout), ("freq", freq), ("periods", periods), ("block", block), ("who", who), ("tag", tag),
                                 ("ledger_dir", ledger_dir)) if v is not None]
         if given:
             raise ValueError(f"{given[0]}= is for a tracked dataset, and {name} isn't tracked: add track=True")
@@ -820,19 +877,129 @@ def dataset(path, *, track: bool = False, freq=None, periods=None, block=None, w
         raise ValueError(f"{name} has no rows")
     if manifest is None and not track:
         return Dataset._make(name, rows, None, None, None)
+    start = None if holdout is None else _moment(holdout, "holdout=")
     if manifest is None:
         manifest = _declare(store, name, rows, "B" if freq is None else freq, 252 if periods is None else periods,
-                            1 if block is None else block, _who(who))
+                            1 if block is None else block, _who(who), start)
+        said = start is not None
     else:
         for k, v in (("freq", freq), ("periods", periods), ("block", block)):
             if v is not None and v != manifest[k]:
                 raise ValueError(f"{name} is tracked with {k}={manifest[k]!r}, not {v!r}: it was fixed when tracking "
                                  f"started, on {manifest['time'][:10]}")
-        _reopen(store, manifest, name, rows, ledger_dir is not None)
-    return Dataset._make(name, rows, store, manifest, tag)
+        manifest = _settle(store, manifest)
+        starts = [_us(h["start"]) for h in manifest["holdouts"]]
+        said = start is not None and not starts
+        if start is not None and starts and start not in starts:
+            raise ValueError(f"{name}'s holdout starts at {_short(starts[-1])}, not {_short(start)}: it can't be moved")
+        _reopen(store, manifest, name, _visible(rows, manifest), ledger_dir is not None)
+        if said:
+            manifest = _lock_away(store, manifest, name, rows, start, _who(who))
+    ds = Dataset._make(name, _visible(rows, manifest), store, manifest, tag, read=lambda: _Rows.of(read(path), name))
+    if said:
+        print(ds)
+    return ds
 
 
-def _declare(store, name, rows, freq, periods, block, who) -> dict:
+# ----------------------------------------------------------------------------- the holdout
+def _locked(manifest) -> dict | None:
+    """The holdout that is locked now, if there is one."""
+    last = manifest["holdouts"][-1] if manifest["holdouts"] else None
+    return last if last is not None and last["state"] == "locked" else None
+
+
+def _visible(rows, manifest) -> _Rows:
+    """The rows a run may read: those before a locked holdout."""
+    held = _locked(manifest)
+    if held is None:
+        return rows
+    keep = rows.us < _us(held["start"])
+    if not keep.any():
+        raise ValueError(f"every row of {manifest['name']} is in its holdout, which starts at "
+                         f"{_short(_us(held['start']))}")
+    return rows.cut(keep)
+
+
+def _hold(manifest, rows, start: int) -> dict:
+    """The manifest with the rows from ``start`` on locked away."""
+    name = manifest["name"]
+    held = rows.us >= start
+    if held.all():
+        raise ValueError(f"a holdout from {_short(start)} would hold every row of {name}, which starts at "
+                         f"{_short(rows.first)}")
+    away = rows.cut(held) if held.any() else None
+    periods = 0
+    if away is not None:
+        grid, us, tz = _Grid(manifest["freq"], _us(manifest["origin"])), np.unique(rows.us), _zone(rows)
+        at = grid.first_whole(us, start, tz)
+        periods = len(grid.labels(us[at:], tz)) if at < len(us) else 0
+    entry = {"start": _iso(start), "state": "locked", "declared": _now(), "rows": int(held.sum()),
+             "to": None if away is None else _iso(away.last), "periods": periods,
+             "fingerprint": None if away is None else away.fingerprint()}
+    seen = rows.cut(~held)
+    manifest = {**manifest, "holdouts": [*manifest["holdouts"], entry],
+                "rows": {"visible": len(seen), "holdout": entry["rows"]},
+                "fingerprints": {"visible": seen.fingerprint(), "holdout": entry["fingerprint"],
+                                 "all": rows.fingerprint()},
+                "sample": {"visible": _sample(seen, manifest["id"])}}
+    if away is not None:
+        manifest["sample"]["holdout"] = _sample(away, manifest["id"])
+    return manifest
+
+
+def _last_read(lines) -> int | None:
+    """The time of the last row that a recorded run read."""
+    return max((_us(x["to"]) for x in lines if x["kind"] in READS), default=None)
+
+
+def _lock_away(store, manifest, name, rows, start: int, who: str) -> dict:
+    """Declare a holdout on a dataset that is tracked already: only on rows that no recorded run has read (D6)."""
+    with store.lock():
+        now = store.manifest()
+        if len(now["holdouts"]) != len(manifest["holdouts"]):
+            raise ValueError(f"another process has just changed {name}'s holdout: open the dataset again")
+        last = _last_read(store.read()[0])
+        if last is not None and start <= last:
+            raise ValueError(f"a holdout from {_short(start)} is refused: a recorded run has read {name} up to "
+                             f"{_short(last)}, so those rows are not unseen. It can start after that row")
+        manifest = _hold(manifest, rows, start)
+        seen = _visible(rows, manifest)
+        store.append({"kind": "declare", "who": who, **_about(seen, manifest["fingerprints"]["visible"]),
+                      "holdout": manifest["holdouts"][-1]}, manifest=manifest)
+    return manifest
+
+
+def _spend(manifest, time: str, last: str) -> dict:
+    """The manifest once its holdout has been unlocked."""
+    spent = {**manifest["holdouts"][-1], "state": "spent", "unlocked": time, "last": last}
+    return {**manifest, "holdouts": [*manifest["holdouts"][:-1], spent]}
+
+
+def _settle(store, manifest) -> dict:
+    """An unlock whose process died after its line and before the manifest: the ledger has it, so it is spent."""
+    held = _locked(manifest)
+    if held is None:
+        return manifest
+    line = next((x for x in reversed(store.read()[0]) if x["kind"] == "unlock"
+                 and x["holdout"]["start"] == held["start"]), None)
+    if line is None:
+        return manifest
+    manifest = _spend(manifest, line["time"], line["to"])
+    with store.lock():
+        _replace(store.manifest_path, store.text(manifest))
+    return manifest
+
+
+def _power(entry, periods: int) -> str:
+    """The smallest Sharpe ratio a holdout can tell from zero (Lo 2002, normal returns; §4.4)."""
+    n = entry["periods"]
+    if not n:
+        return "no rows yet"
+    return (f"with {n:,} holdout period{'' if n == 1 else 's'}, an annualised Sharpe ratio below about "
+            f"{1.96 * math.sqrt(periods / n):.2f} can't be told from zero at 95%")
+
+
+def _declare(store, name, rows, freq, periods, block, who, start=None) -> dict:
     """Start tracking: the directory, the manifest and the ledger's first line."""
     import pandas as pd
 
@@ -849,8 +1016,8 @@ def _declare(store, name, rows, freq, periods, block, who) -> dict:
             raise ValueError(f"{what}= must be a whole number of at least 1, not {v!r}")
     os.makedirs(store.dir, exist_ok=True)
     with store.lock():
-        if (found := store.manifest()) is not None:  # another process got here first
-            return found
+        if store.manifest() is not None:
+            raise ValueError(f"another process has just started tracking {name}: open the dataset again")
         lines = store.read()[0]
         if [x["kind"] for x in lines] not in ([], ["declare"]):
             raise ValueError(f"{store._name('ledger.jsonl')} has records but no manifest.json beside it: put it back, "
@@ -868,7 +1035,11 @@ def _declare(store, name, rows, freq, periods, block, who) -> dict:
             "holdouts": [],
         }
         manifest["sample"] = {"visible": _sample(rows, manifest["id"])}
-        store.append({"kind": "declare", "who": who, **_about(rows, fp)}, manifest=manifest)
+        if start is not None:
+            manifest = _hold(manifest, rows, start)
+        seen = _visible(rows, manifest)
+        store.append({"kind": "declare", "who": who, **_about(seen, manifest["fingerprints"]["visible"]),
+                      **({} if start is None else {"holdout": manifest["holdouts"][-1]})}, manifest=manifest)
     return manifest
 
 
@@ -946,7 +1117,7 @@ def _reopen(store, manifest, name, rows, elsewhere: bool) -> None:
     fp = rows.fingerprint()
     with store.lock() if os.access(store.dir, os.W_OK) else contextlib.nullcontext():
         lines, problems = store.read()
-        known = next((x for x in reversed(lines) if x["kind"] in ("declare", "revise")), None)
+        known = next((x for x in reversed(lines) if x["kind"] in ("declare", "revise", "unlock")), None)
         if known is not None and known["data"] != fp:
             old = rows.us <= _us(known["to"])
             grown = bool(old.any()) and not old.all() and rows.cut(old).fingerprint() == known["data"]
@@ -968,7 +1139,8 @@ class Dataset:
     """A data file opened with ``weir.dataset`` (design 0027). Pass it where a
     frame goes: ``strategy.backtest(ds)``, ``weir.sweep(make, ds, ...)``.
 
-    ``name``: the file's name. ``tracked``: whether its runs are recorded.
+    With a holdout, its rows are the visible ones, before the holdout's start,
+    until ``unlock``. ``name``: the file's name. ``tracked``: whether its runs are recorded.
     ``ledger``: the record of them. ``fingerprint``: the first 16 digits of the
     sha256 of its rows' content, which a change of file format keeps and a
     change of one value doesn't."""
@@ -977,11 +1149,11 @@ class Dataset:
         raise TypeError("a Dataset is made by weir.dataset(...)")
 
     @classmethod
-    def _make(cls, name, rows, store, manifest, tag, whole=None) -> "Dataset":
+    def _make(cls, name, rows, store, manifest, tag, whole=None, read=None) -> "Dataset":
         self = object.__new__(cls)
         self._rows, self._store, self._manifest = rows, store, manifest
         self._whole = rows if whole is None else whole  # a view's grid is the whole dataset's
-        self._name, self._tag, self._fp = name, tag, None
+        self._name, self._tag, self._fp, self._read = name, tag, None, read
         return self
 
     @property
@@ -1024,16 +1196,153 @@ class Dataset:
     # --- the grid ---------------------------------------------------------------------------
     def _grid(self) -> _Grid:
         native = frames.frame_kind(self._rows.frame) is not None
-        return _Grid(self._manifest["freq"], _us(self._manifest["origin"]), self._rows.us if native else None)
+        return _Grid(self._manifest["freq"], _us(self._manifest["origin"]), self._rows.us if native else None,
+                     self._cut())
+
+    def _cut(self) -> int | None:
+        """Where the ledger's periods end: at the first holdout, even once it is spent (§4.4)."""
+        held = self._manifest["holdouts"]
+        return _us(held[0]["start"]) if held else None
 
     def _blocks(self, pool: str, block: int) -> dict:
         """``_maxima``'s grid arguments, needed only for blocks of several periods."""
         if block <= 1:
             return {}
-        us = self._whole.us
+        us, cut = self._whole.us, self._cut()
+        if cut is not None:
+            us = us[us < cut]
         if pool != RETURNS:  # a score's periods are its own: the rows' distinct times
             return {"grid": np.unique(us), "first": _us(self._manifest["from"])}
         return {"grid": self._grid().labels(us, _zone(self._whole)), "first": _us(self._manifest["first"])}
+
+    # --- the holdout ------------------------------------------------------------------------
+    def holdout_frame(self):
+        """The holdout's rows, once it is unlocked. Before that, an error."""
+        held = self._manifest["holdouts"] if self.tracked else []
+        if not held:
+            raise ValueError(f"{self._name} has no holdout")
+        if held[-1]["state"] == "locked":
+            raise ValueError(f"{self._name}'s holdout, from {_short(_us(held[-1]['start']))}, is locked: "
+                             "ds.unlock(program, reason=...) reads it, once")
+        keep = (self._rows.us >= _us(held[-1]["start"])) & (self._rows.us <= _us(held[-1]["last"]))
+        f = self._rows.cut(keep).frame
+        return f.copy() if frames.frame_kind(f) is None else f
+
+    def _whole_only(self, what: str) -> None:
+        if not self.tracked:
+            raise ValueError(f"{self._name} isn't tracked, so it has no holdout")
+        if self._whole is not self._rows:
+            raise ValueError(f"{what} is for the whole dataset, not a view of it")
+
+    def unlock(self, programs, *, reason: str, who=None) -> "Unlock":
+        """Read the holdout, once: how ``programs`` do on it (design 0027, §4.4).
+
+        ``programs``: a ``@strategy`` or ``@portfolio``, or a short list of
+        them chosen before looking. Each runs on every row, so its indicators
+        are warm when the holdout starts, and is judged on the holdout's
+        periods alone. ``reason``: why this one, and why now. ``who``: your
+        name, handle or initials (or set ``WEIR_WHO``).
+
+        **This can't be undone.** The ledger records who, when, why, the
+        programs (with their saved text), the ledger's figures for them
+        before the look, and the result. The holdout is then spent: its rows
+        join ``ds.frame()``, and a run that reads them warns W0928, since
+        whatever is chosen from now on has seen them. If a program fails,
+        nothing is recorded and the holdout stays locked.
+
+        Returns an object with ``stats`` (``stats()`` over the holdout's
+        periods: a dict, or a list of them for a list of programs), ``p_max``
+        (for several programs, the max-statistic p-value among them on the
+        holdout, else None) and ``record`` (the ledger's line)."""
+        from .sweep import _kind
+
+        self._whole_only("unlock")
+        many = isinstance(programs, (list, tuple))
+        chosen = list(programs) if many else [programs]
+        if not chosen:
+            raise ValueError("unlock needs the program to test: ds.unlock(program, reason=...)")
+        for p in chosen:
+            if not hasattr(p, "program_text"):
+                raise TypeError(f"unlock takes a @strategy or @portfolio, or a list of them, not {type(p).__name__}")
+            if _kind(p) == "signal":
+                raise TypeError(f"`{p.name}` is a @signal, which has no equity to judge: unlock the holdout for the "
+                                "strategy or portfolio that trades it")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("reason= must say why this program, and why now")
+        who = _who(who)
+        store = self._store
+        with store.lock():
+            manifest = _settle(store, store.manifest())
+            if not manifest["holdouts"]:
+                raise ValueError(f"{self._name} has no holdout to unlock: declare one with weir.dataset(path, "
+                                 "holdout=...)")
+            held = manifest["holdouts"][-1]
+            if held["state"] == "spent":
+                raise ValueError(f"{self._name}'s holdout was unlocked on {held['unlocked'][:10]}: it can be read as "
+                                 "unseen data only once. ds.declare_next_holdout() locks the rows still to come")
+            start = _us(held["start"])
+            rows = self._read()
+            if rows.last < start:
+                raise ValueError(f"{self._name} has no rows from {_short(start)} on yet, so there is nothing to test; "
+                                 "the holdout stays locked")
+            _reopen(store, manifest, self._name, _visible(rows, manifest), False)
+            line, stats, p_max, trials, files = _look(self.ledger, manifest, rows, chosen, start)
+            now = _now()
+            after = _spend(manifest, now, _iso(rows.last))
+            counted = [t for row, t in trials if row["counted"]]
+            maxima = None
+            if counted:
+                ds = Dataset._make(self._name, _visible(rows, manifest), store, manifest, None)
+                block = manifest["block"]
+                maxima = {RETURNS: _maxima(counted, int(manifest["seed"], 16), block, **ds._blocks(RETURNS, block))}
+            line = store.append({"kind": "unlock", "time": now, "who": who, "reason": reason,
+                                 **_about(rows, rows.fingerprint()), "measure": RETURNS, **line,
+                                 "trials": [_inline(row) for row, _ in trials]},
+                                maxima=maxima, files=files, manifest=after)
+            self._become(rows, after)
+        return Unlock._make(self._name, stats if many else stats[0], p_max, line)
+
+    def declare_next_holdout(self, *, who=None) -> None:
+        """Lock the rows still to come: those after the last one present at
+        the unlock, or after the last one a recorded run has read, if that is
+        later. They did not exist when the program was chosen, so they are
+        the strongest test there is."""
+        self._whole_only("declare_next_holdout")
+        who = _who(who)
+        store = self._store
+        with store.lock():
+            manifest = _settle(store, store.manifest())
+            if not manifest["holdouts"]:
+                raise ValueError(f"{self._name} has no holdout yet: declare one with weir.dataset(path, holdout=...)")
+            held = manifest["holdouts"][-1]
+            if held["state"] == "locked":
+                raise ValueError(f"{self._name}'s holdout, from {_short(_us(held['start']))}, is still locked")
+            rows = self._read()
+            _reopen(store, manifest, self._name, rows, False)
+            last = _last_read(store.read()[0])
+            start = max(_us(held["last"]), last if last is not None else _us(held["last"])) + 1
+            manifest = _lock_away(store, manifest, self._name, rows, start, who)
+            self._become(_visible(rows, manifest), manifest)
+        print(self)
+
+    def _become(self, rows, manifest) -> None:
+        self._rows = self._whole = rows
+        self._manifest, self._fp = manifest, None
+
+    def _check_current(self) -> None:
+        """A holdout declared since this object was opened, over rows it holds: a run on them would be a look."""
+        now = self._store.manifest_if_changed(self._manifest)
+        held = None if now is None else _locked(now)
+        if held is not None and self._rows.last >= _us(held["start"]):
+            raise ValueError(f"a holdout from {_short(_us(held['start']))} was declared on {self._name} after this "
+                             "dataset was opened, and it holds rows of it: open it again with weir.dataset(path)")
+
+    def _spent(self) -> dict | None:
+        """The holdout whose rows, unlocked, are among these."""
+        if not self.tracked:
+            return None
+        return next((h for h in reversed(self._manifest["holdouts"]) if h["state"] == "spent"
+                     and self._rows.last >= _us(h["start"])), None)
 
     def __len__(self) -> int:
         return len(self._rows)
@@ -1041,8 +1350,128 @@ class Dataset:
     def __repr__(self) -> str:
         r = self._rows
         state = "tracked" if self.tracked else "not tracked"
-        return (f"<weir dataset {self._name}: {len(r):,} rows, {_short(r.first)} to {_short(r.last)}, fingerprint "
-                f"{self.fingerprint}, {state}>")
+        out = (f"weir dataset {self._name}: {len(r):,} rows, {_short(r.first)} to {_short(r.last)}, fingerprint "
+               f"{self.fingerprint}, {state}")
+        for h in self._manifest["holdouts"] if self.tracked else ():
+            start = _short(_us(h["start"]))
+            if h["state"] == "spent":
+                out += f"; holdout from {start}, spent on {h['unlocked'][:10]}"
+            else:
+                rows = f"{h['rows']:,} rows (fingerprint {h['fingerprint'][:16]})" if h["rows"] else "no rows yet"
+                out += f"; holdout from {start}, locked, {rows}"
+                if h["rows"]:
+                    out += f"; {_power(h, self._manifest['periods'])}"
+        return f"<{out}>"
+
+
+def _look(ledger, manifest, rows, programs, start: int) -> tuple:
+    """Run the programs on every row and judge them on the holdout: ``(what the line says, each one's stats, the
+    p-value among several, their trials before the holdout, the IR files)``."""
+    import pandas as pd
+
+    from . import overfitting
+    from .sweep import _kind
+
+    held = manifest["holdouts"][-1]
+    native = rows.us if frames.frame_kind(rows.frame) is not None else None
+    before = _Grid(manifest["freq"], _us(manifest["origin"]), native, _us(manifest["holdouts"][0]["start"]))
+    whole = _Grid(manifest["freq"], _us(manifest["origin"]), native)
+    read = ledger._read(quiet=True)
+    known = {k.tobytes() for tr, _ in read[1] for k in tr["key"]}
+    stats, told, trials, files, columns = [], [], [], {}, {}
+    for j, p in enumerate(programs):
+        with inside():
+            res = p.backtest(rows.frame)
+        st, part = _holdout_stats(res, whole, start, rows, manifest["periods"])
+        us, r = whole.returns(part)
+        columns[j] = pd.Series(r, index=us)
+        fp, key = _program_key(p, {})
+        trial = before.returns(res.equity)
+        row = _row(fp, key, trial, int((_exit_times(res, rows) < start).sum()))
+        text = p.program_text()
+        name = None if text is None else f"unlocked/{fp:016x}.weir-ir"
+        if name is not None:
+            files[name] = text.encode()
+        figures = ledger._stats(read, measure=RETURNS, chosen=row)
+        told.append({"program": f"{fp:016x}" if fp is not None else None, "kind": _kind(p), "ir": name,
+                     "seen": key is not None and key in known, "holdout": _plain(st), "ledger": _plain(figures)})
+        stats.append(st)
+        trials.append((row, trial))
+    p_max = None
+    if len(programs) > 1:
+        try:
+            p_max = overfitting.deflated_sharpe(pd.DataFrame(columns), block=manifest["block"])["p_max"]
+        except ValueError:  # too few periods, or none of them trades
+            p_max = math.nan
+    there = rows.cut(rows.us >= start)
+    declared = None if held["to"] is None else there.us <= _us(held["to"])
+    same = None if declared is None else bool(declared.any()) and there.cut(declared).fingerprint() == held["fingerprint"]
+    line = {"holdout": {"start": held["start"], "to": _iso(there.last), "rows": len(there),
+                        "data": there.fingerprint(), "declared": held["fingerprint"], "as_declared": same},
+            "programs": told, "p_max": None if p_max is None else _plain(p_max)}
+    return line, stats, p_max, trials, files
+
+
+def _exit_times(res, rows) -> np.ndarray:
+    """When each closed trade closed, in µs."""
+    t = res.trades
+    if not len(t):
+        return np.zeros(0, dtype=np.int64)
+    if "exit_time" in t:
+        return clock.to_us(t["exit_time"], "exit_time").astype(np.int64)
+    return rows.us[t["exit_bar"].to_numpy(dtype=np.int64)]
+
+
+def _holdout_stats(res, grid, start: int, rows, periods: int) -> tuple:
+    """``(stats() over the holdout's periods, the equity they come from)``: the equity from the last bar before the
+    holdout, whose close the first holdout period's return starts from, and the trades closed in it. Its return is
+    against that close. A period that began before the holdout is not one of its periods."""
+    from .research import _stats
+
+    e = grid._timed(res.equity).astype(float).ffill()
+    us = clock.to_us(e.index).astype(np.int64)
+    order = np.argsort(us, kind="stable")
+    e, us = e.iloc[order], us[order]
+    at = grid.first_whole(us, start, getattr(e.index, "tz", None))
+    part = e.iloc[max(at - 1, 0):]
+    pnl = np.zeros(0)
+    if at < len(us) and len(res.trades):
+        pnl = res.trades["pnl"].to_numpy(dtype=float)[_exit_times(res, rows) >= us[at]]
+    capital = float(part.iloc[0]) if part.iloc[0] > 0 else math.nan
+    return _stats(part, pnl, capital, periods=periods, freq=grid.freq,
+                  last=lambda x: grid._resample(x).last()), part
+
+
+def _plain(x):
+    """A value as JSON holds it: no NaN, no numpy, no timestamps."""
+    if isinstance(x, dict):
+        return {k: _plain(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_plain(v) for v in x]
+    if x is None or isinstance(x, (str, bool, int)):
+        return x
+    if isinstance(x, (float, np.floating, np.integer)):
+        return (int(x) if isinstance(x, np.integer) else _number(x))
+    return str(x)
+
+
+class Unlock:
+    """What ``ds.unlock`` found (design 0027): ``stats``, ``p_max`` and ``record``."""
+
+    @classmethod
+    def _make(cls, name, stats, p_max, record) -> "Unlock":
+        self = object.__new__(cls)
+        self.stats, self.p_max, self.record, self._name = stats, p_max, record, name
+        return self
+
+    def __repr__(self) -> str:
+        h = self.record["holdout"]
+        rows = []
+        for st in self.stats if isinstance(self.stats, list) else [self.stats]:
+            rows.append(f"Sharpe {st['sharpe']:.2f} ({st['sharpe_lo']:.2f} to {st['sharpe_hi']:.2f})")
+        changed = "; its rows are NOT the ones that were locked" if h["as_declared"] is False else ""
+        return (f"<weir unlock of {self._name}'s holdout, {_short(_us(h['start']))} to {_short(_us(h['to']))}: "
+                f"{', '.join(rows)}{changed}>")
 
 
 # ----------------------------------------------------------------------------- the ledger's figures
@@ -1084,11 +1513,11 @@ class Ledger:
             rows.append({"time": pd.Timestamp(line["time"]), "kind": line["kind"], "data": line.get("data", "")[:16],
                          "rows": line.get("rows"), "from": _stamp(line.get("from")), "to": _stamp(line.get("to")),
                          "measure": line.get("measure"), "trials": len(tr), "counted": int(tr["counted"].sum()),
-                         "tag": line.get("tag"), "who": line.get("who"), "reason": line.get("reason"),
+                         "spent": bool(line.get("spent", False)), "tag": line.get("tag"), "who": line.get("who"), "reason": line.get("reason"),
                          "weir": line.get("weir")})
         out = pd.DataFrame(rows, index=pd.Index([x["id"] for x in lines], name="entry"),
                            columns=["time", "kind", "data", "rows", "from", "to", "measure", "trials", "counted",
-                                    "tag", "who", "reason", "weir"])
+                                    "spent", "tag", "who", "reason", "weir"])
         out["rows"] = out["rows"].astype("Int64")
         for c in ("measure", "tag", "who", "reason"):
             out[c] = out[c].astype(object).where(out[c].notna(), None)
@@ -1158,7 +1587,9 @@ class Ledger:
 
         Also ``program`` (its fingerprint), ``sharpe`` (per period),
         ``periods``, ``measure``, ``tag``, ``since`` (the first run's time)
-        and ``V_ledger`` (the variance of the trials' Sharpe ratios).
+        ``V_ledger`` (the variance of the trials' Sharpe ratios) and
+        ``holdout`` (``"locked"``, ``"spent"`` or None). Once a holdout is
+        spent, runs that read it still count, on the periods before it.
 
         ``tag=`` counts only the runs made with that tag. That is a subset
         of the search, so it reads better than it is; the pooled maxima can't
@@ -1176,7 +1607,7 @@ class Ledger:
         pools = list(dict.fromkeys(x["measure"] for x, tr in runs if x.get("measure") and tr["counted"].any()))
         if measure is None:
             measure = RETURNS if RETURNS in pools or not pools else pools[0]
-        elif measure not in pools:
+        elif measure not in pools and chosen is None:
             raise ValueError(f"no counted trial in the ledger has the measure {measure!r}"
                              + (f"; it has {', '.join(map(repr, pools))}" if pools else ""))
         mine = [(x, tr) for x, tr in runs if x.get("measure") == measure]
@@ -1214,6 +1645,8 @@ class Ledger:
         out["n_all"] = _distinct_runs(runs)
         out["looks"] = len(looks)
         out["since"] = None if not looks else _stamp(looks[0]["time"])
+        held = self._manifest["holdouts"]
+        out["holdout"] = held[-1]["state"] if held else None
         return out
 
     def __repr__(self) -> str:
@@ -1224,6 +1657,7 @@ class Ledger:
 
 
 LOOKS = ("backtest", "sweep")  # the lines that are a look at the data
+READS = ("backtest", "sweep", "unlock", "untracked")  # and those of any run that read rows
 
 
 def _stamp(text):
@@ -1265,7 +1699,22 @@ def enter(program, data, cols=None) -> tuple:
         return data, None
     if data._store is None or getattr(_INSIDE, "depth", 0) or getattr(program, "_entries_from_data", False):
         return data._rows.frame, None  # a `with_entries()` probe is the random-entry control's: it chooses nothing
+    data._check_current()
+    _warn_spent(data)
     return data._rows.frame, _Recorder(data, program, cols or {})
+
+
+_SAID: set = set()  # the spent holdouts this process has warned about: (directory, start)
+
+
+def _warn_spent(ds) -> None:
+    """W0928, once per process and holdout."""
+    held = ds._spent()
+    if held is None or (key := (ds._store.dir, held["start"])) in _SAID:
+        return
+    _SAID.add(key)
+    _warn(f"W0928: {ds.name}'s holdout was unlocked on {held['unlocked'][:10]}: results over periods from "
+          f"{_short(_us(held['start']))} are in sample")
 
 
 def done(recorder, result):
@@ -1310,8 +1759,12 @@ class _Recorder:
         about = {**_about(ds._rows, ds._sha()), "measure": measure}
         if ds._tag is not None:
             about["tag"] = ds._tag
+        if ds._spent() is not None:
+            about["spent"] = True
         rows = line.pop("rows", None)
-        self.entry = ds._store.append({"kind": kind, **about, **line}, rows=rows, maxima=maxima)["id"]
+        with ds._store.lock():
+            ds._check_current()  # a holdout declared while this ran: its result is not returned
+            self.entry = ds._store.append({"kind": kind, **about, **line}, rows=rows, maxima=maxima)["id"]
 
     def backtest(self, result) -> None:
         fp, key = _program_key(self.program, self.cols)
@@ -1332,7 +1785,8 @@ class _Recorder:
         import pandas as pd
 
         ds, frame = self.ds, self.ds._rows.frame
-        same = freq == self.grid.freq and frames.frame_kind(frame) is None
+        cut = self.grid.cut
+        same = freq == self.grid.freq and frames.frame_kind(frame) is None and (cut is None or ds._rows.last < cut)
         if same and freq:
             off = pd.tseries.frequencies.to_offset(freq)
             anchored = isinstance(off, (pd.offsets.Tick, pd.offsets.Day))
@@ -1360,7 +1814,7 @@ class _Recorder:
                 continue
             got = results[i].get("ledger")
             if got is None:
-                got = self.grid.series(sw.returns.iloc[:, i])
+                got = (self.grid.score if sw.kind == "signal" else self.grid.series)(sw.returns.iloc[:, i])
             rows[i] = _row(fp, key, got, int(results[i]["stats"].get("trades", 0)))
             if rows[i]["counted"]:
                 trials.append(got)
@@ -1376,7 +1830,7 @@ class _Recorder:
             raise ValueError("the sweep's line isn't in the ledger")
         got = led._stats(read, measure=line["measure"] if self._counted(read) else None, sweep=self.entry)
         return {k: got[k] for k in ("n_ledger", "n_all", "n_eff_ledger", "dsr_ledger", "dsr_eff_ledger",
-                                    "p_max_ledger", "looks", "since")}
+                                    "p_max_ledger", "looks", "since", "holdout")}
 
     def _counted(self, read) -> bool:
         return any(x["id"] == self.entry and tr["counted"].any() for x, (tr, _) in zip(read[0], read[1]))

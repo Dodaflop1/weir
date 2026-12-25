@@ -8,7 +8,9 @@ adds is listed ``with`` that option.
 
 from __future__ import annotations
 
+import contextlib
 import importlib
+import io
 
 import numpy as np
 import pandas as pd
@@ -642,6 +644,16 @@ class Specimens:
         ls.columns(f"{name}.trials()", ds.ledger.trials())
         ls.keys(f"{name}.stats()", ds.ledger.stats())
         ds.ledger.acknowledge(reason="a look")
+        with contextlib.redirect_stdout(io.StringIO()):   # a declaration prints the dataset
+            for file, programs in (("one.csv", simple()), ("three.csv", [simple(3), simple(5), simple(8)])):
+                df = bars()
+                df.to_csv(file)
+                ds = weir.dataset(file, track=True, holdout=df.index[200], who="ab")
+                found = ds.unlock(programs, reason="chosen", who="ab")
+                name = ls.object(found)
+                ls.keys(f"{name}.record", found.record)
+                ls.keys(f"{name}.stats", found.stats[0] if isinstance(found.stats, list) else found.stats)
+                ds.holdout_frame(), ds.declare_next_holdout(who="ab")
 
     # --- data --------------------------------------------------------------------------------------
     def data(self):

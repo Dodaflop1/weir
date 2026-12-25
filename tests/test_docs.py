@@ -461,6 +461,10 @@ PRELUDE = {
         hold_result = buy_and_hold.backtest(ohlcv(300, days))
         returns = pd.DataFrame(rng.normal(0.0002, 0.01, (1000, 40)),
                                index=pd.date_range("2021-01-01", periods=1000, freq="D"))   # 40 settings' returns
+
+        import os
+        os.makedirs("data", exist_ok=True)
+        ohlcv(12_000, pd.date_range("2025-01-01", periods=12_000, freq="15min")).to_csv("data/btc_15m.csv")
     """,
     "docs/rust.md": """
         import numpy as np

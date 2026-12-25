@@ -911,14 +911,359 @@ class Opening(Case):
 
 
 # =====================================================================================================================
+@contextlib.contextmanager
+def received():
+    """The times and instruments of the rows each run in here lays out."""
+    from weir import frames, panel
+    got, source, from_long = [], frames.source, panel.from_long
+
+    def one(data):
+        out = source(data)
+        if isinstance(out[1], pd.Index):
+            got.append((out[1], None))
+        return out
+
+    def many(df, cols):
+        got.append((df.index.get_level_values(0), df.index))
+        return from_long(df, cols)
+    with mock.patch.object(frames, "source", one), mock.patch.object(panel, "from_long", many):
+        yield got
+
+
+CUT = "2020-10-01"
+
+
+class Held(Case):
+    def hold(self, df=None, **kw):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ds = self.track(df, holdout=CUT, **kw)
+        self.printed = out.getvalue()
+        return ds
+
+
+class Holdout(Held):
+    def test_no_run_receives_a_holdout_row(self):
+        last = pd.Timestamp("2020-09-30")
+        for df, prog, factory in ((bars(), make(), make), (panel(), make(sleeves=3), None), (panel(), book(), None)):
+            df = df[df.index.get_level_values(0) < "2020-10-20"]
+            ds = self.hold(df)
+            with received() as got:
+                prog.backtest(ds)
+                prog.backtest(ds.between("2020-08-01", "2021-08-01"))
+                score_of().backtest(ds)
+                weir.sweep(factory or (lambda fast, p=prog: p), ds, grid={"fast": [3, 5]}, workers="threads:2").result(1)
+                if factory:
+                    weir.research.random_entry_control(prog, ds, runs=2)
+            self.assertGreaterEqual(len(got), 5)
+            for times, index in got:
+                self.assertEqual(times.max(), last)
+                if index is not None:  # on every instrument, and none left in the index's labels
+                    self.assertEqual(set(index.get_level_values(1)[times == last]), {"A", "B", "C"})
+                    self.assertEqual(index.levels[0].max(), last)
+            self.assertEqual(ds.frame().index.get_level_values(0).max(), last)
+            with self.assertRaisesRegex(ValueError, "is locked"):
+                ds.holdout_frame()
+            with self.assertRaisesRegex(ValueError, "no rows"):
+                ds.between(CUT, "2021-01-01")
+            shutil.rmtree(self.side)
+
+    def test_the_declaration(self):
+        df = bars()
+        ds = self.hold(df)
+        away = df[df.index >= CUT]
+        line = json.loads(self.lines()[0])
+        self.assertEqual((line["kind"], line["who"], line["rows"]), ("declare", "ab", len(df) - len(away)))
+        self.assertEqual(line["holdout"]["fingerprint"], ledger._Rows.of(away, "").fingerprint())
+        self.assertEqual((line["holdout"]["rows"], line["holdout"]["periods"]), (len(away), len(away)))
+        fp = ds._manifest["fingerprints"]
+        self.assertEqual(fp["visible"], ledger._Rows.of(df[df.index < CUT], "").fingerprint())
+        self.assertEqual(fp["all"], ledger._Rows.of(df, "").fingerprint())
+        sharpe = 1.96 * math.sqrt(365 / len(away))
+        self.assertIn(f"with {len(away)} holdout periods, an annualised Sharpe ratio below about {sharpe:.2f} can't",
+                      self.printed)
+        self.assertIn("holdout from 2020-10-01, locked", self.printed)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(len(self.open()), len(ds))
+            self.assertEqual(len(self.open(holdout=CUT)), len(ds))
+        self.assertEqual(out.getvalue(), "")
+        for other in ("2020-09-01", "2020-11-01"):
+            with self.assertRaisesRegex(ValueError, "starts at 2020-10-01.*can't be moved"):
+                self.open(holdout=other)
+        with self.assertRaisesRegex(ValueError, "add track=True"):
+            weir.dataset(self.path, holdout=CUT, loader=pd.read_pickle, ledger_dir=os.path.join(self.dir, "x"))
+        shutil.rmtree(self.side)
+        with self.assertRaisesRegex(ValueError, "every row"):
+            self.track(holdout="2019-01-01")
+
+    def test_rows_that_come_later_are_locked_too(self):
+        whole = bars(420)
+        self.hold(whole.iloc[:300])
+        with seen() as said:
+            ds = self.open(whole)
+        self.assertEqual(said, [])
+        self.assertEqual(ds.frame().index.max(), pd.Timestamp("2020-09-30"))
+        self.assertEqual(ds._manifest["holdouts"][0]["rows"], 300 - len(ds))
+        # the file may also end before the holdout, and grow up to it
+        shutil.rmtree(self.side)
+        self.hold(whole.iloc[:200])
+        self.assertIn("no rows yet", self.printed)
+        with self.assertRaisesRegex(ValueError, "nothing to test"):
+            self.open().unlock(make(), reason="x", who="ab")
+        with seen() as said:
+            self.assertEqual(self.open(whole).frame().index.max(), pd.Timestamp("2020-09-30"))
+        self.assertEqual(said, [])
+
+    def test_a_late_holdout(self):
+        whole = bars(420)
+        ds = self.track(whole.iloc[:200])
+        make().backtest(ds)
+        last = whole.index[199]
+        ds = self.open(whole)
+        for start in (last - pd.Timedelta("9D"), last):
+            with self.assertRaisesRegex(ValueError, f"read bars.pkl up to {last.date()}"):
+                self.open(holdout=start, who="ab")
+        n = len(self.lines())
+        with contextlib.redirect_stdout(io.StringIO()):
+            late = self.open(holdout=whole.index[200], who="ab")
+        self.assertEqual(len(self.lines()), n + 1)
+        self.assertEqual(late.frame().index.max(), last)
+        with self.assertRaisesRegex(ValueError, "declared on bars.pkl after this dataset was opened"):
+            make().backtest(ds)  # opened before, it holds every row
+        with self.assertRaisesRegex(ValueError, "after this dataset was opened"):
+            weir.sweep(make, ds, grid={"fast": [3]}, workers=1)
+        self.assertEqual(len(self.lines()), n + 1)
+        make().backtest(ds.between("2020-01-01", "2020-04-01"))
+        make().backtest(late)
+
+    def test_a_holdout_declared_while_a_run_is_going(self):
+        ds = self.track()
+
+        def factory(fast):
+            if not self.open()._manifest["holdouts"]:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.open(holdout=CUT, who="ab")
+            return make(fast)
+        with self.assertRaisesRegex(ValueError, "after this dataset was opened"):
+            weir.sweep(factory, ds, grid={"fast": [3, 5]}, workers=1)
+        self.assertEqual([json.loads(x)["kind"] for x in self.lines()], ["declare", "declare"])
+
+    def test_who_is_asked_before_anything_happens(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("WEIR_WHO", None)
+            ds = self.track()
+            with self.assertRaisesRegex(ValueError, "WEIR_WHO"):
+                self.open(holdout=CUT)
+            shutil.rmtree(self.side)
+            ds = self.hold()
+            with self.assertRaisesRegex(ValueError, "WEIR_WHO"):
+                ds.unlock(make(), reason="x")
+            self.assertEqual(len(self.lines()), 1)
+
+
+class Unlocking(Held):
+    def setUp(self):
+        super().setUp()
+        ledger._SAID.clear()
+
+    def test_the_result_is_a_run_on_every_row_cut_to_the_holdout(self):
+        for df, prog, start in ((bars(), make(), CUT), (panel(420), make(sleeves=3), CUT), (panel(420), book(), CUT),
+                                (bars(1600, freq="6h"), make(), "2020-10-01 11:00")):
+            with self.subTest(prog=prog.name, rows=len(df)):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    ds = self.track(df, holdout=start)
+                h = ds.unlock(prog, reason="chosen first", who="cd")
+                res = prog.backtest(df)
+                daily = res.equity.resample("D").last().ffill()
+                whole = pd.Timestamp(start).ceil("D")  # a day the holdout starts in the middle of is not its own
+                r = daily.pct_change()[whole:]
+                self.assertEqual(len(r), h.record["holdout"]["rows"] and len(daily[whole:]))
+                self.assertAlmostEqual(h.stats["sharpe"], r.mean() / r.std(ddof=1) * math.sqrt(365), places=9)
+                before = daily[:whole - pd.Timedelta("1D")].iloc[-1]
+                self.assertAlmostEqual(h.stats["return_pct"], (daily.iloc[-1] / before - 1) * 100, places=9)
+                closed = [t for t in res.trades["exit_time"] if t >= whole] if len(res.trades) else []
+                self.assertEqual(h.stats["trades"], len(closed))
+                curve = daily[whole - pd.Timedelta("1D"):]
+                self.assertAlmostEqual(h.stats["max_drawdown_pct"], ((curve / curve.cummax()) - 1).min() * 100, places=9)
+                self.assertIsNone(h.p_max)
+                self.assertIn("unlock of bars.pkl's holdout", repr(h))
+                shutil.rmtree(self.side)
+
+    def test_the_record(self):
+        ds = self.hold()
+        make().backtest(ds)
+        make(9).backtest(ds)
+        before = {f: ds.ledger.stats(make(f)) for f in (5, 9)}
+        h = ds.unlock([make(5), make(9), make(13)], reason="the three finalists", who="cd")
+        line = json.loads(self.lines()[-1])
+        self.assertEqual({k: v for k, v in h.record.items() if k != "n"}, {k: v for k, v in line.items() if k != "sha256"})
+        self.assertEqual((line["kind"], line["who"], line["reason"]), ("unlock", "cd", "the three finalists"))
+        self.assertEqual(line["holdout"]["start"][:10], CUT)
+        self.assertIs(line["holdout"]["as_declared"], True)
+        self.assertEqual([p["seen"] for p in line["programs"]], [True, True, False])
+        for p, prog in zip(line["programs"], (make(5), make(9), make(13))):
+            with open(os.path.join(self.side, *p["ir"].split("/")), "rb") as f:
+                self.assertEqual(f.read().decode(), prog.program_text())
+            self.assertIn(p["program"], p["ir"])
+        for f, p in zip((5, 9), line["programs"]):  # the ledger's figures as they were before the look
+            for k in ("dsr_ledger", "p_max_ledger", "n_ledger", "n_all", "looks", "sharpe"):
+                self.assertEqual(p["ledger"][k], before[f][k], k)
+        self.assertEqual(line["programs"][2]["ledger"]["n_ledger"], 2)
+        self.assertEqual([st["sharpe"] for st in h.stats], [p["holdout"]["sharpe"] for p in line["programs"]])
+        df = bars()
+        R = pd.DataFrame({f: make(f).backtest(df).equity.pct_change()[CUT:] for f in (5, 9, 13)})
+        self.assertEqual(h.p_max, weir.research.deflated_sharpe(R)["p_max"])
+        self.assertEqual(h.p_max, line["p_max"])
+        self.assertEqual(ds.ledger.stats()["n_ledger"], 3)  # the third is a trial now
+
+    def test_once(self):
+        ds = self.hold()
+        other = self.open()
+        for bad, error in (((), ValueError), ([], ValueError), (3, TypeError), ("x", TypeError), (score_of(), TypeError)):
+            with self.assertRaises(error):
+                ds.unlock(bad, reason="x", who="ab")
+        with self.assertRaisesRegex(ValueError, "reason="):
+            ds.unlock(make(), reason="", who="ab")
+        with self.assertRaisesRegex(ValueError, "not a view"):
+            ds.between("2020-01-01", "2020-05-01").unlock(make(), reason="x", who="ab")
+
+        @strategy(size=notional(5_000), capital=10_000)
+        def needs(open: Price, high: Price, low: Price, close: Price, other: Ratio) -> Orders:
+            return Orders(entry=other > 0.0)
+        with self.assertRaises(KeyError):  # a program that fails spends nothing
+            ds.unlock([make(), needs], reason="x", who="ab")
+        self.assertEqual(len(self.lines()), 1)
+        self.assertEqual(ds._manifest["holdouts"][0]["state"], "locked")
+        ds.unlock(make(), reason="x", who="ab")
+        for handle in (ds, other, self.open()):
+            with self.assertRaisesRegex(ValueError, "was unlocked on"):
+                handle.unlock(make(9), reason="x", who="ab")
+        self.assertEqual(sum(json.loads(x)["kind"] == "unlock" for x in self.lines()), 1)
+
+    def test_an_unlock_cut_short_before_the_manifest_is_still_the_unlock(self):
+        ds = self.hold()
+        path = os.path.join(self.side, "manifest.json")
+        with open(path, "rb") as f:
+            old = f.read()
+        ds.unlock(make(), reason="x", who="ab")
+        with open(path, "rb") as f:
+            new = f.read()
+        with open(path, "wb") as f:
+            f.write(old)
+        with seen() as said:
+            ds = self.open()
+        self.assertEqual(said, [])
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), new)
+        with self.assertRaisesRegex(ValueError, "was unlocked on"):
+            ds.unlock(make(), reason="x", who="ab")
+
+    def test_a_write_that_fails_gives_no_look(self):
+        ds = self.hold()
+        with mock.patch.object(ledger.os, "write", side_effect=OSError(28, "No space left on device")), \
+                self.assertRaisesRegex(OSError, "nothing is returned"):
+            ds.unlock(make(), reason="x", who="ab")
+        self.assertEqual(self.open()._manifest["holdouts"][0]["state"], "locked")
+        self.assertEqual(os.listdir(os.path.join(self.side, "unlocked")), [])
+
+    def test_a_holdout_that_changed(self):
+        df = bars()
+        self.hold(df)
+        df.iloc[-1, 3] += 0.01
+        with seen("W0925") as said:
+            h = self.open(df).unlock(make(), reason="x", who="ab")
+        self.assertEqual(said, [])  # the visible rows are as they were
+        self.assertIs(h.record["holdout"]["as_declared"], False)
+        self.assertIn("NOT the ones that were locked", repr(h))
+        shutil.rmtree(self.side)
+        self.hold(df)
+        h = self.open(pd.concat([df, bars(30, start="2021-02-05")])).unlock(make(), reason="x", who="ab")
+        self.assertIs(h.record["holdout"]["as_declared"], True)  # rows added after it don't change it
+
+    def test_after_it(self):
+        ds = self.hold(bars(2000, freq="6h"))
+        make().backtest(ds)
+        weir.sweep(make, ds, grid={"fast": [3, 9]}, workers=1, freq="D")
+        before, M = ds.ledger.stats(), pooled(self)
+        view = ds.between("2020-02-01", "2020-06-01")
+        ds.unlock(make(), reason="x", who="ab")
+        self.assertEqual(ds.frame().shape, bars(2000, freq="6h").shape)
+        self.assertEqual(ds.holdout_frame().index.min(), pd.Timestamp(CUT))
+        self.assertIn("spent on", repr(ds))
+        with seen("W0928") as said:
+            make().backtest(view)
+        self.assertEqual(said, [])  # it reads none of it
+        with seen("W0928") as said:
+            make().backtest(ds)
+            weir.sweep(make, ds, grid={"fast": [3, 9]}, workers=1, freq="D")
+            make().backtest(self.open())
+        self.assertEqual(len(said), 1)
+        self.assertIn("results over periods from 2020-10-01 are in sample", said[0])
+        got = ds.ledger.entries()
+        self.assertEqual(got["spent"].tolist(), [False] * 5 + [True] * 3)
+        self.assertEqual(got["kind"].tolist()[3:5], ["unlock", "backtest"])
+        # the same programs: on the grid they had, they are the trials they were
+        after = ds.ledger.stats()
+        self.assertEqual((before["holdout"], after["holdout"]), ("locked", "spent"))
+        self.assertEqual(after["n_ledger"], before["n_ledger"] + 1)  # the view's
+        self.assertEqual(after["sharpe"], before["sharpe"])
+        shared = joint_maxima([ds._grid().returns(make().backtest(view._rows.frame).equity)], seed_of(ds))
+        np.testing.assert_allclose(pooled(self), np.maximum(M, shared), atol=1e-6)
+
+    def test_the_next_holdout(self):
+        whole = bars(420)
+        ds = self.hold(whole.iloc[:300])
+        with self.assertRaisesRegex(ValueError, "still locked"):
+            ds.declare_next_holdout(who="ab")
+        ds.unlock(make(), reason="x", who="ab")
+        ds = self.open(whole.iloc[:310])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            ds.declare_next_holdout(who="ab")
+        self.assertIn("locked, 10 rows", out.getvalue())
+        self.assertEqual(ds.frame().index.max(), whole.index[299])  # the last row present at the unlock
+        ds = self.open(whole)
+        self.assertEqual(ds.frame().index.max(), whole.index[299])
+        with self.assertRaisesRegex(ValueError, "is locked"):
+            ds.holdout_frame()
+        with seen("W0928") as said:
+            make().backtest(ds)
+        self.assertEqual(len(said), 1)
+        h = ds.unlock(make(9), reason="new data", who="ab")
+        self.assertEqual(h.record["holdout"]["rows"], 120)
+        self.assertEqual(ds.holdout_frame().index.min(), whole.index[300])
+        self.assertEqual(len(ds), 420)
+        with seen("W0926") as said:
+            ds.ledger.stats()
+        self.assertEqual(said, [])
+
+    def test_the_next_holdout_starts_after_what_was_read(self):
+        whole = bars(420)
+        ds = self.hold(whole.iloc[:300])
+        ds.unlock(make(), reason="x", who="ab")
+        ds = self.open(whole.iloc[:350])
+        with seen():
+            make().backtest(ds)
+        with contextlib.redirect_stdout(io.StringIO()):
+            ds.declare_next_holdout(who="ab")
+        self.assertEqual(self.open(whole).frame().index.max(), whole.index[349])
+
+
+# =====================================================================================================================
 class Privacy(Case):
     def test_what_the_files_hold(self):
+        host = "the-name-of-this-machine"
+        for where in ("socket.gethostname", "platform.node"):
+            patch = mock.patch(where, lambda: host)
+            patch.start()
+            self.addCleanup(patch.stop)
         ds = self.track(who="somebody")
         make().backtest(ds)
         weir.sweep(make, ds, grid={"fast": [3, 5]}, workers=1)
         self.open(bars(410))
+        with contextlib.redirect_stdout(io.StringIO()):
+            held = self.open(bars(450), holdout=bars(450).index[430], who="somebody")
+        held.unlock(make(), reason="done", who="somebody")
         ds.ledger.acknowledge(reason="a look")
-        host = socket.gethostname()
         for folder, _, names in os.walk(self.side):
             for name in names:
                 with open(os.path.join(folder, name), "rb") as f:
@@ -927,14 +1272,13 @@ class Privacy(Case):
                     with np.load(io.BytesIO(data)) as z:
                         data = b"".join(z[k].tobytes() for k in z)
                 for secret in (os.path.abspath(self.dir), os.path.realpath(self.dir), host):
-                    if len(secret) > 3:
-                        self.assertNotIn(secret.encode(), data, name)
+                    self.assertNotIn(secret.encode(), data, name)
         for x in map(json.loads, self.lines()):
             self.assertEqual("who" in x, x["kind"] in ("declare", "unlock"))
             self.assertLessEqual(set(x), {
                 "id", "time", "kind", "weir", "data", "rows", "from", "to", "measure", "trial", "runs", "runs_sha256",
                 "who", "reason", "tag", "maxima", "manifest", "change", "was", "seen", "ledger", "without", "problems",
-                "prev", "sha256"})
+                "prev", "sha256", "holdout", "programs", "p_max", "trials", "spent"})
 
 
 class ShadowRun(unittest.TestCase):
