@@ -1,0 +1,9 @@
+// A function that keeps a value from bar to bar.
+//@version=6
+strategy("Example")
+runLength(condition) =>
+    var count = 0
+    count := condition ? count + 1 : 0
+    count
+if runLength(close > open) == 3
+    strategy.entry("Long", strategy.long)

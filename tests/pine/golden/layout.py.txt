@@ -1,0 +1,26 @@
+# Imported by `weir import-pine` 1 from layout.pine
+# (Pine v5, sha256 6448721ceac1948569250837379a32b08c1b3a2d8b9b2dc8765a6f2477f5ca06).
+# Options: none.
+# Translated: 5 of 5 statements that reach an order; 0 display statements dropped.
+# Validated against TradingView: no (run with --bars and --trades).
+# Licence: the script carries no licence line; its author holds the rights to it.
+# Body: sha256 75d9dddd34f90e2620ea43183a57326e32183f35d3792737d77aa96711734b64
+from weir import Costs, Orders, Price, strategy, ta, units, where
+from weir.pine import known
+
+SIZE = units(1)  # TradingView's default: 1 unit
+COSTS = Costs()  # TradingView's default: none
+CAPITAL = 1000000.0  # TradingView's default
+
+
+def make():
+    @strategy(size=SIZE, costs=COSTS, capital=CAPITAL)
+    def layout_quoted(open: Price, high: Price, low: Price, close: Price) -> Orders:
+        fast = ta.ema(close, 5)  # pine:7-8
+        slow = ta.ema(close, 12)  # pine:9-11
+        go = (fast > slow) & (close > open)  # pine:12-15
+        return Orders(entry=where(known(go), 1.0, 0.0),  # pine:16, 19-20
+                      when_in_position="ignore",
+                      exit=known(~known(go) & (close < open)))  # pine:21-23
+
+    return layout_quoted

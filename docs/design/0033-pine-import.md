@@ -1,6 +1,6 @@
 # Design: importing Pine Script strategies (`weir import-pine`) (LUC-96)
 
-Status: **Approved** (owner, 11 Dec 2026): every decision as recommended, with the answers to the open questions recorded in §13 and one change from an earlier owner decision: no check may depend on a paid TradingView plan (§9.4). Proposed in LUC-96 on 8 December 2026. Docs only: nothing is built yet. A throwaway prototype (§10, not committed) parsed, classified and translated Pine reconstructions of the case study's five scripts, and compared the Weir source it wrote with the hand ports. Revised on 9 December 2026 after review: calls with history in conditional code are refused (§3.2.1), a translated `scan` never skips a bar (§4.3, §4.4), `ta.valuewhen` is a latch, the exit kind is inferred from prices (§6.2), and a corpus of real scripts is held outside the repository (§9.5). Two things could not be done from this session and are marked where they matter: `tradingview.com` was not reachable, so the published scripts' own text was not read (§10.1) and TradingView's terms were checked only through search-result excerpts (§7).
+Status: **Approved** (owner, 11 Dec 2026): every decision as recommended, with the answers to the open questions recorded in §13 and one change from an earlier owner decision: no check may depend on a paid TradingView plan (§9.4). **Phases 1 to 4 built** (§14, §15). Proposed in LUC-96 on 8 December 2026. A throwaway prototype (§10, not committed) parsed, classified and translated Pine reconstructions of the case study's five scripts, and compared the Weir source it wrote with the hand ports. Revised on 9 December 2026 after review: calls with history in conditional code are refused (§3.2.1), a translated `scan` never skips a bar (§4.3, §4.4), `ta.valuewhen` is a latch, the exit kind is inferred from prices (§6.2), and a corpus of real scripts is held outside the repository (§9.5). Two things could not be done from this session and are marked where they matter: `tradingview.com` was not reachable, so the published scripts' own text was not read (§10.1) and TradingView's terms were checked only through search-result excerpts (§7).
 
 ## 1. Problem
 
@@ -706,3 +706,56 @@ The owner accepted every recommended answer, with one change (8), which follows 
 6. **TradingView's terms** (§7.3): **the owner's action.** The owner reads the Terms of Use page and the two support articles in a browser and confirms three things: nothing forbids a tool that reads script source a user pastes in; a user may use their own exported trades and chart data locally; and a translated file may be kept under the MPL next to MIT code. It is done when phase 3 is built, the first phase that asks users to export anything; the coordinator asks the owner then. Phases 1 and 2 touch nothing of TradingView's and don't wait for it.
 7. **The five published scripts: the owner's action.** The owner opens each script's page, copies the source and saves the five files in a folder outside the repository. It is done when phase 1 is built, which reports coverage on them; the coordinator asks the owner then. They are the first entries of §9.5's corpus.
 8. **A TradingView account for test exports: no paid plan.** The recommendation was to buy a month of a plan if the existing account couldn't export. The owner has no paid plan and has decided not to buy one (as for 0019). So: the free account is used if it can export; otherwise the references are the ones that need no plan (the Pine manuals transcribed into the tests, `weir.ta`'s own tests, TA-Lib through them); every export-based check is optional and runs only if a plan is ever available (§9.4).
+
+## 14. Phases 1 and 2, as built
+
+`python/weir/pine/`, as §8 lays it out, with three more files: `ssa.py` (which assignment each read sees, the groups that become a `scan`, units), `importer.py` (the pipeline of §4.1) and `cli.py`. Nothing changed in the engines, the IR or the compiler.
+
+**Where main had moved on since the design was written:**
+
+- **Brackets act on the fill bar.** Design 0036 (D6, §14) found that TradingView acts on a stop or target on its entry's fill bar and asks an imported strategy to set `exits_on_fill_bar=True`. The importer writes it for a `strategy.exit` placed with its entry. An exit given again on each bar from `strategy.position_avg_price` doesn't exist on TradingView until the fill bar has closed, so there it is left off.
+- **Operators of design 0040.** `ta.crossover`, `ta.crossunder`, `ta.valuewhen(c, x, 0)`, `math.floor` and `math.ceil` map to Weir's own, whose definitions are Pine's. `%`, `math.round`, `ta.highestbars` and `ta.lowestbars` stay refused: Weir has them with another rule for signs, halves or ties.
+
+**Where the build departs from the text above, and why:**
+
+- **Amendment, for the owner's approval: `na` inside a step is exact, and P0901 is never raised (§4.3, D6, §6.2, §9.2).** One extra state variable that is always true lets the step rebuild the `na` of a value it reads (`x_in = where(x_ok & on, x_0, NAN)`): the expression depends on the state, so it stays in the step and the `scan` still steps on every bar. A variable set from `na` then holds `na` until it is next set, as in Pine, and the first bars follow Pine's rule with nothing to report. The code stays reserved, and `weir explain P0901` says it is no longer raised. Tested against the reference interpreter on both engines, in a backtest, live, and with the state saved and moved to the other engine after every bar.
+- **Groups of state are the strongly connected ones (§4.4).** Assignments go into one `scan` only if each depends on the other through the previous bar. A statement that only reads state between two writes stays outside and reads the value as an extra output of the step.
+- **Refused beyond §3.5's table, because the translation would not be faithful:** a call with history inside any loop, whose passes share one history in Pine (P0110); `ta.rising` and `ta.falling`, whose definition in Pine's manual isn't §3.3's (P0104); a limit entry with a flat guard, since Weir's limit entries are also placed in a position, and one whose price can be `na`, which TradingView sends as a market order (P0307); an exit relative to the entry price that could reach the entry that reverses the position, or whose distance can go back to `na`, since TradingView then drops the order (P0307); a limit on dates around an exit, or a different one for each entry (P0109).
+- **Refused after an independent review** found scripts that were accepted and traded differently, or crashed the importer. Each is a test now (`tests/test_pine_review.py`):
+  - an average or another window over a value that can go back to `na` (P0109): Pine leaves those bars out of the window, and Weir's result is NaN while one is in it. A value that is `na` only on its first bars translates;
+  - `/` between two whole numbers in v5, unless both are written out in the script (P0109): v5 drops the fraction, and whether a number is whole isn't always known;
+  - a `for` whose limits come from anything but constants and inputs, or that its own body changes (P0103), and orders placed in a function (P0106);
+  - history with an offset that can be 0, of a variable that is assigned again later (P0102);
+  - a variable that a position guard or an exit level reads and that changes after it (P0301, P0307);
+  - facts about the chart in a comparison, such as `timeframe.period` (P0105); `runtime.error` (P0109); a function defined twice (P0106);
+  - a name assigned before its declaration or declared twice (P0002), even where no order depends on it, since TradingView doesn't compile such a script.
+- **Margin in v6.** v6 asks for 100% margin by default, so an order for the whole account can be cut or refused on TradingView. The importer warns (P0903).
+- **`ta.supertrend`, `ta.mfi`, `ta.obv` and the other functions of §3.3 that `weir.ta` doesn't have yet** are refused by name (P0104), as D7 says.
+
+**Tests.** The reference interpreter (`tests/pine_interp.py`) shares only the parser with the importer, and runs each indicator as one live Weir signal per call site, so that a site advances only on the bars where it runs. Compared with it, on data with and without gaps, on both engines: the corpus, random scripts, and the corpus with its words and lines swapped at random. Beyond the trades §9.2 asks for, every variable must hold Pine's value on every bar. The interpreter computes its averages with `weir.ta`, so a window with `na` inside is a point where it can't disagree with the importer; that is why the importer refuses it, and why the random scripts are compared without that refusal. The four hand ports the design expected match bit for bit, ATR Trend with `--partial`.
+
+**Indicator definitions.** The interpreter shares `weir.ta` with the translation, so each definition was looked up by hand in Pine's reference manual. Only search-result excerpts could be read. They confirm `ta.atr`, `ta.rma`'s weight and `ta.kc`; the guide lists what stays open, `ta.ema`'s seed, `ta.rsi` on a flat start and the whole of `ta.dmi` first among them. No definition was found wrong.
+
+**Not done:** coverage on real scripts. `tests/test_pine_real_corpus.py` measures and records them (§9.5); its manifest is empty until the owner has saved the five published scripts (§13, answer 7).
+
+## 15. Phases 3 and 4, as built
+
+**Validation (`validate.py`).** `pine.validate(t, bars=, trades=, tz=, tick=)` and `--bars`, `--trades`, `--trades-tz`. It follows §6, with these choices where §6 left room:
+
+- **The verdicts are three:** matched, sizes differ, and mismatch. "Matched except where P0901 said" went with P0901 (§14).
+- **The Signal column** counts as a disagreement only when it names another order of the script than the one Weir filled. A comment, or TradingView's own words, says nothing; a script whose orders have comments isn't checked on it.
+- **A list that names days** (a daily chart) is matched to the bar of that local date, since the bar itself starts at the session's open.
+- **Nothing to compare is a mismatch,** never a match: a list with no trades beside a translation with none.
+- **Times without a zone need `--trades-tz`.** There is no default.
+- A `--partial` translation can't be validated.
+
+No real export has been read, so the columns' names are those of TradingView's help pages. A column it can't find or read is an error that names it. `tests/test_pine_tradingview.py` runs real exports, when the maintainer has some, against the hashes in `tests/pine/tradingview.json` (empty now). §13's answer 6, the owner's reading of TradingView's terms, is due with this phase.
+
+**Timeframes.** `--bar`, `--calendar`, or `--tz` with `--session`. §4.7's three forms, and `session.isfirstbar_regular` and `session.islastbar_regular`.
+
+- **What the request reads is computed on the higher bars,** the script's own variables included, by writing their formulas out inside the request. A variable that is assigned more than once or keeps state is refused there (P0403); §4.7's "a `var` inside the requested expression is a `scan` on that clock" is not built.
+- **Back on the chart, history counts the chart's bars.** In Pine, `d[1]` of a daily value `d` is its value one chart bar ago, and `ta.sma(d, 5)` averages five chart bars. Weir's clock inference (0018) would step such an operator once a day, so the importer writes `on="bar"` on every operator that keeps history, and on every `scan`, that reads a value from another timeframe.
+- **`x[k]` with lookahead on** is the value `k - 1` higher bars before the completed one, one chart bar later.
+- `gaps_on` together with `lookahead_on` is refused (P0403).
+
+**Tests.** The forms are compared with bars resampled in the test with pandas, on a 24/7 market and on a New York session across a change of the clocks, and random scripts use daily and weekly values everywhere on the chart. Files for the validator are written from the interpreter's trades in the documented format.

@@ -1,0 +1,9 @@
+error[P0303]: a partial exit
+ --> P0303.pine:7:42
+  |
+7 |     strategy.close("Long", qty_percent = 50)
+  |                                          ^^ `qty_percent`
+  |
+
+weir: import refused (1 error). 1 of 2 statements that reach an order translate; 0 display statements dropped.
+      `weir explain P0303` says more. `--partial` writes the part that translates.

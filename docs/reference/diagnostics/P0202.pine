@@ -1,0 +1,5 @@
+// The script runs again after each fill.
+//@version=6
+strategy("Example", calc_on_order_fills = true)
+if ta.crossover(close, ta.sma(close, 20))
+    strategy.entry("Long", strategy.long)

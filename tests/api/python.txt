@@ -2722,6 +2722,102 @@ weir.pct_change(x): argument 1, required
 weir.percent_of_equity: function
 weir.percent_of_equity(): gives weir.units()
 weir.percent_of_equity(p): argument 1, required
+weir.pine: module
+weir.pine.Coverage: class
+weir.pine.Coverage(display): argument 3, default 0
+weir.pine.Coverage(inputs): argument 2, default 0
+weir.pine.Coverage(orders): argument 4, default 0
+weir.pine.Coverage(refused): argument 6, default 0
+weir.pine.Coverage(total): argument 1, default 0
+weir.pine.Coverage(translated): argument 5, default 0
+weir.pine.Coverage.display: attribute
+weir.pine.Coverage.inputs: attribute
+weir.pine.Coverage.orders: attribute
+weir.pine.Coverage.refused: attribute
+weir.pine.Coverage.total: attribute
+weir.pine.Coverage.translated: attribute
+weir.pine.ExportError: exception (ValueError)
+weir.pine.Translation: class
+weir.pine.Translation(coverage): argument 3, default a new one
+weir.pine.Translation(diagnostics): argument 2, default a new one
+weir.pine.Translation(line_map): argument 5, default a new one
+weir.pine.Translation(make): argument 4, default None
+weir.pine.Translation(partial): argument 6, default False
+weir.pine.Translation(source): argument 1, default None
+weir.pine.Translation.coverage: attribute
+weir.pine.Translation.diagnostics: attribute
+weir.pine.Translation.diagnostics[].code: attribute, str
+weir.pine.Translation.diagnostics[].help: attribute, list
+weir.pine.Translation.diagnostics[].label: attribute, str
+weir.pine.Translation.diagnostics[].line: attribute, number
+weir.pine.Translation.diagnostics[].message: attribute, str
+weir.pine.Translation.diagnostics[].notes: attribute, list
+weir.pine.Translation.diagnostics[].severity: attribute, str
+weir.pine.Translation.diagnostics[].span: attribute, weir.pine.Translation.diagnostics[].span
+weir.pine.Translation.diagnostics[].span.col: attribute, number
+weir.pine.Translation.diagnostics[].span.end_col: attribute, number
+weir.pine.Translation.diagnostics[].span.end_line: attribute, number
+weir.pine.Translation.diagnostics[].span.line: attribute, number
+weir.pine.Translation.errors: attribute
+weir.pine.Translation.line_map: attribute
+weir.pine.Translation.make: attribute
+weir.pine.Translation.ok: attribute
+weir.pine.Translation.partial: attribute
+weir.pine.Translation.report: method
+weir.pine.Translation.report(color): argument 1, default False
+weir.pine.Translation.source: attribute
+weir.pine.Translation.warnings: attribute
+weir.pine.Validation: class
+weir.pine.Validation(bars_sha256): argument 9, default ''
+weir.pine.Validation(first): argument 7, default ''
+weir.pine.Validation(last): argument 8, default ''
+weir.pine.Validation(matched): argument 2, required
+weir.pine.Validation(message): argument 4, required
+weir.pine.Validation(notes): argument 6, default a new one
+weir.pine.Validation(total): argument 3, required
+weir.pine.Validation(trades): argument 5, default a new one
+weir.pine.Validation(trades_sha256): argument 10, default ''
+weir.pine.Validation(verdict): argument 1, required
+weir.pine.Validation.bars_sha256: attribute
+weir.pine.Validation.first: attribute
+weir.pine.Validation.header: method
+weir.pine.Validation.last: attribute
+weir.pine.Validation.matched: attribute
+weir.pine.Validation.message: attribute
+weir.pine.Validation.notes: attribute
+weir.pine.Validation.ok: attribute
+weir.pine.Validation.record: method
+weir.pine.Validation.report: method
+weir.pine.Validation.total: attribute
+weir.pine.Validation.trades: attribute
+weir.pine.Validation.trades_sha256: attribute
+weir.pine.Validation.verdict: attribute
+weir.pine.hist: function
+weir.pine.hist(n): argument 2, required
+weir.pine.hist(on): keyword, default None
+weir.pine.hist(x): argument 1, required
+weir.pine.known: function
+weir.pine.known(): gives weir.Expr
+weir.pine.known(condition): argument 1, required
+weir.pine.translate: function
+weir.pine.translate(): gives weir.pine.Translation
+weir.pine.translate(bar): keyword, default None
+weir.pine.translate(calendar): keyword, default None
+weir.pine.translate(line_comments): keyword, default True
+weir.pine.translate(name): keyword, default 'script.pine'
+weir.pine.translate(partial): keyword, default False
+weir.pine.translate(point_value): keyword, default None
+weir.pine.translate(session): keyword, default None
+weir.pine.translate(source): argument 1, required
+weir.pine.translate(tick): keyword, default None
+weir.pine.translate(tz): keyword, default None
+weir.pine.validate: function
+weir.pine.validate(): gives weir.pine.Validation
+weir.pine.validate(bars): keyword, required
+weir.pine.validate(tick): keyword, default None
+weir.pine.validate(trades): keyword, required
+weir.pine.validate(translation): argument 1, required
+weir.pine.validate(tz): keyword, default None
 weir.portfolio: function
 weir.portfolio(): gives function
 weir.portfolio(absent): keyword, default 'hold'
@@ -3479,6 +3575,23 @@ weir check: command
 weir check argument 1: argument, one or more, required
 weir explain: command
 weir explain argument 1: argument, required
+weir import-pine: command
+weir import-pine --bar: option, default None
+weir import-pine --bars: option, default None
+weir import-pine --calendar: option, default None
+weir import-pine --check: option, no value
+weir import-pine --force: option, no value
+weir import-pine --map: option, no value
+weir import-pine --output: option, default None
+weir import-pine --partial: option, no value
+weir import-pine --point-value: option, default None
+weir import-pine --session: option, default None
+weir import-pine --tick: option, default None
+weir import-pine --trades: option, default None
+weir import-pine --trades-tz: option, default None
+weir import-pine --tz: option, default None
+weir import-pine -o: option, default None
+weir import-pine argument 1: argument, required
 weir replay: command [provisional]
 weir replay --against: option, default None [provisional]
 weir replay --engine: option, one of rust, python, default None [provisional]

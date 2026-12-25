@@ -1,0 +1,11 @@
+error[P0110]: `ta.sma` runs only on some bars
+ --> P0110.pine:5:37
+  |
+5 | if trending and ta.crossover(close, ta.sma(close, 20))
+  |                                     ^^^^^^^^^^^^^^^^^ on the right of `and`, which v6 runs only when it needs it, at line 5
+  |
+  = help: move the call to its own line above (`x = ta.crossover(...)`), as Pine's compiler also recommends; that changes what the script computes on TradingView too
+  = note: 1 more statement depends on this one (line 6) and is refused with it
+
+weir: import refused (1 error). 1 of 2 statements that reach an order translate; 0 display statements dropped.
+      `weir explain P0110` says more. `--partial` writes the part that translates.

@@ -1,0 +1,10 @@
+error[P0105]: text in a calculation
+ --> P0105.pine:5:4
+  |
+5 | if day == "Monday"
+  |    ^^^^^^^^^^^^^^^ not a number
+  |
+  = note: 1 more statement depends on this one (line 6) and is refused with it
+
+weir: import refused (1 error). 0 of 1 statements that reach an order translate; 1 display statements dropped.
+      `weir explain P0105` says more. `--partial` writes the part that translates.

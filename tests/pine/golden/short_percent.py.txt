@@ -1,0 +1,25 @@
+# Imported by `weir import-pine` 1 from short_percent.pine
+# (Pine v5, sha256 b1504655ac4a3c25fa67e3f71062f4dc09f7e05d73a90c98193a34bbed33aa23).
+# Options: none.
+# Translated: 3 of 3 statements that reach an order; 0 display statements dropped.
+# Validated against TradingView: no (run with --bars and --trades).
+# Licence: the script carries no licence line; its author holds the rights to it.
+# Body: sha256 8555ff32f31207bf0f72c34606897f80ad7d8452c4aa4dc43800ae74b6850a06
+from weir import Costs, Orders, Price, crossunder, from_entry, strategy, ta, units, where
+from weir.pine import known
+
+SIZE = units(1)  # TradingView's default: 1 unit
+COSTS = Costs()  # TradingView's default: none
+CAPITAL = 1000000.0  # TradingView's default
+
+
+def make():
+    @strategy(size=SIZE, costs=COSTS, capital=CAPITAL)
+    def short_with_percent_exits(open: Price, high: Price, low: Price, close: Price) -> Orders:
+        risk_ = 1.2 / 100  # pine:3
+        return Orders(entry=where(known(crossunder(ta.ema(close, 4), ta.ema(close, 11))), -1.0, 0.0),  # pine:4-5
+                      when_in_position="ignore",
+                      stop=from_entry(-risk_),  # pine:6
+                      target=from_entry(2 * risk_))
+
+    return short_with_percent_exits

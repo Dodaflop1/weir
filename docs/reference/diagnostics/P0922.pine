@@ -1,0 +1,5 @@
+// The script runs on every tick.
+//@version=6
+strategy("Example", calc_on_every_tick = true)
+if ta.crossover(close, ta.sma(close, 20))
+    strategy.entry("Long", strategy.long)

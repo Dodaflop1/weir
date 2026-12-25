@@ -1,0 +1,10 @@
+error[P0205]: `timenow` is the time the script runs at, not the bar's
+ --> P0205.pine:4:4
+  |
+4 | if timenow > timestamp(2030, 1, 1)
+  |    ^^^^^^^ not reproducible
+  |
+  = note: 1 more statement depends on this one (line 5) and is refused with it
+
+weir: import refused (1 error). 0 of 1 statements that reach an order translate; 0 display statements dropped.
+      `weir explain P0205` says more.

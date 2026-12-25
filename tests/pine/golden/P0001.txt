@@ -1,0 +1,10 @@
+error[P0001]: Pine v4 isn't read
+ --> P0001.pine:2:1
+  |
+2 | //@version=4
+  | ^^^^^^^^^^^^ this version
+  |
+  = help: open it in TradingView's Pine Editor, convert it to a newer version there, and import the result
+
+weir: import refused (1 error).
+      `weir explain P0001` says more.

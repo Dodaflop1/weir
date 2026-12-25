@@ -1,0 +1,24 @@
+﻿//@version=5
+// Odd layout: tabs, wrapped lines, comments anywhere, CRLF and a byte-order mark
+strategy(
+     "Layout, \"quoted\"",   // the title
+     overlay = true)
+
+fast = ta.ema(close,
+  5)
+slow = ta.ema(
+         close, 12
+     )
+go = fast > slow and
+ // a comment between
+  close >
+     open
+if go   // enter
+	// first a comment
+
+	strategy.entry("A",
+	  strategy.long)
+if not go
+    if close < open
+        strategy.close("A", comment="out")
+        // the end

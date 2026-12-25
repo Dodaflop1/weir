@@ -1,0 +1,8 @@
+warning[P0923]: with the bar magnifier, fills on bars that touch both levels may differ
+ --> P0923.pine:3:41
+  |
+3 | strategy("Example", use_bar_magnifier = true)
+  |                                         ^^^^
+  |
+
+weir: imported. 1 of 1 statements that reach an order translate; 0 display statements dropped.

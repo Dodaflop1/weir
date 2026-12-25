@@ -1,0 +1,5 @@
+// The time at which the script runs.
+//@version=6
+strategy("Example")
+if timenow > timestamp(2030, 1, 1)
+    strategy.entry("Long", strategy.long)

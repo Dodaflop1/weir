@@ -1,0 +1,5 @@
+// A bracket that is never closed.
+//@version=6
+strategy("Example")
+fast = ta.ema(close, 12
+slow = ta.ema(close, 26)

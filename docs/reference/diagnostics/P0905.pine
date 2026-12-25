@@ -1,0 +1,7 @@
+// A tall green bar is both.
+//@version=6
+strategy("Example")
+if close > open
+    strategy.entry("Long", strategy.long)
+if high - low > 2
+    strategy.entry("Short", strategy.short)

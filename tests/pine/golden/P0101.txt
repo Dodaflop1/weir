@@ -1,0 +1,26 @@
+error[P0101]: `array.new_float` works on an object Weir has no form for
+ --> P0101.pine:4:13
+  |
+4 | var highs = array.new_float()
+  |             ^^^^^^^^^^^^^^^^^ this value
+  |
+  = note: 1 more statement depends on this one (line 7) and is refused with it
+
+error[P0101]: `array.push` works on an object Weir has no form for
+ --> P0101.pine:5:1
+  |
+5 | array.push(highs, high)
+  | ^^^^^^^^^^^^^^^^^^^^^^^ this value
+  |
+  = note: 1 more statement depends on this one (line 7) and is refused with it
+
+error[P0101]: `array.max` works on an object Weir has no form for
+ --> P0101.pine:6:12
+  |
+6 | if close > array.max(highs)
+  |            ^^^^^^^^^^^^^^^^ this value
+  |
+  = note: 1 more statement depends on this one (line 7) and is refused with it
+
+weir: import refused (3 errors). 0 of 3 statements that reach an order translate; 0 display statements dropped.
+      `weir explain P0101` says more. `--partial` writes the part that translates.

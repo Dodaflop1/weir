@@ -1,0 +1,10 @@
+error[P0206]: `ticker.heikinashi` makes prices that never traded
+ --> P0206.pine:4:28
+  |
+4 | haClose = request.security(ticker.heikinashi(syminfo.tickerid), timeframe.period, close)
+  |                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ a synthetic chart
+  |
+  = note: 2 more statements depend on this one (lines 5-6) and are refused with it
+
+weir: import refused (1 error). 0 of 2 statements that reach an order translate; 0 display statements dropped.
+      `weir explain P0206` says more.

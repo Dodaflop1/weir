@@ -1263,7 +1263,8 @@ class EngineWarning(RuntimeWarning):
 
 
 def explain_error(code: str) -> str:
-    return EXPLANATIONS.get(code.upper(), f"no explanation for {code}")
+    from .pine.diagnostics import EXPLANATIONS as PINE  # the importer's P codes (design 0033, D16)
+    return EXPLANATIONS.get(code.upper()) or PINE.get(code.upper(), f"no explanation for {code}")
 
 
 # design 0037 (account rules): compile time W0236-W0239, runtime W0958-W0963

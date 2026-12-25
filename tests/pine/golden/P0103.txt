@@ -1,0 +1,11 @@
+error[P0103]: `while` doesn't translate
+ --> P0103.pine:6:1
+  |
+6 | while i < 10
+  | ^^^^^ here
+  |
+  = help: a `for` loop with a fixed range translates
+  = note: 2 more statements depend on this one (lines 9-10) and are refused with it
+
+weir: import refused (1 error). 1 of 3 statements that reach an order translate; 2 display statements dropped.
+      `weir explain P0103` says more. `--partial` writes the part that translates.

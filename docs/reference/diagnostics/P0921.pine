@@ -1,0 +1,7 @@
+// A daily average on hourly bars.
+// options: --bar 1h --calendar 24/7
+//@version=6
+strategy("Example")
+average = request.security(syminfo.tickerid, "D", ta.sma(close, 20))
+if close > average
+    strategy.entry("Long", strategy.long)

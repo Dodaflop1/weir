@@ -1,0 +1,6 @@
+// Trade from 2020 on.
+//@version=6
+strategy("Example")
+start = input.time(timestamp("2020-01-01"), "From")
+if ta.crossover(close, ta.sma(close, 20)) and time >= start
+    strategy.entry("Long", strategy.long)

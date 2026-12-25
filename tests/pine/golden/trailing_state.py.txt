@@ -1,0 +1,50 @@
+# Imported by `weir import-pine` 1 from trailing_state.pine
+# (Pine v5, sha256 a81ecf6dd8a37cff6ec490b5ce26f14c247475d1a39f78185b89ce0ce48ce8c6).
+# Options: none.
+# Translated: 10 of 10 statements that reach an order; 5 display statements dropped.
+# Validated against TradingView: no (run with --bars and --trades).
+# Licence: the script carries no licence line; its author holds the rights to it.
+# Body: sha256 922d9b9bd3dba4b3519693b17327e56e3c7d00b3e65239faa95931f5d04af267
+from weir import (Bool, Costs, Orders, Price, crossover, fillna, isnan, lag, maximum, minimum, notional, scan,
+                  strategy, ta, where)
+from weir.pine import known
+
+NAN = float("nan")
+SIZE = notional(1000)  # default_qty_type, default_qty_value
+COSTS = Costs()  # TradingView's default: none
+CAPITAL = 5000.0  # initial_capital
+
+
+def make(key=1.0, period=10):
+    # key: Key value
+    # period: ATR period
+    @strategy(size=SIZE, costs=COSTS, capital=CAPITAL)
+    def atr_trailing_line(open: Price, high: Price, low: Price, close: Price) -> Orders:
+        loss = key * ta.atr(high, low, close, period)  # pine:6
+        src = close  # pine:7
+        stopLine = 0.0  # pine:8
+        value = src - loss  # pine:9
+        value_ok, value_0 = ~isnan(value), fillna(value, 0.0)
+        value_2 = src + loss  # pine:10
+        value_2_ok, value_2_0 = ~isnan(value_2), fillna(value_2, 0.0)
+        src_ok, src_0 = ~isnan(src), fillna(src, 0.0)  # pine:11
+        value_3 = lag(src, 1)  # pine:10
+        value_3_ok, value_3_0 = ~isnan(value_3), fillna(value_3, 0.0)
+
+        def step_stopLine(stopLine_prev, on):  # pine:9-11
+            value_in = where(value_ok & on, value_0, NAN)  # pine:9
+            value_2_in = where(value_2_ok & on, value_2_0, NAN)  # pine:10
+            src_in = where(src_ok & on, src_0, NAN)  # pine:11
+            value_3_in = where(value_3_ok & on, value_3_0, NAN)  # pine:10
+            stopLine = where(known((src_in > fillna(stopLine_prev, 0.0)) & (value_3_in > fillna(stopLine_prev, 0.0))), maximum(fillna(stopLine_prev, 0.0), value_in), where(known((src_in < fillna(stopLine_prev, 0.0)) & (value_3_in < fillna(stopLine_prev, 0.0))), minimum(fillna(stopLine_prev, 0.0), value_2_in), where(known(src_in > fillna(stopLine_prev, 0.0)), value_in, value_2_in)))  # pine:9-11
+            return stopLine, on
+
+        stopLine, _ = scan((NAN, True), step_stopLine, unit=(Price, Bool))
+        above = crossover(src, stopLine)  # pine:15
+        below = crossover(stopLine, src)  # pine:16
+        buy = (src > stopLine) & above  # pine:17
+        sell = (src < stopLine) & below  # pine:18
+        return Orders(entry=where(known(sell), -1.0, where(known(buy), 1.0, 0.0)),  # pine:19-22
+                      when_in_position="reverse")
+
+    return atr_trailing_line

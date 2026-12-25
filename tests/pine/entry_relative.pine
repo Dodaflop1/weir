@@ -1,0 +1,14 @@
+//@version=6
+strategy("Percent brackets, reversing", overlay=true)
+slPct = input.float(1.0, "Stop %")
+tpPct = input.float(2.5, "Target %")
+fast = ta.ema(close, 5)
+slow = ta.ema(close, 15)
+if ta.crossover(fast, slow)
+    strategy.entry("L", strategy.long)
+if ta.crossunder(fast, slow)
+    strategy.entry("S", strategy.short)
+if strategy.position_size > 0
+    strategy.exit("LX", "L", stop = strategy.position_avg_price * (1 - slPct / 100), limit = strategy.position_avg_price * (1 + tpPct / 100))
+if strategy.position_size < 0
+    strategy.exit("SX", "S", stop = strategy.position_avg_price * (1 + slPct / 100), limit = strategy.position_avg_price * (1 - tpPct / 100))

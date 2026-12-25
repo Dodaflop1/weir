@@ -1,0 +1,10 @@
+error[P0107]: an imported library
+ --> P0107.pine:4:1
+  |
+4 | import someone/Averages/1 as averages
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ code from another script
+  |
+  = help: copy the functions you need into the script
+
+weir: import refused (1 error).
+      `weir explain P0107` says more.

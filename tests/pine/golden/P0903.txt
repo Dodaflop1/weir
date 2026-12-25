@@ -1,0 +1,8 @@
+warning[P0903]: `margin_long` has no effect in Weir
+ --> P0903.pine:3:35
+  |
+3 | strategy("Example", margin_long = 50)
+  |                                   ^^ ignored
+  |
+
+weir: imported. 1 of 1 statements that reach an order translate; 0 display statements dropped.

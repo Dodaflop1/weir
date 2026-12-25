@@ -1,0 +1,6 @@
+// Reading the minutes inside each bar.
+//@version=6
+strategy("Example")
+closes = request.security_lower_tf(syminfo.tickerid, "1", close)
+if array.size(closes) > 0 and close > open
+    strategy.entry("Long", strategy.long)

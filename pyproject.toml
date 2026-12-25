@@ -37,7 +37,7 @@ ta-test = ["TA-Lib==0.8.4"]
 
 [tool.setuptools]
 package-dir = { "" = "python" }
-packages = ["weir", "weir.run", "weir.ta"]
+packages = ["weir", "weir.pine", "weir.run", "weir.ta"]
 # The engine library is built and copied into weir/_lib/ by setup.py.
 
 # Wheels: see .github/workflows/wheels.yml. The engine is loaded through ctypes,

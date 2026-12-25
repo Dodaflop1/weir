@@ -1,0 +1,9 @@
+error[P0302]: `pyramiding` adds to an open position; Weir holds one position at a time
+ --> P0302.pine:3:34
+  |
+3 | strategy("Example", pyramiding = 3)
+  |                                  ^ more than one entry
+  |
+
+weir: import refused (1 error). 1 of 1 statements that reach an order translate; 0 display statements dropped.
+      `weir explain P0302` says more.

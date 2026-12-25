@@ -2,6 +2,10 @@
 
 What changed in each release of Weir (`weir-signals` on PyPI and crates.io), written for people who use it. Design numbers point to the documents in [`docs/design/`](docs/design/). What an upgrade may change, today and from 1.0, is in [Upgrading Weir](docs/explanation/compatibility.md).
 
+## Unreleased
+
+- **Import a Pine Script strategy** ([design 0033](docs/design/0033-pine-import.md)). `weir import-pine script.pine` translates a TradingView strategy (Pine v5 or v6) into a Weir file: the same names, its inputs as arguments, its size and costs, and a note of the line each part comes from. What can't be translated faithfully is refused, with its line and the reason (the new `P` codes; `weir explain P0301`), and nothing is written. Higher timeframes (`request.security` on the chart's own symbol) need `--bar` and `--calendar`. `--check` only reports, and `--partial` writes what translates. With `--bars` and `--trades`, files you export from TradingView, it compares the translation with TradingView's own trades, one by one. From Python: `weir.pine.translate(source)` and `weir.pine.validate(...)`. The importer never downloads or runs a script. It follows Pine's manual and isn't yet checked against TradingView itself; [the guide](docs/guides/pine-import.md) lists what that leaves open.
+
 ## 0.9.0 (December 2026)
 
 Everything merged since 0.8.1, up to 23 December 2026. This release adds paper trading, corrects results, and makes now the changes that could break code, so that 1.x won't have to. It also starts the trial of 1.0 ([design 0042](docs/design/0042-stability.md), D16), which lasts at least eight weeks and until the shadow run, a daily check of one strategy against its backtest, has ended (4 March 2027 at the earliest).

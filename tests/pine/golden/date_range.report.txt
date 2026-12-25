@@ -1,0 +1,15 @@
+warning[P0902]: a limit on the dates the script trades is left out
+ --> date_range.pine:5:11
+  |
+5 | inRange = time >= from and time <= till
+  |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ run the strategy on these dates
+  |
+
+warning[P0902]: a limit on the dates the script trades is left out
+ --> date_range.pine:8:23
+  |
+8 | if go and inRange and bar_index > 20
+  |                       ^^^^^^^^^^^^^^ run the strategy on these dates
+  |
+
+weir: imported. 5 of 5 statements that reach an order translate; 0 display statements dropped.

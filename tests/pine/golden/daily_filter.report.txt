@@ -1,0 +1,17 @@
+warning[P0921]: on TradingView's real-time bars this returned the bar that was still open
+ --> daily_filter.pine:4:11
+  |
+4 | dayMean = request.security(syminfo.tickerid, "D", ta.sma(close, trendLen))
+  |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ a developing value
+  |
+  = help: On TradingView this script behaved differently on real-time bars than in its backtest. The Weir strategy behaves the same in both: as the backtest did.
+
+warning[P0921]: on TradingView's real-time bars this returned the bar that was still open
+ --> daily_filter.pine:6:12
+  |
+6 | dayRange = request.security(syminfo.tickerid, "D", ta.atr(3), barmerge.gaps_on)
+  |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ a developing value
+  |
+  = help: On TradingView this script behaved differently on real-time bars than in its backtest. The Weir strategy behaves the same in both: as the backtest did.
+
+weir: imported. 7 of 7 statements that reach an order translate; 0 display statements dropped.

@@ -1,0 +1,6 @@
+//@version=5
+strategy("Short with percent exits", overlay=true)
+risk = input.float(1.2, "Risk %") / 100
+if ta.crossunder(ta.ema(close, 4), ta.ema(close, 11))
+    strategy.entry("S", strategy.short)
+strategy.exit("X", "S", stop = strategy.position_avg_price * (1 + risk), limit = strategy.position_avg_price * (1 - 2 * risk))

@@ -1,0 +1,21 @@
+//@version=6
+strategy("Counters", overlay=true)
+var int streak = 0
+var float best = na
+var float first = close
+if close > close[1]
+    streak += 1
+else if close < close[1]
+    streak := 0
+else
+    streak := streak - 1
+best := na(best) ? high : math.max(best * 0.999, high)
+twoAgo = streak[2]
+float level = na
+level := streak > 2 ? low : level[1]
+go = streak == 3 and nz(twoAgo) == 1 and close > first * 0.5
+out = close < level - 1 or high < best - 4
+if go
+    strategy.entry("A", strategy.long)
+if out
+    strategy.close_all()
