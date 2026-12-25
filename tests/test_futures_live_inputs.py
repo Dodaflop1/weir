@@ -90,6 +90,20 @@ def news_alone(t: Time, close: P, ev: Events(v=Ratio, bar="1h")) -> Ratio:
     return ev.v
 
 
+@signal(futures=nq())
+def news_and_unused(t: Time, close: P, ev: Events(v=Ratio, bar="1h")) -> Ratio:
+    adjusted(close)
+    return ev.v
+
+
+def trades_news(**options):
+    @strategy(futures=nq(), size=contracts(1), capital=1_000_000, **options)
+    def on_news(t: Time, open: P, high: P, low: P, close: P, ev: Events(v=Ratio, bar="1h")) -> Orders:
+        adjusted(close)
+        return Orders(entry=where(ev.v % 2 == 1, 1.0, -1.0))
+    return on_news
+
+
 def values(x):
     """A live row's outputs, or a step's."""
     x = x if isinstance(x, (dict, float)) else x.values
@@ -232,6 +246,14 @@ class LiveInputs(unittest.TestCase):
 
     def test_events_and_the_hour(self):
         self.check(news, events=True)
+
+    def test_events_and_an_unused_adjusted(self):
+        """``event_log`` leaves the rolls' actions out also when nothing uses ``adjusted()``'s result: a backtest of
+        the live log refuses ``actions=``."""
+        for program in (news_and_unused, trades_news(), trades_news(splits=True)):
+            with self.subTest(program=program.name, splits=getattr(program, "splits", None)):
+                self.assertEqual(list(program.live(contracts=chain_table(random_chain(3, names_n=3))).event_log), ["ev"])
+                self.check(program, events=True)
 
 
 if __name__ == "__main__":

@@ -2010,8 +2010,8 @@ class LiveChain:
         """``{input: DataFrame}``: the events of the program's own event inputs applied so far, so that
         ``backtest(live.log, **live.event_log)`` reproduces every output. The rolls are in ``log``."""
         own = self._inner.event_log
-        if self._actions is not None:
-            own.pop(self.program.event_inputs[self._actions][0], None)
+        if _takes_actions(self.program):
+            own.pop("actions", None)
         return own
 
     def state_bytes(self) -> bytes:
