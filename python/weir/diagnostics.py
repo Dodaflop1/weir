@@ -138,9 +138,7 @@ A negative lag (or `shift(-k)`, or `lead`) makes the value at time t depend on
 data from time t+k. In a backtest this silently uses information you would not
 have had when trading, so the strategy looks better than it is. In live trading
 the value does not exist yet. Build signals from past data only; compare them to
-future returns only when *evaluating* the signal, outside the signal itself.
-To train a model on future values, make them labels in a `@weir.training_set`,
-the only place where `lead` is legal.""",
+future returns only when *evaluating* the signal, outside the signal itself.""",
     "W0102": """Lookahead bias: a statistic over the whole sample.
 
 `x.mean()`, `x.std()`, `x.max()` etc. summarise the entire history, including

@@ -1,6 +1,7 @@
 """The synthetic study of design 0030's §7 (case-studies/purged-labels/), small: it runs end to end, the planted correlation
 is what it says, and the committed report passes and is the one the README quotes."""
 
+import importlib.util
 import os
 import re
 import sys
@@ -11,12 +12,17 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STUDY = os.path.join(HERE, "..", "case-studies", "purged-labels")
-sys.path[:0] = [os.path.join(HERE, "..", "python"), STUDY]
+sys.path.insert(0, os.path.join(HERE, "..", "python"))
 if not os.path.isdir(STUDY):
     raise unittest.SkipTest("the case studies are not here (tests run against an install)")
 
 import weir  # noqa: E402,F401
-import study  # noqa: E402
+
+# under a name of its own: other case studies have a `study.py` too
+_spec = importlib.util.spec_from_file_location("purged_labels_study", os.path.join(STUDY, "study.py"))
+study = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = study
+_spec.loader.exec_module(study)
 
 
 class PurgedLabelsStudy(unittest.TestCase):
