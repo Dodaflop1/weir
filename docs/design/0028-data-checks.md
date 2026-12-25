@@ -242,4 +242,6 @@ Phase 2 is built as §6 lists it: W0935 and W0936 in `weir.check_data`, and `rep
 9. **W0936's advice depends on the calendar.** It suggests `hours="extended"` only where the calendar has extended sessions. Exchange calendars have none, so there it says to describe them with a `Calendar(..., extended=)`.
 10. **The diagnostics pages.** These two codes never warn, so their examples end in `strict=True`, and the docs build accepts its `ValueError` when it names exactly the page's code.
 
+**Confirmed on 25 December 2026,** under the owner's general approval of that day: daily bars stamped with their date are accepted (point 4), both passes of a repeated hour are expected on `"24/7"` (point 3), and whole missing sessions are counted per instrument (point 6).
+
 **Cost.** Measured once on a 4-core cloud VM, best of 5. On §7's panel (1,495,748 rows, `bar="15min"`, `"24/7"`), `check_data` takes 0.18 s with the calendar checks and 0.06 s without: 0.12 s per million rows in all, under D10's 0.2 s. On 1,150,581 rows of 30-minute New York bars over ten years it takes 0.14 s. One instrument with 2,000,000 one-minute bars takes 0.29 s, 0.15 s per million.
