@@ -797,6 +797,68 @@ static void selections(const char *name) {
 static double ev_known[2][MAX_EVENTS], ev_vals[2][MAX_EVENTS][8];
 static size_t ev_n[2], ev_width[2];
 
+/* Backtests in chunks (design 0032): any cut gives the bits of one whole backtest. */
+static void batch_runs(void) {
+    WeirProgram *p = weir_program_load(path_of("v7_mean_rev.weir-ir"));
+    size_t rows, r, n;
+    const double *cols[2];
+    double *whole, *out;
+    char err[128];
+    WeirBatchRun *b;
+    WeirPanelBatchRun *q;
+
+    CHECK(p != NULL, "v7_mean_rev.weir-ir didn't load");
+    if (!p) {
+        return;
+    }
+    rows = read_golden("v7_mean_rev.golden", 2, 1);
+    whole = malloc(rows * sizeof *whole);
+    out = malloc(rows * sizeof *out);
+    cols[0] = g_in[0];
+    cols[1] = g_in[1];
+    CHECK(weir_batch(p, cols, 2, rows, whole, err, sizeof err) == WEIR_OK, "weir_batch: %s", err);
+
+    b = weir_batch_run_new(p);
+    for (r = 0, n = 1; r < rows; r += n, n = n % 5 + 1) {
+        size_t len = n < rows - r ? n : rows - r;
+        cols[0] = g_in[0] + r;
+        cols[1] = g_in[1] + r;
+        CHECK(weir_batch_run_rows(b, cols, 2, len, out + r, err, sizeof err, NULL) == WEIR_OK, "row %zu: %s", r, err);
+    }
+    for (r = 0; r < rows; r++) {
+        CHECK(same(out[r], whole[r]), "chunked row %zu", r);
+    }
+    cols[0] = g_in[0];
+    cols[1] = g_in[1]; /* the first timestamp again: back in time */
+    CHECK(weir_batch_run_rows(b, cols, 2, 1, out, err, sizeof err, NULL) == WEIR_REJECTED
+          && contains(err, "backwards") && contains(weir_last_error(), "backwards"), "went back: %s", err);
+    weir_batch_run_free(b);
+    weir_batch_run_free(NULL);
+    CHECK(weir_batch_run_new(NULL) == NULL && weir_panel_batch_run_new(NULL, 1) == NULL, "null programs");
+    CHECK(weir_batch_run_rows(NULL, cols, 2, 1, out, err, sizeof err, NULL) == WEIR_REJECTED, "a null run");
+
+    /* one instrument in lane 1 of a panel of two */
+    q = weir_panel_batch_run_new(p, 1);
+    CHECK(weir_panel_batch_run_add_lanes(q, 1) == WEIR_OK && weir_panel_batch_run_lanes(q) == 2, "two lanes");
+    for (r = 0; r < rows; r += 2) {
+        size_t len = rows - r < 2 ? rows - r : 2;
+        const size_t row[2] = {0, 1}, lane[2] = {1, 1};
+        cols[0] = g_in[0] + r;
+        cols[1] = g_in[1] + r;
+        CHECK(weir_panel_batch_run_rows(q, cols, 2, row, lane, len, len, out + r, err, sizeof err, NULL) == WEIR_OK,
+              "panel row %zu: %s", r, err);
+    }
+    for (r = 0; r < rows; r++) {
+        CHECK(same(out[r], whole[r]), "chunked panel row %zu", r);
+    }
+    weir_panel_batch_run_free(q);
+    weir_panel_batch_run_free(NULL);
+    CHECK(weir_panel_batch_run_add_lanes(NULL, 1) == WEIR_REJECTED && weir_panel_batch_run_lanes(NULL) == 0, "null");
+    free(whole);
+    free(out);
+    weir_program_free(p);
+}
+
 static void read_events(const char *name) {
     FILE *f = fopen(path_of(name), "r");
     char line[4096];
@@ -1316,6 +1378,7 @@ int main(int argc, char **argv) {
               "the version: %s", v ? v : "NULL");
     }
     load_errors();
+    batch_runs();
 #ifndef WEIR_SMOKE_KEPT
     futures_chain();
 #endif

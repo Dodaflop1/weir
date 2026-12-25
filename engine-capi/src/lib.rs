@@ -19,8 +19,8 @@ use std::cell::RefCell;
 use std::ffi::{c_char, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use weir_signals::{ChainBars, ChainOpenInterest, ChainRefusal, ChainRoll, ContractBar, EventRowReason, GlobalEventReason,
-                   PanelStream, Program, RollReason, SnapshotError, Stream, TickError};
+use weir_signals::{BatchRun, ChainBars, ChainOpenInterest, ChainRefusal, ChainRoll, ContractBar, EventRowReason, GlobalEventReason,
+                   PanelBatchRun, PanelStream, Program, RollReason, SnapshotError, Stream, TickError};
 
 /// The last failure on this thread, for `weir_last_error`. A rejected tick is
 /// kept as the `TickError` itself (numbers only), so rejecting a tick doesn't
@@ -1687,6 +1687,211 @@ pub unsafe extern "C" fn weir_panel_batch_long_absent_fills(
             2
         }
     }
+}
+
+// ------------------------------------------------------------ backtests in chunks (design 0032)
+
+/// A backtest in chunks: `weir_signals::BatchRun`.
+pub struct CBatchRun {
+    run: BatchRun,
+}
+
+/// A panel backtest in chunks: `weir_signals::PanelBatchRun`, and the last chunk's fills in absent lanes.
+pub struct CPanelBatchRun {
+    run: PanelBatchRun,
+    fills: Vec<weir_signals::AbsentFill>,
+}
+
+/// Status 0, or a rejected chunk's or a panic's message in `err` and for `weir_last_error`.
+fn chunk_status(r: std::thread::Result<Result<(), String>>, err: *mut c_char, err_len: usize) -> i32 {
+    match r {
+        Ok(Ok(())) => 0,
+        Ok(Err(e)) => {
+            write_err(err, err_len, &e);
+            set_last(Last::Message(e));
+            1
+        }
+        Err(_) => {
+            write_err(err, err_len, "panic during batch run");
+            set_last(Last::Static("panic during batch run"));
+            2
+        }
+    }
+}
+
+/// A backtest to be given its rows in chunks (`Program::batch_run`). Null if `p` is.
+///
+/// # Safety
+/// `p` must be null or a valid program handle.
+#[no_mangle]
+pub unsafe extern "C" fn weir_batch_run_new(p: *const Program) -> *mut CBatchRun {
+    if p.is_null() {
+        set_last(Last::Static("null pointer"));
+        return std::ptr::null_mut();
+    }
+    catch_unwind(AssertUnwindSafe(|| Box::into_raw(Box::new(CBatchRun { run: unsafe { &*p }.batch_run() }))))
+        .unwrap_or_else(|_| {
+            set_last(Last::Static("panic while starting a batch run"));
+            std::ptr::null_mut()
+        })
+}
+
+/// Free a batch run. Null is a no-op.
+///
+/// # Safety
+/// `r` must be null or a handle from `weir_batch_run_new`, not used afterwards.
+#[no_mangle]
+pub unsafe extern "C" fn weir_batch_run_free(r: *mut CBatchRun) {
+    if !r.is_null() {
+        drop(unsafe { Box::from_raw(r) });
+    }
+}
+
+/// Run the next `len` rows (`BatchRun::run`): the arguments of `weir_batch_with_overflow`, for these rows only.
+///
+/// # Safety
+/// Pointer arguments must be null or valid for the sizes given (handles must come from this library).
+#[no_mangle]
+pub unsafe extern "C" fn weir_batch_run_rows(
+    r: *mut CBatchRun,
+    cols: *const *const f64,
+    n_cols: usize,
+    len: usize,
+    out: *mut f64,
+    err: *mut c_char,
+    err_len: usize,
+    overflow: *mut WeirOverflow,
+) -> i32 {
+    let done = catch_unwind(AssertUnwindSafe(|| {
+        if r.is_null() || (out.is_null() && len > 0) {
+            return Err("null pointer".to_string());
+        }
+        let run = &mut unsafe { &mut *r }.run;
+        let n_out = len.checked_mul(run.program().outputs().len()).ok_or("the output size overflows")?;
+        let inputs = unsafe { columns(cols, n_cols, len) }.ok_or("null column")?;
+        let report = run.run(&inputs, unsafe { slice_mut(out, n_out) }).map_err(|e| e.to_string())?;
+        if !overflow.is_null() {
+            let o = WeirOverflow { count: report.count, first_row: report.first_row.unwrap_or(0) };
+            unsafe { overflow.write(o) };
+        }
+        Ok(())
+    }));
+    chunk_status(done, err, err_len)
+}
+
+/// A panel backtest of `lanes` instruments to be given its rows in chunks (`Program::panel_batch_run`). Null if
+/// `p` is.
+///
+/// # Safety
+/// `p` must be null or a valid program handle.
+#[no_mangle]
+pub unsafe extern "C" fn weir_panel_batch_run_new(p: *const Program, lanes: usize) -> *mut CPanelBatchRun {
+    if p.is_null() {
+        set_last(Last::Static("null pointer"));
+        return std::ptr::null_mut();
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        Box::into_raw(Box::new(CPanelBatchRun { run: unsafe { &*p }.panel_batch_run(lanes), fills: Vec::new() }))
+    }))
+    .unwrap_or_else(|_| {
+        set_last(Last::Static("panic while starting a batch run"));
+        std::ptr::null_mut()
+    })
+}
+
+/// Free a panel batch run. Null is a no-op.
+///
+/// # Safety
+/// `r` must be null or a handle from `weir_panel_batch_run_new`, not used afterwards.
+#[no_mangle]
+pub unsafe extern "C" fn weir_panel_batch_run_free(r: *mut CPanelBatchRun) {
+    if !r.is_null() {
+        drop(unsafe { Box::from_raw(r) });
+    }
+}
+
+/// Add `lanes` lanes after the ones it has (`PanelBatchRun::add_lanes`).
+///
+/// # Safety
+/// `r` must be null or a valid handle.
+#[no_mangle]
+pub unsafe extern "C" fn weir_panel_batch_run_add_lanes(r: *mut CPanelBatchRun, lanes: usize) -> i32 {
+    if r.is_null() {
+        return null_pointer();
+    }
+    match catch_unwind(AssertUnwindSafe(|| unsafe { &mut *r }.run.add_lanes(lanes))) {
+        Ok(()) => 0,
+        Err(_) => panicked(),
+    }
+}
+
+/// The number of lanes; 0 for null.
+///
+/// # Safety
+/// `r` must be null or a valid handle.
+#[no_mangle]
+pub unsafe extern "C" fn weir_panel_batch_run_lanes(r: *const CPanelBatchRun) -> usize {
+    if r.is_null() { 0 } else { unsafe { &*r }.run.lanes() }
+}
+
+/// Run the next `rows` grid rows (`PanelBatchRun::run`): the arguments of `weir_panel_batch_long`, for these rows
+/// only (`row` counts from 0 at each call).
+///
+/// # Safety
+/// Pointer arguments must be null or valid for the sizes given (handles must come from this library).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn weir_panel_batch_run_rows(
+    r: *mut CPanelBatchRun,
+    cols: *const *const f64,
+    n_cols: usize,
+    row: *const usize,
+    lane: *const usize,
+    cells: usize,
+    rows: usize,
+    out: *mut f64,
+    err: *mut c_char,
+    err_len: usize,
+    overflow: *mut WeirPanelOverflow,
+) -> i32 {
+    let done = catch_unwind(AssertUnwindSafe(|| {
+        if r.is_null() || ((row.is_null() || lane.is_null() || out.is_null()) && cells > 0) {
+            return Err("null pointer".to_string());
+        }
+        let CPanelBatchRun { run, fills } = unsafe { &mut *r };
+        let n_out = cells.checked_mul(run.program().outputs().len()).ok_or("the output size overflows")?;
+        let inputs = unsafe { columns(cols, n_cols, cells) }.ok_or("null column")?;
+        let (row, lane) = unsafe { (slice(row, cells), slice(lane, cells)) };
+        let (report, made) = run.run_absent_fills(&inputs, row, lane, rows, unsafe { slice_mut(out, n_out) })
+            .map_err(|e| e.to_string())?;
+        *fills = made;
+        if !overflow.is_null() {
+            let (first_row, first_lane) = report.first.unwrap_or((0, 0));
+            unsafe { overflow.write(WeirPanelOverflow { count: report.count, first_row, first_lane }) };
+        }
+        Ok(())
+    }));
+    chunk_status(done, err, err_len)
+}
+
+/// The fills a portfolio with `absent="last_close"` made, on the last chunk run, in lanes without a cell on the row,
+/// by grid row (of that chunk), then lane: up to `cap` of them are written to `fills`. Returns how many there were.
+///
+/// # Safety
+/// `r` must be null or a valid handle, and `fills` null (with `cap` 0) or valid for writing `cap` of them.
+#[no_mangle]
+pub unsafe extern "C" fn weir_panel_batch_run_absent_fills(r: *const CPanelBatchRun, fills: *mut WeirAbsentFill,
+                                                           cap: usize) -> usize {
+    if r.is_null() || (fills.is_null() && cap > 0) {
+        set_last(Last::Static("null pointer"));
+        return 0;
+    }
+    let made = &unsafe { &*r }.fills;
+    for (i, f) in made.iter().take(cap).enumerate() {
+        let f = WeirAbsentFill { row: f.row, lane: f.lane, qty: f.qty, price: f.price, cost: f.cost, reason: f.reason };
+        unsafe { fills.add(i).write(f) };
+    }
+    made.len()
 }
 
 /// Write a push's outcome to `seq` and `late` (each may be null).

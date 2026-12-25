@@ -127,6 +127,8 @@ extern "C" {
 typedef struct WeirProgram WeirProgram;          /* an immutable, validated program */
 typedef struct WeirStream WeirStream;            /* live state of one instrument */
 typedef struct WeirPanelStream WeirPanelStream;  /* live state of many instruments */
+typedef struct WeirBatchRun WeirBatchRun;        /* a backtest given its rows in chunks */
+typedef struct WeirPanelBatchRun WeirPanelBatchRun;  /* the same on many instruments */
 
 /* Fixed-point results that fell outside +-2^53 ticks in a backtest. */
 typedef struct WeirOverflow {
@@ -555,6 +557,38 @@ size_t weir_panel_stream_events_taken(const WeirPanelStream *s, size_t input, in
                                       size_t cap, double *values, size_t values_cap);
 double weir_panel_stream_event_end(const WeirPanelStream *s);
 
+/* ------------------------------------------------- backtests in chunks (design 0032)
+ *
+ * A backtest that takes its rows in several calls, for a history too large for memory. Each call starts from the
+ * state the one before left, so however the rows are cut, the outputs have the bits of one whole backtest. A
+ * rejected chunk changes nothing. A run keeps no pointer to the program's data. */
+
+/* A backtest with no rows yet, freed with weir_batch_run_free; NULL if `p` is NULL. */
+WeirBatchRun *weir_batch_run_new(const WeirProgram *p);
+/* Free a batch run. NULL is a no-op. */
+void weir_batch_run_free(WeirBatchRun *r);
+/* Run the next `len` rows: the arguments and the result of weir_batch_with_overflow, for these rows only (the rows
+ * of an error or of `overflow` count from 0 at each call). Timestamps must not go back, from one call to the next
+ * either. A program with event inputs is rejected. */
+int weir_batch_run_rows(WeirBatchRun *r, const double *const *cols, size_t n_cols, size_t len, double *out,
+                        char *err, size_t err_len, WeirOverflow *overflow);
+
+/* The same for a panel of `lanes` instruments, freed with weir_panel_batch_run_free; NULL if `p` is NULL. */
+WeirPanelBatchRun *weir_panel_batch_run_new(const WeirProgram *p, size_t lanes);
+/* Free a panel batch run. NULL is a no-op. */
+void weir_panel_batch_run_free(WeirPanelBatchRun *r);
+/* Add `lanes` lanes after the ones it has, each with fresh state. Returns WEIR_OK, or WEIR_REJECTED for NULL. */
+int weir_panel_batch_run_add_lanes(WeirPanelBatchRun *r, size_t lanes);
+/* The number of lanes (0 for NULL). */
+size_t weir_panel_batch_run_lanes(const WeirPanelBatchRun *r);
+/* Run the next `rows` grid rows: the arguments and the result of weir_panel_batch_long, for these rows only (`row`
+ * counts from 0 at each call, as do the rows of an error or of `overflow`). A chunk never splits a timestamp (all
+ * the cells of a grid row go in one call), and a lane is the same instrument in every call: number the lanes before
+ * the first one, in the whole backtest's order. */
+int weir_panel_batch_run_rows(WeirPanelBatchRun *r, const double *const *cols, size_t n_cols, const size_t *row,
+                              const size_t *lane, size_t cells, size_t rows, double *out, char *err,
+                              size_t err_len, WeirPanelOverflow *overflow);
+
 /* ------------------------------------------------- futures chains (design 0038)
  *
  * PROVISIONAL: the 10 functions from here to the private section may change in a
@@ -676,6 +710,10 @@ int weir_panel_batch_long_absent_fills(const WeirProgram *p, const double *const
                                        const size_t *outputs, size_t n_outputs, size_t actions, double *out,
                                        WeirAbsentFill *fills, size_t fills_cap, size_t *n_fills, char *err,
                                        size_t err_len, WeirPanelOverflow *overflow);
+
+/* The same fills of the last chunk of a panel batch run: up to `cap` of them to `fills`. Returns how many there
+ * were. */
+size_t weir_panel_batch_run_absent_fills(const WeirPanelBatchRun *r, WeirAbsentFill *fills, size_t cap);
 
 #ifdef __cplusplus
 }
