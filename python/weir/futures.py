@@ -1437,11 +1437,11 @@ class LiveChain:
     nor the next contract has a bar (the program doesn't see it, as in a backtest).
 
     ``roll`` (``step.roll`` on a strategy, ``live.roll`` after every update) is None, or the roll decided or
-    waiting: ``{"from", "to", "factor", "decided", "carried", "forced", "legs"}``, with the legs to send. On a
-    strategy each intent carries a ``contract`` key (§9.1, D18), and while a position is held into a roll's fill
-    the intents hold its two legs (or one spread order with ``roll_fill="spread"``), listed again on each bar the
-    fill waits (W0969). ``expected_fills`` on the fill bar lists both legs. While a roll waits, an order that depends on
-    it says when it is ``valid``: ``orders.FuturesStep`` lists the values. A position whose contract trades its last bar
+    waiting: ``{"from", "to", "factor", "decided", "carried", "forced", "legs", "orders"}``. On a strategy each intent
+    carries a ``contract`` key (§9.1, D18), and ``orders`` holds the orders that are good in one case only, listed again
+    on each bar the fill waits (W0969): ``orders.FuturesStep`` names the cases. While a position is held into a roll's
+    fill they hold its two legs (``legs`` too), or one spread order with ``roll_fill="spread"``. ``expected_fills`` on
+    the fill bar lists both legs. A position whose contract trades its last bar
     next has a market close with reason ``"expiry"``; with no next contract no entry is listed from then on.
 
     ``log`` is every row the program saw: its inputs and the stage's columns (``_roll``, ``_roll_old_open``,
@@ -1782,7 +1782,7 @@ class LiveChain:
             return None
         return {"from": self._names[p["from"]], "to": self._names[p["to"]], "factor": p["r"],
                 "decided": _ts(p["t"]), "carried": int(p["carried"]), "forced": bool(p["forced"]),
-                "legs": []}
+                "legs": [], "orders": _roll_orders()}
 
     def _moved(self, side, r, brackets=None, entry=None) -> tuple:
         """A ``(stop, target)`` of a position on ``side``, or a resting entry's ``(limit, stop)``, in the contract a
@@ -1821,7 +1821,7 @@ class LiveChain:
         q = v["position"]
         side, qty = (1 if q > 0 else -1), abs(q)
         stop, target = self._moved(side, r, brackets=(v["stop"], v["target"]))
-        base = {"side": -side, "qty": qty, "contract": contract, "valid": "after_roll"}
+        base = {"side": -side, "qty": qty, "contract": contract}
         out = [{"type": kind, "price": x, "reason": why, **base}
                for kind, x, why in (("stop", stop, "stop"), ("limit", target, "target")) if not math.isnan(x)]
         level = v.get("rule_level", math.nan)
@@ -1856,7 +1856,8 @@ class LiveChain:
         roll = self.roll
         v = step.values
         nxt = roll["to"] if roll is not None else held
-        intents = []
+        intents = []  # good whichever contract opens; the others go in `roll["orders"]`, so that no one sends both
+        cases = roll["orders"] if roll is not None else {}
         replaced = v["next_exit"] == 1.0 or (v["next_entry"] != 0.0 and v["position"] != 0.0
                                              and math.isnan(v["entry_limit"]) and math.isnan(v["entry_stop"]))
         q = v["position"]
@@ -1882,9 +1883,9 @@ class LiveChain:
                 # it fills in the next contract at the first open of both (§3.2), or of that one alone once the old
                 # one's last bar has passed; where only the old one opens, before its last bar, it still fills there
                 moved = {**self._moved_entry(it, roll["factor"]), "contract": nxt}
-                intents.append(moved if gone else {**moved, "valid": "both_open"})
+                (intents if gone else cases["both_open"]).append(moved)
                 if not due:
-                    intents.append({**it, "contract": held, "valid": "only_old_open"})
+                    cases["only_old_open"].append({**it, "contract": held})
                 continue
             it = {**it, "contract": held}
             if rolls:
@@ -1894,14 +1895,15 @@ class LiveChain:
             side = 1 if q > 0 else -1
             if self.program.roll_fill == "spread":
                 legs = [{"type": "calendar_spread", "side": side, "qty": abs(q), "contract": held, "to": roll["to"],
-                         "reason": "roll", "valid": "both_open"}]
+                         "reason": "roll"}]
             else:
-                legs = [{"type": "market", "side": s, "qty": abs(q), "contract": k, "reason": "roll", "valid": "both_open"}
+                legs = [{"type": "market", "side": s, "qty": abs(q), "contract": k, "reason": "roll"}
                         for s, k in ((-side, held), (side, roll["to"]))]
             roll["legs"] = legs
-            intents = legs + intents + self._after_roll(v, out["close"], roll["factor"], roll["to"])
+            cases["both_open"][:0] = [dict(x) for x in legs]
+            cases["after_roll"] += self._after_roll(v, out["close"], roll["factor"], roll["to"])
             if due:
-                intents.append({**expiry, "valid": "only_old_open"})
+                cases["only_old_open"].append(expiry)
         fills = []
         before = self._prev_position or 0.0
         expected = list(step.expected_fills)
@@ -2133,12 +2135,17 @@ class _Seen(_Given):
         return out
 
 
+def _roll_orders() -> dict:
+    """``roll["orders"]``: the orders good in one case only, by the case (``orders.FuturesStep``)."""
+    return {"both_open": [], "only_old_open": [], "after_roll": []}
+
+
 def _roll_dict(names, v, carried_only=False):
     """A pending roll from the Rust stream's chain state (``ROLL_FIELDS`` values), as ``LiveChain.roll`` gives it."""
     if v is None:
         return None
     return {"from": names[int(v[0])], "to": names[int(v[1])], "factor": v[2], "decided": _ts(v[4]),
-            "carried": int(v[8]), "forced": bool(v[6]), "legs": []}
+            "carried": int(v[8]), "forced": bool(v[6]), "legs": [], "orders": _roll_orders()}
 
 
 def check_table(name, table, chain) -> None:

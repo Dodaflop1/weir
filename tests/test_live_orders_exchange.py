@@ -1,7 +1,7 @@
 """Live orders against a simulated exchange.
 
 ``Exchange`` is written from the documented rules (README, designs 0014, 0036, 0037 and 0038). It never sees the
-strategy or the broker: only the orders a step lists (``intents`` with their ``valid``, ``on_close`` and
+strategy or the broker: only the orders a step lists (``intents``, ``roll["orders"]``, ``on_close`` and
 ``margin["level"]``), the size and costs a runner knows, and the next bar's prices per contract. Its fills (kind,
 contract, price, quantity) must be the backtest's on every bar, over random futures runs (frequent rolls, spread rolls,
 rolls without a factor, waiting rolls, expiries) and random single-instrument runs, on both engines.
@@ -123,16 +123,13 @@ class Exchange:
             return o if (o - price) * side <= 0 else price if (best - price) * side <= 0 else NAN
         return o if (o - price) * side >= 0 else price if (worst - price) * side >= 0 else NAN
 
-    @staticmethod
-    def due(order, roll, opens):
-        """Whether ``order`` may be sent for this bar's open: its contract opens there, and so do the two contracts of
-        the roll as its ``valid`` asks."""
-        valid = order.get("valid")
-        if valid == "both_open":
-            return roll["from"] in opens and roll["to"] in opens
-        if valid == "only_old_open":
-            return roll["from"] in opens and roll["to"] not in opens
-        return order.get("contract") in opens
+    def orders(self, step, roll, opens):
+        """The orders to work on this bar: the intents whose contract opens there, and the case of ``roll["orders"]``
+        that holds."""
+        now = [x for x in step.intents if x.get("contract") in opens]
+        if roll is not None and roll["from"] in opens:
+            now += roll["orders"]["both_open" if roll["to"] in opens else "only_old_open"]
+        return now
 
     def bar(self, step, bars, on_close):
         """Works ``step``'s orders on the next bar, ``bars``: contract -> (open, high, low, close), absent without one.
@@ -141,8 +138,8 @@ class Exchange:
         roll = getattr(step, "roll", None)
         opens = {k: b[0] for k, b in bars.items()}
         # the new contract's orders after the roll are for a position that isn't there yet
-        after = [x for x in step.intents if x.get("valid") == "after_roll"]
-        now = [x for x in step.intents if x.get("valid") != "after_roll" and self.due(x, roll, opens)]
+        after = roll["orders"]["after_roll"] if roll is not None else []
+        now = self.orders(step, roll, opens)
         entries = [x for x in now if x["reason"] == "entry"]
         legs = [x for x in now if x["reason"] == "roll"]
         held = [x for x in now if x["reason"] not in ("entry", "roll")]
@@ -328,9 +325,9 @@ class FuturesRuns(unittest.TestCase):
             counts[k] += 1
         if roll is not None and len(kinds) and kinds[0] == "roll":
             counts["no factor"] += isnan(roll["factor"])
-            counts["spread"] += any(x["type"] == "calendar_spread" for x in prev.intents)
+            counts["spread"] += any(x["type"] == "calendar_spread" for x in roll["legs"])
             counts["exit after the roll"] += len(kinds) > 2 and kinds[2] in ("stop", "target")
-            counts["on its last bar"] += any(x["reason"] == "expiry" for x in prev.intents)
+            counts["on its last bar"] += any(x["reason"] == "expiry" for x in prev.intents + roll["orders"]["only_old_open"])
         if roll is not None and roll["carried"]:
             counts["waiting"] += 1
         if roll is not None and roll["to"] not in seen and roll["from"] in seen:
@@ -377,6 +374,52 @@ class FuturesRuns(unittest.TestCase):
             self.assertGreaterEqual(counts[k], least, (k, dict(counts)))
         for k, most in KNOWN.items():
             self.assertLessEqual(counts[k], most, (k, dict(counts)))
+
+
+class NaiveRunner(Exchange):
+    """A program that doesn't know ``roll["orders"]``: it works ``intents`` alone."""
+
+    def orders(self, step, roll, opens):
+        return super().orders(step, None, opens)
+
+
+class NaiveRuns(FuturesRuns):
+    """What a program that reads ``intents`` alone does on a bar it starts level with the backtest, as the README's
+    check of the position on every step makes sure. It may miss a roll or an entry; it trades nothing twice, never
+    opens a position in the next contract, and keeps its stop in the old one."""
+    SEEDS = 60
+
+    def compare(self, venue, prev, step, seen, where_, counts):
+        roll = prev.roll
+        if roll is not None:
+            naive = NaiveRunner(venue.qty, venue.slip)
+            naive.pos, naive.contract = venue.pos, venue.contract
+            for x in prev.intents:
+                self.assertNotEqual(x["reason"], "roll", where_)
+                self.assertIsNotNone(x.get("price", 0.0), where_)
+            if venue.pos:
+                self.assertEqual({x["contract"] for x in prev.intents}, {venue.contract}, where_)
+                close = [x for x in prev.intents if x["type"] == "market"]
+                stops = {x["reason"]: x["price"] for x in prev.intents if x["type"] == "stop"}
+                if not close and not isnan(prev.values["stop"]):
+                    self.assertEqual(stops["stop"], prev.values["stop"], where_)
+            fills = naive.bar(prev, seen, step.on_close if venue.contract in seen else [])
+            closed = [f for f in fills if f[0] != "entry"]
+            self.assertLessEqual(len(closed), 1 + len(fills) - len(closed), (where_, fills))
+            self.assertLessEqual(len(fills) - len(closed), 1, (where_, fills))
+            self.assertLessEqual(abs(naive.pos), venue.qty, (where_, fills))
+            if venue.pos:
+                self.assertIn((naive.pos, naive.contract), ((venue.pos, venue.contract), (0.0, None)), (where_, fills))
+            counts["checked"] += 1
+            counts["kept what the backtest rolled"] += bool(naive.pos) and step.contract != naive.contract
+        super().compare(venue, prev, step, seen, where_, counts)
+
+    def test_the_orders_give_the_backtests_fills(self):
+        counts = collections.Counter()
+        for seed in range(self.SEEDS):
+            self.run_one(seed, counts)
+        self.assertGreaterEqual(counts["checked"], 500, dict(counts))
+        self.assertGreaterEqual(counts["kept what the backtest rolled"], 50, dict(counts))
 
 
 class SingleInstrumentRuns(unittest.TestCase):

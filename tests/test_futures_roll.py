@@ -123,6 +123,12 @@ def long_from_entry(frozen=False, **kw):
     return hold
 
 
+def listed(step):
+    """Every order of a step: its intents, then ``roll["orders"]``, each marked ``valid`` with its case."""
+    cases = step.roll["orders"] if step.roll is not None else {}
+    return step.intents + [{**x, "valid": case} for case, orders in cases.items() for x in orders]
+
+
 def col(res, name):
     return res.bars[name].to_numpy(dtype=np.float64)
 
@@ -463,10 +469,10 @@ class ReviewFixes(unittest.TestCase):
         ch = hand_chain(hand_case_rows())
         res = quiet(rev.backtest, ch)
         _, steps = quiet(feed_live, rev, ch, table())
-        orders_ = [(i["type"], i["side"], i["contract"], i["reason"]) for i in steps[DECIDE].intents]
+        orders_ = [(i["type"], i["side"], i["contract"], i["reason"]) for i in listed(steps[DECIDE])]
         self.assertEqual(orders_, [("market", -1, "NQZ26", "reverse"), ("market", -1, "NQH27", "entry"),
                                    ("market", -1, "NQZ26", "entry")])  # the last if only the old contract opens
-        self.assertFalse(any(i["reason"] == "roll" for i in steps[DECIDE].intents))
+        self.assertFalse(any(i["reason"] == "roll" for i in listed(steps[DECIDE])))
         # following them gives the backtest's fills: the close in NQZ26 at 21,000, the short in NQH27 at 21,210
         fills = [(f["kind"], f["contract"], f["price"]) for f in steps[FILL].expected_fills]
         self.assertEqual(fills, [("reverse", "NQZ26", 21000.0), ("entry", "NQH27", 21210.0)])
@@ -686,16 +692,16 @@ class BatchLiveReplay(unittest.TestCase):
         lv, steps = quiet(feed_live, s, ch, table())
         dec = steps[DECIDE]
         self.assertEqual(dec.roll["from"], "NQZ26")
-        legs = [i for i in dec.intents if i["reason"] == "roll"]
+        legs = [i for i in listed(dec) if i["reason"] == "roll"]
         self.assertEqual([(x["side"], x["contract"]) for x in legs], [(-1, "NQZ26"), (1, "NQH27")])
-        self.assertTrue(all("contract" in i for i in dec.intents))
+        self.assertTrue(all("contract" in i for i in listed(dec)))
         fills = [f for f in steps[FILL].expected_fills if f["kind"] == "roll"]
         self.assertEqual([(f["contract"], f["price"], f["qty"]) for f in fills],
                          [("NQZ26", 21000.0, -1.0), ("NQH27", 21210.0, 1.0)])
         self.assertEqual(steps[FILL].contract, "NQH27")
         spread = long_from_entry(roll_costs=Costs(commission_per_unit=1.0), roll_fill="spread")
         _, steps = quiet(feed_live, spread, ch, table())
-        legs = [i for i in steps[DECIDE].intents if i["reason"] == "roll"]
+        legs = [i for i in listed(steps[DECIDE]) if i["reason"] == "roll"]
         self.assertEqual(len(legs), 1)
         self.assertEqual((legs[0]["type"], legs[0]["contract"], legs[0]["to"]), ("calendar_spread", "NQZ26", "NQH27"))
 
@@ -725,7 +731,7 @@ class BatchLiveReplay(unittest.TestCase):
                         steps = [quiet(live.update, float(ch.times[i]),
                                        bars={ch.contracts[int(ch.k[j])]: {c: float(ch.values[c][j]) for c in wf.RAW}
                                              for j in range(ch.starts[i], ch.starts[i + 1])}) for i in range(len(ch))]
-                        (it, old), after = steps[DECIDE].intents, steps[FILL].values
+                        (it, old), after = listed(steps[DECIDE]), steps[FILL].values
                         self.assertEqual((it["type"], it["contract"], it["valid"]), (kind, "NQH27", "both_open"))
                         self.assertEqual((old["type"], old["contract"], old["valid"]), (kind, "NQZ26", "only_old_open"))
                         self.assertEqual(old["price"], 21000 + (1 if kind != "limit" else -1) * side * 100.25)
@@ -762,10 +768,10 @@ class BatchLiveReplay(unittest.TestCase):
                                   breakeven=Breakeven(from_entry(0.001), offset=-1200.5) if kind == "breakeven" else None)
                 for steps in self.both(s, rows):
                     dec, after = steps[DECIDE], steps[FILL].values
-                    listed = {v: {x["reason"]: x for x in dec.intents if x.get("valid") == v}
+                    found = {v: {x["reason"]: x for x in listed(dec) if x.get("valid") == v}
                               for v in ("until_roll", "after_roll")}
                     for why in ("stop", "target"):
-                        old, new = (listed[v][why] for v in ("until_roll", "after_roll"))
+                        old, new = (found[v][why] for v in ("until_roll", "after_roll"))
                         self.assertEqual((old["contract"], old["price"]), ("NQZ26", dec.values[why]))
                         self.assertEqual(new["contract"], "NQH27")
                         if (kind, why) == ("trail", "stop"):  # the fill bar's close can only tighten it (§9.1)
@@ -775,8 +781,8 @@ class BatchLiveReplay(unittest.TestCase):
                         self.assertNotEqual(old["price"], new["price"])
                         self.assertEqual((new["side"], new["qty"], new["type"]), (old["side"], old["qty"], old["type"]))
                         seen += 1
-                    self.assertEqual({x["valid"] for x in dec.intents if x["reason"] == "roll"}, {"both_open"})
-                    self.assertTrue(all("valid" not in x for x in steps[FILL].intents))
+                    self.assertEqual({x["valid"] for x in listed(dec) if x["reason"] == "roll"}, {"both_open"})
+                    self.assertTrue(all("valid" not in x for x in listed(steps[FILL])))
         self.assertGreaterEqual(seen, 32)
 
     def test_an_exit_that_replaces_the_roll_lists_nothing_else(self):
@@ -784,7 +790,7 @@ class BatchLiveReplay(unittest.TestCase):
         def s(open: P, high: P, low: P, close: P) -> Orders:
             return Orders(entry=1.0, stop=from_entry(-0.1), exit=close == 21000.0)
         for steps in self.both(s, hand_case_rows()):
-            self.assertEqual(steps[DECIDE].intents, [{"type": "market", "side": -1, "reason": "exit", "contract": "NQZ26"}])
+            self.assertEqual(listed(steps[DECIDE]), [{"type": "market", "side": -1, "reason": "exit", "contract": "NQZ26"}])
 
     def test_the_account_level_after_the_roll_is_an_estimate(self):
         """The rules' level depends on the prices and costs the roll fills at. At opens equal to the closes and with no
@@ -792,7 +798,7 @@ class BatchLiveReplay(unittest.TestCase):
         rules = AccountRules(calendar=CME, daily_loss=DailyLoss(30_000))
         s = long_from_entry(size=contracts(2), bar="1h", account_rules=rules)
         for steps in self.both(s, hand_case_rows()):
-            old, new = (next(x for x in steps[DECIDE].intents if x["reason"] == "account" and x["valid"] == v)
+            old, new = (next(x for x in listed(steps[DECIDE]) if x["reason"] == "account" and x["valid"] == v)
                         for v in ("until_roll", "after_roll"))
             self.assertEqual((old["contract"], new["contract"], new["estimate"]), ("NQZ26", "NQH27", True))
             self.assertNotIn("estimate", old)
@@ -823,19 +829,19 @@ class BatchLiveReplay(unittest.TestCase):
             for steps in self.both(s, None, t, wf.Chain(self.expiring(names), t)):
                 at = next(i for i, x in enumerate(steps) if any(f["kind"] == "expiry" for f in x.expected_fills))
                 if len(names) == 1:
-                    self.assertEqual(steps[at - 1].intents, [want])
+                    self.assertEqual(listed(steps[at - 1]), [want])
                 else:
-                    self.assertEqual([(x["reason"], x["valid"]) for x in steps[at - 1].intents], [
-                        ("roll", "both_open"), ("roll", "both_open"), ("stop", "until_roll"), ("stop", "after_roll"),
-                        ("expiry", "only_old_open")])
-                    self.assertEqual(steps[at - 1].intents[-1], {**want, "valid": "only_old_open"})
-                self.assertNotIn("expiry", [x["reason"] for x in steps[at - 2].intents])
-                after = [x["contract"] for step in steps[at:] for x in step.intents]
+                    self.assertEqual([(x["reason"], x["valid"]) for x in listed(steps[at - 1])], [
+                        ("stop", "until_roll"), ("roll", "both_open"), ("roll", "both_open"),
+                        ("expiry", "only_old_open"), ("stop", "after_roll")])
+                    self.assertEqual(steps[at - 1].roll["orders"]["only_old_open"], [want])
+                self.assertNotIn("expiry", [x["reason"] for x in listed(steps[at - 2])])
+                after = [x["contract"] for step in steps[at:] for x in listed(step)]
                 if len(names) == 1:
                     self.assertEqual(after, [])            # nothing more to trade
                 else:                                      # the next contract, on its first open
                     self.assertEqual(set(after), {"NQH27"})
-                    self.assertTrue(all("valid" not in x for step in steps[at:] for x in step.intents))
+                    self.assertTrue(all("valid" not in x for step in steps[at:] for x in listed(step)))
 
     def reversal(self, rows):
         """Long one Z26; a reversal is decided on the roll's decision bar."""
@@ -853,7 +859,7 @@ class BatchLiveReplay(unittest.TestCase):
         for steps in self.reversal(rows):
             for k in (DECIDE, FILL, FILL + 1):
                 self.assertEqual([(x["type"], x["side"], x["contract"], x["reason"], x.get("valid"))
-                                  for x in steps[k].intents], want, k)
+                                  for x in listed(steps[k])], want, k)
             self.assertEqual([len(x.expected_fills) for x in steps[FILL:]], [0, 0, 2])
             self.assertEqual([(f["kind"], f["contract"]) for f in steps[FILL + 2].expected_fills],
                              [("reverse", "NQZ26"), ("entry", "NQH27")])
@@ -866,7 +872,7 @@ class BatchLiveReplay(unittest.TestCase):
             self.assertEqual([(f["kind"], f["contract"]) for f in steps[FILL].expected_fills],
                              [("reverse", "NQZ26"), ("entry", "NQZ26")])
             self.assertEqual(steps[FILL].values["position"], -1.0)
-            legs = [(x["side"], x["contract"], x["valid"]) for x in steps[FILL].intents if x["reason"] == "roll"]
+            legs = [(x["side"], x["contract"], x["valid"]) for x in listed(steps[FILL]) if x["reason"] == "roll"]
             self.assertEqual(legs, [(1, "NQZ26", "both_open"), (-1, "NQH27", "both_open")])
 
     def test_the_account_level_after_a_roll_with_no_factor(self):
@@ -887,7 +893,7 @@ class BatchLiveReplay(unittest.TestCase):
             at = next(i for i, x in enumerate(steps) if any(f["kind"] == "roll" for f in x.expected_fills))
             before = steps[at - 1]
             self.assertTrue(math.isnan(before.roll["factor"]))
-            old, new = [x for x in before.intents if x["reason"] == "account"]
+            old, new = [x for x in listed(before) if x["reason"] == "account"]
             self.assertEqual((old["price"], old["valid"]), (19000.0, "until_roll"))
             self.assertEqual((new["price"], new["valid"], new["estimate"], new["contract"]),
                              (None, "after_roll", True, "NQH27"))
@@ -907,8 +913,8 @@ class BatchLiveReplay(unittest.TestCase):
                     c: float(ch.values[c][j]) for c in wf.RAW} for j in range(ch.starts[i], ch.starts[i + 1])})
                 self.assertEqual((step.intents, step.roll), (steps[i].intents, steps[i].roll))
                 again = weir.load_state(s, live.state_bytes(), contracts=tb, engine=engines[i % len(engines)])
-                self.assertEqual({k: v for k, v in (again.roll or {}).items() if k != "legs"},
-                                 {k: v for k, v in (step.roll or {}).items() if k != "legs"})
+                self.assertEqual({k: v for k, v in (again.roll or {}).items() if k not in ("legs", "orders")},
+                                 {k: v for k, v in (step.roll or {}).items() if k not in ("legs", "orders")})
 
     def test_carried_legs_are_listed_again(self):
         rows = hand_case_rows()
@@ -916,7 +922,7 @@ class BatchLiveReplay(unittest.TestCase):
         ch = hand_chain(rows)
         _, steps = quiet(feed_live, long_from_entry(), ch, table())
         self.assertEqual(steps[FILL].roll["carried"], 1)
-        self.assertEqual(len([i for i in steps[FILL].intents if i["reason"] == "roll"]), 2)
+        self.assertEqual(len([i for i in listed(steps[FILL]) if i["reason"] == "roll"]), 2)
 
     def test_signals_live(self):
         @signal(futures=nq())
