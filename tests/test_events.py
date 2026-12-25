@@ -43,8 +43,8 @@ sys.path.insert(0, HERE)
 
 import weir  # noqa: E402
 from test_guarantees import same  # noqa: E402
-from weir import (Bool, Category, Duration, Orders, Price, Ratio, Time, WeirError, WeirWarning, cs_rank,  # noqa: E402
-                  diff, either, ema, engine_py, ffill, fillna, hours, isnan, lag, rolling_max, rolling_mean,
+from weir import (Bool, Category, Duration, Orders, Price, Ratio, Time, WeirError, WeirWarning, cs_mean,  # noqa: E402
+                  cs_rank, diff, either, ema, engine_py, ffill, fillna, hours, isnan, lag, rolling_max, rolling_mean,
                   rolling_std, scan, signal, strategy, timeframe, units, where)
 from weir import events as wev  # noqa: E402
 from weir.compiler import Signal  # noqa: E402
@@ -558,6 +558,19 @@ class HandCases(unittest.TestCase):
                 self.assertTrue(same([r[name] for r in rows], out[name]), (engine, name))
             none = s.backtest(t=hourly(3), x=np.zeros(3), ev=ev.iloc[:0], engine=engine)
             self.assertTrue(same(none["filled"], [7.0, 7.0, 7.0]) and same(none["missing"], [1.0, 1.0, 1.0]))
+
+    def test_an_instrument_still_without_an_event_counts_in_a_cross_section(self):
+        """B's first event comes three bars after A's: until then `fillna` gives B a value, so B is in the mean."""
+        @signal
+        def s(t: Time, x: Ratio, ev: Events(v=Ratio, bar="1h")):
+            return {"filled": cs_mean(fillna(ev.v, 0.0)), "plain": cs_mean(ev.v)}
+        t = pd.to_datetime(T0 + H * np.arange(5), unit="us", utc=True)
+        data = pd.DataFrame({"x": 0.0}, index=pd.MultiIndex.from_product([t, ["A", "B"]]))
+        ev = pd.DataFrame({"known_at": T0 + H * np.array([1.5, 4.5]), "instrument": ["A", "B"], "v": [4.0, 2.0]})
+        for engine in ("python", "rust") if weir.engine() == "rust" else ("python",):
+            out = s.backtest(data, ev=ev, engine=engine).xs("A", level=1)
+            self.assertTrue(same(out["filled"], [0.0, 2.0, 2.0, 2.0, 3.0]))
+            self.assertTrue(same(out["plain"], [NAN, 4.0, 4.0, 4.0, 3.0]))
 
     def test_a_condition_on_a_missing_field_does_not_block_trades(self):
         @strategy(size=units(1))
