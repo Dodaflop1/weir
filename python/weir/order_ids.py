@@ -17,8 +17,8 @@ from dataclasses import replace
 import numpy as np
 
 from . import engine_py
-from .run.orders import PortfolioOrders, StrategyOrders, order_id
-from .snapshot import fingerprint
+from .run.orders import _BASE32, PortfolioOrders, StrategyOrders, order_id
+from .snapshot import fingerprint, fnv1a
 
 UNKNOWN = (None, 0)  # the anchor of an order that was working before the first bar seen
 
@@ -36,16 +36,42 @@ def _quiet_rows(b) -> np.ndarray:
 
 
 class _Orders(StrategyOrders):
+    """``StrategyOrders`` for the ids alone: it makes no rows, and hashes each order once, however often it is sent."""
+
+    def __init__(self, fp, instrument):
+        super().__init__(fp, instrument)
+        self.head = fnv1a(f"{fp:016x}|".encode())  # the hash so far: the part of the key every order shares
+        self.at, self.middle = None, 0
+        self.bases: dict = {}
+
     def _id(self, anchor, reason, i):
-        return None if anchor[0] is None else super()._id(anchor, reason, i)
+        t = anchor[0]
+        if t is None:
+            return None
+        base = self.bases.get((t, reason))
+        if base is None:
+            if len(self.bases) > 64:
+                self.bases.clear()
+            if t != self.at:  # a trade's entry, stop and target share all but their reason
+                self.at, self.middle = t, fnv1a(f"{t}|{self.instrument}|".encode(), self.head)
+            h = fnv1a(reason.encode(), self.middle)
+            base = self.bases[t, reason] = "w" + "".join([_BASE32[(h >> s) & 31] for s in range(60, -1, -5)]) + "."
+        return f"{base}{i - anchor[1]}"
+
+    @staticmethod
+    def _fill_row(f, oid, typ, q):
+        return oid
+
+    @staticmethod
+    def _order_row(it, oid):
+        return oid
 
 
 class StrategyIds:
     """One instrument of a live strategy: writes ``id`` into each step's intents and fills."""
 
-    def __init__(self, strategy, fp: int, instrument, known=True, time=None):
+    def __init__(self, strategy, fp: int, instrument, known=True):
         self.strategy, self.fp, self.instrument = strategy, fp, instrument
-        self.time = time  # the input that is the bar's time, for a single instrument's
         self.orders = _Orders(fp, instrument)
         self.known = known  # False: bars went by that weren't seen, so what is working at the next has no anchor
 
@@ -64,16 +90,21 @@ class StrategyIds:
             elif it["type"] == "market":
                 o.exit = (UNKNOWN, it["reason"])
 
-    def step(self, t: int, step, bar: dict) -> None:
+    def step(self, t: int, step, bar) -> None:
+        """One bar. ``bar`` gives its inputs by name when called: only an entry that was waiting, or a split, needs
+        them."""
+        o = self.orders
         if not self.known:
             for order in (*step.expected_fills, *step.intents, *step.on_close):
                 order["id"] = None
             return self._start(t, step)
-        split = engine_py.split_ratio(bar[self.strategy.SPLIT_INPUT]) if self.strategy.splits else 1.0
-        orders, fills = self.orders.step(t, step, bar, split)
-        for given, named in ((step.expected_fills, fills), ((*step.intents, *step.on_close), orders)):
-            for order, o in zip(given, named, strict=True):
-                order["id"] = o["id"]
+        given = bar() if o.entry is not None or self.strategy.splits else None
+        split = engine_py.split_ratio(given[self.strategy.SPLIT_INPUT]) if self.strategy.splits else 1.0
+        orders, fills = o.step(t, step, given, split)
+        for order, oid in zip(step.expected_fills, fills, strict=True):
+            order["id"] = oid
+        for order, oid in zip((*step.intents, *step.on_close) if step.on_close else step.intents, orders, strict=True):
+            order["id"] = oid
 
     def feed(self, times, bars: dict, inputs: dict) -> None:
         """Bars a warmup fed: ``times`` (µs), the broker's columns and the inputs, by name. Only those after the last
@@ -90,7 +121,7 @@ class StrategyIds:
         names = list(bars)
         for r in range(start, n):
             step = _step(self.strategy, {k: float(bars[k][r]) for k in names})
-            self.step(int(times[r]), step, {k: float(v[r]) for k, v in inputs.items()})
+            self.step(int(times[r]), step, lambda r=r: {k: float(v[r]) for k, v in inputs.items()})
 
 
 class PortfolioIds:

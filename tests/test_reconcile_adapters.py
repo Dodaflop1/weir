@@ -154,7 +154,7 @@ class Adapters(unittest.TestCase):
                 self.assertEqual({r.instrument for r in fills}, {"hand"})
                 self.assertEqual(sum(r.side * r.qty for r in fills), 0)
                 self.assertEqual(fills[0].time // 60_000_000 * 60_000_000, 1704205860000000)   # 14:31 UTC
-                rec = quiet(reconcile, hand, hand_log(ROUND_TRIP), f, currency="USDT" if name == "binance" else None)
+                rec = quiet(reconcile, hand, hand_log(ROUND_TRIP), f, currency={"binance": "USDT", "ibkr": "USD"}.get(name))
                 self.assertEqual((rec.outcomes["full"], rec.outcomes["unexpected"]), (2, 0))
                 self.assertAlmostEqual(rec.orders.set_index("reason").loc["exit", "a"], 0.01, places=12)
 

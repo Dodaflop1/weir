@@ -1,6 +1,7 @@
 """Design 0031, phase 1: real fills against the model's. Simulated and hand-written fills only; no network, no keys."""
 
 import csv
+import importlib
 import io
 import itertools
 import math
@@ -193,7 +194,7 @@ def check_gap(R, cases, seed=5):
                           pieces=3, shuffle=True, seed=seed, financing=None, book="")
         f = sim.fills(s, df)
         rec = quiet(R.reconcile, s, df, f)
-        if "financing" in rec.assumed:
+        if set(rec.assumed) & {"funding", "borrow", "interest"} or rec._model.res.bars.get("forgiven", pd.Series([0.0])).any():
             continue  # the model's charges are taken as the account's: nothing to recompute them from
         want = other_account(R, s, df, rec, f.rows)
         for (t, model, account, terms), w in zip(rec.gap._exact, want, strict=True):
@@ -514,6 +515,22 @@ class TheRecord(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "^line 5: "):
             read_fills(self.path(text(rows)))
 
+    def test_saved_by_a_spreadsheet(self):
+        """It pads every line to the table's width, the first one too."""
+        want = read_fills(self.path(text([self.ROW])))
+        cols = list(self.ROW)
+        body = ",".join(cols) + "\n" + ",".join(self.ROW.values()) + "\n"
+        pad = "," * (len(cols) - 1)
+        for content in (f"# weir-fills 1{pad}\n{body}", f'"# weir-fills 1"{pad}\n{body}',
+                        f"# weir-fills 1{pad},,\r\n" + body.replace("\n", ",,\r\n") + pad + ",,\r\n"):
+            self.assertEqual(read_fills(self.path(content)).sha256, want.sha256)
+        with self.assertRaisesRegex(ValueError, "semicolons"):
+            read_fills(self.path((f"# weir-fills 1{pad}\n" + body).replace(",", ";")))
+        with self.assertRaisesRegex(ValueError, "line 3: `exec_id` is '8.8123E\\+11'.*spreadsheet shortened"):
+            read_fills(self.path(text([{**self.ROW, "exec_id": "8.8123E+11"}])))
+        with self.assertRaisesRegex(ValueError, "line 3: 9 cells"):  # a value too many isn't padding
+            read_fills(self.path(f"# weir-fills 1\n{','.join(cols)}\n{','.join(self.ROW.values())},x\n"))
+
     def test_repeated_ids(self):
         check_order(R)
 
@@ -600,10 +617,11 @@ class Matching(unittest.TestCase):
     def test_an_id_with_another_instrument_or_side_is_unexpected(self):
         log = hand_log(ROUND_TRIP)
         ids, t = hand_ids(log)
+        out = fill(ids["exit"] + ".0", "sell", 100, "10.79", t[3], "2")
         for more in (dict(instrument="other"), dict(side="sell")):
             row = {**fill(ids["entry"] + ".0", "buy", 100, "10.51", t[1], "1"), **more}
-            rec = quiet(reconcile, hand, log, record([row]))
-            self.assertEqual((rec.outcomes["unexpected"], rec.outcomes["real_missed"]), (1, 2))
+            rec = quiet(reconcile, hand, log, record([row, out]))
+            self.assertEqual((rec.outcomes["unexpected"], rec.outcomes["real_missed"]), (1, 1))
             self.assertEqual(rec.unpriced, int("instrument" in more))
 
     def test_a_rest_sent_again_each_bar(self):
@@ -837,6 +855,12 @@ class TheGap(unittest.TestCase):
         bnb = fill(ids["exit"] + ".0", "sell", 100, "10.79", t[3], "2", commission="0.001", currency="BNB")
         with self.assertRaisesRegex(ValueError, "BNB, USD.*currency="):
             reconcile(hand, log, record([usd, bnb]))
+        # one currency alone isn't the account's either: fees are often all paid in another
+        only = [{**usd, "currency": "BNB"}, bnb]
+        with self.assertRaisesRegex(ValueError, "in BNB: say which"):
+            reconcile(hand, log, record(only))
+        rec = reconcile(hand, log, record(only), currency="USDT")
+        self.assertEqual((rec.left_out, rec.assumed, rec.gap.total["commission"]), (2, ["commission"], 0.0))
         rec = reconcile(hand, log, record([usd, bnb]), currency="USD")
         self.assertEqual((rec.left_out, rec.assumed), (1, ["commission"]))
         self.assertAlmostEqual(rec.gap.total["commission"], 0.1, places=12)
@@ -845,12 +869,195 @@ class TheGap(unittest.TestCase):
         name, s, df = next(c for c in CASES if c[0] == "margin")
         rec = reconcile(s, df, SimBroker(financing=1.5).fills(s, df))
         paid = rec._model.res.margin
-        whole = paid["funding"] + paid["borrow"] + paid["carry"] - paid["forgiven"]
+        whole = paid["funding"] + paid["borrow"] + paid["carry"]
         self.assertNotEqual(whole, 0.0)
-        # the simulated forgiven deficit isn't scaled away from the rest: every charge is 1.5 times the model's
         self.assertAlmostEqual(rec.gap.total["financing"], 0.5 * whole, places=6)
         rec = reconcile(s, df, SimBroker(financing=None).fills(s, df))
-        self.assertEqual((rec.assumed, rec.gap.total["financing"]), (["financing"], 0.0))
+        self.assertEqual((rec.assumed, rec.gap.total["financing"]), (["funding", "borrow", "interest"], 0.0))
+        # a kind the record has says nothing of the others: a fee is a cost, and the borrow is still the model's
+        fee = {"kind": "fee", "time": R.iso(rec._model.times[5]), "amount": "0.01"}
+        cells = [dict(zip(R.FILL_COLUMNS, c)) for c in rec.fills._cells()]
+        rec = reconcile(s, df, record([*cells, {**fee, "book": "sim"}]))
+        self.assertEqual((rec.assumed, rec.gap.total["financing"]), (["funding", "borrow", "interest"], 0.01))
+        rec = reconcile(s, df, record([*cells, {**fee, "book": "sim", "kind": "funding"}]))
+        self.assertEqual(rec.assumed, ["borrow", "interest"])
+        self.assertAlmostEqual(rec.gap.total["financing"], 0.01 - paid["funding"], places=6)
+
+    def test_one_commission_adjustment(self):
+        """It isn't a price list: the fills that don't give a commission are still not given."""
+        log = hand_log(ROUND_TRIP)
+        ids, t = hand_ids(log)
+        rows = [fill(ids["entry"] + ".0", "buy", 100, "10.51", t[1], "1", commission="0.5"),
+                fill(ids["exit"] + ".0", "sell", 100, "10.79", t[3], "2"),
+                {"kind": "commission", "time": R.iso(t[3]), "amount": "0.02"}]
+        rec = reconcile(hand, log, record(rows))
+        self.assertEqual(rec.assumed, ["commission"])
+        self.assertAlmostEqual(rec.gap.total["commission"], 0.02, places=9)
+
+
+@strategy(size=units(100), costs=Costs(slippage=0.01))
+def fx(t: weir.Time, open: Price, high: Price, low: Price, close: Price, go: Ratio) -> Orders:
+    return Orders(entry=go, when_in_position="reverse")
+
+
+def fx_log(sessions=3, seed=0):
+    return flip_log(sessions, instruments=("X",), seed=seed).droplevel(1).drop(columns="_delist")
+
+
+def fx_traded(log, name=None, live=None):
+    """What a trader's own code does: each order sent under its intent's id, and filled as the model says. Returns the
+    record and the live object."""
+    live = live or (fx.live() if name is None else fx.live(instrument=name))
+    rows, sent = [], None
+    for k, (t, r) in enumerate(log.iterrows()):
+        step = live.update(t=t, **r.to_dict())
+        for f in step.expected_fills if sent is not None else ():
+            rows.append(fill(sent["id"], "buy" if sent["side"] > 0 else "sell", 100, f["price"], t.value // 1000,
+                             f"{k}{f['kind']}", "EUR_USD"))
+        sent = step.intents[0] if step.intents else None
+    return rows, live
+
+
+class OneInstrument(unittest.TestCase):
+    """The review's first finding: a strategy on one market, whose fills carry the market's name."""
+
+    def test_named(self):
+        log = fx_log()
+        rows, _ = fx_traded(log, "EUR_USD")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            rec = reconcile(fx, log, record(rows), instrument="EUR_USD")
+        self.assertEqual((rec.outcomes["full"], rec.outcomes["real_missed"], rec.outcomes["unexpected"]), (23, 0, 0))
+        self.assertTrue((rec.orders["err"].dropna() == 0.0).all())
+
+    def test_not_named_live(self):
+        """The ids were made with the strategy's name: ``instrument=`` says which market's fills they are."""
+        log = fx_log()
+        rows, _ = fx_traded(log)
+        self.assertEqual(reconcile(fx, log, record(rows), instrument="EUR_USD").outcomes["full"], 23)
+        with self.assertRaisesRegex(ValueError, r"fills are of 'EUR_USD', and this log's orders are named 'fx', after the "
+                                                r"strategy: pass `instrument='EUR_USD'`.*live\(instrument"):
+            reconcile(fx, log, record(rows))
+
+    def test_two_markets(self):
+        """Named, they share no id; not named, they share them all."""
+        log = fx_log()
+        ids = lambda name: {r["order_id"] for r in fx_traded(log, name)[0]}  # noqa: E731
+        self.assertFalse(ids("EUR_USD") & ids("GBP_USD"))
+        self.assertEqual(ids(None), ids("fx"))
+        # and the other market's fills aren't this one's, whatever their ids
+        rows, _ = fx_traded(log)
+        with self.assertRaisesRegex(ValueError, "named 'GBP_USD': pass"):
+            reconcile(fx, log, record(rows), instrument="GBP_USD")
+
+    def test_restored(self):
+        log = fx_log()
+        old = fx.live(instrument="EUR_USD")
+        old.warmup(log.iloc[:9])
+        new = weir.load_state(fx, old.state_bytes(), instrument="EUR_USD")
+        want = {r["order_id"] for r in fx_traded(log, "EUR_USD")[0]}
+        got = {r["order_id"] for r in fx_traded(log.iloc[9:], live=new)[0]}
+        self.assertLessEqual(got, want)
+        self.assertGreater(len(got), 10)
+
+    def test_a_panel_named_otherwise(self):
+        df = flip_log(1)
+        rows = [{**dict(zip(R.FILL_COLUMNS, c)), "instrument": "Z"} for c in SimBroker().fills(flips, df)._cells()]
+        with self.assertRaisesRegex(ValueError, "fills are of 'Z', and the log's instruments are 'A', 'B', 'C'"):
+            reconcile(flips, df, record(rows))
+
+    def test_what_live_refuses(self):
+        for kw in (dict(instrument=""), dict(instrument=3)):
+            with self.assertRaises(TypeError):
+                fx.live(**kw)
+        with self.assertRaisesRegex(TypeError, "universe="):
+            flips.live(universe=["A"], instrument="A")
+        with self.assertRaises(TypeError):
+            weir.load_state(flips, b"", universe=["A"], instruments=["A"], instrument="A")
+
+    def test_a_runs_steps_have_the_records_ids(self):
+        log = fx_log(1)
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Runner(fx, bars=log, run_dir=os.path.join(tmp, "r"), instrument="EUR_USD")
+            seen = set()
+            while (s := run.step()) is not None:
+                seen |= {f["id"] for f in s.step.expected_fills}
+            run.close()
+            f = read_fills(os.path.join(tmp, "r", "fills.csv"))
+        self.assertEqual(seen, {r.order_id for r in f.rows})
+
+
+class TheLogsReach(unittest.TestCase):
+    def test_rows_from_outside_it(self):
+        """Left out and counted, not booked on the first bar or the last."""
+        log = hand_log(ROUND_TRIP)
+        ids, t = hand_ids(log)
+        rows = [fill(ids["entry"] + ".0", "buy", 100, "10.51", t[1], "1"), fill(ids["exit"] + ".0", "sell", 100, "10.79", t[3], "2")]
+        far = [fill("", "buy", 7, "9", t[0] - 3600 * 10 ** 6, "3"), fill("old.0", "sell", 7, "9", t[0] - 1, "4"),
+               fill("", "buy", 5, "9", t[-1] + 86400 * 10 ** 6, "5"),
+               {"kind": "fee", "time": R.iso(t[0] - 3 * 86400 * 10 ** 6), "amount": "9"}]
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            rec = reconcile(hand, log, record(rows + far))
+        self.assertEqual((rec.outside, rec.outcomes["unexpected"], len(rec.divergence)), (4, 0, 0))
+        self.assertEqual(rec.gap.total["financing"], 0.0)
+        self.assertIn("4 rows are from before", rec.to_markdown())
+        # inside it, down to the last bar's end, a fill nobody ordered is still unexpected
+        rec = quiet(reconcile, hand, log, record(rows + [fill("", "buy", 7, "9", t[-1] + MIN, "3")]))
+        self.assertEqual((rec.outside, rec.outcomes["unexpected"]), (0, 1))
+
+    def test_fills_before_their_decision(self):
+        """New York times written as UTC: five hours early."""
+        df = flip_log(3)
+        cells = [dict(zip(R.FILL_COLUMNS, c)) for c in SimBroker(latency="2s").fills(flips, df)._cells()]
+        late = pd.to_datetime([c["time"] for c in cells]) - pd.Timedelta("5h")
+        for c, x in zip(cells, late):
+            c["time"] = R.iso(x.value // 1000)
+        with self.assertWarnsRegex(weir.WeirWarning, r"^\d+ executions are dated before their orders were decided, the first "
+                                                     r"'A' at .*are the record's times in UTC\?$"):
+            rec = reconcile(flips, df, record(cells))
+        self.assertIn("check the record's time zone", rec.to_markdown())
+        with warnings.catch_warnings():  # a clock a second behind is a clock
+            warnings.simplefilter("error")
+            for c, r in zip(cells, SimBroker().fills(flips, df).rows):
+                c["time"] = R.iso(r.time - 10 ** 6)
+            reconcile(flips, df, record(cells))
+
+
+class Start(unittest.TestCase):
+    """``start=``: a log whose first part was a warm-up."""
+
+    def test_only_what_was_sent(self):
+        """Over the corpus: the record from a time on, against the log with its warm-up. Every order full, no gap."""
+        for name, s, df in CASES:
+            level = df.index.get_level_values(0)
+            times = level.unique().sort_values()
+            if len(times) < 9:
+                continue
+            start = times[len(times) // 2]
+            us = start.value // 1000
+            f = SimBroker().fills(s, df)
+            later = Fills([r for r in f.rows if r.time >= us])
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", weir.WeirWarning)
+                rec = reconcile(s, df, later, start=start)
+            self.assertLessEqual(set(rec.orders["status"]), {"full", "both_missed"}, name)
+            self.assertTrue(all(x == 0 for e in rec.gap._exact for x in e[3]), name)
+            self.assertEqual((rec.outside, len(rec.divergence)), (0, 0), name)
+            self.assertTrue((rec.orders["time"] >= start).all(), name)
+            # the whole record: what was before is left out, and counted
+            whole = reconcile(s, df, f, start=start)
+            self.assertEqual(whole.outside, len(f.rows) - len(later.rows), name)
+            self.assertTrue(whole.gap.total.equals(rec.gap.total), name)
+
+    def test_without_it_they_are_missed(self):
+        df = flip_log(4)
+        start = df.index.get_level_values(0).unique()[16]
+        later = Fills([r for r in SimBroker(0.03).fills(flips, df).rows if r.time >= start.value // 1000])
+        self.assertGreater(quiet(reconcile, flips, df, later).outcomes["real_missed"], 40)
+        rec = reconcile(flips, df, later, start=str(start))
+        self.assertEqual(rec.outcomes["real_missed"], 0)
+        self.assertAlmostEqual(rec.gap.total["price"], 0.02 * rec.orders["q_real"].sum(), places=6)
 
 
 class Positions(unittest.TestCase):
@@ -1074,9 +1281,9 @@ class PlantedBugs(unittest.TestCase):
     def test_a_stop_anchored_to_its_entrys_fill(self):
         """The live layer's: the stop's id must be known on the bar the entry is decided on."""
         from test_order_ids import LiveIds
-        orders = sys.modules["weir.run.orders"]
-        real = orders.StrategyOrders._id
-        with mock.patch.object(orders.StrategyOrders, "_id",
+        ids = importlib.import_module("weir.order_ids")
+        real = ids._Orders._id
+        with mock.patch.object(ids._Orders, "_id",
                                lambda self, a, why, i: real(self, (a[0] + MIN, a[1] + 1) if why == "stop" else a, why, i)):
             with self.assertRaises(AssertionError):
                 LiveIds("test_a_stop_is_named_before_its_entry_fills").test_a_stop_is_named_before_its_entry_fills()

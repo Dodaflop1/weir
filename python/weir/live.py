@@ -1357,7 +1357,8 @@ class LivePanelStrategy(SplitsMixin, LivePanel):
             equity, cash = vals.pop("account_equity"), vals.pop("account_cash")
             steps[inst] = step = _step(self.signal, vals)
             # the row's inputs as the log has them: its last rows are this cross-section's, in this order
-            self._ids_of(inst).step(int(self._last_us), step, {c: x[k - n] for c, x in self._log_cols.items()})
+            self._ids_of(inst).step(int(self._last_us), step,
+                                    lambda k=k: {c: x[k - n] for c, x in self._log_cols.items()})
         return PanelStep(t, steps, equity, cash)
 
     def warmup(self, data, **events):
@@ -1804,7 +1805,7 @@ def _read_state(state) -> bytes:
 
 
 def load_state(signal, state, *, universe=None, instruments=None, t=None, engine: str | None = None, clock=None,
-               listing=None, contracts=None):
+               listing=None, contracts=None, instrument=None):
     """A live signal or strategy restored from a snapshot (design 0006, D7):
     the counterpart of ``live.save_state(...)``. It continues bit for bit as
     the live object that saved the state would have, without replaying history.
@@ -1834,7 +1835,10 @@ def load_state(signal, state, *, universe=None, instruments=None, t=None, engine
     A futures program's state (design 0038, phase 3) restores as a
     ``weir.futures.LiveChain`` on ``contracts``, the contract table the saved
     live object ran on (``live(contracts=)``; the program's own by default).
-    ``contracts`` is provisional, as ``futures=`` is."""
+    ``contracts`` is provisional, as ``futures=`` is.
+
+    ``instrument`` names a single instrument's strategy, as for ``live``: the
+    restored orders' ids are made with it."""
     from .compiler import _engine
     data = _read_state(state)
     if getattr(signal.ir, "futures", None) is not None:
@@ -1851,10 +1855,12 @@ def load_state(signal, state, *, universe=None, instruments=None, t=None, engine
             if instruments is not None or t is not None or listing is not None:
                 raise TypeError("`instruments=`, `t=` and `listing=` are for a live panel's state: pass `universe=` "
                                 "too")
-            live = signal.live(engine=engine, clock=clock)
+            live = signal.live(engine=engine, clock=clock, **({} if instrument is None else {"instrument": instrument}))
             live._stream = program.restore(data)
             live._row = int(live._stream.ticks)
             return live
+        if instrument is not None:
+            raise TypeError("`instrument=` names a single instrument's strategy; a live panel has `instruments=`")
         live = signal.live(universe=universe, engine=engine, clock=clock)
         live._stream = program.restore_panel(data)
     except WrongProgramError as e:

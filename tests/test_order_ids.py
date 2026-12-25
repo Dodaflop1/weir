@@ -156,6 +156,47 @@ class LiveIds(unittest.TestCase):
                 self.assertEqual(got, {t: v for t, v in want.items() if t >= us(df.index[warm:warm + 1])[0]})
         self.assertGreater(len(want), 50)
 
+    def test_one_bar_then_a_restart_then_one_more(self):
+        """A snapshot of one bar has orders of unknown age, however few bars there were: warmed up or not."""
+        df = pd.DataFrame(random_cases()[0][2][["open", "high", "low", "close"]])
+
+        @strategy(size=units(1))
+        def eager(t: Time, open: Price, high: Price, low: Price, close: Price) -> Orders:  # an order from the first bar
+            return Orders(entry=weir.where(close > 0.0, 1.0, 0.0), stop=weir.from_entry(-0.005))
+
+        rows = list(df.assign(t=us(df.index).astype(float))[["t", "open", "high", "low", "close"]].itertuples(index=False))
+        given = lost = 0
+        for start in range(0, 60):
+            for warm in (0, 1):
+                old = eager.live()
+                for r in rows[start:start + 1]:
+                    old.update(*r)
+                new = weir.load_state(eager, old.state_bytes())
+                if warm:
+                    new.warmup(df.iloc[start + 1:start + 2])
+                fresh = eager.live()  # never stopped, fed the same bars
+                truth = {}
+                for r in rows[start:start + 12]:
+                    truth.update({int(r.t): v for v in ids_of(fresh.update(*r), "eager").values()})
+                for r in rows[start + 1 + warm:start + 12]:
+                    got = next(iter(ids_of(new.update(*r), "eager").values()), ([], []))
+                    for a, b in zip(got, truth.get(int(r.t), ([], [])), strict=True):
+                        for x, y in zip(a, b, strict=True):
+                            self.assertIn(x, (None, y), (start, warm))
+                            given, lost = given + (x is not None), lost + (x is None)
+        self.assertGreater(lost, 20)
+        self.assertGreater(given, 200)
+
+    def test_the_cached_hash_is_the_ids_own(self):
+        """The live layer hashes an order once, in pieces: the same bytes as ``order_id``, past the cache's size too."""
+        from weir.order_ids import _Orders
+        o = _Orders(2 ** 64 - 1, "é|USD")
+        for _ in range(2):
+            for t in range(-40, 40):
+                for why in ("entry", "stop", "target", "account_level"):
+                    self.assertEqual(o._id((t * MIN, 5), why, 5 + abs(t)), order_id(2 ** 64 - 1, t * MIN, "é|USD", why, abs(t)))
+        self.assertLessEqual(len(o.bases), 65)
+
     def test_every_broker_feature_on_one_instrument(self):
         """Programs without a `Time` input have no id at all, as before; the others the backtest's."""
         timeless = 0

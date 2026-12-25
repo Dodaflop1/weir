@@ -27,7 +27,7 @@ import os
 import re
 import subprocess
 import warnings
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from fractions import Fraction
 
 import numpy as np
@@ -53,10 +53,13 @@ ORDER_KINDS = ("market", "stop", "limit", "close", "rebalance", "liquidation", "
 TERMS = ("price", "commission", "quantity", "financing")
 RESAMPLES = 10_000
 DAY_US = 86_400_000_000
+MODEL_FINANCING = {"funding": "funding", "borrow": "borrow", "carry": "interest"}  # 0022's columns, as record kinds
+CLOCK_US = 2_000_000  # how far a broker's clock may be behind before a fill counts as too early
 ZERO = Fraction(0)
 NAN = math.nan
 ACCOUNT = ""  # the "instrument" of a charge or a cost that belongs to no instrument
 _DECIMAL = re.compile(r"[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d{1,3})?")
+_SHORTENED = re.compile(r"\d([.,]\d+)?E\+\d+")
 _TIME = re.compile(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d(:\d\d(\.\d{1,6})?)?(Z|\+00:00)")
 _EPOCH = _dt.datetime(1970, 1, 1, tzinfo=_dt.timezone.utc)
 
@@ -112,6 +115,9 @@ def _parse(cells: dict, line: int) -> Row:
         raise ValueError(f"line {line}: `side` is {side!r}; use buy or sell")
     if r.order_type and r.order_type not in ORDER_TYPES:
         raise ValueError(f"line {line}: `order_type` is {r.order_type!r}; use one of {', '.join(ORDER_TYPES)}")
+    if _SHORTENED.fullmatch(r.exec_id):
+        raise ValueError(f"line {line}: `exec_id` is {r.exec_id!r}, a long number that a spreadsheet shortened: the "
+                         "original is lost, so start again from the broker's file")
     if r.kind == "fill":
         for n in ("instrument", "exec_id"):
             if not getattr(r, n):
@@ -271,13 +277,19 @@ def read_fills(path, *, strict_private=False) -> Fills:
     with open(path, encoding="utf-8-sig", newline="") as f:
         text = f.read()
     first, _, rest = text.partition("\n")
-    if first.rstrip("\r") != VERSION:
+    first = first.rstrip("\r")
+    if first.strip('"').rstrip(";").strip('"') == VERSION and first.endswith(";"):
+        raise ValueError("the record was saved with semicolons between its cells, as a spreadsheet does in some "
+                         "countries: save it as CSV with commas")
+    if first.strip('"').rstrip(",").strip('"') != VERSION:  # a spreadsheet pads the line to the table's width
         raise ValueError(f"line 1: a fill record starts with the line `{VERSION}`, not {first[:40]!r}")
     reader = csv.reader(io.StringIO(rest, newline=""))
     header = next(reader, None)
     if header is None:
         raise ValueError("line 2: the record has no header")
     header = [h.strip() for h in header]
+    while header and not header[-1]:
+        header.pop()
     unknown = [h for h in header if h not in FILL_COLUMNS]
     missing = [h for h in ("kind", "time") if h not in header]
     if unknown or missing or len(set(header)) != len(header):
@@ -287,6 +299,11 @@ def read_fills(path, *, strict_private=False) -> Fills:
     rows, line = [], 3
     for cells in reader:
         if cells:
+            while len(cells) > len(header) and not cells[-1]:
+                cells.pop()
+            if not any(cells):
+                line = 2 + reader.line_num
+                continue
             if len(cells) != len(header):
                 raise ValueError(f"line {line}: {len(cells)} cells, and the header has {len(header)}")
             rows.append(_parse(dict(zip(header, cells)), line))
@@ -328,6 +345,11 @@ class _Lane:
         self.open, self.high, self.low, self.close = ohlc
         self.orders: list = []
         self.lot = None
+        self.carried: list = []  # the fills from before ``start``, which the account is taken to have made too
+
+    def step(self) -> int:
+        """The bars' length: the shortest time between two of them (0 for one bar)."""
+        return min((b - a for a, b in zip(self.t, self.t[1:])), default=0)
 
     def at(self, us) -> int:
         """The bar a time falls in: the last that had started (the first bar for a time before it)."""
@@ -346,11 +368,13 @@ def _kind(reason, typ) -> str:
 class _Model:
     """``backtest(log)`` as orders with their ids, fills and prices before costs."""
 
-    def __init__(self, program, log, instrument=None):
+    def __init__(self, program, log, instrument=None, start=None):
         self.program = program
+        self.single = None  # a single instrument's name, else None
         self.portfolio = _is_portfolio(program)
         self._refuse()
         frame, inputs, single = _canonical(program, log, instrument)
+        self.single = single
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")  # its warnings are about the data, and the user's own backtest gives them
             self.res = program.backtest(frame)
@@ -375,6 +399,9 @@ class _Model:
         for lane in self.lanes.values():
             self._raws(lane)
         self.times = sorted({t for lane in self.lanes.values() for t in lane.t})
+        self.start, self.before = start, set()  # the bases of the orders that were over by then
+        if start is not None:
+            self._begin(start)
         self.named = {str(name): lane for name, lane in self.lanes.items()}  # as a record names them
 
     def _refuse(self) -> None:
@@ -396,6 +423,24 @@ class _Model:
         if not self.portfolio and p.capacity is not None and p.capacity.open_from == "fill_bar":
             raise ValueError(f"`{p.name}` can't trade live (`Capacity(open_from=\"fill_bar\")`), so there are no real "
                              "fills to reconcile")
+
+    def _begin(self, start) -> None:
+        """Leave out what happened before ``start`` (µs): a warm-up's orders, which nobody sent."""
+        for lane in self.lanes.values():
+            i = bisect_left(lane.t, start)
+            keep = []
+            for o in lane.orders:
+                early = [f for f in o.fills if f.bar < i]
+                lane.carried += early
+                o.fills = [f for f in o.fills if f.bar >= i]
+                if o.fills or any(s[0] >= i for s in o.sent.values()):
+                    if early:
+                        o.requested -= sum(abs(f.qf) for f in early)
+                    keep.append(o)
+                else:
+                    self.before.add(o.base)
+                    del self.orders[o.base]
+            lane.orders = keep
 
     # --- the orders -----------------------------------------------------------------------
     def _expect(self, frame, inputs, single, bars) -> None:
@@ -740,13 +785,18 @@ def _sync_bases(model, instruments) -> dict:
 
 
 def _match(model, rows, match) -> tuple:
-    """Joins the record's executions and outcomes to the model's orders: ``(sync, unexpected)``, the executions that
-    belong to none; ``sync`` with the step that sent each."""
-    left, bare = [], []
+    """Joins the record's executions and outcomes to the model's orders: ``(sync, unexpected, outside)``, the executions that
+    belong to none (``sync`` with the step that sent each), and how many the log doesn't reach."""
+    left, bare, before = [], [], 0
+    also = _strategy_named(model)
     for r in rows:
         if r.kind not in ("fill", *OUTCOMES):
             continue
         base = r.order_id.partition(".")[0]
+        base = also.get(base, base)
+        if base in model.before:
+            before += r.kind == "fill"
+            continue
         o = model.orders.get(base) if base else None
         if o is not None and str(o.instrument) == r.instrument and (not r.side or not o.side or r.side == o.side):
             if r.kind == "fill":
@@ -769,7 +819,45 @@ def _match(model, rows, match) -> tuple:
         bare = _nearest(model, bare)
     unexpected += bare
     unexpected.sort(key=lambda r: (r.time, r.exec_id))
-    return sync, unexpected
+    lo, hi = _window(model)
+    inside = [r for r in unexpected if lo <= r.time <= hi]
+    return [s for s in sync if lo <= s[0].time], inside, before + len(unexpected) - len(inside) + sum(
+        r.time < lo for r, _ in sync)
+
+
+def _window(model) -> tuple:
+    """The times (µs) the log speaks about: from its first bar, or ``start``, to the end of its last."""
+    if not model.times:
+        return 0, -1
+    lo = model.times[0] if model.start is None else max(model.start, model.times[0])
+    return lo, model.times[-1] + max(lane.step() for lane in model.lanes.values())
+
+
+def _strategy_named(model) -> dict:
+    """``{an order's base id made with the strategy's name: its base}``, for a single instrument that ``instrument=``
+    names: what ``live()`` gives when nobody tells it the market."""
+    if model.single is None or model.single == model.program.name:
+        return {}
+    lane, out = model.lanes[model.single] if model.lanes else None, {}
+    for o in lane.orders if lane is not None else ():
+        if 0 <= o.first < len(lane.t):
+            out[order_id(model.fp, lane.t[o.first], model.program.name, o.reason).partition(".")[0]] = o.base
+    return out
+
+
+def _check_names(model, executions) -> None:
+    """A record none of whose instruments the log has can't be compared: say which names they are."""
+    theirs = sorted({r.instrument for r in executions})
+    if not theirs or not model.named or set(theirs) & set(model.named):
+        return
+    shown = ", ".join(map(repr, theirs[:3])) + (", ..." if len(theirs) > 3 else "")
+    if model.single is not None:
+        raise ValueError(f"the record's fills are of {shown}, and this log's orders are named {model.single!r}"
+                         + (", after the strategy" if model.single == model.program.name else "")
+                         + f": pass `instrument={theirs[0]!r}`, and give `live(instrument=...)` the same name")
+    ours = ", ".join(map(repr, list(model.named)[:3])) + (", ..." if len(model.named) > 3 else "")
+    raise ValueError(f"the record's fills are of {shown}, and the log's instruments are {ours}: write the log's names in "
+                     "the record (an adapter's `universe=` maps them)")
 
 
 def _nearest(model, bare) -> list:
@@ -915,8 +1003,10 @@ class Reconciliation:
       on, per instrument, and why.
     - ``gap``: a ``Gap``, the model's equity less the real fills'.
     - ``unpriced``: the executions in instruments the log doesn't have, which neither ``gap`` nor ``positions`` can hold.
-    - ``assumed``: what the record doesn't give and the gap therefore takes as the model's (``commission``,
-      ``financing``), and ``left_out``, the money amounts in another currency.
+    - ``outside``: the record's rows from before the log's first bar (or ``start``) or after its last, which are left out.
+    - ``assumed``: what the record doesn't give and the gap therefore takes as the model's (``commission``, and each of
+      ``funding``, ``borrow`` and ``interest`` it has no row of), and ``left_out``, the money amounts in another
+      currency.
     - ``program``, ``fills``, ``book``, ``tz`` and ``currency``: what was compared, and how.
     - ``costs()``: the measured slippage as a new ``Costs``, to write into the strategy by hand (``ProposedCosts``).
     - ``capacity``: for a strategy with ``capacity=``, what the broker filled against the volume cap. ``commissions``:
@@ -930,7 +1020,8 @@ class Reconciliation:
         self.currency = currency
         self._model, self._rows = model, rows
         self._executions = [r for r in rows if r.kind == "fill"]
-        sync, self._unexpected = _match(model, rows, match)
+        _check_names(model, self._executions)
+        sync, self._unexpected, self.outside = _match(model, rows, match)
         self.assumed: list = []
         self._entries: list = []  # per model order: (order, its row in ``orders``)
         self._money(rows)
@@ -945,18 +1036,18 @@ class Reconciliation:
         ours = lambda r: r.currency in ("", self.currency)  # noqa: E731
         self._ours = ours
         self.left_out = sum(not ours(r) and (r.amount is not None or r.commission is not None) for r in rows)
-        self._charged = any(r.kind == "commission" and ours(r) for r in rows)
-        self._financed = any(r.kind in FINANCING and ours(r) for r in rows)
+        # commissions charged apart from the fills: only then is a fill's blank one 0. A single adjustment beside fills
+        # that have theirs says nothing of the blank ones
+        self._charged = any(r.kind == "commission" and ours(r) for r in rows) and not any(
+            r.commission is not None and ours(r) for r in self._executions)
+        self._recorded = {r.kind for r in rows if r.kind in FINANCING and ours(r)}
         given = all((r.commission is not None and ours(r)) or self._charged for r in self._executions)
         if self._executions and not given:
             self.assumed.append("commission")
-        if not self._financed and self._has_financing():
-            self.assumed.append("financing")
-
-    def _has_financing(self) -> bool:
-        m = self._model
-        columns = ("borrow",) if m.portfolio else ("funding", "borrow", "carry", "forgiven")
-        return any(bool(np.any(m.res.bars[c].to_numpy() != 0.0)) for c in columns)
+        # each kind by itself: a fee in the record says nothing of the borrow
+        columns = {"borrow": "borrow"} if self._model.portfolio else MODEL_FINANCING
+        self.assumed += [kind for column, kind in columns.items() if kind not in self._recorded
+                         and bool(np.any(self._model.res.bars[column].to_numpy() != 0.0))]
 
     def _paid(self, r, qty=None) -> Fraction | None:
         """An execution's commission (the part of it on ``qty`` units); None when the record doesn't give it."""
@@ -983,6 +1074,9 @@ class Reconciliation:
             causes[lane.name].setdefault(bar, set()).add(why)
             return bar
 
+        for lane in m.lanes.values():
+            for f in lane.carried:
+                events[lane.name].setdefault(f.bar, []).append((f.q, f.px, f.cost, f.q, f.q * f.px, f.cost))
         for o in m.orders.values():
             parts = self._parts[o.base] = []
             allot = _allot(o) if o.fills else {}
@@ -1011,11 +1105,16 @@ class Reconciliation:
         self._walk(events, causes)
 
     def _charges(self) -> dict:
-        """``{(lane, bar): [commission, financing]}`` of the record's charges."""
+        """``{(lane, bar): [commission, financing]}`` of the record's charges, on the days the log has."""
         m, out = self._model, {}
         last = m.times
+        lo, hi = _window(m)
+        lo, hi = lo if m.start is not None else lo // DAY_US * DAY_US, (hi // DAY_US + 1) * DAY_US
         for r in self._rows:
             if r.kind in CHARGES and self._ours(r):
+                if not lo <= r.time < hi:
+                    self.outside += 1
+                    continue
                 lane = m.named.get(r.instrument)
                 name = ACCOUNT if lane is None else lane.name
                 bar = lane.at(r.time) if lane is not None else max(bisect_right(last, r.time) - 1, 0)
@@ -1062,9 +1161,9 @@ class Reconciliation:
                     dc += c_r - c_m
                     s[0], s[1] = s[0] + q_m, s[1] - pv * q_m * p_m - c_m
                     s[2], s[3] = s[2] + q_r, s[3] - pv * money - c_r
-                df = self._model_financing(lane, i)
+                df, same = self._model_financing(lane, i)
                 extra = charges.get((name, i), (ZERO, ZERO))
-                paid = extra[1] if self._financed else df
+                paid = extra[1] + same
                 s[1], s[3] = s[1] - df, s[3] - paid - extra[0]
                 dc += extra[0]
                 if m.portfolio:
@@ -1088,7 +1187,7 @@ class Reconciliation:
                         first[name] = (t, float(a), float(b), ", ".join(sorted(causes[name].get(i, ()))) or "size")
             whole = charges.get((ACCOUNT, j), (ZERO, ZERO))
             df = self._account_financing(j)
-            paid = whole[1] if self._financed else df
+            paid = whole[1] + (df if "borrow" not in self._recorded or self._early(t) else ZERO)
             if whole[0] or paid or df:
                 term = terms[ACCOUNT]
                 new = [ZERO, term[1] + whole[0], ZERO, term[3] + paid - df]
@@ -1124,18 +1223,25 @@ class Reconciliation:
         res = self._model.res
         return res.equity.to_numpy(dtype=float)
 
-    def _model_financing(self, lane, i) -> Fraction:
+    def _early(self, t) -> bool:
+        return self._model.start is not None and t < self._model.start
+
+    def _model_financing(self, lane, i) -> tuple:
         """What the model paid on a bar of a strategy's (0022): its cumulative columns' steps, less a deficit it was
-        forgiven."""
+        forgiven; and the part of it the account is taken to have paid too: the kinds the record has no row of, and a
+        deficit forgiven, which a record can't give."""
         if self._model.portfolio:
-            return ZERO
+            return ZERO, ZERO
         b = lane.cols
-        out = -dec(b["forgiven"][i]) if b["forgiven"][i] else ZERO
-        for n in ("funding", "borrow", "carry"):
+        out = same = -dec(b["forgiven"][i]) if b["forgiven"][i] else ZERO
+        for n, kind in MODEL_FINANCING.items():
             now, before = b[n][i], b[n][i - 1] if i else 0.0
             if now != before:
-                out += dec(now) - dec(before)
-        return out
+                x = dec(now) - dec(before)
+                out += x
+                if kind not in self._recorded or self._early(lane.t[i]):
+                    same += x
+        return out, same
 
     def _account_financing(self, j) -> Fraction:
         """What a portfolio's account paid in borrow at its ``j``-th step."""
@@ -1161,6 +1267,7 @@ class Reconciliation:
     def _orders(self):
         import pandas as pd
         zone = calendars.zone(self.tz)
+        self._early_fills: list = []   # (its time, its instrument, when its order was decided)
         rows = []
         self._x = []   # each row's raw * sqrt(participation), for the impact fit
         days: dict = {}
@@ -1176,6 +1283,7 @@ class Reconciliation:
                 continue  # a market-on-close with nothing to close
             lane = self._model.lanes[o.instrument]
             row, x, bar = self._order_row(o, lane)
+            self._count_early(o, lane)
             day, minute = local(lane.t[bar])
             first = bar == 0 or local(lane.t[bar - 1])[0] != day
             at = minute // self._buckets * self._buckets
@@ -1190,6 +1298,18 @@ class Reconciliation:
         for c in ("decided", "time"):
             frame[c] = _utc(frame[c].astype("int64")) if len(frame) else pd.DatetimeIndex([], tz="UTC")
         return frame.astype({c: float for c in FLOATS})
+
+    def _count_early(self, o, lane) -> None:
+        """Executions from before their order was decided: a clock or a time zone that is wrong. A bar shorter than a day
+        is decided on at its end; a longer one's end isn't told by its length, so there only its start counts."""
+        length = lane.step()
+        for r in o.execs:
+            sent = o.sent.get(_suffix(r.order_id)) or (o.sent[min(o.sent)] if o.sent else None)
+            if sent is None or not 0 <= sent[0] < len(lane.t):
+                continue
+            decided = lane.t[sent[0]] + (length if o.kind not in ("close", "delist") and length < DAY_US else 0)
+            if r.time < decided - CLOCK_US:
+                self._early_fills.append((r.time, r.instrument, decided))
 
     def _order_row(self, o, lane) -> tuple:
         """One order's row (its times in µs), its impact regressor and the bar it belongs to."""
@@ -1355,10 +1475,11 @@ class Reconciliation:
         rows: dict = {}
 
         def put(t, name, kind, at, amount):
-            rows.setdefault((t // DAY_US, str(name), kind), [ZERO, ZERO])[at] += amount
+            if not self._early(t):
+                rows.setdefault((t // DAY_US, str(name), kind), [ZERO, ZERO])[at] += amount
 
         for name, lane in m.lanes.items() if not m.portfolio else ():
-            for column, kind in (("funding", "funding"), ("borrow", "borrow"), ("carry", "interest")):
+            for column, kind in MODEL_FINANCING.items():
                 x = lane.cols[column]
                 for i in np.flatnonzero(np.diff(x, prepend=0.0) != 0.0).tolist():
                     put(lane.t[i], name, kind, 0, dec(x[i]) - (dec(x[i - 1]) if i else ZERO))
@@ -1430,7 +1551,7 @@ class Reconciliation:
         out = [f"# Fill reconciliation: `{self.program.name}`", ""]
         m = self._model
         if m.times:
-            out += [f"{iso(m.times[0])[:10]} to {iso(m.times[-1])[:10]}, {len(m.lanes)} "
+            out += [f"{iso(_window(m)[0])[:10]} to {iso(m.times[-1])[:10]}, {len(m.lanes)} "
                     f"{'instrument' if len(m.lanes) == 1 else 'instruments'}, {len(self._executions)} executions"
                     + (f", book `{self.book}`" if self.book else "") + f". Times are in {self.tz}.", ""]
         out += ["## Outcomes", "", _table(["orders", "count"], [(k, str(v)) for k, v in self.outcomes.items()]), ""]
@@ -1477,6 +1598,11 @@ class Reconciliation:
                          "No single commission rate of `Costs` gives the commissions paid.")
         if self.left_out:
             notes.append(f"{self.left_out} rows are in another currency and are left out of the gap.")
+        if self._early_fills:
+            notes.append(f"{len(self._early_fills)} executions are dated before their order was decided: check the "
+                         "record's time zone.")
+        if self.outside:
+            notes.append(f"{self.outside} rows are from before the log's first bar or after its last, and are left out.")
         if self.unpriced:
             notes.append(f"{self.unpriced} executions are in instruments the log doesn't have, and are left out of the "
                          "gap and the positions.")
@@ -1728,21 +1854,17 @@ def _zone_of(program) -> str:
 
 
 def _currency(rows, given) -> str:
-    """The account's currency: the one named, or the only one the record names. Rows that name none are in it."""
-    if given is not None:
-        return given
-    money = [r.currency for r in rows if r.commission is not None or r.amount is not None]
-    named = sorted(set(money) - {""})
-    if "" in money or not named:
-        return ""
-    if len(named) > 1:
-        raise ValueError(f"the record has amounts in {', '.join(named)}: say which one the account is in, "
-                         f"`currency={named[0]!r}`")
-    return named[0]
+    """The account's currency. Rows that name none are in it; one a row does name is never taken for it unasked, since
+    a fee can be paid in another (BNB)."""
+    named = sorted({r.currency for r in rows if r.commission or r.amount} - {""})
+    if given is None and named:
+        raise ValueError(f"the record has amounts in {', '.join(named)}: say which currency the account is in, "
+                         f"`currency=\"USD\"`. Amounts in any other are left out")
+    return given or ""
 
 
 def reconcile(strategy, log, fills, *, tz=None, buckets="30min", match="id", book=None, level=0.95, seed=0,
-              instrument=None, currency=None) -> Reconciliation:
+              instrument=None, currency=None, start=None) -> Reconciliation:
     """Compare real fills with the model's (design 0031). Returns a ``Reconciliation``.
 
     ``strategy`` is the ``@strategy`` or ``@portfolio`` that traded, ``log`` the bars it traded on (a live panel's
@@ -1752,7 +1874,9 @@ def reconcile(strategy, log, fills, *, tz=None, buckets="30min", match="id", boo
     ``match``: ``"id"`` joins an execution to its order by the client order id alone. ``"id_then_nearest"`` also gives
     an execution without an id to the nearest order (same instrument and side, within one bar, the nearest quantity);
     those are counted apart. ``tz`` and ``buckets`` cut the time of day (by default the zone of the program's calendar,
-    else UTC). ``book`` picks one of the record's books, ``currency`` names the account's when the record has several.
+    else UTC). ``book`` picks one of the record's books. ``currency`` is the account's, needed when the record names one.
+    ``start`` is when the orders began to be sent, for a log that begins with a warm-up: earlier orders are left out, and
+    the account is taken to hold then what the model holds.
     ``level`` is the intervals' and ``seed`` their bootstrap's: the same input gives the same report.
 
     Warns W0946, once, when executions match no order or a real position isn't the model's."""
@@ -1775,12 +1899,21 @@ def reconcile(strategy, log, fills, *, tz=None, buckets="30min", match="id", boo
     rows = [r for r in fills.rows if r.book == book]
     if tz is not None:
         calendars.zone(tz)
-    model = _Model(strategy, log, instrument)
+    if start is not None:
+        import pandas as pd
+        start = int(clock.scalar_us(pd.Timestamp(start) if isinstance(start, str) else start, "start"))
+    model = _Model(strategy, log, instrument, start)
     rec = Reconciliation(model, fills, rows, book=book, tz=tz or _zone_of(strategy), buckets=int(minutes), match=match,
                          level=level, seed=seed, currency=_currency(rows, currency))
     loose = [(r.time, str(r.instrument)) for r in rec._unexpected]
     apart = [(_micro(r.time), str(r.instrument)) for r in rec.divergence.itertuples()]
     warn_not_the_model(strategy.name, loose, apart)
+    if rec._early_fills:
+        t, inst, decided = min(rec._early_fills)
+        n = len(rec._early_fills)
+        warnings.warn(f"{n} execution{'s are' if n > 1 else ' is'} dated before {'their orders were' if n > 1 else 'its order was'} "
+                      f"decided, the first {inst!r} at {iso(t)}, for an order decided at {iso(decided)}: are the "
+                      "record's times in UTC?", WeirWarning, stacklevel=engine_py._user_stacklevel())
     return rec
 
 
@@ -1965,12 +2098,10 @@ class SimBroker:
         if self.financing is None:
             return rows
         for name, lane in m.lanes.items() if not m.portfolio else ():
-            for column, kind in (("funding", "funding"), ("borrow", "borrow"), ("carry", "interest")):
+            for column, kind in MODEL_FINANCING.items():
                 x = lane.cols[column]
                 for i in np.flatnonzero(np.diff(x, prepend=0.0) != 0.0).tolist():
                     charge(kind, name, lane.t[i], dec(x[i]) - (dec(x[i - 1]) if i else ZERO))
-            for i in np.flatnonzero(lane.cols["forgiven"] != 0.0).tolist():
-                charge("fee", name, lane.t[i], -dec(lane.cols["forgiven"][i]))
         if m.portfolio:
             x = m.res.bars["borrow"].to_numpy()[m.res._first]
             for i in np.flatnonzero(np.diff(x, prepend=0.0) != 0.0).tolist():

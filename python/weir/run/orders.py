@@ -53,7 +53,7 @@ def more(d: dict) -> str:
     return json.dumps(d, sort_keys=True, separators=(",", ":")) if d else ""
 
 
-INTENT_FIELDS = ("type", "side", "reason", "qty", "price", "limit")
+INTENT_FIELDS = ("type", "side", "reason", "qty", "price", "limit", "id")
 AT_CLOSE = ("close", "flat_time")
 LEVEL = "account_level"  # the id's reason for the account level: a flatten decided on its anchor bar is `account` too
 
@@ -150,10 +150,14 @@ class StrategyOrders:
                 anchor = self.exit[0] if self.exit is not None else before
             else:  # a liquidation
                 anchor = before
-            extra = {k: v for k, v in f.items() if k not in ("kind", "qty", "price", "id")}
-            out.append({"id": self._id(anchor, reason, sent), "reason": kind, "type": typ, "side": side(q),
-                        "qty": abs(q), "price": f["price"], "more": extra})
+            out.append(self._fill_row(f, self._id(anchor, reason, sent), typ, q))
         return out
+
+    @staticmethod
+    def _fill_row(f, oid, typ, q):
+        extra = {k: v for k, v in f.items() if k not in ("kind", "qty", "price", "id")}  # "id": the live layer's (0031)
+        return {"id": oid, "reason": f["kind"], "type": typ, "side": side(q), "qty": abs(q), "price": f["price"],
+                "more": extra}
 
     def _orders(self, now, step) -> list:
         out = []
@@ -161,14 +165,14 @@ class StrategyOrders:
         if any(u["kind"] != "entry" for u in step.unfilled):
             self.resting = True
         for it in step.intents:
-            it = {k: v for k, v in it.items() if k != "id"}  # the live layer's own (0031), which a backtest's hasn't
             reason, typ = it["reason"], it["type"]
             if reason == "entry":
                 was = self.entry[1] if self.entry is not None else None
                 # a limit that is a stop-limit now was asked for anew: its stop must be passed again
                 same = was is not None and was["side"] == it["side"] and (was["type"], typ) != ("limit", "stop_limit")
                 anchor = self.entry[0] if same else now
-                entry = (anchor, it)
+                # without the live layer's own id (0031), which a backtest's hasn't: this is in a run's state-day.json
+                entry = (anchor, {k: v for k, v in it.items() if k != "id"} if "id" in it else it)
             elif reason == "exit" and self.resting:
                 anchor, reason = self.trade or now, "rest"
             elif typ == "market":  # an exit, or an account rule's flatten
@@ -176,15 +180,18 @@ class StrategyOrders:
                 exit_ = (anchor, reason)
             else:  # a stop, a target, the account level
                 anchor, reason = self.trade or now, LEVEL if reason == "account" else reason
-            out.append({"id": self._id(anchor, reason, self.i), "reason": it["reason"], "type": typ,
-                        "side": side(it["side"]), "qty": it.get("qty"), "price": it.get("price"),
-                        "limit": it.get("limit"),
-                        "more": {k: v for k, v in it.items() if k not in INTENT_FIELDS}})
+            out.append(self._order_row(it, self._id(anchor, reason, self.i)))
         for it in step.on_close:
-            out.append({"id": self._id(now, it["reason"], self.i), "reason": it["reason"], "type": it["type"],
-                        "side": None, "qty": None, "price": None, "limit": None, "more": {}})
+            out.append(self._order_row(it, self._id(now, it["reason"], self.i)))
         self.entry, self.exit = entry, exit_
         return out
+
+    @staticmethod
+    def _order_row(it, oid):
+        s = it.get("side")  # a market-on-close has none
+        return {"id": oid, "reason": it["reason"], "type": it["type"], "side": None if s is None else side(s),
+                "qty": it.get("qty"), "price": it.get("price"), "limit": it.get("limit"),
+                "more": {k: v for k, v in it.items() if k not in INTENT_FIELDS}}
 
 
 class PortfolioOrders:
