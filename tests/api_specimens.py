@@ -637,6 +637,12 @@ class Specimens:
         ls.keys(f"{name}.facts", weir.check_data(panel(30)).facts)
         gap = df.set_axis(df.index.where(np.arange(len(df)) != 4))
         ls.keys(f"{name}.facts", weir.check_data(gap).facts, "when a row has no timestamp")
+        holes = weir.check_data(df.drop(df.index[4]), bar="1D", calendar="24/7")
+        ls.keys(f"{name}.facts", holes.facts, "with bar=")
+        ls.columns(f"{name}.gaps", holes.gaps)
+        both = panel(30)
+        ls.columns(f"{name}.gaps", weir.check_data(both.drop(both.index[9]), bar="1D", calendar="24/7").gaps,
+                   "on a panel")
         splits = pd.DataFrame({"effective": [df.index[10]], "kind": ["split"], "value": [2.0]})
         ls.columns("weir.actions.events()", actions.events(splits))
         ls.columns("weir.actions.events()", actions.events(splits.assign(instrument="A")), "with an instrument")
