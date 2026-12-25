@@ -52,13 +52,15 @@ def _columns(table) -> dict:
     from . import frames
     kind = frames.frame_kind(table)
     if kind is not None:
-        return dict(frames.frame_columns(table, kind))
-    if isinstance(table, dict):
-        return dict(table)
-    if hasattr(table, "columns"):
-        return {c: table[c] for c in table.columns}
-    raise TypeError(f"an actions table is a pandas or Polars DataFrame, a pyarrow Table or a dict of columns, not "
-                    f"`{type(table).__name__}`")
+        cols = frames.frame_columns(table, kind)
+    elif isinstance(table, dict):
+        cols = table
+    elif hasattr(table, "columns"):
+        cols = {c: table[c] for c in table.columns}
+    else:
+        raise TypeError(f"an actions table is a pandas or Polars DataFrame, a pyarrow Table or a dict of columns, not "
+                        f"`{type(table).__name__}`")
+    return frames.Columns(cols, "the actions table")
 
 
 def is_event_table(table) -> bool:
@@ -191,7 +193,8 @@ def events(table, *, tz: str | None = None):
         if need not in cols:
             raise KeyError(f"an actions table needs columns `effective`, `kind` and `value` (and optionally "
                            f"`instrument`, `announced`); missing `{need}`; columns: {sorted(map(str, cols))}")
-    frame = pd.DataFrame({c: _values(cols[c]) for c in cols})
+    frame = pd.DataFrame({c: _values(cols[c]) for c in cols  # the others aren't read
+                          if c in ("effective", "kind", "value", "announced", "instrument", "method")})
     kinds = frame["kind"].astype(str).tolist()
     bad = [k for k in kinds if k not in KINDS]
     if bad:

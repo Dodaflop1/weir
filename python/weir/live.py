@@ -1055,7 +1055,7 @@ class LivePanel(EventsMixin):
         long = panel.from_long(data, {})
         for name, _ in self.signal.inputs:  # before any row is taken; a column the program doesn't read may repeat
             if name in long.src:
-                one_column(long.src[name], name)
+                long.src[name] = one_column(long.src[name], name)
         g = panel.grid(long)
         level0 = long.level0
         k = len(self.signal.ir.outputs)

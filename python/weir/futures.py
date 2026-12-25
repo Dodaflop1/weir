@@ -299,6 +299,7 @@ def _table(table):
         if need not in table.columns:
             raise KeyError(f"a contract table needs columns `contract` and `last_trade` (and optionally "
                            f"`first_notice`); missing `{need}`")
+    _one_column_each(table, ("contract", "last_trade", "first_notice"), "the contract table")
     names = [str(c) for c in table["contract"].tolist()]
     if len(set(names)) != len(names):
         dup = next(n for n in names if names.count(n) > 1)
@@ -313,6 +314,14 @@ def _table(table):
         raise ValueError("two contracts of the table have the same `last_trade`: the chain is ordered by it")
     return [names[i] for i in order], last[order], fn[order], table.attrs.get("root") if hasattr(table, "attrs") \
         else None
+
+
+def _one_column_each(table, names, of: str) -> None:
+    """Refuse a column of ``names`` that ``table`` (``of``, for the error) has more than once."""
+    from .frames import one_column
+    for c in names:
+        if c in table.columns:
+            one_column(table[c], c, of)
 
 
 def _instants(values, what) -> np.ndarray:
@@ -361,6 +370,7 @@ class Chain:
             if need not in df.columns:
                 raise KeyError(f"chain bars need columns `t`, `contract`, `open`, `high`, `low`, `close` and "
                                f"`volume`; missing `{need}`")
+        _one_column_each(df, ("t", "contract", *RAW, "open_interest"), "the table of the chain's bars")
         t = _instants(df["t"], "t")
         if np.isnan(t).any():
             raise ValueError(f"chain bars: row {int(np.argmax(np.isnan(t)))} has no time")
@@ -397,6 +407,7 @@ class Chain:
                 if need not in oi.columns:
                     raise KeyError(f"an open-interest table needs columns `contract`, `known_at` and "
                                    f"`open_interest`; missing `{need}`")
+            _one_column_each(oi, ("contract", "known_at", "open_interest"), "the open-interest table")
             on = [str(c) for c in oi["contract"].tolist()]
             bad = [i for i, c in enumerate(on) if c not in index_of]
             if bad:

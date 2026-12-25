@@ -13,8 +13,8 @@ import pandas as pd
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
 
 import weir  # noqa: E402
-from weir import (Category, Orders, Price, Time, Volume, WeirWarning, Weights, cs_rank, ema, lag,  # noqa: E402
-                  portfolio, rolling_mean, signal, strategy, sweep, units)
+from weir import (Category, Events, Orders, Price, Ratio, Time, Volume, WeirWarning, Weights,  # noqa: E402
+                  adjusted, cs_rank, ema, lag, portfolio, rolling_mean, signal, strategy, sweep, units)
 
 ENGINES = ["python", "rust"] if weir.engine() == "rust" else ["python"]
 N = 60
@@ -200,6 +200,201 @@ class NotOneColumn(unittest.TestCase):
             t = np.arange(2 * N).reshape(N, 2)
             with self.assertRaisesRegex(ValueError, "^input `t` must be a single column"):
                 timed.backtest(t=t, close=close, engine=engine)
+
+    def test_lists_and_whole_tables(self):
+        """What only becomes an array when it is read: a list of rows, an Arrow table, a Polars frame."""
+        df = bars()
+        c, o = df["close"].to_numpy(), df["open"].to_numpy()
+        t = np.asarray(df.index)
+        ones, twos = [([[v] for v in c], "list")], [([[a, b] for a, b in zip(c, o)], "list")]
+        try:
+            import pyarrow as pa
+            ones += [(pa.table({"close": c}), "arrow"), (pa.table({"close": c}).to_batches()[0], "arrow")]
+            twos += [(pa.table({"close": c, "open": o}), "arrow"),
+                     (pa.table({"close": c, "open": o}).to_batches()[0], "arrow")]
+        except ImportError:
+            pass
+        try:
+            import polars as pl
+            ones.append((pl.DataFrame({"close": c}), "polars"))
+            twos.append((pl.DataFrame({"close": c, "open": o}), "polars"))
+        except ImportError:
+            pass
+        ones.append((df[["close"]], "pandas"))
+        long = panel()
+        for engine in ENGINES:
+            want = average.backtest(close=c, engine=engine)
+            trades = quiet(crossing.backtest, {k: df[k].to_numpy() for k in df}, engine=engine).bars.to_numpy()
+            for one, kind in ones:
+                with self.subTest(engine=engine, kind=kind):
+                    if kind != "pandas":  # a keyword DataFrame is a wide panel's input
+                        np.testing.assert_array_equal(np.asarray(average.backtest(close=one, engine=engine)), want)
+                    np.testing.assert_array_equal(np.asarray(average.live(engine=engine).warmup(
+                        {"close": one} if kind != "pandas" else {"close": one["close"]})), want)
+                    if kind != "pandas":
+                        got = quiet(crossing.backtest, {**{k: df[k].to_numpy() for k in df}, "close": one},
+                                    engine=engine)
+                        np.testing.assert_array_equal(got.bars.to_numpy(), trades)
+            for two, kind in twos:
+                message = "a single column, found" if kind == "list" else (
+                    r"^`close` was given a table of 2 columns \(close, open\): give it one column")
+                with self.subTest(engine=engine, kind=kind):
+                    for f in (lambda: average.backtest(close=two, engine=engine),
+                              lambda: average.backtest({"close": two}, engine=engine),
+                              lambda: average.live(engine=engine).warmup(close=two),
+                              lambda: quiet(crossing.backtest, {**{k: df[k] for k in df}, "close": two},
+                                            engine=engine)):
+                        with self.assertRaisesRegex(ValueError, message):
+                            f()
+            pairs = [[a, b] for a, b in zip(long["close"], long["open"])]
+            with self.assertRaisesRegex(ValueError, "`close` must be a single column"):
+                average.backtest(long[["open"]], close=pairs, engine=engine)
+            with self.assertRaisesRegex(ValueError, r"^`close` was given a table of 2 columns \(close, open\)"):
+                average.backtest(long[["volume"]], close=long[["close", "open"]], engine=engine)
+            with self.assertRaisesRegex(ValueError, "`t` must be a single column"):
+                timed.backtest(t=[[a, a] for a in t], close=c, engine=engine)
+            with self.assertRaisesRegex(ValueError, "`sector` must be a single column"):
+                grouped.backtest(sector=[["a", "b"]] * N, close=c, engine=engine)
+            try:
+                import polars as pl
+            except ImportError:
+                continue
+            for name, f in (("t", lambda two: timed.backtest(t=two, close=c, engine=engine)),
+                            ("sector", lambda two: grouped.backtest(sector=two, close=c, engine=engine))):
+                value = t if name == "t" else np.ones(N, dtype=int)
+                with self.assertRaisesRegex(ValueError, f"^`{name}` was given a table of 2 columns"):
+                    f(pl.DataFrame({name: value, "other": value}))
+                np.testing.assert_array_equal(np.asarray(f(pl.DataFrame({name: value}))), np.asarray(f(value)))
+
+
+@signal
+def latest(t: Time, ev: Events(v=Ratio, kind=Category, bar="1D")) -> Ratio:
+    return weir.where(ev.kind == 0, ev.v, ev.v * 2.0)
+
+
+@signal
+def dated(t: Time, ev: Events(v=Ratio, bar="1D", dates="end", tz="UTC")) -> Ratio:
+    return ev.v
+
+
+@signal
+def by_lane(t: Time, ev: Events(v=Ratio, bar="1D")) -> Ratio:
+    return ev.v
+
+
+@signal
+def smooth(t: Time, close: Price) -> Ratio:
+    a = adjusted(close)
+    return a / lag(a, 1)
+
+
+class EventAndActionTables(unittest.TestCase):
+    def refused(self, name, table, f):
+        with self.assertRaisesRegex(ValueError, f"^{table} has 2 columns named `{name}`"):
+            quiet(f)
+
+    def test_events(self):
+        when = pd.to_datetime(["2024-01-05 10:00", "2024-01-20 10:00"])
+        ev = pd.DataFrame({"known_at": when, "v": [1.0, 2.0], "kind": [0, 1], "note": ["x", "y"]})
+        day = ev.assign(known_at=when.normalize())
+        lanes = ev.assign(instrument=["A", "B"])
+        for engine in ENGINES:
+            want = latest.backtest(bars(), ev=ev, engine=engine)
+            for name in ("known_at", "v", "kind"):
+                self.refused(name, "the table of `ev`", lambda: latest.backtest(bars(), ev=doubled(ev, name),
+                                                                               engine=engine))
+                self.refused(name, "the table of `ev`",
+                             lambda: latest.live(engine=engine).warmup(bars(), ev=doubled(ev, name)))
+            pd.testing.assert_series_equal(latest.backtest(bars(), ev=doubled(ev, "note"), engine=engine), want)
+            tall = {"known_at": when, "v": np.array([[1.0], [2.0]]), "kind": np.array([[0], [1]])}
+            pd.testing.assert_series_equal(latest.backtest(bars(), ev=tall, engine=engine), want)
+            with self.assertRaisesRegex(ValueError, "`v` must be a single column"):
+                latest.backtest(bars(), ev={**tall, "v": [[1.0, 2.0], [3.0, 4.0]]}, engine=engine)
+            self.refused("known_at", "the table of `ev`",
+                         lambda: dated.backtest(bars(), ev=doubled(day, "known_at"), engine=engine))
+            self.refused("instrument", "the table of `ev`",
+                         lambda: by_lane.backtest(panel(), ev=doubled(lanes, "instrument"), engine=engine))
+
+    def test_actions(self):
+        raw = pd.DataFrame({"effective": pd.to_datetime(["2024-01-10", "2024-01-30"]), "kind": ["split", "split"],
+                            "value": [2.0, 3.0], "note": ["x", "y"]})
+        form = weir.actions.events(raw.drop(columns="note"))
+        for engine in ENGINES:
+            want = smooth.backtest(bars(), actions=raw, engine=engine)
+            for name in ("effective", "kind", "value"):
+                self.refused(name, "the actions table",
+                             lambda: smooth.backtest(bars(), actions=doubled(raw, name), engine=engine))
+            for name in ("known_at", "effective", "split"):
+                self.refused(name, "the (actions table|table of `actions`)",
+                             lambda: smooth.backtest(bars(), actions=doubled(form, name), engine=engine))
+            lanes = raw.assign(instrument=["A", "B"])
+            self.refused("instrument", "the actions table",
+                         lambda: smooth.backtest(panel(), actions=doubled(lanes, "instrument"), engine=engine))
+            pd.testing.assert_series_equal(smooth.backtest(bars(), actions=doubled(raw, "note"), engine=engine), want)
+
+    def test_arrow_tables(self):
+        try:
+            import pyarrow as pa
+        except ImportError:
+            self.skipTest("pyarrow isn't installed")
+
+        def twice(cols, name):
+            names = list(cols) + [name]
+            return pa.Table.from_arrays([pa.array(cols[n]) for n in names], names=names)
+        when = pd.to_datetime(["2024-01-05 10:00", "2024-01-20 10:00"])
+        ev = {"known_at": when, "v": [1.0, 2.0], "kind": [0, 1], "note": ["x", "y"]}
+        for name in ("known_at", "v", "kind"):
+            self.refused(name, "the table of `ev`", lambda: latest.backtest(bars(), ev=twice(ev, name)))
+        pd.testing.assert_series_equal(latest.backtest(bars(), ev=twice(ev, "note")),
+                                       latest.backtest(bars(), ev=pd.DataFrame(ev)))
+        raw = {"effective": when, "kind": ["split", "split"], "value": [2.0, 3.0]}
+        self.refused("value", "the actions table", lambda: smooth.backtest(bars(), actions=twice(raw, "value")))
+
+
+class Checks(unittest.TestCase):
+    def test_check_data_names_a_repeated_volume_or_time(self):
+        with self.assertRaisesRegex(ValueError, "^the data has 2 columns named `volume`"):
+            weir.check_data(doubled(bars(), "volume"))
+        timed_bars = bars().rename_axis("when").reset_index()
+        with self.assertRaisesRegex(ValueError, "^the data has 2 columns named `when`"):
+            weir.check_data(doubled(timed_bars, "when"), columns={"time": "when"})
+
+    def test_a_backtest_that_does_not_read_the_volume_says_the_check_was_skipped(self):
+        @strategy(size=units(1))
+        def plain(open: Price, high: Price, low: Price, close: Price):
+            up = close > rolling_mean(close, 5)
+            return Orders(entry=up, exit=~up)
+        for engine in ENGINES:
+            want = quiet(plain.backtest, bars(), engine=engine).bars
+            with warnings.catch_warnings(record=True) as w:
+                warnings.simplefilter("always")
+                got = plain.backtest(doubled(bars(), "volume"), engine=engine).bars
+            pd.testing.assert_frame_equal(got, want)
+            found = [str(x.message) for x in w if "W0934" in str(x.message)]
+            self.assertEqual(len(found), 1)
+            self.assertIn("not checked: the data has 2 columns named `volume`", found[0])
+            extra = doubled(bars().assign(_delist=0.0), "_delist")
+            pd.testing.assert_frame_equal(quiet(plain.backtest, extra, engine=engine).bars, want)
+
+
+class FuturesChains(unittest.TestCase):
+    def test_bars_contracts_and_open_interest(self):
+        import weir.futures as wf
+        chain_bars = pd.DataFrame({"t": pd.date_range("2024-01-02", periods=3, tz="UTC"), "contract": "NQH24",
+                                   "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 1.0, "note": 1})
+        table = pd.DataFrame({"contract": ["NQH24"], "last_trade": pd.to_datetime(["2024-03-15"], utc=True)})
+        oi = pd.DataFrame({"contract": ["NQH24"], "known_at": pd.to_datetime(["2024-01-02"], utc=True),
+                           "open_interest": [5.0]})
+        self.assertEqual(len(wf.Chain(doubled(chain_bars, "note"), table, open_interest=oi)), 3)
+        for name in ("t", "contract", "close", "volume"):
+            with self.assertRaisesRegex(ValueError, f"^the table of the chain's bars has 2 columns named `{name}`"):
+                wf.Chain(doubled(chain_bars, name), table)
+        for name in ("contract", "last_trade"):
+            with self.assertRaisesRegex(ValueError, f"^the contract table has 2 columns named `{name}`"):
+                wf.Chain(chain_bars, doubled(table, name))
+        for name in ("contract", "known_at", "open_interest"):
+            with self.assertRaisesRegex(ValueError, f"^the open-interest table has 2 columns named `{name}`"):
+                wf.Chain(chain_bars, table, open_interest=doubled(oi, name))
 
 
 if __name__ == "__main__":

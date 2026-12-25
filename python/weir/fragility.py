@@ -41,6 +41,7 @@ import numpy as np
 
 from . import engine_py, panel
 from .diagnostics import WeirWarning
+from .frames import one_column
 
 STATUS_RAN, STATUS_NO_EFFECT, STATUS_NOT_RUN = "ran", "no effect", "not run"
 COLUMNS = ("status", "note", "sharpe", "sharpe_lo", "sharpe_hi", "trades", "return_pct", "max_drawdown_pct",
@@ -818,6 +819,9 @@ def _shifts(strategy, data, cols, base, prepare, aggregate, fractions):
     missing_base = [c for c in rules if any(c not in g.columns for g in groups.values())]
     if missing_base:
         raise ValueError(f"base= has no column {missing_base[0]!r} to aggregate")
+    for g in groups.values():
+        for c in rules:
+            one_column(g[c], c, "base=")
     origin = times.min()
     why, out = {}, {}
     for f, n in zip([0.0] + fractions, names):
