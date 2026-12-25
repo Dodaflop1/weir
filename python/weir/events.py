@@ -487,13 +487,15 @@ class EventTable:
     the event program's inputs (each field, then ``e``, then ``period``) as lists of floats, ``known_at`` (E,)
     as given (µs), ``rows`` (E,) each event's row in the table given, ``instruments`` (E,) labels or None,
     ``revision`` (E,) (NaN without one) and ``reported`` (E,), the time the vendor gave: ``known_at``, or an event
-    log's ``reported_known_at`` (phase 2)."""
+    log's ``reported_known_at`` (phase 2). ``labels``: {field: its values, in the same order} for each ``Category``
+    field that doesn't hold numbers only (``weir.categories``), or None."""
 
-    __slots__ = ("e", "columns", "known_at", "rows", "instruments", "revision", "reported")
+    __slots__ = ("e", "columns", "known_at", "rows", "instruments", "revision", "reported", "labels")
 
     def __init__(self, e, columns, known_at, rows, instruments, revision, reported):
         self.e, self.columns, self.known_at, self.rows, self.instruments = e, columns, known_at, rows, instruments
         self.revision, self.reported = revision, reported
+        self.labels = None
 
     def __len__(self):
         return len(self.e)
@@ -794,8 +796,12 @@ def prepare(decl: EventDecl, table, *, single: bool) -> EventTable:
             last[key] = rev[i]
     e_sorted = e[order]
     columns = [c[order].tolist() for c in columns] + [e_sorted.tolist(), period[order].tolist()]
-    return EventTable(e_sorted, columns, known[order], order.astype(np.int64), instruments, rev[order],
-                      reported[order])
+    out = EventTable(e_sorted, columns, known[order], order.astype(np.int64), instruments, rev[order],
+                     reported[order])
+    from . import categories
+    raw = {j: categories._raw(cols[fname]) for j, (fname, ty) in enumerate(decl.fields) if ty.is_category}
+    out.labels = {j: arr[order] for j, arr in raw.items() if categories._kind(arr) in ("labels", "mixed")}
+    return out
 
 
 # --- rows' ends (D3, §3.2) -----------------------------------------------------------------------------------

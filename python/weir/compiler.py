@@ -27,7 +27,7 @@ from functools import cached_property
 
 import numpy as np
 
-from . import checks, clock, engine_py, events, frames, panel, ticks
+from . import categories, checks, clock, engine_py, events, frames, panel, ticks
 from .diagnostics import _PKG_DIR, Diagnostic, Loc, WeirError, WeirWarning
 from .live import EventsMixin
 from .expr import (_TA_USES, _TIME_INPUTS, _TRACES, CALENDAR_FIELDS, CO_KINDS, INTERPOLATIONS, OPERATORS_0040,
@@ -1407,6 +1407,7 @@ class Signal:
         what it was before."""
         state = self.__dict__.copy()
         state.pop("_made_at", None)
+        state.pop("_category_uses", None)  # derived; a pickle is what it was before
         return state
 
     def _check_event_bars(self, decls, ir) -> None:
@@ -1509,6 +1510,11 @@ class Signal:
         if len(lengths) > 1:
             raise ValueError(f"inputs have different lengths: { {n: len(a) for (n, _), a in zip(self.inputs, arrays)} }")
         return arrays + self._derived_columns(arrays), index, src
+
+    @cached_property
+    def _category_uses(self):
+        """Where a ``Category``'s number can reach a result (``weir.categories``)."""
+        return categories.uses(self)
 
     def _derived_columns(self, arrays) -> list:
         """The calendar fields, computed from the timestamp inputs (already in us)."""
@@ -1720,6 +1726,7 @@ class Signal:
         actions = self._actions(cols)
         cols, tables = self._split_events(cols, single=True)
         arrays, index, src = self._read(data, cols)
+        categories.check(self, arrays, src, tables)
         layout = Layout(None, arrays, index, events=None if tables is None else [("global", tb) for tb in tables])
         layout.cache["actions"] = actions
         if self._fills_bars:
@@ -1757,6 +1764,7 @@ class Signal:
             arr = frames.as_float64(long.src[name], name)
             arrays.append(ticks.tick_counts(arr, ty.tick, name) if ty.tick is not None else arr)
         arrays += self._derived_columns(arrays)
+        categories.check(self, arrays, long.src, tables)
         # the long layout (LUC-57): the present cells only, timestamp-major, never a timestamps x instruments grid
         columns, t, lane, cells = panel.to_engine(g, arrays)
         layout = Layout(kind, columns, None, long, g, engine=(t, lane, cells))
@@ -2556,7 +2564,8 @@ class LiveSignal(EventsMixin):
         tables = None
         if self._events is not None:
             cols, tables = self.signal._split_events(cols, single=True)
-        arrays, index = self.signal._columns(data, cols)
+        arrays, index, src = self.signal._read(data, cols)
+        categories.check(self.signal, arrays, src, tables, live=True)
         if self.signal.ir.splits:
             from .orders import check_split_column
             check_split_column(self.signal, arrays)

@@ -1161,11 +1161,18 @@ class ReviewFixes(unittest.TestCase):
 
     def test_category_codes_follow_event_order(self):
         """Labels are numbered in order of first appearance among the sorted events, so a prefix of the events
-        keeps its codes: a later label that sorts earlier changes nothing before it."""
+        keeps its codes: a later label that sorts earlier changes nothing before it. Returning those numbers is
+        refused, as a column's are; codes come out as given."""
         @signal
         def s(t: Time, x: Ratio, ev: Events(c=Category, bar="1h")) -> Category:
             return ev.c
         ev = pd.DataFrame({"known_at": [T0 + 2.5 * H, T0 + 0.5 * H], "c": ["a", "b"]})
+        prefix = weir.events.prepare(s.event_inputs[0][1], ev.iloc[[1]], single=True)
+        table = weir.events.prepare(s.event_inputs[0][1], ev, single=True)
+        self.assertEqual((table.columns[0], prefix.columns[0]), ([0.0, 1.0], [0.0]))
+        with self.assertRaisesRegex(ValueError, "Category input `c` of `ev` holds labels such as 'b'"):
+            s.backtest(t=hourly(4), x=np.zeros(4), ev=ev)
+        ev = ev.assign(c=[1, 0])
         full = s.backtest(t=hourly(4), x=np.zeros(4), ev=ev)
         self.assertTrue(same(full, [0.0, 0.0, 1.0, 1.0]))
         self.assertTrue(same(s.backtest(t=hourly(1), x=np.zeros(1), ev=ev.iloc[[1]]), full[:1]))

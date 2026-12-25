@@ -174,7 +174,7 @@ def _input_key(prog) -> tuple:
     ticks, the calendar fields, and the class (its defaults: a strategy's or
     portfolio's delisting flags)."""
     return (type(prog).__name__, tuple((n, ty.kind, ty.tick) for n, ty in prog.inputs),
-            tuple(map(repr, prog.ir.derived)))
+            tuple(map(repr, prog.ir.derived)), prog._category_uses.key())
 
 
 def _layout(ctx, prog, extra: dict, digest: bytes) -> Layout:

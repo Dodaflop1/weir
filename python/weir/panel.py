@@ -546,12 +546,24 @@ def category_error(name: str, row: int, value) -> ValueError:
                       f"{np.float64(value)!r}")
 
 
+def unwrapped(arr: np.ndarray) -> np.ndarray:
+    """An object column with each 0-d numpy array (``np.array(1.0)``) as the one value it holds, as live reads it."""
+    if arr.dtype != object or not any(isinstance(v, np.ndarray) and v.ndim == 0 for v in arr):
+        return arr
+    out = arr.copy()
+    for i, v in enumerate(arr):
+        if isinstance(v, np.ndarray) and v.ndim == 0:
+            out[i] = v[()]
+    return out
+
+
 def plain_numbers(arr: np.ndarray, name: str) -> np.ndarray:
     """An object column holding only numbers (``True`` and ``Decimal`` too, not text) and blanks as float64, the codes
     live reads in the same values; any other column, one with a label in it included, unchanged. A number float64
     would round is refused: two codes must not become one."""
     if arr.dtype != object:
         return arr
+    arr = unwrapped(arr)
     import pandas as pd
     blank = np.asarray(pd.isna(arr), dtype=bool)
     if not all(isinstance(v, _NUMBERS) and not isinstance(v, np.timedelta64) for v in arr[~blank]):

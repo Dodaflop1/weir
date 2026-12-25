@@ -493,7 +493,7 @@ To mark delistings yourself, add a boolean `_delist` column, true on an instrume
 
 A removed instrument keeps its lane: its state stays in memory (it can be `add`-ed back and carry on), its rows stay in `live.log`, and every update does a little work for it. Memory and update time grow with every instrument the live panel has ever listed. For a universe that turns over for months, restart the live panel now and then: a new `live(universe=...)` with the instruments listed now, warmed up with `warmup` on enough recent history to fill its windows.
 
-A `Category` takes whole-number codes live, because live can't number labels over the whole history as a backtest does. The backtest numbers the sorted labels, so map them the same way:
+A `Category` takes whole-number codes live, because live can't number labels over the whole history as a backtest does. The backtest groups by labels as they are (`by=`), but refuses them where a rule compares them with a number, such as `sector == 3`. Map them to codes of your own, and both take them:
 
 ```python
 codes = {"energy": 0.0, "tech": 1.0}
