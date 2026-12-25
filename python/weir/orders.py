@@ -4105,11 +4105,17 @@ class FuturesStep(Step):
     ``contract``, with ``roll`` (None, or the roll decided or waiting, with its legs) and ``contract``, the one held
     on this bar.
 
-    While a position waits to be rolled, its stop, target and account level are listed in both contracts:
-    ``valid`` is ``"until_roll"`` in the old one (cancel them once the legs have filled) and ``"after_roll"`` in the
-    new one (place them then), so never have both working. The account level after the roll has ``estimate: True``. A
-    position whose contract can trade one more bar and isn't expected to roll has one order, a market close with
-    reason ``"expiry"``. ``margin["level"]`` is the held contract's until the roll has filled."""
+    While a roll waits, an order can be good in one case only, which its ``valid`` names:
+
+    - ``"both_open"``: only if both contracts open on the next bar (the roll's legs, and an entry in the new contract);
+    - ``"only_old_open"``: only if the old contract opens and the new one doesn't (the same entry in the old contract,
+      and on the old contract's last bar a market close with reason ``"expiry"``);
+    - ``"until_roll"``: the stop, target and account level in the old contract, until the legs have filled;
+    - ``"after_roll"``: the same in the new contract, once they have filled.
+
+    An order without ``valid`` is good as usual. The account level after the roll has ``estimate: True``, and a
+    ``price`` of None after a roll with no factor: the old level + the new open - the old open. ``margin["level"]`` is
+    the held contract's until the roll has filled."""
     roll: dict | None = None
     contract: str | None = None
 

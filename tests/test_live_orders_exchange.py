@@ -1,8 +1,8 @@
 """Live orders against a simulated exchange.
 
 ``Exchange`` is written from the documented rules (README, designs 0014, 0036, 0037 and 0038). It never sees the
-strategy or the broker: only the orders a step lists (``intents``, ``on_close``, ``margin["level"]`` and
-``roll["deadline"]``), the size and costs a runner knows, and the next bar's prices per contract. Its fills (kind,
+strategy or the broker: only the orders a step lists (``intents`` with their ``valid``, ``on_close`` and
+``margin["level"]``), the size and costs a runner knows, and the next bar's prices per contract. Its fills (kind,
 contract, price, quantity) must be the backtest's on every bar, over random futures runs (frequent rolls, spread rolls,
 rolls without a factor, waiting rolls, expiries) and random single-instrument runs, on both engines.
 
@@ -45,10 +45,6 @@ isnan = math.isnan
 KNOWN = {
     # the account rules and margin act from the fill; no order is listed for a position that isn't open yet
     "a rule on a new position's own bar": 180,
-    # an entry is listed in the next contract; if that one has no open, the backtest still trades it in the old one
-    "an entry while the roll waits": 200,
-    # a waiting roll at its deadline is listed as a close; if both contracts open on that bar, the backtest rolls
-    "a roll at its deadline after all": 15,
     # the account rules refuse the new position of a reversal (README, prop-firm rules, Live)
     "a reversal whose exit reaches a limit": 25,
     # after a gap in the data, flat_by closes a position at the open or refuses an entry (README, the same place)
@@ -74,7 +70,6 @@ class Exchange:
     def __init__(self, qty, slip, roll_slip=None, spread=False):
         self.qty, self.slip, self.roll_slip, self.spread = qty, slip, slip if roll_slip is None else roll_slip, spread
         self.pos, self.contract = 0.0, None
-        self.past = False  # the last bar was worked at a waiting roll's deadline
 
     # one fill, moved against the trader
     def _exit(self, kind, raw, contract):
@@ -128,68 +123,67 @@ class Exchange:
             return o if (o - price) * side <= 0 else price if (best - price) * side <= 0 else NAN
         return o if (o - price) * side >= 0 else price if (worst - price) * side >= 0 else NAN
 
+    @staticmethod
+    def due(order, roll, opens):
+        """Whether ``order`` may be sent for this bar's open: its contract opens there, and so do the two contracts of
+        the roll as its ``valid`` asks."""
+        valid = order.get("valid")
+        if valid == "both_open":
+            return roll["from"] in opens and roll["to"] in opens
+        if valid == "only_old_open":
+            return roll["from"] in opens and roll["to"] not in opens
+        return order.get("contract") in opens
+
     def bar(self, step, bars, on_close):
         """Works ``step``'s orders on the next bar, ``bars``: contract -> (open, high, low, close), absent without one.
         ``on_close``: that bar's own market-on-close orders. Returns the fills."""
         self.fills = []
-        listed = step.intents
         roll = getattr(step, "roll", None)
-        entries = [x for x in listed if x["reason"] == "entry"]
-        legs = [x for x in listed if x["reason"] == "roll"]
-        held = [x for x in listed if x["reason"] not in ("entry", "roll")]
-        liquidation = step.margin["level"] if step.margin is not None else NAN
         opens = {k: b[0] for k, b in bars.items()}
-        was, now = self.contract, None
+        # the new contract's orders after the roll are for a position that isn't there yet
+        after = [x for x in step.intents if x.get("valid") == "after_roll"]
+        now = [x for x in step.intents if x.get("valid") != "after_roll" and self.due(x, roll, opens)]
+        entries = [x for x in now if x["reason"] == "entry"]
+        legs = [x for x in now if x["reason"] == "roll"]
+        held = [x for x in now if x["reason"] not in ("entry", "roll")]
+        markets = [x for x in held if x["type"] == "market"]
+        levels = self._levels(held, step.margin["level"] if step.margin is not None else NAN)
+        assert len(entries) <= 1 and len(markets) <= 1, now  # never two orders for one thing
+        was = self.contract
         done = False  # an order for the open closed the position there: a resting entry waits for the next bar
         if legs:
             old, new = legs[0]["contract"], legs[-1].get("to", legs[-1]["contract"])
-            until = self._levels([x for x in held if x.get("valid", "until_roll") == "until_roll"], liquidation)
-            after = self._levels([x for x in held if x.get("valid") == "after_roll"], NAN)
-            if old in opens and new in opens:
-                self._protect([opens[old]], *until, old)  # the old contract opened through a level: closed, not rolled
-                if self.pos:
-                    side = 1 if self.pos > 0 else -1
-                    s_old, s_new = (0.0 if self.spread else self.roll_slip), self.roll_slip
-                    self.fills += [("roll", old, opens[old] - side * s_old, -self.pos),
-                                   ("roll", new, opens[new] + side * s_new, self.pos)]
-                    self.contract = new
-                    self._protect(self.path(*bars[new]), *after, new)
-                    done = True
-            elif old in opens and roll.get("deadline", False):
-                self._exit("expiry", opens[old], old)
-                done = True
-            elif old in opens:
-                self._protect(self.path(*bars[old]), *until, old)
+            self._protect([opens[old]], *levels, old)  # the old contract opened through a level: closed, not rolled
+            if self.pos:
+                side = 1 if self.pos > 0 else -1
+                s_old, s_new = (0.0 if self.spread else self.roll_slip), self.roll_slip
+                self.fills += [("roll", old, opens[old] - side * s_old, -self.pos),
+                               ("roll", new, opens[new] + side * s_new, self.pos)]
+                self.contract = new
+                rule = next((x["price"] for x in held if x["reason"] == "account"), None)
+                after = [{**x, "price": rule + opens[new] - opens[old]} if x.get("estimate") else x for x in after]
+                self._protect(self.path(*bars[new]), *self._levels(after, NAN), new)
                 done = True
         elif self.pos:
-            markets = [x for x in held if x["type"] == "market"]
-            # an order for the held contract's last open is that contract's expiry, unless the roll fills there
-            last = roll is not None and roll.get("deadline", False) and roll["to"] not in bars
             turn = [x for x in entries if x["type"] == "market" and x["side"] * self.pos < 0]
-            if markets:
-                if was in opens:
-                    why = markets[0]["reason"]
-                    self._exit("expiry" if last and why == "exit" else why, opens[was], was)
-                    done = not turn
-                else:
-                    done = True
+            if was not in opens:
+                done = True
+            elif markets:
+                self._exit(markets[0]["reason"], opens[was], was)
+                done = not turn
             elif turn:
-                if was in opens:
-                    self._exit("expiry" if last else "reverse", opens[was], was)
-            elif was in opens:
-                self._protect(self.path(*bars[was]), *self._levels(held, liquidation), was)
+                self._exit("reverse", opens[was], was)
+            else:
+                self._protect(self.path(*bars[was]), *levels, was)
                 done = True
         if not self.pos and not done and entries:
             order = entries[0]
-            now = order["contract"] if "contract" in order else None
-            # the next contract is entered where both open, or on its own open once the old one's last bar is past
-            if now in bars and (roll is None or self.past or roll["from"] in bars):
-                raw = opens[now] if order["type"] == "market" else self._rest(order, bars[now])
-                if not isnan(raw):
-                    self._enter(order["side"], raw, now)
+            contract = order.get("contract")
+            raw = opens[contract] if order["type"] == "market" else self._rest(order, bars[contract])
+            if not isnan(raw):
+                self._enter(order["side"], raw, contract)
         if self.pos and on_close and self.contract in bars:
             self._exit(on_close[0]["reason"], bars[self.contract][3], self.contract)
-        self.past = roll is not None and roll.get("deadline", False)
         return self.fills
 
 
@@ -336,11 +330,14 @@ class FuturesRuns(unittest.TestCase):
             counts["no factor"] += isnan(roll["factor"])
             counts["spread"] += any(x["type"] == "calendar_spread" for x in prev.intents)
             counts["exit after the roll"] += len(kinds) > 2 and kinds[2] in ("stop", "target")
-            counts["on its deadline"] += roll.get("deadline", False)
+            counts["on its last bar"] += any(x["reason"] == "expiry" for x in prev.intents)
         if roll is not None and roll["carried"]:
             counts["waiting"] += 1
+        if roll is not None and roll["to"] not in seen and roll["from"] in seen:
+            counts["entered in the old one"] += "entry" in kinds
+        # an exit or a reversal on a contract's last open is reported as its expiry
         same = len(got) == len(want) and all(
-            g[:2] == w[:2] and abs(g[2] - w[2]) < 1e-9 and (g[3] is None or g[3] == w[3]) for g, w in zip(got, want)
+            (g[0] == w[0] or (w[0] == "expiry" and g[0] in ("exit", "reverse"))) and g[1] == w[1] and abs(g[2] - w[2]) < 1e-9 and (g[3] is None or g[3] == w[3]) for g, w in zip(got, want)
         ) and venue.pos == step.values["position"]
         if not same:
             why = self.known(prev, step, roll, seen, kinds, before, got)
@@ -367,11 +364,6 @@ class FuturesRuns(unittest.TestCase):
             return "a bar later than the next one"
         if kinds[:1] == ["expiry"] and prev.contract not in seen:
             return "an expiry without an open"
-        both = roll is not None and {roll["from"], roll["to"]} <= set(seen)
-        if both and before and roll.get("deadline", False) and roll["carried"]:
-            return "a roll at its deadline after all"
-        if roll is not None and roll["to"] not in seen and any(x["reason"] == "entry" for x in prev.intents):
-            return "an entry while the roll waits"
         return None
 
     def test_the_orders_give_the_backtests_fills(self):
@@ -380,8 +372,8 @@ class FuturesRuns(unittest.TestCase):
             self.run_one(seed, counts)
         for k, least in (("entry", 4000), ("reverse", 1000), ("exit", 1000), ("stop", 500), ("target", 700),
                          ("roll", 350), ("expiry", 45), ("close", 60), ("account", 60), ("flat_time", 50), ("spread", 45),
-                         ("no factor", 15), ("on its deadline", 15), ("waiting", 120), ("exit after the roll", 8),
-                         ("a roll at its deadline after all", 3)):
+                         ("no factor", 15), ("on its last bar", 15), ("waiting", 120), ("exit after the roll", 8),
+                         ("entered in the old one", 40)):
             self.assertGreaterEqual(counts[k], least, (k, dict(counts)))
         for k, most in KNOWN.items():
             self.assertLessEqual(counts[k], most, (k, dict(counts)))
