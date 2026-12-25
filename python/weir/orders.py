@@ -950,7 +950,8 @@ class Trade:
     an entry that is NaN while flat never buys (``entry=~(trade.bars >= 3.0)``),
     and a stop that is NaN when the entry is decided opens the trade without
     one (``stop=where(trade.open_r > 1.0, a, b)``; with ``risk()`` nothing is
-    bought). Say what holds while flat, with ``either()`` and ``both()``:
+    bought). A NaN ``size=`` buys nothing, and with ``frozen=True`` a NaN
+    target never appears. Say what holds while flat, with ``either()`` and ``both()``:
     ``entry=either(~trade.in_position, trade.bars < 3.0)``,
     ``stop=where(both(trade.in_position, trade.open_r > 1.0), a, b)``.
 
@@ -4589,8 +4590,10 @@ def intents(v: dict, cap=None, pyramiding=1) -> list:
 
     With ``pyramiding=``, ``part()`` or several target legs (design 0036,
     phase 5), the levels of a position held stay listed beside an add, whose
-    reason is ``"add"``. A part carries ``qty``, and the stop, the targets and
-    the account level beside it are for what it leaves. Each leg is a target
+    reason is ``"add"``. A part carries ``qty``, and the targets beside it are
+    for what it leaves; the stop and the account level stay for the whole
+    position, so that no unit is without one if the part fills late, or not
+    at all. Each leg is a target
     with its number, ``leg``, and the ``qty`` it sells when the price gets
     there, the nearer legs first; one with nothing left to sell isn't listed.
     When an add fills, the model's stop and legs cover the larger position
@@ -4598,8 +4601,12 @@ def intents(v: dict, cap=None, pyramiding=1) -> list:
     bar's close.
 
     Send every exit as reduce-only (it can close the position, never open
-    another). The stop and the targets are each for units the others also
-    close, so whichever fills leaves the rest with more than is held.
+    another), on a venue that trims an order larger than the position instead
+    of refusing it: the exits are for the same units, so whichever fills
+    leaves the others with more than is held. Without reduce-only, keep the
+    old stop until a part's sale is confirmed, then cut it to what is held.
+    After every fill, resize the exits to the real position; when flat, cancel
+    them all.
     ``pyramiding`` is the strategy's: a resting entry on a full position's
     side waits until flat, as any entry."""
     side = int(v["next_entry"])
@@ -4643,17 +4650,18 @@ def intents(v: dict, cap=None, pyramiding=1) -> list:
         close_side = -1 if v["position"] > 0 else 1
         held = abs(v["position"])
         if scaled and not math.isnan(v["exit_size"]):
-            held -= v["exit_size"]  # the part closes at the next open, before anything else can fill
+            held -= v["exit_size"]  # the targets are for what the part leaves; a stop, for all until that is sold
         legs = scaling.legs(v, held) if scaled else []
+        whole = abs(v["position"])
         for kind in ("stop", "target"):
             if kind == "target" and legs:
                 out += [{"type": "limit", "side": close_side, "price": px, "qty": q, "reason": "target", "leg": i}
                         for i, px, q in legs]
             elif not math.isnan(v[kind]):
                 out.append({"type": "stop" if kind == "stop" else "limit", "side": close_side, "price": v[kind],
-                            "qty": held, "reason": kind, **level})
+                            "qty": whole if kind == "stop" else held, "reason": kind, **level})
         if not math.isnan(v.get("rule_level", math.nan)):  # design 0037: the account level, an always-active stop
-            out.append({"type": "stop", "side": close_side, "price": v["rule_level"], "qty": held,
+            out.append({"type": "stop", "side": close_side, "price": v["rule_level"], "qty": whole,
                         "reason": "account"})
     return out
 

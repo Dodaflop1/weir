@@ -482,7 +482,7 @@ list of targets has 1 to 3 legs; a fraction given as a constant, in
 `part(x)` or `leg(level, x)`, is above 0 and at most 1. A series of fractions
 is read bar by bar instead: `part(x)` closes nothing where `x` is NaN or not
 above 0, and everything where it is 1 or more. The last target closes whatever
-is left, so it takes no fraction: `target=[leg(a, 0.5), leg(b)]`. A condition
+is left, so it takes no fraction (or `1.0`): `target=[leg(a, 0.5), leg(b)]`. A condition
 isn't a fraction: `part(where(cond, 0.5, 0.0))`.""",
     "W0233": """A `lot=` that isn't a lot.
 

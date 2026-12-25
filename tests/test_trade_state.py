@@ -831,6 +831,30 @@ class WhileFlat(unittest.TestCase):
             self.assertEqual(self.entries(never), 0)
             self.assertGreater(self.entries(does), 3)
 
+    def test_a_size_or_a_frozen_target_that_is_nan_while_flat(self):
+        def rules(open: Price, high: Price, low: Price, close: Price, trade: Trade, frozen, size, target) -> Orders:
+            return Orders(entry=1.0, exit=trade.bars >= 5.0, frozen=frozen, stop=from_entry(-0.5),
+                          target=target(close, trade), size=units(size(trade)))
+        c = 100.0 + np.arange(40.0) % 7.0
+        df = pd.DataFrame({"open": c, "high": c + 1.0, "low": c - 1.0, "close": c})
+
+        def run(frozen, size, target):
+            def given(open: Price, high: Price, low: Price, close: Price, trade: Trade) -> Orders:
+                return rules(open, high, low, close, trade, frozen, size, target)
+            s = Strategy(given, "flat")
+            a, b = [quiet(s.backtest, df, engine=e).bars for e in ENGINES] if len(ENGINES) == 2 else [
+                quiet(s.backtest, df).bars] * 2
+            self.assertTrue(same(a.to_numpy(dtype=float), b.to_numpy(dtype=float)))
+            return int(a["entry_price"].count()), int(a["target"].count())
+
+        def far(close, t):
+            return where(t.open_profit > 1e9, close * 3.0, close * 2.0)
+        self.assertEqual(run(False, lambda t: where(t.open_profit > 0.0, 2.0, 1.0), far)[0], 0)
+        entries, targets = run(True, lambda t: 1.0, far)
+        self.assertGreater(entries, 3)
+        self.assertEqual(targets, 0)
+        self.assertGreater(run(False, lambda t: 1.0, far)[1], 20)  # not frozen, it is read again at each close
+
     def test_a_stop_that_is_nan_while_flat(self):
         from weir import both
 

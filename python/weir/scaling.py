@@ -46,7 +46,7 @@ def leg(level, fraction=None) -> Leg:
     """``Orders(target=[leg(level, x), leg(level)])``: take profit in up to
     3 pieces (design 0036, D14). Each leg is a target of its own, a price or
     ``from_entry(r)``, that closes the fraction ``x`` of the position when it
-    is reached; the last leg closes what is left and takes no fraction.
+    is reached; the last leg closes what is left and takes no fraction (or 1.0).
     The quantities are fixed when the position opens, and again when it adds,
     rounded toward zero to the lot; a leg that rounds to 0 is merged into the
     next one (W0956). Each leg fills once. The stop closes whatever is left."""
@@ -109,7 +109,7 @@ def check(strategy, o) -> bool:
             if i < len(legs) - 1 and not _fraction(x.fraction, "leg()"):
                 return False
         last = legs[-1].fraction
-        if last is not None and not (len(legs) == 1 and _constant(last) and last == 1.0):
+        if last is not None and not (_constant(last) and last == 1.0):  # 1.0: all of what is left, as it does
             _bad("the last leg of `target=` has a fraction" if len(legs) > 1 else "the only leg of `target=` has a "
                  "fraction", "target", "the last leg closes whatever is left, so it takes no fraction: write "
                  "`leg(level)`. To keep some of the position past the last target, there is only the stop and `exit=` "

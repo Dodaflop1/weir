@@ -1131,14 +1131,32 @@ class Live(unittest.TestCase):
                          [("stop", 9.0, 100.0, None), ("target", 11.0, 25.0, 1), ("target", 12.0, 75.0, 2)])
         out = self.step([flat(10.0, 1.0), flat(10.0, 0.0, 0.5)], fixed).intents
         self.assertEqual((out[0]["reason"], out[0]["qty"]), ("exit", 50.0))
-        # the stop and the targets are for the 50 that the part leaves: 25 and 25, not the 100 still held at the close
+        # the targets are for the 50 that the part leaves, 25 and 25; the stop for the 100 held until it is sold
         self.assertEqual([(i["reason"], i["qty"], i.get("leg")) for i in out[1:]],
-                         [("stop", 50.0, None), ("target", 25.0, 1), ("target", 25.0, 2)])
+                         [("stop", 100.0, None), ("target", 25.0, 1), ("target", 25.0, 2)])
         none_left = self.step([flat(10.0, 1.0), flat(10.0, 0.0, 0.8)], fixed).intents
         self.assertEqual([(i["reason"], round(i["qty"], 9), i.get("leg")) for i in none_left],
-                         [("exit", 80.0, None), ("stop", 20.0, None), ("target", 20.0, 1)])
+                         [("exit", 80.0, None), ("stop", 100.0, None), ("target", 20.0, 1)])
         whole = self.step([flat(10.0, 1.0), flat(10.0, 0.0, 1.0)], fixed).intents
         self.assertEqual(whole, [{"type": "market", "side": -1, "reason": "exit"}])
+
+    def test_the_account_level_beside_a_part_is_for_the_whole_position(self):
+        from weir.orders import intents
+        n = 0
+        for sp, _, _, res in corpus():
+            if sp["block"] != "account" or not sp["scale"]["part"]:
+                continue
+            for v in res.bars.to_dict("records"):
+                orders = intents(v, None, sp["scale"]["pyramiding"])
+                part_ = [i for i in orders if i["reason"] == "exit" and "qty" in i]
+                stops = [i for i in orders if i["type"] == "stop" and i["reason"] in ("stop", "account")]
+                for i in stops:
+                    self.assertEqual(i["qty"], abs(v["position"]))
+                n += bool(part_) and any(i["reason"] == "account" for i in stops)
+                if part_:
+                    left = abs(v["position"]) - part_[0]["qty"]
+                    self.assertLessEqual(sum(i["qty"] for i in orders if i["reason"] == "target"), left + 1e-9)
+        self.assertGreater(n, 20)
 
     def test_each_leg_lists_what_it_would_sell(self):
         """The nearer leg first, whichever comes first in the list; then the model sells just that."""
@@ -1302,12 +1320,15 @@ class Checks(unittest.TestCase):
                          (np.False_, "part() has the fraction False")):
             self.refused("W0232", lambda c, s, x: Orders(entry=s, exit=part(x_)), text)
         self.refused("W0232", lambda c, s, x: Orders(entry=s, target=[leg(c, True), leg(c)]), "leg() has the fraction True")
-        for last in (0.5, 1.0, True):
+        for last in (0.5, True):
             self.refused("W0232", lambda c, s, x: Orders(entry=s, target=[leg(c, 0.5), leg(c, last)]), "the last leg of")
         self.refused("W0232", lambda c, s, x: Orders(entry=s, target=[leg(c, 0.5), leg(c, x)]), "the last leg of")
         for only in (0.5, True):
             self.refused("W0232", lambda c, s, x: Orders(entry=s, target=[leg(c, only)]), "the only leg of")
-        hand([flat(10.0)], lambda c, s, x: Orders(entry=s, target=[leg(c, 1.0)]))  # all of it, as it does
+        one, two = (hand([flat(10.0)], lambda c, s, x: Orders(entry=s, target=[leg(from_entry(0.1), 0.5), last])).strategy
+                    for last in (leg(from_entry(0.2)), leg(from_entry(0.2), 1.0)))
+        self.assertEqual(one.ir.to_text(), two.ir.to_text())  # 1.0 is all of what is left, as it does
+        hand([flat(10.0)], lambda c, s, x: Orders(entry=s, target=[leg(c, 1)]))
 
     def test_w0405(self):
         two = [leg(from_entry(0.1), 0.5), leg(from_entry(0.2))]
