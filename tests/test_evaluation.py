@@ -155,6 +155,7 @@ class RandomEntryControl(unittest.TestCase):
         sides = np.sort(np.sign(b["entry_qty"][filled]))
         out, given = self.entries_given(research.random_entry_control, s, data)
         self.assertEqual(out["entries"], len(sides))
+        self.assertEqual(len(given), 5)
         for column in given:
             np.testing.assert_array_equal(column, sides)
 
