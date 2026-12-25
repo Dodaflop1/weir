@@ -716,6 +716,15 @@ def _escaped_state(e: Expr) -> WeirError:
         ["use the value `scan` returns instead; the state placeholder only exists inside the step"])])
 
 
+def _minus_zeros(params, body=None) -> tuple:
+    """Where ``params`` and the constants and params of a ``scan`` body are ``-0.0``: empty when none is.
+    ``-0.0 == 0.0`` in Python, but ``1 / x`` tells them apart, so nodes that differ in one are two nodes (LUC-188)."""
+    own = tuple(i for i, p in enumerate(params) if isinstance(p, float) and p == 0.0 and math.copysign(1.0, p) < 0.0)
+    inner = () if body is None else tuple((i, z) for i, n in enumerate(body.nodes)
+                                          if (z := _minus_zeros(n.params, n.body)))
+    return (own, inner) if own or inner else ()
+
+
 class _Lowerer:
     """Topological sort with common-subexpression elimination and constant folding."""
 
@@ -737,7 +746,7 @@ class _Lowerer:
 
     def intern(self, op, args, params, ty, body=None, gate=None) -> int:
         nodes = self.nodes
-        key = (op, args, params, body, gate)
+        key = (op, args, params, body, gate, _minus_zeros(params, body))
         if ty.tick is not None:
             key += (ty.tick,)
         if key in self.cse:

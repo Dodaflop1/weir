@@ -88,6 +88,9 @@ def _expand(grid, settings) -> tuple[list[dict], list]:
     return rows, names
 
 
+_NUMBERS = (int, float, np.integer, np.floating)
+
+
 def _same_setting(a: dict, b: dict) -> bool:
     if a.keys() != b.keys():
         return False
@@ -96,7 +99,8 @@ def _same_setting(a: dict, b: dict) -> bool:
         if x is y:
             continue
         try:
-            if bool(x == y):
+            if bool(x == y) and not (isinstance(x, _NUMBERS) and isinstance(y, _NUMBERS) and x == 0
+                                     and math.copysign(1.0, x) != math.copysign(1.0, y)):  # 0.0 and -0.0 (LUC-188)
                 continue
         except Exception:  # noqa: BLE001 - values that don't compare (arrays): different
             return False
