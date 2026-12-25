@@ -65,6 +65,41 @@ class AssemblerAfterRows(unittest.TestCase):
                     self.assertEqual((closed.reason, closed.values), ("complete", {"A": 10.0, "B": 11.0}))
                     self.assertEqual(len(closed.late), len(caught))
 
+    def test_reporting_the_old_rows_loses_no_new_tick(self):
+        """W0903 made an error, or an `on_late` that raises: the new tick is kept first."""
+        index = pd.MultiIndex.from_product([T[:3], ["A", "B"]])
+        history = pd.DataFrame({"close": np.arange(6.0)}, index=index)
+
+        def raises(tick):
+            raise RuntimeError("late")
+        for action, on_late, error in (("error", None, weir.WeirWarning), ("ignore", raises, RuntimeError)):
+            with self.subTest(action=action):
+                live = last.live(universe=["A", "B"])
+                asm = live.assembler(on_late=on_late)
+                asm.push("A", T[2], close=4.0)
+                live.warmup(history)
+                self.assertIsNone(asm.open)
+                with warnings.catch_warnings():
+                    warnings.simplefilter(action)
+                    with self.assertRaises(error):
+                        asm.push("A", T[3], close=10.0)
+                self.assertEqual(asm.open, (T[3], ["A"]))
+                closed, = asm.push("B", T[3], close=11.0)
+                self.assertEqual(closed.values, {"A": 10.0, "B": 11.0})
+                self.assertEqual([k.instrument for k in closed.late], ["A"])
+
+    def test_the_warning_points_at_the_caller(self):
+        index = pd.MultiIndex.from_product([T[:3], ["A", "B"]])
+        for how in ("push", "poll", "flush"):
+            live = last.live(universe=["A", "B"])
+            asm = live.assembler()
+            asm.push("A", T[2], close=4.0)
+            live.warmup(pd.DataFrame({"close": np.arange(6.0)}, index=index))
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                asm.push("B", T[3], close=5.0) if how == "push" else getattr(asm, how)()
+            self.assertEqual([os.path.basename(w.filename) for w in caught], ["test_assembler_restart.py"])
+
 
 if __name__ == "__main__":
     unittest.main()

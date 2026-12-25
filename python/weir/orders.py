@@ -4331,7 +4331,7 @@ class LiveStrategy(LiveSignal):
         strategy doesn't adjust prices (then only ``_split`` reads it)."""
         if name != "actions" or not self.signal.splits:
             return super().event(name, known_at=known_at, period=period, revision=revision, **fields)
-        adjusted = self.signal.ir.takes_actions
+        adjusted = self.signal.ir.adjusted
         if live_splits(self).duplicate(None, fields.get("effective"), fields.get("split", 1.0), "actions"):
             return  # W0219: not pushed to the event input either, so `event_log` replays what live did
         if adjusted:

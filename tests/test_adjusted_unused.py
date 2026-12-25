@@ -63,6 +63,12 @@ def returns(t: Time, close: Price) -> Ratio:
     return a / lag(a, 1)
 
 
+@portfolio(splits=True)
+def weights_split(t: Time, open: Price, close: Price) -> Weights:
+    adjusted(close)
+    return Weights(where(close > 0.0 * close, 0.5, 0.0))
+
+
 @portfolio
 def weights(t: Time, open: Price, close: Price) -> Weights:
     adjusted(close)
@@ -111,6 +117,29 @@ class UnusedAdjusted(unittest.TestCase):
             self.assertEqual(panel["A"].bars["position"].tolist()[-1], 20.0)
             warm = rescales_panel.live(universe=[], engine=engine).warmup(long.assign(_delist=0.0), actions=acts)
             self.assertEqual(bits(warm), bits(panel))
+
+    def test_a_push_is_taken_as_without_the_call(self):
+        """The result isn't used, so the pushes are only the broker's: in any order of `known_at`, with times as text, and
+        for an instrument not added yet."""
+        later = {"known_at": T[2], "effective": T[5], "split": 3.0}
+        for engine in ("python", "rust"):
+            for name, pushes in (("known earlier", [later, {"known_at": T[1], "effective": T[3], "split": 2.0}]),
+                                 ("text", [{"known_at": "2024-06-04T00:00Z", "effective": "2024-06-06T00:00Z",
+                                            "split": 2.0}, later])):
+                with self.subTest(engine=engine, push=name):
+                    live = rescales.live(engine=engine)
+                    for push in pushes:
+                        live.event("actions", **push)
+                    for t in T:
+                        live.update(t=t, **BARS.loc[t].to_dict())
+                    self.assertEqual(live.log["_split"].tolist(), [1.0, 1.0, 1.0, 2.0, 1.0, 3.0])
+            with self.subTest(engine=engine, push="not added"):
+                live = weights_split.live(universe=["A"], engine=engine)
+                live.event("actions", "B", known_at=T[1], effective=T[3], split=2.0)
+                live.add("B")
+                for t in T:
+                    live.update(t, {n: BARS.loc[t, ["open", "close"]].to_dict() for n in "AB"})
+                self.assertEqual(live.log["_split"].unstack()["B"].tolist(), [1.0, 1.0, 1.0, 2.0, 1.0, 1.0])
 
     def test_state_moves_between_the_engines(self):
         for program in (plain, trades, rescales):
