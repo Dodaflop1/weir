@@ -96,11 +96,11 @@ def values(x):
     return [float(v) for v in x.values()] if isinstance(x, dict) else [float(x)]
 
 
-def run_saved(program, ch):
+def run_saved(program, ch, text=None):
     """The saved file's backtest on the contracts' bars alone, as Rust and C run it (``weir_chain_backtest``): a row per
     row of the chain, a column per output."""
     from weir import engine_rust
-    prog = engine_rust.RustProgram(program.ir, program.saved_ir(chain_table(ch)))
+    prog = engine_rust.RustProgram(program.ir, program.saved_ir(chain_table(ch)) if text is None else text)
     lib = prog._lib
     n, d, z = len(ch.t), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_size_t)
     t, k = np.asarray(ch.t, dtype=np.float64), np.asarray(ch.k, dtype=np.uintp)
@@ -214,6 +214,12 @@ class LiveInputs(unittest.TestCase):
             adjusted(close)
             return Orders(entry=where(hour(t, CHI) < 12, 1.0, -1.0), when_in_position="reverse")
         ch = random_chain(3, names_n=3)
+        text = unused.saved_ir(chain_table(ch))
+        self.assertIn("nodes 2\n", text)  # written by hand: it reads the table itself, which live never fills
+        by_hand = text.replace("nodes 2\n", "nodes 3\n")
+        by_hand = by_hand.replace("\noutput 1\n", "\nev 0 5 0 2 -1 86400000000 0\noutput 2\n")
+        with self.assertRaisesRegex(AssertionError, "-?[1-9]"):
+            run_saved(unused, ch, by_hand)
         for program in (unused, trades):
             with self.subTest(program=program.name):
                 res = quiet(program.backtest, ch, engine="python")

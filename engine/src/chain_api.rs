@@ -325,8 +325,10 @@ impl Program {
         let o = if ir.events.is_empty() {
             self.backtest(&inputs, out)?
         } else {
-            // the rolls are its actions table, also when nothing reads it: the result of `adjusted()` isn't used
-            if ir.events.len() != 1 || !crate::ir::is_actions(&ir.events[0]) {
+            // the rolls are its actions table, also when nothing reads it: the result of `adjusted()` isn't used. A file
+            // that reads the table without adjusting is refused: live, only an adjusted price is given the rolls
+            let adjusts = ir.reads.is_empty() || ir.reads.iter().any(|r| r.kind == crate::events::ADJUST);
+            if ir.events.len() != 1 || !crate::ir::is_actions(&ir.events[0]) || !adjusts {
                 return Err(TickError::EventTables { expected: ir.events.len(), got: 1 });
             }
             let known: Vec<f64> = run.rolls.iter().map(|p| p.known_at).collect();
