@@ -233,3 +233,67 @@ Every row with a whole run gave its bits: a SHA-256 of every per-row output, and
 - **Trades are kept**, so a strategy that trades often grows with them: 3.0M trades over 100M rows added 2.8 GB.
 
 **In memory, the blocked panel schedule** (0004 §12's benchmark, `bench/panel_memory.py`, 1.5M rows; the peak RSS a backtest adds, before and after on this machine): plain signal 71 to 14 MB, `cs_*` signal 82 to 14 MB, portfolio 722 to 366 MB. The strategy stayed at 645 MB: its engine buffers went from 308 to 27 MB, but the peak is now set after the engine, by the result's own columns. Time over the four: 0.13 to 0.12 s, 0.18 to 0.17 s, 1.34 to 1.57 s (portfolio) and 1.58 to 1.53 s, one run each; the engine call alone, best of three, was 4% to 34% faster on six other panels, the portfolio's 8% faster.
+
+### What proves the time blocks keep every bit
+
+The time blocks also run every ordinary panel backtest (`backtest_panel`, `backtest_panel_long` and what calls them), so they need their own evidence. Why it should hold: a block is whole grid rows, every node runs the same kernel `step`s on the same values in the same order per lane, and what a node carries from row to row (lane kernels, `cs_account`'s held values, the portfolio) is kept between blocks. What checks it:
+
+| check | what it shows | where |
+|---|---|---|
+| Every panel golden, its bits written by the Python engine or an earlier version, reproduced with no file changed | the new schedule gives the old bits | `golden.rs::panel_golden_programs_reproduce_their_bits`, `panel_tests.rs::goldens_reproduce_the_python_engine` |
+| The programs saved by past releases | the same, for released programs | `release_fixtures.rs`, `tests/test_release_fixtures.py` |
+| Blocks of one row, of 1 to 40 cells and of the whole panel, on both layouts, for every golden, random `cs_*` programs, strategies and 120 portfolios: outputs and overflow reports | no result depends on where a block ends | `chunks_tests.rs`, `any_cut_of_a_golden_panel_…`, `…_random_panel_…`, `…_random_portfolio_gives_the_whole_backtest` (`panel_mismatch`) |
+| Batch against the live row schedule, which has no blocks | backtest == live | `batch_equals_live_on_random_panels`, `portfolio_backtest_equals_live` |
+| Rust against the Python engine, which has no blocks | an independent schedule agrees | `tests/test_chunked_engines.py::Panels`, and the panel suites that were there before |
+| The engine before the change against the one after, on six panels of 0.9M to 2M cells (a `cs_*` signal, a plain signal, a strategy, a portfolio; 20 to 3,000 instruments): the same hash of all outputs | the shipped block size, over several blocks | run once by hand, not in the suite |
+| Fresh kernels per call, and lanes renumbered per call, planted | the checks above can fail | `planted_fresh_kernels_per_chunk_are_caught`, `planted_lanes_renumbered_per_chunk_are_caught` |
+
+**One gap:** the panels in the suite hold fewer than 2¹⁸ cells, so they cross block ends only through the smaller sizes the tests pass. The shipped size was crossed by the six panels above and by the benchmark's 17M-row panel, where a whole run (many blocks) and a run in chunks (cut elsewhere) gave the same bits. Those are not in CI.
+
+### PROPOSAL, not approved: an honest memory limit for D6
+
+D6's formula leaves out what the measurements show: pyarrow's buffers, the copies between it, pandas and the engine, a panel's keys and positions, and the real size of a trade and of a lane's state. Proposed in its place, for a plain backtest (one worker, one setting):
+
+`40 MB + chunk_rows × (8 B × (inputs + live buffers + outputs) + r) + lanes × 12 kB + trades × 900 B`
+
+with `r` = 70 B a row for one instrument and 230 B for a panel. The other terms of D6 are unchanged: 8 B a period, and a sweep's multiplication by settings and workers, which has not been built or measured. A program with long windows holds more than 12 kB a lane.
+
+| run | measured | D6's columns | proposed limit | measured / limit |
+|---|---:|---:|---:|---:|
+| `zscore_100`, chunks of 100k / 1M / 10M | 36 / 96 / 543 MB | 4 / 40 / 400 MB | 51 / 150 / 1,140 MB | 0.71 / 0.64 / 0.48 |
+| `ut_bot`, chunks of 100k / 1M / 10M | 54 / 160 / 890 MB | 9 / 88 / 880 MB | 56 / 198 / 1,620 MB | 0.96 / 0.81 / 0.55 |
+| `zscore_100`, `ut_bot`, 1B rows | 91, 133 MB | 40, 88 MB | 150, 198 MB | 0.61, 0.67 |
+| strategy, 304,453 trades | 439 MB | 328 MB | 712 MB | 0.62 |
+| strategy, 3,034,782 trades | 2,825 MB | 328 MB | 3,169 MB | 0.89 |
+| panel `cs_zscore`, 500 / 5,000 lanes | 253 / 264 MB | 48 / 48 MB | 324 / 378 MB | 0.78 / 0.70 |
+| panel strategy, 500 lanes, 9,147 trades | 589 MB | 344 MB | 628 MB | 0.94 |
+| panel strategy, 5,000 lanes, 228,461 trades | 835 MB | 344 MB | 880 MB | 0.95 |
+
+The constants were **fitted to these same runs**, on one machine and one pyarrow version, and rounded up until every run fitted; they are not a prediction that was tested. Three runs are within 6% of the limit. If this is approved, the memory test in CI should use the formula, and `memory=` should pick `chunk_rows` from it; today `memory=` allows twice D6's columns and nothing for lanes or trades.
+
+### PROPOSAL, not approved and not built: event tables for a batch run (phase 4)
+
+D8 says the event pass runs once up front and the cursor becomes part of the run's state, but names no signature. Proposed, from the types `backtest_events_with_actions` already takes:
+
+```rust
+impl Program {
+    /// One table per event input, in `event_inputs()` order; `actions` as in `backtest_events_with_actions`.
+    pub fn batch_run_events(&self, events: &[EventColumns], actions: usize) -> Result<BatchRun, TickError>;
+    /// A per-instrument table names each event's lane (`EventColumns::lane`), as in `backtest_panel_long_events`.
+    pub fn panel_batch_run_events(&self, lanes: usize, events: &[EventColumns], actions: usize)
+                                  -> Result<PanelBatchRun, TickError>;
+}
+```
+
+```c
+WeirBatchRun *weir_batch_run_new_events(const WeirProgram *p, const WeirEventTable *tables, size_t n_tables,
+                                        size_t actions, char *err, size_t err_len);
+WeirPanelBatchRun *weir_panel_batch_run_new_events(const WeirProgram *p, size_t lanes, const WeirEventTable *tables,
+                                                   size_t n_tables, size_t actions, char *err, size_t err_len);
+```
+
+- **The run is the same type**, and `run` and `weir_*_rows` don't change. The run copies what it needs of the tables, so they may be freed after the call.
+- **Errors in a table** (its shape, order, lanes, revisions, a capacity of 0) come from the constructor. Errors that need a row (`EventRow`, `ActionsFull`) come from `run`, before any row of that chunk runs, with the row counted from 0 in the chunk.
+- **`batch_run()` keeps refusing** a program with event inputs, at `run`, as now.
+- **`add_lanes` on a run with per-instrument tables** adds lanes without events. A caller who knows the events knows the lanes, so all of them are normally given at the start.
+- All four are additions: nothing in the frozen header or the Rust API changes.
