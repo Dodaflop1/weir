@@ -55,6 +55,14 @@ def drawn(seed):
     return s
 
 
+def crossing(k, n, both, costs, rolls):
+    @strategy(futures=nq(), size=contracts(n), capital=10_000_000, costs=costs, **rolls)
+    def s(t: Time, open: P, high: P, low: P, close: P):
+        up = adjusted(close) > ema(adjusted(close), k)
+        return Orders(entry=where(up, 1.0, -1.0 if both else 0.0), exit=~up if not both else False)
+    return s
+
+
 class RollCosts(unittest.TestCase):
     def test_a_hand_case(self):
         """One contract, one roll: four fills, each $2.50 of commission and one tick ($5) of slippage."""
@@ -105,6 +113,29 @@ class RollCosts(unittest.TestCase):
             for other in tables[1:]:
                 self.assertTrue(other.equals(tables[0]))
         self.assertGreater(rolled, 20)
+
+    def test_the_total_is_what_the_account_paid(self):
+        """Orders at the open for a fixed number of contracts fill the same with costs as without. So the costs of all
+        trades, the open one's too, are the difference between the two accounts."""
+        rolled = 0
+        for seed in range(24):
+            rng = np.random.default_rng(100 + seed)
+            k, n = int(rng.integers(3, 15)), int(rng.integers(1, 4))
+            legs = Costs(commission_per_unit=2.5, commission_per_order=1.0, slippage_ticks=1,
+                         **({"half_spread_pct": 0.01, "commission_pct": 0.002} if seed % 2 else {}))
+            kw = [{}, {"roll_costs": Costs(commission_per_unit=1.0, slippage_ticks=2)},
+                  {"roll_costs": Costs(commission_pct=0.01), "roll_fill": "spread"}][seed % 3]
+            nothing = {**kw, **({"roll_costs": Costs()} if kw else {})}
+            data = gapped_chain(seed)
+            for engine in ENGINES:
+                paid, free = (quiet(crossing(k, n, seed % 4 != 0, c, o).backtest, data, engine=engine)
+                              for c, o in ((legs, kw), (Costs(), nothing)))
+                np.testing.assert_array_equal(paid.bars["position"], free.bars["position"])
+                costs = paid.costs()
+                self.assertFalse(costs["total"].isna().any())
+                self.assertAlmostEqual(costs["total"].sum(), free.equity.iloc[-1] - paid.equity.iloc[-1], places=6)
+                rolled += int((costs["roll"] > 0).sum())
+        self.assertGreater(rolled, 40)
 
     def test_other_strategies_have_no_such_part(self):
         @strategy(size=units(1), costs=Costs(slippage_ticks=1))
