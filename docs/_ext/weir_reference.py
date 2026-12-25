@@ -16,7 +16,7 @@ are not committed, so they can't go stale:
   export in no group, a name in two groups, or a group naming something that
   isn't exported fails the build. Each entry has a permanent anchor, its name
   (``/reference/operators/#ema``, D14).
-* **Submodules:** the public names of the eight public submodules
+* **Submodules:** the public names of the nine public submodules
   (``SUBMODULES``), and what is private (``PRIVATE_ATTRIBUTES``; design
   0042, D1 and D2). A name that is gone, a module whose
   ``__all__`` says otherwise, or a module of the package that is neither public
@@ -119,7 +119,7 @@ GROUPS: list[tuple[str, str, list[str]]] = [
 
 PROVISIONAL = "**Provisional.** "   # how a provisional submodule's intro starts
 
-# The eight public submodules (design 0042, Appendix A, and `run`, added later): (module, intro, public names).
+# The nine public submodules (design 0042, Appendix A, and `run` and `reconcile`, added later): (module, intro, public names).
 # `None` means its `__all__`.
 SUBMODULES: list[tuple[str, str, list[str] | None]] = [
     ("research", "Judging a signal or a backtest, outside `@signal`.",
@@ -140,6 +140,8 @@ SUBMODULES: list[tuple[str, str, list[str] | None]] = [
       "check_continuous"]),
     ("run", PROVISIONAL + "Paper trading. The names below, `weir run` and `weir replay` may change in a 1.x feature "
      "release, with a changelog entry. So may the files a run writes.", None),
+    ("reconcile", "Real fills against the model's. `weir.reconcile` is the module: its function is "
+     "`weir.reconcile.reconcile`.", None),
 ]
 
 # How a private module's docstring says so.
@@ -188,6 +190,8 @@ PRIVATE_ATTRIBUTES: dict[str, tuple] = {
     "run.FollowBars": ("ended", "files", "format", "given", "grid", "instrument", "live", "name", "path", "poll",
                        "replaced", "subscribe", "time", "time_given", "torn", "unfinished", "unsure"),
     "run.PaperBroker": ("book", "executions", "name"),
+    "reconcile.Fills": ("rows",),
+    "reconcile.SimBroker": (ALL_BUT, "fills"),
 }
 SHOWN_AS = {
     "units.Type": "a unit, such as `Price` or `Price(tick=0.01)`",

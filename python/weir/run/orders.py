@@ -53,7 +53,7 @@ def more(d: dict) -> str:
     return json.dumps(d, sort_keys=True, separators=(",", ":")) if d else ""
 
 
-INTENT_FIELDS = ("type", "side", "reason", "qty", "price", "limit")
+INTENT_FIELDS = ("type", "side", "reason", "qty", "price", "limit", "id")  # "id": the live layer's own (0031)
 AT_CLOSE = ("close", "flat_time")
 LEVEL = "account_level"  # the id's reason for the account level: a flatten decided on its anchor bar is `account` too
 
@@ -150,7 +150,7 @@ class StrategyOrders:
                 anchor = self.exit[0] if self.exit is not None else before
             else:  # a liquidation
                 anchor = before
-            extra = {k: v for k, v in f.items() if k not in ("kind", "qty", "price")}
+            extra = {k: v for k, v in f.items() if k not in ("kind", "qty", "price", "id")}
             out.append({"id": self._id(anchor, reason, sent), "reason": kind, "type": typ, "side": side(q),
                         "qty": abs(q), "price": f["price"], "more": extra})
         return out

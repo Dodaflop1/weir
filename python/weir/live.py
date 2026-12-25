@@ -1298,10 +1298,29 @@ class LivePanelStrategy(SplitsMixin, LivePanel):
     """A strategy with sleeves running live on many instruments (design 0004,
     D6/D7): one broker and sleeve per instrument, the account summed.
 
-    ``update`` returns a :class:`PanelStep`. A row may carry ``_delist=True``
+    ``update`` returns a :class:`PanelStep`; its intents and expected fills
+    carry the client order id (``id``; see ``weir.orders.Step``). A row may carry ``_delist=True``
     on an instrument's last bar (default False): its position is closed at
     that bar's close, and the instrument leaves the universe after the
     update. ``warmup`` returns a ``PanelResult``."""
+
+    def __init__(self, signal, stream, universe, clock=None):
+        super().__init__(signal, stream, universe, clock)
+        from .order_ids import program_fingerprint
+        self._fp = program_fingerprint(signal)
+        self._ids: dict = {}  # instrument -> its `order_ids.StrategyIds` (design 0031, D3)
+
+    def _ids_of(self, inst, known=True):
+        """The instrument's ids; not ``known`` once it took a bar whose step wasn't seen."""
+        if inst not in self._ids or not known:
+            from .order_ids import StrategyIds
+            self._ids[inst] = StrategyIds(self.signal, self._fp, inst, known)
+        return self._ids[inst]
+
+    def _restored(self, instruments, t, listing=None) -> None:
+        super()._restored(instruments, t, listing)
+        for inst in self._lanes:
+            self._ids_of(inst, known=False)
 
     def _check_sleeves(self) -> None:
         n = self.signal.sleeves
@@ -1322,13 +1341,23 @@ class LivePanelStrategy(SplitsMixin, LivePanel):
     def update(self, t, rows: dict) -> PanelStep:
         """One cross-section of finished bars; returns a :class:`PanelStep`."""
         from .orders import _step
-        out = self._checked_update(t, rows)
+        ticks_ = self._ticks
+        try:
+            out = self._checked_update(t, rows)
+        except BaseException:
+            if self._ticks != ticks_:  # a warning made an error, raised after the engine took the rows
+                for inst in rows:
+                    self._ids_of(inst, known=False)
+            raise
         names = self.signal.output_names
         steps, equity, cash = {}, NAN, NAN
-        for inst, v in out.items():
+        n = len(out)
+        for k, (inst, v) in enumerate(out.items()):
             vals = self.signal._pad_values(dict(zip(names, map(float, v))))
             equity, cash = vals.pop("account_equity"), vals.pop("account_cash")
-            steps[inst] = _step(self.signal, vals)
+            steps[inst] = step = _step(self.signal, vals)
+            # the row's inputs as the log has them: its last rows are this cross-section's, in this order
+            self._ids_of(inst).step(int(self._last_us), step, {c: x[k - n] for c, x in self._log_cols.items()})
         return PanelStep(t, steps, equity, cash)
 
     def warmup(self, data, **events):
@@ -1347,8 +1376,16 @@ class LivePanelStrategy(SplitsMixin, LivePanel):
             bars = pd.DataFrame(s._pad(res).T, columns=s.bar_columns, index=long.index, copy=False)
             prices = long_prices(s, long, lambda: _quietly(s._prepare_panel, panel.LONG, data, dict(events)),
                                  _stream_engine(self._stream), seed, lambda: _replay_feed(s, data, events))
-            return PanelResult(bars, s, long, panel.grid(long), prices=prices,
-                               split=long.src.get(s.SPLIT_INPUT) if s.splits else None, seed=seed)
+            g = panel.grid(long)
+            result = PanelResult(bars, s, long, g, prices=prices,
+                                 split=long.src.get(s.SPLIT_INPUT) if s.splits else None, seed=seed)
+            for j, inst in enumerate(g.lanes):
+                rows = g.lane_rows(j)
+                self._ids_of(inst).feed(long.us[rows], {c: bars[c].to_numpy()[rows] for c in s.bar_columns
+                                                        if c not in ("account_equity", "account_cash")},
+                                        {c: np.asarray(long.src[c], dtype=float)[rows] for c, ty in s.inputs
+                                         if c in long.src and not ty.is_time and not ty.is_category})
+            return result
 
     def __repr__(self) -> str:
         return (f"<weir live panel strategy {self.signal.name}: {len(self._universe)} instruments in the universe, "
@@ -1361,21 +1398,26 @@ class Intent:
     """An order to send for the next open: ``qty`` signed units (positive
     buys), ``weight`` the target weight it came from (after the cap, the
     long-only clip and the cash buffer; 0 for a liquidation), and ``reason``
-    (``"rebalance"`` or ``"liquidation"``)."""
+    (``"rebalance"`` or ``"liquidation"``). ``id`` is the client order id to
+    send it under (design 0031, D3): the same in ``backtest(live.log)``. None
+    when it isn't known (an order from before ``load_state``)."""
     qty: float
     weight: float
     reason: str = "rebalance"
+    id: str | None = None
 
 
 @dataclass(frozen=True)
 class Fill:
     """A fill the backtest books: ``qty`` signed units at ``price`` (slippage
     and half spread included), ``cost`` its commission, and ``reason``
-    (``"rebalance"``, ``"liquidation"`` or ``"delist"``)."""
+    (``"rebalance"``, ``"liquidation"`` or ``"delist"``). ``id`` is the
+    client order id of the order it fills (``Intent.id``)."""
     qty: float
     price: float
     cost: float
     reason: str
+    id: str | None = None
 
 
 @dataclass
@@ -1442,6 +1484,8 @@ class LivePortfolio(SplitsMixin, LivePanel):
         self._held: dict = {}      # instrument -> units held after the last update (absent ones keep theirs)
         self._sent: dict = {}      # instrument -> Intent of the last update
         self._stopped = False
+        from .order_ids import PortfolioIds
+        self._ids = PortfolioIds(signal)  # design 0031, D3
 
     def _default(self, name):
         from .portfolio import Portfolio
@@ -1456,6 +1500,7 @@ class LivePortfolio(SplitsMixin, LivePanel):
         except BaseException:
             if self._ticks != ticks_:  # a warning made an error, raised after the engine took the rows
                 self._read_state()
+                self._ids.go_on(int(self._last_us), self._sent, self._stopped)
             raise
         names = self.signal.output_names
         nl = len(PORTFOLIO_LANE_OUTPUTS)
@@ -1475,7 +1520,9 @@ class LivePortfolio(SplitsMixin, LivePanel):
             self._stopped = account["stopped"] == 1.0
         missed = [inst for inst in self._sent if inst not in fills]
         self._sent = self._intents(values)
-        return PortfolioStep(t, values, account, dict(self._sent), fills, delists, missed)
+        step = PortfolioStep(t, values, account, dict(self._sent), fills, delists, missed)
+        self._ids.step(int(self._last_us), step)
+        return step
 
     def _intents(self, values) -> dict:
         """The orders waiting for the next open: each present lane's ``order``,
@@ -1504,7 +1551,14 @@ class LivePortfolio(SplitsMixin, LivePanel):
             bars = pd.DataFrame(res.T, columns=list(self.signal.output_names), index=long.index, copy=False)
             result = PortfolioResult(bars, self.signal, g.t, g.lane, list(g.lanes), long.level0, held=held,
                                      **self.signal._split_inputs(long.src))
+        was = self._stopped
         self._read_state()
+        steps, stopped_at = len(g.first_rows), None
+        if self._stopped and not was:  # it went bust in these rows: the first such step is its liquidation's
+            k = int(np.argmax(bars["stopped"].to_numpy()[g.first_rows] == 1.0))
+            stopped_at = (int(long.us[g.first_rows[k]]), steps - 1 - k)
+        if steps:
+            self._ids.go_on(int(self._last_us), self._sent, self._stopped, steps, stopped_at)
         return result
 
     def _restored(self, instruments, t, listing=None) -> None:
@@ -1513,6 +1567,7 @@ class LivePortfolio(SplitsMixin, LivePanel):
         the fills of the intents sent before it."""
         super()._restored(instruments, t, listing)
         self._read_state()
+        self._ids.go_on(None if t is None else int(self._last_us), self._sent, self._stopped)
 
     def _read_state(self) -> None:
         """The holdings and the intents waiting to fill, from the portfolio's

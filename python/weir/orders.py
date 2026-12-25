@@ -32,7 +32,7 @@ from fractions import Fraction
 
 import numpy as np
 
-from . import checks, durations, engine_py, frames, panel
+from . import checks, clock, durations, engine_py, frames, panel, ticks
 from .relative import Tables, extend
 from .compiler import _STATE, MULTI_OUT, LiveSignal, Signal, _ast_loc, _engine
 from .diagnostics import Diagnostic, WeirError
@@ -2720,6 +2720,7 @@ class _Impacts:
         self.seed = prices.seed.row() if prices.seed is not None else None
         self.kept = prices
         self.scratch = [0.0] * len(engine_py.broker_output_names(params))
+        self.read: list = []  # each fill of the last ``bar``: (price before costs, its volume, units filled so far)
         self.series, self.by_series = None, False
         if br.margin and margin is not None:
             br._rates(*margin, self.scratch)  # the rates every close reads
@@ -2787,6 +2788,7 @@ class _Impacts:
             factor = held_units(1.0, self.split, last, t)
             w_open = w_open * factor if factor != 1.0 else w_open
         out, total, u = [], 0.0, 0.0
+        self.read = []
         start = o  # where the bar's path starts for a liquidation: after a resting entry filled inside it, there
         for k, (slot, reason, px, q, side) in enumerate(fills):
             if slot != 1 and k and fills[k - 1][0] == 1 and reason in (engine_py.STOP, engine_py.TARGET):
@@ -2813,6 +2815,7 @@ class _Impacts:
                 raise ValueError(f"res.costs(): fill {k} on bar {t} (price {px!r}) doesn't follow the broker's "
                                  "impact rules; this is a bug in Weir")
             out.append(money)
+            self.read.append((raw, w_open if at_open else w_bar, u))
             # replay the fill on the broker's state: the next liquidation level reads it
             _replay_fill(br, slot, q, px if self.tick is None else self.units(px))
             if slot == 1 and raw != o:
@@ -4086,7 +4089,17 @@ class Step:
     ``flat_at``. An account rule's flatten is an expected fill of kind
     ``"account"``, the flat-by flatten of kind ``"flat_time"``, and a breach
     at the close an intent to flatten at the next open with reason
-    ``"account"``."""
+    ``"account"``.
+
+    When the bars' time is known (a live panel's always; a single
+    instrument's when the strategy has a ``Time`` input), every intent,
+    expected fill and market-on-close has an ``id``, the client order id to
+    send the order under (design 0031, D3): the same in
+    ``backtest(live.log)``, and what ``weir.reconcile`` matches fills by. It
+    is None for an order that was already working when ``load_state``
+    restored the strategy: a snapshot doesn't hold the time it was decided.
+    A single instrument's orders are named by the strategy, not the
+    instrument."""
     values: dict
     intents: list
     expected_fills: list
@@ -4290,6 +4303,7 @@ def _step(strategy, v: dict) -> "Step":
 
 class LiveStrategy(LiveSignal):
     """A strategy running live. ``capped``, ``clamped`` and ``liquidations`` are private."""
+    _ids = None    # design 0031, D3: an `order_ids.StrategyIds`, made on first use
     capped = 0     # design 0022: entries cut by initial margin on the bars fed so far (W0914)
     clamped = 0    # bars with a margin series value out of range (W0916)
     liquidations = 0
@@ -4310,20 +4324,42 @@ class LiveStrategy(LiveSignal):
             t_split = live_split_time(self.signal, named)
             named = {**named, SPLIT_INPUT: live_splits(self).peek(None, t_split)}
         row = self._row
+        done = False
         try:
             out = super().update(*values, **named)
+            done = True
         finally:  # the row was taken: also when a warning made an error is raised after it
             if self.signal.splits and self._row != row:
                 if t_split is None and named:
                     t_split = live_split_time(self.signal, named, required=False)
                 if t_split is not None:
                     live_splits(self).commit(None, t_split)
+            if not done and self._row != row:
+                self._order_ids(lost=True)
         v = self.signal._pad_values(out)
         self.capped += int(v["margin_capped"] != 0.0)
         self.clamped += int(v["margin_clamped"] != 0.0)
         self.liquidations += int(v["exit_reason"] == engine_py.LIQUIDATION) + int(
             v["exit2_reason"] == engine_py.LIQUIDATION)
-        return _step(self.signal, v)
+        step = _step(self.signal, v)
+        ids = self._order_ids()
+        if ids is not None:
+            bar = {n: math.nan if x is None else x for n, x in zip(self._names, values or map(named.get, self._names))}
+            ids.step(int(clock.scalar_us(bar[ids.time], ids.time)), step, bar)
+        return step
+
+    def _order_ids(self, lost=False):
+        """The ids of its orders, or None: a bar without a time names no order, and a futures chain's orders aren't
+        named yet. ``lost``: it took a bar whose step wasn't seen."""
+        if self.signal.futures is not None or not self._times:
+            return None
+        if self._ids is None or lost:
+            from .order_ids import StrategyIds, program_fingerprint
+            fp = program_fingerprint(self.signal) if self._ids is None else self._ids.fp
+            # rows before the first call are a snapshot's (`load_state`): a warmup asks before its own
+            self._ids = StrategyIds(self.signal, fp, self.signal.name, known=not lost and self._row <= 1,
+                                    time=self.signal._time_name or self._names[self._times[0]])
+        return self._ids
 
     def event(self, name, /, *, known_at, period=None, revision=None, **fields) -> None:
         """``LiveSignal.event``; for a strategy whose broker splits (design 0020), an ``"actions"`` push is also kept
@@ -4381,9 +4417,15 @@ class LiveStrategy(LiveSignal):
             if s.splits:  # design 0020: `_split` from `actions=`, as a backtest derives it, continuing this live object
                 cols = self._warmup_splits(data, cols)
             seed = _Seed.of(s, self._stream)  # the state this warmup starts from
+            ids = self._order_ids()
             out, index, arrays = self._feed(data, cols)
             prices = kept_prices(s, dict(zip([n for n, _ in s.inputs], arrays)),
                                  lambda: _quietly(s._prepare_single, data, cols), _stream_engine(self._stream), seed,
                                  lambda: _replay_feed(s, arrays, cols))
             split = dict(zip([n for n, _ in s.inputs], arrays)).get(Strategy.SPLIT_INPUT)
-            return Result(s._shape(out, index, native=False), s, prices=prices, split=split, seed=seed)
+            result = Result(s._shape(out, index, native=False), s, prices=prices, split=split, seed=seed)
+            if ids is not None:
+                fed = {n: ticks.prices(a, ty.tick) if ty.tick is not None else a
+                       for (n, ty), a in zip(s.inputs, arrays)}
+                ids.feed(fed[ids.time], {c: result.bars[c].to_numpy() for c in s.bar_columns}, fed)
+            return result

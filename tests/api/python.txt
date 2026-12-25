@@ -717,10 +717,12 @@ weir.Portfolio.live(universe=...).update().delist_closes: attribute, dict
 weir.Portfolio.live(universe=...).update().equity: attribute, number
 weir.Portfolio.live(universe=...).update().expected_fills: attribute, dict
 weir.Portfolio.live(universe=...).update().expected_fills[].cost: attribute, number
+weir.Portfolio.live(universe=...).update().expected_fills[].id: attribute, str
 weir.Portfolio.live(universe=...).update().expected_fills[].price: attribute, number
 weir.Portfolio.live(universe=...).update().expected_fills[].qty: attribute, number
 weir.Portfolio.live(universe=...).update().expected_fills[].reason: attribute, str
 weir.Portfolio.live(universe=...).update().intents: attribute, dict
+weir.Portfolio.live(universe=...).update().intents[].id: attribute, str
 weir.Portfolio.live(universe=...).update().intents[].qty: attribute, number
 weir.Portfolio.live(universe=...).update().intents[].reason: attribute, str
 weir.Portfolio.live(universe=...).update().intents[].weight: attribute, number
@@ -1448,55 +1450,65 @@ weir.Strategy.live().update().evaluation[state]: key: str
 weir.Strategy.live().update().evaluation[trades_left]: key: number
 weir.Strategy.live().update().expected_fills: attribute, list
 weir.Strategy.live().update().expected_fills[account][adverse]: key, with percent costs: number
+weir.Strategy.live().update().expected_fills[account][id]: key: str
 weir.Strategy.live().update().expected_fills[account][kind]: key: str
 weir.Strategy.live().update().expected_fills[account][pnl]: key: number
 weir.Strategy.live().update().expected_fills[account][price]: key: number
 weir.Strategy.live().update().expected_fills[close][adverse]: key, with percent costs: number
+weir.Strategy.live().update().expected_fills[close][id]: key, with margin=: str
 weir.Strategy.live().update().expected_fills[close][kind]: key: str
 weir.Strategy.live().update().expected_fills[close][pnl]: key: number
 weir.Strategy.live().update().expected_fills[close][price]: key: number
 weir.Strategy.live().update().expected_fills[close][qty]: key, with capacity=: number
 weir.Strategy.live().update().expected_fills[close][requested]: key, with capacity=: number
 weir.Strategy.live().update().expected_fills[entry][adverse]: key, with percent costs: number
+weir.Strategy.live().update().expected_fills[entry][id]: key, with margin=: str
 weir.Strategy.live().update().expected_fills[entry][kind]: key: str
 weir.Strategy.live().update().expected_fills[entry][price]: key: number
 weir.Strategy.live().update().expected_fills[entry][qty]: key: number
 weir.Strategy.live().update().expected_fills[entry][requested]: key, with capacity=: number
 weir.Strategy.live().update().expected_fills[exit][adverse]: key, with percent costs: number
+weir.Strategy.live().update().expected_fills[exit][id]: key, with account_rules=: str
 weir.Strategy.live().update().expected_fills[exit][kind]: key: str
 weir.Strategy.live().update().expected_fills[exit][pnl]: key: number
 weir.Strategy.live().update().expected_fills[exit][price]: key: number
 weir.Strategy.live().update().expected_fills[exit][qty]: key, with capacity=: number
 weir.Strategy.live().update().expected_fills[exit][requested]: key, with capacity=: number
 weir.Strategy.live().update().expected_fills[flat_time][adverse]: key, with percent costs: number
+weir.Strategy.live().update().expected_fills[flat_time][id]: key: str
 weir.Strategy.live().update().expected_fills[flat_time][kind]: key: str
 weir.Strategy.live().update().expected_fills[flat_time][pnl]: key: number
 weir.Strategy.live().update().expected_fills[flat_time][price]: key: number
 weir.Strategy.live().update().expected_fills[liquidation][adverse]: key, with percent costs: number
+weir.Strategy.live().update().expected_fills[liquidation][id]: key, with margin=: str
 weir.Strategy.live().update().expected_fills[liquidation][kind]: key: str
 weir.Strategy.live().update().expected_fills[liquidation][pnl]: key: number
 weir.Strategy.live().update().expected_fills[liquidation][price]: key: number
 weir.Strategy.live().update().expected_fills[liquidation][qty]: key, with capacity=: number
 weir.Strategy.live().update().expected_fills[liquidation][requested]: key, with capacity=: number
 weir.Strategy.live().update().expected_fills[rest][adverse]: key, with percent costs: number
+weir.Strategy.live().update().expected_fills[rest][id]: key, with costs given over time: str
 weir.Strategy.live().update().expected_fills[rest][kind]: key: str
 weir.Strategy.live().update().expected_fills[rest][pnl]: key: number
 weir.Strategy.live().update().expected_fills[rest][price]: key: number
 weir.Strategy.live().update().expected_fills[rest][qty]: key: number
 weir.Strategy.live().update().expected_fills[rest][requested]: key: number
 weir.Strategy.live().update().expected_fills[reverse][adverse]: key, with percent costs: number
+weir.Strategy.live().update().expected_fills[reverse][id]: key, with margin=: str
 weir.Strategy.live().update().expected_fills[reverse][kind]: key: str
 weir.Strategy.live().update().expected_fills[reverse][pnl]: key: number
 weir.Strategy.live().update().expected_fills[reverse][price]: key: number
 weir.Strategy.live().update().expected_fills[reverse][qty]: key, with capacity=: number
 weir.Strategy.live().update().expected_fills[reverse][requested]: key, with capacity=: number
 weir.Strategy.live().update().expected_fills[stop][adverse]: key, with percent costs: number
+weir.Strategy.live().update().expected_fills[stop][id]: key, with account_rules=: str
 weir.Strategy.live().update().expected_fills[stop][kind]: key: str
 weir.Strategy.live().update().expected_fills[stop][pnl]: key: number
 weir.Strategy.live().update().expected_fills[stop][price]: key: number
 weir.Strategy.live().update().expected_fills[stop][qty]: key, with capacity=: number
 weir.Strategy.live().update().expected_fills[stop][requested]: key, with capacity=: number
 weir.Strategy.live().update().expected_fills[target][adverse]: key, with percent costs: number
+weir.Strategy.live().update().expected_fills[target][id]: key, with account_rules=: str
 weir.Strategy.live().update().expected_fills[target][kind]: key: str
 weir.Strategy.live().update().expected_fills[target][pnl]: key: number
 weir.Strategy.live().update().expected_fills[target][price]: key: number
@@ -1504,41 +1516,49 @@ weir.Strategy.live().update().expected_fills[target][qty]: key, with capacity=: 
 weir.Strategy.live().update().expected_fills[target][requested]: key, with capacity=: number
 weir.Strategy.live().update().intents: attribute, list
 weir.Strategy.live().update().intents[limit entry][expires_after]: key, with a resting entry: number
+weir.Strategy.live().update().intents[limit entry][id]: key, sometimes: str
 weir.Strategy.live().update().intents[limit entry][participation]: key, with splits=True: number
 weir.Strategy.live().update().intents[limit entry][price]: key: number
 weir.Strategy.live().update().intents[limit entry][reason]: key: str
 weir.Strategy.live().update().intents[limit entry][side]: key: number
 weir.Strategy.live().update().intents[limit entry][type]: key: str
+weir.Strategy.live().update().intents[limit target][id]: key, with account_rules=: str
 weir.Strategy.live().update().intents[limit target][participation]: key, with capacity=: number
 weir.Strategy.live().update().intents[limit target][price]: key: number
 weir.Strategy.live().update().intents[limit target][qty]: key: number
 weir.Strategy.live().update().intents[limit target][reason]: key: str
 weir.Strategy.live().update().intents[limit target][side]: key: number
 weir.Strategy.live().update().intents[limit target][type]: key: str
+weir.Strategy.live().update().intents[market account][id]: key: str
 weir.Strategy.live().update().intents[market account][qty]: key: number
 weir.Strategy.live().update().intents[market account][reason]: key: str
 weir.Strategy.live().update().intents[market account][side]: key: number
 weir.Strategy.live().update().intents[market account][type]: key: str
+weir.Strategy.live().update().intents[market entry][id]: key, with margin=: str
 weir.Strategy.live().update().intents[market entry][max_qty]: key, with capacity=: number
 weir.Strategy.live().update().intents[market entry][reason]: key: str
 weir.Strategy.live().update().intents[market entry][side]: key: number
 weir.Strategy.live().update().intents[market entry][type]: key: str
+weir.Strategy.live().update().intents[market exit][id]: key, with account_rules=: str
 weir.Strategy.live().update().intents[market exit][max_qty]: key, with capacity=: number
 weir.Strategy.live().update().intents[market exit][qty]: key, with capacity=: number
 weir.Strategy.live().update().intents[market exit][reason]: key: str
 weir.Strategy.live().update().intents[market exit][side]: key: number
 weir.Strategy.live().update().intents[market exit][type]: key: str
+weir.Strategy.live().update().intents[stop account][id]: key: str
 weir.Strategy.live().update().intents[stop account][price]: key: number
 weir.Strategy.live().update().intents[stop account][qty]: key: number
 weir.Strategy.live().update().intents[stop account][reason]: key: str
 weir.Strategy.live().update().intents[stop account][side]: key: number
 weir.Strategy.live().update().intents[stop account][type]: key: str
 weir.Strategy.live().update().intents[stop entry][expires_after]: key: number
+weir.Strategy.live().update().intents[stop entry][id]: key, sometimes: str
 weir.Strategy.live().update().intents[stop entry][participation]: key, with capacity=: number
 weir.Strategy.live().update().intents[stop entry][price]: key: number
 weir.Strategy.live().update().intents[stop entry][reason]: key: str
 weir.Strategy.live().update().intents[stop entry][side]: key: number
 weir.Strategy.live().update().intents[stop entry][type]: key: str
+weir.Strategy.live().update().intents[stop stop][id]: key, with margin=: str
 weir.Strategy.live().update().intents[stop stop][participation]: key, with capacity=: number
 weir.Strategy.live().update().intents[stop stop][price]: key: number
 weir.Strategy.live().update().intents[stop stop][qty]: key: number
@@ -1546,6 +1566,7 @@ weir.Strategy.live().update().intents[stop stop][reason]: key: str
 weir.Strategy.live().update().intents[stop stop][side]: key: number
 weir.Strategy.live().update().intents[stop stop][type]: key: str
 weir.Strategy.live().update().intents[stop_limit entry][expires_after]: key: number
+weir.Strategy.live().update().intents[stop_limit entry][id]: key, sometimes: str
 weir.Strategy.live().update().intents[stop_limit entry][limit]: key: number
 weir.Strategy.live().update().intents[stop_limit entry][participation]: key, with capacity=: number
 weir.Strategy.live().update().intents[stop_limit entry][price]: key: number
@@ -1558,8 +1579,10 @@ weir.Strategy.live().update().margin[level]: key: number
 weir.Strategy.live().update().margin[maintenance]: key: number
 weir.Strategy.live().update().margin[ratio]: key: number
 weir.Strategy.live().update().on_close: attribute, list
+weir.Strategy.live().update().on_close[market_on_close close][id]: key, with margin=: str
 weir.Strategy.live().update().on_close[market_on_close close][reason]: key: str
 weir.Strategy.live().update().on_close[market_on_close close][type]: key: str
+weir.Strategy.live().update().on_close[market_on_close flat_time][id]: key: str
 weir.Strategy.live().update().on_close[market_on_close flat_time][reason]: key: str
 weir.Strategy.live().update().on_close[market_on_close flat_time][type]: key: str
 weir.Strategy.live().update().unfilled: attribute, list
@@ -2738,6 +2761,205 @@ weir.portfolio(min_notional): keyword, default 0.0
 weir.portfolio(name): keyword, default None
 weir.portfolio(restated): keyword, default None
 weir.portfolio(splits): keyword, default False
+weir.reconcile: module
+weir.reconcile.Fills: class
+weir.reconcile.Fills.__len__: operator
+weir.reconcile.Fills.books: attribute, list
+weir.reconcile.Fills.duplicates: attribute, number
+weir.reconcile.Fills.frame: attribute, DataFrame
+weir.reconcile.Fills.frame[amount]: column
+weir.reconcile.Fills.frame[ask]: column
+weir.reconcile.Fills.frame[bid]: column
+weir.reconcile.Fills.frame[book]: column
+weir.reconcile.Fills.frame[commission]: column
+weir.reconcile.Fills.frame[currency]: column
+weir.reconcile.Fills.frame[exec_id]: column
+weir.reconcile.Fills.frame[instrument]: column
+weir.reconcile.Fills.frame[kind]: column
+weir.reconcile.Fills.frame[note]: column
+weir.reconcile.Fills.frame[order_id]: column
+weir.reconcile.Fills.frame[order_type]: column
+weir.reconcile.Fills.frame[price]: column
+weir.reconcile.Fills.frame[qty]: column
+weir.reconcile.Fills.frame[side]: column
+weir.reconcile.Fills.frame[time]: column
+weir.reconcile.Fills.revisions: attribute, number
+weir.reconcile.Fills.sha256: attribute, str
+weir.reconcile.Fills.write: method
+weir.reconcile.Fills.write(): gives nothing
+weir.reconcile.Fills.write(path): argument 1, required
+weir.reconcile.Gap: class
+weir.reconcile.Gap.bars: attribute, DataFrame
+weir.reconcile.Gap.bars[commission]: column
+weir.reconcile.Gap.bars[financing]: column
+weir.reconcile.Gap.bars[gap]: column
+weir.reconcile.Gap.bars[model_equity]: column
+weir.reconcile.Gap.bars[price]: column
+weir.reconcile.Gap.bars[quantity]: column
+weir.reconcile.Gap.bars[real_equity]: column
+weir.reconcile.Gap.instruments: attribute, DataFrame
+weir.reconcile.Gap.instruments[commission]: column
+weir.reconcile.Gap.instruments[financing]: column
+weir.reconcile.Gap.instruments[gap]: column
+weir.reconcile.Gap.instruments[price]: column
+weir.reconcile.Gap.instruments[quantity]: column
+weir.reconcile.Gap.total: attribute, Series
+weir.reconcile.Gap.total[commission]: key: number
+weir.reconcile.Gap.total[financing]: key: number
+weir.reconcile.Gap.total[gap]: key: number
+weir.reconcile.Gap.total[price]: key: number
+weir.reconcile.Gap.total[quantity]: key: number
+weir.reconcile.PrivacyWarning: exception (UserWarning, Warning)
+weir.reconcile.Reconciliation: class
+weir.reconcile.Reconciliation.assumed: attribute, list
+weir.reconcile.Reconciliation.book: attribute, str
+weir.reconcile.Reconciliation.currency: attribute, str
+weir.reconcile.Reconciliation.divergence: attribute, DataFrame
+weir.reconcile.Reconciliation.divergence[cause]: column
+weir.reconcile.Reconciliation.divergence[instrument]: column
+weir.reconcile.Reconciliation.divergence[model]: column
+weir.reconcile.Reconciliation.divergence[real]: column
+weir.reconcile.Reconciliation.divergence[time]: column
+weir.reconcile.Reconciliation.fills: attribute, weir.reconcile.Fills
+weir.reconcile.Reconciliation.gap: attribute, weir.reconcile.Gap
+weir.reconcile.Reconciliation.left_out: attribute, number
+weir.reconcile.Reconciliation.orders: attribute, DataFrame
+weir.reconcile.Reconciliation.orders[a]: column
+weir.reconcile.Reconciliation.orders[a_bps]: column
+weir.reconcile.Reconciliation.orders[bar_offset]: column
+weir.reconcile.Reconciliation.orders[decided]: column
+weir.reconcile.Reconciliation.orders[err]: column
+weir.reconcile.Reconciliation.orders[executions]: column
+weir.reconcile.Reconciliation.orders[id]: column
+weir.reconcile.Reconciliation.orders[instrument]: column
+weir.reconcile.Reconciliation.orders[kind]: column
+weir.reconcile.Reconciliation.orders[latency_s]: column
+weir.reconcile.Reconciliation.orders[match]: column
+weir.reconcile.Reconciliation.orders[outcome]: column
+weir.reconcile.Reconciliation.orders[participation]: column
+weir.reconcile.Reconciliation.orders[px_model]: column
+weir.reconcile.Reconciliation.orders[q_model]: column
+weir.reconcile.Reconciliation.orders[q_real]: column
+weir.reconcile.Reconciliation.orders[raw]: column
+weir.reconcile.Reconciliation.orders[reason]: column
+weir.reconcile.Reconciliation.orders[requested]: column
+weir.reconcile.Reconciliation.orders[sends]: column
+weir.reconcile.Reconciliation.orders[session]: column
+weir.reconcile.Reconciliation.orders[short]: column
+weir.reconcile.Reconciliation.orders[side]: column
+weir.reconcile.Reconciliation.orders[status]: column
+weir.reconcile.Reconciliation.orders[time]: column
+weir.reconcile.Reconciliation.orders[time_of_day]: column
+weir.reconcile.Reconciliation.orders[vwap_real]: column
+weir.reconcile.Reconciliation.outcomes: attribute, Series
+weir.reconcile.Reconciliation.outcomes[both_missed]: key: number
+weir.reconcile.Reconciliation.outcomes[full]: key: number
+weir.reconcile.Reconciliation.outcomes[matched_nearest]: key: number
+weir.reconcile.Reconciliation.outcomes[model_missed]: key: number
+weir.reconcile.Reconciliation.outcomes[over]: key: number
+weir.reconcile.Reconciliation.outcomes[partial]: key: number
+weir.reconcile.Reconciliation.outcomes[real_missed]: key: number
+weir.reconcile.Reconciliation.outcomes[sync]: key: number
+weir.reconcile.Reconciliation.outcomes[unexpected]: key: number
+weir.reconcile.Reconciliation.positions: attribute, DataFrame
+weir.reconcile.Reconciliation.positions[difference]: column
+weir.reconcile.Reconciliation.positions[model]: column
+weir.reconcile.Reconciliation.positions[real]: column
+weir.reconcile.Reconciliation.program: attribute, weir.Strategy
+weir.reconcile.Reconciliation.summary: method
+weir.reconcile.Reconciliation.summary(): gives DataFrame
+weir.reconcile.Reconciliation.summary()[a]: column
+weir.reconcile.Reconciliation.summary()[a_bps]: column
+weir.reconcile.Reconciliation.summary()[a_bps_median]: column
+weir.reconcile.Reconciliation.summary()[a_median]: column
+weir.reconcile.Reconciliation.summary()[both_missed]: column
+weir.reconcile.Reconciliation.summary()[fill_model]: column
+weir.reconcile.Reconciliation.summary()[fill_real]: column
+weir.reconcile.Reconciliation.summary()[fills]: column
+weir.reconcile.Reconciliation.summary()[full]: column
+weir.reconcile.Reconciliation.summary()[high]: column
+weir.reconcile.Reconciliation.summary()[high_bps]: column
+weir.reconcile.Reconciliation.summary()[low]: column
+weir.reconcile.Reconciliation.summary()[low_bps]: column
+weir.reconcile.Reconciliation.summary()[model_missed]: column
+weir.reconcile.Reconciliation.summary()[nearest]: column
+weir.reconcile.Reconciliation.summary()[orders]: column
+weir.reconcile.Reconciliation.summary()[over]: column
+weir.reconcile.Reconciliation.summary()[partial]: column
+weir.reconcile.Reconciliation.summary()[real_missed]: column
+weir.reconcile.Reconciliation.summary()[sessions]: column
+weir.reconcile.Reconciliation.summary(by): argument 1, default 'instrument'
+weir.reconcile.Reconciliation.sync: attribute, DataFrame
+weir.reconcile.Reconciliation.sync[closed_down_to]: column
+weir.reconcile.Reconciliation.sync[count]: column
+weir.reconcile.Reconciliation.sync[instrument]: column
+weir.reconcile.Reconciliation.sync[qty]: column
+weir.reconcile.Reconciliation.sync[step]: column
+weir.reconcile.Reconciliation.to_markdown: method
+weir.reconcile.Reconciliation.to_markdown(redact): argument 1, default True
+weir.reconcile.Reconciliation.tz: attribute, str
+weir.reconcile.Reconciliation.unexpected: attribute, DataFrame
+weir.reconcile.Reconciliation.unexpected[exec_id]: column
+weir.reconcile.Reconciliation.unexpected[instrument]: column
+weir.reconcile.Reconciliation.unexpected[note]: column
+weir.reconcile.Reconciliation.unexpected[order_id]: column
+weir.reconcile.Reconciliation.unexpected[price]: column
+weir.reconcile.Reconciliation.unexpected[qty]: column
+weir.reconcile.Reconciliation.unexpected[side]: column
+weir.reconcile.Reconciliation.unexpected[time]: column
+weir.reconcile.Reconciliation.unpriced: attribute, number
+weir.reconcile.SimBroker: class
+weir.reconcile.SimBroker(adverse): argument 1, default None
+weir.reconcile.SimBroker(book): keyword, default 'sim'
+weir.reconcile.SimBroker(by_time): keyword, default None
+weir.reconcile.SimBroker(commission): keyword, default 1.0
+weir.reconcile.SimBroker(duplicates): keyword, default 0.0
+weir.reconcile.SimBroker(fill_prob): keyword, default 1.0
+weir.reconcile.SimBroker(financing): keyword, default 1.0
+weir.reconcile.SimBroker(half_spread): keyword, default None
+weir.reconcile.SimBroker(impact): keyword, default 0.0
+weir.reconcile.SimBroker(latency): keyword, default '0s'
+weir.reconcile.SimBroker(model_missed): keyword, default 0.0
+weir.reconcile.SimBroker(noise): keyword, default None
+weir.reconcile.SimBroker(partial): keyword, default 0.0
+weir.reconcile.SimBroker(pieces): keyword, default 1
+weir.reconcile.SimBroker(replace_ids): keyword, default 0.0
+weir.reconcile.SimBroker(revisions): keyword, default 0.0
+weir.reconcile.SimBroker(seed): keyword, default 0
+weir.reconcile.SimBroker(session_sd): keyword, default 0.0
+weir.reconcile.SimBroker(shuffle): keyword, default False
+weir.reconcile.SimBroker(strip_ids): keyword, default 0.0
+weir.reconcile.SimBroker(tail): keyword, default None
+weir.reconcile.SimBroker(unexpected): keyword, default 0.0
+weir.reconcile.SimBroker.fills: method
+weir.reconcile.SimBroker.fills(): gives weir.reconcile.Fills
+weir.reconcile.SimBroker.fills(instrument): keyword, default None
+weir.reconcile.SimBroker.fills(log): argument 2, required
+weir.reconcile.SimBroker.fills(strategy): argument 1, required
+weir.reconcile.order_id: function
+weir.reconcile.order_id(): gives str
+weir.reconcile.order_id(fingerprint): argument 1, required
+weir.reconcile.order_id(instrument): argument 3, required
+weir.reconcile.order_id(n): argument 5, default 0
+weir.reconcile.order_id(reason): argument 4, required
+weir.reconcile.order_id(t_us): argument 2, required
+weir.reconcile.read_fills: function
+weir.reconcile.read_fills(): gives weir.reconcile.Fills
+weir.reconcile.read_fills(path): argument 1, required
+weir.reconcile.read_fills(strict_private): keyword, default False
+weir.reconcile.reconcile: function
+weir.reconcile.reconcile(): gives weir.reconcile.Reconciliation
+weir.reconcile.reconcile(book): keyword, default None
+weir.reconcile.reconcile(buckets): keyword, default '30min'
+weir.reconcile.reconcile(currency): keyword, default None
+weir.reconcile.reconcile(fills): argument 3, required
+weir.reconcile.reconcile(instrument): keyword, default None
+weir.reconcile.reconcile(level): keyword, default 0.95
+weir.reconcile.reconcile(log): argument 2, required
+weir.reconcile.reconcile(match): keyword, default 'id'
+weir.reconcile.reconcile(seed): keyword, default 0
+weir.reconcile.reconcile(strategy): argument 1, required
+weir.reconcile.reconcile(tz): keyword, default None
 weir.research: module
 weir.research.choice: class
 weir.research.choice(options): argument 1, required
