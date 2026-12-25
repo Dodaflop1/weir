@@ -59,6 +59,13 @@ which LUC-137 made the same as Python's), nothing else does.
 recorded with this branch (``python tests/events_rust_compat.py`` and those two
 fields of the 76 entries kept); ``test_events_rust.Compatibility`` checks every
 other digest against the file recorded on main, and these against it.
+
+On 25 December 2026 (design 0023, section 16) five event programs that turn a missing
+field into an answer (``events_3``, ``events_38``, ``events_42``, ``events_52``
+and ``events_panel_3``) compile to another text: their ``fingerprint`` and
+``snapshot_python`` digests were recorded again, and ``events_52``'s two outputs,
+which now have values before the first event. The same digests were recorded again in the six
+fixtures that copy these programs.
 """
 
 import hashlib

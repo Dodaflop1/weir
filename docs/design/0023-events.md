@@ -146,6 +146,7 @@ Ways to look ahead that remain, all about declaring the data:
 | Pattern | Result |
 |---|---|
 | `eps.actual` on any row | the last report visible at that row's end; NaN before the first |
+| `fillna(eps.actual, 0)`, `isnan(eps.actual)` before the first report | 0, and true (since 25 December 2026; §16) |
 | `lag(eps.actual, 4)` | four reports ago, stepping per event |
 | `rolling_mean(eps.actual - close, 4)` | **W0211**: mixed clocks; the hint offers `on=eps` and `on="bar"` |
 | `rolling_mean(eps.actual / close, 4, on=eps)` | **W0224**: an event-clock op reading a price |
@@ -480,3 +481,11 @@ LUC-136 built §9's phase 4: the validation of §7 with the naive join beside We
 - **After phase 3 merged** (merged in after it): the three examples and the funding study print the same numbers on `engine="auto"` (Rust) as on the Python engine, and the funding charge from events still equals `funding_per_bar`. The midnight refusal is table validation in Python, before any engine runs, so it refuses on `engine="rust"` too; `real_midnights` isn't in the IR, so a program saves the same IR 17 text with or without it. A saved file run from Rust or C takes `known_at` as microseconds, which aren't checked (as integer microseconds aren't from Python).
 - **The docs site** shows the README section as the "Event inputs" guide (`docs/guides/events.md`).
 - **Tests:** `tests/test_events_validation.py` (`res.events` on 60 random single-instrument cases over 15-minute, hourly and daily bars with delays, 30 random panels with per-instrument and global inputs, the VIX hand case on session bars, strategies and portfolios; funding from events on 10 single-instrument cases and sleeves) and `tests/test_examples.py` (the three examples, the funding example's `--data` reader on Binance-format files, and the VIX example's `--csv` path when `exchange_calendars` is installed).
+
+## 16. A missing value before the first event (25 December 2026)
+
+An expression of an event's fields is a node of the event program, computed once per event (§5.1). Before the first event nothing was computed, so the bars read NaN. That is right for almost every operation, since an operation on a missing value gives a missing value. It was wrong for the operations that turn a missing value into an answer: `isnan`, so also `fillna`, `either` and `both`, and `x ** 0`. `fillna(eps.actual, 0)` was NaN before the first report, and a condition on it blocked every trade without a word.
+
+**The rule now.** An expression made of fields by operations without memory is computed on the bars, from the held field values, if one of its operations can give an answer for a missing value (`_Lowerer._knows_missing` in `compiler.py`). Every other expression stays in the event program. After the first event the two are the same, because the held values are the last event's. Operations with memory on the event clock (`lag(eps.actual, 1)`, `rolling_mean(..., on=eps)`) still step once per event, and what they read is computed there; `fillna` of their result is then computed on the bars.
+
+**What changes.** Bars before the first event, and bar-clock operations with memory that still reach back to them. The engines, the file format and the C interface don't change. A program that has such an expression compiles to another text, so its fingerprint changes and its saved live state is refused; its saved files keep the old answers (0042, D9). Of the recorded compatibility programs, 5 of the 76 with events compile to another text, and 1 of those gives other values: 77 digests, because seven fixture sets hold copies.
