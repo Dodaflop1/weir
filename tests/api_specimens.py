@@ -632,6 +632,8 @@ class Specimens:
         report = weir.check_data(bad)
         name = ls.object(report)
         report.rows(report.codes[0]), weir.explain_error("W0101"), weir.round_to_tick(df, {"close": 0.01})
+        from weir.lint import lint_paths, lint_source
+        ls.object(lint_source("s = x.shift(-1)")[0]), lint_paths([])
         weir.Costs().describe(), weir.Returns(pd.Series([np.nan, 0.01])).values()
         ls.keys(f"{name}.facts", report.facts)
         ls.keys(f"{name}.facts", weir.check_data(panel(30)).facts)

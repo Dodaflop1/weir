@@ -698,8 +698,7 @@ class DocExamples(unittest.TestCase):
 class Reference(unittest.TestCase):
     def setUp(self):
         self.weir = wr.import_weir()
-        from weir.diagnostics import EXPLANATIONS
-        self.explanations = EXPLANATIONS
+        self.explanations = wr.all_explanations()
 
     def test_every_export_is_in_one_group(self):
         wr.check_groups(list(self.weir.__all__))
@@ -716,9 +715,9 @@ class Reference(unittest.TestCase):
     def test_the_public_submodules_and_what_is_private(self):
         wr.check_submodules(self.weir)
         page = wr.submodules_page(self.weir)
-        self.assertEqual(len(wr.SUBMODULES), 8)
+        self.assertEqual(len(wr.SUBMODULES), 9)
         for anchor in ("research.stats", "ta.rsi", "margin.funding_per_bar", "futures.NQ", "calendars.restamp_daily",
-                       "actions.split_column", "run.Runner"):
+                       "actions.split_column", "run.Runner", "lint.lint_paths"):
             self.assertIn(f'<span id="{anchor}"></span>', page)
         self.assertIn("NQ = Spec('NQ'", page)
         self.assertIn("| `IR` | everything but `to_text` |", page)
@@ -784,6 +783,13 @@ class Reference(unittest.TestCase):
                 f.write("x = 1\n")
             with self.assertRaisesRegex(wr.ExampleError, "without raising or warning W0201"):
                 wr.run_example(path, "W0201")
+            path = os.path.join(tmp, "L0103.py")
+            shutil.copy(wr.example_path("L0101"), path)
+            with self.assertRaisesRegex(wr.ExampleError, "gives L0101, not L0103"):
+                wr.run_example(path, "L0103")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("raise SystemExit\nx.bfill()\n")    # linted, never run
+            self.assertEqual(wr.run_example(path, "L0103")[0], "lint")
             kind, report = wr.run_example(wr.example_path("W0101"), "W0101")
             self.assertEqual(kind, "error")
             self.assertIn("--> W0101.py:7:12", report)
@@ -807,6 +813,7 @@ class Reference(unittest.TestCase):
         self.assertIn("usage: weir [-h]", page)
         self.assertIn("## weir explain", page)
         self.assertIn("## weir check", page)
+        self.assertIn("## weir lint", page)
 
 
 @unittest.skipUnless(wr is not None and RUN_EXAMPLES, "set WEIR_DOC_EXAMPLES=1 to run the diagnostic examples")
