@@ -1,0 +1,146 @@
+"""Four rare ways a paper run went wrong (``weir.run``): a stop lost while it started, a bar after a delisting, a record
+cut inside a cell, and an odd line break in a feed."""
+
+import json
+import os
+import subprocess
+import sys
+import unittest
+
+import pandas as pd
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+from test_paper_run import PYTHON, Runs, quiet  # noqa: E402
+import weir  # noqa: E402
+from weir import Orders, Price, lag, strategy, units, where  # noqa: E402
+from weir.run import CsvBars, DataError, FollowBars, Runner, replay  # noqa: E402
+from weir.run.journal import Reader  # noqa: E402
+
+T, MINUTE = 1767603600000000, 60_000_000
+ENGINES = ["python"] + (["rust"] if weir.engine() == "rust" else [])
+
+
+@strategy(size=units(3))
+def one(open: Price, high: Price, low: Price, close: Price) -> Orders:
+    return Orders(where(close > lag(close, 1), 1.0, -1.0))
+
+
+@strategy(size=units(3), sleeves=3)
+def three(open: Price, high: Price, low: Price, close: Price) -> Orders:
+    return Orders(where(close > lag(close, 1), 1.0, -1.0))
+
+
+def bar(i, **more):
+    return {**{c: 10.0 + i for c in ("open", "high", "low", "close")}, **more}
+
+
+class AfterADelisting(Runs):
+    """A's last bar is on step 1, where B has none, so the step is still open when A sends one more."""
+
+    def rows(self, stray):
+        return pd.DataFrame([{"t": T + i * MINUTE, "instrument": x, **bar(i, _delist=float(x == "A" and i == 1))}
+                             for i in range(4) for x in "ABC"
+                             if not (x == "B" and i == 1) and not (x == "A" and i > (2 if stray else 1))])
+
+    def test_only_the_stray_bar_is_left_out(self):
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                want = quiet(lambda: Runner(three, bars=CsvBars(self.rows(False)), run_dir=self.dir(), bar="1min",
+                                            engine=engine).until_end())
+                d = self.dir()
+                go = lambda: quiet(lambda: Runner(three, bars=CsvBars(self.rows(True)), run_dir=d,  # noqa: E731
+                                                  bar="1min", engine=engine, skip_refused=True).until_end())
+                with self.assertRaisesRegex(DataError, "'A' .*not in the universe; its last bar"):
+                    go()
+                run = go()
+                self.assertEqual(run.equity.tolist(), want.equity.tolist())
+                self.assertEqual(len(run.equity), 4)
+                quiet(lambda: replay(d, three))
+
+    def test_the_assembler_alone(self):
+        for engine in ENGINES:
+            live = three.live(universe=list("ABC"), engine=engine)
+            asm = live.assembler()
+            for x in "ABC":
+                asm.push(x, T, bar(0))
+            asm.push("A", T + MINUTE, bar(1, _delist=True))
+            asm.push("C", T + MINUTE, bar(1))
+            with self.assertRaisesRegex(KeyError, "not in the universe"):
+                asm.push("A", T + 2 * MINUTE, bar(2))
+            closed, = asm.push("B", T + 2 * MINUTE, bar(2))
+            self.assertEqual((closed.reason, closed.missing), ("watermark", ["B"]))
+            closed, = asm.push("C", T + 2 * MINUTE, bar(2))
+            self.assertEqual((closed.reason, sorted(closed.values.steps)), ("complete", ["B", "C"]))
+
+
+class CutRecords(Runs):
+    def test_a_row_cut_inside_a_cell_with_line_breaks(self):
+        path = os.path.join(self.tmp, "events.csv")
+        head, whole, last = "t,event\n", '1,"a ""b""\nc"\n', '2,"first\nsecond\nthird"\n'
+        for cut in range(len(last)):
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write(head + whole + last[:cut])
+            reader = Reader(path, ("t", "event"))
+            self.assertEqual(reader.read(), [["1", 'a "b"\nc']], cut)
+            self.assertEqual(reader.at, len(head + whole))
+            with open(path, "a", encoding="utf-8", newline="") as f:
+                f.write(last[cut:])
+            self.assertEqual(reader.read(), [["2", "first\nsecond\nthird"]], cut)
+
+
+class OddLineBreaks(Runs):
+    def test_a_feed_reads_them_as_text(self):
+        for kind in ("jsonl", "csv"):
+            for odd in ("\u2028", "\u2029", "\x85", "\x0b", "\x0c", "\x1c"):
+                for end in ("\n", "\r\n"):
+                    if kind == "jsonl" and odd < " ":
+                        continue  # JSON escapes these
+                    rows = [{"t": T + i * 5 * MINUTE, **bar(i), "note": f"a{odd}b"} for i in range(3)]
+                    lines = [json.dumps(r, ensure_ascii=False) for r in rows] if kind == "jsonl" else \
+                        [",".join(rows[0])] + [",".join(map(str, r.values())) for r in rows]
+                    path = os.path.join(self.tmp, f"feed.{kind}")
+                    with open(path, "w", encoding="utf-8", newline="") as f:
+                        f.write(end.join(lines) + end)
+                    with self.subTest(kind=kind, odd=odd, end=end):
+                        run = quiet(lambda: Runner(one, bars=FollowBars(path), run_dir=self.dir(),
+                                                   bar="5min").until_end())
+                        self.assertEqual(len(run.equity), 3)
+
+
+@unittest.skipIf(sys.platform == "win32", "SIGTERM ends a process at once on Windows")
+class StoppedWhileStarting(Runs):
+    def test_a_stop_python_drops(self):
+        """The signal comes inside a weak reference's callback, as an import's can: Python drops what it raises."""
+        with open(os.path.join(self.tmp, "s.py"), "w", encoding="utf-8") as f:
+            f.write("""\
+import os, signal, weakref
+from weir import Orders, Price, strategy
+
+class A: pass
+def callback(_):
+    os.kill(os.getpid(), signal.SIGTERM)
+    [None for _ in range(1000)]
+a = A(); ref = weakref.ref(a, callback); del a
+
+@strategy
+def s(open: Price, high: Price, low: Price, close: Price) -> Orders:
+    return Orders(0.0)
+""")
+        with open(os.path.join(self.tmp, "f.csv"), "w", encoding="utf-8") as f:
+            f.write("t,open,high,low,close\n2026-01-05 09:00,1,1,1,1\n")
+        p = subprocess.Popen([sys.executable, "-m", "weir", "run", "s.py", "--bars", "follow:f.csv", "--run", "r",
+                              "--bar", "5min"], cwd=self.tmp, env={**os.environ, "PYTHONPATH": PYTHON},
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            _, err = p.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.communicate()
+            self.fail("the run went on after it was asked to stop")
+        self.assertNotIn("Error", err.replace("Exception ignored", ""))
+
+
+if __name__ == "__main__":
+    unittest.main()

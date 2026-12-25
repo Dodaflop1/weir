@@ -120,6 +120,8 @@ Made now so that 1.x won't have to break anything ([design 0042](docs/design/004
 - **An assembler refuses a price off its tick grid at `push`.** It was refused when the timestamp closed, and the other instruments' rows were lost with it.
 - **Single-instrument live takes `None` as a blank**, as a backtest and a live panel do.
 - **`first`, `latest` and `period_ago` no longer allocate as their first periods arrive** on the Rust engine, and a cloned stream keeps the room its original reserved for events, actions and open interest.
+- **A bar that comes after an instrument's last one (`_delist`) no longer costs the others their bars.** This happened when the cross-section of the last bar was still open because another instrument had no bar in it. An assembler took the stray bar, and the next cross-section then failed for every instrument; a paper run with `--skip-refused` left that whole step out. The stray bar alone is now refused.
+- **Three rare faults of a paper run are fixed.** A single Ctrl-C or SIGTERM in the moment `weir run` was starting could be lost, and the run went on. A disk that filled up while a message with line breaks was being written to `events.csv` could leave a file that neither the run nor `weir replay` could read. And a followed feed refused a valid line whose text held an unusual line break, such as U+2028. No recorded bar, trade or result was wrong.
 
 #### Futures
 

@@ -288,7 +288,7 @@ class FollowBars:
 
     def _rows(self, path, text) -> list:
         rows = []
-        for line in text.splitlines():
+        for line in text.split("\n"):  # not splitlines(): U+2028 ends no line
             if not line.strip():
                 continue
             try:
@@ -326,7 +326,7 @@ class FollowBars:
             if not text.strip():
                 return None
             names = pd.read_csv(io.StringIO(head), nrows=0).columns
-            wrong = next((x for x in text.splitlines() if x.strip() and '"' not in x and x.count(",") != head.count(",")
+            wrong = next((x for x in text.split("\n") if x.strip() and '"' not in x and x.count(",") != head.count(",")
                           ), None) if '"' not in head else None
             if wrong is not None:
                 raise DataError(f"{path} has a line with {wrong.count(',') + 1} cells, and {head.count(',') + 1} "

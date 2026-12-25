@@ -1646,6 +1646,7 @@ class Assembler:
         expiring = self._open is not None and self._due(now)
         late = self._is_late(us) or (expiring and us == self._open.us)
         if not late:
+            self._check_listed(inst, us)
             self.live._check_ticks(inst, self.live._row(inst, row, us)[0])  # a malformed tick raises here, before
             # anything changes, and doesn't take the timestamp's other rows with it
         steps = self._expire(now)
@@ -1687,6 +1688,15 @@ class Assembler:
         closed one, or before the open one (whose first tick closed every
         earlier timestamp, by the watermark rule)."""
         return us <= self._last or (self._open is not None and us < self._open.us)
+
+    def _check_listed(self, inst, us) -> None:
+        """A tick after the instrument's last bar (``_delist``), which is still in the open timestamp: refused as it is
+        once that has closed. Taken, it would make the next cross-section fail for every instrument."""
+        o = self._open
+        if o is None or us <= o.us or inst not in o.rows or self.live._default("_delist") is None:
+            return
+        if _delisted(o.rows[inst].get("_delist", 0.0), inst, "_delist"):
+            raise KeyError(f"instrument {inst!r} is not in the universe; its last bar (`_delist`) was at {o.t!r}")
 
     def _drop(self, inst, t, row, now) -> None:
         tick = LateTick(inst, t, row, now)

@@ -375,6 +375,8 @@ class Reader:
                 data = f.read()
             whole = data
             data = data[:data.rfind(b"\n") + 1]
+            while data.count(b'"') % 2:  # cut inside a cell with line breaks: its whole row is left out
+                data = data[:data.rfind(b"\n", 0, -1) + 1]
             text = data.decode("utf-8")
         except FileNotFoundError:
             raise DataError(f"{path} is missing") from None
