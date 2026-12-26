@@ -395,7 +395,7 @@ class Runner:
         waiting = set() if a is None or a._open is None else {(int(a._open.us), inst) for inst in a._open.rows}
         left += [Bar(inst, t, {}, -1, t) for t, inst in waiting]
         try:
-            bars = self.source._unused(left)
+            bars, sure = self.source._unused(left)
         except (DataError, OSError) as e:
             self._event("unused", detail=f"what the feed still had can't be read: {e}")
             return
@@ -406,11 +406,16 @@ class Runner:
         if lost:
             (t, inst), n = lost[0], len(lost)
             it = "them" if n > 1 else "it"
-            self.left_out.append(f"{n} bar{'s' if n > 1 else ''} of the feed not used, the first of {inst!r} at {iso(t)}: "
+            self.left_out.append(f"{'' if sure else 'at least '}{n} bar{'s' if n > 1 else ''} of the feed not used, the first of {inst!r} at {iso(t)}: "
                                  f"the file was replaced or removed before the run came to {it}, and the feed doesn't "
                                  f"have {it} now, so the next start can't take {it}. Put {it} back in the file before "
                                  "you start the run again")
             self._event("unused", t, inst, self.left_out[-1])
+        elif not sure:
+            self.left_out.append("bars of the feed may not have been used: the file was replaced or removed before the "
+                                 "run came to its end, and too many lines can't be read to tell which bars the feed "
+                                 "still has. The next start takes only what is in the file now")
+            self._event("unused", detail=self.left_out[-1])
 
     def _new_check(self) -> Check:
         return Check(self.strategy, self.run_dir, inputs=self.inputs, instrument=self.name if self.single else None,

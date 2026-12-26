@@ -673,8 +673,8 @@ class Replaced(Live):
 
     def told(self, run) -> list:
         """What a stop said of bars no later start can read: the first one's time and how many, as recorded and said."""
-        got = [(int(e["t"]), int(e["detail"].partition(" ")[0])) for e in run.events if e["event"] == "unused"]
-        self.assertEqual([x.partition(" ")[0] for x in run.left_out if "replaced or removed" in x], [str(n) for _, n in got])
+        got = [(int(e["t"]), int(e["detail"].partition(" ")[0])) for e in run.events if e["event"] == "unused" and e["t"]]
+        self.assertEqual([x.partition(" ")[0] for x in run.left_out if "replaced or removed before the run came to t" in x or "came to it," in x], [str(n) for _, n in got])
         return got
 
     def test_a_stop_before_the_run_came_to_the_end_of_a_replaced_file(self):
@@ -763,6 +763,52 @@ class Replaced(Live):
                         self.write(path, header + "".join(rows), "another")
                         again_run = Runner(cross, bars=FollowBars(path), run_dir=d, bar="15min").until_end()
                         self.assertEqual(len(again_run.equity), 40)
+
+    def many(self, n, bad, where, again=None, kind="csv"):
+        """A run on ``n`` bars more than the 10 it used, a file in their place, and a stop: one of the two files
+        (``where``) has the bad lines ``bad``, ``{after which bar: line}``."""
+        df = flat(pd.DataFrame({c: 10.0 + np.arange(n + 20) % 7 * 0.25 for c in ("open", "high", "low", "close")},
+                               index=pd.date_range("2024-01-01", periods=n + 20, freq="15min", tz="UTC")))
+        header, rows = lines(df, kind)
+        path = self.path(f"feed.{kind}")
+        self.write(path, header + "".join(rows[:10]), "in place")
+        run = Runner(cross, bars=FollowBars(path), run_dir=self.dir(), bar="15min")
+        for _ in range(10):
+            run.step()
+        old, new = rows[10:n + 10], rows[10:] if again else rows[n + 10:]
+        old, new = ([x for i, r in enumerate(part) for x in ([bad[i]] if where == name and i in bad else []) + [r]]
+                    for name, part in (("old", old), ("new", new)))
+        with open(path, "a", encoding="utf-8", newline="") as f:
+            f.write("".join(old))
+        self.write(path, header + "".join(new), "another")
+        start = time.perf_counter()
+        run.close()
+        return run, int(df["t"][10]), time.perf_counter() - start
+
+    @unittest.skipUnless(follow_module.CAN_HOLD, "needs the first file")
+    def test_many_bad_lines(self):
+        kinds = {"csv": ("1,2\n", "1704067200000000,a,b,c,d\n", "x,1.0,1.0,1.0,1.0\n", "a,b,c,d,e\n"),
+                 "jsonl": ("{\n", "[1]\n", '{"t": 1704067200000000}\n', '{"t": "x", "open": 1, "high": 1, "low": 1, "close": 1}\n')}
+        for kind, texts in kinds.items():
+            for n_bad in (20, 300):
+                bad = {i * (1900 // n_bad): texts[i % len(texts)] for i in range(n_bad)}
+                with self.subTest(kind=kind, bad=n_bad):
+                    run, first, _ = self.many(1900, bad, "old", kind=kind)
+                    self.assertEqual(self.told(run), [(first, 1900)])
+                    run, first, _ = self.many(1900, bad, "new", kind=kind)
+                    self.assertEqual(self.told(run), [(first, 1900)])
+                    run, _, _ = self.many(1900, bad, "new", again=True, kind=kind)
+                    self.assertEqual((self.told(run), run.left_out), ([], []))
+
+    @unittest.skipUnless(follow_module.CAN_HOLD, "needs the first file")
+    def test_a_file_of_nothing_but_bad_lines(self):
+        """A stop stays quick; and where it can't be known which bars the feed has, none is said to be lost."""
+        for line, known in (("1,2\n", True), ("1704067200000000,a,b,c,d\n", True), ("x,1.0,1.0,1.0,1.0\n", False)):
+            with self.subTest(line=line):
+                run, first, took = self.many(50, {0: line * 200_000}, "new", again=False)
+                self.assertLess(took, 20)
+                self.assertEqual(self.told(run), [(first, 50)] if known else [])
+                self.assertEqual([x for x in run.left_out if "too many lines" in x] != [], not known)
 
     def test_a_line_of_the_first_file_that_isnt_text(self):
         """The other bars of the first file are still counted."""
