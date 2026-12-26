@@ -26,6 +26,7 @@ Everything merged since 0.8.1, up to 26 December 2026. This release adds paper t
 - a program calls `adjusted(..., dividends=True)`, and a dividend and a later split were first applied on the same bar;
 - a strategy or portfolio applies splits, and its live run was restarted with `warmup(old.log, actions=...)` before a split or after one pushed late, was warmed up in parts with the same actions table, was given both `_split=` and the pushed split, or moved between Rust or C and Python with a split still to come;
 - a live run, or an instrument of a live panel, started with a row outside trading hours in the middle of a day, week or month, and `timeframe()` skipped the first whole one after it (point 4 says on which calendars);
+- a strategy has `flat_by=` in its `account_rules=`, and it held a position past a day whose last bars were missing (proposed wording);
 - a strategy or portfolio traded wrongly for another reason in point 4, such as a price at 0 or below, or a futures contract held past its deadline: the state keeps that account.
 
 **Throw one kind of state away yourself, because Weir can't tell that it is wrong:** state that Rust or C saved with 0.8.0 or 0.8.1 for a futures program that uses the time or a calendar. Start the program again from its history. All other live state saved by 0.8.1 loads and goes on as before, and so does the state of an old program file in Rust and C.
@@ -93,6 +94,7 @@ Everything merged since 0.8.1, up to 26 December 2026. This release adds paper t
 - `deflated_sharpe()` and `effective_trials()` with fewer than ten blocks of periods.
 - The max drawdown in `stats()`, sweeps and `fragility()`, when a strategy or portfolio trades within its first period.
 - The `rule_level` column on a trading day's last bar, with `account_rules=` and a position held overnight.
+- A strategy with `flat_by=` in its `account_rules=`, on data where a day ends early while a position is open. (Proposed wording.)
 
 In other cases the account was right but the reports weren't: the trades, the figures in `stats()` that count them, `res.costs()` and `res.excursions()`. That happened with splits, with futures rolls, after a second `warmup()`, and with `absent="last_close"`. Some confidence intervals and benchmark figures can differ in their last few digits.
 
@@ -156,6 +158,7 @@ Made now so that 1.x won't have to break anything ([design 0042](docs/design/004
 - **A portfolio out of cash no longer "buys" with the rounding of its cash.** When a sale was missed because its instrument had no row, a buy for the same day filled about 1e-15 units, at that day's price. The trade then started days too early, at the wrong entry price. The buy is now left out; the next rebalance orders it again. **You are affected if** a long-only portfolio with `cash_buffer=0` buys on a day a sale is missed. The account was right to the last digits, except with `commission_per_order`; the trades and the live fills were wrong.
 - **With `absent="last_close"`, a scaled buy is rounded to its lot.** When the cash couldn't pay for every buy, an instrument without a row that day was bought in fractions: 41.67 units with `lot=1`. It keeps the lot its order was decided with. **You are affected if** you use `absent="last_close"`, a backtest-only switch, together with `lot=`.
 - Saved programs get the two corrections about commissions, at the top, and the seven just above too, so their results change on such data ([design 0042](docs/design/0042-stability.md) records the exceptions). No fingerprint changes.
+- **`flat_by` closes a position when the last bars of a day are missing.** (Proposed wording.) With `AccountRules(flat_by="15:30")`, a position is closed at the last bar that ends by 15:30. If the data stopped earlier that day, at 14:30 for example, nothing closed the position, and nothing warned you: a trade opened on Friday was held all weekend and until Monday 15:00. It is now sold at the open of the next bar in the data, here Monday's first, with the reason `flat_time`. The bar is marked in `flat_gap`, and the run warns W0962. If a reversal was waiting, it closes the old position at that same open and keeps its own reason; the bar is marked too. **You are affected if** you use `flat_by=` and a day in your data ends early while a position is open: bars are missing or have no prices, or the market closed early and your calendar doesn't know it. The profit, the days and the verdict of the evaluation can all change from that day on. Live runs did the same as the backtest, so they are corrected too, and so are saved programs. No fingerprint changes.
 
 #### Stock splits
 
