@@ -37,8 +37,9 @@ def forward_returns(prices, k: int = 1) -> np.ndarray:
     last ``k`` are NaN; the returns are in the order of the rows. A wide table, with a column per instrument, works
     too, and so do one instrument's prices indexed by (date, time of day). If the second
     level holds numbers such as 930, its name has to say what they are (``time`` or ``instrument``). Hours as numbers (9,
-    10, ...), as ``groupby([index.date, index.hour])`` gives, are read as instruments: name that level ``hour``. An
-    array has no index: give a panel's prices as a pandas Series."""
+    10, ...), as ``groupby([index.date, index.hour])`` gives, are read as instruments: name that level ``hour`` (or
+    ``minute``). A table by symbol, then time of day, needs its first level named (``symbol``, ``ticker``, ...), or it
+    counts as one instrument. An array has no index: give a panel's prices as a pandas Series."""
     index = getattr(prices, "index", None)
     levels = getattr(index, "nlevels", 1)
     if levels == 1:
@@ -74,7 +75,7 @@ def _clock_times(level) -> bool:
 
 
 def _named_a_time(level, name) -> bool:
-    """Whether the second level's name says it is a time or an hour, and not an instrument's, as ``expiry_time`` does.
+    """Whether the second level's name says it is a time, an hour or a minute, and not an instrument's, as ``expiry_time`` does.
     Whole numbers such as 930, which can be times or ids, are refused unless the name says which."""
     from . import index_order
     if index_order._says(name, index_order._INSTRUMENT):
@@ -106,7 +107,7 @@ def _clock_numbers(values) -> bool:
     return bool(np.all((x <= 2400) & (x % 100 < 60)))
 
 
-_CLOCK_NAME = re.compile(r"time|hour")
+_CLOCK_NAME = re.compile(r"time|hour|minute")
 _CLOCK = re.compile(r"\s*(([01]?\d|2[0-4]):[0-5]\d(:[0-5]\d(\.\d+)?)?\s*([AaPp]\.?[Mm]\.?|Z|[+-]\d\d:?\d\d)?"
                     r"|(0?\d|1[0-2])\s*[AaPp]\.?[Mm]\.?)\s*")
 

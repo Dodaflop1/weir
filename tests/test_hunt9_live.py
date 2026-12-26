@@ -277,9 +277,9 @@ class TimesOfDay(unittest.TestCase):
                     np.testing.assert_allclose(self.returns(level, days=days), self.ONE)
 
     def test_the_name_settles_it(self):
-        for level in ([930, 1030], ["0930", "1030"], [93000, 103000], [9, 10], [9.5, 10.5], ["open", "close"],
+        for level in ([930, 1030], ["0930", "1030"], [93000, 103000], [9, 10], [9.5, 10.5], [570, 571], ["open", "close"],
                       list(self.DAYS + pd.Timedelta("9h"))):
-            for name in ("time", "Time", "bar_time", "hour", "time_of_day"):
+            for name in ("time", "Time", "bar_time", "hour", "minute", "time_of_day"):
                 with self.subTest(level, name=name):
                     np.testing.assert_allclose(self.returns(level, ("date", name)), self.ONE)
         for level in ([930, 1030], ["0930", "1030"], [93000, 103000]):
