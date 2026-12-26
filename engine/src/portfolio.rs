@@ -641,17 +641,14 @@ impl Portfolio {
     fn order(&self, i: usize, d: f64, p: f64) -> f64 {
         let (u, lot) = (self.units[i], self.lot[i]);
         let mut q = d / p;
-        let mut target = NAN;
         if !(lot.is_nan() || lot == 0.0) {
-            target = if self.w[i] == 0.0 { 0.0 } else { lot_units(u + q, lot) };
-        }
-        if !target.is_nan() {
+            let target = if self.w[i] == 0.0 { 0.0 } else { lot_units(u + q, lot) };
             q = target - u;
-            if lot_noise(q, target, lot) {
-                return 0.0;
+            if q.is_nan() || lot_noise(q, target, lot) {
+                return 0.0; // NaN: a lot that can't be applied makes no order
             }
         } else if self.noise(i, d) {
-            return 0.0; // no lot, or one that can't be applied
+            return 0.0;
         }
         if self.min_notional > 0.0 && self.money(q, self.px[i]).abs() < self.min_notional { 0.0 } else { q }
     }
