@@ -154,8 +154,8 @@ pub(crate) fn lot_units(u: f64, lot: f64) -> f64 {
 /// Of a lot: a difference this small is the rounding of `units + order`, never an order (`engine_py.LOT_NOISE`).
 const LOT_NOISE: f64 = 1.0 / (1u64 << 20) as f64;
 
-/// Of an instrument's share of the account's size: money this small is the rounding of the account's sums, never an
-/// order (`engine_py.ORDER_NOISE`).
+/// Of an instrument's share of the account's size, or of that size in an instrument already held: money this small is
+/// the rounding of the account's sums, never an order (`engine_py.ORDER_NOISE`).
 const ORDER_NOISE: f64 = 1.0 / (1u64 << 40) as f64;
 
 /// Whether the order `d`, a `target` in whole lots less the units held, is only float noise: the units already are
@@ -616,10 +616,20 @@ impl Portfolio {
 
     /// Whether an order for `d` of money in lane `i` is only float noise: the lane is at its target already, and the
     /// target, its weight's share of the account's sum, is rounded as that sum is. No order is sent for it and it
-    /// costs nothing. A target of 0 always trades, so a close is exact.
+    /// costs nothing. In a lane that holds units, so is what is worth no more than the rounding of the whole account. A
+    /// target of 0 always trades, so a close is exact, and so does an opening from 0 units. With a lot, an order is
+    /// whole lots, however little they are worth: `d` is noise if it makes none. Mirrors `engine_py`'s `_noise`.
     #[inline]
     fn noise(&self, i: usize, d: f64) -> bool {
-        self.w[i] != 0.0 && d.abs() <= self.dust * self.w[i].abs()
+        let (w, u, lot) = (self.w[i].abs(), self.units[i], self.lot[i]);
+        if !(w != 0.0 && d.abs() <= self.dust * if u != 0.0 && w < 1.0 { 1.0 } else { w }) {
+            return false;
+        }
+        if lot.is_nan() || lot == 0.0 {
+            return true;
+        }
+        let target = lot_units(u + d / self.price_of(self.px[i]), lot);
+        target == u || lot_noise(target - u, target, lot)
     }
 
     /// Whether weight `x` (not 0) can be turned into units of lane `i` at `px[i]` (LUC-173): the price is above 0,

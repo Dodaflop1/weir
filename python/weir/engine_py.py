@@ -6114,8 +6114,8 @@ def lot_noise(d, target, lot) -> bool:
     return target != 0.0 and d != 0.0 and lot > 0.0 and abs(d) <= lot * LOT_NOISE  # False for a NaN lot
 
 
-ORDER_NOISE = 2.0 ** -40  # of an instrument's share of the account's size: money this small is the rounding of the
-# account's sums, never an order. On random portfolios the rounding stays below 1e-14 and real orders start at 1e-11
+ORDER_NOISE = 2.0 ** -40  # of an instrument's share of the account's size, or of that size in an instrument already
+# held: money this small is the rounding of the account's sums, never an order. On random portfolios the rounding stays below 1e-14 and real orders start at 1e-11
 
 
 def solve_equity(T, w, c, idx, k, cost, base=None) -> float:
@@ -6345,9 +6345,18 @@ class Portfolio:
 
     def _noise(self, i, d) -> bool:
         """Whether an order for ``d`` of money in lane ``i`` is only float noise: the lane is at its target already, and
-        the target, its weight's share of the account's sum, is rounded as that sum is. No order is sent for it and it costs nothing. A target of
-        0 always trades, so a close is exact."""
-        return self._w[i] != 0.0 and abs(d) <= self._dust * abs(self._w[i])
+        the target, its weight's share of the account's sum, is rounded as that sum is. In a lane that holds units, so
+        is what is worth no more than the rounding of the whole account: a small position keeps the rounding of a large
+        one it was cut from. No order is sent for it and it costs nothing. A target of 0 always trades, so a close is
+        exact, and so does an opening from 0 units. ``d`` is from the units held, so steps too small to trade add up.
+        With a lot, an order is whole lots, however little they are worth: ``d`` is noise if it makes none."""
+        w, u, lot = abs(self._w[i]), self.units[i], self._lot[i]
+        if not (w != 0.0 and abs(d) <= self._dust * (1.0 if u != 0.0 and w < 1.0 else w)):
+            return False
+        if _isnan(lot) or lot == 0.0:
+            return True
+        target = lot_units(u + d / self._p(self._px[i]), lot)
+        return target == u or lot_noise(target - u, target, lot)
 
     def _closing(self, i) -> tuple:
         """The units and the side of closing lane ``i``: the only order at a price at or below 0 (LUC-173), where a
