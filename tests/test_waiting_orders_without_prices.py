@@ -115,6 +115,66 @@ class Hand(unittest.TestCase):
         self.assertEqual(orders[-1], fill)
 
 
+class WhatTheReadmeSays(unittest.TestCase):
+    """README, "When live orders can differ from the backtest"."""
+
+    def test_the_limits_price_for_a_new_trade(self):
+        """A new trade can hit an account limit on the bar it fills. No stop is listed for it, and
+        ``evaluation["level"]`` is empty, but the price follows from the step before: the fill's price, less what the
+        account can lose from there per point."""
+        from test_flat_by_missing_rows import random_case
+        from test_flat_by_missing_rows import program as gap
+        seen = after_the_day = 0
+        for seed in range(150):
+            sp, s, df = random_case(seed)
+            daily, dd = sp["daily"], sp["dd"]
+            if not (daily or dd):
+                continue
+            s = gap(s.account_rules, "ignore", n=sp["n"], costs=Costs(commission_per_unit=0.5, slippage=0.25))
+            live, before = s.live(engine=ENGINES[seed % len(ENGINES)]), None
+            for i, (t, r) in enumerate(zip(df.index, df.to_dict("records"))):
+                step = quiet(live.update, **r, _t=t)
+                if [f["kind"] for f in step.expected_fills] == ["entry", "account"]:
+                    e, said = step.expected_fills[0], before.evaluation
+                    self.assertTrue(math.isnan(said["level"]), (seed, i))
+                    self.assertFalse([x for x in before.intents if x["reason"] == "account"])
+                    cash = before.values["cash"]
+                    new_day = step.evaluation["day"] != said["day"]
+                    floor = (cash - daily if new_day else said["daily_floor"]) if daily else -math.inf
+                    limit_ = max(floor, said["dd_threshold"] if dd else -math.inf)
+                    side = math.copysign(1.0, e["qty"])
+                    room = cash - 0.5 * abs(e["qty"]) - limit_
+                    price = e["price"] - side * room / (abs(e["qty"]) * 2.0)
+                    # filled there, or at the open when the open is already past it; less the slippage
+                    first = min(price, r["open"]) if side > 0 else max(price, r["open"])
+                    self.assertAlmostEqual(step.expected_fills[1]["price"], first - side * 0.25, 6, (seed, i))
+                    seen, after_the_day = seen + 1, after_the_day + new_day
+                before = step
+        self.assertGreater(seen, 30)
+        self.assertGreater(after_the_day, 2)
+
+    def test_an_entry_listed_over_rows_without_prices_and_refused(self):
+        """Rows without prices run into a new day: an entry is listed for it. The next row with prices comes in the new
+        day's flat-by window, or the old day has just passed the evaluation: it is refused."""
+        from test_flat_by_missing_rows import NY, day
+        from test_flat_by_missing_rows import frame as gap_frame
+        from test_flat_by_missing_rows import program as gap
+        times = day("2024-03-08", last="14:30").append(day("2024-03-11"))
+        for target, blank, flat_by, state in ((None, range(11, 23), "15:30", 1.0), (10, range(11, 13), None, 4.0)):
+            p = np.arange(100.0, 100.0 + len(times))
+            p[list(blank)] = nan
+            df = gap_frame(times, p, sig={2: 1, 10: 1}, ex=[8])
+            s = gap(AccountRules(calendar=NY, flat_by=flat_by, target=target, max_contracts=9))
+            steps = []
+            live = s.live(engine=ENGINES[-1])
+            for t, r in zip(df.index, df.to_dict("records")):
+                steps.append(quiet(live.update, **r, _t=t))
+            last = blank[-1]
+            self.assertEqual([x["reason"] for x in steps[last].intents], ["entry"])
+            self.assertEqual(steps[last + 1].expected_fills, [])
+            self.assertEqual(steps[last + 1].values["eval_state"], state)
+
+
 # --- every waiting market order ------------------------------------------------------------------------------------
 FEATURES = ("plain", "capacity", "margin", "borrow", "rules", "rules and borrow", "session close")
 
