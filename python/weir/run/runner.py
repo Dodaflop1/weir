@@ -34,7 +34,7 @@ from .journal import (BARS_VERSION, FORMAT, MANIFEST, OURS, OVER, Journal, Lock,
 from .orders import number
 from .paper import PaperBroker
 from .replay import Check, _same, committed_days, feed
-from .sources import CsvBars, check_name, iso
+from .sources import Bar, CsvBars, check_name, iso
 
 
 PATIENCE_US = 200_000  # the longest wait for a bar before the runner looks up
@@ -95,7 +95,8 @@ class Runner:
 
     A bar the strategy refuses stops the run, and it can't be continued until ``skip_refused=True`` says to leave that
     bar out. ``left_out`` says, in words, what of the bars wasn't used: those that end after the time on the computer's
-    clock, and a file's last line without a line ending.
+    clock, a file's last line without a line ending, and, at a stop, those of a feed's file that was replaced before the
+    run came to them.
 
     ``until_end()`` runs all of the data; ``step()`` one closed step at a time, then ``close()``. On ``FollowBars`` the
     run keeps the time of day: ``forever()`` runs until ``stop()``, and ``until_end()`` takes what the feed has now.
@@ -386,6 +387,30 @@ class Runner:
                                  else "It isn't lost: the next start takes it once it has one. If the file is "
                                  "finished, add a line break at its end"))
             self._event("unfinished", detail=self.left_out[-1])
+
+    def _say_lost(self) -> None:
+        """At a stop: record the bars of a live feed that the run hasn't used and that no later start can read, because
+        their file was replaced or removed."""
+        a, left = self.assembler, [*self._inbox, *(b for _, _, b in self._held)]
+        waiting = set() if a is None or a._open is None else {(int(a._open.us), inst) for inst in a._open.rows}
+        left += [Bar(inst, t, {}, -1, t) for t, inst in waiting]
+        try:
+            bars = self.source._unused(left)
+        except (DataError, OSError) as e:
+            self._event("unused", detail=f"what the feed still had can't be read: {e}")
+            return
+        if self.source.replaced:
+            self._replaced()
+        lost = sorted({(b.t_us, b.instrument) for b in bars if (b.t_us, b.instrument) in waiting
+                       or b.t_us > self._last.get(b.instrument, -math.inf)})  # an earlier one is late, wherever it is
+        if lost:
+            (t, inst), n = lost[0], len(lost)
+            it = "them" if n > 1 else "it"
+            self.left_out.append(f"{n} bar{'s' if n > 1 else ''} of the feed not used, the first of {inst!r} at {iso(t)}: "
+                                 f"the file was replaced or removed before the run came to {it}, and the feed doesn't "
+                                 f"have {it} now, so the next start can't take {it}. Put {it} back in the file before "
+                                 "you start the run again")
+            self._event("unused", t, inst, self.left_out[-1])
 
     def _new_check(self) -> Check:
         return Check(self.strategy, self.run_dir, inputs=self.inputs, instrument=self.name if self.single else None,
@@ -790,6 +815,8 @@ class Runner:
         if not self.source.live:
             self._inbox += self.source.poll()
             return bool(self._inbox) or self._flush()
+        if not self._held and (self.assembler is None or self.assembler._open is None):
+            self.source._turned = False  # every bar read so far is used
         now = _clock_us()
         looked = now if self._looked is None else self._looked
         bars = self.source.poll()  # before any deadline is judged: they may have been there in time
@@ -1075,6 +1102,8 @@ class Runner:
             if self._missing is not None:
                 self._tell_missing(self._missing.report())
             self._end_day()
+            if self.source.live:
+                self._say_lost()
             self._event("stop", detail=f"{len(self._days)} days, {len(self._equity)} steps; {how}")
         finally:
             self._abandon()

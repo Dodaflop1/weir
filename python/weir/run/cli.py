@@ -163,7 +163,12 @@ def _run(args, stopping) -> int:
     print(_start_line(run, before), flush=True)  # a mistyped directory shows at once
     for what in run.left_out:
         print(f"left out: {what}")
-    run.until_end() if args.until_end else run.forever()
+    told = len(run.left_out)
+    try:
+        run.until_end() if args.until_end else run.forever()
+    finally:
+        for what in run.left_out[told:]:
+            print(f"weir: {what}", file=sys.stderr)
     equity = run.equity
     print(f"{program.name}: {len(equity)} steps" + (f" ({len(equity) - len(before)} new)" if run.continued else "")
           + f", {len(run.ledger)} closed trades"

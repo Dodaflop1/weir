@@ -671,6 +671,130 @@ class Replaced(Live):
                          follow_module.HELD if follow_module.CAN_HOLD else 0)
 
 
+    def told(self, run) -> list:
+        """What a stop said of bars no later start can read: the first one's time and how many, as recorded and said."""
+        got = [(int(e["t"]), int(e["detail"].partition(" ")[0])) for e in run.events if e["event"] == "unused"]
+        self.assertEqual([x.partition(" ")[0] for x in run.left_out if "replaced or removed" in x], [str(n) for _, n in got])
+        return got
+
+    def test_a_stop_before_the_run_came_to_the_end_of_a_replaced_file(self):
+        """The bars it can't come back to are counted, whatever it had read of the first file; and once they are back
+        in the feed, the run takes them."""
+        df = flat(bars(40))
+        header, rows = lines(df)
+        t = [int(x) for x in df["t"]]
+        for how in ("in place", "another"):
+            for look in (False, True):          # whether it looked at the feed again before the stop
+                for again in (0, 5):            # bars of the first file that the second has too
+                    with self.subTest(how=how, look=look, again=again):
+                        path, d = self.path(), self.dir()
+                        self.write(path, header + "".join(rows[:20]), "in place")
+                        run = Runner(cross, bars=FollowBars(path), run_dir=d, bar="15min")
+                        for _ in range(20 if look else 8):
+                            run.step()
+                        with open(path, "a", encoding="utf-8", newline="") as f:
+                            f.write("".join(rows[20:30]))
+                        if look:
+                            run.step()
+                        self.write(path, header + "".join(rows[30 - again:]), how)
+                        run.close()
+                        # in place, what was added since the last look is gone, and only the time can be told
+                        kept = look or (how == "another" and follow_module.CAN_HOLD)
+                        used = 21 if look else 8
+                        want = (30 if kept else 20) - used - (again if kept else 0)
+                        self.assertEqual(self.told(run), [(t[used], want)])
+                        self.assertEqual(any("may not have been read" in x for x in self.details(run)),
+                                         how == "in place" or not follow_module.CAN_HOLD)
+                        self.assertEqual(run.events[-1]["event"], "stop")
+                        self.write(path, header + "".join(rows), "another")
+                        self.assertEqual(len(Runner(cross, bars=FollowBars(path), run_dir=d, bar="15min").until_end().equity),
+                                         40)
+                        self.assertEqual(replay(d, cross).steps, 40)
+
+    def test_a_stop_after_the_replacement_was_noticed(self):
+        """Bars of both files are waiting: the first file's are counted, the second's are not lost."""
+        df = flat(bars(40))
+        header, rows = lines(df)
+        path = self.path()
+        self.write(path, header + "".join(rows[:10]), "in place")
+        run = Runner(cross, bars=FollowBars(path), run_dir=self.dir(), bar="15min")
+        for _ in range(10):
+            run.step()
+        with open(path, "a", encoding="utf-8", newline="") as f:
+            f.write("".join(rows[10:25]))
+        self.write(path, header + "".join(rows[25:]), "another")
+        run.step()
+        run.close()
+        if follow_module.CAN_HOLD:
+            self.assertEqual(self.told(run), [(int(df["t"][11]), 14)])
+        self.assertEqual(self.events(run).count("replaced"), 1)
+
+    def test_a_stop_that_loses_nothing_says_nothing(self):
+        header, rows = lines(flat(bars(40)))
+        for how in ("none", "grown", "anew", "used"):
+            with self.subTest(how=how):
+                path = self.path()
+                self.write(path, header + "".join(rows[:20]), "in place")
+                run = Runner(cross, bars=FollowBars(path), run_dir=self.dir(), bar="15min")
+                for _ in range(20 if how == "used" else 5):
+                    run.step()
+                if how == "grown":
+                    with open(path, "a", encoding="utf-8", newline="") as f:
+                        f.write("".join(rows[20:]))
+                elif how != "none":
+                    self.write(path, header + "".join(rows[20:] if how == "used" else rows), "another")
+                run.close()
+                self.assertEqual((self.told(run), self.events(run)), ([], ["start", "stop"]))
+
+    def test_an_old_day_tidied_away_before_it_was_used(self):
+        folder = self.path("feed")
+        os.makedirs(folder)
+        df = flat(bars(20))
+        header, rows = lines(df)
+        first = os.path.join(folder, "1.csv")
+        self.write(first, header + "".join(rows[:10]), "in place")
+        self.write(os.path.join(folder, "2.csv"), header + "".join(rows[10:]), "in place")
+        run = Runner(cross, bars=FollowBars(folder), run_dir=self.dir(), bar="15min")
+        for _ in range(4):
+            run.step()
+        os.remove(first)
+        run.close()
+        self.assertEqual(self.told(run), [(int(df["t"][4]), 6)])
+
+    def test_a_step_left_open_whose_bar_is_gone(self):
+        data = two(bars(4))
+        header, rows = lines(data)
+        path = self.path()
+        self.write(path, header + "".join(rows[:3]), "in place")
+        run = Runner(pair, bars=FollowBars(path), run_dir=self.dir(), bar="15min", universe=["A", "B"])
+        run.step()
+        self.assertIsNone(run._step(wait=False))
+        self.write(path, header + "".join(rows[4:]), "another")
+        run.close()
+        self.assertEqual(self.told(run), [(int(data["t"][2]), 1)])
+
+    def test_the_command_says_it(self):
+        df = flat(bars(40))
+        header, rows = lines(df)
+        path, d, file = self.path(), self.dir(), self.path("cross.py")
+        with open(file, "w", encoding="utf-8") as f:
+            f.write("from test_paper_run import cross\n")
+        self.write(path, header + "".join(rows[:30]), "in place")
+        real = Runner._step
+
+        def step(run, wait):
+            if len(run.equity) == 12:
+                self.write(path, header + "".join(rows[30:]), "another")
+                run.stop()
+            return real(run, wait)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(Runner, "_step", step), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            from weir.__main__ import main
+            code = main(["run", file + ":cross", "--bars", f"follow:{path}", "--bar", "15min", "--run", d])
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertRegex(err.getvalue(), r"weir: 18 bars of the feed not used, the first of .* at ")
+
+
 class Stopping(Live):
     def test_stop_from_another_thread_or_a_step(self):
         for data in (CsvBars(bars(50)), None):

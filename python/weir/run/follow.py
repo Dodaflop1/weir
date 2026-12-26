@@ -218,6 +218,7 @@ class FollowBars:
         elif not os.path.exists(self.path):
             raise DataError(f"there is no {self.path} to follow: start the program that writes it first")
         self.replaced: list = []  # (file, its ``since``) replaced since the runner last looked
+        self._turned = False       # whether bars not used yet may come from a file that is gone: the runner clears it
         self._waiting: list = []  # (file, its header, text) read and not taken yet
         self._inputs = None       # until a run subscribes
         self._read(None)
@@ -271,10 +272,48 @@ class FollowBars:
                 self._waiting += [(p, *x) for x in f.read(p in there[-HELD:] or p not in there)]
                 if f.replaced:
                     self.replaced.append((p, f.since))
+                    self._turned = True
                 if f.away():
                     if self.path == p:
                         raise DataError(f"{p} was taken away while the run followed it")
                     f.close()  # an old day of a directory may be tidied away
+                    self._turned = True
+
+    def _unused(self, left) -> list:
+        """At a stop: of the bars the run has read and not used, ``left``, and those it hasn't read yet of a file that
+        another has replaced, the ones that no file there now has. A run that goes on reads only those files, so it
+        can't come to them. A file replaced since the last look, whose last lines can't be read any more, is put in
+        ``replaced``."""
+        if self._input is not None or self._inputs is None:
+            return []
+        gone = self._turned
+        for p, f in self.files.items():
+            try:
+                now = open(p, "rb")
+            except OSError:
+                now = None
+            about = None if now is None else os.fstat(now.fileno())
+            try:
+                if now is not None and f._same(now):
+                    continue
+            finally:
+                if now is not None:
+                    now.close()
+            gone = True
+            if f.held is not None and (about is None or (about.st_dev, about.st_ino) != f.file):
+                left = left + [b for x in f.rest() for b in self._bars(p, *x)]
+            elif f.whole is not None and about is not None:
+                self.replaced.append((p, f.whole))
+        if not gone or not left:
+            return []
+        have = set()
+        for p in self._find():
+            try:
+                for x in _Lines(p, self._kind(p) == "csv").read(hold=False):
+                    have.update((b.instrument, b.t_us) for b in self._bars(p, *x))
+            except (DataError, OSError):  # a run that goes on is refused for it
+                pass
+        return [b for b in left if (b.instrument, b.t_us) not in have]
 
     def _columns_of(self, path, head, text) -> list:
         if self._kind(path) == "csv":
