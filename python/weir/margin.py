@@ -113,7 +113,7 @@ def funding_per_bar(events, bars, *, bar, instrument=None):
     (timestamp, instrument); it needs a ``close`` column when the events have
     no marks. Whole-number times, in either, are microseconds since 1970. ``bar``: the bar length (``"1D"``, ``"15min"``, ...), the same as
     the strategy's ``bar=``. ``instrument``: for one instrument's bars, the
-    name its events carry (otherwise every event is taken).
+    name its events carry; needed when they are of several instruments.
 
     Returns a float Series aligned with ``bars.index``, named ``funding``."""
     import pandas as pd
@@ -161,6 +161,9 @@ def funding_per_bar(events, bars, *, bar, instrument=None):
         checks.time_unit("the index", index, t_us)
         if np.any(np.diff(t_us) <= 0):
             raise ValueError("one instrument's bars must have increasing timestamps")
+        if instrument is None and names is not None and len(set(names.tolist())) > 1:
+            raise ValueError(f"the events are of {len(set(names.tolist()))} instruments, but the bars have one: say "
+                             "which with `instrument=`, or pass its events only")
         sel = np.ones(len(known_all), dtype=bool) if instrument is None or names is None else named(names, instrument)
         close = bars["close"].to_numpy(dtype=float) if not has_mark else np.zeros(len(bars))
         out = _one(t_us, close, known_all[sel], products[sel], has_mark, bar_us)

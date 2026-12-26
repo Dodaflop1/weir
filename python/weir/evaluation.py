@@ -1,11 +1,12 @@
-"""Two functions of ``weir.research``, corrected outside ``research.py``.
+"""Three functions of ``weir.research``, corrected outside ``research.py``.
 
 ``research.py`` stays byte for byte as it is while the bull-flag shadow run hashes it (design 0042, D2), so
-``weir/__init__`` sets ``weir.research.information_coefficient`` and ``weir.research.random_entry_control`` to the
-functions here, as it sets ``weir.research.fragility`` (design 0026, D1). When the shadow run has stopped, they can
-move into ``research.py`` in place of the ones there. After reloading ``weir.research``, reload ``weir`` too, or its
-old functions come back.
+``weir/__init__`` sets ``weir.research.forward_returns``, ``weir.research.information_coefficient`` and
+``weir.research.random_entry_control`` to the functions here, as it sets ``weir.research.fragility`` (design 0026,
+D1). When the shadow run has stopped, they can move into ``research.py`` in place of the ones there. After reloading
+``weir.research``, reload ``weir`` too, or its old functions come back.
 
+* ``forward_returns`` divided one instrument's price by another's on a panel indexed by (time, instrument).
 * ``information_coefficient`` gave equal values different ranks, in the order of their rows.
 * ``random_entry_control`` took an entry's side from the position after the fill, which is 0 when the trade also
   closed on that bar, so its random runs left those entries out (design 0017, §17.7, on the sweep's control).
@@ -23,6 +24,35 @@ from . import research
 # research.py's own function, whose "pearson" is the plain correlation: kept here because only that file may call
 # np.corrcoef (tests/test_memory_layout.py). If this module is reloaded, research has the one below by then.
 _correlation = getattr(research.information_coefficient, "_original", research.information_coefficient)
+_forward_returns = getattr(research.forward_returns, "_original", research.forward_returns)
+
+
+def forward_returns(prices, k: int = 1) -> np.ndarray:
+    """Simple return over the *next* ``k`` ticks: ``p[t+k] / p[t] - 1`` (NaN for the last ``k``).
+
+    On a panel, indexed by (time, instrument), each instrument's next ``k`` ticks are its own, in time order, and its
+    last ``k`` are NaN; the returns are in the order of the rows. A wide table, with a column per instrument, works
+    too. An array has no index: give a panel's prices as a pandas Series."""
+    index = getattr(prices, "index", None)
+    levels = getattr(index, "nlevels", 1)
+    if levels == 1:
+        return _forward_returns(prices, k)
+    if levels != 2:
+        raise ValueError(f"`forward_returns` takes the prices of one instrument, or of a panel indexed by (time, "
+                         f"instrument); this index has {levels} levels: {list(index.names)}")
+    from . import checks
+    checks.index_way(index, "prices")
+    p = np.asarray(prices, dtype=np.float64)
+    out = np.full_like(p, np.nan)
+    when = np.argsort(index.get_level_values(0), kind="stable")
+    lane = np.asarray(index.codes[1])
+    rows = when[np.argsort(lane[when], kind="stable")]  # each instrument's rows together, in time order
+    for own in np.split(rows, np.flatnonzero(np.diff(lane[rows])) + 1):
+        out[own] = _forward_returns(p[own], k)
+    return out
+
+
+forward_returns._original = _forward_returns
 
 
 def _average_ranks(x: np.ndarray) -> np.ndarray:

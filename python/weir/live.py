@@ -1947,7 +1947,12 @@ class SplitsMixin:
         if self.signal.splits and "actions" in events:
             table = events["actions"] if self.signal.ir.takes_actions else events.pop("actions")
             ev = _quiet_events(table)
-            from .actions import effective_us
+            from .actions import effective_us, of_many, strangers
+            if not self.signal.ir.takes_actions:  # an event input is checked where it is read, in these words
+                of_many(ev)
+                if getattr(getattr(data, "index", None), "nlevels", 1) == 2:  # any other is refused where it is read
+                    strangers(ev, {*data.index.get_level_values(1), *self._universe}, where="and not in the universe",
+                              then="they are applied only if the instrument joins", level=4)
             eff = effective_us(ev)
             q = np.asarray(ev["split"], dtype=np.float64)
             insts = ev["instrument"].to_numpy() if "instrument" in ev else None
@@ -1986,6 +1991,8 @@ class SplitsMixin:
         if name == "actions" and self.signal.splits:
             label = f"actions` of `{instrument}"
             adjusted = self.signal.ir.adjusted
+            if instrument is None:
+                raise TypeError("event input `actions` is per instrument: `live.event('actions', instrument, ...)`")
             if self._live_splits().duplicate(instrument, fields.get("effective"), fields.get("split", 1.0), label):
                 return  # W0219: not pushed to the event input either, so `event_log` replays what live did
             self._live_splits().contradicts(instrument, fields.get("effective"), fields.get("split", 1.0), label)
@@ -2001,6 +2008,10 @@ class SplitsMixin:
             unknown = [k for k in f if k not in ("effective", "split", "cash", "roll")]
             if unknown or "effective" not in f:
                 raise TypeError(f"an action has the fields `effective`, `split`, `cash` and `roll`, not {sorted(f)}")
+            if not adjusted and instrument not in self._universe:  # an adjusting program's push was refused above
+                warnings.warn(f"W0918: an action was pushed for {instrument!r}, which is not in the universe: it is "
+                              "applied only if the instrument joins. Check the instrument labels", _warning(),
+                              stacklevel=3)
             pushed = self._live_splits().push(instrument, known_at, f["effective"], f["split"], f["cash"], f["roll"],
                                               label, checked=adjusted)
             if _only_splits(self.signal):

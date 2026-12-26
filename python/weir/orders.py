@@ -2546,6 +2546,8 @@ def split_single(prog, data, cols) -> dict:
         raise MissingActionsError(f"`{prog.name}` rescales across splits (design 0020): {SPLIT_NEEDED}")
     from . import actions
     ev = _quiet_events(table)
+    if not prog.ir.takes_actions:  # one that takes them as an event input too has them checked there, in these words
+        actions.of_one(ev)
     t = _bar_times_us(prog, data, cols)
     q = actions.split_rows(t, actions.effective_us(ev), np.asarray(ev["split"], dtype=np.float64))
     return {**out, SPLIT_INPUT: q}
@@ -2586,6 +2588,9 @@ def split_panel(prog, data, cols) -> dict:
         return out
     if table is None:
         raise MissingActionsError(f"`{prog.name}` rescales across splits (design 0020): {SPLIT_NEEDED}")
+    if not prog.ir.takes_actions:
+        from . import actions
+        actions.of_many(_quiet_events(table))
     prog._split_table = table
     return out
 
@@ -2602,6 +2607,8 @@ def split_defaults(prog, long, g) -> None:
     eff = actions.effective_us(ev)
     q = np.asarray(ev["split"], dtype=np.float64)
     inst = ev["instrument"].to_numpy() if "instrument" in ev else None
+    if not prog.ir.takes_actions:
+        actions.strangers(ev, g.lanes)
     out = np.ones(len(long.us))
     for j, name in enumerate(g.lanes):
         rows = g.lane_rows(j)
@@ -4547,7 +4554,7 @@ class LiveStrategy(LiveSignal):
         out = split_bar_cols(s, cols)
         if table is not None and not s.ir.takes_actions:
             from . import actions
-            actions.events(table)  # the checks and W0911, once
+            actions.of_one(actions.events(table))  # the checks and W0911, once
         live_splits(self).catch_up(self._row, (None,) if self._row else ())
         if _split_given(data, cols):
             t = _bar_times_us(s, data, cols, required=False)
