@@ -2888,7 +2888,7 @@ def cost_table(b, strategy, prices=None, exact=False, times=None, split=None):
     of the money the adverse move cost (a grid's round-up). A capacity broker without them needs ``prices``, what
     ``kept_prices`` kept: the instrument's open and close in the broker's units, and with a margin series its
     margin args (``_Impacts``). With cost series (design 0039, phase 2) each fill's series and timetable values are
-    the bar's ``cost_*`` columns, scaled; a market-on-close priced at its bar's end by a timetable with ``bar=``
+    the bar's ``cost_*`` columns, scaled; a fill at its bar's close (``_at_close``) priced at the bar's end by a timetable with ``bar=``
     reads the timetable at ``times`` (the bars' starts, µs) instead. ``exact=True`` computes in Fractions, whose
     parts sum exactly, one fill at a time (slow on long runs); otherwise in floats, with numpy. A trade whose exit
     no column shows (``roll_fills``) has blank costs. ``split``: each
@@ -3044,10 +3044,18 @@ def cost_table(b, strategy, prices=None, exact=False, times=None, split=None):
     return out
 
 
+def _at_close(b, t, reason, slot) -> np.ndarray:
+    """Which fills are made at their bar's close: a market-on-close, and account rules' flat-by close (design 0037,
+    D6), unless it is the one at the open after a gap (``flat_gap``, on a bar without an entry)."""
+    late = np.asarray(b["flat_gap"], dtype=float)[t] != 0.0 if "flat_gap" in b else np.zeros(len(t), dtype=bool)
+    at_open = late & np.isnan(np.asarray(b["entry_price"], dtype=float)[t])
+    return (slot != 1) & ((reason == engine_py.CLOSE) | ((reason == engine_py.FLAT_TIME) & ~at_open))
+
+
 def _series_parts(params, b, t, reason, slot, times):
     """Design 0039, phase 2: each fill's scaled series and timetable values ``(S, H, fs, fh)`` (prices, then
-    fractions; 0 for a constant field), from its bar's ``cost_*`` columns; a market-on-close priced at the bar's end
-    by a timetable with ``bar=`` from the timetable at ``times``. None without cost series."""
+    fractions; 0 for a constant field), from its bar's ``cost_*`` columns; a fill at the bar's close priced at the
+    bar's end by a timetable with ``bar=`` from the timetable at ``times``. None without cost series."""
     if not engine_py.broker_cost_series(params):
         return None
     from .calendars import get_timetable
@@ -3060,10 +3068,10 @@ def _series_parts(params, b, t, reason, slot, times):
             continue
         v = np.asarray(b[name], dtype=float)[t]
         if kind == engine_py.SERIES_TIMETABLE and get_timetable(tid).bar_us:
-            moc = (reason == engine_py.CLOSE) & (slot != 1)
+            moc = _at_close(b, t, reason, slot)
             if moc.any():
                 if times is None:
-                    raise ValueError("res.costs(): a market-on-close priced by a timetable with `bar=` needs the "
+                    raise ValueError("res.costs(): a fill at a bar's close priced by a timetable with `bar=` needs the "
                                      "bars' times (a result indexed by time)")
                 tt = get_timetable(tid)
                 v = v.copy()
