@@ -326,6 +326,9 @@ def _long(bars):
     instrument."""
     import pandas as pd
     if isinstance(bars.index, pd.MultiIndex):
+        if bars.index.nlevels == 2:
+            from . import checks
+            checks.index_way(bars.index, "the panel")
         return bars, False
     out = bars.copy()
     out.index = pd.MultiIndex.from_arrays([bars.index, np.zeros(len(bars), dtype=object)])
