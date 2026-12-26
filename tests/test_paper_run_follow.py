@@ -729,6 +729,78 @@ class Replaced(Live):
             self.assertEqual(self.told(run), [(int(df["t"][11]), 14)])
         self.assertEqual(self.events(run).count("replaced"), 1)
 
+    def test_a_bad_line_in_the_second_file(self):
+        """The run stops itself on it, in the look that also read the first file's last bars."""
+        df = flat(bars(40))
+        header, rows = lines(df)
+        bad = {"a cell too many": "1,2,3,4,5,6,7,8,9\n", "not a number": rows[33].replace(rows[33].split(",")[2], "x"),
+               "another header": None, "not UTF-8": "\udcff\udcfe\n"}
+        for what, line in bad.items():
+            for look in (False, True):  # also when it stops before it has looked at all
+                for again in (0, 3):    # bars the second file has too, before its bad line
+                    with self.subTest(what=what, look=look, again=again):
+                        path, d = self.path(), self.dir()
+                        self.write(path, header + "".join(rows[:10]), "in place")
+                        run = Runner(cross, bars=FollowBars(path), run_dir=d, bar="15min")
+                        for _ in range(10 * look):
+                            run.step()
+                        with open(path, "a", encoding="utf-8", newline="") as f:
+                            f.write("".join(rows[10:30]))
+                        text = header + "".join(rows[30 - again:33]) + (line or "") + "".join(rows[34:])
+                        if line is None:
+                            text = text.replace("open", "opem")
+                        with open(path + ".new", "wb") as f:
+                            f.write(text.encode("utf-8", "surrogateescape"))
+                        os.replace(path + ".new", path)
+                        if look:
+                            with self.assertRaises(DataError):
+                                run.until_end()
+                        else:
+                            run.close()
+                        shared = again if line is not None else 0  # nothing of a file with other columns is a bar
+                        if follow_module.CAN_HOLD:
+                            self.assertEqual(self.told(run), [(int(df["t"][10 * look]), 30 - 10 * look - shared)])
+                        self.write(path, header + "".join(rows), "another")
+                        again_run = Runner(cross, bars=FollowBars(path), run_dir=d, bar="15min").until_end()
+                        self.assertEqual(len(again_run.equity), 40)
+
+    def test_a_line_of_the_first_file_that_isnt_text(self):
+        """The other bars of the first file are still counted."""
+        df = flat(bars(40))
+        header, rows = lines(df)
+        path = self.path()
+        self.write(path, header + "".join(rows[:10]), "in place")
+        run = Runner(cross, bars=FollowBars(path), run_dir=self.dir(), bar="15min")
+        for _ in range(10):
+            run.step()
+        with open(path, "ab") as f:
+            f.write("".join(rows[10:20]).encode() + b"\xff\xfe\n" + "".join(rows[20:30]).encode())
+        self.write(path, header + "".join(rows[30:]), "another")
+        if follow_module.CAN_HOLD:
+            with self.assertRaisesRegex(DataError, "UTF-8"):
+                run.until_end()
+            self.assertEqual(self.told(run), [(int(df["t"][10]), 20)])
+
+    def test_emptied_and_then_replaced_between_two_looks(self):
+        """What the first file had after it was emptied is read from its beginning, and what it had before may be
+        missing, which the record says."""
+        header, rows = lines(flat(bars(60)))
+        for between in (5, 25):    # shorter than what the run had read, and longer
+            for stop in (False, True):
+                with self.subTest(between=between, stop=stop):
+                    path = self.path()
+                    self.write(path, header + "".join(rows[:15]), "in place")
+                    run = Runner(cross, bars=FollowBars(path), run_dir=self.dir(), bar="15min")
+                    for _ in range(15):
+                        run.step()
+                    self.write(path, header + "".join(rows[20:20 + between]), "in place")
+                    self.write(path, header + "".join(rows[50:]), "another")
+                    run.close() if stop else run.until_end()
+                    kept = between if follow_module.CAN_HOLD else 0
+                    self.assertEqual(len(run.equity), 15 if stop else 25 + kept)
+                    self.assertIn("may not have been read", self.details(run)[0])
+                    self.assertEqual([n for _, n in self.told(run)], [kept] if stop and kept else [])
+
     def test_a_stop_that_loses_nothing_says_nothing(self):
         header, rows = lines(flat(bars(40)))
         for how in ("none", "grown", "anew", "used"):

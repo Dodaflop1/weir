@@ -39,10 +39,13 @@ class _Lines:
     """One file, or standard input, by whole lines: a line without its end isn't there yet. The file is kept open, so
     that one that is replaced, or removed, can still be read to its end."""
 
+    errors = "strict"  # "replace": a line that isn't UTF-8 text doesn't keep the others from being read
+
     def __init__(self, path: str, csv: bool):
         self.path, self.csv = path, csv
         self.held = None  # the file read so far, still open
         self.whole = None  # when it was last read to its end: a time before that reading
+        self.kept: list = []  # what the last look got, until it is over: an error may cut it short
         self._again()
         self.missing = None  # when it was first not there, on the monotonic clock
 
@@ -61,22 +64,25 @@ class _Lines:
         """What was written since the last call, in whole lines: ``[(header, text)]``. ``replaced``: whether
         another file has taken this one's place. The first one's last lines then come first; where they couldn't be
         read, ``since`` is when it was last read to its end. ``hold``: keep the file open."""
-        self.replaced, self.since, out, now = False, None, [], _now()
+        self.replaced, self.since, now = False, None, _now()
+        out = self.kept = []
         try:
             f = open(self.path, "rb")
         except FileNotFoundError:  # a file may be away for a moment while another takes its place
             self.missing = time.monotonic() if self.missing is None else self.missing
-            return self.rest()
+            out += self.rest()
+            self.kept = []
+            return out
         self.missing = None
-        about = os.fstat(f.fileno())
-        file = about.st_dev, about.st_ino
+        file = _identity(f)
         try:
             other = self.held is not None and file != self.file
             if other:  # what the first got since the last look; the second may be the same feed written anew, with it
-                out = self.rest()
+                out += self.rest()
                 self.close()
             if not self._same(f):
-                self.replaced, self.since = True, None if other else self.whole
+                if not self.replaced:
+                    self.replaced, self.since = True, None if other else self.whole
                 self._again()
             self.file = file
             out += self._lines(f)
@@ -88,20 +94,30 @@ class _Lines:
         finally:
             if f is not None:
                 f.close()
+        self.kept = []
         return out
 
     def rest(self) -> list:
-        """The lines not read yet of the file kept open, which is no longer at its path."""
-        return [] if self.held is None else self._lines(self.held)
+        """The lines not read yet of the file kept open, which is no longer at its path. If it was emptied and written
+        anew before it went, those are all it has now, and what it had before may be missing: ``replaced`` and
+        ``since``, as in ``read``."""
+        if self.held is None:
+            return []
+        if not self._same(self.held):
+            self.replaced, self.since = True, self.whole
+            self._again()
+            self.file = _identity(self.held)
+        return self._lines(self.held)
 
     def _lines(self, f) -> list:
         f.seek(self.at)
         data = f.read()
         data = data[:data.rfind(b"\n") + 1]
+        text = _text(data, self.path, self.errors)
         self.at += len(data)
         self.sha.update(data)
         self.tail = (self.tail + data)[-TAIL:]
-        return self._headed(_text(data, self.path))
+        return self._headed(text)
 
     def _headed(self, text) -> list:
         """``text`` with the header it goes with, which is a CSV file's first line."""
@@ -119,10 +135,9 @@ class _Lines:
     def _same(self, f) -> bool:
         """Whether the open file is the one read so far, or begins with the same bytes: some programs write the whole
         file anew each time. The next day's file in its place is neither, however long it is."""
-        about = os.fstat(f.fileno())
-        if about.st_size < self.at:
+        if os.fstat(f.fileno()).st_size < self.at:
             return False
-        if self.file == (about.st_dev, about.st_ino):
+        if self.file == _identity(f):
             f.seek(self.at - len(self.tail))
             return f.read(len(self.tail)) == self.tail
         sha, left = hashlib.sha256(), self.at
@@ -176,9 +191,14 @@ class _Input(_Lines):
         return self._headed(_text(b"".join(out), self.path))
 
 
-def _text(data: bytes, path) -> str:
+def _identity(f) -> tuple:
+    about = os.fstat(f.fileno())
+    return about.st_dev, about.st_ino
+
+
+def _text(data: bytes, path, errors="strict") -> str:
     try:
-        return data.decode("utf-8")
+        return data.decode("utf-8", errors)
     except UnicodeDecodeError as e:
         raise DataError(f"{path} isn't UTF-8 text: {e}") from None
 
@@ -280,40 +300,67 @@ class FollowBars:
                     self._turned = True
 
     def _unused(self, left) -> list:
-        """At a stop: of the bars the run has read and not used, ``left``, and those it hasn't read yet of a file that
-        another has replaced, the ones that no file there now has. A run that goes on reads only those files, so it
-        can't come to them. A file replaced since the last look, whose last lines can't be read any more, is put in
-        ``replaced``."""
+        """At a stop: of the bars the run has read and not used, ``left`` and those a look has read that it didn't
+        finish, and those it hasn't read yet of a file that another has replaced, the ones that no file there now has.
+        A run that goes on reads only those files, so it can't come to them. A file replaced since the last look, whose
+        last lines can't be read any more, is put in ``replaced``."""
         if self._input is not None or self._inputs is None:
             return []
-        gone = self._turned
+        gone, texts = self._turned, list(self._waiting)
         for p, f in self.files.items():
+            texts += [(p, *x) for x in f.kept]
+            if f.kept and f.replaced:
+                self.replaced.append((p, f.since))
+                gone = True
             try:
                 now = open(p, "rb")
             except OSError:
                 now = None
-            about = None if now is None else os.fstat(now.fileno())
             try:
                 if now is not None and f._same(now):
                     continue
+                other = now is None or _identity(now) != f.file
             finally:
                 if now is not None:
                     now.close()
             gone = True
-            if f.held is not None and (about is None or (about.st_dev, about.st_ino) != f.file):
-                left = left + [b for x in f.rest() for b in self._bars(p, *x)]
-            elif f.whole is not None and about is not None:
+            if f.held is not None and other:
+                f.replaced, f.errors = False, "replace"
+                texts += [(p, *x) for x in f.rest()]
+                if f.replaced:
+                    self.replaced.append((p, f.since))
+            elif f.whole is not None and now is not None:
                 self.replaced.append((p, f.whole))
-        if not gone or not left:
+        if not gone:
+            return []
+        left = left + [b for x in texts for b in self._good(*x)]
+        if not left:
             return []
         have = set()
         for p in self._find():
+            now = _Lines(p, self._kind(p) == "csv")
+            now.errors = "replace"
             try:
-                for x in _Lines(p, self._kind(p) == "csv").read(hold=False):
-                    have.update((b.instrument, b.t_us) for b in self._bars(p, *x))
-            except (DataError, OSError):  # a run that goes on is refused for it
-                pass
+                texts = now.read(hold=False)
+            except OSError:
+                continue
+            have.update((b.instrument, b.t_us) for x in texts for b in self._good(p, *x))
         return [b for b in left if (b.instrument, b.t_us) not in have]
+
+    def _good(self, path, head, text) -> list:
+        """The bars of the lines that can be read, whatever is wrong with the others."""
+        bars, parts, failed = [], [text], 0
+        while parts and failed < 100:  # none can, or nearly: another kind of file
+            part = parts.pop()
+            try:
+                bars += self._bars(path, head, part)
+            except (DataError, ValueError):
+                failed += 1
+                lines = [x + "\n" for x in part.split("\n") if x.strip()]  # not splitlines(): U+2028 ends no line
+                if len(lines) > 1:
+                    half = len(lines) // 2
+                    parts += ["".join(lines[half:]), "".join(lines[:half])]
+        return bars
 
     def _columns_of(self, path, head, text) -> list:
         if self._kind(path) == "csv":
