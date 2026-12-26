@@ -93,5 +93,136 @@ class CliTests(unittest.TestCase):
         self.assertNotEqual(rc, 0)
 
 
+LAGS = """from weir import signal, Price, lag
+from {helper} import n
+@signal
+def s(close: Price) -> Price:
+    return lag(close, n)
+"""
+
+
+class Files(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+
+    def write(self, name, text) -> str:
+        p = self.tmp / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+        return str(p)
+
+
+class SeveralFiles(Files):
+    """Each file is checked as it is alone, whatever the files before it imported or did."""
+
+    def pair(self, helper="params", at="params.py", files=("sig.py", "sig.py")):
+        """``a``'s helper gives a lag of 1, and ``b``'s a lag of -1, which reads the future."""
+        self.write(f"a/{at}", "n = 1\n")
+        self.write(f"b/{at}", "n = -1\n")
+        return [self.write(f"{d}/{f}", LAGS.format(helper=helper)) for d, f in zip("ab", files)]
+
+    def test_helpers_of_one_name(self):
+        for helper, at in (("params", "params.py"), ("lib.params", "lib/params.py"), ("pkg", "pkg/__init__.py")):
+            for files in (("sig.py", "sig.py"), ("one.py", "two.py")):
+                with self.subTest(helper=helper, files=files):
+                    a, b = self.pair(helper, at, files)
+                    self.assertEqual(_run_cli("check", a).returncode, 0)
+                    for order in ((a, b), (b, a), (a, b, a, b)):
+                        res = _run_cli("check", *order)
+                        self.assertEqual(res.returncode, 1, res.stderr)
+                        self.assertEqual(res.stderr.count("error[W0101]"), order.count(b))
+                        self.assertNotIn(str(Path(a)), res.stderr)
+                    self.assertEqual(_run_cli("check", a, a).returncode, 0)
+
+    def test_errors_in_one_file_leave_the_others(self):
+        _, bad = self.pair()
+        good = self.write("c/sig.py", LAGS.format(helper="params"))
+        self.write("c/params.py", "n = 2\n")
+        broken = self.write("d/sig.py", "import nothing_of_this_name\n")
+        leaves = self.write("e/sig.py", "import os\nos._exit(0)\n")
+        res = _run_cli("check", broken, bad, leaves, str(self.tmp / "gone.py"), good)
+        self.assertEqual(res.returncode, 1)
+        for text in ("error importing", "W0101", "ended the process that checked it (exit code 0)", "file not found"):
+            self.assertEqual(res.stderr.count(text), 1, res.stderr)
+        self.assertEqual(_run_cli("check", good, leaves).returncode, 1)
+
+    def test_what_a_file_changes_stays_its_own(self):
+        a = self.write("a/sig.py", "import os, sys, weir\nweir.lag = None\nos.chdir('/')\nsys.path.clear()\nprint('first')\n")
+        b = self.write("b/sig.py", "import weir\nassert weir.lag is not None\nimport helper\nprint('second')\n")
+        self.write("b/helper.py", "")
+        res = _run_cli("check", a, b)
+        self.assertEqual((res.returncode, res.stdout.split()), (0, ["first", "second"]), res.stderr)
+
+    def test_called_from_python_with_its_output_taken(self):
+        import contextlib
+        import io
+        files = self.pair()
+        for order in (files, files[1:]):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(main(["check", *order]), 1)
+            self.assertEqual(err.getvalue().count("error[W0101]"), 1)
+
+    def test_its_own_helper_before_one_on_the_path(self):
+        """As ``python FILE`` finds it, also when the file's folder is on the path already, further down."""
+        _, b = self.pair()
+        env = os.environ.get("PYTHONPATH")
+        os.environ["PYTHONPATH"] = os.pathsep.join([str(self.tmp / "a"), str(self.tmp / "b")])
+        try:
+            self.assertEqual(_run_cli("check", b).returncode, 1)
+        finally:
+            if env is None:
+                del os.environ["PYTHONPATH"]
+            else:
+                os.environ["PYTHONPATH"] = env
+
+    def test_a_dataclass_with_postponed_annotations(self):
+        a = self.write("a.py", "from __future__ import annotations\nfrom dataclasses import dataclass\n@dataclass\n"
+                               "class C:\n    x: int = 1\n")
+        res = _run_cli("check", a)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+
+STRATEGY = """from weir import Orders, Price, strategy
+from {helper} import n
+@strategy(capital=n)
+def s(open: Price, high: Price, low: Price, close: Price) -> Orders:
+    return Orders(entry=1.0)
+"""
+
+
+class LoadedByOneProgram(Files):
+    """``weir.run`` takes a strategy from its file, as `replay(run_dir)` does: two in one program."""
+
+    def test_helpers_of_one_name(self):
+        from weir.run.program import load
+        for helper, at in (("params_x", "params_x.py"), ("lib_x.params", "lib_x/params.py"), ("pkg_x", "pkg_x/__init__.py")):
+            a, b = (self.write(f"{d}/sig.py", STRATEGY.format(helper=helper)) for d in "ab")
+            for d, n in (("a", 1000), ("b", 2000)):
+                self.write(f"{d}/{at}", f"n = {n}\n")
+            for file, want in ((a, 1000), (b, 2000), (a, 1000)):
+                self.assertEqual(load(file)[0].capital, want, (helper, file))
+            self.write(f"a/{at}", "n = 33000\n")   # changed since: another length, so that no cached bytecode is used
+            self.assertEqual(load(a)[0].capital, 33000)
+
+    def test_the_programs_own_modules_stay(self):
+        import types
+        from weir.run.program import load
+        a = self.write("a/sig.py", STRATEGY.format(helper="params_x"))
+        self.write("a/params_x.py", "n = 1000\n")
+        self.write("mine/params_x.py", "n = 5\n")
+        sys.path.insert(0, str(self.tmp / "mine"))
+        self.addCleanup(sys.path.remove, str(self.tmp / "mine"))
+        self.addCleanup(sys.modules.pop, "params_x", None)
+        import params_x
+        self.assertIsInstance(params_x, types.ModuleType)
+        numpy = sys.modules["numpy"]
+        self.assertEqual(load(a)[0].capital, 1000)
+        self.assertIs(sys.modules["params_x"], params_x)
+        self.assertIs(sys.modules["numpy"], numpy)
+
+
 if __name__ == "__main__":
     unittest.main()

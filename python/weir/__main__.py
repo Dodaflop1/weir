@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import io
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -34,9 +36,8 @@ def _check_file(path: Path) -> bool:
 
     module = importlib.util.module_from_spec(spec)
     parent = str(path.resolve().parent)
-    added_path = parent not in sys.path
-    if added_path:
-        sys.path.insert(0, parent)
+    sys.path.insert(0, parent)  # first, as `python FILE` has it: the file's own helpers come before any others
+    sys.modules[mod_name] = module  # a dataclass, among others, looks its module up there
     try:
         spec.loader.exec_module(module)
     except WeirError as exc:
@@ -53,20 +54,44 @@ def _check_file(path: Path) -> bool:
         return False
     finally:
         sys.modules.pop(mod_name, None)
-        if added_path:
-            try:
-                sys.path.remove(parent)
-            except ValueError:
-                pass
+        try:
+            sys.path.remove(parent)
+        except ValueError:
+            pass
     return True
 
 
+_PASSED, _FAILED = 80, 81  # what a file's own process ends with: a file that ends it itself, with 0, hasn't passed
+_ONE_FILE = ("import sys; sys.argv, sys.path[:] = eval(sys.argv[1]); from pathlib import Path; "
+             "from weir.__main__ import _FAILED, _PASSED, _check_file; "
+             "sys.exit(_PASSED if _check_file(Path(sys.argv.pop())) else _FAILED)")
+
+
+def _check_apart(file: str) -> bool:
+    """``_check_file`` in a process of its own. In one process the second file would get the first one's helpers: two
+    folders can each have a ``params.py``, and Python imports a name once."""
+    def out(stream):
+        try:
+            stream.flush()
+            stream.fileno()
+            return stream
+        except (AttributeError, OSError, ValueError, io.UnsupportedOperation):  # not a real file: pass it on
+            return subprocess.PIPE
+    here = repr(([*sys.argv, file], [str(p) for p in sys.path]))
+    ran = subprocess.run([sys.executable, *subprocess._args_from_interpreter_flags(), "-c", _ONE_FILE, here],
+                         stdout=out(sys.stdout), stderr=out(sys.stderr))
+    for stream, text in ((sys.stdout, ran.stdout), (sys.stderr, ran.stderr)):
+        if text:
+            stream.write(text.decode(errors="replace"))
+    if ran.returncode not in (_PASSED, _FAILED):
+        print(f"weir: {file} ended the process that checked it (exit code {ran.returncode}); signals after that point "
+              "were not checked", file=sys.stderr)
+    return ran.returncode == _PASSED
+
+
 def _cmd_check(files: list[str]) -> int:
-    ok = True
-    for f in files:
-        if not _check_file(Path(f)):
-            ok = False
-    return 0 if ok else 1
+    check = _check_apart if len(files) > 1 else lambda f: _check_file(Path(f))
+    return 0 if all([check(f) for f in files]) else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -89,7 +114,8 @@ def build_parser() -> argparse.ArgumentParser:
             "code, like `python FILE` minus its `if __name__ == \"__main__\"` block: only check "
             "files you trust, and expect any top-level side effects to happen. Within a file, "
             "checking stops at the first signal that fails; that signal's report lists all "
-            "of its errors."
+            "of its errors. Several files are each checked in a process of their own, so none "
+            "gets what another imported or changed."
         ),
     )
     p_check.add_argument("files", nargs="+", metavar="FILE", help="Python file(s) to check.")
