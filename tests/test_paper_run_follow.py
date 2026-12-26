@@ -580,6 +580,34 @@ class Replaced(Live):
     def details(self, run) -> list:
         return [e["detail"] for e in run.events if e["event"] == "replaced"]
 
+    def test_a_byte_order_mark(self):
+        """Windows programs begin a file with one: it is no part of the first line, in a feed's first file and in the
+        one that replaces it. Anywhere else it is a mistake."""
+        df = flat(bars(40))
+        for kind in ("csv", "jsonl"):
+            header, rows = lines(df, kind)
+            for how in ("in place", "another"):
+                with self.subTest(kind=kind, how=how):
+                    path = self.path(f"feed.{kind}")
+                    self.write(path, "\ufeff" + header + "".join(rows[:20]), "in place")
+                    run = Runner(cross, bars=FollowBars(path), run_dir=self.dir(), bar="15min")
+                    for _ in range(20):
+                        run.step()
+                    self.write(path, "\ufeff" + header + "".join(rows[15:]), how)
+                    run.until_end()
+                    self.assertEqual((len(run.equity), self.events(run)), (40, ["start", "replaced", "stop"]))
+                    np.testing.assert_array_equal(run.equity, cross.backtest(bars(40)).equity)
+        with self.subTest("standard input"):
+            text = "\ufeff" + "".join(lines(df, "jsonl")[1])
+            run = Runner(cross, bars=FollowBars("-", format="jsonl", _stream=io.BytesIO(text.encode())), run_dir=self.dir(),
+                         bar="15min").until_end()
+            self.assertEqual(len(run.equity), 40)
+        rows = lines(df, "jsonl")[1]
+        path = self.path("feed.jsonl")
+        self.write(path, "".join(rows[:20]) + "\ufeff" + "".join(rows[20:]), "in place")
+        with self.assertRaisesRegex(DataError, "isn't JSON"):
+            Runner(cross, bars=FollowBars(path), run_dir=self.dir(), bar="15min").until_end()
+
     def test_what_the_first_file_got_while_the_run_was_busy(self):
         """It is read to its end where the system lets a file be replaced while it is open; where it can't be, the
         record says what may be missing."""
