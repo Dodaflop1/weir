@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _PYTHON_DIR = str(Path(__file__).resolve().parent.parent / "python")
 if _PYTHON_DIR not in sys.path:
@@ -147,6 +150,46 @@ class SeveralFiles(Files):
         for text in ("error importing", "W0101", "ended the process that checked it (exit code 0)", "file not found"):
             self.assertEqual(res.stderr.count(text), 1, res.stderr)
         self.assertEqual(_run_cli("check", good, leaves).returncode, 1)
+        alone = _run_cli("check", leaves)
+        self.assertEqual(alone.returncode, 1)
+        self.assertIn("ended the process that checked it (exit code 0)", alone.stderr)
+
+    @unittest.skipUnless(hasattr(os, "fork"), "needs a fork")
+    def test_a_file_that_forks_passes(self):
+        a = self.write("sig.py", "import os\npid = os.fork()\nif not pid:\n    os._exit(0)\nos.waitpid(pid, 0)\n")
+        for files in ((a,), (a, a)):
+            res = _run_cli("check", *files)
+            self.assertEqual((res.returncode, res.stderr), (0, ""))
+
+    def test_more_files_than_a_command_line_holds(self):
+        """A file's own process is given its own name only."""
+        import weir.__main__ as command
+        a = self.write("sig.py", "import sys\nprint(len(sys.argv))\n")
+        gone = [str(self.tmp / ("x" * 200 + f"{i}.py")) for i in range(1000)]
+        with mock.patch.object(sys, "argv", ["weir", "check", a, *gone]):
+            self.assertGreater(len("".join(sys.argv)), 128 * 1024)
+            self.assertTrue(command._check_apart(a))
+
+    @unittest.skipUnless(os.name == "posix", "signals")
+    def test_a_request_to_end_reaches_the_file(self):
+        note = self.tmp / "pid"
+        body = f"import os, signal, time\n{{}}\nopen({str(note)!r}, 'w').write(str(os.getpid()))\ntime.sleep(60)\n"
+        quick = self.write("quick.py", body.format(""))
+        deaf = self.write("deaf.py", body.format("signal.signal(signal.SIGTERM, signal.SIG_IGN)"))
+        env = {**os.environ, "PYTHONPATH": _PYTHON_DIR}
+        for number, slow in ((signal.SIGTERM, quick), (signal.SIGHUP, quick), (signal.SIGTERM, deaf), (signal.SIGINT, quick)):
+            with self.subTest(number=number, file=slow):
+                note.unlink(missing_ok=True)
+                p = subprocess.Popen([sys.executable, "-m", "weir", "check", slow, slow], env=env, stderr=subprocess.DEVNULL)
+                end = time.monotonic() + 30
+                while not (note.exists() and note.read_text()) and time.monotonic() < end:
+                    time.sleep(0.02)
+                p.send_signal(number)
+                self.assertNotEqual(p.wait(30), 0)
+                if number != signal.SIGINT:
+                    self.assertEqual(p.returncode, -number)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(int(note.read_text()), 0)
 
     def test_what_a_file_changes_stays_its_own(self):
         a = self.write("a/sig.py", "import os, sys, weir\nweir.lag = None\nos.chdir('/')\nsys.path.clear()\nprint('first')\n")
@@ -206,6 +249,30 @@ class LoadedByOneProgram(Files):
                 self.assertEqual(load(file)[0].capital, want, (helper, file))
             self.write(f"a/{at}", "n = 33000\n")   # changed since: another length, so that no cached bytecode is used
             self.assertEqual(load(a)[0].capital, 33000)
+
+    def test_from_several_threads(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from weir.run.program import load
+        files = {}
+        for d, n in (("a", 1000), ("b", 2000), ("c", 3000)):
+            files[self.write(f"{d}/sig.py", STRATEGY.format(helper="params_x"))] = n
+            self.write(f"{d}/params_x.py", f"import time\ntime.sleep(0.001)\nn = {n}\n")
+        before = list(sys.path)
+        with ThreadPoolExecutor(6) as pool:
+            for same in (1, 3):
+                todo = list(files)[:same] * (60 // same)
+                self.assertEqual([p.capital for p, _, _ in pool.map(load, todo)], [files[f] for f in todo])
+        self.assertEqual(sys.path, before)
+
+    def test_a_strategy_whose_file_loads_another(self):
+        from weir.run.program import load
+        b = self.write("b/sig.py", STRATEGY.format(helper="params_x"))
+        self.write("b/params_x.py", "n = 2000\n")
+        self.write("a/params_x.py", "n = 1000\n")
+        a = self.write("a/sig.py", f"import params_x\nfrom weir.run.program import load\nother = load({b!r})[0]\n"
+                                   "import params_x as again\nassert again is params_x\n" + STRATEGY.format(helper="params_x"))
+        got, _, _ = load(a + ":s")
+        self.assertEqual((got.capital, got.fn.__globals__["other"].capital), (1000, 2000))
 
     def test_the_programs_own_modules_stay(self):
         import types

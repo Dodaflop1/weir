@@ -12,6 +12,7 @@ import importlib.util
 import os
 import sys
 import sysconfig
+import threading
 import traceback
 
 from ..diagnostics import WeirError
@@ -67,6 +68,7 @@ def bar_us(program, bar) -> int | None:
     return us
 
 
+_loading = threading.RLock()  # one at a time: they share `sys.modules`; a strategy's file may itself load another
 _brought: dict = {}  # name -> module: the helpers of the strategy files loaded so far
 
 
@@ -122,20 +124,21 @@ def load(source: str):
         raise StrategyError(f"the strategy's file isn't there: {path}")
     parent = os.path.dirname(path)
     mod_name = f"_weir_run_{abs(hash(path))}"
-    spec = importlib.util.spec_from_file_location(mod_name, path)
-    module = importlib.util.module_from_spec(spec)
-    sys.path.insert(0, parent)
-    try:
-        with _helpers_of(parent):
-            sys.modules[mod_name] = module  # a dataclass, among others, looks its module up there
-            spec.loader.exec_module(module)
-    except WeirError:
-        raise
-    except (Exception, SystemExit) as e:  # noqa: BLE001 - whatever the user's own code raises
-        raise StrategyError(f"{path} can't be imported: {type(e).__name__}: {e}{_where(e, path)}") from e
-    finally:
-        if parent in sys.path:
-            sys.path.remove(parent)
+    with _loading:
+        spec = importlib.util.spec_from_file_location(mod_name, path)
+        module = importlib.util.module_from_spec(spec)
+        sys.path.insert(0, parent)
+        try:
+            with _helpers_of(parent):
+                sys.modules[mod_name] = module  # a dataclass, among others, looks its module up there
+                spec.loader.exec_module(module)
+        except WeirError:
+            raise
+        except (Exception, SystemExit) as e:  # noqa: BLE001 - whatever the user's own code raises
+            raise StrategyError(f"{path} can't be imported: {type(e).__name__}: {e}{_where(e, path)}") from e
+        finally:
+            if parent in sys.path:
+                sys.path.remove(parent)
     from ..orders import Strategy
     found = {k: v for k, v in vars(module).items() if isinstance(v, Strategy) or is_portfolio(v)}
     if name is None:
