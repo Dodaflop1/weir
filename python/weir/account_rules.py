@@ -33,6 +33,7 @@ import numpy as np
 
 from . import engine_py
 from .diagnostics import Diagnostic
+from .clock import scalar_us
 from .engine_py import EV_DAILY, EV_DRAWDOWN, EV_PASS, FLAT_TIME, REVERSE
 
 __all__ = ["AccountRules", "DailyLoss", "MaxDrawdown", "before_close"]
@@ -151,6 +152,11 @@ def _tod_us(text) -> float | None:
 
 def _start_us(x) -> float | None:
     import pandas as pd
+    if isinstance(x, (int, float, np.number)) and not isinstance(x, bool):  # microseconds, as everywhere
+        try:
+            return scalar_us(x, "start")
+        except ValueError:
+            return None
     try:
         ts = pd.Timestamp(x)
     except (TypeError, ValueError):

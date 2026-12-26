@@ -49,20 +49,16 @@ import math
 
 import numpy as np
 
+from . import clock
 from .frames import one_column
 from .panel import named
 
 __all__ = ["funding_per_bar"]
 
 
-def _us(values) -> np.ndarray:
-    """Timestamps as int64 microseconds since the epoch (UTC; naive times are read as UTC)."""
-    import pandas as pd
-
-    idx = pd.DatetimeIndex(pd.to_datetime(values))
-    if idx.tz is not None:
-        idx = idx.tz_convert("UTC").tz_localize(None)
-    return idx.as_unit("us").asi8.astype(np.int64)
+def _us(values, name) -> np.ndarray:
+    """Timestamps as int64 microseconds since the epoch (UTC; naive times are read as UTC, numbers as microseconds)."""
+    return clock.times_us(values, name).astype(np.int64)
 
 
 def neumaier(values) -> float:
@@ -115,13 +111,14 @@ def funding_per_bar(events, bars, *, bar, instrument=None):
     is charged on) and, for a panel, ``instrument``. ``bars``: one
     instrument's frame indexed by timestamp, or a long panel indexed by
     (timestamp, instrument); it needs a ``close`` column when the events have
-    no marks. ``bar``: the bar length (``"1D"``, ``"15min"``, ...), the same as
+    no marks. Whole-number times, in either, are microseconds since 1970. ``bar``: the bar length (``"1D"``, ``"15min"``, ...), the same as
     the strategy's ``bar=``. ``instrument``: for one instrument's bars, the
     name its events carry (otherwise every event is taken).
 
     Returns a float Series aligned with ``bars.index``, named ``funding``."""
     import pandas as pd
 
+    from . import checks
     from .orders import _duration_us
 
     bar_us = _duration_us(bar, "bar")
@@ -133,7 +130,8 @@ def funding_per_bar(events, bars, *, bar, instrument=None):
         if col not in ev:
             raise KeyError(f"the events need a {col!r} column")
     has_mark = "mark" in ev
-    known_all = _us(ev["known_at"])
+    known_all = _us(ev["known_at"], "known_at")
+    checks.time_unit("known_at", ev["known_at"], known_all, event=True)
     rate = ev["rate"].to_numpy(dtype=float)
     mark = ev["mark"].to_numpy(dtype=float) if has_mark else np.ones(len(ev))
     products = rate * mark if has_mark else rate
@@ -147,9 +145,9 @@ def funding_per_bar(events, bars, *, bar, instrument=None):
         if names is None:
             raise KeyError("a panel's events need an 'instrument' column")
         if index.nlevels == 2:
-            from . import checks
             checks.index_way(index, "bars")
-        t_all = _us(index.get_level_values(0))
+        t_all = _us(index.get_level_values(0), "the index")
+        checks.time_unit("the index", index.levels[0], t_all)
         insts = np.asarray(index.get_level_values(1), dtype=object)
         close_all = bars["close"].to_numpy(dtype=float) if not has_mark else np.zeros(len(bars))
         for name in pd.unique(insts):
@@ -158,7 +156,8 @@ def funding_per_bar(events, bars, *, bar, instrument=None):
             sel = named(names, name)
             out[rows] = _one(t_all[rows], close_all[rows], known_all[sel], products[sel], has_mark, bar_us)
     else:
-        t_us = _us(index)
+        t_us = _us(index, "the index")
+        checks.time_unit("the index", index, t_us)
         if np.any(np.diff(t_us) <= 0):
             raise ValueError("one instrument's bars must have increasing timestamps")
         sel = np.ones(len(known_all), dtype=bool) if instrument is None or names is None else named(names, instrument)

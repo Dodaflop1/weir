@@ -2357,10 +2357,10 @@ def check_continuous(series, spec: Spec, *, start=None, end=None, calendar=None,
     it automatically (D11). Returns the rows found as a DataFrame (time, return, contract)."""
     import pandas as pd
     s = series.dropna()
-    idx = pd.DatetimeIndex(s.index)
+    from .clock import as_index, to_us
+    idx = as_index(s.index, "series")
     if idx.tz is None:
         idx = idx.tz_localize("UTC")
-    from .clock import to_us
     t = np.asarray(to_us(idx, "series"), dtype=np.float64)
     c = s.to_numpy(dtype=np.float64)
     ret = np.r_[np.nan, c[1:] / c[:-1] - 1.0]

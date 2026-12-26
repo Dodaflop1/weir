@@ -336,13 +336,17 @@ def _long(bars, name="bars"):
 
 
 def _times_us(index) -> np.ndarray:
-    import pandas as pd
+    from .clock import times_us
+    return times_us(index, "bars")
 
-    from .clock import to_us
-    idx = pd.DatetimeIndex(index)
-    if idx.tz is None:
-        idx = idx.tz_localize("UTC")
-    return np.asarray(to_us(idx, "bars"), dtype=np.float64)
+
+def _check_units(actions, long) -> None:
+    """W0983, for the functions that read the actions table and the bars outside a backtest."""
+    from . import checks
+    cols = _columns(actions)
+    if "effective" in cols:
+        checks.time_unit("effective", cols["effective"], None, event=True)
+    checks.time_unit("the index", long.index.levels[0], None)
 
 
 def unadjust(bars, actions, as_of, *, prices=("open", "high", "low", "close"), volumes=(), tz: str | None = None):
@@ -362,6 +366,7 @@ def unadjust(bars, actions, as_of, *, prices=("open", "high", "low", "close"), v
     from .expr import dividend_factor
     ev = events(actions, tz=tz)
     long, single = _long(bars)
+    _check_units(actions, long)
     out = long.copy()
     cutoff = float(_instants(pd.Series([as_of]), tz, "as_of", "end")[0])
     ev = ev[effective_us(ev, tz) <= cutoff]
@@ -450,6 +455,7 @@ def split_column(bars, actions, *, tz: str | None = None):
     import pandas as pd
     ev = events(actions, tz=tz)
     long, single = _long(bars)
+    _check_units(actions, long)
     out = np.ones(len(long))
     inst_level = long.index.get_level_values(1)
     t_all = _times_us(long.index.get_level_values(0))

@@ -4120,13 +4120,9 @@ class PanelResult(Tables):
         return self._margin
 
     def _times_us(self) -> list:
-        import pandas as pd
-        out = []
-        for n in self.instruments:
-            t = pd.DatetimeIndex(self._times[self._rows[n]]) if len(self._rows[n]) else None
-            if t is not None:
-                out.append(t.as_unit("us").asi8)
-        return out
+        from .clock import times_us
+        return [times_us(self._times[rows], "the index") for rows in (self._rows[n] for n in self.instruments)
+                if len(rows)]
 
     def stats(self, periods=252, freq="B", benchmark=None, rf=0.0) -> dict:
         """``Result.stats`` for the whole account: the account's equity, every

@@ -389,6 +389,16 @@ def units(name: str, raw, us, event: bool = False) -> Finding | None:
         np.zeros(0, dtype=np.int64))
 
 
+def time_unit(name: str, raw, us, event: bool = False) -> None:
+    """W0983 for the times ``raw`` of a function that reads them itself, outside a backtest (``us``: the same, as read;
+    None to read them here)."""
+    if not len(raw) or _numbers(raw) not in ("number", "float"):
+        return
+    if us is None:
+        us = clock.to_us(frames.time_values(raw), name)
+    warn(safely(units, name, raw, np.unique(us), event))
+
+
 def pushed_unit(label: str, known_at, us: float, told: set) -> None:
     """W0983 for the ``known_at`` of an event pushed to a live object, once per object (``told``: its codes shown)."""
     if abs(us) < 2.2e13 and "W0983" not in told:  # any other number can only be microseconds

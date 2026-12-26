@@ -33,6 +33,7 @@ from statistics import NormalDist
 import numpy as np
 
 from . import durations
+from .clock import as_index
 from .frames import pandas_float64
 from .sums import aligned, dot, matmul
 
@@ -742,7 +743,14 @@ def walk_forward(returns, *, train, test, anchored: bool = True, select="sharpe"
             raise ValueError("train= and test= as durations need returns with a DatetimeIndex")
         key = index
         tr, te = _window_length(train, "train="), _window_length(test, "test=")
-        start = pd.Timestamp(first_test) if first_test is not None else key[0] + tr
+        if first_test is None:
+            start = key[0] + tr
+        elif isinstance(first_test, (int, float, np.number)):  # microseconds, as everywhere
+            start = as_index([first_test], "first_test")[0]
+            if key.tz is not None:
+                start = start.tz_localize("UTC").tz_convert(key.tz)
+        else:
+            start = pd.Timestamp(first_test)
         if start.tzinfo is None and key.tz is not None:
             start = start.tz_localize(key.tz)
         if not key.is_monotonic_increasing:

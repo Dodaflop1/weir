@@ -121,6 +121,26 @@ def scalar_us(v, name="t") -> float:
     return float(to_us(np.array([v], dtype=np.float64), name)[0])
 
 
+def as_index(values, name="t"):
+    """Times in any form a user may give them, as a pandas ``DatetimeIndex``: numbers are microseconds since 1970
+    (UTC), as everywhere in Weir, where pandas alone takes them for nanoseconds. Text is read by pandas, and datetimes
+    keep their time zone."""
+    import pandas as pd
+
+    if isinstance(values, pd.DatetimeIndex):
+        return values
+    given = values if isinstance(values, (pd.Series, pd.Index)) else pd.Index(values)
+    kind = getattr(given.dtype, "kind", "O")
+    if kind in "iuf" or (kind == "O" and any(isinstance(v, (int, float, np.number)) for v in given)):
+        return pd.DatetimeIndex(pd.to_datetime(to_us(given, name).astype(np.int64), unit="us"))
+    return pd.DatetimeIndex(pd.to_datetime(given))
+
+
+def times_us(values, name="t") -> np.ndarray:
+    """``as_index`` as float microseconds since the epoch; naive times are UTC."""
+    return np.asarray(to_us(as_index(values, name), name), dtype=np.float64)
+
+
 def dates_to_us(dates, tz: str, at: str = "end") -> np.ndarray:
     """Dates (``datetime64[D]``) as instants, float µs: with ``at="end"``, the end of each local day in ``tz``,
     i.e. the next local midnight (design 0023, D2). A midnight that doesn't exist (a DST change at midnight) is

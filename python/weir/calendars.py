@@ -53,7 +53,7 @@ import re
 
 import numpy as np
 
-from . import durations
+from . import clock, durations
 from .clock import zone_and_shift
 
 UTC = _dt.timezone.utc
@@ -1273,7 +1273,7 @@ def restamp_daily(data, calendar, *, hours="regular"):
         from . import checks
         checks.index_way(data.index, "data")
     labels = data.index.get_level_values(0) if multi else data.index
-    labels = pd.DatetimeIndex(labels)
+    labels = clock.as_index(labels, "the index")
     if labels.tz is not None:
         labels = labels.tz_localize(None)
     if labels.hasnans:
