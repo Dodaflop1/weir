@@ -593,6 +593,18 @@ impl Portfolio {
         self.comm_at(q, self.price_of(px + side * self.adv)) + self.money(q, self.adv)
     }
 
+    /// What the order for a change of `d` of money in lane `i` is charged on the pre-trade basis: the commission
+    /// estimated before the costs, in `q_comm`, or its own if there was none, plus the adverse move on its units.
+    /// Mirrors `engine_py`'s `_pre_cost`.
+    fn pre_cost(&self, i: usize, d: f64) -> f64 {
+        let Some((q, side)) = self.trade(i, d) else { return 0.0 };
+        let mut comm = self.q_comm[i];
+        if comm == 0.0 {
+            comm = self.comm_at(q, self.price_of(self.px[i] + side * self.adv));
+        }
+        comm + self.money(q, self.adv)
+    }
+
     /// The commission part of `cost` (the pre-trade basis books it on each fill).
     #[inline]
     fn commission(&self, i: usize, d: f64) -> f64 {
@@ -1006,11 +1018,21 @@ impl Portfolio {
         let (mut x_cost, mut v_after);
         if self.pre_trade {
             x_cost = self.base(t_eq, g, size);
-            let mut acc = Neumaier::default();
-            for &i in &self.idx[..k] {
-                acc.add(self.cost(i, self.w[i] * x_cost - self.c[i]));
+            if self.comm.order != 0.0 {
+                // set aside what the orders are charged: the costs can make or undo one (§14)
+                for m in 0..k {
+                    let i = self.idx[m];
+                    self.q_comm[i] = self.commission(i, self.w[i] * x_cost - self.c[i]);
+                }
+                let charged = |i: usize, x: f64| self.pre_cost(i, self.w[i] * self.base(x, g, size) - self.c[i]);
+                v_after = solve_equity(t_eq, &self.idx[..k], charged);
+            } else {
+                let mut acc = Neumaier::default();
+                for &i in &self.idx[..k] {
+                    acc.add(self.cost(i, self.w[i] * x_cost - self.c[i]));
+                }
+                v_after = t_eq - acc.value();
             }
-            v_after = t_eq - acc.value();
         } else {
             v_after = solve_equity(t_eq, &self.idx[..k], |i, x| self.cost(i, self.w[i] * self.base(x, g, size) - self.c[i]));
             x_cost = v_after;
@@ -1062,10 +1084,10 @@ impl Portfolio {
                 d = 0.0;
             }
             if self.pre_trade {
-                let before = self.w[i] * x_cost - self.c[i];
-                self.q_comm[i] = self.commission(i, before);
-                let own = self.q_comm[i] == 0.0 && d != 0.0 && before != 0.0 && self.comm.order != 0.0;
-                if own && !self.noise(i, before) {
+                if self.comm.order == 0.0 {
+                    self.q_comm[i] = self.commission(i, self.w[i] * x_cost - self.c[i]);
+                } else if self.q_comm[i] == 0.0 && d != 0.0 {
+                    // an order that only the costs make pays its own commission
                     let side = if d > 0.0 { self.adv } else { -self.adv };
                     self.q_comm[i] = self.comm_at(d, self.price_of(self.px[i] + side));
                 }

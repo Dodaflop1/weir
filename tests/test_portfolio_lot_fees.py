@@ -19,7 +19,7 @@ from test_portfolio_noise import ENGINES, frame  # noqa: E402
 from weir import Costs, Price, Ratio, Weights, portfolio  # noqa: E402
 
 LIMIT = D(2) ** -40
-BASES = ("solve",)
+BASES = ("solve", "pre_trade")
 SEEDS, FIRST = (int(os.environ.get(f"WEIR_LOT_FEES_{x}", d)) for x, d in (("N", "200"), ("FIRST", "0")))
 
 

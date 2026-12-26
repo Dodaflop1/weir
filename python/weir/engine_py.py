@@ -6329,6 +6329,16 @@ class Portfolio:
         q, side = self._trade(i, d)
         return 0.0 if q == 0.0 else self._comm_at(q, self._p(self._px[i] + side * self.adv))
 
+    def _pre_cost(self, i, d) -> float:
+        """What the order for a change of ``d`` of money in lane ``i`` is charged on the pre-trade basis: the
+        commission estimated before the costs, in ``_comm``, or its own if there was none, plus the adverse move on
+        its units."""
+        q, side = self._trade(i, d)
+        if q == 0.0:
+            return 0.0
+        comm = self._comm[i] if self._comm[i] != 0.0 else self._comm_at(q, self._p(self._px[i] + side * self.adv))
+        return comm + self._money(q, self.adv)
+
     def _trade(self, i, d) -> tuple:
         """The units and the side that a change of ``d`` of money in lane ``i`` pays for: without a commission per
         order, ``d`` as it is; with one, the order that ``d`` makes (§14). At a price at or below 0 a notional gives no
@@ -6772,11 +6782,17 @@ class Portfolio:
             return self._only_closes(k, equity) if closes else NAN
         if self.pre_trade:
             x_cost = T if base is None else base(T)
-            acc = _Neumaier()
-            for m in range(k):
-                i = idx[m]
-                acc.add(self._cost(i, ww[i] * x_cost - cv[i]))
-            v_after = T - acc.value()
+            if self.c_order != 0.0:  # set aside what the orders are charged: the costs can make or undo one (§14)
+                for m in range(k):
+                    i = idx[m]
+                    comm[i] = self._commission(i, ww[i] * x_cost - cv[i])
+                v_after = solve_equity(T, ww, cv, idx, k, self._pre_cost, base)
+            else:
+                acc = _Neumaier()
+                for m in range(k):
+                    i = idx[m]
+                    acc.add(self._cost(i, ww[i] * x_cost - cv[i]))
+                v_after = T - acc.value()
         else:
             v_after = (solve_equity(T, ww, cv, idx, k, self._cost) if base is None else
                        solve_equity(T, ww, cv, idx, k, self._cost, base))
@@ -6811,9 +6827,9 @@ class Portfolio:
                              and abs(self._money(d, px[i])) < self.min_notional):
                 d = 0.0
             if self.pre_trade:
-                before = ww[i] * x_cost - cv[i]
-                comm[i] = self._commission(i, before)
-                if comm[i] == 0.0 and d != 0.0 and before != 0.0 and self.c_order != 0.0 and not self._noise(i, before):
+                if self.c_order == 0.0:
+                    comm[i] = self._commission(i, ww[i] * x_cost - cv[i])
+                elif comm[i] == 0.0 and d != 0.0:  # an order that only the costs make pays its own commission
                     comm[i] = self._comm_at(d, self._p(px[i] + (self.adv if d > 0.0 else -self.adv)))
             if self.at_close:
                 q[i] = d
