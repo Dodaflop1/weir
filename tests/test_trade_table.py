@@ -55,7 +55,7 @@ def reference_trades_from_bars(bars) -> tuple:
     types = {"entry_bar": np.int64, "exit_bar": np.int64, "side": np.int64, "qty": float, "entry_price": float,
              "exit_price": float, "reason": object, "pnl": float}
     df = pd.DataFrame({c: np.array([r[c] for r in rows], dtype=types[c]) for c in cols})
-    if bars.index is not None and len(df) and not isinstance(bars.index, pd.RangeIndex):
+    if bars.index is not None and not isinstance(bars.index, pd.RangeIndex):  # with no trades too
         df.insert(1, "entry_time", bars.index[df["entry_bar"].to_numpy()])
         df.insert(3, "exit_time", bars.index[df["exit_bar"].to_numpy()])
     return df, cur

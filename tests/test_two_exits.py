@@ -845,7 +845,7 @@ def slot2_before_entry(bars):
     cols = ["entry_bar", "exit_bar", "side", "qty", "entry_price", "exit_price", "reason", "pnl"]
     types = {"entry_bar": np.int64, "exit_bar": np.int64, "side": np.int64, "reason": object}
     df = pd.DataFrame({c: np.array([r[c] for r in rows], dtype=types.get(c, float)) for c in cols})
-    if len(df) and not isinstance(bars.index, pd.RangeIndex):
+    if not isinstance(bars.index, pd.RangeIndex):
         df.insert(1, "entry_time", bars.index[df["entry_bar"].to_numpy()])
         df.insert(3, "exit_time", bars.index[df["exit_bar"].to_numpy()])
     return df, cur
