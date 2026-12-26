@@ -1978,7 +1978,9 @@ class SplitsMixin:
             sp._dump()
             return fed
         self._split_used = {}
-        self._splits_by_time = True
+        waiting = self._live_splits().pending  # from the table, or pushed before
+        self._splits_by_time = bool(waiting.get(None)) or any(
+            waiting.get(inst) for inst in {*data.index.get_level_values(1)}) if waiting else False
         try:
             res, long = super()._feed(data, events)
             long.src[SPLIT_INPUT] = np.array([self._split_used[float(t), inst] for t, inst in

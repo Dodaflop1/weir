@@ -455,6 +455,18 @@ def _text_times(index):
 _ISO = re.compile(r"\d{4}-\d\d-\d\d(?:([ T])(\d\d:\d\d)((:\d\d)(\.\d{1,6})?)?(Z|[+-]\d\d:?\d\d)?)?")
 
 
+def _not_daily(times) -> bool:
+    """Whether counting each bar as one business day is far off: the bars' times, over the business days they span.
+    One for daily bars, a little less with holidays and gaps, a fifth for weekly ones, 1.4 with every weekend."""
+    if times.tz is not None:
+        times = times.tz_convert("UTC").tz_localize(None)
+    days = np.asarray(times.dropna().unique()).astype("datetime64[D]")
+    if len(days) < 3:
+        return False
+    ratio = len(days) / max(int(np.busday_count(days.min(), days.max() + np.timedelta64(1, "D"))), 1)
+    return not 0.5 <= ratio <= 1.25
+
+
 def _text_dates(name: str, index) -> Finding:
     """W0983 for an index of dates written as text: a backtest counts its rows, not their times."""
     return Finding("W0983", len(index), (
@@ -488,7 +500,7 @@ def given(name: str, inputs, src: dict, index, arrays, account: bool = False) ->
             found.append(safely(w0937, us, lambda r: str(index[r]), rows, several is not None))
     found.append(several)
     found += [safely(units, n, src[n], arrays[i]) for i, n in own]
-    if text is not None and account:
+    if text is not None and account and safely(_not_daily, text):
         found.append(_text_dates(name, given_index))
     return [f for f in found if f is not None]
 

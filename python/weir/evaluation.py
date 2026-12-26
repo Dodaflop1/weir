@@ -35,8 +35,9 @@ def forward_returns(prices, k: int = 1) -> np.ndarray:
 
     On a panel, indexed by (time, instrument), each instrument's next ``k`` ticks are its own, in time order, and its
     last ``k`` are NaN; the returns are in the order of the rows. A wide table, with a column per instrument, works
-    too, and so do one instrument's prices indexed by (date, time of day). An array has no index: give a panel's
-    prices as a pandas Series."""
+    too, and so do one instrument's prices indexed by (date, time of day). If the second
+    level holds numbers such as 930, its name has to say what they are (``time`` or ``instrument``). An array has no
+    index: give a panel's prices as a pandas Series."""
     index = getattr(prices, "index", None)
     levels = getattr(index, "nlevels", 1)
     if levels == 1:
@@ -45,9 +46,9 @@ def forward_returns(prices, k: int = 1) -> np.ndarray:
         raise ValueError(f"`forward_returns` takes the prices of one instrument, or of a panel indexed by (time, "
                          f"instrument); this index has {levels} levels: {list(index.names)}")
     from . import checks
-    if _times_of_day(index.levels[1]):  # (date, time of day): one instrument, in the order of its rows
-        return _forward_returns(np.asarray(prices), k)
     checks.index_way(index, "prices")
+    if _by_time_of_day(index):  # in the order of its rows
+        return _forward_returns(np.asarray(prices), k)
     p = np.asarray(prices, dtype=np.float64)
     out = np.full_like(p, np.nan)
     when = np.argsort(index.get_level_values(0), kind="stable")
@@ -58,17 +59,50 @@ def forward_returns(prices, k: int = 1) -> np.ndarray:
     return out
 
 
-def _times_of_day(level) -> bool:
-    """Whether an index's level holds times of day, which no instrument is named after: ``datetime.time``, durations
-    within a day, or text such as 09:30 or 09:30:00. Numbers such as 930 can be ids, and aren't taken for times."""
-    values = level.tolist()
+def _by_time_of_day(index) -> bool:
+    """Whether ``index`` is one instrument's, by (date, time of day): the first level holds dates, and the second is
+    named after a time or an hour, or holds what no instrument is named after: ``datetime.time``, durations within a
+    day, or text such as 9:30, 09:30:00 or 9:30 AM. Whole numbers such as 930, which can be times or ids, are refused
+    unless the names say which."""
+    from . import index_order
+    dates, level = (lv[np.unique(c[c >= 0])] for lv, c in zip(index.levels, index.codes))
+    if not len(level) or index_order._kind(dates) in (None, "numbers"):
+        return False
+    name = index.names[1]
+    if index_order._says(name, _CLOCK_NAME):
+        return True
     if level.dtype.kind == "m":
-        return bool(len(level)) and bool(((level >= _dt.timedelta(0)) & (level < _dt.timedelta(days=1))).all())
-    return bool(values) and (all(isinstance(v, _dt.time) for v in values) or
-                             all(isinstance(v, str) and _CLOCK.fullmatch(v) for v in values))
+        return bool(((level >= _dt.timedelta(0)) & (level < _dt.timedelta(days=1))).all())
+    values = level.tolist()
+    if all(isinstance(v, _dt.time) for v in values) or all(isinstance(v, str) and _CLOCK.fullmatch(v) for v in values):
+        return True
+    if not index_order._says(name, index_order._INSTRUMENT) and _clock_numbers(values):
+        some = " and ".join(repr(v) for v in (values[0], values[-1]))
+        raise ValueError("`forward_returns` can't tell what the second level of the index holds: numbers such as "
+                         f"{some} can be times of day or instruments. Name the levels: `prices.index.names = "
+                         "[\"date\", \"time\"]` for one instrument's prices, or `[\"date\", \"instrument\"]` for a panel's")
+    return False
 
 
-_CLOCK = re.compile(r"([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d+)?)?")
+def _clock_numbers(values) -> bool:
+    """Whether whole numbers, or text of them, can all be times of day: HHMM, or HHMMSS with whole minutes. Numbers
+    below 100 alone (0, 1, 2, ...) aren't taken for minutes past midnight."""
+    try:
+        x = np.array([float(v) for v in values])
+    except (TypeError, ValueError):
+        return False
+    if not np.all((x >= 0) & (x == np.floor(x))) or x.max() < 100:
+        return False
+    if x.max() >= 10_000:
+        if np.any(x % 100):
+            return False
+        x = x // 100
+    return bool(np.all((x <= 2400) & (x % 100 < 60)))
+
+
+_CLOCK_NAME = re.compile(r"time|hour")
+_CLOCK = re.compile(r"\s*(([01]?\d|2[0-4]):[0-5]\d(:[0-5]\d(\.\d+)?)?\s*([AaPp]\.?[Mm]\.?|Z|[+-]\d\d:?\d\d)?"
+                    r"|(0?\d|1[0-2])\s*[AaPp]\.?[Mm]\.?)\s*")
 
 forward_returns._original = _forward_returns
 

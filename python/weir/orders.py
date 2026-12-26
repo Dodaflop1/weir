@@ -2624,6 +2624,16 @@ def split_defaults(prog, long, g) -> None:
     long.src[SPLIT_INPUT] = out
 
 
+def splits_among(table, instruments) -> bool:
+    """Whether an actions table has a split of one of ``instruments``."""
+    ev = _quiet_events(table)
+    split = np.asarray(ev["split"], dtype=np.float64) != 1.0
+    if "instrument" not in ev or not split.any():
+        return bool(split.any())
+    inst = ev["instrument"].to_numpy()
+    return any(bool((split & panel.named(inst, name)).any()) for name in instruments)
+
+
 def check_split(prog, layout) -> None:
     """A ``_split`` column must be finite and above 0 on every row (design 0020): q new shares per old, 1 for
     none."""
@@ -4319,14 +4329,30 @@ def flat_intents(out, v: dict, bar, t) -> list:
              "reason": "flat_time"}]
 
 
-def on_close(v: dict) -> list:
+def hidden_flat(v: dict, close, t, bar) -> bool:
+    """Whether the flat-by rule closed a position at this bar's close in an exit that no column shows: at a futures
+    roll's open the old position's exit took the only slot, and an entry then filled. ``rule_fill`` then holds the
+    bar's ``close``, which the rule filled at. A stop or an account rule's level inside the bar leaves another price
+    there, or none, and the clock (the bar's time ``t`` and length ``bar``, µs) says whether the rule was due."""
+    if close is None or t is None or math.isnan(v["entry_price"]) or v["position"] != 0.0:
+        return False
+    if not t + 2.0 * bar > v["flat_at"]:  # NaN: no `flat_by`
+        return False
+    at = v.get("rule_fill", math.nan)
+    if math.isnan(at) or engine_py.FLAT_TIME in (v["exit_reason"], v.get("exit2_reason")):
+        return False
+    return math.isclose(at, close, rel_tol=1e-12)
+
+
+def on_close(v: dict, close=None, t=None, bar=None) -> list:
     """The market-on-close order for this bar's close: flatten any position. With account rules (design 0037,
     D6), the flat-by flatten at this close (decided from the clock: the next bar would end after the flat-by
-    time) is one too, with reason ``"flat_time"``."""
+    time) is one too, with reason ``"flat_time"``. ``close``, ``t`` and ``bar``:
+    ``hidden_flat``'s."""
     out = [{"type": "market_on_close", "reason": "close"}] if v["on_close"] == 1.0 else []
     flat = v.get("exit_reason") == engine_py.FLAT_TIME or v.get("exit2_reason") == engine_py.FLAT_TIME
     # not the flatten at the open after a gap (W0962): no entry fills on that one's bar, but a late reversal's does
-    if flat and (v.get("flat_gap") == 0.0 or not math.isnan(v["entry_price"])):
+    if flat and (v.get("flat_gap") == 0.0 or not math.isnan(v["entry_price"])) or hidden_flat(v, close, t, bar):
         out.append({"type": "market_on_close", "reason": "flat_time"})
     return out
 
@@ -4443,9 +4469,10 @@ def evaluation_view(v: dict) -> dict:
             "level": v["rule_level"], "entries": v["entry_blocked"] == 0.0, "flat_at": flat_at, "trades_left": left}
 
 
-def _step(strategy, v: dict, held=math.nan, t=None, old=None) -> "Step":
+def _step(strategy, v: dict, held=math.nan, t=None, old=None, close=None) -> "Step":
     """A ``Step`` from one bar's padded columns. ``held``: ``account_fills``'; ``t``: the bar's time in µs; ``old``:
-    ``too_old``'s (None: a step rebuilt from columns, which lists the entry)."""
+    ``too_old``'s (None: a step rebuilt from columns, which lists the entry); ``close``: the bar's close, for a futures
+    strategy with account rules."""
     m = margin_view(v) if strategy.margin is not None else None
     adverse = strategy.ir.percent_costs or strategy.ir.cost_series
     cap = None if strategy.capacity is None or strategy._account_params is not None else strategy._capacity_params[0]
@@ -4457,8 +4484,8 @@ def _step(strategy, v: dict, held=math.nan, t=None, old=None) -> "Step":
     if waiting:
         orders = [it for it in orders if it not in waiting]
     if strategy._account_params is not None:
-        out = Step(v, orders, account_fills(fills(v, adverse=adverse), v, held), on_close(v), margin=m,
-                   evaluation=evaluation_view(v))
+        out = Step(v, orders, account_fills(fills(v, adverse=adverse), v, held),
+                   on_close(v, close, t, strategy._account_params[-1]), margin=m, evaluation=evaluation_view(v))
     elif cap is None:
         out = Step(v, orders, fills(v, adverse=adverse), on_close(v), margin=m)
     else:
@@ -4527,10 +4554,14 @@ class LiveStrategy(LiveSignal):
         self.liquidations += int(v["exit_reason"] == engine_py.LIQUIDATION) + int(
             v["exit2_reason"] == engine_py.LIQUIDATION)
         self._held = v["position"]
-        t = None
-        if self.signal._account_params is not None and math.isnan(v["equity"]) and v["position"] != 0.0:
-            t = live_split_time(self.signal, named or dict(zip(self._names, values)), required=False)
-        return _step(self.signal, v, held, t, self._old_cost)
+        t = close = None
+        if self.signal._account_params is not None:
+            given = named or dict(zip(self._names, values))
+            if self.signal.futures is not None:  # only a roll's bar can hide a flat-by close
+                close = None if math.isnan(v["equity"]) else float(given["close"])
+            if close is not None or math.isnan(v["equity"]) and v["position"] != 0.0:
+                t = live_split_time(self.signal, given, required=False)
+        return _step(self.signal, v, held, t, self._old_cost, close)
 
     def _old_cost(self) -> bool:
         """Whether a cost is too old after the last bar (``too_old``), from the broker's state on either engine."""

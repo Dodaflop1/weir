@@ -1812,7 +1812,10 @@ class Signal:
         # the long layout (LUC-57): the present cells only, timestamp-major, never a timestamps x instruments grid
         columns, t, lane, cells = panel.to_engine(g, arrays)
         layout = Layout(kind, columns, None, long, g, engine=(t, lane, cells))
-        splits = getattr(self, "_split_table", None) is not None
+        splits = False
+        if getattr(self, "_split_table", None) is not None:
+            from .orders import splits_among
+            splits = splits_among(self._split_table, g.lanes)
         layout.cache["given"] = checks.given_panel(self.inputs, long, g, splits)
         if self._fills_bars:
             layout.cache["checks"] = checks.DataChecks(long.src, self._price_inputs(), checks.Where.of_panel(long, g))
