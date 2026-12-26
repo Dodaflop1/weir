@@ -63,8 +63,10 @@ def _number(x) -> str:
 
 
 def _fraction(f) -> str:
-    q = Fraction(f).limit_denominator(64)
-    return str(q) if q.denominator != 1 else str(q.numerator)
+    """The fraction ``f`` was written as (1/3, 7/10 for 0.7), or its digits if none has a denominator up to a million.
+    Two different numbers never have the same text."""
+    q = Fraction(float(f)).limit_denominator(10 ** 6)
+    return str(q) if float(q) == float(f) else repr(float(f))
 
 
 def costs_name(k) -> str:
@@ -478,7 +480,8 @@ class FragilityReport:
 
     def __str__(self) -> str:
         t = self.table
-        head = f"{'stress':<18}{'status':<10}{'sharpe':>8}  {'95% CI':<18}{'trades':>7}{'return%':>9}" \
+        wide = max(18, max(map(len, t.index)) + 2)
+        head = f"{'stress':<{wide}}{'status':<10}{'sharpe':>8}  {'95% CI':<18}{'trades':>7}{'return%':>9}" \
                f"{'maxDD%':>8}{'kept':>7}  {'verdict':<8}"
         control = t["control_pct"].notna().any()
         if control:
@@ -486,11 +489,11 @@ class FragilityReport:
         lines = [self.header(), "", head]
         for name, r in t.iterrows():
             if r["status"] == STATUS_NOT_RUN:
-                lines.append(f"{name:<18}{'not run':<10}{r['note']}")
+                lines.append(f"{name:<{wide}}{'not run':<10}{r['note']}")
                 continue
             ci = f"{_signed(r['sharpe_lo'])} to {_signed(r['sharpe_hi'])}"
             kept = "" if r["kept"] is None or math.isnan(r["kept"]) else f"{r['kept'] * 100:.0f}%"
-            row = (f"{name:<18}{r['status']:<10}{_signed(r['sharpe']):>8}  {ci:<18}{_count(r['trades']):>7}"
+            row = (f"{name:<{wide}}{r['status']:<10}{_signed(r['sharpe']):>8}  {ci:<18}{_count(r['trades']):>7}"
                    f"{r['return_pct']:>9.2f}{r['max_drawdown_pct']:>8.2f}{kept:>7}  {r['verdict'] or '':<8}")
             if control and not math.isnan(r["control_pct"]):
                 row += f"{r['control_pct']:>8.0f}%"
@@ -541,7 +544,7 @@ def _multipliers(costs) -> list:
             raise ValueError(f"costs= must hold finite multipliers above 0, not {k!r}")
         if float(k) != 1.0:
             out.append(float(k))
-    return out
+    return list(dict.fromkeys(out))  # the same multiplier twice is one row
 
 
 def _data_inputs(strategy) -> list:
@@ -565,7 +568,8 @@ def fragility(strategy, data=None, *, base=None, prepare=None, periods: int = 25
     ``base=`` (finer bars of the same instrument, or a long panel of them), ``shift_0`` (the bars rebuilt from
     ``base`` at offset 0, the shift rows' baseline) and ``shift_1/3``, ``shift_2/3`` (the bar boundaries moved
     by those fractions of a bar, rounded down to whole base steps: ``shifts=``); ``drop_best_1`` and
-    ``drop_best_3`` (the baseline's equity rebuilt without its best trades: ``drop_best=``).
+    ``drop_best_3`` (the baseline's equity rebuilt without its best trades: ``drop_best=``). A value given twice
+    is one row.
 
     On a shift, OHLCV is aggregated as first open, highest high, lowest low, last close and summed volume;
     another input needs ``aggregate={"col": "first" | "last" | "sum" | "max" | "min"}`` (a column of ``base``) or
@@ -602,11 +606,13 @@ def fragility(strategy, data=None, *, base=None, prepare=None, periods: int = 25
         if isinstance(k, bool) or not isinstance(k, (int, np.integer)) or k < 0:
             raise ValueError(f"drop_best= must hold whole numbers of trades, at least 0, not {k!r}")
         drops.append(int(k))
+    drops = list(dict.fromkeys(drops))
     fractions = []
     for f in shifts:
         if isinstance(f, bool) or not isinstance(f, (int, float, np.integer, np.floating)) or not 0 < f < 1:
             raise ValueError(f"shifts= must hold fractions of a bar between 0 and 1, not {f!r}")
         fractions.append(float(f))
+    fractions = list(dict.fromkeys(fractions))
     if isinstance(control, bool) or not isinstance(control, (int, np.integer)) or control < 0:
         raise ValueError(f"control= must be a whole number of runs, at least 0, not {control!r}")
     if delay is not None and (isinstance(delay, bool) or not isinstance(delay, (int, np.integer)) or delay < 0):
