@@ -148,7 +148,7 @@ class Resampled(unittest.TestCase):
 
     def test_nothing_resamples_on_its_own(self):
         """Only ``resampled`` calls ``resample``, and ``research.py``, which a live shadow run hashes."""
-        folder = os.path.join(HERE, "..", "python", "weir")
+        folder = os.path.dirname(os.path.abspath(weir.__file__))  # the installed one, in a wheel's run
         found = {}
         for name in sorted(os.listdir(folder)):
             if name.endswith(".py"):
