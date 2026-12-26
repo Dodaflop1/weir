@@ -120,8 +120,10 @@ class CsvBars:
             elif self.time in self._cols:
                 times, what = self._cols[self.time], self.time
             else:
-                raise DataError(f"the bars have no time column: name one of {', '.join(TIME_COLUMNS)}, or pass "
-                                f"`time=`; the columns are {list(self._cols)}")
+                raise DataError(f"the bars have no time column: name one of {', '.join(TIME_COLUMNS)}, or say "
+                                "which one it is, with `time=\"NAME\"` in Python, or for `weir run` with a line "
+                                "`time = \"NAME\"` under `[bars]` in the file you give with `--config`; the columns "
+                                f"are {list(self._cols)}")
             labels = self._cols.get("instrument")
         self.zone = tz if tz is not None else self._zone_of(times)
         self._midnight = None  # why the first bar at a local midnight that comes twice, or never, can't be placed

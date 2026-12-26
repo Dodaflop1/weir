@@ -245,8 +245,13 @@ class Orders:
     exit
         Bool: close the position at the next open.
     stop, target
-        Bracket levels: a price series, or ``from_entry(r)``. Re-read every bar
-        while in a position (a NaN keeps the old levels), unless ``frozen``.
+        Bracket levels: a price series, or ``from_entry(r)``. Re-read at every
+        close while in a position, from the bar that filled the entry on, unless
+        ``frozen``. When either is NaN at a close, both keep the levels they
+        had. A trade that has none yet goes on without a stop and a target,
+        with no warning: so a level given only on the signal's bar, such as
+        ``stop=where(signal, level, nan)``, needs ``frozen=True`` (or
+        ``exits_on_fill_bar=True``, which also reads the signal's bar).
         ``stop=trail(distance)`` is a trailing stop (design 0036, D7).
     when_in_position
         ``"ignore"``: entries are ignored while in a position. ``"reverse"``: an
@@ -262,7 +267,9 @@ class Orders:
         on that bar are the ones decided with the entry, priced from the fill
         (as ``frozen=True`` places them). Default ``False``: brackets act from
         the next bar, as before. TradingView acts on the fill bar: a Pine port
-        should set this to ``True`` to match it.
+        should set this to ``True`` to match it. Live, the step that lists the
+        entry in ``intents`` doesn't list its stop and target: work them out
+        from the same rule and send them with the entry.
     exit_on_close
         Bool: a market-on-close exit, filled at this bar's close. It must be
         known before the close, so it may read the clock (``session_close``,
