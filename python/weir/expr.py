@@ -21,7 +21,7 @@ from fractions import Fraction
 
 import numpy as np
 
-from . import durations
+from . import _numpy_calls, durations
 from .diagnostics import Diagnostic, Loc, WeirError, caller_loc
 from .durations import is_duration as _is_duration
 from .ticks import MAX_TICKS, NEAREST_TIES_UP, ticks_to_price
@@ -82,6 +82,10 @@ class Expr:
 
     def __repr__(self) -> str:
         return f"<weir series {self.op} : {self.ty.name}>"
+
+    def __array_function__(self, func, types, args, kwargs):
+        """NumPy's functions, such as ``np.median(close)``: refused, unless they work value by value."""
+        return _numpy_calls.call(func, args, kwargs)
 
     # --- arithmetic -------------------------------------------------------
     def __add__(self, o):
@@ -1430,6 +1434,8 @@ def _lookahead_bfill(loc) -> Diagnostic:
 
 def _full_sample(x: Expr, name: str, alt: str) -> Expr:
     loc = caller_loc()
+    if x.ty.is_error:  # what made it has been reported
+        return _poison(loc)
     report(Diagnostic("W0102", f"lookahead bias: `.{name}()` summarises the whole history, including the future",
                       loc, "full-sample statistic",
                       [f"use a causal version: `{alt}`"]))

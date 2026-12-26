@@ -58,7 +58,7 @@ import warnings
 
 import numpy as np
 
-from . import durations
+from . import durations, panel
 from .diagnostics import WeirWarning
 
 # CME's month codes
@@ -1490,8 +1490,9 @@ def finish(program, res, r: StageRun) -> int:
         xc.append(r.names[prev[x]] if at_old else r.names[int(contract[x])])
     tr["rolls"] = np.array(rolls_n, dtype=np.int64)
     tr["roll_costs"] = np.array(rcost, dtype=np.float64)
-    tr["entry_contract"] = ec
-    tr["exit_contract"] = xc
+    text = {} if len(tr) else {"dtype": panel.text_dtype()}
+    tr["entry_contract"] = pd.Series(ec, index=tr.index, **text)
+    tr["exit_contract"] = pd.Series(xc, index=tr.index, **text)
     if res.open_trade is not None:
         e = int(res.open_trade["entry_bar"])
         res.open_trade["rolls"] = int(rolled[e + 1:].sum())
