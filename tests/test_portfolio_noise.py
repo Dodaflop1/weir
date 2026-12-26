@@ -345,11 +345,16 @@ class RealOrders(unittest.TestCase):
         self.assertAlmostEqual(more, 1e-8, delta=1e-14)
 
     def test_a_tiny_weight(self):
-        """Noise is measured against the instrument's own share: a holding of a millionth of the account follows its
-        target's moves of a part in 10^9, which are 10^-15 of the account."""
-        qty = self.fills(10.0, [1e-6, 1e-6 * (1 + 1e-9), 1e-6 * (1 + 1e-9)], 1e6)
+        """A holding of a millionth of the account follows its target's move of a part in 10^5 at once, which is 10^-11 of
+        the account. Moves of a part in 10^9, 10^-15 of it, wait: they add up, and trade once their sum passes 2^-40."""
+        qty = self.fills(10.0, [1e-6, 1e-6 * (1 + 1e-5), 1e-6 * (1 + 1e-5)], 1e6)
         self.assertEqual(len(qty), 2)
-        self.assertAlmostEqual(qty[1] / qty[0], 1e-9, delta=1e-12)
+        self.assertAlmostEqual(qty[1] / qty[0], 1e-5, delta=1e-8)
+        steps = 1e-6 * (1 + 1e-9 * np.arange(1000))
+        self.assertEqual(len(self.fills(10.0, steps[:900], 1e6)), 1)
+        qty = self.fills(10.0, steps, 1e6)   # 2^-40 of the account is 909.5 such moves: the 910th trades them all
+        self.assertEqual(len(qty), 2)
+        self.assertAlmostEqual(qty[1] / qty[0], 910e-9, delta=1e-10)
 
     def test_a_close_is_exact(self):
         for price, w in ((3.7, 1e-6), (61_234.5, 0.3), (0.0001234, 1.0)):
