@@ -142,6 +142,31 @@ class Refused(unittest.TestCase):
                         self.assertEqual(told, [])
                         np.testing.assert_array_equal(out, change.backtest(meant))
 
+    def test_text_whose_order_or_format_must_be_said(self):
+        def message(days, ids=IDS):
+            with self.assertRaisesRegex(ValueError, WRONG) as e:
+                change.backtest(swapped(right()).set_axis(pd.MultiIndex.from_product([ids, days], names=CRSP)))
+            return str(e.exception)
+        want = change.backtest(right())
+        first = DAYS[:9]  # 2 to 12 January: nothing says which number is the month
+        for ids in (IDS, NAMES):
+            for form in ("%d/%m/%Y", "%d.%m.%Y", "%d-%m-%Y", "%d/%m/%y"):
+                with self.subTest(form, ids=ids):
+                    text = message([d.strftime(form) for d in DAYS], ids)
+                    self.assertIn("dayfirst=True)", text)
+                    self.assertIn("or `dayfirst=False` if the month comes first", text)
+                    bad = swapped(right(instruments=ids)).set_axis(
+                        pd.MultiIndex.from_product([ids, [d.strftime(form) for d in DAYS]], names=CRSP))
+                    np.testing.assert_array_equal(change.backtest(self.advised(text, bad)), want)
+        with self.assertRaises(ValueError) as e:
+            change.backtest(swapped(right(first)).set_axis(
+                pd.MultiIndex.from_product([IDS, [d.strftime("%m/%d/%Y") for d in first]], names=CRSP)))
+        self.assertIn("or `dayfirst=False` if the month comes first", str(e.exception))
+        self.assertNotIn("dayfirst", message(FORMS["slashes"]))  # some day is above 12: the month comes first
+        self.assertNotIn("format=", message(FORMS["text"]))
+        mixed = [f"{d.date()}{' 00:00:00' if i % 2 else ''}" for i, d in enumerate(DAYS)]
+        self.assertIn('add the `format=` they are written in, such as `format="ISO8601"`', message(mixed))
+
     def test_names_of_instruments_need_no_other_sign(self):
         """They always failed, with "could not convert string to float: 'AAPL'"."""
         for names in ((None, None), ("timestamp", "instrument"), ("t", "expiry"), CRSP):

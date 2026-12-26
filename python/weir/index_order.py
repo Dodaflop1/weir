@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import re
+import warnings
 
 import numpy as np
 
@@ -42,6 +43,7 @@ _MICROSECONDS = (1e14, 1e17)
 # whole numbers that are dates: the kind, how they are written, and their range
 _WRITTEN = (("days", "%Y%m%d", 19000101, 21001231), ("months", "%Y%m", 190001, 210012), ("years", "%Y", 1900, 2100))
 _DATES = (_dt.date, np.datetime64)  # a datetime and a pandas Timestamp are dates too
+_SLASHED = re.compile(r"\s*(\d{1,2})[-/.](\d{1,2})[-/.]\d{2,4}(?!\d)")  # the day or the month first
 _OFFSET = re.compile(r"\d([+-]\d\d:?\d\d|Z)\s*$")
 
 
@@ -149,18 +151,30 @@ class Order:
         how = self._how()
         return values if how is None else how[1](values)
 
+    def _text(self, how: tuple) -> tuple:
+        """The call that reads dates written as text, and what to say of it if it can't be known to be right."""
+        slashed = [_SLASHED.match(v) for v in self.second]
+        if all(slashed) and not any(int(m[2]) > 12 for m in slashed):
+            return how[0][:-1] + ", dayfirst=True)", " (or `dayfirst=False` if the month comes first)"
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                how[1](self.second)
+        except (ValueError, TypeError):
+            return how[0], ' (add the `format=` they are written in, such as `format="ISO8601"`)'
+        return how[0], ""
+
     def _swap(self, name: str) -> str:
         how = self._how()
-        call = "" if how is None else how[0]
+        call, note = ("", "") if how is None else (how[0], "") if self.kinds[1] != "text" else self._text(how)
         if self.wide:
-            return f"`{name} = {name}.T`" + (
-                f", then `{name}.index = {call.format(name + '.index')}`, which makes the dates timestamps" if call
-                else "")
+            then = f", then `{name}.index = {call.format(name + '.index')}`{note}, which makes the dates timestamps"
+            return f"`{name} = {name}.T`" + (then if call else "")
         swap = f"`{name} = {name}.swaplevel().sort_index()`"
         if not call:
             return swap
         level = call.format(f"{name}.index.levels[1]")
-        return (f"`{name}.index = {name}.index.set_levels({level}, level=1)`, which makes the dates timestamps, "
+        return (f"`{name}.index = {name}.index.set_levels({level}, level=1)`{note}, which makes the dates timestamps, "
                 f"then {swap}")
 
     def _holds(self) -> str:
