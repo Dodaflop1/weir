@@ -1888,7 +1888,8 @@ class SweepResult:
         s = self.table["sharpe"].astype(float)
         if s.notna().sum() == 0:
             raise ValueError("no setting has a Sharpe ratio")
-        return self.table.loc[s.idxmax()]
+        from .overfitting import _first_best
+        return self.table.iloc[_first_best(s.to_numpy() / math.sqrt(self.periods))]
 
     def trade_counts(self):
         """Trades closed per period, one column per setting (``walk_forward``'s
@@ -2070,7 +2071,8 @@ class SweepResult:
         reruns = np.array([per[r][0] for r in rows])
         if np.isnan(reruns).all():
             raise ValueError("no sampled setting's rerun has a Sharpe ratio")
-        best = rows[int(np.nanargmax(reruns))]  # the first of ties
+        from .overfitting import _first_best
+        best = rows[_first_best(reruns / math.sqrt(self.periods))]  # the first of ties
         own = float(per[best][0])
         M = np.vstack([per[r][1] for r in rows])  # sampled settings x runs
         with warnings.catch_warnings():
