@@ -1271,7 +1271,7 @@ def restamp_daily(data, calendar, *, hours="regular"):
     multi = isinstance(data.index, pd.MultiIndex)
     if multi and data.index.nlevels == 2:
         from . import checks
-        checks.index_way(data.index, "the panel")
+        checks.index_way(data.index, "data")
     labels = data.index.get_level_values(0) if multi else data.index
     labels = pd.DatetimeIndex(labels)
     if labels.tz is not None:

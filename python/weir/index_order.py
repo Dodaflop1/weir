@@ -1,14 +1,17 @@
 """Panels whose index is the wrong way round: (instrument, time) instead of (time, instrument).
 
 With names for the instruments such a panel only failed, with "could not convert string to float: 'A'". With whole
-numbers, such as CRSP's PERMNO, it ran: the ids were read as times and the dates as instruments. ``check`` looks at the
-two levels and says what they are:
+numbers, such as CRSP's PERMNO, it ran: the ids were read as times and the dates as instruments. ``levels`` says which
+of three it is:
 
-- **refused** when they can only be the wrong way round: dates in the second level, and in the first something that
-  is no time at all, or whole numbers with evidence against them (the levels' names, or times of day in the second);
-- **W0984**, a warning, when the first level's whole numbers could also count the bars, and the dates name the
-  instruments, such as futures by expiry;
-- nothing when the first level holds dates, or whole numbers of microseconds since 1970, or the second holds no dates.
+- **refused**: the first level can't be times and the second holds dates; or the names of both levels say
+  (instrument, time), such as ``permno`` and ``date``, and the values agree;
+- **W0984**, a warning: whole numbers beside dates, and the names don't say which is which, or say what the values
+  don't bear out;
+- **nothing**: everything else. A first level named as a time or a count of bars, or a second one named as an
+  instrument, an expiry or a contract month, is taken at its word.
+
+The names and the levels' types settle nearly every panel; the values are read only for a panel that is suspect.
 
 **Private** (design 0042, D2): this path, and what is here, may change in any release. Use ``from weir import ...``.
 """
@@ -22,176 +25,163 @@ import numpy as np
 
 CODE = "W0984"
 
-# whole microseconds since 1970, from March 1973 on: too large for an id, a count of bars or another unit
+_EXPIRY = r"expir|exdate|matur|deliver|contract"
+_IDS = (r"instrument|symbol|ticker|perm(no|co)|gvkey|cusip|isin|sedol|figi|asset|stock|securit|company|firm|"
+        r"issuer|coin|(^|[^a-z])(id|name|code|pair|market|ric)$|[a-z]_?id$")
+_TIMES = (r"date|time|stamp|year|month|session|period|quarter|yyyymm|dt$|"
+          r"(^|[^a-z])(t|ts|day|week|hour|minute|second|ym|eom)$")
+_COUNTS = (r"(^|[^a-z])(bar|tick|step|row|count|seq|day|week|hour|minute|second)s?"
+           r"_?(id|no|nr|num|number|index|idx|count)?$|(^|[^a-z])(i|n)$")
+_INSTRUMENT = re.compile(f"{_EXPIRY}|{_IDS}")
+_TIME = re.compile(_TIMES)
+_TIME_OR_COUNT = re.compile(f"{_TIMES}|{_COUNTS}")
+_MONTH = re.compile(r"month")
+
+# whole microseconds since 1970, from March 1973 on: too large for an id or a count of bars
 _MICROSECONDS = (1e14, 1e17)
-_TEXT_DATE = re.compile(r"\s*(\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{4})"
-                        r"([T ]\s*\d{1,2}:\d{2}.*)?\s*$")
-_EXPIRY = r"expir|exdate|matur|deliver|settle|last_?trad|notice|contract"
-_EXPIRY_NAME = re.compile(_EXPIRY)
-_ID_NAME = re.compile(_EXPIRY + r"|instrument|symbol|ticker|perm(no|co)|gvkey|cusip|isin|sedol|figi|asset|stock"
-                      r"|securit|company|coin|(^|[^a-z])(id|name|code|pair|market|sid)$|[a-z]_?id$")
-_TIME_NAME = re.compile(r"date|time|stamp|dt$|(^|[^a-z])(t|ts|day|week|month|quarter|bar|tick|step|period|row|count|seq"
-                        r"|i|n|idx|index)$")
-_MANY_TIMES_OF_DAY = 5  # contracts expire at a few fixed times of day; bars within a day come at many
+# whole numbers that are dates: the kind, how they are written, and their range
+_WRITTEN = (("days", "%Y%m%d", 19000101, 21001231), ("months", "%Y%m", 190001, 210012), ("years", "%Y", 1900, 2100))
+_DATES = (_dt.date, np.datetime64)  # a datetime and a pandas Timestamp are dates too
+_OFFSET = re.compile(r"\d([+-]\d\d:?\d\d|Z)\s*$")
 
 
-def _role(name) -> str | None:
-    """``"id"``, ``"time"`` or None: what a level's name says it holds."""
-    if not isinstance(name, str):
-        return None
-    name = name.lower()
-    return "id" if _ID_NAME.search(name) else "time" if _TIME_NAME.search(name) else None
+def _says(name, pattern) -> bool:
+    return isinstance(name, str) and pattern.search(name.lower()) is not None
 
 
-def _numbers(values) -> np.ndarray | None:
+def _numbers(values):
     """Values that are numbers, or text of numbers, as Weir reads them for times; else None."""
     values = np.asarray(values)
-    if values.dtype.kind in "iuf":
+    if values.dtype.kind in "biufm":
         return values.astype(np.float64)
-    if values.dtype.kind not in "OUST" or any(isinstance(v, (bool, np.bool_)) for v in values[:1]):
-        return None
     try:
         return np.array([float(v) for v in values], dtype=np.float64)
     except (TypeError, ValueError):
         return None
 
 
-def _day_numbers(x: np.ndarray) -> bool:
-    """Whether every number reads as a date written like 20240102, over at least two dates."""
-    if len(x) < 2 or not np.all((x >= 19000101) & (x <= 21001231) & (x == np.floor(x))):
-        return False
-    n = x.astype(np.int64)
-    text = np.char.add(np.char.add(np.char.add(np.char.add((n // 10000).astype(str), "-"),
-                       np.char.zfill((n // 100 % 100).astype(str), 2)), "-"), np.char.zfill((n % 100).astype(str), 2))
-    try:
-        text.astype("datetime64[D]")
-    except ValueError:
-        return False
-    return True
-
-
-class _Level:
-    """One level's distinct values that some row uses, and what they are: ``kind`` is ``"dates"`` (datetimes, dates,
-    periods), ``"text"`` (dates as text), ``"days"`` (numbers such as 20240102), ``"us"`` (whole microseconds since
-    1970), ``"numbers"`` or None."""
-
-    def __init__(self, values, name):
-        import pandas as pd
-        if isinstance(values.dtype, pd.CategoricalDtype):
-            values = pd.Index(np.asarray(values))
-        self.values, self.role, self.name = values, _role(name), name
-        self.numbers = None
-        self.kind = self._kind(pd)
-
-    def _kind(self, pd):
-        v = self.values
-        if not len(v):
-            return None
-        if isinstance(v, (pd.DatetimeIndex, pd.PeriodIndex)):
-            return "dates"
-        first = v[0]
-        if isinstance(first, (_dt.date, np.datetime64, pd.Period)):  # a Timestamp and a datetime are dates
-            return "dates" if all(isinstance(x, (_dt.date, np.datetime64, pd.Period)) for x in v) else None
-        if isinstance(first, str) and _TEXT_DATE.match(first):
-            return "text" if all(isinstance(x, str) and _TEXT_DATE.match(x) for x in v) else None
-        x = self.numbers = _numbers(v)
-        if x is None or not np.isfinite(x).all():
-            return None
-        if _day_numbers(x):
-            return "days"
-        return "us" if np.all((np.abs(x) >= _MICROSECONDS[0]) & (np.abs(x) < _MICROSECONDS[1])) else "numbers"
-
-    def times_of_day(self) -> int:
-        """How many different times of day the level's datetimes have."""
-        import pandas as pd
-        if self.kind != "dates":
-            return 0
-        try:
-            at = pd.DatetimeIndex(self.values)
-        except (TypeError, ValueError):  # periods, or time zones that differ
-            return 0
-        return len(np.unique((at - at.normalize()).asi8))
-
-    def span(self) -> str:
-        """The level's values in a few words: the lowest and the highest, or an example."""
-        v = self.values
-        if self.kind is not None and len(v) > 1:
+def _written(x) -> str | None:
+    """``"days"``, ``"months"`` or ``"years"`` if every number is a date written so, such as 20240102."""
+    for kind, how, low, high in _WRITTEN:
+        if len(x) and np.all((x >= low) & (x <= high) & (x == np.floor(x))):
             try:
-                low, high = (min(v), max(v)) if self.numbers is None else (
-                    v[int(np.argmin(self.numbers))], v[int(np.argmax(self.numbers))])
-                return " to ".join(re.sub(r" 00:00:00([+-]\d\d:\d\d)?$", "", str(x)) for x in (low, high))
-            except TypeError:  # dates beside times, or beside times with a zone
-                pass
-        return repr(v[0]) if isinstance(v[0], str) or self.kind is None else str(v[0])
+                for v in np.unique(x):
+                    _dt.datetime.strptime(str(int(v)), how)
+            except ValueError:
+                return None
+            return kind
+    return None
 
-    def dates(self, values):
-        """``values``, of this level, as timestamps, as ``convert`` says to."""
-        import pandas as pd
-        if self.kind in ("us", "numbers") or isinstance(values, pd.DatetimeIndex):
-            return values
-        if isinstance(self.values, pd.PeriodIndex) or isinstance(self.values[0], pd.Period):
-            return pd.PeriodIndex(values).to_timestamp()
-        if self.kind == "days":
-            return pd.to_datetime(pd.Index(np.asarray(values)).astype("int64").astype(str), format="%Y%m%d")
-        return pd.DatetimeIndex(pd.to_datetime(values))
 
-    def convert(self) -> str:
-        """How to make datetimes of the level's values, as code on ``{0}``, or "" if they are."""
-        import pandas as pd
-        if isinstance(self.values, pd.DatetimeIndex):
-            return ""
-        if isinstance(self.values, pd.PeriodIndex) or isinstance(self.values[0], pd.Period):
-            return "pd.PeriodIndex({0}).to_timestamp()"
-        if self.kind == "days":
-            whole = '.astype("int64")' if getattr(self.values.dtype, "kind", "O") == "f" else ""
-            return "pd.to_datetime({0}" + whole + '.astype(str), format="%Y%m%d")'
-        if self.kind == "us":
-            return ""
-        return "" if self.kind == "dates" and isinstance(self.values[0], (_dt.datetime, np.datetime64)) else \
-            "pd.to_datetime({0})"
+def _text_date(v) -> bool:
+    """Whether a text is a date in any way pandas reads one, such as 02JAN2024 or 01/02/24."""
+    import pandas as pd
+    if not isinstance(v, str) or len(v) < 6 or sum(c.isdigit() for c in v) < 3:  # not a ticker, such as T5
+        return False
+    try:
+        return not pd.isna(pd.Timestamp(v))
+    except (ValueError, TypeError, OverflowError):
+        return False
+
+
+def _kind(values) -> str | None:
+    """What a level's values are: ``"dates"`` (datetimes, dates, periods), ``"text"`` (dates as text), ``"days"``,
+    ``"months"`` or ``"years"`` (dates as whole numbers), ``"us"`` (microseconds since 1970), ``"numbers"`` or None."""
+    import pandas as pd
+    if isinstance(values, (pd.DatetimeIndex, pd.PeriodIndex)):
+        return "dates"
+    if not len(values):
+        return None
+    if isinstance(values[0], (*_DATES, pd.Period)):
+        return "dates" if all(isinstance(v, (*_DATES, pd.Period)) for v in values) else None
+    x = _numbers(values)
+    if x is None:
+        return "text" if _text_date(values[0]) and _text_date(values[-1]) else None
+    if values.dtype.kind == "m":  # a time since the start
+        return "us"
+    return _written(x) or ("us" if np.all((np.abs(x) >= _MICROSECONDS[0]) & (np.abs(x) < _MICROSECONDS[1])) else
+                           "numbers")
+
+
+def _span(values, kind) -> str:
+    """A level's values in a few words: the lowest and the highest, or an example."""
+    if kind not in (None, "text") and len(values) > 1:
+        try:
+            low, high = min(values), max(values)
+        except TypeError:  # dates beside times, or beside times with a zone
+            pass
+        else:
+            return " to ".join(re.sub(r" 00:00:00([+-]\d\d:\d\d)?$", "", str(v)) for v in (low, high))
+    return repr(values[0]) if isinstance(values[0], str) else str(values[0])
 
 
 class Order:
-    """What ``check`` found: ``sure`` (refuse) or not (warn), and the text of each."""
+    """What ``levels`` found: ``sure`` (refuse) or not (warn), and the text of each."""
 
-    def __init__(self, first: _Level, second: _Level, sure: bool, wide: bool):
-        self.first, self.second, self.sure, self.wide = first, second, sure, wide
+    def __init__(self, first, second, kinds: tuple, sure: bool, wide: bool):
+        self.first, self.second, self.kinds, self.sure, self.wide = first, second, kinds, sure, wide
+
+    def _how(self) -> tuple | None:
+        """How to make timestamps of the second level: ``(code on {0}, a function that does it)``, or None."""
+        import pandas as pd
+        kind, values = self.kinds[1], self.second
+        if kind == "dates" and isinstance(values[0], pd.Period):
+            return "pd.PeriodIndex({0}).to_timestamp()", lambda v: pd.PeriodIndex(v).to_timestamp()
+        if kind in ("dates", "text"):
+            if kind == "dates" and all(isinstance(v, (_dt.datetime, np.datetime64)) for v in values[:1]):
+                offsets = getattr(values[0], "tzinfo", None) is not None and not isinstance(values, pd.DatetimeIndex)
+                if not offsets:
+                    return None
+            else:
+                offsets = kind == "text" and any(_OFFSET.search(v) for v in values)
+            if offsets:  # they can change within the data, when the clocks do
+                return "pd.to_datetime({0}, utc=True)", lambda v: pd.to_datetime(v, utc=True)
+            return "pd.to_datetime({0})", pd.to_datetime
+        how = next((how for k, how, _, _ in _WRITTEN if k == kind), None)
+        if how is None:
+            return None
+        whole = "" if values.dtype.kind in "iu" else '.astype("int64")'
+        return (f'pd.to_datetime({{0}}{whole}.astype(str), format="{how}")',
+                lambda v: pd.to_datetime(pd.Index(v).astype("int64").astype(str), format=how))
+
+    def timestamps(self, values):
+        """``values``, of the second level, as timestamps."""
+        how = self._how()
+        return values if how is None else how[1](values)
 
     def _swap(self, name: str) -> str:
-        call = self.second.convert()
+        how = self._how()
+        call = "" if how is None else how[0]
         if self.wide:
-            how = f"`{name} = {name}.T`"
-            return how + (f", and convert its index with `{name}.index = {call.format(name + '.index')}`" if call
-                          else "")
-        how = f"`{name} = {name}.swaplevel().sort_index()`"
+            return f"`{name} = {name}.T`" + (
+                f", then `{name}.index = {call.format(name + '.index')}`, which makes the dates timestamps" if call
+                else "")
+        swap = f"`{name} = {name}.swaplevel().sort_index()`"
         if not call:
-            return how
-        level = f"{name}.index.levels[1]"
-        return (f"`{name}.index = {name}.index.set_levels({call.format(level)}, level=1)`, which makes the dates "
-                f"timestamps, then {how}")
+            return swap
+        level = call.format(f"{name}.index.levels[1]")
+        return (f"`{name}.index = {name}.index.set_levels({level}, level=1)`, which makes the dates timestamps, "
+                f"then {swap}")
 
-    def _levels(self) -> tuple:
-        return ("its index", "its columns") if self.wide else ("its first level", "its second")
+    def _holds(self) -> str:
+        first, second = ("its rows", "its columns") if self.wide else ("the first level", "the second")
+        return (f"{first} holds {_span(self.first, self.kinds[0])}, and {second} {_span(self.second, self.kinds[1])}"
+                .replace("rows holds", "rows are"))
 
-    def error(self, what: str, name: str = "data") -> str:
-        a, b = self._levels()
-        order, right = (("instruments by times", "times by instruments") if self.wide else
-                        ("(instrument, time)", "(time, instrument)"))
-        return (f"{what} is indexed the wrong way round, {order}: {a} holds {self.first.span()}, and {b} the dates "
-                f"{self.second.span()}. Weir reads {right}. Swap them: {self._swap(name)}")
+    def error(self, what: str, name: str) -> str:
+        return (f"{what} is indexed by instrument, then time: {self._holds()}. Weir reads the time first. Swap them: "
+                f"{self._swap(name)}")
 
-    def finding(self, what: str, name: str = "data") -> tuple:
+    def finding(self, what: str, name: str) -> tuple:
         """``(summary, advice)`` of W0984."""
-        a, b = self._levels()
         if self.sure:
-            return (f"{what} is indexed the wrong way round: {a} holds {self.first.span()}, and {b} the dates "
-                    f"{self.second.span()}", f"A backtest refuses it, because Weir reads the time first. Swap them: "
-                    f"{self._swap(name)}")
-        dates = "the dates" if self.second.kind in ("dates", "text", "days") else "what look like times,"
-        return (f"{what} may be indexed the wrong way round: Weir reads {a} as the times, but it holds "
-                f"{self.first.span()}, and {b} as the instruments, but it holds {dates} {self.second.span()}"), (
-                f"If so, the results are wrong. Swap them: {self._swap(name)}. If the first really are times and the "
-                "dates name the instruments, such as futures by expiry, silence this code")
+            return (f"{what} is indexed by instrument, then time: {self._holds()}",
+                    f"A backtest refuses it. Swap them: {self._swap(name)}")
+        named = f'`{name}.index.name = "t"`' if self.wide else f'`{name}.index.names = ["t", "expiry"]`'
+        return (f"{what} may be indexed by instrument, then time: {self._holds()}", (
+            "Weir reads the time first, so the results are then wrong. Swap them: "
+            f"{self._swap(name)}. If the first are the times, and the second name the instruments, say so with "
+            f"{named}"))
 
 
 def levels(index, columns=None) -> Order | None:
@@ -199,38 +189,45 @@ def levels(index, columns=None) -> Order | None:
     its rows and ``columns`` its columns."""
     import pandas as pd
     wide = columns is not None
-    pair = (index, columns) if wide else (index.levels[0], index.levels[1])
     names = (index.name, columns.name) if wide else tuple(index.names)
-    if isinstance(pair[0], pd.DatetimeIndex) and not (_role(names[0]) == "id" and _role(names[1]) == "time"):
-        return None  # the usual panel, without looking at its values
-    if not len(pair[1]) or _Level(pair[1][:1], None).kind is None:
+    pair = (index, columns) if wide else (index.levels[0], index.levels[1])
+    if not len(pair[0]) or not len(pair[1]):
+        return None
+    counted = _says(names[0], _TIME_OR_COUNT)
+    instrument = not counted and _says(names[0], _INSTRUMENT)
+    second = _says(names[1], _INSTRUMENT) or (_says(names[1], _MONTH) and not instrument)
+    named = instrument and not second and _says(names[1], _TIME)
+    timely = isinstance(pair[0], (pd.DatetimeIndex, pd.PeriodIndex))
+    if not named and (timely or ((counted or second) and _numbers(pair[0][:1]) is not None)):
+        return None  # the first level's type says it is right, or the names do
+    if not named and _kind(pair[1][:1]) not in ("dates", "text", "days", "us"):
         return None
     if not wide:  # a level can hold values that no row has, after a selection
         pair = tuple(lv[np.unique(c[c >= 0])] for lv, c in zip(index.levels, index.codes))
-    second = _Level(pair[1], names[1])
-    if second.kind is None:
+        if not len(pair[0]) or not len(pair[1]):
+            return None
+    pair = tuple(pd.Index(np.asarray(v)) if isinstance(v.dtype, pd.CategoricalDtype) else v for v in pair)
+    kinds = tuple(map(_kind, pair))
+    dated = kinds[1] in ("dates", "text", "days", "us") or (named and kinds[1] in ("months", "years"))
+    if kinds[0] is None:  # never read as times
+        return Order(*pair, kinds, True, wide) if dated or named else None
+    if named:
+        if kinds[0] in ("dates", "text", "days", "us"):  # these are times
+            return Order(*pair, kinds, False, wide) if dated else None
+        return Order(*pair, kinds, dated and not _counts(pair[0]), wide)
+    if counted or second or kinds[0] in ("dates", "text", "days", "us") or not dated:
         return None
-    first = _Level(pair[0], names[0])
-    if not len(first.values):
-        return None
-    named = first.role == "id" and second.role == "time"
-    if second.kind == "numbers":  # no dates to see: only the names can say so
-        return Order(first, second, False, wide) if named and first.kind == "numbers" else None
-    if first.kind in ("dates", "text", "days", "us"):
-        return Order(first, second, False, wide) if named else None
-    if first.numbers is None:  # names: they were never read as times
-        return Order(first, second, True, wide)
-    if first.role != "time" and (second.role == "time" or first.role == "id" and second.role is None):
-        return Order(first, second, True, wide)
-    if second.times_of_day() >= _MANY_TIMES_OF_DAY:
-        return Order(first, second, True, wide)
-    if first.role == "time" and isinstance(second.name, str) and _EXPIRY_NAME.search(second.name.lower()):
-        return None  # the names say that the dates are the contracts
-    return Order(first, second, False, wide)
+    return Order(*pair, kinds, False, wide)
+
+
+def _counts(values) -> bool:
+    """Whether numbers are 0, 1, 2, ... or 1, 2, 3, ...: a count of bars as well as ids."""
+    x = _numbers(values)
+    return x.min() in (0.0, 1.0) and x.max() - x.min() == len(x) - 1
 
 
 def refuse(index, what: str = "the panel", name: str = "data", columns=None) -> Order | None:
-    """Raise if the index can only be the wrong way round; else what ``levels`` found, to warn of, or None."""
+    """Raise if the index is surely the wrong way round; else what ``levels`` found, to warn of, or None."""
     order = levels(index, columns)
     if order is not None and order.sure:
         raise ValueError(order.error(what, name))

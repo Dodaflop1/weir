@@ -1348,24 +1348,22 @@ EXPLANATIONS["W0984"] = """Runtime warning: a panel that may be indexed by instr
 
 A panel's index is (time, instrument). The other way round, Weir reads each
 instrument's id as a time and each date as an instrument, and the results mean
-nothing. `data.set_index(["permno", "date"])` and `pd.concat({10107: a,
-10138: b})` give such an index. Swap the levels and sort:
-`data = data.swaplevel().sort_index()`. The dates must be timestamps:
+nothing. `pd.concat({10107: a, 14593: b})` gives such an index. Swap the levels
+and sort: `data = data.swaplevel().sort_index()`. The dates must be timestamps:
 `pd.to_datetime` makes them from text or from numbers such as 20240102.
 
-When it is certain, a backtest or a live `warmup` refuses the panel with a
-`ValueError`: the second level holds dates, and the first holds names, or whole
-numbers when the levels' names (`permno`, `date`) or the times of day in the
-second level say which is which. `weir.check_data` reports that under this
-code, and checks the rest as if the levels were swapped.
+The warning comes when whole numbers stand beside dates and the names of the
+levels don't say which is which, or say what the values don't bear out. The
+numbers could also count the bars, with futures named by their expiry. If that
+is what you have, name the levels, for example
+`data.index.names = ["t", "expiry"]`, and the warning goes away.
 
-This warning is for when it isn't certain: the first level's whole numbers
-could also count the bars, and the dates could name the instruments, such as
-futures by their expiry. If that is what you have, nothing is wrong. Name the
-levels `t` and `expiry`, and the warning goes away. Whole numbers of
-microseconds since 1970 are taken as times, unless the names of the levels say
-otherwise. The same goes for wide tables, whose rows are the times and whose
-columns are the instruments.
+When it is certain, a backtest or a live `warmup` refuses the panel with a
+`ValueError`: the first level can't be times (`"AAPL"`) and the second holds
+dates, or the levels are named as instrument and time (`permno`, `date`).
+`weir.check_data` reports that under this code, and checks the rest as if the
+levels were swapped. A wide table with dates as columns is the same mistake:
+transpose it with `.T`.
 
 Any backtest makes this check, a signal's too, and so does a live `warmup`. It
 warns once per backtest, and once per live object. The warning never changes a

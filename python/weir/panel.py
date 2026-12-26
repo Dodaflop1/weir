@@ -114,10 +114,11 @@ def _time_us(values, what) -> np.ndarray:
     return clock.to_us(values, what)
 
 
-def from_long(df, cols: dict) -> Long:
+def from_long(df, cols: dict, ordered: bool = False) -> Long:
+    """``ordered``: the order of the index's levels has been checked."""
     pd = _pandas()
     idx = df.index
-    order = index_order.refuse(idx)
+    order = None if ordered else index_order.refuse(idx)
     tc, ic = idx.codes[0], idx.codes[1]
     if len(ic) and ic.min() < 0:  # a missing instrument (only these are coded -1); the message needs the row
         insts = idx.get_level_values(1)
@@ -177,7 +178,7 @@ def _wide_times(given, g):
     return out
 
 
-def from_wide(data, cols: dict) -> Long:
+def from_wide(data, cols: dict, ordered: bool = False) -> Long:
     pd = _pandas()
     src = dict(data) if isinstance(data, dict) else {}
     src.update(cols)
@@ -191,7 +192,7 @@ def from_wide(data, cols: dict) -> Long:
         if f.columns.has_duplicates:
             dup = f.columns[f.columns.duplicated()][0]
             raise ValueError(f"wide input `{name}` has instrument {dup!r} twice")
-        found = index_order.refuse(f.index, f"wide input `{name}`", name, columns=f.columns)
+        found = None if ordered else index_order.refuse(f.index, f"wide input `{name}`", name, columns=f.columns)
         order = order or (found and (found, f"wide input `{name}`", name))
         us = _time_us(f.index, f"the index of `{name}`")
         back = np.flatnonzero(np.diff(us) < 0)

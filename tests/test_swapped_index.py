@@ -7,6 +7,7 @@ instruments. Each refusal's own advice is run here, and must give the panel that
 import re
 import unittest
 import warnings
+from unittest import mock
 
 import numpy as np
 import pandas as pd
@@ -14,6 +15,7 @@ import pandas as pd
 import weir
 from weir import (Costs, Orders, Price, Ratio, Time, WeirWarning, Weights, actions, calendars, cs_rank, ema,
                   lag, margin, portfolio, signal, strategy, sweep, units)
+from weir import index_order
 from weir.index_order import levels
 from weir.overfitting import ic_series
 from weir.research import fragility
@@ -24,8 +26,9 @@ ENGINES = ["python"] + (["rust"] if weir.engine() == "rust" else [])
 IDS = [10107, 14593, 90319]
 NAMES = ["AAPL", "IBM", "MSFT"]
 DAYS = pd.date_range("2024-01-02", periods=30, freq="B")
+SPRING = pd.date_range("2024-02-20", periods=30, freq="B")  # New York's clocks change on 10 March
 CRSP = ("permno", "date")
-WRONG = "indexed the wrong way round"
+WRONG = "indexed by instrument, then time"
 
 
 def right(times=DAYS, instruments=IDS, names=("date", "permno"), seed=0):
@@ -95,6 +98,21 @@ FORMS = {
     "20240102": pd.Index([int(d.strftime("%Y%m%d")) for d in DAYS]),
     "microseconds": pd.Index(DAYS.as_unit("us").asi8),
     "a category": pd.CategoricalIndex(DAYS),
+    "text with offsets": pd.Index([f"{d.date()} 09:30:00{'-05:00' if d.month < 3 else '-04:00'}" for d in SPRING]),
+    "datetimes with offsets": pd.Index([pd.Timestamp(d).tz_localize("America/New_York").to_pydatetime()
+                                        for d in SPRING], dtype=object),
+}
+# read as dates because the names say so, or only in text
+NAMED = {
+    "02JAN2024": pd.Index([d.strftime("%d%b%Y").upper() for d in DAYS]),
+    "02-Jan-2024": pd.Index([d.strftime("%d-%b-%Y") for d in DAYS]),
+    "01/02/24": pd.Index([d.strftime("%m/%d/%y") for d in DAYS]),
+    "2024-01": pd.Index([str(p) for p in pd.period_range("2020-01", periods=30, freq="M")]),
+}
+NUMBERS = {
+    "years": pd.Index(range(1990, 2020)),
+    "years as floats": pd.Index(np.arange(1990.0, 2020.0)),
+    "202401": pd.Index([p.year * 100 + p.month for p in pd.period_range("2020-01", periods=30, freq="M")]),
 }
 
 
@@ -109,9 +127,10 @@ class Refused(unittest.TestCase):
         return scope["data"]
 
     def test_every_form_of_date(self):
-        for form, days in FORMS.items():
+        for form, days in {**FORMS, **NAMED, **NUMBERS}.items():
             for ids in (IDS, [str(i) for i in IDS], NAMES, IDS[:1], NAMES[:1]):
-                for names in (CRSP, ("symbol", "timestamp"), ("PERMNO", "caldt"), (None, "Date"), ("ticker", None)):
+                for names in (CRSP, ("symbol", "timestamp"), ("PERMNO", "caldt"), ("gvkey", "fyear"),
+                              ("conId", "datadate"), ("permno", "month"), ("figi", "year")):
                     with self.subTest(form, ids=ids, names=names):
                         meant = right(instruments=ids)
                         bad = pd.MultiIndex.from_product([ids, days], names=names)
@@ -126,27 +145,18 @@ class Refused(unittest.TestCase):
     def test_names_of_instruments_need_no_other_sign(self):
         """They always failed, with "could not convert string to float: 'AAPL'"."""
         for names in ((None, None), ("timestamp", "instrument"), ("t", "expiry"), CRSP):
-            for days in FORMS.values():
+            for days in (*FORMS.values(), *NAMED.values()):
                 bad = swapped(right(instruments=NAMES)).set_axis(
                     pd.MultiIndex.from_product([NAMES, days], names=names))
                 with self.subTest(names), self.assertRaisesRegex(ValueError, WRONG):
                     change.backtest(bad)
 
-    def test_bars_within_a_day_are_times(self):
-        """Contracts expire at a few times of day; an hourly bar's time can only be a time."""
-        for tz in (None, "UTC", "America/New_York"):
-            hours = pd.date_range("2024-01-02", periods=50, freq="h", tz=tz)
-            for names in ((None, None), ("timestamp", "instrument")):
-                with self.subTest(tz=tz, names=names), self.assertRaisesRegex(ValueError, WRONG):
-                    change.backtest(swapped(right(hours), names))
-
     def test_the_message(self):
         with self.assertRaises(ValueError) as e:
             change.backtest(swapped(right()))
         self.assertEqual(str(e.exception), (
-            "the panel is indexed the wrong way round, (instrument, time): its first level holds 10107 to 90319, and "
-            "its second the dates 2024-01-02 to 2024-02-12. Weir reads (time, instrument). Swap them: "
-            "`data = data.swaplevel().sort_index()`"))
+            "the panel is indexed by instrument, then time: the first level holds 10107 to 90319, and the second "
+            "2024-01-02 to 2024-02-12. Weir reads the time first. Swap them: `data = data.swaplevel().sort_index()`"))
 
     def test_everywhere_a_panel_comes_in(self):
         for panel in (right(), right(instruments=NAMES)):
@@ -186,7 +196,8 @@ class Refused(unittest.TestCase):
         }.items():
             with self.subTest(name):
                 call(right())
-                with self.assertRaisesRegex(ValueError, WRONG):
+                argument = {"from_factor": "factor", "restamp_daily": "data", "ic_series": "fwd"}.get(name, "bars")
+                with self.assertRaisesRegex(ValueError, f"`{argument}` is {WRONG}.*`{argument} = {argument}.swap"):
                     call(bad)
 
     def test_a_paper_runs_bars(self):
@@ -210,7 +221,7 @@ class Refused(unittest.TestCase):
     def test_levels_that_hold_unused_values(self):
         """A selection keeps the levels of the whole panel."""
         panel = right(instruments=IDS + NAMES, times=DAYS)
-        with self.assertRaisesRegex(ValueError, "holds 10107 to 90319, "):
+        with self.assertRaisesRegex(ValueError, "holds 10107 to 90319, and"):
             change.backtest(swapped(panel).loc[IDS])
 
 
@@ -220,20 +231,22 @@ def two(close: Price, extra: Price) -> Price:
 
 
 class NotCertain(unittest.TestCase):
-    """Whole numbers beside dates: ids and days, or a count of bars and futures by expiry."""
+    """Whole numbers beside dates, and no name that says which is which: ids and days, or a count of bars and futures
+    by expiry."""
 
     def test_it_warns_once_and_changes_nothing(self):
         for form, days in FORMS.items():
-            for names in ((None, None), ("timestamp", "instrument"), ("a", "b")):
+            for names in ((None, None), ("a", "b"), (None, "date"), ("permno", None)):
                 bad = swapped(right()).set_axis(pd.MultiIndex.from_product([IDS, days], names=names))
                 for engine in ENGINES:
                     with self.subTest(form, names=names, engine=engine):
                         out, told = seen(change.backtest, bad, engine=engine)
                         self.assertEqual(len(told), 1)
-                        self.assertIn("silence this code", told[0])
+                        self.assertIn('`data.index.names = ["t", "expiry"]`', told[0])
                         self.assertEqual(len(out), len(bad))
+                        self.assertEqual(seen(change.backtest, bad.rename_axis(["t", "expiry"]))[1], [])
         plain = change.backtest(right(range(30), ["x", "y", "z"]))
-        dated, told = seen(change.backtest, right(range(30), DAYS[:3]))
+        dated, told = seen(change.backtest, right(range(30), DAYS[:3], (None, None)))
         self.assertEqual(len(told), 1)
         np.testing.assert_array_equal(dated, plain)
 
@@ -253,7 +266,9 @@ class NotCertain(unittest.TestCase):
 
     def test_names_against_the_values(self):
         """A time that is one, under the name of an instrument: said, not refused."""
-        for times, instruments in ((DAYS, DAYS[:3]), (FORMS["microseconds"], DAYS[:3]), (range(30), IDS)):
+        for times, instruments in ((DAYS, DAYS[:3]), (FORMS["microseconds"], DAYS[:3]), (range(30), IDS),
+                                   (range(30), DAYS[:3]), (range(1, 31), DAYS[:3]), (range(5, 35), NAMES),
+                                   (FORMS["20240102"], DAYS[:3])):
             out, told = seen(change.backtest, right(times, instruments, CRSP))
             self.assertEqual(len(told), 1)
             np.testing.assert_array_equal(out, change.backtest(right()))
@@ -289,10 +304,45 @@ class Right(unittest.TestCase):
                         self.assertEqual(told, [])
                         np.testing.assert_array_equal(out, want)
 
-    def test_a_count_and_expiries_named_as_such(self):
-        for names in (("t", "expiry"), ("bar", "contract"), ("tick", "expiration_date"), ("step", "maturity")):
-            for form in ("timestamps", "UTC", "dates", "text", "20240102"):
-                self.assertEqual(seen(change.backtest, right(range(30), FORMS[form][:3], names))[1], [], names)
+    def test_a_name_that_says_so_is_enough(self):
+        """Whatever the dates are: hourly expiries, contract months, or a word that Weir doesn't know."""
+        hourly = pd.date_range("2024-01-02", periods=8, freq="h", tz="UTC")
+        some = [FORMS[f][:3] for f in ("timestamps", "UTC", "dates", "text", "20240102", "days")]
+        for names in (("t", "expiry"), ("bar", "contract"), ("tick", "expiration_date"), ("step", "maturity"),
+                      ("bar_id", "expiry"), ("settle_date", "month"), ("bar_id", "listing"), ("session_id", "listing"),
+                      ("session_id", None), ("date", None), ("t", "date"), (None, "expiry"), (None, "contract_month"),
+                      ("timestamp", "instrument"), ("barNo", "x"), ("trade_date", "month")):
+            for dates in (*some, hourly, NAMED["02JAN2024"][:3]):
+                for times in (range(30), range(100, 130), IDS):
+                    out, told = seen(change.backtest, right(times, dates, names))
+                    self.assertEqual(told, [], names)
+
+    def test_a_time_since_the_start(self):
+        want = change.backtest(right())
+        for names in ((None, None), ("a", "b")):
+            out, told = seen(change.backtest, right(pd.to_timedelta(range(30), unit="min"), DAYS[:3], names))
+            self.assertEqual(told, [])
+            np.testing.assert_array_equal(out, want)
+
+    def test_tickers_that_pandas_reads_as_dates(self):
+        for names in (["T5", "3M", "MAR24"], ["9988", "0700", "2330"], ["5PM", "A1", "X5"]):
+            self.assertEqual(seen(change.backtest, right(range(30), names, (None, None)))[1], [])
+
+    def test_the_values_are_not_read(self):
+        """The names or the first level's type settle a panel that is right: a long one costs nothing more."""
+        cases = [right(range(30), IDS), right(range(30), NAMES, (None, None)),
+                 right(range(30), DAYS[:3], ("t", "expiry")), right(FORMS["microseconds"], IDS),
+                 right(DAYS, DAYS[:3], (None, None))]
+        real, sizes = index_order._numbers, []
+
+        def numbers(values):
+            sizes.append(len(values))
+            return real(values)
+        with mock.patch.object(index_order, "_numbers", numbers), \
+                mock.patch.object(index_order.np, "unique", side_effect=AssertionError("read every row")):
+            for panel in cases:
+                self.assertIsNone(levels(panel.index))
+        self.assertLessEqual(max(sizes), 1)
 
     def test_names_the_wrong_way_round(self):
         """The names lie, the values are right."""
@@ -315,7 +365,7 @@ class CheckData(unittest.TestCase):
     def test_the_rest_is_checked_the_right_way_round(self):
         good = right()
         good.iloc[7, good.columns.get_loc("high")] = 1.0
-        for form, days in FORMS.items():
+        for form, days in {**FORMS, **NAMED, **NUMBERS}.items():
             bad = swapped(good).set_axis(pd.MultiIndex.from_product([IDS, days], names=CRSP))
             with self.subTest(form):
                 want, got = weir.check_data(good), weir.check_data(bad)
@@ -328,6 +378,14 @@ class CheckData(unittest.TestCase):
         self.assertEqual(weir.check_data(bad, ignore=["W0984"]).codes, weir.check_data(good).codes)
         with self.assertRaisesRegex(ValueError, "W0984"):
             weir.check_data(bad, strict=True)
+
+    def test_dates_that_pandas_cannot_read(self):
+        """It reports what it can, as before: with ids it reads the panel as it is."""
+        days = ["01/02/2024"] + [f"day {i}" for i in range(28)] + ["01/03/2024"]
+        bad = swapped(right()).set_axis(pd.MultiIndex.from_product([IDS, days], names=CRSP))
+        self.assertIn("W0984", weir.check_data(bad).codes)
+        with self.assertRaisesRegex(ValueError, WRONG):
+            weir.check_data(swapped(right()).set_axis(pd.MultiIndex.from_product([NAMES, days], names=CRSP)))
 
     def test_a_pair_that_is_there_twice(self):
         good = right()

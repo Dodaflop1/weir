@@ -321,14 +321,14 @@ def _warn_late(known, effective) -> None:
         warnings.warn(late_warning(what), WeirWarning, stacklevel=_user_stacklevel())
 
 
-def _long(bars):
+def _long(bars, name="bars"):
     """``(frame, single)``: a long frame or Series indexed by (time, instrument), and whether it was one
     instrument."""
     import pandas as pd
     if isinstance(bars.index, pd.MultiIndex):
         if bars.index.nlevels == 2:
             from . import checks
-            checks.index_way(bars.index, "the panel")
+            checks.index_way(bars.index, name)
         return bars, False
     out = bars.copy()
     out.index = pd.MultiIndex.from_arrays([bars.index, np.zeros(len(bars), dtype=object)])
@@ -479,8 +479,8 @@ def from_factor(factor, kind: str = "split", *, close=None, rtol: float = 1e-9):
     if kind == "dividend" and close is None:
         raise ValueError("from_factor(kind=\"dividend\") needs `close=`, the raw close: D = previous close x "
                          "(1 - previous factor / factor)")
-    f, single = _long(factor)
-    c = None if close is None else _long(close)[0]
+    f, single = _long(factor, "factor")
+    c = None if close is None else _long(close, "close")[0]
     rows = []
     for inst in pd.unique(f.index.get_level_values(1)):
         s = f.xs(inst, level=1).sort_index()

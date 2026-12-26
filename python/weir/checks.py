@@ -443,11 +443,12 @@ def wrong_way_round(order, what: str, name: str) -> Finding:
     return Finding(index_order.CODE, 1, *order.finding(what, name), np.zeros(0, dtype=np.int64))
 
 
-def index_way(index, what: str) -> None:
-    """The order of a panel's index, for a function that reads the panel itself: refused, W0984, or fine."""
-    order = index_order.refuse(index, what)
+def index_way(index, name: str) -> None:
+    """The order of a panel's index, for a function that reads the panel itself: refused, W0984, or fine. ``name``:
+    the function's argument."""
+    order = index_order.refuse(index, f"`{name}`", name)
     if order is not None:
-        warn(wrong_way_round(order, what, "data"))
+        warn(wrong_way_round(order, f"`{name}`", name))
 
 
 def given_panel(inputs, long, g) -> list:
@@ -851,8 +852,9 @@ def _panel_view(data, kind, names: dict, columns) -> _View:
         order = index_order.levels(data.index)
         if order is not None:
             found.append(wrong_way_round(order, "the panel", "data"))
-        if order is not None and order.sure:  # the rest is checked as it would be the right way round
-            data = _as_dates(data.swaplevel(), order)
+        level = _timestamps(order, data.index.levels[1], "the panel", "data")
+        if level is not None:  # the rest is checked as it would be the right way round
+            data = data.set_axis(data.index.set_levels(level, level=1, verify_integrity=False).swaplevel())
             times = data.index.get_level_values(0)
             keep = np.argsort(times.asi8 if _is_datetime(times) else np.asarray(times), kind="stable")
             keep = keep[~data.index[keep].duplicated()]
@@ -862,15 +864,16 @@ def _panel_view(data, kind, names: dict, columns) -> _View:
             order = index_order.levels(f.index, f.columns) if hasattr(f, "columns") else None
             if order is not None and not found:
                 found.append(wrong_way_round(order, f"wide input `{name}`", name))
-            if order is not None and order.sure:
-                turned[name] = f.T.set_axis(order.second.dates(f.columns)).sort_index()
+            level = _timestamps(order, getattr(f, "columns", None), f"wide input `{name}`", name)
+            if level is not None:
+                turned[name] = f.T.set_axis(level).sort_index()
         data = {**data, **turned}
     if kind == panel.LONG and data.index.has_duplicates:  # W0930: reported, then checked without them
         repeated = data.index.duplicated()
         keep = np.flatnonzero(~repeated) if keep is None else keep
         found.append(w0930(np.flatnonzero(repeated), _PairsWhere(data.index)))
     frame = data if keep is None else data.iloc[keep]
-    long = panel.from_long(frame, {}) if kind == panel.LONG else panel.from_wide(frame, {})
+    long = (panel.from_long if kind == panel.LONG else panel.from_wide)(frame, {}, ordered=True)
     g = panel.grid(long)  # the panel's other errors: an instrument's rows out of time order
     _given(long.src, names, columns)
     T, N = g.shape
@@ -890,10 +893,21 @@ def _panel_view(data, kind, names: dict, columns) -> _View:
     return _View(long.src, Where.of_panel(long, g), facts, found, keep, take)
 
 
-def _as_dates(data, order):
-    """``data``, a panel put the right way round, with its dates as timestamps."""
-    level = order.second.dates(data.index.levels[0])
-    return data.set_axis(data.index.set_levels(level, level=0, verify_integrity=False))
+def _timestamps(order, values, what: str, name: str):
+    """The dates of a panel that is surely the wrong way round (``order``), as timestamps; else None. None too if
+    pandas can't read them all, unless the panel can't be read as it is either."""
+    if order is None or not order.sure:
+        return None
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)  # pandas: dates it reads one by one
+            if order.kinds[1] is not None:
+                return order.timestamps(values)
+    except (ValueError, TypeError):
+        pass
+    if order.kinds[0] is None:
+        raise ValueError(order.error(what, name))
+    return None
 
 
 def _single_view(data, names: dict, columns) -> _View:

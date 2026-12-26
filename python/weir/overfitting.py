@@ -1071,7 +1071,7 @@ def ic_series(fwd, method: str = "spearman", *, horizon=None, overlap: str = "ha
         raise ValueError("overlap=\"skip\" scores every horizon-th period: it needs horizon=")
     if isinstance(fwd, pd.Series) and isinstance(fwd.index, pd.MultiIndex) and fwd.index.nlevels == 2:
         from . import checks
-        checks.index_way(fwd.index, "`fwd`")
+        checks.index_way(fwd.index, "fwd")
     f_wide = _wide(fwd).astype(float)
 
     def score(signal_values):
