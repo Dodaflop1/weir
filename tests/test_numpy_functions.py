@@ -64,15 +64,28 @@ WHOLE = {
     "np.linalg.norm": (lambda c, o: np.linalg.norm(c), "sqrt(rolling_sum(x * x, n))"),
     "np.einsum": (lambda c, o: np.einsum("...->", c), "lag(x, k)"),
     "np.fft.fftn": (lambda c, o: np.fft.fftn(c), "lag(x, k)"),
-    "np.apply_along_axis": (lambda c, o: np.apply_along_axis(np.median, 0, c), "lag(x, k)"),
-    "np.apply_over_axes": (lambda c, o: np.apply_over_axes(np.sum, c, [0]), "lag(x, k)"),
-    "np.hstack": (lambda c, o: np.hstack([c, o]).sum(), "lag(x, k)"),
 }
 
 # Not about the whole history, and not right on a series: Weir's own function is.
 INSTEAD = {
     "np.nan_to_num": (lambda c, o: np.nan_to_num(c), "fillna(x, 0.0)"),
     "np.where": (lambda c, o: np.where(c > o, c, o), "where(cond, a, b)"),
+    "np.where([])": (lambda c, o: np.where([c > o], c, o), "where(cond, a, b)"),
+    "np.where(rows)": (lambda c, o: np.where(np.arange(N) > 5, c, o)[0], "where(cond, a, b)"),
+    "np.select": (lambda c, o: np.select([True, c > o], [c, o], 0.0), "where(cond1, a"),
+    "np.choose": (lambda c, o: np.choose(c > o, [c, o]), "where(k == 0, a, b)"),
+    "np.piecewise": (lambda c, o: np.piecewise(c, [c > o], [1.0, 2.0]), "where(cond1, a"),
+    "np.append": (lambda c, o: np.append(c, o).mean(), "np.stack([x, y])"),
+    "np.hstack": (lambda c, o: np.hstack([c, o]).mean(), "np.stack([x, y])"),
+    "np.convolve": (lambda c, o: np.convolve(c, [0.5, 0.5]), "rolling_weighted(x, weights)"),
+    "np.interp": (lambda c, o: np.interp(c, [90.0, 110.0], [0.0, 1.0]), "Weir's own"),
+    "np.digitize": (lambda c, o: np.digitize(c, [90.0, 110.0]), "Weir's own"),
+    "np.isin": (lambda c, o: np.isin(c, [1.0, 2.0]), "Weir's own"),
+    "np.searchsorted": (lambda c, o: np.searchsorted([90.0, 110.0], c), "Weir's own"),
+    "np.linspace": (lambda c, o: np.linspace(c, o, 3), "Weir's own"),
+    "np.sinc": (lambda c, o: np.sinc(c), "Weir's own"),
+    "np.apply_along_axis": (lambda c, o: np.apply_along_axis(np.median, 0, c), "Weir's own"),
+    "np.apply_over_axes": (lambda c, o: np.apply_over_axes(np.sum, c, [0]), "Weir's own"),
     "np.round": (lambda c, o: np.round(c, 1), "round(x, decimals)"),
     "np.cumsum": (lambda c, o: np.cumsum(c)[0], "cumsum(x)"),
     "np.cumprod": (lambda c, o: np.cumprod(c)[0], "cumprod(x)"),
@@ -103,7 +116,13 @@ RIGHT = {
     "dot with a number": (lambda c, o: np.dot(c, 2.0), 2.0 * CLOSE),
     "inner with a number": (lambda c, o: np.inner(2.0, c), 2.0 * CLOSE),
     "kron with a number": (lambda c, o: np.kron(c, 2.0), 2.0 * CLOSE),
-    "einsum": (lambda c, o: np.einsum("...,...->...", c, o), CLOSE * OPEN),
+    "where with a setting": (lambda c, o: np.where(True, c, o) * 2.0, 2.0 * CLOSE),
+    "where with a setting that is off": (lambda c, o: np.where(np.bool_(False), c, o) * 2.0, 2.0 * OPEN),
+    "where with a number": (lambda c, o: np.where(5 > 3, c, 1.0) * 2.0, 2.0 * CLOSE),
+    "select with settings": (lambda c, o: np.select([False, True], [c, o], 0.0) * 2.0, 2.0 * OPEN),
+    "select's default": (lambda c, o: np.select(condlist=[False], choicelist=[c], default=o) * 2.0, 2.0 * OPEN),
+    "choose with a setting": (lambda c, o: np.choose(1, [c, o]) * 2.0, 2.0 * OPEN),
+    "einsum": (lambda c, o: np.einsum("...->...", c) * 2.0, 2.0 * CLOSE),
     "real": (lambda c, o: np.real(c) * 2.0, 2.0 * CLOSE),
     "copy": (lambda c, o: np.copy(c) * 2.0, 2.0 * CLOSE),
     "squeeze": (lambda c, o: np.squeeze(np.atleast_1d(c)) * 2.0, 2.0 * CLOSE),
@@ -139,6 +158,10 @@ class TheWholeHistory(unittest.TestCase):
         self.assertIn("use a causal version: `rolling_median(x, n)`", str(e.exception))
         self.assertIn("return close / np.median(close)", str(e.exception))
 
+    def test_the_error_points_at_the_readers_line(self):
+        for f in (lambda c, o: np.median(c), lambda c, o: np.round(c), lambda c, o: np.linalg.norm(c)):
+            self.assertEqual(refusal(f).loc.filename, __file__)
+
     def test_every_error_of_a_program_is_reported(self):
         with self.assertRaises(WeirError) as e:
             compiled(lambda c, o: np.median(c) + np.flip(o) + c.max())
@@ -170,7 +193,9 @@ class NotOnASeries(unittest.TestCase):
                 d = refusal(f)
                 self.assertIsNotNone(d, "compiled")
                 self.assertEqual(d.code, "W0301")
-                self.assertIn(f"`{name}` does not work on a series", d.message.replace("np.around", "np.round"))
+                self.assertIn(f"`{name.split('(')[0]}` does not work on a series",
+                              d.message.replace("np.around", "np.round"))
+                self.assertNotIn("lookahead", d.message)
                 self.assertIn(instead, " ".join(d.help))
 
     def test_nan_to_num_left_the_nans(self):  # why it is refused, and that the fix does what it was for
@@ -187,6 +212,16 @@ class StillRight(unittest.TestCase):
                 with self.subTest(name, engine=engine):
                     got = np.asarray(compiled(f).backtest(FRAME, engine=engine), dtype=float)
                     np.testing.assert_allclose(got, want, rtol=1e-12)
+
+
+    def test_einsum_bar_by_bar(self):
+        f = lambda c, o: np.einsum("...,...->...", c, o)  # noqa: E731
+        if np.lib.NumpyVersion(np.__version__) < "1.25.0":  # its einsum takes no objects at all, so no series
+            with self.assertRaisesRegex(TypeError, "invalid data type for einsum"):
+                compiled(f)
+            return
+        for engine in ENGINES:
+            np.testing.assert_allclose(np.asarray(compiled(f).backtest(FRAME, engine=engine)), CLOSE * OPEN, rtol=1e-12)
 
 
 class EveryFunction(unittest.TestCase):

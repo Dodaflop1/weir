@@ -1434,6 +1434,8 @@ def _lookahead_bfill(loc) -> Diagnostic:
 
 def _full_sample(x: Expr, name: str, alt: str) -> Expr:
     loc = caller_loc()
+    if x.ty.is_error:  # what made it has been reported
+        return _poison(loc)
     report(Diagnostic("W0102", f"lookahead bias: `.{name}()` summarises the whole history, including the future",
                       loc, "full-sample statistic",
                       [f"use a causal version: `{alt}`"]))

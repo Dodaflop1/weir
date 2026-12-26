@@ -49,15 +49,17 @@ class WeirError(Exception):
         return [d.code for d in self.diagnostics]
 
 
-def caller_loc() -> Loc | None:
-    """Source location of the innermost frame outside the weir package.
+def caller_loc(skip: tuple = ()) -> Loc | None:
+    """Source location of the innermost frame outside the weir package, and outside the files whose names start with
+    one of ``skip``.
 
     On Python 3.11+ this includes the column span of the exact expression
     being evaluated (``close + vol``, ``lag(close, -1)``), so errors can
     underline it precisely.
     """
     f = sys._getframe(1)
-    while f is not None and os.path.abspath(f.f_code.co_filename).startswith(_PKG_DIR):
+    while f is not None and (os.path.abspath(f.f_code.co_filename).startswith(_PKG_DIR)
+                             or (skip and f.f_code.co_filename.startswith(skip))):
         f = f.f_back
     if f is None:
         return None
@@ -461,7 +463,7 @@ or `False`; a `trail(distance)` given as a constant (or `from_entry(r)` with
 a constant `r`) has a distance of at least 0; `Breakeven(moves=)` is
 `"stop"` or `"target"`, and `moves="target"` (today's `breakeven=level`,
 which pins the target) takes no offset.""",
-    "W0301": """Invalid window or lag.
+    "W0301": """Invalid window or lag, or a function that takes no series.
 
 Windows and lags must be constants known at compile time: a whole number of
 ticks, or for a time window a duration such as "5min", "30s", "250ms" or
@@ -476,7 +478,14 @@ Also raised for the other constant arguments of the rolling operators (design
 unknown `interpolation=` or rank `method=` (`"first"` and `"dense"` aren't
 supported), an `ascending=` or `pct=` that isn't True or False, a covariance,
 correlation or regression window of fewer than 2 ticks, and weights of
-`rolling_weighted` that aren't a non-empty list of finite numbers.""",
+`rolling_weighted` that aren't a non-empty list of finite numbers.
+
+And for a NumPy function that doesn't work on a series, such as
+`np.where(close > open, close, open)`, `np.round(close)` or `np.cumsum(close)`.
+A series has no data when the program is compiled, so NumPy can't compute with
+it. Use the function the error names: `where(cond, a, b)`,
+`round(x, decimals)`, `cumsum(x)`. A NumPy function that reads the whole
+history, such as `np.median(close)`, is W0102.""",
     "W0302": """Boolean used as a number, or number used as a condition.
 
 Comparisons produce boolean series. Use `where(cond, a, b)` to choose between
