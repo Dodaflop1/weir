@@ -209,6 +209,63 @@ class Deadlines(unittest.TestCase):
             self.assertEqual(pos[i], 0.0)
 
 
+class FarFromADeadline(unittest.TestCase):
+    """More than three sessions before a deadline the stage doesn't look at the calendar (``ChainStage.far``). The
+    answers are those of the look itself, up to the edge of that time and past it."""
+
+    SHORT = Calendar.session("America/New_York", "09:30", "16:00", holidays=["2026-11-26"], name="SHORT", early_closes={
+        "2026-11-24": "10:00", "2026-11-27": "10:30", "2026-12-08": "11:00", "2026-12-15": "10:29"}, **KW)
+
+    def test_the_same_answers_as_the_calendar(self):
+        seen = {"far": 0, "not far": 0, "yes": 0, "never far": 0}
+        rng = np.random.default_rng(5)
+        for cal in [*CALENDARS, self.SHORT]:
+            sessions = cal.sessions(dt.date(2026, 11, 2), dt.date(2027, 1, 8))
+            for bar in ("5min", "30min", "1h", "4h", "8h", "1D"):
+                for exit_before in (0, 1, 2):
+                    f = wf.Futures(wf.NQ, roll=wf.Roll.volume(exit_before=exit_before), bar=bar, calendar=cal)
+                    with self.subTest(calendar=cal.name, bar=bar, exit_before=exit_before):
+                        for i in range(8, 32):
+                            before, (o, c, *_) = sessions[i - 1][1], sessions[i]
+                            d = float([o, c, before, int(rng.integers(before // MIN, c // MIN)) * MIN][i % 4])
+                            self.check(wf.ChainStage(f, ["A", "B"], [d, d + 1e14], [np.nan, np.nan]), sessions, i, seen)
+        self.assertGreater(min(seen.values()), 100, seen)
+
+    def check(self, stage, sessions, i, seen):
+        edges = [x for s in sessions[i - 5:i + 1] for x in s[:4] if x is not None]
+        times = [x + y for x in edges for y in (-stage.bar, -1, 0, 1, stage.bar)]
+        times += [x - 2 * stage.bar + y for x in edges for y in (-1, 0, 1)]
+        look = wf.ChainStage(stage.f, stage.names, stage.last_trade, stage.first_notice)
+        look.far = lambda t, k: False
+        for t in map(float, times):
+            for ask in (lambda s: s.must_roll(t, 0), lambda s: s.last_chance(t, 0, False),
+                        lambda s: s.last_chance(t, 0, True)):
+                a = ask(look)
+                self.assertEqual(ask(stage), a, (t, stage.deadline[0]))
+                seen["yes"] += a
+            seen["far" if stage.far(t, 0) else "not far"] += 1
+        seen["never far"] += stage._near[0] == -np.inf
+
+    def test_the_edge_is_the_open_of_the_third_session_before(self):
+        """A deadline on Tuesday at 16:00: before it come Monday, Friday's half day and, over Thanksgiving, Wednesday."""
+        day, at = CALENDARS[1], lambda x: float(pd.Timestamp(x, tz="America/New_York").value // 1000)
+        f = wf.Futures(wf.NQ, roll=wf.Roll.volume(), bar="1h", calendar=day)
+        stage = wf.ChainStage(f, ["A", "B"], [at("2026-12-01 16:00"), at("2027-03-01 16:00")], [np.nan, np.nan])
+        self.assertTrue(stage.far(at("2026-11-25 09:30") - 1, 0))
+        self.assertFalse(stage.far(at("2026-11-25 09:30"), 0))
+
+    def test_the_calendar_is_not_read_on_every_row(self):
+        case = next(c for c in map(Case, range(40)) if c.bar == "30min" and len(c.chain) > 700)
+        calls, look = [], wf.ChainStage.later_open
+        wf.ChainStage.later_open = lambda *a: calls.append(1) or look(*a)
+        try:
+            wf.run(case.futures, case.chain)
+        finally:
+            wf.ChainStage.later_open = look
+        self.assertGreater(len(calls), 0)
+        self.assertLess(len(calls), len(case.chain) // 2)   # one or two for each row without the shortcut
+
+
 class AfterABreak(unittest.TestCase):
     """CME hours, 1-hour bars: Friday 5 December 2025 ends at 22:00 UTC, and Sunday's first bar starts at 23:00."""
 

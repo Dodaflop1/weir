@@ -573,6 +573,7 @@ class ChainStage:
         self.deadline = np.where(np.isnan(self.first_notice), self.last_trade, self.first_notice)
         self._cutoff: dict = {}
         self._instant: dict = {}
+        self._near: dict = {}
         self.has_bars = has_bars  # a backtest's check that each contract held has bars (None: live, unchecked)
         n = len(self.names)
         self.oi = np.full(n, np.nan)       # the latest visible open interest of each contract
@@ -645,6 +646,24 @@ class ChainStage:
             t = s.next_open(t)
         return t
 
+    def far(self, t, k: int) -> bool:
+        """Whether the row at ``t`` comes before the third session before the one that holds contract ``k``'s deadline.
+        Then ``must_roll`` and ``last_chance`` need no look at the calendar on every row: two bars later, and at that
+        bar's end, it is still before the deadline, as each of the three sessions between is at least a bar long.
+        Never true for daily bars, or where a session between is shorter than a bar."""
+        near = self._near.get(k)
+        if near is None:
+            near, s = -math.inf, self.sessions
+            if not self.daily:
+                try:
+                    i = s.first_closing_at_or_after(self.deadline[k])
+                except ValueError:   # the calendar ends before the deadline
+                    i = 0
+                if i >= 3 and all(s.closes[j] - s.opens[j] >= self.bar for j in range(i - 3, i)):
+                    near = float(s.opens[i - 3])
+            self._near[k] = near
+        return bool(t < near)
+
     def must_roll(self, t, k: int) -> bool:
         """Whether the backstop decides the roll of contract ``k`` at this row's close (§3.3): the next bar would end
         after the cutoff, or, where the deadline comes between two sessions or at an open, a roll decided at the next
@@ -652,6 +671,8 @@ class ChainStage:
         cutoff, deadline = self.cutoff(k), self.deadline[k]
         if self.end(t, 1) > cutoff:
             return True
+        if self.far(t, k):
+            return False
         if cutoff < deadline:
             return bool(self.later_open(t, k, 2) >= deadline)
         return bool(self.end(self.later_open(t, k, 1)) > deadline)  # `exit_before=0`: the next bar, after a break too
@@ -661,6 +682,8 @@ class ChainStage:
         (§3.3). ``waiting``: a roll's fill waits, or there is no next contract; then the bar after that one must also
         end by the deadline. Otherwise the backstop may still decide a roll at the next bar's close, if its fill, at
         the open after it, comes before the deadline."""
+        if self.far(t, k):
+            return False
         at = self.later_open(t, k, 2)
         return bool(at >= self.deadline[k] or (waiting and self.end(at) > self.deadline[k]))
 
