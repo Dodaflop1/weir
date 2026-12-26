@@ -913,7 +913,7 @@ res.evaluation.days             # one row per trading day
 - **Live.** (Proposed wording.) A backtest and a live run give the same verdict on the same bars. In a live run:
   - **`step.evaluation` shows where you stand:** the day and its result, each limit, whether a new trade can start on the next bar, the flat-by time and the trades left.
   - **Your limit is a stop order.** The price at which the account would hit a limit is in the intents, with the reason `"account"`. After a day's last bar it is the next day's stop, counted from that close. If that bar is missing, the old day's stop stays until the next bar arrives.
-  - **A limit hit at a bar's close** gives a market order for the next open.
+  - **A limit hit at a bar's close** gives a market order for the next open. It stays listed until it fills, also after rows without prices.
   - **The flat-by close** is a market-on-close order in `step.on_close`, with the reason `"flat_time"`.
   - **Trades the rules would refuse** on the next bar are not listed. Weir decides that from the time of each row, also of a row without prices.
 - **When live orders can differ from the backtest.** (Proposed wording.) Follow the intents and you get the backtest's trades, except in these cases:

@@ -4245,8 +4245,7 @@ def intents(v: dict, cap=None) -> list:
         if not math.isnan(v["entry_bars_left"]):
             order["expires_after"] = int(v["entry_bars_left"])
         out.append({**order, "reason": "entry", **level})
-    flatten = v["position"] != 0.0 and v.get("eval_event", 0.0) in (engine_py.EV_DAILY, engine_py.EV_DRAWDOWN)
-    if flatten:  # design 0037: a breach at this close (financing) flattens at the next open, before anything else
+    if account_close(v):  # design 0037: a breach at a close (financing) flattens at the next open, before anything else
         out.append({"type": "market", "side": -1 if v["position"] > 0 else 1, "qty": abs(v["position"]),
                     "reason": "account"})
     elif v["next_exit"] == 1.0:
@@ -4264,6 +4263,12 @@ def intents(v: dict, cap=None) -> list:
     return out
 
 
+def account_close(v: dict) -> bool:
+    """Whether an account rule's close waits for the next open (design 0037, D5): a rule was broken and a position is
+    still held. It waits over rows without prices, and over an open where its price overflowed the tick grid."""
+    return v["position"] != 0.0 and v.get("eval_state") in (engine_py.S_PAUSED, engine_py.S_FAILED)
+
+
 def flat_intents(out, v: dict, bar, t) -> list:
     """The orders ``out`` (``intents``) after a bar, for a strategy with account rules (design 0037, D6). After a row
     without prices (at ``t``, µs) so late that the next bar ends past the flat-by time, or starts another day, the
@@ -4272,11 +4277,10 @@ def flat_intents(out, v: dict, bar, t) -> list:
     if not math.isnan(v["equity"]) or v["position"] == 0.0 or t is None or math.isnan(v["flat_at"]) \
             or not t + 2.0 * bar > v["flat_at"]:
         return out
-    if any(it["type"] == "market" and it["reason"] == "entry" for it in out):
-        return out
-    pending = v["eval_state"] in (engine_py.S_PAUSED, engine_py.S_FAILED)  # a rule broken at the last close comes first
+    if any(it["type"] == "market" and it["reason"] in ("entry", "account") for it in out):
+        return [it for it in out if it["type"] == "market"]
     return [{"type": "market", "side": -1 if v["position"] > 0 else 1, "qty": abs(v["position"]),
-             "reason": "account" if pending else "flat_time"}]
+             "reason": "flat_time"}]
 
 
 def on_close(v: dict) -> list:
