@@ -21,7 +21,7 @@ from fractions import Fraction
 
 import numpy as np
 
-from . import durations
+from . import _numpy_calls, durations
 from .diagnostics import Diagnostic, Loc, WeirError, caller_loc
 from .durations import is_duration as _is_duration
 from .ticks import MAX_TICKS, NEAREST_TIES_UP, ticks_to_price
@@ -82,6 +82,10 @@ class Expr:
 
     def __repr__(self) -> str:
         return f"<weir series {self.op} : {self.ty.name}>"
+
+    def __array_function__(self, func, types, args, kwargs):
+        """NumPy's functions, such as ``np.median(close)``: refused, unless they work value by value."""
+        return _numpy_calls.call(func, args, kwargs)
 
     # --- arithmetic -------------------------------------------------------
     def __add__(self, o):
