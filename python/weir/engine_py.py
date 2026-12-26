@@ -6319,29 +6319,43 @@ class Portfolio:
         return ((a * 1.0) * abs(px)) * self.c_rate + a * self.c_unit + self.c_order
 
     def _cost(self, i, d) -> float:
-        """The cost of trading notional ``d`` (signed) in lane ``i`` at ``_px[i]``:
-        commission at the fill price plus the adverse move on every unit."""
-        px = self._px[i]
-        if not self._p(px) > 0.0:
-            q, side = self._closing(i)
-        elif d == 0.0 or self._noise(i, d):
-            return 0.0
-        else:
-            q = abs(d) / self._p(px)
-            side = 1.0 if d > 0.0 else -1.0
-        return self._comm_at(q, self._p(px + side * self.adv)) + self._money(q, self.adv)
+        """The cost of trading notional ``d`` (signed) in lane ``i`` at ``_px[i]``: ``_commission`` plus the adverse
+        move on every unit."""
+        q, side = self._trade(i, d)
+        return 0.0 if q == 0.0 else self._comm_at(q, self._p(self._px[i] + side * self.adv)) + self._money(q, self.adv)
 
     def _commission(self, i, d) -> float:
-        """The commission part of ``_cost`` (the pre-trade basis books it on each fill)."""
-        px = self._px[i]
-        if not self._p(px) > 0.0:
-            q, side = self._closing(i)
-        elif d == 0.0 or self._noise(i, d):
+        """The commission part of ``_cost``, at the fill price (the pre-trade basis books it on each fill)."""
+        q, side = self._trade(i, d)
+        return 0.0 if q == 0.0 else self._comm_at(q, self._p(self._px[i] + side * self.adv))
+
+    def _trade(self, i, d) -> tuple:
+        """The units and the side that a change of ``d`` of money in lane ``i`` pays for: without a commission per
+        order, ``d`` as it is; with one, the order that ``d`` makes (§14). At a price at or below 0 a notional gives no
+        number of units, and the only order is the one that closes the lane (LUC-173)."""
+        p = self._p(self._px[i])
+        if not p > 0.0:
+            return self._closing(i)
+        if d == 0.0:
+            return 0.0, 1.0
+        q = self._order(i, d, p) if self.c_order != 0.0 else 0.0 if self._noise(i, d) else d / p
+        return abs(q), 1.0 if q > 0.0 else -1.0
+
+    def _order(self, i, d, p) -> float:
+        """The order, in units, for a change of ``d`` of money in lane ``i`` at the price ``p``: with a lot, the target
+        rounded to it less the units held. 0 for noise, and for an order that the minimum notional drops. ``_decide``
+        does the same with its last targets."""
+        u, lot, q = self.units[i], self._lot[i], d / p
+        target = NAN
+        if not (_isnan(lot) or lot == 0.0):
+            target = 0.0 if self._w[i] == 0.0 else lot_units(u + q, lot)
+        if not _isnan(target):  # else no lot, or one that can't be applied
+            q = target - u
+            if lot_noise(q, target, lot):
+                return 0.0
+        elif self._noise(i, d):
             return 0.0
-        else:
-            q = abs(d) / self._p(px)
-            side = 1.0 if d > 0.0 else -1.0
-        return self._comm_at(q, self._p(px + side * self.adv))
+        return 0.0 if self.min_notional > 0.0 and abs(self._money(q, self._px[i])) < self.min_notional else q
 
     def _noise(self, i, d) -> bool:
         """Whether an order for ``d`` of money in lane ``i`` is only float noise: the lane is at its target already, and
@@ -6797,7 +6811,10 @@ class Portfolio:
                              and abs(self._money(d, px[i])) < self.min_notional):
                 d = 0.0
             if self.pre_trade:
-                comm[i] = self._commission(i, ww[i] * x_cost - cv[i])
+                before = ww[i] * x_cost - cv[i]
+                comm[i] = self._commission(i, before)
+                if comm[i] == 0.0 and d != 0.0 and before != 0.0 and self.c_order != 0.0 and not self._noise(i, before):
+                    comm[i] = self._comm_at(d, self._p(px[i] + (self.adv if d > 0.0 else -self.adv)))
             if self.at_close:
                 q[i] = d
             else:

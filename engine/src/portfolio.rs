@@ -601,8 +601,8 @@ impl Portfolio {
         self.comm_at(q, self.price_of(px + side * self.adv))
     }
 
-    /// The units and the side of trading notional `d` in lane `i` at `px[i]`, or `None` for no trade. At a price at
-    /// or below 0 a notional gives no number of units, and the only order is the one that closes the lane
+    /// The units and the side that a change of `d` of money in lane `i` pays for, or `None` for no trade: without a
+    /// commission per order, `d` as it is; with one, the order that `d` makes (§14). At a price at or below 0 a notional gives no number of units, and the only order is the one that closes the lane
     /// (LUC-173).
     #[inline]
     fn trade(&self, i: usize, d: f64) -> Option<(f64, f64)> {
@@ -611,7 +611,37 @@ impl Portfolio {
             let u = self.units[i];
             return Some((u.abs(), if u < 0.0 { 1.0 } else { -1.0 }));
         }
-        (d != 0.0 && !self.noise(i, d)).then(|| (d.abs() / p, if d > 0.0 { 1.0 } else { -1.0 }))
+        let q = if d == 0.0 {
+            0.0
+        } else if self.comm.order != 0.0 {
+            self.order(i, d, p)
+        } else if self.noise(i, d) {
+            0.0
+        } else {
+            d / p
+        };
+        (q != 0.0).then(|| (q.abs(), if q > 0.0 { 1.0 } else { -1.0 }))
+    }
+
+    /// The order, in units, for a change of `d` of money in lane `i` at the price `p`: with a lot, the target rounded
+    /// to it less the units held. 0 for noise, and for an order that the minimum notional drops. Mirrors
+    /// `engine_py`'s `_order`.
+    fn order(&self, i: usize, d: f64, p: f64) -> f64 {
+        let (u, lot) = (self.units[i], self.lot[i]);
+        let mut q = d / p;
+        let mut target = NAN;
+        if !(lot.is_nan() || lot == 0.0) {
+            target = if self.w[i] == 0.0 { 0.0 } else { lot_units(u + q, lot) };
+        }
+        if !target.is_nan() {
+            q = target - u;
+            if lot_noise(q, target, lot) {
+                return 0.0;
+            }
+        } else if self.noise(i, d) {
+            return 0.0; // no lot, or one that can't be applied
+        }
+        if self.min_notional > 0.0 && self.money(q, self.px[i]).abs() < self.min_notional { 0.0 } else { q }
     }
 
     /// Whether an order for `d` of money in lane `i` is only float noise: the lane is at its target already, and the
@@ -1032,7 +1062,13 @@ impl Portfolio {
                 d = 0.0;
             }
             if self.pre_trade {
-                self.q_comm[i] = self.commission(i, self.w[i] * x_cost - self.c[i]);
+                let before = self.w[i] * x_cost - self.c[i];
+                self.q_comm[i] = self.commission(i, before);
+                let own = self.q_comm[i] == 0.0 && d != 0.0 && before != 0.0 && self.comm.order != 0.0;
+                if own && !self.noise(i, before) {
+                    let side = if d > 0.0 { self.adv } else { -self.adv };
+                    self.q_comm[i] = self.comm_at(d, self.price_of(self.px[i] + side));
+                }
             }
             if self.at_close {
                 self.q[i] = d;

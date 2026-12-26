@@ -95,13 +95,20 @@ def ledger(o, c, w, capital, order_fee=0.0, pct=0.0, buffer=0.0, at_close=False,
             for j in range(N):
                 d = weight[j] * x - held[j]
                 if d and (weight[j] == 0 or abs(d) > NOTHING * total * weight[j]):
-                    out += abs(d) * rate + fee
+                    if fee and step is not None:   # §14: with a fee per order, the cost is that of the order in lots
+                        d = (whole(weight[j] * x / mark[j]) - units[j]) * mark[j]
+                    out += abs(d) * rate + fee if d else 0
             return out
-        x = total
-        for _ in range(100):
-            x, before = total - cost(x), x
+        x, before = total, None
+        for _ in range(32):   # §5.3: at most 32 steps; where they alternate, the smaller of the last two
+            x, last, before = total - cost(x), before, x
             if abs(x - before) <= D(10) ** -40 * total:
                 break
+            if last is not None and abs(x - last) <= D(10) ** -40 * total:
+                x = min(x, before)
+                break
+        else:
+            x = min(x, before)
         orders = [D(0)] * N
         if x > 0:
             for j in range(N):
