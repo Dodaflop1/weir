@@ -21050,18 +21050,18 @@
   "version": "weir-ir 9"
  },
  "pf_lots_5": {
-  "bars_python": "55baa39f4c1b6e449027978a7b90a868fa43ee89e6ec712f6d08f93f81588f78",
-  "bars_rust": "55baa39f4c1b6e449027978a7b90a868fa43ee89e6ec712f6d08f93f81588f78",
+  "bars_python": "6e708c548c260509a5da5c20a1c63d895b8e960389d8756efd4f13a3dde1598f",
+  "bars_rust": "6e708c548c260509a5da5c20a1c63d895b8e960389d8756efd4f13a3dde1598f",
   "fingerprint": "8b08236bff6a1451",
   "saved": "f9713975ddd97cd3c72936dcf6bad50777f87e0e277b2593178784acb246dbb8",
-  "snapshot_python": "61704578b96e679f632cf57906ed719e04aa1456ef2f196fd2234aea1ecd2d89",
-  "snapshot_rust": "61704578b96e679f632cf57906ed719e04aa1456ef2f196fd2234aea1ecd2d89",
+  "snapshot_python": "f1e7c10d4b1935668a2796762ce123de2a2033ad84bca2cd3b636d0433a6aa80",
+  "snapshot_rust": "f1e7c10d4b1935668a2796762ce123de2a2033ad84bca2cd3b636d0433a6aa80",
   "text": "be7712af41611d39d2f266c58b9ff566d3d9d5677762f7d090a806152d593e9b",
   "version": "weir-ir 11"
  },
  "pf_lots_6": {
-  "bars_python": "0f647a8acb2ea03f66e296102e2958653526e89a0fc62b396cdc1ecb4ef5c44a",
-  "bars_rust": "0f647a8acb2ea03f66e296102e2958653526e89a0fc62b396cdc1ecb4ef5c44a",
+  "bars_python": "373137c7e3befe8dbe334e4e51d498de44ce70f84243911c348933e67bb12a05",
+  "bars_rust": "373137c7e3befe8dbe334e4e51d498de44ce70f84243911c348933e67bb12a05",
   "fingerprint": "1f9485ac4a73ed4b",
   "saved": "5db5bfbf1f5426972d595e591a346f72f2366ddedd23e1dcce291677d772cdfc",
   "text": "4ee642566c319a9f7403e886fc5baa58a188bf792c30d19b46ee5355a1bf590c",
@@ -21076,12 +21076,12 @@
   "version": "weir-ir 11"
  },
  "pf_random_0": {
-  "bars_python": "2d07660c1456c072ecb868b1bbc680cfefb2028d0a77a4456b3a6390109e4b77",
-  "bars_rust": "2d07660c1456c072ecb868b1bbc680cfefb2028d0a77a4456b3a6390109e4b77",
+  "bars_python": "87667c4cea0970d6dde25a3e2428a917f38c9da86c371ee634f99cf4bbe40077",
+  "bars_rust": "87667c4cea0970d6dde25a3e2428a917f38c9da86c371ee634f99cf4bbe40077",
   "fingerprint": "c35a4d636fa9caaf",
   "saved": "88ac5bab479ece48ffef42271cbf81db753221f7da0c5736a5188a363e2b9c5c",
-  "snapshot_python": "555b9719f8ea05d3d23493d4b518753fb62ea5f8c756adaf9f93031b76978c43",
-  "snapshot_rust": "555b9719f8ea05d3d23493d4b518753fb62ea5f8c756adaf9f93031b76978c43",
+  "snapshot_python": "a3a4dd3b544b46fe260a83825c0812d3d42696007e40e1588d5c1976a3dc8851",
+  "snapshot_rust": "a3a4dd3b544b46fe260a83825c0812d3d42696007e40e1588d5c1976a3dc8851",
   "text": "42b3c8811dd17d03c6a0cf73d8daae8d7397243a243929de60bcc91efe960333",
   "version": "weir-ir 9"
  },
@@ -21136,8 +21136,8 @@
   "version": "weir-ir 9"
  },
  "pf_random_7": {
-  "bars_python": "41ec5b7b9dfd905fcc55bd07ec1e41160004e8813b3e62e97cdbc83debb0cea1",
-  "bars_rust": "41ec5b7b9dfd905fcc55bd07ec1e41160004e8813b3e62e97cdbc83debb0cea1",
+  "bars_python": "b108c2276ea4ea677cb844936531358e29ba6a1c4f6385cd8e2e3b49cf3c1fac",
+  "bars_rust": "b108c2276ea4ea677cb844936531358e29ba6a1c4f6385cd8e2e3b49cf3c1fac",
   "fingerprint": "a4185c220bd486f6",
   "saved": "151ac4a2811b0220996301952fddf5e873d3089a8530ee44894ad2a27547729d",
   "text": "f842d648b79ce7c552068c64cbc9920720f2efd144653b586c8e157aa5716e3e",
