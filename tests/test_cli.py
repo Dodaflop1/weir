@@ -207,6 +207,7 @@ class SeveralFiles(Files):
             with contextlib.redirect_stderr(err):
                 self.assertEqual(main(["check", *order]), 1)
             self.assertEqual(err.getvalue().count("error[W0101]"), 1)
+            self.assertNotIn("\r", err.getvalue())  # Windows ends a process's lines with one
 
     def test_its_own_helper_before_one_on_the_path(self):
         """As ``python FILE`` finds it, also when the file's folder is on the path already, further down."""

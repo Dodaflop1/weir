@@ -84,7 +84,7 @@ def _check_apart(file: str) -> bool:
     here = repr(([*sys.argv[:1], "check", file, file], [str(p) for p in sys.path]))
     command = [sys.executable, *subprocess._args_from_interpreter_flags(), "-c", _ONE_FILE, here]
     with _ends_with_us() as started:
-        child = subprocess.Popen(command, stdout=out(sys.stdout), stderr=out(sys.stderr))
+        child = subprocess.Popen(command, stdout=out(sys.stdout), stderr=out(sys.stderr), text=True, errors="replace")
         started(child)
         try:
             texts = child.communicate()
@@ -94,7 +94,7 @@ def _check_apart(file: str) -> bool:
             raise
     for stream, text in zip((sys.stdout, sys.stderr), texts):
         if text:
-            stream.write(text.decode(errors="replace"))
+            stream.write(text)
     if child.returncode not in (_PASSED, _FAILED):
         print(_left(file, child.returncode), file=sys.stderr)
     return child.returncode == _PASSED
