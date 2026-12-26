@@ -139,6 +139,7 @@ Made now so that 1.x won't have to break anything ([design 0042](docs/design/004
   - spaces and words: `"5 min"`, `"2 days"`, `"1hour"`, `"30sec"`, `"500µs"`; write `"5min"`, `"2D"`, `"1h"`, `"30s"`, `"500us"`;
   - `"08:00:00"` and `"P1D"`: write `"8h"` and `"1D"`;
   - numpy's `timedelta64` and pandas offsets: write `pd.Timedelta(...)` of them. Some arguments read a `timedelta64` in nanoseconds as a number of microseconds or bars.
+- **`weir` without a command, or with a mistyped one, exits with code 4 instead of 2.** For the new `weir run` and `weir replay`, 2 means that a run differs from its backtest, and 4 a bad argument. `weir check` and `weir explain` still exit with 2 when their own arguments are wrong.
 
 ### Fixed
 

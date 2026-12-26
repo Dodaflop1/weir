@@ -71,9 +71,14 @@ def add_parsers(sub) -> None:
     replay.add_argument("--engine", choices=("rust", "python"), help="The engine to replay on (default: the run's).")
     replay.add_argument("--against", metavar="CSV", help="Also list the bars that differ from this file's, fetched "
                         "again later. A finding, not a failure.")
-    for p in (run, replay):  # argparse exits with 2, which here means a run that doesn't replay
-        p.error = lambda message, p=p: (p.print_usage(sys.stderr),
-                                        p.exit(BAD_ARGUMENT, f"{p.prog}: error: {message}\n"))
+    for p in (run, replay):
+        exits_with_4(p)
+
+
+def exits_with_4(parser) -> None:
+    """A wrong command line's exit code: argparse's is 2, which here means a run that doesn't replay."""
+    parser.error = lambda message: (parser.print_usage(sys.stderr),
+                                    parser.exit(BAD_ARGUMENT, f"{parser.prog}: error: {message}\n"))
 
 
 def _guarded(fn, args) -> int:
@@ -272,6 +277,8 @@ def _start_line(run, equity) -> str:
 def _replay(args) -> int:
     from . import compare, replay
     from .program import load
+    if not os.path.isdir(args.run):
+        raise ValueError(f"there is no run directory {args.run}")
     program = load(args.strategy)[0] if args.strategy else None
     print(replay(args.run, program, engine=args.engine))
     if args.against:
