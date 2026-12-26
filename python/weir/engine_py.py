@@ -3502,8 +3502,9 @@ def after_entry(reason) -> bool:
     at the close, a liquidation, which (in a bar with an entry) is always of the new position, or a stop or a
     target, which in a bar with an entry can only be a fill-bar bracket (design 0036, D6: without it brackets
     never act on an entry's bar, and a reversal puts `reverse` in slot 1), or an `account` or `flat_time` flatten
-    (design 0037: in a bar with an entry, only of the new position; a forced flatten at the open refuses the bar's
-    entry, and a reversal puts `reverse` in slot 1)."""
+    (design 0037: in a bar with an entry, of the new position; a reversal puts `reverse` in slot 1). Two exits of a
+    position held before the bar are not seen here, but by ``orders.roll_fills``: one at a futures roll's open, and an
+    `account` flatten at the open after a breach at the last close, which an entry asked for there can follow."""
     return (reason == CLOSE or reason == LIQUIDATION or reason == STOP or reason == TARGET or reason == ACCOUNT_EXIT
             or reason == FLAT_TIME)
 

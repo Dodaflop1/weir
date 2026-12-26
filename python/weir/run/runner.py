@@ -672,8 +672,9 @@ class Runner:
         return n, refusal
 
     def _held_units(self) -> dict:
-        """A portfolio's units by instrument, which a check goes on from."""
-        return dict(self.live._held) if self._book.portfolio else {}
+        """The units by instrument, which a check goes on from: a portfolio's, or those of a strategy with account rules
+        (``Book.held``)."""
+        return dict(self.live._held) if self._book.portfolio else self._book.held()
 
     def _complete(self, file, day, want, whole) -> None:
         """Compare a file with the steps run again, and write what the last step had not. ``whole``: the rows of the
