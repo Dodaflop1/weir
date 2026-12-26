@@ -205,7 +205,7 @@ class Compatibility(unittest.TestCase):
         new |= {"p1_explain_W0917", "p1_explain_W0919"}  # the documentation check before 0.9.0: two live warnings had no explanation
         # the documentation check before 0.9.0 corrects these explanations
         reworded = {f"p1_explain_W{c:04}" for c in (105, 212, 301, 401, 402, 501, 934)}
-        new |= {f"p1_explain_W0{c}" for c in (937, 938, 939, 983)}  # how a table is laid out: rows back in time, one instrument, units
+        new |= {f"p1_explain_W0{c}" for c in (937, 938, 939, 983, 984)}  # how a table is laid out
         self.assertEqual(sorted(set(now) - set(before)), sorted(new))
         self.assertEqual(sorted(set(before) - set(now)), [])
         for name in before:

@@ -15,6 +15,7 @@ Any backtest, a signal's too, and a live ``warmup`` also check how the table is 
 - **W0937** rows that go back in time. An index that runs backwards from its first row to its last is refused;
 - **W0938** one instrument's data for a program that compares instruments, or has several sleeves;
 - **W0939** several instruments in an ``instrument`` column that the program doesn't read;
+- **W0984** a panel whose index may be (instrument, time) instead of (time, instrument); if it surely is, it is refused;
 - **W0983** whole-number times that look like seconds or milliseconds, not microseconds.
 
 Each code warns once per backtest, with the count and the first occurrence.
@@ -41,7 +42,7 @@ from functools import cache, reduce
 
 import numpy as np
 
-from . import clock, engine_py, frames, panel
+from . import clock, engine_py, frames, index_order, panel
 from .diagnostics import _PKG_DIR, WeirWarning
 
 OHLC = ("open", "high", "low", "close")
@@ -50,7 +51,7 @@ BAR_CODES = ("W0930", "W0931", "W0932", "W0933")
 FILL_CODE = "W0934"
 SURVIVOR_CODE = "W0901"
 # the codes `check_data(ignore=)` knows: phase 2 adds W0935 and W0936 (the calendar), already reserved
-CODES = (SURVIVOR_CODE,) + BAR_CODES + (FILL_CODE, "W0935", "W0936", "W0937")
+CODES = (SURVIVOR_CODE,) + BAR_CODES + (FILL_CODE, "W0935", "W0936", "W0937", index_order.CODE)
 
 
 @dataclass(frozen=True)
@@ -437,9 +438,22 @@ def given(name: str, inputs, src: dict, index, arrays) -> list:
     return [f for f in found if f is not None]
 
 
+def wrong_way_round(order, what: str, name: str) -> Finding:
+    """W0984, from ``index_order.levels``."""
+    return Finding(index_order.CODE, 1, *order.finding(what, name), np.zeros(0, dtype=np.int64))
+
+
+def index_way(index, name: str) -> None:
+    """The order of a panel's index, for a function that reads the panel itself: refused, W0984, or fine. ``name``:
+    the function's argument."""
+    order = index_order.refuse(index, f"`{name}`", name)
+    if order is not None:
+        warn(wrong_way_round(order, f"`{name}`", name))
+
+
 def given_panel(inputs, long, g) -> list:
-    """W0983 on a panel: the times the program reads, from a column or from the index."""
-    found, key = [], False
+    """How a panel is laid out: W0984, and W0983 for the times the program reads, from a column or from the index."""
+    found, key = [None if long.order is None else wrong_way_round(*long.order)], False
     for n, ty in inputs:
         if ty.is_time and n in long.src:
             found.append(safely(_panel_units, n, long.src[n]))
@@ -785,7 +799,9 @@ def check_data(data, *, columns=None, ignore=(), strict=False) -> CheckReport:
     instrument's timestamp column (else its ``DatetimeIndex`` is read; rows
     with no timestamp are counted in the facts, not compared).
 
-    Runs W0937 (one instrument's rows that go back in time),
+    Runs W0937 (one instrument's rows that go back in time), W0984 (a panel
+    indexed by instrument, then time; the rest is then checked with its levels
+    swapped, if a backtest would refuse it),
     W0930 (bars repeating a timestamp: one instrument's, or a long
     panel's (timestamp, instrument) pairs, which a backtest refuses),
     W0931-W0933 (broken bars) and, on a panel, W0901 (probably
@@ -831,13 +847,33 @@ def _panel_view(data, kind, names: dict, columns) -> _View:
     if _TIME in (columns or {}):
         raise ValueError("columns={\"time\": ...} names one instrument's timestamp column; a panel's timestamps "
                          "are its index (a long frame's first level, a wide frame's rows)")
-    found, keep = [], None
+    found, keep, given = [], None, data
+    if kind == panel.LONG:
+        order = index_order.levels(data.index)
+        if order is not None:
+            found.append(wrong_way_round(order, "the panel", "data"))
+        level = _timestamps(order, data.index.levels[1], "the panel", "data")
+        if level is not None:  # the rest is checked as it would be the right way round
+            data = data.set_axis(data.index.set_levels(level, level=1, verify_integrity=False).swaplevel())
+            times = data.index.get_level_values(0)
+            keep = np.argsort(times.asi8 if _is_datetime(times) else np.asarray(times), kind="stable")
+            keep = keep[~data.index[keep].duplicated()]
+    else:
+        turned = {}
+        for name, f in data.items():
+            order = index_order.levels(f.index, f.columns) if hasattr(f, "columns") else None
+            if order is not None and not found:
+                found.append(wrong_way_round(order, f"wide input `{name}`", name))
+            level = _timestamps(order, getattr(f, "columns", None), f"wide input `{name}`", name)
+            if level is not None:
+                turned[name] = f.T.set_axis(level).sort_index()
+        data = {**data, **turned}
     if kind == panel.LONG and data.index.has_duplicates:  # W0930: reported, then checked without them
         repeated = data.index.duplicated()
-        keep = np.flatnonzero(~repeated)
+        keep = np.flatnonzero(~repeated) if keep is None else keep
         found.append(w0930(np.flatnonzero(repeated), _PairsWhere(data.index)))
     frame = data if keep is None else data.iloc[keep]
-    long = panel.from_long(frame, {}) if kind == panel.LONG else panel.from_wide(frame, {})
+    long = (panel.from_long if kind == panel.LONG else panel.from_wide)(frame, {}, ordered=True)
     g = panel.grid(long)  # the panel's other errors: an instrument's rows out of time order
     _given(long.src, names, columns)
     T, N = g.shape
@@ -851,10 +887,27 @@ def _panel_view(data, kind, names: dict, columns) -> _View:
 
     def take(rows):
         if kind == panel.LONG:
-            return data.iloc[rows]
+            return given.iloc[rows]
         return _frame({k: long.src[names[k]] for k in OHLC + (VOLUME,) if names[k] in long.src}, rows,
                       long.index[rows])
     return _View(long.src, Where.of_panel(long, g), facts, found, keep, take)
+
+
+def _timestamps(order, values, what: str, name: str):
+    """The dates of a panel that is surely the wrong way round (``order``), as timestamps; else None. None too if
+    pandas can't read them all, unless the panel can't be read as it is either."""
+    if order is None or not order.sure:
+        return None
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)  # pandas: dates it reads one by one
+            if order.kinds[1] is not None:
+                return order.timestamps(values)
+    except (ValueError, TypeError):
+        pass
+    if order.kinds[0] is None:
+        raise ValueError(order.error(what, name))
+    return None
 
 
 def _single_view(data, names: dict, columns) -> _View:

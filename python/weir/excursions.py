@@ -375,8 +375,11 @@ class _Walker:
         if why in (engine_py.EXIT, engine_py.REVERSE, engine_py.REST):
             return points[:1]
         if why == engine_py.FLAT_TIME:  # design 0037: at the close, or at the open after a gap
-            return points[:1] if self.col("flat_gap")[t] != 0.0 else points
+            # (no entry fills on that open's bar; a late reversal marks the gap too, and this is its new position's)
+            return points[:1] if self.col("flat_gap")[t] != 0.0 and self.entry_px[t] != self.entry_px[t] else points
         if why == engine_py.ACCOUNT_EXIT:
+            if slot == 0 and self.entry_px[t] == self.entry_px[t] and not self._earlier_fills(t, slot):
+                return points[:1]  # at the open, before the bar's entry (`rule_fill` can be a later flatten's)
             return self._account_until(points, t, side)
         lv = self.levels(t)
         earlier = self._earlier_fills(t, slot)

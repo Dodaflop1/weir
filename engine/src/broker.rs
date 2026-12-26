@@ -1662,6 +1662,7 @@ impl Broker {
                         let days = self.trading_days();
                         self.open(side, o, NAN, e, overflow, row);
                         self.set_trading_days(days);
+                        self.opened_today();
                         self.account_outputs(NAN);
                     }
                 }
@@ -3060,8 +3061,8 @@ impl Broker {
         let o_close = if rolling && self.qty != 0.0 && !old_open.is_nan() { old_open } else { o };
         if acct {
             // design 0037, §3.2 step 0: the evaluation's start or a new day, then a forced flatten
-            self.account_roll(t_acct);
-            if self.forced_open(o_close, t_acct, overflow, row) {
+            let late = self.account_roll(t_acct);
+            if self.forced_open(o_close, t_acct, late, overflow, row) {
                 u_open = 0.0;
             }
         }

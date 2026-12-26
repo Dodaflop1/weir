@@ -313,7 +313,7 @@ class Compatibility(unittest.TestCase):
         account += ["explain_W0980"]  # LUC-165: an old exchange_calendars closes the CME day late
         account += ["explain_W0948"]  # LUC-179: a paper run's bars that never came
         account += ["explain_W0917", "explain_W0919"]  # the documentation check before 0.9.0: two live warnings had no explanation
-        account += [f"explain_W0{c}" for c in (937, 938, 939, 983)]  # how a table is laid out: rows back in time, one instrument, units
+        account += [f"explain_W0{c}" for c in (937, 938, 939, 983, 984)]  # how a table is laid out
         self.assertEqual(sorted(set(now) - set(before)),
                          sorted(["explain_W0214", "explain_W0215", "explain_W0216", "explain_W0217", "explain_W0218",
                                  "explain_W0219", "explain_W0911"] + account))  # W0219: phase 3

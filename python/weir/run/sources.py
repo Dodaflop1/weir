@@ -15,7 +15,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .. import clock
+from .. import checks, clock, index_order
 from .errors import DataError
 
 TIME_COLUMNS = ("t", "time", "timestamp", "datetime", "date")
@@ -104,6 +104,12 @@ class CsvBars:
             if time is not None or "instrument" in self._cols:
                 raise DataError("the frame's index gives the times and the instruments: leave `time=` and an "
                                 "`instrument` column out")
+            try:
+                order = index_order.refuse(idx, "the frame")
+            except ValueError as e:
+                raise DataError(str(e)) from None
+            if order is not None:
+                checks.warn(checks.wrong_way_round(order, "the frame", "data"))
             times, what = idx.get_level_values(0), "the timestamp level of the index"
             labels = idx.get_level_values(1)
             self.time = None

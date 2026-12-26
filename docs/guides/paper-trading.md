@@ -255,7 +255,7 @@ One detail when you compare a run with your own backtest of the same file: befor
 | 0 | done |
 | 2 | the backtest of the bars differs from the run: a bug in Weir, or `trades.csv`, `fills.csv` or an unfinished day's steps or outputs edited by hand |
 | 3 | the bars can't be used: a missing column, a bar the strategy refuses, a bar said to have arrived before its end, or a finished day's files were changed |
-| 4 | a bad argument, or a strategy file that can't be loaded: the message names the line |
+| 4 | a bad argument, such as a mistyped command or option or a file that isn't there, or a strategy file that can't be loaded: the message names the line |
 | 5 | refused: something a run doesn't support, another strategy or other settings than the run's, or a run that stopped at a bar the strategy refused |
 | 6 | another process is writing the run |
 | 8 | the run's files can't be written, such as on a full disk; what was written can still be replayed |

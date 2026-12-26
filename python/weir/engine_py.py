@@ -3502,8 +3502,9 @@ def after_entry(reason) -> bool:
     at the close, a liquidation, which (in a bar with an entry) is always of the new position, or a stop or a
     target, which in a bar with an entry can only be a fill-bar bracket (design 0036, D6: without it brackets
     never act on an entry's bar, and a reversal puts `reverse` in slot 1), or an `account` or `flat_time` flatten
-    (design 0037: in a bar with an entry, only of the new position; a forced flatten at the open refuses the bar's
-    entry, and a reversal puts `reverse` in slot 1)."""
+    (design 0037: in a bar with an entry, of the new position; a reversal puts `reverse` in slot 1). Two exits of a
+    position held before the bar are not seen here, but by ``orders.roll_fills``: one at a futures roll's open, and an
+    `account` flatten at the open after a breach at the last close, which an entry asked for there can follow."""
     return (reason == CLOSE or reason == LIQUIDATION or reason == STOP or reason == TARGET or reason == ACCOUNT_EXIT
             or reason == FLAT_TIME)
 
@@ -4216,6 +4217,7 @@ class Broker:
                             self._open(self.pend, o, out)
                             if acct:
                                 self.tdays, self.filled_today = days
+                                self._opened_today()
                                 out[self.o_acct:self.o_acct + len(ACCOUNT_OUTPUT_NAMES)] = self._account_outputs(NAN)
                 finally:
                     self.acct = acct
@@ -4987,8 +4989,8 @@ class Broker:
         o_close = old_open if rolling and self.qty != 0.0 and not _isnan(old_open) else o
         if self.acct:  # design 0037, §3.2 step 0: the evaluation's start or a new day, then a forced flatten
             t_acct = args[self.a_arg]
-            self._account_roll(t_acct)
-            if self._forced_open(o_close, t_acct, out):
+            late = self._account_roll(t_acct)
+            if self._forced_open(o_close, t_acct, out, late):
                 u_open = 0.0
         if expire:  # design 0038, §3.3: the contract can't be rolled in time: closed at this open, entries stop
             self._expire_open(o, out)
@@ -5612,15 +5614,20 @@ class Broker:
             self.filled_today = True
             self.tdays = self.tdays + 1.0
 
+    def _entry_allowed(self, t) -> bool:
+        """Whether the account rules let an entry fill on the bar at ``t`` (``_refuse_entry``)."""
+        return (not self.a_blocked and self._trading() and not (t + self.a_bar > self.flat_at)
+                and not (self.max_trades != 0.0 and self.trades >= self.max_trades))
+
     def _refuse_entry(self, t) -> bool:
         """§3.2 step 1: an entry fill on the bar at ``t`` is refused (and counted, W0959) when the last close blocked
         entries (``_entry_blocked``: a resting entry placed earlier, which stays resting), and, as the backstop of
         that decision, when what the close couldn't know refuses it: the account no longer trades (a breach on
         a reversal's closing leg at this open), this bar ends after today's flat-by instant (a row later than the
-        close expected, or the first row of a day already in its flat window), or today's entries are at
-        ``max_trades_per_day``."""
-        if (not self.a_blocked and self._trading() and not (t + self.a_bar > self.flat_at)
-                and not (self.max_trades != 0.0 and self.trades >= self.max_trades)):
+        close expected, or the first row of a day already in its flat window), today's entries are at
+        ``max_trades_per_day``, or this open closed a position held too long from an earlier day (a
+        resting entry fills from the bar after the position closes)."""
+        if self._entry_allowed(t):
             return False
         if self._armed():  # once the evaluation is over, nothing is counted (as at step 5)
             self.a_refused = 1.0
@@ -5682,39 +5689,62 @@ class Broker:
             self._drop_rest()
             self.pend_exit = False
 
-    def _account_roll(self, t) -> None:
+    def _account_roll(self, t) -> bool:
         """§3.2 step 0 on a stepped row: the evaluation's start, or a new day (closing a day its own row didn't).
-        First, the last close's decision on entries for this bar (``_entry_blocked``), from the state it left."""
+        First, the last close's decision on entries for this bar (``_entry_blocked``), from the state it left.
+        Returns whether the position is late: still held from an earlier day, past that day's flat-by instant."""
         if _isnan(t):
-            return
+            return False
         self.a_blocked = self._entry_blocked()
         self.last_t = t
         if self.ev_state == S_WAIT:
             if not t >= self.a_start:
-                return
+                return False
             start, end = self._day_of(t)
             self.a_S = self.cash
             self.ev_state = S_ACTIVE
             self.peak = self.a_S
             self._new_day(start, end, self.a_S)
-            return
+            return False
         start, end = self._day_of(t)
-        if end != self.day_end:
-            if not self.day_closed:
-                self._close_day(self.last_eq)
-            self._new_day(start, end, self.last_eq)
+        if end == self.day_end:
+            return False
+        if not self.day_closed:
+            self._close_day(self.last_eq)
+        flat_at = self.flat_at
+        self._new_day(start, end, self.last_eq)
+        # no two days share an instant; without `flat_by` both are +inf
+        return self.qty != 0.0 and self.flat_at != flat_at
 
-    def _forced_open(self, o, t, out) -> bool:
+    def _opened_today(self) -> None:
+        """A reversal on a row without prices, where a roll fills. The day only changes on the next row with prices, so
+        where this row starts a new one, the position it closed was late (``flat_gap``), and the new position isn't:
+        the flat-by instant is this row's day's from here on."""
+        if not self.a_table.contains(self.last_t):
+            return
+        start, end, _, _ = self.a_table.bucket(self.a_table.locate(self.last_t))
+        flat_at = self._flat_instant(start, end)
+        if end != self.day_end and flat_at != self.flat_at:
+            self.flat_at, self.a_gap = flat_at, 1.0
+
+    def _forced_open(self, o, t, out, late) -> bool:
         """§3.2 step 0 / D6: a forced flatten at the open, before any entry: a breach pending from the last close or
-        from a flatten that couldn't fill (``account``), else a position on a bar that ends after today's flat-by
-        instant (``flat_time``, W0962). Returns whether one filled; an ``account`` flatten whose ticked price
+        from a flatten that couldn't fill (``account``), else a position held from an earlier day past that day's
+        flat-by instant (``late``: its last rows are missing), or on a bar that ends after today's (``flat_time``, W0962). A
+        reversal waiting for this open, which the rules allow, closes a position from an earlier day itself: only
+        ``flat_gap`` says it was late. Returns whether one filled; an ``account`` flatten whose ticked price
         overflows is tried again at the next open."""
         if self.qty == 0.0 or _isnan(t):
             self.force_pend = False
             return False
+        if late:
+            if not self.force_pend and self.pend != 0.0 and not self._rests() and self._entry_allowed(t):
+                self.a_gap = 1.0
+                return False
+            self.a_blocked = True  # no entry on the bar that opens with this flatten
         if self.force_pend:
             reason = ACCOUNT_EXIT
-        elif t + self.a_bar > self.flat_at:
+        elif late or t + self.a_bar > self.flat_at:
             reason, self.a_gap = FLAT_TIME, 1.0
         else:
             return False

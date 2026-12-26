@@ -189,13 +189,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_check.add_argument("files", nargs="+", metavar="FILE", help="Python file(s) to check.")
 
-    from .run.cli import add_parsers
+    from .run.cli import add_parsers, exits_with_4
     add_parsers(sub)
+    exits_with_4(parser)  # no command, or a mistyped one: it may have been meant as `run`
+    parser.commands = sub.choices
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args, unknown = parser.parse_known_args(argv)
+    if unknown:  # said by the command's own parser: `run` and `replay` have their own exit code for it
+        parser.commands[args.cmd].error(f"unrecognized arguments: {' '.join(unknown)}")
     if args.cmd == "explain":
         return _cmd_explain(args.code)
     if args.cmd == "check":
