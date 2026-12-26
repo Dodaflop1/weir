@@ -21,7 +21,7 @@ from fractions import Fraction
 
 import numpy as np
 
-from . import durations
+from . import _numpy_calls, durations
 from .diagnostics import Diagnostic, Loc, WeirError, caller_loc
 from .durations import is_duration as _is_duration
 from .ticks import MAX_TICKS, NEAREST_TIES_UP, ticks_to_price
@@ -82,6 +82,10 @@ class Expr:
 
     def __repr__(self) -> str:
         return f"<weir series {self.op} : {self.ty.name}>"
+
+    def __array_function__(self, func, types, args, kwargs):
+        """NumPy's functions, such as ``np.median(close)``: refused, unless they work value by value."""
+        return _numpy_calls.call(func, args, kwargs)
 
     # --- arithmetic -------------------------------------------------------
     def __add__(self, o):
@@ -1430,6 +1434,8 @@ def _lookahead_bfill(loc) -> Diagnostic:
 
 def _full_sample(x: Expr, name: str, alt: str) -> Expr:
     loc = caller_loc()
+    if x.ty.is_error:  # what made it has been reported
+        return _poison(loc)
     report(Diagnostic("W0102", f"lookahead bias: `.{name}()` summarises the whole history, including the future",
                       loc, "full-sample statistic",
                       [f"use a causal version: `{alt}`"]))
@@ -2547,6 +2553,9 @@ def session_open(t, at, tz="UTC") -> Expr:
     tod = _calendar("time_of_day", t, tz, loc)
     if at_us is None or tod.ty.is_error:
         return _poison(loc)
+    from .calendars import clock_change_matters
+    if clock_change_matters(tz, at_us, 0):  # else the program keeps its text, and so its fingerprint
+        return _across_changes(t, at_us, 0, tz, loc)
     return _first_today(t, _binary("ge", tod, at_us, loc), tz, loc)
 
 
@@ -2564,8 +2573,8 @@ def session_close(t, at=None, tz="UTC", *, bar, calendar=None) -> Expr:
     whose end reaches that session's close, a session seen only in part
     included. A row outside every session (pre-market, a lunch break) is never
     a close, and a timestamp outside the calendar's range is an error. Like
-    the fixed form, it reads hidden calendar fields computed in Python, so a
-    program using it can't be ``save()``-d. A backtest warns W0244 once when
+    the fixed form, it reads hidden calendar fields; ``save()`` writes what the
+    Rust engine needs to compute them into the file. A backtest warns W0244 once when
     no row can ever close a session, though the data spans one (daily bars
     stamped at midnight, ``bar=`` shorter than the rows' spacing)."""
     loc = caller_loc()
@@ -2582,7 +2591,37 @@ def session_close(t, at=None, tz="UTC", *, bar, calendar=None) -> Expr:
     tod = _calendar("time_of_day", t, tz, loc)
     if at_us is None or bar_us is None or tod.ty.is_error:
         return _poison(loc)
-    return _first_today(t, _binary("ge", _binary("add", tod, bar_us, loc), at_us, loc), tz, loc)
+    from .calendars import clock_change_matters
+    if bar_us >= 86_400_000_000.0 or not clock_change_matters(tz, at_us, bar_us):
+        # a bar of days ends at the same local time, however long the day; and where no clock change can alter the
+        # answer, a program keeps its text, and so its fingerprint
+        return _first_today(t, _binary("ge", _binary("add", tod, bar_us, loc), at_us, loc), tz, loc)
+    return _across_changes(t, at_us, bar_us, tz, loc)
+
+
+def _across_changes(t, at_us, bar_us, tz, loc) -> Expr:
+    """``session_close(t, at, tz, bar=)`` where a clock change can alter it: the first bar of each local day whose end,
+    the local time at ``t + bar``, reaches ``at``. The first, also when an hour repeats and ``at`` comes twice. With
+    ``bar_us`` 0, ``session_open(t, at, tz)``: the bar's start."""
+    d = _calendar("local_date", t, tz, loc)
+    if bar_us:
+        from .clock import later
+        end = later(tz, bar_us)
+        if end not in TIMEZONES:
+            TIMEZONES.append(end)
+
+        def field(f):
+            return Expr("cal", (t,), (float(CALENDAR_FIELDS.index(f)), float(TIMEZONES.index(end))), Ratio, loc)
+        tod = _binary("add", _binary("mul", _binary("sub", field("local_date"), d, loc), 86_400_000_000.0, loc),
+                      field("time_of_day"), loc)  # from the bar's own day: past 24:00 when the bar ends on the next
+    else:
+        tod = _calendar("time_of_day", t, tz, loc)
+    reached = _binary("ge", tod, at_us, loc)
+    # the last day on which a bar has reached `at`, or none yet
+    last = Expr("cummax", (_where(reached, d, -1e9, loc),), (), Ratio, loc)
+    last = _lag(last, 1, loc, "lag")
+    done = _where(Expr("isnan", (last,), (), Bool, loc), False, _binary("ge", last, d, loc), loc)
+    return _logic("and", reached, Expr("not", (done,), (), Bool, loc), loc)
 
 
 def _calendar_close(t, at, tz, bar, calendar, loc) -> Expr:

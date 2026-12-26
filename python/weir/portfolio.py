@@ -44,7 +44,7 @@ from .compiler import _STATE, MULTI_OUT, PORTFOLIO_OP, Signal, _ast_loc, _engine
 from .diagnostics import Diagnostic, WeirError, WeirWarning
 from .expr import Expr, report
 from .orders import Costs, _adverse_cost, _percent_costs, delist_flags
-from .relative import Tables, extend, from_opening
+from .relative import Tables, extend, from_opening, stats
 from .units import Bool, Notional, Price, Ratio, Time, Volume
 
 OUTPUTS = engine_py.PORTFOLIO_OUTPUTS
@@ -787,8 +787,10 @@ class PortfolioResult(Tables):
                 "reason": np.array([engine_py.FILL_REASONS.get(x, "?") for x in reason], dtype=object)}))
         cols = ["time", "instrument", "qty", "price", "cost", "reason"]
         if not rows:
-            return pd.DataFrame({c: pd.Series(dtype=object if c in ("instrument", "reason") else float)
-                                 for c in cols})
+            when = self._times if isinstance(b.index, pd.MultiIndex) else np.zeros(0, dtype=np.int64)
+            none = {"time": when, "instrument": panel.labels_array(self.instruments),  # the types of a table with fills
+                    "reason": np.array(["delist"], dtype=object)}
+            return pd.DataFrame({c: pd.Series(none.get(c, [0.0])).iloc[:0].reset_index(drop=True) for c in cols})
         df = pd.concat(rows, ignore_index=True)
         # delistings and liquidations: the sell/buy split only orders the fills of one phase
         df = df.sort_values(["_t", "_phase", "_side", "_lane"], kind="stable")
@@ -815,9 +817,11 @@ class PortfolioResult(Tables):
                 "pnl"] + (["split_ratio"] if split is not None else [])
         if rows:
             trades = pd.DataFrame([{c: r[c] for c in cols} for r in rows])
-        else:
-            trades = pd.DataFrame({c: pd.Series(dtype=object if c in ("instrument", "reason") else float)
-                                   for c in cols})
+        else:  # a row that isn't one, cut off again: the types of a table with trades
+            when = self._times[0] if len(self._times) else pd.NaT
+            none = {"instrument": self.instruments[0] if len(self.instruments) else "", "entry_time": when,
+                    "exit_time": when, "side": 1, "reason": "delist", "n_fills": 1}
+            trades = pd.DataFrame([{c: none.get(c, 0.0) for c in cols}]).iloc[:0]
         keep = ["entry_time", "side", "entry_price", "units", "pnl", "n_fills"] + cols[9:]
         carried = orders.carried_table([(name, units, book.ended.get(name)) for name, (units, _) in self._held.items()],
                                        times=self._times)
@@ -860,7 +864,6 @@ class PortfolioResult(Tables):
         the opening equity, unlike there. ``benchmark=`` and ``rf=``
         compare the account with a benchmark, as in ``Result.stats``."""
         from .orders import _point_in_time
-        from .research import stats
         base = stats(self.equity, self.trades["pnl"].to_numpy(dtype=float), self.capital, periods=periods, freq=freq)
         base = from_opening(base, self.equity, self.capital if self._opening is None else self._opening(), freq)
         return _point_in_time(self.portfolio, extend(base, self.equity, benchmark, periods, freq, rf))

@@ -63,8 +63,10 @@ def _number(x) -> str:
 
 
 def _fraction(f) -> str:
-    q = Fraction(f).limit_denominator(64)
-    return str(q) if q.denominator != 1 else str(q.numerator)
+    """The fraction ``f`` was written as (1/3, 7/10 for 0.7), or its digits if none has a denominator up to a million.
+    Two different numbers never have the same text."""
+    q = Fraction(float(f)).limit_denominator(10 ** 6)
+    return str(q) if float(q) == float(f) else repr(float(f))
 
 
 def costs_name(k) -> str:
@@ -98,23 +100,49 @@ def verdict(s0, l0, s, lo, ruined=False) -> str:
 
 
 # ----------------------------------------------------------------------------- drop-best (§3.4)
+def _filled(equity, capital):
+    """``equity`` with each blank bar at the last value before it (``capital`` before the first), and which bars have
+    one. A blank bar then changes nothing, and the next bar with an equity takes the whole change since."""
+    eq = np.asarray(equity, dtype=float)
+    ok = np.isfinite(eq)
+    if ok.all():
+        return eq, ok
+    last = np.maximum.accumulate(np.where(ok, np.arange(len(eq)), -1))
+    return np.where(last < 0, capital, eq[last]), ok
+
+
 def attribute(equity, capital, entry_bar, exit_bar, pnl) -> list:
     """Each closed trade's share of each bar's equity change (design 0026, §3.4, step 2): a list, per trade, of
     (first bar, increments over its bars). ``Δ[t] = equity[t] - equity[t-1]`` (capital before bar 0). A bar's
     change belongs to the trade open on it. On a bar where trades close, each gets its P&L less what it has
     earned so far, and the trade that opens there (and stays open) gets the rest; a trade that opens and closes
-    on one bar gets its P&L. So each trade's increments sum to its P&L, and every bar's parts sum to ``Δ``."""
-    eq = np.asarray(equity, dtype=float)
+    on one bar gets its P&L. So each trade's increments sum to its P&L, and every bar's parts sum to ``Δ``.
+
+    A bar with no equity (no close) changes nothing: what happened there is in the next bar that has one, and so is a
+    trade that opened or closed there. A trade that closed after the last such bar keeps only what it had earned by
+    then, which is all the equity shows of it."""
+    eq, ok = _filled(equity, capital)
     prev = np.r_[capital, eq[:-1]]
     delta = eq - prev
     e = np.asarray(entry_bar, dtype=np.int64)
     x = np.asarray(exit_bar, dtype=np.int64)
     p = np.asarray(pnl, dtype=float)
+    shown = np.ones(len(e), dtype=bool)  # the trade's close is in the equity
+    if not ok.all():
+        at = np.r_[np.flatnonzero(ok), len(eq)]  # each bar's place: itself, or the next bar with an equity
+        e, x = at[np.searchsorted(at, e)], at[np.searchsorted(at, x)]
+        shown = x < len(eq)
+        e, x = np.minimum(e, len(eq) - 1), np.minimum(x, len(eq) - 1)
     order = np.lexsort((x, e))  # by entry bar, then exit bar
     closing: dict = {}  # bar -> what the trades closing there take of its change
     out: list = [None] * len(e)
     for j in order:
         a, b = int(e[j]), int(x[j])
+        if not shown[j]:
+            parts = delta[a:b + 1].copy()
+            parts[0] = delta[a] - closing.get(a, 0.0)
+            out[j] = (a, parts)
+            continue
         if a == b:
             parts = np.array([p[j]])
         else:
@@ -138,8 +166,9 @@ def best(pnl, k, order=None) -> np.ndarray:
 def rebuild(equity, capital, drop, compounding) -> np.ndarray:
     """The equity without the dropped parts (design 0026, §3.4, steps 4 and 5): with compounding sizing each
     bar's return becomes ``(Δ - drop) / prev``, else the money is subtracted. It stops at the first bar where the
-    baseline or the rebuilt equity is at or below zero, and later bars keep that value."""
-    eq = np.asarray(equity, dtype=float)
+    baseline or the rebuilt equity is at or below zero, and later bars keep that value. A bar with no equity has
+    none here either, and doesn't stop the bars after it."""
+    eq, ok = _filled(equity, capital)
     prev = np.r_[capital, eq[:-1]]
     d = (eq - prev) - drop
     if compounding:
@@ -150,6 +179,8 @@ def rebuild(equity, capital, drop, compounding) -> np.ndarray:
     stop = np.flatnonzero((eq <= 0.0) | (out <= 0.0))
     if len(stop) and stop[0] + 1 < len(out):
         out[stop[0] + 1:] = out[stop[0]]
+    if not ok.all():
+        out[~ok] = np.nan
     return out
 
 
@@ -170,8 +201,7 @@ def without_best(res, k, periods=252, freq="B"):
     """(the equity rebuilt without the ``k`` best closed trades, ``stats()`` of it): design 0026, §3.4. ``res`` is
     a ``Result`` or a ``PanelResult`` with sleeves; ``k = 0`` is the baseline's own statistics."""
     from .orders import PanelResult
-    from .relative import from_opening
-    from .research import stats
+    from .relative import from_opening, stats
 
     compounding = res.strategy.size.mode == 2.0  # percent_of_equity
     pnl = res.trades["pnl"].to_numpy(dtype=float)
@@ -210,8 +240,8 @@ def _panel_drop(res, k, compounding):
         eq = lane.equity.to_numpy(dtype=float)
         drop = _lane_drop(eq, lane.capital, lt, np.array(mine, dtype=np.int64))
         new = rebuild(eq, lane.capital, drop, compounding)
-        old_ff = pd.Series(eq, index=lane.equity.index).reindex(res.equity.index, method="ffill")
-        new_ff = pd.Series(new, index=lane.equity.index).reindex(res.equity.index, method="ffill")
+        old_ff = pd.Series(eq, index=lane.equity.index).reindex(res.equity.index, method="ffill").ffill()
+        new_ff = pd.Series(new, index=lane.equity.index).reindex(res.equity.index, method="ffill").ffill()
         account = account - (old_ff.fillna(lane.capital).to_numpy() - new_ff.fillna(lane.capital).to_numpy())
     return pd.Series(account, index=res.equity.index, name="equity"), rows
 
@@ -450,7 +480,8 @@ class FragilityReport:
 
     def __str__(self) -> str:
         t = self.table
-        head = f"{'stress':<18}{'status':<10}{'sharpe':>8}  {'95% CI':<18}{'trades':>7}{'return%':>9}" \
+        wide = max(18, max(map(len, t.index)) + 2)
+        head = f"{'stress':<{wide}}{'status':<10}{'sharpe':>8}  {'95% CI':<18}{'trades':>7}{'return%':>9}" \
                f"{'maxDD%':>8}{'kept':>7}  {'verdict':<8}"
         control = t["control_pct"].notna().any()
         if control:
@@ -458,11 +489,11 @@ class FragilityReport:
         lines = [self.header(), "", head]
         for name, r in t.iterrows():
             if r["status"] == STATUS_NOT_RUN:
-                lines.append(f"{name:<18}{'not run':<10}{r['note']}")
+                lines.append(f"{name:<{wide}}{'not run':<10}{r['note']}")
                 continue
             ci = f"{_signed(r['sharpe_lo'])} to {_signed(r['sharpe_hi'])}"
             kept = "" if r["kept"] is None or math.isnan(r["kept"]) else f"{r['kept'] * 100:.0f}%"
-            row = (f"{name:<18}{r['status']:<10}{_signed(r['sharpe']):>8}  {ci:<18}{_count(r['trades']):>7}"
+            row = (f"{name:<{wide}}{r['status']:<10}{_signed(r['sharpe']):>8}  {ci:<18}{_count(r['trades']):>7}"
                    f"{r['return_pct']:>9.2f}{r['max_drawdown_pct']:>8.2f}{kept:>7}  {r['verdict'] or '':<8}")
             if control and not math.isnan(r["control_pct"]):
                 row += f"{r['control_pct']:>8.0f}%"
@@ -513,7 +544,7 @@ def _multipliers(costs) -> list:
             raise ValueError(f"costs= must hold finite multipliers above 0, not {k!r}")
         if float(k) != 1.0:
             out.append(float(k))
-    return out
+    return list(dict.fromkeys(out))  # the same multiplier twice is one row
 
 
 def _data_inputs(strategy) -> list:
@@ -537,7 +568,8 @@ def fragility(strategy, data=None, *, base=None, prepare=None, periods: int = 25
     ``base=`` (finer bars of the same instrument, or a long panel of them), ``shift_0`` (the bars rebuilt from
     ``base`` at offset 0, the shift rows' baseline) and ``shift_1/3``, ``shift_2/3`` (the bar boundaries moved
     by those fractions of a bar, rounded down to whole base steps: ``shifts=``); ``drop_best_1`` and
-    ``drop_best_3`` (the baseline's equity rebuilt without its best trades: ``drop_best=``).
+    ``drop_best_3`` (the baseline's equity rebuilt without its best trades: ``drop_best=``). A value given twice
+    is one row.
 
     On a shift, OHLCV is aggregated as first open, highest high, lowest low, last close and summed volume;
     another input needs ``aggregate={"col": "first" | "last" | "sum" | "max" | "min"}`` (a column of ``base``) or
@@ -574,11 +606,13 @@ def fragility(strategy, data=None, *, base=None, prepare=None, periods: int = 25
         if isinstance(k, bool) or not isinstance(k, (int, np.integer)) or k < 0:
             raise ValueError(f"drop_best= must hold whole numbers of trades, at least 0, not {k!r}")
         drops.append(int(k))
+    drops = list(dict.fromkeys(drops))
     fractions = []
     for f in shifts:
         if isinstance(f, bool) or not isinstance(f, (int, float, np.integer, np.floating)) or not 0 < f < 1:
             raise ValueError(f"shifts= must hold fractions of a bar between 0 and 1, not {f!r}")
         fractions.append(float(f))
+    fractions = list(dict.fromkeys(fractions))
     if isinstance(control, bool) or not isinstance(control, (int, np.integer)) or control < 0:
         raise ValueError(f"control= must be a whole number of runs, at least 0, not {control!r}")
     if delay is not None and (isinstance(delay, bool) or not isinstance(delay, (int, np.integer)) or delay < 0):

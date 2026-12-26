@@ -1084,13 +1084,13 @@ RUST_UNCHANGED = {"args", "n_args", "arg_pos", "out", "packed", "out_pos", "in_p
 PF_RESCALED = {"units": "times q, rounded toward zero to the lot (cash in lieu)",
                "pending": "times q, rounded toward zero to the lot", "mark": "divided by q"}
 PF_UNCHANGED = {
-    "cash", "costs", "borrowed", "pend_comm", "missed", "scaled", "clipped", "shortfalls", "stopped", "liquidating",
+    "cash", "costs", "borrowed", "pend_comm", "pend_lot", "missed", "scaled", "clipped", "shortfalls", "stopped", "liquidating",
     "last_t", "n", "adv", "at_close", "borrow_rate", "buffer", "c_order", "c_rate", "c_unit", "cash_account",
     "last_close", "whole", "long_only", "max_gross", "min_notional", "pre_trade", "tick", "split", "overflow", "row_of",
     # per-row scratch, rewritten before it is read
-    "_c", "_comm", "_idx", "_lot", "_px", "_q", "_w",
+    "_c", "_comm", "_dust", "_idx", "_lot", "_px", "_q", "_w",
 }
-PF_RUST_UNCHANGED = {"args", "n_args", "comm", "w", "c", "px", "q", "q_comm", "idx", "lot", "ov_lane"}
+PF_RUST_UNCHANGED = {"args", "n_args", "comm", "w", "c", "px", "q", "q_comm", "idx", "lot", "dust", "ov_lane"}
 
 
 RUST_SRC = os.path.join(HERE, "..", "engine", "src", "broker.rs")

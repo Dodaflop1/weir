@@ -1836,7 +1836,9 @@ class Tf:
 
     Each row ``t``: (1) find its bucket; on the stream's first row, the bucket
     counts only if ``t`` is its start (D5: a day seen from 13:00 has the wrong
-    high); (2) finish an open bucket whose end ``t`` has reached (its last bar
+    high); if that partial bucket ends without a row in it (the stream began in a
+    break and nothing came after it), the buckets after it count: a row before
+    their start has been seen; (2) finish an open bucket whose end ``t`` has reached (its last bar
     never came), before this row counts; (3) open the row's bucket if none is
     open; (4) accumulate the value, skipping NaN; (5) the clock rule: finish
     the bucket if ``t + bar >= end``; (6) output.
@@ -1960,6 +1962,7 @@ class Tf:
             return NAN
         self.closed = False
         self.row_end = t + self.bar
+        before = self.cursor_t
         if self.table is None:
             start, end = tf_bucket(t, self.period, self.origin)
             inside = True
@@ -1968,6 +1971,8 @@ class Tf:
         if not self.started:                      # 1. the first row: a partial first bucket doesn't count
             self.started = True
             self.counting = t <= start           # the stream saw the bucket start (out of hours before it opened)
+        elif not self.counting and not self.open and before < start:
+            self.counting = True                 # the partial bucket ended without a row: this is one after it
         if self.open and t >= self.end:           # 2. a bucket whose last bar never came
             self._finish()
         if not self.open and inside:              # 3. open the row's bucket
@@ -2475,7 +2480,7 @@ class EventSource:
         self.cursors = [EventCursor(spec.nodes, overflow, *needs[(k, mode)], shared=shared)
                         if (k, mode) in needs else None for mode in (0, 1)]
         self.h = -math.inf          # the end of the last row taken
-        self.last_known = -math.inf  # the last known_at pushed
+        self.last_known = -math.inf  # the last known_at pushed (an event log's `reported_known_at`)
         self.revisions: dict = {}   # period -> the highest revision pushed: one number per period, as D6 checks
         self.flagged: list = []     # events the last row made late for `at_open`
 
@@ -2487,12 +2492,24 @@ class EventSource:
         """Queue a checked event; returns whether it is late."""
         e = known_at + self.delay
         late = e <= self.h
-        self.queue.append([NAN if late else e, seq, known_at, list(values)])
-        self.last_known = known_at
+        ev = [NAN if late else e, seq, known_at, list(values)]
+        # an action of an event log that no row had taken is on time here, with a time after the last row's end: a late
+        # one pushed after it goes before it, with the other late events, and an on-time one in order of `e`
+        i = len(self.queue)
+        while i and not _isnan(self.queue[i - 1][0]) and (late or self.queue[i - 1][0] > e):
+            i -= 1
+        self.queue.insert(i, ev)
+        # an event log's `known_at` of a late event is the time it was used at: the last push is the time pushed
+        self.last_known = max(self.last_known, self._pushed_at(ev))
         p, rev = values[self.n_fields], values[self.n_fields + 1]
         if not _isnan(rev):
             self.revisions[p] = max(rev, self.revisions.get(p, -math.inf))
         return late
+
+    def _pushed_at(self, ev) -> float:
+        """The ``known_at`` a queued event was pushed with: the time the vendor gave, unless none is kept."""
+        reported = ev[3][self.n_fields + 2]
+        return ev[2] if _isnan(reported) else reported
 
     def add_lane(self) -> None:
         for c in self.cursors:
@@ -2595,9 +2612,11 @@ class EventSource:
                 r.check(queue and (prev is None or _isnan(prev[0])), "a late event out of place")
             else:
                 r.check(prev is None or _isnan(prev[0]) or prev[0] <= e, "queued events out of order")
-            if queue and prev is not None:
-                r.check(prev[2] <= known_at, "queued events out of order")
-            out.append([e, seq, known_at, values])
+            ev = [e, seq, known_at, values]
+            if queue and prev is not None:  # late events of an event log keep its times, those pushed after it theirs
+                r.check(prev[2] <= known_at or (_isnan(e) and self._pushed_at(prev) <= self._pushed_at(ev)),
+                        "queued events out of order")
+            out.append(ev)
         return out
 
     def save(self, w) -> None:
@@ -2622,7 +2641,7 @@ class EventSource:
         self.last_known = r.f64()
         self.queue = self._load_events(r, True)
         self.opened = self._load_events(r, False)
-        r.check(all(ev[2] <= self.last_known for ev in self.queue), "a queued event after the last push")
+        r.check(all(self._pushed_at(ev) <= self.last_known for ev in self.queue), "a queued event after the last push")
         pairs = [(r.f64(), r.f64()) for _ in range(r.len(16))]
         r.check(all(a[0] < b[0] for a, b in zip(pairs, pairs[1:])), "revisions out of order")
         self.revisions = dict(pairs)
@@ -4168,7 +4187,8 @@ class Broker:
         high, low or close trades its legs at the opens, or, when a pending exit or reversal replaces it, closes
         the old contract at its open (a reversal opening at the new open). Account rules: the reversal's entry is cut
         to ``max_contracts`` and counts toward the day's trades here; the checks of the equity wait for the next row
-        with prices."""
+        with prices. Where the position closed here and none is open, the equity is the cash, whatever the prices: there
+        may be no later row to count the exit on."""
         if expire:
             if self.qty != 0.0 and not _isnan(self.last_c):
                 self.pend_exit = False
@@ -4203,6 +4223,8 @@ class Broker:
                 self._rescale(1.0 if _isnan(roll_r) else roll_r, False)
                 self.expired = False
         out[0], out[1], out[2] = self.qty, self.avg, self.cash
+        if self.exits and self.qty == 0.0:
+            out[3] = self.cash
         out[8], out[10], out[11], out[13] = self.pend, self.stop, self.target, self.pend_limit
         if self._fill_bar_roll or expire:  # the levels in force from here on: the new contract's, or none once closed
             if self.margin:
@@ -5010,9 +5032,8 @@ class Broker:
             out[self.o_held + 2] = 1.0
         elif self.pend != 0.0 and self.qty == 0.0:  # a resting entry: a limit, a stop or a stop-limit
             side = self.pend
-            raw = self._rest_fill(o, h, l)
-            if self.expired:
-                raw = NAN  # design 0038: it rests, and fills only once the next contract is held
+            # design 0038: from an expiry on it rests, and neither fills nor triggers until the next contract is held
+            raw = NAN if self.expired else self._rest_fill(o, h, l)
             if self.acct and not _isnan(raw) and self._refuse_entry(t_acct):
                 raw = NAN  # design 0037: it stays resting, and fills only once entries are allowed again
             w = w_open if raw == o else w_bar  # at the open on a gap (the open reference), else the bar's volume
@@ -6097,6 +6118,10 @@ def lot_noise(d, target, lot) -> bool:
     return target != 0.0 and d != 0.0 and lot > 0.0 and abs(d) <= lot * LOT_NOISE  # False for a NaN lot
 
 
+ORDER_NOISE = 2.0 ** -40  # of an instrument's share of the account's size, or of that size in an instrument already
+# held: money this small is the rounding of the account's sums, never an order. On random portfolios the rounding stays below 1e-14 and real orders start at 1e-11
+
+
 def solve_equity(T, w, c, idx, k, cost, base=None) -> float:
     """The equity left after a rebalance's costs (design 0015, §5.3): the fixed
     point of ``f(x) = T - sum_i cost(i, w_i * x - c_i)`` over the lanes
@@ -6150,7 +6175,8 @@ class Portfolio:
          (long only, ``max_gross <= 1``) the buys are scaled by one factor
          when the cash after the sells can't pay for them (W0906):
          ``k = (cash - F) / (needed - F)``, with ``F`` the buys' per-order
-         commissions, which don't shrink with the quantity.
+         commissions, which don't shrink with the quantity. Cash that is only
+         rounding (``ORDER_NOISE``) buys nothing.
     At the close:
       2. a delisting lane holding units closes at the close (``delist_*``);
       3. each present lane with a non-NaN close marks to it; equity is cash
@@ -6198,6 +6224,7 @@ class Portfolio:
         self.mark: list = []      # the last non-NaN close; NaN before the first
         self.pending: list = []   # the order waiting for the next open (units, signed)
         self.pend_comm: list = []  # its commission, with cost_basis="pre_trade"
+        self.pend_lot: list = []  # with absent="last_close", the lot it was sized with (0: none)
         self.missed: list = []
         # per-lane scratch, sized with the lanes
         self._w: list = []
@@ -6207,6 +6234,7 @@ class Portfolio:
         self._comm: list = []
         self._idx: list = []
         self._lot: list = []
+        self._dust = 0.0  # `ORDER_NOISE` of the account's size on this decision (times a weight: `_noise`)
         # account
         self.cash = float(capital)
         self.last_t = NAN
@@ -6222,7 +6250,8 @@ class Portfolio:
         """Grow to ``n`` lanes; each new lane holds nothing and has no mark."""
         while self.n < n:
             for arr, v in ((self.units, 0.0), (self.mark, NAN), (self.pending, 0.0), (self.pend_comm, 0.0),
-                           (self.missed, 0.0), (self._w, 0.0), (self._c, 0.0), (self._px, NAN), (self._q, 0.0),
+                           (self.pend_lot, 0.0), (self.missed, 0.0), (self._w, 0.0), (self._c, 0.0),
+                           (self._px, NAN), (self._q, 0.0),
                            (self._comm, 0.0), (self._idx, 0), (self._lot, NAN)):
                 arr.append(v)
             self.n += 1
@@ -6233,7 +6262,9 @@ class Portfolio:
     # the account: cash, the last timestamp, the costs and borrow so far, the
     # stopped and liquidating flags, and the scaled, clipped and shortfall
     # counters. The scratch arrays (`_w` ... `_idx`) are rewritten before they
-    # are read on every row, so they are not state.
+    # are read on every row, so they are not state. With absent="last_close" (never
+    # live from Python) and an order waiting that was sized in lots, 2 is added to
+    # the stopped flag and each lane's lot follows the counters.
     _LANE = ("units", "mark", "pending", "pend_comm", "missed")
 
     def save(self, w) -> None:
@@ -6243,10 +6274,15 @@ class Portfolio:
                 w.f64(getattr(self, name)[j])
         for v in (self.cash, self.last_t, self.costs, self.borrowed):
             w.f64(v)
-        w.bool(self.stopped)
+        lots = [self.pend_lot[j] if self.pending[j] != 0.0 else 0.0 for j in range(self.n)]
+        kept = any(v != 0.0 for v in lots)
+        w.u8(int(self.stopped) + 2 * kept)
         w.bool(self.liquidating)
         for v in (self.scaled, self.clipped, self.shortfalls):
             w.u64(v)
+        if kept:
+            for v in lots:
+                w.f64(v)
 
     def load(self, r, lanes: int) -> None:
         """Load into a fresh portfolio of ``lanes`` lanes (the stream's); another count is corrupt."""
@@ -6256,8 +6292,12 @@ class Portfolio:
             for name in self._LANE:
                 getattr(self, name)[j] = r.f64()
         self.cash, self.last_t, self.costs, self.borrowed = r.f64(), r.f64(), r.f64(), r.f64()
-        self.stopped, self.liquidating = r.bool(), r.bool()
+        flags = r.u8()
+        r.check(flags <= (3 if self.last_close else 1), "a flag that is neither 0 nor 1")
+        self.stopped, self.liquidating = flags & 1 == 1, r.bool()
         self.scaled, self.clipped, self.shortfalls = r.u64(), r.u64(), r.u64()
+        if flags & 2:
+            self.pend_lot[:] = [r.f64() for _ in range(n)]
 
     # --- pieces --------------------------------------------------------------------
     def _p(self, x) -> float:
@@ -6283,29 +6323,66 @@ class Portfolio:
         return ((a * 1.0) * abs(px)) * self.c_rate + a * self.c_unit + self.c_order
 
     def _cost(self, i, d) -> float:
-        """The cost of trading notional ``d`` (signed) in lane ``i`` at ``_px[i]``:
-        commission at the fill price plus the adverse move on every unit."""
-        px = self._px[i]
-        if not self._p(px) > 0.0:
-            q, side = self._closing(i)
-        elif d == 0.0:
-            return 0.0
-        else:
-            q = abs(d) / self._p(px)
-            side = 1.0 if d > 0.0 else -1.0
-        return self._comm_at(q, self._p(px + side * self.adv)) + self._money(q, self.adv)
+        """The cost of trading notional ``d`` (signed) in lane ``i`` at ``_px[i]``: ``_commission`` plus the adverse
+        move on every unit."""
+        q, side = self._trade(i, d)
+        return 0.0 if q == 0.0 else self._comm_at(q, self._p(self._px[i] + side * self.adv)) + self._money(q, self.adv)
 
     def _commission(self, i, d) -> float:
-        """The commission part of ``_cost`` (the pre-trade basis books it on each fill)."""
-        px = self._px[i]
-        if not self._p(px) > 0.0:
-            q, side = self._closing(i)
-        elif d == 0.0:
+        """The commission part of ``_cost``, at the fill price (the pre-trade basis books it on each fill)."""
+        q, side = self._trade(i, d)
+        return 0.0 if q == 0.0 else self._comm_at(q, self._p(self._px[i] + side * self.adv))
+
+    def _pre_cost(self, i, d) -> float:
+        """What the order for a change of ``d`` of money in lane ``i`` is charged on the pre-trade basis: the
+        commission estimated before the costs, in ``_comm``, or its own if there was none, plus the adverse move on
+        its units."""
+        q, side = self._trade(i, d)
+        if q == 0.0:
             return 0.0
-        else:
-            q = abs(d) / self._p(px)
-            side = 1.0 if d > 0.0 else -1.0
-        return self._comm_at(q, self._p(px + side * self.adv))
+        comm = self._comm[i] if self._comm[i] != 0.0 else self._comm_at(q, self._p(self._px[i] + side * self.adv))
+        return comm + self._money(q, self.adv)
+
+    def _trade(self, i, d) -> tuple:
+        """The units and the side that a change of ``d`` of money in lane ``i`` pays for: without a commission per
+        order, ``d`` as it is; with one, the order that ``d`` makes (§14). At a price at or below 0 a notional gives no
+        number of units, and the only order is the one that closes the lane (LUC-173)."""
+        p = self._p(self._px[i])
+        if not p > 0.0:
+            return self._closing(i)
+        if d == 0.0:
+            return 0.0, 1.0
+        q = self._order(i, d, p) if self.c_order != 0.0 else 0.0 if self._noise(i, d) else d / p
+        return abs(q), 1.0 if q > 0.0 else -1.0
+
+    def _order(self, i, d, p) -> float:
+        """The order, in units, for a change of ``d`` of money in lane ``i`` at the price ``p``: with a lot, the target
+        rounded to it less the units held. 0 for noise, and for an order that the minimum notional drops. ``_decide``
+        does the same with its last targets."""
+        u, lot, q = self.units[i], self._lot[i], d / p
+        if not (_isnan(lot) or lot == 0.0):
+            target = 0.0 if self._w[i] == 0.0 else lot_units(u + q, lot)
+            q = target - u
+            if _isnan(q) or lot_noise(q, target, lot):  # NaN: a lot that can't be applied makes no order
+                return 0.0
+        elif self._noise(i, d):
+            return 0.0
+        return 0.0 if self.min_notional > 0.0 and abs(self._money(q, self._px[i])) < self.min_notional else q
+
+    def _noise(self, i, d) -> bool:
+        """Whether an order for ``d`` of money in lane ``i`` is only float noise: the lane is at its target already, and
+        the target, its weight's share of the account's sum, is rounded as that sum is. In a lane that holds units, so
+        is what is worth no more than the rounding of the whole account: a small position keeps the rounding of a large
+        one it was cut from. No order is sent for it and it costs nothing. A target of 0 always trades, so a close is
+        exact, and so does an opening from 0 units. ``d`` is from the units held, so steps too small to trade add up.
+        With a lot, an order is whole lots, however little they are worth: ``d`` is noise if it makes none."""
+        w, u, lot = abs(self._w[i]), self.units[i], self._lot[i]
+        if not (w != 0.0 and abs(d) <= self._dust * (1.0 if u != 0.0 and w < 1.0 else w)):
+            return False
+        if _isnan(lot) or lot == 0.0:
+            return True
+        target = lot_units(u + d / self._p(self._px[i]), lot)
+        return target == u or lot_noise(target - u, target, lot)
 
     def _closing(self, i) -> tuple:
         """The units and the side of closing lane ``i``: the only order at a price at or below 0 (LUC-173), where a
@@ -6394,7 +6471,13 @@ class Portfolio:
             need = needed.value()
             if any_buy and need - self.cash > SHORTFALL_TOL * need:
                 f = fixed.value()
-                k = (self.cash - f) / (need - f) if self.cash > f else 0.0
+                size = _Neumaier()  # the account's size, which the cash was rounded on (not what the buys need)
+                size.add(abs(self.cash))
+                for j in range(n):
+                    if self.units[j] != 0.0:
+                        size.add(abs(self._money(self.units[j], self.mark[j])))
+                spare = self.cash - f
+                k = spare / (need - f) if spare > ORDER_NOISE * size.value() else 0.0  # noise: the cash has run out
                 self.shortfalls += 1
         for j in range(n):
             if q[j] > 0.0:
@@ -6573,11 +6656,12 @@ class Portfolio:
             oj[nl:] = acct
 
     def _lots(self, present, lot) -> list:
-        """Each lane's lot on this row: its ``lot`` arg if present, else NaN
-        (fractional: an absent lane's arg isn't read). Scratch, sized with the lanes."""
+        """Each lane's lot on this row: its ``lot`` arg if present. An absent lane's arg isn't read: with
+        ``absent="last_close"``, where it can still trade, its lot is the one its order was sized with; else 0
+        (fractional). Scratch, sized with the lanes."""
         lots = self._lot
         for j in range(self.n):
-            lots[j] = lot[j] if present[j] else NAN
+            lots[j] = lot[j] if present[j] else self.pend_lot[j]
         return lots
 
     def _rebalancing(self, present, reb) -> bool:
@@ -6627,6 +6711,7 @@ class Portfolio:
         ww, cv, px, q, comm, idx = self._w, self._c, self._px, self._q, self._comm, self._idx
         part = 0  # participating lanes, in lane order, go to idx[:part]
         clipped = False
+        self._dust = 0.0
         most = _Neumaier()  # LUC-173: the equity plus every holding's size, at least what the targets are sized on
         most.add(equity)
         for j in range(n):
@@ -6687,6 +6772,7 @@ class Portfolio:
                     held.add(v)
         if equity <= 0.0:
             return NAN  # a bust account doesn't rebalance (step 6 liquidates it)
+        self._dust = ORDER_NOISE * most.value()
         T, base = equity - held.value(), None
         closes = unpriced  # with nothing to size with, the targets of 0 still close
         if self.whole and not unpriced:  # LUC-176; a row with a price at or below 0 keeps LUC-173's rule
@@ -6698,11 +6784,17 @@ class Portfolio:
             return self._only_closes(k, equity) if closes else NAN
         if self.pre_trade:
             x_cost = T if base is None else base(T)
-            acc = _Neumaier()
-            for m in range(k):
-                i = idx[m]
-                acc.add(self._cost(i, ww[i] * x_cost - cv[i]))
-            v_after = T - acc.value()
+            if self.c_order != 0.0:  # set aside what the orders are charged: the costs can make or undo one (§14)
+                for m in range(k):
+                    i = idx[m]
+                    comm[i] = self._commission(i, ww[i] * x_cost - cv[i])
+                v_after = solve_equity(T, ww, cv, idx, k, self._pre_cost, base)
+            else:
+                acc = _Neumaier()
+                for m in range(k):
+                    i = idx[m]
+                    acc.add(self._cost(i, ww[i] * x_cost - cv[i]))
+                v_after = T - acc.value()
         else:
             v_after = (solve_equity(T, ww, cv, idx, k, self._cost) if base is None else
                        solve_equity(T, ww, cv, idx, k, self._cost, base))
@@ -6726,22 +6818,27 @@ class Portfolio:
             p = self._p(px[i])
             target = lot_units((ww[i] * v_after) / p, lot[i]) if p > 0.0 else 0.0
             d = target - self.units[i]
-            if lot_noise(d, target, lot[i]):
+            whole = not (_isnan(lot[i]) or lot[i] == 0.0)
+            if lot_noise(d, target, lot[i]) if whole else self._noise(i, self._money(d, px[i])):
                 d = 0.0
             # a lot in use that can't be applied: no order, counted; without a lot a NaN order stays NaN
-            lot_nan = _isnan(d) and not (_isnan(lot[i]) or lot[i] == 0.0)
+            lot_nan = _isnan(d) and whole
             if lot_nan:
                 self._lot_failed(i)
             if lot_nan or (d != 0.0 and self.min_notional > 0.0
                              and abs(self._money(d, px[i])) < self.min_notional):
                 d = 0.0
             if self.pre_trade:
-                comm[i] = self._commission(i, ww[i] * x_cost - cv[i])
+                if self.c_order == 0.0:
+                    comm[i] = self._commission(i, ww[i] * x_cost - cv[i])
+                elif comm[i] == 0.0 and d != 0.0:  # an order that only the costs make pays its own commission
+                    comm[i] = self._comm_at(d, self._p(px[i] + (self.adv if d > 0.0 else -self.adv)))
             if self.at_close:
                 q[i] = d
             else:
                 self.pending[i] = d
                 self.pend_comm[i] = comm[i] if self.pre_trade else 0.0
+                self.pend_lot[i] = lot[i] if self.last_close and whole else 0.0
         return traded.value() / equity
 
 

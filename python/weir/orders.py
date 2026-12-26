@@ -33,7 +33,7 @@ from fractions import Fraction
 import numpy as np
 
 from . import checks, durations, engine_py, frames, panel
-from .relative import Tables, extend, from_opening
+from .relative import Tables, extend, from_opening, stats
 from .compiler import _STATE, MULTI_OUT, LiveSignal, Signal, _ast_loc, _engine
 from .diagnostics import Diagnostic, WeirError
 from .expr import Expr, adjusted_misplaced, report
@@ -2333,9 +2333,11 @@ def _capacity_trade_table(entry_px, exit_px, qty, reason, pnl, exit2_px, reason2
         "reason": np.array([r["reason"] for r in rows], dtype=object),
         "pnl": np.array([r["pnl"] for r in rows], dtype=float),
         "exit_fills": np.array([r["exit_fills"] for r in rows], dtype=np.int64)})
+    if not len(df):
+        df["reason"] = df["reason"].astype(panel.text_dtype())
     if split is not None:
         df["split_ratio"] = np.array([r["ratio"] for r in rows], dtype=float)
-    if at is not None and len(df):
+    if at is not None:
         df.insert(1, "entry_time", at(e))
         df.insert(3, "exit_time", at(x))
     open_trade = None
@@ -2404,10 +2406,12 @@ def _trade_table(entry_px, exit_px, qty, reason, pnl, exit2_px, reason2, pnl2, a
         "side": np.where(q > 0, 1, -1).astype(np.int64), "qty": np.abs(q),
         "entry_price": entry_px[e], "exit_price": np.where(second, exit2_px[x], exit_px[x]), "reason": names,
         "pnl": np.where(second, np.asarray(pnl2, dtype=float)[x], np.asarray(pnl, dtype=float)[x])})
+    if not len(df):
+        df["reason"] = df["reason"].astype(panel.text_dtype())
     if split is not None:
         sp = np.asarray(split, dtype=float)
         df["split_ratio"] = np.array([held_ratio(sp, int(a), int(b)) for a, b in zip(e, x)], dtype=float)
-    if at is not None and len(df):
+    if at is not None:
         df.insert(1, "entry_time", at(e))
         df.insert(3, "exit_time", at(x))
     return df, open_trade
@@ -3891,7 +3895,6 @@ class Result(Tables):
         series of them) moves alpha; a constant rate leaves beta and
         correlation as they are, and one that varies (a series, or merged
         periods) moves them slightly. Design 0025, ``weir.relative``."""
-        from .research import stats
         base = stats(self.equity, self.trades["pnl"].to_numpy(), self.capital, periods=periods, freq=freq)
         base = from_opening(base, self.equity, self.capital if self._seed is None else self._seed.opening(), freq)
         return _point_in_time(self.strategy, extend(base, self.equity, benchmark, periods, freq, rf))
@@ -3945,7 +3948,7 @@ class PanelResult(Tables):
         self._rows = {name: g.lane_rows(j) for j, name in enumerate(g.lanes)}  # each one's long rows, in time order
         self._times = level0
         self._cache: dict = {}
-        frames, self.open_trades = [], {}
+        frames, empty, self.open_trades = [], None, {}
         # each instrument's trades straight from the columns: res[name] (a copy of its bars) is built on demand
         capacity = strategy.capacity is not None
         columns = [bars[c].to_numpy() for c in _TRADE_COLUMNS + (_EXIT_QTY_COLUMNS if capacity else ())]
@@ -3957,6 +3960,11 @@ class PanelResult(Tables):
                                        split=None if self._split is None else self._split[rows])
             if len(trades):
                 frames.append(panel.with_instrument(trades, name))
+            elif empty is None:
+                empty = panel.with_instrument(trades, name)
+                # an empty column doesn't show the names' type; one row does
+                one = panel.with_instrument(pd.DataFrame(index=[0]), name)["instrument"]
+                empty["instrument"] = empty["instrument"].astype(one.dtype)
             if open_trade is not None:
                 self.open_trades[name] = open_trade
         cols = ["instrument", "entry_bar", "entry_time", "exit_bar", "exit_time", "side", "qty", "entry_price",
@@ -3968,6 +3976,8 @@ class PanelResult(Tables):
             trades["_lane"] = trades["instrument"].map(lane)
             trades = trades.sort_values(["entry_time", "_lane", "entry_bar"], kind="stable").drop(columns="_lane")
             self.trades = trades[[c for c in cols if c in trades.columns]].reset_index(drop=True)
+        elif empty is not None:  # no trades: an instrument's empty table, which has the types of a full one
+            self.trades = empty[[c for c in cols if c in empty.columns]].reset_index(drop=True)
         else:
             self.trades = pd.DataFrame({c: pd.Series(dtype=object if c in ("instrument", "reason") else
                                                      np.int64 if c == "exit_fills" else float) for c in cols})
@@ -4098,7 +4108,6 @@ class PanelResult(Tables):
         a sleeve's own is in ``res[name].stats()``. ``max_drawdown_pct`` counts
         from the opening equity. ``benchmark=`` and ``rf=``
         compare the account with a benchmark, as in ``Result.stats``."""
-        from .research import stats
         base = stats(self.equity, self.trades["pnl"].to_numpy(dtype=float), self.capital, periods=periods, freq=freq)
         base = from_opening(base, self.equity, self.capital if self._seed is None else self._seed.opening(), freq)
         return _point_in_time(self.strategy, extend(base, self.equity, benchmark, periods, freq, rf))

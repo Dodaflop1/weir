@@ -46,6 +46,7 @@ from .compiler import Layout, Signal, _engine
 from .diagnostics import WeirWarning
 from .orders import EXIT2_EMPTY, Strategy, roll_fills
 from .portfolio import Portfolio, PortfolioResult
+from .relative import from_opening, resampled
 from .snapshot import fingerprint as _ir_fingerprint
 
 STATS = ("sharpe", "sharpe_lo", "sharpe_hi", "return_pct", "max_drawdown_pct", "trades", "win_rate_pct",
@@ -273,7 +274,7 @@ def _period_map(index, freq) -> np.ndarray:
     if not (isinstance(index, pd.DatetimeIndex) and freq):
         return np.arange(T, dtype=np.int64)
     order = np.argsort(index.asi8, kind="stable")
-    first = pd.Series(np.arange(T, dtype=float), index=index[order]).resample(freq).min().to_numpy()
+    first = resampled(pd.Series(np.arange(T, dtype=float), index=index[order]), freq, "min").to_numpy()
     ok = ~np.isnan(first)
     pos, starts = np.flatnonzero(ok), first[ok].astype(np.int64)
     out = np.empty(T, dtype=np.int64)
@@ -301,14 +302,14 @@ class _Last:
         idx = e.index
         n = len(idx)
         if n == 0 or not idx.is_monotonic_increasing:
-            return e.resample(self.freq).last()
+            return resampled(e, self.freq, "last")
         key = (n, idx.asi8[0], idx.asi8[-1])
         got = self.bins.get(key)
         if got is not None:
             self.bins.move_to_end(key)
         else:
-            pos = pd.Series(np.arange(n, dtype=np.float64), index=idx).resample(self.freq)
-            first, last = pos.min(), pos.max()
+            pos = pd.Series(np.arange(n, dtype=np.float64), index=idx)
+            first, last = resampled(pos, self.freq, "min"), resampled(pos, self.freq, "max")
             ok = np.flatnonzero(first.notna().to_numpy())
             got = self.bins[key] = (first.index, ok, first.to_numpy()[ok].astype(np.int64),
                                     last.to_numpy()[ok].astype(np.int64))
@@ -345,7 +346,7 @@ def period_returns(equity, freq, last=None):
 
     e = equity
     if isinstance(e.index, pd.DatetimeIndex) and freq:
-        e = e.resample(freq).last() if last is None else last(e)
+        e = resampled(e, freq, "last") if last is None else last(e)
     return e.ffill().pct_change()
 
 
@@ -547,7 +548,6 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
     ``absent_fills``: a portfolio's fills in instruments without a row."""
     import pandas as pd
 
-    from .relative import from_opening
     from .research import _stats
 
     if isinstance(prog, Portfolio):
@@ -1433,7 +1433,7 @@ class _SwitchCost:
     holding the new pick's units per unit of equity. From cash, the account is
     the new pick's own; to cash, the old pick's units are sold. An account at
     or below zero equity (ruined) holds nothing. Each instrument whose units
-    change is one order; when the position crosses zero, a strategy's is two
+    change by more than float noise is one order; when the position crosses zero, a strategy's is two
     (a close and an open, as its broker fills a reversal) and a portfolio's
     one (its broker fills each instrument once per row). The costs are the new pick's
     (the strategy deployed at the boundary), the old one's when switching to
@@ -1483,6 +1483,12 @@ class _SwitchCost:
         px = pad(h_new[3], np.nan) if h_new is not None else pad(h_old[3], np.nan)
         if h_old is not None:  # an instrument the new pick hasn't seen yet: the old one's close
             px = np.where(np.isnan(px), pad(h_old[3], np.nan), px)
+        # the same holdings per unit of equity, reached by different paths, differ by the rounding of the two accounts'
+        # sums: nothing to trade, and no commission per order. Opening from 0 and closing to 0 always trade.
+        gap, tiny = np.abs(x_new - x_old), engine_py.ORDER_NOISE
+        noise = ((gap <= tiny * np.maximum(np.abs(x_old), np.abs(x_new)))
+                 | ((px != 0.0) & (gap * np.abs(px) <= tiny * acct)))
+        x_new = np.where(noise & (x_old != 0.0) & (x_new != 0.0), x_old, x_new)
         spec = (h_new if h_new is not None else h_old)[0].spec
         d = x_new - x_old
         q = np.abs(d) / spec["pv"]  # units of the strategy deployed at the boundary
@@ -1587,7 +1593,8 @@ def _shift_plan(res, start: int, runs: int) -> list:
     fewer than ``runs`` distinct shifts (*R* − 1)."""
     qty = res.bars["entry_qty"].to_numpy(dtype=float)
     filled = ~np.isnan(res.bars["entry_price"].to_numpy(dtype=float))
-    priced = np.isfinite(res.bars["equity"].to_numpy(dtype=float))
+    from .evaluation import decides
+    priced = decides(res)
     lanes = ([(None, np.arange(len(res.bars)))] if not hasattr(res, "instruments")
              else [(name, res._rows[name]) for name in res.instruments])
     plan = []

@@ -154,6 +154,10 @@ pub(crate) fn lot_units(u: f64, lot: f64) -> f64 {
 /// Of a lot: a difference this small is the rounding of `units + order`, never an order (`engine_py.LOT_NOISE`).
 const LOT_NOISE: f64 = 1.0 / (1u64 << 20) as f64;
 
+/// Of an instrument's share of the account's size, or of that size in an instrument already held: money this small is
+/// the rounding of the account's sums, never an order (`engine_py.ORDER_NOISE`).
+const ORDER_NOISE: f64 = 1.0 / (1u64 << 40) as f64;
+
 /// Whether the order `d`, a `target` in whole lots less the units held, is only float noise: the units already are
 /// that many lots. A target of 0 always trades, so a close is exact. Mirrors `engine_py.lot_noise`.
 #[inline]
@@ -194,6 +198,8 @@ pub(crate) struct Portfolio {
     pending: Vec<f64>,
     /// Its commission, with `cost_basis="pre_trade"`.
     pend_comm: Vec<f64>,
+    /// With `absent="last_close"`, the lot it was sized with (0: none).
+    pend_lot: Vec<f64>,
     missed: Vec<f64>,
     // per-lane scratch
     w: Vec<f64>,
@@ -202,8 +208,10 @@ pub(crate) struct Portfolio {
     q: Vec<f64>,
     q_comm: Vec<f64>,
     idx: Vec<usize>,
-    /// Each lane's lot on this row (NaN when absent).
+    /// Each lane's lot on this row (an absent lane's: its order's).
     lot: Vec<f64>,
+    /// `ORDER_NOISE` of the account's size on this decision (times a weight: `noise`); scratch, not state.
+    dust: f64,
     /// The lane of the row's first overflow (a tick or a lot), for the batch
     /// schedule's `(row, lane)` label; scratch, not state.
     ov_lane: Option<usize>,
@@ -307,6 +315,7 @@ impl Portfolio {
             mark: Vec::new(),
             pending: Vec::new(),
             pend_comm: Vec::new(),
+            pend_lot: Vec::new(),
             missed: Vec::new(),
             w: Vec::new(),
             c: Vec::new(),
@@ -315,6 +324,7 @@ impl Portfolio {
             q_comm: Vec::new(),
             idx: Vec::new(),
             lot: Vec::new(),
+            dust: 0.0,
             ov_lane: None,
             cash: *capital,
             last_t: NAN,
@@ -437,6 +447,7 @@ impl Portfolio {
             self.mark.push(m);
             self.pending.push(p);
             self.pend_comm.push(pc);
+            self.pend_lot.push(0.0);
             self.missed.push(mi);
             self.w.push(0.0);
             self.c.push(0.0);
@@ -465,8 +476,9 @@ impl Portfolio {
     /// Room for `n` lanes in total, so that adding them doesn't allocate.
     pub(crate) fn reserve(&mut self, n: usize) {
         let more = n.saturating_sub(self.n);
-        for v in [&mut self.units, &mut self.mark, &mut self.pending, &mut self.pend_comm, &mut self.missed,
-                  &mut self.w, &mut self.c, &mut self.px, &mut self.q, &mut self.q_comm, &mut self.lot] {
+        for v in [&mut self.units, &mut self.mark, &mut self.pending, &mut self.pend_comm, &mut self.pend_lot,
+                  &mut self.missed, &mut self.w, &mut self.c, &mut self.px, &mut self.q, &mut self.q_comm,
+                  &mut self.lot] {
             v.reserve(more);
         }
         self.idx.reserve(more);
@@ -485,7 +497,9 @@ impl Portfolio {
     /// Its state for a snapshot (design 0015, §5.5): the lane count, then
     /// each lane's `units`, `mark`, `pending`, `pend_comm` and `missed`, then
     /// the account. The scratch arrays are not state: every row writes them
-    /// before reading them.
+    /// before reading them. With `absent="last_close"` and an order waiting
+    /// that was sized in lots, 2 is added to the stopped flag and each lane's
+    /// lot follows the counters.
     pub(crate) fn save(&self, w: &mut Writer) {
         w.usize(self.n);
         for j in 0..self.n {
@@ -496,10 +510,17 @@ impl Portfolio {
         for v in [self.cash, self.last_t, self.costs, self.borrowed] {
             w.f64(v);
         }
-        w.bool(self.stopped);
+        let lot = |j: usize| if self.pending[j] != 0.0 { self.pend_lot[j] } else { 0.0 };
+        let kept = (0..self.n).any(|j| lot(j) != 0.0);
+        w.u8(u8::from(self.stopped) + 2 * u8::from(kept));
         w.bool(self.liquidating);
         for v in [self.scaled, self.clipped, self.shortfalls] {
             w.u64(v);
+        }
+        if kept {
+            for j in 0..self.n {
+                w.f64(lot(j));
+            }
         }
     }
 
@@ -517,10 +538,17 @@ impl Portfolio {
         for v in [&mut self.cash, &mut self.last_t, &mut self.costs, &mut self.borrowed] {
             *v = r.f64()?;
         }
-        self.stopped = r.bool()?;
+        let flags = r.u8()?;
+        r.check(flags <= if self.last_close { 3 } else { 1 }, "a flag that is neither 0 nor 1")?;
+        self.stopped = flags & 1 == 1;
         self.liquidating = r.bool()?;
         for v in [&mut self.scaled, &mut self.clipped, &mut self.shortfalls] {
             *v = r.u64()?;
+        }
+        if flags & 2 == 2 {
+            for v in &mut self.pend_lot[..n] {
+                *v = r.f64()?;
+            }
         }
         Ok(())
     }
@@ -565,6 +593,18 @@ impl Portfolio {
         self.comm_at(q, self.price_of(px + side * self.adv)) + self.money(q, self.adv)
     }
 
+    /// What the order for a change of `d` of money in lane `i` is charged on the pre-trade basis: the commission
+    /// estimated before the costs, in `q_comm`, or its own if there was none, plus the adverse move on its units.
+    /// Mirrors `engine_py`'s `_pre_cost`.
+    fn pre_cost(&self, i: usize, d: f64) -> f64 {
+        let Some((q, side)) = self.trade(i, d) else { return 0.0 };
+        let mut comm = self.q_comm[i];
+        if comm == 0.0 {
+            comm = self.comm_at(q, self.price_of(self.px[i] + side * self.adv));
+        }
+        comm + self.money(q, self.adv)
+    }
+
     /// The commission part of `cost` (the pre-trade basis books it on each fill).
     #[inline]
     fn commission(&self, i: usize, d: f64) -> f64 {
@@ -573,8 +613,8 @@ impl Portfolio {
         self.comm_at(q, self.price_of(px + side * self.adv))
     }
 
-    /// The units and the side of trading notional `d` in lane `i` at `px[i]`, or `None` for no trade. At a price at
-    /// or below 0 a notional gives no number of units, and the only order is the one that closes the lane
+    /// The units and the side that a change of `d` of money in lane `i` pays for, or `None` for no trade: without a
+    /// commission per order, `d` as it is; with one, the order that `d` makes (§14). At a price at or below 0 a notional gives no number of units, and the only order is the one that closes the lane
     /// (LUC-173).
     #[inline]
     fn trade(&self, i: usize, d: f64) -> Option<(f64, f64)> {
@@ -583,7 +623,52 @@ impl Portfolio {
             let u = self.units[i];
             return Some((u.abs(), if u < 0.0 { 1.0 } else { -1.0 }));
         }
-        (d != 0.0).then(|| (d.abs() / p, if d > 0.0 { 1.0 } else { -1.0 }))
+        let q = if d == 0.0 {
+            0.0
+        } else if self.comm.order != 0.0 {
+            self.order(i, d, p)
+        } else if self.noise(i, d) {
+            0.0
+        } else {
+            d / p
+        };
+        (q != 0.0).then(|| (q.abs(), if q > 0.0 { 1.0 } else { -1.0 }))
+    }
+
+    /// The order, in units, for a change of `d` of money in lane `i` at the price `p`: with a lot, the target rounded
+    /// to it less the units held. 0 for noise, and for an order that the minimum notional drops. Mirrors
+    /// `engine_py`'s `_order`.
+    fn order(&self, i: usize, d: f64, p: f64) -> f64 {
+        let (u, lot) = (self.units[i], self.lot[i]);
+        let mut q = d / p;
+        if !(lot.is_nan() || lot == 0.0) {
+            let target = if self.w[i] == 0.0 { 0.0 } else { lot_units(u + q, lot) };
+            q = target - u;
+            if q.is_nan() || lot_noise(q, target, lot) {
+                return 0.0; // NaN: a lot that can't be applied makes no order
+            }
+        } else if self.noise(i, d) {
+            return 0.0;
+        }
+        if self.min_notional > 0.0 && self.money(q, self.px[i]).abs() < self.min_notional { 0.0 } else { q }
+    }
+
+    /// Whether an order for `d` of money in lane `i` is only float noise: the lane is at its target already, and the
+    /// target, its weight's share of the account's sum, is rounded as that sum is. No order is sent for it and it
+    /// costs nothing. In a lane that holds units, so is what is worth no more than the rounding of the whole account. A
+    /// target of 0 always trades, so a close is exact, and so does an opening from 0 units. With a lot, an order is
+    /// whole lots, however little they are worth: `d` is noise if it makes none. Mirrors `engine_py`'s `_noise`.
+    #[inline]
+    fn noise(&self, i: usize, d: f64) -> bool {
+        let (w, u, lot) = (self.w[i].abs(), self.units[i], self.lot[i]);
+        if !(w != 0.0 && d.abs() <= self.dust * if u != 0.0 && w < 1.0 { 1.0 } else { w }) {
+            return false;
+        }
+        if lot.is_nan() || lot == 0.0 {
+            return true;
+        }
+        let target = lot_units(u + d / self.price_of(self.px[i]), lot);
+        target == u || lot_noise(target - u, target, lot)
     }
 
     /// Whether weight `x` (not 0) can be turned into units of lane `i` at `px[i]` (LUC-173): the price is above 0,
@@ -694,7 +779,16 @@ impl Portfolio {
             let need = needed.value();
             if any_buy && need - self.cash > SHORTFALL_TOL * need {
                 let f = fixed.value();
-                k = if self.cash > f { (self.cash - f) / (need - f) } else { 0.0 };
+                // the account's size, which the cash was rounded on (not what the buys need)
+                let mut size = Neumaier::default();
+                size.add(self.cash.abs());
+                for j in 0..n {
+                    if self.units[j] != 0.0 {
+                        size.add(self.money(self.units[j], self.mark[j]).abs());
+                    }
+                }
+                let spare = self.cash - f;
+                k = if spare > ORDER_NOISE * size.value() { spare / (need - f) } else { 0.0 }; // noise: no cash is left
                 self.shortfalls += 1;
             }
         }
@@ -822,6 +916,7 @@ impl Portfolio {
         let mut part = 0; // participating lanes, in lane order, go to idx[..part]
         let mut clipped = false;
         // LUC-173: the equity plus every holding's size, at least what the targets are sized on
+        self.dust = 0.0;
         let mut most = Neumaier::default();
         most.add(equity);
         for j in 0..n {
@@ -904,6 +999,7 @@ impl Portfolio {
         if equity <= 0.0 {
             return NAN; // a bust account doesn't rebalance (step 6 liquidates it)
         }
+        self.dust = ORDER_NOISE * most;
         let mut t_eq = equity - held.value();
         let (g, mut size) = (if g > self.max_gross { self.max_gross } else { g }, 0.0);
         let mut closes = unpriced; // with nothing to size with, the targets of 0 still close
@@ -919,11 +1015,21 @@ impl Portfolio {
         let (mut x_cost, mut v_after);
         if self.pre_trade {
             x_cost = self.base(t_eq, g, size);
-            let mut acc = Neumaier::default();
-            for &i in &self.idx[..k] {
-                acc.add(self.cost(i, self.w[i] * x_cost - self.c[i]));
+            if self.comm.order != 0.0 {
+                // set aside what the orders are charged: the costs can make or undo one (§14)
+                for m in 0..k {
+                    let i = self.idx[m];
+                    self.q_comm[i] = self.commission(i, self.w[i] * x_cost - self.c[i]);
+                }
+                let charged = |i: usize, x: f64| self.pre_cost(i, self.w[i] * self.base(x, g, size) - self.c[i]);
+                v_after = solve_equity(t_eq, &self.idx[..k], charged);
+            } else {
+                let mut acc = Neumaier::default();
+                for &i in &self.idx[..k] {
+                    acc.add(self.cost(i, self.w[i] * x_cost - self.c[i]));
+                }
+                v_after = t_eq - acc.value();
             }
-            v_after = t_eq - acc.value();
         } else {
             v_after = solve_equity(t_eq, &self.idx[..k], |i, x| self.cost(i, self.w[i] * self.base(x, g, size) - self.c[i]));
             x_cost = v_after;
@@ -961,11 +1067,13 @@ impl Portfolio {
             let p = self.price_of(self.px[i]);
             let target = if p > 0.0 { lot_units((self.w[i] * v_after) / p, lot) } else { 0.0 };
             let mut d = target - held;
-            if lot_noise(d, target, lot) {
+            let whole = !(lot.is_nan() || lot == 0.0);
+            let noise = if whole { lot_noise(d, target, lot) } else { self.noise(i, self.money(d, self.px[i])) };
+            if noise {
                 d = 0.0;
             }
             // a lot in use that can't be applied: no order, counted. Without a lot a NaN order stays NaN.
-            let lot_nan = d.is_nan() && !(lot.is_nan() || lot == 0.0);
+            let lot_nan = d.is_nan() && whole;
             if lot_nan {
                 self.lot_failed(i, overflow, row);
             }
@@ -973,13 +1081,20 @@ impl Portfolio {
                 d = 0.0;
             }
             if self.pre_trade {
-                self.q_comm[i] = self.commission(i, self.w[i] * x_cost - self.c[i]);
+                if self.comm.order == 0.0 {
+                    self.q_comm[i] = self.commission(i, self.w[i] * x_cost - self.c[i]);
+                } else if self.q_comm[i] == 0.0 && d != 0.0 {
+                    // an order that only the costs make pays its own commission
+                    let side = if d > 0.0 { self.adv } else { -self.adv };
+                    self.q_comm[i] = self.comm_at(d, self.price_of(self.px[i] + side));
+                }
             }
             if self.at_close {
                 self.q[i] = d;
             } else {
                 self.pending[i] = d;
                 self.pend_comm[i] = if self.pre_trade { self.q_comm[i] } else { 0.0 };
+                self.pend_lot[i] = if self.last_close && whole { lot } else { 0.0 };
             }
         }
         traded.value() / equity
@@ -1061,8 +1176,9 @@ pub(crate) fn portfolio_row(state: &mut Portfolio, present: &[bool], args: &[f64
             oj.fill(NAN);
             oj[REASON] = 0.0;
         }
-        // each lane's lot on this row: an absent lane's arg isn't read (fractional)
-        s.lot[j] = if present[j] { args[LOT * n + j] } else { NAN };
+        // each lane's lot on this row. An absent lane's arg isn't read: with `absent="last_close"`, where it can still
+        // trade, its lot is the one its order was sized with
+        s.lot[j] = if present[j] { args[LOT * n + j] } else { s.pend_lot[j] };
     }
 
     // 1. the open

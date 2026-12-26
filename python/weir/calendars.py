@@ -54,6 +54,7 @@ import re
 import numpy as np
 
 from . import durations
+from .clock import zone_and_shift
 
 UTC = _dt.timezone.utc
 EPOCH = _dt.datetime(1970, 1, 1, tzinfo=UTC)
@@ -1357,21 +1358,57 @@ def _zone_offsets(tz: str):
     return got
 
 
+def clock_change_matters(tz: str, at_us, bar_us) -> bool:
+    """Whether a change of the zone's clocks (1969 to 2101) can alter which bar of a local day is the first whose end,
+    ``bar_us`` after its start, reaches the time of day ``at_us``: against reading the end as the start's time of day
+    plus ``bar_us``, and telling the first by the bar before it. It can where
+
+    - ``at`` lies between those two readings of the end, for some bar that a change falls in;
+    - the clocks go back over ``at``, so it is reached, not reached, and reached again on one day;
+    - the clocks go back over midnight, so a day comes back.
+
+    ``bar_us=0``: the bar's start itself (``session_open``). It errs only towards yes: a different reading of one bar
+    may still leave the same bar first."""
+    if tz == "UTC":
+        return False
+    at, bar = int(at_us), int(bar_us)
+    a, o = _zone_offsets(tz)
+    for when, before, after in zip(a[1:].tolist(), o[:-1].tolist(), o[1:].tolist()):
+        old, new = when + before, when + after     # the wall clock at the change, on each side
+        step = new - old
+        if step < 0:
+            if (old - 1) // DAY_US > new // DAY_US:
+                return True
+            day = new // DAY_US * DAY_US           # reached before the change, and not at its first instant after
+            if new + bar < day + at <= old - 1:
+                return True
+        for d in range((old - bar) // DAY_US, (old - 1) // DAY_US + 1) if bar else ():
+            lo, hi = max(old - bar, d * DAY_US), min(old - 1, (d + 1) * DAY_US - 1)  # starts of the bars it falls in
+            x = d * DAY_US + at - bar              # reached from this start on, by the start's time of day
+            first, last = (x - step, x - 1) if step > 0 else (x, x - step - 1)       # where the readings differ
+            if max(lo, first) <= min(hi, last):
+                return True
+    return False
+
+
 def zone_lines(tz: str, local_id: int) -> list:
     """A calendar field's zone as a saved file carries it (LUC-119): ``zone <id> <name> <lo> <hi> <n>`` and one
     ``offset <from> <µs>`` line per change of the zone's UTC offset over ``[lo, hi)``, the first at ``lo``. The
     range is a ``"24/7"`` calendar's in that zone, 1970-01-01 to 2099-12-31 local time, as a ``tz=`` timetable's
     (design 0039, D5); the offsets are the timetables' own (``_zone_offsets``, from ``zoneinfo``), so the Rust
     engine computes each field from them with no time-zone database and agrees with :func:`clock.calendar_field`
-    bit for bit inside the range."""
+    bit for bit inside the range. A zone of :func:`clock.later` has its zone's range and offsets, shifted."""
+    name = tz
+    tz, shift = zone_and_shift(name)
     z = zone(tz)
     zero = _dt.timedelta(0)
     lo, hi = instant(DEFAULT_START, zero, z), instant(DEFAULT_END + _ONE_DAY, zero, z)
     a, o = _zone_offsets(tz)
+    a, o = a - shift, o + shift
     j = int(np.searchsorted(a, lo, side="right")) - 1
     k = int(np.searchsorted(a, hi, side="left"))
     offsets = [(lo, int(o[j]))] + [(int(a[i]), int(o[i])) for i in range(j + 1, k)]
-    return [f"zone {local_id} {tz} {lo} {hi} {len(offsets)}"] + [f"offset {f} {u}" for f, u in offsets]
+    return [f"zone {local_id} {name} {lo} {hi} {len(offsets)}"] + [f"offset {f} {u}" for f, u in offsets]
 
 
 def session_lines(key: str, local_id: int) -> list:

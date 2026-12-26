@@ -126,7 +126,13 @@ weir run trend.py --bars follow:feed.csv --run runs/live --bar 5min
 It runs until you stop it with Ctrl-C (or the system asks it to end): it finishes the bar in hand, checks the day against the backtest and exits. A second Ctrl-C stops at once, and the next start puts things right. The same command continues it. In Python: `Runner(trend, bars=FollowBars("feed.csv"), run_dir="runs/live", bar="5min").forever()`.
 
 - **The feed is one line per closed bar,** as in a bars file: CSV with a header, or JSON lines (`.jsonl`), one object per bar. It can be a file, a directory with one file per day (read one after another, in the order of their names, so don't give each instrument a file of its own), or standard input (`follow:-`). A line counts once its end is written, so half a line is never used.
-- **If the file is replaced by another,** such as the next day's under the same name, the run notices, reads the new one from its beginning and notes it in `events.csv`. Bars it already has are skipped. The old file is first read to its end, also when the run was busy. That isn't possible on Windows, or when a program empties the file and writes into it again: lines that the run hadn't read yet are then lost, and `events.csv` says from when on. Don't replace the file while the run is stopped: lines it hadn't used are lost without a note, and so is a step it left open. A file per day in a directory has none of these problems.
+- **If the file is replaced by another,** such as the next day's under the same name, the run notices, reads the new one from its beginning and notes it in `events.csv`. Bars it already has are skipped. While the run goes on, the old file is first read to its end, also when the run was busy. Four cases can lose bars:
+  - **You stop the run before it has used the whole old file.** The next start reads only the new file. The stop says how many bars weren't used and which was the first, in the terminal and as `unused` in `events.csv`. To keep them, put those bars back in the file, before the new ones, and then start the run again. A second Ctrl-C, or a run that is killed, leaves no such note.
+  - **The file is replaced while the run is stopped.** Bars it hadn't used are lost without a note, and so is a step it left open.
+  - **The old file can't be read to its end:** on Windows, or when a program empties the file and writes into it again. `events.csv` says from when on lines may be missing.
+  - **The file is replaced twice while the run is busy.** The run never sees the one in between, and nothing says so.
+
+  A file per day in a directory has none of these problems, as long as you delete a day only after the run has used it.
 - **`--bar` is required.** A bar is used only once it has ended on your computer's clock. One that comes up to 2 seconds early waits for its end; one that comes earlier than that was still being made, so the run stops.
 - **With several instruments, name them:** `--universe EUR_USD,GBP_USD`. A step closes when all of them have reported. With `--deadline 5s` it closes 5 seconds after its first bar, without the ones that are missing. Without a deadline it waits until the next bar comes.
 - **Bars already in the feed when the run starts are traded like any others,** in order.
@@ -175,7 +181,7 @@ A run needs a directory of its own. The files are plain text, and nothing in the
 | `trades.csv` | one row per closed trade, from the end of the warm-up on |
 | `fills.csv` | every fill; its `commission` is empty for a strategy, which means not given, not zero (below) |
 | `closes.csv` | when each cross-section of a panel closed and why, and the late bars |
-| `events.csv` | the starts, restarts and stops, the end of the warm-up, and bars that were missing, repeated, revised, early or refused |
+| `events.csv` | the starts, restarts and stops, the end of the warm-up, and bars that were missing, repeated, revised, early, refused or not used |
 | `days.csv` | one row per finished day, with the lengths and hashes of its files |
 | `state.json`, `state-day.json` | what a restart goes on from; only there to save time |
 

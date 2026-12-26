@@ -1277,6 +1277,8 @@ class PlantedBugs(unittest.TestCase):
             out = real(self, x, t)
             if first and self.table is not None and not self.open:
                 self.counting = False
+            if not self.counting and not self.open:  # no row is taken as one before the next bucket's start
+                self.cursor_t = np.inf
             return out
         with mock.patch.object(engine_py.Tf, "step", step):
             self.assert_caught(check)                                                    # the random oracle

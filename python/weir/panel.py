@@ -525,6 +525,13 @@ def labels_array(names) -> np.ndarray:
     return out
 
 
+def text_dtype():
+    """The type pandas gives a table's column of text: ``str`` from pandas 3 on, ``object`` before. An empty column of
+    objects stays ``object``, so a table without rows needs it said."""
+    import pandas as pd
+    return pd.DataFrame({"text": np.array(["x"], dtype=object)})["text"].dtype
+
+
 def with_instrument(df, name):
     """``df`` with a column ``instrument`` that is ``name`` on every row (pandas would spread a tuple over them)."""
     if isinstance(name, tuple):
