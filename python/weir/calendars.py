@@ -682,7 +682,9 @@ class Table:
         while d <= last:
             b = instant(d + _ONE_DAY, zero, z)
             lab = days(d)
-            if self.kind == "1D":
+            if a == b:  # a date the zone skipped, moving across the date line (Samoa's 30 December 2011): no bucket
+                pass
+            elif self.kind == "1D":
                 days_out.append((a, b, lab))
             elif b - a == DAY_US and _offset(a, z) == _offset(b - 1, z):
                 s = np.arange(a, b, p, dtype=np.int64)              # no change of offset today: whole periods
