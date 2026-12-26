@@ -4,6 +4,7 @@
 import os
 import sys
 import unittest
+import warnings
 from decimal import ROUND_FLOOR, localcontext
 from decimal import Decimal as D
 
@@ -186,6 +187,22 @@ class FlatPrices(unittest.TestCase):
                     day = (f["time"] - pd.Timestamp("2024-01-01")).dt.days
                     self.assertLess(day.max(), 10, (seed, lot, basis))
                     self.assertTrue((f["cost"] >= 0.7).all())   # a scaled buy's estimated commission is scaled too
+
+
+class LotsThatCannotBeApplied(unittest.TestCase):
+    def test_no_commission_is_set_aside(self):
+        """More than 2^53 lots is no order, only a warning: nothing is set aside for one, so the other instrument, on
+        flat prices, is bought once."""
+        c = np.tile([1e-5, 50.0], (30, 1))
+        for engine in ENGINES:
+            for basis in BASES:
+                pf = book(1e-8, capital=1e4, cash_buffer=0.0, fills="close", cost_basis=basis,
+                          costs=Costs(commission_per_order=1.0))
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    f = pf.backtest(frame(c, c, 0.5), engine=engine).fills
+                self.assertEqual(f["instrument"].tolist(), ["X1"], (engine, basis))
+                self.assertEqual(f["cost"].tolist(), [1.0])
 
 
 class Live(unittest.TestCase):

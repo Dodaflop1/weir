@@ -6360,12 +6360,10 @@ class Portfolio:
         rounded to it less the units held. 0 for noise, and for an order that the minimum notional drops. ``_decide``
         does the same with its last targets."""
         u, lot, q = self.units[i], self._lot[i], d / p
-        target = NAN
         if not (_isnan(lot) or lot == 0.0):
             target = 0.0 if self._w[i] == 0.0 else lot_units(u + q, lot)
-        if not _isnan(target):  # else no lot, or one that can't be applied
             q = target - u
-            if lot_noise(q, target, lot):
+            if _isnan(q) or lot_noise(q, target, lot):  # NaN: a lot that can't be applied makes no order
                 return 0.0
         elif self._noise(i, d):
             return 0.0
