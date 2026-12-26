@@ -142,6 +142,25 @@ def _sharpe(R, moments=None) -> np.ndarray:
         return np.where(sd > 0, mean / sd, np.nan)
 
 
+TIE = 1e-12  # how close two values are when only rounding tells them apart
+
+
+def _sharpe_tie(sr):
+    """How far a Sharpe ratio (per period) can be from ``sr`` and still tie with it. The rounding of the mean is about
+    that of one return, so it doesn't shrink with the ratio; that of the variance counts more when the variance is
+    small next to the mean."""
+    a = np.abs(sr)
+    return TIE * np.maximum(1.0, a) * (1.0 + a * a)
+
+
+def _first_best(sr) -> int:
+    """The position of the best Sharpe ratio (per period), the first of those that tie with it; NaN never wins. Each
+    is compared with the highest one only, so what ties doesn't depend on the order of the settings."""
+    best = np.nanmax(sr)
+    with np.errstate(invalid="ignore"):
+        return int(np.argmax((sr >= best - _sharpe_tie(best)) | (sr == best)))
+
+
 def _prepare(returns):
     """The matrix, its labels, and the distinct non-flat columns with their moments."""
     R, labels, _ = _matrix(returns)
@@ -489,7 +508,7 @@ def deflated_sharpe(returns, *, draws: int = 10_000, block: int = 1, seed: int =
     if len(cols) == 0:
         raise ValueError("every setting is flat: no Sharpe ratio to compare")
     sr = _sharpe(X, mom)
-    i = int(np.argmax(sr))  # first of ties, in table order
+    i = _first_best(sr)  # first of ties, in table order
     best = float(sr[i])
     skew, kurt = _skew_kurt(X[:, i])
     n = len(cols)
@@ -530,13 +549,18 @@ def _split_stats(C, s1, s2, cnt, metric):
     return mean
 
 
-def _rank_winner(ins, oos, N):
-    """Per split: the in-sample winner (first of ties), its logit, and its metric in and out."""
-    star = np.argmax(ins, axis=1)
+def _rank_winner(ins, oos, N, size=None):
+    """Per split: the in-sample winner (first of ties), its logit, and its metric in and out. Values that only rounding
+    tells apart tie: in sample with the highest one, out of sample with the winner's own. ``size``: for means, each
+    setting's typical return, which sets their rounding; None for Sharpe ratios."""
     rows = np.arange(len(ins))
+    top = np.argmax(ins, axis=1)
+    best = ins[rows, top]
+    star = np.argmax(ins >= (best - (_sharpe_tie(best) if size is None else TIE * size[top]))[:, None], axis=1)
     x = oos[rows, star]
-    below = np.count_nonzero(oos < x[:, None], axis=1)
-    equal = np.count_nonzero(oos == x[:, None], axis=1)
+    tie = _sharpe_tie(x) if size is None else TIE * size[star]
+    below = np.count_nonzero(oos < (x - tie)[:, None], axis=1)
+    equal = np.count_nonzero(oos <= (x + tie)[:, None], axis=1) - below
     w = (below + (equal + 1) / 2.0) / (N + 1)
     return np.log(w / (1 - w)), ins[rows, star], x
 
@@ -590,6 +614,7 @@ def pbo(returns, *, blocks: int = 16, metric: str = "sharpe", horizon=None) -> d
     s1 = np.stack([X[p[0]:p[-1] + 1].sum(axis=0) for p in parts])
     s2 = np.stack([np.einsum("ij,ij->j", X[p[0]:p[-1] + 1], X[p[0]:p[-1] + 1]) for p in parts])
     cnt = np.array([len(p) for p in parts], dtype=np.float64)
+    size = np.sqrt(s2.sum(axis=0) / cnt.sum()) if metric == "mean" else None
     combos = list(itertools.combinations(range(blocks), blocks // 2))
     S = len(combos)
     Call = np.zeros((S, blocks))
@@ -609,8 +634,8 @@ def pbo(returns, *, blocks: int = 16, metric: str = "sharpe", horizon=None) -> d
         P, Q = first[a:a + step], mirror[a:a + step]
         A = _split_stats(Call[P], s1, s2, cnt, metric)
         B = _split_stats(Call[Q], s1, s2, cnt, metric)
-        logits[P], is_best[P], oos_best[P] = _rank_winner(A, B, N)
-        logits[Q], is_best[Q], oos_best[Q] = _rank_winner(B, A, N)
+        logits[P], is_best[P], oos_best[P] = _rank_winner(A, B, N, size)
+        logits[Q], is_best[Q], oos_best[Q] = _rank_winner(B, A, N, size)
     dx = is_best - is_best.mean()
     sxx = dot(dx, dx)
     if np.ptp(is_best) > 0 and sxx > 0:  # least squares
@@ -806,7 +831,7 @@ def walk_forward(returns, *, train, test, anchored: bool = True, select="sharpe"
         sr = np.where(ok, sr, np.nan)
         if np.isnan(sr).all():
             return None, math.nan
-        pos = int(np.nanargmax(sr))  # first of ties
+        pos = _first_best(sr)  # first of ties
         return pos, float(sr[pos])
 
     rows, out_idx, out_ret = [], [], []
@@ -838,7 +863,7 @@ def walk_forward(returns, *, train, test, anchored: bool = True, select="sharpe"
                 r[0] = (1.0 - cost) * (1.0 + r[0]) - 1.0
             test_sr = _sharpe(R[a:b][:, dist]) if b - a > 1 else np.full(len(dist), np.nan)
             own = float(_sharpe(R[a:b, pick:pick + 1])[0]) if (pick is not None and b - a > 1) else math.nan
-            rank = (int(np.sum(test_sr > own)) + 1) if np.isfinite(own) else None
+            rank = (int(np.sum(test_sr > own + _sharpe_tie(own))) + 1) if np.isfinite(own) else None
             rows.append({
                 "train_start": index[lo] if hi > lo else None, "train_end": index[hi - 1] if hi > lo else None,
                 "test_start": index[a], "test_end": index[b - 1], "train_periods": hi - lo, "test_periods": b - a,

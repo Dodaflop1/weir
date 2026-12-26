@@ -634,6 +634,7 @@ The table has a row per action: `kind` is `"split"` (`value` is new shares per o
 - **Both engines and saved programs.** Programs with adjusted prices run on the Rust engine as on the Python one, bit for bit, and `save()` writes them as IR 18 or later (the IR of the newest feature a program uses: `dividends=True` makes it IR 20), so they also run from Rust and C with no Python, in backtests and live.
 - **Pending actions.** Each instrument holds up to 8 actions that are announced but not yet effective. A live update that would leave more is refused and changes nothing, and a backtest stops at the same row; `live.reserve_actions(n)` and `backtest(..., reserve_actions=n)` allow more.
 - **The broker rescales across splits.** On the bar where a split of q new shares per old takes effect, a strategy or portfolio that uses the result of `adjusted()`, or has `splits=True`, holds q times the shares with its average price, stop, target and resting orders divided by q; cash and equity don't change, and trades get a `split_ratio` column. The bar's split is the input `_split`, which a backtest derives from `actions=` ([design 0020](docs/design/0020-adjusted-prices.md), §13). A futures strategy's broker rolls its own position into the next contract (see Futures below), so it never warns W0217.
+- **Cash dividends are not paid to the account.** (Proposed wording.) When a share falls by the $5 it pays out, a strategy or portfolio that holds 100 shares shows a loss of $500, though a real account gets that money in cash; a short shows a gain that a real account has to pay. Use `adjusted(close, dividends=True)` in your rules, so that the drop isn't read as a real fall. It doesn't change the account: to include dividends in a result, multiply the units held before the day the price drops by the dividend per share, and add that yourself (take it off for a short).
 
 ## Recursive state: `scan`
 
@@ -1114,6 +1115,9 @@ Tests save random programs and strategies, run them through `weir-run` and requi
 **Upgrading:** before 1.0, a new release may change how things are written or what a strategy computes. [Upgrading Weir](docs/explanation/compatibility.md) says what holds today and what is promised from 1.0.
 
 Weir 0.9 is a working core, not a finished product. The priorities below come from porting real strategies (the [TradingView case study](case-studies/tradingview-strategies/) and an audit of a forex bot). Weir's guarantees held every time, but the same missing pieces blocked strategy after strategy. Speed never did.
+
+**Known limits** (proposed wording)
+- **No cash dividends.** An account that holds shares over a dividend shows the price drop as a loss, because the dividend isn't paid to it ([what to do](#adjusted-prices-splits-dividends-and-rolls)).
 
 **Done**
 - [x] **Recursive state**, `scan` ([#13](https://github.com/Dodaflop1/weir/issues/13)): latches, trend states and trailing stops (UT Bot). It was the most common blocker.

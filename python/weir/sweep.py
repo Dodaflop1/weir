@@ -1357,7 +1357,8 @@ class _Holdings:
         """(equity, units per lane, price per lane) at the boundary close before
         period ``label``: the last timestamp of an earlier period; for each
         instrument its last row up to then (its last finite close). Units are
-        zero and the equity NaN before the first timestamp."""
+        zero and the equity NaN before the first timestamp. An account that was ever at or below zero is ruined for
+        good, whatever its equity is later: at most 0."""
         b = int(self.labels.searchsorted(label, side="left")) - 1  # the periods' labels are in time order
         u = np.zeros(self.lanes)
         px = np.full(self.lanes, np.nan)
@@ -1365,6 +1366,8 @@ class _Holdings:
             return math.nan, u, px
         ok = np.flatnonzero(~np.isnan(self.equity[:b + 1]))
         equity = float(self.equity[ok[-1]]) if len(ok) else math.nan
+        if (self.equity[ok] <= 0.0).any():  # ruined, for good: as `_ruin_returns` and `stats()` count it
+            equity = min(equity, 0.0)
         upto = np.flatnonzero(self.t <= b)
         upto = upto[np.argsort(self.t[upto], kind="stable")]  # in time order within each lane
         last = np.full(self.lanes, -1)
@@ -1432,7 +1435,7 @@ class _SwitchCost:
     boundary is the new pick's returns, which an account of any size earns by
     holding the new pick's units per unit of equity. From cash, the account is
     the new pick's own; to cash, the old pick's units are sold. An account at
-    or below zero equity (ruined) holds nothing. Each instrument whose units
+    or below zero equity then or before (ruined) holds nothing. Each instrument whose units
     change by more than float noise is one order; when the position crosses zero, a strategy's is two
     (a close and an open, as its broker fills a reversal) and a portfolio's
     one (its broker fills each instrument once per row). The costs are the new pick's
@@ -1885,7 +1888,8 @@ class SweepResult:
         s = self.table["sharpe"].astype(float)
         if s.notna().sum() == 0:
             raise ValueError("no setting has a Sharpe ratio")
-        return self.table.loc[s.idxmax()]
+        from .overfitting import _first_best
+        return self.table.iloc[_first_best(s.to_numpy() / math.sqrt(self.periods))]
 
     def trade_counts(self):
         """Trades closed per period, one column per setting (``walk_forward``'s
@@ -2067,7 +2071,8 @@ class SweepResult:
         reruns = np.array([per[r][0] for r in rows])
         if np.isnan(reruns).all():
             raise ValueError("no sampled setting's rerun has a Sharpe ratio")
-        best = rows[int(np.nanargmax(reruns))]  # the first of ties
+        from .overfitting import _first_best
+        best = rows[_first_best(reruns / math.sqrt(self.periods))]  # the first of ties
         own = float(per[best][0])
         M = np.vstack([per[r][1] for r in rows])  # sampled settings x runs
         with warnings.catch_warnings():

@@ -2819,9 +2819,11 @@ class _Impacts:
                 lv[4] = br._liq_check(br.m_l, br.m_s)
         if self.split is not None and br.open_from != 1.0:  # the open reference: in the shares of its own close
             last = t - 1
-            while last >= 0 and (self.o[last] != self.o[last] or self.c[last] != self.c[last]):
+            while last >= 0 and b["equity"][last] != b["equity"][last]:  # a bar without all its prices
                 last -= 1
-            factor = held_units(1.0, self.split, last, t)
+            # none here: from the splits the state a warmup started from already had since its last close
+            since = self.seed["ref_q"] if last < 0 and self.seed is not None else 1.0
+            factor = held_units(since, self.split, last, t)
             w_open = w_open * factor if factor != 1.0 else w_open
         out, total, u = [], 0.0, 0.0
         start = o  # where the bar's path starts for a liquidation: after a resting entry or a bracket inside it, there
@@ -2941,7 +2943,7 @@ def cost_table(b, strategy, prices=None, exact=False, times=None, split=None):
                              "its backtest kept: this result has none (it wasn't made by `backtest()` or `warmup()`)")
         cols = {k: np.asarray(b[k], dtype=float) if k in b else np.full(n, math.nan)
                 for k in ("stop", "target", "entry_limit", "entry_stop", "liq_price", "volume", "open_volume",
-                          "impact", "position", "avg_price", "cash", "next_entry")}
+                          "impact", "position", "avg_price", "cash", "next_entry", "equity")}
         impacts = _Impacts(params, cols, prices, tick, _margin_constants(strategy.ir), split)
         starts = np.flatnonzero(np.r_[True, t[1:] != t[:-1]]) if len(t) else np.array([], dtype=np.int64)
         for k0, k1 in zip(starts, np.r_[starts[1:], len(t)]):
@@ -3244,7 +3246,7 @@ class _Seed:
             br = kernels[bi]
             row = {"position": br.qty, "avg_price": br.avg, "cash": br.cash, "stop": br.stop, "target": br.target,
                    "entry_limit": br.pend_limit, "entry_stop": br.pend_trigger if br.entry_orders else math.nan,
-                   "liq_price": br._liq_check(br.m_l, br.m_s) if br.margin else math.nan, "next_entry": br.pend,
+                   "liq_price": br._liq_check(br.m_l, br.m_s) if br.margin else math.nan, "next_entry": br.pend, "ref_q": br.ref_q,
                    "pend_stop": br.pend_stop, "pend_target": br.pend_target,
                    "age": br.age if br.expire != 0.0 else None,
                    "rates": (br.i_l, br.m_l, br.i_s, br.m_s) if br.margin else None}
