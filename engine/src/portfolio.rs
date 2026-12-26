@@ -585,12 +585,17 @@ impl Portfolio {
     }
 
     /// The cost of trading notional `d` (signed) in lane `i` at `px[i]`:
-    /// commission at the fill price plus the adverse move on every unit.
+    /// commission at the fill price plus the adverse move on every unit. `d` is the unrounded change, but the
+    /// commission per order is only for a change that sends an order.
     #[inline]
     fn cost(&self, i: usize, d: f64) -> f64 {
         let px = self.px[i];
         let Some((q, side)) = self.trade(i, d) else { return 0.0 };
-        self.comm_at(q, self.price_of(px + side * self.adv)) + self.money(q, self.adv)
+        let mut comm = self.comm;
+        if comm.order != 0.0 && !self.sends(i, d) {
+            comm.order = 0.0;
+        }
+        comm.on(q, 1.0, self.price_of(px + side * self.adv)) + self.money(q, self.adv)
     }
 
     /// The commission part of `cost` (the pre-trade basis books it on each fill).
@@ -617,19 +622,27 @@ impl Portfolio {
     /// Whether an order for `d` of money in lane `i` is only float noise: the lane is at its target already, and the
     /// target, its weight's share of the account's sum, is rounded as that sum is. No order is sent for it and it
     /// costs nothing. In a lane that holds units, so is what is worth no more than the rounding of the whole account. A
-    /// target of 0 always trades, so a close is exact, and so does an opening from 0 units. With a lot, an order is
-    /// whole lots, however little they are worth: `d` is noise if it makes none. Mirrors `engine_py`'s `_noise`.
+    /// target of 0 always trades, so a close is exact, and so does an opening from 0 units. Mirrors `engine_py`'s
+    /// `_noise`.
     #[inline]
     fn noise(&self, i: usize, d: f64) -> bool {
-        let (w, u, lot) = (self.w[i].abs(), self.units[i], self.lot[i]);
-        if !(w != 0.0 && d.abs() <= self.dust * if u != 0.0 && w < 1.0 { 1.0 } else { w }) {
+        let (w, lot) = (self.w[i].abs(), self.lot[i]);
+        if !(w != 0.0 && d.abs() <= self.dust * if self.units[i] != 0.0 && w < 1.0 { 1.0 } else { w }) {
             return false;
         }
-        if lot.is_nan() || lot == 0.0 {
-            return true;
+        lot.is_nan() || lot == 0.0 || !self.sends(i, d) // whole lots are an order, however little it is worth
+    }
+
+    /// Whether a change of `d` of money in lane `i` makes an order, noise aside: with a lot, the target rounded to it
+    /// isn't the units held already. An order that the minimum notional then drops counts as one. Mirrors
+    /// `engine_py`'s `_sends`.
+    fn sends(&self, i: usize, d: f64) -> bool {
+        let (u, lot, p) = (self.units[i], self.lot[i], self.price_of(self.px[i]));
+        if !(lot.is_nan() || lot == 0.0) && p > 0.0 {
+            let target = if self.w[i] == 0.0 { 0.0 } else { lot_units(u + d / p, lot) };
+            return !(target == u || lot_noise(target - u, target, lot));
         }
-        let target = lot_units(u + d / self.price_of(self.px[i]), lot);
-        target == u || lot_noise(target - u, target, lot)
+        true
     }
 
     /// Whether weight `x` (not 0) can be turned into units of lane `i` at `px[i]` (LUC-173): the price is above 0,

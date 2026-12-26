@@ -6313,14 +6313,16 @@ class Portfolio:
             return (u * (x * p)) / q
         return (u * (int(x) * p)) / q
 
-    def _comm_at(self, q, px) -> float:
-        """0014's commission on ``q`` units filled at ``px`` (the broker's ``_comm``, point value 1)."""
+    def _comm_at(self, q, px, fee=None) -> float:
+        """0014's commission on ``q`` units filled at ``px`` (the broker's ``_comm``, point value 1), with ``fee`` per
+        order (``c_order``)."""
         a = abs(q)
-        return ((a * 1.0) * abs(px)) * self.c_rate + a * self.c_unit + self.c_order
+        return ((a * 1.0) * abs(px)) * self.c_rate + a * self.c_unit + (self.c_order if fee is None else fee)
 
     def _cost(self, i, d) -> float:
         """The cost of trading notional ``d`` (signed) in lane ``i`` at ``_px[i]``:
-        commission at the fill price plus the adverse move on every unit."""
+        commission at the fill price plus the adverse move on every unit. ``d`` is the unrounded change (§14), but the
+        commission per order is only for a change that sends an order."""
         px = self._px[i]
         if not self._p(px) > 0.0:
             q, side = self._closing(i)
@@ -6329,7 +6331,8 @@ class Portfolio:
         else:
             q = abs(d) / self._p(px)
             side = 1.0 if d > 0.0 else -1.0
-        return self._comm_at(q, self._p(px + side * self.adv)) + self._money(q, self.adv)
+        fee = self.c_order if self.c_order != 0.0 and self._sends(i, d) else 0.0
+        return self._comm_at(q, self._p(px + side * self.adv), fee) + self._money(q, self.adv)
 
     def _commission(self, i, d) -> float:
         """The commission part of ``_cost`` (the pre-trade basis books it on each fill)."""
@@ -6348,15 +6351,20 @@ class Portfolio:
         the target, its weight's share of the account's sum, is rounded as that sum is. In a lane that holds units, so
         is what is worth no more than the rounding of the whole account: a small position keeps the rounding of a large
         one it was cut from. No order is sent for it and it costs nothing. A target of 0 always trades, so a close is
-        exact, and so does an opening from 0 units. ``d`` is from the units held, so steps too small to trade add up.
-        With a lot, an order is whole lots, however little they are worth: ``d`` is noise if it makes none."""
-        w, u, lot = abs(self._w[i]), self.units[i], self._lot[i]
-        if not (w != 0.0 and abs(d) <= self._dust * (1.0 if u != 0.0 and w < 1.0 else w)):
+        exact, and so does an opening from 0 units. ``d`` is from the units held, so steps too small to trade add up."""
+        w, lot = abs(self._w[i]), self._lot[i]
+        if not (w != 0.0 and abs(d) <= self._dust * (1.0 if self.units[i] != 0.0 and w < 1.0 else w)):
             return False
-        if _isnan(lot) or lot == 0.0:
-            return True
-        target = lot_units(u + d / self._p(self._px[i]), lot)
-        return target == u or lot_noise(target - u, target, lot)
+        return _isnan(lot) or lot == 0.0 or not self._sends(i, d)  # whole lots are an order, however little it is worth
+
+    def _sends(self, i, d) -> bool:
+        """Whether a change of ``d`` of money in lane ``i`` makes an order, noise aside: with a lot, the target rounded
+        to it isn't the units held already. An order that the minimum notional then drops counts as one (§14)."""
+        u, lot = self.units[i], self._lot[i]
+        if not (_isnan(lot) or lot == 0.0) and self._p(self._px[i]) > 0.0:
+            target = 0.0 if self._w[i] == 0.0 else lot_units(u + d / self._p(self._px[i]), lot)
+            return not (target == u or lot_noise(target - u, target, lot))
+        return True
 
     def _closing(self, i) -> tuple:
         """The units and the side of closing lane ``i``: the only order at a price at or below 0 (LUC-173), where a
