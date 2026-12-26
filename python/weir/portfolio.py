@@ -787,8 +787,10 @@ class PortfolioResult(Tables):
                 "reason": np.array([engine_py.FILL_REASONS.get(x, "?") for x in reason], dtype=object)}))
         cols = ["time", "instrument", "qty", "price", "cost", "reason"]
         if not rows:
-            return pd.DataFrame({c: pd.Series(dtype=object if c in ("instrument", "reason") else float)
-                                 for c in cols})
+            when = self._times if isinstance(b.index, pd.MultiIndex) else np.zeros(0, dtype=np.int64)
+            none = {"time": when, "instrument": panel.labels_array(self.instruments),  # the types of a table with fills
+                    "reason": np.array(["delist"], dtype=object)}
+            return pd.DataFrame({c: pd.Series(none.get(c, [0.0])).iloc[:0].reset_index(drop=True) for c in cols})
         df = pd.concat(rows, ignore_index=True)
         # delistings and liquidations: the sell/buy split only orders the fills of one phase
         df = df.sort_values(["_t", "_phase", "_side", "_lane"], kind="stable")
@@ -815,9 +817,11 @@ class PortfolioResult(Tables):
                 "pnl"] + (["split_ratio"] if split is not None else [])
         if rows:
             trades = pd.DataFrame([{c: r[c] for c in cols} for r in rows])
-        else:
-            trades = pd.DataFrame({c: pd.Series(dtype=object if c in ("instrument", "reason") else float)
-                                   for c in cols})
+        else:  # a row that isn't one, cut off again: the types of a table with trades
+            when = self._times[0] if len(self._times) else pd.NaT
+            none = {"instrument": self.instruments[0] if len(self.instruments) else "", "entry_time": when,
+                    "exit_time": when, "side": 1, "reason": "delist", "n_fills": 1}
+            trades = pd.DataFrame([{c: none.get(c, 0.0) for c in cols}]).iloc[:0]
         keep = ["entry_time", "side", "entry_price", "units", "pnl", "n_fills"] + cols[9:]
         carried = orders.carried_table([(name, units, book.ended.get(name)) for name, (units, _) in self._held.items()],
                                        times=self._times)

@@ -1433,7 +1433,7 @@ class _SwitchCost:
     holding the new pick's units per unit of equity. From cash, the account is
     the new pick's own; to cash, the old pick's units are sold. An account at
     or below zero equity (ruined) holds nothing. Each instrument whose units
-    change is one order; when the position crosses zero, a strategy's is two
+    change by more than float noise is one order; when the position crosses zero, a strategy's is two
     (a close and an open, as its broker fills a reversal) and a portfolio's
     one (its broker fills each instrument once per row). The costs are the new pick's
     (the strategy deployed at the boundary), the old one's when switching to
@@ -1483,6 +1483,12 @@ class _SwitchCost:
         px = pad(h_new[3], np.nan) if h_new is not None else pad(h_old[3], np.nan)
         if h_old is not None:  # an instrument the new pick hasn't seen yet: the old one's close
             px = np.where(np.isnan(px), pad(h_old[3], np.nan), px)
+        # the same holdings per unit of equity, reached by different paths, differ by the rounding of the two accounts'
+        # sums: nothing to trade, and no commission per order. Opening from 0 and closing to 0 always trade.
+        gap, tiny = np.abs(x_new - x_old), engine_py.ORDER_NOISE
+        noise = ((gap <= tiny * np.maximum(np.abs(x_old), np.abs(x_new)))
+                 | ((px != 0.0) & (gap * np.abs(px) <= tiny * acct)))
+        x_new = np.where(noise & (x_old != 0.0) & (x_new != 0.0), x_old, x_new)
         spec = (h_new if h_new is not None else h_old)[0].spec
         d = x_new - x_old
         q = np.abs(d) / spec["pv"]  # units of the strategy deployed at the boundary

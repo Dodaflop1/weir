@@ -6114,8 +6114,8 @@ def lot_noise(d, target, lot) -> bool:
     return target != 0.0 and d != 0.0 and lot > 0.0 and abs(d) <= lot * LOT_NOISE  # False for a NaN lot
 
 
-ORDER_NOISE = 2.0 ** -40  # of an instrument's share of the account's size: money this small is the rounding of the
-# account's sums, never an order. On random portfolios the rounding stays below 1e-14 and real orders start at 1e-11
+ORDER_NOISE = 2.0 ** -40  # of an instrument's share of the account's size, or of that size in an instrument already
+# held: money this small is the rounding of the account's sums, never an order. On random portfolios the rounding stays below 1e-14 and real orders start at 1e-11
 
 
 def solve_equity(T, w, c, idx, k, cost, base=None) -> float:
@@ -6319,35 +6319,68 @@ class Portfolio:
         return ((a * 1.0) * abs(px)) * self.c_rate + a * self.c_unit + self.c_order
 
     def _cost(self, i, d) -> float:
-        """The cost of trading notional ``d`` (signed) in lane ``i`` at ``_px[i]``:
-        commission at the fill price plus the adverse move on every unit."""
-        px = self._px[i]
-        if not self._p(px) > 0.0:
-            q, side = self._closing(i)
-        elif d == 0.0 or self._noise(i, d):
-            return 0.0
-        else:
-            q = abs(d) / self._p(px)
-            side = 1.0 if d > 0.0 else -1.0
-        return self._comm_at(q, self._p(px + side * self.adv)) + self._money(q, self.adv)
+        """The cost of trading notional ``d`` (signed) in lane ``i`` at ``_px[i]``: ``_commission`` plus the adverse
+        move on every unit."""
+        q, side = self._trade(i, d)
+        return 0.0 if q == 0.0 else self._comm_at(q, self._p(self._px[i] + side * self.adv)) + self._money(q, self.adv)
 
     def _commission(self, i, d) -> float:
-        """The commission part of ``_cost`` (the pre-trade basis books it on each fill)."""
-        px = self._px[i]
-        if not self._p(px) > 0.0:
-            q, side = self._closing(i)
-        elif d == 0.0 or self._noise(i, d):
+        """The commission part of ``_cost``, at the fill price (the pre-trade basis books it on each fill)."""
+        q, side = self._trade(i, d)
+        return 0.0 if q == 0.0 else self._comm_at(q, self._p(self._px[i] + side * self.adv))
+
+    def _pre_cost(self, i, d) -> float:
+        """What the order for a change of ``d`` of money in lane ``i`` is charged on the pre-trade basis: the
+        commission estimated before the costs, in ``_comm``, or its own if there was none, plus the adverse move on
+        its units."""
+        q, side = self._trade(i, d)
+        if q == 0.0:
             return 0.0
-        else:
-            q = abs(d) / self._p(px)
-            side = 1.0 if d > 0.0 else -1.0
-        return self._comm_at(q, self._p(px + side * self.adv))
+        comm = self._comm[i] if self._comm[i] != 0.0 else self._comm_at(q, self._p(self._px[i] + side * self.adv))
+        return comm + self._money(q, self.adv)
+
+    def _trade(self, i, d) -> tuple:
+        """The units and the side that a change of ``d`` of money in lane ``i`` pays for: without a commission per
+        order, ``d`` as it is; with one, the order that ``d`` makes (§14). At a price at or below 0 a notional gives no
+        number of units, and the only order is the one that closes the lane (LUC-173)."""
+        p = self._p(self._px[i])
+        if not p > 0.0:
+            return self._closing(i)
+        if d == 0.0:
+            return 0.0, 1.0
+        q = self._order(i, d, p) if self.c_order != 0.0 else 0.0 if self._noise(i, d) else d / p
+        return abs(q), 1.0 if q > 0.0 else -1.0
+
+    def _order(self, i, d, p) -> float:
+        """The order, in units, for a change of ``d`` of money in lane ``i`` at the price ``p``: with a lot, the target
+        rounded to it less the units held. 0 for noise, and for an order that the minimum notional drops. ``_decide``
+        does the same with its last targets."""
+        u, lot, q = self.units[i], self._lot[i], d / p
+        target = NAN
+        if not (_isnan(lot) or lot == 0.0):
+            target = 0.0 if self._w[i] == 0.0 else lot_units(u + q, lot)
+        if not _isnan(target):  # else no lot, or one that can't be applied
+            q = target - u
+            if lot_noise(q, target, lot):
+                return 0.0
+        elif self._noise(i, d):
+            return 0.0
+        return 0.0 if self.min_notional > 0.0 and abs(self._money(q, self._px[i])) < self.min_notional else q
 
     def _noise(self, i, d) -> bool:
         """Whether an order for ``d`` of money in lane ``i`` is only float noise: the lane is at its target already, and
-        the target, its weight's share of the account's sum, is rounded as that sum is. No order is sent for it and it costs nothing. A target of
-        0 always trades, so a close is exact."""
-        return self._w[i] != 0.0 and abs(d) <= self._dust * abs(self._w[i])
+        the target, its weight's share of the account's sum, is rounded as that sum is. In a lane that holds units, so
+        is what is worth no more than the rounding of the whole account: a small position keeps the rounding of a large
+        one it was cut from. No order is sent for it and it costs nothing. A target of 0 always trades, so a close is
+        exact, and so does an opening from 0 units. ``d`` is from the units held, so steps too small to trade add up.
+        With a lot, an order is whole lots, however little they are worth: ``d`` is noise if it makes none."""
+        w, u, lot = abs(self._w[i]), self.units[i], self._lot[i]
+        if not (w != 0.0 and abs(d) <= self._dust * (1.0 if u != 0.0 and w < 1.0 else w)):
+            return False
+        if _isnan(lot) or lot == 0.0:
+            return True
+        target = lot_units(u + d / self._p(self._px[i]), lot)
+        return target == u or lot_noise(target - u, target, lot)
 
     def _closing(self, i) -> tuple:
         """The units and the side of closing lane ``i``: the only order at a price at or below 0 (LUC-173), where a
@@ -6749,11 +6782,17 @@ class Portfolio:
             return self._only_closes(k, equity) if closes else NAN
         if self.pre_trade:
             x_cost = T if base is None else base(T)
-            acc = _Neumaier()
-            for m in range(k):
-                i = idx[m]
-                acc.add(self._cost(i, ww[i] * x_cost - cv[i]))
-            v_after = T - acc.value()
+            if self.c_order != 0.0:  # set aside what the orders are charged: the costs can make or undo one (§14)
+                for m in range(k):
+                    i = idx[m]
+                    comm[i] = self._commission(i, ww[i] * x_cost - cv[i])
+                v_after = solve_equity(T, ww, cv, idx, k, self._pre_cost, base)
+            else:
+                acc = _Neumaier()
+                for m in range(k):
+                    i = idx[m]
+                    acc.add(self._cost(i, ww[i] * x_cost - cv[i]))
+                v_after = T - acc.value()
         else:
             v_after = (solve_equity(T, ww, cv, idx, k, self._cost) if base is None else
                        solve_equity(T, ww, cv, idx, k, self._cost, base))
@@ -6788,7 +6827,10 @@ class Portfolio:
                              and abs(self._money(d, px[i])) < self.min_notional):
                 d = 0.0
             if self.pre_trade:
-                comm[i] = self._commission(i, ww[i] * x_cost - cv[i])
+                if self.c_order == 0.0:
+                    comm[i] = self._commission(i, ww[i] * x_cost - cv[i])
+                elif comm[i] == 0.0 and d != 0.0:  # an order that only the costs make pays its own commission
+                    comm[i] = self._comm_at(d, self._p(px[i] + (self.adv if d > 0.0 else -self.adv)))
             if self.at_close:
                 q[i] = d
             else:
