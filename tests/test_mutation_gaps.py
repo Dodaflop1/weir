@@ -1,0 +1,228 @@
+"""Eight places in the engine where a planted mistake changed a result and no test noticed (the first mutation run on
+GitHub). Each case here is worked out by hand in the comments, and runs on both engines, long and short where both exist.
+
+A tick of 2.5 is 5/2: prices are ``ticks * 5 / 2``. With a tick such as 0.25, 1/4, the numerator is 1, and a product
+with it can be swapped for a quotient unseen."""
+
+import math
+import os
+import sys
+import unittest
+import warnings
+
+import numpy as np
+import pandas as pd
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "python"))
+sys.path.insert(0, HERE)
+
+import weir  # noqa: E402
+import weir.futures as wf  # noqa: E402
+from test_futures import US_H, grid, nq, table, us  # noqa: E402
+from weir import (Breakeven, Margin, Orders, Price, Ratio, Time, Weights, WeirWarning, contracts, hour, portfolio,  # noqa: E402
+                  rolling_sum, signal, strategy, timeframe, trail, units, where)
+
+ENGINES = ["python"] + (["rust"] if weir.engine() == "rust" else [])
+CHI = "America/Chicago"
+nan = math.nan
+
+
+def results(program, data):
+    """The program's backtest on each engine."""
+    for engine in ENGINES:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", WeirWarning)
+            yield engine, program.backtest(data, engine=engine)
+
+
+def daily(rows, columns):
+    return pd.DataFrame(rows, columns=columns, index=pd.date_range("2024-01-01", periods=len(rows), tz="UTC"), dtype=float)
+
+
+class Broker(unittest.TestCase):
+    OHLC = ["open", "high", "low", "close", "sig"]
+
+    def test_1_a_trail_in_ticks(self):
+        """``trail(d)`` with ``d`` on the prices' own grid: the stop is the best price less 2 (plus 2 for a short)."""
+        P = Price(tick=1.0)
+
+        @strategy(size=units(1), capital=10_000)
+        def s(open: P, high: P, low: P, close: P, sig: Ratio, behind: P) -> Orders:
+            return Orders(entry=sig, stop=trail(behind))
+
+        # long: bought at 100, best 105, so the stop is 105 - 2 = 103; the next bar falls to 102 and sells there
+        # short: sold at 100, best 95, so the stop is 95 + 2 = 97; the next bar rises to 98 and buys there
+        for side, bar, after, stop in ((1, [100, 105, 100, 104], [104, 104, 102, 102], 103.0),
+                                       (-1, [100, 100, 95, 96], [96, 98, 96, 98], 97.0)):
+            data = daily([[100, 100, 100, 100, side], [*bar, 0], [*after, 0]], self.OHLC).assign(behind=2.0)
+            for engine, res in results(s, data):
+                with self.subTest(side=side, engine=engine):
+                    self.assertEqual(res.bars["stop"].iat[1], stop)
+                    self.assertEqual((res.trades["exit_price"].iat[0], res.trades["reason"].iat[0]), (stop, "stop"))
+
+    def test_2_a_breakeven_offset_in_ticks(self):
+        """``Breakeven(offset=)`` on the prices' own grid, 1.75 or 7 ticks of 0.25: the stop goes to the entry price plus
+        1.75 (less 1.75 for a short)."""
+        P = Price(tick=0.25)
+        for side in (1, -1):
+            @strategy(size=units(1), capital=10_000)
+            def s(open: P, high: P, low: P, close: P, sig: Ratio, trigger: P, offset: P) -> Orders:
+                return Orders(entry=sig, breakeven=Breakeven(trigger, offset=offset))
+
+            # long: bought at 100; the bar's high of 103 passes the trigger, 102: the stop is 101.75. The next bar falls
+            # to 101. Short: sold at 100; the low of 97 passes 98: the stop is 98.25. The next bar rises to 99
+            bar, after = ([100, 103, 100, 103], [103, 103, 101, 101]) if side > 0 else ([100, 100, 97, 97], [97, 99, 97, 99])
+            data = daily([[100, 100, 100, 100, side], [*bar, 0], [*after, 0]], self.OHLC)
+            data["trigger"], data["offset"] = 100.0 + 2 * side, 1.75
+            stop = 100.0 + 1.75 * side
+            for engine, res in results(s, data):
+                with self.subTest(side=side, engine=engine):
+                    self.assertEqual((res.bars["stop_floor"].iat[1], res.bars["stop"].iat[1]), (stop, stop))
+                    self.assertEqual((res.trades["exit_price"].iat[0], res.trades["reason"].iat[0]), (stop, "stop"))
+
+    def test_6_an_average_price_after_a_split(self):
+        """A tick of 2.5. Ten shares at 1,002.5 (401 ticks) are twenty at 501.25 after a 2-for-1 split: 200.5 ticks,
+        ``200.5 * 5 / 2``. At a close of 505 (202 ticks) twenty have made ``20 * (1.5 ticks * 5 / 2) = 75``."""
+        P = Price(tick=2.5)
+
+        @strategy(size=units(10), capital=100_000, splits=True)
+        def s(open: P, high: P, low: P, close: P, sig: Ratio) -> Orders:
+            return Orders(entry=sig)
+        data = daily([[1002.5] * 4, [1002.5] * 4, [502.5, 505, 502.5, 505], [505, 507.5, 505, 507.5]],
+                     ["open", "high", "low", "close"])
+        data["_split"] = [1.0, 1.0, 2.0, 1.0]
+        for side in (1, -1):
+            data["sig"] = [float(side), 0.0, 0.0, 0.0]
+            for engine, res in results(s, data):
+                with self.subTest(side=side, engine=engine):
+                    self.assertEqual(res.bars["position"].tolist(), [0.0, 10.0 * side, 20.0 * side, 20.0 * side])
+                    self.assertEqual(res.bars["avg_price"].tolist()[1:], [1002.5, 501.25, 501.25])
+                    # 507.5 is 203 ticks: 20 * (2.5 ticks * 5 / 2) = 125
+                    self.assertEqual(res.equity.tolist(), [100_000.0, 100_000.0, 100_000.0 + 75 * side,
+                                                           100_000.0 + 125 * side])
+
+
+class Futures(unittest.TestCase):
+    def test_3_equal_open_interest_does_not_roll(self):
+        """``Roll.open_interest`` rolls when the next contract has more. At 100 and 100 it doesn't; at 100 and 101 it
+        does, at the first open after the session in which the value is known."""
+        tb, P = table(), Price(tick=0.25)
+        times = grid("2026-12-01 17:00", "2026-12-04 16:00", US_H)
+
+        @strategy(futures=nq(wf.Roll.open_interest()), size=contracts(1), capital=1_000_000)
+        def s(open: P, high: P, low: P, close: P) -> Orders:
+            return Orders(entry=1.0)
+        for interest, rolls in ((100.0, 0), (101.0, 1)):
+            rows = [(pd.Timestamp(int(t), unit="us", tz="UTC"), name, *[price] * 4, 10.0, oi) for t in times
+                    for name, price, oi in (("NQZ26", 20_000.0, 100.0), ("NQH27", 20_200.0, interest))]
+            chain = wf.Chain(pd.DataFrame(rows, columns=["t", "contract", "open", "high", "low", "close", "volume",
+                                                         "open_interest"]), tb)
+            for engine, res in results(s, chain):
+                with self.subTest(interest=interest, engine=engine):
+                    self.assertEqual(int(res.bars["roll_new_price"].notna().sum()), rolls)
+                    self.assertEqual(res.bars["position"].iat[-1], 1.0)
+
+    def test_7_per_contract_margin_at_a_reversal_on_the_roll(self):
+        """12,000 dollars of margin a contract, on 24,100. Two contracts at 21,000 take 24,000. The rate read there is
+        12,000 / (21,000 * 20) = 1/35 of the value. At the roll the next contract opens at 21,210, 1% higher, and the
+        rate is divided by 1.01, so two still take 24,000 and the reversal opens two. Undivided it would ask for
+        2 * 21,210 * 20 / 35 = 24,240, more than there is: one contract."""
+        P = Price(tick=0.25)
+        rows = []
+        # the roll is decided on the 07:30 bar and filled at 08:30; so is the reversal
+        for hhmm in ("04:30", "05:30", "06:30", "07:30", "08:30", "09:30"):
+            t = pd.Timestamp(us(f"2026-12-10 {hhmm}"), unit="us", tz="UTC")
+            rows += [(t, name, *[price] * 4, 1000.0) for name, price in (("NQZ26", 21_000.0), ("NQH27", 21_210.0))]
+        chain = wf.Chain(pd.DataFrame(rows, columns=["t", "contract", "open", "high", "low", "close", "volume"]), table())
+        for side in (1.0, -1.0):
+            @strategy(futures=nq(), size=contracts(2), capital=24_100,
+                      margin=Margin.per_contract(initial=12_000, maintenance=10_000))
+            def s(t: Time, open: P, high: P, low: P, close: P) -> Orders:
+                return Orders(entry=where(hour(t, CHI) < 7, side, -side), when_in_position="reverse")
+            for engine, res in results(s, chain):
+                with self.subTest(side=side, engine=engine):
+                    self.assertEqual(res.bars["position"].tolist(), [0.0] + [2 * side] * 3 + [-2 * side] * 2)
+                    self.assertEqual(res.bars["entry_price"].iat[4], 21_210.0)
+
+
+class Portfolios(unittest.TestCase):
+    def test_4_a_small_closing_order_with_nothing_to_size_with(self):
+        """On 1,000, at prices of 10: 1,500 of A on credit, 300 of B, 100 of C. C then falls to 5, so its 10 units are
+        worth 50. At the second rebalance everything should go. A has no row, and its 1,500 are more than the account,
+        so there is nothing to size with; D's price is below 0. Then only the targets of 0 are closed: B's 30 units,
+        and C's 10 units only where 50 isn't below ``min_notional``."""
+        times = pd.date_range("2024-01-01", periods=4, tz="UTC")
+        for side in (1.0, -1.0):
+            weights = {"A": 1.5, "B": 0.3 * side, "C": 0.1 * side, "D": 0.0}
+            rows = []
+            for i, t in enumerate(times):
+                for name, w in weights.items():
+                    if name == "A" and i == 2:
+                        continue
+                    price = {"C": 5.0, "D": -1.0}.get(name, 10.0) if i >= 2 else 10.0
+                    rows.append((t, name, price, price, w if i == 0 else 0.0, float(i in (0, 2))))
+            data = pd.DataFrame(rows, columns=["t", "name", "open", "close", "w", "go"]).set_index(["t", "name"])
+            for least, small in ((0.0, 0.0), (50.0, 0.0), (50.5, 10.0 * side), (100.0, 10.0 * side)):
+                @portfolio(capital=1_000, max_gross=2.0, cash_buffer=0.0, long_only=False, min_notional=least)
+                def p(open: Price, close: Price, w: Ratio, go: Ratio) -> Weights:
+                    return Weights(w, rebalance=go > 0.0)
+                for engine, res in results(p, data):
+                    with self.subTest(side=side, min_notional=least, engine=engine):
+                        held = res.bars["units"].unstack()
+                        self.assertEqual(held.iloc[1].tolist(), [150.0, 30.0 * side, 10.0 * side, 0.0])
+                        self.assertEqual(held.iloc[3].tolist(), [150.0, 0.0, small, 0.0])
+                        self.assertEqual(res.equity.tolist(), [1_000.0] * 2 + [1_000.0 - 50 * side] * 2)
+
+    def test_5_the_mark_after_a_split_without_a_close(self):
+        """A tick of 2.5. Half of 10,000 buys 10 shares at 500, 200 ticks. After a 3-for-1 split they are 30, marked at
+        200/3 = 66.67 ticks, no whole number: ``30 * (66.67 * 5 / 2)`` is still 5,000. The split's day has no close, so
+        that mark is what the account is worth. At 66 whole ticks it would be 4,950."""
+        P = Price(tick=2.5)
+        data = daily([[500, 500], [500, 500], [nan, nan], [170, 170]], ["open", "close"])
+        data["_split"], data["go"] = [1.0, 1.0, 3.0, 1.0], [1.0, 0.0, 0.0, 0.0]
+        for side in (1.0, -1.0):
+            @portfolio(capital=10_000, cash_buffer=0.0, long_only=False, splits=True)
+            def p(open: P, close: P, go: Ratio) -> Weights:
+                return Weights(0.5 * side, rebalance=go > 0.0)
+            for engine, res in results(p, data.assign(name="A").set_index("name", append=True)):
+                with self.subTest(side=side, engine=engine):
+                    self.assertEqual(res.bars["units"].tolist(), [0.0, 10 * side, 30 * side, 30 * side])
+                    self.assertAlmostEqual(res.equity.iat[2], 10_000.0, 9)
+                    self.assertEqual(res.equity.iat[3], 10_000.0 + side * (30 * 170 - 5_000))   # 170 is 68 ticks
+
+
+class Overflow(unittest.TestCase):
+    """The warning for results past 2^53 ticks counts them and names the first row. Here they come from a sum over the
+    last two hours of 15-minute bars: hour ``k`` is known on row ``4k + 3``, and its sum is past the limit when both hours
+    closed at 2^53. The engine works in blocks of 1,024 rows, so row 1,203 is in the second."""
+
+    def warned(self, hours, also_now=False):
+        P, top = Price(tick=1.0), 2.0 ** 53
+
+        @signal
+        def s(t: Time, close: P) -> {"two": P, "now": P}:
+            h = timeframe("1h", bar="15min")
+            return {"two": rolling_sum(h.last(close), 2, on=h), "now": close + close if also_now else close}
+        close = np.where(np.isin(np.arange(2400) // 4, hours), top, 0.0)
+        data = pd.DataFrame({"close": close}, index=pd.date_range("2024-01-01", periods=2400, freq="15min", tz="UTC"))
+        for engine in ENGINES:
+            with warnings.catch_warnings(record=True) as w:
+                warnings.simplefilter("always")
+                s.backtest(data, engine=engine)
+            yield engine, [str(x.message) for x in w if "overflow" in str(x.message)]
+
+    def test_8_the_count_and_the_first_row(self):
+        for hours, also_now, count, first in (
+                ([99, 100, 299, 300, 301], False, 3, 403),   # hour 100 in the first block, 300 and 301 in the second
+                ([299, 300, 301], False, 2, 1203),           # the second block only: 1,024 + 179
+                ([99, 100], True, 1 + 8, 396)):              # and close + close on the 8 rows of both hours, from 396
+            for engine, said in self.warned(hours, also_now):
+                with self.subTest(hours=hours, engine=engine):
+                    self.assertEqual(len(said), 1)
+                    self.assertIn(f"{count} result(s)", said[0])
+                    self.assertIn(f"first at row {first})", said[0])
+
+
+if __name__ == "__main__":
+    unittest.main()
