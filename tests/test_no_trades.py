@@ -2,15 +2,20 @@
 
 import os
 import re
+import sys
 import unittest
+import warnings
 
 import numpy as np
 import pandas as pd
 
 import weir
-from weir import Capacity, Orders, Price, Ratio, Volume, strategy, units
+from weir import Capacity, Orders, Price, Ratio, Volume, contracts, strategy, units
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+from test_futures_roll import P, hand_case_rows, hand_chain, nq  # noqa: E402
 ENGINES = ("python", "rust") if weir.engine() == "rust" else ("python",)
 N = 30
 CLOSE = 100.0 + np.random.default_rng(3).normal(size=N).cumsum()
@@ -19,7 +24,6 @@ TIMES = {
     "New York": pd.date_range("2024-01-02", periods=N, freq="h", tz="America/New_York"),
     "no time zone": pd.date_range("2024-01-02", periods=N, freq="h"),
 }
-TEXT = {"instrument", "reason"}  # pandas 3 makes text columns `str`, but an empty one stays `object`
 
 
 def data(index, trade):
@@ -46,13 +50,9 @@ class NoTrades(unittest.TestCase):
         self.assertGreater(len(full), 0)
         self.assertEqual(list(empty.columns), list(full.columns))
         self.assertIn("entry_time", empty.columns)
-        for c in empty.columns:
-            if c not in TEXT:
-                self.assertEqual(empty[c].dtype, full[c].dtype, c)
+        self.assertEqual(empty.dtypes.to_dict(), full.dtypes.to_dict())
         for parts in ([empty, full], [full, empty]):
-            both = pd.concat(parts)
-            pd.testing.assert_frame_equal(both.astype({c: object for c in TEXT & set(both)}),
-                                          full.astype({c: object for c in TEXT & set(full)}))
+            pd.testing.assert_frame_equal(pd.concat(parts), full)
 
     def test_the_columns_and_types_of_a_full_table(self):
         for name, index in TIMES.items():
@@ -78,6 +78,24 @@ class NoTrades(unittest.TestCase):
                 live = make().live(engine=engine)
                 self.check(live.warmup(data(TIMES["UTC"], False)).trades,
                            make().backtest(data(TIMES["UTC"], True)).trades)
+
+    def test_names_that_are_not_text(self):
+        for names in ((1, 2), (("A", "x"), ("B", "x"))):
+            with self.subTest(names):
+                empty, full = (make(sleeves=2).backtest(
+                    pd.concat([data(TIMES["UTC"], trade).assign(instrument=[n] * N) for n in names])
+                    .set_index("instrument", append=True).sort_index()) for trade in (False, True))
+                self.check(empty.trades, full.trades)
+
+    def test_a_futures_strategy(self):
+        def run(trade):
+            @strategy(futures=nq(), size=contracts(1), capital=100_000)
+            def rolls(open: P, high: P, low: P, close: P) -> Orders:
+                return Orders(entry=1.0 if trade else 0.0, exit=close >= 20_800.0)
+            return rolls.backtest(hand_chain(hand_case_rows())).trades
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            self.check(run(False), run(True))
 
     def test_without_times(self):  # no time columns, with trades or without
         for trade in (False, True):

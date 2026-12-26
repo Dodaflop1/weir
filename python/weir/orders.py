@@ -2333,6 +2333,8 @@ def _capacity_trade_table(entry_px, exit_px, qty, reason, pnl, exit2_px, reason2
         "reason": np.array([r["reason"] for r in rows], dtype=object),
         "pnl": np.array([r["pnl"] for r in rows], dtype=float),
         "exit_fills": np.array([r["exit_fills"] for r in rows], dtype=np.int64)})
+    if not len(df):
+        df["reason"] = df["reason"].astype(panel.text_dtype())
     if split is not None:
         df["split_ratio"] = np.array([r["ratio"] for r in rows], dtype=float)
     if at is not None:
@@ -2404,6 +2406,8 @@ def _trade_table(entry_px, exit_px, qty, reason, pnl, exit2_px, reason2, pnl2, a
         "side": np.where(q > 0, 1, -1).astype(np.int64), "qty": np.abs(q),
         "entry_price": entry_px[e], "exit_price": np.where(second, exit2_px[x], exit_px[x]), "reason": names,
         "pnl": np.where(second, np.asarray(pnl2, dtype=float)[x], np.asarray(pnl, dtype=float)[x])})
+    if not len(df):
+        df["reason"] = df["reason"].astype(panel.text_dtype())
     if split is not None:
         sp = np.asarray(split, dtype=float)
         df["split_ratio"] = np.array([held_ratio(sp, int(a), int(b)) for a, b in zip(e, x)], dtype=float)
@@ -3958,6 +3962,9 @@ class PanelResult(Tables):
                 frames.append(panel.with_instrument(trades, name))
             elif empty is None:
                 empty = panel.with_instrument(trades, name)
+                # an empty column doesn't show the names' type; one row does
+                one = panel.with_instrument(pd.DataFrame(index=[0]), name)["instrument"]
+                empty["instrument"] = empty["instrument"].astype(one.dtype)
             if open_trade is not None:
                 self.open_trades[name] = open_trade
         cols = ["instrument", "entry_bar", "entry_time", "exit_bar", "exit_time", "side", "qty", "entry_price",

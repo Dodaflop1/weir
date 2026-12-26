@@ -848,6 +848,8 @@ def slot2_before_entry(bars):
     if not isinstance(bars.index, pd.RangeIndex):
         df.insert(1, "entry_time", bars.index[df["entry_bar"].to_numpy()])
         df.insert(3, "exit_time", bars.index[df["exit_bar"].to_numpy()])
+    if not len(df):  # the type a table with trades has
+        df["reason"] = df["reason"].astype(pd.DataFrame({"x": np.array(["x"], dtype=object)})["x"].dtype)
     return df, cur
 
 
