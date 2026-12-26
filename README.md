@@ -197,7 +197,7 @@ One broken value never causes a cascade of follow-on errors. `weir explain W0102
 | W0248 | a warning, not an error: a percent cost above 0 and below 0.001, which looks like a fraction typed into a percent field |
 | W0249 | costs given in two places: in the strategy's `costs=` and in `Orders(costs=)` |
 | W0980 | a warning, not an error: the `CMES` calendar with an `exchange_calendars` older than 4.13.3, which ends the CME day at 17:00 Chicago time instead of 16:00, so daily bars close late |
-| W0301 | non-integer, non-constant or too-small windows and lags; a window that is not a duration (`"5 minutes"`, `"0s"`) |
+| W0301 | non-integer, non-constant or too-small windows and lags; a window that is not a duration (`"5 minutes"`, `"0s"`); a function that doesn't take a series, such as `np.where(open > close, open, close)` |
 | W0302 | using a condition as a number, or a number as a condition |
 | W0304 | Python `if`/`and`/`or` on a series (use `where`, `&`, `|`, `~`) |
 | W0305 | misuse of `scan`: non-constant initial value, wrong number of state values, state used outside its step |
