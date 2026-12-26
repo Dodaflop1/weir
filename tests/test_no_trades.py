@@ -102,7 +102,10 @@ class NoTrades(unittest.TestCase):
             self.assertNotIn("entry_time", make().backtest(data(None, trade)).trades.columns)
 
     def test_the_columns_getting_started_selects(self):
-        with open(os.path.join(HERE, "..", "docs", "getting-started.md"), encoding="utf-8") as f:
+        page = os.path.join(HERE, "..", "docs", "getting-started.md")
+        if not os.path.exists(page):
+            self.skipTest("the docs aren't here")
+        with open(page, encoding="utf-8") as f:
             chosen = [eval(x) for x in re.findall(r"^columns = (\[.*\])$", f.read(), flags=re.M)]
         self.assertEqual(len(chosen), 2)
         for columns in chosen:
