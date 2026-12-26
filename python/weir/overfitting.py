@@ -33,7 +33,7 @@ from statistics import NormalDist
 import numpy as np
 
 from . import durations
-from .clock import as_index
+from .clock import as_index, time_index
 from .frames import pandas_float64
 from .sums import aligned, dot, matmul
 
@@ -68,7 +68,7 @@ def _matrix(returns, *, mask: bool = False):
     if isinstance(returns, pd.Series):
         returns = returns.to_frame()
     if isinstance(returns, pd.DataFrame):
-        labels, index = list(returns.columns), returns.index
+        labels, index = list(returns.columns), time_index(returns.index)
         R = np.array(pandas_float64(returns), dtype=np.float64, order="K", copy=True)
     else:
         R = np.array(returns, dtype=np.float64, order="K", copy=True)
@@ -907,7 +907,7 @@ def _raw(returns) -> tuple:
     if isinstance(returns, pd.Series):
         returns = returns.to_frame()
     if isinstance(returns, pd.DataFrame):
-        return pandas_float64(returns), returns.index
+        return pandas_float64(returns), time_index(returns.index)
     X = np.asarray(returns, dtype=np.float64)
     X = X[:, None] if X.ndim == 1 else X
     return X, pd.RangeIndex(X.shape[0])
@@ -1056,10 +1056,31 @@ def _wide(x):
     import pandas as pd
 
     if isinstance(x, pd.Series) and isinstance(x.index, pd.MultiIndex):
-        return x.unstack(level=1)
+        x = x.unstack(level=1)
     if isinstance(x, pd.DataFrame):
-        return x
+        return x.set_axis(time_index(x.index))
     return pd.DataFrame(np.asarray(x, dtype=np.float64))
+
+
+def _labelled(x, other, name: str, others: str):
+    """``x``, a table without labels, with those of ``other`` if both have the same shape: they are then the same rows.
+    Otherwise nothing says which row is which, and matching them anyway would give NaN everywhere."""
+    import pandas as pd
+
+    if isinstance(x, (pd.Series, pd.DataFrame)):
+        return x
+    x = np.asarray(x, dtype=np.float64)
+    if isinstance(other, (pd.Series, pd.DataFrame)):
+        if x.shape == other.shape:
+            return other.__class__(x, index=other.index, **({"columns": other.columns} if x.ndim == 2 else {}))
+        why = f"has the shape {x.shape} and {others} {other.shape}, so nothing says which row is which"
+    elif x.ndim == 2:
+        return x
+    else:
+        why = f"is an array of one column, as {others} is, so nothing says which row belongs to which instrument"
+    raise ValueError(f"ic_series compares instruments at each time, but {name} {why}. Give both as a pandas Series "
+                     "indexed by (time, instrument), such as "
+                     "`pd.Series(forward_returns(close, k), index=close.index)`, or as wide tables")
 
 
 OVERLAPS = ("hansen_hodrick", "skip", "iid")
@@ -1073,7 +1094,9 @@ def ic_series(fwd, method: str = "spearman", *, horizon=None, overlap: str = "ha
     by (timestamp, instrument)) or wide (a DataFrame, timestamps by
     instruments); the signal may be either too. ``method``: "spearman"
     (ranks, ties averaged) or "pearson". A timestamp with fewer than three
-    instruments where both are finite has a NaN IC. The statistics treat the
+    instruments where both are finite, or where the signal or the returns are
+    all equal, has a NaN IC. An array has no labels: it is taken row by row if
+    the other is a pandas table of the same shape, and refused otherwise. The statistics treat the
     IC series as a return series, so its Sharpe ratio is the information ratio.
 
     ``horizon``: the periods ``fwd`` looks ahead (``forward_returns(p, 20)``
@@ -1105,10 +1128,12 @@ def ic_series(fwd, method: str = "spearman", *, horizon=None, overlap: str = "ha
     if isinstance(fwd, pd.Series) and isinstance(fwd.index, pd.MultiIndex) and fwd.index.nlevels == 2:
         from . import checks
         checks.index_way(fwd.index, "fwd")
-    f_wide = _wide(fwd).astype(float)
+    labels = isinstance(fwd, (pd.Series, pd.DataFrame))
+    f_known = _wide(fwd).astype(float) if labels else None
 
     def score(signal_values):
-        s = _wide(signal_values).astype(float)
+        f_wide = f_known if labels else _wide(_labelled(fwd, signal_values, "`fwd`", "the signal")).astype(float)
+        s = _wide(_labelled(signal_values, fwd, "the signal", "`fwd`")).astype(float)
         f = f_wide.reindex(index=s.index, columns=s.columns)
         ok = np.isfinite(s.to_numpy()) & np.isfinite(f.to_numpy())
         a = s.where(ok)
@@ -1119,11 +1144,13 @@ def ic_series(fwd, method: str = "spearman", *, horizon=None, overlap: str = "ha
         cnt = ok.sum(axis=1)
         with np.errstate(invalid="ignore", divide="ignore"), warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN rows: NaN IC
+            # a mean isn't exact, so equal values can miss theirs by a hair: they are tested, as they are
+            varies = (np.nanmax(a, axis=1) > np.nanmin(a, axis=1)) & (np.nanmax(b, axis=1) > np.nanmin(b, axis=1))
             a = a - np.nanmean(a, axis=1, keepdims=True)
             b = b - np.nanmean(b, axis=1, keepdims=True)
             num = np.nansum(a * b, axis=1)
             den = np.sqrt(np.nansum(a * a, axis=1) * np.nansum(b * b, axis=1))
-            ic = np.where((cnt >= 3) & (den > 0), num / den, np.nan)
+            ic = np.where((cnt >= 3) & (den > 0) & varies, num / den, np.nan)
         return pd.Series(ic, index=s.index, name="ic")
 
     score.horizon, score.overlap, score._ic_series = horizon, overlap, True

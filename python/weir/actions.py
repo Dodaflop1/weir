@@ -41,6 +41,7 @@ import warnings
 
 import numpy as np
 
+from . import frames
 from .diagnostics import WeirWarning
 from .panel import named
 
@@ -52,7 +53,6 @@ DEFAULTS = {"split": 1.0, "cash": 0.0, "roll": 1.0}
 
 
 def _columns(table) -> dict:
-    from . import frames
     kind = frames.frame_kind(table)
     if kind is not None:
         cols = frames.frame_columns(table, kind)
@@ -71,7 +71,6 @@ def _pandas_frame(cols):
     column, which nothing reads, is left out."""
     import pandas as pd
 
-    from . import frames
     from .events import _source_zone
     out = {}
     for name in cols:
@@ -364,6 +363,9 @@ def _whose(ev, long, single) -> None:
         strangers(ev, long.index.get_level_values(1), "`actions`", "in the bars")
 
 
+BY_TIME = " indexed by time, or by (time, instrument)"
+
+
 def _long(bars, name="bars"):
     """``(frame, single)``: a long frame or Series indexed by (time, instrument), and whether it was one
     instrument."""
@@ -409,6 +411,7 @@ def unadjust(bars, actions, as_of, *, prices=("open", "high", "low", "close"), v
 
     from . import checks
     from .expr import dividend_factor
+    frames.pandas_table(bars, "unadjust", "bars", BY_TIME)
     ev = events(actions, tz=tz)
     checks.timed(bars.index, "`unadjust` undoes the `actions`")
     long, single = _long(bars)
@@ -503,6 +506,7 @@ def split_column(bars, actions, *, tz: str | None = None):
     import pandas as pd
 
     from . import checks
+    frames.pandas_table(bars, "split_column", "bars", BY_TIME)
     ev = events(actions, tz=tz)
     checks.timed(bars.index, "`split_column` derives `_split` from `actions`")
     long, single = _long(bars)
@@ -537,6 +541,9 @@ def from_factor(factor, kind: str = "split", *, close=None, rtol: float = 1e-9):
     if kind == "dividend" and close is None:
         raise ValueError("from_factor(kind=\"dividend\") needs `close=`, the raw close: D = previous close x "
                          "(1 - previous factor / factor)")
+    for name, x in (("factor", factor), ("close", close)):
+        if x is not None:
+            frames.pandas_table(x, "from_factor", name, BY_TIME, series=True)
     f, single = _long(factor, "factor")
     c = None if close is None else _long(close, "close")[0]
     rows = []

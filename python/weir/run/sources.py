@@ -97,7 +97,7 @@ class CsvBars:
         elif not isinstance(data, pd.DataFrame):
             raise TypeError(f"CsvBars takes a path or a pandas DataFrame, not {type(data).__name__}")
         self._cols = {str(c): data[c] for c in data.columns}
-        idx = data.index
+        idx = clock.time_index(data.index)
         if isinstance(idx, pd.MultiIndex):
             if idx.nlevels != 2:
                 raise DataError("a frame of several instruments is indexed by (timestamp, instrument)")
@@ -110,7 +110,7 @@ class CsvBars:
                 raise DataError(str(e)) from None
             if order is not None:
                 checks.warn(checks.wrong_way_round(order, "the frame", "data"))
-            times, what = idx.get_level_values(0), "the timestamp level of the index"
+            times, what = clock.time_index(idx.get_level_values(0)), "the timestamp level of the index"
             labels = idx.get_level_values(1)
             self.time = None
         else:

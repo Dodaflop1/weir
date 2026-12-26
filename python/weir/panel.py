@@ -73,6 +73,7 @@ class Long:
     codes and the per-row arrays above are only built when something asks for
     them (an error message, a time input read from the index)."""
 
+    own = None    # the index as the data has it, where ``index`` is another: its times weren't a ``DatetimeIndex``
     order = None  # why its index may be the wrong way round (W0984): ``(index_order.Order, what, name)``
 
     def __init__(self, us, labels, instruments, src, index, level0, codes=None):
@@ -80,6 +81,11 @@ class Long:
         self.src = src
         self.index = index
         self.codes = codes
+
+    @property
+    def own_index(self):
+        """What a signal's output is indexed by, so that it lines up with the data."""
+        return self.index if self.own is None else self.own
 
     @property
     def us(self) -> np.ndarray:
@@ -130,6 +136,27 @@ def _number(text) -> bool:
     except ValueError:
         return False
     return True
+
+
+def timed(idx):
+    """A long panel's index with its times as a ``DatetimeIndex`` (``clock.time_index``); itself if they are one."""
+    times = clock.time_index(idx.levels[0])
+    return idx if times is idx.levels[0] else idx.set_levels(times, level=0, verify_integrity=False)
+
+
+def long(data, cols: dict, ordered: bool = False) -> Long:
+    """``from_long`` with the times of ``data`` and of the Series in ``cols`` as ``DatetimeIndex``."""
+    pd = _pandas()
+    index = timed(data.index)
+    out = {}
+    for name, v in cols.items():
+        if isinstance(v, pd.Series) and v.index.nlevels == 2 and (theirs := timed(v.index)) is not v.index:
+            v = v.set_axis(theirs)
+        out[name] = v
+    frame = data if index is data.index else data.set_axis(index)
+    table = from_long(frame, out, ordered=True) if ordered else from_long(frame, out)
+    table.own = None if index is data.index else data.index
+    return table
 
 
 def from_long(df, cols: dict, ordered: bool = False) -> Long:
@@ -204,6 +231,7 @@ def from_wide(data, cols: dict, ordered: bool = False) -> Long:
     times = order = None
     insts: list = []
     seen = set()
+    own = {}  # an index of times that isn't a ``DatetimeIndex``, and the same as one
     for name, f in frames.items():
         if isinstance(f.index, pd.MultiIndex):
             raise ValueError(f"wide input `{name}` must be indexed by timestamp alone, not a MultiIndex")
@@ -212,6 +240,10 @@ def from_wide(data, cols: dict, ordered: bool = False) -> Long:
             raise ValueError(f"wide input `{name}` has instrument {dup!r} twice")
         found = None if ordered else index_order.refuse(f.index, f"wide input `{name}`", name, columns=f.columns)
         order = order or (found and (found, f"wide input `{name}`", name))
+        as_times = clock.time_index(f.index)
+        if as_times is not f.index:
+            own[name] = (as_times, f.index)
+            f = frames[name] = f.set_axis(as_times)
         us = _time_us(f.index, f"the index of `{name}`", name)
         back = np.flatnonzero(np.diff(us) < 0)
         if len(back):
@@ -272,6 +304,13 @@ def from_wide(data, cols: dict, ordered: bool = False) -> Long:
     inst_labels[:] = insts
     long = Long(us, tlabels, ilabels, long_src, index, times[ti], codes=(ti, times_us, li, inst_labels))
     long.order = order
+    if len(own) == len(frames):  # each has labels of its own: a time takes the first that names it
+        (at, given), *more = own.values()
+        for t, v in more:
+            at, given = at.append(t), given.append(v)
+        first = np.flatnonzero(~at.duplicated())
+        labels = given[first][at[first].get_indexer(times)]
+        long.own = pd.MultiIndex.from_arrays([labels[ti], index.get_level_values(1)], names=index.names)
     return long
 
 

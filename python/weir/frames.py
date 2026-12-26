@@ -186,7 +186,8 @@ def pandas_float64(values) -> np.ndarray:
 
 def source(data) -> tuple[dict, object]:
     """One instrument's data as (column name -> column, index): a pandas
-    DataFrame's index, ``Native`` for a Polars / Arrow frame, None for a dict
+    DataFrame's index (as a ``DatetimeIndex`` if it holds times:
+    ``clock.time_index``), ``Native`` for a Polars / Arrow frame, None for a dict
     or no data. Columns are left as given (no data is touched)."""
     if data is None:
         return {}, None
@@ -194,11 +195,34 @@ def source(data) -> tuple[dict, object]:
     if kind is not None:  # Polars / Arrow: no index; results come back in the same library
         return frame_columns(data, kind), Native(kind)
     if hasattr(data, "columns") and hasattr(data, "index"):  # pandas DataFrame
-        return {c: data[c] for c in data.columns}, data.index
+        from .clock import time_index
+        return {c: data[c] for c in data.columns}, time_index(data.index)
     if isinstance(data, dict):
         return dict(data), None
     raise TypeError("pass a pandas or Polars DataFrame, a pyarrow Table or RecordBatch, a dict of arrays, or "
                     "keyword arrays")
+
+
+def pandas_table(data, what: str, name: str, indexed: str = "", series: bool = False):
+    """Refuse a table that isn't a pandas one, for a function (``what``) that reads its index, or its rows as pandas
+    has them. ``indexed``: what by."""
+    import pandas as pd
+    if isinstance(data, (pd.DataFrame, pd.Series)):
+        return
+    kind = type(data)
+    lib = {POLARS: "Polars", ARROW: "Arrow"}.get(_lib(data))
+    got = f"{lib} {kind.__name__}" if lib else kind.__name__
+    of = "Series" if series else "DataFrame"
+    message = f"`{what}` takes `{name}` as a pandas {of}{indexed}, not {'an' if got[0] in 'AEIOUaeiou' else 'a'} {got}"
+    if frame_kind(data) is not None:
+        message += (f". Convert it first, such as `{name} = {name}.to_pandas()" +
+                    (".set_index(\"t\")`, with the name of your time column" if indexed else "`"))
+    raise TypeError(message)
+
+
+def labels(data, index):
+    """``index``, from ``source(data)``, as the data has it: a signal's output lines up with its own table."""
+    return index if index is None or isinstance(index, Native) else data.index
 
 
 def time_values(col):
