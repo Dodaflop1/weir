@@ -156,7 +156,12 @@ class _File:
             with writing(path):
                 self.f = open(path, "x", encoding="utf-8", newline="")
                 _sync_folder(os.path.dirname(path))
-        self._put(self.head)
+        try:
+            self._put(self.head)
+        except BaseException:  # a full disk: nobody else has the file, and Python would complain of what it still holds
+            with contextlib.suppress(OSError):
+                self.f.close()
+            raise
 
     def _keep(self, size: int) -> None:
         """Open the file for more, after its first ``size`` bytes."""

@@ -6,6 +6,7 @@ Use ``from weir.run import ...``.
 
 from __future__ import annotations
 
+import codecs
 import os
 import tomllib
 
@@ -34,7 +35,7 @@ def read(path: str) -> dict:
     ``ValueError`` for a name it doesn't know, a value of another kind and a setting that isn't built yet."""
     try:
         with open(path, "rb") as f:
-            tables = tomllib.load(f)
+            tables = tomllib.loads(f.read().removeprefix(codecs.BOM_UTF8).decode("utf-8"))  # Notepad may add one
     except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
         raise ValueError(f"{path} isn't valid TOML: {e}") from None
     if "program" in tables and "fingerprint" in tables["program"]:
