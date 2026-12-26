@@ -53,7 +53,7 @@ import re
 
 import numpy as np
 
-from . import clock, durations
+from . import clock, durations, frames
 from .clock import zone_and_shift
 
 UTC = _dt.timezone.utc
@@ -1269,6 +1269,7 @@ def restamp_daily(data, calendar, *, hours="regular"):
     session of ``calendar``. Returns a copy indexed by UTC instants."""
     import pandas as pd
 
+    frames.pandas_table(data, "restamp_daily", "data", " indexed by dates, or by (date, instrument)")
     cal = resolve(calendar)
     multi = isinstance(data.index, pd.MultiIndex)
     if multi and data.index.nlevels == 2:

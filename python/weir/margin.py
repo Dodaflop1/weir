@@ -52,7 +52,7 @@ import numpy as np
 
 from . import clock
 from .diagnostics import WeirWarning
-from .frames import one_column
+from .frames import one_column, pandas_table
 from .panel import named
 
 __all__ = ["funding_per_bar"]
@@ -123,10 +123,12 @@ def funding_per_bar(events, bars, *, bar, instrument=None):
     import pandas as pd
 
     from . import checks
-    from .actions import strangers
+    from .actions import BY_TIME, strangers
     from .engine_py import _user_stacklevel
     from .orders import _duration_us
 
+    pandas_table(events, "funding_per_bar", "events")
+    pandas_table(bars, "funding_per_bar", "bars", BY_TIME)
     bar_us = _duration_us(bar, "bar")
     ev = events.reset_index(drop=True)
     for col in ("known_at", "rate", "mark", "instrument"):

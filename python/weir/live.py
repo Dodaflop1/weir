@@ -1681,8 +1681,10 @@ class LivePanel(EventsMixin):
             pd = _pandas()
             names = self.signal.output_names
             if names is None:
-                return pd.Series(res[0], index=long.index, name=self.signal.name)
-            return pd.DataFrame(res.T, columns=list(names), index=long.index, copy=False)
+                return pd.Series(res[0], index=long.own_index, name=self.signal.name)
+            return pd.DataFrame(res.T, columns=list(names), index=long.own_index, copy=False)
+
+    _splits_by_time = False  # while a warmup feeds: whether it derives the rows' splits from their times
 
     def _feed(self, data, events=None):
         from . import panel
@@ -1690,7 +1692,7 @@ class LivePanel(EventsMixin):
         if panel.kind(data, {}) != panel.LONG:
             raise TypeError("`warmup` takes a long pandas DataFrame indexed by (timestamp, instrument), "
                             "such as a live panel's `log`")
-        long = panel.from_long(data, {})
+        long = panel.long(data, {})
         for name, _ in self.signal.inputs:  # before any row is taken; a column the program doesn't read may repeat
             if name in long.src:
                 long.src[name] = one_column(long.src[name], name)
@@ -1703,7 +1705,7 @@ class LivePanel(EventsMixin):
         T = g.presence.shape[0]
         rows_of = g.rows
         feed = _EventFeed(self, events or {}, set(long.instruments)) if self._events is not None else None
-        found = checks.given_panel(self.signal.inputs, long, g)
+        found = checks.given_panel(self.signal.inputs, long, g, self._splits_by_time)
         for ti in range(T):
             lanes = np.flatnonzero(g.presence[ti])
             longrows = rows_of[ti, lanes]
@@ -1976,12 +1978,14 @@ class SplitsMixin:
             sp._dump()
             return fed
         self._split_used = {}
+        self._splits_by_time = True
         try:
             res, long = super()._feed(data, events)
             long.src[SPLIT_INPUT] = np.array([self._split_used[float(t), inst] for t, inst in
                                               zip(long.us, long.instruments)], dtype=float)
         finally:
             self._split_used = None
+            self._splits_by_time = False
         return res, long
 
     def event(self, name, instrument=None, /, *, known_at, period=None, revision=None, **fields) -> None:

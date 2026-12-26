@@ -2565,7 +2565,7 @@ def _bar_times_us(prog, data, cols, required=True):
     there is neither and not ``required``)."""
     import pandas as pd
     from . import clock
-    index = getattr(data, "index", None)
+    index = clock.time_index(getattr(data, "index", None))
     if isinstance(index, pd.DatetimeIndex):
         from .actions import _times_us
         return _times_us(index)
@@ -4606,8 +4606,10 @@ class LiveStrategy(LiveSignal):
     def _logged(self, t, data, of) -> None:
         """The times (None: not known), as given and in µs, and `_split_of` of a warmup's rows, for ``log``."""
         import pandas as pd
+
+        from .clock import time_index
         self._log_t += [math.nan] * len(of) if t is None else list(map(float, t))
-        index = getattr(data, "index", None)
+        index = time_index(getattr(data, "index", None))
         self._log_when += list(index) if t is not None and isinstance(index, pd.DatetimeIndex) else [None] * len(of)
         self._log_of += of
 

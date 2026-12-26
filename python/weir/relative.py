@@ -34,6 +34,7 @@ import warnings
 
 import numpy as np
 
+from .clock import time_index
 from .sums import dot
 
 Z = 1.96          # the two-sided 95% quantile stats() uses for every interval
@@ -127,7 +128,7 @@ def _benchmark(b):
     else:
         raise TypeError(f"a benchmark is a pandas Series of values (a price, an index, a NAV), a Weir result, or "
                         f"weir.Returns(series) for returns, not {type(b).__name__}")
-    v = v.astype(float).dropna()
+    v = v.set_axis(time_index(v.index)).astype(float).dropna()
     if not (v.index.is_unique and v.index.is_monotonic_increasing):
         raise ValueError("the benchmark's index must be increasing, with no repeated label")
     low = np.flatnonzero(v.to_numpy() <= 0.0)

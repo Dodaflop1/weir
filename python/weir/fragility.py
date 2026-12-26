@@ -40,6 +40,7 @@ from fractions import Fraction
 import numpy as np
 
 from . import engine_py, index_order, panel
+from .clock import time_index
 from .diagnostics import WeirWarning
 from .frames import one_column
 
@@ -842,6 +843,9 @@ def _shifts(strategy, data, cols, base, prepare, aggregate, fractions):
         raise ValueError("data is a long panel: give base= as a long panel of the same instruments")
     if kind == panel.LONG and base.index.nlevels == 2:
         index_order.refuse(base.index, "`base=`", "base")
+    if isinstance(data, pd.DataFrame):
+        data, base = (x.set_axis(panel.timed(x.index) if isinstance(x.index, pd.MultiIndex) else time_index(x.index))
+                      for x in (data, base))
     times = data.index.get_level_values(0) if kind == panel.LONG else data.index
     btimes = base.index.get_level_values(0) if kind == panel.LONG else base.index
     if not isinstance(times, pd.DatetimeIndex) or not isinstance(btimes, pd.DatetimeIndex):

@@ -59,6 +59,7 @@ import warnings
 import numpy as np
 
 from . import durations, panel
+from .clock import time_index
 from .diagnostics import WeirWarning
 
 # CME's month codes
@@ -370,6 +371,7 @@ class Chain:
         index_of = {c: i for i, c in enumerate(self.contracts)}
         df = bars if isinstance(bars, pd.DataFrame) else pd.DataFrame(bars)
         if "t" not in df.columns:
+            df = df.set_axis(time_index(df.index))
             if not isinstance(df.index, pd.DatetimeIndex):
                 raise KeyError("chain bars need a `t` column (each bar's start) or a DatetimeIndex")
             df = df.reset_index(names="t") if df.index.name != "t" else df.reset_index()

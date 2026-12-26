@@ -590,13 +590,13 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
 
     if not isinstance(prog, Strategy):  # a signal: the score is its performance series
         if layout.kind is None:
-            value = prog._shape(out, layout.index)
+            value = prog._shape(out, layout.cache["labels"])
         else:
             res = out
             if prog.output_names is None:
-                value = pd.Series(res[0], index=layout.long.index, name=prog.name)
+                value = pd.Series(res[0], index=layout.long.own_index, name=prog.name)
             else:
-                value = pd.DataFrame(res.T, columns=list(prog.output_names), index=layout.long.index, copy=False)
+                value = pd.DataFrame(res.T, columns=list(prog.output_names), index=layout.long.own_index, copy=False)
         series = pd.Series(score(value))
         h, ov = _score_overlap(score)
         return {"stats": _score_stats(series, periods, h, ov), "returns": series.astype(float),

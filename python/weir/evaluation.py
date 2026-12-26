@@ -17,6 +17,9 @@ Use ``from weir.research import ...``.
 
 from __future__ import annotations
 
+import datetime as _dt
+import re
+
 import numpy as np
 
 from . import research
@@ -32,7 +35,8 @@ def forward_returns(prices, k: int = 1) -> np.ndarray:
 
     On a panel, indexed by (time, instrument), each instrument's next ``k`` ticks are its own, in time order, and its
     last ``k`` are NaN; the returns are in the order of the rows. A wide table, with a column per instrument, works
-    too. An array has no index: give a panel's prices as a pandas Series."""
+    too, and so do one instrument's prices indexed by (date, time of day). An array has no index: give a panel's
+    prices as a pandas Series."""
     index = getattr(prices, "index", None)
     levels = getattr(index, "nlevels", 1)
     if levels == 1:
@@ -41,6 +45,8 @@ def forward_returns(prices, k: int = 1) -> np.ndarray:
         raise ValueError(f"`forward_returns` takes the prices of one instrument, or of a panel indexed by (time, "
                          f"instrument); this index has {levels} levels: {list(index.names)}")
     from . import checks
+    if _times_of_day(index.levels[1]):  # (date, time of day): one instrument, in the order of its rows
+        return _forward_returns(np.asarray(prices), k)
     checks.index_way(index, "prices")
     p = np.asarray(prices, dtype=np.float64)
     out = np.full_like(p, np.nan)
@@ -51,6 +57,18 @@ def forward_returns(prices, k: int = 1) -> np.ndarray:
         out[own] = _forward_returns(p[own], k)
     return out
 
+
+def _times_of_day(level) -> bool:
+    """Whether an index's level holds times of day, which no instrument is named after: ``datetime.time``, durations
+    within a day, or text such as 09:30 or 09:30:00. Numbers such as 930 can be ids, and aren't taken for times."""
+    values = level.tolist()
+    if level.dtype.kind == "m":
+        return bool(len(level)) and bool(((level >= _dt.timedelta(0)) & (level < _dt.timedelta(days=1))).all())
+    return bool(values) and (all(isinstance(v, _dt.time) for v in values) or
+                             all(isinstance(v, str) and _CLOCK.fullmatch(v) for v in values))
+
+
+_CLOCK = re.compile(r"([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d+)?)?")
 
 forward_returns._original = _forward_returns
 
