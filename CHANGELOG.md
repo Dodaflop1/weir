@@ -47,6 +47,7 @@ Everything merged since 0.8.1, up to 26 December 2026. This release adds paper t
   - in any data: a column that is there twice, if the program reads it; an array with several columns where one is expected; a fractional or infinite `Category`; text or date labels in a `Category` that a program compares with a number or returns; one instrument's data that is newest first; a panel indexed by instrument, then time (proposed wording);
   - in an event table: an infinite `revision`; text with a time of day under `dates="end"`;
   - in an actions table without `tz=`: a numpy array of days, or a text date such as `"1/3/2024"`;
+  - in `weir.margin.funding_per_bar()`, `weir.actions.split_column()` and `unadjust()`: whole-number times in nanoseconds, bars without times in their index, and a blank `known_at` (proposed wording);
   - live: a `_split` that is blank, 0, negative or infinite; a date for an action's `effective` or `known_at`; labels in the `Category` field of a panel's event table.
 - **Scripts:** `weir` without a command, or with a mistyped one, now exits with code 4, not 2. (Proposed wording.)
 - **The `calendars` extra** needs `exchange_calendars` 4.13.3 or later, and so numpy 1.26.4 or later.
@@ -80,11 +81,13 @@ Everything merged since 0.8.1, up to 26 December 2026. This release adds paper t
 - A futures strategy that closed a position on a row without all its prices.
 - A futures strategy with a `stop_limit()` entry waiting when its contract expired.
 - `vwap()`, or `rolling_vwap()` over a time window, where a price can be missing on a bar that has a volume. That includes a price that is still warming up, such as `vwap(rolling_mean(close, 20), volume)`.
+- Times given as whole numbers to `weir.margin.funding_per_bar()`, `weir.actions.split_column()` or `unadjust()`, `AccountRules(start=)` or `walk_forward(first_test=)`. (Proposed wording.)
 - `zscore()`, `ta.cci()`, or a comparison with a rolling mean, where the series can repeat one value for a whole window.
 - `weir.research.information_coefficient()` on a signal whose values repeat, such as 0 and 1.
 - `weir.research.random_entry_control()` and `fragility(control=)`, for a strategy whose trades can close on the bar they opened on: with `exit_on_close=`, `exits_on_fill_bar=True`, `account_rules=` or `margin=`, or a panel where an instrument is delisted.
 - `weir.research.random_entry_control()`, `SweepResult.random_entry_control()` and `fragility(control=)`, on data with rows that have no prices.
 - `fragility(base=)`, when your bars don't start on a whole multiple of their length, or with a decimal in `shifts=`, such as 0.7.
+- `fragility(shifts=)` with a fraction below 1/128, or with two that are close together. (Proposed wording.)
 - `fragility()`'s `drop_best` rows, on data with bars that have no `close`.
 - `walk_forward()` and `report()` of a sweep with `commission_per_order`, where the pick changes between settings that hold the same.
 - `walk_forward()` and `report()` of a sweep, where a picked setting's equity was at 0 or below and rose again. (Proposed wording.)
@@ -101,7 +104,7 @@ Everything merged since 0.8.1, up to 26 December 2026. This release adds paper t
 - The `rule_level` column on a trading day's last bar, with `account_rules=` and a position held overnight.
 - A strategy with `flat_by=` in its `account_rules=`, on data where a day ends early while a position is open. (Proposed wording.)
 
-In other cases the account was right but the reports weren't: the trades, the figures in `stats()` that count them, `res.costs()` and `res.excursions()`. That happened with splits, with futures rolls, with `account_rules=` and a cost charged on open positions, with `flat_by=` and a cost that changes by time of day (both: proposed wording), after a second `warmup()`, and with `absent="last_close"`. Some confidence intervals and benchmark figures can differ in their last few digits.
+In other cases the account was right but the reports weren't: the trades, the figures in `stats()` that count them, `res.costs()`, `res.excursions()`, and the day an evaluation passed, in `res.evaluation` (proposed wording). That happened with splits, with futures rolls, with `account_rules=` and a cost charged on open positions, with `flat_by=` and a cost that changes by time of day (both: proposed wording), after a second `warmup()`, and with `absent="last_close"`. Some confidence intervals and benchmark figures can differ in their last few digits.
 
 ### Breaking changes (Rust)
 
