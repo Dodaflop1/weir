@@ -6,6 +6,8 @@ Use ``from weir.run import ...``.
 
 from __future__ import annotations
 
+import csv
+import datetime
 import hashlib
 import io
 import json
@@ -39,10 +41,13 @@ class _Lines:
     """One file, or standard input, by whole lines: a line without its end isn't there yet. The file is kept open, so
     that one that is replaced, or removed, can still be read to its end."""
 
+    errors = "strict"  # "replace": a line that isn't UTF-8 text doesn't keep the others from being read
+
     def __init__(self, path: str, csv: bool):
         self.path, self.csv = path, csv
         self.held = None  # the file read so far, still open
         self.whole = None  # when it was last read to its end: a time before that reading
+        self.kept: list = []  # what the last look got, until it is over: an error may cut it short
         self._again()
         self.missing = None  # when it was first not there, on the monotonic clock
 
@@ -61,22 +66,25 @@ class _Lines:
         """What was written since the last call, in whole lines: ``[(header, text)]``. ``replaced``: whether
         another file has taken this one's place. The first one's last lines then come first; where they couldn't be
         read, ``since`` is when it was last read to its end. ``hold``: keep the file open."""
-        self.replaced, self.since, out, now = False, None, [], _now()
+        self.replaced, self.since, now = False, None, _now()
+        out = self.kept = []
         try:
             f = open(self.path, "rb")
         except FileNotFoundError:  # a file may be away for a moment while another takes its place
             self.missing = time.monotonic() if self.missing is None else self.missing
-            return self.rest()
+            out += self.rest()
+            self.kept = []
+            return out
         self.missing = None
-        about = os.fstat(f.fileno())
-        file = about.st_dev, about.st_ino
+        file = _identity(f)
         try:
             other = self.held is not None and file != self.file
             if other:  # what the first got since the last look; the second may be the same feed written anew, with it
-                out = self.rest()
+                out += self.rest()
                 self.close()
             if not self._same(f):
-                self.replaced, self.since = True, None if other else self.whole
+                if not self.replaced:
+                    self.replaced, self.since = True, None if other else self.whole
                 self._again()
             self.file = file
             out += self._lines(f)
@@ -88,20 +96,30 @@ class _Lines:
         finally:
             if f is not None:
                 f.close()
+        self.kept = []
         return out
 
     def rest(self) -> list:
-        """The lines not read yet of the file kept open, which is no longer at its path."""
-        return [] if self.held is None else self._lines(self.held)
+        """The lines not read yet of the file kept open, which is no longer at its path. If it was emptied and written
+        anew before it went, those are all it has now, and what it had before may be missing: ``replaced`` and
+        ``since``, as in ``read``."""
+        if self.held is None:
+            return []
+        if not self._same(self.held):
+            self.replaced, self.since = True, self.whole
+            self._again()
+            self.file = _identity(self.held)
+        return self._lines(self.held)
 
     def _lines(self, f) -> list:
         f.seek(self.at)
         data = f.read()
         data = data[:data.rfind(b"\n") + 1]
+        text = _text(data, self.path, self.errors)
         self.at += len(data)
         self.sha.update(data)
         self.tail = (self.tail + data)[-TAIL:]
-        return self._headed(_text(data, self.path))
+        return self._headed(text)
 
     def _headed(self, text) -> list:
         """``text`` with the header it goes with, which is a CSV file's first line."""
@@ -119,10 +137,9 @@ class _Lines:
     def _same(self, f) -> bool:
         """Whether the open file is the one read so far, or begins with the same bytes: some programs write the whole
         file anew each time. The next day's file in its place is neither, however long it is."""
-        about = os.fstat(f.fileno())
-        if about.st_size < self.at:
+        if os.fstat(f.fileno()).st_size < self.at:
             return False
-        if self.file == (about.st_dev, about.st_ino):
+        if self.file == _identity(f):
             f.seek(self.at - len(self.tail))
             return f.read(len(self.tail)) == self.tail
         sha, left = hashlib.sha256(), self.at
@@ -176,9 +193,31 @@ class _Input(_Lines):
         return self._headed(_text(b"".join(out), self.path))
 
 
-def _text(data: bytes, path) -> str:
+def _number(x) -> bool:
     try:
-        return data.decode("utf-8")
+        return x is None or (isinstance(x, str) and x in MISSING) or float(x) is not None
+    except (ValueError, TypeError):
+        return False
+
+
+def _time(x) -> bool:
+    """Whether ``x`` is a time as most feeds write one: a number, or ISO 8601."""
+    try:
+        if isinstance(x, str) and not x.strip().isdigit():
+            datetime.datetime.fromisoformat(x.strip())
+        return x is not None and x == x
+    except ValueError:
+        return False
+
+
+def _identity(f) -> tuple:
+    about = os.fstat(f.fileno())
+    return about.st_dev, about.st_ino
+
+
+def _text(data: bytes, path, errors="strict") -> str:
+    try:
+        return data.decode("utf-8", errors)
     except UnicodeDecodeError as e:
         raise DataError(f"{path} isn't UTF-8 text: {e}") from None
 
@@ -218,6 +257,7 @@ class FollowBars:
         elif not os.path.exists(self.path):
             raise DataError(f"there is no {self.path} to follow: start the program that writes it first")
         self.replaced: list = []  # (file, its ``since``) replaced since the runner last looked
+        self._turned = False       # whether bars not used yet may come from a file that is gone: the runner clears it
         self._waiting: list = []  # (file, its header, text) read and not taken yet
         self._inputs = None       # until a run subscribes
         self._read(None)
@@ -271,10 +311,137 @@ class FollowBars:
                 self._waiting += [(p, *x) for x in f.read(p in there[-HELD:] or p not in there)]
                 if f.replaced:
                     self.replaced.append((p, f.since))
+                    self._turned = True
                 if f.away():
                     if self.path == p:
                         raise DataError(f"{p} was taken away while the run followed it")
                     f.close()  # an old day of a directory may be tidied away
+                    self._turned = True
+
+    def _unused(self, left) -> tuple:
+        """At a stop: of the bars the run has read and not used, ``left`` and those a look has read that it didn't
+        finish, and those it hasn't read yet of a file that another has replaced, the ones that no file there now has.
+        A run that goes on reads only those files, so it can't come to them. A file replaced since the last look, whose
+        last lines can't be read any more, is put in ``replaced``. Also whether that is all of them: False when too
+        many lines can't be judged, and then none is named that a file may still have."""
+        if self._input is not None or self._inputs is None:
+            return [], True
+        gone, texts = self._turned, list(self._waiting)
+        for p, f in self.files.items():
+            texts += [(p, *x) for x in f.kept]
+            if f.kept and f.replaced:
+                self.replaced.append((p, f.since))
+                gone = True
+            try:
+                now = open(p, "rb")
+            except OSError:
+                now = None
+            try:
+                if now is not None and f._same(now):
+                    continue
+                other = now is None or _identity(now) != f.file
+            finally:
+                if now is not None:
+                    now.close()
+            gone = True
+            if f.held is not None and other:
+                f.replaced, f.errors = False, "replace"
+                texts += [(p, *x) for x in f.rest()]
+                if f.replaced:
+                    self.replaced.append((p, f.since))
+            elif f.whole is not None and now is not None:
+                self.replaced.append((p, f.whole))
+        if not gone:
+            return [], True
+        left, sure = list(left), True
+        for x in texts:
+            bars, judged = self._good(*x)
+            left, sure = left + bars, sure and judged
+        if not left:
+            return [], sure
+        have = set()
+        for p in self._find():
+            now = _Lines(p, self._kind(p) == "csv")
+            now.errors = "replace"
+            try:
+                texts = now.read(hold=False)
+            except OSError:
+                continue
+            for x in texts:
+                bars, judged = self._good(p, *x, given=True)
+                have.update((b.instrument, b.t_us) for b in bars)
+                if not judged:
+                    return [], False
+        return [b for b in left if (b.instrument, b.t_us) not in have], sure
+
+    def _good(self, path, head, text, given=False) -> tuple:
+        """The bars of the lines that can be read, whatever is wrong with the others, and whether every line could be
+        judged. ``given``: a line whose only fault is a number counts too, since only which bars there are is asked."""
+        try:
+            return self._bars(path, head, text), True
+        except (DataError, ValueError):
+            pass
+        lines, sure = self._sound(path, head, text, given)
+        bars, parts, failed = [], [lines], 0
+        while parts:
+            part = parts.pop()
+            try:
+                bars += self._bars(path, head, "\n".join(part) + "\n") if part else []
+            except (DataError, ValueError):
+                failed += 1
+                if failed >= 100:  # another kind of file, or lines that don't go together
+                    return bars, False
+                if len(part) > 1:
+                    half = len(part) // 2
+                    parts += [part[half:], part[:half]]
+        return bars, sure
+
+    def _sound(self, path, head, text, given) -> tuple:
+        """``text``'s lines without those that are certainly no bar, each looked at by itself, and whether all could
+        be. A line at a time through pandas would take minutes for a long file."""
+        times, slow = {self.time, *(c for c, is_time in self._inputs if is_time)}, 2000
+        numbers = [c for c, _ in self._inputs if c not in times]
+        table = self._kind(path) == "csv"
+        names = list(self._pd.read_csv(io.StringIO(head + "\n"), nrows=0).columns) if table else ()
+        lines, sure = [], True
+        for line in text.split("\n"):
+            if not line.strip():
+                continue
+            try:
+                if table:
+                    cells = next(csv.reader([line.rstrip("\r")])) if '"' in line else line.rstrip("\r").split(",")
+                    row = dict(zip(names, cells)) if len(cells) == len(names) else {}
+                else:
+                    row = json.loads(line.lstrip("\x1e"))
+                if any(c not in row and c not in DEFAULTS for c in (*times, *numbers)):
+                    continue
+            except (ValueError, TypeError, csv.Error):
+                continue
+            wrong = [c for c in numbers if c in row and not _number(row[c])]
+            if wrong and not given:
+                continue
+            quick = [_time(row[c]) for c in times]
+            if not all(quick):
+                slow -= 1
+                if slow < 0:
+                    sure = False
+                    continue
+                if not all(self._timestamp(row[c]) for c in times):
+                    continue
+            if wrong:
+                row.update(dict.fromkeys(wrong, "" if table else None))
+                if table:
+                    out = io.StringIO()
+                    csv.writer(out, lineterminator="").writerow(row.values())
+                line = out.getvalue() if table else json.dumps(row)
+            lines.append(line)
+        return lines, sure
+
+    def _timestamp(self, x) -> bool:
+        try:
+            return self._pd.Timestamp(x) is not self._pd.NaT
+        except (ValueError, TypeError, OverflowError):
+            return False
 
     def _columns_of(self, path, head, text) -> list:
         if self._kind(path) == "csv":

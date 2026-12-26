@@ -6,9 +6,13 @@ Use ``from weir.run import ...``.
 
 from __future__ import annotations
 
+import contextlib
+import importlib.machinery
 import importlib.util
 import os
 import sys
+import sysconfig
+import threading
 import traceback
 
 from ..diagnostics import WeirError
@@ -64,6 +68,49 @@ def bar_us(program, bar) -> int | None:
     return us
 
 
+_loading = threading.RLock()  # one at a time: they share `sys.modules`; a strategy's file may itself load another
+_brought: dict = {}  # name -> module: the helpers of the strategy files loaded so far
+
+
+def _own(module) -> bool:
+    """Whether a module is the user's own source, not Python's, an installed package's or a compiled one."""
+    spec, file = getattr(module, "__spec__", None), getattr(module, "__file__", None)
+    places = [file] if file else list(getattr(module, "__path__", ()))
+    if spec is None or not places or isinstance(spec.loader, importlib.machinery.ExtensionFileLoader):
+        return False
+    place = os.path.realpath(places[0])
+    paths = sysconfig.get_paths()
+    installed = [paths["stdlib"], paths["platstdlib"], os.path.dirname(os.path.dirname(os.path.abspath(__file__)))]
+    return not ({"site-packages", "dist-packages"} & set(place.split(os.sep))
+                or any(place.startswith(os.path.join(os.path.realpath(d), "")) for d in installed))
+
+
+@contextlib.contextmanager
+def _helpers_of(parent):
+    """While a strategy's file is imported, a name that has a file beside it means that file: not the helper of the
+    same name that another strategy brought, nor an older reading of the same file, nor a module of the program that
+    loads it, which gets its own back."""
+    aside = {}
+    for name, module in list(sys.modules.items()):
+        top = name.partition(".")[0]
+        if top != "__main__" and any(os.path.exists(os.path.join(parent, top + end)) for end in ("", ".py")) \
+                and _own(module):
+            del sys.modules[name]
+            if _brought.get(name) is not module:
+                aside[name] = module
+    before = set(sys.modules)
+    try:
+        yield
+    finally:
+        tops = {name.partition(".")[0] for name in aside}
+        for name, module in list(sys.modules.items()):
+            if name.partition(".")[0] in tops:
+                del sys.modules[name]
+            elif name not in before and _own(module):
+                _brought[name] = module
+        sys.modules.update(aside)
+
+
 def load(source: str):
     """``(program, path, name)`` from ``FILE.py`` or ``FILE.py:NAME``. Imports the file, as ``weir check`` does: its
     top-level code runs. An error there is a ``StrategyError`` with the line; a strategy that doesn't compile raises
@@ -77,19 +124,21 @@ def load(source: str):
         raise StrategyError(f"the strategy's file isn't there: {path}")
     parent = os.path.dirname(path)
     mod_name = f"_weir_run_{abs(hash(path))}"
-    spec = importlib.util.spec_from_file_location(mod_name, path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[mod_name] = module  # a dataclass, among others, looks its module up there
-    sys.path.insert(0, parent)
-    try:
-        spec.loader.exec_module(module)
-    except WeirError:
-        raise
-    except (Exception, SystemExit) as e:  # noqa: BLE001 - whatever the user's own code raises
-        raise StrategyError(f"{path} can't be imported: {type(e).__name__}: {e}{_where(e, path)}") from e
-    finally:
-        if parent in sys.path:
-            sys.path.remove(parent)
+    with _loading:
+        spec = importlib.util.spec_from_file_location(mod_name, path)
+        module = importlib.util.module_from_spec(spec)
+        sys.path.insert(0, parent)
+        try:
+            with _helpers_of(parent):
+                sys.modules[mod_name] = module  # a dataclass, among others, looks its module up there
+                spec.loader.exec_module(module)
+        except WeirError:
+            raise
+        except (Exception, SystemExit) as e:  # noqa: BLE001 - whatever the user's own code raises
+            raise StrategyError(f"{path} can't be imported: {type(e).__name__}: {e}{_where(e, path)}") from e
+        finally:
+            if parent in sys.path:
+                sys.path.remove(parent)
     from ..orders import Strategy
     found = {k: v for k, v in vars(module).items() if isinstance(v, Strategy) or is_portfolio(v)}
     if name is None:

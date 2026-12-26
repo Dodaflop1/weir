@@ -157,13 +157,19 @@ def _run(args, stopping) -> int:
                  warmup=args.warmup, clock_tolerance=given.get("clock_tolerance"))
     stopping.append(run)
     if stopping.asked:  # dropped the same way while the run was made
+        told = len(run.left_out)
         run.close()
+        _say(run.left_out[told:])
         raise _Early
     before = run.equity
     print(_start_line(run, before), flush=True)  # a mistyped directory shows at once
     for what in run.left_out:
         print(f"left out: {what}")
-    run.until_end() if args.until_end else run.forever()
+    told = len(run.left_out)
+    try:
+        run.until_end() if args.until_end else run.forever()
+    finally:
+        _say(run.left_out[told:])
     equity = run.equity
     print(f"{program.name}: {len(equity)} steps" + (f" ({len(equity) - len(before)} new)" if run.continued else "")
           + f", {len(run.ledger)} closed trades"
@@ -176,6 +182,12 @@ def _run(args, stopping) -> int:
               "next start takes it up again")
     print(f"the backtest of the recorded bars reproduces the run bit for bit; the record is in {run_dir}")
     return 0
+
+
+def _say(lost) -> None:
+    """What a stop found that no later start can read."""
+    for what in lost:
+        print(f"weir: {what}", file=sys.stderr)
 
 
 def _with_config(args) -> dict:

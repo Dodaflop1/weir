@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
+import io
 import os
+import signal
+import subprocess
 import sys
+import threading
 from pathlib import Path
 
 from .diagnostics import EXPLANATIONS, WeirError, explain_error
@@ -34,9 +39,8 @@ def _check_file(path: Path) -> bool:
 
     module = importlib.util.module_from_spec(spec)
     parent = str(path.resolve().parent)
-    added_path = parent not in sys.path
-    if added_path:
-        sys.path.insert(0, parent)
+    sys.path.insert(0, parent)  # first, as `python FILE` has it: the file's own helpers come before any others
+    sys.modules[mod_name] = module  # a dataclass, among others, looks its module up there
     try:
         spec.loader.exec_module(module)
     except WeirError as exc:
@@ -53,20 +57,110 @@ def _check_file(path: Path) -> bool:
         return False
     finally:
         sys.modules.pop(mod_name, None)
-        if added_path:
-            try:
-                sys.path.remove(parent)
-            except ValueError:
-                pass
+        try:
+            sys.path.remove(parent)
+        except ValueError:
+            pass
     return True
 
 
+_PASSED, _FAILED = 80, 81  # what a file's own process ends with: a file that ends it itself, with 0, hasn't passed
+_ONE_FILE = ("import sys; sys.argv, sys.path[:] = eval(sys.argv[1]); from pathlib import Path; "
+             "from weir.__main__ import _FAILED, _PASSED, _check_file; "
+             "sys.exit(_PASSED if _check_file(Path(sys.argv.pop())) else _FAILED)")
+
+
+def _check_apart(file: str) -> bool:
+    """``_check_file`` in a process of its own. In one process the second file would get the first one's helpers: two
+    folders can each have a ``params.py``, and Python imports a name once."""
+    def out(stream):
+        try:
+            stream.flush()
+            stream.fileno()
+            return stream
+        except (AttributeError, OSError, ValueError, io.UnsupportedOperation):  # not a real file: pass it on
+            return subprocess.PIPE
+    # its own name only: all of them can be more than a command line holds
+    here = repr(([*sys.argv[:1], "check", file, file], [str(p) for p in sys.path]))
+    command = [sys.executable, *subprocess._args_from_interpreter_flags(), "-c", _ONE_FILE, here]
+    with _ends_with_us() as started:
+        child = subprocess.Popen(command, stdout=out(sys.stdout), stderr=out(sys.stderr))
+        started(child)
+        try:
+            texts = child.communicate()
+        except BaseException:  # Ctrl-C
+            child.kill()
+            child.wait()
+            raise
+    for stream, text in zip((sys.stdout, sys.stderr), texts):
+        if text:
+            stream.write(text.decode(errors="replace"))
+    if child.returncode not in (_PASSED, _FAILED):
+        print(_left(file, child.returncode), file=sys.stderr)
+    return child.returncode == _PASSED
+
+
+def _left(file, code) -> str:
+    return (f"weir: {file} ended the process that checked it (exit code {code}); signals after that point were not "
+            "checked")
+
+
+@contextlib.contextmanager
+def _ends_with_us():
+    """While a file's process runs: a request to end this one (SIGTERM, or SIGHUP when the terminal closes) goes to it
+    first. Yields what to call with the process once it is started."""
+    children, asked, before = [], [], {}
+
+    def end(child, number):
+        child.send_signal(number)
+        late = threading.Timer(2.0, child.kill)  # it may not listen
+        late.daemon = True
+        late.start()
+
+    def stop(number, frame):
+        asked.append(number)
+        for child in children:
+            end(child, number)
+
+    def started(child):
+        children.append(child)
+        if asked:  # while it was started
+            end(child, asked[0])
+    try:
+        for name in ("SIGTERM", "SIGHUP"):
+            number = getattr(signal, name, None)
+            if number is not None and signal.getsignal(number) == signal.SIG_DFL:  # `nohup` ignores one
+                before[number] = signal.signal(number, stop)
+    except ValueError:  # not in the main thread
+        pass
+    try:
+        yield started
+    finally:
+        for number, was in before.items():
+            signal.signal(number, was)
+        if asked:
+            os.kill(os.getpid(), asked[0])
+
+
+def _check_here(file: str) -> bool:
+    """``_check_file``, but a file that ends the process, even with 0, hasn't passed."""
+    leave, us = os._exit, os.getpid()
+
+    def _exit(status):
+        if os.getpid() == us:  # not in a process the file has forked
+            print(_left(file, status), file=sys.stderr, flush=True)
+            status = status or 1
+        leave(status)
+    os._exit = _exit
+    try:
+        return _check_file(Path(file))
+    finally:
+        os._exit = leave
+
+
 def _cmd_check(files: list[str]) -> int:
-    ok = True
-    for f in files:
-        if not _check_file(Path(f)):
-            ok = False
-    return 0 if ok else 1
+    check = _check_apart if len(files) > 1 else _check_here
+    return 0 if all([check(f) for f in files]) else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -89,7 +183,8 @@ def build_parser() -> argparse.ArgumentParser:
             "code, like `python FILE` minus its `if __name__ == \"__main__\"` block: only check "
             "files you trust, and expect any top-level side effects to happen. Within a file, "
             "checking stops at the first signal that fails; that signal's report lists all "
-            "of its errors."
+            "of its errors. Several files are each checked in a process of their own, so none "
+            "gets what another imported or changed."
         ),
     )
     p_check.add_argument("files", nargs="+", metavar="FILE", help="Python file(s) to check.")
