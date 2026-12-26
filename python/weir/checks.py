@@ -389,6 +389,14 @@ def units(name: str, raw, us, event: bool = False) -> Finding | None:
         np.zeros(0, dtype=np.int64))
 
 
+def timed(index, what: str) -> None:
+    """Refuse the plain row numbers of a frame without an index, for a function that needs the bars' times, as a
+    backtest with ``actions=`` does; ``what`` says who needs them."""
+    import pandas as pd
+    if isinstance(index, pd.RangeIndex) and len(index) and index.start == 0 and index.step == 1:
+        raise ValueError(f"{what} on the bars' times: pass a frame indexed by time (a DatetimeIndex)")
+
+
 def time_unit(name: str, raw, us, event: bool = False) -> None:
     """W0983 for the times ``raw`` of a function that reads them itself, outside a backtest (``us``: the same, as read;
     None to read them here)."""

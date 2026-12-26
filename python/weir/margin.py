@@ -156,6 +156,7 @@ def funding_per_bar(events, bars, *, bar, instrument=None):
             sel = named(names, name)
             out[rows] = _one(t_all[rows], close_all[rows], known_all[sel], products[sel], has_mark, bar_us)
     else:
+        checks.timed(index, "`funding_per_bar` charges each settlement")
         t_us = _us(index, "the index")
         checks.time_unit("the index", index, t_us)
         if np.any(np.diff(t_us) <= 0):

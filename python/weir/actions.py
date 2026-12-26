@@ -363,8 +363,10 @@ def unadjust(bars, actions, as_of, *, prices=("open", "high", "low", "close"), v
     are not), which are divided by the splits' ``q``. Returns a copy."""
     import pandas as pd
 
+    from . import checks
     from .expr import dividend_factor
     ev = events(actions, tz=tz)
+    checks.timed(bars.index, "`unadjust` undoes the `actions`")
     long, single = _long(bars)
     _check_units(actions, long)
     out = long.copy()
@@ -453,7 +455,10 @@ def split_column(bars, actions, *, tz: str | None = None):
     missing bar is folded into the instrument's next present row). ``backtest(..., actions=)`` derives it this way
     for a strategy or portfolio whose broker splits; a ``_split`` column in the data wins over it."""
     import pandas as pd
+
+    from . import checks
     ev = events(actions, tz=tz)
+    checks.timed(bars.index, "`split_column` derives `_split` from `actions`")
     long, single = _long(bars)
     _check_units(actions, long)
     out = np.ones(len(long))

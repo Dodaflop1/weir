@@ -153,6 +153,29 @@ class BarSpacing(unittest.TestCase):
                 self.assertIn("W0951", told(make("30min").backtest, panel(times), paid=ev, engine=engine)[1])
 
 
+class RowNumbers(unittest.TestCase):
+    """A frame without times in its index: every split and settlement was left out without a word."""
+
+    def test_they_are_refused(self):
+        plain = bars(DAYS).reset_index(drop=True)
+        at = pd.DataFrame({"known_at": DAYS[[4]], "rate": [0.01]})
+        for call in (lambda b: actions.split_column(b, Splits.TABLE),
+                     lambda b: actions.unadjust(b, Splits.TABLE, DAYS[-1]),
+                     lambda b: margin.funding_per_bar(at, b, bar="1D")):
+            with self.assertRaisesRegex(ValueError, r"on the bars' times: pass a frame indexed by time \(a Datetime"):
+                call(plain)
+            call(plain[:0])
+            spaced = pd.RangeIndex(int(us(DAYS)[0]), int(us(DAYS)[-1]) + 1, 86_400_000_000)  # times, as a range
+            np.testing.assert_array_equal(np.asarray(call(plain.set_axis(spaced))), np.asarray(call(bars(DAYS))))
+
+    def test_a_backtest_says_the_same(self):
+        @strategy(size=units(1), splits=True)
+        def hold(open: Price, high: Price, low: Price, close: Price) -> Orders:
+            return Orders(entry=1.0)
+        with self.assertRaisesRegex(ValueError, r"on the bars' times: pass a frame indexed by time \(a Datetime"):
+            hold.backtest(bars(DAYS).reset_index(drop=True), actions=Splits.TABLE)
+
+
 class Others(unittest.TestCase):
     def test_restamp_daily(self):
         for by in (bars, panel):
