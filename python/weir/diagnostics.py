@@ -1344,6 +1344,33 @@ warns once per backtest, and once per live object. It never changes a result.
 Silence it with `warnings.filterwarnings("ignore", message="W0939")`."""
 
 
+EXPLANATIONS["W0984"] = """Runtime warning: a panel that may be indexed by instrument, then time.
+
+A panel's index is (time, instrument). The other way round, Weir reads each
+instrument's id as a time and each date as an instrument, and the results mean
+nothing. `pd.concat({10107: a, 14593: b})` gives such an index. Swap the levels
+and sort: `data = data.swaplevel().sort_index()`. The dates must be timestamps:
+`pd.to_datetime` makes them from text or from numbers such as 20240102.
+
+The warning comes when whole numbers stand beside dates and the names of the
+levels don't say which is which, or say what the values don't bear out. The
+numbers could also count the bars, with futures named by their expiry. If that
+is what you have, name the levels, for example
+`data.index.names = ["t", "expiry"]`, and the warning goes away.
+
+When it is certain, a backtest or a live `warmup` refuses the panel with a
+`ValueError`: the first level can't be times (`"AAPL"`) and the second holds
+dates, or the levels are named as instrument and time (`permno`, `date`).
+`weir.check_data` reports that under this code, and checks the rest as if the
+levels were swapped. A wide table with dates as columns is the same mistake:
+transpose it with `.T`.
+
+Any backtest makes this check, a signal's too, and so does a live `warmup`. It
+warns once per backtest, and once per live object. The warning never changes a
+result. Silence it with
+`warnings.filterwarnings("ignore", message="W0984")`."""
+
+
 EXPLANATIONS["W0983"] = """Runtime warning: whole-number times that look like another unit.
 
 Weir reads a time given as a whole number as microseconds since 1970. Times in

@@ -28,7 +28,7 @@ import numbers
 
 import numpy as np
 
-from . import clock
+from . import clock, index_order
 from . import frames as frames_
 
 LONG, WIDE = "long", "wide"
@@ -73,6 +73,8 @@ class Long:
     codes and the per-row arrays above are only built when something asks for
     them (an error message, a time input read from the index)."""
 
+    order = None  # why its index may be the wrong way round (W0984): ``(index_order.Order, what, name)``
+
     def __init__(self, us, labels, instruments, src, index, level0, codes=None):
         self._us, self._labels, self._instruments, self._level0 = us, labels, instruments, level0
         self.src = src
@@ -112,9 +114,11 @@ def _time_us(values, what) -> np.ndarray:
     return clock.to_us(values, what)
 
 
-def from_long(df, cols: dict) -> Long:
+def from_long(df, cols: dict, ordered: bool = False) -> Long:
+    """``ordered``: the order of the index's levels has been checked."""
     pd = _pandas()
     idx = df.index
+    order = None if ordered else index_order.refuse(idx)
     tc, ic = idx.codes[0], idx.codes[1]
     if len(ic) and ic.min() < 0:  # a missing instrument (only these are coded -1); the message needs the row
         insts = idx.get_level_values(1)
@@ -124,6 +128,8 @@ def from_long(df, cols: dict) -> Long:
     src = {c: df[c] for c in df.columns}
     for name, v in cols.items():
         if isinstance(v, pd.Series) and not v.index.equals(idx):
+            if isinstance(v.index, pd.MultiIndex) and v.index.nlevels == 2:  # its rows would all be missing
+                index_order.refuse(v.index, f"input `{name}`", name)
             v = v.reindex(idx)
         if len(v) != len(idx):
             raise ValueError(f"input `{name}` has {len(v)} rows, but the panel has {len(idx)}")
@@ -141,9 +147,12 @@ def from_long(df, cols: dict) -> Long:
     if level_us is None:
         times = idx.get_level_values(0)
         us = _time_us(times, what)
-        return Long(us, None, None, src, idx, times)
-    return Long(None, None, None, src, idx, None,
-                codes=(tc, level_us, ic, np.asarray(idx.levels[1], dtype=object)))
+        long = Long(us, None, None, src, idx, times)
+    else:
+        long = Long(None, None, None, src, idx, None,
+                    codes=(tc, level_us, ic, np.asarray(idx.levels[1], dtype=object)))
+    long.order = order and (order, "the panel", "data")
+    return long
 
 
 def _wide_times(given, g):
@@ -169,12 +178,12 @@ def _wide_times(given, g):
     return out
 
 
-def from_wide(data, cols: dict) -> Long:
+def from_wide(data, cols: dict, ordered: bool = False) -> Long:
     pd = _pandas()
     src = dict(data) if isinstance(data, dict) else {}
     src.update(cols)
     frames = {n: v for n, v in src.items() if isinstance(v, pd.DataFrame)}
-    times = None
+    times = order = None
     insts: list = []
     seen = set()
     for name, f in frames.items():
@@ -183,6 +192,8 @@ def from_wide(data, cols: dict) -> Long:
         if f.columns.has_duplicates:
             dup = f.columns[f.columns.duplicated()][0]
             raise ValueError(f"wide input `{name}` has instrument {dup!r} twice")
+        found = None if ordered else index_order.refuse(f.index, f"wide input `{name}`", name, columns=f.columns)
+        order = order or (found and (found, f"wide input `{name}`", name))
         us = _time_us(f.index, f"the index of `{name}`")
         back = np.flatnonzero(np.diff(us) < 0)
         if len(back):
@@ -241,8 +252,9 @@ def from_wide(data, cols: dict) -> Long:
     long_src = {n: g[ti, li] for n, g in grids.items()}
     inst_labels = np.empty(len(insts), dtype=object)
     inst_labels[:] = insts
-    return Long(us, tlabels, ilabels, long_src, index, times[ti],
-                codes=(ti, times_us, li, inst_labels))
+    long = Long(us, tlabels, ilabels, long_src, index, times[ti], codes=(ti, times_us, li, inst_labels))
+    long.order = order
+    return long
 
 
 class Grid:

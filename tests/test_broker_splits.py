@@ -91,7 +91,7 @@ class Compatibility(unittest.TestCase):
     NEW.add("p2_p1_explain_W0980")  # LUC-165: an old exchange_calendars closes the CME day late
     NEW.add("p2_p1_explain_W0948")  # LUC-179: a paper run's bars that never came
     NEW |= {"p2_p1_explain_W0917", "p2_p1_explain_W0919"}  # the documentation check before 0.9.0: two live warnings had no explanation
-    NEW |= {f"p2_p1_explain_W0{c}" for c in (937, 938, 939, 983)}  # how a table is laid out: rows back in time, one instrument, units
+    NEW |= {f"p2_p1_explain_W0{c}" for c in (937, 938, 939, 983, 984)}  # how a table is laid out
 
     def test_programs_without_the_bit_are_unchanged(self):
         """Every digest recorded on main before phase 3 (``broker_splits_compat.py``): IR versions, saved texts,

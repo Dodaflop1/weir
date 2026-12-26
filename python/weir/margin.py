@@ -146,6 +146,9 @@ def funding_per_bar(events, bars, *, bar, instrument=None):
     if isinstance(index, pd.MultiIndex):
         if names is None:
             raise KeyError("a panel's events need an 'instrument' column")
+        if index.nlevels == 2:
+            from . import checks
+            checks.index_way(index, "bars")
         t_all = _us(index.get_level_values(0))
         insts = np.asarray(index.get_level_values(1), dtype=object)
         close_all = bars["close"].to_numpy(dtype=float) if not has_mark else np.zeros(len(bars))
