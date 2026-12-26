@@ -214,10 +214,10 @@ class Rebuild:
             while b < len(us) and us[b] == us[a]:
                 b += 1
             rows = {insts[r]: dict(zip(names, values[r].tolist())) for r in range(a, b)}
-            yield us[a], (self._portfolio(us[a], rows) if self.portfolio else self._strategy(rows, panel))
+            yield us[a], (self._portfolio(us[a], rows) if self.portfolio else self._strategy(us[a], rows, panel))
             a = b
 
-    def _strategy(self, rows, panel):
+    def _strategy(self, t, rows, panel):
         from ..orders import _step
         steps, equity, cash = {}, NAN, NAN
         for inst, v in rows.items():
@@ -225,7 +225,7 @@ class Rebuild:
             if self.program._account_params is None:
                 steps[inst] = _step(self.program, v)
             else:
-                steps[inst] = _step(self.program, v, self.held.get(inst, NAN))
+                steps[inst] = _step(self.program, v, self.held.get(inst, NAN), t)
                 self.held[inst] = v["position"]
         return steps, equity, cash
 

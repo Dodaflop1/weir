@@ -33,7 +33,7 @@ import numpy as np
 
 from . import engine_py
 from .diagnostics import Diagnostic
-from .engine_py import EV_DAILY, EV_DRAWDOWN, EV_PASS, FLAT_TIME
+from .engine_py import EV_DAILY, EV_DRAWDOWN, EV_PASS, FLAT_TIME, REVERSE
 
 __all__ = ["AccountRules", "DailyLoss", "MaxDrawdown", "before_close"]
 
@@ -503,7 +503,11 @@ def warn(res, stacklevel=4) -> None:
         hits = np.flatnonzero(bars[col].to_numpy(dtype=float) != 0.0)
         if len(hits):
             n = len(hits)
-            say(code, f"had {n} bar(s) with {one if n == 1 else many} {why}; the first at {_first(index, hits)}")
+            more = ""
+            if col == "flat_gap":  # a reversal waiting for that open closes the position itself
+                own = int(np.sum(bars["exit_reason"].to_numpy(dtype=float)[hits] == REVERSE))
+                more = f". On {own} of them a waiting reversal closed the position itself, at that same open" if own else ""
+            say(code, f"had {n} bar(s) with {one if n == 1 else many} {why}; the first at {_first(index, hits)}{more}")
     amb = bars["rule_ambiguous"].to_numpy(dtype=float)
     hits = np.flatnonzero(amb != 0.0)
     if len(hits):

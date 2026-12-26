@@ -4264,6 +4264,21 @@ def intents(v: dict, cap=None) -> list:
     return out
 
 
+def flat_intents(out, v: dict, bar, t) -> list:
+    """The orders ``out`` (``intents``) after a bar, for a strategy with account rules (design 0037, D6). After a row
+    without prices (at ``t``, µs) so late that the next bar ends past the flat-by time, or starts another day, the
+    flat-by rule closes a position held at the next open whatever comes: one market order, reason ``"flat_time"``,
+    in place of the others. A reversal the rules allow stays: it closes the position itself."""
+    if not math.isnan(v["equity"]) or v["position"] == 0.0 or t is None or math.isnan(v["flat_at"]) \
+            or not t + 2.0 * bar > v["flat_at"]:
+        return out
+    if any(it["type"] == "market" and it["reason"] == "entry" for it in out):
+        return out
+    pending = v["eval_state"] in (engine_py.S_PAUSED, engine_py.S_FAILED)  # a rule broken at the last close comes first
+    return [{"type": "market", "side": -1 if v["position"] > 0 else 1, "qty": abs(v["position"]),
+             "reason": "account" if pending else "flat_time"}]
+
+
 def on_close(v: dict) -> list:
     """The market-on-close order for this bar's close: flatten any position. With account rules (design 0037,
     D6), the flat-by flatten at this close (decided from the clock: the next bar would end after the flat-by
@@ -4388,12 +4403,15 @@ def evaluation_view(v: dict) -> dict:
             "level": v["rule_level"], "entries": v["entry_blocked"] == 0.0, "flat_at": flat_at, "trades_left": left}
 
 
-def _step(strategy, v: dict, held=math.nan) -> "Step":
-    """A ``Step`` from one bar's padded columns. ``held``: ``account_fills``'."""
+def _step(strategy, v: dict, held=math.nan, t=None) -> "Step":
+    """A ``Step`` from one bar's padded columns. ``held``: ``account_fills``'; ``t``: the bar's time in µs."""
     m = margin_view(v) if strategy.margin is not None else None
     adverse = strategy.ir.percent_costs or strategy.ir.cost_series
     if strategy._account_params is not None:
-        return Step(v, intents(v), account_fills(fills(v, adverse=adverse), v, held), on_close(v), margin=m,
+        orders = intents(v)
+        if strategy.futures is None:  # a futures position can still roll at an open without its other prices
+            orders = flat_intents(orders, v, strategy._account_params[-1], t)
+        return Step(v, orders, account_fills(fills(v, adverse=adverse), v, held), on_close(v), margin=m,
                     evaluation=evaluation_view(v))
     if strategy.capacity is None:
         return Step(v, intents(v), fills(v, adverse=adverse), on_close(v), margin=m)
@@ -4461,7 +4479,10 @@ class LiveStrategy(LiveSignal):
         self.liquidations += int(v["exit_reason"] == engine_py.LIQUIDATION) + int(
             v["exit2_reason"] == engine_py.LIQUIDATION)
         self._held = v["position"]
-        return _step(self.signal, v, held)
+        t = None
+        if self.signal._account_params is not None and math.isnan(v["equity"]) and v["position"] != 0.0:
+            t = live_split_time(self.signal, named or dict(zip(self._names, values)), required=False)
+        return _step(self.signal, v, held, t)
 
     def _position(self) -> float:
         """The position before the next bar, for a strategy with account rules (else NaN: nothing needs it, and a live

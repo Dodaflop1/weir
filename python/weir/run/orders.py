@@ -142,6 +142,8 @@ class StrategyOrders:
                 anchor = self.trade or before
             elif kind in AT_CLOSE:
                 anchor, sent = now, self.i
+                if kind == "flat_time" and self.exit is not None and self.exit[1] == "flat_time":
+                    anchor, sent = self.exit[0], self.i - 1  # listed after a row without prices, for this open
                 # the flat-by flatten after a gap is at the open (W0962), unless a late reversal made it a gap
                 late = step.values.get("flat_gap", 0.0) != 0.0 and math.isnan(step.values["entry_price"])
                 typ = "market" if kind == "flat_time" and late else "moc"

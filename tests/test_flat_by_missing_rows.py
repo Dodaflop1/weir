@@ -127,7 +127,9 @@ class Hand(Case):
             with warnings.catch_warnings(record=True) as w:
                 warnings.simplefilter("always")
                 s.backtest(df)
-            self.assertEqual(sum(str(x.message).startswith("W0962") for x in w), 1)
+            said = [str(x.message) for x in w if str(x.message).startswith("W0962")]
+            self.assertEqual(len(said), 1)
+            self.assertNotIn("reversal", said[0])
 
     def test_the_last_row_that_can_still_be_followed_in_time(self):
         """With a 14:30 row, a 15:00 row could still follow. With the 15:00 row there, nothing is late."""
@@ -200,6 +202,13 @@ class Hand(Case):
         """It would have filled at the same open; the reason is now the rule, as on a late row of the same day."""
         res = self.run_it(program(RULES), frame(LONG_WEEKEND, sig={2: 1}, ex=[10]))
         self.assertEqual((self.exits(res), self.gaps(res)), ([(11, 111.0, "flat_time")], [11]))
+
+    def test_the_warning_names_a_reversal(self):
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            program(RULES, "reverse").backtest(frame(LONG_WEEKEND, sig={2: 1, 10: -1}))
+        said, = [str(x.message) for x in w if str(x.message).startswith("W0962")]
+        self.assertTrue(said.endswith(". On 1 of them a waiting reversal closed the position itself, at that same open"))
 
     def test_a_refused_reversal_over_the_gap(self):
         """Monday starts at 15:30, in its own flat window: the rule closes the position and the reversal is refused."""
@@ -290,6 +299,69 @@ class Live(Case):
                 self.assertEqual(step.evaluation["flat_at"], pd.Timestamp("2024-03-11 15:30", tz=NYT))
 
 
+    def closing(self, rows, blank, sig, policy="ignore", state=False):
+        """The intents after each row of ``rows`` (bars; ``blank``: those without prices), one list per engine."""
+        p = np.arange(100.0, 100.0 + len(rows))
+        p[list(blank)] = nan
+        s, df = program(RULES, policy, stop=weir.from_entry(-0.5)), frame(rows, p, sig=sig)
+        out = []
+        for engine in ENGINES:
+            live, got = s.live(engine=engine), []
+            for r in rows_of(df):
+                if state:
+                    live = load_state(s, live.state_bytes(), engine=engine)
+                got.append(quiet(live.update, **r).intents)
+            out.append(got)
+        self.assertTrue(all(x == out[0] for x in out))
+        return out[0]
+
+    def test_rows_without_prices_list_the_close(self):
+        """Once a row without prices is so late that the next bar ends past the flat-by time, the close at the next
+        open is certain: it is the one order listed, also from a restored state."""
+        sell = [{"type": "market", "side": -1, "qty": 1.0, "reason": "flat_time"}]
+        two = day("2024-03-08").append(day("2024-03-11"))
+        for state in (False, True):
+            got = self.closing(two, range(10, 15), {2: 1}, state=state)  # 14:30 to 15:30, then two rows of Monday
+            self.assertEqual([x["reason"] for x in got[9]], ["stop"])
+            self.assertEqual([x["reason"] for x in got[10]], ["stop"])   # 14:30: a bar at 15:00 would end in time
+            self.assertEqual(got[11:15], [sell] * 4)
+            self.assertEqual(got[15], [])                                # closed at that row's open
+            # Monday's first row has no prices, and Friday's last ones are absent
+            got = self.closing(LONG_WEEKEND, [11], {2: 1}, state=state)
+            self.assertEqual((got[10][0]["reason"], got[11], got[12]), ("stop", sell, []))
+
+    def test_a_waiting_reversal_is_the_order(self):
+        """It closes the position itself. While the rules refuse it, the close is listed alone; after the
+        day's last row the next one is a new day's, and the reversal is the order again."""
+        got = self.closing(LONG_WEEKEND, [11], {2: 1, 10: -1}, "reverse")
+        self.assertEqual(got[11], [{"type": "market", "side": -1, "reason": "entry"}])
+        got = self.closing(day("2024-03-08"), [11, 12], {2: 1, 10: -1}, "reverse")
+        self.assertEqual([[x["reason"] for x in o] for o in got[10:13]], [["entry"], ["flat_time"], ["entry"]])
+
+    def test_a_paper_run_sends_the_order_it_fills(self):
+        """The close has the id of the order listed on the row without prices, and the run replays."""
+        import csv
+        import glob
+        import tempfile
+        from weir.run import CsvBars, Runner, replay
+        times = day("2024-03-08").append(day("2024-03-11"))
+        p = np.arange(100.0, 100.0 + len(times))
+        p[10:15] = nan
+        s, df = program(RULES), frame(times, p, sig={2: 1})
+        with tempfile.TemporaryDirectory() as d:
+            run = os.path.join(d, "run")
+            quiet(lambda: Runner(s, bars=CsvBars(df.reset_index(names="t")), run_dir=run).until_end())
+            quiet(replay, run, s)
+            steps = []
+            for path in sorted(glob.glob(os.path.join(run, "**", "steps", "*.csv"), recursive=True)):
+                with open(path) as f:
+                    steps += list(csv.DictReader(x for x in f if not x.startswith("#")))
+        listed = [r for r in steps if r["kind"] == "order" and r["reason"] == "flat_time"]
+        filled = [r for r in steps if r["kind"] == "fill" and r["reason"] == "flat_time"]
+        self.assertEqual((len(listed), len(filled), filled[0]["type"]), (4, 1, "market"))
+        self.assertEqual(listed[-1]["id"], filled[0]["id"])
+
+
 # --- a futures roll in the gap ---------------------------------------------------------------------------------------
 ROLL_TIMES = ["2026-12-10 05:30", "2026-12-10 06:30", "2026-12-10 07:30", "2026-12-10 17:00", "2026-12-10 18:00",
               "2026-12-10 19:00"]  # Z26's roll is decided on the 07:30 row; the next row is the next day's first
@@ -351,6 +423,35 @@ class Roll(unittest.TestCase):
         self.assertEqual((b["exit_reason"].iat[3], b["flat_gap"].iat[3]), (REVERSE, 1.0))
         self.assertEqual((b["position"].tolist(), b["flat_gap"].sum()), ([0, 1, 1, -1, -1, -1], 1.0))
         self.assertEqual(b["flat_at"].iat[3], us("2026-12-11 15:10"))
+
+
+    def test_an_expiry_in_the_gap(self):
+        """The contract's last trade is 18 December. With a bar of it after the gap, the position is closed there by the
+        flat-by rule. Without one it expired in the gap: closed at its last close, reason ``expiry``, not in
+        ``flat_gap``."""
+        tb = table()
+        alone = tb[tb["contract"].isin(["NQU26", "NQZ26"])].reset_index(drop=True)
+
+        @strategy(futures=nq(), size=contracts(1), capital=1_000_000, bar="1h",
+                  account_rules=AccountRules(calendar=CME, flat_by="15:10"))
+        def s(open: Price(tick=0.25), high: Price(tick=0.25), low: Price(tick=0.25),
+              close: Price(tick=0.25)) -> Orders:
+            return Orders(entry=where(close == 20000.0, 1.0, 0.0))
+        for last, contracts_, want in (("2026-12-18 07:30", alone, (FLAT, 20030.0, 1.0)),
+                                       ("2026-12-20 17:00", tb, (engine_py.EXPIRY, 20020.0, 0.0))):
+            raw = []
+            for i, hhmm in enumerate(["2026-12-17 10:00", "2026-12-17 11:00", "2026-12-17 12:00", last]):
+                t, p = pd.Timestamp(us(hhmm), unit="us", tz="UTC"), 20000.0 + 10 * i
+                if i < 3 or contracts_ is alone:
+                    raw.append((t, "NQZ26", p, p, p, p, 10.0))
+                if contracts_ is tb:  # H27 has closes but no open until the last row, so the roll keeps waiting
+                    raw.append((t, "NQH27", *([nan] * 3 if i < 3 else [p] * 3), p, 10.0))
+            ch = wf.Chain(pd.DataFrame(raw, columns=["t", "contract", "open", "high", "low", "close", "volume"]),
+                          contracts_)
+            for e in ENGINES:
+                b = quiet(s.backtest, ch, engine=e).bars
+                self.assertEqual(b["position"].tolist(), [0, 1, 1, 0])
+                self.assertEqual((b["exit_reason"].iat[3], b["exit_price"].iat[3], b["flat_gap"].iat[3]), want)
 
 
 # --- the reference: the rules one by one, from the design ----------------------------------------------------------
@@ -629,6 +730,34 @@ class Random(Case):
                 fills = b["exit_price"].notna().sum() + (b["exit2_price"].notna().sum() if "exit2_price" in b else 0)
                 self.assertEqual(len(res.trades), fills)
         self.assertGreater(late, 30)
+
+    def test_the_close_is_listed_after_every_late_row_without_prices(self):
+        """Live, on every random run: after a row without prices, the close at the next open is listed exactly when the
+        next row with prices, whatever its time, is late; what is listed is what happens."""
+        seen = 0
+        for seed in range(60):
+            sp, s, df = random_case(seed)
+            if sp["flat_by"] is None:
+                continue
+            live = s.live(engine=ENGINES[seed % len(ENGINES)])
+            before, held = None, 0.0
+            for i, r in enumerate(rows_of(df)):
+                step = quiet(live.update, **r)
+                if before is not None and not math.isnan(r["open"]):
+                    asked = [x for x in before if x["type"] == "market" and x["reason"] in ("flat_time", "account")]
+                    done = [f for f in step.expected_fills if f["kind"] == "flat_time" and f["price"] == r["open"]]
+                    if asked:
+                        self.assertEqual((asked[0]["qty"], asked[0]["side"]), (abs(held), -np.sign(held)), (seed, i))
+                        self.assertEqual(step.expected_fills[0]["kind"], asked[0]["reason"], (seed, i))
+                        self.assertEqual(step.expected_fills[0]["price"], r["open"], (seed, i))
+                        seen += 1
+                    elif done and step.values["flat_gap"]:  # not certain then: a row in time could have followed
+                        self.assertNotEqual(i, 0)
+                        t, flat = df.index[i - 1], last.evaluation["flat_at"]
+                        self.assertLessEqual(t + 2 * HALF, flat, (seed, i))
+                before = step.intents if math.isnan(r["open"]) else None
+                held, last = step.values["position"], step
+        self.assertGreater(seen, 10)
 
     def test_the_reference_finds_the_old_fault(self):
         found = 0
