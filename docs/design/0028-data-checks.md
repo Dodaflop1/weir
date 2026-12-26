@@ -239,4 +239,4 @@ Three mistakes ran without a word, because each gives data that is valid for som
 
 A check never stops a run: if a value can't be compared, hashed or named, there is no finding. A live object shows W0938, W0939 and W0983 once, not at every `warmup`; an event or actions table in another unit warns at every `warmup` that is given it.
 
-Weir can't see the order of rows without times in the pandas index or a `Time` input (Polars, Arrow, a dict, a plain date column), so nothing is checked there. W0937–W0939 were reserved (Q5) and are now used.
+Weir can't see the order of rows without times in the pandas index or a `Time` input (Polars, Arrow, a dict, a plain date column), so nothing is checked there (proposed wording). W0937–W0939 were reserved (Q5) and are now used.
