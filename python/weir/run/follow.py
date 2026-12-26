@@ -47,7 +47,7 @@ class _Lines:
         self.path, self.csv = path, csv
         self.held = None  # the file read so far, still open
         self.whole = None  # when it was last read to its end: a time before that reading
-        self.kept: list = []  # what the last look got, until it is over: an error may cut it short
+        self.kept = None  # what a look has got so far, until it is over: an error may cut it short
         self._again()
         self.missing = None  # when it was first not there, on the monotonic clock
 
@@ -73,7 +73,7 @@ class _Lines:
         except FileNotFoundError:  # a file may be away for a moment while another takes its place
             self.missing = time.monotonic() if self.missing is None else self.missing
             out += self.rest()
-            self.kept = []
+            self.kept = None
             return out
         self.missing = None
         file = _identity(f)
@@ -96,7 +96,7 @@ class _Lines:
         finally:
             if f is not None:
                 f.close()
-        self.kept = []
+        self.kept = None
         return out
 
     def rest(self) -> list:
@@ -328,8 +328,8 @@ class FollowBars:
             return [], True
         gone, texts = self._turned, list(self._waiting)
         for p, f in self.files.items():
-            texts += [(p, *x) for x in f.kept]
-            if f.kept and f.replaced:
+            texts += [(p, *x) for x in f.kept or ()]
+            if f.kept is not None and f.replaced:
                 self.replaced.append((p, f.since))
                 gone = True
             try:

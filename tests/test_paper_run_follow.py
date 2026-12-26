@@ -677,6 +677,12 @@ class Replaced(Live):
         self.assertEqual([x.partition(" ")[0] for x in run.left_out if "replaced or removed before the run came to t" in x or "came to it," in x], [str(n) for _, n in got])
         return got
 
+    def unsure(self, run) -> list:
+        """For each replacement noted: whether lines of the first file may be missing. Where the system lets a file that
+        is open be replaced, the run reads the first one to its end; elsewhere it can't know what came after its last
+        look."""
+        return ["may not have been read" in x for x in self.details(run)]
+
     def test_a_stop_before_the_run_came_to_the_end_of_a_replaced_file(self):
         """The bars it can't come back to are counted, whatever it had read of the first file; and once they are back
         in the feed, the run takes them."""
@@ -725,9 +731,9 @@ class Replaced(Live):
         self.write(path, header + "".join(rows[25:]), "another")
         run.step()
         run.close()
-        if follow_module.CAN_HOLD:
-            self.assertEqual(self.told(run), [(int(df["t"][11]), 14)])
-        self.assertEqual(self.events(run).count("replaced"), 1)
+        kept = follow_module.CAN_HOLD
+        self.assertEqual((self.told(run), self.unsure(run)), ([(int(df["t"][11]), 14)] if kept else [], [not kept]))
+        self.assertEqual(run.equity.index[-1], pd.Timestamp(int(df["t"][10 if kept else 25]), unit="us", tz="UTC"))
 
     def test_a_bad_line_in_the_second_file(self):
         """The run stops itself on it, in the look that also read the first file's last bars."""
@@ -758,15 +764,18 @@ class Replaced(Live):
                         else:
                             run.close()
                         shared = again if line is not None else 0  # nothing of a file with other columns is a bar
-                        if follow_module.CAN_HOLD:
-                            self.assertEqual(self.told(run), [(int(df["t"][10 * look]), 30 - 10 * look - shared)])
+                        kept = follow_module.CAN_HOLD
+                        n = 30 - 10 * look - shared if kept else 10 * (not look)  # else only what it had read before
+                        self.assertEqual(self.told(run), [(int(df["t"][10 * look]), n)] if n else [])
+                        self.assertEqual(self.unsure(run), [not kept] if look or not kept else [])
                         self.write(path, header + "".join(rows), "another")
                         again_run = Runner(cross, bars=FollowBars(path), run_dir=d, bar="15min").until_end()
                         self.assertEqual(len(again_run.equity), 40)
 
-    def many(self, n, bad, where, again=None, kind="csv"):
+    def many(self, n, bad, where, again=None, kind="csv", look=False):
         """A run on ``n`` bars more than the 10 it used, a file in their place, and a stop: one of the two files
-        (``where``) has the bad lines ``bad``, ``{after which bar: line}``."""
+        (``where``) has the bad lines ``bad``, ``{after which bar: line}``. ``look``: the run has read the bars of the
+        first file, and used one of them."""
         df = flat(pd.DataFrame({c: 10.0 + np.arange(n + 20) % 7 * 0.25 for c in ("open", "high", "low", "close")},
                                index=pd.date_range("2024-01-01", periods=n + 20, freq="15min", tz="UTC")))
         header, rows = lines(df, kind)
@@ -780,12 +789,14 @@ class Replaced(Live):
                     for name, part in (("old", old), ("new", new)))
         with open(path, "a", encoding="utf-8", newline="") as f:
             f.write("".join(old))
+        if look:
+            run.step()
         self.write(path, header + "".join(new), "another")
         start = time.perf_counter()
         run.close()
-        return run, int(df["t"][10]), time.perf_counter() - start
+        self.assertEqual(self.unsure(run), [] if follow_module.CAN_HOLD else [True])
+        return run, int(df["t"][10 + look]), time.perf_counter() - start
 
-    @unittest.skipUnless(follow_module.CAN_HOLD, "needs the first file")
     def test_many_bad_lines(self):
         kinds = {"csv": ("1,2\n", "1704067200000000,a,b,c,d\n", "x,1.0,1.0,1.0,1.0\n", "a,b,c,d,e\n"),
                  "jsonl": ("{\n", "[1]\n", '{"t": 1704067200000000}\n', '{"t": "x", "open": 1, "high": 1, "low": 1, "close": 1}\n')}
@@ -793,21 +804,22 @@ class Replaced(Live):
             for n_bad in (20, 300):
                 bad = {i * (1900 // n_bad): texts[i % len(texts)] for i in range(n_bad)}
                 with self.subTest(kind=kind, bad=n_bad):
+                    kept = follow_module.CAN_HOLD
                     run, first, _ = self.many(1900, bad, "old", kind=kind)
-                    self.assertEqual(self.told(run), [(first, 1900)])
-                    run, first, _ = self.many(1900, bad, "new", kind=kind)
-                    self.assertEqual(self.told(run), [(first, 1900)])
-                    run, _, _ = self.many(1900, bad, "new", again=True, kind=kind)
-                    self.assertEqual((self.told(run), run.left_out), ([], []))
+                    self.assertEqual(self.told(run), [(first, 1900)] if kept else [])
+                    for look in (False, True):
+                        run, first, _ = self.many(1900, bad, "new", kind=kind, look=look)
+                        self.assertEqual(self.told(run), [(first, 1900 - look)] if kept or look else [])
+                        run, _, _ = self.many(1900, bad, "new", again=True, kind=kind, look=look)
+                        self.assertEqual((self.told(run), run.left_out), ([], []))
 
-    @unittest.skipUnless(follow_module.CAN_HOLD, "needs the first file")
     def test_a_file_of_nothing_but_bad_lines(self):
         """A stop stays quick; and where it can't be known which bars the feed has, none is said to be lost."""
         for line, known in (("1,2\n", True), ("1704067200000000,a,b,c,d\n", True), ("x,1.0,1.0,1.0,1.0\n", False)):
             with self.subTest(line=line):
-                run, first, took = self.many(50, {0: line * 200_000}, "new", again=False)
+                run, first, took = self.many(50, {0: line * 200_000}, "new", again=False, look=True)
                 self.assertLess(took, 20)
-                self.assertEqual(self.told(run), [(first, 50)] if known else [])
+                self.assertEqual(self.told(run), [(first, 49)] if known else [])
                 self.assertEqual([x for x in run.left_out if "too many lines" in x] != [], not known)
 
     def test_a_line_of_the_first_file_that_isnt_text(self):
@@ -825,7 +837,10 @@ class Replaced(Live):
         if follow_module.CAN_HOLD:
             with self.assertRaisesRegex(DataError, "UTF-8"):
                 run.until_end()
-            self.assertEqual(self.told(run), [(int(df["t"][10]), 20)])
+            self.assertEqual((self.told(run), len(run.equity)), ([(int(df["t"][10]), 20)], 10))
+        else:  # it never comes to those lines, and says so
+            run.until_end()
+            self.assertEqual((self.told(run), self.unsure(run), len(run.equity)), ([], [True], 20))
 
     def test_emptied_and_then_replaced_between_two_looks(self):
         """What the first file had after it was emptied is read from its beginning, and what it had before may be
@@ -848,21 +863,26 @@ class Replaced(Live):
                     self.assertEqual([n for _, n in self.told(run)], [kept] if stop and kept else [])
 
     def test_a_stop_that_loses_nothing_says_nothing(self):
+        """But where the first file can't be read to its end once another has its place, all the run knows is that it
+        used what it had read: the record says that there may have been more."""
         header, rows = lines(flat(bars(40)))
-        for how in ("none", "grown", "anew", "used"):
+        for how in ("none", "grown", "anew", "used", "used, in place"):
             with self.subTest(how=how):
                 path = self.path()
                 self.write(path, header + "".join(rows[:20]), "in place")
                 run = Runner(cross, bars=FollowBars(path), run_dir=self.dir(), bar="15min")
-                for _ in range(20 if how == "used" else 5):
+                used = how.startswith("used")
+                for _ in range(20 if used else 5):
                     run.step()
                 if how == "grown":
                     with open(path, "a", encoding="utf-8", newline="") as f:
                         f.write("".join(rows[20:]))
                 elif how != "none":
-                    self.write(path, header + "".join(rows[20:] if how == "used" else rows), "another")
+                    self.write(path, header + "".join(rows[20:] if used else rows), "in place" if "in place" in how else "another")
                 run.close()
-                self.assertEqual((self.told(run), self.events(run)), ([], ["start", "stop"]))
+                gone = how == "used, in place" or (how == "used" and not follow_module.CAN_HOLD)
+                self.assertEqual((self.told(run), self.events(run)), ([], ["start", *["replaced"] * gone, "stop"]))
+                self.assertEqual((self.unsure(run), run.left_out), ([True] * gone, []))
 
     def test_an_old_day_tidied_away_before_it_was_used(self):
         folder = self.path("feed")
