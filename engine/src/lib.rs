@@ -1,8 +1,8 @@
 //! Run compiled [Weir](https://github.com/Dodaflop1/weir) signals from Rust.
 //!
 //! Signals are written and compiled in Python, which checks units and
-//! lookahead, and saved with `signal.save("name.weir-ir")`. That file (IR 7
-//! text, which names every input and output) loads here with
+//! lookahead, and saved with `signal.save("name.weir-ir")`. That file (text,
+//! IR 7 to 27, which names every input and output) loads here with
 //! [`Program::load`] as a [`Program`];
 //! a [`Stream`] runs it one tick at a time for live trading, and
 //! [`Program::backtest`] runs it over whole columns. Both produce the same
@@ -333,23 +333,20 @@ pub struct PanelOverflows {
 }
 
 impl Program {
-    /// Parse IR text: a file saved by Python's `signal.save(path)` (IR 7,
-    /// IR 8 for a panel strategy, IR 9 for a portfolio, IR 10 for a broker
-    /// with two exit slots, IR 11 for a portfolio on a tick grid, IR 12 for a
-    /// program with a higher timeframe, IR 13 for one that reads `fresh`, IR
-    /// 14 for one with a rolling operator of design 0019, IR 24 for one with
-    /// calendar fields such as `hour(t, tz)` or `session_close`), or the text
-    /// of `signal.ir.to_text()` (IR 1–6).
+    /// Parse IR text: a file saved by Python's `signal.save(path)` (IR 7
+    /// to 27: a higher number has more features, and a file's is that of the
+    /// newest feature its program uses), or the text of
+    /// `signal.ir.to_text()` (IR 1–6).
     ///
     /// A calendar field (IR 24) is computed here from the timestamp input it
     /// reads, with the zone's UTC offsets or the session calendar the file
     /// carries over 1970 to 2099: it isn't among [`Program::inputs`], and a
     /// row outside that range is a [`TickError::CalendarRange`].
     ///
-    /// IR 7 names every input and output and declares which inputs are
+    /// IR 7 and later name every input and output and declare which inputs are
     /// timestamps. IR 1–6 has none of that: its inputs are called `x0`, `x1`,
     /// …, its outputs `y0`, `y1`, …, and no timestamp is checked unless you
-    /// mark it with [`Program::with_time_inputs`]. Prefer IR 7 files.
+    /// mark it with [`Program::with_time_inputs`]. Prefer saved files.
     ///
     /// Never panics: any text gives either a program or a [`LoadError`].
     pub fn from_ir(text: &str) -> Result<Program, LoadError> {

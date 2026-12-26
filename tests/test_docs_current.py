@@ -63,6 +63,12 @@ class CHeader(unittest.TestCase):
         self.assertNotIn("(later) Python", text)
         self.assertIn("weir.load_state", text)
 
+    def test_the_newest_ir_a_file_can_have(self):
+        for path in (("engine-capi", "include", "weir.h"), ("engine", "README.md"), ("engine", "src", "lib.rs")):
+            said = re.findall(r"IR 7(?:\s|/)+to(?:\s|/)+(\d+)", read(*path))
+            self.assertTrue(said, path)
+            self.assertEqual(set(map(int, said)), {NEWEST}, path)
+
 
 if __name__ == "__main__":
     unittest.main()
