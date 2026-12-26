@@ -3123,10 +3123,8 @@ impl Broker {
             // a resting entry (a limit, a stop or a stop-limit): at the open on a gap (the open reference), else at
             // its level (the bar's volume)
             let side = self.pend;
-            let mut raw = self.rest_fill(o, h, l);
-            if self.expired {
-                raw = NAN; // design 0038: it rests, and fills only once the next contract is held
-            }
+            // design 0038: from an expiry on it rests, and neither fills nor triggers until the next contract is held
+            let mut raw = if self.expired { NAN } else { self.rest_fill(o, h, l) };
             if acct && !raw.is_nan() && self.refuse_entry(t_acct) {
                 raw = NAN; // design 0037: it stays resting, and fills only once entries are allowed again
             }

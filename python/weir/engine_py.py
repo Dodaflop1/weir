@@ -5027,9 +5027,8 @@ class Broker:
             out[self.o_held + 2] = 1.0
         elif self.pend != 0.0 and self.qty == 0.0:  # a resting entry: a limit, a stop or a stop-limit
             side = self.pend
-            raw = self._rest_fill(o, h, l)
-            if self.expired:
-                raw = NAN  # design 0038: it rests, and fills only once the next contract is held
+            # design 0038: from an expiry on it rests, and neither fills nor triggers until the next contract is held
+            raw = NAN if self.expired else self._rest_fill(o, h, l)
             if self.acct and not _isnan(raw) and self._refuse_entry(t_acct):
                 raw = NAN  # design 0037: it stays resting, and fills only once entries are allowed again
             w = w_open if raw == o else w_bar  # at the open on a gap (the open reference), else the bar's volume
