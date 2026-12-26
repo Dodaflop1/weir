@@ -46,7 +46,7 @@ class DailyLoss:
     """The daily loss limit: the day's loss reaching ``amount`` (in the account's currency) flattens the position,
     cancels resting entries and refuses entries until the next trading day. ``basis="equity"`` (the default)
     counts open trades, measured from the equity at the previous day's close; ``basis="realized"`` counts closed
-    trades only, checked at exit fills. ``fails=True``: reaching it fails the evaluation instead of pausing it."""
+    trades only, checked at exit fills; the costs of a futures roll count at the roll. ``fails=True``: reaching it fails the evaluation instead of pausing it."""
 
     def __init__(self, amount, *, basis="equity", fails=False):
         self.amount, self.basis, self.fails = amount, basis, fails

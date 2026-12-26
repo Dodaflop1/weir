@@ -3208,7 +3208,11 @@ class _Seed:
 
     def held(self) -> float:
         """The units this instrument held."""
-        return self.kernels()[next(i for i, n in enumerate(self.strategy.ir.nodes) if n.op == "broker")].qty
+        return self.broker().qty
+
+    def broker(self):
+        """This instrument's broker in that state."""
+        return self.kernels()[next(i for i, n in enumerate(self.strategy.ir.nodes) if n.op == "broker")]
 
     def replay(self, feed):
         """The broker's margin args (initial, maintenance) on each row a warmup fed (``broker_args``). One instrument:

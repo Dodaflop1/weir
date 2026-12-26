@@ -259,6 +259,9 @@ pub(crate) struct RollBlock {
     pub off: f64,
     pub spread: bool,
     pub per_contract: bool,
+    /// With a daily loss on closed trades only (design 0037, D3): the rolls' costs are kept with the entry's
+    /// commission, apart from the open trade's profit that the rolls move into the cash.
+    pub costs_paid: bool,
 }
 
 impl RollBlock {
@@ -277,7 +280,7 @@ impl RollBlock {
             return Err(format!("`broker`: invalid roll costs {:?}", &p[..8]));
         }
         Ok(RollBlock { given: given == 1.0, adv, comm: Commission { rate, unit, order }, fsum, off, spread: mode == 1.0,
-                       per_contract: per_contract == 1.0 })
+                       per_contract: per_contract == 1.0, costs_paid: false })
     }
 }
 
@@ -773,7 +776,7 @@ pub struct Broker {
     acct: Option<AccountRules>,
     ev: Evaluation,
     /// Design 0038: the futures roll block, and its state (saved only with it): the open trade's cash from its rolls
-    /// (each roll's legs, adjustment and costs), its rolls so far, whether an expiry closed the contract (no entry
+    /// (each roll's legs, adjustment and costs; the costs are in `entry_comm` with `costs_paid`), its rolls so far, whether an expiry closed the contract (no entry
     /// fills until the next one is held), the last stepped close (an expiry with no bar fills there), and per step
     /// whether the bar is a roll's fill bar.
     roll: Option<RollBlock>,
@@ -1242,9 +1245,9 @@ impl Broker {
             v_bar: [0.0; 4],
             v_close: [0.0; 4],
             v_fill: [0.0; 4],
+            roll: roll.map(|r| RollBlock { costs_paid: account.as_ref().map_or(false, |a| a.realized), ..r }),
             acct: account,
             ev: Evaluation::default(),
-            roll,
             roll_cash: 0.0,
             rolls: 0.0,
             expired: false,
@@ -1538,11 +1541,17 @@ impl Broker {
         self.rescale(r, true, overflow, row);
         self.cash -= self.money_move(q, f_new); // u * pv * (avg * r - f)
         self.cash -= c_new;
-        self.roll_cash += self.cash - before;
+        let mut moved = self.cash - before;
+        let cost = (c_old + c_new) + (self.adv_money(q, a_old) + self.adv_money(q, a_new));
+        if rb.costs_paid {
+            moved += cost;
+            self.entry_comm += cost;
+        }
+        self.roll_cash += moved;
         self.rolls += 1.0;
         self.out[O_ROLL] = f_old;
         self.out[O_ROLL + 1] = f_new;
-        self.out[O_ROLL + 2] = (c_old + c_new) + (self.adv_money(q, a_old) + self.adv_money(q, a_new));
+        self.out[O_ROLL + 2] = cost;
         if self.acct.is_some() {
             self.acct_filled();
         }
