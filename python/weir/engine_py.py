@@ -1836,7 +1836,9 @@ class Tf:
 
     Each row ``t``: (1) find its bucket; on the stream's first row, the bucket
     counts only if ``t`` is its start (D5: a day seen from 13:00 has the wrong
-    high); (2) finish an open bucket whose end ``t`` has reached (its last bar
+    high); if that partial bucket ends without a row in it (the stream began in a
+    break and nothing came after it), the buckets after it count: a row before
+    their start has been seen; (2) finish an open bucket whose end ``t`` has reached (its last bar
     never came), before this row counts; (3) open the row's bucket if none is
     open; (4) accumulate the value, skipping NaN; (5) the clock rule: finish
     the bucket if ``t + bar >= end``; (6) output.
@@ -1960,6 +1962,7 @@ class Tf:
             return NAN
         self.closed = False
         self.row_end = t + self.bar
+        before = self.cursor_t
         if self.table is None:
             start, end = tf_bucket(t, self.period, self.origin)
             inside = True
@@ -1968,6 +1971,8 @@ class Tf:
         if not self.started:                      # 1. the first row: a partial first bucket doesn't count
             self.started = True
             self.counting = t <= start           # the stream saw the bucket start (out of hours before it opened)
+        elif not self.counting and not self.open and before < start:
+            self.counting = True                 # the partial bucket ended without a row: this is one after it
         if self.open and t >= self.end:           # 2. a bucket whose last bar never came
             self._finish()
         if not self.open and inside:              # 3. open the row's bucket

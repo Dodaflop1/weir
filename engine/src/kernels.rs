@@ -2633,6 +2633,7 @@ impl Tf {
         }
         self.closed = false;
         self.row_end = t + self.bar;
+        let before = self.cursor_t;
         let (start, end, date, inside) = if self.table.is_none() {
             let (s, e) = tf_bucket(t, self.period, self.origin);
             (s, e, NAN, true)
@@ -2643,6 +2644,9 @@ impl Tf {
             // 1. the first row: a partial first bucket doesn't count
             self.started = true;
             self.counting = t <= start;
+        } else if !self.counting && !self.open && before < start {
+            // the partial bucket ended without a row: this is one after it, seen from before its start
+            self.counting = true;
         }
         if self.open && t >= self.end {
             // 2. a bucket whose last bar never came
