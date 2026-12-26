@@ -1,10 +1,13 @@
-"""Live orders of a strategy with account rules, in three rare places.
+"""Live orders of a strategy with account rules, in three rare places; and three corrections to how times are read.
 
 - **``step.on_close`` lists every flat-by close.** When a futures position was stopped out at a roll's
   open, the bar's only exit column was taken: the close of the position opened after it was in no column, and the order
   was missing. Checked against the broker itself, on random data too.
 - **The README's sums for a day whose last bar is missing** give the limits the engine uses on the next bar.
 - **An open through the account rules' stop on a roll's bar**: the backtest rolls, then closes in the new contract.
+- **``forward_returns`` by date and time of day**: every way to write the time, or an error that says how to name it.
+- **W0983** for text dates only where ``stats()``' count of business days is far off, and for a panel's whole-number
+  dates only if there is a split to miss.
 """
 
 import math
@@ -26,10 +29,11 @@ from test_futures import CME, nq  # noqa: E402
 from test_futures_roll import FILL, P, feed_live, flat, hand_chain, two  # noqa: E402
 from test_trades_after_account_close import bar, frame, kinds, program  # noqa: E402
 from test_trades_at_rolls import gapped_chain  # noqa: E402
-from weir import (Costs, Orders, Price, Ratio, Time, adjusted, contracts, ema, engine_py, from_entry, lag,  # noqa: E402
-                  limit, strategy, where)
+from weir import (Costs, Orders, Price, Ratio, Time, Weights, adjusted, contracts, ema, engine_py,  # noqa: E402
+                  from_entry, lag, limit, portfolio, strategy, where)
 from weir.account_rules import AccountRules, DailyLoss, MaxDrawdown  # noqa: E402
 from weir.orders import Strategy  # noqa: E402
+from weir.research import forward_returns  # noqa: E402
 
 ENGINES = ["python"] + (["rust"] if weir.engine() == "rust" else [])
 FLAT = {"type": "market_on_close", "reason": "flat_time"}
@@ -240,6 +244,118 @@ class AccountStopAtARoll(unittest.TestCase):
             step = fed_chain(hold(stop=from_entry(-0.02)), chain, engine)[FILL]
             self.assertEqual([(f["kind"], f["contract"], f["price"]) for f in step.expected_fills],
                              [("stop", "NQZ26", 19500.0)])
+
+
+# --- how times are read --------------------------------------------------------------------------------------------
+class TimesOfDay(unittest.TestCase):
+    DAYS = pd.date_range("2024-01-01", periods=2)
+    ONE, MANY = [3.0, 1.25, 7 / 9, math.nan], [8.0, 3.0, math.nan, math.nan]  # one instrument's, a panel's of two
+
+    def returns(self, level, names=(None, None), days=DAYS):
+        index = pd.MultiIndex.from_product([days, level], names=names)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            return forward_returns(pd.Series([1.0, 4.0, 9.0, 16.0], index))
+
+    def test_text(self):
+        for level in (["9:30", "10:30"], ["09:30", "10:30"], ["09:30:00", "10:30:00.5"], ["09:30 AM", "01:30 PM"],
+                      ["9:30am", "1:30pm"], ["9 AM", "10 AM"], ["9:30 a.m.", "1:30 p.m."],
+                      ["09:30-05:00", "10:30-05:00"], ["0:00", "24:00"]):
+            for days in (self.DAYS, self.DAYS.strftime("%Y-%m-%d"), [20240101, 20240102], list(self.DAYS.date)):
+                with self.subTest(level):
+                    np.testing.assert_allclose(self.returns(level, days=days), self.ONE)
+
+    def test_the_name_settles_it(self):
+        for level in ([930, 1030], ["0930", "1030"], [93000, 103000], [9, 10], [9.5, 10.5], ["open", "close"],
+                      list(self.DAYS + pd.Timedelta("9h"))):
+            for name in ("time", "Time", "bar_time", "hour", "time_of_day"):
+                with self.subTest(level, name=name):
+                    np.testing.assert_allclose(self.returns(level, ("date", name)), self.ONE)
+        for level in ([930, 1030], ["0930", "1030"], [93000, 103000]):
+            for name in ("instrument", "permno", "ticker", "expiry"):
+                with self.subTest(level, name=name):
+                    np.testing.assert_allclose(self.returns(level, ("date", name)), self.MANY)
+
+    def test_numbers_that_could_be_either_are_refused(self):
+        for level in ([930, 1030], ["0930", "1030"], [930.0, 1600.0], [93000, 160000], [0, 930]):
+            for names in ((None, None), ("date", None), ("date", "level_1")):
+                with self.subTest(level), self.assertRaisesRegex(ValueError, "can be times of day or instruments"):
+                    self.returns(level, names)
+        with self.assertRaises(ValueError) as e:
+            self.returns([930, 1030])
+        self.assertEqual(str(e.exception), (
+            "`forward_returns` can't tell what the second level of the index holds: numbers such as 930 and 1030 can "
+            "be times of day or instruments. Name the levels: `prices.index.names = [\"date\", \"time\"]` for one "
+            "instrument's prices, or `[\"date\", \"instrument\"]` for a panel's"))
+
+    def test_everything_else_stays_a_panel(self):
+        for level in (["A", "B"], ["9:30", "SPY"], [0, 1], [9, 10], [960, 1030], [930, 2560], [10107, 14593],
+                      [-930, 930], [930.5, 1030.0], ["25:30", "10:30"], ["9", "10"]):
+            with self.subTest(level):
+                np.testing.assert_allclose(self.returns(level), self.MANY)
+
+    def test_the_wrong_way_round_is_still_refused(self):
+        for level, names in ((self.DAYS, ("permno", "date")), (["09:30", "10:30"], ("symbol", "time"))):
+            with self.assertRaisesRegex(ValueError, "is indexed by instrument, then time"):
+                self.returns(level, names, ["A", "B"])
+
+
+class WarnsWhereItMatters(unittest.TestCase):
+    def codes(self, call, *args, **kwargs):
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            call(*args, **kwargs)
+        return [str(x.message)[:5] for x in w if issubclass(x.category, weir.WeirWarning)]
+
+    def test_text_dates(self):
+        """Quiet for a stock's daily bars; a warning where a bar is far from one business day."""
+        @strategy(capital=10_000.0)
+        def hold(open: Price, high: Price, low: Price, close: Price) -> Orders:
+            return Orders(entry=1.0)
+        days = pd.bdate_range("2023-01-02", periods=300)
+        some = np.random.default_rng(0).random(300)
+        half_hours = pd.DatetimeIndex([d + pd.Timedelta(minutes=570 + 30 * k) for d in days[:5] for k in range(13)])
+        for name, times, how, want in (
+                ("daily", days, "%Y-%m-%d", []), ("at midnight", days, "%Y-%m-%d %H:%M:%S", []),
+                ("at the close", days + pd.Timedelta("16h"), "%Y-%m-%d %H:%M", []),
+                ("holidays", days[some > 0.05], "%Y-%m-%d", []), ("gaps", days[some > 0.3], "%Y-%m-%d", []),
+                ("a week", days[:5], "%Y-%m-%d", []), ("two bars", days[:2], "%Y-%m-%d", []),
+                ("with weekends", pd.date_range("2023-01-01", periods=300), "%Y-%m-%d", ["W0983"]),
+                ("weekly", days[4::5], "%Y-%m-%d", ["W0983"]), ("monthly", days[::21], "%Y-%m-%d", ["W0983"]),
+                ("half hours", half_hours, "%Y-%m-%d %H:%M", ["W0983"]),
+                ("twice a day", (days + pd.Timedelta("9h")).union(days + pd.Timedelta("13h")), "%Y-%m-%d %H:%M",
+                 ["W0983"])):
+            with self.subTest(name):
+                close = 100.0 + np.sin(np.arange(len(times)))
+                df = pd.DataFrame({c: close for c in ("open", "high", "low", "close")}, index=times.strftime(how))
+                self.assertEqual(self.codes(hold.backtest, df), want)
+                self.assertEqual(self.codes(hold.live().warmup, df), want)
+
+    def test_a_panels_whole_number_dates(self):
+        """A warning only if the table has a split of an instrument in the data."""
+        @strategy(capital=10_000.0, sleeves=2, splits=True)
+        def hold(open: Price, high: Price, low: Price, close: Price) -> Orders:
+            return Orders(entry=1.0)
+
+        @portfolio(capital=10_000.0, splits=True)
+        def half(open: Price, close: Price) -> Weights:
+            return Weights(where(close > 0, 0.5, 0.0))
+        days = pd.date_range("2024-01-01", periods=8).strftime("%Y%m%d").astype("int64")
+        data = pd.DataFrame(100.0, columns=["open", "high", "low", "close"],
+                            index=pd.MultiIndex.from_product([days, ["A", "B"]], names=["date", "stock"]))
+
+        def table(*rows):
+            return pd.DataFrame(rows, columns=["instrument", "effective", "kind", "value"])
+        at = pd.Timestamp("2024-01-04", tz="UTC")
+        for actions, want in ((table(), []), (table(("C", at, "split", 2.0)), ["W0918"]),
+                              (table(("A", at, "dividend", 0.5)), []), (table(("A", at, "split", 1.0)), []),
+                              (table(("B", at, "split", 2.0)), ["W0983"])):
+            for prog in (hold, half):
+                for engine in ENGINES:
+                    with self.subTest(prog.name, engine=engine, actions=actions.values.tolist()):
+                        self.assertEqual(self.codes(prog.backtest, data, actions=actions, engine=engine), want)
+                        live = prog.live(universe=["A", "B"], engine=engine)
+                        self.assertEqual(self.codes(live.warmup, data, actions=actions), want)
 
 
 if __name__ == "__main__":

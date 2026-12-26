@@ -433,7 +433,7 @@ class Scores(unittest.TestCase):
                       list(clock_.strftime("%H:%M:%S"))):
             index = pd.MultiIndex.from_product([DAYS[:2], level])
             np.testing.assert_array_equal(forward_returns(pd.Series(prices, index)), [1.0] * 5 + [np.nan])
-        for level in (["A", "B", "C"], [930, 1030, 1130], ["0930", "1030", "1130"], ["09:30", "10:30", "SPY"]):
+        for level in (["A", "B", "C"], ["09:30", "10:30", "SPY"]):
             index = pd.MultiIndex.from_product([DAYS[:2], level])  # these can be instruments
             np.testing.assert_array_equal(forward_returns(pd.Series(prices, index)), [7.0] * 3 + [np.nan] * 3)
 

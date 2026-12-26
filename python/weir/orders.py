@@ -2624,6 +2624,16 @@ def split_defaults(prog, long, g) -> None:
     long.src[SPLIT_INPUT] = out
 
 
+def splits_among(table, instruments) -> bool:
+    """Whether an actions table has a split of one of ``instruments``."""
+    ev = _quiet_events(table)
+    split = np.asarray(ev["split"], dtype=np.float64) != 1.0
+    if "instrument" not in ev or not split.any():
+        return bool(split.any())
+    inst = ev["instrument"].to_numpy()
+    return any(bool((split & panel.named(inst, name)).any()) for name in instruments)
+
+
 def check_split(prog, layout) -> None:
     """A ``_split`` column must be finite and above 0 on every row (design 0020): q new shares per old, 1 for
     none."""

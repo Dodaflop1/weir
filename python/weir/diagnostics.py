@@ -1387,11 +1387,13 @@ text are checked too, and so is the `known_at` of `live.event(...)`.
 
 A strategy with sleeves or a portfolio that applies splits from `actions=` reads
 the times of a panel's index. If they are in the wrong unit, it misses every
-split.
+split, so it warns if the table has one of an instrument in the data.
 
 It also warns when the index of a strategy's or portfolio's data holds dates
-written as text, such as 2024-01-31. `stats()` then counts every bar as one
-business day. Use `data.index = pd.to_datetime(data.index)` first.
+written as text, such as 2024-01-31 09:30. `stats()` then counts every bar as
+one business day, which is far off for intraday, weekly and monthly bars, and
+for daily bars that include weekends. It says nothing about ordinary daily bars.
+Use `data.index = pd.to_datetime(data.index)` first.
 
 Times counted from 0 are fine. The check is silent when the first is less than
 a day from 0 in the unit it suspects, when it is one bar from 0 (whole seconds,
