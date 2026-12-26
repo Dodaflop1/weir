@@ -6650,6 +6650,25 @@ class Portfolio:
         """D2: the row rebalances when ``rebalance`` is true in any present lane."""
         return any(present[j] and not _isnan(reb[j]) and reb[j] != 0.0 for j in range(self.n))
 
+    def _follow_ups(self, k, x_cost, v, base) -> float:
+        """The equity left on the pre-trade basis (``v``) once the orders that the costs themselves make have a
+        commission per order set aside too: an instrument at its target before the costs is above it after them. Each
+        one can make another, so the count is taken again until it doesn't grow: at most ``k`` times."""
+        idx, w, c = self._idx, self._w, self._c
+        n, left = 0, v
+        for _ in range(k):
+            x = left if base is None else base(left)
+            more = sum(1 for m in range(k) if not self._pays(idx[m], w[idx[m]] * x_cost - c[idx[m]])
+                       and self._pays(idx[m], w[idx[m]] * x - c[idx[m]]))
+            if more <= n:
+                break
+            n, left = more, v - more * self.c_order
+        return left
+
+    def _pays(self, i, d) -> bool:
+        """Whether a change of ``d`` of money in lane ``i`` has a commission per order in ``_cost``."""
+        return not self._p(self._px[i]) > 0.0 or (d != 0.0 and not self._noise(i, d) and self._sends(i, d))
+
     def _only_closes(self, k, equity) -> float:
         """The orders of a row with nothing to size with, and a price at or below 0 (LUC-173) or a holding held
         aside (LUC-176): the lanes of ``_idx[:k]`` whose target is 0 are closed, the others keep their units.
@@ -6771,6 +6790,8 @@ class Portfolio:
                 i = idx[m]
                 acc.add(self._cost(i, ww[i] * x_cost - cv[i]))
             v_after = T - acc.value()
+            if self.c_order != 0.0:
+                v_after = self._follow_ups(k, x_cost, v_after, base)
         else:
             v_after = (solve_equity(T, ww, cv, idx, k, self._cost) if base is None else
                        solve_equity(T, ww, cv, idx, k, self._cost, base))
@@ -6806,6 +6827,8 @@ class Portfolio:
                 d = 0.0
             if self.pre_trade:
                 comm[i] = self._commission(i, ww[i] * x_cost - cv[i])
+                if comm[i] == 0.0 and d != 0.0:  # an order that only the others' costs make pays its own commission
+                    comm[i] = self._comm_at(d, self._p(px[i] + (self.adv if d > 0.0 else -self.adv)))
             if self.at_close:
                 q[i] = d
             else:

@@ -850,6 +850,29 @@ impl Portfolio {
         (0..self.n).any(|j| present[j] && !reb[j].is_nan() && reb[j] != 0.0)
     }
 
+    /// The equity left on the pre-trade basis (`v`) once the orders that the costs themselves make have a commission
+    /// per order set aside too. Each one can make another, so the count is taken again until it doesn't grow: at most
+    /// `k` times. Mirrors `engine_py`'s `_follow_ups`.
+    fn follow_ups(&self, k: usize, x_cost: f64, v: f64, base: impl Fn(f64) -> f64) -> f64 {
+        let (mut n, mut left) = (0usize, v);
+        for _ in 0..k {
+            let x = base(left);
+            let at = |i: usize, x: f64| self.pays(i, self.w[i] * x - self.c[i]);
+            let more = self.idx[..k].iter().filter(|&&i| !at(i, x_cost) && at(i, x)).count();
+            if more <= n {
+                break;
+            }
+            n = more;
+            left = v - more as f64 * self.comm.order;
+        }
+        left
+    }
+
+    /// Whether a change of `d` of money in lane `i` has a commission per order in `cost`.
+    fn pays(&self, i: usize, d: f64) -> bool {
+        self.trade(i, d).is_some() && (d == 0.0 || self.sends(i, d))
+    }
+
     /// The orders of a row with nothing to size with, and a price at or below 0 (LUC-173) or a holding held aside
     /// (LUC-176): the lanes of `idx[..k]` whose target is 0 are closed, the others keep their units.
     /// Returns the turnover (NaN if no lane is closed).
@@ -994,6 +1017,9 @@ impl Portfolio {
                 acc.add(self.cost(i, self.w[i] * x_cost - self.c[i]));
             }
             v_after = t_eq - acc.value();
+            if self.comm.order != 0.0 {
+                v_after = self.follow_ups(k, x_cost, v_after, |x| self.base(x, g, size));
+            }
         } else {
             v_after = solve_equity(t_eq, &self.idx[..k], |i, x| self.cost(i, self.w[i] * self.base(x, g, size) - self.c[i]));
             x_cost = v_after;
@@ -1046,6 +1072,11 @@ impl Portfolio {
             }
             if self.pre_trade {
                 self.q_comm[i] = self.commission(i, self.w[i] * x_cost - self.c[i]);
+                if self.q_comm[i] == 0.0 && d != 0.0 {
+                    // an order that only the others' costs make pays its own commission
+                    let side = if d > 0.0 { self.adv } else { -self.adv };
+                    self.q_comm[i] = self.comm_at(d, self.price_of(self.px[i] + side));
+                }
             }
             if self.at_close {
                 self.q[i] = d;
