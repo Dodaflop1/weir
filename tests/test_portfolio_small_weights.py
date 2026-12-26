@@ -154,6 +154,27 @@ class SmallWeights(unittest.TestCase):
                 np.testing.assert_allclose(f["qty"], [10.0, 5e-7, -5e-7], rtol=0.03, err_msg=basis)
                 self.assertEqual(f["cost"].tolist(), [1e-3] * 3, (engine, basis))
 
+    def test_prices_at_or_below_zero(self):
+        """One instrument's price is 0 or less for some days. Prices and weights stay the same in blocks of five days,
+        so nothing is traded after a block's third, in any instrument; at such a price only a close is an order."""
+        for seed in range(48):
+            g = np.random.default_rng(seed)
+            n, block = int(g.integers(2, 5)), np.arange(40) // 5 * 5
+            c = 50.0 * np.exp(np.cumsum(g.normal(0.0, 0.03, (40, n)), axis=0))[block]
+            c[15:25, 0] = (0.0, -0.01, -3.0, -40.0)[seed % 4]
+            w = np.where(np.arange(40)[:, None] % 5 == 0, g.uniform(0.2, 0.9, (40, n)),
+                         10.0 ** g.uniform(-9, -4, (40, n))[block]) / n
+            short = seed // 4 % 2 == 1
+            book = make(order_fee=5.0, capital=1e6, cash_buffer=0.02, fills="close", long_only=not short,
+                        cost_basis=("solve", "pre_trade")[seed // 8 % 2], absent=("hold", "last_close")[seed // 16 % 2])
+            res = [book.backtest(frame(c, c, w * np.where(short, -1.0, 1.0)), engine=e) for e in ENGINES]
+            for other in res[1:]:
+                pd.testing.assert_frame_equal(res[0].bars, other.bars, check_exact=True)
+            f, units = res[0].fills, res[0].bars["units"].unstack()
+            self.assertTrue(((f["time"] - pd.Timestamp("2024-01-01")).dt.days % 5 < 3).all(), seed)
+            for _, x in f[f["price"] <= 0.0].iterrows():
+                self.assertEqual(units.loc[x["time"], x["instrument"]], 0.0)
+
     def test_an_account_below_zero(self):
         """A short that ruins the account, with a small holding beside it: it is liquidated whole, and then nothing."""
         c = np.array([[10.0, 10.0]] * 3 + [[40.0, 10.0]] * 4)

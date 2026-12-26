@@ -218,6 +218,45 @@ class OneInstrument(unittest.TestCase):
         pd.testing.assert_frame_equal(a, b, check_exact=True)
 
 
+class PricesBelowZero(unittest.TestCase):
+    """A holding whose price fell below 0 after it was bought still carries the rounding of the account."""
+
+    def switches(self, last, k):
+        """Two settings that differ only on the first rows, then are cut to the same ``[0.9, 1e-6]``; the second
+        instrument's price goes to ``last`` after they were bought."""
+        T, seen = 14, []
+        for seed in range(6):
+            g = np.random.default_rng(seed)
+            px = 50.0 * np.exp(np.cumsum(g.normal(0, 0.02, (T, 2)), 0))
+            px[9:, 1] = last * np.linspace(1.0, 1.4, T - 9)
+            idx = pd.MultiIndex.from_product([pd.date_range("2024-01-01", periods=T), ["A", "B"]],
+                                             names=["timestamp", "instrument"])
+            day = np.repeat(np.arange(T), 2)
+            w = np.where(day < 4, 0.45, np.tile([0.9, 1e-6], T))
+            df = pd.DataFrame({"open": px.ravel(), "close": px.ravel(), "w": w, "r": (day < 5) * 1.0,
+                               "early": (day < 4) * 1.0}, index=idx)
+            for e in ENGINES:
+                win = walked(plain_fee, df, [1.0, k], e)[0].iloc[1:]
+                seen.append(win[win["test_start"] > idx.levels[0][9]])
+        return pd.concat(seen)
+
+    def test_rounding_is_not_charged(self):
+        for last in (3.0, -3.0, -0.01, -40.0):
+            win = self.switches(last, 0.5)
+            self.assertGreater(len(win), 20)
+            self.assertEqual(win["switch_orders"].tolist(), [0] * len(win), last)
+            self.assertEqual(win["switch_cost"].tolist(), [0.0] * len(win), last)
+
+    def test_a_real_difference_is(self):
+        """Ten dollars or eleven of an instrument that then falls below 0."""
+        for last in (3.0, -3.0, -40.0):
+            df = one(14, w=1.0, early=1.0, r=np.r_[1.0, np.zeros(13)])
+            df["open"] = df["close"] = np.r_[np.full(8, 50.0), np.full(6, last)]
+            for e in ENGINES:
+                win = walked(lambda k: plain_fee([1e-3, 1.1e-3][int(k)]), df, [0, 1], e)[0].iloc[1:]
+                self.assertEqual(win["switch_orders"].tolist(), [1] * len(win), last)
+
+
 class RealDifferences(unittest.TestCase):
     def orders(self, w0, w1, **kw):
         """The orders and costs of the switches between two settings that always hold ``w0`` and ``w1``."""

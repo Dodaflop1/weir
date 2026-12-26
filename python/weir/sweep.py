@@ -1486,7 +1486,8 @@ class _SwitchCost:
         # the same holdings per unit of equity, reached by different paths, differ by the rounding of the two accounts'
         # sums: nothing to trade, and no commission per order. Opening from 0 and closing to 0 always trade.
         gap, tiny = np.abs(x_new - x_old), engine_py.ORDER_NOISE
-        noise = (gap <= tiny * np.maximum(np.abs(x_old), np.abs(x_new))) | ((px > 0.0) & (gap * px <= tiny * acct))
+        noise = ((gap <= tiny * np.maximum(np.abs(x_old), np.abs(x_new)))
+                 | ((px != 0.0) & (gap * np.abs(px) <= tiny * acct)))
         x_new = np.where(noise & (x_old != 0.0) & (x_new != 0.0), x_old, x_new)
         spec = (h_new if h_new is not None else h_old)[0].spec
         d = x_new - x_old
