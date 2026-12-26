@@ -25,6 +25,7 @@ Everything merged since 0.8.1, up to 25 December 2026. This release adds paper t
 - a strategy has `margin=` and `capacity=`, and a stop, target or breakeven did not fill whole on a bar where the price was already past the liquidation level or reached it later;
 - a program calls `adjusted(..., dividends=True)`, and a dividend and a later split were first applied on the same bar;
 - a strategy or portfolio applies splits, and its live run was restarted with `warmup(old.log, actions=...)` before a split or after one pushed late, was warmed up in parts with the same actions table, was given both `_split=` and the pushed split, or moved between Rust or C and Python with a split still to come;
+- a live run, or an instrument of a live panel, started with a row outside trading hours in the middle of a day, week or month, and `timeframe()` skipped the first whole one after it (point 4 says on which calendars);
 - a strategy or portfolio traded wrongly for another reason in point 4, such as a price at 0 or below, or a futures contract held past its deadline: the state keeps that account.
 
 **Throw one kind of state away yourself, because Weir can't tell that it is wrong:** state that Rust or C saved with 0.8.0 or 0.8.1 for a futures program that uses the time or a calendar. Start the program again from its history. All other live state saved by 0.8.1 loads and goes on as before, and so does the state of an old program file in Rust and C.
