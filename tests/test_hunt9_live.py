@@ -10,6 +10,7 @@
   dates only if there is a split to miss.
 """
 
+import datetime as dt
 import math
 import os
 import sys
@@ -93,11 +94,21 @@ class FlatBy(unittest.TestCase):
 
     def test_an_account_stop_at_the_bars_last_price_is_not_taken_for_it(self):
         """The new position hits the drawdown limit at 20,950, which is also the bar's close: an order that worked
-        inside the bar, with or without a flat-by time later on."""
+        inside the bar, with or without a flat-by time. With 10:00 the flat-by rule would be due at this close."""
         for engine in ENGINES:
-            for flat_by in (None, "12:00"):
+            for flat_by in (None, "12:00", "10:00"):
                 step = fed_chain(buyer(flat_by, max_drawdown=MaxDrawdown(21_000)), roll_day(low=20950), engine)[FILL]
                 self.assertEqual((kinds(step), step.values["rule_fill"]), (["stop", "entry", "unknown"], 20950.0))
+                self.assertEqual(step.on_close, [])
+
+    def test_the_same_on_an_ordinary_bar(self):
+        """No roll: the position opened at 21,000 hits the limit at 20,900, the bar's close, on the last bar in time."""
+        rows = [two(flat(21000), flat(21200)), two((21000, 21000, 20900, 20900), flat(21200))] + [
+            two(flat(20900), flat(21200))] * 5
+        for engine in ENGINES:
+            for flat_by in ("07:00", "12:00", None):  # the bar runs from 05:30 to 06:30
+                step = fed_chain(buyer(flat_by, max_drawdown=MaxDrawdown(2_000)), hand_chain(rows), engine)[1]
+                self.assertEqual((kinds(step), step.values["rule_fill"]), (["entry", "account"], 20900.0))
                 self.assertEqual(step.on_close, [])
 
     def test_every_close_the_broker_makes_is_listed(self):
@@ -293,6 +304,20 @@ class TimesOfDay(unittest.TestCase):
                       [-930, 930], [930.5, 1030.0], ["25:30", "10:30"], ["9", "10"]):
             with self.subTest(level):
                 np.testing.assert_allclose(self.returns(level), self.MANY)
+
+    def test_clear_times_whatever_the_first_level_holds(self):
+        for days in ([1, 2], ["Mon", "Tue"], ["day", "night"], self.DAYS):
+            for level in ([dt.time(9, 30), dt.time(10, 30)], ["09:30", "10:30"], ["9:30 AM", "1:30 PM"],
+                          list(pd.to_timedelta(["9h", "10h"]))):
+                with self.subTest(level, days=days):
+                    np.testing.assert_allclose(self.returns(level, days=days), self.ONE)
+            np.testing.assert_allclose(self.returns([930, 1030], ("day", "time"), days), self.ONE)
+
+    def test_an_instruments_name_comes_before_a_time_in_it(self):
+        for name in ("expiry_time", "expiration_time", "time_series_id"):
+            for level in ([930, 1030], ["A", "B"], list(pd.to_datetime(["2024-03-15", "2024-06-21"]))):
+                with self.subTest(level, name=name):
+                    np.testing.assert_allclose(self.returns(level, ("date", name)), self.MANY)
 
     def test_the_wrong_way_round_is_still_refused(self):
         for level, names in ((self.DAYS, ("permno", "date")), (["09:30", "10:30"], ("symbol", "time"))):

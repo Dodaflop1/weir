@@ -4322,13 +4322,17 @@ def hidden_flat(v: dict, close, t, bar) -> bool:
     """Whether the flat-by rule closed a position at this bar's close in an exit that no column shows: at a futures
     roll's open the old position's exit took the only slot, and an entry then filled. ``rule_fill`` then holds the
     bar's ``close``, which the rule filled at. A stop or an account rule's level inside the bar leaves another price
-    there, or none, and the clock (the bar's time ``t`` and length ``bar``, µs) says whether the rule was due."""
+    there, or none, and the clock (the bar's time ``t`` and length ``bar``, µs) says whether the rule was due.
+    An account limit can close a position at that same price. Then the limit is broken, so this says no: a flat-by
+    close that breaks one itself looks the same, and an order too many is worse than one too few."""
     if close is None or t is None or math.isnan(v["entry_price"]) or v["position"] != 0.0:
         return False
     if not t + 2.0 * bar > v["flat_at"]:  # NaN: no `flat_by`
         return False
     at = v.get("rule_fill", math.nan)
-    if math.isnan(at) or engine_py.FLAT_TIME in (v["exit_reason"], v.get("exit2_reason")):
+    shown = (v["exit_reason"], v.get("exit2_reason"))
+    if math.isnan(at) or engine_py.FLAT_TIME in shown or engine_py.ACCOUNT_EXIT in shown \
+            or v["eval_state"] in (engine_py.S_PAUSED, engine_py.S_FAILED):
         return False
     return math.isclose(at, close, rel_tol=1e-12)
 
