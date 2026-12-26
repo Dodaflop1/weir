@@ -145,6 +145,39 @@ class Futures(unittest.TestCase):
                     self.assertEqual(res.bars["position"].tolist(), [0.0] + [2 * side] * 3 + [-2 * side] * 2)
                     self.assertEqual(res.bars["entry_price"].iat[4], 21_210.0)
 
+    def test_7_per_contract_maintenance_on_the_rolls_bar(self):
+        """10,000 dollars of maintenance a contract. The rate read at 20,000 is 10,000 / (20,000 * 20) = 1/40 of the
+        value. At the roll the next contract opens at 20,200, 1% higher, and the rate is divided by 1.01: 10,000 on
+        404,000.
+
+        Long, on 13,940: 1% lower, at 19,998, the account has 13,940 - 202 * 20 = 9,900, and the maintenance there is
+        1% less than 10,000, the same 9,900: that is the liquidation price. At 1/40 it would be 19,503 / 0.975 =
+        20,003.08, so a low of 20,000 tells them apart.
+        Short, on 14,140: 1% higher, at 20,402, the account has 14,140 - 4,040 = 10,100, and the maintenance is 10,100.
+        At 1/40 it would be 20,907 / 1.025 = 20,397.07, so a high of 20,400 tells them apart."""
+        P, hours = Price(tick=0.25), ("04:30", "05:30", "06:30", "07:30", "08:30", "09:30")
+        for side, capital, near, past, level in ((1.0, 13_940, 20_000.0, 19_990.0, 19_998.0),
+                                                 (-1.0, 14_140, 20_400.0, 20_410.0, 20_402.0)):
+            @strategy(futures=nq(), size=contracts(1), capital=capital,
+                      margin=Margin.per_contract(initial=12_000, maintenance=10_000))
+            def s(t: Time, open: P, high: P, low: P, close: P) -> Orders:
+                return Orders(entry=where(hour(t, CHI) < 6, side, 0.0))
+            for worst, exits in ((near, []), (past, [(level, "liquidation")])):
+                rows = []
+                for hhmm in hours:   # the roll fills at the 08:30 open
+                    t = pd.Timestamp(us(f"2026-12-10 {hhmm}"), unit="us", tz="UTC")
+                    far = worst if hhmm == "08:30" else 20_200.0
+                    rows += [(t, "NQZ26", *[20_000.0] * 4, 1000.0),
+                             (t, "NQH27", 20_200.0, max(20_200.0, far), min(20_200.0, far), 20_200.0, 1000.0)]
+                chain = wf.Chain(pd.DataFrame(rows, columns=["t", "contract", "open", "high", "low", "close", "volume"]),
+                                 table())
+                for engine, res in results(s, chain):
+                    with self.subTest(side=side, worst=worst, engine=engine):
+                        closed = res.trades[res.trades["exit_price"].notna()]
+                        self.assertEqual(list(zip(closed["exit_price"], closed["reason"])), exits)
+                        self.assertEqual(res.bars["position"].tolist(),
+                                         [0.0] + [side] * 3 + [0.0 if exits else side] * 2)
+
 
 class Portfolios(unittest.TestCase):
     def test_4_a_small_closing_order_with_nothing_to_size_with(self):
@@ -201,9 +234,10 @@ class Overflow(unittest.TestCase):
         P, top = Price(tick=1.0), 2.0 ** 53
 
         @signal
-        def s(t: Time, close: P) -> {"two": P, "now": P}:
+        def s(t: Time, close: P) -> {"now": P, "two": P}:
             h = timeframe("1h", bar="15min")
-            return {"two": rolling_sum(h.last(close), 2, on=h), "now": close + close if also_now else close}
+            now = close + close if also_now else close
+            return {"now": now, "two": rolling_sum(h.last(close), 2, on=h)}
         close = np.where(np.isin(np.arange(2400) // 4, hours), top, 0.0)
         data = pd.DataFrame({"close": close}, index=pd.date_range("2024-01-01", periods=2400, freq="15min", tz="UTC"))
         for engine in ENGINES:
@@ -216,7 +250,8 @@ class Overflow(unittest.TestCase):
         for hours, also_now, count, first in (
                 ([99, 100, 299, 300, 301], False, 3, 403),   # hour 100 in the first block, 300 and 301 in the second
                 ([299, 300, 301], False, 2, 1203),           # the second block only: 1,024 + 179
-                ([99, 100], True, 1 + 8, 396)):              # and close + close on the 8 rows of both hours, from 396
+                ([99, 100], True, 1 + 8, 396),               # and close + close on the 8 rows of both hours, from 396
+                ([99], True, 4, 396)):                       # only close + close: the hours, from row 3, add nothing
             for engine, said in self.warned(hours, also_now):
                 with self.subTest(hours=hours, engine=engine):
                     self.assertEqual(len(said), 1)
