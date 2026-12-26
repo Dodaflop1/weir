@@ -36,8 +36,9 @@ def forward_returns(prices, k: int = 1) -> np.ndarray:
     On a panel, indexed by (time, instrument), each instrument's next ``k`` ticks are its own, in time order, and its
     last ``k`` are NaN; the returns are in the order of the rows. A wide table, with a column per instrument, works
     too, and so do one instrument's prices indexed by (date, time of day). If the second
-    level holds numbers such as 930, its name has to say what they are (``time`` or ``instrument``). An array has no
-    index: give a panel's prices as a pandas Series."""
+    level holds numbers such as 930, its name has to say what they are (``time`` or ``instrument``). Hours as numbers (9,
+    10, ...), as ``groupby([index.date, index.hour])`` gives, are read as instruments: name that level ``hour``. An
+    array has no index: give a panel's prices as a pandas Series."""
     index = getattr(prices, "index", None)
     levels = getattr(index, "nlevels", 1)
     if levels == 1:
@@ -45,9 +46,12 @@ def forward_returns(prices, k: int = 1) -> np.ndarray:
     if levels != 2:
         raise ValueError(f"`forward_returns` takes the prices of one instrument, or of a panel indexed by (time, "
                          f"instrument); this index has {levels} levels: {list(index.names)}")
-    from . import checks
-    checks.index_way(index, "prices")
-    if _by_time_of_day(index):  # in the order of its rows
+    from . import checks, index_order
+    level = index.levels[1][np.unique(index.codes[1][index.codes[1] >= 0])]
+    clock = _clock_times(level)
+    if not clock or index_order._says(index.names[0], index_order._INSTRUMENT):  # else no order to doubt
+        checks.index_way(index, "prices")
+    if clock or _named_a_time(level, index.names[1]):  # one instrument's, in the order of its rows
         return _forward_returns(np.asarray(prices), k)
     p = np.asarray(prices, dtype=np.float64)
     out = np.full_like(p, np.nan)
@@ -59,24 +63,26 @@ def forward_returns(prices, k: int = 1) -> np.ndarray:
     return out
 
 
-def _by_time_of_day(index) -> bool:
-    """Whether ``index`` is one instrument's, by (date, time of day): the first level holds dates, and the second is
-    named after a time or an hour, or holds what no instrument is named after: ``datetime.time``, durations within a
-    day, or text such as 9:30, 09:30:00 or 9:30 AM. Whole numbers such as 930, which can be times or ids, are refused
-    unless the names say which."""
+def _clock_times(level) -> bool:
+    """Whether an index's second level holds times of day, which no instrument is named after: ``datetime.time``,
+    durations within a day, or text such as 9:30, 09:30:00 or 9:30 AM."""
+    if level.dtype.kind == "m":
+        return bool(len(level)) and bool(((level >= _dt.timedelta(0)) & (level < _dt.timedelta(days=1))).all())
+    values = level.tolist()
+    return bool(values) and (all(isinstance(v, _dt.time) for v in values) or
+                             all(isinstance(v, str) and _CLOCK.fullmatch(v) for v in values))
+
+
+def _named_a_time(level, name) -> bool:
+    """Whether the second level's name says it is a time or an hour, and not an instrument's, as ``expiry_time`` does.
+    Whole numbers such as 930, which can be times or ids, are refused unless the name says which."""
     from . import index_order
-    dates, level = (lv[np.unique(c[c >= 0])] for lv, c in zip(index.levels, index.codes))
-    if not len(level) or index_order._kind(dates) in (None, "numbers"):
+    if index_order._says(name, index_order._INSTRUMENT):
         return False
-    name = index.names[1]
     if index_order._says(name, _CLOCK_NAME):
         return True
-    if level.dtype.kind == "m":
-        return bool(((level >= _dt.timedelta(0)) & (level < _dt.timedelta(days=1))).all())
     values = level.tolist()
-    if all(isinstance(v, _dt.time) for v in values) or all(isinstance(v, str) and _CLOCK.fullmatch(v) for v in values):
-        return True
-    if not index_order._says(name, index_order._INSTRUMENT) and _clock_numbers(values):
+    if values and _clock_numbers(values):
         some = " and ".join(repr(v) for v in (values[0], values[-1]))
         raise ValueError("`forward_returns` can't tell what the second level of the index holds: numbers such as "
                          f"{some} can be times of day or instruments. Name the levels: `prices.index.names = "
