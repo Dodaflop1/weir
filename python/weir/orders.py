@@ -4196,6 +4196,7 @@ class Step:
     unfilled: list = field(default_factory=list)
     margin: dict | None = None
     evaluation: dict | None = None
+    _waiting = ()  # not a field: the entry that waits for a newer cost, which a paper run's record still lists
 
     def __getitem__(self, k):
         return self.values[k]
@@ -4240,9 +4241,10 @@ def intents(v: dict, cap=None) -> list:
     ``limit``: the limit); with ``expire=`` it carries ``expires_after``, the
     bars it may still fill on. An entry the model cancels or lets expire is
     simply no longer listed: the runner cancels what the model no longer
-    wants. With account rules (design 0037), no entry is listed while the
-    rules block entries on the next bar (``entry_blocked``): a resting entry
-    stays in the model and is listed again once entries are allowed."""
+    wants. ``Step.intents`` also leaves out one that waits for a newer cost
+    (``too_old``). With account rules (design 0037), no entry is listed while
+    the rules block entries on the next bar (``entry_blocked``): a resting
+    entry stays in the model and is listed again once entries are allowed."""
     side = int(v["next_entry"])
     extra = {}
     if cap is not None:
@@ -4281,6 +4283,19 @@ def intents(v: dict, cap=None) -> list:
             out.append({"type": "stop", "side": close_side, "price": v["rule_level"], "qty": abs(v["position"]),
                         "reason": "account"})
     return out
+
+
+def too_old(out, v: dict, old) -> list:
+    """The resting entry among the orders ``out`` (``intents``) of a strategy with ``Costs(max_age=n)``, if a cost is
+    too old for it (design 0039, D4), as a list. The broker looks at the age of the last close with prices, before it
+    reads the next bar's own cost, so the entry can't fill on the next bar whatever comes. It stays in the model, and is
+    listed again at the close that has a valid cost. ``old()``: whether a cost is too old after this bar, asked only
+    when needed: no output has the age. A market entry isn't placed at such a close, and one placed before fills at the
+    next open."""
+    entry = [it for it in out if it["reason"] == "entry" and it["type"] != "market"]
+    if not entry or (v["cost_held"] == 0.0 and not math.isnan(v["equity"])):
+        return []  # nothing rests, or a close with prices where every cost was valid: none has an age
+    return entry if old() else []
 
 
 def account_close(v: dict) -> bool:
@@ -4427,20 +4442,28 @@ def evaluation_view(v: dict) -> dict:
             "level": v["rule_level"], "entries": v["entry_blocked"] == 0.0, "flat_at": flat_at, "trades_left": left}
 
 
-def _step(strategy, v: dict, held=math.nan, t=None) -> "Step":
-    """A ``Step`` from one bar's padded columns. ``held``: ``account_fills``'; ``t``: the bar's time in µs."""
+def _step(strategy, v: dict, held=math.nan, t=None, old=None) -> "Step":
+    """A ``Step`` from one bar's padded columns. ``held``: ``account_fills``'; ``t``: the bar's time in µs; ``old``:
+    ``too_old``'s (None: a step rebuilt from columns, which lists the entry)."""
     m = margin_view(v) if strategy.margin is not None else None
     adverse = strategy.ir.percent_costs or strategy.ir.cost_series
+    cap = None if strategy.capacity is None or strategy._account_params is not None else strategy._capacity_params[0]
+    orders = intents(v, cap)
+    if strategy._account_params is not None and strategy.futures is None:
+        # a futures position can still roll at an open without its other prices
+        orders = flat_intents(orders, v, strategy._account_params[-1], t)
+    waiting = [] if old is None or strategy.costs_used.max_age is None else too_old(orders, v, old)
+    if waiting:
+        orders = [it for it in orders if it not in waiting]
     if strategy._account_params is not None:
-        orders = intents(v)
-        if strategy.futures is None:  # a futures position can still roll at an open without its other prices
-            orders = flat_intents(orders, v, strategy._account_params[-1], t)
-        return Step(v, orders, account_fills(fills(v, adverse=adverse), v, held), on_close(v), margin=m,
-                    evaluation=evaluation_view(v))
-    if strategy.capacity is None:
-        return Step(v, intents(v), fills(v, adverse=adverse), on_close(v), margin=m)
-    cap = strategy._capacity_params[0]
-    return Step(v, intents(v, cap), fills(v, capacity=True, adverse=adverse), on_close(v), unfilled(v), margin=m)
+        out = Step(v, orders, account_fills(fills(v, adverse=adverse), v, held), on_close(v), margin=m,
+                   evaluation=evaluation_view(v))
+    elif cap is None:
+        out = Step(v, orders, fills(v, adverse=adverse), on_close(v), margin=m)
+    else:
+        out = Step(v, orders, fills(v, capacity=True, adverse=adverse), on_close(v), unfilled(v), margin=m)
+    out._waiting = waiting
+    return out
 
 
 class LiveStrategy(LiveSignal):
@@ -4506,7 +4529,14 @@ class LiveStrategy(LiveSignal):
         t = None
         if self.signal._account_params is not None and math.isnan(v["equity"]) and v["position"] != 0.0:
             t = live_split_time(self.signal, named or dict(zip(self._names, values)), required=False)
-        return _step(self.signal, v, held, t)
+        return _step(self.signal, v, held, t, self._old_cost)
+
+    def _old_cost(self) -> bool:
+        """Whether a cost is too old after the last bar (``too_old``), from the broker's state on either engine."""
+        ir, stream = self.signal.ir, self._stream
+        rows = getattr(stream, "rows", None)  # the Python engine's own; a Rust stream's are in its snapshot
+        kernels = rows.fns if rows is not None else engine_py.PyStream.kernels_in(ir, stream.snapshot())
+        return kernels[next(i for i, n in enumerate(ir.nodes) if n.op == "broker")]._stale()
 
     def _position(self) -> float:
         """The position before the next bar, for a strategy with account rules (else NaN: nothing needs it, and a live

@@ -7676,6 +7676,18 @@ class PyStream:
         r.finish()
         return s
 
+    @classmethod
+    def kernels_in(cls, ir, data) -> list:
+        """The kernels, one per node, in ``data``, a snapshot either engine just made of a stream of ``ir``. What comes
+        after them (events, a chain's stage) isn't read, so a futures program needs no chain."""
+        s = cls(ir)
+        r, _, _ = _snap.open_snapshot(data, _snap.KIND_STREAM, _snap.header_of(data)["fingerprint"],
+                                      [i for i, _ in s._times])
+        for _ in s._times:
+            _load_time(r)
+        s.rows.load(r)
+        return s.rows.fns
+
     def update(self, inputs) -> float:
         """One tick; the first output (the only one for most signals)."""
         inputs = [float(v) for v in inputs]  # what isn't a number is refused here, before any node runs

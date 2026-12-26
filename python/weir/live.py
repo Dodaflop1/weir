@@ -2079,10 +2079,22 @@ class LivePanelStrategy(SplitsMixin, LivePanel):
         out = self._checked_update(t, rows)
         names = self.signal.output_names
         steps, equity, cash = {}, NAN, NAN
+        lanes = []
+
+        def old(inst) -> bool:
+            """Whether a cost of ``inst`` is too old after this update (``orders.too_old``), from its broker's
+            state on either engine; a Rust stream's snapshot is read once."""
+            if not lanes:
+                stream = self._stream
+                lanes.append(stream if hasattr(stream, "_lanes")
+                             else self.signal._program(None).restore_panel(stream.snapshot()))
+            nodes = self.signal.ir.nodes
+            at = next(i for i, n in enumerate(nodes) if n.op == "broker")
+            return lanes[0]._lanes[self._lane[inst]].kernels[at]._stale()
         for inst, v in out.items():
             vals = self.signal._pad_values(dict(zip(names, map(float, v))))
             equity, cash = vals.pop("account_equity"), vals.pop("account_cash")
-            steps[inst] = _step(self.signal, vals)
+            steps[inst] = _step(self.signal, vals, old=lambda inst=inst: old(inst))
         return PanelStep(t, steps, equity, cash)
 
     def warmup(self, data, **events):
