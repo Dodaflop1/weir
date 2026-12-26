@@ -234,6 +234,26 @@ class Funding(unittest.TestCase):
                           (self.EVENTS[:1].drop(columns="instrument"), {})):
             self.assertAlmostEqual(float(funding_per_bar(given, bars(), bar="1D", **kw).sum()), 1.0)
 
+    def test_an_instrument_no_event_names(self):
+        got, said = told(lambda: funding_per_bar(self.EVENTS, bars(), bar="1D", instrument="Z"))
+        self.assertEqual(float(got.sum()), 0.0)
+        self.assertEqual(len(said), 1, said)
+        self.assertIn("W0918: the events table has no event for instrument 'Z', only for X, Y", said[0])
+        for given, name in ((self.EVENTS, "X"), (self.EVENTS[:0], "Z"),
+                            (self.EVENTS[:1].drop(columns="instrument"), "Z")):
+            self.assertEqual(told(lambda: funding_per_bar(given, bars(), bar="1D", instrument=name))[1], [])
+
+    def test_events_of_instruments_the_panel_does_not_have(self):
+        for names, others in ((["A.US", "B.US"], "2 event(s) for instrument(s) with no rows in the bars (A.US, B.US)"),
+                              (["A", "B.US"], "1 event(s) for instrument(s) with no rows in the bars (B.US)")):
+            ev = self.EVENTS.assign(instrument=names)
+            got, said = told(lambda: funding_per_bar(ev, panel(), bar="1D"))
+            self.assertAlmostEqual(float(got.sum()), 1.0 if "A" in names else 0.0)
+            self.assertEqual(len(said), 1, said)
+            self.assertIn(f"W0918: the events table has {others}: they are never charged", said[0])
+        for ev in (self.EVENTS.assign(instrument=["A", "B"]), self.EVENTS[:1].assign(instrument="A"), self.EVENTS[:0]):
+            self.assertEqual(told(lambda: funding_per_bar(ev, panel(), bar="1D"))[1], [])
+
 
 if __name__ == "__main__":
     unittest.main()

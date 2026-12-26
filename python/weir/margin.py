@@ -46,10 +46,12 @@ Everything else in this module is private and may change in any release.
 from __future__ import annotations
 
 import math
+import warnings
 
 import numpy as np
 
 from . import clock
+from .diagnostics import WeirWarning
 from .frames import one_column
 from .panel import named
 
@@ -114,11 +116,15 @@ def funding_per_bar(events, bars, *, bar, instrument=None):
     no marks. Whole-number times, in either, are microseconds since 1970. ``bar``: the bar length (``"1D"``, ``"15min"``, ...), the same as
     the strategy's ``bar=``. ``instrument``: for one instrument's bars, the
     name its events carry; needed when they are of several instruments.
+    Events of an instrument the bars don't have, and an ``instrument`` that no
+    event names, warn W0918.
 
     Returns a float Series aligned with ``bars.index``, named ``funding``."""
     import pandas as pd
 
     from . import checks
+    from .actions import strangers
+    from .engine_py import _user_stacklevel
     from .orders import _duration_us
 
     bar_us = _duration_us(bar, "bar")
@@ -149,6 +155,7 @@ def funding_per_bar(events, bars, *, bar, instrument=None):
         t_all = _us(index.get_level_values(0), "the index")
         checks.time_unit("the index", index.levels[0], t_all)
         insts = np.asarray(index.get_level_values(1), dtype=object)
+        strangers(ev, insts.tolist(), "the events table", "in the bars", "they are never charged")
         close_all = bars["close"].to_numpy(dtype=float) if not has_mark else np.zeros(len(bars))
         for name in pd.unique(insts):
             rows = np.flatnonzero(named(insts, name))
@@ -165,6 +172,11 @@ def funding_per_bar(events, bars, *, bar, instrument=None):
             raise ValueError(f"the events are of {len(set(names.tolist()))} instruments, but the bars have one: say "
                              "which with `instrument=`, or pass its events only")
         sel = np.ones(len(known_all), dtype=bool) if instrument is None or names is None else named(names, instrument)
+        if len(sel) and not sel.any():
+            others = sorted({str(v) for v in names.tolist()})
+            warnings.warn(f"W0918: the events table has no event for instrument {instrument!r}, only for "
+                          f"{', '.join(others[:5])}{', ...' if len(others) > 5 else ''}: nothing is charged. Check the "
+                          "instrument labels", WeirWarning, stacklevel=_user_stacklevel())
         close = bars["close"].to_numpy(dtype=float) if not has_mark else np.zeros(len(bars))
         out = _one(t_us, close, known_all[sel], products[sel], has_mark, bar_us)
     return pd.Series(out, index=index, name="funding")
