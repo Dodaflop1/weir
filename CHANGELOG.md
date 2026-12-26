@@ -31,7 +31,7 @@ Everything merged since 0.8.1, up to 26 December 2026. This release adds paper t
 
 **Throw one kind of state away yourself, because Weir can't tell that it is wrong:** state that Rust or C saved with 0.8.0 or 0.8.1 for a futures program that uses the time or a calendar. Start the program again from its history. All other live state saved by 0.8.1 loads and goes on as before, and so does the state of an old program file in Rust and C.
 
-**2. Saved program files.** 0.9.0 reads every file an older Weir saved. Portfolios (except those with `absent="last_close"`, which only run as a backtest) and the strategies in the second point above are now saved as **file format 27**, which 0.8.1 and older refuse. So upgrade the Rust crate or the C library before you give it such a file. A file saved before keeps its old sizing and funding, its old `vwap()` answer, its old `session_open()` and `session_close()` answers around a clock change and its old CME hours, until you save it again from Python. The corrections for prices at 0 or below and for futures apply to old files too.
+**2. Saved program files.** 0.9.0 reads every file an older Weir saved. Portfolios (except those with `absent="last_close"`, which only run as a backtest) and the strategies in the second point above are now saved as **file format 27**, which 0.8.1 and older refuse. So upgrade the Rust crate or the C library before you give it such a file. A file saved before keeps its old sizing and funding, its old `vwap()` answer, its old `session_open()` and `session_close()` answers around a clock change and its old CME hours, until you save it again from Python. The corrections for prices at 0 or below and for futures apply to old files too, and so do those for `flat_by=` (proposed wording).
 
 **3. Code and data to change.**
 
@@ -43,10 +43,11 @@ Everything merged since 0.8.1, up to 26 December 2026. This release adds paper t
 - **Rust:** two methods are gone. Some types can no longer be built with a struct literal, and need `..` or a `_` arm in a pattern.
 - **C:** nothing breaks. Move off the 13 functions now marked private.
 - **Data:** some bad values that were accepted are now refused, with the reason:
-  - in any data: a column that is there twice, if the program reads it; an array with several columns where one is expected; a fractional or infinite `Category`; text or date labels in a `Category` that a program compares with a number or returns; one instrument's data that is newest first;
+  - in any data: a column that is there twice, if the program reads it; an array with several columns where one is expected; a fractional or infinite `Category`; text or date labels in a `Category` that a program compares with a number or returns; one instrument's data that is newest first; a panel indexed by instrument, then time (proposed wording);
   - in an event table: an infinite `revision`; text with a time of day under `dates="end"`;
   - in an actions table without `tz=`: a numpy array of days, or a text date such as `"1/3/2024"`;
   - live: a `_split` that is blank, 0, negative or infinite; a date for an action's `effective` or `known_at`; labels in the `Category` field of a panel's event table.
+- **Scripts:** `weir` without a command, or with a mistyped one, now exits with code 4, not 2. (Proposed wording.)
 - **The `calendars` extra** needs `exchange_calendars` 4.13.3 or later, and so numpy 1.26.4 or later.
 
 **4. Results that can change.** Run a backtest again if it has one of these. Each entry under Fixed says exactly who is affected.
@@ -61,6 +62,7 @@ Everything merged since 0.8.1, up to 26 December 2026. This release adds paper t
 - A strategy with `capacity=` whose exits took several fills.
 - A strategy on a tick grid that applies splits, with a `stop_limit()` entry waiting across one.
 - A panel whose instruments are named with tuples.
+- A panel indexed by instrument, then time. It is now refused, or gives a warning (W0984); its results were wrong. (Proposed wording.)
 - A price or a fill at 0 or below, or `Margin.per_contract` at a price so low that the run warned W0916.
 - A strategy or portfolio that applies splits from an actions table with `known_at` and `effective` columns.
 - `adjusted(..., dividends=True)` where a dividend and a later split are first applied on the same bar: there is no bar between them, or the dividend was announced late.
@@ -96,7 +98,7 @@ Everything merged since 0.8.1, up to 26 December 2026. This release adds paper t
 - The `rule_level` column on a trading day's last bar, with `account_rules=` and a position held overnight.
 - A strategy with `flat_by=` in its `account_rules=`, on data where a day ends early while a position is open. (Proposed wording.)
 
-In other cases the account was right but the reports weren't: the trades, the figures in `stats()` that count them, `res.costs()` and `res.excursions()`. That happened with splits, with futures rolls, with `account_rules=` and a cost charged on open positions (proposed wording), after a second `warmup()`, and with `absent="last_close"`. Some confidence intervals and benchmark figures can differ in their last few digits.
+In other cases the account was right but the reports weren't: the trades, the figures in `stats()` that count them, `res.costs()` and `res.excursions()`. That happened with splits, with futures rolls, with `account_rules=` and a cost charged on open positions, with `flat_by=` and a cost that changes by time of day (both: proposed wording), after a second `warmup()`, and with `absent="last_close"`. Some confidence intervals and benchmark figures can differ in their last few digits.
 
 ### Breaking changes (Rust)
 
