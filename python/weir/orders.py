@@ -3883,10 +3883,11 @@ class Result(Tables):
         return excursions.table(b, inputs, self.strategy, self.trades, self._split, self._seed)
 
     def _fed(self, layout) -> list:
-        """The input columns of ``layout`` as this warmup fed them: with its own ``_split``, which may come from an
-        action pushed before it."""
+        """The columns of ``layout`` as this warmup fed them: with its own ``_split``, which may come from an action
+        pushed before it, and the calendar's after the inputs."""
+        inputs = self.strategy.inputs
         return [self._split if n == SPLIT_INPUT and self._split is not None else a
-                for (n, _), a in zip(self.strategy.inputs, layout.arrays)]
+                for (n, _), a in zip(inputs, layout.arrays)] + list(layout.arrays[len(inputs):])
 
     def excursion_summary(self, data=None, **cols):
         """The medians of ``excursions()`` for all trades, the winners and the losers (``weir.excursions.summary``):
