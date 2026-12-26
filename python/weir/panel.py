@@ -110,8 +110,26 @@ class Long:
         return len(self.index)
 
 
-def _time_us(values, what) -> np.ndarray:
-    return clock.to_us(values, what)
+def _time_us(values, what, data=None) -> np.ndarray:
+    """``clock.to_us``. With ``data``, a wide input's name or ``""`` for a long panel, text that isn't a number is an
+    error that names the index and says how to put it right."""
+    try:
+        return clock.to_us(values, what)
+    except ValueError:
+        text = next((v for v in values if isinstance(v, str) and not _number(v)), None)
+        if text is None or data is None:
+            raise
+    fix = (f"{data}.index = pd.to_datetime({data}.index)" if data else
+           "data.index = data.index.set_levels(pd.to_datetime(data.index.levels[0]), level=0)")
+    raise ValueError(f"{what} holds text, such as {text!r}, not times. Turn it into times first: `{fix}`")
+
+
+def _number(text) -> bool:
+    try:
+        float(text)
+    except ValueError:
+        return False
+    return True
 
 
 def from_long(df, cols: dict, ordered: bool = False) -> Long:
@@ -146,7 +164,7 @@ def from_long(df, cols: dict, ordered: bool = False) -> Long:
             level_us = None
     if level_us is None:
         times = idx.get_level_values(0)
-        us = _time_us(times, what)
+        us = _time_us(times, what, "")
         long = Long(us, None, None, src, idx, times)
     else:
         long = Long(None, None, None, src, idx, None,
@@ -194,7 +212,7 @@ def from_wide(data, cols: dict, ordered: bool = False) -> Long:
             raise ValueError(f"wide input `{name}` has instrument {dup!r} twice")
         found = None if ordered else index_order.refuse(f.index, f"wide input `{name}`", name, columns=f.columns)
         order = order or (found and (found, f"wide input `{name}`", name))
-        us = _time_us(f.index, f"the index of `{name}`")
+        us = _time_us(f.index, f"the index of `{name}`", name)
         back = np.flatnonzero(np.diff(us) < 0)
         if len(back):
             i = int(back[0]) + 1
