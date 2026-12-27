@@ -24,6 +24,9 @@ digests are the same bits on every machine.
 **Recorded again when main (``75d596f``) was merged,** before this phase's release: main's fixes change the snapshots of
 strategies that apply splits, and `rule_level` on a trading day's last bar with a position held (design 0042, "the
 account stop after a day's last bar"). No other column of any bar changed, and no other digest.
+
+**And for §18's whole lots after a cut:** `wide3`, `wide13`, `wide21`, `wide22`, `wide30` and `wide_panel4`, which have a
+lot and margin or a volume cap. No other program changed.
 """
 
 import json

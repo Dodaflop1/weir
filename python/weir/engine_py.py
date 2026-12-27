@@ -4668,6 +4668,16 @@ class Broker:
             return NAN  # nothing to take a percentage of, with margin too: the order can't be sized
         return self._size_units(side, px, stop, size, equity)
 
+    def _cut_lots(self, q, out):
+        """An entry's quantity after a margin cut or a volume cap, toward zero to whole lots again (design 0036, §18):
+        a venue doesn't fill part of a lot. Nothing left is an entry of 0 lots (W0953). Exits are never rounded."""
+        if not self.sizing or q == 0.0:
+            return q
+        cut = self._whole_lots(q, self.pend_lot)
+        if cut == 0.0:
+            self._zero_lots(out)
+        return cut
+
     def _zero_lots(self, out) -> None:
         """An entry whose quantity is 0 lots (W0953), or 0 whole contracts (design 0038, D7)."""
         out[self.o_size + 2] = 1.0
@@ -5079,13 +5089,14 @@ class Broker:
             q = self._margin_cut(q, px, out)  # design 0022, §3.3: after the size, before the volume cap
             if self.roll:  # design 0038, D7: the cut rounds toward zero, to whole contracts
                 q = float(math.trunc(q))
+            q = self._cut_lots(q, out)
         if self.roll and valid and q == 0.0 and not self._at_limit(side):
             out[self.o_roll + 3] = 1.0  # design 0038, D7: a size that rounds to 0 contracts places nothing
         if self.capacity and valid:
             out[18] = q
         fill = px
         if not _isnan(q) and q != 0.0 and self.capacity:
-            q = self._capped(q, W)
+            q = self._cut_lots(self._capped(q, W), out)
             if q != 0.0:
                 u = self.u + abs(q)
                 imp = self._impact(raw, W, u)

@@ -277,6 +277,8 @@ pub(crate) enum Bug {
     /// After an add inside a bar, the path still ends at the open: a leg the add gave units to fills at a price the
     /// bar passed before it, or never, instead of on the rest of the path.
     HeldFromOpenAfterAdd,
+    /// An entry cut by margin or a volume cap left at a fraction of a lot.
+    PartOfALotAfterACut,
     /// The legs' quantities kept when the position adds.
     LegsNotResizedByAdd,
     /// `from_entry` levels fixed with the first entry kept after an add, instead of priced from the new average.

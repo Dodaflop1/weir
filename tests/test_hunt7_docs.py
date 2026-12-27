@@ -235,8 +235,10 @@ class Stops(unittest.TestCase):
                                (prog(once, exits_on_fill_bar=True), 98.0),
                                (prog(always, target=True), None),               # a blank target keeps the stop out too
                                (prog(always, target=True, frozen=True), 98.0)):
-                with self.subTest(engine, want=want), only():
-                    res = made.backtest(bars(low_on_fill=99.0), engine=engine)
+                with self.subTest(engine, want=want):
+                    with only("W0949") as seen:  # design 0036, §18: a trade that never had the stop
+                        res = made.backtest(bars(low_on_fill=99.0), engine=engine)
+                    self.assertEqual(seen, {"W0949"} if want is None else set())
                     self.assertEqual(res.bars["position"].tolist()[3:], [1.0] * 5)
                     levels = res.bars["stop"].tolist()[3:]
                     self.assertTrue(all(math.isnan(x) if want is None else x == want for x in levels), levels)

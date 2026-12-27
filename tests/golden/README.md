@@ -409,6 +409,8 @@ infinite, and buys that cost more than the cash. `v30_sizing_panel` is sleeves
 on five instruments, stop-and-reverse sized by a percent of equity series at
 the decision, a lot per instrument from an input (one has none), and margin
 cutting some at the fill.
+Before their release, `v30_sizing_panel`'s outputs were written again: an entry
+that margin cuts is whole lots now (design 0036, §18).
 
 `v31_trade_state` and `v31_trade_state_panel` hold design 0036's trade state
 (phase 4): IR 31, the `trade` op and bit 15 of the flag word. Both were written

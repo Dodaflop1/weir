@@ -315,6 +315,7 @@ class Compatibility(unittest.TestCase):
         account += [f"explain_{c}" for c in ("W0233", "W0952", "W0953", "W0954")]  # design 0036's phase 3: sizing
         account += [f"explain_{c}" for c in ("W0230", "W0231")]  # design 0036's phase 4: trade state
         account += [f"explain_{c}" for c in ("W0956",)]  # design 0036's phase 5: scaling
+        account += [f"explain_{c}" for c in ("W0949", "W0957")]  # design 0036, §18: a trade without its stop, a dead entry
         account += ["explain_W0917", "explain_W0919"]  # the documentation check before 0.9.0: two live warnings had no explanation
         account += [f"explain_W0{c}" for c in (937, 938, 939, 983, 984)]  # how a table is laid out
         self.assertEqual(sorted(set(now) - set(before)),

@@ -1151,7 +1151,9 @@ EXPLANATIONS["W0953"] = """Runtime warning: entries whose size rounded to 0 lots
 With `lot=` (design 0036, D5) every size is rounded toward zero to whole lots:
 $50 of a $60 share in lots of 1 is 0 shares, so nothing is bought. With
 `size_at="decision"` the order is never placed; sized at the fill, it goes out
-and buys nothing. Size larger, or use the venue's own, smaller lot. `size_zero`
+and buys nothing. So is an entry that a volume cap or the initial margin cuts
+to less than one lot at the fill. Size larger, or use the venue's own, smaller
+lot. `size_zero`
 marks the bars; the warning comes once per backtest with the count and the
 first bar."""
 
@@ -1219,6 +1221,53 @@ Thin stocks have minutes without a trade, and many vendors send no bar for
 them: then there is nothing to do. Otherwise look at the feed, or at the
 calendar if whole hours or days are missing. A bar that comes after a later one
 was used is late, not missing twice: it is dropped, with W0903."""
+
+
+EXPLANATIONS["W0949"] = """Runtime warning: trades that never had the stop the strategy sets.
+
+(Proposed wording.)
+
+The strategy gives `stop=`, but some trades ran without a stop from their
+first bar to their last. A live account would have had no protection either.
+
+The usual causes:
+
+- The stop is given only on the signal's bar, `stop=where(signal, level,
+  nan)`. It is read again at every close of the trade, where it is NaN. Use
+  `frozen=True`, which reads it once, at the close that decides the entry.
+- The target is NaN there. The two are set together, so a blank target keeps
+  the stop out too.
+- The stop reads the trade before there is one. `stop=where(trade.open_r >
+  1.0, a, b)` is NaN when the entry is decided, so the trade opens without a
+  stop, its R is NaN, and the stop stays NaN. Say what holds without a
+  position: `where(both(trade.in_position, trade.open_r > 1.0), a, b)`.
+- The stop needs history, or a column, that isn't there yet.
+
+A stop that is missing on some bars of a trade, but not on all, isn't counted.
+Neither is a trail that waits for its `activate=` price, a trade that opened
+and closed before any close, nor one already open when the data begin. If
+some trades are meant to have no stop, the warning can be ignored. It comes
+once per backtest, with the count and the first trade."""
+
+
+EXPLANATIONS["W0957"] = """Runtime warning: an entry that can never open a trade.
+
+(Proposed wording.)
+
+The entry reads the strategy's own trade in a way that never holds without
+one, so the first trade never comes. Without a position, `trade.bars`, the
+prices and the profits are NaN, and a comparison with NaN is NaN, not false:
+`entry=~(trade.bars >= 3.0)` is NaN, and buys nothing. An entry that asks for
+`trade.in_position` waits for a position too. The same goes for a size or an
+entry price that is NaN without a position, and for `size=risk(...)` when the
+stop is: there is no distance to work out the size from.
+
+Say what holds without a position: `either(~trade.in_position, trade.bars <
+3.0)`, or `where(both(trade.in_position, trade.open_profit < 0.0), 0.0, 1.0)`.
+
+Weir works this out from the rules, not from the data, so a strategy that
+merely found no entry isn't warned about. It comes once per backtest that
+made no trade."""
 
 
 EXPLANATIONS["W0950"] = """Runtime warning: fills at the open capped by the fill bar's own volume.

@@ -2275,6 +2275,20 @@ impl Broker {
         if self.sizing && q.abs() < f64::INFINITY { lot_units(q, lot) } else { q }
     }
 
+    /// An entry's quantity after a margin cut or a volume cap, toward zero to whole lots again (design 0036, §18): a
+    /// venue doesn't fill part of a lot. Nothing left is an entry of 0 lots (W0953). Exits are never rounded.
+    #[inline]
+    fn cut_lots(&mut self, q: f64) -> f64 {
+        if !self.sizing || q == 0.0 || planted(Bug::PartOfALotAfterACut) {
+            return q;
+        }
+        let cut = self.whole_lots(q, self.pend_lot);
+        if cut == 0.0 {
+            self.zero_lots();
+        }
+        cut
+    }
+
     #[inline]
     fn size_units(&self, side: f64, px: f64, stop: f64, size: f64, equity: f64) -> f64 {
         let m = self.size_mode;
@@ -2907,6 +2921,7 @@ impl Broker {
             if self.roll.is_some() {
                 q = q.trunc() + 0.0; // design 0038, D7: the cut rounds toward zero, to whole contracts
             }
+            q = self.cut_lots(q);
         }
         if self.roll.is_some() && valid && q == 0.0 && !self.at_limit(side) {
             self.out[O_ROLL + 3] = 1.0; // design 0038, D7: a size that rounds to 0 contracts places nothing
@@ -2919,6 +2934,7 @@ impl Broker {
         if let Some(cap) = &capacity {
             if !q.is_nan() && q != 0.0 {
                 q = self.capped(cap, q, w);
+                q = self.cut_lots(q);
                 if q != 0.0 {
                     let u = self.u + q.abs();
                     imp = self.impact(cap, raw, w, u, overflow, row);
@@ -6313,6 +6329,47 @@ mod tests {
             .or_else(|| differs_bits("0 lots counted", o6[O_SIZING + 2], 1.0))
             .or_else(|| differs_bits("0 lots placed nothing", o6[8], 0.0))
             .or_else(|| differs_bits("a NaN size counted", o7[O_SIZING + 1], 1.0))
+    }
+
+    /// 500 units asked in lots of 100: 10% of 1,234 is one lot, 10% of 600 none, counted; $1,000 at 50% margin and
+    /// $7 is two. An exit is never rounded.
+    fn cut_lots_mismatch() -> Option<String> {
+        let sizing = Some(Sizing { series: true, at_decision: false });
+        let args: Vec<usize> = (0..N_ARGS + 5).collect();
+        let run = |volumes: [f64; 3]| {
+            let capacity = Some(Capacity::new(0.1, 0.0, 0.0).unwrap());
+            let mut b = Broker::with_blocks(&args, &eparams(0.0), None, Blocks { capacity, sizing, ..Blocks::default() })
+                .unwrap();
+            let mut last = NAN;
+            volumes.map(|v| {
+                let (entry, exit) = if last.is_nan() { (1.0, 0.0) } else { (0.0, 1.0) };
+                b.step(&[7.0, 7.0, 7.0, 7.0, entry, exit, NAN, NAN, NAN, 0.0, NAN, last, v, 0.0, 500.0, 100.0]);
+                last = v;
+                b.out
+            })
+        };
+        let some = run([1_234.0, 333.0, 1_000.0]);
+        let none = run([600.0, 600.0, 600.0]);
+        let margin = Margin::new(&[0.5, 0.1, NAN, NAN, 0.0, 0.0]).ok();
+        let mut p = eparams(0.0);
+        p[4] = 1_000.0;
+        let mut m = Broker::with_blocks(&args[1..], &p, None, Blocks { margin, sizing, ..Blocks::default() }).unwrap();
+        let mut cut = [NAN; N_OUT];
+        for entry in [1.0, 0.0] {
+            m.step(&[7.0, 7.0, 7.0, 7.0, entry, 0.0, NAN, NAN, NAN, 0.0, NAN, NAN, NAN, 500.0, 100.0]);
+            cut = m.out;
+        }
+        differs_bits("a volume cap", some[1][12], 100.0)
+            .or_else(|| differs_bits("its exit, capped at 33.3", some[2][O_CAPACITY + 1], -(0.1 * 333.0)))
+            .or_else(|| differs_bits("nothing left", none[1][12], NAN))
+            .or_else(|| differs_bits("nothing left is 0 lots", none[1][O_SIZING + 2], 1.0))
+            .or_else(|| differs_bits("a margin cut", cut[12], 200.0))
+    }
+
+    #[test]
+    fn a_cut_entry_is_whole_lots_again() {
+        assert_eq!(cut_lots_mismatch(), None);
+        crate::panel_tests::assert_caught(Bug::PartOfALotAfterACut, cut_lots_mismatch);
     }
 
     fn sizing_goldens_mismatch() -> Option<String> {

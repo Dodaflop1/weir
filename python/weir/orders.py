@@ -32,7 +32,7 @@ from fractions import Fraction
 
 import numpy as np
 
-from . import checks, durations, engine_py, frames, panel, scaling
+from . import checks, durations, engine_py, frames, order_checks, panel, scaling
 from .relative import Tables, extend, from_opening, stats
 from .compiler import _STATE, CS_OPS, MULTI_OUT, LiveSignal, Signal, _ast_loc, _engine
 from .diagnostics import Diagnostic, WeirError, caller_loc
@@ -1782,7 +1782,7 @@ class Strategy(Signal):
                          ["`open_volume` is the volume that caps fills at the open (design 0021, D2): give the "
                           "strategy `capacity=Capacity(...)`, or drop it"]))
             return None
-        cap_args = ()
+        cap_args, lot_known = (), None
         if self.capacity is not None:
             ov = volume if o.open_volume is None else self._series(o.open_volume, "open_volume", Volume, math.nan)
             if ov is None:
@@ -1791,6 +1791,8 @@ class Strategy(Signal):
             # the open reference is read at the decision close: its value from the bar before the fill (D2)
             ref, latched = _open_reference(ov, ohlc)
             cap_args = (ref, volume, delist if delist is not None else false)
+            if isinstance(self.lot, str):  # the lot of an entry waiting for the next open: the live intents round to it
+                lot_known = _open_reference(lot, ohlc)[1]
         margin_args, fin_args = self._margin_args(o)
         if margin_args is None:
             return None
@@ -1916,6 +1918,8 @@ class Strategy(Signal):
             # design 0021: the bar's volume, and the open reference read at this close (it caps the next open's
             # fills): the live intents' max_qty and res.capacity read them
             out["volume"], out["open_volume"] = volume, latched
+            if lot_known is not None:
+                out["lot"] = lot_known
         if delist is not None:
             # the account: every sleeve's latest equity / cash, summed in lane order (design 0004, D7)
             nan = (Expr("const", (), (math.nan,), Category, None), Expr("const", (), (math.nan,), Bool, None))
@@ -2230,6 +2234,7 @@ class Strategy(Signal):
         """The broker's runtime warnings, once per backtest: W0952 to W0955 (design 0036), capacity's (0021), margin's
         and financing's (0022)."""
         _warn_stop_limits(self, res.bars, stacklevel)
+        order_checks.warn(self, res, stacklevel)
         if self.ir.sizing:
             _warn_sizing(self, res.bars, stacklevel)
         if self.ir.scaling:
@@ -2374,8 +2379,9 @@ def strategy(fn=None, *, name=None, fills="tradingview", size=None, costs=None, 
     ``lot``: the smallest quantity traded, e.g. ``lot=1`` for whole shares, or
     the name of a ``Volume`` input with each instrument's lot: every entry's
     size is rounded toward zero to whole lots, and one that rounds to 0 places
-    nothing (W0953). A volume cap (``capacity=``) or an initial-margin cut
-    (``margin=``) at the fill comes after the rounding.
+    nothing (W0953). An entry that a volume cap (``capacity=``) or the initial
+    margin (``margin=``) cuts at the fill is rounded down to whole lots again;
+    an exit is never rounded.
 
     ``sleeves``: run on many instruments (design 0004, D7). Each instrument
     gets its own broker and a fixed sleeve of ``capital / sleeves``; the
@@ -4717,6 +4723,8 @@ def intents(v: dict, cap=None, pyramiding=1) -> list:
     simply no longer listed: the runner cancels what the model no longer
     wants. With ``size_at="decision"`` (design 0036, D5) an entry carries
     ``qty``, the quantity decided for it (``entry_size``), the one to send.
+    With ``lot=`` and ``capacity=``, ``Step.intents`` has a market entry's
+    ``qty`` and ``max_qty`` after the cap, in whole lots (``whole_lots``).
     ``Step.intents`` also leaves out one that waits for a newer cost
     (``too_old``). With account rules (design 0037), no entry is listed while the rules block
     entries on the next bar (``entry_blocked``): a resting entry stays in the
@@ -4811,6 +4819,28 @@ def too_old(out, v: dict, old) -> list:
     if not entry or (v["cost_held"] == 0.0 and not math.isnan(v["equity"])):
         return []  # nothing rests, or a close with prices where every cost was valid: none has an age
     return entry if old() else []
+
+
+def whole_lots(out, v: dict, lot) -> list:
+    """The orders ``out`` (``intents``) of a strategy with ``capacity=`` and ``lot=``, a market entry's quantities in
+    whole lots, as the model fills them at the next open (design 0036, §18). The budget there, less what a reversal
+    sells first to close, goes down to whole lots: ``max_qty`` is that and the units to close, and ``qty`` (with
+    ``size_at="decision"``) the new position's units, at most that. An entry with no lot left isn't listed, but for a
+    reversal, which still closes. An order that fills inside the bar is cut by a volume nobody knows yet."""
+    entry = next((it for it in out if it["type"] == "market" and it["reason"] == "entry"), None)
+    if entry is None:
+        return out
+    budget = entry["max_qty"]
+    close = abs(v["position"]) if v["position"] * entry["side"] < 0.0 else 0.0
+    room = budget - close
+    if not room > close * engine_py.LEVEL_SNAP:  # as the broker's own cap reads what is left (``Broker._capped``)
+        room = 0.0
+    if room < math.inf:
+        room = engine_py.lot_units(room, lot)
+    cut = {**entry, "max_qty": min(budget, close + room)}
+    if "qty" in entry:
+        cut["qty"] = min(entry["qty"], room)
+    return [cut if it is entry else it for it in out if it is not entry or close > 0.0 or room > 0.0]
 
 
 def account_close(v: dict) -> bool:
@@ -4996,6 +5026,8 @@ def _step(strategy, v: dict, held=math.nan, t=None, old=None, close=None) -> "St
     if strategy._account_params is not None and strategy.futures is None:
         # a futures position can still roll at an open without its other prices
         orders = flat_intents(orders, v, strategy._account_params[-1], t)
+    if cap is not None and strategy.lot is not None:
+        orders = whole_lots(orders, v, v["lot"] if isinstance(strategy.lot, str) else float(strategy.lot))
     waiting = [] if old is None or strategy.costs_used.max_age is None else too_old(orders, v, old)
     if waiting:
         orders = [it for it in orders if it not in waiting]
