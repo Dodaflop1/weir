@@ -651,10 +651,8 @@ class CategoryColumns(unittest.TestCase):
     REFUSED = {"a fraction": Decimal("1.5"), "an int past 2^53": 2**53 + 1,
                "a numpy int past 2^53": np.int64(2**53 + 1), "an int past every float": 10**400,
                "a Decimal a float rounds": Decimal("7.00000000000000000001")}
-    LABELS = {"numeric text": (["7", "1", None, "0"], [2, 1, NAN, 0]),
-              "a label among numbers": ([7, "tech", None, 1], [1, 2, NAN, 0]),
-              "time spans": ([np.timedelta64(7, "D"), np.timedelta64(1, "D"), None, np.timedelta64(7, "D")],
-                             [1, 0, NAN, 1])}
+    LABELS = {"numeric text": ["7", "1", None, "0"], "a label among numbers": [7, "tech", None, 1],
+              "time spans": [np.timedelta64(7, "D"), np.timedelta64(1, "D"), None, np.timedelta64(7, "D")]}
 
     @staticmethod
     def program():
@@ -688,11 +686,11 @@ class CategoryColumns(unittest.TestCase):
                 got = [list(live.update(1.0, None if pd.isna(v) else v).values()) for v in values]
                 np.testing.assert_array_equal(self.codes(got), want)
 
-    def test_labels_are_numbered_as_before(self):
-        for what, (values, want) in self.LABELS.items():
-            with self.subTest(what):
-                for out in self.backtests(values):
-                    np.testing.assert_array_equal(self.codes(out), want)
+    def test_labels_compared_with_a_number_are_refused(self):
+        """Their numbers depended on every label of the history, later ones included (tests/test_categories.py)."""
+        for what, values in self.LABELS.items():
+            with self.subTest(what), self.assertRaisesRegex(ValueError, "Category input `cat` (holds|mixes) .*labels"):
+                list(self.backtests(values))
 
     def test_a_number_that_is_not_a_code_is_refused(self):
         for bad in (0.5, INF, Decimal("1.5")):
@@ -720,11 +718,15 @@ class CategoryColumns(unittest.TestCase):
         def code(t: Time, close: Price, e: Events(kind=Category, bar="1h")):
             return {f"is_{k}": where(e.kind == k, 1.0, 0.0) for k in (0, 1, 2, 7)}
         bars = pd.DataFrame({"close": [1.0] * 4}, index=pd.DatetimeIndex(STAMPS[:4]))
-        for values, want in (([7, 1, None, 0], [7, 1, NAN, 0]), (["b", "a", None, "b"], [0, 1, NAN, 0])):
+        for values, want in (([7, 1, None, 0], [7, 1, NAN, 0]), (["b", "a", None, "b"], None)):
             table_ = pd.DataFrame({"known_at": [s + pd.Timedelta(minutes=30) for s in STAMPS[:4]],
                                    "kind": pd.Series(values, dtype=object)})
             for engine in ENGINES:
-                np.testing.assert_array_equal(self.codes(code.backtest(bars, e=table_, engine=engine)), want)
+                if want is None:
+                    with self.assertRaisesRegex(ValueError, "Category input `kind` of `e` holds labels"):
+                        code.backtest(bars, e=table_, engine=engine)
+                else:
+                    np.testing.assert_array_equal(self.codes(code.backtest(bars, e=table_, engine=engine)), want)
 
 
 class Revisions(unittest.TestCase):

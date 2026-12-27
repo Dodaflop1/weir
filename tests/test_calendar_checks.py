@@ -370,6 +370,83 @@ class HolidayAdvice(unittest.TestCase):
         self.assertIn("every instrument is missing", weir.check_data(one, bar="4h", calendar="FX")["W0935"].advice)
 
 
+class OtherTimes(unittest.TestCase):
+    """The times of design 0028 §11, read once, and no second finding for a mistake that it names."""
+
+    KW = {"bar": "30min", "calendar": nyse()}
+
+    def same(self, index, want, **kw):
+        kw = {**self.KW, **kw}
+        self.assertTrue(weir.check_data(frame(index), **kw).ok, type(index))
+        rep = weir.check_data(frame(index.delete(3)), **kw)
+        self.assertEqual(rep.codes, ["W0935"])
+        self.assertEqual(rep.gaps["from"].tolist(), [want[3]])
+
+    def test_kinds_of_index(self):
+        utc = CHRISTMAS.tz_convert("UTC")
+        naive = utc.tz_localize(None)
+        self.same(pd.Index(list(CHRISTMAS.to_pydatetime()), dtype=object), CHRISTMAS)
+        self.same(pd.PeriodIndex(naive, freq="30min"), naive)
+        self.same(pd.Index(naive.strftime("%Y-%m-%d %H:%M")), naive)
+        self.same(pd.Index(naive.strftime("%Y-%m-%dT%H:%M:%SZ")), utc)
+        dates = pd.DatetimeIndex(DailyBars.DATES)
+        for index in (pd.Index(list(dates.date), dtype=object), pd.PeriodIndex(dates, freq="D"),
+                      pd.Index(DailyBars.DATES)):
+            self.same(index, dates, bar="1D")
+        with self.assertRaisesRegex(ValueError, "need the bars' timestamps"):
+            weir.check_data(frame(pd.Index(naive.strftime("%d/%m/%Y %H:%M"))), **self.KW)
+
+    def test_arrow_timestamps(self):
+        try:
+            import pyarrow as pa
+        except ImportError:
+            self.skipTest("needs pyarrow")
+        naive = CHRISTMAS.tz_convert("UTC").tz_localize(None)
+        self.same(pd.Index(naive).astype(pd.ArrowDtype(pa.timestamp("us"))), naive)
+        self.same(pd.Index(CHRISTMAS).astype(pd.ArrowDtype(pa.timestamp("us", NY))), CHRISTMAS)
+
+    def test_a_panel(self):
+        periods = pd.PeriodIndex(CHRISTMAS.tz_convert("UTC").tz_localize(None), freq="30min")
+        for times in (CHRISTMAS.to_pydatetime(), periods):
+            index = pd.MultiIndex.from_product([times, ["A", "B"]], names=["time", "instrument"])
+            self.assertTrue(weir.check_data(frame(index), **self.KW).ok)
+            rep = weir.check_data(frame(index.delete(7)), **self.KW)
+            self.assertEqual((rep.codes, rep.gaps["instrument"].tolist()), (["W0935"], ["B"]))
+
+    def test_rows_out_of_order_are_w0937s_alone(self):
+        self.assertEqual(weir.check_data(frame(CHRISTMAS[::-1]), **self.KW).codes, ["W0937"])
+        self.assertEqual(weir.check_data(frame(join(CHRISTMAS[9:], CHRISTMAS[:9])), **self.KW).codes, ["W0937"])
+
+    def test_a_panel_the_wrong_way_round(self):
+        """Surely: checked with its levels swapped, and rows named as given. Perhaps: W0984 alone, unless ignored."""
+        good = panel(A=CHRISTMAS, B=CHRISTMAS.delete(3).insert(5, ts("2026-12-23 11:47")))
+        bad = good.swaplevel()
+        want, got = weir.check_data(good, **self.KW), weir.check_data(bad, **self.KW)
+        self.assertEqual(got.codes, ["W0935", "W0936", "W0984"])
+        pd.testing.assert_frame_equal(got.gaps, want.gaps)
+        self.assertEqual(got.rows("W0936").index.tolist(), [("B", ts("2026-12-23 11:47"))])
+        ids = pd.MultiIndex.from_product([[10107, 14593, 20001], CHRISTMAS])
+        rep = weir.check_data(frame(ids), **self.KW)
+        self.assertEqual(rep.codes, ["W0984"])
+        self.assertIsNone(rep.gaps)
+        self.assertNotIn("calendar", rep.facts)
+        repr(rep)
+        with self.assertRaisesRegex(ValueError, "outside the calendar"):  # read as told: in 1970
+            weir.check_data(frame(ids), bar="30min", calendar=nyse(start="2000-01-01"), ignore={"W0984"})
+
+    def test_times_in_another_unit(self):
+        """Seconds are all in 1970: an error names the unit, not a page of bars off the calendar."""
+        seconds = np.array([int(t.timestamp()) for t in CHRISTMAS])
+        flat = frame(CHRISTMAS).reset_index(drop=True).assign(t=seconds)
+        for calendar in (nyse(), "24/7"):
+            with self.assertRaisesRegex(ValueError, "times of `t` look like seconds since 1970.*Convert them first"):
+                weir.check_data(flat, bar="30min", calendar=calendar, columns={"time": "t"})
+        with self.assertRaisesRegex(ValueError, "look like seconds"):
+            both = pd.MultiIndex.from_product([seconds, ["A", "B"]], names=["t", "instrument"])
+            weir.check_data(frame(both), **self.KW)
+        self.assertTrue(weir.check_data(flat.assign(t=seconds * 1_000_000), columns={"time": "t"}, **self.KW).ok)
+
+
 class SizesAndZones(unittest.TestCase):
     def test_an_oversized_grid_is_refused(self):
         """Two rows ten years apart at one bar a second: refused before anything of that size is built."""
@@ -647,7 +724,7 @@ class TheReport(unittest.TestCase):
     def test_repeated_and_unsorted_single_rows(self):
         idx = CHRISTMAS.delete(3)
         rep = weir.check_data(frame(join(idx[10:], idx[:12])), bar="30min", calendar=nyse())
-        self.assertEqual(rep.codes, ["W0930", "W0935"])
+        self.assertEqual(rep.codes, ["W0930", "W0935", "W0937"])  # out of order: W0937's, not a gap
         self.assertEqual(rep.gaps["from"].tolist(), [CHRISTMAS[3]])
 
     def test_input_kinds(self):

@@ -134,9 +134,12 @@ class Hand(unittest.TestCase):
         self.assertEqual(r.evaluation.verdict, "open")
         # with -400 already realized that day: A = 18,000 + (49,000 - 49,600) / 20 = 17,970
         rows = [bar(18000, sig=1), bar(18000, ex=1), bar(17980, sig=1), bar(18000, 18010, 17990, 18000)]
-        _, _, r = hand(rows, utc(daily_loss=DailyLoss(1000)))
+        _, _, r = hand(rows, utc(daily_loss=DailyLoss(1000)), t0="2024-01-02 19:00")
         self.assertEqual(r.bars["trade_pnl"].iat[2], -400.0)
         self.assertEqual(r.bars["rule_level"].iat[3], 17970.0)
+        # an hour later that row ends the day, so the level is the next day's: 18,000 - 1,000 / 20
+        _, _, r = hand(rows, utc(daily_loss=DailyLoss(1000)))
+        self.assertEqual(r.bars["rule_level"].iat[3], 17950.0)
 
     def test_2_gap(self):
         """The same position, the next bar opening at 17,925: flattened at the open, P&L -1,500."""
@@ -891,8 +894,8 @@ def reference(sp, df):
         a = st["avg"] + (H - st["cash"]) / (st["q"] * pv)
         return grid(a, st["q"] > 0)
 
-    def nearer(T):
-        aF, aT = level(F_eq()), level(T)
+    def nearer(T, F=None):
+        aF, aT = level(F_eq() if F is None else F), level(T)
         if aF is None:
             return aT, E.EV_DRAWDOWN
         if aT is None:
@@ -1004,6 +1007,14 @@ def reference(sp, df):
         if st["closed"] or t + bar_us >= sess_end[st["day_i"]]:
             return False
         return st["state"] == PAUSED or bool(max_t and st["trades"] >= max_t) or t + 2 * bar_us > st["flat_at"]
+
+    def next_level():
+        """The account level on the bar after this row: the next day's once this row ends the day, its limits
+        counted from the last close's equity."""
+        if not st["closed"] and st["last_t"] + bar_us < sess_end[st["day_i"]]:
+            return nearer(T_of(st["peak"]))[0]
+        peak = max(st["peak"], st["last_eq"]) if trail == "eod" else st["peak"]
+        return nearer(T_of(peak), None if daily is None or realized else st["last_eq"] - daily)[0]
 
     def refuse(t):
         ok = (not st["blocked"] and st["state"] == ACTIVE and not (t + bar_us > st["flat_at"])
@@ -1227,7 +1238,7 @@ def reference(sp, df):
         out["daily_floor"].append(f((st["day_cash"] if realized else st["day_start"]) - daily)
                                   if started and daily is not None else nan)
         out["dd_threshold"].append(f(T_of(st["peak"])) if started and dd is not None else nan)
-        out["rule_level"].append(f(nearer(T_of(st["peak"]))[0]) if armed() and st["q"] != 0 else nan)
+        out["rule_level"].append(f(next_level()) if armed() and st["q"] != 0 else nan)
         out["eval_event"].append(float(bar["event"]))
         out["rule_refused"].append(float(bar["refused"]))
         out["rule_cut"].append(float(bar["cut"]))
@@ -1348,11 +1359,16 @@ def invariant_failures(sp, res, df) -> list:
         if not b["eval_low"].iat[i] <= b[col].iat[i] + slack:
             out.append(f"seed {sp['seed']} bar {i}: a breach above its threshold")
     # no bar reaches the account level on its path without a breach (constant thresholds, the position held from
-    # the bar before, nothing filled at the open, the same day)
+    # the bar before, nothing filled at the open; the next day's level at a day's last row, unless the data skips
+    # that row, when the level is still the old day's)
     if sp["trail"] != "intraday":
         lvl, held, day = (b[k].shift().to_numpy() for k in ("rule_level", "position", "eval_day"))
+        t = df.index.as_unit("us").asi8
+        ends = np.array([e for _, e in _sessions(sp, t[0], t[-1])])
+        end = np.append(-1, ends[np.searchsorted(ends, t, side="right")])   # each row's day end, one row later
         for i in range(1, len(b)):
-            if not (stepped[i] and lvl[i] == lvl[i] and held[i] != 0 and day[i] == b["eval_day"].iat[i]):
+            if not (stepped[i] and lvl[i] == lvl[i] and held[i] != 0
+                    and (day[i] == b["eval_day"].iat[i] or t[i - 1] + 3_600_000_000 >= end[i])):
                 continue
             if b["exit_reason"].iat[i] in (E.EXIT, REVERSE, STOP, LIQ, FLAT) or b["eval_state"].iat[i - 1] != ACTIVE:
                 continue

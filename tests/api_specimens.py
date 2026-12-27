@@ -546,6 +546,9 @@ class Specimens:
                 if step.roll:
                     ls.keys(f"{name}.update().roll", step.roll)
                     ls.rows(f"{name}.update().roll[legs][]", step.roll["legs"], "with futures=")
+                    ls.keys(f"{name}.update().roll[orders]", step.roll["orders"])
+                    for case, orders in step.roll["orders"].items():
+                        ls.rows(f"{name}.update().roll[orders][{case}][]", orders, "with futures=")
                     ls.object(live)
                     ls.keys(f"{name}.roll", live.roll)
         ls.object(live)
