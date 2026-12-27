@@ -15,10 +15,12 @@ from ..diagnostics import WeirError
 
 BAD_ARGUMENT, INTERRUPTED = 4, 130
 PROVISIONAL = "Provisional: this command may change in a 1.x feature release. So may the files a run writes."
-EXIT_CODES = ("Exit codes: 0 done; 2 the backtest of the bars differs from the run (a Weir bug, or edited files); "
-              "3 the bars can't be used; 4 a bad argument, or a strategy file that can't be loaded; 5 refused (another "
-              "program or other settings than the run's, or a bar the strategy refused); 6 another process is writing "
-               "the run; 8 the run's files can't be written; 130 stopped at once by a second Ctrl-C.")
+EXIT_CODES = ("Exit codes: 0 done; 2 the backtest of the bars differs from the run (a Weir bug, or trades.csv, fills.csv or "
+              "an unfinished day's steps or outputs edited by hand); 3 the bars can't be used, or a finished day's files "
+              "were changed; 4 a bad argument, or a strategy file that can't be loaded; 5 refused (something a run "
+              "doesn't support, another program or other settings than the run's, or a bar the strategy refused); 6 "
+              "another process is writing the run; 8 the run's files can't be written; 130 stopped at once by a second "
+              "Ctrl-C.")
 
 
 def add_parsers(sub) -> None:
@@ -69,9 +71,14 @@ def add_parsers(sub) -> None:
     replay.add_argument("--engine", choices=("rust", "python"), help="The engine to replay on (default: the run's).")
     replay.add_argument("--against", metavar="CSV", help="Also list the bars that differ from this file's, fetched "
                         "again later. A finding, not a failure.")
-    for p in (run, replay):  # argparse exits with 2, which here means a run that doesn't replay
-        p.error = lambda message, p=p: (p.print_usage(sys.stderr),
-                                        p.exit(BAD_ARGUMENT, f"{p.prog}: error: {message}\n"))
+    for p in (run, replay):
+        exits_with_4(p)
+
+
+def exits_with_4(parser) -> None:
+    """A wrong command line's exit code: argparse's is 2, which here means a run that doesn't replay."""
+    parser.error = lambda message: (parser.print_usage(sys.stderr),
+                                    parser.exit(BAD_ARGUMENT, f"{parser.prog}: error: {message}\n"))
 
 
 def _guarded(fn, args) -> int:
@@ -142,6 +149,8 @@ def _run(args, stopping) -> int:
         raise ValueError("`weir run FILE.py` needs `--bars` and `--run`")
     else:
         program, *source = load(args.strategy)
+    if stopping.asked:  # Python drops what a signal raises inside some callbacks, such as an import's
+        raise _Early
     universe = args.universe
     if isinstance(universe, str):
         universe = [x.strip() for x in universe.split(",") if x.strip()]
@@ -152,11 +161,20 @@ def _run(args, stopping) -> int:
                  source=source, skip_refused=args.skip_refused, calendar=args.calendar,
                  warmup=args.warmup, clock_tolerance=given.get("clock_tolerance"))
     stopping.append(run)
+    if stopping.asked:  # dropped the same way while the run was made
+        told = len(run.left_out)
+        run.close()
+        _say(run.left_out[told:])
+        raise _Early
     before = run.equity
     print(_start_line(run, before), flush=True)  # a mistyped directory shows at once
     for what in run.left_out:
         print(f"left out: {what}")
-    run.until_end() if args.until_end else run.forever()
+    told = len(run.left_out)
+    try:
+        run.until_end() if args.until_end else run.forever()
+    finally:
+        _say(run.left_out[told:])
     equity = run.equity
     print(f"{program.name}: {len(equity)} steps" + (f" ({len(equity) - len(before)} new)" if run.continued else "")
           + f", {len(run.ledger)} closed trades"
@@ -169,6 +187,12 @@ def _run(args, stopping) -> int:
               "next start takes it up again")
     print(f"the backtest of the recorded bars reproduces the run bit for bit; the record is in {run_dir}")
     return 0
+
+
+def _say(lost) -> None:
+    """What a stop found that no later start can read."""
+    for what in lost:
+        print(f"weir: {what}", file=sys.stderr)
 
 
 def _with_config(args) -> dict:
@@ -198,6 +222,11 @@ def _source(bars, args, manifest, time):
     return CsvBars(bars, tz=tz, time=time)
 
 
+class _Stopping(list):
+    """The run, once there is one, and whether a stop was asked for."""
+    asked = False
+
+
 class _Early(BaseException):
     """Asked to stop before the run took its first new bar."""
 
@@ -207,10 +236,11 @@ def _stopped_by_signals():
     """Ctrl-C, or the system's request to end, stops the run after the step in hand. A second one ends it at once.
     Yields a list for the run, once there is one: until then, while it reads its record or warms up, the first ends it
     at once too, and nothing is lost."""
-    before, run = {}, []
+    before, run = {}, _Stopping()
 
     def stop(number, frame):
         restore()
+        run.asked = True
         if not run:
             raise _Early
         print("stopping after the step in hand", file=sys.stderr, flush=True)
@@ -247,6 +277,8 @@ def _start_line(run, equity) -> str:
 def _replay(args) -> int:
     from . import compare, replay
     from .program import load
+    if not os.path.isdir(args.run):
+        raise ValueError(f"there is no run directory {args.run}")
     program = load(args.strategy)[0] if args.strategy else None
     print(replay(args.run, program, engine=args.engine))
     if args.against:

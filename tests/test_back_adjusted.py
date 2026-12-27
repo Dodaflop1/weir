@@ -785,6 +785,49 @@ class LiveAndRust(unittest.TestCase):
                 self.assertTrue(same(np.array(got), want[k:]), (seed, engine))
 
 
+class MissingPrices(unittest.TestCase):
+    def test_a_vwap_leaves_out_the_volume_of_a_bar_without_a_price(self):
+        """As ``vwap`` does for a price (LUC-191): back-adjusted, the answer is the price's, moved by the offset."""
+        @signal
+        def sig(t: Time, close: Price, volume: Volume):
+            p = adjusted(close, method="difference")
+            return {"all": as_traded(vwap(p, volume)), "raw_all": vwap(close, volume),
+                    "time": as_traded(rolling_vwap(p, volume, "3D")), "raw_time": rolling_vwap(close, volume, "3D"),
+                    "count": as_traded(rolling_vwap(p, volume, 3)), "raw_count": rolling_vwap(close, volume, 3)}
+        idx = pd.date_range("2024-01-01", periods=8, freq="1D", tz="UTC")
+        df = pd.DataFrame({"t": idx, "close": [10.0, 12.0, np.nan, 14.0, 15.0, np.nan, 11.0, 13.0],
+                           "volume": [1.0, 3.0, 100.0, 4.0, 8.0, 50.0, 2.0, 6.0]}, index=idx)
+        for engine in ENGINES:
+            res = sig.backtest(df, actions=rolls([], []), engine=engine)
+            for name in ("all", "time", "count"):
+                self.assertTrue(same(res[name].to_numpy(), res["raw_" + name].to_numpy()), (engine, name))
+            self.assertEqual(res["all"].iloc[4], (10.0 + 36.0 + 56.0 + 120.0) / 16.0)
+
+
+class NothingReadsIt(unittest.TestCase):
+    def test_a_strategy_that_drops_its_back_adjusted_price(self):
+        """``event_log`` lists the rolls of a program that calls ``adjusted()`` and doesn't use it, with their gaps."""
+        @strategy(size=units(1), splits=True)
+        def s(t: Time, open: Price, high: Price, low: Price, close: Price) -> Orders:
+            adjusted(close, method="difference")
+            return Orders(where(close > lag(close, 1), 1.0, 0.0))
+        idx = pd.date_range("2024-01-01", periods=5, freq="1D", tz="UTC")
+        df = pd.DataFrame({"t": idx, **{c: [10.0, 11.0, 12.0, 11.0, 13.0] for c in ("open", "high", "low", "close")}},
+                          index=idx)
+        live = s.live()
+        live.event("actions", known_at=idx[0], effective=idx[2], gap=-1.5)
+        for i in range(5):
+            live.update(**{k: v for k, v in df.iloc[i].to_dict().items()})
+        log = live.event_log["actions"]
+        self.assertEqual(log["gap"].tolist(), [-1.5])
+        again = s.live()
+        again.warmup(live.log, actions=log)
+        again.warmup(live.log.iloc[:0], actions=log)  # the same roll isn't another
+        self.assertEqual(again.event_log["actions"]["gap"].tolist(), [-1.5])
+        with self.assertRaisesRegex(ValueError, "takes difference rolls only"):
+            live.event("actions", known_at=idx[4], effective=idx[4], split=2.0)
+
+
 class Strategies(unittest.TestCase):
     """The broker trades the raw prices; a position or an order held across a roll warns (W0217)."""
 

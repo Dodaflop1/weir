@@ -37,12 +37,16 @@ Everything else in this module is private and may change in any release.
 from __future__ import annotations
 
 import datetime as _dt
+import functools
 import math
+import re
 import warnings
 
 import numpy as np
 
+from . import frames
 from .diagnostics import WeirWarning
+from .panel import named
 
 __all__ = ["events", "unadjust", "split_column", "cash_column", "from_factor"]
 
@@ -53,16 +57,35 @@ GAP_DEFAULT = {"gap": 0.0}  # phase 5: a difference roll's new - old, which only
 
 
 def _columns(table) -> dict:
-    from . import frames
     kind = frames.frame_kind(table)
     if kind is not None:
-        return dict(frames.frame_columns(table, kind))
-    if isinstance(table, dict):
-        return dict(table)
-    if hasattr(table, "columns"):
-        return {c: table[c] for c in table.columns}
-    raise TypeError(f"an actions table is a pandas or Polars DataFrame, a pyarrow Table or a dict of columns, not "
-                    f"`{type(table).__name__}`")
+        cols = frames.frame_columns(table, kind)
+    elif isinstance(table, dict):
+        cols = table
+    elif hasattr(table, "columns"):
+        cols = {c: table[c] for c in table.columns}
+    else:
+        raise TypeError(f"an actions table is a pandas or Polars DataFrame, a pyarrow Table or a dict of columns, not "
+                        f"`{type(table).__name__}`")
+    return frames.Columns(cols, "the actions table")
+
+
+def _pandas_frame(cols):
+    """An Arrow or Polars table's columns, or a dict's, as a pandas DataFrame: times keep their zone, and a repeated
+    column, which nothing reads, is left out."""
+    import pandas as pd
+
+    from .events import _source_zone
+    out = {}
+    for name in cols:
+        try:
+            col = cols[name]
+        except frames.NotOneColumn:
+            continue
+        zone = _source_zone(col)
+        values = pd.Series(_values(frames.time_values(col)))
+        out[name] = values if zone is None else values.dt.tz_localize("UTC").dt.tz_convert(zone)
+    return pd.DataFrame(out)
 
 
 def is_event_table(table) -> bool:
@@ -75,54 +98,96 @@ def is_event_table(table) -> bool:
     return "known_at" in cols and "effective" in cols and "kind" not in cols
 
 
-def _is_dates(values) -> bool:
-    """A column of dates: ``datetime.date`` objects, ``datetime64[D]``, or strings with no time of day."""
-    arr = np.asarray(values.to_numpy() if hasattr(values, "to_numpy") else list(values))
-    if arr.dtype.kind == "M":
-        return np.datetime_data(arr.dtype)[0] in ("D", "W", "M", "Y")
-    present = [v for v in arr.tolist() if v is not None and not (isinstance(v, float) and v != v)]
-    if not present:
+# A time of day in text, midnight too: "09:30", "20240103T0930", "9 am", "2024-01-03 09", "202401030930" and a last
+# number of four or six digits after the year, "20240103 0930" or "3 Jan 2024 0930"
+_TIME_OF_DAY = re.compile(r":|\dT\d|\d\s*[ap]m\b|\d{4}-\d\d?-\d\d? \d|^\d{10,14}$|\d{4}.*\s\d{4}(\d\d)?$",
+                          re.IGNORECASE)
+
+
+@functools.lru_cache(maxsize=4096)
+def _is_date_text(text) -> bool:
+    """Whether text names a day and no time of day: nothing in it looks like one, and pandas reads it as a midnight.
+    Text that pandas can't read counts as a date: reading the column then raises pandas' own error."""
+    import pandas as pd
+    if _TIME_OF_DAY.search(text):
         return False
-    if all(isinstance(v, _dt.date) and not isinstance(v, _dt.datetime) for v in present):
-        return True
-    return all(isinstance(v, str) and len(v.strip()) == 10 for v in present)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # that it reads 13/02/2024 with the day first: said when the column is read
+        try:
+            t = pd.Timestamp(text)
+        except (ValueError, OverflowError):
+            return True
+    return t is pd.NaT or t == t.normalize()
+
+
+def _is_date(v) -> bool:
+    """Whether one value is a date, not a time: a ``datetime.date``, a ``datetime64`` in days, or text with no
+    time of day, such as ``"2024-01-03"`` or ``"1/3/2024"``."""
+    if isinstance(v, np.datetime64):
+        return np.datetime_data(v.dtype)[0] in ("D", "W", "M", "Y")
+    if isinstance(v, str):
+        return bool(v.strip()) and _is_date_text(v.strip())
+    return isinstance(v, _dt.date) and not isinstance(v, _dt.datetime)
 
 
 def _instants(values, tz, what, at) -> np.ndarray:
-    """``values`` as float µs (NaN where missing). Dates need ``tz``: ``at="start"`` reads a date as the start of
-    that local day (an action's effective date: pre-market bars on the ex-date trade in new shares), ``at="end"``
-    as its end (an announcement date, as design 0023 D2 reads a date). Naive times are UTC, or local times in
-    ``tz`` when it is given."""
+    """``values`` as float µs (NaN where missing), each read by its own type, so no row changes how another is read.
+    Dates need ``tz``: ``at="start"`` reads a date as the start of that local day (an action's effective date:
+    pre-market bars on the ex-date trade in new shares), ``at="end"`` as its end (an announcement date, as design 0023
+    D2 reads a date). Naive times are UTC, or local times in ``tz`` when it is given; numbers are microseconds."""
     import pandas as pd
 
     from . import calendars as cals
     from .clock import dates_to_us, to_us
-    s = pd.Series(values.to_numpy() if hasattr(values, "to_numpy") else list(values), dtype=object)
-    missing = s.isna().to_numpy() | s.map(lambda v: isinstance(v, str) and not v.strip()).to_numpy()
+    given = _values(values)
+    s = np.empty(len(given), dtype=object)
+    for i, v in enumerate(given):  # one by one: a `datetime64` in days keeps its unit, and is a date
+        s[i] = v
+    s = pd.Series(s, dtype=object)
+    missing = s.isna().to_numpy() | s.map(lambda v: isinstance(v, str) and not v.strip()).to_numpy(dtype=bool)
     out = np.full(len(s), np.nan)
-    if missing.all():
+    if missing.all():  # an empty table too
         return out
-    present = s[~missing]
-    if all(isinstance(v, (int, float, np.integer, np.floating)) and not isinstance(v, bool) for v in present):
-        out[~missing] = np.asarray(present.tolist(), dtype=np.float64)  # microseconds, as Weir's engines take them
-        return out
-    if _is_dates(present):
+    kinds = np.array(["" if gone else
+                      "number" if isinstance(v, (int, float, np.integer, np.floating)) and not isinstance(v, bool) else
+                      "date" if _is_date(v) else "text" if isinstance(v, str) else
+                      "aware" if getattr(v, "tzinfo", None) is not None else "time"
+                      for v, gone in zip(s, missing)], dtype=object)
+    for i in np.flatnonzero((kinds == "date") | (kinds == "text")):
+        if isinstance(s.iloc[i], str) and s.iloc[i].strip().lower() in ("nat", "nan"):
+            raise ValueError(f"timestamp input `{what}` has missing values (NaT) at row {i}")
+    rows = {k: np.flatnonzero(kinds == k) for k in ("number", "date", "text", "aware", "time")}
+    if len(rows["number"]):  # microseconds, as Weir's engines take them
+        out[rows["number"]] = np.asarray(s.iloc[rows["number"]].tolist(), dtype=np.float64)
+    if len(rows["date"]):
         if tz is None:
             raise ValueError(f"`{what}` holds dates: say which time zone a date is in, "
                              f"`weir.actions.events(table, tz=\"America/New_York\")` (a date means the "
                              f"{'start' if at == 'start' else 'end'} of that local day)")
-        days = pd.to_datetime(present.astype(str)).to_numpy().astype("datetime64[D]")
+        text = [i for i in rows["date"] if isinstance(s.iloc[i], str)]
+        if text and len(rows["text"]):
+            raise ValueError(f"`{what}` is text that mixes dates (row {int(text[0])}: {s.iloc[text[0]]!r}) and times "
+                             f"(row {int(rows['text'][0])}: {s.iloc[rows['text'][0]]!r}): a date means the "
+                             f"{'start' if at == 'start' else 'end'} of its day, so give a time on every row, or "
+                             "`datetime.date` and `datetime` objects, which can be told apart")
+        days = np.empty(len(s), dtype="datetime64[D]")
+        if text:  # together, so that they are read in one format, as pandas finds it from the first
+            days[text] = pd.to_datetime([s.iloc[i].strip() for i in text]).to_numpy().astype("datetime64[D]")
+        for i in set(rows["date"].tolist()) - set(text):
+            days[i] = np.datetime64(s.iloc[i], "D")
+        days = days[rows["date"]]
         if at == "end":
-            out[~missing] = dates_to_us(days, tz, at="end")
+            out[rows["date"]] = dates_to_us(days, tz, at="end")
         else:
             z = cals.zone(tz)
-            out[~missing] = [float(cals.instant(d.astype(_dt.date), _dt.timedelta(0), z)) for d in days]
-        return out
-    stamps = pd.to_datetime(present.tolist())
-    idx = pd.DatetimeIndex(stamps)
-    if idx.tz is None:
-        idx = idx.tz_localize(tz if tz is not None else "UTC", nonexistent="shift_forward", ambiguous="NaT")
-    out[~missing] = to_us(idx, what)
+            out[rows["date"]] = [float(cals.instant(d.astype(_dt.date), _dt.timedelta(0), z)) for d in days]
+    for kind in ("text", "aware", "time"):
+        if not len(rows[kind]):
+            continue
+        idx = pd.DatetimeIndex(pd.to_datetime(s.iloc[rows[kind]].tolist(), utc=kind == "aware"))
+        if idx.tz is None:
+            idx = idx.tz_localize(tz if tz is not None else "UTC", nonexistent="shift_forward", ambiguous="NaT")
+        out[rows[kind]] = to_us(idx, what)
     return out
 
 
@@ -216,7 +281,8 @@ def events(table, *, tz: str | None = None):
     effective time warns W0911: it applies late, when it was known.
 
     A table already in the event input's form (or a live event log) is returned as it is, after the same checks
-    (``validate``) and the same W0911; it must have every field (``KeyError`` otherwise)."""
+    (``validate``) and the same W0911; it must have every field (``KeyError`` otherwise). One that isn't a pandas
+    DataFrame is returned as one, since every reader of this function's result takes that."""
     import pandas as pd
     if is_event_table(table):
         cols = _columns(table)
@@ -226,19 +292,23 @@ def events(table, *, tz: str | None = None):
                            f"`split`, `cash` and `roll` (and `instrument` on a panel); missing `{missing[0]}`. A "
                            "table with `kind` and `value` columns instead is converted, with the other fields at "
                            f"their defaults {DEFAULTS}")
-        known = _instants(pd.Series(_values(cols["known_at"])), tz, "known_at", "end")
-        effective = _instants(pd.Series(_values(cols["effective"])), tz, "effective", "start")
+        known = _instants(_values(cols["known_at"]), tz, "known_at", "end")
+        effective = _instants(_values(cols["effective"]), tz, "effective", "start")
         fields = [np.asarray(_values(cols[f]), dtype=np.float64) for f in ("split", "cash", "roll")]
         validate(effective, *fields, _table_row,
                  np.asarray(_values(cols["gap"]), dtype=np.float64) if "gap" in cols else None)
         _warn_late(known, effective)
-        return table
+        if "instrument" in cols:
+            cols["instrument"]  # one column, or refused by name
+        return table if isinstance(table, pd.DataFrame) else _pandas_frame(cols)
     cols = _columns(table)
     for need in ("effective", "kind", "value"):
         if need not in cols:
             raise KeyError(f"an actions table needs columns `effective`, `kind` and `value` (and optionally "
                            f"`instrument`, `announced`); missing `{need}`; columns: {sorted(map(str, cols))}")
-    frame = pd.DataFrame({c: _values(cols[c]) for c in cols})
+    read = {c: cols[c] for c in cols  # one column each, or refused by name; the others aren't read
+            if c in ("effective", "kind", "value", "announced", "instrument", "method")}
+    frame = pd.DataFrame({c: v if isinstance(v, pd.Timestamp) else _values(v) for c, v in read.items()})
     kinds = frame["kind"].astype(str).tolist()
     bad = [k for k in kinds if k not in KINDS]
     if bad:
@@ -265,10 +335,10 @@ def events(table, *, tz: str | None = None):
                              "is a finite price difference")
         raise ValueError(f"{_table_row(i)} has value {frame['value'].iloc[i]!r}: every value is finite and positive "
                          "(a split's new shares per old, a dividend's cash per share, a roll's new / old)")
-    effective = _instants(frame["effective"], tz, "effective", "start")
+    effective = _instants(_values(cols["effective"], len(frame)), tz, "effective", "start")
     known = effective.copy()
     if "announced" in frame:
-        announced = _instants(frame["announced"], tz, "announced", "end")
+        announced = _instants(_values(cols["announced"], len(frame)), tz, "announced", "end")
         known = np.where(np.isnan(announced), effective, announced)
     out = {}
     if "instrument" in frame:
@@ -290,11 +360,15 @@ def effective_us(ev, tz: str | None = None) -> np.ndarray:
     import pandas as pd
     col = ev["effective"]
     if isinstance(getattr(col, "dtype", None), pd.DatetimeTZDtype) or np.asarray(_values(col)).dtype.kind == "M":
-        return _instants(pd.Series(_values(col)), tz, "effective", "start")
+        return _instants(_values(col), tz, "effective", "start")
     return np.asarray(col, dtype=np.float64)
 
 
-def _values(col):
+def _values(col, n=1):
+    """A column's values, one value given for a whole column of ``n`` rows (a ``Timestamp``) included."""
+    import pandas as pd
+    if isinstance(col, pd.Timestamp):
+        return [col] * n
     return col.to_numpy() if hasattr(col, "to_numpy") else list(col)
 
 
@@ -308,11 +382,60 @@ def _warn_late(known, effective) -> None:
         warnings.warn(late_warning(what), WeirWarning, stacklevel=_user_stacklevel())
 
 
-def _long(bars):
+def of_one(ev, table: str = "event input `actions`", have: str = "this backtest has one",
+           instead: str = "or run a panel") -> None:
+    """Refuse a table (``events``' result) with several instruments for the bars of one, whose name isn't known: every
+    row would count for it. An ``actions`` event input's words (``weir.events.prepare``)."""
+    if "instrument" not in ev:
+        return
+    n = len(set(ev["instrument"].tolist()))
+    if n > 1:
+        raise ValueError(f"{table} has events for {n} instruments, but {have}: pass its events only, {instead}")
+
+
+def of_many(ev, table: str = "event input `actions`") -> None:
+    """Refuse a table that doesn't say whose its actions are, for a panel: each would count for every instrument. The
+    words are an ``actions`` event input's (``Signal._lane_events``). A table without rows says nothing wrong."""
+    if "instrument" not in ev and len(ev):
+        raise KeyError(f"{table} is per instrument on a panel: its table needs an `instrument` column")
+
+
+def strangers(ev, known, table: str = "event input `actions`", where: str = "in the panel",
+              then: str = "they are never applied", level: int | None = None) -> None:
+    """W0918, as an event input warns: the actions of instruments that aren't among ``known``."""
+    if "instrument" not in ev:
+        return
+    known = set(known)
+    others = [v for v in ev["instrument"].tolist() if v not in known]
+    if not others:
+        return
+    names = sorted({str(v) for v in others})
+    from .engine_py import _user_stacklevel
+    warnings.warn(f"W0918: {table} has {len(others)} event(s) for instrument(s) with no rows {where} "
+                  f"({', '.join(names[:5])}{', ...' if len(names) > 5 else ''}): {then}. Check the instrument labels",
+                  WeirWarning, stacklevel=_user_stacklevel() if level is None else level)
+
+
+def _whose(ev, long, single) -> None:
+    """The three checks above, for the functions that read the actions table and the bars outside a backtest."""
+    if single:
+        of_one(ev, "`actions`", "the bars have one", "or bars indexed by (time, instrument)")
+    else:
+        of_many(ev, "`actions`")
+        strangers(ev, long.index.get_level_values(1), "`actions`", "in the bars")
+
+
+BY_TIME = " indexed by time, or by (time, instrument)"
+
+
+def _long(bars, name="bars"):
     """``(frame, single)``: a long frame or Series indexed by (time, instrument), and whether it was one
     instrument."""
     import pandas as pd
     if isinstance(bars.index, pd.MultiIndex):
+        if bars.index.nlevels == 2:
+            from . import checks
+            checks.index_way(bars.index, name)
         return bars, False
     out = bars.copy()
     out.index = pd.MultiIndex.from_arrays([bars.index, np.zeros(len(bars), dtype=object)])
@@ -320,13 +443,17 @@ def _long(bars):
 
 
 def _times_us(index) -> np.ndarray:
-    import pandas as pd
+    from .clock import times_us
+    return times_us(index, "bars")
 
-    from .clock import to_us
-    idx = pd.DatetimeIndex(index)
-    if idx.tz is None:
-        idx = idx.tz_localize("UTC")
-    return np.asarray(to_us(idx, "bars"), dtype=np.float64)
+
+def _check_units(actions, long) -> None:
+    """W0983, for the functions that read the actions table and the bars outside a backtest."""
+    from . import checks
+    cols = _columns(actions)
+    if "effective" in cols:
+        checks.time_unit("effective", cols["effective"], None, event=True)
+    checks.time_unit("the index", long.index.levels[0], None)
 
 
 def unadjust(bars, actions, as_of, *, prices=("open", "high", "low", "close"), volumes=(), tz: str | None = None):
@@ -341,13 +468,19 @@ def unadjust(bars, actions, as_of, *, prices=("open", "high", "low", "close"), v
     the date's splits and rolls (as ``adjusted(close, dividends=True)`` computes it), so a split and a dividend on
     one date come back exactly. ``volumes`` names volume columns the vendor adjusted too (Yahoo's intraday volumes
     are not), which are divided by the splits' ``q``. Prices back-adjusted by difference (rolls with method
-    ``"difference"``) are moved back by each later roll's gap, ``new - old``; such a table holds nothing else. Returns a
-    copy."""
+    ``"difference"``) are moved back by each later roll's gap, ``new - old``; such a table holds nothing else. A table
+    with several instruments is refused for one instrument's bars, and one without an `instrument` column for a
+    panel's. Returns a copy."""
     import pandas as pd
 
+    from . import checks
     from .expr import dividend_factor
+    frames.pandas_table(bars, "unadjust", "bars", BY_TIME)
     ev = events(actions, tz=tz)
+    checks.timed(bars.index, "`unadjust` undoes the `actions`")
     long, single = _long(bars)
+    _whose(ev, long, single)
+    _check_units(actions, long)
     out = long.copy()
     gaps = "gap" in ev
     if gaps:
@@ -357,11 +490,11 @@ def unadjust(bars, actions, as_of, *, prices=("open", "high", "low", "close"), v
     inst_level = long.index.get_level_values(1)
     close_all = out["close"].to_numpy(dtype=np.float64) if "close" in out else None
     for inst in pd.unique(inst_level):
-        rows = np.flatnonzero(np.asarray(inst_level == inst))
+        rows = np.flatnonzero(named(inst_level, inst))
         t = _times_us(long.index.get_level_values(0)[rows])
         order = np.argsort(t, kind="stable")
         rows, t = rows[order], t[order]
-        mine = ev if single or "instrument" not in ev else ev[ev["instrument"].to_numpy() == inst]
+        mine = ev if single or "instrument" not in ev else ev[named(ev["instrument"].to_numpy(), inst)]
         if not len(mine):
             continue
         if gaps:  # a vendor's Panama series: each row is raw plus the gaps of the rolls after it
@@ -483,7 +616,8 @@ def split_column(bars, actions, *, tz: str | None = None):
     aligned with ``bars`` (a frame indexed by time, or by (time, instrument)), ``q`` (new shares per old) on the
     bar where a split takes effect and 1.0 elsewhere, on each instrument's own rows (``split_rows``: an action on a
     missing bar is folded into the instrument's next present row). ``backtest(..., actions=)`` derives it this way
-    for a strategy or portfolio whose broker splits; a ``_split`` column in the data wins over it."""
+    for a strategy or portfolio whose broker splits; a ``_split`` column in the data wins over it. A table with
+    several instruments is refused for one instrument's bars, and one without an `instrument` column for a panel's."""
     return _broker_column(bars, actions, tz, ("split",), split_rows, "_split")
 
 
@@ -492,26 +626,32 @@ def cash_column(bars, actions, *, tz: str | None = None):
     with ``bars`` (a frame indexed by time, or by (time, instrument)), the cash dividend per share on its ex-date's
     bar and 0.0 elsewhere, on each instrument's own rows (``cash_rows``: a dividend on a missing bar is paid on the
     instrument's next present row). ``backtest(..., actions=)`` derives it this way for a strategy or portfolio with
-    ``dividends="cash"``; a ``_cash`` column in the data wins over it."""
+    ``dividends="cash"``; a ``_cash`` column in the data wins over it. Its table is checked as ``split_column``'s."""
     return _broker_column(bars, actions, tz, ("cash", "split"), cash_rows, "_cash")
 
 
 def _broker_column(bars, actions, tz, fields, rows_of, name):
     """``fields`` of the actions table on each instrument's own rows of ``bars``, by ``rows_of``."""
     import pandas as pd
+
+    from . import checks
+    frames.pandas_table(bars, f"{name[1:]}_column", "bars", BY_TIME)
     ev = events(actions, tz=tz)
+    checks.timed(bars.index, f"`{name[1:]}_column` derives `{name}` from `actions`")
     long, single = _long(bars)
+    _whose(ev, long, single)
+    _check_units(actions, long)
     out = np.zeros(len(long))
     inst_level = long.index.get_level_values(1)
     t_all = _times_us(long.index.get_level_values(0))
     eff_all = effective_us(ev, tz)
     values = [np.asarray(ev[f], dtype=np.float64) for f in fields]
     for inst in pd.unique(inst_level):
-        rows = np.flatnonzero(np.asarray(inst_level == inst))
+        rows = np.flatnonzero(named(inst_level, inst))
         order = np.argsort(t_all[rows], kind="stable")
         rows = rows[order]
         mine = (np.ones(len(ev), dtype=bool) if single or "instrument" not in ev
-                else ev["instrument"].to_numpy() == inst)
+                else named(ev["instrument"].to_numpy(), inst))
         out[rows] = rows_of(t_all[rows], eff_all[mine], *(v[mine] for v in values))
     return pd.Series(out, index=bars.index, name=name)
 
@@ -530,8 +670,11 @@ def from_factor(factor, kind: str = "split", *, close=None, rtol: float = 1e-9):
     if kind == "dividend" and close is None:
         raise ValueError("from_factor(kind=\"dividend\") needs `close=`, the raw close: D = previous close x "
                          "(1 - previous factor / factor)")
-    f, single = _long(factor)
-    c = None if close is None else _long(close)[0]
+    for name, x in (("factor", factor), ("close", close)):
+        if x is not None:
+            frames.pandas_table(x, "from_factor", name, BY_TIME, series=True)
+    f, single = _long(factor, "factor")
+    c = None if close is None else _long(close, "close")[0]
     rows = []
     for inst in pd.unique(f.index.get_level_values(1)):
         s = f.xs(inst, level=1).sort_index()
