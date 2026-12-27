@@ -884,12 +884,18 @@ class LiveSplits:
         self.unsure[None] = None
 
     def check_table(self, instrument, effective, split, label) -> None:
-        """Refuse a warmup's table that corrects a split still to come (``_check_pending``)."""
+        """Refuse a warmup's table that corrects a split still to come, or one applied (``_check_pending``,
+        ``_check_applied``), for a program that doesn't adjust prices. A split from before the first row is neither;
+        state from before 0.9 doesn't say when that was, so its applied splits aren't compared."""
+        first, last = self.first.get(instrument), self.prev.get(instrument, -math.inf)
         waiting = [(e, q) for e, _, q in self.pending.get(instrument, ())]
-        if waiting:
-            table = [(float(e), float(q)) for e, q in zip(effective, split) if q != 1.0]
-            _check_pending(_less(waiting, table), _less(table, waiting + list(self.applied.get(instrument, ()))),
+        applied = list(self.applied.get(instrument, ()))
+        table = [(float(e), float(q)) for e, q in zip(effective, split) if q != 1.0]
+        new = [a for a in _less(table, waiting + applied) if first is None or a[0] > first]
+        if first is not None:
+            _check_applied(_less([a for a in applied if a[0] > first], table), [a for a in new if a[0] <= last], new,
                            "split", label)
+        _check_pending(_less(waiting, table), new, "split", label)
 
     def seed(self, instrument, effective, split, known=None) -> None:
         """The actions of a warmup's table, kept as if pushed, in the table's order: all before the instrument's first
@@ -1201,9 +1207,6 @@ def untold(live, ev):
                     left[i, j] = none
                 else:
                     new.append(a)
-            if not past:
-                _check_pending(held, new, KINDS[j], label)
-                continue
             sp = (live._live_splits() if live._panel else _splits(live)) if j == 0 and _splitting(live) else None
             if sp is not None:  # known here, also when it is still to be asked about
                 mine = list(sp.applied.get(inst, ())) + [(e, q) for e, _, q in sp.pending.get(inst, ())]
@@ -1232,11 +1235,8 @@ def untold(live, ev):
                 left[i, j] = none
             if sp is not None and told:
                 sp.applied.setdefault(inst, []).extend(a for _, a in told)
-            late = [a for i, a in unknown if left[i, j] != none]
-            for e, v in late:  # as a push is, unless it isn't the action that was applied
-                was = next((m for m in mine if m[0] == e or m[1] == v), None)
-                if was is not None:
-                    raise ValueError(_corrected(KINDS[j], v, e, label, was))
+            late = [a for i, a in unknown if left[i, j] != none]  # as a push is, if it isn't one applied, corrected
+            _check_applied(mine, late, late if j == 1 else late + new, KINDS[j], label)
             if late and extra is not None and not math.isclose(extra, 1.0, rel_tol=1e-9):
                 raise _applied_elsewhere(*late[0], label, extra, src.h, KINDS[j])
             _check_pending(held, late + new, KINDS[j], label)
@@ -1247,6 +1247,16 @@ def untold(live, ev):
 
 
 FIELDS, NOTHING, KINDS = ("split", "cash", "roll"), (1.0, 0.0, 1.0), ("split", "dividend", "roll")
+
+
+def _check_applied(applied, late, new, kind, label) -> None:
+    """Refuse a table that corrects an action rows already processed applied: ``applied``, those known and not in the
+    table, next to one of its ``new`` ones with the same date, or a ``late`` one (effective by the last row) of the same
+    value. A later one of the same value is another action: a company can split 2-for-1 every year."""
+    for e, v in new if applied else ():
+        was = next((m for m in applied if m[0] == e or m[1] == v and (e, v) in late), None)
+        if was is not None:
+            raise ValueError(_corrected(kind, v, e, label, was))
 
 
 def _check_pending(waiting, new, kind, label) -> None:

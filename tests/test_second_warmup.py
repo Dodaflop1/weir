@@ -362,6 +362,66 @@ class StillToCome(unittest.TestCase):
                     program, panel, "python", [("dividend", 8, 0.5, 2), new])[3 * (1 + panel):], name)
 
 
+class AppliedAndCorrected(unittest.TestCase):
+    """A split or a roll that rows already processed applied, that a later table gives with another value or date: also
+    announced anew, and in a program that only splits."""
+
+    SPLITS_ONLY = (("splits only", plain, False), ("splits only, sleeves", plain_sleeves, True))
+    # after a restart only Python's record of a strategy's or portfolio's splits names what was applied
+    KNOWN = [*SPLITS_ONLY, *[(n, *PROGRAMS[n]) for n in ("strategy", "sleeves", "portfolio")]]
+
+    def fed(self, program, panel, engine, acts, restore, hi=5):
+        run = Run(program, panel, engine)
+        run.warmup(0, hi, acts)
+        if restore:
+            run.reload()
+        return run
+
+    def test_it_is_refused(self):
+        for restore in (False, True):
+            cases = [(n, p, panel, "split") for n, p, panel in self.KNOWN]
+            if not restore:
+                cases += [(n, p, panel, "roll") for n, (p, panel) in PROGRAMS.items()]
+                cases += [(n, *PROGRAMS[n], "split") for n in ("signal", "signal panel")]
+            for name, program, panel, kind in cases:
+                v, w = VALUES[kind]
+                for engine in ENGINES:
+                    for new in ((kind, 3, w), (kind, 3, w, 7), (kind, 4, v)):
+                        with self.subTest(program=name, kind=kind, engine=engine, new=new, restore=restore):
+                            run = self.fed(program, panel, engine, [(kind, 3, v)], restore)
+                            before = run.live.state_bytes()
+                            with self.assertRaisesRegex(ValueError, f"the {kind} of .* isn't what was applied"):
+                                run.warmup(5, N, [new])
+                            self.assertEqual(run.live.state_bytes(), before)
+
+    def test_giving_both_is_the_way_on(self):
+        # two real splits on one day, the second announced later: the table with both is taken, and each applies once
+        for name, program, panel in self.SPLITS_ONLY:
+            for engine in ENGINES:
+                run = self.fed(program, panel, engine, [("split", 3, 2.0)], False)
+                got = run.warmup(5, N, [("split", 3, 2.0), ("split", 3, 1.5, 4)])
+                self.assertEqual(run.live.log["_split"].groupby(level=1).prod().tolist() if panel
+                                 else [run.live.log["_split"].prod()], [3.0] * (1 + panel), name)
+                self.assertEqual(len(got), 7 * (1 + panel))
+
+    def test_what_is_no_correction(self):
+        # a table of new rows alone, with the ratio of last time; the whole table; one split of before the first row
+        for name, program, panel in self.KNOWN:
+            for engine in ENGINES:
+                for restore in (False, True):
+                    for first, then, whole in (
+                            ([("split", 3, 2.0)], [("split", 9, 2.0)], [("split", 3, 2.0), ("split", 9, 2.0)]),
+                            ([("split", 3, 2.0)], [("split", 9, 2.0, 6)], [("split", 3, 2.0), ("split", 9, 2.0, 6)]),
+                            ([("split", 3, 2.0)], [("split", 3, 2.0), ("split", 9, 2.0)],
+                             [("split", 3, 2.0), ("split", 9, 2.0)]),
+                            ([("split", 0, 2.0)], [("split", 0, 4.0), ("split", 8, 2.0)], [("split", 8, 2.0)]),
+                            ([("split", 3, 2.0)], [], [("split", 3, 2.0)])):
+                        with self.subTest(program=name, engine=engine, restore=restore, first=first, then=then):
+                            run = self.fed(program, panel, engine, first, restore)
+                            got = run.warmup(5, N, then)
+                            np.testing.assert_array_equal(got, once(program, panel, engine, whole)[5 * (1 + panel):])
+
+
 def in_parts(seed, engine):
     """Random actions, announced early or late, and random cuts, restarts and updates: next to one warmup."""
     rng = random.Random(seed)
