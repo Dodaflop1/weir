@@ -66,7 +66,7 @@ RETURNS = "returns"   # the pool of strategies and portfolios; a scored signal's
 COMPARED = 64         # sampled rows compared with a frame's
 SAMPLED = 1024        # rows of a part of the data that stand for it, in this process
 MARKS = 16            # and in the manifest: so few, and at least
-APART = 250           # so many of the data's times apart, that prices can't be followed from mark to mark (§13)
+APART = 250           # so many of the data's times apart, too far to follow most prices from mark to mark (§13)
 CHANGES = 64          # rows that differ from the one before, below which no fingerprint is kept (``_Rows.told``)
 _UNSET = object()     # an argument that wasn't given, where None means something
 _CACHED = 6_500       # periods whose multipliers a process keeps (40 KB each)
@@ -1445,9 +1445,9 @@ def _found(rows, sample: dict) -> list:
 def _marks(rows, at, names, salt: str) -> str:
     """One hexadecimal digit for each of the rows ``at``: 4 bits of a salted hash of its values in the columns
     ``names``, all together. So few bits on purpose. The salt is beside them, so anyone can try values against a mark,
-    and a price has few likely ones; but one in sixteen of all values has any given mark, so trying them can't say
-    which it was. Of other data one row in sixteen agrees, never half of many. Numbers are read as 32-bit floats, so a
-    file kept in those, or with noise in the last digits, has the same marks."""
+    and a price has few likely ones; but one in sixteen of all values has any given mark, so trying them alone
+    doesn't tell which it was. Of other data one row in sixteen agrees, never half of many. Numbers are read as 32-bit
+    floats, so a file kept in those, or with noise in the last digits, has the same marks."""
     parts = []
     columns = rows.columns()
     for name in names:
