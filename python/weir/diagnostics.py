@@ -969,7 +969,8 @@ hours too early, and a model can train on it before anyone could.
 So nights, weekends, holidays and half days don't warn, nor does a stock that
 trades in few of its minutes: its gaps are of many lengths. Daily bars stamped
 when the session opens, with the session's length (`bar="390min"`), don't
-either: a bar of 3 to 24 hours, rows a day apart, and none at midnight.
+either: a bar of 3 to 24 hours, rows a day apart, and none at midnight in the
+data's own time zone (in UTC without one, where Tokyo's open is midnight).
 
 **What it misses.** A bar that is a little short (`"30D"` for months of 31
 days); a few long bars among many short ones; irregular data, such as ticks;
@@ -977,8 +978,8 @@ a wrong length of 3 hours or more for daily bars stamped at the open.
 
 **When it is wrong.** If every short bar really has a break after it, nothing
 in the data tells it from a wrong `bar=`: one closing auction a day given as
-`"1min"`, a morning and an afternoon bar with lunch between them, or weekly
-bars of five days. Then `bar=` is right: silence this code.
+`"1min"`, a morning and an afternoon bar with lunch between them (Shanghai's two
+bars of two hours, at 09:30 and 13:00), or weekly bars of five days. Then `bar=` is right: silence this code.
 
 The bar can also come from a timeframe or an event input that declares it.
 Give the real length, the longest one where lengths differ."""

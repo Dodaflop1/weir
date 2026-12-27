@@ -1145,8 +1145,8 @@ class TrainingSet:
                 level = pd.Index(col.unique())
                 clock = evaluation._clock_times(level)
                 if clock or index_order._says(name, evaluation._CLOCK_NAME) and evaluation._clock_numbers(level.tolist()):
-                    fixes.append(_dated(times, level, clock, column=name))
-        fix = f": `data.index = {fixes[0]}`" if len(fixes) == 1 else ""
+                    fixes.append(_dated(data, times, level, clock, column=name))
+        fix = f": `data.index = {fixes[0]}`" if len(fixes) == 1 and fixes[0] else ""
         raise ValueError(f"`{self.name}`: the times of day are missing. Rows share a timestamp, and every timestamp is a date "
                          f"alone, such as {dates[0]:%Y-%m-%d}, so with bars shorter than a day every row would count as known "
                          f"one bar after midnight. Give each row its bar's date and time of day{fix}")
@@ -1175,7 +1175,7 @@ class TrainingSet:
                 sure = False
         where = "the tables' columns hold" if wide else "the second level of the index holds"
         some = " and ".join(str(v) for v in level[[0, -1]])
-        fix = _dated(dates, level, clock)
+        fix = None if wide else _dated(data, dates, level, clock)
         how = "give one table indexed by the bars' times" if wide else (
             "make its index the bars' times" + (f": `data.index = {fix}`" if fix else ", a DatetimeIndex"))
         if sure:
@@ -1309,13 +1309,15 @@ def _short_bar(name: str, rows: Rows, names, zone):
 
 
 def _a_session(us, bar: float, usual: float, zone) -> bool:
-    """Whether the rows can be daily bars as long as a trading session: 3 to 24 hours, a day apart, none at midnight."""
+    """Whether the rows can be daily bars as long as a trading session: 3 to 24 hours, a day apart, none at midnight in
+    the data's own time zone, or in UTC without one. Tokyo opens at midnight UTC."""
     hour, day = 3600e6, 86_400e6
     if not (3 * hour <= bar < day and abs(usual - day) <= hour):
         return False
     import pandas as pd
     t = pd.DatetimeIndex(us.astype(np.int64).astype("datetime64[us]"), tz="UTC")
-    return not any((x == x.normalize()).any() for x in (t, t if zone is None else t.tz_convert(zone)))
+    t = t if zone is None else t.tz_convert(zone)
+    return not (t == t.normalize()).any()
 
 
 def _length(us: float) -> str:
@@ -1343,9 +1345,27 @@ def _repeated_rows(rows: Rows, layout, src: dict):
     return checks.w0930(again, checks.Where.single(layout.index)) if len(again) else None
 
 
-def _dated(dates, times, clock: bool, column=None) -> str | None:
-    """The code that makes the times of a (date, time of day) index ``data.index``, or None where the way they are
-    written doesn't settle it. ``column``: the times of day are in that column, beside an index of dates."""
+def _dated(data, dates, times, clock: bool, column=None) -> str | None:
+    """The code that makes the times of a (date, time of day) index ``data.index``, or None without one that is certain:
+    it has been run on ``data``, and gave each row its own date and the data's times of day."""
+    import pandas as pd
+    line = _date_line(dates, times, clock, column)
+    if line is None:
+        return None
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            got = eval(line, {"pd": pd, "data": data})  # our own text, with the column's name quoted
+        own = data.index if column is not None else data.index.get_level_values(0)
+        same_day = all(a.date() == pd.Timestamp(b).date() for a, b in zip(got, own, strict=True))
+        # as many times of day as the data has: a duration added across a clock change is an hour off on that day
+        return line if same_day and len(set(got.time)) == len(times) else None
+    except Exception:  # noqa: BLE001 - whatever pandas raises on the user's times: then no line is printed
+        return None
+
+
+def _date_line(dates, times, clock: bool, column) -> str | None:
+    """``_dated``'s code, not yet tried. ``column``: the times of day are in that column, beside an index of dates."""
     import pandas as pd
 
     from .evaluation import _clock_numbers
@@ -1353,7 +1373,7 @@ def _dated(dates, times, clock: bool, column=None) -> str | None:
         return None
     zone = "" if dates.tz is None else f'.tz_localize("{dates.tz}")'
     if clock and times.dtype.kind == "m":
-        return ("data.index.get_level_values(0) + data.index.get_level_values(1)" if column is None else
+        return ("pd.to_datetime(data.index.get_level_values(0)) + data.index.get_level_values(1)" if column is None else
                 f"pd.DatetimeIndex(data.index) + pd.to_timedelta(data[{checks._quoted(column)}].to_numpy())")
     pairs = "data.index" if column is None else f"zip(data.index, data[{checks._quoted(column)}])"
     if clock:

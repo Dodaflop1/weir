@@ -1115,6 +1115,8 @@ class Panels(unittest.TestCase):
                 ("New York", rows(days.tz_localize("America/New_York"), clock), True),
                 ("text", rows(days, ["9:30", "12:30", "15:30"]), True),
                 ("durations", rows(days, pd.to_timedelta(["9h", "12h", "15h"])), True),
+                ("dates and durations", rows([d.date() for d in days], pd.to_timedelta(["9h", "12h", "15h"])), True),
+                ("durations in New York", rows(days.tz_localize("America/New_York"), pd.to_timedelta(["9h", "12h", "15h"])), True),
                 ("named", rows(days, [930, 1230, 1530], ("date", "time")), True),
                 ("seconds", rows(days, [93000, 123000, 153000], ("date", "bar_time")), True),
                 ("numbers", rows(days, [930, 1230, 1530]), False)):
@@ -1126,7 +1128,7 @@ class Panels(unittest.TestCase):
                 exec(re.search(r"times: `(data\.index = .*)`$", str(e.exception)).group(1), {"pd": pd, "data": data})
                 self.assertEqual([(t.hour, t.date()) for t in data.index[:4]],
                                  [(9, days[0].date()), (12, days[0].date()), (15, days[0].date()), (9, days[1].date())])
-                self.assertEqual(data.index.tz is None, name != "New York")
+                self.assertEqual(data.index.tz is None, "New York" not in name)
                 fr = f.frame(data, bar="1h")
                 if name != "numbers":  # which `forward_returns` doesn't read without a name either
                     same(fr._labels["y"], forward_returns(df["close"], 1))
@@ -1134,6 +1136,15 @@ class Panels(unittest.TestCase):
         for name, times in (("hour", [9, 10, 11]), ("minute", [570, 575, 580])):  # no line, where it isn't certain
             with self.subTest(name), self.assertRaisesRegex(ValueError, "make its index the bars' times, a DatetimeIndex$"):
                 f.frame(rows(days, times, ("date", name)), bar="1h")
+        york = days.tz_localize("America/New_York")
+        for name, dates, times in (("24:00", days, ["09:30", "12:30", "24:00"]), ("mixed", days, ["09:30", "12:30:30", "15:30"]),
+                                   ("Z and a zone", york, ["09:30Z", "12:30Z", "15:30Z"]),
+                                   ("a clock change", pd.date_range("2024-11-01", periods=5, tz="America/New_York"), ["01:30", "9:30"]),
+                                   ("durations over a clock change", pd.date_range("2024-03-08", periods=5, tz="America/New_York"),
+                                    pd.to_timedelta(["9h", "12h"])),
+                                   ("periods", days.to_period("D"), pd.to_timedelta(["9h", "12h"]))):  # a line would raise
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "make its index the bars' times, a DatetimeIndex$"):
+                f.frame(rows(dates, times), bar="1h")
         wide = rows(days, clock)["close"].unstack()
         with self.assertRaisesRegex(ValueError, "the tables' columns hold times of day.* give one table indexed by"):
             f.frame(close=wide, bar="1h")
@@ -1186,7 +1197,8 @@ class Panels(unittest.TestCase):
         utc = each.tz_localize("UTC")
         for name, g, df in (  # refused, with no line to give
                 ("nothing holds them", f, rows(each)), ("two columns do", f, rows(each, a=clock, b=clock)),
-                ("minutes", f, rows(each, minute=[70, 75, 80] * 12)), ("midnights in UTC", f, rows(utc.tz_convert("America/New_York"))),
+                ("minutes", f, rows(each, minute=[70, 75, 80] * 12)), ("24:00", f, rows(each, at=["9:30", "12:30", "24:00"] * 12)),
+                ("mixed", f, rows(each, at=["09:30", "12:30:30", "15:30"] * 12)), ("midnights in UTC", f, rows(utc.tz_convert("America/New_York"))),
                 ("a Time column", timed, rows(range(36), t=each)),
                 ("a Time column in New York", timed, rows(range(36), t=each.tz_localize("America/New_York")))):
             with self.subTest(name), self.assertRaisesRegex(ValueError, "such as 2024-01-01,.* date and time of day$"):
@@ -1234,6 +1246,7 @@ class Panels(unittest.TestCase):
                 ("4h as 1h", self.sessions("4h"), "1h", "4 hours"), ("15 minutes as 5", self.sessions("15min"), "5min", "15 minutes"),
                 ("weekly as daily", days[::5], "1D", "7 days"), ("months as days", months, "1D", "31 days"),
                 ("months as 28 days", months, "28D", "31 days"),
+                ("Tokyo's days from midnight as 6 hours", pd.bdate_range("2024-01-01", periods=60, tz="Asia/Tokyo"), "6h", "1 day"),
                 ("daily with half the days missing", days[rng.random(200) < 0.5], "1h", "1 day")):
             with self.subTest(name):
                 got = self.said(index, bar)
@@ -1246,6 +1259,8 @@ class Panels(unittest.TestCase):
                for p in (0.5, 0.2, 0.1, 0.05, 0.02, 0.005)},
             "daily": (days, "1D"), "daily at the open": (opens, "390min"),
             "in New York": (opens.tz_localize("UTC").tz_convert("America/New_York"), "390min"), "weekly": (days[::5], "7D"),
+            **{f"daily at the open in {zone}": (pd.bdate_range("2024-01-01", periods=250, tz=zone) + pd.Timedelta(hours=h), "6h")
+               for zone, h in (("Asia/Tokyo", 9), ("Asia/Seoul", 9), ("Australia/Sydney", 10))},  # midnight in UTC
             "months": (months, "31D"), "midnights in New York": (pd.date_range("2024-01-01", periods=300, tz="America/New_York"), "1D"),
             "9 gaps": (days[:10], "1h"),
             "trades": (pd.DatetimeIndex(np.sort(rng.integers(0, 10**12, 3000)).astype("datetime64[us]")), "1s"),
