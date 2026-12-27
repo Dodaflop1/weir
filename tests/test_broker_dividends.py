@@ -167,6 +167,58 @@ class HandCases(unittest.TestCase):
         self.assertEqual(set(r.bars["eval_state"].dropna().tolist()), {engine_py.S_ACTIVE})
         self.assertEqual(r.trades["pnl"].tolist(), [0.0])
 
+    def realized(self, limit, px, go, out, cash, calendar="24/7", bar="12h", **kw):
+        """Bars of ``bar`` from Tuesday, 2 January, under a daily loss limit on closed trades."""
+        from weir.account_rules import AccountRules, DailyLoss
+        s = strategy(bar=bar, capital=50_000.0, account_rules=AccountRules(
+            calendar=calendar, daily_loss=DailyLoss(limit, basis="realized", **kw.pop("rule", {})), **kw))
+        df = bars(px, go, out=out, cash=cash)
+        df.index = pd.date_range("2024-01-02", periods=len(px), freq=bar, tz="UTC")
+        self.assertEqual(len(set(self.snapshots(s, df))), 1)
+        return run(s, df)
+
+    def test_a_dividend_is_not_a_closed_trade(self):
+        # design 0037, D3: long 100 over a $5 dividend, sold two days later at the ex-date's price: the trade made
+        # nothing, so a $400 limit doesn't pause that day, and the next entry fills
+        px, cash = [20, 20, 15, 15, 15, 15, 15, 15, 15], [0, 0, 5.0, 0, 0, 0, 0, 0, 0]
+        for exit_at in (3, 5):  # sold the day after the ex-date's first bar, and two days later
+            out = [int(i == exit_at) for i in range(9)]
+            r = self.realized(400, px, [1, 0, 0, 0, 0, 0, 1, 0, 0], out, cash)
+            self.assertEqual(r.trades["pnl"].tolist(), [0.0])
+            self.assertEqual(r.bars["eval_event"].max(), 0.0)
+            self.assertEqual(r.bars["position"].iloc[-1], 100.0)
+        # the floor is on the cash, so the open trade's dividend moves both, and its close takes it back
+        self.assertEqual(r.bars["daily_floor"].tolist(), [49_600.0] * 2 + [50_100.0] * 4 + [49_600.0] * 3)
+
+    def test_a_short_that_paid_one_has_lost_it(self):
+        # short 100 over a $5 dividend the price didn't fall for: a real $500 loss, on the day the trade closes
+        px, cash = [20] * 9, [0, 0, 5.0, 0, 0, 0, 0, 0, 0]
+        out = [0, 0, 0, 0, 0, 1, 0, 0, 0]
+        for limit, hit in ((400, True), (500, True), (501, False)):
+            r = self.realized(limit, px, [-1, 0, 0, 0, 0, 0, -1, 0, 0], out, cash)
+            self.assertEqual(r.trades["pnl"].tolist(), [-500.0])
+            self.assertEqual(np.flatnonzero(r.bars["eval_event"]).tolist(), [6] if hit else [], limit)
+            self.assertEqual(r.bars["position"].iloc[-1], 0.0 if hit else -100.0)  # refused on the paused day
+        r = self.realized(400, px, [-1, 0, 0, 0, 0, 0, -1, 0, 0], out, cash, rule={"fails": True})
+        self.assertEqual(r.evaluation.verdict, "failed")
+
+    def test_the_other_rules_count_it_as_the_equity_does(self):
+        # drawdown and the equity basis see the dividend and the ex-date's fall together; the target sees the closed
+        # trade: $200 up and a $5 dividend that the price fell for is $200
+        from weir.account_rules import AccountRules, DailyLoss, MaxDrawdown
+        px, cash = [20, 20, 15, 15, 17, 17, 17, 17], [0, 0, 5.0, 0, 0, 0, 0, 0]
+        for trail in ("eod", "intraday", "none"):
+            for target, verdict in ((200, "passed"), (201, "open")):
+                s = strategy(bar="12h", capital=50_000.0, account_rules=AccountRules(
+                    calendar="24/7", daily_loss=DailyLoss(100), max_drawdown=MaxDrawdown(150, trail=trail),
+                    target=target))
+                df = bars(px, [1] + [0] * 7, out=[0, 0, 0, 0, 1, 0, 0, 0], cash=cash)
+                df.index = pd.date_range("2024-01-02", periods=8, freq="12h", tz="UTC")
+                r = run(s, df)
+                self.assertEqual(r.trades["pnl"].tolist(), [200.0])
+                self.assertEqual(r.evaluation.verdict, verdict, (trail, target))
+                self.assertEqual(int((r.bars["eval_event"] == engine_py.EV_DAILY).sum()), 0)
+
     def test_account_rules_count_it_in_one_day_only(self):
         # held over three days with a $3 dividend on the first: the third day's $200 loss, realized, breaks a $150
         # limit; the first day's $300 counted again as that day's would hide it or double it
@@ -214,7 +266,8 @@ class PlantedBugs(unittest.TestCase):
     CASES = ("test_a_dividend_offsets_the_ex_date_fall", "test_a_short_pays_it", "test_levels_are_not_moved",
              "test_shares_bought_at_the_ex_date_open_are_paid_nothing",
              "test_shares_sold_at_the_ex_date_open_are_paid", "test_a_split_and_a_dividend_on_one_bar",
-             "test_account_rules_count_it_in_its_day")
+             "test_account_rules_count_it_in_its_day", "test_a_dividend_is_not_a_closed_trade",
+             "test_a_short_that_paid_one_has_lost_it")
 
     def failing(self, **patches) -> set:
         """The hand cases that fail on the Python engine alone with the broker patched."""
@@ -228,7 +281,7 @@ class PlantedBugs(unittest.TestCase):
             return out
 
     def test_the_hand_cases_catch_them(self):
-        pay, step, roll = engine_py.Broker._pay_dividend, engine_py.Broker.step, engine_py.Broker._account_roll
+        pay, step = engine_py.Broker._pay_dividend, engine_py.Broker.step
         self.assertEqual(self.failing(_pay_dividend=pay), set())
 
         def to_shorts(self, d):  # a short credited as a long
@@ -265,10 +318,11 @@ class PlantedBugs(unittest.TestCase):
             return step(self, args)
         self.assertIn("test_a_split_and_a_dividend_on_one_bar", self.failing(step=before_the_split))
 
-        def day_starts_with_it(self, t):
-            self.div_new = 0.0
-            roll(self, t)
-        self.assertEqual(self.failing(_account_roll=day_starts_with_it), {"test_account_rules_count_it_in_its_day"})
+        def realized_at_once(self):  # counted on the day it is paid
+            return self.cash - self.roll_cash
+        self.assertEqual(self.failing(_settled=realized_at_once), {
+            "test_account_rules_count_it_in_its_day", "test_a_dividend_is_not_a_closed_trade",
+            "test_a_short_that_paid_one_has_lost_it"})
 
 
 # --- random strategies -------------------------------------------------------------------------------------------
@@ -375,6 +429,49 @@ class RandomStrategies(unittest.TestCase):
                 got += [list(quiet(live.update, **r).values.values()) for r in rows[k:]]
                 got = np.asarray(got)[:, [s.bar_columns.index(n) for n in s.output_names]]
                 self.assertTrue(same(got, want), (label, a, b, k))
+
+
+class RealizedLoss(unittest.TestCase):
+    """``DailyLoss(basis="realized")`` on random strategies held over dividends and splits, against a count made from the
+    trade table alone: a trade's P&L, its dividends with it, on the day it closes, and nothing before."""
+
+    @staticmethod
+    def case(seed):
+        from weir.account_rules import AccountRules, DailyLoss
+        rng = np.random.default_rng(7_700 + seed)
+        n = 160
+        px = np.maximum(20.0 + np.cumsum(rng.integers(-3, 4, n)) / 8.0, 4.0)
+        cash = np.where(rng.random(n) < 0.12, rng.integers(1, 40, n) / 16.0, 0.0)
+        df = bars(px.tolist(), rng.choice([0, 1, -1], n, p=[0.6, 0.2, 0.2]).tolist(),
+                  out=(rng.random(n) < 0.15).astype(int).tolist(), cash=cash.tolist())
+        df.index = pd.date_range("2024-01-02", periods=n, freq="6h", tz="UTC")
+        limit = float(rng.choice([60, 150, 300]))
+        return strategy(bar="6h", capital=50_000.0, account_rules=AccountRules(
+            calendar="24/7", daily_loss=DailyLoss(limit, basis="realized"))), df, limit
+
+    def test_the_rule_counts_closed_trades(self):
+        hits = across = 0
+        for seed in range(60):
+            s, df, limit = self.case(seed)
+            r = run(s, df)
+            day = r.bars["eval_day"].to_numpy()
+            total, today, want, paused = 0.0, [], [], False
+            closed = {int(x): p for x, p in zip(r.trades["exit_bar"], r.trades["pnl"])}
+            for i in range(len(df)):
+                if i and day[i] != day[i - 1]:
+                    total, paused = 0.0, False
+                if i in closed:
+                    total += closed[i]
+                    if not paused and total <= -limit + 1e-6:
+                        paused = True
+                        want.append(i)
+                today.append(total)
+            self.assertEqual(np.flatnonzero(r.bars["eval_event"] == engine_py.EV_DAILY).tolist(), want, seed)
+            np.testing.assert_allclose(r.bars["cash"] - (r.bars["daily_floor"] + limit), today, atol=1e-7)
+            hits += len(want)
+            across += int((r.trades["dividends"] != 0.0).sum())
+        self.assertGreater(hits, 30)
+        self.assertGreater(across, 200)
 
 
 class Causality(unittest.TestCase):

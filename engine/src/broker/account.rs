@@ -285,20 +285,21 @@ impl Broker {
     }
 
     /// The realized balance: the cash less what futures rolls moved into it of the open trade's profit (design 0038,
-    /// §4.1), which counts once the trade closes. The commissions and the rolls' costs paid are in it.
+    /// §4.1) and the dividends it was paid (0020, phase 4), which count once the trade closes. The commissions and
+    /// the rolls' costs paid are in it.
     fn settled(&self) -> f64 {
-        self.cash - self.roll_cash
+        self.cash - self.roll_cash - self.div
     }
 
     /// The daily floor (D3): the day's starting equity less the limit, NaN without a daily rule; with
-    /// `basis="realized"` on the cash (the realized balance at the day's start, and what rolls moved into the cash
-    /// for the open trade), and no level on the path (NaN unless `shown`).
+    /// `basis="realized"` on the cash (the realized balance at the day's start, and what rolls and dividends
+    /// moved into the cash for the open trade), and no level on the path (NaN unless `shown`).
     fn floor_f(&self, shown: bool) -> f64 {
         let Some(r) = self.rules() else { return NAN };
         if r.daily.is_nan() || (r.realized && !shown) {
             return NAN;
         }
-        (if r.realized { self.ev.day_cash + self.roll_cash } else { self.ev.day_start }) - r.daily
+        (if r.realized { self.ev.day_cash + self.roll_cash + self.div } else { self.ev.day_start }) - r.daily
     }
 
     /// §3.3: the price at which equity meets `h` with the position, average and cash now; on a tick grid rounded
@@ -635,8 +636,7 @@ impl Broker {
     fn new_day(&mut self, start: f64, end: f64, equity: f64) {
         self.ev.day_end = end;
         self.ev.day_start = equity;
-        // design 0020, phase 4: a dividend paid since the last close is this day's, as the open's fall in price is
-        self.ev.day_cash = self.settled() - self.div_new;
+        self.ev.day_cash = self.settled();
         self.ev.trades = 0.0;
         if self.ev.state == S_PAUSED && !planted(Bug::AccountPausedDayCarried) {
             self.ev.state = S_ACTIVE;
@@ -701,7 +701,7 @@ impl Broker {
                 return false;
             }
             let Some((start, end)) = self.day_of(t) else { return false };
-            self.ev.s = self.cash - self.div_new;
+            self.ev.s = self.cash;
             self.ev.state = S_ACTIVE;
             self.ev.peak = self.ev.s;
             self.new_day(start, end, self.ev.s);

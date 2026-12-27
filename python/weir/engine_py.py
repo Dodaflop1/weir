@@ -3820,7 +3820,7 @@ class Broker:
         # and those paid since the last bar the broker stepped, which the account rules count in the day that bar
         # starts, as they count the open's fall in price
         self.d_arg = self.blocks[FLAG_DIVIDEND][1] if self.dividend else -1
-        self.div = self.div_new = 0.0
+        self.div = 0.0
         # design 0022: the margin block (initial, maintenance, initial and maintenance for shorts with NaN as
         # "the same as long", the liquidation fee as a fraction of notional, the deficit rule) and the financing
         # block (borrow and carry per year, funding per settlement, the settlement grid and the bar length, in µs)
@@ -4074,7 +4074,6 @@ class Broker:
         money = (self.qty * self.pv) * d
         self.cash = self.cash + money
         self.div = self.div + money
-        self.div_new = self.div_new + money
 
     # --- design 0038, phase 2: a futures roll (§4.1) ---------------------------------------
     def _roll_level(self, x, r, up):
@@ -5052,7 +5051,6 @@ class Broker:
             late = self._account_roll(t_acct)
             if self._forced_open(o_close, t_acct, out, late):
                 u_open = 0.0
-        self.div_new = 0.0  # design 0020, phase 4: the day `_account_roll` started counts them
         if expire:  # design 0038, §3.3: the contract can't be rolled in time: closed at this open, entries stop
             self._expire_open(o, out)
             u_open = self.qty
@@ -5517,17 +5515,18 @@ class Broker:
 
     def _settled(self) -> float:
         """The realized balance: the cash less what futures rolls moved into it of the open trade's profit (design
-        0038, §4.1), which counts once the trade closes. The commissions and the rolls' costs paid are in it."""
-        return self.cash - self.roll_cash
+        0038, §4.1) and the dividends it was paid (0020, phase 4), which count once the trade closes. The commissions
+        and the rolls' costs paid are in it."""
+        return self.cash - self.roll_cash - self.div
 
     def _F(self, shown=False) -> float:
         """The daily floor (D3): the day's starting equity less the limit, NaN without a daily rule. With
         ``basis="realized"`` the floor is on the cash (the realized balance at the day's start less the limit, and
-        what rolls moved into the cash for the open trade) and has no level on the path: NaN, unless ``shown`` (the
+        what rolls and dividends moved into the cash for the open trade) and has no level on the path: NaN, unless ``shown`` (the
         ``daily_floor`` output)."""
         if _isnan(self.daily) or (self.realized and not shown):
             return NAN
-        return (self.day_cash + self.roll_cash if self.realized else self.day_start) - self.daily
+        return (self.day_cash + self.roll_cash + self.div if self.realized else self.day_start) - self.daily
 
     def _a_level(self, H) -> float:
         """§3.3: the price at which equity meets ``H`` with the position, average and cash now, ``avg + (H - cash) /
@@ -5725,8 +5724,7 @@ class Broker:
 
     def _new_day(self, start, end, equity) -> None:
         """§3.2 step 0: a new day starts from ``equity``, the equity at the last stepped close."""
-        # design 0020, phase 4: a dividend paid since the last close is this day's, as the open's fall in price is
-        self.day_end, self.day_start, self.day_cash = end, equity, self._settled() - self.div_new
+        self.day_end, self.day_start, self.day_cash = end, equity, self._settled()
         self.trades = 0.0
         if self.ev_state == S_PAUSED:
             self.ev_state = S_ACTIVE
@@ -5769,7 +5767,7 @@ class Broker:
             if not t >= self.a_start:
                 return False
             start, end = self._day_of(t)
-            self.a_S = self.cash - self.div_new
+            self.a_S = self.cash
             self.ev_state = S_ACTIVE
             self.peak = self.a_S
             self._new_day(start, end, self.a_S)
@@ -6111,7 +6109,7 @@ class Broker:
 
     _MARGIN_STATE = ("i_l", "i_s", "m_l", "m_s")  # the rates read at the last close
     _FINANCING_STATE = ("fin", "t_prev", "g_skip", "cum_funding", "cum_borrow", "cum_carry")
-    _DIVIDEND_STATE = ("div", "div_new")  # design 0020, phase 4: the open trade's dividends, and the last bars'
+    _DIVIDEND_STATE = ("div",)  # design 0020, phase 4: the open trade's dividends
     _ENTRY_ORDER_STATE = ("pend_trigger", "age")  # design 0036: the resting stop level and the entry's age
 
     def _extra_state(self) -> tuple:

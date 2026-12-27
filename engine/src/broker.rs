@@ -762,9 +762,6 @@ pub struct Broker {
     dividend: bool,
     /// The dividends of the open trade so far (a short's below 0), added to its P&L when it closes.
     div: f64,
-    /// The dividends paid since the last bar the broker stepped: the account rules count them in the day that bar
-    /// starts, as they count the open's fall in price.
-    div_new: f64,
     /// Design 0022: margin and liquidation.
     margin: Option<Margin>,
     /// Design 0022: funding, borrow and carry.
@@ -1254,7 +1251,6 @@ impl Broker {
             ref_q: 1.0,
             dividend,
             div: 0.0,
-            div_new: 0.0,
             margin,
             financing,
             entry_orders: entry_orders.is_some(),
@@ -1497,7 +1493,6 @@ impl Broker {
         if !planted(Bug::DividendNotInTrade) {
             self.div += money;
         }
-        self.div_new += money;
     }
 
     // --- design 0038: a futures roll (§4.1) ---------------------------------------------
@@ -2860,8 +2855,7 @@ impl Broker {
             }
         }
         if self.dividend && !planted(Bug::DividendNotSaved) {
-            w.f64(self.div); // design 0020, phase 4: the open trade's dividends, and those since the last stepped bar
-            w.f64(self.div_new);
+            w.f64(self.div); // design 0020, phase 4: the open trade's dividends
         }
         if self.entry_orders {
             w.f64(self.pend_trigger);
@@ -2944,7 +2938,6 @@ impl Broker {
         }
         if self.dividend && !planted(Bug::DividendNotSaved) {
             self.div = r.f64()?;
-            self.div_new = r.f64()?;
         }
         if self.entry_orders {
             self.pend_trigger = r.f64()?;
@@ -3157,7 +3150,6 @@ impl Broker {
                 u_open = 0.0;
             }
         }
-        self.div_new = 0.0; // design 0020, phase 4: the day `account_roll` started counts them
         if self.roll.is_some() {
             if expire {
                 // design 0038, §3.3: the contract can't be rolled in time: closed at this open, entries stop

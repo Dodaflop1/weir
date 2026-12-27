@@ -1028,7 +1028,7 @@ UNCHANGED = {
     # money and counts: a split changes the share count and the price, not the value
     "cash", "entry_comm", "fin", "cum_funding", "cum_borrow", "cum_carry", "age", "exits", "u", "due", "closed_slot",
     "liquidated", "t_prev", "seen", "ages",
-    "div", "div_new", "dividend", "d_arg",  # design 0020, phase 4: dividends paid (money), the flag and its arg
+    "div", "dividend", "d_arg",  # design 0020, phase 4: dividends paid (money), the flag and its arg
     # flags and sides
     "pend", "pend_exit", "pinned", "exiting", "trail_on",
     # ratios (margin rates) and params
