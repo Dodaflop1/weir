@@ -883,6 +883,14 @@ class LiveSplits:
                         self.pending[None].remove(hit)
         self.unsure[None] = None
 
+    def check_table(self, instrument, effective, split, label) -> None:
+        """Refuse a warmup's table that corrects a split still to come (``_check_pending``)."""
+        waiting = [(e, q) for e, _, q in self.pending.get(instrument, ())]
+        if waiting:
+            table = [(float(e), float(q)) for e, q in zip(effective, split) if q != 1.0]
+            _check_pending(_less(waiting, table), _less(table, waiting + list(self.applied.get(instrument, ()))),
+                           "split", label)
+
     def seed(self, instrument, effective, split, known=None) -> None:
         """The actions of a warmup's table, kept as if pushed, in the table's order: all before the instrument's first
         row, and after it those not absorbed by that row, applied or pending. One effective by the last row that isn't
@@ -1148,7 +1156,8 @@ def untold(live, ev):
     state had applied before, the engine's products of splits and of rolls say it, and for a dividend the last
     ``known_at`` the state had been given. When a product says that some were applied, but not these, the table is
     refused, as such a push is (``LiveSplits.absorbed``), and so is one that corrects an applied action. An action the
-    engine was never given is left in the table, and is late, as a push is."""
+    engine was never given is left in the table, and is late, as a push is. A split or a roll still to come that the
+    table gives with another value or date is refused (``_check_pending``)."""
     from .actions import effective_us, of_many, of_one
     (of_many if live._panel else of_one)(ev)
     if not len(ev):
@@ -1180,7 +1189,7 @@ def untold(live, ev):
                 continue
             waiting = [(a[0], a[j + 1]) for a in src.adjust.pending if a[j + 1] != none]
             held = waiting + [(q[3][0], q[3][j + 1]) for q in src.queue if q[3][j + 1] != none]
-            past = []
+            past, new = [], []  # new: those the engine was never told of
             for i in parts:
                 a = (eff[i], values[i, j])
                 if a[0] <= src.adjust.first:  # the first row absorbed it, or would
@@ -1190,7 +1199,10 @@ def untold(live, ev):
                 elif a in held:
                     held.remove(a)
                     left[i, j] = none
+                else:
+                    new.append(a)
             if not past:
+                _check_pending(held, new, KINDS[j], label)
                 continue
             sp = (live._live_splits() if live._panel else _splits(live)) if j == 0 and _splitting(live) else None
             if sp is not None:  # known here, also when it is still to be asked about
@@ -1209,21 +1221,25 @@ def untold(live, ev):
                 else:
                     told.remove(a)
                     left[i, j] = none
-            if j == 1:  # the engine keeps no sum of the dividends
-                told = [(i, a) for i, a in unknown if max(a[0], known[i]) <= until and known[i] <= given]
-            else:
-                told = unknown if math.isclose(extra, math.prod(v for _, (_, v) in unknown), rel_tol=1e-9) else []
+            # what the restored state can have applied: the engine keeps no sum of the dividends to compare
+            told = [(i, a) for i, a in unknown if max(a[0], known[i]) <= until and known[i] <= given]
+            if told and extra is not None:
+                if math.isclose(extra, math.prod(v for _, (_, v) in told), rel_tol=1e-9):
+                    extra = 1.0
+                else:
+                    told = []
             for i, _ in told:
                 left[i, j] = none
             if sp is not None and told:
                 sp.applied.setdefault(inst, []).extend(a for _, a in told)
-            new = [a for i, a in unknown if left[i, j] != none]
-            for e, v in new:  # the engine was never told of them: late, as a push is, or not the action it applied
+            late = [a for i, a in unknown if left[i, j] != none]
+            for e, v in late:  # as a push is, unless it isn't the action that was applied
                 was = next((m for m in mine if m[0] == e or m[1] == v), None)
                 if was is not None:
                     raise ValueError(_corrected(KINDS[j], v, e, label, was))
-            if new and extra is not None and not math.isclose(extra, 1.0, rel_tol=1e-9):
-                raise _applied_elsewhere(*new[0], label, extra, src.h, KINDS[j])
+            if late and extra is not None and not math.isclose(extra, 1.0, rel_tol=1e-9):
+                raise _applied_elsewhere(*late[0], label, extra, src.h, KINDS[j])
+            _check_pending(held, late + new, KINDS[j], label)
     if np.array_equal(left, values):
         return ev
     keep = ~(left == NOTHING).all(axis=1) | (values == NOTHING).all(axis=1)
@@ -1231,6 +1247,20 @@ def untold(live, ev):
 
 
 FIELDS, NOTHING, KINDS = ("split", "cash", "roll"), (1.0, 0.0, 1.0), ("split", "dividend", "roll")
+
+
+def _check_pending(waiting, new, kind, label) -> None:
+    """Refuse a table that corrects a split or a roll still to come: ``waiting``, those known and not in the table,
+    next to its ``new`` ones, of which one has the same date or the same value. Both would apply. Not a dividend: two
+    on one day, or two of one amount, are usual."""
+    for e, v in new if waiting and kind != "dividend" else ():
+        was = next((m for m in waiting if m[0] == e or m[1] == v), None)
+        if was is not None:
+            raise ValueError(f"the {kind} of {v:g} for `{label}` effective at {_iso_us(e)} isn't what was given before: one "
+                             f"of {was[1]:g} effective at {_iso_us(was[0])} is still to come, which the table doesn't have, "
+                             "and both would be applied. Nothing was changed. If the table corrects it, start a new live "
+                             "object and warm it up with all the history and this table; if it is another action, give the "
+                             "table both")
 
 
 def _less(acts, others) -> list:
@@ -2035,6 +2065,8 @@ class SplitsMixin:
             sp = self._live_splits()
             for inst in ([None] if insts is None else _pandas().unique(insts)):
                 mine = np.ones(len(eff), dtype=bool) if insts is None else named(insts, inst)
+                if not self.signal.ir.adjusted:  # `untold` did, for one that adjusts prices
+                    sp.check_table(inst, eff[mine], q[mine], f"actions` of `{inst}")
                 sp.seed(inst, eff[mine], q[mine], known[mine])
         if not self.signal.splits:
             return super()._feed(data, events)

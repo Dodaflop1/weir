@@ -63,6 +63,16 @@ def values(res):
     return np.asarray(bars, dtype=np.float64).reshape(len(bars), -1)
 
 
+@strategy(size=units(8), splits=True)
+def plain(open: Price, high: Price, low: Price, close: Price) -> Orders:
+    return Orders(1.0)  # its broker splits, and it doesn't adjust prices
+
+
+@strategy(size=units(8), splits=True, sleeves=2)
+def plain_sleeves(open: Price, high: Price, low: Price, close: Price) -> Orders:
+    return Orders(1.0)
+
+
 class Run:
     """A live object of a program, fed in parts."""
 
@@ -252,6 +262,37 @@ class NotToldYet(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, f"the {kind} of .*(may have been applied|isn't what was)"):
                     run.warmup(5, N, [(kind, 2, w)])
 
+    def test_a_missed_action_is_never_dropped_in_silence(self):
+        # after a restart the state has only totals: a table with just a missed split of the same ratio isn't the one
+        # that was applied, as it was announced later. It is refused; the whole table with it applies it, late
+        for name, program, panel, kind, engine in every(("split", "roll")):
+            if kind == "split" and name not in ("signal", "signal panel"):
+                continue  # Python's own record names the splits applied
+            v = VALUES[kind][0]
+            with self.subTest(program=name, kind=kind, engine=engine):
+                run = Run(program, panel, engine)
+                run.warmup(0, 5, [(kind, 2, v)])
+                run.reload()
+                before = run.live.state_bytes()
+                with self.assertRaisesRegex(ValueError, f"the {kind} of .*may have been applied"):
+                    run.warmup(5, N, [(kind, 3, v)])
+                self.assertEqual(run.live.state_bytes(), before)
+                pushed = Run(program, panel, engine)
+                pushed.warmup(0, 5, [(kind, 2, v)])
+                pushed.push(kind, 3, v)
+                with self.assertWarnsRegex(weir.WeirWarning, "W0917"):
+                    data = LONG if panel else BARS
+                    got = values(run.live.warmup(data.loc[T[5]:], actions=table([(kind, 2, v), (kind, 3, v)], panel)))
+                np.testing.assert_array_equal(got, pushed.warmup(5, N, []))
+
+    def test_a_split_and_its_reverse_missed_together(self):
+        # their product is 1, as if nothing were missing: both are late all the same
+        run = Run(yesterday, False, "python")
+        run.warmup(0, 5, [])
+        with self.assertWarnsRegex(weir.WeirWarning, "W0917"):
+            run.live.warmup(BARS.iloc[5:], actions=table([("split", 2, 2.0), ("split", 3, 0.5)]))
+        self.assertEqual(sorted(run.live.event_log["actions"]["split"]), [0.5, 2.0])
+
     def test_a_dividend_newer_than_the_restored_state(self):
         # announced after the last one the state had been given: it can't have been applied
         run = Run(yesterday, False, "python")
@@ -271,6 +312,54 @@ class NotToldYet(unittest.TestCase):
         run.warmup(0, 5, [("split", 2, 2.0)])
         with self.assertRaisesRegex(KeyError, "`instrument` column"):
             run.warmup(5, N, table([("split", 2, 2.0)]))
+
+
+class StillToCome(unittest.TestCase):
+    """A split or a roll given and not yet effective, that a later table gives with another date or value."""
+
+    CASES = [*[(n, p, panel, k) for n, (p, panel) in PROGRAMS.items() for k in ("split", "roll")],
+             ("splits only", plain, False, "split"), ("splits only, sleeves", plain_sleeves, True, "split")]
+
+    def test_postponed_or_with_another_value(self):
+        for name, program, panel, kind in self.CASES:
+            v, w = VALUES[kind]
+            for engine in ENGINES:
+                for new in ((kind, 9, v, 4), (kind, 8, w, 4), (kind, 6, v, 4)):
+                    for restore in (False, True):
+                        for push in (False, True):
+                            with self.subTest(program=name, kind=kind, engine=engine, new=new, restore=restore, push=push):
+                                run = Run(program, panel, engine)
+                                run.warmup(0, 3, [] if push else [(kind, 8, v, 2)])
+                                if push:
+                                    run.push(kind, 8, v, known=2)
+                                if restore:
+                                    run.reload()
+                                before = run.live.state_bytes()
+                                with self.assertRaisesRegex(ValueError, f"the {kind} of .* is still to come"):
+                                    run.warmup(3, N, [new])
+                                self.assertEqual(run.live.state_bytes(), before)
+
+    def test_what_is_no_correction(self):
+        # a table of new rows alone, and one without an action pushed: the one waiting applies once, with the new ones
+        for name, program, panel, kind in self.CASES:
+            v, w = VALUES[kind]
+            for engine in ENGINES:
+                for new in ([], [(kind, 10, w, 4)]):
+                    with self.subTest(program=name, kind=kind, engine=engine, new=new):
+                        run = Run(program, panel, engine)
+                        run.warmup(0, 3, [])
+                        run.push(kind, 8, v, known=2)
+                        np.testing.assert_array_equal(run.warmup(3, N, new), once(
+                            program, panel, engine, [(kind, 8, v, 2), *new])[3 * (1 + panel):])
+
+    def test_dividends_are_not_refused(self):
+        # two on one day, and one amount every quarter, are usual: both count
+        for new in (("dividend", 8, 1.0, 4), ("dividend", 10, 0.5, 4)):
+            for name, (program, panel) in PROGRAMS.items():
+                run = Run(program, panel, "python")
+                run.warmup(0, 3, [("dividend", 8, 0.5, 2)])
+                np.testing.assert_array_equal(run.warmup(3, N, [new]), once(
+                    program, panel, "python", [("dividend", 8, 0.5, 2), new])[3 * (1 + panel):], name)
 
 
 def in_parts(seed, engine):
