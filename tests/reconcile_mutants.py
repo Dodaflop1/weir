@@ -22,5 +22,6 @@ def mutant(*edits):
     module = types.ModuleType(f"weir._reconcile_mutant_{next(_COUNT)}")
     module.__package__, module.__file__ = "weir", os.path.join(os.path.dirname(path), "_reconcile_mutant.py")
     sys.modules[module.__name__] = module
-    exec(compile(source, module.__file__, "exec"), module.__dict__)  # noqa: S102 - our own source
+    # not under a file name, which a coverage report would look for
+    exec(compile(source, "<a planted bug>", "exec"), module.__dict__)  # noqa: S102 - our own source
     return module
