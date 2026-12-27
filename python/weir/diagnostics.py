@@ -966,7 +966,9 @@ since they were tries at the same question.
 
 If the change is a surprise, find out what changed before you run anything.
 Rows added after the last one are not a revision and don't warn. A change of
-file format that keeps every value keeps the fingerprint."""
+file format that keeps every value keeps the fingerprint. A file whose rows
+change fewer than 64 times has no fingerprint in the ledger, which would give
+its values away: there, only another number of rows or time range shows."""
 
 
 EXPLANATIONS["W0926"] = """Runtime warning: a dataset's ledger is damaged.

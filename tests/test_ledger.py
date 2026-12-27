@@ -17,6 +17,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import warnings
 from statistics import NormalDist
@@ -952,6 +953,7 @@ class Opening(Case):
         """A ledger kept elsewhere is refused on other data, and follows a revision of its own."""
         away = os.path.join(self.dir, "ledgers")
         os.mkdir(away)
+        self.enterContext(mock.patch.object(ledger.secrets, "token_hex", lambda n: "00" * n))  # the same marks always
         self.track(ledger_dir=away)
         self.assertEqual(os.listdir(away), ["bars.pkl.weir"])
         self.assertFalse(os.path.exists(self.side))
@@ -1722,6 +1724,18 @@ class Checkout(Held):
                 self.assertTrue(said)
                 shutil.rmtree(self.side)
 
+    def test_both_files_put_back(self):
+        """An older ledger.jsonl with its own ledger-last.json: the file of the sweep it doesn't name is the sign."""
+        ds = self.track()
+        old = self.lines(), self.last()
+        weir.sweep(make, ds, grid={"fast": [3, 5]}, workers=1)
+        os.remove(os.path.join(self.side, "maxima", "returns.f32"))
+        self.put_lines(old[0]), self.last(old[1])
+        with seen("W0926") as said:
+            ds.ledger.stats()
+        self.assertEqual(len(said), 1)
+        self.assertIn("no line of the ledger names runs/000002.npz: lines were removed", said[0])
+
     def test_a_run_killed_before_its_line_leaves_no_sign(self):
         """What it wrote waits under another name, so the ledger is whole and a holdout can still be declared."""
         ds = self.track(bars().iloc[:300])
@@ -1845,6 +1859,96 @@ class Checkout(Held):
             self.assertEqual(copy.ledger.stats(), ds.ledger.stats())
         self.assertEqual(said, [])
         self.assertLess("ledger-last.json", "ledger.jsonl")  # copied by name, it is the older of the two
+
+    def test_a_file_that_is_being_replaced(self):
+        """On Windows it can't be opened for a moment: it is tried again there, and an error elsewhere."""
+        self.track()
+        path, real, count = os.path.join(self.side, "ledger-last.json"), open, [0]
+
+        def busy(*a, **k):
+            count[0] += 1
+            if count[0] < 3:
+                raise PermissionError(13, "Permission denied", path)
+            return real(*a, **k)
+        for name, tries in (("nt", 3), ("posix", 1)):
+            count = [0]
+            with self.subTest(name), mock.patch.object(ledger.os, "name", name), \
+                    mock.patch.object(ledger.time, "sleep"), mock.patch("builtins.open", busy):
+                if name == "nt":
+                    self.assertTrue(ledger._contents(path))
+                else:
+                    self.assertRaises(PermissionError, ledger._contents, path)
+            self.assertEqual(count, [tries])
+
+    def test_both_files_gone(self):
+        """The manifest is written after the first line: with it there and no line, lines are missing."""
+        ds = self.track()
+        score_of().backtest(ds)
+        os.remove(os.path.join(self.side, "ledger.jsonl")), os.remove(os.path.join(self.side, "ledger-last.json"))
+        for then in (lambda: None, lambda: score_of().backtest(ds), lambda: ds.ledger.acknowledge(reason="seen")):
+            with seen("W0926") as said:
+                self.open()
+                then()
+                with self.assertRaisesRegex(ValueError, "a holdout is refused: ledger-last.json is missing"):
+                    self.open(holdout="2021-01-20", who="ab")
+            self.assertTrue(said)
+
+    def without_the_lock(self):
+        """A reader's store where the directory can't be written."""
+        store = ledger._Store(self.side)
+        store.lock = mock.Mock(side_effect=PermissionError(13, "Permission denied"))
+        return store
+
+    def test_a_run_written_while_a_reader_without_the_lock_reads(self):
+        """Between any two of its reads of the files: no line seems cut."""
+        ds, store = self.track(), self.without_the_lock()
+        make().backtest(ds)
+        real, count = ledger._contents, [0]
+        for at in range(1, 9):
+            count = [0]
+
+            def contents(path, at=at):
+                count[0] += 1
+                if count[0] == at:
+                    with mock.patch.object(ledger, "_contents", real):
+                        make(20 + at).backtest(ds)
+                        weir.sweep(make, ds, grid={"fast": [40 + at, 60 + at]}, workers=1)
+                return real(path)
+            with mock.patch.object(ledger, "_contents", contents):
+                lines, problems = store.read()
+            self.assertEqual(problems, [], at)
+        raw = store._raw
+
+        def lines_later():
+            make(9).backtest(ds)
+            return raw()
+        with mock.patch.object(store, "_raw", lines_later), mock.patch.object(ledger, "READS_AGAIN", 1):
+            self.assertEqual([p for p in store.read()[1] if "cut" in p], [])
+        with mock.patch.object(store, "_raw", side_effect=lambda: (raw(), make(11).backtest(ds))[0]), \
+                mock.patch.object(ledger, "READS_AGAIN", 1):  # one look, and a run after its lines: none seems cut
+            self.assertEqual([p for p in store.read()[1] if "cut" in p], [])
+        self.put_lines(self.lines()[:-1])
+        self.assertIn("lines were cut", " ".join(store.read()[1]))  # and what is wrong is still said
+
+    def test_a_reader_without_the_lock_beside_a_busy_writer(self):
+        ds, store = self.track(), self.without_the_lock()
+        stop = threading.Event()
+
+        def writes():
+            for i in range(10_000):
+                if stop.is_set():
+                    return
+                by_hand(ds, "sweep", [(np.arange(3) * 86_400_000_000, np.array([0.01, 0.02, 0.001 * i]))])
+        writer = threading.Thread(target=writes)
+        writer.start()
+        try:
+            wrong, reads = [], 0
+            while len(self.lines()) < 150 or reads < 50:
+                wrong, reads = wrong + store.read()[1], reads + 1
+        finally:
+            stop.set()
+            writer.join()
+        self.assertEqual(wrong, [])
 
     def test_a_disk_that_fails_after_the_line(self):
         """The line is written, so the result is given; the file is behind until the next line."""
@@ -2345,31 +2449,192 @@ class Sample(Held):
         """One column of prices on a grid of cents: the easiest to guess."""
         return (bars(n, seed=seed)[["close"]] * 100).round() / 100
 
+    def one_price(self, n):
+        """Bars that hold one price each: no harder to guess, and a strategy can run on them."""
+        close = self.closes(n)["close"]
+        return pd.DataFrame({c: close for c in ("open", "high", "low", "close")})
+
     def test_no_value_can_be_read_back(self):
         """Whoever holds the directory has the salt, and can try every price: each mark still fits one in sixteen."""
-        df = self.closes()
+        df = self.closes(6000)
         ds = self.track(df)
         with open(os.path.join(self.side, "manifest.json")) as f:
             m = json.load(f)
         sample = m["sample"]
         self.assertEqual(set(sample), {"t", "columns", "marks"})
-        self.assertEqual((len(sample["t"]), len(sample["marks"])), (1024, 1024))
-        self.assertRegex(sample["marks"], "^[0-9a-f]{1024}$")
-        tries = np.arange(5_000, 15_000) / 100.0
-        row = ledger._Rows.of(pd.DataFrame({"close": tries}, index=pd.date_range("2000-01-01", periods=len(tries))), "x")
-        marks = np.array(list(ledger._marks(row, np.arange(len(tries)), ["close"], m["id"])))
-        true = df["close"].reindex(pd.DatetimeIndex(np.asarray(sample["t"], dtype="datetime64[us]"))).to_numpy()
+        self.assertEqual((len(sample["t"]), len(sample["marks"])), (16, 16))
+        self.assertRegex(sample["marks"], "^[0-9a-f]{16}$")
+        self.assertGreaterEqual(np.diff(sample["t"]).min(), 250 * 86_400_000_000)
+        marks = np.array(list(self.marks_of(np.arange(5_000, 15_000) / 100.0, m["id"])))
         for mark in "0123456789abcdef":
             self.assertGreater(np.count_nonzero(marks == mark), 500)  # of 10,000 prices tried
-        first = {c: tries[np.flatnonzero(marks == c)[0]] for c in "0123456789abcdef"}
-        guessed = np.array([first[c] for c in sample["marks"]])
-        self.assertLess(np.count_nonzero(guessed == true), 10)
-        self.assertEqual(ledger._marks(ds._rows, ledger._spaced(ds._rows), ["close"], m["id"]), sample["marks"])
+        at = np.flatnonzero(np.isin(ds._rows.us, sample["t"]))
+        self.assertEqual(ledger._marks(ds._rows, at, ["close"], m["id"]), sample["marks"])
         with open(os.path.join(self.side, "manifest.json"), "rb") as f:
             text = f.read()
-        for x in true[:50]:
+        for x in df["close"].iloc[at]:
             self.assertNotIn(np.float64(x).tobytes().hex().encode(), text)
             self.assertNotIn(repr(float(x)).encode(), text)
+
+    @staticmethod
+    def marks_of(prices, salt):
+        """The mark of every price in a file of closes alone."""
+        rows = ledger._Rows.of(pd.DataFrame({"close": prices}, index=pd.date_range("2000", periods=len(prices), freq="s")),
+                               "x")
+        return ledger._marks(rows, np.arange(len(prices)), ["close"], salt)
+
+    def followed(self, n, ticks, seed):
+        """How many marked closes the likeliest path of prices through the marks finds, for a close that moves
+        ``ticks`` cents a day: ``(found, marked)``. The attacker knows that number, and the level within 40 dollars."""
+        cents = 10_000 + np.cumsum(np.rint(np.random.default_rng(seed).normal(0, ticks, n))).astype(int)
+        df = pd.DataFrame({"close": cents / 100.0}, index=pd.date_range("2000-01-03", periods=n))
+        sample = ledger._marked(ledger._Rows.of(df, "x"), f"{seed:016x}")
+        at = np.searchsorted(df.index.as_unit("us").asi8, sample["t"])
+        grid = np.arange(cents.min() - 2000, cents.max() + 2001)
+        marks = np.array(list(self.marks_of(grid / 100.0, f"{seed:016x}")))
+        fits = [marks == c for c in sample["marks"]]
+        f = np.fft.rfftfreq(2 * len(grid))
+
+        def step(p, days):  # the prices some days later: a normal move
+            blur = np.exp(-2 * (np.pi * f * ticks) ** 2 * days)
+            return np.maximum(np.fft.irfft(np.fft.rfft(p, 2 * len(grid)) * blur)[:len(grid)], 0)
+        ahead = [fits[0] / fits[0].sum()]
+        for i in range(1, len(at)):
+            p = step(ahead[-1], at[i] - at[i - 1]) * fits[i]
+            ahead.append(p / p.sum())
+        back, found = np.ones(len(grid)), 0
+        for i in range(len(at) - 1, -1, -1):
+            found += grid[np.argmax(ahead[i] * back)] == cents[at[i]]
+            if i:
+                back = step(back * fits[i], at[i] - at[i - 1])
+                back /= back.max()
+        return found, len(at)
+
+    def test_prices_cannot_be_followed_from_mark_to_mark(self):
+        """A price that moves little from one row to the next: neighbouring marks would tell its path."""
+        with mock.patch.object(ledger, "MARKS", 1024), mock.patch.object(ledger, "APART", 1):  # the attack works
+            found, marked = np.sum([self.followed(1000, 2, seed) for seed in range(2)], axis=0)
+        self.assertGreater(found / marked, 0.7)
+        for n in (1000, 4000, 20_000):
+            with self.subTest(n):
+                found, marked = np.sum([self.followed(n, 2, seed) for seed in range(25)], axis=0)
+                self.assertLess(found / marked, 0.08)
+
+    def test_older_manifests_add_nothing_near(self):
+        """The marks of every version of the manifest together (as git keeps them) are as far apart as one's."""
+        df, seen_at = self.closes(3000), set()
+        for n in (400, 450, 700, 1000, 1001, 1300, 2000, 2990, 3000):
+            now = df.iloc[:n] if n != 2000 else df.iloc[:n] * 2.0  # and one revision
+            with seen():
+                self.track(now) if n == 400 else self.open(now)
+            with open(os.path.join(self.side, "manifest.json")) as f:
+                sample = json.load(f)["sample"]
+            self.assertLessEqual(seen_at, set(sample["t"]))  # those that were marked stay
+            seen_at |= set(sample["t"])
+        self.assertGreater(len(seen_at), 5)
+        self.assertGreaterEqual(np.diff(sorted(seen_at)).min(), 250 * 86_400_000_000)
+        rows = ledger._Rows.of(panel(3000), "x")
+        sample = ledger._marked(rows, "00")
+        self.assertEqual(len(sample["t"]), 12)
+        self.assertGreater(len(set(sample["instrument"])), 1)
+
+    def kept(self):
+        """Every byte the directory holds, a sweep's file unpacked."""
+        out = []
+        for folder, _, names in os.walk(self.side):
+            for name in names:
+                with open(os.path.join(folder, name), "rb") as f:
+                    data = f.read()
+                if name.endswith(".npz"):
+                    with np.load(io.BytesIO(data)) as z:
+                        data = b"".join(z[k].tobytes() for k in z)
+                out.append(data)
+        return b"".join(out)
+
+    def test_few_rows_have_no_fingerprint(self):
+        """The sha256 of a day's rows is found by trying each price: none is kept, of a run or of a holdout."""
+        df = self.one_price(400)
+        day = df.index[200]
+
+        def tried(rows, at):  # one row's fingerprint, whatever its price
+            one = rows.iloc[[at]].copy()
+            for cents in range(-300, 301):
+                yield ledger._Rows.of(one + cents / 100.0, "").fingerprint()
+        ds = self.track(df)
+
+        @strategy(size=weir.percent_of_equity(100), capital=10_000.0)
+        def held(open: Price, high: Price, low: Price, close: Price) -> weir.Orders:
+            return weir.Orders(entry=close / close)
+        for d in (day, df.index[201]):
+            held.backtest(ds.between(d, d + pd.Timedelta("1D")))
+        held.backtest(ds.between(day, day + pd.Timedelta("2D")))
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            ds = self.open(holdout=df.index[-1], who="ab")
+        self.assertIn("locked, 1 row;", said.getvalue())
+        kept = self.kept()
+        for at in (200, 201, 399):
+            for sha in tried(df, at):
+                self.assertNotIn(sha.encode(), kept)
+        self.assertNotIn(ledger._Rows.of(df, "").fingerprint(), json.dumps(ds._manifest))  # it, and all before it
+        self.assertIn(ds._sha().encode(), kept)  # many rows keep theirs
+        # what read them still works: runs on different rows are different, and a repeat is one
+        e = ds.ledger.entries()
+        self.assertEqual(e["data"].tolist()[1:4], [""] * 3)
+        self.assertEqual(ds.ledger.stats()["n_all"], 3)
+        held.backtest(ds.between(day, day + pd.Timedelta("2D")))
+        self.assertEqual(ds.ledger.stats()["n_all"], 3)
+        ones = ds.ledger.trials()["returns"].tolist()
+        self.assertEqual([x is None for x in ones[:2]], [False, False])  # flat on their one day: nothing to find
+        h = ds.unlock(held, reason="x", who="ab")
+        self.assertIsNone(h.record["holdout"]["as_declared"])
+        self.assertNotIn("NOT the ones", repr(h))
+
+    def test_a_single_return_has_no_hash(self):
+        one = ledger._row(1, None, (np.array([0]), np.array([0.0123])))
+        self.assertFalse(one["returns"].any())
+        self.assertTrue(ledger._row(1, None, (np.array([0, 1]), np.array([0.0123, 0.0])))["returns"].any())
+
+    def test_what_few_rows_are(self):
+        """64 rows that differ from the one before: rows alone don't count, as a price that stands still tells itself."""
+        def told(values):
+            x = pd.DataFrame({"close": values}, index=pd.date_range("2020", periods=len(values)))
+            rows = ledger._Rows.of(x, "x")
+            self.assertIn(rows.told(), (None, rows.fingerprint()))
+            return rows.told() is not None
+        self.assertTrue(told(np.arange(65.0)))
+        self.assertFalse(told(np.arange(64.0)))
+        self.assertFalse(told(np.repeat(np.arange(64.0), 10)))
+        self.assertFalse(told(np.full(1000, np.nan)))
+        self.assertTrue(told([str(x) for x in range(65)]))
+        self.assertFalse(told(["a"] * 1000))
+
+    def test_a_holdout_of_few_rows_that_changed(self):
+        """Without a fingerprint a changed value isn't known; a changed number of rows is."""
+        df = self.one_price(400)
+        for name, other, says in (("the same", df, None), ("a value", df.copy(), None),
+                                  ("a row gone", df.drop(df.index[395]), False)):
+            if name == "a value":
+                other.iloc[395] += 1.0
+            with self.subTest(name), contextlib.redirect_stdout(io.StringIO()), seen():
+                self.track(df, holdout=df.index[390])
+                h = self.open(other).unlock(flat(), reason="x", who="ab")
+                self.assertIs(h.record["holdout"]["as_declared"], says)
+                shutil.rmtree(self.side)
+
+    def test_a_short_file(self):
+        """Too few rows for a fingerprint: added rows and another number of rows are still seen."""
+        df = self.closes(400)
+        self.track(df.iloc[:40])
+        for now, n, kind in ((40, 0, None), (50, 0, "appended"), (48, 1, "revised"), (300, 0, "appended")):
+            with seen("W0925") as said:
+                ds = self.open(df.iloc[:now])
+            with self.subTest(now):
+                self.assertEqual(len(said), n)
+                if kind:
+                    self.assertEqual(json.loads(self.lines()[-1])["change"], kind)
+            if n:
+                self.assertIn("(50 rows, 2020-01-01 to 2020-02-19 is now 48 rows, 2020-01-01 to 2020-02-17)", said[0])
+        self.assertEqual(len(ds.ledger.entries()), 4)
 
     def test_nothing_of_a_holdouts_rows(self):
         """Two files that differ in the holdout alone: only its fingerprint and that of the whole differ."""
@@ -2391,9 +2656,26 @@ class Sample(Held):
             del m["fingerprints"]["holdout"], m["fingerprints"]["all"], m["holdouts"][0]["fingerprint"]
         self.assertEqual(a, b)
 
+    def test_a_holdout_over_marked_rows(self):
+        """Declared at the start or later: the marks of its rows go, and none is made there."""
+        df = self.closes(3000)
+        for late in (False, True):
+            with self.subTest(late), contextlib.redirect_stdout(io.StringIO()):
+                if late:
+                    self.track(df)
+                    self.open(holdout=df.index[1500], who="ab")
+                else:
+                    self.track(df, holdout=df.index[1500])
+                with open(os.path.join(self.side, "manifest.json")) as f:
+                    t = json.load(f)["sample"]["t"]
+                self.assertEqual(len(t), 6)
+                self.assertLess(max(t), df.index[1500].value // 1000)
+                shutil.rmtree(self.side)
+
     def test_revised_or_other_data(self):
         """With ``ledger_dir=``: a file that is at least half the same, by the marked rows, is a revision."""
-        df = bars()
+        df = bars(5000)
+        self.enterContext(mock.patch.object(ledger.secrets, "token_hex", lambda n: "00" * n))  # the same marks always
         away = os.path.join(self.dir, "ledgers")
         rng = np.random.default_rng(0)
 
@@ -2403,13 +2685,17 @@ class Sample(Held):
             out.iloc[at, 3] += 0.01
             return out
         text = df.assign(sector="tech")
+        noise = df * (1 + 1e-15 * rng.standard_normal(df.shape))
+        self.assertFalse(noise.equals(df))
         ours = {"one value": changed(0.003), "two rows in five": changed(0.4), "rows removed": df.iloc[::2],
                 "a column added": df.assign(vwap=df["close"] + 0.5), "and a value revised": changed(0.1).assign(x=1.0),
                 "the columns in another order": changed(0.01)[df.columns[::-1]],
                 "a column removed": df.drop(columns="volume"), "a column renamed": df.rename(columns={"close": "Close"}),
-                "rows added and one revised": pd.concat([changed(0.003), bars(30, start="2021-02-05")])}
+                "rows added and one revised": pd.concat([changed(0.003), bars(30, start="2033-09-09")]),
+                "as 32-bit floats": df.astype("float32"), "noise in the last digits": noise}
         others = {"other prices": bars(seed=9), "other days": df.set_axis(df.index + pd.Timedelta("1000D")),
-                  "nine rows in ten": changed(0.9), "a panel": panel(400)}
+                  "nine rows in ten": changed(0.9), "a panel": panel(400),
+                  "a column in other units": df.assign(volume=df["volume"] / 1000)}
         for name, other in {**ours, **others}.items():
             with self.subTest(name):
                 self.track(df, ledger_dir=away)
@@ -2418,21 +2704,35 @@ class Sample(Held):
                         self.open(other, ledger_dir=away)
                     self.assertEqual(len(said), 1)
                 else:
-                    with self.assertRaisesRegex(ValueError, "of other data"):
+                    with self.assertRaisesRegex(ValueError, "may be of other data"):
                         self.open(other, ledger_dir=away)
                 shutil.rmtree(away)
-        for name, first, other, same in (("text", text, text.assign(sector=["tech"] * 399 + ["oil"]), True),
+        for name, first, other, same in (("text", text, text.assign(sector=["tech"] * 4999 + ["oil"]), True),
                                          ("other text", text, text.assign(sector="oil"), False),
-                                         ("panel", panel(), panel().assign(extra=1.0), True),
-                                         ("other panel", panel(), panel(names="XYZ"), False)):
+                                         ("panel", panel(1000), panel(1000).assign(extra=1.0), True),
+                                         ("other panel", panel(1000), panel(1000, names="XYZ"), False)):
             with self.subTest(name), seen("W0925") as said:
                 self.track(first, ledger_dir=away)
                 if same:
                     self.open(other, ledger_dir=away)
                 else:
-                    with self.assertRaisesRegex(ValueError, "of other data"):
+                    with self.assertRaisesRegex(ValueError, "may be of other data"):
                         self.open(other, ledger_dir=away)
                 shutil.rmtree(away)
+
+    def test_one_revision_after_another(self):
+        """Each is told from the one before: the marks are those of the last version."""
+        self.enterContext(mock.patch.object(ledger.secrets, "token_hex", lambda n: "00" * n))
+        df, away = bars(5000), os.path.join(self.dir, "ledgers")
+        self.track(df, ledger_dir=away)
+        other = np.random.default_rng(0).permutation(len(df)) % 3
+        for third in range(3):
+            df = df.copy()
+            df.iloc[other == third, 3] += 0.01
+            with seen() as said:
+                self.open(df, ledger_dir=away)
+                self.open(df, ledger_dir=away).ledger.stats()
+            self.assertEqual([x[:5] for x in said], ["W0925"])
 
     def test_rows_added_say_nothing(self):
         away = os.path.join(self.dir, "ledgers")

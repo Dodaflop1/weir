@@ -59,11 +59,15 @@ from .diagnostics import WeirWarning
 __all__ = ["recognise"]
 
 FORMAT = 1
+READS_AGAIN = 25      # looks at the ledger, at most, by a reader that can't take the lock
 NEXT = ".next"        # a file written before the ledger line that names it; it takes its place after the line
 DRAWS = 10_000        # the multiplier draws, B in design 0027 §4.6
 RETURNS = "returns"   # the pool of strategies and portfolios; a scored signal's is named after its score
 COMPARED = 64         # sampled rows compared with a frame's
-SAMPLED = 1024        # rows of a part of the data that stand for it
+SAMPLED = 1024        # rows of a part of the data that stand for it, in this process
+MARKS = 16            # and in the manifest: so few, and at least
+APART = 250           # so many of the data's times apart, that prices can't be followed from mark to mark (§13)
+CHANGES = 64          # rows that differ from the one before, below which no fingerprint is kept (``_Rows.told``)
 _UNSET = object()     # an argument that wasn't given, where None means something
 _CACHED = 6_500       # periods whose multipliers a process keeps (40 KB each)
 _COLUMNS = 512        # trials per matrix product
@@ -203,6 +207,22 @@ class _Rows:
             part(name.encode())
             part(_bits(column))
         return h.hexdigest()
+
+    def told(self, fp: str | None = None) -> str | None:
+        """The fingerprint (``fp`` if it is known) as the files keep it: None for rows with so few changes that whoever
+        holds the files could find their values by trying. Each change is a bit or more to guess."""
+        changed = np.zeros(max(len(self) - 1, 0), dtype=bool)
+        for _, column in self._pairs():
+            x = _values(column)
+            if x is None:
+                x = np.array([_text(v) for v in (column.to_list() if hasattr(column, "to_list") else
+                                                 column.to_pylist())], dtype=object)
+                changed |= x[1:] != x[:-1]
+            else:
+                changed |= (x[1:] != x[:-1]) & ~(np.isnan(x[1:]) & np.isnan(x[:-1]))
+            if np.count_nonzero(changed) >= CHANGES:
+                return fp or self.fingerprint()
+        return None
 
 
 def _index_us(index, name) -> np.ndarray:
@@ -528,7 +548,8 @@ def _row(fp, key, returns=None, trades: int = 0, failed: bool = False):
     if returns is not None:
         r = returns[1]
         row["periods"] = len(r)
-        row["returns"] = np.frombuffer(hashlib.sha256(r.astype("<f8").tobytes()).digest(), dtype=np.uint8)
+        if len(r) != 1 or not r.any():  # a single return has few likely values: its hash would give it away
+            row["returns"] = np.frombuffer(hashlib.sha256(r.astype("<f8").tobytes()).digest(), dtype=np.uint8)
         if len(r) > 1:
             mean, sd = _moments(r[:, None])
             if sd[0] > 0:
@@ -644,15 +665,15 @@ class _Store:
 
     @contextlib.contextmanager
     def _reading(self):
-        """The lock, so no line is half written; without it where the directory can't be written."""
+        """The lock, so no line is half written (True); without it where the directory can't be written (False)."""
         try:
             ctx = self.lock()
             ctx.__enter__()
         except OSError:
-            yield
+            yield False
             return
         try:
-            yield
+            yield True
         finally:
             ctx.__exit__(None, None, None)
 
@@ -680,6 +701,7 @@ class _Store:
                 with contextlib.suppress(OSError):
                     _rename(path + NEXT, path)
                 return waiting
+            data = _contents(path)  # a writer may have moved it in between
         return data
 
     def _recorded_manifest(self) -> str | None:
@@ -732,12 +754,11 @@ class _Store:
         except FileNotFoundError:
             return b""
 
-    def _cut(self, ids: dict) -> str | None:
+    def _cut(self, ids: dict, data: bytes | None) -> str | None:
         """What ``ledger-last.json`` says is wrong with the lines, or None. ``ids``: each line's number and sha256 (the
-        last one alone will do). It is written after each line, so it can be behind (a process that died in between, a
-        file in use), which is no sign of anything; it is never ahead. It is made before the first line, so it is
-        never missing either."""
-        data = _contents(self.last_path)
+        last one alone will do). ``data``: the file, read before the lines, since a run may be written in between. It
+        is written after each line, so it can be behind (a process that died in between, a file in use), which is no
+        sign of anything; it is never ahead. It is made before the first line, so it is never missing either."""
         if data is None:
             return "ledger-last.json is missing, so lines may have been cut from the ledger's end"
         try:
@@ -779,8 +800,23 @@ class _Store:
         return data[start + 1:end], size - (len(data) - end - 1), len(data) - end - 1
 
     def read(self) -> tuple:
-        """``(lines, problems)``: every line that can be read, and what is wrong with the files, as text."""
+        """``(lines, problems)``: every line that can be read, and what is wrong with the files, as text. Without the
+        lock, a run may be written meanwhile: then a problem is one only if a second look at the same lines has it."""
+        before = None
+        for wait in range(READS_AGAIN):
+            with self._reading() as alone:
+                raw, lines, problems = self._read()
+            if alone or not problems or before == (raw, problems):
+                break
+            before = raw, list(problems)
+            time.sleep(0.002 * (wait + 1))
+        return lines, problems
+
+    def _read(self) -> tuple:
         with self._reading():
+            last = _contents(self.last_path)  # these before the lines, which are written before them
+            names = {f"{d}/{n}" for d, end in (("runs", ".npz"), ("maxima", ".f32")) for n in self._listing(d)
+                     if n.endswith(end)}
             raw = self._raw()
             ids = {}
             for n, piece in enumerate(raw.split(b"\n")[:-1], 1):
@@ -789,11 +825,10 @@ class _Store:
                     ids[line["id"]] = _sha(piece)
                 else:
                     ids.setdefault(n, None)
-            cut = self._cut(ids) if ids or os.path.exists(self.last_path) else None
             manifest = self._manifest_bytes()
             manifest = None if manifest is None else _sha(manifest)
-            names = {f"{d}/{n}" for d, end in (("runs", ".npz"), ("maxima", ".f32")) for n in self._listing(d)
-                     if n.endswith(end)}
+            # a manifest is written after the first line, so with one there were lines
+            cut = self._cut(ids, last) if ids or last is not None or manifest is not None else None
         whole, _, torn = raw.rpartition(b"\n")
         pieces = whole.split(b"\n") if whole else []
         lines, problems, broken = [], [], []
@@ -840,7 +875,7 @@ class _Store:
                           + (f" and {len(names) - 1} more" if len(names) > 1 else "") + ": lines were removed")
             problems.append(broken[-1])
         self.broken = broken
-        return lines, problems
+        return raw, lines, problems
 
     def _listing(self, folder: str) -> list:
         try:
@@ -890,7 +925,8 @@ class _Store:
                 problems.append(f"the ledger's line {before.get('id', 0) + 1} was cut off ({torn} bytes) and was "
                                 "dropped")
             n = before.get("id", 0) + 1
-            cut = self._cut({n - 1: "" if not last else None if _parse(last) is None else _sha(last)})
+            cut = self._cut({n - 1: "" if not last else None if _parse(last) is None else _sha(last)},
+                            _contents(self.last_path))
             if cut is not None:  # said here, before this line's number takes its place
                 broken.append(cut)
             line = {"id": n, "time": _now(), **line}
@@ -985,11 +1021,17 @@ class _Store:
 
 
 def _contents(path: str) -> bytes | None:
-    try:
-        with open(path, "rb") as f:
-            return f.read()
-    except FileNotFoundError:
-        return None
+    """The file's bytes, or None without one. On Windows a file that is being replaced can't be opened for a moment."""
+    for wait in (0.01, 0.02, 0.05, 0.1, 0.2, None):
+        try:
+            with open(path, "rb") as f:
+                return f.read()
+        except FileNotFoundError:
+            return None
+        except PermissionError:
+            if wait is None or os.name != "nt":
+                raise
+            time.sleep(wait)
 
 
 def _now() -> str:
@@ -1157,7 +1199,7 @@ def dataset(path, *, track: bool = False, holdout=None, freq=_UNSET, periods=Non
         said = start is not None and not starts
         if start is not None and starts and start not in starts:
             raise ValueError(f"{name}'s holdout starts at {_short(starts[-1])}, not {_short(start)}: it can't be moved")
-        _reopen(store, manifest, name, _visible(rows, manifest), ledger_dir is not None)
+        manifest = _reopen(store, manifest, name, _visible(rows, manifest), ledger_dir is not None)
         if said:
             manifest = _lock_away(store, manifest, name, rows, start, _who(who))
     ds = Dataset._make(name, _visible(rows, manifest), store, manifest, tag, read=load)
@@ -1211,13 +1253,13 @@ def _hold(manifest, rows, start: int, declared: str | None = None) -> dict:
         periods = len(grid.labels(us[at:], tz)) if at < len(us) else 0
     entry = {"start": _iso(start), "state": "locked", "declared": declared or _now(), "rows": int(held.sum()),
              "to": None if away is None else _iso(away.last), "periods": periods,
-             "fingerprint": None if away is None else away.fingerprint()}
+             "fingerprint": None if away is None else away.told()}
     seen = rows.cut(~held)
     manifest = {**manifest, "holdouts": [*manifest["holdouts"], entry], "to": _iso(rows.last),
                 "rows": {"visible": len(seen), "holdout": entry["rows"]},
-                "fingerprints": {"visible": seen.fingerprint(), "holdout": entry["fingerprint"],
-                                 "all": rows.fingerprint()},
-                "sample": _marked(seen, manifest["id"])}
+                "fingerprints": {"visible": seen.told(), "holdout": entry["fingerprint"],  # one of all the rows would
+                                 "all": None if away is not None and entry["fingerprint"] is None else rows.told()},
+                "sample": _marked(seen, manifest["id"], manifest.get("sample"))}  # give a short holdout away
     return manifest
 
 
@@ -1316,7 +1358,7 @@ def _declare(store, name, rows, freq, periods, block, who, start=None) -> dict:
             os.remove(store.lines_path)
         tz = _zone(rows)
         origin = _start_of_day(rows.first, tz)
-        fp = rows.fingerprint()
+        fp = rows.told()
         manifest = {
             "format": FORMAT, "weir": _version(), "time": _now(), "name": name, "id": secrets.token_hex(8),
             "seed": f"{secrets.randbits(64):016x}", "freq": freq, "periods": int(periods), "block": int(block),
@@ -1354,8 +1396,8 @@ def _start_of_day(us: int, tz) -> int:
     return int(clock.scalar_us(_day_start(t.tz_convert(tz).tz_localize(None).normalize(), tz)))  # clocks may skip it
 
 
-def _about(rows, fp: str) -> dict:
-    """What a line says of the rows it speaks of: their fingerprint, their number and their time range."""
+def _about(rows, fp: str | None) -> dict:
+    """What a line says of the rows it speaks of: their fingerprint (``told``), their number and their time range."""
     return {"data": fp, "rows": len(rows), "from": _iso(rows.first), "to": _iso(rows.last)}
 
 
@@ -1365,10 +1407,24 @@ def _spaced(rows) -> np.ndarray:
     return order[np.unique(np.linspace(0, len(order) - 1, min(SAMPLED, len(order))).astype(np.int64))]
 
 
-def _marked(rows, salt: str) -> dict:
-    """What the manifest keeps of the visible rows, to tell a revised file from another one: up to ``SAMPLED`` rows'
-    times and instruments, the names of the columns, and one mark for each row (``_marks``). Nothing of a holdout's."""
-    at = _spaced(rows)
+def _marked(rows, salt: str, old: dict | None = None) -> dict:
+    """What the manifest keeps of the visible rows, to tell a revised file from another one: a few rows' times and
+    instruments, the names of the columns, and one mark for each row (``_marks``). Nothing of a holdout's.
+
+    At most ``MARKS`` rows, at least ``APART`` times apart, so short data has fewer, down to one. ``old``: what was kept
+    before. Its rows that are still here are marked again, and others are added only far from all of its, so that the
+    manifest's older versions (in git, say) don't add up to more."""
+    times = np.unique(rows.us)
+    want = min(MARKS, max(1, len(times) // APART))
+    at, near = [], np.zeros(0, dtype=np.int64)
+    if old is not None:
+        at = [i for _, i in _found(rows, old)]
+        near = np.searchsorted(times, np.asarray(old["t"], dtype=np.int64))
+    for j, i in enumerate(((np.arange(want) + 0.5) / want * len(times)).astype(np.int64)):
+        if len(at) < want and (np.abs(near - i) >= APART).all():
+            there = np.flatnonzero(rows.us == times[i])
+            at.append(there[j % len(there)])  # of a panel, another instrument each time
+    at = np.array(sorted(at, key=lambda i: rows.us[i]), dtype=np.int64)
     names = sorted(rows.columns())
     out = {"t": rows.us[at].tolist(), "columns": names, "marks": _marks(rows, at, names, salt)}
     if rows.instruments is not None:
@@ -1376,17 +1432,29 @@ def _marked(rows, salt: str) -> dict:
     return out
 
 
+def _found(rows, sample: dict) -> list:
+    """``(which of the sample, its position in the rows)`` of each sampled row that is here, by time and instrument."""
+    if (rows.instruments is not None) != ("instrument" in sample):
+        return []
+    keys = zip(sample["t"], sample["instrument"]) if "instrument" in sample else ((t,) for t in sample["t"])
+    near = np.flatnonzero(np.isin(rows.us, np.asarray(sample["t"], dtype=np.int64)))
+    where = {(int(rows.us[i]), *(() if rows.instruments is None else (str(rows.instruments[i]),))): i for i in near}
+    return [(j, where[k]) for j, k in enumerate(keys) if k in where]
+
+
 def _marks(rows, at, names, salt: str) -> str:
     """One hexadecimal digit for each of the rows ``at``: 4 bits of a salted hash of its values in the columns
     ``names``, all together. So few bits on purpose. The salt is beside them, so anyone can try values against a mark,
     and a price has few likely ones; but one in sixteen of all values has any given mark, so trying them can't say
-    which it was. Of other data one row in sixteen agrees, never half of many."""
+    which it was. Of other data one row in sixteen agrees, never half of many. Numbers are read as 32-bit floats, so a
+    file kept in those, or with noise in the last digits, has the same marks."""
     parts = []
     columns = rows.columns()
     for name in names:
         x = _values(columns[name])
         if x is not None:
-            parts.append([v.tobytes() for v in x[at]])
+            with np.errstate(over="ignore"):
+                parts.append([v.tobytes() for v in x[at].astype("<f4")])
         else:
             values = columns[name].to_list() if hasattr(columns[name], "to_list") else columns[name].to_pylist()
             parts.append([_text(values[i]) for i in at])
@@ -1399,12 +1467,7 @@ def _same_data(rows, sample: dict, salt: str) -> bool:
     """Whether these rows are the marked ones, some of them revised: at least half of the marked rows that are here, by
     time and instrument, have the same mark. Columns that were added don't count. If one of the marked columns is gone,
     the marks can't be made again, and at least half of the marked rows must be here."""
-    if (rows.instruments is not None) != ("instrument" in sample):
-        return False
-    keys = zip(sample["t"], sample["instrument"]) if "instrument" in sample else ((t,) for t in sample["t"])
-    near = np.flatnonzero(np.isin(rows.us, np.asarray(sample["t"], dtype=np.int64)))
-    where = {(int(rows.us[i]), *(() if rows.instruments is None else (str(rows.instruments[i]),))): i for i in near}
-    found = [(j, where[k]) for j, k in enumerate(keys) if k in where]
+    found = _found(rows, sample)
     if not found:
         return False
     if not set(sample["columns"]) <= set(rows.columns()):
@@ -1465,26 +1528,40 @@ def _matches(rows, sample: dict, salt: str, telling: bool = False) -> tuple:
     return len(found), same
 
 
-def _reopen(store, manifest, name, rows, elsewhere: bool) -> None:
-    """An existing ledger against the data as it is now: unchanged, rows added at the end, or revised (W0925)."""
-    fp = rows.fingerprint()
+def _is(rows, fp: str | None, known: dict) -> bool:
+    """Whether these are the rows a line speaks of. Without a fingerprint, their number and time range must do."""
+    return _about(rows, fp) == {k: known[k] for k in ("data", "rows", "from", "to")}
+
+
+def _reopen(store, manifest, name, rows, elsewhere: bool) -> dict:
+    """An existing ledger against the data as it is now: unchanged, rows added at the end, or revised (W0925).
+    Gives the manifest, with the rows marked as they are now."""
+    fp = rows.told()
     with store.lock() if os.access(store.dir, os.W_OK) else contextlib.nullcontext():
         lines, problems = store.read()
         known = next((x for x in reversed(lines) if x["kind"] in ("declare", "revise", "unlock")), None)
-        if known is not None and known["data"] != fp:
+        if known is not None and not _is(rows, fp, known):
             old = rows.us <= _us(known["to"])
-            grown = bool(old.any()) and not old.all() and rows.cut(old).fingerprint() == known["data"]
-            if not grown:
-                if elsewhere and not _same_data(rows, manifest["sample"], manifest["id"]):
-                    raise ValueError(f"the ledger in {os.path.basename(store.dir)} is of other data: it was made for "
-                                     f"rows with fingerprint {known['data'][:16]}, and {name}'s is {fp[:16]}")
+            part = rows.cut(old) if old.any() and not old.all() else None
+            grown = part is not None and _is(part, None if known["data"] is None else part.fingerprint(), known)
+            was, now = (f"fingerprint {x['data'][:16]}" if x["data"] is not None else
+                        f"{x['rows']:,} rows, {_short(_us(x['from']))} to {_short(_us(x['to']))}"
+                        for x in (known, _about(rows, fp)))
+            if not grown and elsewhere and not _same_data(rows, manifest["sample"], manifest["id"]):
+                raise ValueError(f"the ledger in {os.path.basename(store.dir)} may be of other data: it was made for "
+                                 f"data with {was}, and {name} has {now}. Of the few rows it compares, most have "
+                                 "other values or are gone")
+            sample = _marked(rows, manifest["id"], manifest["sample"])  # so that the next revision is told from this one
+            after = {**manifest, "sample": sample}
             store.append({"kind": "revise", "change": "appended" if grown else "revised", "was": known["data"],
-                          **_about(rows, fp)})
+                          **_about(rows, fp)}, manifest=None if after == manifest else after)
+            manifest = after
             if not grown:
-                _warn(f"W0925: the data in {name} changed since {known['time'][:10]} (fingerprint "
-                      f"{known['data'][:16]} is now {fp[:16]}): trials on both are counted")
+                _warn(f"W0925: the data in {name} changed since {known['time'][:10]} ({was} is now "
+                      f"{now.removeprefix('fingerprint ')}): trials on both are counted")
     for p in problems:
         _warn(f"W0926: {p}; {_ACK}")
+    return manifest
 
 
 class Dataset:
@@ -1506,6 +1583,7 @@ class Dataset:
         self._rows, self._store, self._manifest = rows, store, manifest
         self._whole = rows if whole is None else whole  # a view's grid is the whole dataset's
         self._name, self._tag, self._fp, self._read, self._grid_ = name, tag, None, read, None
+        self._kept = None  # (``_told``,), once made
         return self
 
     def __getstate__(self) -> dict:
@@ -1527,6 +1605,12 @@ class Dataset:
     @property
     def fingerprint(self) -> str:
         return self._sha()[:16]
+
+    def _told(self) -> str | None:
+        """The fingerprint as the ledger keeps it: None for rows that it would give away."""
+        if self._kept is None:
+            self._kept = (self._rows.told(self._fp),)
+        return self._kept[0]
 
     @property
     def ledger(self) -> "Ledger":
@@ -1651,7 +1735,7 @@ class Dataset:
             if rows.last < start:
                 raise ValueError(f"{self._name} has no rows from {_short(start)} on yet, so there is nothing to test; "
                                  "the holdout stays locked")
-            _reopen(store, manifest, self._name, _visible(rows, manifest), False)
+            manifest = _reopen(store, manifest, self._name, _visible(rows, manifest), False)
             with _held_back() as caught:
                 line, stats, p_max, trials, files = _look(self.ledger, manifest, rows, chosen, start)
             now = _now()
@@ -1664,7 +1748,7 @@ class Dataset:
                 maxima = {RETURNS: _maxima(counted, int(manifest["seed"], 16), block, **ds._blocks(RETURNS, block))}
             with _held_back(caught):
                 line = store.append({"kind": "unlock", "time": now, "who": who, "reason": reason,
-                                     **_about(rows, rows.fingerprint()), "measure": RETURNS,
+                                     **_about(rows, rows.told()), "measure": RETURNS,
                                      "block": manifest["block"], **line,
                                      "trials": [_inline(row) for row, _ in trials]},
                                     maxima=maxima, files=files, manifest=after)
@@ -1690,7 +1774,7 @@ class Dataset:
             if held["state"] == "locked":
                 raise ValueError(f"{self._name}'s holdout, from {_short(_us(held['start']))}, is still locked")
             rows = self._read()
-            _reopen(store, manifest, self._name, rows, False)
+            manifest = _reopen(store, manifest, self._name, rows, False)
             last = _last_read(store.read()[0])
             start = max(_us(held["last"]), last if last is not None else _us(held["last"])) + 1
             manifest = _lock_away(store, manifest, self._name, rows, start, who)
@@ -1699,7 +1783,7 @@ class Dataset:
 
     def _become(self, rows, manifest, everything) -> None:
         self._rows = self._whole = rows
-        self._manifest, self._fp, self._grid_ = manifest, None, None
+        self._manifest, self._fp, self._kept, self._grid_ = manifest, None, None, None
         _register(self, everything)
 
     def _check_current(self) -> None:
@@ -1730,7 +1814,9 @@ class Dataset:
             if h["state"] == "spent":
                 out += f"; holdout from {start}, spent on {h['unlocked'][:10]}"
             else:
-                rows = f"{h['rows']:,} rows (fingerprint {h['fingerprint'][:16]})" if h["rows"] else "no rows yet"
+                rows = f"{h['rows']:,} row{'' if h['rows'] == 1 else 's'}" if h["rows"] else "no rows yet"
+                if h["fingerprint"] is not None:
+                    rows += f" (fingerprint {h['fingerprint'][:16]})"
                 out += f"; holdout from {start}, locked, {rows}"
                 if h["rows"]:
                     out += f"; {_power(h, self._manifest['periods'])}"
@@ -1818,9 +1904,11 @@ def _judge(ledger, manifest, rows, programs, start: int, at: list) -> tuple:
     declared = None if held["to"] is None else there.us <= _us(held["to"])
     same = None
     if declared is not None:
-        same = bool(declared.any()) and there.cut(declared).fingerprint() == held["fingerprint"]
+        n = int(declared.sum())
+        if n != held["rows"] or held["fingerprint"] is not None:
+            same = n > 0 and there.cut(declared).fingerprint() == held["fingerprint"]
     line = {"holdout": {"start": held["start"], "to": _iso(there.last), "rows": len(there),
-                        "data": there.fingerprint(), "declared": held["fingerprint"], "as_declared": same},
+                        "data": there.told(), "declared": held["fingerprint"], "as_declared": same},
             "programs": told, "p_max": None if p_max is None else _plain(p_max)}
     return line, stats, p_max, trials, files
 
@@ -1928,7 +2016,7 @@ class Ledger:
         lines, got, _ = self._read()
         rows = []
         for line, (tr, _) in zip(lines, got):
-            rows.append({"time": pd.Timestamp(line["time"]), "kind": line["kind"], "data": line.get("data", "")[:16],
+            rows.append({"time": pd.Timestamp(line["time"]), "kind": line["kind"], "data": (line.get("data") or "")[:16],
                          "rows": line.get("rows"), "from": _stamp(line.get("from")), "to": _stamp(line.get("to")),
                          "measure": line.get("measure"), "trials": len(tr), "counted": int(tr["counted"].sum()),
                          "spent": bool(line.get("spent", False)), "tag": line.get("tag"), "who": line.get("who"),
@@ -2101,7 +2189,7 @@ def _distinct_runs(runs) -> int:
     that failed, a program without a text) is told apart by its returns, or counts alone."""
     seen = set()
     for x, tr in runs:
-        data = x.get("data", "")
+        data = x.get("data") or (x.get("rows"), x.get("from"), x.get("to"))
         for j, (key, sha) in enumerate(zip(tr["key"], tr["returns"])):
             seen.add((key.tobytes(), data) if key.any() else (sha.tobytes(), data) if sha.any() else (x["id"], j))
     return len(seen)
@@ -2339,7 +2427,7 @@ class _Recorder:
             block = max(block, ds._manifest["block"])
             line["block"] = block
             maxima = {measure: _maxima(trials, int(ds._manifest["seed"], 16), block, **ds._blocks(measure, block))}
-        about = {**_about(ds._rows, ds._sha()), "measure": measure}
+        about = {**_about(ds._rows, ds._told()), "measure": measure}
         if ds._tag is not None:
             about["tag"] = ds._tag
         if ds._spent() is not None:
