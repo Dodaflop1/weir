@@ -195,9 +195,9 @@ class _Rows:
 
         part(self.us.astype("<i8").tobytes())
         if self.instruments is not None:
-            labels, codes = np.unique(np.array([str(x) for x in self.instruments], dtype=object), return_inverse=True)
+            labels, codes = np.unique(np.array([_text(x) for x in self.instruments], dtype=object), return_inverse=True)
             part(codes.reshape(-1).astype("<i4").tobytes())
-            part("\0".join(labels).encode())
+            part(b"".join(labels))
         for name, column in sorted(self._pairs(), key=lambda kv: kv[0]):
             part(name.encode())
             part(_bits(column))
@@ -256,7 +256,18 @@ def _bits(column) -> bytes:
     x = _values(column)
     if x is not None:
         return x.tobytes()
-    return "\0".join(str(v) for v in (column.to_list() if hasattr(column, "to_list") else column.to_pylist())).encode()
+    return b"".join(map(_text, column.to_list() if hasattr(column, "to_list") else column.to_pylist()))
+
+
+def _text(v) -> bytes:
+    """One value of a column that isn't numbers, so that no two columns have the same bytes: ``-`` for a missing one;
+    else ``s`` for text or ``o`` for another object (as its text), the text's length in 8 bytes, and its UTF-8."""
+    import pandas as pd
+
+    if v is None or v is pd.NA or v is pd.NaT or (isinstance(v, (float, np.floating)) and v != v):
+        return b"-"
+    data = str(v).encode("utf-8", "surrogatepass")
+    return (b"s" if isinstance(v, str) else b"o") + len(data).to_bytes(8, "little") + data
 
 
 def _load(path):
@@ -1508,7 +1519,9 @@ class Dataset:
         before the look, and the result. The holdout is then spent: its rows
         join ``ds.frame()``, and a run that reads them warns W0928, since
         whatever is chosen from now on has seen them. If a program fails,
-        nothing is recorded and the holdout stays locked.
+        or the ledger can't be written, nothing is recorded, nothing is shown
+        and the holdout stays locked: the programs' warnings come after the
+        record, and an error from the holdout's rows doesn't quote them.
 
         Returns an object with ``stats`` (``stats()`` over the holdout's
         periods: a dict, or a list of them for a list of programs), ``p_max``
@@ -1546,7 +1559,8 @@ class Dataset:
                 raise ValueError(f"{self._name} has no rows from {_short(start)} on yet, so there is nothing to test; "
                                  "the holdout stays locked")
             _reopen(store, manifest, self._name, _visible(rows, manifest), False)
-            line, stats, p_max, trials, files = _look(self.ledger, manifest, rows, chosen, start)
+            with _held_back() as caught:
+                line, stats, p_max, trials, files = _look(self.ledger, manifest, rows, chosen, start)
             now = _now()
             after = _spend(manifest, now, _iso(rows.last))
             counted = [t for row, t in trials if row["counted"]]
@@ -1555,12 +1569,16 @@ class Dataset:
                 ds = Dataset._make(self._name, _visible(rows, manifest), store, manifest, None)
                 block = manifest["block"]
                 maxima = {RETURNS: _maxima(counted, int(manifest["seed"], 16), block, **ds._blocks(RETURNS, block))}
-            line = store.append({"kind": "unlock", "time": now, "who": who, "reason": reason,
-                                 **_about(rows, rows.fingerprint()), "measure": RETURNS, "block": manifest["block"],
-                                 **line,
-                                 "trials": [_inline(row) for row, _ in trials]},
-                                maxima=maxima, files=files, manifest=after)
-            self._become(rows, after, rows)
+            with _held_back(caught):
+                line = store.append({"kind": "unlock", "time": now, "who": who, "reason": reason,
+                                     **_about(rows, rows.fingerprint()), "measure": RETURNS,
+                                     "block": manifest["block"], **line,
+                                     "trials": [_inline(row) for row, _ in trials]},
+                                    maxima=maxima, files=files, manifest=after)
+                self._become(rows, after, rows)
+        for text, category in dict.fromkeys(caught):  # it is on the record: now they can be said
+            with contextlib.suppress(Warning):  # a filter that makes errors of them can't take the result away
+                warnings.warn(text, category, stacklevel=2)
         return Unlock._make(self._name, stats if many else stats[0], p_max, line)
 
     def declare_next_holdout(self, *, who=None) -> None:
@@ -1626,8 +1644,43 @@ class Dataset:
         return f"<{out}>"
 
 
+@contextlib.contextmanager
+def _held_back(into: list | None = None):
+    """Keep the warnings given in here, as ``(text, category)``, and show none: what a run on the holdout says of it
+    waits until the unlock is recorded. If it fails, they are dropped."""
+    into = [] if into is None else into
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        yield into
+        into += [(str(w.message), w.category) for w in caught]
+
+
+def _rehearse(programs, rows) -> None:
+    """Run the programs on the rows before the holdout, for nothing but their errors: a missing input, say. They are
+    about rows anyone may see, so they are raised as they are."""
+    with inside(), _held_back():
+        for p in programs:
+            p.backtest(rows.frame)
+
+
 def _look(ledger, manifest, rows, programs, start: int) -> tuple:
-    """Run the programs on every row and judge them on the holdout: ``(what the line says, each one's stats, the
+    """``_judge``, after a run on the visible rows. An error that comes only with the holdout's rows can speak of them
+    (a value, a time, an account): it is raised without its text, and without the error it came from."""
+    _rehearse(programs, _visible(rows, manifest))
+    at: list = []
+    try:
+        return _judge(ledger, manifest, rows, programs, start, at)
+    except Exception as e:  # noqa: BLE001 - whatever it is
+        if not at:  # the ledger's files, before any program ran
+            raise
+        kind = type(e).__name__
+    raise ValueError(f"`{at[-1]}` runs on the rows before the holdout, but not on the holdout's ({kind}). The error's "
+                     f"text is held back, since it can speak of those rows. Nothing is recorded, and the holdout stays "
+                     f"locked")
+
+
+def _judge(ledger, manifest, rows, programs, start: int, at: list) -> tuple:
+    """Run the programs (``at``: the names of those begun) on every row and judge them on the holdout: ``(what the line says, each one's stats, the
     p-value among several, their trials before the holdout, the IR files)``."""
     import pandas as pd
 
@@ -1642,6 +1695,7 @@ def _look(ledger, manifest, rows, programs, start: int) -> tuple:
     known = {k.tobytes() for tr, _ in read[1] for k in tr["key"]}
     stats, told, trials, files, columns = [], [], [], {}, {}
     for j, p in enumerate(programs):
+        at.append(p.name)
         with inside():
             res = p.backtest(rows.frame)
         st, part = _holdout_stats(res, whole, start, rows, manifest["periods"])

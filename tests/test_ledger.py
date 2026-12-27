@@ -214,13 +214,18 @@ class Fingerprints(Case):
                           index=pd.DatetimeIndex(["1970-01-01 00:00:01", "1970-01-01 00:00:02"]))
         def part(b):
             return struct.pack("<Q", len(b)) + b
+        def text(x):
+            return b"s" + struct.pack("<Q", len(x.encode())) + x.encode()
         nan = struct.pack("<Q", 0x7FF8000000000000)
         want = (part(struct.pack("<2q", 1_000_000, 2_000_000)) + part(b"a") + part(struct.pack("<2d", 2, 3))
                 + part(b"b") + part(struct.pack("<d", 1) + nan))
         self.assertEqual(self.fp(df), hashlib.sha256(want).hexdigest())
         idx = pd.MultiIndex.from_arrays([df.index, ["Z", "é"]])
+        words = pd.DataFrame({"w": ["é", None]}, index=df.index, dtype=object)
+        self.assertEqual(self.fp(words), hashlib.sha256(part(struct.pack("<2q", 1_000_000, 2_000_000)) + part(b"w")
+                                                        + part(text("é") + b"-")).hexdigest())
         want = (part(struct.pack("<2q", 1_000_000, 2_000_000)) + part(struct.pack("<2i", 0, 1))
-                + part("Z\0é".encode()) + part(b"a") + part(struct.pack("<2d", 2, 3)) + part(b"b")
+                + part(text("Z") + text("é")) + part(b"a") + part(struct.pack("<2d", 2, 3)) + part(b"b")
                 + part(struct.pack("<d", 1) + nan))
         self.assertEqual(self.fp(df.set_axis(idx)), hashlib.sha256(want).hexdigest())
 
@@ -269,6 +274,28 @@ class Fingerprints(Case):
                             "a row gone": df.iloc[:-1]}.items():
             with self.subTest(name):
                 self.assertNotEqual(self.fp(other), base)
+
+    def test_different_text_is_different(self):
+        index = pd.date_range("2024-01-01", periods=2)
+        columns = (["x", None], ["x", "None"], ["x", "nan"], ["x", ""], ["x\0y", "z"], ["x", "y\0z"], ["x\0", "yz"],
+                   ["-", "x"], [None, "x"], ["1", "x"], [1, "x"])
+        prints = [self.fp(pd.DataFrame({"w": pd.Series(c, index=index, dtype=object)})) for c in columns]
+        self.assertEqual(len(set(prints)), len(columns))
+        blank = [self.fp(pd.DataFrame({"w": pd.Series(["x", v], index=index, dtype=object)}))
+                 for v in (None, float("nan"), pd.NA, pd.NaT)]
+        self.assertEqual(set(blank), {prints[0]})  # a missing value is one, whatever stands for it
+        with contextlib.suppress(ImportError):
+            import pyarrow as pa
+            for c, want in zip(columns[:-1], prints):
+                self.assertEqual(self.fp(pa.table({"time": index, "w": pa.array(c, pa.string())})), want)
+        with contextlib.suppress(ImportError):
+            import polars as pl
+            for c, want in zip(columns[:-1], prints):
+                self.assertEqual(self.fp(pl.DataFrame({"time": index.to_numpy(), "w": pl.Series(c, dtype=pl.String)})),
+                                 want)
+        names = [("x\0y", "z"), ("x", "y\0z"), ("1", "2"), (1, 2), (1, "1"), ("1", "1 ")]
+        self.assertEqual(len({self.fp(pd.DataFrame({"close": [1.0, 2.0]}, index=pd.MultiIndex.from_arrays(
+            [index, pd.Index(n, dtype=object)]))) for n in names}), len(names))
 
     def test_a_slice_holds_nothing_else(self):
         """A panel's slice keeps no label of the rows it left out."""
@@ -1372,6 +1399,80 @@ class Unlocking(Held):
             ds.unlock(make(), reason="x", who="ab")
         self.assertEqual(self.open()._manifest["holdouts"][0]["state"], "locked")
         self.assertEqual(os.listdir(os.path.join(self.side, "unlocked")), [])
+
+    def ruined(self):
+        """Prices that jump in the holdout, and a short that is ruined by it (W0910)."""
+        df = bars()
+        df.loc["2020-12-01":, ["open", "high", "low", "close"]] *= 20.0
+
+        @strategy(size=notional(5_000), capital=10_000)
+        def short(open: Price, high: Price, low: Price, close: Price) -> Orders:
+            return Orders(entry=where(close > 0.0, -1.0, 0.0))
+        return df, short
+
+    def test_an_unlock_that_fails_shows_nothing_of_the_holdout(self):
+        df, short = self.ruined()
+
+        @strategy(size=notional(5_000), capital=10_000)
+        def needs(open: Price, high: Price, low: Price, close: Price, vix: Ratio) -> Orders:
+            return Orders(entry=vix > 0.0)
+        ds = self.hold(df)
+        out = io.StringIO()
+        for filters in ("always", "error"):
+            with warnings.catch_warnings(record=True) as said, contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(out):
+                warnings.simplefilter(filters, WeirWarning)
+                with self.assertRaisesRegex(KeyError, "vix"):
+                    ds.unlock([short, needs], reason="x", who="ab")
+                with mock.patch.object(ledger.os, "write", side_effect=OSError(28, "No space left on device")), \
+                        self.assertRaisesRegex(OSError, "nothing is returned") as e:
+                    ds.unlock(short, reason="x", who="ab")
+            self.assertEqual([str(w.message) for w in said], [])
+            self.assertNotRegex(str(e.exception), "equity|W0910|2020-1")
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(len(self.lines()), 1)
+        self.assertEqual(self.open()._manifest["holdouts"][0]["state"], "locked")
+        # on the record, the same warning is given, at the caller's line
+        with warnings.catch_warnings(record=True) as said:
+            warnings.simplefilter("always")
+            h = ds.unlock(short, reason="x", who="ab")
+        said = [w for w in said if "W0910" in str(w.message)]
+        self.assertEqual(len(said), 1)
+        self.assertEqual(os.path.basename(said[0].filename), "test_ledger.py")
+        self.assertIsNotNone(h.stats["ruined"])
+
+    def test_a_warning_made_an_error_does_not_take_the_result(self):
+        df, short = self.ruined()
+        ds = self.hold(df)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", WeirWarning)
+            h = ds.unlock(short, reason="x", who="ab")
+        self.assertIsNotNone(h.stats["ruined"])
+        self.assertEqual(json.loads(self.lines()[-1])["kind"], "unlock")
+
+    def test_an_error_from_the_holdouts_rows_is_not_quoted(self):
+        import traceback
+
+        @strategy(size=notional(5_000), capital=10_000)
+        def ticked(open: Price(tick=0.25), high: Price(tick=0.25), low: Price(tick=0.25),
+                   close: Price(tick=0.25)) -> Orders:
+            return Orders(entry=where(close > lag(close, 1), 1.0, -1.0), when_in_position="reverse")
+        df = bars()
+        df[["open", "high", "low", "close"]] = (df[["open", "high", "low", "close"]] * 4).round() / 4
+        df.loc["2020-11-05", ["high", "close"]] = 777.77
+        with self.assertRaisesRegex(ValueError, "777.77"):
+            ticked.backtest(df)
+        ds = self.hold(df)
+        with seen() as said, self.assertRaises(ValueError) as e:
+            ds.unlock([make(), ticked], reason="x", who="ab")
+        text = "".join(traceback.format_exception(e.exception))
+        self.assertIn("`ticked` runs on the rows before the holdout, but not on the holdout's (ValueError)", text)
+        self.assertNotIn("777", text)
+        self.assertIsNone(e.exception.__context__)  # nor can it be read off the error
+        self.assertIsNone(e.exception.__cause__)
+        self.assertEqual(said, [])
+        self.assertEqual(len(self.lines()), 1)
+        self.assertEqual(self.open()._manifest["holdouts"][0]["state"], "locked")
 
     def test_a_holdout_that_changed(self):
         df = bars()
