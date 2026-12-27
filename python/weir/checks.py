@@ -10,6 +10,14 @@ and its fills after the run:
 - **W0933** a price that isn't positive and finite (NaN is a missing price, never flagged);
 - **W0934** fills on bars whose ``volume`` is zero, negative or missing.
 
+Any backtest, a signal's too, and a live ``warmup`` also check how the table is laid out (``given``):
+
+- **W0937** rows that go back in time. An index that runs backwards from its first row to its last is refused;
+- **W0938** one instrument's data for a program that compares instruments, or has several sleeves;
+- **W0939** several instruments in an ``instrument`` column that the program doesn't read;
+- **W0984** a panel whose index may be (instrument, time) instead of (time, instrument); if it surely is, it is refused;
+- **W0983** whole-number times that look like seconds or milliseconds, not microseconds.
+
 Each code warns once per backtest, with the count and the first occurrence.
 A warning never changes an output. ``check_data(data)`` runs the bar checks
 on any data a backtest takes and returns a ``CheckReport`` instead of
@@ -26,6 +34,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import sys
 import threading
 import warnings
@@ -34,7 +43,7 @@ from functools import cache, reduce
 
 import numpy as np
 
-from . import engine_py, frames, panel
+from . import clock, engine_py, frames, index_order, panel
 from .diagnostics import _PKG_DIR, WeirWarning
 
 OHLC = ("open", "high", "low", "close")
@@ -43,7 +52,7 @@ BAR_CODES = ("W0930", "W0931", "W0932", "W0933")
 FILL_CODE = "W0934"
 SURVIVOR_CODE = "W0901"
 # the codes `check_data(ignore=)` knows: phase 2 adds W0935 and W0936 (the calendar), already reserved
-CODES = (SURVIVOR_CODE,) + BAR_CODES + (FILL_CODE, "W0935", "W0936")
+CODES = (SURVIVOR_CODE,) + BAR_CODES + (FILL_CODE, "W0935", "W0936", "W0937", index_order.CODE)
 
 
 @dataclass(frozen=True)
@@ -255,6 +264,298 @@ def bars(p: dict, where: Where, us=None, clock: str | None = None) -> list:
     return sorted(found, key=lambda f: f.code)
 
 
+# --- how the table is laid out: W0937-W0939, W0983 ---------------------------------------------------------
+_SORT = "Sort the data by time first, such as `data.sort_index(kind=\"stable\")`"
+
+
+def _by_instrument(dated: bool) -> str:
+    """The call that indexes a table by time and instrument (``dated``: its index is the time already)."""
+    return "data.set_index(\"instrument\", append=True)" if dated else (
+        "data.set_index([\"timestamp\", \"instrument\"])")
+
+
+def safely(check, *args):
+    """``check(*args)``, or None (no finding) if the check itself fails: a check must never stop a run."""
+    try:
+        return check(*args)
+    except Exception:  # noqa: BLE001 - whatever the user's values raise when compared, hashed or named
+        return None
+
+
+def back(us: np.ndarray) -> np.ndarray:
+    """The rows whose timestamp is before the previous row's."""
+    return np.flatnonzero(us[1:] < us[:-1]) + 1
+
+
+def w0937(us: np.ndarray, name, rows: np.ndarray | None = None, several: bool = False,
+          column: str | None = None) -> Finding | None:
+    """W0937 for one instrument's timestamps ``us`` in the data's order, or None; ``name(r)`` names a row, and
+    ``rows`` are the rows of ``us`` in the data (None: all of them). ``several``: the table holds several instruments
+    (W0939), which sorting would leave running as one. ``column``: where the times are, None for the index."""
+    if len(us) < 2 or not np.any(us[1:] < us[:-1]):
+        return None
+    b = back(us)
+    at = b if rows is None else rows[b]
+    before = b - 1 if rows is None else rows[b - 1]
+    sort = _SORT if column is None else (
+        f"Sort the data by time first, such as `data.sort_values({_quoted(column)}, kind=\"stable\")`")
+    if several:
+        sort = f"{_SEVERAL}, such as " + (f"`{_by_instrument(True)}`" if column is None else
+                                         f"`data.set_index([{_quoted(column)}, \"instrument\"])`")
+    if newest_first(us):
+        return Finding("W0937", len(b), f"the data is newest first, from {name(before[0])} down to {name(at[-1])}",
+                       f"A backtest refuses it, because its indicators would read the future. {sort}", at)
+    n = len(b)
+    return Finding("W0937", n, (
+        f"{n} {_s(n, 'row is', 'rows are')} earlier than the row before {_s(n, 'it', 'them')}, first at "
+        f"{name(at[0])} (after {name(before[0])})"), (
+        "Weir reads rows from top to bottom, so the rows after a step back can use data from their future. " + sort
+        + ("" if several else ". If the times are local and the clocks went back, use UTC times instead")), at)
+
+
+_SEVERAL = "The `instrument` column holds several instruments: index the data by time and instrument"
+
+
+def _quoted(name) -> str:
+    """A column's name as Python code: in double quotes, as the rest of the advice, unless that needs more."""
+    plain = isinstance(name, str) and '"' not in name and repr(name) == f"'{name}'"
+    return f'"{name}"' if plain else repr(name)
+
+
+def newest_first(us: np.ndarray) -> bool:
+    """Whether the times never increase from row to row, over more than two distinct times."""
+    return len(us) > 2 and bool(np.all(us[1:] <= us[:-1])) and int(np.count_nonzero(us[1:] < us[:-1])) > 1
+
+
+def _distinct(col) -> list:
+    """The distinct values of ``col`` in the order they first appear, without the missing ones."""
+    import pandas as pd
+    if isinstance(col, pd.Series):
+        return list(pd.factorize(col)[1])
+    names, rest = [], np.asarray(col)
+    if rest.ndim != 1:  # one value for every row
+        return []
+    if rest.dtype.kind in "US" and len(set(rest[:1000].tolist())) <= 8:  # slow to hash: compare with each name
+        while len(rest) and len(names) < 8:
+            names.append(rest[0])
+            rest = rest[rest != rest[0]]
+        if not len(rest):
+            return names
+    return names + list(pd.factorize(np.asarray(col if not names else rest, dtype=object))[1])
+
+
+def _instruments(src: dict, inputs, dated: bool) -> Finding | None:
+    """W0939: an ``instrument`` column with several values, which the program doesn't read."""
+    col = src.get("instrument")
+    if col is None or any(n == "instrument" for n, _ in inputs) or getattr(col, "ndim", 1) != 1:
+        return None
+    values = _distinct(col)
+    n = len(values)
+    if n < 2:
+        return None
+    some = ", ".join(str(v) for v in values[:3]) + (", ..." if n > 3 else "")
+    return Finding("W0939", n, (
+        f"the data's `instrument` column holds {n} instruments ({some}), but the data was run as one instrument, "
+        "row after row"), (
+        f"For one run per instrument, index it by time and instrument, such as `{_by_instrument(dated)}`. If it is one "
+        "series on purpose, such as futures contracts joined end to end, silence this code"),
+        np.zeros(0, dtype=np.int64))
+
+
+def units(name: str, raw, us, event: bool = False) -> Finding | None:
+    """W0983: ``raw``, times given as numbers, look like another unit than microseconds; ``us`` are the same
+    times in order, as they were read. ``event``: they say when an event was known, so the latest one decides."""
+    came = _numbers(raw) if len(us) else None
+    if came is None:
+        return None
+    unit = clock.unit_of(us[-1]) if event else clock.unit_of(us[0], us[-1])
+    if unit is None:
+        return None
+    # each bar's end, counted from 0: the first is one step, in whole seconds (2 January 1970 in seconds isn't)
+    if not event and us[0] > 0 and us[0] % 1_000_000 == 0:
+        later = us[us > us[0]]
+        if len(later) and us[0] <= later.min() - us[0]:
+            return None
+    import pandas as pd
+    call = unit[1]
+    if came == "text":
+        call = call.replace("(..., unit", "(pd.to_numeric(...), unit")
+    elif came == "float":  # as text, 20240101.0
+        call = call.replace(".astype(str)", '.astype("int64").astype(str)')
+    first, last = (pd.Timestamp(int(x), unit="us") for x in (us[0], us[-1]))
+    return Finding("W0983", len(us), (
+        f"the whole-number times of `{name}` look like {unit[0]}, but Weir reads whole numbers as microseconds since "
+        f"1970, so they run from {first} to {last}"), (
+        f"Convert them first, with `{call}`. If they only count ticks, silence this code"),
+        np.zeros(0, dtype=np.int64))
+
+
+def timed(index, what: str) -> None:
+    """Refuse the plain row numbers of a frame without an index, for a function that needs the bars' times, as a
+    backtest with ``actions=`` does; ``what`` says who needs them."""
+    import pandas as pd
+    if isinstance(index, pd.RangeIndex) and len(index) and index.start == 0 and index.step == 1:
+        raise ValueError(f"{what} on the bars' times: pass a frame indexed by time (a DatetimeIndex)")
+
+
+def time_unit(name: str, raw, us, event: bool = False) -> None:
+    """W0983 for the times ``raw`` of a function that reads them itself, outside a backtest (``us``: the same, as read;
+    None to read them here)."""
+    if not len(raw) or _numbers(raw) not in ("number", "float"):
+        return
+    if us is None:
+        us = clock.to_us(frames.time_values(raw), name)
+    warn(safely(units, name, raw, np.unique(us), event))
+
+
+def pushed_unit(label: str, known_at, us: float, told: set) -> None:
+    """W0983 for the ``known_at`` of an event pushed to a live object, once per object (``told``: its codes shown)."""
+    if abs(us) < 2.2e13 and "W0983" not in told:  # any other number can only be microseconds
+        found = safely(units, f"known_at` of `{label}", [known_at], [us], True)
+        if found is not None:
+            warn(found)
+            told.add("W0983")  # after it: a push refused by a warning made an error is refused again
+
+
+def _numbers(raw) -> str | None:
+    """"number" or "float" for times that came as numbers, "text" as text of numbers, None as dates
+    (text of dates isn't read)."""
+    kind = getattr(getattr(raw, "dtype", None), "kind", None)  # pandas and numpy: no copy
+    if kind is None or kind == "O":
+        a = np.asarray(frames.time_values(raw))
+        kind = a.dtype.kind
+        if kind == "O":
+            x = a.ravel()[0] if a.size else None
+            if isinstance(x, (str, bytes)):
+                return "text"
+            return "float" if isinstance(x, (float, np.floating)) else (
+                "number" if isinstance(x, (int, np.number)) else None)
+    return "float" if kind == "f" else "number" if kind in "iu" else "text" if kind in "UST" else None
+
+
+def _text_times(index):
+    """The times of an index of dates written as text, in one ISO form such as 2024-01-02 or 2024-01-02 09:30, as a
+    ``DatetimeIndex``; else None. No other form is read: 01/02/2024 is two dates."""
+    import pandas as pd
+    if not isinstance(index, pd.Index) or not len(index) or not isinstance(index[0], str):
+        return None
+    m = _ISO.fullmatch(index[0])
+    if m is None:
+        return None
+    clock_, zone = m[2] or "", m[6] or ""
+    how = "%Y-%m-%d"
+    if clock_:
+        how += m[1] + "%H:%M" + (":%S" if m[4] else "") + (".%f" if m[5] else "")
+    try:
+        return pd.DatetimeIndex(pd.to_datetime(index, format=how + ("%z" if zone else ""), utc=bool(zone)))
+    except (ValueError, TypeError):  # not all of them, or not in this form
+        return None
+
+
+_ISO = re.compile(r"\d{4}-\d\d-\d\d(?:([ T])(\d\d:\d\d)((:\d\d)(\.\d{1,6})?)?(Z|[+-]\d\d:?\d\d)?)?")
+
+
+def _not_daily(times) -> bool:
+    """Whether counting each bar as one business day is far off: the bars' times, over the business days they span.
+    One for daily bars, a little less with holidays and gaps, a fifth for weekly ones, 1.4 with every weekend."""
+    if times.tz is not None:
+        times = times.tz_convert("UTC").tz_localize(None)
+    days = np.asarray(times.dropna().unique()).astype("datetime64[D]")
+    if len(days) < 3:
+        return False
+    ratio = len(days) / max(int(np.busday_count(days.min(), days.max() + np.timedelta64(1, "D"))), 1)
+    return not 0.5 <= ratio <= 1.25
+
+
+def _text_dates(name: str, index) -> Finding:
+    """W0983 for an index of dates written as text: a backtest counts its rows, not their times."""
+    return Finding("W0983", len(index), (
+        f"the index of the data holds dates written as text, such as {index[0]!r}, and `{name}` reads no times from "
+        "text, so `stats()` counts every bar as one business day"), (
+        "Turn them into times first, with `data.index = pd.to_datetime(data.index)`"), np.zeros(0, dtype=np.int64))
+
+
+def given(name: str, inputs, src: dict, index, arrays, account: bool = False) -> list:
+    """How one instrument's data is laid out: W0937, W0939 and W0983, and the ``ValueError`` for an index that is
+    newest first. ``arrays`` are the inputs as the engine reads them. ``account``: the program has an equity, whose
+    ``stats()`` needs the bars' times."""
+    given_index, text = index, None if _is_datetime(index) else safely(_text_times, index)
+    if text is not None:
+        index = text
+    dated = _is_datetime(index)
+    several = safely(_instruments, src, inputs, dated)
+    found = []
+    own = [(i, n) for i, (n, ty) in enumerate(inputs) if ty.is_time and n in src]
+    if not own and dated:  # a `Time` input is checked where it is read, and refuses any step back
+        us = index.asi8
+        if not np.all(us[1:] >= us[:-1]):
+            rows = np.flatnonzero(~np.asarray(index.isna()))
+            us = us[rows]
+            if newest_first(us):
+                raise ValueError(f"`{name}`: the data is newest first, from {index[rows[0]]} down to "
+                                 f"{index[rows[-1]]}. Weir reads rows from top to bottom, so its indicators would "
+                                 f"read the future. " + (_SORT if several is None else (
+                                     f"{_SEVERAL}, then sort it, such as `{_by_instrument(True)}"
+                                     ".sort_index(kind=\"stable\")`")))
+            found.append(safely(w0937, us, lambda r: str(index[r]), rows, several is not None))
+    found.append(several)
+    found += [safely(units, n, src[n], arrays[i]) for i, n in own]
+    if text is not None and account and safely(_not_daily, text):
+        found.append(_text_dates(name, given_index))
+    return [f for f in found if f is not None]
+
+
+def wrong_way_round(order, what: str, name: str) -> Finding:
+    """W0984, from ``index_order.levels``."""
+    return Finding(index_order.CODE, 1, *order.finding(what, name), np.zeros(0, dtype=np.int64))
+
+
+def index_way(index, name: str) -> None:
+    """The order of a panel's index, for a function that reads the panel itself: refused, W0984, or fine. ``name``:
+    the function's argument."""
+    order = index_order.refuse(index, f"`{name}`", name)
+    if order is not None:
+        warn(wrong_way_round(order, f"`{name}`", name))
+
+
+def given_panel(inputs, long, g, splits: bool = False) -> list:
+    """How a panel is laid out: W0984, and W0983 for the times the program reads, from a column or from the index.
+    ``splits``: it reads the index's to place the splits of its actions table."""
+    found, key = [None if long.order is None else wrong_way_round(*long.order)], False
+    for n, ty in inputs:
+        if ty.is_time and n in long.src:
+            found.append(safely(_panel_units, n, long.src[n]))
+        elif ty.is_time and not key:
+            key = True
+            found.append(safely(units, "the index", long.index.levels[0], g.times))
+    if splits and not key:
+        found.append(safely(units, "the index", long.index.levels[0], g.times))
+    return [f for f in found if f is not None]
+
+
+def _panel_units(name: str, col) -> Finding | None:
+    if not len(col) or not _numbers(col):
+        return None
+    us = clock.to_us(frames.time_values(col), name)
+    return units(name, col, np.unique(us))
+
+
+def alone(prog, dated: bool) -> Finding | None:
+    """W0938: ``prog`` was given one instrument's data, but compares instruments or has several sleeves. ``dated``:
+    the data's index is the time."""
+    from .compiler import CS_OPS  # the compiler imports this module
+    op = next((n.op for n in prog.ir.walk() if n.op in CS_OPS and n.op != "cs_account"), None)
+    sleeves = getattr(prog, "sleeves", None) or 1
+    if op is None and sleeves < 2:
+        return None
+    why = (f"compares instruments (`{op}`), but the data is one instrument's, so it was only compared with itself"
+           if op is not None else
+           f"has sleeves={sleeves}, but the data is one instrument's, so only 1 of the {sleeves} sleeves is used")
+    return Finding("W0938", 1, f"`{prog.name}` {why}", (
+        "If the data holds several instruments, index it by time and instrument, such as "
+        f"`{_by_instrument(dated)}`"), np.zeros(0, dtype=np.int64))
+
+
 # --- what a backtest lays out once: its bar findings and the columns W0934 reads ---------------------------
 class DataChecks:
     """A strategy's or portfolio's checks of its data, made once per layout:
@@ -269,8 +570,17 @@ class DataChecks:
         self.where = where
         p = {n: frames.as_float64(src[n], n) for n in names if n in src}
         self.bars = bars(p, where, us, clock)
-        self.volume = numeric(src.get(VOLUME), VOLUME)
-        self.delist = np.asarray(src["_delist"], dtype=float) if "_delist" in src else None
+        try:
+            self.volume = numeric(src.get(VOLUME), VOLUME)
+        except frames.NotOneColumn as e:  # only when the program doesn't read it: it runs, unchecked
+            self.volume = None
+            self.bars.append(Finding(FILL_CODE, 0, f"fills on bars with zero or missing volume were not checked: {e}",
+                                     "This backtest doesn't read that column, so its results are not affected",
+                                     np.zeros(0, dtype=np.intp)))
+        try:
+            self.delist = frames.as_float64(src["_delist"], "_delist") if "_delist" in src else None
+        except frames.NotOneColumn:  # as `volume`: a program that reads it was refused
+            self.delist = None
         self._dry = None
 
     @classmethod
@@ -310,8 +620,11 @@ def numeric(col, name: str):
     an error)."""
     if col is None:
         return None
+    col = frames.one_column(col, name)
     try:
         return frames.as_float64(col, name)
+    except frames.NotOneColumn:
+        raise
     except (TypeError, ValueError):
         return None
 
@@ -359,7 +672,8 @@ def warn(finding: Finding | None) -> None:
 _NOTHING_TRADED = ("Nothing traded on those bars, so the fill price is a vendor's placeholder, often the previous "
                    "close. ")
 _TAILS = {
-    None: _NOTHING_TRADED + "Pass `capacity=Capacity(...)` to refuse such fills (design 0021), or drop the bars",
+    None: _NOTHING_TRADED + ("Pass `capacity=Capacity(...)` to refuse such fills inside a bar or at its close, though "
+                             "not at the open (design 0021), or drop the bars"),
     "decision": _NOTHING_TRADED + ("These are open fills sized by the decision bar's volume (design 0021 D1) and "
                                    "forced closes, which `capacity=` doesn't refuse; drop the bars if no trade could "
                                    "have happened there"),
@@ -556,7 +870,10 @@ def check_data(data, *, columns=None, ignore=(), strict=False) -> CheckReport:
     instrument's timestamp column (else its ``DatetimeIndex`` is read; rows
     with no timestamp are counted in the facts, not compared).
 
-    Runs W0930 (bars repeating a timestamp: one instrument's, or a long
+    Runs W0937 (one instrument's rows that go back in time), W0984 (a panel
+    indexed by instrument, then time; the rest is then checked with its levels
+    swapped, if a backtest would refuse it),
+    W0930 (bars repeating a timestamp: one instrument's, or a long
     panel's (timestamp, instrument) pairs, which a backtest refuses),
     W0931-W0933 (broken bars) and, on a panel, W0901 (probably
     survivor-only), and returns a ``CheckReport``. It doesn't warn: the call
@@ -601,13 +918,33 @@ def _panel_view(data, kind, names: dict, columns) -> _View:
     if _TIME in (columns or {}):
         raise ValueError("columns={\"time\": ...} names one instrument's timestamp column; a panel's timestamps "
                          "are its index (a long frame's first level, a wide frame's rows)")
-    found, keep = [], None
+    found, keep, given = [], None, data
+    if kind == panel.LONG:
+        order = index_order.levels(data.index)
+        if order is not None:
+            found.append(wrong_way_round(order, "the panel", "data"))
+        level = _timestamps(order, data.index.levels[1], "the panel", "data")
+        if level is not None:  # the rest is checked as it would be the right way round
+            data = data.set_axis(data.index.set_levels(level, level=1, verify_integrity=False).swaplevel())
+            times = data.index.get_level_values(0)
+            keep = np.argsort(times.asi8 if _is_datetime(times) else np.asarray(times), kind="stable")
+            keep = keep[~data.index[keep].duplicated()]
+    else:
+        turned = {}
+        for name, f in data.items():
+            order = index_order.levels(f.index, f.columns) if hasattr(f, "columns") else None
+            if order is not None and not found:
+                found.append(wrong_way_round(order, f"wide input `{name}`", name))
+            level = _timestamps(order, getattr(f, "columns", None), f"wide input `{name}`", name)
+            if level is not None:
+                turned[name] = f.T.set_axis(level).sort_index()
+        data = {**data, **turned}
     if kind == panel.LONG and data.index.has_duplicates:  # W0930: reported, then checked without them
         repeated = data.index.duplicated()
-        keep = np.flatnonzero(~repeated)
+        keep = np.flatnonzero(~repeated) if keep is None else keep
         found.append(w0930(np.flatnonzero(repeated), _PairsWhere(data.index)))
     frame = data if keep is None else data.iloc[keep]
-    long = panel.from_long(frame, {}) if kind == panel.LONG else panel.from_wide(frame, {})
+    long = (panel.long if kind == panel.LONG else panel.from_wide)(frame, {}, ordered=True)
     g = panel.grid(long)  # the panel's other errors: an instrument's rows out of time order
     _given(long.src, names, columns)
     T, N = g.shape
@@ -621,17 +958,34 @@ def _panel_view(data, kind, names: dict, columns) -> _View:
 
     def take(rows):
         if kind == panel.LONG:
-            return data.iloc[rows]
+            return given.iloc[rows]
         return _frame({k: long.src[names[k]] for k in OHLC + (VOLUME,) if names[k] in long.src}, rows,
                       long.index[rows])
     return _View(long.src, Where.of_panel(long, g), facts, found, keep, take)
+
+
+def _timestamps(order, values, what: str, name: str):
+    """The dates of a panel that is surely the wrong way round (``order``), as timestamps; else None. None too if
+    pandas can't read them all, unless the panel can't be read as it is either."""
+    if order is None or not order.sure:
+        return None
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)  # pandas: dates it reads one by one
+            if order.kinds[1] is not None:
+                return order.timestamps(values)
+    except (ValueError, TypeError):
+        pass
+    if order.kinds[0] is None:
+        raise ValueError(order.error(what, name))
+    return None
 
 
 def _single_view(data, names: dict, columns) -> _View:
     src, index = frames.source(data)
     _given(src, names, columns)
     clock_name = names.get(_TIME)
-    times = _as_times(frames.time_values(src[clock_name])) if clock_name else (
+    times = _as_times(frames.time_values(frames.one_column(src[clock_name], clock_name))) if clock_name else (
         index if _is_datetime(index) else None)
     where = Where.single(times if times is not None else index)
     facts = {"rows": len(next(iter(src.values()))) if src else 0, "instruments": None, "delisted": None,
@@ -645,6 +999,9 @@ def _single_view(data, names: dict, columns) -> _View:
             facts["start"], facts["end"] = where.name(present[np.argmin(us)]), where.name(present[np.argmax(us)])
         if missing.any():
             facts["missing_times"] = int(missing.sum())
+        if len(us) > 1 and np.any(us[1:] < us[:-1]):
+            several = safely(_instruments, src, (), clock_name is None) is not None
+            found.append(w0937(us, where.name, present, several, clock_name))
         dup = present[repeats(us)] if len(us) > 1 else present[:0]
         if len(dup):
             found.append(w0930(dup, where, clock_name))

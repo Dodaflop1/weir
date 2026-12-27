@@ -312,6 +312,11 @@ impl Broker {
                 self.roll_cash = 0.0;
             }
             self.closed_slot = slot;
+        } else if self.roll.is_some() {
+            // the part's share of what the rolls so far made
+            let share = self.roll_cash * (q.abs() / self.qty.abs());
+            value += share;
+            self.roll_cash -= share;
         }
         if let Some(slot) = slot {
             self.out[slot] = px;
@@ -546,7 +551,7 @@ impl Broker {
                 && (at == 0 || (if adds.is_some() { add } else { fill }) == bar.o);
             if adds.is_some() {
                 add_seg = None;
-                if !self.expired && !self.stale_add() && !(self.acct.is_some() && level && self.refuse_entry(t)) {
+                if !self.expired && !(self.acct.is_some() && level && self.refuse_entry(t)) {
                     let (s, e) = (self.pend, self.cash);
                     self.open(s, add, NAN, e, overflow, row);
                 }
@@ -600,7 +605,7 @@ impl Broker {
     }
 
     /// Design 0039, D4: a resting add waits, as a resting entry does, while a cost is older than `max_age`.
-    fn stale_add(&mut self) -> bool {
+    pub(super) fn stale_add(&mut self) -> bool {
         if self.series.is_none() || !self.stale() {
             return false;
         }

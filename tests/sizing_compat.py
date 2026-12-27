@@ -22,6 +22,10 @@ single instruments and on panels with sleeves.
 
 Data are integer random walks over 1024 (``two_exits_compat.bars``), so the
 digests are the same bits on every machine.
+
+**Recorded again when main (``75d596f``) was merged,** before this phase's release: main's fixes change the snapshots of
+strategies that apply splits, and `rule_level` on a trading day's last bar with a position held (design 0042, "the
+account stop after a day's last bar"). Every digest is main's own, from this file run on that commit.
 """
 
 import json

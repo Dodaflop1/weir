@@ -236,12 +236,49 @@ impl ChainSpec {
         Ok(t + f64::from(ahead + 1) * self.bar)
     }
 
+    /// When the bar `ahead` bars after the one at `t` starts (Python's `ChainStage.later_open`): 1, where a roll
+    /// decided at this row's close fills; 2, where one decided at the next close would. Bars start inside the
+    /// calendar's sessions. Any time from contract `k`'s deadline on may stand for a later one.
+    fn later_open(&self, mut t: f64, k: usize, ahead: u32) -> Result<f64, Refusal> {
+        for _ in 0..ahead {
+            t = if self.daily { self.session_after(t)?.end } else { t + self.bar };
+            if t >= self.deadline[k] {
+                break;
+            }
+            if let Ok(at) = self.session_after(t) {
+                t = t.max(at.part_start);
+            }
+        }
+        Ok(t)
+    }
+
+    /// Whether the backstop decides the roll of contract `k` at this row's close (Python's `ChainStage.must_roll`).
+    fn must_roll(&self, t: f64, k: usize) -> Result<bool, Refusal> {
+        let (cutoff, deadline) = (self.cutoff(k)?, self.deadline[k]);
+        if self.end(t, 1)? > cutoff {
+            return Ok(true);
+        }
+        if cutoff < deadline {
+            return Ok(self.later_open(t, k, 2)? >= deadline);
+        }
+        Ok(self.end(self.later_open(t, k, 1)?, 0)? > deadline) // `exit_before=0`: the next bar, after a break too
+    }
+
+    /// Whether the bar after the row at `t` is the last on which contract `k` can be closed before its deadline
+    /// (Python's `ChainStage.last_chance`). `waiting`: a roll's fill waits, or there is no next contract.
+    fn last_chance(&self, t: f64, k: usize, waiting: bool) -> Result<bool, Refusal> {
+        let at = self.later_open(t, k, 2)?;
+        Ok(at >= self.deadline[k] || (waiting && self.end(at, 0)? > self.deadline[k]))
+    }
+
+    /// The backstop's cutoff: the file's (a session's end), or the deadline when that is earlier (`exit_before=0`:
+    /// the deadline's own session ends after it).
     fn cutoff(&self, k: usize) -> Result<f64, Refusal> {
         let c = self.cutoff[k];
         if c.is_nan() {
             return Err(Refusal::NoCutoff { contract: k });
         }
-        Ok(c)
+        Ok(c.min(self.deadline[k]))
     }
 
     fn roll_instant(&self, k: usize) -> Result<f64, Refusal> {
@@ -595,6 +632,9 @@ impl Stage {
             (if v.is_nan() { 0.0 } else { v }) + (if nv.is_nan() { 0.0 } else { nv })
         };
         let s = &mut self.core;
+        if t >= spec.deadline[h] && !s.filled_now && !s.expired {
+            s.expire_next = true; // rows missing up to the deadline: closed on the first one after them
+        }
         let expire = if s.expire_next { 1.0 } else if after_expiry { 2.0 } else { 0.0 };
         if s.expire_next {
             s.expire_next = false;
@@ -607,7 +647,7 @@ impl Stage {
                 let fired = self.rule(spec, t, h, nn, hb, nb)?;
                 let s = &mut self.core;
                 s.wanted = s.wanted || fired;
-                let backstop = spec.end(t, 1)? > spec.cutoff(h)?;
+                let backstop = spec.must_roll(t, h)?;
                 if s.wanted || backstop {
                     Self::check_next_of(has_bars, nn, t)?;
                     let nc = nb.map_or(nan, |b| b[3]);
@@ -628,8 +668,8 @@ impl Stage {
         }
         // 3. a position that can't be rolled in time is closed at the next open (§3.3, `_expire`)
         let s = &mut self.core;
-        if (s.pending.is_some() || n.is_none()) && !s.expire_next && !s.expired && spec.end(t, 2)? > spec.deadline[h] {
-            s.expire_next = true;
+        if !s.expire_next && !s.expired {
+            s.expire_next = spec.last_chance(t, h, s.pending.is_some() || n.is_none())?;
         }
         let known = if s.filled_now { s.last_fill.map_or(nan, |p| p.known_at) } else { nan };
         Ok(Some([t, o, hi, lo, c, v, chain_volume, roll, old_open, h as f64, margin_close, expire, known]))

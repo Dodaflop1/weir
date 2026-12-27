@@ -41,12 +41,13 @@ from concurrent.futures.process import BrokenProcessPool
 
 import numpy as np
 
-from . import checks, engine_py, frames
+from . import categories, checks, engine_py, frames
 from .compiler import Layout, Signal, _engine
 from .diagnostics import WeirWarning
 from .orders import EXIT2_EMPTY, SCALED_FILL_COLUMNS, Strategy, roll_fills
 from .scaling import closed_positions, is_scaled, slot_count
 from .portfolio import Portfolio, PortfolioResult
+from .relative import from_opening, resampled
 from .snapshot import fingerprint as _ir_fingerprint
 
 STATS = ("sharpe", "sharpe_lo", "sharpe_hi", "return_pct", "max_drawdown_pct", "trades", "win_rate_pct",
@@ -89,15 +90,33 @@ def _expand(grid, settings) -> tuple[list[dict], list]:
     return rows, names
 
 
+_NUMBERS = (int, float, np.integer, np.floating)
+
+
+def _same_value(x, y) -> bool:
+    """Whether two parameters are equal, with ``0.0`` and ``-0.0`` told apart (LUC-188): as numbers, and inside
+    tuples, lists, dicts and arrays. Any other object is compared by its own ``==``."""
+    if x is y:
+        return True
+    if not bool(x == y):
+        return False
+    if isinstance(x, np.ndarray) and isinstance(y, np.ndarray):
+        x, y = x.tolist(), y.tolist()  # one element: a larger array's == has no single answer
+    if isinstance(x, _NUMBERS) and isinstance(y, _NUMBERS):
+        return x != 0 or math.copysign(1.0, x) == math.copysign(1.0, y)
+    if isinstance(x, (tuple, list)) and isinstance(y, (tuple, list)):
+        return all(map(_same_value, x, y))
+    if isinstance(x, dict) and isinstance(y, dict):
+        return all(_same_value(v, y[k]) for k, v in x.items())
+    return True
+
+
 def _same_setting(a: dict, b: dict) -> bool:
     if a.keys() != b.keys():
         return False
     for k in a:
-        x, y = a[k], b[k]
-        if x is y:
-            continue
         try:
-            if bool(x == y):
+            if _same_value(a[k], b[k]):
                 continue
         except Exception:  # noqa: BLE001 - values that don't compare (arrays): different
             return False
@@ -175,7 +194,7 @@ def _input_key(prog) -> tuple:
     ticks, the calendar fields, and the class (its defaults: a strategy's or
     portfolio's delisting flags)."""
     return (type(prog).__name__, tuple((n, ty.kind, ty.tick) for n, ty in prog.inputs),
-            tuple(map(repr, prog.ir.derived)))
+            tuple(map(repr, prog.ir.derived)), categories.uses_of(prog).key())
 
 
 def _layout(ctx, prog, extra: dict, digest: bytes) -> Layout:
@@ -256,7 +275,7 @@ def _period_map(index, freq) -> np.ndarray:
     if not (isinstance(index, pd.DatetimeIndex) and freq):
         return np.arange(T, dtype=np.int64)
     order = np.argsort(index.asi8, kind="stable")
-    first = pd.Series(np.arange(T, dtype=float), index=index[order]).resample(freq).min().to_numpy()
+    first = resampled(pd.Series(np.arange(T, dtype=float), index=index[order]), freq, "min").to_numpy()
     ok = ~np.isnan(first)
     pos, starts = np.flatnonzero(ok), first[ok].astype(np.int64)
     out = np.empty(T, dtype=np.int64)
@@ -284,14 +303,14 @@ class _Last:
         idx = e.index
         n = len(idx)
         if n == 0 or not idx.is_monotonic_increasing:
-            return e.resample(self.freq).last()
+            return resampled(e, self.freq, "last")
         key = (n, idx.asi8[0], idx.asi8[-1])
         got = self.bins.get(key)
         if got is not None:
             self.bins.move_to_end(key)
         else:
-            pos = pd.Series(np.arange(n, dtype=np.float64), index=idx).resample(self.freq)
-            first, last = pos.min(), pos.max()
+            pos = pd.Series(np.arange(n, dtype=np.float64), index=idx)
+            first, last = resampled(pos, self.freq, "min"), resampled(pos, self.freq, "max")
             ok = np.flatnonzero(first.notna().to_numpy())
             got = self.bins[key] = (first.index, ok, first.to_numpy()[ok].astype(np.int64),
                                     last.to_numpy()[ok].astype(np.int64))
@@ -328,7 +347,7 @@ def period_returns(equity, freq, last=None):
 
     e = equity
     if isinstance(e.index, pd.DatetimeIndex) and freq:
-        e = e.resample(freq).last() if last is None else last(e)
+        e = resampled(e, freq, "last") if last is None else last(e)
     return e.ffill().pct_change()
 
 
@@ -564,7 +583,8 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
         res._warn()  # W0904-W0906
         checks.warn(checks.portfolio_fills(res.bars, layout.cache.get("checks")))  # W0934
         # PortfolioResult.stats(), with the bins cached
-        st = _stats(equity, pnl, res.capital, periods=periods, freq=freq, last=last)
+        st = from_opening(_stats(equity, pnl, res.capital, periods=periods, freq=freq, last=last), equity, res.capital,
+                          freq, last)
         pm = _pmap(layout, equity.index, freq)
         r = period_returns(equity, freq, last)
         if st.get("ruined") is not None:
@@ -573,13 +593,13 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
 
     if not isinstance(prog, Strategy):  # a signal: the score is its performance series
         if layout.kind is None:
-            value = prog._shape(out, layout.index)
+            value = prog._shape(out, layout.cache["labels"])
         else:
             res = out
             if prog.output_names is None:
-                value = pd.Series(res[0], index=layout.long.index, name=prog.name)
+                value = pd.Series(res[0], index=layout.long.own_index, name=prog.name)
             else:
-                value = pd.DataFrame(res.T, columns=list(prog.output_names), index=layout.long.index, copy=False)
+                value = pd.DataFrame(res.T, columns=list(prog.output_names), index=layout.long.own_index, copy=False)
         series = pd.Series(score(value))
         h, ov = _score_overlap(score)
         return {"stats": _score_stats(series, periods, h, ov), "returns": series.astype(float),
@@ -651,7 +671,7 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
         capital = prog.capital
         rows = t_lm[x]
     last = _sampler(layout, freq)
-    st = _stats(equity, pnl, capital, periods=periods, freq=freq, last=last)
+    st = from_opening(_stats(equity, pnl, capital, periods=periods, freq=freq, last=last), equity, capital, freq, last)
     pm = _pmap(layout, equity.index, freq)
     r = period_returns(equity, freq, last)
     if st.get("ruined") is not None:
@@ -1344,7 +1364,8 @@ class _Holdings:
         """(equity, units per lane, price per lane) at the boundary close before
         period ``label``: the last timestamp of an earlier period; for each
         instrument its last row up to then (its last finite close). Units are
-        zero and the equity NaN before the first timestamp."""
+        zero and the equity NaN before the first timestamp. An account that was ever at or below zero is ruined for
+        good, whatever its equity is later: at most 0."""
         b = int(self.labels.searchsorted(label, side="left")) - 1  # the periods' labels are in time order
         u = np.zeros(self.lanes)
         px = np.full(self.lanes, np.nan)
@@ -1352,6 +1373,8 @@ class _Holdings:
             return math.nan, u, px
         ok = np.flatnonzero(~np.isnan(self.equity[:b + 1]))
         equity = float(self.equity[ok[-1]]) if len(ok) else math.nan
+        if (self.equity[ok] <= 0.0).any():  # ruined, for good: as `_ruin_returns` and `stats()` count it
+            equity = min(equity, 0.0)
         upto = np.flatnonzero(self.t <= b)
         upto = upto[np.argsort(self.t[upto], kind="stable")]  # in time order within each lane
         last = np.full(self.lanes, -1)
@@ -1419,8 +1442,8 @@ class _SwitchCost:
     boundary is the new pick's returns, which an account of any size earns by
     holding the new pick's units per unit of equity. From cash, the account is
     the new pick's own; to cash, the old pick's units are sold. An account at
-    or below zero equity (ruined) holds nothing. Each instrument whose units
-    change is one order; when the position crosses zero, a strategy's is two
+    or below zero equity then or before (ruined) holds nothing. Each instrument whose units
+    change by more than float noise is one order; when the position crosses zero, a strategy's is two
     (a close and an open, as its broker fills a reversal) and a portfolio's
     one (its broker fills each instrument once per row). The costs are the new pick's
     (the strategy deployed at the boundary), the old one's when switching to
@@ -1470,6 +1493,12 @@ class _SwitchCost:
         px = pad(h_new[3], np.nan) if h_new is not None else pad(h_old[3], np.nan)
         if h_old is not None:  # an instrument the new pick hasn't seen yet: the old one's close
             px = np.where(np.isnan(px), pad(h_old[3], np.nan), px)
+        # the same holdings per unit of equity, reached by different paths, differ by the rounding of the two accounts'
+        # sums: nothing to trade, and no commission per order. Opening from 0 and closing to 0 always trade.
+        gap, tiny = np.abs(x_new - x_old), engine_py.ORDER_NOISE
+        noise = ((gap <= tiny * np.maximum(np.abs(x_old), np.abs(x_new)))
+                 | ((px != 0.0) & (gap * np.abs(px) <= tiny * acct)))
+        x_new = np.where(noise & (x_old != 0.0) & (x_new != 0.0), x_old, x_new)
         spec = (h_new if h_new is not None else h_old)[0].spec
         d = x_new - x_old
         q = np.abs(d) / spec["pv"]  # units of the strategy deployed at the boundary
@@ -1561,19 +1590,21 @@ def _shift_plan(res, start: int, runs: int) -> list:
     """The setting's real entries, rebuilt from its fills (§17.3): per
     instrument that had a fill, ``(rows, room, at, offsets, sides)``. ``rows``
     are the instrument's own rows in time order (all of them for one
-    instrument; a panel's long-table rows); ``room`` those from ``start`` to
-    the last but one, *R* of them; ``at`` the entries' real rows (one per
+    instrument; a panel's long-table rows); ``room`` those from ``start`` on
+    that have prices, but for the last of them, *R* in all (an entry on a row
+    without prices would be lost); ``at`` the entries' real rows (one per
     fill, on the bar whose decision the fill executes: the instrument's last
     bar before the fill that had prices, since a bar without them, whose
     equity is NaN, makes no decision); ``offsets`` their places in the room,
-    (bar − start) mod *R*, so an entry before ``start`` wraps to the end of
+    counted in rows with prices, mod *R*, so an entry before ``start`` wraps to the end of
     the room; ``sides`` the fills' sides, from the sign of the quantity
     filled (not the position after the fill, which is 0 when the trade also
     closes on that bar). Raises when an instrument with entries has room for
     fewer than ``runs`` distinct shifts (*R* − 1)."""
     qty = res.bars["entry_qty"].to_numpy(dtype=float)
     filled = ~np.isnan(res.bars["entry_price"].to_numpy(dtype=float))
-    priced = np.isfinite(res.bars["equity"].to_numpy(dtype=float))
+    from .evaluation import decides
+    priced = decides(res)
     lanes = ([(None, np.arange(len(res.bars)))] if not hasattr(res, "instruments")
              else [(name, res._rows[name]) for name in res.instruments])
     plan = []
@@ -1588,13 +1619,14 @@ def _shift_plan(res, start: int, runs: int) -> list:
             raise ValueError(f"{where}a fill on bar {int(k[0])} has no bar with prices before it to place its "
                              f"entry on")
         b = ok[i]
-        room = rows[start:len(rows) - 1]
+        first = int(np.searchsorted(ok, start))
+        room = rows[ok[first:len(ok) - 1]]
         R = len(room)
         if R - 1 < runs:
             raise ValueError(f"{where}the room after bar {start} has {R} bars, so it allows {max(R - 1, 0)} "
                              f"distinct shifts of the entries, fewer than runs={runs} (each run is one shift, "
                              f"and a shift of 0 would be the real entries)")
-        plan.append((rows, room, rows[b], (b - start) % R, np.sign(qty[rows[k]])))
+        plan.append((rows, room, rows[b], (i - first) % R, np.sign(qty[rows[k]])))
     return plan
 
 
@@ -1863,7 +1895,8 @@ class SweepResult:
         s = self.table["sharpe"].astype(float)
         if s.notna().sum() == 0:
             raise ValueError("no setting has a Sharpe ratio")
-        return self.table.loc[s.idxmax()]
+        from .overfitting import _first_best
+        return self.table.iloc[_first_best(s.to_numpy() / math.sqrt(self.periods))]
 
     def trade_counts(self):
         """Trades closed per period, one column per setting (``walk_forward``'s
@@ -1888,7 +1921,9 @@ class SweepResult:
         overlap of its periods; ``dsr`` stays the published, i.i.d. one.
         Under overlap ``p_max`` reads about 8% (6–10%) at a nominal 5% on
         no-edge settings, against 40–60% at ``block=1``, and ``dsr_serial`` is
-        the conservative reading (design 0030 §14)."""
+        the conservative reading (design 0030 §14). With fewer than ten
+        blocks, so fewer than 30 horizons of periods, these are NaN, with
+        W0977; with just ten, ``p_max`` reads about 12%."""
         from .overfitting import _overlap_block, deflated_sharpe
         if self.horizon is not None:
             kw.setdefault("block", _overlap_block(self.horizon))
@@ -1967,9 +2002,10 @@ class SweepResult:
         with prices before the fill), with the side of the quantity filled,
         rerun with ``with_entries()``. In each of ``runs`` runs, **one shared circular
         shift** moves every sampled setting's entries forward by the same
-        number of bars, wrapping round in the room (per instrument, the bars
-        from ``start`` to the last but one, *R* of them; an entry before
-        ``start`` wraps to the end): run *j* draws one number *u* from
+        number of bars with prices, wrapping round in the room (per instrument,
+        the bars from ``start`` on that have prices, but for the last of them,
+        *R* in all; an entry before ``start`` wraps to the end). ``start``
+        counts all rows, blank ones included. Run *j* draws one number *u* from
         (``seed``, *j*) and the shift is 1 + (*u* mod (*R* − 1)), never 0. So the
         random settings keep their real entries' number (less the rare entry
         wrapped onto a later one's bar), sides, spacing and
@@ -2042,7 +2078,8 @@ class SweepResult:
         reruns = np.array([per[r][0] for r in rows])
         if np.isnan(reruns).all():
             raise ValueError("no sampled setting's rerun has a Sharpe ratio")
-        best = rows[int(np.nanargmax(reruns))]  # the first of ties
+        from .overfitting import _first_best
+        best = rows[_first_best(reruns / math.sqrt(self.periods))]  # the first of ties
         own = float(per[best][0])
         M = np.vstack([per[r][1] for r in rows])  # sampled settings x runs
         with warnings.catch_warnings():

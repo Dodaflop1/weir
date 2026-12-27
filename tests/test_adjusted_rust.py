@@ -91,6 +91,8 @@ class Compatibility(unittest.TestCase):
         account |= {f"p1_explain_{c}" for c in ("W0233", "W0952", "W0953", "W0954")}  # design 0036's phase 3: sizing
         account |= {f"p1_explain_{c}" for c in ("W0230", "W0231")}  # design 0036's phase 4: trade state
         account |= {f"p1_explain_{c}" for c in ("W0956",)}  # design 0036's phase 5: scaling
+        account |= {"p1_explain_W0917", "p1_explain_W0919"}  # the documentation check before 0.9.0: two live warnings had no explanation
+        account |= {f"p1_explain_W0{c}" for c in (937, 938, 939, 983, 984)}  # how a table is laid out
         self.assertEqual(sorted(set(now) ^ set(before)), sorted(account))
         now = {k: v for k, v in now.items() if k not in account}
         import calendar_fields_compat
@@ -110,8 +112,12 @@ class Compatibility(unittest.TestCase):
         changed = [k for k in before if now[k] != before[k]]
         # LUC-150, merged since: W0220's and W0221's explanations name where `restated=` really is
         # W0232, W0405: design 0036's phase 5 adds a paragraph to each: test_scaling checks the rest
-        self.assertEqual(changed, ["p1_explain_W0217", "p1_explain_W0220", "p1_explain_W0221", "p1_explain_W0232",
-                                   "p1_explain_W0405", "p1_explain_W0501"])
+        # the documentation check before 0.9.0 corrects these explanations; W0209 says when a Category must hold codes
+        # W0913 names liquidations too (0022 §13); W0903: a tick the live panel already had; W0930 to W0933, the data
+        # checks', say that a signal skips them
+        reworded = {f"p1_explain_W{c:04}" for c in (105, 209, 212, 301, 401, 402, 501, 934, 903, 913, 930, 931, 932, 933)}
+        self.assertEqual(sorted(changed), sorted({"p1_explain_W0217", "p1_explain_W0220", "p1_explain_W0221", "p1_explain_W0232",
+                                                  "p1_explain_W0405"} | reworded))
         self.assertTrue(any(k.startswith("adj_strategy") and v["warned"] != wsha("") for k, v in now.items()))
 
 

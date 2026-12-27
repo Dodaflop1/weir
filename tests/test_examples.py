@@ -132,6 +132,22 @@ class Examples(unittest.TestCase):
         self.check(res, "cross_sectional.py (WEIR_ENGINE=python)")
         self.assertEqual(res.stdout, run([os.path.join(EXAMPLES, "cross_sectional.py")], self.tmp).stdout)
 
+    def test_cross_sectional_on_a_slow_machine(self):
+        """Its 2-second deadline is on the feed's clock. A machine on which a minute passes between two readings of
+        its own clock prints the same: every day complete, no late tick."""
+        slow = ("import runpy, sys, time\n"
+                "real, reads = time.monotonic, [0]\n"
+                "def monotonic():\n"
+                "    reads[0] += 1\n"
+                "    return real() + 60.0 * reads[0]\n"
+                "time.monotonic = monotonic\n"
+                "runpy.run_path(sys.argv[1], run_name='__main__')\n")
+        path = os.path.join(EXAMPLES, "cross_sectional.py")
+        res = run(["-c", slow, path], self.tmp)
+        self.check(res, "cross_sectional.py (slow clock)")
+        self.assertIn("500 days closed {'complete': 500}, 0 late ticks", res.stdout)
+        self.assertEqual(res.stdout, run([path], self.tmp).stdout)
+
     def test_panel_momentum(self):
         res = run([os.path.join(EXAMPLES, "panel_momentum.py")], self.tmp)
         self.check(res, "panel_momentum.py")

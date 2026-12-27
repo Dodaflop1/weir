@@ -78,6 +78,12 @@ class Compatibility(unittest.TestCase):
     CHANGED |= {"p2_p1_explain_W0220": None, "p2_p1_explain_W0221": None}
     # design 0036's phase 5 adds a paragraph to each: test_scaling checks the rest
     CHANGED |= {"p2_p1_explain_W0232": None, "p2_p1_explain_W0405": None}
+    CHANGED |= {"p2_p1_explain_W0913": None}  # W0913 names liquidations too (0022 §13)
+    # the documentation check before 0.9.0 corrects these explanations
+    CHANGED |= {f"p2_p1_explain_W{c:04}": None for c in (105, 212, 301, 401, 402, 501, 934)}
+    CHANGED["p2_p1_explain_W0903"] = None  # W0903: a tick the live panel already had
+    CHANGED["p2_p1_explain_W0209"] = None  # W0209 says when a Category column must hold codes
+    CHANGED |= {f"p2_p1_explain_W0{c}": None for c in (930, 931, 932, 933)}  # and the data checks' say that a signal skips them
     NEW = {"p2_p1_explain_W0219"}  # the one new digest: W0219's explanation (a split pushed twice)
     # design 0038's futures chains and rolls (phases 1 and 2), merged since, add their codes' explanations
     NEW |= {f"p2_p1_explain_W0{c}" for c in (240, 241, 242, 964, 965, 966, 967, 968, 969)}
@@ -89,6 +95,8 @@ class Compatibility(unittest.TestCase):
     NEW |= {f"p2_p1_explain_{c}" for c in ("W0233", "W0952", "W0953", "W0954")}  # design 0036's phase 3: sizing
     NEW |= {f"p2_p1_explain_{c}" for c in ("W0230", "W0231")}  # design 0036's phase 4: trade state
     NEW |= {f"p2_p1_explain_{c}" for c in ("W0956",)}  # design 0036's phase 5: scaling
+    NEW |= {"p2_p1_explain_W0917", "p2_p1_explain_W0919"}  # the documentation check before 0.9.0: two live warnings had no explanation
+    NEW |= {f"p2_p1_explain_W0{c}" for c in (937, 938, 939, 983, 984)}  # how a table is laid out
 
     def test_programs_without_the_bit_are_unchanged(self):
         """Every digest recorded on main before phase 3 (``broker_splits_compat.py``): IR versions, saved texts,
@@ -1099,13 +1107,13 @@ RUST_UNCHANGED = {"args", "n_args", "arg_pos", "out", "packed", "out_pos", "in_p
 PF_RESCALED = {"units": "times q, rounded toward zero to the lot (cash in lieu)",
                "pending": "times q, rounded toward zero to the lot", "mark": "divided by q"}
 PF_UNCHANGED = {
-    "cash", "costs", "borrowed", "pend_comm", "missed", "scaled", "clipped", "shortfalls", "stopped", "liquidating",
+    "cash", "costs", "borrowed", "pend_comm", "pend_lot", "missed", "scaled", "clipped", "shortfalls", "stopped", "liquidating",
     "last_t", "n", "adv", "at_close", "borrow_rate", "buffer", "c_order", "c_rate", "c_unit", "cash_account",
     "last_close", "whole", "long_only", "max_gross", "min_notional", "pre_trade", "tick", "split", "overflow", "row_of",
     # per-row scratch, rewritten before it is read
-    "_c", "_comm", "_idx", "_lot", "_px", "_q", "_w",
+    "_c", "_comm", "_dust", "_idx", "_lot", "_px", "_q", "_w",
 }
-PF_RUST_UNCHANGED = {"args", "n_args", "comm", "w", "c", "px", "q", "q_comm", "idx", "lot", "ov_lane"}
+PF_RUST_UNCHANGED = {"args", "n_args", "comm", "w", "c", "px", "q", "q_comm", "idx", "lot", "dust", "ov_lane"}
 
 
 RUST_SRC = os.path.join(HERE, "..", "engine", "src", "broker.rs")

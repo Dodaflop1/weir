@@ -205,12 +205,24 @@ class Compatibility(unittest.TestCase):
         new |= {f"p1_explain_{c}" for c in ("W0233", "W0952", "W0953", "W0954")}  # design 0036's phase 3: sizing
         new |= {f"p1_explain_{c}" for c in ("W0230", "W0231")}  # design 0036's phase 4: trade state
         new |= {f"p1_explain_{c}" for c in ("W0956",)}  # design 0036's phase 5: scaling
+        new |= {"p1_explain_W0917", "p1_explain_W0919"}  # the documentation check before 0.9.0: two live warnings had no explanation
+        # the documentation check before 0.9.0 corrects these explanations
+        reworded = {f"p1_explain_W{c:04}" for c in (105, 212, 301, 401, 402, 501, 934)}
+        new |= {f"p1_explain_W0{c}" for c in (937, 938, 939, 983, 984)}  # how a table is laid out
         self.assertEqual(sorted(set(now) - set(before)), sorted(new))
         self.assertEqual(sorted(set(before) - set(now)), [])
         for name in before:
             if name == "p1_explain_W0217":  # phase 2 says a futures strategy never warns (test_futures_roll checks it)
                 continue
-            if name in ("p1_explain_W0220", "p1_explain_W0221"):  # LUC-150: they name where `restated=` really is
+            if name in reworded:
+                self.assertNotEqual(now[name], before[name])
+                continue
+            # LUC-150: they name where `restated=` really is; W0913 names liquidations too (0022 §13); W0903: a tick
+            # the live panel already had; W0209 says when a Category column must hold codes
+            if name in ("p1_explain_W0220", "p1_explain_W0221", "p1_explain_W0903", "p1_explain_W0913",
+                        "p1_explain_W0209"):
+                continue
+            if name in {f"p1_explain_W0{c}" for c in (930, 931, 932, 933)}:  # and the data checks' say that a signal skips them
                 continue
             # design 0036's phase 5 adds a paragraph to each: test_scaling checks the rest
             if name in ("p1_explain_W0232", "p1_explain_W0405"):

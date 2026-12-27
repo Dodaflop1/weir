@@ -39,7 +39,7 @@ from test_sizing import live_bars, perturb  # noqa: E402
 import test_trade_state as ts  # noqa: E402
 import weir  # noqa: E402
 from weir import (Breakeven, Capacity, Costs, Margin, Orders, Price, Ratio, Time, Trade, WeirError,  # noqa: E402
-                  WeirWarning, adjusted, as_float, contracts, engine_py, from_entry, lag, leg, limit, load_state, part,
+                  WeirWarning, adjusted, as_float, contracts, cumsum, engine_py, from_entry, lag, leg, limit, load_state, part,
                   percent_of_equity, risk, stop, units, where)
 from weir.orders import Strategy  # noqa: E402
 
@@ -927,6 +927,115 @@ def flat(px, sig=0.0, x=0.0):
 def fills(res, t):
     from weir.scaling import step_fills
     return [(f["kind"], f["price"], f["qty"]) for f in step_fills(res.bars.iloc[t].to_dict())]
+
+
+class WithAccountRules(unittest.TestCase):
+    """0037's rules where a position adds or closes in parts."""
+
+    def test_a_part_after_a_roll_counts_its_share_of_it(self):
+        """5 NQ bought at 20,000, rolled at 21,000 and 21,210, sold at 20,191 in the new contract: $19 a point times 20
+        lost on each. 2 of them sold first are a loss of $760 that day, not the $32,760 since the roll nor only the last
+        exit's; the other 3 make it $1,900."""
+        from test_futures_roll import FILL, P, hand_chain
+        from test_futures import nq
+        from test_realized_loss_over_rolls import rows, rules
+        for limit_, at in ((760, FILL + 1), (761, FILL + 2), (1_900, FILL + 2), (1_901, None)):
+            def held(open: P, high: P, low: P, close: P) -> Orders:
+                n = cumsum(where(close > 0.0, 1.0, 1.0))
+                return Orders(entry=where(n < 2.0, 1.0, 0.0), exit=part(where(n == 5.0, 0.4, where(n == 6.0, 1.0, 0.0))))
+            s = Strategy(held, "h", futures=nq(), size=contracts(5), capital=100_000, bar="1h", account_rules=rules(limit_))
+            ch = hand_chain(rows((19_981.0, 20_191.0)))
+            a, b = (quiet(s.backtest, ch, engine=e) for e in (ENGINES[0], ENGINES[-1]))
+            self.assertTrue(same(matrix(a), matrix(b)))
+            hit = np.flatnonzero(a.bars["eval_event"].to_numpy() == engine_py.EV_DAILY)
+            self.assertEqual(hit.tolist()[:1], [] if at is None else [at], limit_)
+            if limit_ > 760:
+                self.assertEqual(a.bars["trade_pnl"].dropna().tolist(), [-760.0, -1_140.0])
+            self.assertEqual(a.trades["pnl"].tolist(), [-1_900.0])
+
+    def test_an_add_is_no_reversal_of_a_late_position(self):
+        """The day's last bars are missing, so ``flat_by`` closes the position at the next day's first open. An add
+        waiting for that open isn't placed: only a reversal closes the position itself."""
+        times = pd.DatetimeIndex(["2024-01-02 17:00", "2024-01-02 18:00", "2024-01-03 09:00", "2024-01-03 10:00"], tz="UTC")
+        for kind in ("market", "limit"):
+            def rules_(open: Price, high: Price, low: Price, close: Price, sig: Ratio) -> Orders:
+                return Orders(entry=sig, entry_type="market" if kind == "market" else limit(close + 5.0), pyramiding=2,
+                              stop=from_entry(-0.5))
+            s = Strategy(rules_, "late", size=units(10), capital=10_000, bar="1h",
+                         account_rules=AccountRules(calendar="24/7", flat_by="21:00", daily_loss=DailyLoss(5_000.0)))
+            df = pd.DataFrame({"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "sig": [1.0, 1.0, 0.0, 0.0]},
+                              index=times)
+            for e in ENGINES:
+                res = quiet(s.backtest, df, engine=e)
+                self.assertEqual([k for k, _, _ in fills(res, 1)], ["entry"])
+                self.assertEqual(fills(res, 2), [("flat_time", 100.0, -10.0)], (kind, e))
+                self.assertEqual(res.bars["position"].tolist()[2:], [0.0, 0.0])
+
+    def test_excursions_end_where_the_broker_filled(self):
+        """An account level moves with an intraday trail, and with every add, part and leg: the trade ends on the leg of
+        the path the broker filled on, not the first that crosses the level."""
+        from weir import excursions
+        n = later = 0
+        real, broker = excursions._ScaledWalker._trail_crossing, engine_py.Broker
+        for seed in (*range(1, 60), 287, *range(330, 380), 410, 440):
+            sp = draw(seed, blocks=("account",))
+            sp["rules"] = (AccountRules(
+                max_drawdown=MaxDrawdown(float(6 + seed % 4 * 6), trail=["intraday", "eod"][seed % 5 == 0], lock_at=None),
+                path=["tradingview", "worst"][seed % 2], calendar="24/7", on_pass="continue") if seed % 3 else AccountRules(
+                    daily_loss=DailyLoss(6.0), max_drawdown=MaxDrawdown(30.0, trail="intraday", lock_at=None),
+                    path="worst", calendar="24/7"))
+            s = ts.build(sp, "none")
+            df = ts.frame(np.random.default_rng(seed + 7), 260, sp)
+            df.index = pd.date_range("2024-01-01", periods=len(df), freq="1h", tz="UTC")
+            df = ts.with_time(s, df)
+            row, events, want, told, moved = [-1], {}, {}, {}, []
+
+            def step(b, a, real=broker.step):
+                row[0] += 1
+                return real(b, a)
+
+            def event(b, side, walk, hi, real=broker._account_event):
+                b._seen = (walk, real(b, side, walk, hi))
+                return b._seen[1]
+
+            def walked(b, bar, walk, *a, real=broker._scaled_walk, **k):
+                b._seen = None
+                out = real(b, bar, walk, *a, **k)
+                events[walk.path] = b._seen
+                return out
+
+            def barred(b, bar, walk, *a, real=broker._scaled_bar, **k):
+                events.clear()
+                out = real(b, bar, walk, *a, **k)
+                seen = events.get(out[1].path)
+                if b.qty == 0.0 and seen and seen[1][1] is not None and b.a_fill == seen[1][0]:
+                    want[row[0]] = seen
+                return out
+
+            def until(w, points, t, *a, real=excursions._ScaledWalker._account_until):
+                told[t] = (real(w, points, t, *a), points)
+                return told[t][0]
+
+            def crossing(w, points, t, slot, side, raw, at):
+                k = real(w, points, t, slot, side, raw, at)
+                moved.append(k != at[0])
+                return k
+            with mock.patch.multiple(broker, step=step, _account_event=event, _scaled_walk=walked, _scaled_bar=barred):
+                res = quiet(s.backtest, df, engine="python")
+            with mock.patch.multiple(excursions._ScaledWalker, _account_until=until, _trail_crossing=crossing):
+                quiet(res.excursions, df)
+            for t, (at, (fill, k, *_)) in want.items():
+                if t not in told:
+                    continue
+                n += 1
+                held, points = told[t]
+                off = len(at.path) - len(points)
+                start = k == 0 and at.seg == 0 and at.start == at.path[0]
+                path = points[:1] if start else (*points[:max((k if k > 0 else at.seg + 1) - off, 1)], fill)
+                self.assertEqual(tuple(dict.fromkeys(held)), tuple(dict.fromkeys(path)), (seed, t))
+            later += sum(moved)
+        self.assertGreater(n, 150)
+        self.assertGreater(later, 0)
 
 
 class Hand(unittest.TestCase):

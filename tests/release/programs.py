@@ -1273,3 +1273,11 @@ def scales_in_and_out(open: Price, high: Price, low: Price, close: Price, side: 
     return Orders(entry=side, entry_type=stop(where(side > 0.0, high, low)), pyramiding=3, stop=from_entry(-0.0625),
                   target=[leg(from_entry(0.03125), 0.25), leg(from_entry(0.0625), 0.5), leg(from_entry(0.125))],
                   exit=part(where(lag(side, 5) != 0.0, 0.25, 0.0)))
+
+
+# Volume on bars that have no price: the averages leave both out (LUC-191)
+@_add(_prices(303, freq="1min", blank=(0, 17, 18, 40), more=lambda w, n, b: {"volume": _column(w.many(n, 100, 900))}))
+@signal
+def vwap_over_gaps(t: Time, close: Price, volume: Volume):
+    return {"all": vwap(close, volume), "time": rolling_vwap(close, volume, "5min"),
+            "equal_weights": vwap(close, 1)}

@@ -33,7 +33,8 @@ import numpy as np
 
 from . import engine_py
 from .diagnostics import Diagnostic
-from .engine_py import EV_DAILY, EV_DRAWDOWN, EV_PASS, FLAT_TIME
+from .clock import scalar_us
+from .engine_py import EV_DAILY, EV_DRAWDOWN, EV_PASS, FLAT_TIME, REVERSE
 
 __all__ = ["AccountRules", "DailyLoss", "MaxDrawdown", "before_close"]
 
@@ -45,7 +46,7 @@ class DailyLoss:
     """The daily loss limit: the day's loss reaching ``amount`` (in the account's currency) flattens the position,
     cancels resting entries and refuses entries until the next trading day. ``basis="equity"`` (the default)
     counts open trades, measured from the equity at the previous day's close; ``basis="realized"`` counts closed
-    trades only, checked at exit fills. ``fails=True``: reaching it fails the evaluation instead of pausing it."""
+    trades only, checked at exit fills; the costs of a futures roll count at the roll. ``fails=True``: reaching it fails the evaluation instead of pausing it."""
 
     def __init__(self, amount, *, basis="equity", fails=False):
         self.amount, self.basis, self.fails = amount, basis, fails
@@ -151,6 +152,11 @@ def _tod_us(text) -> float | None:
 
 def _start_us(x) -> float | None:
     import pandas as pd
+    if isinstance(x, (int, float, np.number)) and not isinstance(x, bool):  # microseconds, as everywhere
+        try:
+            return scalar_us(x, "start")
+        except ValueError:
+            return None
     try:
         ts = pd.Timestamp(x)
     except (TypeError, ValueError):
@@ -348,11 +354,14 @@ class EvaluationReport:
     """``res.evaluation``: the verdict, one row per day, and the bars it came from (design 0037, D9).
 
     ``verdict`` is ``"passed"``, ``"failed"``, ``"open"`` (the data ended first) or ``"not started"``; ``day``,
-    ``date``, ``rule`` and ``bar`` say when and why (None while open). ``days`` is a DataFrame with one row per
+    ``date``, ``rule`` and ``bar`` say when and why (None while open); a day whose last bar is missing passes on the
+    next bar with prices, ``bar``, though the ``day``, the ``date`` and the balance are its own. ``days`` is a DataFrame with one row per
     trading day of the evaluation: its trading date, the balance at the start and end (equity, open trades
     included), the day's P&L, the lowest equity marked on its bars, the entries filled, the daily floor and the
     drawdown threshold at its end, the state at its end, and the flags: entries refused, entries cut, flat-by
-    flattens, ambiguous bars and bars where the bar's path missed a rule the other order reaches (W0961).
+    flattens, ambiguous bars and bars where the bar's path missed a rule the other order reaches (W0961). A futures
+    exit on a row without all its prices (an expiry, say) counts from the next row that has them: if the data ends
+    there, neither the verdict nor ``days`` has it, though ``res.equity`` does.
 
     ``strategy`` is private."""
 
@@ -373,7 +382,7 @@ class EvaluationReport:
                 b["exit2_reason"] = np.where(bars[k] == FLAT_TIME, FLAT_TIME, b["exit2_reason"])
         self._b = b
         self.verdict, self.day, self.date, self.rule, self.bar = "not started", None, None, None, None
-        self.equity = self.threshold = None
+        self.equity = self.threshold = self._late = None
         state = b["eval_state"]
         if not len(state) or not (state > 0).any():
             return
@@ -392,9 +401,43 @@ class EvaluationReport:
             self._i = i
             if ev[i] == EV_PASS:
                 self.equity, self.threshold = float(bars["cash"].iat[i]), None
+                j = self._closed_late(i)
+                if j is not None:  # the pass is the day before's, whose last bar is missing
+                    self._late = j
+                    self.day, self.date = int(b["eval_day"][j]), self._trading_date(j)
+                    self.equity = float(bars["cash"].iat[j])
             else:
                 self.equity = float(b["eval_low"][i])
                 self.threshold = float(b["dd_threshold" if ev[i] == EV_DRAWDOWN else "daily_floor"][i])
+
+    def _closed_late(self, i):
+        """For a pass recorded on bar ``i``: the last bar with prices of the day before, when that day passed. A day
+        whose last bar is missing is closed on the next day's first bar with prices, before anything trades there
+        (design 0037, §3.2 step 0), so the pass stands on that bar. None when it is bar ``i``'s own day's."""
+        b, p = self._b, self._p
+        day = b["eval_day"]
+        priced = np.flatnonzero(~np.isnan(b["day_pnl"][:i + 1]))
+        if len(priced) < 2 or day[priced[-2]] == day[i] or day[priced[-2]] < 1.0:
+            return None  # not the day's first bar with prices
+        j = int(priced[-2])
+        times = self._times()
+        if times is not None:
+            end = lambda k: float(self._table.bucket(self._table.locate(times[k]))[1])  # noqa: E731
+            if times[j] + p["bar"] >= end(j):
+                return None  # that day's own last bar closed it
+            if times[i] + p["bar"] < end(i):
+                return j  # bar i closes no day itself
+        # bar i can close its own day too: the day before passed if it met the conditions (``Broker._close_day``)
+        first = int(np.flatnonzero(~np.isnan(b["day_pnl"]) & (day > 0.0))[0])
+        start = self.strategy.sleeve
+        pnl = [b["day_pnl"][np.flatnonzero(day == d)] for d in np.unique(day[first:j + 1])]
+        best = max(float(x[~np.isnan(x)][-1]) for x in pnl if (~np.isnan(x)).any())
+        fills = ~np.isnan(b["entry_price"][:j + 1]) | (b["exit_reason"][:j + 1] != 0.0)
+        traded = len(np.unique(day[:j + 1][fills & (day[:j + 1] > 0.0)]))
+        profit = float(self._bars["cash"].iat[j]) - start
+        met = (self._bars["position"].iat[j] == 0.0 and profit >= p["target"] and traded >= p["min_days"]
+               and (math.isnan(p["max_share"]) or best <= p["max_share"] * profit))
+        return j if met else None
 
     def _trading_date(self, i):
         """The trading date of bar ``i``'s day (the calendar table's label), as a ``datetime.date``; None without
@@ -434,7 +477,7 @@ class EvaluationReport:
         rows = []
         for d in np.unique(day[day > 0]):
             at = np.flatnonzero(day == d)
-            stepped = at[~np.isnan(b["equity"][at])]
+            stepped = at[~np.isnan(b["day_pnl"][at])]  # not a row without prices, where only an exit gave an equity
             i0, i1 = int(at[0]), int(stepped[-1]) if len(stepped) else int(at[-1])
             end = float(b["equity"][i1])
             lows = b["eval_low"][at]
@@ -444,7 +487,8 @@ class EvaluationReport:
                 "low": float(np.nanmin(lows)) if (~np.isnan(lows)).any() else math.nan,
                 "trades": int(np.sum(~np.isnan(b["entry_price"][at]))), "daily_floor": float(b["daily_floor"][i1]),
                 "dd_threshold": float(b["dd_threshold"][i1]),
-                "state": engine_py.ACCOUNT_STATES[float(b["eval_state"][i1])],
+                # a day that passed late, on the next one's first bar, ended as that bar found it
+                "state": engine_py.ACCOUNT_STATES[float(b["eval_state"][self._i if i1 == self._late else i1])],
                 "refused": int(np.sum(b["rule_refused"][at] != 0)), "cut": int(np.sum(b["rule_cut"][at] != 0)),
                 "flat_time": int(np.sum((b["exit_reason"][at] == FLAT_TIME)
                                         | (b["exit2_reason"][at] == FLAT_TIME))),
@@ -504,7 +548,11 @@ def warn(res, stacklevel=4) -> None:
         hits = np.flatnonzero(bars[col].to_numpy(dtype=float) != 0.0)
         if len(hits):
             n = len(hits)
-            say(code, f"had {n} bar(s) with {one if n == 1 else many} {why}; the first at {_first(index, hits)}")
+            more = ""
+            if col == "flat_gap":  # a reversal waiting for that open closes the position itself
+                own = int(np.sum(bars["exit_reason"].to_numpy(dtype=float)[hits] == REVERSE))
+                more = f". On {own} of them a waiting reversal closed the position itself, at that same open" if own else ""
+            say(code, f"had {n} bar(s) with {one if n == 1 else many} {why}; the first at {_first(index, hits)}{more}")
     amb = bars["rule_ambiguous"].to_numpy(dtype=float)
     hits = np.flatnonzero(amb != 0.0)
     if len(hits):

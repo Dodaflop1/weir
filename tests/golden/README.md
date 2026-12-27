@@ -430,6 +430,10 @@ without prices and splits inside trades. `v32_scaling_panel` is sleeves on five
 instruments, stop-and-reverse entries that add once, with two legs and percent
 costs. `v33_future` is the version past the newest.
 
+Before their release, five values of `v32_scaling.golden` changed when main was
+merged: `rule_level` on a trading day's last bar, with a position held, is now
+the next day's (design 0042, "the account stop after a day's last bar").
+
 `snapshots/rolling_phase1.weir-state` was written by the Python engine of
 design 0019's phase 1 (main before LUC-103, when only Python ran these ops)
 after 230 rows of `v14_rolling`'s data; `rolling_phase1.ticks` holds the rows
@@ -469,6 +473,13 @@ the owner's approval (design 0019, §12). After that release, only a diff in a
 `.weir-ir` file alone, with every output digest unchanged (a change in how the
 compiler lowers or numbers nodes), may be re-pinned with the owner's approval. A
 changed output never may.
+
+**One exception, on 25 December 2026,** allowed by the owner for this case alone; the
+rule stands for everything else. The two output digests of
+`stoch_kd.tradingview.golden` changed. In each series, 8 of the 2,400 values moved by
+one unit in the last digit, to the exact value correctly rounded. Five are averages of
+equal values, which are now that value (design 0019, §13); the other three are %D,
+averaging a %K that moved. The definition and its program (`.weir-ir`) are as they were.
 
 `v1_` to `v6_` files are the node format of IR 1 to 6 (what
 `signal.ir.to_text()` writes, with the header set to the version); `v7_`,
