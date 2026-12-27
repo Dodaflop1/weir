@@ -1768,6 +1768,7 @@ class Strategy(Signal):
             check_split_of(self.name, inputs)
             inputs = inputs + [(self.SPLIT_INPUT, Ratio)]  # `_run_fn` takes the last ones first
         if self.dividends is not None:
+            check_cash_of(self.name, inputs)
             inputs = inputs + [(self.CASH_INPUT, Price)]
         if self.futures is not None:  # design 0038, phase 2: the roll block's args, after every other input
             price = dict((n, ty) for n, ty in inputs).get("open") or Price
@@ -2544,6 +2545,7 @@ def delisting_wins(delist: Expr, rule: Expr) -> Expr:
 # --- design 0020, phase 3: the `_split` input of a broker or portfolio that splits ---------------------------------
 SPLIT_INPUT = "_split"
 SPLIT_OF = "_split_of"  # a live log's column: the splits each row applied (`weir.live.LiveSplits.commit`)
+CASH_OF = "_cash_of"  # and, with dividends, those each row paid (`weir.live.LiveDividends.commit`)
 class MissingActionsError(ValueError):
     """A strategy or portfolio whose broker splits (design 0020) has no ``_split`` to read: neither the column nor
     ``actions=`` to derive it from (live: neither ``_split=`` nor the bar's time)."""
@@ -2605,6 +2607,12 @@ def split_bar_cols(prog, cols) -> dict:
 def _not_given(prog, data, cols) -> list:
     """The broker's derived inputs that the data doesn't have."""
     return [n for n in action_inputs(prog) if n not in cols and not _has_column(data, n)]
+
+
+def check_cash_of(name, inputs) -> None:
+    if any(n == CASH_OF for n, _ in inputs):
+        raise ValueError(f"`{name}` has an input named `{CASH_OF}`: a strategy or portfolio paid cash dividends keeps that "
+                         "name for a column of `live.log`, the dividends each row paid. Rename the input")
 
 
 def check_split_of(name, inputs) -> None:
@@ -4645,6 +4653,7 @@ class LiveStrategy(LiveSignal):
         self._log_t: list = []   # a strategy whose broker splits: each logged row's time (NaN: not given)
         self._log_when: list = []  # that time as it was given
         self._log_of: list = []  # and its `_split_of`
+        self._log_cash_of: list = []  # and with dividends its `_cash_of`
 
     def update(self, *values, **named) -> Step:
         """Feed one finished bar; returns a ``Step``. A strategy with sleeves
@@ -4676,7 +4685,7 @@ class LiveStrategy(LiveSignal):
             if self.signal.splits and self._row != row:
                 if t_split is None:  # positional values too: a `Time` input is among them
                     t_split = live_split_time(self.signal, named or dict(zip(self._names, values)), required=False)
-                of = ""  # NOT_SAID
+                of = paid = ""  # NOT_SAID
                 if t_split is not None:
                     live_splits(self).catch_up(row, (None,) if row else ())
                     live_splits(self).took(self._row)
@@ -4684,9 +4693,11 @@ class LiveStrategy(LiveSignal):
                     d = None if CASH_INPUT in missing else (named or dict(zip(self._names, values))).get(CASH_INPUT)
                     of = live_splits(self).commit(None, t_split, None if q is None else float(q),
                                                   cash=None if d is None else float(d))
+                    paid = "" if self.signal.dividends is None else live_splits(self).cash.said
                 self._log_t.append(math.nan if t_split is None else t_split)
                 self._log_when.append(when)
                 self._log_of.append(of)
+                self._log_cash_of.append(paid)
             elif self.signal.splits:
                 self._splits = splits  # a refused row changes nothing
         v = self.signal._pad_values(out)
@@ -4753,8 +4764,8 @@ class LiveStrategy(LiveSignal):
 
     def _stream_used(self) -> bool:
         """Whether the stream has had a row, or a push."""
-        sp = live_splits(self)
-        return self._row > 0 or bool(sp.pending) or sp.cash is not None and bool(sp.cash.pending)
+        from .live import used
+        return used(self)
 
     def _warmup_splits(self, data, cols) -> dict:
         """``cols`` for a warmup of a strategy whose broker splits (design 0020): the data's ``_split`` if it has one;
@@ -4777,7 +4788,7 @@ class LiveStrategy(LiveSignal):
         if missing and table is None:
             raise _missing_actions(s, missing[0])
         from .actions import effective_us
-        from .live import NONE, NOT_SAID, known_us, names_in, split_of
+        from .live import NONE, NOT_SAID, cash_of, known_us, names_in, split_of
         t = _bar_times_us(s, data, cols, required=bool(missing))
         sp = live_splits(self)
         split, cash = (None if n in missing or n not in action_inputs(s) else
@@ -4794,13 +4805,22 @@ class LiveStrategy(LiveSignal):
         of = [None] * n
         if split is not None and _has_column(data, SPLIT_OF):
             of = [split_of(v) for v in data[SPLIT_OF]]
+        paid = [None] * n
+        if cash is not None and _has_column(data, CASH_OF):
+            paid = [cash_of(v) for v in data[CASH_OF]]
         if t is None and n:
             sp.replay_untimed(of, *acts)
             dividends()
-            of = [NOT_SAID if words is None else words or NONE for words in of]
+            if sp.cash is not None:
+                sp.cash.replay_untimed(paid)
+            of, paid = ([NOT_SAID if words is None else words or NONE for words in v] for v in (of, paid))
             sp.took(self._row + n)
         elif n or missing:  # each row's `_split_of`, or its `_split`, says which splits it applied, if it gives them
             sp.named = {None: names_in(of)}
+            if sp.cash is not None:
+                sp.cash.named = {None: names_in(paid)}
+            if not s.ir.adjusted:  # `untold` did, for one that adjusts prices
+                sp.check_table(None, *acts, "actions")
             sp.seed(None, *acts, None if ev is None else known_us(ev))
             dividends()
             derived = {name: np.empty(n) for name in missing}
@@ -4813,22 +4833,24 @@ class LiveStrategy(LiveSignal):
                     for name, column in derived.items():
                         column[i] = sp.derive(name, None, ti, sp.rows, False, warmup=True)
                     of[i] = sp.commit(None, ti, None if split is None else float(split[i]), of[i],
-                                      None if cash is None else float(cash[i]))
+                                      None if cash is None else float(cash[i]), paid[i])
+                    paid[i] = NOT_SAID if sp.cash is None else sp.cash.said
             finally:
                 sp.named, sp.replaying, sp._stream = {}, False, stream
-                if cash is not None:
-                    sp.cash.replaying = False
+                if sp.cash is not None:
+                    sp.cash.replaying, sp.cash.named = False, {}
             if split is not None:
                 sp.replayed(None)
             if cash is not None:
                 sp.cash.replayed(None)
             sp._dump()
             out = {**out, **derived}
-        self._logged(t, data, of)
+        self._logged(t, data, of, paid)
         return out
 
-    def _logged(self, t, data, of) -> None:
-        """The times (None: not known), as given and in µs, and `_split_of` of a warmup's rows, for ``log``."""
+    def _logged(self, t, data, of, paid) -> None:
+        """The times (None: not known), as given and in µs, and `_split_of` (``of``) and `_cash_of` (``paid``) of a
+        warmup's rows, for ``log``."""
         import pandas as pd
 
         from .clock import time_index
@@ -4836,16 +4858,18 @@ class LiveStrategy(LiveSignal):
         index = time_index(getattr(data, "index", None))
         self._log_when += list(index) if t is not None and isinstance(index, pd.DatetimeIndex) else [None] * len(of)
         self._log_of += of
+        self._log_cash_of += paid
 
     def _warmup_state(self) -> tuple:
         logs, fields = super()._warmup_state()
-        return ([*logs, self._log_t, self._log_when, self._log_of] if self.signal.splits else logs), fields
+        return ([*logs, self._log_t, self._log_when, self._log_of, self._log_cash_of] if self.signal.splits else logs), fields
 
     @property
     def log(self):
         """``LiveSignal.log``. For a strategy whose broker splits, indexed by the rows' times when every update gave its
-        time and no input holds it (as they were given, or in UTC), and with a column `_split_of` that names the splits each row applied, so that
-        ``warmup(live.log, actions=...)`` needn't guess. A backtest doesn't read it."""
+        time and no input holds it (as they were given, or in UTC), and with a column `_split_of` that names the splits each row applied (with
+        dividends also `_cash_of`, those each row paid), so that ``warmup(live.log, actions=...)`` needn't guess. A
+        backtest doesn't read them."""
         out = super().log
         if not self.signal.splits:
             return out
@@ -4866,6 +4890,8 @@ class LiveStrategy(LiveSignal):
             out.index = index if same else _us_times(t)
         if len(self._log_of) == len(out):
             out[SPLIT_OF] = np.array(self._log_of, dtype=object)
+            if self.signal.dividends is not None:
+                out[CASH_OF] = np.array(self._log_cash_of, dtype=object)
         return out
 
     def warmup(self, data=None, **cols) -> Result:

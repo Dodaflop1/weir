@@ -25,6 +25,7 @@ import back_adjusted_golden_program as g  # noqa: E402
 import weir  # noqa: E402
 from test_adjusted import (D, H, N_RANDOM, T0, bars, caught, compile_error, flat_bars, lineno_of, quiet,  # noqa: E402
                            rows, run, table, ts, us_of)
+import test_second_warmup as sw  # noqa: E402
 from test_guarantees import same  # noqa: E402
 from weir import (BackAdjustedPrice, Bool, Orders, Price, Ratio, Time, Volume, adjusted, as_traded, clip,  # noqa: E402
                   crossover, cs_rank, cummax, cumprod, cumsum, diff, ema, engine_py, exp, expanding_mean, expanding_std,
@@ -826,6 +827,121 @@ class NothingReadsIt(unittest.TestCase):
         self.assertEqual(again.event_log["actions"]["gap"].tolist(), [-1.5])
         with self.assertRaisesRegex(ValueError, "takes difference rolls only"):
             live.event("actions", known_at=idx[4], effective=idx[4], split=2.0)
+
+
+@signal
+def _yesterday(t: Time, close: Price):
+    return as_traded(lag(adjusted(close, method="difference"), 1))
+
+
+def _held(t: Time, open: Price, high: Price, low: Price, close: Price) -> Orders:
+    return Orders(1.0, stop=as_traded(lag(adjusted(close, method="difference"), 1)) - 8.0)
+
+
+@weir.portfolio
+def _book(t: Time, open: Price, close: Price) -> weir.Weights:
+    return weir.Weights(as_traded(lag(adjusted(close, method="difference"), 1)) / close * 0.125)
+
+
+class ATableGivenAgain(unittest.TestCase):
+    """``tests/test_second_warmup.py`` for difference rolls: each gap moves the prices once, and gaps add up."""
+
+    PROGRAMS = {"signal": (_yesterday, False), "signal panel": (_yesterday, True),
+                "strategy": (strategy(size=units(1), name="gap_one")(_held), False),
+                "sleeves": (strategy(size=units(1), sleeves=2, name="gap_two")(_held), True), "portfolio": (_book, True)}
+
+    @staticmethod
+    def table(acts, panel):
+        """``acts``: ``(bar, gap)``, or with the bar it is announced on."""
+        out = sw.table([("roll", a[0], a[1], *a[2:]) for a in acts], panel)
+        return out.assign(method="difference")
+
+    def run_parts(self, program, panel, engine, parts, restore=False):
+        """``parts``: ``(first bar, the bar after the last, acts)`` of each warmup."""
+        run, got = sw.Run(program, panel, engine), []
+        for lo, hi, acts in parts:
+            got.append(run.warmup(lo, hi, self.table(acts, panel)))
+            if restore:
+                run.reload(ENGINES[hi % len(ENGINES)])
+        return run, np.concatenate(got)
+
+    def each(self):
+        for name, (program, panel) in self.PROGRAMS.items():
+            for engine in ENGINES:
+                for restore in (False, True):
+                    yield name, program, panel, engine, restore
+
+    def test_each_gap_once(self):
+        n = sw.N
+        for name, program, panel, engine, restore in self.each():
+            for acts in ([(2, 1.5)], [(2, 1.5), (4, -0.5)], [(2, 1.5), (3, -1.5), (9, 0.25, 6)], [(2, -1.5, 6)], [(0, 3.0), (2, 1.0)]):
+                with self.subTest(program=name, engine=engine, restore=restore, acts=acts):
+                    _, want = self.run_parts(program, panel, engine, [(0, n, acts)])
+                    _, got = self.run_parts(program, panel, engine, [(0, 3, acts), (3, 5, acts), (5, 8, acts), (8, n, acts)], restore)
+                    np.testing.assert_array_equal(got, want)
+
+    def test_the_hand_case(self):
+        # 14 yesterday, and the roll was four bars before: given twice, its gap of 1.5 would make it 15.5
+        for engine in ENGINES:
+            _, got = self.run_parts(_yesterday, False, engine, [(0, 5, [(2, 1.5)]), (5, 6, [(2, 1.5)])])
+            self.assertEqual(got[-1, 0], 14.0)
+
+    def test_pushed_and_then_in_the_table(self):
+        for name, program, panel, engine, restore in self.each():
+            for at in (3, 8):
+                with self.subTest(program=name, engine=engine, restore=restore, at=at):
+                    run = sw.Run(program, panel, engine)
+                    run.warmup(0, 2, self.table([], panel))
+                    for inst in "AB" if panel else [None]:
+                        run.live.event("actions", *([inst] if panel else []), known_at=sw.T[1], effective=sw.T[at], gap=1.5)
+                    run.warmup(2, 5, self.table([], panel))
+                    if restore:
+                        run.reload()
+                    got = run.warmup(5, sw.N, self.table([(at, 1.5, 1)], panel))
+                    _, want = self.run_parts(program, panel, engine, [(0, sw.N, [(at, 1.5, 1)])])
+                    np.testing.assert_array_equal(got, want[-len(got):])
+
+    def test_missed_or_corrected(self):
+        for name, program, panel, engine, restore in self.each():
+            with self.subTest(program=name, engine=engine, restore=restore):
+                run, _ = self.run_parts(program, panel, engine, [(0, 5, [(2, 1.5)])], restore)
+                before = run.live.state_bytes()
+                with self.assertRaisesRegex(ValueError, "the roll of 2 .*(isn't what was applied|may have been applied)"):
+                    run.warmup(5, sw.N, self.table([(2, 2.0)], panel))
+                if restore:  # a missed one of the same gap alone: the state's sum can't tell it, its announcement can
+                    with self.assertRaisesRegex(ValueError, "the roll of 1.5 .*may have been applied"):
+                        run.warmup(5, sw.N, self.table([(3, 1.5)], panel))
+                self.assertEqual(run.live.state_bytes(), before)
+                with self.assertWarnsRegex(weir.WeirWarning, "W0917"):  # the whole table with the missed one: late, once
+                    got = sw.values(run.live.warmup((sw.LONG if panel else sw.BARS).loc[sw.T[5]:], actions=self.table(
+                        [(2, 1.5), (3, 0.5)], panel)))
+                late, _ = self.run_parts(program, panel, engine, [(0, 5, [(2, 1.5)])])
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    for inst in "AB" if panel else [None]:
+                        late.live.event("actions", *([inst] if panel else []), known_at=sw.T[3], effective=sw.T[3], gap=0.5)
+                np.testing.assert_array_equal(got, late.warmup(5, sw.N, self.table([], panel)))
+
+    def test_postponed_before_its_date(self):
+        for name, program, panel, engine, restore in self.each():
+            for new in ((9, 1.5, 4), (8, 2.0, 4)):
+                with self.subTest(program=name, engine=engine, restore=restore, new=new):
+                    run, _ = self.run_parts(program, panel, engine, [(0, 3, [(8, 1.5, 2)])], restore)
+                    with self.assertRaisesRegex(ValueError, "is still to come"):
+                        run.warmup(3, sw.N, self.table([new], panel))
+
+    def test_random_parts(self):
+        for seed in range(80):
+            rng = np.random.default_rng(seed)
+            name = list(self.PROGRAMS)[seed % len(self.PROGRAMS)]
+            program, panel = self.PROGRAMS[name]
+            acts = [(int(at), float(rng.integers(-8, 9)) / 4.0 or 0.25, int(np.clip(at + rng.integers(-4, 3), 0, sw.N - 1)))
+                    for at in rng.integers(0, sw.N, rng.integers(1, 6))]
+            cuts = [0, *sorted(set(rng.integers(1, sw.N, 3).tolist())), sw.N]
+            engine = ENGINES[seed % len(ENGINES)]
+            _, want = self.run_parts(program, panel, engine, [(0, sw.N, acts)])
+            _, got = self.run_parts(program, panel, engine, [(a, b, acts) for a, b in zip(cuts, cuts[1:])], seed % 3 == 0)
+            np.testing.assert_array_equal(got, want, (seed, acts, cuts))
 
 
 class Strategies(unittest.TestCase):
