@@ -5,6 +5,7 @@ next to it, in ``<path>.weir/``, of every backtest and sweep run on it:
 
     manifest.json      the declaration: the dataset's id and seed, its period grid, its fingerprints, its holdout
     ledger.jsonl       one line per run, append-only; each line holds the hash of the one before it
+    ledger-last.json   the number and the hash of the last line, so that lines cut from the end are missed
     runs/<id>.npz      a sweep's rows, one per setting, and its parameters
     maxima/<pool>.f32  the pooled null maxima of every trial recorded so far, one file per measure
     unlocked/<fp>.weir-ir  the programs the holdout was unlocked for
@@ -62,7 +63,7 @@ NEXT = ".next"        # a file written before the ledger line that names it; it 
 DRAWS = 10_000        # the multiplier draws, B in design 0027 §4.6
 RETURNS = "returns"   # the pool of strategies and portfolios; a scored signal's is named after its score
 COMPARED = 64         # sampled rows compared with a frame's
-SAMPLED = 1024        # rows of a part of the data whose hashes the manifest keeps
+SAMPLED = 1024        # rows of a part of the data that stand for it
 _UNSET = object()     # an argument that wasn't given, where None means something
 _CACHED = 6_500       # periods whose multipliers a process keeps (40 KB each)
 _COLUMNS = 512        # trials per matrix product
@@ -602,6 +603,7 @@ class _Store:
         self.broken: list = []  # the last ``read``'s signs that lines are gone or can't be read, acknowledged or not
         self.extra: list = []  # and the files that no line names
         self.lines_path = os.path.join(path, "ledger.jsonl")
+        self.last_path = os.path.join(path, "ledger-last.json")  # before ledger.jsonl by name: copied first
         self.held = threading.local()
         self._mark = None  # the manifest last seen on disk, and the file's time and size
         self._runs: dict = {}  # a run's rows, once read: file name -> (sha256, rows, errors)
@@ -730,6 +732,29 @@ class _Store:
         except FileNotFoundError:
             return b""
 
+    def _cut(self, ids: dict) -> str | None:
+        """What ``ledger-last.json`` says is wrong with the lines, or None. ``ids``: each line's number and sha256 (the
+        last one alone will do). It is written after each line, so it can be behind (a process that died in between, a
+        file in use), which is no sign of anything; it is never ahead. It is made before the first line, so it is
+        never missing either."""
+        data = _contents(self.last_path)
+        if data is None:
+            return "ledger-last.json is missing, so lines may have been cut from the ledger's end"
+        try:
+            said = json.loads(data)
+            n, sha = int(said["line"]), said["sha256"]
+        except (ValueError, KeyError, TypeError):
+            return "ledger-last.json is damaged, so lines may have been cut from the ledger's end"
+        top = max(ids, default=0)
+        if n > top:
+            return f"the ledger ends at line {top}, and had {n}: lines were cut from its end"
+        if ids.get(n, sha) not in (None, sha):  # None: a line that can't be read, which is said of it already
+            return f"the ledger's line {n} isn't the one that was written: lines were cut from its end and others added"
+        return None
+
+    def _note_last(self, n: int, sha: str) -> None:
+        _replace(self.last_path, json.dumps({"line": n, "sha256": sha}).encode() + b"\n")
+
     def _tail(self) -> tuple:
         """``(the last whole line, or b"", the size up to its end, the bytes torn off after it)``."""
         try:
@@ -757,6 +782,14 @@ class _Store:
         """``(lines, problems)``: every line that can be read, and what is wrong with the files, as text."""
         with self._reading():
             raw = self._raw()
+            ids = {}
+            for n, piece in enumerate(raw.split(b"\n")[:-1], 1):
+                line = _parse(piece)
+                if line is not None:  # one that can't be read is said below
+                    ids[line["id"]] = _sha(piece)
+                else:
+                    ids.setdefault(n, None)
+            cut = self._cut(ids) if ids or os.path.exists(self.last_path) else None
             manifest = self._manifest_bytes()
             manifest = None if manifest is None else _sha(manifest)
             names = {f"{d}/{n}" for d, end in (("runs", ".npz"), ("maxima", ".f32")) for n in self._listing(d)
@@ -787,6 +820,9 @@ class _Store:
                 line["n"] = n
                 lines.append(line)
             prev, at = _sha(piece), at + len(piece) + 1
+        if cut is not None:
+            broken.append(cut)
+            problems.append(cut)
         if torn:
             problems.append(f"the ledger's last line was cut off ({len(torn)} bytes) and is left out")
         if manifest != said:
@@ -854,6 +890,9 @@ class _Store:
                 problems.append(f"the ledger's line {before.get('id', 0) + 1} was cut off ({torn} bytes) and was "
                                 "dropped")
             n = before.get("id", 0) + 1
+            cut = self._cut({n - 1: "" if not last else None if _parse(last) is None else _sha(last)})
+            if cut is not None:  # said here, before this line's number takes its place
+                broken.append(cut)
             line = {"id": n, "time": _now(), **line}
             line["weir"] = _version()
             held = {**before.get("maxima", {}), **line.get("maxima", {})}  # every pool's file, by its hash
@@ -904,6 +943,8 @@ class _Store:
                     raise OSError(e.errno, f"the ledger in {os.path.basename(self.dir)} couldn't be written, so "
                                            f"nothing is returned: {e.strerror or e}") from e
                 raise
+            with contextlib.suppress(OSError):  # then it is a line behind, until the next one
+                self._note_last(n, _sha(text[:-1]))
             for path in staged:
                 with contextlib.suppress(OSError):  # ``_file`` and ``_manifest_bytes`` read the new one, and try again
                     _rename(path + NEXT, path)
@@ -1176,9 +1217,7 @@ def _hold(manifest, rows, start: int, declared: str | None = None) -> dict:
                 "rows": {"visible": len(seen), "holdout": entry["rows"]},
                 "fingerprints": {"visible": seen.fingerprint(), "holdout": entry["fingerprint"],
                                  "all": rows.fingerprint()},
-                "sample": {"visible": _sample(seen, manifest["id"])}}
-    if away is not None:
-        manifest["sample"]["holdout"] = _sample(away, manifest["id"])
+                "sample": _marked(seen, manifest["id"])}
     return manifest
 
 
@@ -1272,7 +1311,8 @@ def _declare(store, name, rows, freq, periods, block, who, start=None) -> dict:
         if [x["kind"] for x in lines] not in ([], ["declare"]) or store.broken:
             raise ValueError(f"{store._name('ledger.jsonl')} has records but no manifest.json beside it: put it back, "
                              "or move the directory away to start a new ledger")
-        if lines:  # a declaration cut short before its manifest: start again
+        store._note_last(0, "")  # before there is a line to miss
+        if os.path.exists(store.lines_path):  # a declaration cut short, in its line or before its manifest: again
             os.remove(store.lines_path)
         tz = _zone(rows)
         origin = _start_of_day(rows.first, tz)
@@ -1285,7 +1325,7 @@ def _declare(store, name, rows, freq, periods, block, who, start=None) -> dict:
             "fingerprints": {"visible": fp, "holdout": None, "all": fp},
             "holdouts": [],
         }
-        manifest["sample"] = {"visible": _sample(rows, manifest["id"])}
+        manifest["sample"] = _marked(rows, manifest["id"])
         if start is not None:
             manifest = _hold(manifest, rows, start)
         seen = _visible(rows, manifest)
@@ -1319,10 +1359,64 @@ def _about(rows, fp: str) -> dict:
     return {"data": fp, "rows": len(rows), "from": _iso(rows.first), "to": _iso(rows.last)}
 
 
-def _sample(rows, salt: str) -> dict:
-    """Up to ``SAMPLED`` rows, evenly spaced in time: their times, instruments and each column's 64-bit hashes."""
+def _spaced(rows) -> np.ndarray:
+    """The positions of up to ``SAMPLED`` rows, evenly spaced in time."""
     order = np.argsort(rows.us, kind="stable")
-    at = order[np.unique(np.linspace(0, len(order) - 1, min(SAMPLED, len(order))).astype(np.int64))]
+    return order[np.unique(np.linspace(0, len(order) - 1, min(SAMPLED, len(order))).astype(np.int64))]
+
+
+def _marked(rows, salt: str) -> dict:
+    """What the manifest keeps of the visible rows, to tell a revised file from another one: up to ``SAMPLED`` rows'
+    times and instruments, the names of the columns, and one mark for each row (``_marks``). Nothing of a holdout's."""
+    at = _spaced(rows)
+    names = sorted(rows.columns())
+    out = {"t": rows.us[at].tolist(), "columns": names, "marks": _marks(rows, at, names, salt)}
+    if rows.instruments is not None:
+        out["instrument"] = [str(x) for x in rows.instruments[at]]
+    return out
+
+
+def _marks(rows, at, names, salt: str) -> str:
+    """One hexadecimal digit for each of the rows ``at``: 4 bits of a salted hash of its values in the columns
+    ``names``, all together. So few bits on purpose. The salt is beside them, so anyone can try values against a mark,
+    and a price has few likely ones; but one in sixteen of all values has any given mark, so trying them can't say
+    which it was. Of other data one row in sixteen agrees, never half of many."""
+    parts = []
+    columns = rows.columns()
+    for name in names:
+        x = _values(columns[name])
+        if x is not None:
+            parts.append([v.tobytes() for v in x[at]])
+        else:
+            values = columns[name].to_list() if hasattr(columns[name], "to_list") else columns[name].to_pylist()
+            parts.append([_text(values[i]) for i in at])
+    key = salt.encode()
+    return "".join(hashlib.blake2b(b"".join(row), digest_size=8, key=key).hexdigest()[0]
+                   for row in (zip(*parts) if parts else [()] * len(at)))
+
+
+def _same_data(rows, sample: dict, salt: str) -> bool:
+    """Whether these rows are the marked ones, some of them revised: at least half of the marked rows that are here, by
+    time and instrument, have the same mark. Columns that were added don't count. If one of the marked columns is gone,
+    the marks can't be made again, and at least half of the marked rows must be here."""
+    if (rows.instruments is not None) != ("instrument" in sample):
+        return False
+    keys = zip(sample["t"], sample["instrument"]) if "instrument" in sample else ((t,) for t in sample["t"])
+    near = np.flatnonzero(np.isin(rows.us, np.asarray(sample["t"], dtype=np.int64)))
+    where = {(int(rows.us[i]), *(() if rows.instruments is None else (str(rows.instruments[i]),))): i for i in near}
+    found = [(j, where[k]) for j, k in enumerate(keys) if k in where]
+    if not found:
+        return False
+    if not set(sample["columns"]) <= set(rows.columns()):
+        return 2 * len(found) >= len(sample["t"])
+    now = _marks(rows, np.array([i for _, i in found]), sample["columns"], salt)
+    return 2 * sum(a == sample["marks"][j] for a, (j, _) in zip(now, found)) >= len(found)
+
+
+def _sample(rows, salt: str) -> dict:
+    """Up to ``SAMPLED`` rows, evenly spaced in time: their times, instruments and each column's 64-bit hashes. Kept in
+    this process only, to recognise frames with: a value can be found again by trying the likely ones."""
+    at = _spaced(rows)
     out = {"t": rows.us[at].tolist(), "columns": {n: h for n, h in _hashes(rows, at, salt).items()}}
     if rows.instruments is not None:
         out["instrument"] = [str(x) for x in rows.instruments[at]]
@@ -1381,8 +1475,7 @@ def _reopen(store, manifest, name, rows, elsewhere: bool) -> None:
             old = rows.us <= _us(known["to"])
             grown = bool(old.any()) and not old.all() and rows.cut(old).fingerprint() == known["data"]
             if not grown:
-                found, same = _matches(rows, manifest["sample"]["visible"], manifest["id"])
-                if elsewhere and 2 * same < max(found, 1):
+                if elsewhere and not _same_data(rows, manifest["sample"], manifest["id"]):
                     raise ValueError(f"the ledger in {os.path.basename(store.dir)} is of other data: it was made for "
                                      f"rows with fingerprint {known['data'][:16]}, and {name}'s is {fp[:16]}")
             store.append({"kind": "revise", "change": "appended" if grown else "revised", "was": known["data"],

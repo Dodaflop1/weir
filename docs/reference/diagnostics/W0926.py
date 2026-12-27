@@ -1,4 +1,4 @@
-# A run was cut off while it wrote its line in the ledger.
+# The end of the ledger is gone: part of its last line was cut off.
 import tempfile
 from pathlib import Path
 
