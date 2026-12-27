@@ -1300,8 +1300,10 @@ vendors send it. A backtest refuses such data with a `ValueError`, when it has
 more than two different times. `weir.check_data` reports it under this code. A
 program with a `Time` input refuses any step back, and so does a panel.
 
-A plain date column, or data without a pandas `DatetimeIndex` (Polars, Arrow, a
-dict), can't be checked: Weir doesn't know which column is the time.
+An index of dates written as text is checked too, if they are all written like
+2024-01-31 or 2024-01-31 09:30. A plain date column, or data without a pandas
+index (Polars, Arrow, a dict), can't be checked: Weir doesn't know which column
+is the time.
 
 Any backtest makes this check, a signal's too, and so does a live `warmup`. It
 warns once per backtest and never changes a result. Silence it with
@@ -1371,7 +1373,7 @@ result. Silence it with
 `warnings.filterwarnings("ignore", message="W0984")`."""
 
 
-EXPLANATIONS["W0983"] = """Runtime warning: whole-number times that look like another unit.
+EXPLANATIONS["W0983"] = """Runtime warning: times that Weir can't read as they are meant.
 
 Weir reads a time given as a whole number as microseconds since 1970. Times in
 seconds or milliseconds, or dates such as 20240101 or 202401010930, then all
@@ -1382,6 +1384,16 @@ numbers look like, and the dates Weir read. Convert the times first, with
 `pd.to_datetime(t, unit="s")` or `unit="ms"`. For dates written as numbers, use
 `pd.to_datetime(pd.Series(t).astype(str), format="%Y%m%d")`. Numbers given as
 text are checked too, and so is the `known_at` of `live.event(...)`.
+
+A strategy with sleeves or a portfolio that applies splits from `actions=` reads
+the times of a panel's index. If they are in the wrong unit, it misses every
+split, so it warns if the table has one of an instrument in the data.
+
+It also warns when the index of a strategy's or portfolio's data holds dates
+written as text, such as 2024-01-31 09:30. `stats()` then counts every bar as
+one business day, which is far off for intraday, weekly and monthly bars, and
+for daily bars that include weekends. It says nothing about ordinary daily bars.
+Use `data.index = pd.to_datetime(data.index)` first.
 
 Times counted from 0 are fine. The check is silent when the first is less than
 a day from 0 in the unit it suspects, when it is one bar from 0 (whole seconds,

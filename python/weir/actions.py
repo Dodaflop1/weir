@@ -41,6 +41,7 @@ import warnings
 
 import numpy as np
 
+from . import frames
 from .diagnostics import WeirWarning
 from .panel import named
 
@@ -52,7 +53,6 @@ DEFAULTS = {"split": 1.0, "cash": 0.0, "roll": 1.0}
 
 
 def _columns(table) -> dict:
-    from . import frames
     kind = frames.frame_kind(table)
     if kind is not None:
         cols = frames.frame_columns(table, kind)
@@ -71,7 +71,6 @@ def _pandas_frame(cols):
     column, which nothing reads, is left out."""
     import pandas as pd
 
-    from . import frames
     from .events import _source_zone
     out = {}
     for name in cols:
@@ -321,6 +320,52 @@ def _warn_late(known, effective) -> None:
         warnings.warn(late_warning(what), WeirWarning, stacklevel=_user_stacklevel())
 
 
+def of_one(ev, table: str = "event input `actions`", have: str = "this backtest has one",
+           instead: str = "or run a panel") -> None:
+    """Refuse a table (``events``' result) with several instruments for the bars of one, whose name isn't known: every
+    row would count for it. An ``actions`` event input's words (``weir.events.prepare``)."""
+    if "instrument" not in ev:
+        return
+    n = len(set(ev["instrument"].tolist()))
+    if n > 1:
+        raise ValueError(f"{table} has events for {n} instruments, but {have}: pass its events only, {instead}")
+
+
+def of_many(ev, table: str = "event input `actions`") -> None:
+    """Refuse a table that doesn't say whose its actions are, for a panel: each would count for every instrument. The
+    words are an ``actions`` event input's (``Signal._lane_events``). A table without rows says nothing wrong."""
+    if "instrument" not in ev and len(ev):
+        raise KeyError(f"{table} is per instrument on a panel: its table needs an `instrument` column")
+
+
+def strangers(ev, known, table: str = "event input `actions`", where: str = "in the panel",
+              then: str = "they are never applied", level: int | None = None) -> None:
+    """W0918, as an event input warns: the actions of instruments that aren't among ``known``."""
+    if "instrument" not in ev:
+        return
+    known = set(known)
+    others = [v for v in ev["instrument"].tolist() if v not in known]
+    if not others:
+        return
+    names = sorted({str(v) for v in others})
+    from .engine_py import _user_stacklevel
+    warnings.warn(f"W0918: {table} has {len(others)} event(s) for instrument(s) with no rows {where} "
+                  f"({', '.join(names[:5])}{', ...' if len(names) > 5 else ''}): {then}. Check the instrument labels",
+                  WeirWarning, stacklevel=_user_stacklevel() if level is None else level)
+
+
+def _whose(ev, long, single) -> None:
+    """The three checks above, for the functions that read the actions table and the bars outside a backtest."""
+    if single:
+        of_one(ev, "`actions`", "the bars have one", "or bars indexed by (time, instrument)")
+    else:
+        of_many(ev, "`actions`")
+        strangers(ev, long.index.get_level_values(1), "`actions`", "in the bars")
+
+
+BY_TIME = " indexed by time, or by (time, instrument)"
+
+
 def _long(bars, name="bars"):
     """``(frame, single)``: a long frame or Series indexed by (time, instrument), and whether it was one
     instrument."""
@@ -336,13 +381,17 @@ def _long(bars, name="bars"):
 
 
 def _times_us(index) -> np.ndarray:
-    import pandas as pd
+    from .clock import times_us
+    return times_us(index, "bars")
 
-    from .clock import to_us
-    idx = pd.DatetimeIndex(index)
-    if idx.tz is None:
-        idx = idx.tz_localize("UTC")
-    return np.asarray(to_us(idx, "bars"), dtype=np.float64)
+
+def _check_units(actions, long) -> None:
+    """W0983, for the functions that read the actions table and the bars outside a backtest."""
+    from . import checks
+    cols = _columns(actions)
+    if "effective" in cols:
+        checks.time_unit("effective", cols["effective"], None, event=True)
+    checks.time_unit("the index", long.index.levels[0], None)
 
 
 def unadjust(bars, actions, as_of, *, prices=("open", "high", "low", "close"), volumes=(), tz: str | None = None):
@@ -356,12 +405,18 @@ def unadjust(bars, actions, as_of, *, prices=("open", "high", "low", "close"), v
     dividend's factor ``1 - D / previous close``, with the previous close the raw one in the shares trading after
     the date's splits and rolls (as ``adjusted(close, dividends=True)`` computes it), so a split and a dividend on
     one date come back exactly. ``volumes`` names volume columns the vendor adjusted too (Yahoo's intraday volumes
-    are not), which are divided by the splits' ``q``. Returns a copy."""
+    are not), which are divided by the splits' ``q``. A table with several instruments is refused for one
+    instrument's bars, and one without an `instrument` column for a panel's. Returns a copy."""
     import pandas as pd
 
+    from . import checks
     from .expr import dividend_factor
+    frames.pandas_table(bars, "unadjust", "bars", BY_TIME)
     ev = events(actions, tz=tz)
+    checks.timed(bars.index, "`unadjust` undoes the `actions`")
     long, single = _long(bars)
+    _whose(ev, long, single)
+    _check_units(actions, long)
     out = long.copy()
     cutoff = float(_instants(pd.Series([as_of]), tz, "as_of", "end")[0])
     ev = ev[effective_us(ev, tz) <= cutoff]
@@ -446,10 +501,17 @@ def split_column(bars, actions, *, tz: str | None = None):
     aligned with ``bars`` (a frame indexed by time, or by (time, instrument)), ``q`` (new shares per old) on the
     bar where a split takes effect and 1.0 elsewhere, on each instrument's own rows (``split_rows``: an action on a
     missing bar is folded into the instrument's next present row). ``backtest(..., actions=)`` derives it this way
-    for a strategy or portfolio whose broker splits; a ``_split`` column in the data wins over it."""
+    for a strategy or portfolio whose broker splits; a ``_split`` column in the data wins over it. A table with
+    several instruments is refused for one instrument's bars, and one without an `instrument` column for a panel's."""
     import pandas as pd
+
+    from . import checks
+    frames.pandas_table(bars, "split_column", "bars", BY_TIME)
     ev = events(actions, tz=tz)
+    checks.timed(bars.index, "`split_column` derives `_split` from `actions`")
     long, single = _long(bars)
+    _whose(ev, long, single)
+    _check_units(actions, long)
     out = np.ones(len(long))
     inst_level = long.index.get_level_values(1)
     t_all = _times_us(long.index.get_level_values(0))
@@ -479,6 +541,9 @@ def from_factor(factor, kind: str = "split", *, close=None, rtol: float = 1e-9):
     if kind == "dividend" and close is None:
         raise ValueError("from_factor(kind=\"dividend\") needs `close=`, the raw close: D = previous close x "
                          "(1 - previous factor / factor)")
+    for name, x in (("factor", factor), ("close", close)):
+        if x is not None:
+            frames.pandas_table(x, "from_factor", name, BY_TIME, series=True)
     f, single = _long(factor, "factor")
     c = None if close is None else _long(close, "close")[0]
     rows = []

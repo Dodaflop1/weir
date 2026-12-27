@@ -163,7 +163,8 @@ class StrategyOrders:
         entry = exit_ = None
         if any(u["kind"] != "entry" for u in step.unfilled):
             self.resting = True
-        for it in step.intents:
+        # an entry that waits for a newer cost (`Costs(max_age=)`) isn't in the intents: the record goes on listing it
+        for it in [*getattr(step, "_waiting", ()), *step.intents]:
             reason, typ = it["reason"], it["type"]
             if reason == "entry":
                 was = self.entry[1] if self.entry is not None else None

@@ -121,6 +121,75 @@ def scalar_us(v, name="t") -> float:
     return float(to_us(np.array([v], dtype=np.float64), name)[0])
 
 
+def time_index(index):
+    """A pandas index of times of any type as a ``DatetimeIndex``: Arrow timestamps and dates, ``datetime`` and ``date``
+    objects, and periods, which count from their start. Any other index, numbers and text among them, comes back as
+    it is, and so does a ``DatetimeIndex``. Every table of bars goes through it once, where it comes in: what reads
+    the times afterwards (the order of the rows, the clock, ``stats()``) knows a ``DatetimeIndex`` alone."""
+    import sys
+    pd = sys.modules.get("pandas")
+    if pd is None or not isinstance(index, pd.Index) or isinstance(index, (pd.DatetimeIndex, pd.MultiIndex)):
+        return index
+    if isinstance(index, pd.PeriodIndex):
+        return _started(index)
+    if isinstance(index.dtype, getattr(pd, "ArrowDtype", ())) and index.dtype.kind == "M":
+        from .frames import time_values
+        zone = getattr(index.dtype.pyarrow_dtype, "tz", None)
+        out = pd.DatetimeIndex(time_values(index.array.__arrow_array__()), name=index.name)  # in UTC, fast
+        return out if zone is None else out.tz_localize("UTC").tz_convert(zone)
+    if index.dtype != object:
+        return index
+    first = next((v for v in index if v is not None and v is not pd.NaT and v is not pd.NA), None)
+    if not isinstance(first, (_dt.date, np.datetime64, pd.Period)):  # a datetime and a Timestamp are dates too
+        return index
+    values = np.asarray(index, dtype=object)
+    if any(v is pd.NA for v in values):
+        values = np.array([pd.NaT if v is pd.NA else v for v in values], dtype=object)
+    try:
+        if isinstance(first, pd.Period):
+            return _started(pd.PeriodIndex(values, name=index.name))
+        if not all(v is None or v is pd.NaT or isinstance(v, (_dt.date, np.datetime64)) for v in values):
+            return index  # numbers or text among them
+        zones = {getattr(v, "tzinfo", None) is not None for v in values if v is not None and v is not pd.NaT}
+        if len(zones) > 1:
+            return index  # some with a time zone and some without
+        try:
+            out = pd.to_datetime(pd.Index(values, dtype=object))
+        except ValueError:  # offsets that change within the data, as a clock change makes them
+            out = None
+        if not isinstance(out, pd.DatetimeIndex):
+            out = pd.to_datetime(pd.Index(values, dtype=object), utc=True)
+        return pd.DatetimeIndex(out, name=index.name)
+    except (ValueError, TypeError, OverflowError):  # out of pandas' range, say: as before
+        return index
+
+
+def _started(periods):
+    """Each period's start."""
+    return periods.to_timestamp(how="start").rename(periods.name)
+
+
+def as_index(values, name="t"):
+    """Times in any form a user may give them, as a pandas ``DatetimeIndex``: numbers are microseconds since 1970
+    (UTC), as everywhere in Weir, where pandas alone takes them for nanoseconds. Text is read by pandas, and datetimes
+    keep their time zone."""
+    import pandas as pd
+
+    values = time_index(values)
+    if isinstance(values, pd.DatetimeIndex):
+        return values
+    given = values if isinstance(values, (pd.Series, pd.Index)) else pd.Index(values)
+    kind = getattr(given.dtype, "kind", "O")
+    if kind in "iuf" or (kind == "O" and any(isinstance(v, (int, float, np.number)) for v in given)):
+        return pd.DatetimeIndex(pd.to_datetime(to_us(given, name).astype(np.int64), unit="us"))
+    return pd.DatetimeIndex(pd.to_datetime(given))
+
+
+def times_us(values, name="t") -> np.ndarray:
+    """``as_index`` as float microseconds since the epoch; naive times are UTC."""
+    return np.asarray(to_us(as_index(values, name), name), dtype=np.float64)
+
+
 def dates_to_us(dates, tz: str, at: str = "end") -> np.ndarray:
     """Dates (``datetime64[D]``) as instants, float µs: with ``at="end"``, the end of each local day in ``tz``,
     i.e. the next local midnight (design 0023, D2). A midnight that doesn't exist (a DST change at midnight) is

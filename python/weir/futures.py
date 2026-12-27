@@ -59,6 +59,7 @@ import warnings
 import numpy as np
 
 from . import durations, panel
+from .clock import time_index
 from .diagnostics import WeirWarning
 
 # CME's month codes
@@ -370,6 +371,7 @@ class Chain:
         index_of = {c: i for i, c in enumerate(self.contracts)}
         df = bars if isinstance(bars, pd.DataFrame) else pd.DataFrame(bars)
         if "t" not in df.columns:
+            df = df.set_axis(time_index(df.index))
             if not isinstance(df.index, pd.DatetimeIndex):
                 raise KeyError("chain bars need a `t` column (each bar's start) or a DatetimeIndex")
             df = df.reset_index(names="t") if df.index.name != "t" else df.reset_index()
@@ -2357,10 +2359,10 @@ def check_continuous(series, spec: Spec, *, start=None, end=None, calendar=None,
     it automatically (D11). Returns the rows found as a DataFrame (time, return, contract)."""
     import pandas as pd
     s = series.dropna()
-    idx = pd.DatetimeIndex(s.index)
+    from .clock import as_index, to_us
+    idx = as_index(s.index, "series")
     if idx.tz is None:
         idx = idx.tz_localize("UTC")
-    from .clock import to_us
     t = np.asarray(to_us(idx, "series"), dtype=np.float64)
     c = s.to_numpy(dtype=np.float64)
     ret = np.r_[np.nan, c[1:] / c[:-1] - 1.0]

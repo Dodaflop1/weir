@@ -4,6 +4,7 @@ A replay that must not pass (a run that failed its own check, a refusal that was
 a missing borrow rate cuts a reversal, daily bars on a day of 23 or 25 hours, values the backtest refuses and live
 takes, damaged and hand-edited files, and what the command line says when something is wrong."""
 
+import gc
 import io
 import math
 import os
@@ -483,6 +484,28 @@ class DamagedFiles(Runs):
             self.assertIn("No space left", str(e.exception))
             journal_module.Lock(run.run_dir).release()
             self.assertGreaterEqual(replay(run.run_dir, cross).steps, 10)
+
+    def test_a_full_disk_when_a_files_header_is_written(self):
+        """The file is closed: what it still holds must not be tried again, and complained of, when Python lets it go."""
+        from weir.run import WriteError
+
+        class Full(io.RawIOBase):
+            def writable(self):
+                return True
+
+            def write(self, data):
+                raise OSError(28, "No space left on device")
+
+        def full(path, mode="r", **kw):
+            if mode == "x":
+                return io.TextIOWrapper(io.BufferedWriter(Full()), encoding="utf-8")
+            return open(path, mode, **kw)
+        said = []
+        with mock.patch.object(journal_module, "open", full, create=True), mock.patch.object(sys, "unraisablehook", said.append):
+            with self.assertRaisesRegex(WriteError, "No space left"):
+                journal_module._File(os.path.join(self.tmp, "2024-01-02.csv"), ("t", "close"))
+            gc.collect()
+        self.assertEqual(said, [])
 
     def test_files_that_were_there_before(self):
         """Item 12."""

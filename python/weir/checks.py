@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import sys
 import threading
 import warnings
@@ -389,6 +390,24 @@ def units(name: str, raw, us, event: bool = False) -> Finding | None:
         np.zeros(0, dtype=np.int64))
 
 
+def timed(index, what: str) -> None:
+    """Refuse the plain row numbers of a frame without an index, for a function that needs the bars' times, as a
+    backtest with ``actions=`` does; ``what`` says who needs them."""
+    import pandas as pd
+    if isinstance(index, pd.RangeIndex) and len(index) and index.start == 0 and index.step == 1:
+        raise ValueError(f"{what} on the bars' times: pass a frame indexed by time (a DatetimeIndex)")
+
+
+def time_unit(name: str, raw, us, event: bool = False) -> None:
+    """W0983 for the times ``raw`` of a function that reads them itself, outside a backtest (``us``: the same, as read;
+    None to read them here)."""
+    if not len(raw) or _numbers(raw) not in ("number", "float"):
+        return
+    if us is None:
+        us = clock.to_us(frames.time_values(raw), name)
+    warn(safely(units, name, raw, np.unique(us), event))
+
+
 def pushed_unit(label: str, known_at, us: float, told: set) -> None:
     """W0983 for the ``known_at`` of an event pushed to a live object, once per object (``told``: its codes shown)."""
     if abs(us) < 2.2e13 and "W0983" not in told:  # any other number can only be microseconds
@@ -414,9 +433,55 @@ def _numbers(raw) -> str | None:
     return "float" if kind == "f" else "number" if kind in "iu" else "text" if kind in "UST" else None
 
 
-def given(name: str, inputs, src: dict, index, arrays) -> list:
+def _text_times(index):
+    """The times of an index of dates written as text, in one ISO form such as 2024-01-02 or 2024-01-02 09:30, as a
+    ``DatetimeIndex``; else None. No other form is read: 01/02/2024 is two dates."""
+    import pandas as pd
+    if not isinstance(index, pd.Index) or not len(index) or not isinstance(index[0], str):
+        return None
+    m = _ISO.fullmatch(index[0])
+    if m is None:
+        return None
+    clock_, zone = m[2] or "", m[6] or ""
+    how = "%Y-%m-%d"
+    if clock_:
+        how += m[1] + "%H:%M" + (":%S" if m[4] else "") + (".%f" if m[5] else "")
+    try:
+        return pd.DatetimeIndex(pd.to_datetime(index, format=how + ("%z" if zone else ""), utc=bool(zone)))
+    except (ValueError, TypeError):  # not all of them, or not in this form
+        return None
+
+
+_ISO = re.compile(r"\d{4}-\d\d-\d\d(?:([ T])(\d\d:\d\d)((:\d\d)(\.\d{1,6})?)?(Z|[+-]\d\d:?\d\d)?)?")
+
+
+def _not_daily(times) -> bool:
+    """Whether counting each bar as one business day is far off: the bars' times, over the business days they span.
+    One for daily bars, a little less with holidays and gaps, a fifth for weekly ones, 1.4 with every weekend."""
+    if times.tz is not None:
+        times = times.tz_convert("UTC").tz_localize(None)
+    days = np.asarray(times.dropna().unique()).astype("datetime64[D]")
+    if len(days) < 3:
+        return False
+    ratio = len(days) / max(int(np.busday_count(days.min(), days.max() + np.timedelta64(1, "D"))), 1)
+    return not 0.5 <= ratio <= 1.25
+
+
+def _text_dates(name: str, index) -> Finding:
+    """W0983 for an index of dates written as text: a backtest counts its rows, not their times."""
+    return Finding("W0983", len(index), (
+        f"the index of the data holds dates written as text, such as {index[0]!r}, and `{name}` reads no times from "
+        "text, so `stats()` counts every bar as one business day"), (
+        "Turn them into times first, with `data.index = pd.to_datetime(data.index)`"), np.zeros(0, dtype=np.int64))
+
+
+def given(name: str, inputs, src: dict, index, arrays, account: bool = False) -> list:
     """How one instrument's data is laid out: W0937, W0939 and W0983, and the ``ValueError`` for an index that is
-    newest first. ``arrays`` are the inputs as the engine reads them."""
+    newest first. ``arrays`` are the inputs as the engine reads them. ``account``: the program has an equity, whose
+    ``stats()`` needs the bars' times."""
+    given_index, text = index, None if _is_datetime(index) else safely(_text_times, index)
+    if text is not None:
+        index = text
     dated = _is_datetime(index)
     several = safely(_instruments, src, inputs, dated)
     found = []
@@ -435,6 +500,8 @@ def given(name: str, inputs, src: dict, index, arrays) -> list:
             found.append(safely(w0937, us, lambda r: str(index[r]), rows, several is not None))
     found.append(several)
     found += [safely(units, n, src[n], arrays[i]) for i, n in own]
+    if text is not None and account and safely(_not_daily, text):
+        found.append(_text_dates(name, given_index))
     return [f for f in found if f is not None]
 
 
@@ -451,8 +518,9 @@ def index_way(index, name: str) -> None:
         warn(wrong_way_round(order, f"`{name}`", name))
 
 
-def given_panel(inputs, long, g) -> list:
-    """How a panel is laid out: W0984, and W0983 for the times the program reads, from a column or from the index."""
+def given_panel(inputs, long, g, splits: bool = False) -> list:
+    """How a panel is laid out: W0984, and W0983 for the times the program reads, from a column or from the index.
+    ``splits``: it reads the index's to place the splits of its actions table."""
     found, key = [None if long.order is None else wrong_way_round(*long.order)], False
     for n, ty in inputs:
         if ty.is_time and n in long.src:
@@ -460,6 +528,8 @@ def given_panel(inputs, long, g) -> list:
         elif ty.is_time and not key:
             key = True
             found.append(safely(units, "the index", long.index.levels[0], g.times))
+    if splits and not key:
+        found.append(safely(units, "the index", long.index.levels[0], g.times))
     return [f for f in found if f is not None]
 
 
@@ -873,7 +943,7 @@ def _panel_view(data, kind, names: dict, columns) -> _View:
         keep = np.flatnonzero(~repeated) if keep is None else keep
         found.append(w0930(np.flatnonzero(repeated), _PairsWhere(data.index)))
     frame = data if keep is None else data.iloc[keep]
-    long = (panel.from_long if kind == panel.LONG else panel.from_wide)(frame, {}, ordered=True)
+    long = (panel.long if kind == panel.LONG else panel.from_wide)(frame, {}, ordered=True)
     g = panel.grid(long)  # the panel's other errors: an instrument's rows out of time order
     _given(long.src, names, columns)
     T, N = g.shape

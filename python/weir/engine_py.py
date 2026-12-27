@@ -3934,13 +3934,16 @@ class Broker:
         # design 0037, phase 1: account rules (§5.1), and the bar's path, which they need on every bar
         self.acct = bool(flags & FLAG_ACCOUNT)
         self.o_acct = names.index("eval_state") if self.acct else -1
+        self.realized = False  # a daily loss on closed trades only (`_init_account`)
         if self.acct:
             at, self.a_arg = self.blocks[FLAG_ACCOUNT]
             self._init_account([float(x) for x in params[at:at + BLOCK_PARAMS[FLAG_ACCOUNT]]], float(capital))
         # design 0038, phase 2: the roll block (§4.1): the roll's costs and fill mode, the args' first index
         self.roll = bool(flags & FLAG_ROLL)
         self.o_roll = names.index("roll_old_price") if self.roll else -1
-        self.roll_cash = 0.0     # the open trade's cash from its rolls: each roll's legs, adjustment and costs
+        # the open trade's cash from its rolls: each roll's legs, adjustment and costs. With `basis="realized"` the
+        # costs are in `entry_comm` instead: they are paid, and the rest is still the open trade's profit (0037, D3)
+        self.roll_cash = 0.0
         self.rolls = 0.0         # the open trade's rolls so far
         self.expired = False     # an `_expire` bar closed the contract: no entry fills until the next one is held
         self.last_c = NAN        # the last stepped close (an expiry with no bar fills there, §3.3)
@@ -4107,11 +4110,15 @@ class Broker:
         self._rescale(r, True)
         self.cash = self.cash - self._money_move(q, f_new)              # u * pv * (avg * r - f)
         self.cash = self.cash - c_new
-        self.roll_cash = self.roll_cash + (self.cash - before)
+        moved = self.cash - before
+        cost = (c_old + c_new) + (self._adv_money(q, a_old) + self._adv_money(q, a_new))
+        if self.realized:
+            moved = moved + cost
+            self.entry_comm = self.entry_comm + cost
+        self.roll_cash = self.roll_cash + moved
         self.rolls = self.rolls + 1.0
         at = self.o_roll
-        out[at], out[at + 1] = f_old, f_new
-        out[at + 2] = (c_old + c_new) + (self._adv_money(q, a_old) + self._adv_money(q, a_new))
+        out[at], out[at + 1], out[at + 2] = f_old, f_new, cost
         if self.acct:
             self._filled()
         return True
@@ -5454,13 +5461,19 @@ class Broker:
             return self.a_S - self.dd
         return min((self.peak if peak is None else peak) - self.dd, self.lock)
 
+    def _settled(self) -> float:
+        """The realized balance: the cash less what futures rolls moved into it of the open trade's profit (design
+        0038, §4.1), which counts once the trade closes. The commissions and the rolls' costs paid are in it."""
+        return self.cash - self.roll_cash
+
     def _F(self, shown=False) -> float:
         """The daily floor (D3): the day's starting equity less the limit, NaN without a daily rule. With
-        ``basis="realized"`` the floor is on the cash (the cash at the day's roll less the limit) and has no level
-        on the path: NaN, unless ``shown`` (the ``daily_floor`` output)."""
+        ``basis="realized"`` the floor is on the cash (the realized balance at the day's start less the limit, and
+        what rolls moved into the cash for the open trade) and has no level on the path: NaN, unless ``shown`` (the
+        ``daily_floor`` output)."""
         if _isnan(self.daily) or (self.realized and not shown):
             return NAN
-        return (self.day_cash if self.realized else self.day_start) - self.daily
+        return (self.day_cash + self.roll_cash if self.realized else self.day_start) - self.daily
 
     def _a_level(self, H) -> float:
         """§3.3: the price at which equity meets ``H`` with the position, average and cash now, ``avg + (H - cash) /
@@ -5497,12 +5510,12 @@ class Broker:
 
     def _reached(self, equity, exit_fill=False) -> float:
         """The rule ``equity`` reaches (``EV_DRAWDOWN`` first), 0 for none; with ``basis="realized"`` the daily rule
-        is checked on the cash at exit fills only, and never again on a day it has paused."""
+        is checked on the realized balance at exit fills and rolls only, and never again on a day it has paused."""
         if not _isnan(self.dd) and equity <= self._T():
             return EV_DRAWDOWN
         if not _isnan(self.daily) and self.ev_state != S_PAUSED:  # a paused day's limit has already acted
             if self.realized:
-                if exit_fill and self.cash - self.day_cash <= -self.daily:
+                if exit_fill and self._settled() - self.day_cash <= -self.daily:
                     return EV_DAILY
             elif equity <= self._F():
                 return EV_DAILY
@@ -5658,7 +5671,7 @@ class Broker:
 
     def _new_day(self, start, end, equity) -> None:
         """§3.2 step 0: a new day starts from ``equity``, the equity at the last stepped close."""
-        self.day_end, self.day_start, self.day_cash = end, equity, self.cash
+        self.day_end, self.day_start, self.day_cash = end, equity, self._settled()
         self.trades = 0.0
         if self.ev_state == S_PAUSED:
             self.ev_state = S_ACTIVE
@@ -7675,6 +7688,18 @@ class PyStream:
             s.chain = chain
         r.finish()
         return s
+
+    @classmethod
+    def kernels_in(cls, ir, data) -> list:
+        """The kernels, one per node, in ``data``, a snapshot either engine just made of a stream of ``ir``. What comes
+        after them (events, a chain's stage) isn't read, so a futures program needs no chain."""
+        s = cls(ir)
+        r, _, _ = _snap.open_snapshot(data, _snap.KIND_STREAM, _snap.header_of(data)["fingerprint"],
+                                      [i for i, _ in s._times])
+        for _ in s._times:
+            _load_time(r)
+        s.rows.load(r)
+        return s.rows.fns
 
     def update(self, inputs) -> float:
         """One tick; the first output (the only one for most signals)."""

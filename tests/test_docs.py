@@ -422,6 +422,7 @@ SKIP = {
 
 # Blocks that need an optional package, left out (with a message) when it isn't installed.
 NEEDS = {
+    ("README.md", "7093492b3785"): "exchange_calendars",   # the monthly portfolio
 }
 
 # Each document's setup: seeded synthetic data under the names its blocks assume are the reader's.
@@ -451,6 +452,10 @@ PRELUDE = {
                              sector_by_ticker.items()}, names=["instrument", "timestamp"])
         df_long = df_long.reorder_levels(["timestamp", "instrument"]).sort_index()
         wide_close, wide_vol = df_long["close"].unstack(), df_long["volume"].unstack()
+        stock_days = pd.bdate_range("2024-01-02", "2024-06-28", freq="C", holidays=[
+            "2024-01-15", "2024-02-19", "2024-03-29", "2024-05-27", "2024-06-19"])   # New York's trading days
+        daily = pd.concat({name: ohlcv(len(stock_days), stock_days) for name in ("AAPL", "MSFT", "XOM")},
+                          names=["stock", "date"]).reorder_levels(["date", "stock"]).sort_index()
         prices = pd.DataFrame({"SPY": 400 * np.exp(np.cumsum(rng.normal(0, 0.01, 300)))}, index=days)
         daily_returns = prices["SPY"].pct_change()
 

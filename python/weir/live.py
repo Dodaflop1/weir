@@ -1681,8 +1681,10 @@ class LivePanel(EventsMixin):
             pd = _pandas()
             names = self.signal.output_names
             if names is None:
-                return pd.Series(res[0], index=long.index, name=self.signal.name)
-            return pd.DataFrame(res.T, columns=list(names), index=long.index, copy=False)
+                return pd.Series(res[0], index=long.own_index, name=self.signal.name)
+            return pd.DataFrame(res.T, columns=list(names), index=long.own_index, copy=False)
+
+    _splits_by_time = False  # while a warmup feeds: whether it derives the rows' splits from their times
 
     def _feed(self, data, events=None):
         from . import panel
@@ -1690,7 +1692,7 @@ class LivePanel(EventsMixin):
         if panel.kind(data, {}) != panel.LONG:
             raise TypeError("`warmup` takes a long pandas DataFrame indexed by (timestamp, instrument), "
                             "such as a live panel's `log`")
-        long = panel.from_long(data, {})
+        long = panel.long(data, {})
         for name, _ in self.signal.inputs:  # before any row is taken; a column the program doesn't read may repeat
             if name in long.src:
                 long.src[name] = one_column(long.src[name], name)
@@ -1703,7 +1705,7 @@ class LivePanel(EventsMixin):
         T = g.presence.shape[0]
         rows_of = g.rows
         feed = _EventFeed(self, events or {}, set(long.instruments)) if self._events is not None else None
-        found = checks.given_panel(self.signal.inputs, long, g)
+        found = checks.given_panel(self.signal.inputs, long, g, self._splits_by_time)
         for ti in range(T):
             lanes = np.flatnonzero(g.presence[ti])
             longrows = rows_of[ti, lanes]
@@ -1947,7 +1949,12 @@ class SplitsMixin:
         if self.signal.splits and "actions" in events:
             table = events["actions"] if self.signal.ir.takes_actions else events.pop("actions")
             ev = _quiet_events(table)
-            from .actions import effective_us
+            from .actions import effective_us, of_many, strangers
+            if not self.signal.ir.takes_actions:  # an event input is checked where it is read, in these words
+                of_many(ev)
+                if getattr(getattr(data, "index", None), "nlevels", 1) == 2:  # any other is refused where it is read
+                    strangers(ev, {*data.index.get_level_values(1), *self._universe}, where="and not in the universe",
+                              then="they are applied only if the instrument joins", level=4)
             eff = effective_us(ev)
             q = np.asarray(ev["split"], dtype=np.float64)
             insts = ev["instrument"].to_numpy() if "instrument" in ev else None
@@ -1971,12 +1978,16 @@ class SplitsMixin:
             sp._dump()
             return fed
         self._split_used = {}
+        waiting = self._live_splits().pending  # from the table, or pushed before
+        self._splits_by_time = bool(waiting.get(None)) or any(
+            waiting.get(inst) for inst in {*data.index.get_level_values(1)}) if waiting else False
         try:
             res, long = super()._feed(data, events)
             long.src[SPLIT_INPUT] = np.array([self._split_used[float(t), inst] for t, inst in
                                               zip(long.us, long.instruments)], dtype=float)
         finally:
             self._split_used = None
+            self._splits_by_time = False
         return res, long
 
     def event(self, name, instrument=None, /, *, known_at, period=None, revision=None, **fields) -> None:
@@ -1986,6 +1997,8 @@ class SplitsMixin:
         if name == "actions" and self.signal.splits:
             label = f"actions` of `{instrument}"
             adjusted = self.signal.ir.adjusted
+            if instrument is None:
+                raise TypeError("event input `actions` is per instrument: `live.event('actions', instrument, ...)`")
             if self._live_splits().duplicate(instrument, fields.get("effective"), fields.get("split", 1.0), label):
                 return  # W0219: not pushed to the event input either, so `event_log` replays what live did
             self._live_splits().contradicts(instrument, fields.get("effective"), fields.get("split", 1.0), label)
@@ -2001,6 +2014,10 @@ class SplitsMixin:
             unknown = [k for k in f if k not in ("effective", "split", "cash", "roll")]
             if unknown or "effective" not in f:
                 raise TypeError(f"an action has the fields `effective`, `split`, `cash` and `roll`, not {sorted(f)}")
+            if not adjusted and instrument not in self._universe:  # an adjusting program's push was refused above
+                warnings.warn(f"W0918: an action was pushed for {instrument!r}, which is not in the universe: it is "
+                              "applied only if the instrument joins. Check the instrument labels", _warning(),
+                              stacklevel=3)
             pushed = self._live_splits().push(instrument, known_at, f["effective"], f["split"], f["cash"], f["roll"],
                                               label, checked=adjusted)
             if _only_splits(self.signal):
@@ -2068,10 +2085,22 @@ class LivePanelStrategy(SplitsMixin, LivePanel):
         out = self._checked_update(t, rows)
         names = self.signal.output_names
         steps, equity, cash = {}, NAN, NAN
+        lanes = []
+
+        def old(inst) -> bool:
+            """Whether a cost of ``inst`` is too old after this update (``orders.too_old``), from its broker's
+            state on either engine; a Rust stream's snapshot is read once."""
+            if not lanes:
+                stream = self._stream
+                lanes.append(stream if hasattr(stream, "_lanes")
+                             else self.signal._program(None).restore_panel(stream.snapshot()))
+            nodes = self.signal.ir.nodes
+            at = next(i for i, n in enumerate(nodes) if n.op == "broker")
+            return lanes[0]._lanes[self._lane[inst]].kernels[at]._stale()
         for inst, v in out.items():
             vals = self.signal._pad_values(dict(zip(names, map(float, v))))
             equity, cash = vals.pop("account_equity"), vals.pop("account_cash")
-            steps[inst] = _step(self.signal, vals)
+            steps[inst] = _step(self.signal, vals, old=lambda inst=inst: old(inst))
         return PanelStep(t, steps, equity, cash)
 
     def warmup(self, data, **events):

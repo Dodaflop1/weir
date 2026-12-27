@@ -53,7 +53,7 @@ import re
 
 import numpy as np
 
-from . import durations
+from . import clock, durations, frames
 from .clock import zone_and_shift
 
 UTC = _dt.timezone.utc
@@ -682,7 +682,9 @@ class Table:
         while d <= last:
             b = instant(d + _ONE_DAY, zero, z)
             lab = days(d)
-            if self.kind == "1D":
+            if a == b:  # a date the zone skipped, moving across the date line (Samoa's 30 December 2011): no bucket
+                pass
+            elif self.kind == "1D":
                 days_out.append((a, b, lab))
             elif b - a == DAY_US and _offset(a, z) == _offset(b - 1, z):
                 s = np.arange(a, b, p, dtype=np.int64)              # no change of offset today: whole periods
@@ -1267,13 +1269,14 @@ def restamp_daily(data, calendar, *, hours="regular"):
     session of ``calendar``. Returns a copy indexed by UTC instants."""
     import pandas as pd
 
+    frames.pandas_table(data, "restamp_daily", "data", " indexed by dates, or by (date, instrument)")
     cal = resolve(calendar)
     multi = isinstance(data.index, pd.MultiIndex)
     if multi and data.index.nlevels == 2:
         from . import checks
         checks.index_way(data.index, "data")
     labels = data.index.get_level_values(0) if multi else data.index
-    labels = pd.DatetimeIndex(labels)
+    labels = clock.as_index(labels, "the index")
     if labels.tz is not None:
         labels = labels.tz_localize(None)
     if labels.hasnans:

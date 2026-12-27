@@ -52,7 +52,7 @@ class _Lines:
         self.missing = None  # when it was first not there, on the monotonic clock
 
     def _again(self) -> None:
-        self.at, self.head, self.file = 0, None, None
+        self.at, self.head, self.file, self.began = 0, None, None, False
         self.sha, self.tail = hashlib.sha256(), b""  # of what was read, and its last bytes
 
     def close(self) -> None:
@@ -125,9 +125,11 @@ class _Lines:
         """``text`` with the header it goes with, which is a CSV file's first line."""
         if not text:
             return []
+        if not self.began:  # some Windows programs write a byte order mark there
+            self.began, text = True, text.removeprefix("\ufeff")
         if self.csv and self.head is None:
             self.head, _, text = text.partition("\n")
-            self.head = self.head.lstrip("\ufeff").rstrip("\r")
+            self.head = self.head.rstrip("\r")
         return [(self.head, text)]
 
     def away(self) -> bool:

@@ -60,7 +60,7 @@ pub(crate) struct AccountRules {
     flat_value: f64,
     flat: Option<FlatBy>,
     daily: f64,
-    realized: bool,
+    pub(super) realized: bool,
     daily_fails: bool,
     dd: f64,
     trail: f64,
@@ -284,14 +284,21 @@ impl Broker {
         py_min(peak - r.dd, r.lock)
     }
 
+    /// The realized balance: the cash less what futures rolls moved into it of the open trade's profit (design 0038,
+    /// §4.1), which counts once the trade closes. The commissions and the rolls' costs paid are in it.
+    fn settled(&self) -> f64 {
+        self.cash - self.roll_cash
+    }
+
     /// The daily floor (D3): the day's starting equity less the limit, NaN without a daily rule; with
-    /// `basis="realized"` on the cash at the day's roll, and no level on the path (NaN unless `shown`).
+    /// `basis="realized"` on the cash (the realized balance at the day's start, and what rolls moved into the cash
+    /// for the open trade), and no level on the path (NaN unless `shown`).
     fn floor_f(&self, shown: bool) -> f64 {
         let Some(r) = self.rules() else { return NAN };
         if r.daily.is_nan() || (r.realized && !shown) {
             return NAN;
         }
-        (if r.realized { self.ev.day_cash } else { self.ev.day_start }) - r.daily
+        (if r.realized { self.ev.day_cash + self.roll_cash } else { self.ev.day_start }) - r.daily
     }
 
     /// §3.3: the price at which equity meets `h` with the position, average and cash now; on a tick grid rounded
@@ -345,7 +352,7 @@ impl Broker {
     }
 
     /// The rule `equity` reaches (the drawdown first), 0 for none; with `basis="realized"` the daily rule is
-    /// checked on the cash at exit fills only, and never again on a day it has paused.
+    /// checked on the realized balance at exit fills and rolls only, and never again on a day it has paused.
     fn reached(&self, equity: f64, exit_fill: bool) -> f64 {
         let Some(r) = self.rules() else { return 0.0 };
         if !r.dd.is_nan() && equity <= self.threshold(self.ev.peak) {
@@ -354,7 +361,7 @@ impl Broker {
         let paused = self.ev.state == S_PAUSED && !planted(Bug::AccountPausedLimitFiresAgain);
         if !r.daily.is_nan() && !paused {
             if r.realized {
-                if exit_fill && self.cash - self.ev.day_cash <= -r.daily {
+                if exit_fill && self.settled() - self.ev.day_cash <= -r.daily {
                     return EV_DAILY;
                 }
             } else if equity <= self.floor_f(false) {
@@ -628,7 +635,7 @@ impl Broker {
     fn new_day(&mut self, start: f64, end: f64, equity: f64) {
         self.ev.day_end = end;
         self.ev.day_start = equity;
-        self.ev.day_cash = self.cash;
+        self.ev.day_cash = self.settled();
         self.ev.trades = 0.0;
         if self.ev.state == S_PAUSED && !planted(Bug::AccountPausedDayCarried) {
             self.ev.state = S_ACTIVE;

@@ -1649,7 +1649,7 @@ class Signal:
         out = self._run(layout, eng)
         self._data_warnings(layout)
         self._adjust_warnings(layout, out)
-        return self._shape(out, layout.index)
+        return self._shape(out, layout.cache["labels"])
 
     def _chain_backtest(self, data, engine, cols):
         """Design 0038: a futures program runs on a `weir.futures.Chain` (``(result,)``), and a chain needs a
@@ -1768,7 +1768,8 @@ class Signal:
         categories.check(self, arrays, src, tables)
         layout = Layout(None, arrays, index, events=None if tables is None else [("global", tb) for tb in tables])
         layout.cache["actions"] = actions
-        layout.cache["given"] = checks.given(self.name, self.inputs, src, index, arrays)
+        layout.cache["labels"] = frames.labels(data, index)
+        layout.cache["given"] = checks.given(self.name, self.inputs, src, index, arrays, self._fills_bars)
         if self._fills_bars:
             clock_name = checks.bar_clock([n for n, ty in self.inputs if ty.is_time], self._time_name, src, index)
             us = arrays[[n for n, _ in self.inputs].index(clock_name)] if clock_name is not None else None
@@ -1779,7 +1780,7 @@ class Signal:
         """A panel's layout; ``warn_level`` is the stack level W0901 / W0902 are reported at."""
         actions = self._actions(cols)
         cols, tables = self._split_events(cols, single=False)
-        long = panel.from_long(data, cols) if kind == panel.LONG else panel.from_wide(data, cols)
+        long = panel.long(data, cols) if kind == panel.LONG else panel.from_wide(data, cols)
         g = panel.grid(long)
         self._panel_warnings(g, warn_level)
         for name, _ in self.inputs:
@@ -1811,7 +1812,11 @@ class Signal:
         # the long layout (LUC-57): the present cells only, timestamp-major, never a timestamps x instruments grid
         columns, t, lane, cells = panel.to_engine(g, arrays)
         layout = Layout(kind, columns, None, long, g, engine=(t, lane, cells))
-        layout.cache["given"] = checks.given_panel(self.inputs, long, g)
+        splits = False
+        if getattr(self, "_split_table", None) is not None:
+            from .orders import splits_among
+            splits = splits_among(self._split_table, g.lanes)
+        layout.cache["given"] = checks.given_panel(self.inputs, long, g, splits)
         if self._fills_bars:
             layout.cache["checks"] = checks.DataChecks(long.src, self._price_inputs(), checks.Where.of_panel(long, g))
         if tables is not None:
@@ -2032,7 +2037,7 @@ class Signal:
         DataFrame for several outputs) indexed by (timestamp, instrument)."""
         res, layout = self._run_panel(kind, data, cols, engine)
         import pandas as pd
-        index = layout.long.index
+        index = layout.long.own_index
         if self.output_names is None:
             return pd.Series(res[0], index=index, name=self.name)
         return pd.DataFrame(res.T, columns=list(self.output_names), index=index, copy=False)
@@ -2597,7 +2602,7 @@ class LiveSignal(EventsMixin):
         keeps a copy of the state while it runs, so feed one bar with ``update``."""
         with self._undone_if_refused():
             out, index, _ = self._feed(data, cols)
-            return out[0] if self.signal.output_names is None else self.signal._shape(out, index)
+            return out[0] if self.signal.output_names is None else self.signal._shape(out, frames.labels(data, index))
 
     @property
     def overflowed(self) -> int:
@@ -2631,7 +2636,7 @@ class LiveSignal(EventsMixin):
             tables = [set_aside(self, k, tb) for k, tb in enumerate(tables)]
         arrays, index, src = self.signal._read(data, cols)
         categories.check(self.signal, arrays, src, tables, live=True)
-        found = checks.given(self.signal.name, self.signal.inputs, src, index, arrays)
+        found = checks.given(self.signal.name, self.signal.inputs, src, index, arrays, self.signal._fills_bars)
         if self.signal.ir.splits:
             from .orders import check_split_column
             check_split_column(self.signal, arrays)

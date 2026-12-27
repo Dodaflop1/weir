@@ -284,6 +284,7 @@ class LoadedByOneProgram(Files):
         sys.path.insert(0, str(self.tmp / "mine"))
         self.addCleanup(sys.path.remove, str(self.tmp / "mine"))
         self.addCleanup(sys.modules.pop, "params_x", None)
+        sys.modules.pop("params_x", None)   # another test's strategy may have brought one
         import params_x
         self.assertIsInstance(params_x, types.ModuleType)
         numpy = sys.modules["numpy"]
