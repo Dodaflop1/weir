@@ -432,6 +432,219 @@ class Assemblers(unittest.TestCase):
         self.assertEqual(closed.values.cash, want.iloc[-1])
 
 
+def names(*acts):
+    """A `_cash_of` cell: ``(bar, cash)``, with ``"="`` before one that the given ``_cash`` left out, or other words."""
+    return " ".join(a if isinstance(a, str) else f"{'=' * (len(a) > 2)}{T[a[0]].value // 1000}:{float(a[1])!r}"
+                    for a in acts) or "-"
+
+
+class TheLogNamesThem(unittest.TestCase):
+    """`_cash_of`: the dividends each row of ``live.log`` paid, which a restart by replay reads."""
+
+    def run_live(self, engine, steps, prog=hold, n=N):
+        """``steps``: bar -> the pushes before it, ``(effective bar, cash, split, known)``, and its given ``_cash``."""
+        live = prog.live(engine=engine)
+        for i in range(n):
+            self.step(live, i, steps)
+        return live
+
+    @staticmethod
+    def step(live, i, steps):
+        pushes, given = steps.get(i, ([], None))
+        for eff, d, q, known in pushes:
+            quiet(push, live, eff, d, q, known)
+        more = {"t": T[i]} if live.signal is adjusts else {}
+        return cash(live, i, **more, **({} if given is None else {"_cash": given}))
+
+    CASES = {
+        "in time, and a split": ({1: ([(5, 0.5, 1.0, 1), (8, 0.0, 2.0, 1)], None)}, {5: names((5, 0.5))}),
+        "late, across a split": ({1: ([(8, 0.0, 2.0, 1)], None), 9: ([(5, 0.5, 1.0, 9)], None)}, {9: names((5, 0.5))}),
+        "two on a row": ({1: ([(5, 0.5, 1.0, 1), (5, 0.25, 1.0, 1)], None)}, {5: names((5, 0.5), (5, 0.25))}),
+        "given, then pushed": ({5: ([], 0.5), 7: ([(5, 0.5, 1.0, 7)], None)}, {5: "?:0.5"}),
+        "given, never pushed": ({5: ([], 0.5)}, {5: "?:0.5"}),
+        "given 0 for one due": ({1: ([(5, 0.5, 1.0, 1)], None), 5: ([], 0.0)}, {5: names((5, 0.5, "=")) + " ?"}),
+        "given one of two": ({1: ([(5, 0.5, 1.0, 1), (5, 0.25, 1.0, 1)], None), 5: ([], 0.25)},
+                             {5: names((5, 0.25), (5, 0.5, "=")) + " ?"}),
+        "more than was pushed": ({1: ([(5, 0.5, 1.0, 1)], None), 5: ([], 0.75)}, {5: names((5, 0.5)) + " ?:0.25"}),
+    }
+
+    def test_what_each_row_says(self):
+        for name, (steps, want) in self.CASES.items():
+            for engine in ENGINES:
+                with self.subTest(name, engine=engine):
+                    live = self.run_live(engine, steps)
+                    self.assertEqual(live.log["_cash_of"].tolist(), [want.get(i, "-") for i in range(N)])
+        self.assertEqual(self.run_live("python", {}).log.columns.tolist()[-4:], ["_split", "_cash", "_split_of", "_cash_of"])
+        plain = strategy(size=units(1), splits=True)(hold.fn)
+        self.assertNotIn("_cash_of", plain.live().log.columns)
+
+    def test_a_replay_goes_on_like_the_run(self):
+        # restarted after every bar, with a table of everything pushed by then: the same cash, and the same questions
+        for name, (steps, _) in self.CASES.items():
+            for prog in (hold, adjusts) if "given" not in name and "more" not in name else (hold,):
+                for engine in ENGINES:
+                    want = self.cash_of_run(engine, steps, prog)
+                    for cut in range(1, N):
+                        with self.subTest(name, prog=prog.name, engine=engine, cut=cut):
+                            old = self.run_live(engine, steps, prog, cut)
+                            sent = [p for i in range(cut) for p in steps.get(i, ([],))[0]]
+                            live = prog.live(engine=engine)
+                            quiet(live.warmup, old.log, actions=table(*sent))
+                            got = [self.step(live, i, steps) for i in range(cut, N)]
+                            self.assertEqual(got, want[cut:])
+
+    def cash_of_run(self, engine, steps, prog):
+        live = prog.live(engine=engine)
+        return [self.step(live, i, steps) for i in range(N)]
+
+    def test_only_a_log_without_them_asks(self):
+        # a dividend in the table that the old process was never told of: no row names it, so it is late; without the
+        # names it may have been left out on purpose
+        for engine in ENGINES:
+            log = self.run_live(engine, {}, n=7).log
+            live = hold.live(engine=engine)
+            live.warmup(log, actions=table((5, 0.5, 1.0)))
+            self.assertEqual(cash(live, 7), 10_050.0)
+            self.assertEqual(live.log["_cash_of"].iloc[-1], names((5, 0.5)))
+            live = hold.live(engine=engine)
+            live.warmup(log.drop(columns="_cash_of"), actions=table((5, 0.5, 1.0)))
+            with self.assertRaisesRegex(MissingActionsError, "_cash="):
+                cash(live, 7)
+
+    def test_two_of_one_amount(self):
+        # $0.50 twice, the first announced late: the amounts alone fit the wrong one, and the one paid would be paid again
+        steps = {1: ([(5, 0.5, 1.0, 1)], None), 7: ([(3, 0.5, 1.0, 1)], None)}
+        for engine in ENGINES:
+            old = self.run_live(engine, steps, n=6)
+            acts = table((3, 0.5, 1.0, 1), (5, 0.5, 1.0, 1))
+            for log, want in ((old.log, names((3, 0.5))), (old.log.drop(columns="_cash_of"), names((5, 0.5)))):
+                live = hold.live(engine=engine)
+                live.warmup(log, actions=acts)
+                try:
+                    cash(live, 6)
+                except MissingActionsError:
+                    self.assertNotIn("_cash_of", log.columns)
+                    continue
+                self.assertEqual(live.log["_cash_of"].iloc[-1], want)
+
+    def test_a_log_without_times(self):
+        live = hold.live()
+        push(live, 5, 0.5, known=1)
+        for i in range(7):
+            cash(live, i)
+        log = live.log.reset_index(drop=True)
+        for more, asks in ((log, False), (log.drop(columns="_cash_of"), True)):
+            again = hold.live()
+            again.warmup(more, actions=table((5, 0.5, 1.0, 1)))
+            if asks:
+                with self.assertRaisesRegex(MissingActionsError, "_cash="):
+                    cash(again, 7)
+            else:
+                self.assertEqual(cash(again, 7), 10_050.0)
+
+    def test_panels_and_portfolios(self):
+        cols = {"hold_panel": ["open", "high", "low", "close"], "half": ["open", "close"]}
+        for prog in (hold_panel, half):
+            for engine in ENGINES:
+                with self.subTest(prog=prog.name, engine=engine):
+                    def step(live, i):
+                        if i == 7:  # late for A; B's came in time
+                            quiet(live.event, "actions", "A", known_at=T[7], effective=T[5], cash=0.5)
+                        return live.update(T[i], {n: BARS[cols[prog.name]].iloc[i].to_dict() for n in "AB"}).cash
+                    live = prog.live(universe=["A", "B"], engine=engine)
+                    live.event("actions", "B", known_at=T[0], effective=T[5], cash=0.25)
+                    want = [step(live, i) for i in range(N)]
+                    said = live.log["_cash_of"]
+                    self.assertEqual(said.xs("A", level=1).tolist(), [names((5, 0.5)) if i == 7 else "-" for i in range(N)])
+                    self.assertEqual(said.xs("B", level=1).tolist(), [names((5, 0.25)) if i == 5 else "-" for i in range(N)])
+                    acts = table((5, 0.25, 1.0, 0), (5, 0.5, 1.0, 7), names=["B", "A"])
+                    for cut in range(1, N):
+                        again = prog.live(universe=["A", "B"], engine=engine)
+                        quiet(again.warmup, live.log.loc[:T[cut - 1]], actions=acts.iloc[:1 if cut <= 7 else 2])
+                        self.assertEqual([step(again, i) for i in range(cut, N)], want[cut:], cut)
+                        pd.testing.assert_series_equal(again.log["_cash_of"], said)
+
+    def test_a_table_given_again_and_a_log_in_parts(self):
+        for engine in ENGINES:
+            live = hold.live(engine=engine)
+            for lo, hi in ((0, 4), (4, 7), (7, N)):
+                live.warmup(BARS.iloc[lo:hi], actions=ACTS)
+            self.assertEqual(live.log["_cash_of"].tolist(), [names((5, 0.5)) if i == 5 else "-" for i in range(N)])
+            again = hold.live(engine=engine)
+            for lo, hi in ((0, 6), (6, 9), (9, N)):
+                again.warmup(live.log.iloc[lo:hi], actions=ACTS)
+            self.assertEqual(again.log["_cash_of"].tolist(), live.log["_cash_of"].tolist())
+            self.assertTrue(np.array_equal(again.log["_cash"], live.log["_cash"]))
+
+    def test_a_log_alone_says_what_was_paid(self):
+        # no table: the names say it, so neither the same push nor a table given later pays it again
+        old = self.run_live("python", {1: ([(5, 0.5, 1.0, 1)], None)}, n=7)
+        for log in (old.log, old.log.drop(columns="_cash_of")):
+            live = hold.live()
+            live.warmup(log)
+            _, codes = quiet(push, live, 5, 0.5)
+            self.assertEqual(codes, ["W0219"] if "_cash_of" in log else [])
+            self.assertEqual(live.warmup(BARS.iloc[7:], actions=ACTS).bars["cash"].tolist(), WANT[7:])
+
+    def test_other_text_and_the_reserved_name(self):
+        log = self.run_live("python", {}, n=5).log
+        log["_cash_of"] = "paid"
+        with self.assertRaisesRegex(ValueError, "`_cash_of` is 'paid'.*the dividends each row paid"):
+            hold.live().warmup(log, actions=ACTS)
+        with self.assertRaisesRegex(ValueError, "an input named `_cash_of`"):
+            @strategy(size=units(1), dividends="cash")
+            def s(open: Price, high: Price, low: Price, close: Price, _cash_of: Price) -> Orders:
+                return Orders(1.0)
+
+    @staticmethod
+    def ledger(live):
+        """What is left to pay, what was, and what is in doubt, each in one order."""
+        c = live._splits.cash
+        doubt = c.gap.get(None, -np.inf)
+        return ([(e, d, e <= doubt) for e, d in sorted((e, d) for e, _, d in c.pending.get(None, ()))],
+                sorted(c.applied.get(None, ())), [g for g in c.given.get(None, ()) if g[1] > doubt])
+
+    def random_run(self, seed):
+        """A live run with dividends and splits pushed early or late, and some rows' ``_cash`` given: ``(live, sent)``."""
+        rng, live, sent = random.Random(seed), hold.live(), []
+        acts = [(rng.randrange(1, N), 0.0, rng.choice([2.0, 0.5])) if rng.random() < 0.3 else
+                (rng.randrange(1, N), rng.choice([0.5, 0.25, 0.5, 0.75]), 1.0) for _ in range(rng.randint(1, 5))]
+        when = {a: max(0, min(N - 1, a[0] + rng.randint(-4, 3))) for a in acts}
+        for i in range(rng.randint(3, N)):
+            for a in [a for a in when if when[a] == i]:
+                try:
+                    quiet(push, live, a[0], a[1], a[2], min(i, a[0]))
+                except ValueError:
+                    continue  # it contradicts what a row gave
+                sent.append((*a, min(i, a[0])))
+            if i and rng.random() < 0.1:
+                cash(live, i, _split=1.0, _cash=rng.choice([0.0, 0.25, 0.5]))
+                continue
+            try:
+                cash(live, i)
+            except MissingActionsError:
+                cash(live, i, _split=1.0, _cash=rng.choice([0.0, 0.5]))
+        return live, sent
+
+    def test_the_ledger_after_a_replay_is_the_runs(self):
+        named = guessed = 0
+        for seed in range(400):
+            live, sent = self.random_run(seed)
+            again = hold.live()
+            quiet(again.warmup, live.log, actions=table(*sent))
+            left, paid, _ = self.ledger(live)
+            left2, paid2, _ = self.ledger(again)
+            self.assertEqual([a[:2] for a in left2], [a[:2] for a in left], (seed, sent, live.log["_cash_of"].tolist()))
+            self.assertEqual(paid2, paid, seed)
+            self.assertFalse([a for a, b in zip(left, left2) if a[2] and not b[2]], seed)  # a doubt is kept
+            named += len(paid)
+            old = hold.live()
+            quiet(old.warmup, live.log.drop(columns="_cash_of"), actions=table(*sent))
+            guessed += self.ledger(old)[:2] != (left, paid)
+        self.assertGreater(named, 300)
+        self.assertGreater(guessed, 20)  # what the amounts alone can't tell
+
+
 def scenario(seed):
     """Random bars missing, dividends and splits, and how a live run is cut: pushes ``(row, effective bar, d, q)``."""
     rng = random.Random(seed)
@@ -507,8 +720,8 @@ class RandomRestarts(unittest.TestCase):
         def forgotten(self):  # a snapshot without what was paid
             return {**{n: [] for n in ("pending", "applied", "given")}, "gap": [], "settled": []}
 
-        def replayed_as_new(self, instrument, before, t_us, given, due):  # a log's row pays, and nothing is marked paid
-            return None
+        def replayed_as_new(self, instrument, before, t_us, given, due, of):  # a log's row pays, and nothing is marked paid
+            return ""
         self.assertFalse(any(self.differs(seed) for seed in range(60)))
         for bug in ({"_on": new_shares}, {"_pay": paid_and_kept}, {"state": forgotten}, {"_replay": replayed_as_new}):
             with mock.patch.multiple(LiveDividends, **bug):

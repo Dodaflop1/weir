@@ -183,6 +183,7 @@ class Portfolio(Signal):
             orders.check_split_of(self.name, inputs)
             inputs = inputs + [(self.SPLIT_INPUT, Ratio)]  # last: `_run_fn` takes it first
         if self.dividends is not None:
+            orders.check_cash_of(self.name, inputs)
             inputs = inputs + [(self.CASH_INPUT, Price)]  # and with dividends, this one
         self._where = where
         return inputs, None, diags, where  # the return annotation is `Weights`

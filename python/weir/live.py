@@ -979,14 +979,15 @@ class LiveSplits:
             q = q * v
         return q
 
-    def commit(self, instrument, t_us, given=None, of=None, cash=None) -> str:
+    def commit(self, instrument, t_us, given=None, of=None, cash=None, cash_of=None) -> str:
         """The row at ``t_us`` was accepted: what is now effective is applied (or absorbed, on the first row).
         ``given``: its ``_split``, which may hold splits these don't know of, pushed later or never. Returns the log's
         `_split_of` for the row, ``-`` for none: each split applied on it, ``effective:q``, after ``=`` one that the given
         ``_split`` says was applied before; ``?:q``, a factor given that nothing pushed explains; ``?``, a row copied
-        from an older log that leaves a split in doubt. ``cash``: its ``_cash``, if it was given."""
+        from an older log that leaves a split in doubt. ``cash`` and ``cash_of``: its ``_cash``, if it
+        was given, and its `_cash_of`; the log's is then ``cash.said``."""
         if self.cash is not None:
-            self.cash.commit(instrument, t_us, cash)
+            self.cash.commit(instrument, t_us, cash, cash_of)
         before = self.prev.get(instrument)
         if self.replaying and before is not None:
             return self._replay(instrument, before, t_us, given, of)
@@ -1037,8 +1038,8 @@ class LiveDividends:
     this one, as ``weir.actions.cash_rows`` sums a backtest's; the first row absorbs; one pushed after its row is paid
     on the next; and a row where one may have been paid already is refused until it is given its ``_cash``. A dividend
     counts on the shares of its own day: on a row it is divided by the splits that take effect after it by then,
-    applied on an earlier row or not. A log doesn't name the dividends its rows paid, so ``warmup`` matches each
-    row's ``_cash`` with those due, as it does an older log's ``_split``."""
+    applied on an earlier row or not. A log's `_cash_of` names the dividends each row paid (``commit``); without it
+    ``warmup`` matches each row's ``_cash`` with those due, as it does an older log's ``_split``."""
 
     TABLES = ("pending", "applied", "given", "gap", "settled")
 
@@ -1050,6 +1051,10 @@ class LiveDividends:
         self.gap: dict = {}
         self.settled: dict = {}
         self.replaying = False   # while a warmup feeds rows that give their own `_cash`
+        self.said = NONE         # the `_cash_of` of the last row committed
+        self.named: dict = {}    # as LiveSplits' own, while a log is replayed
+        self.guessed: dict = {}
+        self.unnamed: dict = {}  # and the time of an instrument's last row without a `_cash_of`
 
     def state(self) -> dict:
         lists = {n: [[k, *v] for k, vs in getattr(self, n).items() for v in vs] for n in self.TABLES[:3]}
@@ -1210,7 +1215,7 @@ class LiveDividends:
             if seen[(e, d)] <= have.get((e, d), 0):
                 continue
             if e <= first or max(e, by) <= self.settled.get(instrument, -math.inf) or (
-                    e <= last and self._explains(instrument, e, d)):
+                    e <= last and (e, d) not in self.named.get(instrument, ()) and self._explains(instrument, e, d)):
                 self.applied.setdefault(instrument, []).append((e, d))
                 continue
             self._doubt(instrument, e, d)
@@ -1233,22 +1238,25 @@ class LiveDividends:
             out = out + d
         return out
 
-    def commit(self, instrument, t_us, given) -> None:
-        """The row at ``t_us`` was accepted (``LiveSplits.commit``, which calls this before it moves on itself)."""
+    def commit(self, instrument, t_us, given, of=None) -> None:
+        """The row at ``t_us`` was accepted (``LiveSplits.commit``, which calls this before it moves on itself). ``said`` is
+        then the log's `_cash_of` for the row, in `_split_of`'s words: each dividend paid on it, ``effective:cash``, per
+        share of its own day; after ``=`` one that the given ``_cash`` left out, paid before or not to be paid; ``?:cash``,
+        what is given per share trading on the row that nothing pushed explains; ``?``, a row that leaves one in doubt."""
         sp = self.splits
         before, unsure = sp.prev.get(instrument), instrument in sp.unsure
         due = self._due(instrument, t_us)
         gap = self.gap.get(instrument, -math.inf)
         if self.replaying and before is not None:
-            self._replay(instrument, before, t_us, given, due)
+            self.said = self._replay(instrument, before, t_us, given, due, of)
             return
         if given is not None and (unsure or before is not None and before <= gap):
             self.settled[instrument] = t_us
         asked = bool(due) and (unsure or due[0][0] <= gap)
         if before is None and unsure:
             before = -2.0 ** 53  # there were rows, at times not known
+        here, words, none = due, [], []
         if before is not None and given is not None:
-            here = due
             if not _same_sum(given, [(e, d) for e, _, d in due]):
                 if asked:  # the answer: the sum of those not paid yet
                     here = _guess(due, given, math.inf, {}, _same_sum) if given != 0.0 else []
@@ -1257,15 +1265,26 @@ class LiveDividends:
                     left = given - math.fsum(d for _, _, d in due)
                     if left < 0.0:  # it goes against them: a dividend pushed later is asked about
                         self.gap[instrument] = t_us
+                        words.append("?")
+                        some = _guess(due, given, math.inf, {}, _same_sum) if given != 0.0 else []
+                        none = [a for a in due if a not in some]
                 if left > 0.0:
                     self.given.setdefault(instrument, []).append((before, t_us, left))
+                    words.append(f"?:{left!r}")
             for a in self.pending.get(instrument, ()):  # paid before: perhaps in a `_cash` given then
                 if a[0] <= t_us and a[1] not in [n for _, n, _ in here]:
                     self._explains(instrument, a[0], a[2])
             if asked and here and given != 0.0:
                 self.gap[instrument] = t_us  # the answer fits these, but may be for one not pushed yet
+                words.append("?")
         if unsure:
             self.gap[instrument] = t_us
+        if before is None:
+            self.said = NONE
+        else:
+            paid, name = [a[1] for a in here if a not in none], {n: _word(e, d) for e, n, d in self.pending.get(instrument, ())}
+            self.said = " ".join([name[n] for n in paid] + ["=" + name[n] for _, n, _ in due if n not in paid]
+                                 + words) or NONE
         self._pay(instrument, due)
 
     def _pay(self, instrument, done) -> None:
@@ -1275,26 +1294,94 @@ class LiveDividends:
             self.applied.setdefault(instrument, []).extend((e, d) for e, n, d in sorted(acts) if n in numbers)
             self.pending[instrument] = [a for a in acts if a[1] not in numbers]
 
-    def _replay(self, instrument, before, t_us, given, due) -> None:
-        """A log's row: the dividends due that its ``_cash`` is the sum of were paid on it; the others stay pending, as
-        in the process that wrote the log (one pushed after its row is paid on a later one). Money that fits none of
-        them, or that an earlier row may have paid, leaves them in doubt."""
-        if not given:
-            return
-        done = [] if any(a[0] <= b and d <= left for a in due for d in (a[2],)
-                         for _, b, left in self.given.get(instrument, ())) else _guess(
-            due, given, t_us, self.splits.known, _same_sum)
-        if done:
-            self._pay(instrument, done)
-            return
-        self.given.setdefault(instrument, []).append((before, t_us, given))
-        if due:
-            self.gap[instrument] = t_us
+    def _replay(self, instrument, before, t_us, given, due, of) -> str:
+        """A log's row. ``of``, its `_cash_of`, names the dividends it paid; an older log has none (None), and the
+        dividends due that its ``_cash`` is the sum of were paid on it. The others stay pending, as in the process that
+        wrote the log (one pushed after its row is paid on a later one). Money that fits none of them, or that an earlier
+        row may have paid, leaves them in doubt. Returns the `_cash_of`."""
+        later, words = self.named.get(instrument, []), []
+        rest = given or 0.0
+        if of is not None:
+            rest = 0.0
+            for word in of.split():
+                e, d = word.lstrip("=").split(":") if word != "?" else ("?", None)
+                if d is None:  # in doubt there, or an answer that may be for one not pushed yet
+                    self.gap[instrument] = t_us
+                    continue
+                if e == "?":
+                    rest = float(d)
+                    continue
+                a = float(e), float(d)
+                words.append(word)
+                if word[0] != "=" and a in later:
+                    later.remove(a)
+                hit = next((x for x in self.pending.get(instrument, ()) if (x[0], x[2]) == a), None)
+                if hit is not None:
+                    self.pending[instrument].remove(hit)
+                elif word[0] == "=" and a in self.applied.get(instrument, ()) or self._swapped(instrument, *a):
+                    continue
+                self.applied.setdefault(instrument, []).append(a)
+            due = [x for x in self._due(instrument, t_us) if x[0] > before]  # pushed later, for this row's `_cash`
+        names = {n: (e, d) for e, n, d in self.pending.get(instrument, ())}
+        free = [(e, n, names[n][1]) for e, n, _ in due]
+        free = [a[1] for a in _without(free, later)]  # not those that rows still to come name
+        due = [x for x in due if x[1] in free]
+        if rest and of is not None:  # what the row said nothing pushed explained: those pushed later are in it, as live
+            self.given.setdefault(instrument, []).append((before, t_us, rest))
+            done = [x for x in sorted(due, key=lambda x: x[1]) if self._explains(instrument, *names[x[1]])]
+            left = next((x for a, b, x in self.given[instrument] if b == t_us), 0.0)
+            if left and len(done) < len(due):
+                self.gap[instrument] = t_us
+            words += [_word(*names[n]) for _, n, _ in done] + ([f"?:{left!r}"] if left else [])
+        elif rest:
+            blocked = any(a[0] <= b and a[2] <= left for a in due for _, b, left in self.given.get(instrument, ()))
+            done = [] if blocked else _guess(due, rest, t_us, self.splits.known, _same_sum)
+            words = [_word(*names[n]) for _, n, _ in done] or [f"?:{rest!r}"]
+            if not done:
+                self.given.setdefault(instrument, []).append((before, t_us, rest))
+                if due:
+                    self.gap[instrument] = t_us
+        else:
+            done = []
+        self.guessed.setdefault(instrument, []).extend((before, t_us, *names[n]) for _, n, _ in done)
+        self._pay(instrument, done)
+        if of is None:
+            self.unnamed[instrument] = t_us
+            return " ".join(words) or NOT_SAID
+        return " ".join(words + ["?"] * ("?" in of.split())) or NONE
+
+    def _swapped(self, instrument, eff, d) -> bool:
+        """``LiveSplits._swapped``: a row names a dividend that an earlier row's given ``_cash`` was taken to hold."""
+        for i, (a, b, e, v) in enumerate(self.guessed.get(instrument, ())):
+            if (e, v) == (eff, d):
+                del self.guessed[instrument][i]
+                other = next((x for x in self.pending.get(instrument, ()) if x[2] == d and a < x[0] <= b), None)
+                if other is not None:
+                    self.pending[instrument].remove(other)
+                    self.applied[instrument].append((other[0], d))
+                else:
+                    self.given.setdefault(instrument, []).append((a, b, self._on(instrument, b, [(eff, 0, d)])[0][2]))
+                    self.gap[instrument] = max(b, self.gap.get(instrument, -math.inf))
+                return True
+        return False
+
+    def replay_untimed(self, of) -> None:
+        """``LiveSplits.replay_untimed``, after the table's dividends are seeded: ``of``, the rows' `_cash_of`."""
+        for word in (w for words in of for w in (words or "").split() if w[0] != "?"):
+            e, d = word.lstrip("=").split(":")
+            a = float(e), float(d)
+            if word[0] == "=" and a in self.applied.get(None, ()):
+                continue  # an earlier row had it
+            hit = next((x for x in self.pending.get(None, ()) if (x[0], x[2]) == a), None)
+            if hit is not None:
+                self.pending[None].remove(hit)
+            self.applied.setdefault(None, []).append(a)
 
     def replayed(self, instrument) -> None:
-        """After a log's rows: a dividend that rows passed over though it was known by then may have been left out on
-        purpose, or paid in a ``_cash`` nothing explains: asked. One announced after the last row is only late."""
-        last = self.splits.prev.get(instrument, -math.inf)
+        """After a log's rows: a dividend that rows without a `_cash_of` passed over though it was known by then may have
+        been left out on purpose, or paid in a ``_cash`` nothing explains: asked. One announced after them is only late,
+        and so is one that no row names."""
+        last = self.unnamed.pop(instrument, -math.inf)
         for e, n, d in self.pending.get(instrument, ()):
             if max(e, self.splits.known.get(n, -math.inf)) <= last:
                 self.gap[instrument] = max(e, self.gap.get(instrument, -math.inf))
@@ -1310,20 +1397,25 @@ NONE, NOT_SAID = "-", ""  # a log's `_split_of` for a row that applied no split,
 _SPLIT_OF = re.compile(r"-|(=?-?\d+:\d[\d.e+-]*|\?:\d[\d.e+-]*|\?)( (=?-?\d+:\d[\d.e+-]*|\?:\d[\d.e+-]*|\?))*")
 
 
-def split_of(v) -> str | None:
-    """A cell of a log's `_split_of`: the splits it names, "" for none, and None for a blank, a row of an older log."""
+def split_of(v, name="_split_of", what="splits each row applied") -> str | None:
+    """A cell of a log's `_split_of`: the splits it names, "" for none, and None for a blank, a row of an older log.
+    Another ``name``: a cell of its `_cash_of`, in the same words."""
     if v is None or v is _pandas().NaT or v is _pandas().NA or (isinstance(v, float) and math.isnan(v)) or (
             isinstance(v, str) and not v.strip()):
         return None
     if not isinstance(v, str) or _SPLIT_OF.fullmatch(v) is None:
-        raise ValueError(f"`_split_of` is {v!r}: that column of a live log names the splits each row applied, as "
+        raise ValueError(f"`{name}` is {v!r}: that column of a live log names the {what}, as "
                          "`live.log` writes them, and is blank in a row of an older log. Give it as it was written, or "
                          "leave the column out")
     return "" if v == NONE else v
 
 
+def cash_of(v) -> str | None:
+    return split_of(v, "_cash_of", "dividends each row paid")
+
+
 def names_in(cells) -> list:
-    """The splits that cells of a log's `_split_of` say were applied, ``[(effective, q)]``."""
+    """The splits that cells of a log's `_split_of` say were applied, ``[(effective, q)]``, or its `_cash_of`'s dividends."""
     words = [w.split(":") for cell in cells if cell for w in cell.split() if w[0] not in "=?"]
     return [(float(e), float(q)) for e, q in words]
 
@@ -2288,6 +2380,7 @@ class SplitsMixin:
 
     def __init__(self, signal, stream, universe, clock=None):
         self._log_of: list = []  # each logged row's `_split_of`
+        self._log_cash_of: list = []  # and its `_cash_of`, with dividends
         super().__init__(signal, stream, universe, clock)
         self._check_names(self._universe)
 
@@ -2376,7 +2469,7 @@ class SplitsMixin:
         and the ones after the last row stay pending; a strategy that doesn't adjust takes the table only for it.
         The ``_split`` derived for each row joins the long table's columns: the result's trades need it. With
         dividends, ``_cash`` the same way."""
-        from .orders import CASH_INPUT, SPLIT_INPUT, SPLIT_OF, _quiet_events, action_inputs
+        from .orders import CASH_INPUT, CASH_OF, SPLIT_INPUT, SPLIT_OF, _quiet_events, action_inputs
         from .panel import named
         events = dict(events or {})
         told = events.get("actions")  # with the dividends the engine has been told of: the account may not have been
@@ -2389,6 +2482,12 @@ class SplitsMixin:
             for inst, v in zip(data.index.get_level_values(1), data[SPLIT_OF]):
                 cells.setdefault(inst, []).append(split_of(v))
             self._live_splits().named = {inst: names_in(v) for inst, v in cells.items()}
+        pays = CASH_INPUT in action_inputs(self.signal) and CASH_INPUT in getattr(data, "columns", ())
+        if pays and CASH_OF in data.columns:
+            cells = {}
+            for inst, v in zip(data.index.get_level_values(1), data[CASH_OF]):
+                cells.setdefault(inst, []).append(cash_of(v))
+            self._live_splits().cash.named = {inst: names_in(v) for inst, v in cells.items()}
         if self.signal.splits and "actions" in events:
             table = events["actions"] if self.signal.ir.takes_actions else events.pop("actions")
             ev = _quiet_events(table)
@@ -2418,13 +2517,13 @@ class SplitsMixin:
         if not self.signal.splits:
             return super()._feed(data, events)
         missing = [n for n in action_inputs(self.signal) if n not in getattr(data, "columns", ())]
-        if CASH_INPUT in action_inputs(self.signal) and CASH_INPUT not in missing:
+        if pays:
             dividends = self._live_splits().cash
             dividends.replaying = True
             try:
                 fed = self._feed_rows(data, events, given, missing)
             finally:
-                dividends.replaying = False
+                dividends.replaying, dividends.named = False, {}
             for inst in self._lanes:
                 dividends.replayed(inst)
             self._live_splits()._dump()
@@ -2495,30 +2594,37 @@ class SplitsMixin:
         if self.signal.splits:  # the rows' `_split` are committed with them
             self._live_splits().catch_up(self._ticks - 1, self._lanes)
             self._live_splits().took(self._ticks)
-            from .orders import CASH_INPUT, SPLIT_INPUT, SPLIT_OF
-            of = {}
+            from .orders import CASH_INPUT, CASH_OF, SPLIT_INPUT, SPLIT_OF
+            of, paid = {}, {}
             for inst, row in rows.items():
                 q, d = (row.get(n) if hasattr(row, "get") else None for n in (SPLIT_INPUT, CASH_INPUT))
                 words = split_of(row[SPLIT_OF]) if hasattr(row, "keys") and SPLIT_OF in row else None
-                of[inst] = self._live_splits().commit(inst, self._last_us, None if q is None else float(q), words,
-                                                      None if d is None else float(d))
+                names = cash_of(row[CASH_OF]) if d is not None and CASH_OF in row else None
+                sp = self._live_splits()
+                of[inst] = sp.commit(inst, self._last_us, None if q is None else float(q), words,
+                                     None if d is None else float(d), names)
+                paid[inst] = None if sp.cash is None else sp.cash.said
+            if self.signal.dividends is not None:
+                self._log_cash_of += [paid[inst] for inst in self._log_inst[len(self._log_of):]]
             self._log_of += [of[inst] for inst in self._log_inst[len(self._log_of):]]
             self._log_cache = None
 
     @property
     def log(self):
         """``LivePanel.log``; for a program whose broker splits, with a column `_split_of` that names the splits each row
-        applied (``LiveSplits.commit``), so that ``warmup(live.log, actions=...)`` needn't guess. A backtest doesn't
-        read it."""
-        from .orders import SPLIT_OF
+        applied (``LiveSplits.commit``), and with dividends `_cash_of`, those each row paid, so that
+        ``warmup(live.log, actions=...)`` needn't guess. A backtest doesn't read them."""
+        from .orders import CASH_OF, SPLIT_OF
         out = super().log
         if self.signal.splits:
             out[SPLIT_OF] = np.array(self._log_of, dtype=object)
+        if self.signal.dividends is not None:
+            out[CASH_OF] = np.array(self._log_cash_of, dtype=object)
         return out
 
     def _warmup_state(self) -> tuple:
         logs, fields = super()._warmup_state()
-        return [*logs, self._log_of], fields
+        return [*logs, self._log_of, self._log_cash_of], fields
 
 
 class LivePanelStrategy(SplitsMixin, LivePanel):
