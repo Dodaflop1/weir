@@ -1245,9 +1245,10 @@ The usual causes:
 
 A stop that is missing on some bars of a trade, but not on all, isn't counted.
 Neither is a trail that waits for its `activate=` price, a trade that opened
-and closed before any close, nor one already open when the data begin. If
-some trades are meant to have no stop, the warning can be ignored. It comes
-once per backtest, with the count and the first trade."""
+and closed before any close, one already open when the data begin, nor one
+still open when they end: its stop may not have been due yet. If some trades
+are meant to have no stop, the warning can be ignored. It comes once per
+backtest, with the count and the first such trade."""
 
 
 EXPLANATIONS["W0957"] = """Runtime warning: an entry that can never open a trade.

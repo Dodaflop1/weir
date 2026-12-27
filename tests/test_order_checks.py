@@ -29,6 +29,11 @@ def frame(sig, lvl=nan, px=100.0, exit_=0.0):
                          "lvl": np.broadcast_to(lvl, n), "out": np.broadcast_to(exit_, n)})
 
 
+def out(n):
+    """An exit asked for at the last close but one, so that every trade is closed."""
+    return [0.0] * (n - 2) + [1.0, 0.0]
+
+
 def make(orders, **kw):
     kw.setdefault("size", units(1))
 
@@ -56,7 +61,7 @@ class NoStop(unittest.TestCase):
 
     def test_a_trade_that_never_had_one(self):
         self.assertEqual(self.one([nan] * 5), [
-            "W0949: `checked` sets `stop=`, but 1 of its 1 trades never had one (the first opened at 1): at every close "
+            "W0949: `checked` sets `stop=`, but 1 of its 1 closed trades never had one (the first opened at 1): at every close "
             "of the trade the stop was NaN, or the target beside it was. Give both a value at every close from the one that "
             "decides the entry on, or use `frozen=True`, or leave `stop=` out"])
 
@@ -69,59 +74,69 @@ class NoStop(unittest.TestCase):
         self.assertEqual(len(self.one([nan, 90.0, 90.0, 90.0, 90.0], frozen=True)), 1)
 
     def test_a_blank_target_keeps_the_stop_out(self):
-        s = make(lambda c, sg, lv, x, t: Orders(entry=sg, stop=c * 0.9, target=lv))
-        self.assertEqual(len(told(s, frame([1, 0, 0, 0]))), 1)
-        self.assertEqual(told(s, frame([1, 0, 0, 0], 120.0)), [])
+        s = make(lambda c, sg, lv, x, t: Orders(entry=sg, stop=c * 0.9, target=lv, exit=x > 0.0))
+        self.assertEqual(len(told(s, frame([1, 0, 0, 0], exit_=out(4)))), 1)
+        self.assertEqual(told(s, frame([1, 0, 0, 0], 120.0, exit_=out(4))), [])
 
-    def test_an_open_trade_counts(self):
-        self.assertEqual(len(self.one([nan] * 5, exit_=0.0)), 1)
+    def test_an_open_trade_does_not_count(self):
+        """Not yet: the stop may be due later, as this one from the trade's fifth bar on. Once closed, a trade counts."""
+        self.assertEqual(self.one([nan] * 5, exit_=0.0), [])
+
+        def late(c, s, lv, x, t):
+            return Orders(entry=s, exit=x > 0.0, stop=where(t.bars >= 5.0, c * 0.9, nan))
+        for bars, out, told_ in ((4, nan, 0), (12, nan, 0), (12, 3, 1), (12, 9, 0)):
+            df = frame([1.0] + [0.0] * (bars - 1), exit_=[float(i == out) for i in range(bars)])
+            self.assertEqual(len(told(make(late), df)), told_, (bars, out))
+        # an open trade after a closed one that never had a stop: 1 of 1, not of 2
+        got = told(make(late), frame([1, 0, 0, 1, 0, 0], exit_=[0, 0, 1, 0, 0, 0]))
+        self.assertIn("1 of its 1 closed trades", got[0])
 
     def test_each_trade_by_itself(self):
         """Two trades with a stop and one without, a reversal between them."""
         lvl = [90.0, 90.0, nan, nan, nan, 90.0, 90.0, 90.0]
-        got = told(make(lambda c, s, lv, x, t: Orders(entry=s, stop=lv, when_in_position="reverse")),
-                   frame([1, 0, -1, 0, 1, 0, 0, 0], [v if v != v or i > 4 or i < 2 else 110.0 for i, v in enumerate(lvl)]))
+        got = told(make(lambda c, s, lv, x, t: Orders(entry=s, stop=lv, exit=x > 0.0, when_in_position="reverse")),
+                   frame([1, 0, -1, 0, 1, 0, 0, 0], [v if v != v or i > 4 or i < 2 else 110.0 for i, v in enumerate(lvl)], exit_=out(8)))
         self.assertEqual(len(got), 1)
-        self.assertIn("1 of its 3 trades never had one (the first opened at 3)", got[0])
+        self.assertIn("1 of its 3 closed trades never had one (the first opened at 3)", got[0])
 
     def test_what_is_left_out(self):
         """No `stop=`; a trail that waits for its activation; a trade that a close never saw; a breakeven's floor."""
-        df = frame([1, 0, 0, 0, 0])
-        for orders in (lambda c, s, lv, x, t: Orders(entry=s),
-                       lambda c, s, lv, x, t: Orders(entry=s, stop=trail(from_entry(0.01), activate=from_entry(0.5))),
-                       lambda c, s, lv, x, t: Orders(entry=s, stop=lv, exit_on_close=lag(s, 1) > 0.0),
-                       lambda c, s, lv, x, t: Orders(entry=s, stop=from_entry(-0.1))):
+        df = frame([1, 0, 0, 0, 0], exit_=out(5))
+        for orders in (lambda c, s, lv, x, t: Orders(entry=s, exit=x > 0.0),
+                       lambda c, s, lv, x, t: Orders(entry=s, exit=x > 0.0, stop=trail(from_entry(0.01), activate=from_entry(0.5))),
+                       lambda c, s, lv, x, t: Orders(entry=s, exit=x > 0.0, stop=lv, exit_on_close=lag(s, 1) > 0.0),
+                       lambda c, s, lv, x, t: Orders(entry=s, exit=x > 0.0, stop=from_entry(-0.1))):
             self.assertEqual(told(make(orders), df), [])
-        self.assertEqual(len(told(make(lambda c, s, lv, x, t: Orders(entry=s, stop=trail(lv))), df)), 1)
+        self.assertEqual(len(told(make(lambda c, s, lv, x, t: Orders(entry=s, exit=x > 0.0, stop=trail(lv))), df)), 1)
 
     def test_rows_without_prices_say_nothing(self):
         """The entry fills, and no close with prices comes before the data ends: the stop had no close to be read at."""
-        df = frame([1, 0, 0], [nan, 90.0, 90.0])
+        df = frame([1, 0, 0], [nan, 90.0, 90.0])  # (and it is still open)
         df.loc[2, ["open", "high", "low", "close"]] = nan
         self.assertEqual(told(make(lambda c, s, lv, x, t: Orders(entry=s, stop=lv)), df), [])
 
     def test_an_add_belongs_to_its_trade(self):
         got = told(make(lambda c, s, lv, x, t: Orders(entry=s, stop=lv, pyramiding=3, exit=part(x))),
-                   frame([1, 1, 1, 0, 0, 0], [nan, 90.0, nan, nan, nan, nan]))
+                   frame([1, 1, 1, 0, 0, 0], [nan, 90.0, nan, nan, nan, nan], exit_=out(6)))
         self.assertEqual(got, [])
-        got = told(make(lambda c, s, lv, x, t: Orders(entry=s, stop=lv, pyramiding=3, exit=part(x))), frame([1, 1, 1, 0, 0]))
-        self.assertIn("1 of its 1 trades", got[0])
+        got = told(make(lambda c, s, lv, x, t: Orders(entry=s, stop=lv, pyramiding=3, exit=part(x))), frame([1, 1, 1, 0, 0], exit_=out(5)))
+        self.assertIn("1 of its 1 closed trades", got[0])
 
     def test_a_panel(self):
-        s = make(lambda c, sg, lv, x, t: Orders(entry=sg, stop=lv), sleeves=2)
+        s = make(lambda c, sg, lv, x, t: Orders(entry=sg, stop=lv, exit=x > 0.0), sleeves=2)
         t = pd.date_range("2024-01-01", periods=5, freq="1h", tz="UTC")
-        a, b = frame([1, 0, 0, 0, 0], 90.0).set_index(t), frame([0, 1, 0, 0, 0]).set_index(t)
+        a, b = frame([1, 0, 0, 0, 0], 90.0, exit_=out(5)).set_index(t), frame([0, 1, 0, 0, 0], exit_=out(5)).set_index(t)
         df = pd.concat({"A": a, "B": b}, names=["inst", "t"]).swaplevel().sort_index()
         got = told(s, df)
         self.assertEqual(len(got), 1)
-        self.assertIn("1 of its 2 trades never had one (the first opened at 2024-01-01 02:00:00+00:00)", got[0])
+        self.assertIn("1 of its 2 closed trades never had one (the first opened at 2024-01-01 02:00:00+00:00)", got[0])
 
     def test_the_stop_that_reads_open_r(self):
-        got = told(make(lambda c, s, lv, x, t: Orders(entry=s, stop=where(t.open_r > 1.0, c * 0.95, c * 0.9))),
-                   frame([1, 0, 0, 0]))
-        self.assertIn("1 of its 1 trades", got[0])
+        got = told(make(lambda c, s, lv, x, t: Orders(entry=s, exit=x > 0.0, stop=where(t.open_r > 1.0, c * 0.95, c * 0.9))),
+                   frame([1, 0, 0, 0], exit_=out(4)))
+        self.assertIn("1 of its 1 closed trades", got[0])
         self.assertEqual(told(make(lambda c, s, lv, x, t: Orders(
-            entry=s, stop=where(both(t.in_position, t.open_r > 1.0), c * 0.95, c * 0.9))), frame([1, 0, 0, 0])), [])
+            entry=s, exit=x > 0.0, stop=where(both(t.in_position, t.open_r > 1.0), c * 0.95, c * 0.9))), frame([1, 0, 0, 0], exit_=out(4))), [])
 
 
 class DeadEntry(unittest.TestCase):

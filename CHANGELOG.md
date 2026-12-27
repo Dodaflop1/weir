@@ -22,7 +22,7 @@ What changed in each release of Weir (`weir-signals` on PyPI and crates.io), wri
   - `exit=part(0.5)` sells half of what is held at the next open. The stop and the targets keep working on the rest.
 
   `res.trades` keeps one row per trade, with its number of purchases (`entries`) and sales (`exit_fills`). `res.trades_by_entry()` splits the same money purchase by purchase, as TradingView lists trades. New warning: W0956 (a target whose piece rounded to 0 lots, so it was joined to the next one). W0232 refuses options out of range, and W0405 refuses these with `capacity=` or `margin=`. Both engines give the same results bit for bit, live included. These strategies save as **file format 32**, which 0.9.0 and older refuse. Every other strategy keeps its file format and its results.
-- **Two new warnings** about orders that don't do what they say ([design 0036](docs/design/0036-order-layer-v2.md)). W0949: the strategy sets `stop=`, but some of its trades never had a stop, because it was missing (NaN) the whole time. W0957: the entry can never open a trade, because it waits for something only an open trade has. Results don't change. (Proposed wording.)
+- **Two new warnings** about orders that don't do what they say ([design 0036](docs/design/0036-order-layer-v2.md)). W0949: the strategy sets `stop=`, but some of its closed trades never had a stop, because it was missing (NaN) the whole time. W0957: the entry can never open a trade, because it waits for something only an open trade has. Results don't change. (Proposed wording.)
 
 ## 0.9.0 (December 2026)
 

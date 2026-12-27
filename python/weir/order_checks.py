@@ -35,9 +35,9 @@ def warn(strategy, res, stacklevel=3) -> None:
 
 # --- W0949 ---------------------------------------------------------------------------------------------------------
 def without_stop(col, scaled=False, capped=False) -> tuple:
-    """(each trade's first bar, whether it never had a stop) from one instrument's columns, the open trade included. A
-    trade is told by the closes with prices at which it was held: one that opened and closed inside a bar, or that was
-    held before the first bar, isn't counted. ``capped``: a volume cap can leave the rest of an exit to the next open,
+    """(each closed trade's first bar, whether it never had a stop) from one instrument's columns. A trade still open at
+    the end is left out: its stop may not have been due yet. A trade is told by the closes with prices at which it was
+    held: one that opened and closed inside a bar, or that was held before the first bar, isn't counted. ``capped``: a volume cap can leave the rest of an exit to the next open,
     with its brackets off on purpose; those closes don't count."""
     held = col("position") != 0.0
     new = ~np.isnan(col("entry_price"))
@@ -50,7 +50,8 @@ def without_stop(col, scaled=False, capped=False) -> tuple:
     n = int(trade[-1]) if len(trade) else 0
     counted = np.bincount(trade[seen], minlength=n + 1) > 0
     had = np.bincount(trade[held & ~np.isnan(col("stop"))], minlength=n + 1) > 0
-    return np.flatnonzero(new), (counted & ~had)[1:]
+    closed = n - int(n > 0 and held[-1])
+    return np.flatnonzero(new)[:closed], (counted & ~had)[1:closed + 1]
 
 
 def warn_no_stop(strategy, res, broker, stacklevel) -> None:
@@ -70,7 +71,7 @@ def warn_no_stop(strategy, res, broker, stacklevel) -> None:
             first = when if first is None or when < first else first
     if hit:
         warnings.warn(
-            f"W0949: `{strategy.name}` sets `stop=`, but {hit} of its {count} trades never had one (the first opened at "
+            f"W0949: `{strategy.name}` sets `stop=`, but {hit} of its {count} closed trades never had one (the first opened at "
             f"{first}): at every close of the trade the stop was NaN, or the target beside it was. Give both a value at "
             "every close from the one that decides the entry on, or use `frozen=True`, or leave `stop=` out", WeirWarning,
             stacklevel=stacklevel)
