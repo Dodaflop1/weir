@@ -227,6 +227,38 @@ class GivenThenPushed(unittest.TestCase):
             push(live, 5, 0.75)
         self.assertEqual(live.state_bytes(), before)
 
+    def test_the_message_says_to_push_the_split_first(self):
+        # the ex-date's bar is missing, and the next row gave both: 0.25 is $0.50 a share before the 2-for-1
+        for engine in ENGINES:
+            for prog, more in ((hold, {}), (adjusts, {"t": T[8]})):
+                with self.subTest(engine=engine, prog=prog.name):
+                    live = prog.live(engine=engine)
+                    for i in range(5):
+                        cash(live, i, **({"t": T[i]} if more else {}))
+                    cash(live, 8, _split=2.0, _cash=0.25, **more)
+                    before = live.state_bytes()
+                    with self.assertRaisesRegex(ValueError, "a split of 2 that wasn't pushed.*push the split first"):
+                        push(live, 5, 0.5, known=4)
+                    self.assertEqual(live.state_bytes(), before)
+                    push(live, 8, q=2.0, known=4)
+                    # an adjusting program's prices weren't told in time: late there, and paid once all the same
+                    self.assertEqual(quiet(push, live, 5, 0.5, known=4)[1], ["W0917"] if more else [])
+                    self.assertEqual(cash(live, 9, **({"t": T[9]} if more else {})), WANT[9])
+        # and nothing about a split where there is none
+        with self.assertRaisesRegex(ValueError, r"this one is more\. Nothing was changed$"):
+            push(self.given("python", 0.5), 5, 0.75)
+
+    def test_another_amount_is_another_dividend(self):
+        # two on one day are both paid; `_cash=` on the ex-date's update is how an amount is corrected
+        for engine in ENGINES:
+            for given, want in (({}, 10_110.0), ({"_cash": 0.6}, 10_060.0)):
+                live = hold.live(engine=engine)
+                for i in range(5):
+                    cash(live, i)
+                push(live, 5, 0.5)
+                self.assertEqual(quiet(push, live, 5, 0.6, known=4)[1], [])
+                self.assertEqual([cash(live, 5, **given), cash(live, 6)], [want] * 2)
+
     def test_a_dividend_of_another_row(self):
         live = self.given("python", 0.5)
         self.assertEqual(quiet(push, live, 4, 0.5)[1], [])  # perhaps in row 5's `_cash`: asked

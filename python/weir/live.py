@@ -1128,9 +1128,13 @@ class LiveDividends:
     def contradicts(self, instrument, eff, d, label) -> None:
         for a, b, left in self.given.get(instrument, ()):
             if a < eff <= b and b > self.gap.get(instrument, -math.inf) and not self._part(instrument, eff, d, b, left):
+                split = next((q for _, at, q in self.splits.given.get(instrument, ()) if at == b), None)
                 raise ValueError(f"the dividend of {d:g} for `{label}` effective at {_iso_us(eff)} contradicts the "
                                  f"`_cash` given on its row, at {_iso_us(b)}: {left:g} of that isn't explained by the "
-                                 "dividends pushed, and this one is more. Nothing was changed")
+                                 "dividends pushed, and this one is more. Nothing was changed" + (
+                                     "" if split is None else f". That row's `_split` has a split of {split:g} that "
+                                     "wasn't pushed: `_cash` is per share after it, so if the dividend came before the "
+                                     "split, push the split first, then the dividend"))
 
     def _part(self, instrument, eff, d, b, left) -> bool:
         """Whether a dividend can be one of those that make up ``left`` of the ``_cash`` given on the row at ``b``."""

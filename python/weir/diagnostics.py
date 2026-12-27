@@ -915,8 +915,11 @@ before, and so does a warmup with that table.
 
 With `dividends="cash"`, a dividend pushed again (the same instrument,
 effective time and cash) is ignored in the same way: it would be paid twice.
-Push two equal dividends on one date as one, of their sum. (Code from design
-0020's W0214-W0219.)"""
+Push two equal dividends on one date as one, of their sum. A dividend of
+another amount for the same date isn't a repeat: both are paid, with no
+warning, because a company can pay two on one day. So don't correct an
+amount by pushing the right one: give the right `_cash=` on the ex-date's own
+`update`, which is then what is paid. (Code from design 0020's W0214-W0219.)"""
 
 
 EXPLANATIONS["W0977"] = """Runtime warning: a statistic needs more periods, or periods that don't overlap.
