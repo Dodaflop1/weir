@@ -1122,6 +1122,31 @@ class TrainingSet:
         y = self._plan.run(rows, leaves, _engine(engine))
         return TrainingFrame(self, layout, rows, labels, tz, X, y, (leaves_layout, leaves))
 
+    def _refuse_dates_alone(self, rows, times, zone, data) -> None:
+        """One instrument's intraday bars that all carry their date alone: every bar of a day would be known ``bar`` after
+        midnight. Refused only where it is certain: ticks may share a timestamp, but not all of them at midnight."""
+        import pandas as pd
+
+        from . import evaluation, index_order
+        if rows.bar >= 86_400e6 or not (np.diff(rows.us) == 0).any():
+            return
+        own = times if zone is None or times.tz is None else times.tz_convert(zone)
+        dates = next((t for t in (own, times if times.tz is None else times.tz_convert("UTC")) if (t == t.normalize()).all()),
+                     None)
+        if dates is None:
+            return
+        fixes = []
+        if isinstance(data, pd.DataFrame) and dates is own:  # `data`: only where the times are its index
+            for name, col in data.items():
+                level = pd.Index(col.unique())
+                clock = evaluation._clock_times(level)
+                if clock or index_order._says(name, evaluation._CLOCK_NAME) and evaluation._clock_numbers(level.tolist()):
+                    fixes.append(_dated(times, level, clock, column=name))
+        fix = f": `data.index = {fixes[0]}`" if len(fixes) == 1 else ""
+        raise ValueError(f"`{self.name}`: the times of day are missing. Rows share a timestamp, and every timestamp is a date "
+                         f"alone, such as {dates[0]:%Y-%m-%d}, so with bars shorter than a day every row would count as known "
+                         f"one bar after midnight. Give each row its bar's date and time of day{fix}")
+
     def _refuse_times_of_day(self, layout, data, cols) -> None:
         """One instrument's rows indexed by (date, time of day), or a table of dates by times, would be laid out as a
         panel whose instruments are 09:30, 12:30, ...: the next row would be the same time on the next day, and every row
@@ -1200,6 +1225,12 @@ class TrainingSet:
         us = np.asarray(us, dtype=np.float64)
         rows = Rows(us, 0.0, lane, t, lanes, times, layout, self._delistings(layout, data, cols, us, lane, lanes))
         rows.bar = self._bar(bar)
+        if layout.kind is None:  # a panel with a repeated (timestamp, instrument) pair has been refused
+            zone = getattr(level, "tz", None)
+            if layout.index is not level and names:  # from a column, whose own time zone `level` no longer has
+                kind = getattr(frames.source(data)[0].get(inputs[names[0]][0], cols.get(inputs[names[0]][0])), "dtype", None)
+                zone = getattr(kind, "tz", None) or getattr(kind, "time_zone", None)
+            self._refuse_dates_alone(rows, level, zone, data if layout.index is level else None)
         return rows, index, getattr(level, "tz", None)
 
     def _delistings(self, layout, data, cols, us, lane, lanes: int) -> np.ndarray:
@@ -1242,9 +1273,9 @@ class TrainingSet:
                          "bar=\"1D\". If the bars differ in length, give the longest (\"31D\" for monthly bars)")
 
 
-def _dated(dates, times, clock: bool) -> str | None:
+def _dated(dates, times, clock: bool, column=None) -> str | None:
     """The code that makes the times of a (date, time of day) index ``data.index``, or None where the way they are
-    written doesn't settle it."""
+    written doesn't settle it. ``column``: the times of day are in that column, beside an index of dates."""
     import pandas as pd
 
     from .evaluation import _clock_numbers
@@ -1252,13 +1283,15 @@ def _dated(dates, times, clock: bool) -> str | None:
         return None
     zone = "" if dates.tz is None else f'.tz_localize("{dates.tz}")'
     if clock and times.dtype.kind == "m":
-        return "data.index.get_level_values(0) + data.index.get_level_values(1)"
+        return ("data.index.get_level_values(0) + data.index.get_level_values(1)" if column is None else
+                f"pd.DatetimeIndex(data.index) + pd.to_timedelta(data[{checks._quoted(column)}].to_numpy())")
+    pairs = "data.index" if column is None else f"zip(data.index, data[{checks._quoted(column)}])"
     if clock:
-        return f'pd.to_datetime([f"{{d:%Y-%m-%d}} {{t}}" for d, t in data.index]){zone}'
+        return f'pd.to_datetime([f"{{d:%Y-%m-%d}} {{t}}" for d, t in {pairs}]){zone}'
     if not _clock_numbers(times.tolist()):
         return None
     digits, form = (6, "%H%M%S") if max(map(float, times)) >= 10_000 else (4, "%H%M")
-    return (f'pd.to_datetime([f"{{d:%Y-%m-%d}} {{int(t):0{digits}d}}" for d, t in data.index], '
+    return (f'pd.to_datetime([f"{{d:%Y-%m-%d}} {{int(t):0{digits}d}}" for d, t in {pairs}], '
             f'format="%Y-%m-%d {form}"){zone}')
 
 

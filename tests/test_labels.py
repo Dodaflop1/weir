@@ -1147,6 +1147,62 @@ class Panels(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r'can\'t tell .*`data.columns.name = "instrument"`'):
             f.frame(close=wide.rename_axis(columns=None), bar="1D")
 
+    def test_dates_alone_repeated_for_each_bar(self):
+        """One instrument indexed by the date, with the time of day in another column or nowhere: the 15:30 bar was known at
+        01:00. Refused where it is certain; ticks that share a timestamp are fine."""
+        import datetime as dt
+        import re
+        days = pd.date_range("2024-01-01", periods=12)
+
+        @training_set
+        def f(close: Price):
+            return TrainingSet({"m": close / lag(close, 1)}, {"y": fwd_return(close, 1)})
+
+        @training_set
+        def timed(t: Time, close: Price):
+            return TrainingSet({"m": close / lag(close, 1)}, {"y": fwd_return(close, 1)})
+
+        def rows(index, **columns):
+            return pd.DataFrame({"close": 100.0 + np.arange(36), **columns}, index=index)
+        each = days.repeat(3)
+        clock = [dt.time(9, 30), dt.time(12, 30), dt.time(15, 30)] * 12
+        for name, df in (
+                ("times", rows(each, clock=clock)), ("text", rows(each, at=["9:30", "12:30", "15:30"] * 12)),
+                ("numbers", rows(each, time=[930, 1230, 1530] * 12)),
+                ("durations", rows(each, since=pd.to_timedelta(["9h", "12h", "15h"] * 12))),
+                ("New York", rows(each.tz_localize("America/New_York"), clock=clock)),
+                ("date objects", rows(pd.Index([d.date() for d in each], dtype=object), clock=clock)),
+                ("another number column", rows(each, clock=clock, volume=[930, 1230, 1530] * 12))):
+            with self.subTest(name):
+                with self.assertRaisesRegex(ValueError, "times of day are missing.*such as 2024-01-01,") as e:
+                    f.frame(df, bar="1h")
+                data = df.copy()
+                exec(re.search(r"time of day: `(data\.index = .*)`$", str(e.exception)).group(1), {"pd": pd, "data": data})
+                self.assertEqual([(t.hour, t.date()) for t in data.index[:4]],
+                                 [(9, days[0].date()), (12, days[0].date()), (15, days[0].date()), (9, days[1].date())])
+                self.assertEqual(data.index.tz is None, name != "New York")
+                fr = f.frame(data, bar="1h")
+                self.assertEqual(fr.t1["y"].iloc[0], data.index[2] + pd.Timedelta("1h"))
+        utc = each.tz_localize("UTC")
+        for name, g, df in (  # refused, with no line to give
+                ("nothing holds them", f, rows(each)), ("two columns do", f, rows(each, a=clock, b=clock)),
+                ("minutes", f, rows(each, minute=[70, 75, 80] * 12)), ("midnights in UTC", f, rows(utc.tz_convert("America/New_York"))),
+                ("a Time column", timed, rows(range(36), t=each)),
+                ("a Time column in New York", timed, rows(range(36), t=each.tz_localize("America/New_York")))):
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "such as 2024-01-01,.* date and time of day$"):
+                g.frame(df, bar="1h")
+        minutes = pd.date_range("2024-01-01", periods=12, freq="1min").repeat(3)  # the first is a midnight
+        for name, g, df, bar in (
+                ("ticks", f, rows(minutes), "1min"), ("ticks in a column", timed, rows(range(36), t=minutes), "1min"),
+                ("one row away from midnight", f, rows(each[:-1].append(each[-1:] + pd.Timedelta("1s"))), "1h"),
+                ("daily bars, repeated", f, rows(each), "1D"),
+                ("one bar a day", f, rows(pd.date_range("2024-01-01", periods=36)), "1h")):
+            with self.subTest(name):
+                self.assertGreater(len(g.frame(df, bar=bar).X), 30)
+        panel = pd.concat({n: rows(each, clock=clock)[["close"]] for n in "AB"}, names=["i", "t"]).swaplevel()
+        with self.assertRaisesRegex(ValueError, r"duplicate \(timestamp, instrument\) pair"):  # any repeat, on a panel
+            f.frame(panel, bar="1h")
+
     def test_dates_as_whole_numbers_warn_whatever_the_function_reads(self):
         """20240101 counts as 20 seconds after 1970 began. `frame()` reads the rows' times itself, so it says so also for a
         function without a `Time` input, and once for one with it."""
