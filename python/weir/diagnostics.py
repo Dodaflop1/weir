@@ -955,6 +955,35 @@ A score function of your own can set
 design 0025 uses that.)"""
 
 
+EXPLANATIONS["W0978"] = """Runtime warning: `bar=` looks too short for the data.
+
+`my_set.frame(data, bar="1h")` reads from `bar=` when each row, and so each
+label, is known. With daily bars and `bar="1h"`, a label counts as known 23
+hours too early, and a model can train on it before anyone could.
+
+**The rule.** Weir warns, once per call, when for one instrument
+- at least 90% of its rows, and at least 10, are followed by a gap longer than
+  the bar, and
+- one length of gap is usual: at least 20% of its gaps are exactly that long.
+
+So nights, weekends, holidays and half days don't warn, nor does a stock that
+trades in few of its minutes: its gaps are of many lengths. Daily bars stamped
+when the session opens, with the session's length (`bar="390min"`), don't
+either: a bar of 3 to 24 hours, rows a day apart, and none at midnight.
+
+**What it misses.** A bar that is a little short (`"30D"` for months of 31
+days); a few long bars among many short ones; irregular data, such as ticks;
+a wrong length of 3 hours or more for daily bars stamped at the open.
+
+**When it is wrong.** If every short bar really has a break after it, nothing
+in the data tells it from a wrong `bar=`: one closing auction a day given as
+`"1min"`, a morning and an afternoon bar with lunch between them, or weekly
+bars of five days. Then `bar=` is right: silence this code.
+
+The bar can also come from a timeframe or an event input that declares it.
+Give the real length, the longest one where lengths differ."""
+
+
 EXPLANATIONS["W0980"] = """Runtime warning: an old `exchange_calendars` ends the CME day an hour late.
 
 A `CMES` calendar (or `CME`, `CBOT`, `COMEX` or `NYMEX`, which are the same
@@ -1190,8 +1219,10 @@ Bars are intervals: two bars at one time are usually a file appended twice,
 or bars stamped in local time across a daylight-saving change (the hour
 repeats when the clocks go back). Ticks may share a microsecond (design 0003),
 so only programs that fill on bars check this, and only one instrument's
-data: a panel already refuses a duplicate (timestamp, instrument) pair. Drop
-the duplicates, or stamp the bars in UTC.
+data: a panel already refuses a duplicate (timestamp, instrument) pair. A
+training set's `frame()` gives it for one instrument's rows that repeat a
+whole earlier row, its time and every value. Drop the duplicates, or stamp
+the bars in UTC.
 
 """ + _DATA_CHECKS.format(code="W0930")
 

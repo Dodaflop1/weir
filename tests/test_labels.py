@@ -1203,6 +1203,86 @@ class Panels(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"duplicate \(timestamp, instrument\) pair"):  # any repeat, on a panel
             f.frame(panel, bar="1h")
 
+    def said(self, data, bar, **kw):
+        @training_set
+        def f(close: Price):
+            return TrainingSet({"m": close / lag(close, 1)}, {"y": fwd_return(close, 1)})
+        if not isinstance(data, pd.DataFrame):
+            data = pd.DataFrame({"close": 100.0 + np.arange(len(data)) % 7}, index=data)
+        with warnings.catch_warnings(record=True) as got:
+            warnings.simplefilter("always")
+            f.frame(data, bar=bar, **kw)
+        self.assertTrue(all(w.filename == __file__ for w in got))
+        return [str(w.message) for w in got]
+
+    @staticmethod
+    def sessions(freq, days=150):
+        """Bars of New York's hours, in UTC: 14:30 to 21:00 on weekdays, with a holiday every 40 days and half days."""
+        out = []
+        for i, day in enumerate(pd.date_range("2024-01-01", periods=days, freq="B")):
+            if i % 40 != 7:
+                out.append(pd.date_range(day + pd.Timedelta("14h30min"), day + pd.Timedelta("18h" if i % 40 == 9 else "21h"),
+                                         freq=freq, inclusive="left"))
+        return out[0].append(out[1:])
+
+    def test_a_bar_too_short_for_the_data(self):
+        days, rng = pd.date_range("2024-01-01", periods=200, freq="B"), np.random.default_rng(0)
+        months, opens = pd.date_range("2010-01-01", periods=120, freq="MS"), days + pd.Timedelta("14h30min")
+        for name, index, bar, usual in (
+                ("daily as hourly", days, "1h", "1 day"), ("daily as 12 hours", days, "12h", "1 day"),
+                ("daily at the open as hourly", opens, "1h", "1 day"), ("hourly as minutes", self.sessions("1h"), "1min", "1 hour"),
+                ("4h as 1h", self.sessions("4h"), "1h", "4 hours"), ("15 minutes as 5", self.sessions("15min"), "5min", "15 minutes"),
+                ("weekly as daily", days[::5], "1D", "7 days"), ("months as days", months, "1D", "31 days"),
+                ("months as 28 days", months, "28D", "31 days"),
+                ("daily with half the days missing", days[rng.random(200) < 0.5], "1h", "1 day")):
+            with self.subTest(name):
+                got = self.said(index, bar)
+                self.assertEqual([m[:5] for m in got], ["W0978"])
+                self.assertIn(f"followed by a longer gap, most often {usual}. If", got[0])
+        minutes = self.sessions("1min")
+        quiet = {
+            **{f"sessions of {b}": (self.sessions(b), b) for b in ("1min", "5min", "15min", "1h", "2h", "4h")},
+            **{f"a stock that trades in {p:.1%} of its minutes": (minutes[rng.random(len(minutes)) < p], "1min")
+               for p in (0.5, 0.2, 0.1, 0.05, 0.02, 0.005)},
+            "daily": (days, "1D"), "daily at the open": (opens, "390min"),
+            "in New York": (opens.tz_localize("UTC").tz_convert("America/New_York"), "390min"), "weekly": (days[::5], "7D"),
+            "months": (months, "31D"), "midnights in New York": (pd.date_range("2024-01-01", periods=300, tz="America/New_York"), "1D"),
+            "9 gaps": (days[:10], "1h"),
+            "trades": (pd.DatetimeIndex(np.sort(rng.integers(0, 10**12, 3000)).astype("datetime64[us]")), "1s"),
+            "months of 31 days as 30, a known miss": (months, "30D")}
+        for name, (index, bar) in quiet.items():
+            with self.subTest(name):
+                self.assertEqual(self.said(index, bar), [])
+
+    def test_a_bar_too_short_for_some_instruments_is_said_once(self):
+        panel = long(H=bars(24 * 60, 1, freq="1h"), D=bars(60, 2), E=bars(60, 3))[["close"]]
+        got = self.said(panel, "1h")
+        self.assertEqual(len(got), 1)
+        self.assertRegex(got[0], r"^W0978: a bar of 1 hour looks too short for the data of `f`: 100% of the rows of 'D' are "
+                                 r"followed by a longer gap, most often 1 day \(1 more instrument like it\)\. ")
+        self.assertEqual(self.said(panel, "1D"), [])
+
+        @training_set
+        def declared(t: Time, close: Price):  # the bar can come from the function
+            return TrainingSet({"m": close / timeframe("1W", bar="1h").last(close)}, {"y": fwd_return(close, 1)})
+        with self.assertWarnsRegex(WeirWarning, "W0978: a bar of 1 hour looks too short for the data of `declared`"):
+            declared.frame(bars(60)[["close"]])
+
+    def test_whole_rows_that_repeat(self):
+        df = bars(30, 1)[["close", "volume"]]
+        twice = df.loc[df.index.repeat(2)]
+        got = self.said(twice, "1D")
+        self.assertEqual(len(got), 1)
+        self.assertRegex(got[0], "^W0930: 30 bars repeat an earlier bar's timestamp, first at 2024-01-01 00:00:00")
+        blank = twice.assign(volume=np.nan)
+        self.assertEqual([m[:5] for m in self.said(blank, "1D")], ["W0930"])
+        some = pd.concat([df, df.iloc[[7, 9]]]).sort_index(kind="stable")
+        self.assertRegex(self.said(some, "1D")[0], "^W0930: 2 bars repeat .* first at 2024-01-08")
+        ticks = twice.assign(volume=np.arange(60.0))  # one time, other values: trades
+        self.assertEqual(self.said(ticks, "1D"), [])
+        same_price = df.assign(close=100.0, volume=1.0)  # one value, other times
+        self.assertEqual(self.said(same_price, "1D"), [])
+
     def test_dates_as_whole_numbers_warn_whatever_the_function_reads(self):
         """20240101 counts as 20 seconds after 1970 began. `frame()` reads the rows' times itself, so it says so also for a
         function without a `Time` input, and once for one with it."""

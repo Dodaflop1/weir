@@ -1116,6 +1116,10 @@ class TrainingSet:
                 said.add((w.category, str(w.message)))
                 warnings.warn(w.message, w.category, stacklevel=2)
         rows, labels, tz = self._lay_out(layout, data, cols, bar)
+        names = None if layout.kind is None else layout.g.lanes
+        checks.warn(checks.safely(_short_bar, self.name, rows, names, tz))
+        if names is None:  # a panel refuses a repeated (timestamp, instrument) pair
+            checks.warn(checks.safely(_repeated_rows, rows, layout, {**frames.source(data)[0], **cols}))
         if self._plan.no_close is not None and rows.delisted.any():
             raise ValueError(f"`{self.name}`: an instrument delists, and `fwd_return` ends its return at the delisting "
                              "bar's close: add an input `close: Price` (adjusted as the return's price is)")
@@ -1271,6 +1275,72 @@ class TrainingSet:
             return declared.pop()
         raise ValueError(f"`{self.name}.frame` needs bar=, the bar's length, to know when each label is known: e.g. "
                          "bar=\"1D\". If the bars differ in length, give the longest (\"31D\" for monthly bars)")
+
+
+_USUAL = 0.2  # a gap this common is the data's spacing; a stock that trades in under a tenth of its minutes has none
+
+
+def _short_bar(name: str, rows: Rows, names, zone):
+    """W0978 when ``bar`` looks too short: at least 90% of an instrument's rows, and 10 of them, are followed by a wider
+    gap, and one gap is usual. Not for a day's bar stamped when its session opens, which is hours long and a day apart."""
+    us = rows.us[rows.order]
+    bad = []
+    for j, (s, n) in enumerate(zip(rows.start, rows.count)):
+        gap = np.diff(us[s:s + n])
+        wide = np.count_nonzero(gap > rows.bar)
+        if wide < 10 or wide < 0.9 * len(gap):
+            continue
+        sizes, count = np.unique(gap[gap > rows.bar], return_counts=True)
+        usual = sizes[np.argmax(count)]
+        if count.max() < _USUAL * len(gap) or _a_session(us[s:s + n], rows.bar, usual, zone):
+            continue
+        bad.append((j, int(100 * wide / len(gap)), usual))
+    if not bad:
+        return None
+    j, share, usual = bad[0]
+    whose = "the rows" if names is None else f"the rows of {names[j]!r}"
+    more = f" ({len(bad) - 1} more instrument{'s' if len(bad) > 2 else ''} like it)" if len(bad) > 1 else ""
+    return checks.Finding("W0978", len(bad), (
+        f"a bar of {_length(rows.bar)} looks too short for the data of `{name}`: {share}% of {whose} are followed by a longer "
+        f"gap, most often {_length(usual)}{more}"), (
+        "If the bars are longer than that, labels count as known before they are, and a model can train on the future. Give "
+        "`bar=` their real length, the longest where they differ. If they really are that short and that far apart, silence "
+        "this code"), np.zeros(0, dtype=np.int64))
+
+
+def _a_session(us, bar: float, usual: float, zone) -> bool:
+    """Whether the rows can be daily bars as long as a trading session: 3 to 24 hours, a day apart, none at midnight."""
+    hour, day = 3600e6, 86_400e6
+    if not (3 * hour <= bar < day and abs(usual - day) <= hour):
+        return False
+    import pandas as pd
+    t = pd.DatetimeIndex(us.astype(np.int64).astype("datetime64[us]"), tz="UTC")
+    return not any((x == x.normalize()).any() for x in (t, t if zone is None else t.tz_convert(zone)))
+
+
+def _length(us: float) -> str:
+    """A length of time in words: 1 hour, 390 minutes, 7 days."""
+    for size, unit in ((86_400e6, "day"), (3600e6, "hour"), (60e6, "minute"), (1e6, "second"), (1e3, "millisecond")):
+        if us >= size and us % size == 0:
+            return f"{int(us // size)} {unit}{'s' if us != size else ''}"
+    return f"{int(us)} microseconds"
+
+
+def _repeated_rows(rows: Rows, layout, src: dict):
+    """W0930 for the rows of one instrument that repeat a whole earlier one, its time and every value. Ticks may share
+    a time, so other rows at one time say nothing."""
+    import pandas as pd
+    same = np.flatnonzero(np.diff(rows.us) == 0)
+    if not len(same):
+        return None
+    at = np.union1d(same, same + 1)  # every row that shares its time with another
+    values = {"time": rows.us[at]}
+    for k, col in enumerate(src.values()):
+        col = np.asarray(col)
+        if col.shape == (rows.R,):
+            values[k] = col[at]
+    again = at[pd.DataFrame(values).duplicated().to_numpy()]
+    return checks.w0930(again, checks.Where.single(layout.index)) if len(again) else None
 
 
 def _dated(dates, times, clock: bool, column=None) -> str | None:
