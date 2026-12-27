@@ -90,17 +90,31 @@ def news_alone(t: Time, close: P, ev: Events(v=Ratio, bar="1h")) -> Ratio:
     return ev.v
 
 
+@signal(futures=nq())
+def news_and_unused(t: Time, close: P, ev: Events(v=Ratio, bar="1h")) -> Ratio:
+    adjusted(close)
+    return ev.v
+
+
+def trades_news(**options):
+    @strategy(futures=nq(), size=contracts(1), capital=1_000_000, **options)
+    def on_news(t: Time, open: P, high: P, low: P, close: P, ev: Events(v=Ratio, bar="1h")) -> Orders:
+        adjusted(close)
+        return Orders(entry=where(ev.v % 2 == 1, 1.0, -1.0))
+    return on_news
+
+
 def values(x):
     """A live row's outputs, or a step's."""
     x = x if isinstance(x, (dict, float)) else x.values
     return [float(v) for v in x.values()] if isinstance(x, dict) else [float(x)]
 
 
-def run_saved(program, ch):
+def run_saved(program, ch, text=None):
     """The saved file's backtest on the contracts' bars alone, as Rust and C run it (``weir_chain_backtest``): a row per
     row of the chain, a column per output."""
     from weir import engine_rust
-    prog = engine_rust.RustProgram(program.ir, program.saved_ir(chain_table(ch)))
+    prog = engine_rust.RustProgram(program.ir, program.saved_ir(chain_table(ch)) if text is None else text)
     lib = prog._lib
     n, d, z = len(ch.t), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_size_t)
     t, k = np.asarray(ch.t, dtype=np.float64), np.asarray(ch.k, dtype=np.uintp)
@@ -201,11 +215,45 @@ class LiveInputs(unittest.TestCase):
             want = want.to_numpy(dtype=float).reshape(len(want), -1)
             np.testing.assert_array_equal(run_saved(program, ch), want, program.name)
 
+    @unittest.skipUnless("rust" in ENGINES, "Rust engine not built")
+    def test_a_saved_file_whose_adjusted_price_is_not_used(self):
+        """Its rolls are still its actions table: Rust and C refused its backtest, which Python ran."""
+        @signal(futures=nq())
+        def unused(t: Time, close: P) -> P:
+            adjusted(close)
+            return close
+
+        @strategy(futures=nq(), size=contracts(1), capital=1_000_000)
+        def trades(t: Time, open: P, high: P, low: P, close: P) -> Orders:
+            adjusted(close)
+            return Orders(entry=where(hour(t, CHI) < 12, 1.0, -1.0), when_in_position="reverse")
+        ch = random_chain(3, names_n=3)
+        text = unused.saved_ir(chain_table(ch))
+        self.assertIn("nodes 2\n", text)  # written by hand: it reads the table itself, which live never fills
+        by_hand = text.replace("nodes 2\n", "nodes 3\n")
+        by_hand = by_hand.replace("\noutput 1\n", "\nev 0 5 0 2 -1 86400000000 0\noutput 2\n")
+        with self.assertRaisesRegex(AssertionError, "-?[1-9]"):
+            run_saved(unused, ch, by_hand)
+        for program in (unused, trades):
+            with self.subTest(program=program.name):
+                res = quiet(program.backtest, ch, engine="python")
+                want = res.bars[list(program.output_names)] if hasattr(res, "bars") else res
+                want = want.to_numpy(dtype=float).reshape(len(want), -1)
+                np.testing.assert_array_equal(run_saved(program, ch), want)
+
     def test_events(self):
         self.check(news_alone, events=True)
 
     def test_events_and_the_hour(self):
         self.check(news, events=True)
+
+    def test_events_and_an_unused_adjusted(self):
+        """``event_log`` leaves the rolls' actions out also when nothing uses ``adjusted()``'s result: a backtest of
+        the live log refuses ``actions=``."""
+        for program in (news_and_unused, trades_news(), trades_news(splits=True)):
+            with self.subTest(program=program.name, splits=getattr(program, "splits", None)):
+                self.assertEqual(list(program.live(contracts=chain_table(random_chain(3, names_n=3))).event_log), ["ev"])
+                self.check(program, events=True)
 
 
 if __name__ == "__main__":

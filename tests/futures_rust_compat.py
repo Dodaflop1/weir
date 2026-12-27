@@ -30,6 +30,15 @@ equal in both. The test compares the set its own environment produces.
 
 The chains are integer random walks on a 0.25 grid, so the digests are the
 same bits on every machine.
+
+**Changed once, on 25 December 2026, with the owner's approval:** the output, trade and
+snapshot digests of the programs that have a
+window of equal values, whose mean and spread are now exact (design 0019, §13). Texts, fingerprints and every other
+digest are as recorded.
+
+**And on the same day, with the owner's approval:** the digests of the 12 `fs_*_daily_loss_bars`, whose `rule_level` on a
+trading day's last bar, with a position held overnight, is now the next day's (design 0042, "the account stop after a
+day's last bar"). No other output, trade or verdict of theirs changed.
 """
 
 import hashlib

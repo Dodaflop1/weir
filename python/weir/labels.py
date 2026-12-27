@@ -1127,17 +1127,19 @@ class TrainingSet:
         sig._program(eng)
         layout = sig._prepare_single(data, cols)
         out = sig._run(layout, eng)
+        sig._data_warnings(layout)
         sig._adjust_warnings(layout, out)
         return out, layout
 
     def _lay_out(self, layout, data, cols, bar):
-        """``(rows, index, time zone)``: the data's rows and their times."""
+        """``(rows, index, time zone)``: the data's rows and their times. The times are read as everywhere in Weir
+        (``clock.time_index``), and the index is the data's own, as a signal's output has it."""
         import pandas as pd
         from . import clock
         inputs = self.features.inputs
         if layout.kind is not None:
-            g, index = layout.g, layout.long.index
-            level = index.levels[0]
+            g, index = layout.g, layout.long.own_index
+            level = layout.long.index.levels[0]
             us, lane, t, lanes, times = layout.long.us, np.asarray(g.lane), np.asarray(g.t), len(g.lanes), g.shape[0]
         else:
             index = layout.index if isinstance(layout.index, pd.DatetimeIndex) else None
@@ -1146,6 +1148,7 @@ class TrainingSet:
             if index is not None:
                 us = clock.to_us(index, "the index")
                 clock.check_order(us, "the index")
+                index = layout.cache["labels"]
             elif names:
                 us = np.asarray(layout.arrays[names[0]])
                 index = level = pd.to_datetime(us.astype(np.int64), unit="us", utc=True)

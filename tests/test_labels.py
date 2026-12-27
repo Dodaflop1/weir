@@ -1054,6 +1054,65 @@ class Panels(unittest.TestCase):
         fr = f.frame(long(A=bars(30, 1), B=gone(b)), bar="1D")
         same(lane(fr, "B", "y"), b.open.shift(-4).fillna(b.close.iloc[-1]) / b.open.shift(-1) - 1)
 
+    def test_forward_returns_and_the_index_are_the_researchs(self):
+        """`fwd_return(close, k)` is `weir.research.forward_returns(close, k)`, bit for bit, whatever the index holds and
+        whatever order a panel's rows are in; it scores a signal the same; and its rows are the signal's."""
+        from weir.research import forward_returns, ic_series
+        rng = np.random.default_rng(3)
+        one = bars(40, 1, tz=None)[["close"]]
+        many = pd.concat({n: bars(40, k, tz=None)[["close"]] for k, n in enumerate("ABCD")}, names=["i", "t"]).swaplevel()
+        many = many.drop(many.index[rng.choice(160, 12, replace=False)])  # instrument after instrument, with gaps
+
+        @training_set
+        def f(close: Price):
+            return TrainingSet({"m": close / lag(close, 2)}, {"y": fwd_return(close, 3)})
+        days = lambda ix: pd.Index([x.date() for x in ix], dtype=object)
+        ways = {"timestamps": lambda ix: ix, "dates": days, "periods": lambda ix: ix.to_period("D"),
+                "New York": lambda ix: ix.tz_localize("America/New_York")}
+        for name, way in ways.items():
+            single = one.set_axis(way(one.index))
+            panel = many.set_axis(many.index.set_levels(way(many.index.levels[0]), level=0))
+            for df in (single, panel, panel.sort_index()):
+                with self.subTest(index=name, rows=len(df)):
+                    fr = f.frame(df, bar="25h")
+                    y = pd.Series(fr._labels["y"], index=fr._index)
+                    want = pd.Series(forward_returns(df["close"], 3), index=df.index)
+                    same(y.reindex(df.index), want)
+                    signal_ = f.features.backtest(df)["m"]
+                    self.assertEqual(type(fr.X.index), type(signal_.index))
+                    same(fr.X["m"], signal_.reindex(fr.X.index))
+                    self.assertIsInstance(pd.DatetimeIndex(fr.t1["y"]), pd.DatetimeIndex)
+                    if df is not single:
+                        scores = [ic_series(fwd, horizon=3)(signal_) for fwd in (y, want)]
+                        same(*scores)
+                        self.assertGreater(np.isfinite(scores[0]).sum(), 20)
+        with self.assertRaisesRegex(ValueError, "indexed by instrument, then time"):
+            f.frame(many.swaplevel(), bar="1D")
+        with self.assertRaisesRegex(ValueError, "newest first"):
+            f.frame(one[::-1], bar="1D")
+        with self.assertRaisesRegex(ValueError, "2 columns named `_delist`"):
+            f.frame(pd.concat([gone(one), gone(one)[["_delist"]]], axis=1), bar="1D")
+
+    def test_the_datas_own_warnings_are_said_once(self):
+        """A training set runs two programs on the data; what a signal's backtest says of it is said once."""
+        def said(run):
+            with warnings.catch_warnings(record=True) as got:
+                warnings.simplefilter("always")
+                run()
+            return [str(w.message)[:5] for w in got]
+
+        @training_set
+        def f(t: Time, close: Price, eps: Events(actual=Price, bar="1D")):
+            return TrainingSet({"e": eps.actual / close}, {"y": fwd_return(close, 2) * (eps.actual / close)})
+        df = long(A=bars(30, 1), B=bars(30, 2))
+        table = pd.DataFrame({"known_at": [df.index[3][0], df.index[4][0]], "instrument": ["A", "typo"], "actual": [2.0, 3.0]})
+        table["known_at"] += pd.Timedelta("1h")
+        self.assertEqual(said(lambda: f.features.backtest(df, eps=table)), ["W0918"])
+        self.assertEqual(said(lambda: f.frame(df, eps=table, bar="1D")), ["W0918"])
+        mixed = bars(30, 1).assign(instrument=["A", "B"] * 15)
+        self.assertEqual(said(lambda: simple().features.backtest(mixed)), ["W0939"])
+        self.assertEqual(said(lambda: simple().frame(mixed, bar="1D")), ["W0939"])
+
     def test_ticked_prices(self):
         a, b = bars(40, 1).round(2), bars(25, 2).round(2)
 
