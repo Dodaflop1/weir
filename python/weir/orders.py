@@ -4615,7 +4615,8 @@ class LiveStrategy(LiveSignal):
 
     def _stream_used(self) -> bool:
         """Whether the stream has had a row, or a push."""
-        return self._row > 0 or bool(live_splits(self).pending)
+        from .live import used
+        return used(self)
 
     def _warmup_splits(self, data, cols) -> dict:
         """``cols`` for a warmup of a strategy whose broker splits (design 0020): the data's ``_split`` if it has one;
