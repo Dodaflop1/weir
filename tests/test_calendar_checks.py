@@ -447,6 +447,34 @@ class OtherTimes(unittest.TestCase):
         self.assertTrue(weir.check_data(flat.assign(t=seconds * 1_000_000), columns={"time": "t"}, **self.KW).ok)
 
 
+    def test_text_dates_that_repeat_or_go_back(self):
+        """As with real timestamps: W0930 and W0937 read the dates, with the calendar or without."""
+        days = ["2026-01-05", "2026-01-06", "2026-01-06", "2026-01-07"]
+        daily = {"bar": "1D", "calendar": nyse()}
+        for kw in (daily, {}):
+            for index, codes in ((days, ["W0930"]), (["2026-01-07", "2026-01-06", "2026-01-05"], ["W0937"]),
+                                 (["2026-01-05", "2026-01-07", "2026-01-06"], ["W0937"]), (days[:2], [])):
+                text = weir.check_data(frame(pd.Index(index)), **kw)
+                real = weir.check_data(frame(pd.DatetimeIndex(index)), **kw)
+                self.assertEqual(text.codes, codes)
+                self.assertEqual([f.message for f in text.findings], [f.message for f in real.findings])
+                self.assertEqual((text.facts, text.ok), (real.facts, real.ok))
+        self.assertEqual(weir.check_data(frame(pd.Index(days))).rows("W0930").index.tolist(), ["2026-01-06"])
+
+    def test_whole_numbers_in_the_index(self):
+        """The unit is named, as for a column or a panel."""
+        seconds = np.array([int(t.timestamp()) for t in CHRISTMAS])
+        for values, unit in ((seconds, "seconds since 1970"), (seconds * 1000, "milliseconds since 1970"),
+                             (seconds * 10**9, "nanoseconds since 1970"),
+                             ([20240101, 20240102, 20240103], "dates such as 20240101")):
+            index = pd.Index(values)
+            with self.assertRaisesRegex(ValueError, f"(?i)the index.* look like {unit}.*convert them"):
+                weir.check_data(frame(index), **self.KW)
+        for plain in (pd.RangeIndex(5), pd.Index([3, 1, 2]), pd.Index(["a", "b"])):
+            with self.assertRaisesRegex(ValueError, "need the bars' timestamps"):
+                weir.check_data(frame(plain), **self.KW)
+
+
 class SizesAndZones(unittest.TestCase):
     def test_an_oversized_grid_is_refused(self):
         """Two rows ten years apart at one bar a second: refused before anything of that size is built."""
@@ -460,17 +488,19 @@ class SizesAndZones(unittest.TestCase):
         with mock.patch.object(checks, "_MAX_BARS", 10):  # about as many bars as the data has times: never refused
             busy = pd.date_range("2026-01-01", periods=5000, freq="1min", tz="UTC")
             self.assertTrue(weir.check_data(frame(busy), bar="1min", calendar="24/7").ok)
+            half = pd.date_range("2026-01-01 13:00", periods=5000, freq="2min", tz="UTC")  # half of them present,
+            rep = weir.check_data(frame(half), bar="1min", calendar="24/7")  # from midday to midday
+            self.assertEqual(rep["W0935"].count, 4999)
 
     @staticmethod
     def walk(zone, start, stop, minutes) -> pd.DatetimeIndex:
-        """The bars of a zone, minute by minute: where the local clock reads a multiple, or has just skipped one."""
+        """The bars of a zone, minute by minute, where the local clock reads a multiple, or was to when it jumped."""
         z, out, before = ZoneInfo(zone), [], None
         t, end = (dt.datetime.fromisoformat(x).replace(tzinfo=dt.timezone.utc) for x in (start, stop))
         while t < end:
             now = t.astimezone(z).replace(tzinfo=None)
             now = (now - dt.datetime(1970, 1, 1)) // dt.timedelta(minutes=1)
-            if now % minutes == 0 or (before is not None and now > before + 1
-                                      and now // minutes > before // minutes):
+            if now % minutes == 0 or (before is not None and now > before + 1 and (before + 1) % minutes == 0):
                 out.append(t)
             t, before = t + dt.timedelta(minutes=1), now
         return pd.DatetimeIndex(out)
@@ -480,6 +510,10 @@ class SizesAndZones(unittest.TestCase):
         repeats midnight and Beirut skips it; Lord Howe moves by half an hour."""
         for zone, start, stop in (("America/St_Johns", "2010-11-05", "2010-11-10"),
                                   ("America/St_Johns", "2010-03-12", "2010-03-16"),
+                                  ("America/St_Johns", "2011-03-12", "2011-03-16"),
+                                  ("Antarctica/Casey", "2020-10-02", "2020-10-06"),
+                                  ("Asia/Gaza", "2010-03-25", "2010-03-29"),
+                                  ("America/Moncton", "2006-04-01", "2006-04-04"),
                                   ("Pacific/Apia", "2011-12-28", "2012-01-02"),
                                   ("America/Havana", "2026-10-30", "2026-11-03"),
                                   ("Asia/Beirut", "2026-03-27", "2026-03-31"),
@@ -493,6 +527,18 @@ class SizesAndZones(unittest.TestCase):
                     self.assertTrue(weir.check_data(frame(idx), **kw).ok)
                     k = len(idx) // 2
                     self.assertEqual(weir.check_data(frame(idx.delete(k)), **kw).gaps["from"].tolist(), [idx[k]])
+
+    def test_a_jump_off_the_grid_starts_no_bar(self):
+        """Clocks that jump at 00:01: plain bars in UTC miss nothing there (the review found one at 03:31 UTC)."""
+        for zone, start, stop in (("America/St_Johns", "2011-03-12", "2011-03-15"),
+                                  ("Antarctica/Casey", "2020-10-02", "2020-10-06"),
+                                  ("Asia/Gaza", "2010-03-25", "2010-03-29"),
+                                  ("Asia/Hebron", "2011-03-31", "2011-04-03"),
+                                  ("America/Moncton", "2006-04-01", "2006-04-04"),
+                                  ("America/Goose_Bay", "2011-03-12", "2011-03-15")):
+            idx = pd.date_range(start, stop, freq="15min", tz="UTC")
+            with self.subTest(zone=zone):
+                self.assertTrue(weir.check_data(frame(idx), bar="15min", calendar="24/7", tz=zone).ok)
 
     def test_a_skipped_date_has_no_daily_bar(self):
         idx = pd.DatetimeIndex(["2011-12-28", "2011-12-29", "2011-12-31", "2012-01-01"]).tz_localize("Pacific/Apia")

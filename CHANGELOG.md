@@ -6,7 +6,7 @@ What changed in each release of Weir (`weir-signals` on PyPI and crates.io), wri
 
 ### New
 
-- **`weir.check_data` compares your bars with a calendar** ([design 0028](docs/design/0028-data-checks.md), phase 2). Give the bars' length and a calendar, `weir.check_data(data, bar="30min", calendar="XNYS")`, and the report also has **W0935**, bars missing between an instrument's first and last row, and **W0936**, rows that are not a bar of the calendar: after an early close, on a holiday, or off the bar grid. `rep.gaps` lists each run of missing bars, the longest first. Time zones, daylight saving, half days, breaks and extended hours follow the calendar, as in `timeframe()`. Without `bar=` nothing changes, and backtests don't run these checks.
+- **`weir.check_data` compares your bars with a calendar** ([design 0028](docs/design/0028-data-checks.md), phase 2). Give the bars' length and a calendar, `weir.check_data(data, bar="30min", calendar="XNYS")`, and the report also has **W0935**, bars missing between an instrument's first and last row, and **W0936**, rows that are not a bar of the calendar: after an early close, on a holiday, or off the bar grid. `rep.gaps` lists each run of missing bars, the longest first. Time zones, daylight saving, half days, breaks and extended hours follow the calendar, as in `timeframe()`. Backtests don't run these checks. `check_data` also reads dates written as text in the index, such as `2026-01-05`, so it now reports the ones that repeat (W0930) or go back in time (W0937).
 
 ## 0.9.0 (December 2026)
 

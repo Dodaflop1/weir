@@ -783,7 +783,8 @@ def portfolio_fills(bars, dc: DataChecks | None) -> Finding | None:
 
 
 # --- W0935, W0936: the calendar --------------------------------------------------------------------------------
-_MAX_BARS = 50_000_000  # the most bars a grid may hold, unless the data has more than half as many times itself
+_MAX_BARS = 50_000_000  # the most bars a grid may hold, unless the data has about half as many times itself
+_MAX_EDGES = 10_000_000  # and what the parts of the first and last day that the data doesn't cover may add to that
 
 
 class BarGrid:
@@ -812,10 +813,10 @@ class BarGrid:
         sessions = list(_days(calendar, lo, hi) if self.always else
                         _sessions(calendars.Table(calendar, "1D", day, hours), lo, hi))
         count = len(sessions) if self.daily else sum((b - a) // bar_us + 1 for own, _ in sessions for a, b in own)
-        if count > max(_MAX_BARS, 2 * rows):
+        if count > max(_MAX_BARS, 2 * rows + min(2 * day // bar_us, _MAX_EDGES)):
             raise ValueError(f"weir.check_data: bar={self.bar} over the data's span is about {count:,} expected "
-                             f"bars, too many to check in one call (at most {_MAX_BARS:,}, or twice the data's own "
-                             "timestamps). Check `bar=`, or check a shorter span at a time")
+                             f"bars, too many to check in one call (at most {_MAX_BARS:,}, or about twice the data's "
+                             "own timestamps). Check `bar=`, or check a shorter span at a time")
         starts, sizes = [], []
         for own, _ in sessions:
             if self.daily:
@@ -901,13 +902,17 @@ _HOUR = 3_600_000_000
 
 
 def _day_bars(a: int, b: int, bar_us: int, z) -> np.ndarray:
-    """The starts of the bars of a ``"24/7"`` day ``[a, b)``. On a day whose clocks change, a skipped local time
-    is the first instant after the gap (design 0018, §3.2), and a repeated one counts both times it occurs."""
+    """The starts of the bars of a ``"24/7"`` day ``[a, b)``. On a day whose clocks change, a repeated local time
+    counts both times it occurs. A bar whose local time is skipped starts at the jump (design 0018, §3.2) if the
+    clock was just about to read it, as at 02:00 in New York. A jump at 00:01 (St John's until 2011) comes a minute
+    after a bar: none starts there."""
     def offset(us: int) -> int:
         return calendars._offset(us, z) // calendars._US
     if b - a == calendars.DAY_US and offset(a) == offset(b - 1):
         return np.arange(a, b, bar_us, dtype=np.int64)
-    at, start, off = [np.array([a], dtype=np.int64)], a, offset(a)
+    at, start, off = [], a, offset(a)
+    if (a + offset(a - 1)) % bar_us == 0:  # a day whose midnight is skipped
+        at.append(np.array([a], dtype=np.int64))
     for t in [*range(a + _HOUR, b, _HOUR), b - 1, None]:
         if t is not None and offset(t) == off:
             continue
@@ -921,7 +926,7 @@ def _day_bars(a: int, b: int, bar_us: int, z) -> np.ndarray:
         at.append(np.arange(start + -(start + off) % bar_us, stop, bar_us, dtype=np.int64))
         if t is not None:
             new = offset(stop)
-            if new > off and -(stop + off) % bar_us < new - off:  # a multiple among the skipped times
+            if new > off and (stop + off) % bar_us == 0:
                 at.append(np.array([stop], dtype=np.int64))
             start, off = stop, new
     return np.unique(np.concatenate(at))
@@ -1018,6 +1023,17 @@ def _known_unit(name: str, raw, us: np.ndarray) -> None:
     found = safely(units, name, raw, us)
     if found is not None:
         raise ValueError(f"weir.check_data: {found.summary}. {found.advice.split('. If they')[0]}")
+
+
+def _whole(index) -> np.ndarray | None:
+    """The distinct times of an index of whole numbers, in order; None if they can't be times. Nanoseconds raise
+    ``to_us``'s error, which names them."""
+    try:
+        return np.unique(clock.to_us(index, "the index"))
+    except ValueError as e:
+        if "look like" in str(e):
+            raise ValueError(f"weir.check_data: {e}") from None
+        return None
 
 
 def _input_rows(rows: _Rows, r: np.ndarray) -> np.ndarray:
@@ -1400,7 +1416,7 @@ def _single_view(data, names: dict, columns) -> _View:
     _given(src, names, columns)
     clock_name = names.get(_TIME)
     times = _as_times(frames.time_values(frames.one_column(src[clock_name], clock_name))) if clock_name else (
-        index if _is_datetime(index) else None)
+        index if _is_datetime(index) else safely(_text_times, index))
     where = Where.single(times if times is not None else index)
     facts = {"rows": len(next(iter(src.values()))) if src else 0, "instruments": None, "delisted": None,
              "start": None, "end": None}
@@ -1426,15 +1442,18 @@ def _single_view(data, names: dict, columns) -> _View:
         return _frame({k: src[names[k]] for k in OHLC + (VOLUME,) if names[k] in src}, rows, rows)
 
     def rows():
-        when = _text_times(index) if times is None else times  # as a backtest reads them for their order
-        if when is None:
+        if times is None:
+            if hasattr(index, "dtype") and _numbers(index) in ("number", "float"):
+                numbers = _whole(index)
+                if numbers is not None:
+                    _known_unit("the index", index, numbers)
             raise ValueError("weir.check_data: the calendar checks need the bars' timestamps: a DatetimeIndex, or "
                              "columns={\"time\": ...} naming their column")
-        at = np.flatnonzero(~np.asarray(when.isna()))
-        us = clock.to_us(when[at], clock_name or "index").astype(np.int64)
+        at = np.flatnonzero(~np.asarray(times.isna()))
+        us = clock.to_us(times[at], clock_name or "index").astype(np.int64)
         if clock_name:
             _known_unit(clock_name, frames.one_column(src[clock_name], clock_name), np.unique(us))
-        return _Rows(us, np.arange(len(at)), np.zeros(len(at), dtype=np.intp), None, at, when.tz)
+        return _Rows(us, np.arange(len(at)), np.zeros(len(at), dtype=np.intp), None, at, times.tz)
     return _View(src, where, facts, found, None, take, rows)
 
 
