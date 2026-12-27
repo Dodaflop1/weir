@@ -589,7 +589,7 @@ step = live.update(t=bar_t, open=..., high=..., low=..., close=...)  # sees it i
 
 - Call `update` once the bar has ended; if the clock says it came early, Weir warns (W0919).
 - An event that arrives too late for its bar is applied at the next bar and reported (W0917), never dropped. For a strategy that reads `at_open`, an event pushed after its bar opened is late too.
-- Give each event once. If a second `warmup` gets an event that the live run already had, it counts again (W0917) or the table is refused. Only the splits, dividends and rolls in an `actions` table can be given again.
+- Give each event once. If a second `warmup` gets an event that the live run already had, it counts again, sometimes without a warning, or the table is refused. Only the splits, dividends and rolls in an `actions` table can be given again.
 - `backtest(live.log, funding=live.event_log["funding"])` reproduces the live run exactly, and snapshots keep events still waiting.
 - With a `scope="global"` input, the instruments in one live update must end their bars at the same time, and also start them at the same time if the strategy reads `at_open`; otherwise that update is refused. A backtest has no such rule.
 
