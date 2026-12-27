@@ -13,3 +13,10 @@ def restarted(got, want) -> str:
     if len(a) == len(b):
         a = [y if i % 2 and x.endswith("None") else x for i, (x, y) in enumerate(zip(a, b))]
     return "".join(a)
+
+
+def besides_ids(orders):
+    """A step's orders without their ids, for a test that lists them otherwise exactly. Each must have one (None after a
+    restart); which one is ``test_order_ids.py``'s and ``test_order_ids_rules.py``'s business."""
+    assert all("id" in o for o in orders), orders
+    return [{k: v for k, v in o.items() if k != "id"} for o in orders]

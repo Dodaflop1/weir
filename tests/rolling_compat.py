@@ -20,6 +20,11 @@ platform's libm, as ``tests/capacity_compat.py`` does; nothing else changed):
 
     git checkout fbc3fd9   # main before LUC-103
     python scripts/build_engine.py && python tests/rolling_compat.py > tests/fixtures/rolling_compat.json
+
+**Changed once, on 25 December 2026, with the owner's approval:** the output, trade and
+snapshot digests of the programs that have a
+window of equal values, whose mean and spread are now exact (design 0019, §13). Texts, fingerprints and every other
+digest are as recorded.
 """
 
 import hashlib

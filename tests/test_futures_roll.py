@@ -22,6 +22,7 @@
 Inputs are exact across platforms: integer tick walks, ``lo + (hi - lo) * rng.random()``, no libm.
 """
 
+import itertools
 import json
 import math
 import os
@@ -41,9 +42,9 @@ import weir  # noqa: E402
 import weir.futures as wf  # noqa: E402
 from weir import (Costs, Orders, Price, Time, WeirError, WeirWarning, adjusted, as_traded, contracts, ema,  # noqa: E402
                   from_entry, limit, percent_of_equity, rolling_max, rolling_min, signal, stop_limit, strategy,
-                  where, Margin, Ratio, lag, Capacity)
+                  where, Margin, Ratio, lag, Capacity, trail, Breakeven)
 from weir import engine_py  # noqa: E402
-from weir.account_rules import AccountRules, DailyLoss, before_close  # noqa: E402
+from weir.account_rules import AccountRules, DailyLoss, MaxDrawdown, before_close  # noqa: E402
 from weir.ticks import level_to_ticks  # noqa: E402
 
 from test_futures import CME, US_H, grid, last_of, make_bars, nq, table, us  # noqa: E402
@@ -122,6 +123,12 @@ def long_from_entry(frozen=False, **kw):
     return hold
 
 
+def listed(step):
+    """Every order of a step: its intents, then ``roll["orders"]``, each marked ``valid`` with its case."""
+    cases = step.roll["orders"] if step.roll is not None else {}
+    return step.intents + [{**x, "valid": case} for case, orders in cases.items() for x in orders]
+
+
 def col(res, name):
     return res.bars[name].to_numpy(dtype=np.float64)
 
@@ -135,10 +142,18 @@ class Compatibility(unittest.TestCase):
     NEW.add("p1_explain_W0980")  # LUC-165: an old exchange_calendars closes the CME day late
     NEW.add("p1_explain_W0948")  # LUC-179: a paper run's bars that never came
     NEW |= {"p1_explain_W0945", "p1_explain_W0946"}  # design 0031: real fills against the model's
+    NEW |= {"p1_explain_W0917", "p1_explain_W0919"}  # the documentation check before 0.9.0: two live warnings had no explanation
+    NEW |= {f"p1_explain_W0{c}" for c in (937, 938, 939, 983, 984)}  # how a table is laid out
     # this phase's wording: W0217 no longer concerns futures strategies, W0964 names a position held across a roll
     # with no factor, W0969 the expiry it can end in
     CHANGED = {"p1_explain_W0217", "p1_explain_W0964", "p1_explain_W0969"}
     CHANGED |= {"p1_explain_W0220", "p1_explain_W0221"}  # LUC-150: they name where `restated=` really is
+    CHANGED |= {"p1_explain_W0913"}  # W0913 names liquidations too (0022 §13)
+    # the documentation check before 0.9.0 corrects these explanations
+    CHANGED |= {f"p1_explain_W{c:04}" for c in (105, 212, 301, 401, 402, 501, 934, 240)}
+    CHANGED |= {"p1_explain_W0903"}  # W0903: a tick the live panel already had
+    CHANGED |= {"p1_explain_W0209"}  # W0209 says when a Category column must hold codes
+    CHANGED |= {f"p1_explain_W0{c}" for c in (930, 931, 932, 933)}  # and the data checks' say that a signal skips them
 
     def test_programs_without_futures_and_futures_signals_are_unchanged(self):
         import futures_roll_compat
@@ -463,9 +478,10 @@ class ReviewFixes(unittest.TestCase):
         ch = hand_chain(hand_case_rows())
         res = quiet(rev.backtest, ch)
         _, steps = quiet(feed_live, rev, ch, table())
-        orders_ = [(i["type"], i["side"], i["contract"], i["reason"]) for i in steps[DECIDE].intents]
-        self.assertEqual(orders_, [("market", -1, "NQZ26", "reverse"), ("market", -1, "NQH27", "entry")])
-        self.assertFalse(any(i["reason"] == "roll" for i in steps[DECIDE].intents))
+        orders_ = [(i["type"], i["side"], i["contract"], i["reason"]) for i in listed(steps[DECIDE])]
+        self.assertEqual(orders_, [("market", -1, "NQZ26", "reverse"), ("market", -1, "NQH27", "entry"),
+                                   ("market", -1, "NQZ26", "entry")])  # the last if only the old contract opens
+        self.assertFalse(any(i["reason"] == "roll" for i in listed(steps[DECIDE])))
         # following them gives the backtest's fills: the close in NQZ26 at 21,000, the short in NQH27 at 21,210
         fills = [(f["kind"], f["contract"], f["price"]) for f in steps[FILL].expected_fills]
         self.assertEqual(fills, [("reverse", "NQZ26", 21000.0), ("entry", "NQH27", 21210.0)])
@@ -657,6 +673,145 @@ class Invariants(unittest.TestCase):
                     self.assertTrue(((px[m] >= lo[m] - slack) & (px[m] <= h[m] + slack)).all())
 
 
+class ExitBeforeZero(unittest.TestCase):
+    """`exit_before=0` (§3.3): the backstop's session ends after the contract's deadline, so the deadline itself is the
+    cutoff. A position the backstop can't roll before the deadline is closed by it, with a live order."""
+
+    ENGINES = ("python", "rust") if weir.engine() == "rust" else ("python",)
+
+    def chain(self, deadline, bar="1h", first_notice=None):
+        """Z26 and H27 around Friday 18 December 2026; Z26's volume is always the larger, so the volume rule never
+        fires. H27 trades on, and so does Z26 when the deadline is its first notice."""
+        tb = table()
+        i = tb.index[tb["contract"] == "NQZ26"][0]
+        tb.loc[i, "last_trade"] = us("2026-12-21 10:00" if first_notice else deadline)
+        if first_notice:
+            tb.loc[i, "first_notice"] = us(deadline)
+        times = grid("2026-12-14 00:00", "2026-12-22 00:00", wf._bar_us(bar))
+        df = make_bars(times, ["NQZ26", "NQH27"], np.random.default_rng(5), last=last_of(tb))
+        df["volume"] = np.where(df["contract"] == "NQZ26", 1000.0, 10.0)
+        return tb, wf.Chain(df, tb)
+
+    def steps(self, s, tb, ch, engine, every=7):
+        """The live steps of ``s``, restored on the other engine now and then."""
+        live, steps = s.live(contracts=tb, engine=engine), []
+        for i in range(len(ch)):
+            if i % every == 3:
+                engine = self.ENGINES[i % len(self.ENGINES)]
+                live = weir.load_state(s, live.state_bytes(), contracts=tb, engine=engine)
+            bars = {ch.contracts[int(ch.k[j])]: {c: float(ch.values[c][j]) for c in wf.RAW}
+                    for j in range(ch.starts[i], ch.starts[i + 1])}
+            steps.append(quiet(live.update, float(ch.times[i]), bars=bars))
+        return [x for x in steps if x is not None]  # None: a row the program doesn't get
+
+    def runs(self, tb, ch, bar="1h"):
+        """A long position always wanted: the backtest and the live steps, the same on both engines."""
+        @strategy(futures=nq(wf.Roll.volume(exit_before=0), bar=bar), size=contracts(1), capital=1_000_000)
+        def hold(open: P, high: P, low: P, close: P) -> Orders:
+            return Orders(entry=1.0)
+        out = []
+        for engine in self.ENGINES:
+            res = quiet(hold.backtest, ch, engine=engine)
+            steps = self.steps(hold, tb, ch, engine)
+            for c in ("position", "cash", "equity", "exit_reason"):
+                np.testing.assert_array_equal(col(res, c), [s.values[c] for s in steps], c)
+            out.append((res, steps))
+        for res, steps in out[1:]:
+            pd.testing.assert_frame_equal(res.bars, out[0][0].bars)
+            self.assertEqual([s.intents for s in steps], [s.intents for s in out[0][1]])
+            self.assertEqual([repr(s.roll) for s in steps], [repr(s.roll) for s in out[0][1]])  # a factor may be NaN
+        return out[0]
+
+    def at(self, res, when):
+        return res.futures.frame.index.get_loc(pd.Timestamp(us(when), unit="us", tz="UTC"))
+
+    def test_a_deadline_at_a_bars_end(self):
+        """The backstop decides at the last bar ending by the deadline, too late to trade before it: the position is
+        closed at that bar's open, the only order at the close before. The chain is in the next contract from the
+        deadline's bar on, and the strategy enters again there."""
+        for deadline, last, after in (("2026-12-18 10:00", "2026-12-18 09:00", "2026-12-18 10:00"),
+                                      ("2026-12-18 16:00", "2026-12-18 15:00", "2026-12-20 17:00")):
+            for notice in (False, True):
+                with self.subTest(deadline=deadline, first_notice=notice):
+                    res, steps = self.runs(*self.chain(deadline, first_notice=notice))
+                    k, n = self.at(res, last), self.at(res, after)
+                    self.assertEqual(n, k + 1)
+                    self.assertEqual(list(res.trades["reason"]), ["expiry"])
+                    self.assertEqual(col(res, "exit_reason")[k], engine_py.EXPIRY)
+                    self.assertEqual(col(res, "exit_price")[k], res.futures.frame["open"].iloc[k])
+                    self.assertEqual(steps[k - 1].intents, [{"type": "market", "side": -1, "qty": 1.0,
+                                                             "reason": "expiry", "contract": "NQZ26"}])
+                    self.assertIsNone(steps[k - 1].roll)
+                    self.assertFalse(np.isnan(col(res, "equity")).any())
+                    self.assertEqual(list(col(res, "position")[k - 1:n + 1]), [1.0, 0.0, 1.0])
+                    r = res.futures.rolls.iloc[0]
+                    self.assertEqual((r["reason"], int(r["filled_row"])), ("backstop", n))
+                    self.assertEqual([(x["side"], x["contract"]) for x in listed(steps[k])], [(1, "NQH27")])
+
+    def test_a_deadline_inside_a_bar(self):
+        """The roll is decided at the last close before the deadline and fills at the open there, before it."""
+        for deadline, bar, fill in (("2026-12-18 08:30", "1h", "2026-12-18 08:00"),
+                                    ("2026-12-18 08:30", "1D", "2026-12-17 17:00")):
+            with self.subTest(bar=bar):
+                res, _ = self.runs(*self.chain(deadline, bar), bar=bar)
+                self.assertEqual((len(res.trades), len(res.futures.rolls)), (0, 1))
+                r = res.futures.rolls.iloc[0]
+                self.assertEqual((r["reason"], int(r["filled_row"])), ("backstop", self.at(res, fill)))
+                self.assertFalse(math.isnan(col(res, "roll_old_price")[int(r["filled_row"])]))
+
+    def test_a_missing_last_bar(self):
+        """Z26 has no 09:00 bar: the close is at its last close, on that row."""
+        tb, _ = self.chain("2026-12-18 10:00")
+        times = grid("2026-12-14 00:00", "2026-12-22 00:00", US_H)
+        df = make_bars(times, ["NQZ26", "NQH27"], np.random.default_rng(5), last=last_of(tb))
+        df["volume"] = np.where(df["contract"] == "NQZ26", 1000.0, 10.0)
+        gone = (df["contract"] == "NQZ26") & (df["t"] == pd.Timestamp(us("2026-12-18 09:00"), unit="us", tz="UTC"))
+        res, _ = self.runs(tb, wf.Chain(df[~gone].reset_index(drop=True), tb))
+        k = self.at(res, "2026-12-18 09:00")
+        self.assertEqual((col(res, "exit_reason")[k], col(res, "exit_price")[k]),
+                         (engine_py.EXPIRY, res.futures.frame["close"].iloc[k - 1]))
+
+    def test_random_chains(self):
+        """No contract is held on a bar that starts at its deadline or later; the engines agree, and live gives the
+        backtest."""
+        expired = 0
+        for seed in range(24):
+            rng = np.random.default_rng(900 + seed)
+            base = random_chain(seed, missing=0.05)
+            tb = table("2026-06", "2028-06")
+            tb["last_trade"] += int(rng.choice([0, -30, 90, 270, 450])) * 60_000_000  # 08:30, 08:00, 10:00, 13:00, 16:00
+            last = last_of(tb)
+            at = np.repeat(np.asarray(base.times, dtype=np.int64), np.diff(base.starts))
+            df = pd.DataFrame({"t": pd.to_datetime(at, unit="us", utc=True),
+                               "contract": [base.contracts[int(k)] for k in base.k],
+                               **{c: base.values[c] for c in wf.RAW}})
+            df = df[[t < last[c] for t, c in zip(at, df["contract"])]].reset_index(drop=True)
+            ch = wf.Chain(df, tb)
+            rule = [wf.Roll.volume(confirm=9, exit_before=0), wf.Roll.volume(exit_before=0),
+                    wf.Roll.before_expiry(days=0, at="16:00", exit_before=0)][seed % 3]
+            s = strategy(futures=nq(rule), size=contracts(1), capital=1_000_000)(random_strategy(seed).fn)
+            with self.subTest(seed=seed):
+                res = [quiet(s.backtest, ch, engine=e) for e in self.ENGINES]
+                for other in res[1:]:
+                    pd.testing.assert_frame_equal(res[0].bars, other.bars)
+                f = res[0].futures.frame
+                late = f.index.as_unit("us").asi8 >= np.asarray(ch.last_trade)[f["_contract"].to_numpy().astype(int)]
+                self.assertFalse(((col(res[0], "position") != 0.0) & late).any())
+                expired += res[0].futures.expired
+                if seed < 6:
+                    steps = self.steps(s, tb, ch, "python", every=300)
+                    np.testing.assert_array_equal(col(res[0], "equity"), [x.values["equity"] for x in steps])
+        self.assertGreater(expired, 5)
+
+    def test_the_saved_file_keeps_its_cutoffs(self):
+        """The engines cap the cutoff themselves: a program's text and fingerprint are what they were."""
+        f = nq(wf.Roll.volume(exit_before=0))
+        stage = wf.ChainStage(f, *wf.table_arrays(wf.program_table(f)))
+        for k in range(1, 5):
+            self.assertEqual(stage.session_cutoff(k) - stage.deadline[k], 7.5 * US_H)
+            self.assertEqual(stage.cutoff(k), stage.deadline[k])
+
+
 class BatchLiveReplay(unittest.TestCase):
     def test_batch_equals_live_and_replay(self):
         for seed in range(4):
@@ -685,18 +840,229 @@ class BatchLiveReplay(unittest.TestCase):
         lv, steps = quiet(feed_live, s, ch, table())
         dec = steps[DECIDE]
         self.assertEqual(dec.roll["from"], "NQZ26")
-        legs = [i for i in dec.intents if i["reason"] == "roll"]
+        legs = [i for i in listed(dec) if i["reason"] == "roll"]
         self.assertEqual([(x["side"], x["contract"]) for x in legs], [(-1, "NQZ26"), (1, "NQH27")])
-        self.assertTrue(all("contract" in i for i in dec.intents))
+        self.assertTrue(all("contract" in i for i in listed(dec)))
         fills = [f for f in steps[FILL].expected_fills if f["kind"] == "roll"]
         self.assertEqual([(f["contract"], f["price"], f["qty"]) for f in fills],
                          [("NQZ26", 21000.0, -1.0), ("NQH27", 21210.0, 1.0)])
         self.assertEqual(steps[FILL].contract, "NQH27")
         spread = long_from_entry(roll_costs=Costs(commission_per_unit=1.0), roll_fill="spread")
         _, steps = quiet(feed_live, spread, ch, table())
-        legs = [i for i in steps[DECIDE].intents if i["reason"] == "roll"]
+        legs = [i for i in listed(steps[DECIDE]) if i["reason"] == "roll"]
         self.assertEqual(len(legs), 1)
         self.assertEqual((legs[0]["type"], legs[0]["contract"], legs[0]["to"]), ("calendar_spread", "NQZ26", "NQH27"))
+
+    def test_a_resting_entry_is_listed_at_its_level_in_the_next_contract(self):
+        """D5: a pending level moves with the roll. On the decision bar the entry is named in the next contract, so its
+        price is that contract's: a buy stop 100 above Z26's 21,000 is one at 21,311 on H27, which opens at 21,210,
+        not one at 21,100, which would fill there. The level listed is the one the broker holds after the roll."""
+        tb, seen = table(), 0
+        for factor_row in ((21000.0, 21210.0), (21000.0, 20907.25)):  # carry above and below 0
+            rows = hand_case_rows()
+            z, h = factor_row
+            rows[DECIDE], rows[FILL] = two(flat(z), flat(h)), two(flat(z), flat(h))
+            rows[FILL + 1:] = [two(flat(z), flat(h))] * len(rows[FILL + 1:])
+            ch = hand_chain(rows)
+            for side, kind in itertools.product((1.0, -1.0), ("stop", "limit", "stop_limit")):
+                @strategy(futures=nq(), size=contracts(1), capital=100_000)
+                def rest(open: P, high: P, low: P, close: P) -> Orders:
+                    there = close == 21000.0
+                    now = there & ~lag(there, 1)
+                    far = close + side * 100.25
+                    level = {"stop": weir.stop(far), "limit": weir.limit(close - side * 100.25),
+                             "stop_limit": weir.stop_limit(far, far)}[kind]
+                    return Orders(entry=where(now, side, 0.0), entry_type=level)
+                for engine in ("python", "rust") if weir.engine() == "rust" else ("python",):
+                    with self.subTest(kind=kind, side=side, to=h, engine=engine):
+                        live = rest.live(contracts=tb, engine=engine)
+                        steps = [quiet(live.update, float(ch.times[i]),
+                                       bars={ch.contracts[int(ch.k[j])]: {c: float(ch.values[c][j]) for c in wf.RAW}
+                                             for j in range(ch.starts[i], ch.starts[i + 1])}) for i in range(len(ch))]
+                        (it, old), after = listed(steps[DECIDE]), steps[FILL].values
+                        self.assertEqual((it["type"], it["contract"], it["valid"]), (kind, "NQH27", "both_open"))
+                        self.assertEqual((old["type"], old["contract"], old["valid"]), (kind, "NQZ26", "only_old_open"))
+                        self.assertEqual(old["price"], 21000 + (1 if kind != "limit" else -1) * side * 100.25)
+                        held = [after[c] for c in ("entry_stop", "entry_limit") if not math.isnan(after[c])]
+                        self.assertEqual([it[k] for k in ("price", "limit") if k in it], held)
+                        self.assertLess(abs(held[0] - h * (z + (1 if kind != "limit" else -1) * side * 100.25) / z), 0.25)
+                        self.assertEqual(steps[FILL].expected_fills, [])
+                        seen += 1
+        self.assertGreaterEqual(seen, 12)
+
+    def both(self, s, rows, tb=None, chain=None):
+        """The steps of ``s`` on ``rows`` (or ``chain``), on each engine."""
+        ch = hand_chain(rows) if chain is None else chain
+        for engine in ("python", "rust") if weir.engine() == "rust" else ("python",):
+            live = s.live(contracts=table() if tb is None else tb, engine=engine)
+            yield [quiet(live.update, float(ch.times[i]),
+                         bars={ch.contracts[int(ch.k[j])]: {c: float(ch.values[c][j]) for c in wf.RAW}
+                               for j in range(ch.starts[i], ch.starts[i + 1])}) for i in range(len(ch))]
+
+    def test_a_rolled_position_lists_its_levels_in_the_next_contract(self):
+        """§4.1 step 4: the stop and target act in the new contract from the roll's open on, so they are listed there on
+        the decision bar, at the levels the broker holds after the roll. The old contract's are marked as ending."""
+        seen = 0
+        for side, h in itertools.product((1.0, -1.0), (21113.0, 20907.25)):
+            rows = hand_case_rows()
+            rows[DECIDE], rows[FILL] = two(flat(20800, 21000), flat(h)), two(flat(21000), flat(h))
+            for kind in ("levels", "trail", "breakeven", "spread"):
+                kw = {"roll_costs": Costs(slippage_ticks=1), "roll_fill": "spread"} if kind == "spread" else {}
+
+                @strategy(futures=nq(), size=contracts(2), capital=1_000_000, **kw)
+                def s(open: P, high: P, low: P, close: P) -> Orders:
+                    stop = {"trail": trail(1500.25)}.get(kind, 20000.0 - side * 1501.0)
+                    return Orders(entry=side, stop=stop, target=20000.0 + side * 3333.25, frozen=True,
+                                  breakeven=Breakeven(from_entry(0.001), offset=-1200.5) if kind == "breakeven" else None)
+                for steps in self.both(s, rows):
+                    dec, after = steps[DECIDE], steps[FILL].values
+                    found = {v: {x["reason"]: x for x in listed(dec) if x.get("valid") == v}
+                              for v in ("until_roll", "after_roll")}
+                    for why in ("stop", "target"):
+                        old, new = (found[v][why] for v in ("until_roll", "after_roll"))
+                        self.assertEqual((old["contract"], old["price"]), ("NQZ26", dec.values[why]))
+                        self.assertEqual(new["contract"], "NQH27")
+                        if (kind, why) == ("trail", "stop"):  # the fill bar's close can only tighten it (§9.1)
+                            self.assertTrue(0 <= side * (after[why] - new["price"]) < 20)
+                        else:
+                            self.assertEqual(new["price"], after[why])
+                        self.assertNotEqual(old["price"], new["price"])
+                        self.assertEqual((new["side"], new["qty"], new["type"]), (old["side"], old["qty"], old["type"]))
+                        seen += 1
+                    self.assertEqual({x["valid"] for x in listed(dec) if x["reason"] == "roll"}, {"both_open"})
+                    self.assertTrue(all("valid" not in x for x in listed(steps[FILL])))
+        self.assertGreaterEqual(seen, 32)
+
+    def test_an_exit_that_replaces_the_roll_lists_nothing_else(self):
+        @strategy(futures=nq(), size=contracts(1), capital=1_000_000)
+        def s(open: P, high: P, low: P, close: P) -> Orders:
+            return Orders(entry=1.0, stop=from_entry(-0.1), exit=close == 21000.0)
+        for steps in self.both(s, hand_case_rows()):
+            self.assertEqual(listed(steps[DECIDE]), [{"type": "market", "side": -1, "reason": "exit", "contract": "NQZ26"}])
+
+    def test_the_account_level_after_the_roll_is_an_estimate(self):
+        """The rules' level depends on the prices and costs the roll fills at. At opens equal to the closes and with no
+        costs the estimate is the level the broker then holds, to a tick; the intent says it is one."""
+        rules = AccountRules(calendar=CME, daily_loss=DailyLoss(30_000))
+        s = long_from_entry(size=contracts(2), bar="1h", account_rules=rules)
+        for steps in self.both(s, hand_case_rows()):
+            old, new = (next(x for x in listed(steps[DECIDE]) if x["reason"] == "account" and x["valid"] == v)
+                        for v in ("until_roll", "after_roll"))
+            self.assertEqual((old["contract"], new["contract"], new["estimate"]), ("NQZ26", "NQH27", True))
+            self.assertNotIn("estimate", old)
+            self.assertLessEqual(abs(new["price"] - steps[FILL].values["rule_level"]), 0.25)
+            self.assertGreater(abs(new["price"] - old["price"]), 200)
+
+    def expiring(self, names):
+        """Hourly bars into Z26's last hour (08:30 on 18 December), H27 with closes but no open after the decision."""
+        out = []
+        for h in range(-15, 9):
+            t = pd.Timestamp(us("2026-12-18 00:00") + h * US_H, unit="us", tz="UTC")
+            if h != -8:  # 16:00: between two sessions
+                out += [(t, n, *((21000.0,) * 4 if n == "NQZ26" else (math.nan,) * 3 + (21210.0,)), 10.0) for n in names]
+        return pd.DataFrame(out, columns=["t", "contract", "open", "high", "low", "close", "volume"])
+
+    def test_an_expiry_is_ordered(self):
+        """§3.3: decided at the close before the last bar, filled at its open. With no next contract the close lists it
+        as the only order. With a roll still waiting it is for an open of the old contract alone: if both open, the
+        position rolls."""
+        tb = table()
+        last = tb[tb["contract"].isin(["NQU26", "NQZ26"])].reset_index(drop=True)
+
+        @strategy(futures=nq(), size=contracts(1), capital=1_000_000)
+        def s(open: P, high: P, low: P, close: P) -> Orders:
+            return Orders(entry=1.0, stop=from_entry(-0.1))
+        want = {"type": "market", "side": -1, "qty": 1.0, "reason": "expiry", "contract": "NQZ26"}
+        for names, t in ((["NQZ26"], last), (["NQZ26", "NQH27"], tb)):
+            for steps in self.both(s, None, t, wf.Chain(self.expiring(names), t)):
+                at = next(i for i, x in enumerate(steps) if any(f["kind"] == "expiry" for f in x.expected_fills))
+                if len(names) == 1:
+                    self.assertEqual(listed(steps[at - 1]), [want])
+                else:
+                    self.assertEqual([(x["reason"], x["valid"]) for x in listed(steps[at - 1])], [
+                        ("stop", "until_roll"), ("roll", "both_open"), ("roll", "both_open"),
+                        ("expiry", "only_old_open"), ("stop", "after_roll")])
+                    self.assertEqual(steps[at - 1].roll["orders"]["only_old_open"], [want])
+                self.assertNotIn("expiry", [x["reason"] for x in listed(steps[at - 2])])
+                after = [x["contract"] for step in steps[at:] for x in listed(step)]
+                if len(names) == 1:
+                    self.assertEqual(after, [])            # nothing more to trade
+                else:                                      # the next contract, on its first open
+                    self.assertEqual(set(after), {"NQH27"})
+                    self.assertTrue(all("valid" not in x for step in steps[at:] for x in listed(step)))
+
+    def reversal(self, rows):
+        """Long one Z26; a reversal is decided on the roll's decision bar."""
+        @strategy(futures=nq(), size=contracts(1), capital=1_000_000)
+        def s(open: P, high: P, low: P, close: P) -> Orders:
+            return Orders(entry=where(close == 21000.0, -1.0, where(close == 19990.0, 1.0, 0.0)), when_in_position="reverse")
+        return self.both(s, rows)
+
+    def test_a_reversal_while_only_the_new_contract_opens(self):
+        """The old contract has no bar for two rows: nothing trades there, in the backtest or by the orders."""
+        rows = hand_case_rows()
+        rows[FILL] = rows[FILL + 1] = {"NQH27": flat(21210)}
+        want = [("market", -1, "NQZ26", "reverse", None), ("market", -1, "NQH27", "entry", "both_open"),
+                ("market", -1, "NQZ26", "entry", "only_old_open")]
+        for steps in self.reversal(rows):
+            for k in (DECIDE, FILL, FILL + 1):
+                self.assertEqual([(x["type"], x["side"], x["contract"], x["reason"], x.get("valid"))
+                                  for x in listed(steps[k])], want, k)
+            self.assertEqual([len(x.expected_fills) for x in steps[FILL:]], [0, 0, 2])
+            self.assertEqual([(f["kind"], f["contract"]) for f in steps[FILL + 2].expected_fills],
+                             [("reverse", "NQZ26"), ("entry", "NQH27")])
+
+    def test_a_reversal_while_only_the_old_contract_opens(self):
+        """It turns round in the old contract, and the new position's roll is listed next."""
+        rows = hand_case_rows()
+        rows[FILL] = {"NQZ26": flat(21000)}
+        for steps in self.reversal(rows):
+            self.assertEqual([(f["kind"], f["contract"]) for f in steps[FILL].expected_fills],
+                             [("reverse", "NQZ26"), ("entry", "NQZ26")])
+            self.assertEqual(steps[FILL].values["position"], -1.0)
+            legs = [(x["side"], x["contract"], x["valid"]) for x in listed(steps[FILL]) if x["reason"] == "roll"]
+            self.assertEqual(legs, [(1, "NQZ26", "both_open"), (-1, "NQH27", "both_open")])
+
+    def test_the_account_level_after_a_roll_with_no_factor(self):
+        """Nothing gives the distance between the contracts before they open, so the order has no price: it is the old
+        level + the new open - the old open. Here 19,000 + 20,200 - 20,000, and the position is sold there."""
+        rules = AccountRules(calendar=CME, max_drawdown=MaxDrawdown(20_000, trail="none"))
+
+        @strategy(futures=nq(roll=wf.Roll.before_expiry(days=1)), size=contracts(1), capital=100_000, bar="1h",
+                  account_rules=rules)
+        def s(open: P, high: P, low: P, close: P) -> Orders:
+            return Orders(entry=1.0)
+        tb = table()
+        times = pd.date_range("2026-12-17 16:00", "2026-12-17 22:00", freq="1h", tz="UTC")
+        raw = [(t, "NQZ26", *flat(20000), 10.0) for t in times]
+        first = [(t, "NQH27", 20200.0, 20200.0, 18900.0, 20200.0, 10.0) for t in times[-1:]]
+        ch = wf.Chain(pd.DataFrame(raw + first, columns=["t", "contract", "open", "high", "low", "close", "volume"]), tb)
+        for steps in self.both(s, None, tb, ch):
+            at = next(i for i, x in enumerate(steps) if any(f["kind"] == "roll" for f in x.expected_fills))
+            before = steps[at - 1]
+            self.assertTrue(math.isnan(before.roll["factor"]))
+            old, new = [x for x in listed(before) if x["reason"] == "account"]
+            self.assertEqual((old["price"], old["valid"]), (19000.0, "until_roll"))
+            self.assertEqual((new["price"], new["valid"], new["estimate"], new["contract"]),
+                             (None, "after_roll", True, "NQH27"))
+            last = steps[at].expected_fills[-1]
+            self.assertEqual((last["kind"], last["price"]), ("account", old["price"] + 20200 - 20000))
+
+    def test_a_restored_live_object_lists_the_same_orders(self):
+        tb = table()
+        ch = wf.Chain(self.expiring(["NQZ26", "NQH27"]), tb)
+        s = long_from_entry()
+        engines = ("python", "rust") if weir.engine() == "rust" else ("python",)
+        for steps in self.both(s, None, tb, ch):
+            live = s.live(contracts=tb, engine=engines[0])
+            for i in range(len(ch)):
+                live = weir.load_state(s, live.state_bytes(), contracts=tb, engine=engines[i % len(engines)])
+                step = quiet(live.update, float(ch.times[i]), bars={ch.contracts[int(ch.k[j])]: {
+                    c: float(ch.values[c][j]) for c in wf.RAW} for j in range(ch.starts[i], ch.starts[i + 1])})
+                self.assertEqual((step.intents, step.roll), (steps[i].intents, steps[i].roll))
+                again = weir.load_state(s, live.state_bytes(), contracts=tb, engine=engines[i % len(engines)])
+                self.assertEqual({k: v for k, v in (again.roll or {}).items() if k not in ("legs", "orders")},
+                                 {k: v for k, v in (step.roll or {}).items() if k not in ("legs", "orders")})
 
     def test_carried_legs_are_listed_again(self):
         rows = hand_case_rows()
@@ -704,7 +1070,7 @@ class BatchLiveReplay(unittest.TestCase):
         ch = hand_chain(rows)
         _, steps = quiet(feed_live, long_from_entry(), ch, table())
         self.assertEqual(steps[FILL].roll["carried"], 1)
-        self.assertEqual(len([i for i in steps[FILL].intents if i["reason"] == "roll"]), 2)
+        self.assertEqual(len([i for i in listed(steps[FILL]) if i["reason"] == "roll"]), 2)
 
     def test_signals_live(self):
         @signal(futures=nq())
@@ -716,6 +1082,20 @@ class BatchLiveReplay(unittest.TestCase):
         got = np.array([o for o in outs if o is not None], dtype=np.float64)
         np.testing.assert_array_equal(got, np.asarray(batch, dtype=np.float64))
         np.testing.assert_array_equal(np.asarray(ret.backtest(lv.log), dtype=np.float64), got)
+
+    def test_a_pushed_action_is_refused(self):
+        """The chain's rolls are the only actions, also when nothing uses the adjusted price."""
+        @strategy(futures=nq(), size=contracts(1), capital=1_000_000)
+        def unread(t: Time, open: P, high: P, low: P, close: P) -> Orders:
+            a = adjusted(close)  # noqa: F841
+            return Orders(entry=1.0)
+
+        @strategy(futures=nq(), size=contracts(1), capital=1_000_000)
+        def read(t: Time, open: P, high: P, low: P, close: P) -> Orders:
+            return Orders(entry=where(adjusted(close) / lag(adjusted(close), 1) > 0.0, 1.0, 0.0))
+        for s in (unread, read):
+            with self.assertRaisesRegex(ValueError, "actions are the chain's rolls"):
+                s.live(contracts=table()).event("actions", known_at=us("2026-12-10"), effective=us("2026-12-10"), split=2.0)
 
     def test_an_adjusted_price_nothing_uses(self):
         """The strategy runs as it does without the line: a backtest, live, its log, a sweep, and a signal."""

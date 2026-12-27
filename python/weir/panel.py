@@ -28,7 +28,7 @@ import numbers
 
 import numpy as np
 
-from . import clock
+from . import clock, index_order
 from . import frames as frames_
 
 LONG, WIDE = "long", "wide"
@@ -73,11 +73,19 @@ class Long:
     codes and the per-row arrays above are only built when something asks for
     them (an error message, a time input read from the index)."""
 
+    own = None    # the index as the data has it, where ``index`` is another: its times weren't a ``DatetimeIndex``
+    order = None  # why its index may be the wrong way round (W0984): ``(index_order.Order, what, name)``
+
     def __init__(self, us, labels, instruments, src, index, level0, codes=None):
         self._us, self._labels, self._instruments, self._level0 = us, labels, instruments, level0
         self.src = src
         self.index = index
         self.codes = codes
+
+    @property
+    def own_index(self):
+        """What a signal's output is indexed by, so that it lines up with the data."""
+        return self.index if self.own is None else self.own
 
     @property
     def us(self) -> np.ndarray:
@@ -108,13 +116,54 @@ class Long:
         return len(self.index)
 
 
-def _time_us(values, what) -> np.ndarray:
-    return clock.to_us(values, what)
+def _time_us(values, what, data=None) -> np.ndarray:
+    """``clock.to_us``. With ``data``, a wide input's name or ``""`` for a long panel, text that isn't a number is an
+    error that names the index and says how to put it right."""
+    try:
+        return clock.to_us(values, what)
+    except ValueError:
+        text = next((v for v in values if isinstance(v, str) and not _number(v)), None)
+        if text is None or data is None:
+            raise
+    fix = (f"{data}.index = pd.to_datetime({data}.index)" if data else
+           "data.index = data.index.set_levels(pd.to_datetime(data.index.levels[0]), level=0)")
+    raise ValueError(f"{what} holds text, such as {text!r}, not times. Turn it into times first: `{fix}`")
 
 
-def from_long(df, cols: dict) -> Long:
+def _number(text) -> bool:
+    try:
+        float(text)
+    except ValueError:
+        return False
+    return True
+
+
+def timed(idx):
+    """A long panel's index with its times as a ``DatetimeIndex`` (``clock.time_index``); itself if they are one."""
+    times = clock.time_index(idx.levels[0])
+    return idx if times is idx.levels[0] else idx.set_levels(times, level=0, verify_integrity=False)
+
+
+def long(data, cols: dict, ordered: bool = False) -> Long:
+    """``from_long`` with the times of ``data`` and of the Series in ``cols`` as ``DatetimeIndex``."""
+    pd = _pandas()
+    index = timed(data.index)
+    out = {}
+    for name, v in cols.items():
+        if isinstance(v, pd.Series) and v.index.nlevels == 2 and (theirs := timed(v.index)) is not v.index:
+            v = v.set_axis(theirs)
+        out[name] = v
+    frame = data if index is data.index else data.set_axis(index)
+    table = from_long(frame, out, ordered=True) if ordered else from_long(frame, out)
+    table.own = None if index is data.index else data.index
+    return table
+
+
+def from_long(df, cols: dict, ordered: bool = False) -> Long:
+    """``ordered``: the order of the index's levels has been checked."""
     pd = _pandas()
     idx = df.index
+    order = None if ordered else index_order.refuse(idx)
     tc, ic = idx.codes[0], idx.codes[1]
     if len(ic) and ic.min() < 0:  # a missing instrument (only these are coded -1); the message needs the row
         insts = idx.get_level_values(1)
@@ -124,6 +173,8 @@ def from_long(df, cols: dict) -> Long:
     src = {c: df[c] for c in df.columns}
     for name, v in cols.items():
         if isinstance(v, pd.Series) and not v.index.equals(idx):
+            if isinstance(v.index, pd.MultiIndex) and v.index.nlevels == 2:  # its rows would all be missing
+                index_order.refuse(v.index, f"input `{name}`", name)
             v = v.reindex(idx)
         if len(v) != len(idx):
             raise ValueError(f"input `{name}` has {len(v)} rows, but the panel has {len(idx)}")
@@ -140,10 +191,13 @@ def from_long(df, cols: dict) -> Long:
             level_us = None
     if level_us is None:
         times = idx.get_level_values(0)
-        us = _time_us(times, what)
-        return Long(us, None, None, src, idx, times)
-    return Long(None, None, None, src, idx, None,
-                codes=(tc, level_us, ic, np.asarray(idx.levels[1], dtype=object)))
+        us = _time_us(times, what, "")
+        long = Long(us, None, None, src, idx, times)
+    else:
+        long = Long(None, None, None, src, idx, None,
+                    codes=(tc, level_us, ic, np.asarray(idx.levels[1], dtype=object)))
+    long.order = order and (order, "the panel", "data")
+    return long
 
 
 def _wide_times(given, g):
@@ -169,21 +223,28 @@ def _wide_times(given, g):
     return out
 
 
-def from_wide(data, cols: dict) -> Long:
+def from_wide(data, cols: dict, ordered: bool = False) -> Long:
     pd = _pandas()
     src = dict(data) if isinstance(data, dict) else {}
     src.update(cols)
     frames = {n: v for n, v in src.items() if isinstance(v, pd.DataFrame)}
-    times = None
+    times = order = None
     insts: list = []
     seen = set()
+    own = {}  # an index of times that isn't a ``DatetimeIndex``, and the same as one
     for name, f in frames.items():
         if isinstance(f.index, pd.MultiIndex):
             raise ValueError(f"wide input `{name}` must be indexed by timestamp alone, not a MultiIndex")
         if f.columns.has_duplicates:
             dup = f.columns[f.columns.duplicated()][0]
             raise ValueError(f"wide input `{name}` has instrument {dup!r} twice")
-        us = _time_us(f.index, f"the index of `{name}`")
+        found = None if ordered else index_order.refuse(f.index, f"wide input `{name}`", name, columns=f.columns)
+        order = order or (found and (found, f"wide input `{name}`", name))
+        as_times = clock.time_index(f.index)
+        if as_times is not f.index:
+            own[name] = (as_times, f.index)
+            f = frames[name] = f.set_axis(as_times)
+        us = _time_us(f.index, f"the index of `{name}`", name)
         back = np.flatnonzero(np.diff(us) < 0)
         if len(back):
             i = int(back[0]) + 1
@@ -241,8 +302,16 @@ def from_wide(data, cols: dict) -> Long:
     long_src = {n: g[ti, li] for n, g in grids.items()}
     inst_labels = np.empty(len(insts), dtype=object)
     inst_labels[:] = insts
-    return Long(us, tlabels, ilabels, long_src, index, times[ti],
-                codes=(ti, times_us, li, inst_labels))
+    long = Long(us, tlabels, ilabels, long_src, index, times[ti], codes=(ti, times_us, li, inst_labels))
+    long.order = order
+    if len(own) == len(frames):  # each has labels of its own: a time takes the first that names it
+        (at, given), *more = own.values()
+        for t, v in more:
+            at, given = at.append(t), given.append(v)
+        first = np.flatnonzero(~at.duplicated())
+        labels = given[first][at[first].get_indexer(times)]
+        long.own = pd.MultiIndex.from_arrays([labels[ti], index.get_level_values(1)], names=index.names)
+    return long
 
 
 class Grid:
@@ -509,6 +578,37 @@ def lay_out(g: Grid, values: np.ndarray) -> np.ndarray:
     return out.reshape(N, T).T
 
 
+def named(names, name) -> np.ndarray:
+    """Which of ``names`` (an array or an Index of instruments) are ``name``. A tuple is compared as one name: numpy
+    would compare its parts with the array's elements."""
+    if isinstance(name, tuple):
+        return np.fromiter((isinstance(v, tuple) and v == name for v in names), dtype=bool, count=len(names))
+    return np.asarray(names == name)
+
+
+def labels_array(names) -> np.ndarray:
+    """Instruments as a (N,) object array (numpy would make a table of a list of tuples)."""
+    out = np.empty(len(names), dtype=object)
+    for i, v in enumerate(names):
+        out[i] = v
+    return out
+
+
+def text_dtype():
+    """The type pandas gives a table's column of text: ``str`` from pandas 3 on, ``object`` before. An empty column of
+    objects stays ``object``, so a table without rows needs it said."""
+    import pandas as pd
+    return pd.DataFrame({"text": np.array(["x"], dtype=object)})["text"].dtype
+
+
+def with_instrument(df, name):
+    """``df`` with a column ``instrument`` that is ``name`` on every row (pandas would spread a tuple over them)."""
+    if isinstance(name, tuple):
+        import pandas as pd
+        name = pd.Series([name] * len(df), index=df.index, dtype=object)
+    return df.assign(instrument=name)
+
+
 def gather(g: Grid, out: np.ndarray) -> np.ndarray:
     """(k, T, N) dense engine outputs -> (k, R): each long row's cell."""
     lm = out.transpose(0, 2, 1)
@@ -546,12 +646,24 @@ def category_error(name: str, row: int, value) -> ValueError:
                       f"{np.float64(value)!r}")
 
 
+def unwrapped(arr: np.ndarray) -> np.ndarray:
+    """An object column with each 0-d numpy array (``np.array(1.0)``) as the one value it holds, as live reads it."""
+    if arr.dtype != object or not any(isinstance(v, np.ndarray) and v.ndim == 0 for v in arr):
+        return arr
+    out = arr.copy()
+    for i, v in enumerate(arr):
+        if isinstance(v, np.ndarray) and v.ndim == 0:
+            out[i] = v[()]
+    return out
+
+
 def plain_numbers(arr: np.ndarray, name: str) -> np.ndarray:
     """An object column holding only numbers (``True`` and ``Decimal`` too, not text) and blanks as float64, the codes
     live reads in the same values; any other column, one with a label in it included, unchanged. A number float64
     would round is refused: two codes must not become one."""
     if arr.dtype != object:
         return arr
+    arr = unwrapped(arr)
     import pandas as pd
     blank = np.asarray(pd.isna(arr), dtype=bool)
     if not all(isinstance(v, _NUMBERS) and not isinstance(v, np.timedelta64) for v in arr[~blank]):
@@ -572,8 +684,10 @@ def plain_numbers(arr: np.ndarray, name: str) -> np.ndarray:
 
 def category_codes(values, name: str) -> np.ndarray:
     """A `Category` input as float codes: whole numbers as given, or labels
-    (strings and other objects) numbered in sorted order. Missing is NaN."""
-    arr = plain_numbers(np.asarray(values.to_numpy() if hasattr(values, "to_numpy") else values), name)
+    (strings and other objects) numbered in sorted order, or as they come when they have none. Missing is NaN."""
+    values = frames_.one_column(values, name)
+    arr = frames_.one_column(np.asarray(values.to_numpy() if hasattr(values, "to_numpy") else values), name)
+    arr = plain_numbers(arr, name)
     if arr.dtype.kind in "biuf":
         out = arr.astype(np.float64)
         bad = np.flatnonzero(np.isfinite(out) & (out != np.round(out)) | np.isinf(out))
@@ -583,8 +697,11 @@ def category_codes(values, name: str) -> np.ndarray:
     import pandas as pd
     try:
         codes, _ = pd.factorize(pd.Series(arr, dtype=object), sort=True)
-    except TypeError:  # labels of mixed types: number them by their text
-        codes, _ = pd.factorize(pd.Series([None if pd.isna(v) else str(v) for v in arr], dtype=object), sort=True)
+    except TypeError:  # types with no order between them, such as a date beside a number: as they come
+        try:
+            codes, _ = pd.factorize(pd.Series(arr, dtype=object), sort=False)
+        except TypeError:  # labels that can't be hashed: number them by their text
+            codes, _ = pd.factorize(pd.Series([None if pd.isna(v) else str(v) for v in arr], dtype=object), sort=True)
     out = codes.astype(np.float64)
     out[codes < 0] = np.nan
     return out

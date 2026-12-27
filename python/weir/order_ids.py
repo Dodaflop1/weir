@@ -12,6 +12,7 @@ Use ``from weir.reconcile import order_id``.
 
 from __future__ import annotations
 
+import math
 from dataclasses import replace
 
 import numpy as np
@@ -84,7 +85,7 @@ class StrategyIds:
             return
         o.position = step.values["position"]
         o.trade = UNKNOWN if o.position != 0.0 else None
-        for it in step.intents:
+        for it in (*step._waiting, *step.intents):
             if it["reason"] == "entry":
                 o.entry = (UNKNOWN, it)
             elif it["type"] == "market":
@@ -102,8 +103,11 @@ class StrategyIds:
         split = engine_py.split_ratio(given[self.strategy.SPLIT_INPUT]) if self.strategy.splits else 1.0
         orders, fills = o.step(t, step, given, split)
         for order, oid in zip(step.expected_fills, fills, strict=True):
-            order["id"] = oid
-        for order, oid in zip((*step.intents, *step.on_close) if step.on_close else step.intents, orders, strict=True):
+            # with account rules an exit can be one that no output shows: nobody knows which order it was
+            order["id"] = oid if order["kind"] != "unknown" else None
+        # an entry that waits for a newer cost isn't sent, but it is still the same order when it is listed again
+        listed = (*step._waiting, *step.intents, *step.on_close) if step._waiting or step.on_close else step.intents
+        for order, oid in zip(listed, orders, strict=True):
             order["id"] = oid
 
     def feed(self, times, bars: dict, inputs: dict) -> None:
@@ -120,7 +124,9 @@ class StrategyIds:
         from .orders import _step
         names = list(bars)
         for r in range(start, n):
-            step = _step(self.strategy, {k: float(bars[k][r]) for k in names})
+            # the position before the bar tells the order of its fills, with account rules
+            held = self.orders.position if self.known else math.nan
+            step = _step(self.strategy, {k: float(bars[k][r]) for k in names}, held, float(times[r]))
             self.step(int(times[r]), step, lambda r=r: {k: float(v[r]) for k, v in inputs.items()})
 
 

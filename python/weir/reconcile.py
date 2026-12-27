@@ -505,6 +505,10 @@ class _Model:
                 q = float(lane.split[i]) if lane.split is not None else 1.0
                 waiting = books[name].entry
                 orders, fills = books[name].step(t, s, bar, q)
+                if any(f["kind"] == "unknown" for f in s.expected_fills):
+                    raise ValueError(f"`{self.program.name}` can't be reconciled on these bars yet: at {iso(t)} an account "
+                                     "rule closed a position, and the entry after it closed on the same bar, at a price "
+                                     "that no column holds")
                 for f, given in zip(fills, s.expected_fills, strict=True):
                     signed = f["qty"] if f["side"] == "buy" else -f["qty"]
                     self._filled(name, i, f, signed, f["price"], None, abs(given.get("requested", signed)))
@@ -591,7 +595,8 @@ class _Model:
                 o.sent[int(n)] = (bar, d["type"], None, lane.t[bar])
                 lane.orders.append(o)
         else:
-            same_bar = d["reason"] in ("close", "flat_time")
+            # a flat-by close listed after a row without prices fills at the next open instead (0037, D6)
+            same_bar = d["reason"] in ("close", "flat_time") and base not in self.orders
             o = self._order(name, d["id"], reason, bar if same_bar else bar - 1)
             if int(n) not in o.sent:  # a bracket that filled on its entry's own bar, or a market-on-close
                 o.sent[int(n)] = (bar if same_bar else max(bar - 1, 0), d["type"], None, lane.t[bar])
@@ -710,7 +715,7 @@ class _Model:
         if lane.split is None:
             return w
         last = t - 1
-        while last >= 0 and (math.isnan(lane.open[last]) or math.isnan(lane.close[last])):
+        while last >= 0 and math.isnan(lane.cols["equity"][last]):  # a bar without all its prices
             last -= 1
         return w * held_units(1.0, lane.split, last, t)
 
