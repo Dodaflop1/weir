@@ -4752,8 +4752,8 @@ class LiveStrategy(LiveSignal):
 
     def _stream_used(self) -> bool:
         """Whether the stream has had a row, or a push."""
-        sp = live_splits(self)
-        return self._row > 0 or bool(sp.pending) or sp.cash is not None and bool(sp.cash.pending)
+        from .live import used
+        return used(self)
 
     def _warmup_splits(self, data, cols) -> dict:
         """``cols`` for a warmup of a strategy whose broker splits (design 0020): the data's ``_split`` if it has one;
@@ -4800,6 +4800,8 @@ class LiveStrategy(LiveSignal):
             sp.took(self._row + n)
         elif n or missing:  # each row's `_split_of`, or its `_split`, says which splits it applied, if it gives them
             sp.named = {None: names_in(of)}
+            if not s.ir.adjusted:  # `untold` did, for one that adjusts prices
+                sp.check_table(None, *acts, "actions")
             sp.seed(None, *acts, None if ev is None else known_us(ev))
             dividends()
             derived = {name: np.empty(n) for name in missing}
