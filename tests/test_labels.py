@@ -1093,6 +1093,85 @@ class Panels(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "2 columns named `_delist`"):
             f.frame(pd.concat([gone(one), gone(one)[["_delist"]]], axis=1), bar="1D")
 
+    def test_dates_by_times_of_day_are_no_panel(self):
+        """One instrument's rows indexed by (date, time of day): read as a panel, the next row was the same time a day later,
+        and a prediction for 15:30 was known at 01:00. The refusal's own line gives the right index."""
+        import datetime as dt
+        import re
+
+        from weir.research import forward_returns
+        days = pd.date_range("2024-01-01", periods=12)
+
+        @training_set
+        def f(close: Price):
+            return TrainingSet({"m": close / lag(close, 1)}, {"y": fwd_return(close, 1)})
+
+        def rows(dates, times, names=(None, None)):
+            index = pd.MultiIndex.from_product([dates, times], names=names)
+            return pd.DataFrame({"close": 100.0 + np.arange(len(index))}, index=index)
+        clock = [dt.time(9, 30), dt.time(12, 30), dt.time(15, 30)]
+        for name, df, sure in (
+                ("times", rows(days, clock), True), ("dates", rows([d.date() for d in days], clock), True),
+                ("New York", rows(days.tz_localize("America/New_York"), clock), True),
+                ("text", rows(days, ["9:30", "12:30", "15:30"]), True),
+                ("durations", rows(days, pd.to_timedelta(["9h", "12h", "15h"])), True),
+                ("named", rows(days, [930, 1230, 1530], ("date", "time")), True),
+                ("seconds", rows(days, [93000, 123000, 153000], ("date", "bar_time")), True),
+                ("numbers", rows(days, [930, 1230, 1530]), False)):
+            with self.subTest(name):
+                what = "times of day, such as" if sure else "can't tell what the second level of the index holds"
+                with self.assertRaisesRegex(ValueError, what) as e:
+                    f.frame(df, bar="1h")
+                data = df.copy()
+                exec(re.search(r"times: `(data\.index = .*)`$", str(e.exception)).group(1), {"pd": pd, "data": data})
+                self.assertEqual([(t.hour, t.date()) for t in data.index[:4]],
+                                 [(9, days[0].date()), (12, days[0].date()), (15, days[0].date()), (9, days[1].date())])
+                self.assertEqual(data.index.tz is None, name != "New York")
+                fr = f.frame(data, bar="1h")
+                if name != "numbers":  # which `forward_returns` doesn't read without a name either
+                    same(fr._labels["y"], forward_returns(df["close"], 1))
+                self.assertEqual(fr.t1["y"].iloc[0], data.index[2] + pd.Timedelta("1h"))
+        for name, times in (("hour", [9, 10, 11]), ("minute", [570, 575, 580])):  # no line, where it isn't certain
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "make its index the bars' times, a DatetimeIndex$"):
+                f.frame(rows(days, times, ("date", name)), bar="1h")
+        wide = rows(days, clock)["close"].unstack()
+        with self.assertRaisesRegex(ValueError, "the tables' columns hold times of day.* give one table indexed by"):
+            f.frame(close=wide, bar="1h")
+        with self.assertRaisesRegex(ValueError, "times of day"):
+            f.frame({"close": wide}, bar="1h")
+        # instruments with such names are a panel's once the level says so
+        ids = rows(days, [930, 1230, 1530], ("date", "instrument"))
+        same(f.frame(ids, bar="1D").y["y"].iloc[:3], np.array([106, 107, 108]) / [103, 104, 105] - 1)
+        wide = ids["close"].unstack()
+        same(f.frame(close=wide, bar="1D").y["y"].iloc[:3], np.array([106, 107, 108]) / [103, 104, 105] - 1)
+        with self.assertRaisesRegex(ValueError, r'can\'t tell .*`data.columns.name = "instrument"`'):
+            f.frame(close=wide.rename_axis(columns=None), bar="1D")
+
+    def test_dates_as_whole_numbers_warn_whatever_the_function_reads(self):
+        """20240101 counts as 20 seconds after 1970 began. `frame()` reads the rows' times itself, so it says so also for a
+        function without a `Time` input, and once for one with it."""
+        @training_set
+        def timeless(close: Price):
+            return TrainingSet({"m": close / lag(close, 1)}, {"y": fwd_return(close, 1)})
+
+        @training_set
+        def timed(t: Time, close: Price):
+            return TrainingSet({"m": rolling_mean(close, "3D", t=t) / close}, {"y": fwd_return(close, 1)})
+        df = long(A=bars(30, 1, tz=None), B=bars(30, 2, tz=None))[["close"]]
+        numbers = df.set_axis(df.index.set_levels(df.index.levels[0].strftime("%Y%m%d").astype(int), level=0))
+        for f in (timeless, timed):
+            for data, kw in ((numbers, {}), (None, {"close": numbers["close"].unstack()})):
+                with self.subTest(f=f.name, wide=data is None), warnings.catch_warnings(record=True) as got:
+                    warnings.simplefilter("always")
+                    f.frame(data, bar="1D", **kw)
+                    self.assertEqual([str(w.message)[:5] for w in got], ["W0983"])
+                    self.assertIn("dates such as 20240101", str(got[0].message))
+                    self.assertEqual(got[0].filename, __file__)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            timeless.frame(df, bar="1D")
+            timed.frame(df, bar="1D")
+
     def test_the_datas_own_warnings_are_said_once(self):
         """A training set runs two programs on the data; what a signal's backtest says of it is said once."""
         def said(run):

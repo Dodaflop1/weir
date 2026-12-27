@@ -25,7 +25,7 @@ import warnings
 
 import numpy as np
 
-from . import frames, panel, ticks
+from . import checks, frames, panel, ticks
 from . import expr as _expr
 from .compiler import Layout, Signal, _adjusted_output, _engine, lower
 from .diagnostics import Diagnostic, WeirError, WeirWarning, caller_loc
@@ -1102,6 +1102,13 @@ class TrainingSet:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             X, layout = self._outputs(self.features, data, cols, engine)
+            if layout.kind is not None:
+                self._refuse_times_of_day(layout, data, cols)
+                # a backtest looks at the index's unit only for a program that reads the time: here the rows' times are
+                # read whatever the program does
+                found = checks.safely(checks.units, "the index", layout.long.index.levels[0], layout.g.times)
+                if found is not None:
+                    checks.warn(found)
             leaves, leaves_layout = self._outputs(self._leaves, data, cols, engine)
         said = set()
         for w in caught:  # both programs read the data: each warning once
@@ -1114,6 +1121,40 @@ class TrainingSet:
                              "bar's close: add an input `close: Price` (adjusted as the return's price is)")
         y = self._plan.run(rows, leaves, _engine(engine))
         return TrainingFrame(self, layout, rows, labels, tz, X, y, (leaves_layout, leaves))
+
+    def _refuse_times_of_day(self, layout, data, cols) -> None:
+        """One instrument's rows indexed by (date, time of day), or a table of dates by times, would be laid out as a
+        panel whose instruments are 09:30, 12:30, ...: the next row would be the same time on the next day, and every row
+        known a bar after its day began. ``weir.research.forward_returns`` tells these apart, by the same test."""
+        import pandas as pd
+
+        from . import evaluation
+        wide, dates = layout.kind == panel.WIDE, layout.long.index.levels[0]
+        name = layout.long.index.names[1]
+        if wide:
+            tables = [*(data.values() if isinstance(data, dict) else ()), *cols.values()]
+            name = next((v.columns.name for v in tables if isinstance(v, pd.DataFrame) and v.columns.name is not None), None)
+        level = pd.Index(layout.g.lanes)
+        if not len(level):
+            return
+        clock, sure = evaluation._clock_times(level), True
+        if not clock:
+            try:
+                if not evaluation._named_a_time(level, name):
+                    return
+            except ValueError:  # numbers such as 930, and no name that says what they are
+                sure = False
+        where = "the tables' columns hold" if wide else "the second level of the index holds"
+        some = " and ".join(str(v) for v in level[[0, -1]])
+        fix = _dated(dates, level, clock)
+        how = "give one table indexed by the bars' times" if wide else (
+            "make its index the bars' times" + (f": `data.index = {fix}`" if fix else ", a DatetimeIndex"))
+        if sure:
+            raise ValueError(f"`{self.name}`: {where} times of day, such as {some}, where a panel has its instruments. For one "
+                             f"instrument, {how}")
+        say = 'columns.name = "instrument"' if wide else 'index.names = ["date", "instrument"]'
+        raise ValueError(f"`{self.name}` can't tell what {where}: numbers such as {some} can be times of day or instruments. "
+                         f"If they are instruments, say so with `data.{say}`. For one instrument, {how}")
 
     @staticmethod
     def _outputs(sig: Signal, data, cols, engine):
@@ -1199,6 +1240,26 @@ class TrainingSet:
             return declared.pop()
         raise ValueError(f"`{self.name}.frame` needs bar=, the bar's length, to know when each label is known: e.g. "
                          "bar=\"1D\". If the bars differ in length, give the longest (\"31D\" for monthly bars)")
+
+
+def _dated(dates, times, clock: bool) -> str | None:
+    """The code that makes the times of a (date, time of day) index ``data.index``, or None where the way they are
+    written doesn't settle it."""
+    import pandas as pd
+
+    from .evaluation import _clock_numbers
+    if not isinstance(dates, pd.DatetimeIndex):
+        return None
+    zone = "" if dates.tz is None else f'.tz_localize("{dates.tz}")'
+    if clock and times.dtype.kind == "m":
+        return "data.index.get_level_values(0) + data.index.get_level_values(1)"
+    if clock:
+        return f'pd.to_datetime([f"{{d:%Y-%m-%d}} {{t}}" for d, t in data.index]){zone}'
+    if not _clock_numbers(times.tolist()):
+        return None
+    digits, form = (6, "%H%M%S") if max(map(float, times)) >= 10_000 else (4, "%H%M")
+    return (f'pd.to_datetime([f"{{d:%Y-%m-%d}} {{int(t):0{digits}d}}" for d, t in data.index], '
+            f'format="%Y-%m-%d {form}"){zone}')
 
 
 def _declared(fn, args) -> tuple:
