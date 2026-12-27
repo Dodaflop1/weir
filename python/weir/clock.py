@@ -13,10 +13,44 @@ from __future__ import annotations
 
 import datetime as _dt
 import math
+import re
 
 import numpy as np
 
 MAX_US = 2.0 ** 53
+# What whole numbers that aren't microseconds are usually mistaken for: (from, below, the unit, how pandas reads it,
+# the first of 1990 and one day in it). As microseconds, all but nanoseconds would be in 1970.
+_DATES = ((1.9e7, 2.2e7, "dates such as 20240101", "%Y%m%d"),
+          (1.9e11, 2.2e11, "dates such as 202401010930", "%Y%m%d%H%M"),
+          (1.9e13, 2.2e13, "dates such as 20240101093000", "%Y%m%d%H%M%S"))
+_UNITS = ((0.0, 1e10, "seconds since 1970", 'unit="s"', 631_152_000.0, 86_400.0),
+          (1e10, 4.2e12, "milliseconds since 1970", 'unit="ms"', 631_152_000_000.0, 86_400_000.0),  # up to 2103
+          (1e17, math.inf, "nanoseconds since 1970", 'unit="ns"', 0.0, 0.0))
+
+
+def unit_of(*times) -> tuple | None:
+    """What whole-number ``times`` (of a column: its first and last) look like, as ``(the unit, the call that
+    converts it)``, or None when they can be microseconds since 1970. Dates must read as dates at both ends.
+    Seconds and milliseconds only when they give a date from 1990 on, and of a column only when its first isn't within
+    a day of 0: microseconds counted from 0 pass through every size."""
+    top = max(map(abs, times))
+    for low, high, what, how in _DATES:
+        if low <= top < high and _reads(top, how):
+            # as text: pandas 3 warns that it will read whole numbers with a format as times since 1970
+            call = f'pd.to_datetime(pd.Series(...).astype(str), format="{how}")'
+            return (what, call) if all(_reads(x, how) for x in times) else None
+    counted = len(times) > 1
+    return next(((what, f"pd.to_datetime(..., {how})") for low, high, what, how, since, day in _UNITS
+                 if low <= top < high and top >= since and not (counted and 0 <= times[0] < day)), None)
+
+
+def _reads(x: float, how: str) -> bool:
+    """Whether the digits of ``x`` are a date written as ``how``."""
+    try:
+        _dt.datetime.strptime(str(int(x)), how)
+    except ValueError:
+        return False
+    return True
 
 
 def check_timezone(tz) -> str | None:
@@ -36,6 +70,8 @@ def to_us(values, name="t") -> np.ndarray:
     integer microseconds) as float microseconds since the epoch."""
     import pandas as pd
 
+    from .frames import one_column, time_values
+    values = time_values(one_column(values, name))
     if isinstance(values, (pd.DatetimeIndex, pd.Series)) and isinstance(getattr(values, "dtype", None),
                                                                         pd.DatetimeTZDtype):
         # a Series' own tz_convert converts its index; its values convert through `.dt` (LUC-130)
@@ -43,7 +79,7 @@ def to_us(values, name="t") -> np.ndarray:
             values = values.dt.tz_convert("UTC").dt.tz_localize(None)
         else:
             values = values.tz_convert("UTC").tz_localize(None)
-    arr = np.asarray(values)
+    arr = one_column(np.asarray(values), name)
     if arr.dtype.kind == "M":
         if np.isnat(arr).any():
             raise ValueError(f"timestamp input `{name}` has missing values (NaT) at row {int(np.argmax(np.isnat(arr)))}")
@@ -54,8 +90,12 @@ def to_us(values, name="t") -> np.ndarray:
     bad = ~np.isfinite(arr) | (arr != np.floor(arr)) | (np.abs(arr) > MAX_US)
     if bad.any():
         i = int(np.argmax(bad))
+        unit = unit_of(arr[i]) if math.isfinite(arr[i]) else None
+        call = "" if unit is None else unit[1].replace(".astype(str)", '.astype("int64").astype(str)')
+        hint = "" if unit is None else (
+            f". They look like {unit[0]}: convert them with `{call}`")
         raise ValueError(f"timestamp input `{name}` must be whole microseconds since the epoch; "
-                         f"row {i} is {arr[i]!r}")
+                         f"row {i} is {arr[i]!r}{hint}")
     return arr
 
 
@@ -79,6 +119,75 @@ def scalar_us(v, name="t") -> float:
         except OverflowError:  # a time past the nanosecond range (the year 2262): in us, as a column's
             return float(ts.asm8.astype("datetime64[us]").astype(np.int64))
     return float(to_us(np.array([v], dtype=np.float64), name)[0])
+
+
+def time_index(index):
+    """A pandas index of times of any type as a ``DatetimeIndex``: Arrow timestamps and dates, ``datetime`` and ``date``
+    objects, and periods, which count from their start. Any other index, numbers and text among them, comes back as
+    it is, and so does a ``DatetimeIndex``. Every table of bars goes through it once, where it comes in: what reads
+    the times afterwards (the order of the rows, the clock, ``stats()``) knows a ``DatetimeIndex`` alone."""
+    import sys
+    pd = sys.modules.get("pandas")
+    if pd is None or not isinstance(index, pd.Index) or isinstance(index, (pd.DatetimeIndex, pd.MultiIndex)):
+        return index
+    if isinstance(index, pd.PeriodIndex):
+        return _started(index)
+    if isinstance(index.dtype, getattr(pd, "ArrowDtype", ())) and index.dtype.kind == "M":
+        from .frames import time_values
+        zone = getattr(index.dtype.pyarrow_dtype, "tz", None)
+        out = pd.DatetimeIndex(time_values(index.array.__arrow_array__()), name=index.name)  # in UTC, fast
+        return out if zone is None else out.tz_localize("UTC").tz_convert(zone)
+    if index.dtype != object:
+        return index
+    first = next((v for v in index if v is not None and v is not pd.NaT and v is not pd.NA), None)
+    if not isinstance(first, (_dt.date, np.datetime64, pd.Period)):  # a datetime and a Timestamp are dates too
+        return index
+    values = np.asarray(index, dtype=object)
+    if any(v is pd.NA for v in values):
+        values = np.array([pd.NaT if v is pd.NA else v for v in values], dtype=object)
+    try:
+        if isinstance(first, pd.Period):
+            return _started(pd.PeriodIndex(values, name=index.name))
+        if not all(v is None or v is pd.NaT or isinstance(v, (_dt.date, np.datetime64)) for v in values):
+            return index  # numbers or text among them
+        zones = {getattr(v, "tzinfo", None) is not None for v in values if v is not None and v is not pd.NaT}
+        if len(zones) > 1:
+            return index  # some with a time zone and some without
+        try:
+            out = pd.to_datetime(pd.Index(values, dtype=object))
+        except ValueError:  # offsets that change within the data, as a clock change makes them
+            out = None
+        if not isinstance(out, pd.DatetimeIndex):
+            out = pd.to_datetime(pd.Index(values, dtype=object), utc=True)
+        return pd.DatetimeIndex(out, name=index.name)
+    except (ValueError, TypeError, OverflowError):  # out of pandas' range, say: as before
+        return index
+
+
+def _started(periods):
+    """Each period's start."""
+    return periods.to_timestamp(how="start").rename(periods.name)
+
+
+def as_index(values, name="t"):
+    """Times in any form a user may give them, as a pandas ``DatetimeIndex``: numbers are microseconds since 1970
+    (UTC), as everywhere in Weir, where pandas alone takes them for nanoseconds. Text is read by pandas, and datetimes
+    keep their time zone."""
+    import pandas as pd
+
+    values = time_index(values)
+    if isinstance(values, pd.DatetimeIndex):
+        return values
+    given = values if isinstance(values, (pd.Series, pd.Index)) else pd.Index(values)
+    kind = getattr(given.dtype, "kind", "O")
+    if kind in "iuf" or (kind == "O" and any(isinstance(v, (int, float, np.number)) for v in given)):
+        return pd.DatetimeIndex(pd.to_datetime(to_us(given, name).astype(np.int64), unit="us"))
+    return pd.DatetimeIndex(pd.to_datetime(given))
+
+
+def times_us(values, name="t") -> np.ndarray:
+    """``as_index`` as float microseconds since the epoch; naive times are UTC."""
+    return np.asarray(to_us(as_index(values, name), name), dtype=np.float64)
 
 
 def dates_to_us(dates, tz: str, at: str = "end") -> np.ndarray:
@@ -124,6 +233,22 @@ def check_order(us: np.ndarray, name="t", after: float | None = None) -> None:
             raise time_error(name, i, us[i - 1], us[i])
 
 
+def later(tz: str, us: float) -> str:
+    """The name of the "zone" whose wall clock at ``t`` is ``tz``'s at ``t + us``: the local time a bar of ``us`` ends
+    at, a clock change inside the bar included. To the engines, and in a saved file, it is a zone like any other:
+    ``tz``'s offsets, each ``us`` more and in force ``us`` earlier."""
+    return f"{tz}+{int(us)}us"
+
+
+def zone_and_shift(name: str) -> tuple:
+    """``(tz, us)`` of a name :func:`later` made; ``(name, 0)`` for a plain zone (no IANA name ends like that)."""
+    m = _LATER.fullmatch(name)
+    return (m.group(1), int(m.group(2))) if m else (name, 0)
+
+
+_LATER = re.compile(r"(.+)\+(\d+)us")
+
+
 def calendar_field(field: str, tz: str, us: np.ndarray) -> np.ndarray:
     """A calendar field of float-microsecond timestamps in time zone ``tz``.
     The single implementation behind both backtests and live updates."""
@@ -137,7 +262,8 @@ def calendar_field(field: str, tz: str, us: np.ndarray) -> np.ndarray:
         return end if field == "session_end" else end - np.asarray(us, dtype=np.float64)
 
     # always zoneinfo's rules (older pandas would pick pytz for a string), so every install agrees
-    local = pd.to_datetime(np.asarray(us, dtype=np.float64).astype(np.int64), unit="us", utc=True).tz_convert(
+    tz, shift = zone_and_shift(tz)
+    local = pd.to_datetime(np.asarray(us, dtype=np.float64).astype(np.int64) + shift, unit="us", utc=True).tz_convert(
         ZoneInfo(tz))
     if field == "year":
         out = local.year

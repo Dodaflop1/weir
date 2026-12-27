@@ -26,6 +26,16 @@ The first recording ran without ``exchange_calendars``, so it held only ``fresh_
 (``p1_signal_cal_noxc*``). The draws with it (``p1_signal_cal_xc*``) were then recorded on the same main
 (``112b31b``) with the package installed, every other digest the same bits; the test compares the set its
 environment produces, as phase 1's does.
+
+**Changed once, on 25 December 2026, with the owner's approval:** the output, trade and
+snapshot digests of the programs that have a
+window of equal values, whose mean and spread are now exact (design 0019, §13). Texts, fingerprints and every other
+digest are as recorded.
+
+**And on the same day, with the owner's approval:** the `bars` and `live` digests of `acct_3`, `acct_5`,
+`acct_31`, `acct_43` and `acct_47`, whose `rule_level` on a trading day's last bar, with
+a position held overnight, is now the next day's (design 0042, "the account stop after a day's last bar"). No other
+output, trade or verdict of theirs changed.
 """
 
 import hashlib

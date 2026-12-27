@@ -1235,6 +1235,12 @@ def trails_from_entries_below_zero(open: QUARTER, high: QUARTER, low: QUARTER, c
                   target=from_entry(0.3125))
 
 
+# Volume on bars that have no price: the averages leave both out (LUC-191)
+@_add(_prices(303, freq="1min", blank=(0, 17, 18, 40), more=lambda w, n, b: {"volume": _column(w.many(n, 100, 900))}))
+@signal
+def vwap_over_gaps(t: Time, close: Price, volume: Volume):
+    return {"all": vwap(close, volume), "time": rolling_vwap(close, volume, "5min"),
+            "equal_weights": vwap(close, 1)}
 # --- cash dividends in the broker -----------------------------------------------------------------------------------
 def _paid(w, n, bars):
     """A dividend about every sixth bar, of up to a sixteenth of its close, on bars with a split too."""

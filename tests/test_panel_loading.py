@@ -135,7 +135,7 @@ def random_long(seed: int) -> pd.DataFrame:
         offs = rng.integers(0, 2, T) * 1_000 + rng.integers(0, 1_000, T)
         tv = (base + pd.to_timedelta(offs, unit="ns"))[t_idx]
     elif tkind == "us_int":
-        tv = pd.Index((base.asi8 // 1_000)[t_idx])
+        tv = pd.Index(base.as_unit("us").asi8[t_idx])
     elif tkind == "object":
         tv = pd.Index([dt.datetime(2024, 1, 1) + dt.timedelta(hours=int(k)) for k in t_idx], dtype=object)
     else:

@@ -7,10 +7,10 @@ portfolios that rescale across splits (bit 1), on one instrument, with capacity,
 through ``actions=``, adjusting prices or not, each with its IR version, saved text, fingerprint, both engines'
 outputs, trades, live outputs and live snapshot (with the splits memo).
 
-``tests/fixtures/dividends_compat.json`` holds the result on main before phase 4 (``9557bd8``), generated there and
-never regenerated::
+``tests/fixtures/dividends_compat.json`` holds the result on main without phase 4 (``75d596f``, the main last merged
+into it: the corrections before 0.9.0 moved some portfolios), generated there and never on this branch::
 
-    git worktree add /tmp/before 9557bd8
+    git worktree add /tmp/before 75d596f
     cp tests/dividends_compat.py /tmp/before/tests/
     cd /tmp/before && python scripts/build_engine.py && python tests/dividends_compat.py > dividends_compat.json
 

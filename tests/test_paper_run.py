@@ -1085,6 +1085,31 @@ class CommandLine(Runs):
             f.write(textwrap.dedent(STRATEGY).replace("lag(close, 1)", "lag(close, -1)"))
         self.assertEqual(self.weir("run", self.file, "--bars", self.bars, "--run", self.dir())[0], 4)
 
+    def test_a_wrong_command_line_is_never_said_to_be_a_bug_in_weir(self):
+        """Exit code 4, in whichever way it is wrong: 2 says that a run differs from its backtest."""
+        d = self.dir()
+        run = ["run", self.file, "--bars", self.bars, "--run", d, "--bar", "15min"]
+        self.assertEqual(self.weir(*run)[0], 0)
+        for args, said in ((run + ["--untli-end"], "unrecognized arguments: --untli-end"),
+                           (run + ["--deadlin=5s", "more.csv"], "unrecognized arguments: more.csv"),
+                           (["--untli-end", *run], "unrecognized arguments: --untli-end"),
+                           (["--bars", self.bars, "run", self.file], "invalid choice"),
+                           (run + ["--universe"], "expected one argument"), (run + ["--engine", "java"], "invalid choice"),
+                           (run + ["--ba", "5min"], "ambiguous option"), (run + ["--paper=1"], "explicit argument"),
+                           (run + ["--tz", "Mars/X"], "Mars/X"), (run[:5] + [d + "-new"] + run[6:] + ["--warmup", "no.csv"], "no.csv"),
+                           (["rnu", *run[1:]], "invalid choice: 'rnu'"), ([], "required"),
+                           (["replay"], "required"), (["replay", d, "--engin", "rust", "--quick"], "arguments: --quick"),
+                           (["replay", d, d], "unrecognized"), (["replay", d + "x"], "there is no run directory"),
+                           (["replay", d, "--against", "no.csv"], "no.csv"), (["replay", d, "--strategy", "no.py"], "no.py")):
+            with self.subTest(args=args):
+                code, _, err = self.weir(*args)
+                self.assertEqual(code, 4, err)
+                self.assertIn(said, err)
+        for args in (["check"], ["check", self.file, "--quick"], ["explain"], ["explain", "W0101", "W0102"]):
+            self.assertEqual(self.weir(*args)[0], 2)  # these have no other meaning for it
+        for args in (["run", "--help"], ["replay", "-h"], ["--help"]):
+            self.assertEqual(self.weir(*args)[0], 0)
+
     def test_a_difference_exits_with_2(self):
         d = self.dir()
         self.assertEqual(self.weir("run", self.file, "--bars", self.bars, "--run", d)[0], 0)
