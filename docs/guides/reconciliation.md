@@ -202,4 +202,4 @@ A fill record is account data.
 
 ## What it can't do yet
 
-Strategies that read event inputs or `adjusted()` prices, or trade a futures chain, and portfolios that trade whole lots across a split are refused. So are bars where an account rule closed a position and the entry after it closed on the same bar, if the backtest can't say at what price.
+Strategies that read event inputs or `adjusted()` prices, or trade a futures chain, and portfolios that trade whole lots across a split are refused. So are bars where an account rule closed a position and the entry after it closed on the same bar, if the backtest can't say at what price: start after them with `start=`, or cut the log there.

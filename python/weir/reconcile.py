@@ -349,6 +349,7 @@ class _Lane:
         self.orders: list = []
         self.lot = None
         self.carried: list = []  # the fills from before ``start``, which the account is taken to have made too
+        self.hidden: dict = {}  # bar -> the signed quantity of an exit from before ``start`` that no column shows
 
     def step(self) -> int:
         """The bars' length: the shortest time between two of them (0 for one bar)."""
@@ -398,7 +399,7 @@ class _Model:
         self.lanes: dict = {}
         self.orders: dict = {}   # base -> _Order
         bars = self.res.bars
-        self._expect(frame, inputs, single, bars)
+        self._expect(frame, inputs, single, bars, start)
         for lane in self.lanes.values():
             self._raws(lane)
         self.times = sorted({t for lane in self.lanes.values() for t in lane.t})
@@ -453,7 +454,7 @@ class _Model:
             lane.orders = keep
 
     # --- the orders -----------------------------------------------------------------------
-    def _expect(self, frame, inputs, single, bars) -> None:
+    def _expect(self, frame, inputs, single, bars, start) -> None:
         from .run.book import Rebuild
         panel_ = bars.index.nlevels == 2
         labels = np.asarray(bars.index.get_level_values(1), dtype=object) if panel_ else np.array([single] * len(bars),
@@ -505,12 +506,18 @@ class _Model:
                 q = float(lane.split[i]) if lane.split is not None else 1.0
                 waiting = books[name].entry
                 orders, fills = books[name].step(t, s, bar, q)
-                if any(f["kind"] == "unknown" for f in s.expected_fills):
-                    raise ValueError(f"`{self.program.name}` can't be reconciled on these bars yet: at {iso(t)} an account "
-                                     "rule closed a position, and the entry after it closed on the same bar, at a price "
-                                     "that no column holds")
                 for f, given in zip(fills, s.expected_fills, strict=True):
                     signed = f["qty"] if f["side"] == "buy" else -f["qty"]
+                    if given["kind"] == "unknown":
+                        # it leaves the model flat, so nothing after it hangs on its price
+                        if start is None or t >= start:
+                            raise ValueError(
+                                f"`{self.program.name}` can't be reconciled over {iso(t)} yet: an account rule closed a "
+                                "position there, and the entry after it closed on the same bar, at a price that no column "
+                                "holds. Reconcile the bars after it with a later `start=`, and those before it by cutting "
+                                "the log there")
+                        lane.hidden[i] = dec(signed)
+                        continue
                     self._filled(name, i, f, signed, f["price"], None, abs(given.get("requested", signed)))
                 asked = abs(s.values["entry_req"])
                 if waiting is not None and asked == asked and not any(f["reason"] == "entry" for f in fills):
@@ -1181,6 +1188,10 @@ class Reconciliation:
                 extra = charges.get((name, i), (ZERO, ZERO))
                 paid = extra[1] + same
                 s[1], s[3] = s[1] - df, s[3] - paid - extra[0]
+                if i in lane.hidden:  # before ``start``, and flat after it: the equity tells the cash, for both sides
+                    q = lane.hidden[i]
+                    money = dec(lane.cols["equity"][i]) - dec(m.program.sleeve) - s[1]
+                    s[0], s[1], s[2], s[3] = s[0] + q, s[1] + money, s[2] + q, s[3] + money
                 dc += extra[0]
                 if m.portfolio:
                     if lane.mark[i] == lane.mark[i]:

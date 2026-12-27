@@ -318,6 +318,6 @@ What the build settled where the design left room, or where `main` had moved on 
 15. **The interval with uneven sizes.** §7.2 measured D7's bound on mildly uneven sizes. With strongly uneven ones, or few sessions, the 95% interval held the truth in 92 to 93% of trials (a review of this build). The formula is D7's, unchanged; the guide says so.
 16. **Provisional.** Both modules are listed so, as paper trading is.
 17. **An entry that waits for a newer cost** (`Costs(max_age=)`) isn't among the live intents, so nothing is sent. It is the same order when it is listed again, with a count that includes the bars it waited. The report lists it on every bar, as a run's record does.
-18. **An exit that no output shows.** With account rules, the entry after a rule's close can close on the same bar at a price no column holds. Its live fill has the id None, and those bars can't be reconciled yet.
+18. **An exit that no output shows.** With account rules, the entry after a rule's close can close on the same bar at a price no column holds. Its live fill has the id None, and that bar can't be reconciled yet. It leaves the model flat, so one before `reconcile(start=)` is allowed: the equity after it tells what it paid, on both sides alike.
 
 Not supported yet, each refused with the reason: programs with event inputs or `adjusted()` prices (their log alone doesn't give the backtest), futures chains, and portfolios in whole lots across a split (the cash in lieu).

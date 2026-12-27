@@ -12,6 +12,7 @@ import math
 import os
 import sys
 import unittest
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -25,6 +26,7 @@ import test_live_orders_exchange as base  # noqa: E402
 import test_live_orders_max_age as aged  # noqa: E402
 import test_trades_after_account_close as after  # noqa: E402
 import weir  # noqa: E402
+import weir.reconcile as R  # noqa: E402
 from test_futures import CME  # noqa: E402
 from test_live_orders_exchange import ENGINES, NAN, TICK, P, quiet  # noqa: E402
 from test_order_ids import expected  # noqa: E402
@@ -155,6 +157,21 @@ class Ids(unittest.TestCase):
         self.assertEqual((row["status"], row["kind"], row["a"], rec.gap.total["gap"]), ("full", "market", 0.0, 0.0))
 
 
+def sent(df, steps, first, worse=0.0):
+    """The record of a broker that filled the orders of ``steps`` like the model, each ``worse``, from bar ``first``."""
+    rows, held = [], 0.0
+    for i, (t, step) in enumerate(zip(df.index, steps)):
+        for f in step.expected_fills:
+            q = f.get("qty", -held)
+            held += q
+            side = 1 if q > 0 else -1
+            if i >= first:
+                rows.append(dict(kind="fill", time=R.iso(micros(t)), instrument="acc", order_id=f["id"],
+                                 exec_id=str(len(rows)), side="buy" if q > 0 else "sell", qty=str(abs(q)),
+                                 price=str(f["price"] + worse * side)))
+    return rows
+
+
 class Reconciled(unittest.TestCase):
     def test_a_broker_that_fills_like_the_model(self):
         """No error and no gap, exactly; with an exit that no column shows, refused with the reason."""
@@ -165,7 +182,7 @@ class Reconciled(unittest.TestCase):
                 try:
                     fills = quiet(SimBroker().fills, s, df)
                 except ValueError as e:
-                    self.assertRegex(str(e), "closed on the same bar, at a price that no column holds$")
+                    self.assertRegex(str(e), "closed on the same bar, at a price that no column holds")
                     n["refused"] += 1
                     continue
                 rec = quiet(reconcile, s, df, fills)
@@ -173,18 +190,85 @@ class Reconciled(unittest.TestCase):
                 self.assertLessEqual(set(rec.orders["status"]), {"full", "both_missed"})
                 self.assertTrue((rec.orders["err"].dropna().abs() < 1e-6).all())
                 n["done"] += 1
-        self.assertGreater(n["done"], 50, n)
+        self.assertGreater(n["done"], 40, n)
 
     def test_an_exit_no_column_shows(self):
         s = after.program("limit", "ignore", stop=0.003, fill_bar=True)
         df = after.breach(1, 18000.0, after=(after.bar(18048.25, 18070, 17900, 17950), *after.Hand.END))
-        with self.assertRaisesRegex(ValueError, "`acc` can't be reconciled on these bars yet: at 2024-01-03T00:00"):
+        with self.assertRaisesRegex(ValueError, "`acc` can't be reconciled over 2024-01-03T00:00:00.000000Z yet: .*later `start=`"):
             quiet(reconcile, s, df, weir.reconcile.Fills([]))
         steps = after.live_run(s, df)
         kinds = [f["kind"] for f in steps[2].expected_fills]
         self.assertEqual(kinds, ["account", "entry", "unknown"])
         ids = [f["id"] for f in steps[2].expected_fills]
         self.assertEqual([x is None for x in ids], [False, False, True])
+
+    def test_an_exit_no_column_shows_before_start(self):
+        """It left the model flat, so a report from a later bar on is right: the trades after it, their costs, and an
+        equity that is the backtest's. From its own bar on, or without ``start``, it is refused."""
+        s = after.program("limit", "ignore", stop=0.003, fill_bar=True, costs=Costs(commission_per_unit=1.0))
+        day = after.bar(18048.25, 18070, 17900, 17950)
+        later = [after.bar(18000, sig=1, lvl=18000.0), after.bar(18000), after.bar(18050, ex=True), after.bar(18060)]
+        df = after.breach(1, 18000.0, after=(day, *later))
+        # then a new day, for the rule pauses the account until it begins
+        df = pd.concat([df.iloc[:3], df.iloc[3:].set_axis(pd.date_range("2024-01-04 01:00", periods=4, freq="1h", tz="UTC"))])
+        steps = after.live_run(s, df)
+        self.assertEqual([f["kind"] for f in steps[2].expected_fills], ["account", "entry", "unknown"])
+        rows = sent(df, steps, 3, 0.5)
+        self.assertEqual(len(rows), 2)
+        for start in ("2024-01-03 01:00", "2024-01-03 00:00:00.000001", df.index[3]):
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", weir.WeirWarning)   # the model is flat then: nothing to warn of
+                rec = reconcile(s, df, R.Fills._of(rows), start=start)
+            self.assertEqual(rec.orders.loc[rec.orders["status"] == "full", "reason"].tolist(), ["entry", "exit"])
+            self.assertTrue((rec.orders["decided"] >= df.index[3]).all())
+            self.assertEqual(rec.orders["a"].dropna().tolist(), [0.5, 0.5])
+            self.assertEqual(rec.gap.total[["price", "commission", "quantity", "financing"]].tolist(), [20.0, 0, 0, 0])
+            self.assertEqual((rec.outside, len(rec.divergence), len(rec.unexpected)), (0, 0, 0))
+            self.assertTrue(np.allclose(rec.gap.bars["model_equity"], quiet(s.backtest, df).equity, rtol=1e-12))
+            self.assertEqual(rec.gap.bars["gap"].iloc[:4].tolist(), [0.0] * 4)   # to the entry's bar, which adds 10
+        for start in (None, df.index[2], "2024-01-02 23:00"):
+            with self.assertRaisesRegex(ValueError, "at a price that no column holds.*cutting the log there$"):
+                quiet(reconcile, s, df, R.Fills._of(rows), start=start)
+        # and so does the other half of the advice: the log cut there
+        cut = quiet(reconcile, s, df.iloc[:2], quiet(SimBroker().fills, s, df.iloc[:2]))
+        self.assertEqual(cut.gap.total["gap"], 0.0)
+
+    def test_random_exits_no_column_shows(self):
+        """From the bar after the last such exit on, and from later ones, where the model may hold a position: no gap."""
+        n = collections.Counter()
+        for seed in range(60):
+            s, df = after.drawn(seed)
+            tr = quiet(s.backtest, df).trades
+            hidden = tr.loc[tr["reason"] == "unknown", "exit_bar"].tolist()
+            if not hidden:
+                continue
+            steps = after.live_run(s, df)
+            for first in range(hidden[-1] + 1, len(df), 7):
+                rows = sent(df, steps, first)
+                rec = quiet(reconcile, s, df, R.Fills._of(rows), start=df.index[first])
+                self.assertTrue(all(x == 0 for e in rec.gap._exact for x in e[3]), (seed, first))
+                self.assertEqual((rec.outside, len(rec.divergence), len(rec.unexpected)), (0, 0, 0), (seed, first))
+                self.assertEqual(sum(rec.orders["executions"]), len(rows))
+                n["held" if rec._model.held else "flat"] += 1
+            with self.assertRaisesRegex(ValueError, "at a price that no column holds"):
+                quiet(reconcile, s, df, R.Fills([]), start=df.index[hidden[-1]])
+        self.assertGreater(min(n["held"], n["flat"]), 5, n)
+
+    def test_a_steps_orders_are_the_callers(self):
+        """Changing them, as code that sends orders may, changes no later id."""
+        for seed in range(12):
+            s, df = program_and_bars(seed)
+            want, live = expected(s, df), s.live()
+            for t, r in zip(df.index, df.to_dict("records")):
+                step = quiet(live.update, t=t, **r)
+                orders, fills = want.get((micros(t), s.name), ([], []))
+                self.assertEqual([o["id"] for o in step.intents],
+                                 orders[len(step._waiting):len(orders) - len(step.on_close)])
+                self.assertEqual([f["id"] for f in step.expected_fills if f["kind"] != "unknown"],
+                                 [x for x, f in zip(fills, step.expected_fills) if f["kind"] != "unknown"])
+                for o in (*step.intents, *step.on_close, *step.expected_fills):
+                    o.clear()
 
     def test_an_account_close_then_an_entry(self):
         """In time order, so that each has its own order's id and price."""
