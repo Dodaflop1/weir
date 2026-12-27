@@ -52,7 +52,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
-from . import clock, frames
+from . import clock, frames, index_order, panel
 from .diagnostics import WeirWarning
 
 __all__ = ["recognise"]
@@ -86,10 +86,8 @@ def _us(text: str) -> int:
 
 def _moment(value, what: str) -> int:
     """A time the user gives, read as ``backtest`` reads index values (design 0003): naive is UTC."""
-    import pandas as pd
-
     try:
-        return int(clock.scalar_us(pd.Timestamp(value) if isinstance(value, (str, _dt.date)) else value, what))
+        return int(clock.times_us([value], what)[0])
     except (ValueError, TypeError) as e:
         raise ValueError(f"{what} must be a timestamp, not {value!r}: {e}") from None
 
@@ -119,6 +117,9 @@ class _Rows:
             raise TypeError(f"{name} loads as a {type(frame).__name__}, not a pandas, Polars or Arrow frame; give "
                             "weir.dataset a loader= that returns one")
         index = frame.index
+        if isinstance(index, pd.MultiIndex) and index.nlevels == 2:
+            index_order.refuse(index)  # (instrument, time): said as a backtest says it
+            index = panel.timed(index)
         if isinstance(index, pd.MultiIndex):
             if index.nlevels != 2:
                 raise ValueError(f"{name}: a long panel needs an index of (timestamp, instrument); this one has "
@@ -162,11 +163,19 @@ class _Rows:
         return _Rows(frame, self.us[keep], None if self.instruments is None else self.instruments[keep],
                      self.time_column)
 
-    def columns(self) -> dict:
+    def _pairs(self) -> list:
+        """``(name, column)`` of every column, also of two that share a name."""
         kind = frames.frame_kind(self.frame)
-        if kind is not None:
-            return {str(n): c for n, c in frames.frame_columns(self.frame, kind).items() if n != self.time_column}
-        return {str(c): self.frame.iloc[:, j] for j, c in enumerate(self.frame.columns) if c != self.time_column}
+        if kind == frames.ARROW:
+            pairs = zip(self.frame.schema.names, self.frame.columns)
+        elif kind is not None:
+            pairs = frames.frame_columns(self.frame, kind).items()
+        else:
+            pairs = ((c, self.frame.iloc[:, j]) for j, c in enumerate(self.frame.columns))
+        return [(str(n), c) for n, c in pairs if n != self.time_column]
+
+    def columns(self) -> dict:
+        return dict(self._pairs())
 
     @property
     def last(self) -> int:
@@ -189,15 +198,15 @@ class _Rows:
             labels, codes = np.unique(np.array([str(x) for x in self.instruments], dtype=object), return_inverse=True)
             part(codes.reshape(-1).astype("<i4").tobytes())
             part("\0".join(labels).encode())
-        for name, column in sorted(self.columns().items(), key=lambda kv: kv[0]):
+        for name, column in sorted(self._pairs(), key=lambda kv: kv[0]):
             part(name.encode())
             part(_bits(column))
         return h.hexdigest()
 
 
 def _index_us(index, name) -> np.ndarray:
-    try:
-        return clock.to_us(index, "the index").astype(np.int64)
+    try:  # times of any type, as a backtest reads them: the same times have the same fingerprint
+        return clock.to_us(clock.time_index(index), "the index").astype(np.int64)
     except (ValueError, TypeError) as e:
         raise ValueError(f"{name}: its rows must be indexed by time, or by (timestamp, instrument): {e}. Give "
                          "weir.dataset a loader= that sets the index") from None
@@ -213,12 +222,11 @@ def _is_time(column, kind) -> bool:
 
 def _values(column) -> np.ndarray | None:
     """A column as Weir reads it (float64, one NaN), or None if it can't."""
-    dtype = getattr(column, "dtype", None)
-    if getattr(dtype, "kind", None) == "M":  # a time input: whole µs, as the engines get it
-        naive = getattr(dtype, "tz", None) is None
-        t = np.asarray(column if naive else column.dt.tz_convert("UTC").dt.tz_localize(None))
-        out = t.astype("datetime64[us]").astype(np.int64).astype(np.float64)
-        out[np.isnat(t)] = np.nan
+    t = _times(column)
+    if t is not None:  # whole µs, as the engines get it, whatever type holds the times
+        t = t if t.tz is None else t.tz_convert("UTC").tz_localize(None)
+        out = t.to_numpy().astype("datetime64[us]").astype(np.int64).astype(np.float64)
+        out[np.asarray(t.isna())] = np.nan
         return out
     try:
         x = np.array(frames.as_float64(column, ""), dtype="<f8")
@@ -226,6 +234,22 @@ def _values(column) -> np.ndarray | None:
         return None
     x[np.isnan(x)] = np.nan
     return x
+
+
+def _times(column):
+    """A column of times as a ``DatetimeIndex``, or None if it holds something else."""
+    import pandas as pd
+
+    kind = getattr(getattr(column, "dtype", None), "kind", "")
+    if not isinstance(column, pd.Series):  # a Polars or Arrow column
+        lib = frames._lib(column)
+        if lib is None or not _is_time(column, lib):
+            return None
+        return pd.DatetimeIndex(frames.time_values(column))
+    if kind not in "MO":
+        return None
+    t = clock.time_index(pd.Index(column))
+    return t if isinstance(t, pd.DatetimeIndex) else None
 
 
 def _bits(column) -> bytes:
@@ -262,6 +286,9 @@ class _Grid:
     def _timed(self, series):
         import pandas as pd
 
+        times = clock.time_index(series.index)  # a signal's output keeps its data's own index
+        if times is not series.index:
+            series = series.set_axis(times)
         if self.times is not None and not isinstance(series.index, pd.DatetimeIndex) and len(series) == len(self.times):
             return pd.Series(series.to_numpy(), index=pd.DatetimeIndex(self.times.astype("datetime64[us]")))
         return series
@@ -277,18 +304,17 @@ class _Grid:
             return series
         return series if not len(us) or us.max() < self.cut else series[us < self.cut]
 
-    def _resample(self, series):
+    def _resample(self, series, how: str):
+        """``relative.resampled``, Weir's own periods, but for bins that count from the first row's day: those count
+        from the dataset's."""
         import pandas as pd
 
-        off = pd.tseries.frequencies.to_offset(self.freq)
-        tz = series.index.tz
-        if isinstance(off, pd.offsets.Tick) or (tz is None and isinstance(off, pd.offsets.Day)):
-            origin = pd.Timestamp(self.origin, unit="us")
-            return series.resample(self.freq, origin=origin if tz is None else origin.tz_localize("UTC").tz_convert(tz))
-        return series.resample(self.freq)  # calendar periods: the same wherever the rows start
+        from .relative import resampled
+
+        return resampled(series, self.freq, how, pd.Timestamp(self.origin, unit="us"))
 
     def _last(self, e):
-        """``self._resample(e).last()``, with the bins of the last index kept (as ``sweep._Last`` keeps them)."""
+        """``self._resample(e, "last")``, with the bins of the last index kept (as ``sweep._Last`` keeps them)."""
         from .sweep import _Last
 
         key = (len(e), e.index[0], e.index[-1])
@@ -307,7 +333,7 @@ class _Grid:
         r = (self._last(e) if binned else e).ffill().pct_change()
         gone = e <= 0.0
         if gone.any():  # a ruined account: -100% in the period of its ruin, 0 after it (sweep._ruin_returns)
-            p = int(np.flatnonzero((self._resample(gone.astype(float)).max() if binned else gone).to_numpy() > 0)[0])
+            p = int(np.flatnonzero((self._resample(gone.astype(float), "max") if binned else gone).to_numpy() > 0)[0])
             r.iloc[p], r.iloc[p + 1:] = -1.0, 0.0
         return self.series(r)
 
@@ -335,7 +361,7 @@ class _Grid:
             return distinct
         index = pd.DatetimeIndex(distinct.astype("datetime64[us]"))
         index = index if tz is None else index.tz_localize("UTC").tz_convert(tz)
-        got = self._resample(pd.Series(0.0, index=index)).last().index
+        got = self._resample(pd.Series(0.0, index=index), "last").index
         return clock.to_us(got).astype(np.int64)
 
     def first_whole(self, us, start: int, tz=None) -> int:
@@ -348,7 +374,7 @@ class _Grid:
             return i
         index = pd.DatetimeIndex(us.astype("datetime64[us]"))
         index = index if tz is None else index.tz_localize("UTC").tz_convert(tz)
-        firsts = self._resample(pd.Series(np.arange(len(us), dtype=float), index=index)).min().dropna().to_numpy()
+        firsts = self._resample(pd.Series(np.arange(len(us), dtype=float), index=index), "min").dropna().to_numpy()
         k = int(np.searchsorted(firsts, i))
         return int(firsts[k]) if k < len(firsts) else len(us)
 
@@ -1263,15 +1289,18 @@ def _zone(rows):
     if not isinstance(rows.frame, pd.DataFrame):
         return None
     index = rows.frame.index
-    return getattr(index.levels[0] if isinstance(index, pd.MultiIndex) else index, "tz", None)
+    return getattr(clock.time_index(index.levels[0] if isinstance(index, pd.MultiIndex) else index), "tz", None)
 
 
 def _start_of_day(us: int, tz) -> int:
     import pandas as pd
 
+    from .relative import _day_start
+
     t = pd.Timestamp(int(us), unit="us", tz="UTC")
-    t = t.tz_localize(None) if tz is None else t.tz_convert(tz)
-    return int(clock.scalar_us(t.normalize()))
+    if tz is None:
+        return int(clock.scalar_us(t.tz_localize(None).normalize()))
+    return int(clock.scalar_us(_day_start(t.tz_convert(tz).tz_localize(None).normalize(), tz)))  # clocks may skip it
 
 
 def _about(rows, fp: str) -> dict:
@@ -1294,7 +1323,7 @@ def _hashes(rows, at, salt: str, names=None) -> dict:
     dataset's id, so equal values in two datasets don't look alike."""
     out = {}
     for name, column in rows.columns().items():
-        if (names is not None and name not in names) or getattr(getattr(column, "dtype", None), "kind", "") == "M":
+        if (names is not None and name not in names) or _times(column) is not None:
             continue  # a time says when, not what
         x = _values(column)
         if x is not None:
@@ -1527,7 +1556,8 @@ class Dataset:
                 block = manifest["block"]
                 maxima = {RETURNS: _maxima(counted, int(manifest["seed"], 16), block, **ds._blocks(RETURNS, block))}
             line = store.append({"kind": "unlock", "time": now, "who": who, "reason": reason,
-                                 **_about(rows, rows.fingerprint()), "measure": RETURNS, **line,
+                                 **_about(rows, rows.fingerprint()), "measure": RETURNS, "block": manifest["block"],
+                                 **line,
                                  "trials": [_inline(row) for row, _ in trials]},
                                 maxima=maxima, files=files, manifest=after)
             self._become(rows, after, rows)
@@ -1616,6 +1646,8 @@ def _look(ledger, manifest, rows, programs, start: int) -> tuple:
             res = p.backtest(rows.frame)
         st, part = _holdout_stats(res, whole, start, rows, manifest["periods"])
         us, r = whole.returns(part)
+        if part.iloc[0] <= 0.0:
+            r = np.zeros(len(r))  # ruined before the holdout: nothing was earned or lost in it
         columns[j] = pd.Series(r, index=us)
         fp, key = _program_key(p, {})
         trial = before.returns(res.equity)
@@ -1667,13 +1699,18 @@ def _holdout_stats(res, grid, start: int, rows, periods: int) -> tuple:
     order = np.argsort(us, kind="stable")
     e, us = e.iloc[order], us[order]
     at = grid.first_whole(us, start, getattr(e.index, "tz", None))
-    part = e.iloc[max(at - 1, 0):]
+    part = e.iloc[max(at - 1, 0):].copy()
+    before = e.iloc[:max(at, 1)]
+    if (before <= 0.0).any():
+        part.iloc[0] = min(part.iloc[0], 0.0)  # ruined, for good: as ``_ruin_returns`` and ``stats()`` count it
+    elif np.isnan(part.iloc[0]):
+        part.iloc[0] = res.capital  # no price before the holdout: the account opens it with its capital
     pnl = np.zeros(0)
     if at < len(us) and len(res.trades):
         pnl = res.trades["pnl"].to_numpy(dtype=float)[_exit_times(res, rows) >= us[at]]
-    capital = float(part.iloc[0]) if part.iloc[0] > 0 else math.nan
+    capital = float(part.iloc[0]) if part.iloc[0] > 0 else math.nan  # where the drawdown starts too (``from_opening``)
     return _stats(part, pnl, capital, periods=periods, freq=grid.freq,
-                  last=lambda x: grid._resample(x).last()), part
+                  last=lambda x: grid._resample(x, "last")), part
 
 
 def _plain(x):
@@ -1822,6 +1859,10 @@ class Ledger:
         - ``n_eff_ledger``, ``dsr_eff_ledger``: the effective number of
           independent trials, and the deflated Sharpe ratio at it.
 
+        Where trials come in blocks of several periods (``block=``, or a
+        score with a horizon), these three are NaN, with W0977, for a trial
+        shorter than ten blocks, as in ``deflated_sharpe``.
+
         Also ``program`` (its fingerprint), ``sharpe`` (per period),
         ``periods``, ``measure``, ``tag``, ``since`` (the first run's time)
         ``V_ledger`` (the variance of the trials' Sharpe ratios) and
@@ -1836,8 +1877,8 @@ class Ledger:
         ``dsr_eff_ledger``) is NaN."""
         return self._stats(self._read(), program=program, tag=tag, measure=measure)
 
-    def _stats(self, read, program=None, tag=None, measure=None, chosen=None, sweep: int | None = None) -> dict:
-        from .overfitting import _ledger_statistics
+    def _stats(self, read, program=None, tag=None, measure=None, chosen=None) -> dict:
+        from .overfitting import _first_best, _ledger_statistics, _too_few_blocks
 
         lines, got, _ = read
         runs = [(x, tr) for x, (tr, _) in zip(lines, got) if len(tr) and (tag is None or x.get("tag") == tag)]
@@ -1851,12 +1892,11 @@ class Ledger:
                              + (f"; it has {', '.join(map(repr, pools))}" if pools else ""))
         mine = [(x, tr) for x, tr in runs if x.get("measure") == measure]
         every = np.concatenate([tr for _, tr in mine]) if mine else np.zeros(0, dtype=_ROW)
-        entry = np.concatenate([np.full(len(tr), x["id"]) for x, tr in mine]) if mine else np.zeros(0, np.int64)
         ok = np.flatnonzero(every["counted"])
         _, first = np.unique(every["returns"][ok].copy().view("S32").reshape(-1), return_index=True)
         C = every[ok[np.sort(first)]]
         if chosen is not None:
-            row = chosen
+            row = None if isinstance(chosen, tuple) else chosen  # (): no trial to judge, the counts alone
         else:
             pick = ok
             if program is not None:
@@ -1867,9 +1907,7 @@ class Ledger:
                     raise ValueError(f"the ledger has no counted trial of `{program.name}` with the measure "
                                      f"{measure!r}")
                 pick = pick[every["periods"][pick] == every["periods"][pick].max()][-1:]
-            if sweep is not None:
-                pick = pick[entry[pick] == sweep]
-            row = every[pick[np.argmax(every["sharpe"][pick])]] if len(pick) else None
+            row = every[pick[_first_best(every["sharpe"][pick])]] if len(pick) else None  # the first of ties
         M = None
         if tag is None:
             file = _pool_file(measure)
@@ -1882,6 +1920,10 @@ class Ledger:
                        periods=int(row["periods"]))
         out.update(_ledger_statistics(C["sharpe"], M, None if row is None else (
             float(row["sharpe"]), int(row["periods"]), float(row["skew"]), float(row["kurtosis"]))))
+        block = max((x.get("block", 1) for x, _ in mine), default=1)
+        if M is not None and row is not None and _too_few_blocks(int(row["periods"]), block, "p_max_ledger, "
+                                                                 "n_eff_ledger and dsr_eff_ledger are"):
+            out.update(p_max_ledger=math.nan, n_eff_ledger=math.nan, dsr_eff_ledger=math.nan)
         out["n_all"] = _distinct_runs(runs)
         out["looks"] = len(looks)
         out["since"] = None if not looks else _stamp(looks[0]["time"])
@@ -2058,7 +2100,8 @@ def _given(data, cols) -> tuple:
     elif data is not None and not isinstance(data, dict):
         return None, None
     given = {str(k): v for k, v in {**(data or {}), **cols}.items()}
-    wide = {k: v for k, v in given.items() if isinstance(v, pd.DataFrame) and isinstance(v.index, pd.DatetimeIndex)}
+    wide = {k: v for k, v in given.items() if isinstance(v, pd.DataFrame)
+            and isinstance(clock.time_index(v.index), pd.DatetimeIndex)}
     if wide:  # one frame per input, timestamps by instruments
         first = next(iter(wide.values()))
         T, N = first.shape
@@ -2075,16 +2118,16 @@ def _given(data, cols) -> tuple:
     n = len(next(iter(columns.values())))
     columns = {k: v for k, v in columns.items() if len(v) == n}
     index = next((v.index for v in columns.values() if isinstance(v, pd.Series)
-                  and isinstance(v.index, (pd.DatetimeIndex, pd.MultiIndex))), None)
+                  and isinstance(clock.time_index(v.index), (pd.DatetimeIndex, pd.MultiIndex))), None)
     with contextlib.suppress(ValueError, TypeError):
         frame = pd.DataFrame({k: v.to_numpy() if hasattr(v, "to_numpy") else np.asarray(v) for k, v in columns.items()})
         if index is not None:
             rows = _Rows.of(frame.set_axis(index), "the frame")
             rows.untimed = rows.instruments is None
             return rows, None
-        times = [c for c in frame.columns if frame[c].dtype.kind == "M"]
+        times = [c for c in frame.columns if _times(frame[c]) is not None]
         if len(times) == 1:
-            us = clock.to_us(frame[times[0]], times[0]).astype(np.int64)
+            us = clock.to_us(_times(frame[times[0]]), times[0]).astype(np.int64)
             return _Rows(frame, us, time_column=times[0], untimed=True), None
         return None, frame
     return None, None
@@ -2147,6 +2190,7 @@ class _Recorder:
         maxima = None
         if trials:
             block = max(block, ds._manifest["block"])
+            line["block"] = block
             maxima = {measure: _maxima(trials, int(ds._manifest["seed"], 16), block, **ds._blocks(measure, block))}
         about = {**_about(ds._rows, ds._sha()), "measure": measure}
         if ds._tag is not None:
@@ -2216,20 +2260,19 @@ class _Recorder:
         self._write("sweep", measure, trials, block, rows=(rows, errors, sw.settings))
 
     # --- what the sweep's own statistics say of the ledger ------------------------------------
-    def report(self) -> dict:
-        """The ledger's figures for the sweep's best trial, for ``sw.report()``."""
+    def report(self, best: int | None) -> dict:
+        """The ledger's figures for the sweep's best setting, the one ``sw.best()`` picks (None: there is none), for
+        ``sw.report()``."""
         led = self.ds.ledger
         read = led._read()
-        line = next((x for x in read[0] if x["id"] == self.entry), None)
-        if line is None:
-            raise ValueError("the sweep's line isn't in the ledger")
-        got = led._stats(read, measure=line["measure"] if self._counted(read) else None, sweep=self.entry)
+        line, rows = next(((x, tr) for x, (tr, _) in zip(read[0], read[1]) if x["id"] == self.entry), (None, ()))
+        if not len(rows):
+            raise ValueError("the sweep's trials aren't in the ledger")
+        judged = best is not None and rows[best]["counted"]
+        got = led._stats(read, measure=line["measure"], chosen=rows[best] if judged else ())
         return {k: got[k] for k in ("n_ledger", "n_all", "n_eff_ledger", "dsr_ledger", "dsr_eff_ledger",
                                     "p_max_ledger", "looks", "since", "untracked",
                                     "holdout")}
-
-    def _counted(self, read) -> bool:
-        return any(x["id"] == self.entry and tr["counted"].any() for x, (tr, _) in zip(read[0], read[1]))
 
     def warn_more(self) -> None:
         """W0929: the sweep's statistics count its settings alone, and the ledger holds more."""
@@ -2280,8 +2323,8 @@ class _Several:
                          for x in results], keys)
         self._each(write)
 
-    def report(self) -> dict:
-        return self.recorders[0].report()
+    def report(self, best: int | None) -> dict:
+        return self.recorders[0].report(best)
 
     def warn_more(self) -> None:
         self.recorders[0].warn_more()

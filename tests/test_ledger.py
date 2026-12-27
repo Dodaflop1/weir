@@ -279,6 +279,19 @@ class Fingerprints(Case):
         self.assertEqual(cut.fingerprint(), ledger._Rows.of(cut.frame, "x").fingerprint())
 
 
+def other_times(index) -> dict:
+    """The same days as other types of index: what ``clock.time_index`` reads."""
+    out = {"datetimes": pd.Index([t.to_pydatetime() for t in index], dtype=object, name=index.name),
+           "dates": pd.Index([t.date() for t in index], dtype=object, name=index.name),
+           "periods": index.to_period("D"), "nanoseconds": index.as_unit("ns")}
+    with contextlib.suppress(ImportError):
+        import pyarrow as pa
+        out["arrow"] = pd.Index(pd.array(index, dtype=pd.ArrowDtype(pa.timestamp("us"))), name=index.name)
+        out["arrow dates"] = pd.Index(pd.array([t.date() for t in index], dtype=pd.ArrowDtype(pa.date32())),
+                                      name=index.name)
+    return out
+
+
 # =====================================================================================================================
 class SameBits(Case):
     def equal(self, a, b):
@@ -617,6 +630,54 @@ class Statistics(Case):
             self.assertAlmostEqual(got[name], v, delta=1e-5 * max(1, abs(v)) if name != "p_max_ledger" else 2e-4,
                                    msg=name)
 
+    def test_ties_go_to_the_first(self):
+        """Trials that only rounding tells apart: the first is the best, as ``deflated_sharpe`` and ``sw.best()`` say."""
+        ds = self.track(bars(300))
+        us, r = self.trials(ds, 1, 4)[0]
+        ratio = lambda x: float(ledger._row(None, None, (us, x))["sharpe"])  # noqa: E731
+        twin = next(x for x in (r * (k / 7.0) for k in range(1, 400)) if ratio(x) > ratio(r))
+        self.assertLess(ratio(twin) - ratio(r), 1e-12)
+        by_hand(ds, "sweep", [(us, r), (us, twin)])
+        self.assertEqual(ds.ledger.stats()["n_ledger"], 2)
+        self.assertEqual(ds.ledger.stats()["sharpe"], ratio(r))
+        self.assertEqual(weir.research.deflated_sharpe(pd.DataFrame({"a": r, "b": twin}))["best"], "a")
+
+    def test_the_report_is_of_the_setting_the_sweep_picks(self):
+        """The sweep's own periods can put another setting first than the dataset's."""
+        for seed in range(60):
+            ds = self.track(bars(400, seed=seed), freq="W")
+            sw = weir.sweep(make, ds, grid={"fast": [3, 5, 9, 12]}, workers=1, periods=365, freq="D")
+            row = ds.ledger.trials().iloc[int(sw.best().name)]
+            other = ds.ledger.trials()["sharpe"].max() != row["sharpe"]
+            if other:
+                rep = sw.report(draws=50, blocks=4)
+                want = ds.ledger.stats(sw.program(int(sw.best().name)))
+                self.assertEqual({k: rep[k] for k in ("dsr_ledger", "p_max_ledger")},
+                                 {k: want[k] for k in ("dsr_ledger", "p_max_ledger")})
+                break
+            shutil.rmtree(self.side)
+        self.assertTrue(other)
+
+    def test_a_sweep_that_never_trades(self):
+        ds = self.track()
+        make().backtest(ds)
+        rep = weir.sweep(lambda n: flat(), ds, grid={"n": [1, 2]}, workers=1).report(draws=50, blocks=4)
+        self.assertEqual((rep["n_ledger"], rep["n_all"]), (1, 2))
+        self.assertTrue(math.isnan(rep["dsr_ledger"]))
+
+    def test_too_few_blocks(self):
+        """Below ten blocks the figures that read them are NaN, as ``deflated_sharpe``'s are (W0977)."""
+        for n, few in ((301, False), (300, True)):
+            ds = self.track(bars(n), block=30)
+            with seen("W0977") as said:
+                make().backtest(ds)
+                got = ds.ledger.stats()
+            self.assertEqual(len(said), int(few))
+            for k in ("p_max_ledger", "n_eff_ledger", "dsr_eff_ledger"):
+                self.assertEqual(math.isnan(got[k]), few, k)
+            self.assertFalse(math.isnan(got["dsr_ledger"]))
+            shutil.rmtree(self.side)
+
     def test_the_report(self):
         ds = self.track()
         with seen("W0929") as said:
@@ -952,6 +1013,116 @@ class Held(Case):
         return ds
 
 
+class TypesOfTime(Held):
+    """The same data is the same dataset, whatever type holds its times."""
+
+    def test_one_instrument(self):
+        df = bars()
+        ds = self.hold(df)
+        make().backtest(ds)
+        weir.sweep(make, ds, grid={"fast": [5]}, workers=1, freq="D")
+        fp, held, maxima = ds.fingerprint, ds._manifest["holdouts"][0]["fingerprint"], pooled(self)
+        want = make().backtest(ds).equity
+        for name, index in other_times(df.index).items():
+            with self.subTest(name):
+                other = df.set_axis(index)
+                with seen() as said:
+                    ds = self.open(other)
+                    res = make().backtest(ds)
+                    weir.sweep(make, ds, grid={"fast": [5]}, workers=1, freq="D")
+                self.assertEqual([m for m in said if m[:5] in ("W0925", "W0926", "W0927")], [])
+                self.assertEqual((ds.fingerprint, len(ds)), (fp, 274))
+                np.testing.assert_array_equal(res.equity.to_numpy(), want.to_numpy())
+                self.assertEqual(ds.ledger.stats()["n_ledger"], 1)  # one trial, however often and in whatever type
+                np.testing.assert_array_equal(pooled(self), maxima)
+                self.assertIs(type(ds.frame().index), type(index))
+                with seen("W0927") as said:
+                    make().backtest(other)
+                self.assertEqual(len(said), 1)
+        with seen("W0926") as said:
+            h = ds.unlock(make(), reason="x", who="ab")
+        self.assertIs(h.record["holdout"]["as_declared"], True)
+        self.assertEqual(h.record["holdout"]["data"], held)
+        self.assertEqual(said, [])
+
+    def test_panels_and_signals(self):
+        df = panel()
+        times = df.index.get_level_values(0)
+        want = ledger._Rows.of(df, "x").fingerprint()
+        ic = weir.research.ic_series(df["close"].unstack().pct_change().shift(-1), horizon=1)
+        ds = self.track(df)
+        weir.sweep(score_of, ds, grid={"n": [3]}, score=ic, workers=1)
+        sha = ds.ledger.trials()["returns"].iloc[0]
+        for name, index in other_times(times).items():
+            with self.subTest(name):
+                other = df.set_axis(pd.MultiIndex.from_arrays([index, df.index.get_level_values(1)],
+                                                              names=["time", "instrument"]))
+                self.assertEqual(ledger._Rows.of(other, "x").fingerprint(), want)
+                ds = self.open(other)
+                weir.sweep(score_of, ds, grid={"n": [3]}, score=ic, workers=1)
+                self.assertEqual(ds.ledger.trials()["returns"].iloc[-1], sha)
+                self.assertEqual(ds.ledger.stats()["n_ledger"], 1)
+
+    def test_a_score_on_the_datas_own_index(self):
+        df = bars()
+        def own(values):  # a score that keeps the signal's index, which is the data's
+            return values.clip(-1.0, 1.0)
+        for index in (df.index, *other_times(df.index).values()):
+            ds = self.open(df.set_axis(index), track=True, who="ab")
+            weir.sweep(score_of, ds, grid={"n": [3]}, score=own, workers=1)
+        self.assertEqual(ds.ledger.stats()["n_ledger"], 1)
+        trial = bars()["close"].pipe(lambda c: c / c.shift(3) - 1.0).dropna()
+        np.testing.assert_allclose(pooled(self, "own"), joint_maxima(
+            [(trial.index.as_unit("us").asi8, trial.clip(-1.0, 1.0).to_numpy())], seed_of(ds)), atol=1e-6)
+
+    def test_columns(self):
+        """A column of times too, and of two columns that share a name neither is lost."""
+        df = bars(30)
+        prints = {ledger._Rows.of(df.assign(at=np.asarray(x)), "x").fingerprint()
+                  for x in other_times(df.index).values()}
+        prints |= {ledger._Rows.of(df.assign(at=pd.Series(x, index=df.index)), "x").fingerprint()
+                   for x in other_times(df.index).values()}
+        self.assertEqual(len(prints), 1)
+        two = pd.concat([df, df[["close"]] + 1.0], axis=1)
+        self.assertEqual(len({ledger._Rows.of(x, "x").fingerprint() for x in (df, two, two.iloc[:, [0, 1, 2, 5, 4]])}), 3)
+
+    def test_the_wrong_way_round(self):
+        with self.assertRaisesRegex(ValueError, "indexed by instrument, then time"):
+            self.track(panel().swaplevel().sort_index())
+        self.assertFalse(os.path.exists(self.side))
+
+    def test_a_parts_periods_are_the_wholes(self):
+        """Bins shorter than a day, and several days, count from the dataset's first day, in every time zone."""
+        for tz in (None, "UTC", "America/New_York"):
+            index = pd.date_range("2024-03-07 05:00", periods=24 * 12, freq="h", tz=tz)
+            for freq in ("7h", "90min", "3D", "D"):
+                with self.subTest(tz=tz, freq=freq):
+                    ds = self.track(bars(24 * 12).set_axis(index), freq=freq)
+                    part = ds.between("2024-03-11 04:00", "2024-03-15")
+                    got = [set(x._grid().labels(x._rows.us, index.tz)) for x in (part, ds)]
+                    if not (freq == "3D" and tz):  # several days with a zone: pandas' own calendar, from the first row
+                        self.assertLessEqual(*got)
+                    self.assertGreater(len(got[0]), 1)
+                    shutil.rmtree(self.side)
+
+    def test_a_midnight_the_clocks_skip(self):
+        """São Paulo's 4 November 2018 has no midnight: the ledger's periods are ``stats()``'s own there too."""
+        from weir.sweep import period_returns
+        index = pd.date_range("2018-11-04 03:00", periods=24 * 40, freq="h", tz="UTC").tz_convert("America/Sao_Paulo")
+        for freq in ("D", "6h", "W"):
+            with self.subTest(freq=freq):
+                ds = self.track(bars(24 * 40).set_axis(index), freq=freq)
+                res = make().backtest(ds)
+                want = period_returns(res.equity, freq).dropna()
+                us, r = ds._grid().returns(res.equity)
+                np.testing.assert_array_equal(r, want.to_numpy())
+                np.testing.assert_array_equal(us, want.index.as_unit("us").asi8)
+                part = ds.between("2018-11-20", "2018-12-01")
+                self.assertLessEqual(set(part._grid().labels(part._rows.us, index.tz)),
+                                     set(ds._grid().labels(ds._rows.us, index.tz)))
+                shutil.rmtree(self.side)
+
+
 class Holdout(Held):
     def test_no_run_receives_a_holdout_row(self):
         last = pd.Timestamp("2020-09-30")
@@ -1098,6 +1269,32 @@ class Unlocking(Held):
                 self.assertIsNone(h.p_max)
                 self.assertIn("unlock of bars.pkl's holdout", repr(h))
                 shutil.rmtree(self.side)
+
+    def test_ruined_before_it_or_without_a_price(self):
+        def look(equity, trades=()):
+            """``_holdout_stats`` of an account with this equity."""
+            class Res:
+                capital = 1000.0
+            Res.equity = pd.Series(equity, index=bars(len(equity)).index)
+            Res.trades = pd.DataFrame({"pnl": [], "exit_time": []})
+            rows = ledger._Rows.of(bars(len(equity)), "x")
+            grid = ledger._Grid("D", int(rows.us[0]))
+            with seen():
+                return ledger._holdout_stats(Res, grid, int(rows.us[60]), rows, 365)
+        up = 1000.0 + np.arange(100.0)
+        gone = up.copy()
+        gone[20] = -5.0  # below zero once, and above it again: gone for good
+        st, part = look(gone)
+        self.assertIsNotNone(st["ruined"])
+        self.assertEqual(st["max_drawdown_pct"], -100.0)
+        blank = up.copy()
+        blank[:70] = np.nan
+        blank[70:] = np.linspace(900.0, 950.0, 30)
+        st, part = look(blank)  # it opens the holdout with its capital, so the first loss counts
+        self.assertAlmostEqual(st["max_drawdown_pct"], -10.0)
+        self.assertAlmostEqual(st["return_pct"], -5.0)
+        st, part = look(up)
+        self.assertAlmostEqual(st["return_pct"], (up[-1] / up[59] - 1) * 100)
 
     def test_the_record(self):
         ds = self.hold()
@@ -1889,7 +2086,7 @@ class Privacy(Case):
             self.assertLessEqual(set(x), {
                 "id", "time", "kind", "weir", "data", "rows", "from", "to", "measure", "trial", "runs", "runs_sha256",
                 "who", "reason", "tag", "maxima", "manifest", "change", "was", "seen", "ledger", "without", "problems",
-                "prev", "sha256", "holdout", "programs", "p_max", "trials", "spent", "on"})
+                "prev", "sha256", "block", "holdout", "programs", "p_max", "trials", "spent", "on"})
         with open(os.path.join(self.side, ".gitattributes"), "rb") as f:
             self.assertEqual(f.read(), b"* -text\n")
 

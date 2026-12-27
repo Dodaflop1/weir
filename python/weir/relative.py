@@ -34,6 +34,7 @@ import warnings
 
 import numpy as np
 
+from .clock import time_index
 from .sums import dot
 
 Z = 1.96          # the two-sided 95% quantile stats() uses for every interval
@@ -127,7 +128,7 @@ def _benchmark(b):
     else:
         raise TypeError(f"a benchmark is a pandas Series of values (a price, an index, a NAV), a Weir result, or "
                         f"weir.Returns(series) for returns, not {type(b).__name__}")
-    v = v.astype(float).dropna()
+    v = v.set_axis(time_index(v.index)).astype(float).dropna()
     if not (v.index.is_unique and v.index.is_monotonic_increasing):
         raise ValueError("the benchmark's index must be increasing, with no repeated label")
     low = np.flatnonzero(v.to_numpy() <= 0.0)
@@ -157,25 +158,67 @@ def _counted(equity, ruined=...):
     return live, ruined
 
 
-def _resample(s, freq):
-    """``s.resample(freq)``, also where pandas can't start its grid: at a midnight the clocks skip (São Paulo,
-    4 November 2018). There the bins are made on the local clock, each time at least the one before (a repeated hour
-    stays in its day), and the labels are pandas' own: a skipped one moves to the first instant that exists."""
-    try:
-        return s.resample(freq)
-    except Exception as e:     # a ValueError, or pytz's NonExistentTimeError before pandas 3, which isn't one
-        if s.index.tz is None or "nonexistent" not in f"{type(e).__name__} {e}".lower():
-            raise
+def resampled(s, freq, how, origin=None):
+    """``getattr(s.resample(freq), how)()``, also where pandas can't make its grid because a midnight it needs is
+    skipped or repeated by the clocks: the data's first day (São Paulo and Havana, 4 November 2018), or a label. Where
+    pandas can, the result is its own. Otherwise:
+
+    - bins of hours, minutes and shorter count from the first instant of the first day, as pandas counts them from
+      midnight;
+    - bins of days and longer are made on the local clock, each time at least the one before (a repeated hour stays in
+      its day), and a label moves to the first instant of its day.
+
+    Every period of a result comes from here (``research.py`` can't be changed, as a live shadow run hashes it: see
+    ``stats``).
+
+    ``origin``, a naive UTC time: where bins that pandas counts from the data's first day count from instead (hours and
+    shorter, and days without a time zone), so a part of the data has the periods of the whole (design 0027)."""
     import pandas as pd
+    if origin is not None:
+        step = pd.tseries.frequencies.to_offset(freq)
+        day, tz = isinstance(step, pd.offsets.Day), s.index.tz
+        if (day and tz is not None) or not isinstance(step, (pd.offsets.Tick, pd.offsets.Day)):
+            origin = None  # on the calendar: the same wherever the data starts
+        elif tz is not None:  # by the clock
+            out = resampled(s.set_axis(s.index.tz_convert("UTC").tz_localize(None)), freq, how, origin)
+            return out.set_axis(out.index.tz_localize("UTC").tz_convert(tz))
+    try:
+        return getattr(s.resample(freq, **({} if origin is None else {"origin": origin})), how)()
+    except Exception as e:     # a ValueError, or pytz's own errors before pandas 3, which aren't
+        text = f"{type(e).__name__} {e}".lower()
+        if s.index.tz is None or not any(x in text for x in ("nonexistent", "ambiguous", "infer dst")):
+            raise
+    tz, step = s.index.tz, pd.tseries.frequencies.to_offset(freq)
+    if isinstance(step, pd.offsets.Tick) and not isinstance(step, pd.offsets.Day):
+        start = _day_start(s.index.min().tz_localize(None).normalize(), tz).tz_convert("UTC")
+        out = getattr(s.set_axis(s.index.tz_convert("UTC")).resample(freq, origin=start), how)()
+        return out.set_axis(out.index.tz_convert(tz))
     local = pd.DatetimeIndex(np.maximum.accumulate(s.index.tz_localize(None).to_numpy()), name=s.index.name)
-    return s.set_axis(local).resample(freq)
+    out = getattr(s.set_axis(local).resample(freq), how)()
+    return out.set_axis(_day_start(out.index, tz))
 
 
-def _relabel(binned, tz):
-    """A result of ``_resample``'s with its labels in ``tz``, as ``s.resample(freq)`` gives them."""
-    if binned.index.tz is None and tz is not None:
-        binned = binned.set_axis(binned.index.tz_localize(tz, ambiguous=True, nonexistent="shift_forward"))
-    return binned
+def _next_label(label, freq):
+    """The label after ``label`` on ``resampled``'s grid: hours and shorter by the clock, days and longer on the local
+    calendar, so that a midnight the clocks skip or repeat is its day's first instant here too."""
+    import pandas as pd
+    step = pd.tseries.frequencies.to_offset(freq)
+    if label.tz is None or isinstance(step, pd.offsets.Tick) and not isinstance(step, pd.offsets.Day):
+        return pd.date_range(label, periods=2, freq=freq)[-1]
+    return _day_start(pd.date_range(label.tz_localize(None).normalize(), periods=2, freq=freq)[-1], label.tz)
+
+
+def _day_start(day, tz):
+    """The first instant of each local day: midnight, its first pass, or what follows a skipped one."""
+    import pandas as pd
+    first = True if isinstance(day, pd.Timestamp) else np.ones(len(day), dtype=bool)
+    return day.tz_localize(tz, ambiguous=first, nonexistent="shift_forward")
+
+
+def stats(equity, trade_pnl, capital, periods=252, freq="B") -> dict:
+    """``weir.research.stats()``, with its periods from ``resampled``."""
+    from .research import _stats
+    return _stats(equity, trade_pnl, capital, periods, freq, last=lambda e: resampled(e, freq, "last"))
 
 
 def _at_midnight(index) -> np.ndarray:
@@ -184,7 +227,7 @@ def _at_midnight(index) -> np.ndarray:
         return np.asarray(index == index.normalize())
     local = index.tz_localize(None)
     day = local.normalize()
-    first = day.tz_localize(index.tz, ambiguous=np.ones(len(day), dtype=bool), nonexistent="shift_forward")
+    first = _day_start(day, index.tz)
     return np.asarray((local == day) | (index == first))
 
 
@@ -192,8 +235,27 @@ def _grid(e, freq):
     """``stats()``'s periods: ``e`` resampled to ``freq`` with ``.last()`` (with a DatetimeIndex), forward-filled."""
     import pandas as pd
     if isinstance(e.index, pd.DatetimeIndex) and freq:
-        e = _relabel(_resample(e, freq).last(), e.index.tz)
+        e = resampled(e, freq, "last")
     return e.ffill().dropna()
+
+
+def from_opening(base, equity, opening, freq, last=None) -> dict:
+    """``base``, a ``weir.research.stats()`` dict of ``equity``, with ``max_drawdown_pct`` counted from ``opening``, the
+    equity the bars began with (the capital; a later live warmup's own opening equity). ``research.stats`` starts it at
+    the end of the first period, so it leaves out a loss made in that period (LUC-199), and that file can't be changed:
+    a live shadow run hashes it. Everything else, the Sharpe ratio included, stays. A NaN ``opening`` (not known) and a
+    ruined account (-100%) leave ``base`` as it is. ``last``: a sweep's cached ``resample(freq).last()``."""
+    import pandas as pd
+    if base["ruined"] is not None or not opening > 0.0:
+        return base
+    e = equity
+    if isinstance(e.index, pd.DatetimeIndex) and freq:
+        e = resampled(e, freq, "last") if last is None else last(e)
+    e = e.dropna().to_numpy(dtype=float)
+    if not len(e):
+        return base
+    v = np.r_[float(opening), e]
+    return {**base, "max_drawdown_pct": float((v / np.maximum.accumulate(v) - 1).min() * 100)}
 
 
 def _zoned(s, tz, what):
@@ -225,7 +287,7 @@ def _asof(s, at, what):
 def _bins(index, freq):
     """Each timestamp's period label under ``freq`` (``index`` sorted)."""
     import pandas as pd
-    counts = _relabel(_resample(pd.Series(1, index=index), freq).count(), index.tz)
+    counts = resampled(pd.Series(1, index=index), freq, "count")
     return pd.DatetimeIndex(np.repeat(counts.index, counts.to_numpy()))
 
 
@@ -258,9 +320,9 @@ def _prints(equity, e, b, freq):
     rows = rows.assign(bar=_bins(e.index, freq)[np.maximum(pos, 0)], printed=printed,
                        period=np.r_[0, np.cumsum(printed[1:] != printed[:-1])])
     rows["label"] = rows["bar"]
-    real, grid = _relabel(_resample(e, freq).last(), e.index.tz).dropna(), _grid(e, freq).index
+    real, grid = resampled(e, freq, "last").dropna(), _grid(e, freq).index
     # a print may come at most in the period after the strategy's last one (its last bar's close, say)
-    limit = pd.date_range(real.index[-1], periods=2, freq=freq)[-1] if len(real) else None
+    limit = _next_label(real.index[-1], freq) if len(real) else None
     return rows, real, grid, limit
 
 
@@ -378,7 +440,6 @@ def extend(base: dict, equity, benchmark, periods, freq, rf) -> dict:
     e, bv, span = pair["e"].to_numpy(), pair["b"].to_numpy(), pair["span"].to_numpy()[1:]
     rp, rb = e[1:] / e[:-1] - 1.0, bv[1:] / bv[:-1] - 1.0
     per_year = periods * len(span) / span.sum() if span.sum() != len(span) else periods
-    from .research import stats
     own = stats(pd.Series(bv, index=pair.index), [], bv[0], periods=per_year, freq=None)
     first, last = (int(x) if isinstance(x, np.integer) else x for x in (pair.index[0], pair.index[-1]))
     return {**base, **measures(rp, rb, _per_period(rf, pair, periods) * span, per_year),
@@ -479,7 +540,6 @@ def _row(e, i, j, capital, periods, freq) -> dict:
     import pandas as pd
 
     from .diagnostics import WeirWarning
-    from .research import stats
     start = e.iloc[i - 1] if i else capital
     grid = _grid(e.iloc[i:j], freq).to_numpy()
     with warnings.catch_warnings():

@@ -33,6 +33,7 @@ from statistics import NormalDist
 import numpy as np
 
 from . import durations
+from .clock import as_index, time_index
 from .frames import pandas_float64
 from .sums import aligned, dot, matmul
 
@@ -67,7 +68,7 @@ def _matrix(returns, *, mask: bool = False):
     if isinstance(returns, pd.Series):
         returns = returns.to_frame()
     if isinstance(returns, pd.DataFrame):
-        labels, index = list(returns.columns), returns.index
+        labels, index = list(returns.columns), time_index(returns.index)
         R = np.array(pandas_float64(returns), dtype=np.float64, order="K", copy=True)
     else:
         R = np.array(returns, dtype=np.float64, order="K", copy=True)
@@ -139,6 +140,25 @@ def _sharpe(R, moments=None) -> np.ndarray:
     mean, sd = _moments(R) if moments is None else moments
     with np.errstate(invalid="ignore", divide="ignore"):
         return np.where(sd > 0, mean / sd, np.nan)
+
+
+TIE = 1e-12  # how close two values are when only rounding tells them apart
+
+
+def _sharpe_tie(sr):
+    """How far a Sharpe ratio (per period) can be from ``sr`` and still tie with it. The rounding of the mean is about
+    that of one return, so it doesn't shrink with the ratio; that of the variance counts more when the variance is
+    small next to the mean."""
+    a = np.abs(sr)
+    return TIE * np.maximum(1.0, a) * (1.0 + a * a)
+
+
+def _first_best(sr) -> int:
+    """The position of the best Sharpe ratio (per period), the first of those that tie with it; NaN never wins. Each
+    is compared with the highest one only, so what ties doesn't depend on the order of the settings."""
+    best = np.nanmax(sr)
+    with np.errstate(invalid="ignore"):
+        return int(np.argmax((sr >= best - _sharpe_tie(best)) | (sr == best)))
 
 
 def _prepare(returns):
@@ -433,6 +453,21 @@ def _check_length(T: int) -> None:
                          f"{MIN_PERIODS} (the Sharpe ratios' moments would be noise)")
 
 
+_MIN_BLOCKS = 10  # fewer leave the null too narrow: with no edge, `p_max` at 5% rejected 6 to 46% of the time
+
+
+def _too_few_blocks(T: int, block: int, blank: str) -> bool:
+    """Whether ``T`` periods hold fewer than ten blocks of more than one period; then W0977 says that ``blank`` is
+    NaN."""
+    if block <= 1 or T >= _MIN_BLOCKS * block:
+        return False
+    from .engine_py import _user_stacklevel
+    warnings.warn(f"W0977: {T} periods are too few for blocks of {block}: with fewer than {_MIN_BLOCKS} blocks these "
+                  f"statistics call noise significant, so {blank} NaN. Use at least {_MIN_BLOCKS * block} periods",
+                  _weir_warning(), stacklevel=_user_stacklevel())
+    return True
+
+
 def effective_trials(returns, *, draws: int = 10_000, block: int = 1, seed: int = 0) -> dict:
     """The effective number of independent trials (design 0017 D8).
 
@@ -442,7 +477,8 @@ def effective_trials(returns, *, draws: int = 10_000, block: int = 1, seed: int 
     ratios when none has an edge. That expectation is estimated from the
     settings' own return correlations with Gaussian multiplier draws (fixed
     ``seed``: deterministic). ``block`` > 1 keeps serial dependence within
-    blocks of that many periods.
+    blocks of that many periods; ``n_eff`` is NaN, with W0977, on fewer
+    than ten blocks.
 
     N_eff reads low and moves a lot: e(N) grows slowly, so a 1% change in
     the expected maximum moves N_eff by about 7% at N = 100. On 100
@@ -462,7 +498,8 @@ def effective_trials(returns, *, draws: int = 10_000, block: int = 1, seed: int 
     sr = _sharpe(X, mom)
     sd_sr = float(np.std(sr, ddof=1)) if len(sr) > 1 else 0.0
     em = float(M.mean())
-    return {"n_eff": _solve_n_eff(em, sd_sr, len(cols)), "n": len(cols),
+    few = _too_few_blocks(X.shape[0], block, "n_eff is")
+    return {"n_eff": math.nan if few else _solve_n_eff(em, sd_sr, len(cols)), "n": len(cols),
             "expected_max": em, "draws": M}
 
 
@@ -493,7 +530,9 @@ def deflated_sharpe(returns, *, draws: int = 10_000, block: int = 1, seed: int =
     ``dsr_eff`` stay the published PSR, which assumes i.i.d. periods.
     ``dsr_serial`` is ``dsr`` with PSR's variance multiplied by the best
     setting's long-run variance ratio, estimated from the same blocks (Lo
-    2002); it equals ``dsr`` at ``block=1`` (design 0017 §12).
+    2002); it equals ``dsr`` at ``block=1`` (design 0017 §12). With fewer
+    than ten blocks in the periods, these four are NaN, with W0977: so few
+    blocks call noise significant.
 
     Needs at least 30 periods: below that, the moments PSR reads are noise.
     """
@@ -503,7 +542,7 @@ def deflated_sharpe(returns, *, draws: int = 10_000, block: int = 1, seed: int =
     if len(cols) == 0:
         raise ValueError("every setting is flat: no Sharpe ratio to compare")
     sr = _sharpe(X, mom)
-    i = int(np.argmax(sr))  # first of ties, in table order
+    i = _first_best(sr)  # first of ties, in table order
     best = float(sr[i])
     skew, kurt = _skew_kurt(X[:, i])
     n = len(cols)
@@ -511,11 +550,13 @@ def deflated_sharpe(returns, *, draws: int = 10_000, block: int = 1, seed: int =
     sr0 = math.sqrt(V) * _expected_max(n)
     M = _null_maxima(X, draws=draws, block=block, seed=seed, moments=mom)
     em = float(M.mean())
+    few = _too_few_blocks(T, block, "p_max, n_eff, dsr_eff and dsr_serial are")
     return {
         "dsr": _psr(best, sr0, T, skew, kurt), "sr0": sr0, "n": int(n),
-        "n_eff": _solve_n_eff(em, math.sqrt(V), n), "dsr_eff": _psr(best, em, T, skew, kurt),
-        "dsr_serial": _psr(best, sr0, T, skew, kurt, _lrv_ratio(X[:, i], block)),
-        "expected_max": em, "p_max": float((1 + np.count_nonzero(M >= best)) / (len(M) + 1)),
+        "n_eff": math.nan if few else _solve_n_eff(em, math.sqrt(V), n),
+        "dsr_eff": math.nan if few else _psr(best, em, T, skew, kurt),
+        "dsr_serial": math.nan if few else _psr(best, sr0, T, skew, kurt, _lrv_ratio(X[:, i], block)),
+        "expected_max": em, "p_max": math.nan if few else float((1 + np.count_nonzero(M >= best)) / (len(M) + 1)),
         "best": labels[int(cols[i])], "sharpe_best": best, "skew": skew, "kurtosis": kurt,
         "T": int(T), "V": V, "draws": M,
     }
@@ -542,13 +583,18 @@ def _split_stats(C, s1, s2, cnt, metric):
     return mean
 
 
-def _rank_winner(ins, oos, N):
-    """Per split: the in-sample winner (first of ties), its logit, and its metric in and out."""
-    star = np.argmax(ins, axis=1)
+def _rank_winner(ins, oos, N, size=None):
+    """Per split: the in-sample winner (first of ties), its logit, and its metric in and out. Values that only rounding
+    tells apart tie: in sample with the highest one, out of sample with the winner's own. ``size``: for means, each
+    setting's typical return, which sets their rounding; None for Sharpe ratios."""
     rows = np.arange(len(ins))
+    top = np.argmax(ins, axis=1)
+    best = ins[rows, top]
+    star = np.argmax(ins >= (best - (_sharpe_tie(best) if size is None else TIE * size[top]))[:, None], axis=1)
     x = oos[rows, star]
-    below = np.count_nonzero(oos < x[:, None], axis=1)
-    equal = np.count_nonzero(oos == x[:, None], axis=1)
+    tie = _sharpe_tie(x) if size is None else TIE * size[star]
+    below = np.count_nonzero(oos < (x - tie)[:, None], axis=1)
+    equal = np.count_nonzero(oos <= (x + tie)[:, None], axis=1) - below
     w = (below + (equal + 1) / 2.0) / (N + 1)
     return np.log(w / (1 - w)), ins[rows, star], x
 
@@ -602,6 +648,7 @@ def pbo(returns, *, blocks: int = 16, metric: str = "sharpe", horizon=None) -> d
     s1 = np.stack([X[p[0]:p[-1] + 1].sum(axis=0) for p in parts])
     s2 = np.stack([np.einsum("ij,ij->j", X[p[0]:p[-1] + 1], X[p[0]:p[-1] + 1]) for p in parts])
     cnt = np.array([len(p) for p in parts], dtype=np.float64)
+    size = np.sqrt(s2.sum(axis=0) / cnt.sum()) if metric == "mean" else None
     combos = list(itertools.combinations(range(blocks), blocks // 2))
     S = len(combos)
     Call = np.zeros((S, blocks))
@@ -621,8 +668,8 @@ def pbo(returns, *, blocks: int = 16, metric: str = "sharpe", horizon=None) -> d
         P, Q = first[a:a + step], mirror[a:a + step]
         A = _split_stats(Call[P], s1, s2, cnt, metric)
         B = _split_stats(Call[Q], s1, s2, cnt, metric)
-        logits[P], is_best[P], oos_best[P] = _rank_winner(A, B, N)
-        logits[Q], is_best[Q], oos_best[Q] = _rank_winner(B, A, N)
+        logits[P], is_best[P], oos_best[P] = _rank_winner(A, B, N, size)
+        logits[Q], is_best[Q], oos_best[Q] = _rank_winner(B, A, N, size)
     dx = is_best - is_best.mean()
     sxx = dot(dx, dx)
     if np.ptp(is_best) > 0 and sxx > 0:  # least squares
@@ -755,7 +802,14 @@ def walk_forward(returns, *, train, test, anchored: bool = True, select="sharpe"
             raise ValueError("train= and test= as durations need returns with a DatetimeIndex")
         key = index
         tr, te = _window_length(train, "train="), _window_length(test, "test=")
-        start = pd.Timestamp(first_test) if first_test is not None else key[0] + tr
+        if first_test is None:
+            start = key[0] + tr
+        elif isinstance(first_test, (int, float, np.number)):  # microseconds, as everywhere
+            start = as_index([first_test], "first_test")[0]
+            if key.tz is not None:
+                start = start.tz_localize("UTC").tz_convert(key.tz)
+        else:
+            start = pd.Timestamp(first_test)
         if start.tzinfo is None and key.tz is not None:
             start = start.tz_localize(key.tz)
         if not key.is_monotonic_increasing:
@@ -811,7 +865,7 @@ def walk_forward(returns, *, train, test, anchored: bool = True, select="sharpe"
         sr = np.where(ok, sr, np.nan)
         if np.isnan(sr).all():
             return None, math.nan
-        pos = int(np.nanargmax(sr))  # first of ties
+        pos = _first_best(sr)  # first of ties
         return pos, float(sr[pos])
 
     rows, out_idx, out_ret = [], [], []
@@ -843,7 +897,7 @@ def walk_forward(returns, *, train, test, anchored: bool = True, select="sharpe"
                 r[0] = (1.0 - cost) * (1.0 + r[0]) - 1.0
             test_sr = _sharpe(R[a:b][:, dist]) if b - a > 1 else np.full(len(dist), np.nan)
             own = float(_sharpe(R[a:b, pick:pick + 1])[0]) if (pick is not None and b - a > 1) else math.nan
-            rank = (int(np.sum(test_sr > own)) + 1) if np.isfinite(own) else None
+            rank = (int(np.sum(test_sr > own + _sharpe_tie(own))) + 1) if np.isfinite(own) else None
             rows.append({
                 "train_start": index[lo] if hi > lo else None, "train_end": index[hi - 1] if hi > lo else None,
                 "test_start": index[a], "test_end": index[b - 1], "train_periods": hi - lo, "test_periods": b - a,
@@ -887,7 +941,7 @@ def _raw(returns) -> tuple:
     if isinstance(returns, pd.Series):
         returns = returns.to_frame()
     if isinstance(returns, pd.DataFrame):
-        return pandas_float64(returns), returns.index
+        return pandas_float64(returns), time_index(returns.index)
     X = np.asarray(returns, dtype=np.float64)
     X = X[:, None] if X.ndim == 1 else X
     return X, pd.RangeIndex(X.shape[0])
@@ -1036,10 +1090,31 @@ def _wide(x):
     import pandas as pd
 
     if isinstance(x, pd.Series) and isinstance(x.index, pd.MultiIndex):
-        return x.unstack(level=1)
+        x = x.unstack(level=1)
     if isinstance(x, pd.DataFrame):
-        return x
+        return x.set_axis(time_index(x.index))
     return pd.DataFrame(np.asarray(x, dtype=np.float64))
+
+
+def _labelled(x, other, name: str, others: str):
+    """``x``, a table without labels, with those of ``other`` if both have the same shape: they are then the same rows.
+    Otherwise nothing says which row is which, and matching them anyway would give NaN everywhere."""
+    import pandas as pd
+
+    if isinstance(x, (pd.Series, pd.DataFrame)):
+        return x
+    x = np.asarray(x, dtype=np.float64)
+    if isinstance(other, (pd.Series, pd.DataFrame)):
+        if x.shape == other.shape:
+            return other.__class__(x, index=other.index, **({"columns": other.columns} if x.ndim == 2 else {}))
+        why = f"has the shape {x.shape} and {others} {other.shape}, so nothing says which row is which"
+    elif x.ndim == 2:
+        return x
+    else:
+        why = f"is an array of one column, as {others} is, so nothing says which row belongs to which instrument"
+    raise ValueError(f"ic_series compares instruments at each time, but {name} {why}. Give both as a pandas Series "
+                     "indexed by (time, instrument), such as "
+                     "`pd.Series(forward_returns(close, k), index=close.index)`, or as wide tables")
 
 
 OVERLAPS = ("hansen_hodrick", "skip", "iid")
@@ -1053,7 +1128,9 @@ def ic_series(fwd, method: str = "spearman", *, horizon=None, overlap: str = "ha
     by (timestamp, instrument)) or wide (a DataFrame, timestamps by
     instruments); the signal may be either too. ``method``: "spearman"
     (ranks, ties averaged) or "pearson". A timestamp with fewer than three
-    instruments where both are finite has a NaN IC. The statistics treat the
+    instruments where both are finite, or where the signal or the returns are
+    all equal, has a NaN IC. An array has no labels: it is taken row by row if
+    the other is a pandas table of the same shape, and refused otherwise. The statistics treat the
     IC series as a return series, so its Sharpe ratio is the information ratio.
 
     ``horizon``: the periods ``fwd`` looks ahead (``forward_returns(p, 20)``
@@ -1082,10 +1159,15 @@ def ic_series(fwd, method: str = "spearman", *, horizon=None, overlap: str = "ha
         raise ValueError(f"overlap= must be one of {', '.join(map(repr, OVERLAPS))}, not {overlap!r}")
     if overlap == "skip" and horizon is None:
         raise ValueError("overlap=\"skip\" scores every horizon-th period: it needs horizon=")
-    f_wide = _wide(fwd).astype(float)
+    if isinstance(fwd, pd.Series) and isinstance(fwd.index, pd.MultiIndex) and fwd.index.nlevels == 2:
+        from . import checks
+        checks.index_way(fwd.index, "fwd")
+    labels = isinstance(fwd, (pd.Series, pd.DataFrame))
+    f_known = _wide(fwd).astype(float) if labels else None
 
     def score(signal_values):
-        s = _wide(signal_values).astype(float)
+        f_wide = f_known if labels else _wide(_labelled(fwd, signal_values, "`fwd`", "the signal")).astype(float)
+        s = _wide(_labelled(signal_values, fwd, "the signal", "`fwd`")).astype(float)
         f = f_wide.reindex(index=s.index, columns=s.columns)
         ok = np.isfinite(s.to_numpy()) & np.isfinite(f.to_numpy())
         a = s.where(ok)
@@ -1096,11 +1178,13 @@ def ic_series(fwd, method: str = "spearman", *, horizon=None, overlap: str = "ha
         cnt = ok.sum(axis=1)
         with np.errstate(invalid="ignore", divide="ignore"), warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN rows: NaN IC
+            # a mean isn't exact, so equal values can miss theirs by a hair: they are tested, as they are
+            varies = (np.nanmax(a, axis=1) > np.nanmin(a, axis=1)) & (np.nanmax(b, axis=1) > np.nanmin(b, axis=1))
             a = a - np.nanmean(a, axis=1, keepdims=True)
             b = b - np.nanmean(b, axis=1, keepdims=True)
             num = np.nansum(a * b, axis=1)
             den = np.sqrt(np.nansum(a * a, axis=1) * np.nansum(b * b, axis=1))
-            ic = np.where((cnt >= 3) & (den > 0), num / den, np.nan)
+            ic = np.where((cnt >= 3) & (den > 0) & varies, num / den, np.nan)
         return pd.Series(ic, index=s.index, name="ic")
 
     score.horizon, score.overlap, score._ic_series = horizon, overlap, True

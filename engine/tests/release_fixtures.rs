@@ -13,6 +13,14 @@ use std::path::{Path, PathBuf};
 
 use weir_signals::{ChainBars, ChainOpenInterest, EventColumns, PanelStream, Program, Stream};
 
+/// The saved values that the owner lets later versions give differently: the program, the output, the row and the new
+/// value. The same list, with the reasons, is `CORRECTED` in `tests/release/exceptions.py`; a test compares the two.
+const CORRECTED: [(&str, &str, usize, f64); 3] = [
+    ("0.8.1/account_rules_end", "rule_level", 12, 397.5),
+    ("0.8.1/account_rules_end", "rule_level", 36, 401.25),
+    ("0.8.1/account_rules_end", "rule_level", 60, 445.25),
+];
+
 /// A float's hex digits, with the zeros at its end left out.
 fn float(s: &str) -> f64 {
     f64::from_bits(u64::from_str_radix(&format!("{s:0<16}"), 16).unwrap_or_else(|_| panic!("bad hex {s:?}")))
@@ -71,6 +79,12 @@ fn read(path: &Path) -> Fixture {
     let section = |s: &str| sections.get(s).cloned().unwrap_or_default();
     let snapshot = keys.get("snapshot-after")
         .map(|k| (k.parse().unwrap(), fs::read(path.with_extension("weir-state")).unwrap()));
+    let mut outputs = rows(&section("outputs"));
+    for (_, output, row, value) in CORRECTED.iter().filter(|c| c.0 == name) {
+        let j = program.outputs().iter().position(|o| o.name() == *output).expect("a corrected output");
+        assert!(outputs[*row][j].to_bits() != value.to_bits(), "{name}: `{output}` at row {row} needs no correction");
+        outputs[*row][j] = *value;
+    }
     let two = |l: &String| {
         let (a, b) = l.split_once(' ').unwrap();
         (a.parse().unwrap(), b.parse().unwrap())
@@ -96,7 +110,7 @@ fn read(path: &Path) -> Fixture {
             let tok: Vec<&str> = l.split_whitespace().collect();
             (tok[1].parse().unwrap(), std::iter::once(tok[0]).chain(tok[2..].iter().copied()).map(float).collect())
         }).collect(),
-        outputs: rows(&section("outputs")),
+        outputs,
         name,
     }
 }
@@ -336,6 +350,9 @@ impl Table {
 fn every_release_still_loads_runs_and_restores() {
     let all = fixtures();
     assert!(all.len() >= 73, "release fixtures missing: {} programs", all.len());
+    for (program, ..) in CORRECTED {
+        assert!(all.iter().any(|f| f.name == program), "no program {program} to correct");
+    }
     for f in &all {
         if !f.bars.is_empty() {
             f.chain();
