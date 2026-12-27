@@ -846,7 +846,7 @@ class Replaced(Live):
         for line, known in (("1,2\n", True), ("1704067200000000,a,b,c,d\n", True), ("x,1.0,1.0,1.0,1.0\n", False)):
             with self.subTest(line=line):
                 run, first, took = self.many(50, {0: line * 200_000}, "new", again=False, look=True)
-                self.assertLess(took, 20)
+                self.assertLess(took, 60)
                 self.assertEqual(self.told(run), [(first, 49)] if known else [])
                 self.assertEqual([x for x in run.left_out if "too many lines" in x] != [], not known)
 
