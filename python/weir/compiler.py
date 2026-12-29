@@ -2711,8 +2711,12 @@ class LiveSignal(EventsMixin):
     def _feed(self, data, cols):
         tables = None
         if self._events is not None:
+            from .live import _splitting, set_aside, untold, used
+            if self.signal.ir.adjusted and not _splitting(self) and cols.get("actions") is not None and used(self) \
+                    and getattr(self.signal, "futures", None) is None:  # design 0020: not those it has been told already
+                from .orders import _quiet_events  # one that splits did it with its splits (`_warmup_splits`)
+                cols = {**cols, "actions": untold(self, _quiet_events(cols["actions"]))}
             cols, tables = self.signal._split_events(cols, single=True)
-            from .live import set_aside
             tables = [set_aside(self, k, tb) for k, tb in enumerate(tables)]
         arrays, index, src = self.signal._read(data, cols)
         categories.check(self.signal, arrays, src, tables, live=True)
