@@ -4615,7 +4615,8 @@ class LiveStrategy(LiveSignal):
 
     def _stream_used(self) -> bool:
         """Whether the stream has had a row, or a push."""
-        return self._row > 0 or bool(live_splits(self).pending)
+        from .live import used
+        return used(self)
 
     def _warmup_splits(self, data, cols) -> dict:
         """``cols`` for a warmup of a strategy whose broker splits (design 0020): the data's ``_split`` if it has one;
@@ -4648,6 +4649,8 @@ class LiveStrategy(LiveSignal):
                 sp.took(self._row + len(split))
             elif t is not None and len(t):  # each row's `_split_of`, or its `_split`, says which splits it applied
                 sp.named = {None: names_in(of)}
+                if not s.ir.adjusted:
+                    sp.check_table(None, *acts, "actions")
                 sp.seed(None, *acts, None if ev is None else known_us(ev))
                 sp.replaying = True
                 stream, sp._stream = sp._stream, None  # written once, after the last row
@@ -4665,6 +4668,8 @@ class LiveStrategy(LiveSignal):
         ev = _quiet_events(table)
         sp = live_splits(self)
         from .live import known_us
+        if not s.ir.adjusted:  # `untold` did, for one that adjusts prices
+            sp.check_table(None, effective_us(ev), np.asarray(ev["split"], dtype=np.float64), "actions")
         sp.seed(None, effective_us(ev), np.asarray(ev["split"], dtype=np.float64), known_us(ev))
         q, of = np.ones(len(t)), []
         for i, ti in enumerate(t):
