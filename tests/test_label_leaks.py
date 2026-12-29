@@ -23,7 +23,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, "..", "python"), HERE]
 
 from weir import (Category, Price, TrainingSet, cs_mean, cs_rank, lag, lead, log_return, rolling_corr,  # noqa: E402
-                  rolling_count, rolling_max, rolling_mean, rolling_median, rolling_min, rolling_rank, rolling_skew,
+                  rolling_count, rolling_cov, rolling_max, rolling_mean, rolling_median, rolling_min, rolling_rank, rolling_regression, rolling_skew,
                   rolling_std, rolling_sum, rolling_var, ema, ffill, Time, training_set, zscore)
 from weir import labels, ml  # noqa: E402
 from weir.labels import fwd_return, triple_barrier  # noqa: E402
@@ -221,11 +221,14 @@ def compared(t: Time, close: Price, group: Category):
         "count": rolling_count(over > 0, 4) / 4, "week": rolling_mean(q, "7D", t=t), "best_week": rolling_max(over, "7D", t=t),
         "std": rolling_std(over, 4), "var": rolling_var(over, 4), "z": zscore(over, 5), "corr": rolling_corr(over, fwd, 5),
         "std_week": rolling_std(over, "7D", t=t),
-        "ema": ema(q, 3), "filled": ffill(cs_rank(fwd, among=busy)), "smooth_led": rolling_mean(lead(q, 1), 3)})
-
-
-# a sliding deviation keeps a rounding residue of the rows that have left its window, in both engines; the rest are exact
-ROUNDED = ("std", "var", "z", "corr", "std_week")
+        "ema": ema(q, 3), "filled": ffill(cs_rank(fwd, among=busy)), "smooth_led": rolling_mean(lead(q, 1), 3),
+        "cov": rolling_cov(over, fwd, 5), "slope": rolling_regression(over, 5, x=fwd).slope,
+        "rank_mean": cs_rank(rolling_mean(over, 3)), "rank_sum": cs_rank(rolling_sum(over, 3)),
+        "rank_std": cs_rank(rolling_std(over, 3)), "rank_week": cs_rank(rolling_mean(over, "5D", t=t)),
+        "above": rolling_mean(over, 3) > cs_mean(rolling_mean(over, 3)), "above_sum": rolling_sum(over, 3) > lag(over, 1),
+        "above_std": rolling_std(over, 3) > lag(rolling_std(over, 3), 1),
+        "place_mean": rolling_rank(rolling_mean(over, 3), 4), "place_sum": rolling_rank(rolling_sum(over, 3), 4),
+        "place_std": rolling_rank(rolling_std(over, 3), 4)})
 
 
 def ranks_that_change(seeds) -> dict:
@@ -251,9 +254,7 @@ def ranks_that_change(seeds) -> dict:
                     a, b = (pd.DataFrame({"y": ts._labels[n], "known": ts._known[n]}, index=ts._index) for ts in (cut, whole))
                     a = a[a["y"].notna()]
                     x, y = a.to_numpy(), b.reindex(a.index).to_numpy()
-                    same = np.isclose(x, y, rtol=1e-9, atol=1e-15) if n in ROUNDED else x == y
-                    same[:, 1] &= x[:, 1] == y[:, 1]  # and known at the same time, to the bit
-                    got[n] += int((~same.all(axis=1)).sum())
+                    got[n] += int((x != y).any(axis=1).sum())  # to the bit
                     got["known"] += len(a)
     return got
 
@@ -264,19 +265,31 @@ class NoComparisonIsMadeEarly(unittest.TestCase):
         self.assertGreater(got.pop("known"), 100_000)
         self.assertEqual(got, dict.fromkeys(got, 0))
 
-    def test_the_switch_that_keeps_every_bit(self):
-        """`labels.ROUNDED_BY_WINDOW = False`: the ops that keep a residue wait for every earlier row; the others don't."""
-        rng, days = np.random.default_rng(0), pd.date_range("2024-01-01", periods=80)
-        lanes = {n: pd.DataFrame({"close": 100 * np.exp(rng.normal(0, 0.01, k).cumsum()), "group": 0}, index=days[:k])
-                 for n, k in (("A", 80), ("B", 40), ("C", 80))}
-        panel = pd.concat(lanes, names=["i", "t"]).swaplevel().sort_index()
-        unknown = {}
-        for on in (True, False):
-            with unittest.mock.patch.object(labels, "ROUNDED_BY_WINDOW", on), warnings.catch_warnings():
+    def test_a_tie_that_a_rounding_residue_breaks(self):
+        """A and B alone deviate from their mean by the same amount, so their deviations tie; what C's days left in the
+        running sums breaks the tie, and a rank of 1.5 becomes 2. So a deviation waits for the days C may still have."""
+        @training_set
+        def f(close: Price):
+            over = fwd_return(close, 3) - cs_mean(fwd_return(close, 3))
+            return TrainingSet({"m": close / close}, {"y": cs_rank(rolling_std(over, 3)), "mean": cs_rank(rolling_mean(over, 3))})
+        days, moved_, known = pd.date_range("2024-01-01", periods=60), 0, 0
+        for seed in range(20):
+            rng = np.random.default_rng(seed)
+            lanes = {n: pd.DataFrame({"close": 100 * np.exp(rng.normal(0, 0.01, 60).cumsum())}, index=days) for n in "ABC"}
+            lanes["C"] = lanes["C"].drop(days[20:45])
+            panel = pd.concat(lanes, names=["i", "t"]).swaplevel().sort_index()
+            with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                unknown[on] = compared.frame(panel, bar="1D").censored["data_end"]
-        for n in compared.horizons:
-            (self.assertGreater if n in ROUNDED else self.assertEqual)(unknown[False][n], unknown[True][n], n)
+                whole, cut = (f.frame(p, bar="1D") for p in (panel, panel[panel.index.get_level_values(0) < days[41]]))
+            for n in ("y", "mean"):
+                a, b = (pd.Series(ts._labels[n], index=ts._index) for ts in (cut, whole))
+                a = a.dropna()
+                moved_ += int((a != b.reindex(a.index)).sum())
+                known += len(a)
+            self.assertFalse(cut._view("y").y.index.get_level_values(0).isin(days[17:]).any())
+            self.assertTrue(cut._view("mean").y.index.get_level_values(0).isin(days[22:]).any())
+        self.assertGreater(known, 1000)
+        self.assertEqual(moved_, 0)
 
     def test_planted_a_comparison_of_those_known_so_far(self):
         real = labels._KnownAt._latest

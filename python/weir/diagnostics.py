@@ -1000,24 +1000,25 @@ warning says how many instruments stop, which one stopped first, and at how many
 timestamps each label is lost.
 
 **A label computed from such a rank** can lose more:
-- `rolling_mean(rank, 3)` and the other `rolling_*` are lost while their window
-  holds an unknown rank;
+- `rolling_mean(rank, 3)` is lost while its window holds an unknown rank. So are
+  `rolling_sum`, `rolling_max`, `rolling_min`, `rolling_median`, `rolling_rank`,
+  `rolling_skew` and `rolling_count`;
 - `ffill(rank)` is lost until the next rank that is known;
-- `ema`, `cumsum`, `scan` and the expanding statistics carry every rank before,
-  so they are lost from the first unknown one to the end of the data. Smooth
-  with a `rolling_*` instead, or say what happened to the instrument.
+- `ema`, `cumsum`, `scan`, the expanding statistics, `rolling_std`,
+  `rolling_var`, `zscore`, `rolling_corr`, `rolling_cov` and
+  `rolling_regression` are lost from the first unknown rank to the end of the
+  data. The first four carry every rank before. The others are updated from row
+  to row and keep a trace of older ranks in their last digits, enough to turn a
+  tie into a place in another rank. Smooth with one of the first list instead,
+  or say what happened to the instrument.
 
 `ts.X` and `ts.y` hold the rows where every label is known, so one lost label
 costs the others their rows too. `cross_validate(label=)` and
 `walk_forward_predict(label=)` use all the rows of the label they are given.
 
-A known label doesn't change when more data comes, but for rounding in one
-case: a `rolling_std`, `rolling_var`, `zscore`, `rolling_corr` or
-`rolling_regression` of labels can still move in its last digits when an older
-label comes to be known, since Weir updates these from row to row. So can a
-`rolling_sum` or `rolling_mean` when values many orders of magnitude larger have
-left the window. Such values can disturb the first group by far more, as in any
-signal.
+A label that is known doesn't change when more data comes. One exception is
+left: a `rolling_sum` or `rolling_mean` can move in its last digits if values a
+billion times larger have left its window.
 
 **What to do.**
 
