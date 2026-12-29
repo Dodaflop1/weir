@@ -394,13 +394,13 @@ class AsLabels(unittest.TestCase):
             same(y["late"], by.shift(3))
             np.testing.assert_allclose(y["sum"], by.transform(lambda s: s.rolling(3).sum()), atol=1e-14)
             same(y["scaled"], y["ret"] / long(**lanes)["up"].reindex(y.index))
-            np.testing.assert_allclose(y["rank"], y["ret"].groupby(level=0).rank())
+            settled = k["ret"].groupby(level=0).transform("max")  # of every instrument there: B's rows stop, and may go on
+            np.testing.assert_allclose(y["rank"], y["ret"].groupby(level=0).rank().where(np.isfinite(settled)))
+            self.assertGreater(int((y["ret"].notna() & y["rank"].isna()).sum()), 5)
             same(y["won"], (y["ret"] > 0).astype(float).where(y["ret"].notna()))
             same(y["filled"], y["ret"])  # an unknown outcome is not 0
             self.assertTrue((k["ret"] <= k["ret"].groupby(level=1).transform("max")).all())
-            has = k["ret"].where(y["ret"].notna())
-            np.testing.assert_array_equal(k["rank"][y["rank"].notna()],
-                                          has.groupby(level=0).transform("max")[y["rank"].notna()])
+            np.testing.assert_array_equal(k["rank"], settled)
             want = k["ret"].groupby(level=1).cummax()
             np.testing.assert_array_equal(k["sum"][y["sum"].notna()], want[y["sum"].notna()])
             ok = np.isfinite(k["led"])

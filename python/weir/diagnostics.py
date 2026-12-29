@@ -985,6 +985,33 @@ The bar can also come from a timeframe or an event input that declares it.
 Give the real length, the longest one where lengths differ."""
 
 
+EXPLANATIONS["W0979"] = """Runtime warning: a label waits for an instrument that stopped.
+
+A label that compares instruments, such as `cs_rank(fwd_return(close, 5))`, is
+known at a timestamp only when the label of every instrument compared there is.
+Until then more data can change it, and a model refitted live would train on
+other ranks than a backtest does.
+
+When an instrument's rows stop before the data does, its last labels never
+come. The data doesn't say why: it delisted, it is halted, or the download
+missed it. So the ranks it takes part in stay unknown, for every instrument, at
+the last timestamps where it has rows: as many as the label looks ahead. The
+warning says how many instruments stop, which one stopped first, and at how many
+timestamps labels are unknown.
+
+- **It delisted:** add a `_delist` column that is 1 on its last row and 0 on
+  every other. Its last labels then end at that row's close, and the ranks are
+  known.
+- **Rows are missing:** add them.
+- **It left a universe** that you chose by data: keep its rows, and leave it out
+  of the comparison with `among=`. An instrument left out isn't waited for.
+
+It warns once per `frame()` call, and only if a label compares instruments. An
+instrument counts as stopped when the data goes on after its last row for as
+long as 99 in 100 of its gaps last at most, so a stock doesn't warn over a
+weekend while coins trade on."""
+
+
 EXPLANATIONS["W0980"] = """Runtime warning: an old `exchange_calendars` ends the CME day an hour late.
 
 A `CMES` calendar (or `CME`, `CBOT`, `COMEX` or `NYMEX`, which are the same

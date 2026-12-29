@@ -7,8 +7,7 @@ file knows how long each bar really is: Weir is told the longest, as its documen
 Nothing here reads the splits' rule. **The splits:** every price that comes to be known while the test rows' labels do
 is changed, and the training rows must stay the same to the bit: a label or a feature that moves had seen part of the
 answer. **The end of the data:** the data is cut on a random day, and every label and prediction there was by then must
-be what it is with the rest of the data. One thing is left out there: a cross-section ranks the instruments whose own
-label is known (§3.3), so on the last timestamps, where some are still waiting, its rank is of fewer of them.
+be what it is with the rest of the data, those that compare instruments included.
 """
 
 import os
@@ -23,7 +22,8 @@ import pandas as pd
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, "..", "python"), HERE]
 
-from weir import Price, TrainingSet, cs_rank, lag, log_return, rolling_mean, rolling_std, training_set  # noqa: E402
+from weir import (Category, Price, TrainingSet, cs_mean, cs_rank, lag, lead, log_return, rolling_mean,  # noqa: E402
+                  rolling_std, training_set)
 from weir import labels, ml  # noqa: E402
 from weir.labels import fwd_return, triple_barrier  # noqa: E402
 from weir.ml import PurgedKFold, PurgedWalkForward, walk_forward_predict  # noqa: E402
@@ -177,7 +177,7 @@ def leaks_at_the_end(seeds) -> dict:
         panel, _ = random_panel(seed)
         whole = frame(panel)
         days = pd.DatetimeIndex(panel.index.get_level_values(0)).normalize().unique()
-        label = [n for n in LABELS if n != "rank"][seed % (len(LABELS) - 1)]
+        label = LABELS[seed % len(LABELS)]
 
         def predictions(ts):
             table = walk_forward_predict(ts, lambda X, y: (y.sum(), y.min(), len(y)), lambda m, X: np.tile(m, (len(X), 1)),
@@ -186,10 +186,7 @@ def leaks_at_the_end(seeds) -> dict:
         whole_p = predictions(whole)
         for day in rng.choice(days[days > days[0] + 23 * DAY], 3, replace=False):  # every bar that began before a midnight is over by then
             cut = frame(panel[panel.index.get_level_values(0) < day])
-            ranked = [ts._view("scaled").y.groupby(level=0).size() for ts in (cut, whole)]
-            full = ranked[0].index[ranked[0] == ranked[1].reindex(ranked[0].index)]
-            rows = {"rank": cut.y.index[cut.y.index.get_level_values(0).isin(full)]}
-            bad = sum(moved(cut.y[name], whole.y[name], rows.get(name, cut.y.index)) for name in LABELS)
+            bad = sum(moved(data(cut, name)[1], data(whole, name)[1], data(cut, name)[1].index) for name in LABELS)
             p = predictions(cut)
             got["labels"] += bad > 0
             got["predictions"] += not np.allclose(p, whole_p.reindex(p.index), rtol=1e-9, atol=1e-12)
@@ -206,6 +203,86 @@ class NoLeak(unittest.TestCase):
     def test_no_label_or_prediction_depends_on_what_comes_later(self):
         got = leaks_at_the_end(range(24))
         self.assertEqual(got, {"labels": 0, "predictions": 0, "cuts": 72})
+
+
+@training_set
+def compared(close: Price, group: Category):
+    """Labels that compare instruments, in each way one can: among some, by group, of what a delisting never lets come, one
+    inside another, on an earlier or a later row."""
+    fwd, busy = fwd_return(close, 3), close > lag(close, 1)
+    return TrainingSet({"m": close / lag(close, 1)}, {
+        "rank": cs_rank(fwd), "among": cs_rank(fwd, among=busy), "mean": cs_mean(fwd, among=busy), "by": cs_mean(fwd, by=group),
+        "plain": cs_rank(lead(close, 3) / close), "both": cs_mean(fwd, by=group, among=busy),
+        "nested": cs_rank(fwd - cs_mean(lead(close, 1) / close)), "led": lead(cs_rank(fwd), 2), "lagged": lag(cs_rank(fwd), 1),
+        "smooth": rolling_mean(cs_rank(fwd), 3)})
+
+
+def ranks_that_change(seeds) -> dict:
+    """How many labels of ``compared`` known in a cut of the data are others, or known at another time, in the whole."""
+    got = {n: 0 for n in compared.horizons} | {"known": 0}
+    for seed in seeds:
+        rng = np.random.default_rng(seed)
+        panel, _ = random_panel(seed)
+        panel["group"] = pd.factorize(panel.index.get_level_values(1))[0] % 2
+        at = panel.index.get_level_values(0)
+        days = pd.DatetimeIndex(at).normalize().unique()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            whole = compared.frame(panel, bar="1D")
+            for day in rng.choice(days[10:], 3, replace=False):
+                cut = compared.frame(panel[at < day], bar="1D")
+                for n in compared.horizons:
+                    a, b = (pd.DataFrame({"y": ts._labels[n], "known": ts._known[n]}, index=ts._index) for ts in (cut, whole))
+                    a = a[a["y"].notna()]
+                    got[n] += moved(a, b, a.index)
+                    got["known"] += len(a)
+    return got
+
+
+class NoComparisonIsMadeEarly(unittest.TestCase):
+    def test_no_rank_known_at_a_cut_changes_with_the_rest_of_the_data(self):
+        got = ranks_that_change(range(40))
+        self.assertGreater(got.pop("known"), 100_000)
+        self.assertEqual(got, dict.fromkeys(got, 0))
+
+    def test_planted_a_comparison_of_those_known_so_far(self):
+        real = labels._KnownAt._latest
+
+        def known_so_far(key, when, rows):
+            return real(key, when, rows & np.isfinite(when))
+        with unittest.mock.patch.object(labels._KnownAt, "_latest", staticmethod(known_so_far)):
+            got = ranks_that_change(range(10))
+        for n in ("rank", "among", "by", "plain", "nested"):
+            self.assertGreater(got[n], 0, n)
+
+    def test_the_splits_scores_and_predictions_leave_it_out(self):
+        """Where a rank is unknown, `t1`, the splits, `ic_series` and `walk_forward_predict` have no label either; the rows
+        are still predicted."""
+        from weir.research import ic_series
+        days = pd.date_range("2024-01-01", periods=80)
+        rng = np.random.default_rng(0)
+        lanes = {n: pd.DataFrame({"close": 100 * np.exp(rng.normal(0, 0.01, 80).cumsum())}, index=days) for n in "ABCD"}
+        lanes["B"] = lanes["B"].iloc[:50]
+        panel = pd.concat(lanes, names=["i", "t"]).swaplevel().sort_index()
+        panel["group"] = 1
+        with self.assertWarnsRegex(Warning, "^W0979"):
+            ts = compared.frame(panel, bar="1D")
+        waits = days[47:50]  # B's last three labels
+        v = ts._view("rank")
+        self.assertFalse(v.y.index.get_level_values(0).isin(waits).any())
+        self.assertFalse(ts.t1.index.get_level_values(0).isin(waits).any())
+        self.assertEqual(ts.censored.loc["rank", "data_end"], 3 * 4 + 3 * 3)
+        ic = ic_series(v.y, horizon=3)(panel["close"])
+        self.assertTrue(ic.reindex(waits).isna().all())
+        self.assertGreater(ic.notna().sum(), 40)
+        for cv in (PurgedKFold(3, 0), PurgedWalkForward("30D", "5D")):
+            for train, test in splits(cv, ts, "rank"):
+                self.assertFalse(v.y.index[np.r_[train, test]].get_level_values(0).isin(waits).any())
+        seen = []
+        pred = walk_forward_predict(ts, lambda X, y: seen.append(y), lambda m, X: np.zeros(len(X)),
+                                    cv=PurgedWalkForward("30D", "5D"), label="rank").table
+        self.assertFalse(any(y.index.get_level_values(0).isin(waits).any() for y in seen))
+        self.assertTrue((waits + DAY).isin(pred["known_at"]).all())
 
 
 class PlantedLeaks(unittest.TestCase):

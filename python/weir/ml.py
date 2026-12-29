@@ -55,7 +55,8 @@ class TrainingFrame:
     * ``timestamp``, ``instrument`` (None for one instrument): the row.
     * ``X_all``: every row whose features are known, whether or not its labels are. A model predicts these rows.
     * ``censored``: for each label, how many rows it is unknown on because the instrument's rows end first
-      (``data_end``), or because it delists first (``delisted``, from the data's ``_delist`` column).
+      (``data_end``), or because it delists first (``delisted``, from the data's ``_delist`` column). A label computed
+      across instruments (``cs_rank``) is unknown while any label it compares is, and counts under ``data_end``.
     * ``dropped``: the rows left out of ``X`` and ``y``: ``features``, where a feature is missing (warm-up), and
       ``labels``, where the features are known and a label isn't.
     * ``horizons``, ``bar``, ``features`` (the signal that made ``X``).
@@ -77,8 +78,8 @@ class TrainingFrame:
         # where bars of one length would give `t1 >= end`, and keep the same rows there
         self._end = self._start + rows.bar
         self._lane = rows.lane[order]
-        self._labels = {n: np.asarray(v)[order] for n, (v, _) in y.items()}
-        self._known = {n: np.asarray(k)[order] for n, (_, k) in y.items()}
+        self._labels = {n: np.asarray(v)[order] for n, (v, _, _) in y.items()}
+        self._known = {n: np.asarray(k)[order] for n, (_, k, _) in y.items()}
         self._index = index.take(order)
         F = np.asarray(X).T[order]
         names = list(self.features.output_names)
@@ -98,10 +99,9 @@ class TrainingFrame:
         self.instrument = (None if self._instruments is None else
                            pd.Series([self._instruments[j] for j in self._lane[keep]], index=self._index[keep],
                                      name="instrument"))
-        gone = rows.delisted[self._lane]
         self.censored = pd.DataFrame(
-            {"data_end": [int((np.isinf(k) & ~gone).sum()) for k in self._known.values()],
-             "delisted": [int((np.isinf(k) & gone).sum()) for k in self._known.values()]}, index=list(self._known))
+            {"data_end": [int(np.isinf(s).sum()) for _, _, s in y.values()],
+             "delisted": [int((np.isinf(k) & ~np.isinf(s)).sum()) for _, k, s in y.values()]}, index=list(self._known))
         self.dropped = {"features": int((~self._warm).sum()), "labels": int((self._warm & ~known).sum())}
 
     def __deepcopy__(self, memo):

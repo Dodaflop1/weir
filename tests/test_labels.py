@@ -949,8 +949,8 @@ class Panels(unittest.TestCase):
             f.frame(b.assign(_delist=1.0), bar="1D")
 
     def test_cross_sectional_labels(self):
-        """§3.3: the per-instrument part first, then the comparison at the row's timestamp, over the instruments whose
-        label is known there."""
+        """§3.3: the per-instrument part first, then the comparison at the row's timestamp, once the label of every
+        instrument compared there is settled."""
         lanes = {"A": bars(50, 1), "B": bars(50, 2).iloc[::2], "C": gone(bars(30, 3)), "D": bars(40, 4, start="2024-01-11")}
         panel = long(**lanes)
         panel["g"] = panel.index.get_level_values(1).map({"A": 1, "B": 1, "C": 2, "D": 2})
@@ -969,28 +969,109 @@ class Panels(unittest.TestCase):
             y = pd.DataFrame(fr._labels, index=fr._index)
             k = pd.DataFrame(fr._known, index=fr._index)
             at = y.groupby(level=0)
-            np.testing.assert_allclose(y["rank"], at["fwd"].rank(), rtol=0)
-            np.testing.assert_allclose(y["dem"], y["fwd"] - at["fwd"].transform("mean"), atol=1e-15)
             g = panel["g"].reindex(y.index)
-            np.testing.assert_allclose(y["by"].where(y["fwd"].notna()),
-                                       y["fwd"].groupby([y.index.get_level_values(0), g]).transform("mean")
-                                       .where(y["fwd"].notna()), atol=1e-15)
+            # `fwd` is known when it is settled here (C's last ones end at its last close): the last of those compared
+            every = k["fwd"].groupby(level=0).transform("max")
+            group = k["fwd"].groupby([y.index.get_level_values(0), g]).transform("max")
+            now, now_by = np.isfinite(every), np.isfinite(group)
+            self.assertGreater(int((now_by & ~now).sum()), 0)
+            self.assertGreater(int((y["fwd"].notna() & ~now).sum()), 5)
+            np.testing.assert_allclose(y["rank"], at["fwd"].rank().where(now), rtol=0)
+            np.testing.assert_allclose(y["dem"], (y["fwd"] - at["fwd"].transform("mean")).where(now), atol=1e-15)
+            np.testing.assert_allclose(y["by"], y["fwd"].groupby([y.index.get_level_values(0), g]).transform("mean")
+                                       .where(now_by), atol=1e-15)
             vol = panel["volume"].groupby(level=1).transform(lambda v: v > v.shift(1)).reindex(y.index).astype(bool)
-            np.testing.assert_allclose(y["busy"], y["fwd"].where(vol).groupby(level=0).rank())
+            busy = k["fwd"].where(vol).groupby(level=0).transform("max")  # an instrument left out is not waited for
+            np.testing.assert_allclose(y["busy"], y["fwd"].where(vol).groupby(level=0).rank().where(np.isfinite(busy)))
+            self.assertGreater(int((y["busy"].notna() & ~now).sum()), 0)
             np.testing.assert_allclose(y["z"], (y["rank"] - at["fwd"].transform("mean")) * 2, atol=1e-13)
             per = y["rank"].groupby(level=1)
             np.testing.assert_allclose(y["lagged"], per.shift(2))
             same(y["led"], per.shift(-2))
             np.testing.assert_allclose(y["smooth"], per.transform(lambda v: v.rolling(3).mean()), atol=1e-14)
             # known when the last instrument compared is: B's five rows are ten days
-            has = k["fwd"].where(y["fwd"].notna())
-            np.testing.assert_array_equal(k["rank"][y["rank"].notna()],
-                                          has.groupby(level=0).transform("max")[y["rank"].notna()])
-            np.testing.assert_array_equal(k["by"][y["by"].notna()],
-                                          has.groupby([has.index.get_level_values(0), g]).transform("max")[y["by"].notna()])
-            ok = y["busy"].notna()
-            np.testing.assert_array_equal(k["busy"][ok], has.where(vol).groupby(level=0).transform("max")[ok])
+            np.testing.assert_array_equal(k["rank"], every)
+            np.testing.assert_array_equal(k["by"], group)
+            np.testing.assert_array_equal(k["busy"][vol], busy[vol])
             self.assertTrue((k["smooth"] >= k["rank"]).all())
+
+    def test_a_comparison_waits_for_every_instrument_in_it(self):
+        """By hand: B misses the last two of 8 days, and labels look two rows ahead."""
+        d = pd.date_range("2024-01-01", periods=8)
+        close = {"A": [100, 101, 103, 102, 105, 104, 107, 108], "B": [100, 103, 102, 104, 103, 109],
+                 "C": [100, 102, 101, 106, 107, 105, 109, 108]}
+        panel = long(**{n: pd.DataFrame({"close": np.array(c, dtype=float)}, index=d[:len(c)]) for n, c in close.items()})
+
+        @training_set
+        def f(close: Price):
+            y = fwd_return(close, 2)
+            return TrainingSet({"m": close / close}, {
+                "y": y, "rank": cs_rank(y), "plain": cs_rank(lead(close, 2) / close), "not_b": cs_rank(y, among=close != 103.0),
+                "nested": cs_rank(cs_rank(y) * lead(close, 1)), "papered": fillna(cs_rank(y), 0.0)})
+
+        def look(data):
+            with warnings.catch_warnings(record=True) as got:
+                warnings.simplefilter("always")
+                fr = f.frame(data, bar="1D")
+            return fr, {n: pd.Series(v, index=fr._index).unstack() for n, v in fr._labels.items()}, [str(w.message) for w in got]
+        # B's labels of 5 and 6 January may still come
+        fr, y, said = look(panel)
+        for name in ("rank", "plain", "nested", "papered"):
+            self.assertTrue(y[name].iloc[4:].isna().all(axis=None), name)
+            self.assertTrue(y[name].iloc[:4].notna().all(axis=None), name)
+        self.assertEqual(y["rank"].iloc[3].tolist(), [2.0, 3.0, 1.0])
+        self.assertEqual(y["not_b"].iloc[4].tolist()[::2], [2.0, 1.0])  # B is left out on the 5th, so not waited for
+        self.assertTrue(y["not_b"].iloc[5].isna().all())
+        self.assertEqual(y["y"].iloc[4:6].notna().sum().tolist(), [2, 0, 2])
+        self.assertEqual(fr.censored.loc["rank"].to_dict(), {"data_end": 10, "delisted": 0})
+        self.assertEqual(len(said), 1)
+        # delisted: its label ends at its last close, and one written with `lead` never comes, which is settled too
+        gone_b = panel.assign(_delist=[float(k == (d[5], "B")) for k in panel.index])
+        fr, y, said = look(gone_b)
+        self.assertEqual(said, [])
+        self.assertEqual(y["rank"].iloc[4].tolist(), [2.0, 3.0, 1.0])
+        self.assertEqual(y["rank"].iloc[5].tolist(), [3.0, 1.0, 2.0])
+        self.assertEqual(y["plain"].iloc[4].tolist()[::2], [2.0, 1.0])
+        self.assertTrue(np.isnan(y["plain"].loc[d[4], "B"]))
+        self.assertEqual(fr.censored.loc["plain"].to_dict(), {"data_end": 4, "delisted": 2})
+        at = pd.Series(fr._known["plain"], index=fr._index)
+        self.assertEqual(at[(d[4], "A")], (d[6] + pd.Timedelta("1D")).value / 1000)
+        self.assertTrue(np.isinf(at[(d[4], "B")]))
+
+    def test_an_instrument_that_stops_early_is_named(self):
+        @training_set
+        def f(close: Price):
+            return TrainingSet({"m": close / lag(close, 1)}, {"y": cs_rank(fwd_return(close, 5))})
+
+        @training_set
+        def alone(close: Price):
+            return TrainingSet({"m": close / lag(close, 1)}, {"y": fwd_return(close, 5)})
+
+        def said(g, bar="1D", **lanes):
+            with warnings.catch_warnings(record=True) as got:
+                warnings.simplefilter("always")
+                g.frame(long(**{n: d[["close", *[c for c in d if c == "_delist"]]] for n, d in lanes.items()}), bar=bar)
+            self.assertTrue(all(w.filename == __file__ for w in got))
+            return [str(w.message) for w in got]
+        a, b, c = bars(60, 1), bars(60, 2), bars(60, 3)
+        got = said(f, A=a, B=b.iloc[:40], C=c.iloc[:30])
+        self.assertEqual(got, [
+            "W0979: 2 of the 3 instruments of `f` stop before the data ends, with no `_delist` (first 'C', after 2024-01-30 "
+            "00:00:00+00:00). More of their rows may be missing, so the labels that compare them with others are unknown at 10 "
+            "timestamps. If an instrument delisted, say so with a `_delist` column, 1 on its last row and 0 on every other. If "
+            "rows are missing, add them"])
+        self.assertRegex(said(f, A=a, B=b.iloc[:59])[0], r"^W0979: 1 of the 2 instruments of `f` stops .* \('B', after 2024-02-28")
+        self.assertEqual(said(f, A=a, B=gone(b.iloc[:40]), C=gone(c.iloc[:30])), [])
+        self.assertRegex(said(f, A=a, B=gone(b.iloc[:40]), C=c.iloc[:30])[0], "^W0979: 1 of the 3")
+        self.assertEqual(said(f, A=a, B=b, C=c.iloc[20:]), [])      # all of them end together
+        self.assertEqual(said(alone, A=a, B=b.iloc[:40]), [])       # nothing is compared
+        # a stock's weekend, or night, while coins trade on
+        week = c[c.index.dayofweek < 5]
+        sunday = a.index[a.index.dayofweek == 6][-1]
+        self.assertEqual(said(f, A=a[:sunday], S=week[:sunday]), [])
+        self.assertEqual([m[:5] for m in said(f, A=a, S=week[:sunday - pd.Timedelta("7D")])], ["W0979"])
+        hours = bars(24 * 30, 4, freq="1h")
+        self.assertEqual(said(f, H=hours, D=bars(30, 5)), [])       # the last day's bar began before the last hour's
 
     def test_the_order_of_the_rows_given_does_not_matter(self):
         panel = long(A=bars(40, 1), B=bars(30, 2), C=bars(40, 3).iloc[::3])
