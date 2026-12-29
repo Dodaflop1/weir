@@ -401,7 +401,7 @@ class AsLabels(unittest.TestCase):
             same(y["filled"], y["ret"])  # an unknown outcome is not 0
             self.assertTrue((k["ret"] <= k["ret"].groupby(level=1).transform("max")).all())
             np.testing.assert_array_equal(k["rank"], settled)
-            want = k["ret"].groupby(level=1).cummax()
+            want = k["ret"].groupby(level=1).transform(lambda v: v.rolling(3, min_periods=1).max())  # its window's
             np.testing.assert_array_equal(k["sum"][y["sum"].notna()], want[y["sum"].notna()])
             ok = np.isfinite(k["led"])
             np.testing.assert_array_equal(k["led"][ok], k["ret"].groupby(level=1).shift(-2)[ok])

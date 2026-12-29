@@ -22,8 +22,8 @@ import pandas as pd
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, "..", "python"), HERE]
 
-from weir import (Category, Price, TrainingSet, cs_mean, cs_rank, lag, lead, log_return, rolling_mean,  # noqa: E402
-                  rolling_std, training_set)
+from weir import (Category, Price, TrainingSet, cs_mean, cs_rank, lag, lead, log_return, rolling_max,  # noqa: E402
+                  rolling_mean, rolling_median, rolling_std, rolling_sum, ema, ffill, Time, training_set)
 from weir import labels, ml  # noqa: E402
 from weir.labels import fwd_return, triple_barrier  # noqa: E402
 from weir.ml import PurgedKFold, PurgedWalkForward, walk_forward_predict  # noqa: E402
@@ -206,35 +206,48 @@ class NoLeak(unittest.TestCase):
 
 
 @training_set
-def compared(close: Price, group: Category):
+def compared(t: Time, close: Price, group: Category):
     """Labels that compare instruments, in each way one can: among some, by group, of what a delisting never lets come, one
-    inside another, on an earlier or a later row."""
+    inside another, on an earlier or a later row, and smoothed over time."""
     fwd, busy = fwd_return(close, 3), close > lag(close, 1)
+    q = cs_rank(fwd)
     return TrainingSet({"m": close / lag(close, 1)}, {
         "rank": cs_rank(fwd), "among": cs_rank(fwd, among=busy), "mean": cs_mean(fwd, among=busy), "by": cs_mean(fwd, by=group),
         "plain": cs_rank(lead(close, 3) / close), "both": cs_mean(fwd, by=group, among=busy),
-        "nested": cs_rank(fwd - cs_mean(lead(close, 1) / close)), "led": lead(cs_rank(fwd), 2), "lagged": lag(cs_rank(fwd), 1),
-        "smooth": rolling_mean(cs_rank(fwd), 3)})
+        "nested": cs_rank(fwd - cs_mean(lead(close, 1) / close)), "led": lead(q, 2), "lagged": lag(q, 1), "smooth": rolling_mean(q, 3),
+        "sum": rolling_sum(fwd - cs_mean(fwd), 4), "max": rolling_max(q, 5), "median": rolling_median(q, 4),
+        "std": rolling_std(fwd - cs_mean(fwd), 4), "week": rolling_mean(q, "7D", t=t), "std_week": rolling_std(q, "7D", t=t),
+        "ema": ema(q, 3), "filled": ffill(cs_rank(fwd, among=busy)), "smooth_led": rolling_mean(lead(q, 1), 3)})
+
+
+# a sliding deviation keeps a rounding residue of the rows that have left its window, in both engines; the rest are exact
+ROUNDED = ("std", "std_week")
 
 
 def ranks_that_change(seeds) -> dict:
-    """How many labels of ``compared`` known in a cut of the data are others, or known at another time, in the whole."""
+    """How many labels of ``compared`` known in a cut of the data are others, or known at another time, in the whole. One
+    instrument stops halfway, or pauses for 12 days with a cut inside the pause, so that labels in mid-data are waited for."""
     got = {n: 0 for n in compared.horizons} | {"known": 0}
     for seed in seeds:
         rng = np.random.default_rng(seed)
         panel, _ = random_panel(seed)
         panel["group"] = pd.factorize(panel.index.get_level_values(1))[0] % 2
-        at = panel.index.get_level_values(0)
+        at, one = panel.index.get_level_values(0), panel.index.get_level_values(1)
         days = pd.DatetimeIndex(at).normalize().unique()
+        stop = days[int(rng.integers(10, 14))]
+        away = (one == rng.choice(one.unique())) & (at >= stop) & ((at < stop + 12 * DAY) | (seed % 2 == 0))
+        panel = panel[~away]
+        at = panel.index.get_level_values(0)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             whole = compared.frame(panel, bar="1D")
-            for day in rng.choice(days[10:], 3, replace=False):
+            for day in [stop + 9 * DAY, *rng.choice(days[10:], 3, replace=False)]:
                 cut = compared.frame(panel[at < day], bar="1D")
                 for n in compared.horizons:
                     a, b = (pd.DataFrame({"y": ts._labels[n], "known": ts._known[n]}, index=ts._index) for ts in (cut, whole))
                     a = a[a["y"].notna()]
-                    got[n] += moved(a, b, a.index)
+                    got[n] += (moved(a, b, a.index) if n in ROUNDED else
+                               int((a.to_numpy() != b.reindex(a.index).to_numpy()).any(axis=1).sum()))
                     got["known"] += len(a)
     return got
 
@@ -252,7 +265,7 @@ class NoComparisonIsMadeEarly(unittest.TestCase):
             return real(key, when, rows & np.isfinite(when))
         with unittest.mock.patch.object(labels._KnownAt, "_latest", staticmethod(known_so_far)):
             got = ranks_that_change(range(10))
-        for n in ("rank", "among", "by", "plain", "nested"):
+        for n in ("rank", "among", "by", "plain", "nested", "smooth", "ema", "filled", "led"):
             self.assertGreater(got[n], 0, n)
 
     def test_the_splits_scores_and_predictions_leave_it_out(self):

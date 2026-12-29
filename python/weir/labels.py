@@ -683,6 +683,12 @@ class _Part:
         self.kind, self.e, self.ir, self.inputs, self.horizon, self.index = kind, e, ir, inputs, horizon, index
 
 
+# where each rolling op keeps its number of rows, or its span of time, in its params
+WINDOWS = {"rsum": 0, "rmean": 0, "rvar": 0, "rstd": 0, "rmin": 0, "rmax": 0, "rcount": 0, "irsum": 0, "rmdev": 0,
+           "rwsum": 0, "rmom": 0, "rargext": 0, "rord": 1, "rco": 1}
+SPANS = {"trsum": 0, "trmean": 0, "trvar": 0, "trstd": 0, "trmin": 0, "trmax": 0, "trord": 1, "trco": 1}
+
+
 class _Column(int):
     """A part's number, where a constant could stand instead."""
 
@@ -725,10 +731,9 @@ class LabelPlan:
             return self.memo[id(e)]
         if not e.horizon:
             return self._leaf(e)
-        if e.pinned == "cs":
-            self._masks(e)  # before the part itself, whose `known_at` reads them
-            if id(e) in self.memo:
-                return self.memo[id(e)]
+        self._masks(e)  # before the part itself, whose `known_at` reads them
+        if id(e) in self.memo:
+            return self.memo[id(e)]
         if e.pinned == "cs" and e.op == "lead":
             return self._add(_Part("shift", e, inputs=(self.column(e.args[0]),), horizon=int(e.params[0])))
         if e.op == "barrier":
@@ -783,8 +788,8 @@ class LabelPlan:
         return memo[id(root)]
 
     def _masks(self, root: Expr) -> None:
-        """The columns that say who is compared in each cross-section below ``root`` (``by=``, ``among=``), for its
-        ``known_at``."""
+        """The columns that ``root``'s ``known_at`` reads: who is compared in each cross-section below it (``by=``,
+        ``among=``), and which rows have a value for each ``ffill`` to hold."""
         seen, stack = set(), [root]
         while stack:
             e = stack.pop()
@@ -795,14 +800,15 @@ class LabelPlan:
                 for a in e.args[1:]:
                     if a.op != "const":
                         self.column(a)
+            elif e.op == "ffill":
+                self.column(e.args[0])
             stack += e.args
 
     # --- running ---------------------------------------------------------------------------------------------
     def run(self, rows: "Rows", leaves: np.ndarray, eng) -> dict:
-        """``(labels, waiting)``. Each label's ``(values, known_at, settled)``, one per long row and in µs: ``known_at`` is
+        """``(labels, known)``. Each label's ``(values, known_at, settled)``, one per long row and in µs: ``known_at`` is
         infinite, and the value NaN, where the label isn't known by the end of the data; ``settled`` is when it is known
-        or can no longer be, as past a delisting. ``waiting``: the rows whose own label some cross-section still waits
-        for at the end of the data."""
+        or can no longer be, as past a delisting. ``known``: the ``_KnownAt`` that says so."""
         values: list = []
         known = _KnownAt(self, rows, values)
         for part in self.parts:
@@ -824,8 +830,7 @@ class LabelPlan:
                 got = self._counts(got, part.e)
             values.append(np.where(np.isfinite(known.of(part.e)), got, np.nan))
         labels = {name: (self._prices(values[p], e), known.of(e), known.settled.of(e)) for name, (e, p) in self.labels.items()}
-        waiting = known.settled.waiting
-        return labels, np.unique(np.concatenate(waiting)) if waiting else np.zeros(0, dtype=np.int64)
+        return labels, known
 
     @staticmethod
     def _counts(x, e):
@@ -920,16 +925,25 @@ class _KnownAt:
     cross-section is known when the labels of all the instruments it compares are settled (§3.3).
 
     ``settled`` is the same, but for what a delisting leaves unknown for good: that is settled at the end of the
-    delisting bar. An instrument whose rows just stop is never settled, since more may come."""
+    delisting bar. An instrument whose rows just stop is never settled, since more may come. ``ended``: the instruments
+    for which it is, the delisted ones by default."""
 
-    def __init__(self, plan: LabelPlan, rows: Rows, values: list, known=None):
+    def __init__(self, plan: LabelPlan, rows: Rows, values: list, known=None, ended=None):
         self.plan, self.rows, self.memo, self.values = plan, rows, {}, values
         self.walks: dict = {} if known is None else known.walks
         self.waiting: list = []
         last = rows.end[rows.order[(rows.start + rows.count - 1)[rows.lane]]]
-        self.carried = np.where(rows.delisted[rows.lane], last, np.inf)  # what is read past an instrument's end
+        self.carried = np.where((rows.delisted if ended is None else ended)[rows.lane], last, np.inf)  # what is read past an instrument's end
         self.past = np.full(rows.R, np.inf) if known is None else self.carried
         self.settled = _KnownAt(plan, rows, values, self) if known is None else self
+
+    def lost_to(self, lanes) -> dict:
+        """Per label, the rows it is unknown on only because a comparison waits for the instruments ``lanes``."""
+        ended = self.rows.delisted.copy()
+        ended[lanes] = True
+        other = _KnownAt(self.plan, self.rows, self.values)
+        other.settled = _KnownAt(self.plan, self.rows, self.values, other, ended)
+        return {name: np.isinf(self.of(e)) & np.isfinite(other.of(e)) for name, (e, _) in self.plan.labels.items()}
 
     def walk(self, part: _Part) -> dict:
         """The trades of a ``triple_barrier`` call, walked once for its four outputs."""
@@ -993,14 +1007,43 @@ class _KnownAt:
             return np.maximum(rows.ahead(out, -int(e.params[0]), -np.inf), end)
         if e.op in STATEFUL:
             lane_major = out[rows.order]
+            fills = e.op == "ffill" and ~np.isnan(self._value(e.args[0]))[rows.order]
             for s, n in zip(rows.start, rows.count):
-                np.maximum.accumulate(lane_major[s:s + n], out=lane_major[s:s + n])
+                own = slice(s, s + n)
+                lane_major[own] = self._carried(e, lane_major[own], rows.us[rows.order[own]], fills if fills is False else fills[own])
             out = np.empty_like(out)
             out[rows.order] = lane_major
             return out
         if e.op in CS_OPS:
             return self._across(e, out)
         return out
+
+    @staticmethod
+    def _carried(e, known, us, fills) -> np.ndarray:
+        """When a stateful op is known on each of an instrument's rows, ``known`` its inputs: when the last row its state
+        still holds is. ``ffill`` holds the last row with a value (``fills``) and what came after it: a row not yet known
+        there may turn out to have one. A window holds its own rows. The others hold every row before."""
+        n = len(known)
+        if e.op == "ffill":  # the running maximum starts again at each row with a value
+            part = np.cumsum(fills)
+            order = np.unique(known, return_inverse=True)
+            rank = np.maximum.accumulate(part * (len(order[0]) + 1) + order[1]) - part * (len(order[0]) + 1)
+            return order[0][rank]
+        if e.op in WINDOWS:
+            first = np.maximum(np.arange(n) - int(e.params[WINDOWS[e.op]]) + 1, 0)
+        elif e.op in SPANS:
+            first = np.minimum(np.searchsorted(us, us - e.params[SPANS[e.op]], "right"), np.arange(n))
+        else:
+            return np.maximum.accumulate(known)
+        # `most`: the maximum of the 1, 2, 4, ... rows up to each; two of them that overlap cover any window
+        row, step, most, best = np.arange(n), 1, known, known.copy()
+        size = row - first + 1
+        while 2 * step <= size.max(initial=0):
+            most = np.r_[most[:step], np.maximum(most[step:], most[:-step])]
+            step *= 2
+            at = (size >= step) & (size < 2 * step)
+            best[at] = np.maximum(most[at], most[first[at] + step - 1])
+        return best
 
     def _across(self, e, own) -> np.ndarray:
         """A cross-section's: on the rows compared (``among=``, with a group in ``by=``), when every one of their labels is
@@ -1144,9 +1187,9 @@ class TrainingSet:
         if self._plan.no_close is not None and rows.delisted.any():
             raise ValueError(f"`{self.name}`: an instrument delists, and `fwd_return` ends its return at the delisting "
                              "bar's close: add an input `close: Price` (adjusted as the return's price is)")
-        y, waiting = self._plan.run(rows, leaves, _engine(engine))
+        y, known = self._plan.run(rows, leaves, _engine(engine))
         if names is not None:
-            checks.warn(checks.safely(_ends_early, self.name, rows, names, waiting, layout.long))
+            checks.warn(checks.safely(_ends_early, self.name, rows, names, known, layout.long))
         return TrainingFrame(self, layout, rows, labels, tz, X, y, (leaves_layout, leaves))
 
     def _refuse_dates_alone(self, rows, times, zone, data) -> None:
@@ -1331,32 +1374,40 @@ def _short_bar(name: str, rows: Rows, names, zone):
         "this code"), np.zeros(0, dtype=np.int64))
 
 
-def _ends_early(name: str, rows: Rows, names, waiting, long):
-    """W0979 when a cross-section waits for the label of an instrument whose rows stop before the data does, without a
-    ``_delist``. ``waiting``: the rows waited for. An instrument stops early when its next row was due: when the data goes
-    on after its last row for as long as its gaps usually are at most (99 in 100 of them), so not over its weekend."""
-    if not len(waiting):
-        return None
+def _ends_early(name: str, rows: Rows, names, known: _KnownAt, long):
+    """W0979 when labels are unknown because a comparison waits for the label of an instrument whose rows stop before the
+    data does, without a ``_delist``: how many instruments, and at how many timestamps each label is lost."""
+    waiting = np.unique(np.concatenate([np.zeros(0, dtype=np.int64), *known.settled.waiting]))
     us = rows.us[rows.order]
-    early = []
-    for j in np.unique(rows.lane[waiting]):
-        own = us[rows.start[j]:rows.start[j] + rows.count[j]]
-        longest = np.quantile(np.diff(own), 0.99, method="lower") if len(own) > 1 else rows.bar
-        if not rows.delisted[j] and us.max() - own[-1] >= longest:
-            early.append(j)
+    last = rows.start + rows.count - 1
+    early = [j for j in np.unique(rows.lane[waiting])
+             if not rows.delisted[j] and us.max() - us[last[j]] >= _longest_gap(us[rows.start[j]:last[j] + 1], rows.bar)]
     if not early:
         return None
-    first = min(early, key=lambda j: us[rows.start[j] + rows.count[j] - 1])
-    last = long.level0[rows.order[rows.start[first] + rows.count[first] - 1]]
-    unknown = len(np.unique(rows.t[waiting[np.isin(rows.lane[waiting], early)]]))
-    n, one = len(early), len(early) == 1
+    lost = {label: len(np.unique(rows.t[at])) for label, at in known.lost_to(early).items()}
+    lost = sorted(((label, n) for label, n in lost.items() if n), key=lambda x: -x[1])
+    if not lost:
+        return None
+    first = min(early, key=lambda j: us[last[j]])
+    n, one, of = len(early), len(early) == 1, len(np.unique(rows.t))
+    where = ", ".join(f"`{label}` at {k:,}" for label, k in lost[:3]) + (
+        f", and {len(lost) - 3} more label{'s' if len(lost) > 4 else ''}" if len(lost) > 3 else "")
     return checks.Finding("W0979", n, (
         f"{n} of the {len(names)} instruments of `{name}` {'stops' if one else 'stop'} before the data ends, with no `_delist` "
-        f"({'' if one else 'first '}{names[first]!r}, after {last}). More of {'its' if one else 'their'} rows may be missing, so "
-        f"the labels that compare {'it' if one else 'them'} with others are unknown at {unknown} "
-        f"timestamp{'s' if unknown != 1 else ''}"), (
+        f"({'' if one else 'first '}{names[first]!r}, after {long.level0[rows.order[last[first]]]}). More of "
+        f"{'its' if one else 'their'} rows may be missing, so labels that compare {'it' if one else 'them'} with others are "
+        f"unknown for every instrument, of {of:,} timestamps: {where}"), (
         "If an instrument delisted, say so with a `_delist` column, 1 on its last row and 0 on every other. If rows are "
         "missing, add them"), np.zeros(0, dtype=np.int64))
+
+
+def _longest_gap(us, bar: float) -> float:
+    """How long an instrument's rows usually pause at most: of the longest gap that ends on each day, the 99th percentile.
+    Counted over all gaps, the nights of one-minute bars would not show."""
+    if len(us) < 2:
+        return bar
+    gap, day = np.diff(us), us[1:] // 86_400e6
+    return np.quantile(np.maximum.reduceat(gap, np.flatnonzero(np.r_[True, np.diff(day) != 0])), 0.99, method="higher")
 
 
 def _a_session(us, bar: float, usual: float, zone) -> bool:

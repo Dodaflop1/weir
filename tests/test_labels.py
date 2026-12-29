@@ -1057,8 +1057,8 @@ class Panels(unittest.TestCase):
         got = said(f, A=a, B=b.iloc[:40], C=c.iloc[:30])
         self.assertEqual(got, [
             "W0979: 2 of the 3 instruments of `f` stop before the data ends, with no `_delist` (first 'C', after 2024-01-30 "
-            "00:00:00+00:00). More of their rows may be missing, so the labels that compare them with others are unknown at 10 "
-            "timestamps. If an instrument delisted, say so with a `_delist` column, 1 on its last row and 0 on every other. If "
+            "00:00:00+00:00). More of their rows may be missing, so labels that compare them with others are unknown for every "
+            "instrument, of 60 timestamps: `y` at 10. If an instrument delisted, say so with a `_delist` column, 1 on its last row and 0 on every other. If "
             "rows are missing, add them"])
         self.assertRegex(said(f, A=a, B=b.iloc[:59])[0], r"^W0979: 1 of the 2 instruments of `f` stops .* \('B', after 2024-02-28")
         self.assertEqual(said(f, A=a, B=gone(b.iloc[:40]), C=gone(c.iloc[:30])), [])
@@ -1072,6 +1072,97 @@ class Panels(unittest.TestCase):
         self.assertEqual([m[:5] for m in said(f, A=a, S=week[:sunday - pd.Timedelta("7D")])], ["W0979"])
         hours = bars(24 * 30, 4, freq="1h")
         self.assertEqual(said(f, H=hours, D=bars(30, 5)), [])       # the last day's bar began before the last hour's
+
+    def test_nights_weekends_and_holidays_are_no_stop(self):
+        """Session bars beside coins that never stop, and a second exchange, cut at quiet hours: over 99% of the gaps are one
+        bar long, and yet no stock stopped. One that ends nine days before does."""
+        holidays = pd.DatetimeIndex(["2023-11-23", "2023-12-25", "2024-01-01", "2024-01-15", "2024-02-19"])
+        days = pd.bdate_range("2023-11-01", "2024-02-29").difference(holidays)
+
+        def session(opens, closes, freq):
+            return days.repeat(len(t := pd.timedelta_range(opens, closes, freq=freq, closed="left"))) + pd.TimedeltaIndex(
+                np.tile(t.to_numpy(), len(days)))
+
+        @training_set
+        def f(close: Price):
+            return TrainingSet({"m": close / close}, {"y": cs_rank(fwd_return(close, 3))})
+
+        def said(cut, bar, **lanes):
+            panel = long(**{n: pd.DataFrame({"close": 100.0 + np.arange(len(ix)) % 7}, index=ix) for n, ix in lanes.items()})
+            with warnings.catch_warnings(record=True) as got:
+                warnings.simplefilter("always")
+                f.frame(panel[panel.index.get_level_values(0) < cut], bar=bar)
+            return [str(w.message)[:5] for w in got]
+        for bar in ("5min", "15min", "30min", "1h"):
+            new_york, coin = session("14h30min", "21h", bar), pd.date_range("2023-11-01 00:30", "2024-02-29", freq=bar)
+            sydney = session("-1h30min", "5h", bar)  # opens the day before, in UTC
+            for name, cut in (("a night", "2024-02-15 04:00"), ("Friday evening", "2024-02-16 23:00"), ("Sunday", "2024-02-18 12:00"),
+                              ("a holiday Monday", "2024-02-19 18:00"), ("before Tuesday's open", "2024-02-20 14:30")):
+                with self.subTest(bar=bar, cut=name):
+                    self.assertEqual(said(cut, bar, S=new_york, C=coin), [])
+                    self.assertEqual(said(cut, bar, S=sydney, C=coin), [])
+            for stock in (new_york, sydney):
+                self.assertEqual(said("2024-02-20 14:30", bar, S=stock[stock < "2024-02-11"], C=coin), ["W0979"])
+        for bar in ("1min", "5min"):
+            london, new_york = session("8h", "16h30min", bar), session("14h30min", "21h", bar)
+            self.assertEqual(said("2024-02-15 19:00", bar, L=london, N=new_york), [])  # London has closed
+        minutes = pd.date_range("2024-02-01 00:30", "2024-02-20", freq="1min")
+        self.assertEqual(said("2024-02-18 12:00", "1min", S=session("14h30min", "21h", "1min")[-390 * 18:], C=minutes), [])
+
+    def test_a_stop_costs_a_label_only_what_it_must(self):
+        """B stops after 100 of 1,000 days. A rank smoothed over 3 rows is lost while those 3 rows hold a lost one, a filled
+        one until the next rank, and an `ema` for good; and the warning counts each label's own loss."""
+        @training_set
+        def f(close: Price):
+            q = cs_rank(fwd_return(close, 5))
+            return TrainingSet({"m": close / close}, {
+                "rank": q, "roll": rolling_mean(q, 3), "ema": ema(q, 3), "ff": ffill(q), "led": lead(q, 2)})
+        a, b, c = (bars(1000, k)[["close"]] for k in (1, 2, 3))
+
+        def unknown(engine="python", **lanes):
+            with warnings.catch_warnings(record=True) as got:
+                warnings.simplefilter("always")
+                fr = f.frame(long(**lanes), bar="1D", engine=engine)
+            return {n: np.flatnonzero(np.isnan(lane(fr, "A", n))).tolist() for n in f.labels}, fr, [str(w.message) for w in got]
+        end = list(range(995, 1000))
+        gone_b, _, said = unknown(A=a, B=gone(b.iloc[:100]), C=c)
+        self.assertEqual(gone_b, {"rank": end, "roll": [0, 1, *end], "ema": end, "ff": end, "led": [993, 994, *end]})
+        self.assertEqual(said, [])
+        for e in ENGINES:
+            got, fr, said = unknown(e, A=a, B=b.iloc[:100], C=c)
+            self.assertEqual(got, {"rank": [*range(95, 100), *end], "roll": [0, 1, *range(95, 102), *end],
+                                   "ema": list(range(95, 1000)), "ff": [*range(95, 100), *end],
+                                   "led": [*range(93, 98), 993, 994, *end]})
+            self.assertEqual(len(said), 1)
+            self.assertIn("unknown for every instrument, of 1,000 timestamps: `ema` at 900, `roll` at 7, `rank` at 5, and 2 more "
+                          "labels. If", said[0])
+        # what is known is what it is with B delisted, but for the ranks that B's last labels are in
+        whole = f.frame(long(A=a, B=gone(b.iloc[:100]), C=c), bar="1D")
+        for n in ("rank", "roll", "ff"):
+            x, y = lane(fr, "A", n), lane(whole, "A", n)
+            same(np.where(np.isnan(x), np.nan, y), x, n)
+
+    def test_when_a_window_or_a_fill_is_known(self):
+        """Against loops: a window is known when its last row is, `ffill` when every row since the one it holds is."""
+        from types import SimpleNamespace
+
+        from weir import labels
+        carried, rng = labels._KnownAt._carried, np.random.default_rng(0)
+        for _ in range(400):
+            n, w, span = int(rng.integers(1, 60)), int(rng.integers(1, 70)), float(rng.integers(1, 30))
+            known = np.where(rng.random(n) < 0.1, np.inf, rng.integers(0, 50, n) * 1.0)
+            us, fills = np.cumsum(rng.integers(0, 4, n)) * 1.0, (rng.random(n) < 0.6) & np.isfinite(known)
+            rows = range(n)
+
+            def look(op, *params):
+                return carried(SimpleNamespace(op=op, params=params), known.copy(), us, fills if op == "ffill" else False)
+            np.testing.assert_array_equal(look("rmean", w), [known[max(0, i - w + 1): i + 1].max() for i in rows])
+            np.testing.assert_array_equal(look("rord", 0.0, w), look("rmean", w))
+            np.testing.assert_array_equal(look("trmax", span), [
+                max(known[j] for j in range(i + 1) if us[j] > us[i] - span or j == i) for i in rows])
+            np.testing.assert_array_equal(look("ema", w), [known[: i + 1].max() for i in rows])
+            start = [max((j for j in range(i + 1) if fills[j]), default=0) for i in rows]
+            np.testing.assert_array_equal(look("ffill"), [known[start[i]: i + 1].max() for i in rows])
 
     def test_the_order_of_the_rows_given_does_not_matter(self):
         panel = long(A=bars(40, 1), B=bars(30, 2), C=bars(40, 3).iloc[::3])

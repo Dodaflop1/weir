@@ -20,6 +20,7 @@ from .diagnostics import WeirWarning
 from .engine_py import _user_stacklevel
 from .events import LOG_MARK
 from .frames import LABELS, OUT_OF_FOLD
+from .labels import SPANS, WINDOWS
 
 __all__ = ["TrainingFrame", "PurgedKFold", "PurgedWalkForward", "cross_validate", "CrossValidation", "OutOfFold",
            "walk_forward_predict", "Predictions"]
@@ -164,10 +165,6 @@ class _View:
 # ---------------------------------------------------------------------------
 # How far back the features and labels look (§3.5)
 # ---------------------------------------------------------------------------
-# where each windowed op keeps its number of rows, or its span of time, in its params
-_ROWS = {"rsum": 0, "rmean": 0, "rvar": 0, "rstd": 0, "rmin": 0, "rmax": 0, "rcount": 0, "irsum": 0, "rmdev": 0,
-         "rwsum": 0, "rmom": 0, "rargext": 0, "rord": 1, "rco": 1}
-_SPAN = {"trsum": 0, "trmean": 0, "trvar": 0, "trstd": 0, "trmin": 0, "trmax": 0, "trord": 1, "trco": 1}
 _FORGOTTEN = 0.01  # an average's row counts until its weight falls below this
 
 
@@ -346,18 +343,18 @@ class _Earliest:
             return x, []
         from .expr import _PUBLIC
         clock = None if n.gate is None else self.nodes[n.gate].params
-        if op in _SPAN or op == "tema":
-            span = n.params[_SPAN[op]] if op in _SPAN else n.params[0] * math.log2(1.0 / _FORGOTTEN)
+        if op in SPANS or op == "tema":
+            span = n.params[SPANS[op]] if op in SPANS else n.params[0] * math.log2(1.0 / _FORGOTTEN)
             return self._back(args[0] if len(args) == 2 else np.minimum.reduce(args[:-1]), self._within(span)), \
-                ([] if op in _SPAN else ["ema"])
+                ([] if op in SPANS else ["ema"])
         if op == "ema":
             keep = 1.0 - 2.0 / (n.params[0] + 1.0)
             count = 1 if keep <= 0.0 else math.ceil(math.log(_FORGOTTEN) / math.log(keep))
             never = ["ema"]
         elif op == "lag":
             count, never = int(n.params[0]) + 1, []
-        elif op in _ROWS:
-            count, never = int(n.params[_ROWS[op]]), []
+        elif op in WINDOWS:
+            count, never = int(n.params[WINDOWS[op]]), []
         else:
             count, never = 1, [_PUBLIC.get(op, op)]
         cell = (np.maximum(self.cell - count + 1, self.first) if clock is None else self._steps(clock, count - 1))

@@ -997,7 +997,21 @@ come. The data doesn't say why: it delisted, it is halted, or the download
 missed it. So the ranks it takes part in stay unknown, for every instrument, at
 the last timestamps where it has rows: as many as the label looks ahead. The
 warning says how many instruments stop, which one stopped first, and at how many
-timestamps labels are unknown.
+timestamps each label is lost.
+
+**A label computed from such a rank** can lose more:
+- `rolling_mean(rank, 3)` and the other `rolling_*` are lost while their window
+  holds an unknown rank;
+- `ffill(rank)` is lost until the next rank that is known;
+- `ema`, `cumsum`, `scan` and the expanding statistics carry every rank before,
+  so they are lost from the first unknown one to the end of the data. Smooth
+  with a `rolling_*` instead, or say what happened to the instrument.
+
+`ts.X` and `ts.y` hold the rows where every label is known, so one lost label
+costs the others their rows too. `cross_validate(label=)` and
+`walk_forward_predict(label=)` use all the rows of the label they are given.
+
+**What to do.**
 
 - **It delisted:** add a `_delist` column that is 1 on its last row and 0 on
   every other. Its last labels then end at that row's close, and the ranks are
@@ -1007,9 +1021,10 @@ timestamps labels are unknown.
   of the comparison with `among=`. An instrument left out isn't waited for.
 
 It warns once per `frame()` call, and only if a label compares instruments. An
-instrument counts as stopped when the data goes on after its last row for as
-long as 99 in 100 of its gaps last at most, so a stock doesn't warn over a
-weekend while coins trade on."""
+instrument counts as stopped when the data goes on after its last row for longer
+than it usually pauses: Weir takes the longest gap that ends on each day, and
+of these the 99th percentile. So a stock doesn't warn over a night, a weekend or
+a holiday while coins trade on, if its data holds a pause as long."""
 
 
 EXPLANATIONS["W0980"] = """Runtime warning: an old `exchange_calendars` ends the CME day an hour late.
