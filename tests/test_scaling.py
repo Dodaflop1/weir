@@ -492,6 +492,14 @@ class Compatibility(unittest.TestCase):
         self.assertGreater(exits, 1_000)
 
 
+def scaled(n):
+    """At the top level, so that the workers of a sweep can import it on Windows and Mac too."""
+    def rules(open: Price, high: Price, low: Price, close: Price, sig: Ratio) -> Orders:
+        return Orders(entry=sig, stop=from_entry(-0.02), pyramiding=n,
+                      target=[leg(from_entry(0.01), 0.5), leg(from_entry(0.03))])
+    return Strategy(rules, f"s{n}", capital=10_000.0, size=units(5))
+
+
 class Corpus(unittest.TestCase):
     def test_the_reference(self):
         for sp, s, df, res in reference_corpus():
@@ -743,18 +751,13 @@ class Corpus(unittest.TestCase):
 
     def test_a_sweep_counts_the_same_trades(self):
         """``weir.sweep`` reduces the broker's columns itself: one setting's statistics are the backtest's."""
-        def factory(n):
-            def rules(open: Price, high: Price, low: Price, close: Price, sig: Ratio) -> Orders:
-                return Orders(entry=sig, stop=from_entry(-0.02), pyramiding=n,
-                              target=[leg(from_entry(0.01), 0.5), leg(from_entry(0.03))])
-            return Strategy(rules, f"s{n}", capital=10_000.0, size=units(5))
         sp = draw(7_001)
         df = ts.frame(np.random.default_rng(5), 400, {**sp, "tick": None, "entry": "market", "block": "plain"})
         df.index = pd.date_range("2024-01-01", periods=len(df), freq="1D")
         for engine in ENGINES:
-            sw = quiet(weir.sweep, factory, df[["open", "high", "low", "close", "sig"]], grid={"n": [1, 3]}, engine=engine)
+            sw = quiet(weir.sweep, scaled, df[["open", "high", "low", "close", "sig"]], grid={"n": [1, 3]}, engine=engine)
             for k, n in enumerate((1, 3)):
-                res = quiet(factory(n).backtest, df, engine=engine)
+                res = quiet(scaled(n).backtest, df, engine=engine)
                 want = res.stats()
                 row = sw.table.iloc[k]
                 self.assertGreater(len(res.trades), 20)
