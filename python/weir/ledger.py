@@ -1128,6 +1128,11 @@ def dataset(path, *, track: bool = False, holdout=None, freq=_UNSET, periods=Non
     pandas, Polars or Arrow frame. The rows are one instrument's, indexed by
     time, or a long panel's, indexed by (timestamp, instrument).
 
+    A ``loader=`` sees the whole file, the holdout included: a column it
+    computes over all rows, such as a z-score or a back-adjusted price,
+    carries the holdout into the rows before it, so compute each row from
+    its own past, or in the program.
+
     ``track=True`` creates ``<path>.weir/`` next to the file, which holds the
     ledger. Once it exists, ``weir.dataset(path)`` is enough: every run on the
     dataset is recorded, and ``ds.ledger.stats()`` and ``sw.report()`` count
