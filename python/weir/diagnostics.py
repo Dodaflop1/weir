@@ -1011,6 +1011,14 @@ timestamps each label is lost.
 costs the others their rows too. `cross_validate(label=)` and
 `walk_forward_predict(label=)` use all the rows of the label they are given.
 
+A known label doesn't change when more data comes, but for rounding in one
+case: a `rolling_std`, `rolling_var`, `zscore`, `rolling_corr` or
+`rolling_regression` of labels can still move in its last digits when an older
+label comes to be known, since Weir updates these from row to row. So can a
+`rolling_sum` or `rolling_mean` when values many orders of magnitude larger have
+left the window. Such values can disturb the first group by far more, as in any
+signal.
+
 **What to do.**
 
 - **It delisted:** add a `_delist` column that is 1 on its last row and 0 on

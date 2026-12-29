@@ -687,6 +687,11 @@ class _Part:
 WINDOWS = {"rsum": 0, "rmean": 0, "rvar": 0, "rstd": 0, "rmin": 0, "rmax": 0, "rcount": 0, "irsum": 0, "rmdev": 0,
            "rwsum": 0, "rmom": 0, "rargext": 0, "rord": 1, "rco": 1}
 SPANS = {"trsum": 0, "trmean": 0, "trvar": 0, "trstd": 0, "trmin": 0, "trmax": 0, "trord": 1, "trco": 1}
+# The deviations, `zscore` and the regressions keep a rounding residue of the rows that left their window, about 5e-13 of
+# the value at most on ordinary data. True: their labels are known with their window all the same (design 0030, §16 row 3,
+# proposed). False: not before every earlier row, so that a known label never changes by a bit
+ROUNDED_BY_WINDOW = True
+_ROUNDED = frozenset({"rvar", "rstd", "rco", "trvar", "trstd", "trco"})
 
 
 class _Column(int):
@@ -1024,6 +1029,8 @@ class _KnownAt:
         still holds is. ``ffill`` holds the last row with a value (``fills``) and what came after it: a row not yet known
         there may turn out to have one. A window holds its own rows. The others hold every row before."""
         n = len(known)
+        if e.op in _ROUNDED and not ROUNDED_BY_WINDOW:
+            return np.maximum.accumulate(known)
         if e.op == "ffill":  # the running maximum starts again at each row with a value
             part = np.cumsum(fills)
             order = np.unique(known, return_inverse=True)

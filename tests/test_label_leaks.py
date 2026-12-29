@@ -22,8 +22,9 @@ import pandas as pd
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, "..", "python"), HERE]
 
-from weir import (Category, Price, TrainingSet, cs_mean, cs_rank, lag, lead, log_return, rolling_max,  # noqa: E402
-                  rolling_mean, rolling_median, rolling_std, rolling_sum, ema, ffill, Time, training_set)
+from weir import (Category, Price, TrainingSet, cs_mean, cs_rank, lag, lead, log_return, rolling_corr,  # noqa: E402
+                  rolling_count, rolling_max, rolling_mean, rolling_median, rolling_min, rolling_rank, rolling_skew,
+                  rolling_std, rolling_sum, rolling_var, ema, ffill, Time, training_set, zscore)
 from weir import labels, ml  # noqa: E402
 from weir.labels import fwd_return, triple_barrier  # noqa: E402
 from weir.ml import PurgedKFold, PurgedWalkForward, walk_forward_predict  # noqa: E402
@@ -210,18 +211,21 @@ def compared(t: Time, close: Price, group: Category):
     """Labels that compare instruments, in each way one can: among some, by group, of what a delisting never lets come, one
     inside another, on an earlier or a later row, and smoothed over time."""
     fwd, busy = fwd_return(close, 3), close > lag(close, 1)
-    q = cs_rank(fwd)
+    q, over = cs_rank(fwd), fwd - cs_mean(fwd)
     return TrainingSet({"m": close / lag(close, 1)}, {
         "rank": cs_rank(fwd), "among": cs_rank(fwd, among=busy), "mean": cs_mean(fwd, among=busy), "by": cs_mean(fwd, by=group),
         "plain": cs_rank(lead(close, 3) / close), "both": cs_mean(fwd, by=group, among=busy),
         "nested": cs_rank(fwd - cs_mean(lead(close, 1) / close)), "led": lead(q, 2), "lagged": lag(q, 1), "smooth": rolling_mean(q, 3),
-        "sum": rolling_sum(fwd - cs_mean(fwd), 4), "max": rolling_max(q, 5), "median": rolling_median(q, 4),
-        "std": rolling_std(fwd - cs_mean(fwd), 4), "week": rolling_mean(q, "7D", t=t), "std_week": rolling_std(q, "7D", t=t),
+        "sum": rolling_sum(over, 4), "average": rolling_mean(over, 4), "max": rolling_max(q, 5), "min": rolling_min(over, 5),
+        "median": rolling_median(over, 4), "place": rolling_rank(over, 5), "skew": rolling_skew(over, 5),
+        "count": rolling_count(over > 0, 4) / 4, "week": rolling_mean(q, "7D", t=t), "best_week": rolling_max(over, "7D", t=t),
+        "std": rolling_std(over, 4), "var": rolling_var(over, 4), "z": zscore(over, 5), "corr": rolling_corr(over, fwd, 5),
+        "std_week": rolling_std(over, "7D", t=t),
         "ema": ema(q, 3), "filled": ffill(cs_rank(fwd, among=busy)), "smooth_led": rolling_mean(lead(q, 1), 3)})
 
 
 # a sliding deviation keeps a rounding residue of the rows that have left its window, in both engines; the rest are exact
-ROUNDED = ("std", "std_week")
+ROUNDED = ("std", "var", "z", "corr", "std_week")
 
 
 def ranks_that_change(seeds) -> dict:
@@ -246,8 +250,10 @@ def ranks_that_change(seeds) -> dict:
                 for n in compared.horizons:
                     a, b = (pd.DataFrame({"y": ts._labels[n], "known": ts._known[n]}, index=ts._index) for ts in (cut, whole))
                     a = a[a["y"].notna()]
-                    got[n] += (moved(a, b, a.index) if n in ROUNDED else
-                               int((a.to_numpy() != b.reindex(a.index).to_numpy()).any(axis=1).sum()))
+                    x, y = a.to_numpy(), b.reindex(a.index).to_numpy()
+                    same = np.isclose(x, y, rtol=1e-9, atol=1e-15) if n in ROUNDED else x == y
+                    same[:, 1] &= x[:, 1] == y[:, 1]  # and known at the same time, to the bit
+                    got[n] += int((~same.all(axis=1)).sum())
                     got["known"] += len(a)
     return got
 
@@ -257,6 +263,20 @@ class NoComparisonIsMadeEarly(unittest.TestCase):
         got = ranks_that_change(range(40))
         self.assertGreater(got.pop("known"), 100_000)
         self.assertEqual(got, dict.fromkeys(got, 0))
+
+    def test_the_switch_that_keeps_every_bit(self):
+        """`labels.ROUNDED_BY_WINDOW = False`: the ops that keep a residue wait for every earlier row; the others don't."""
+        rng, days = np.random.default_rng(0), pd.date_range("2024-01-01", periods=80)
+        lanes = {n: pd.DataFrame({"close": 100 * np.exp(rng.normal(0, 0.01, k).cumsum()), "group": 0}, index=days[:k])
+                 for n, k in (("A", 80), ("B", 40), ("C", 80))}
+        panel = pd.concat(lanes, names=["i", "t"]).swaplevel().sort_index()
+        unknown = {}
+        for on in (True, False):
+            with unittest.mock.patch.object(labels, "ROUNDED_BY_WINDOW", on), warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                unknown[on] = compared.frame(panel, bar="1D").censored["data_end"]
+        for n in compared.horizons:
+            (self.assertGreater if n in ROUNDED else self.assertEqual)(unknown[False][n], unknown[True][n], n)
 
     def test_planted_a_comparison_of_those_known_so_far(self):
         real = labels._KnownAt._latest
