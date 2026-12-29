@@ -1225,8 +1225,6 @@ was used is late, not missing twice: it is dropped, with W0903."""
 
 EXPLANATIONS["W0949"] = """Runtime warning: trades that never had the stop the strategy sets.
 
-(Proposed wording.)
-
 The strategy gives `stop=`, but some trades ran without a stop from their
 first bar to their last. A live account would have had no protection either.
 
@@ -1252,8 +1250,6 @@ backtest, with the count and the first such trade."""
 
 
 EXPLANATIONS["W0957"] = """Runtime warning: an entry that can never open a trade.
-
-(Proposed wording.)
 
 The entry reads the strategy's own trade in a way that never holds without
 one, so the first trade never comes. Without a position, `trade.bars`, the
