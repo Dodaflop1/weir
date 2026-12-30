@@ -6281,7 +6281,7 @@ class Portfolio:
         self.overflow = overflow if overflow is not None else _Overflow()
         # The batch schedule labels an overflow with the long row of the lane it happens in
         # (`row_of(j)`); the row schedule leaves the row alone, as Rust's does.
-        self.row_of, self.at_row = None, []
+        self.row_of = None
         self.at_close = fills == 1.0
         self.long_only = long_only != 0.0
         self.pre_trade = cost_basis == 1.0
@@ -7470,7 +7470,8 @@ class PyProgram:
         present = [False] * N
         out = [[NAN] * n_out for _ in range(N)]
         # each lane's latest row, an overflow's label: of an absent lane it can be in an earlier call
-        at_row = k.at_row = [*k.at_row, *[None] * (N - len(k.at_row))]
+        at_row = _keep(kept, ("row", i), list)
+        at_row += [None] * (N - len(at_row))
         k.row_of = at_row.__getitem__
         for at, pairs in enumerate(row_lanes):
             for j, p in pairs:
