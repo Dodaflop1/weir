@@ -416,7 +416,7 @@ weir explain L0102                                               # what a code m
 
 | Code | What it finds | Gives |
 |---|---|---|
-| L0101 | A negative shift, such as `x.shift(-1)` | a warning, or a note for a forward return or a label |
+| L0101 | A negative shift, such as `x.shift(-1)` | a warning; a note for a forward return, a label or a profit |
 | L0105 | The next row's date, as in `date.shift(-1) != date` | a warning |
 | L0102 | A full-sample statistic, such as `(close - close.mean()) / close.std()` | a note |
 | L0103 | A gap filled from after it, by `bfill()` or `interpolate()` | a note |
@@ -427,11 +427,22 @@ weir explain L0102                                               # what a code m
 
 A warning fails the run. A note is something to check: its rule is right less often, or we haven't seen it often enough to be sure. With `--strict`, notes fail the run too.
 
-**A clean run doesn't mean the code has no lookahead.** The linter finds common patterns written in common ways, and `weir explain L0100` lists what it can't see. Polars code is covered where its method names are the same as pandas'. We tried it on public code and had two AI readers, not people, judge each finding separately. A finding counts as right only if both said so:
+**A clean run doesn't mean the code has no lookahead.** The linter finds common patterns written in common ways, and `weir explain L0100` lists what it can't see. Polars code is covered where its method names are the same as pandas'. We tried it on public code and had two AI readers, not people, judge each finding separately. **Right** means that both said the code does what the finding says: it reads a later row, say. It doesn't mean that the result is spoiled. We counted that too: whether the value reaches a feature, a signal, a model or an evaluation. Otherwise it is only a label, a chart or an example.
 
-- **Warnings:** L0101 was right in 47 of 50, and L0105 in 33 of 33.
-- **Notes, on trading code:** L0103 was right in 55 of 60, L0153 in 38 of 42, L0104 in 49 of 60, L0152 in 30 of 38 and L0102 in 19 of 23. L0151 turned up three times and was right once.
-- **What it misses:** it found 13 of the 45 mistakes that mattered in 97 files that were read line by line.
+| | Right | Matters to the result |
+|---|---|---|
+| L0101, a warning | 47 of 50 | 6 of 50 |
+| L0105, a warning | 33 of 33 | 6 of 33 |
+| L0103, a note | 55 of 60 | 33 of 60 |
+| L0153, a note | 38 of 42 | 37 of 42 |
+| L0104, a note | 49 of 60 | 28 of 60 |
+| L0152, a note | 30 of 38 | 11 of 38 |
+| L0102, a note | 19 of 23 | 10 of 23 |
+| L0151, a note | 1 of 3 | 1 of 3 |
+
+So expect most warnings to be about code that is fine where it stands. Look at where the value goes, and silence the ones you meant. The notes were measured on trading code only.
+
+**What it misses:** it found 13 of the 45 mistakes that mattered in 97 files that were read line by line.
 
 Silence a finding with `# weir: ignore[L0102]` on its line, or `# weir: ignore-file[L0102]` at the top of a file. `[tool.weir.lint]` in `pyproject.toml` takes `select`, `ignore`, `exclude` and `notes = false`. From Python, `weir.lint.lint_paths(["research/"])` gives the findings as objects.
 
