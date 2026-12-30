@@ -17,6 +17,11 @@ result on main before LUC-116:
 
     git checkout f54ee5f   # main before LUC-116 (stop entries merged)
     python scripts/build_engine.py && python tests/operators_compat.py > tests/fixtures/operators_compat.json
+
+**Changed once, on 25 December 2026, with the owner's approval:** the output, trade and
+snapshot digests of the programs that have a
+window of equal values, whose mean and spread are now exact (design 0019, §13). Texts, fingerprints and every other
+digest are as recorded.
 """
 
 import hashlib

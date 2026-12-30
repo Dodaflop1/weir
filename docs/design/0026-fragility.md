@@ -99,6 +99,7 @@ From the baseline's bars (one instrument; per lane with sleeves):
 2. **Attribution.** Walk the bars. A trade opens on its entry-fill bar and closes on its exit bar. Each bar's `Δ` belongs to the open trade, if there is one. If a bar closes one trade and opens another (a reversal, or 0016's second exit), the closing trade gets `pnl − (what it has earned so far)` and the opening trade gets the rest. Bars with no open trade belong to no trade. A trade still open at the end is not in the trade list and is never dropped.
 3. **Drop.** Take the *k* trades with the highest P&L (ties: the earlier trade) and let `drop[t]` be their attributed part of `Δ[t]`.
 4. **Rebuild.** With compounding sizing (`percent_of_equity`): `e'[t] = e'[t−1] · (1 + (Δ[t] − drop[t]) / prev[t])`. With fixed sizing (every other mode): `e'[t] = e'[t−1] + Δ[t] − drop[t]`. Both start from capital. With sleeves, each lane is rebuilt this way and the lanes are summed into the account.
+   A bar with no close has no equity (since 0.9.0): it changes nothing, the next bar with an equity takes the whole change since, and a trade that opened or closed there does so on that bar. The rebuilt equity is blank on the same bars.
 5. **Ruin.** The rebuild stops at the first bar where the baseline's equity or the rebuilt equity is at or below zero, as `stats()` stops there, and later bars keep that value. So the division by `prev[t]` only ever sees positive equity: before the baseline's ruin, `prev[t] > 0`. A rebuilt curve that reaches zero is ruined, and `stats()` reports it as for any run (W0910, once for the report, D14).
 6. `stats(e', pnl without those k)`.
 
@@ -451,3 +452,14 @@ Before phase 1 was built, the questions it left open were put to the owner (LUC-
 - **Not run** (W0923): without a `volume` input, with 0021's hint; and where the broker refuses a cap (account rules, 0037; fill-bar brackets with "reverse", 0036 D6), with the compile error in one line. `combined` then runs without the cap, and its `note` says why.
 - **Tests** (`tests/test_fragility.py`): the row equal to the strategy written with `Capacity(0.10, impact=0.0)`, on both engines, with entries the cap cuts; `combined` with the delay, the costs and the cap; `max_participation=` and `impact=` and their ranges; the halved cap and the impact without a cap; the rule nodes under a new cap; no `volume` input; account rules; the control's runs under the cap; the recipe.
 - **Not built:** the case study's rerun (§8, phase 4), since phase 3 isn't built. The bull-flag study's bars are not in the repository, and Yahoo no longer serves its 1-minute window.
+
+## 16. Brought up to 0.9.0
+
+`main`'s fixes before 0.9.0 were merged in on 30 December 2026. Where they met this design:
+
+- **What the volume cap leaves of a stop is liquidated on the same bar** (0022 §13). Under the worst fill the stop fills at the bar's worst price, and the check of what is left starts where the bar's path reached the stop, at 0022's own level and price.
+- **A stop-limit's limit takes its stop's rounding across a split** (0020). An order waiting in the delay does the same, so the rounding can't get it refused (W0955).
+- **An account rule's flatten on the next day's first row** (0037) is due at the open, so it fills at the worst price.
+- **The volume-cap row's name** is worked out exactly: 7% is `volume_cap_7pct`.
+
+New tests: the delay against the lagged rules, and Rust == Python under each stress, on 0022's random strategies, with a volume cap among them; a matcher that knows only a live step's intents and the next bar makes the delayed strategy's fills; a stop-limit waiting across a split, in each form its two levels can have.

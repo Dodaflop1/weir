@@ -27,7 +27,7 @@ import numpy as np
 from . import clock
 from . import snapshot as _snap
 from .events import ADJUST
-from .ticks import (MAX_TICKS, NEAREST_TIES_UP, count_to_price, level_to_ticks, price_to_ticks, ticks_to_price,
+from .ticks import (LEVEL_SNAP, MAX_TICKS, NEAREST_TIES_UP, count_to_price, level_to_ticks, price_to_ticks, ticks_to_price,
                     warn_overflow)
 
 NAN = float("nan")
@@ -384,10 +384,47 @@ def _check_ring(r, buf, head, count, nans) -> list:
     return window
 
 
+class _Run:
+    """How many of the latest values are equal (NaN left out; ``-0.0`` equals ``0.0``). A window is flat when
+    the run covers it: its mean is then the value itself and its spread exactly 0, where the running sums can
+    be an ulp off (design 0019, §13). Not in a snapshot: ``load`` counts it again from the window's values."""
+    __slots__ = ("last", "len")
+
+    def __init__(self):
+        self.last = NAN
+        self.len = 0
+
+    def push(self, x):
+        self.len = self.len + 1 if x == self.last else 1
+        self.last = x
+
+    def covers(self, k) -> bool:
+        """Whether the latest ``k`` values are one finite value."""
+        return self.len >= k and math.isfinite(self.last)
+
+    def count(self, newest_first) -> None:
+        self.last, self.len = NAN, 0
+        for v in newest_first:
+            if _isnan(v):
+                continue
+            if self.len and v != self.last:
+                return
+            if not self.len:
+                self.last = v
+            self.len += 1
+
+
+def _newest_first(buf, head, count):
+    """The ``count`` values of a ring whose next slot to write is ``head``."""
+    n = len(buf)
+    return (buf[(head - 1 - i) % n] for i in range(count))
+
+
 class RollSum:
     """Rolling sum of the last n values. NaN until n values seen or while a NaN
     is in the window. Compensated add/remove, with an exact recompute every n
-    ticks so floating-point drift stays bounded (amortised O(1))."""
+    ticks so floating-point drift stays bounded (amortised O(1)). The mean of a
+    flat window is its value (``_Run``)."""
 
     def __init__(self, n, mean=False):
         self.n = n
@@ -397,6 +434,7 @@ class RollSum:
         self.count = 0
         self.nans = 0
         self.acc = _Neumaier()
+        self.run = _Run()
 
     def step(self, x):
         n = self.n
@@ -413,6 +451,7 @@ class RollSum:
             self.nans += 1
         else:
             self.acc.add(x)
+            self.run.push(x)
         self.head += 1
         if self.head == n:
             self.head = 0
@@ -424,6 +463,8 @@ class RollSum:
                 self.acc = acc
         if self.count < n or self.nans > 0:
             return NAN
+        if self.mean and self.run.covers(n):
+            return self.run.last + 0.0  # -0.0 becomes 0.0, as in a sum
         s = self.acc.value()
         return s / n if self.mean else s
 
@@ -439,11 +480,13 @@ class RollSum:
         self.head, self.count, self.nans = r.u64(), r.u64(), r.u64()
         _check_ring(r, self.buf, self.head, self.count, self.nans)
         self.acc.load(r)
+        self.run.count(_newest_first(self.buf, self.head, self.count))
 
 
 class RollVar:
     """Rolling sample variance (ddof=1): Welford add/remove on values shifted by
-    a pivot, with an exact two-pass recompute (and re-centring) every n ticks."""
+    a pivot, with an exact two-pass recompute (and re-centring) every n ticks.
+    Exactly 0 on a flat window (``_Run``)."""
 
     def __init__(self, n, std=False):
         self.n = n
@@ -456,6 +499,7 @@ class RollVar:
         self.pivot = NAN
         self.mean = 0.0
         self.m2 = 0.0
+        self.run = _Run()
 
     def _add(self, x):
         if self.k == 0:
@@ -492,6 +536,7 @@ class RollVar:
             self.nans += 1
         else:
             self._add(x)
+            self.run.push(x)
         self.head += 1
         if self.head == n:
             self.head = 0
@@ -499,6 +544,8 @@ class RollVar:
                 self._recompute()
         if self.count < n or self.nans > 0:
             return NAN
+        if self.run.covers(n):
+            return 0.0
         v = self.m2 / (n - 1)
         if v < 0.0:
             v = 0.0
@@ -539,6 +586,7 @@ class RollVar:
         self.pivot, self.mean, self.m2 = r.f64(), r.f64(), r.f64()
         window = _check_ring(r, self.buf, self.head, self.count, self.nans)
         r.check(self.k == len(window) - self.nans, "a value count that doesn't match the window")
+        self.run.count(_newest_first(self.buf, self.head, self.count))
 
 
 class RollExt:
@@ -840,7 +888,8 @@ def half_pow(y):
 class TimeSum:
     """Sum or mean over a time window. Finite values use Neumaier add/remove,
     infinities are counted; an exact recompute runs whenever as many steps have
-    passed as the window holds values (amortised O(1))."""
+    passed as the window holds values (amortised O(1)). The mean of a flat
+    window is its value (``_Run``)."""
 
     def __init__(self, w, mean=False):
         self.w = w
@@ -850,6 +899,7 @@ class TimeSum:
         self.pinf = 0
         self.ninf = 0
         self.since = 0
+        self.run = _Run()
 
     def step(self, x, t):
         if _isnan(t):
@@ -866,6 +916,8 @@ class TimeSum:
                 self.acc.add(-v)
         if not _isnan(x):
             dq.append((t, x))
+            if self.mean:
+                self.run.push(x)
             if x == _INF:
                 self.pinf += 1
             elif x == -_INF:
@@ -883,6 +935,8 @@ class TimeSum:
         n = len(dq)
         if n == 0 or (self.pinf and self.ninf):
             return NAN
+        if self.mean and self.run.covers(n):
+            return self.run.last + 0.0
         s = _INF if self.pinf else (-_INF if self.ninf else self.acc.value())
         return s / n if self.mean else s
 
@@ -899,11 +953,13 @@ class TimeSum:
         r.check(self.pinf == sum(1 for _, v in self.dq if v == _INF)
                 and self.ninf == sum(1 for _, v in self.dq if v == -_INF), "infinity counts that don't match the window")
         r.check(self.since < max(len(self.dq), 1), "a recompute counter out of range")
+        self.run.count(v for _, v in reversed(self.dq))
 
 
 class TimeVar:
     """Sample variance / std (ddof=1) over a time window (see ``RollVar``).
-    NaN with fewer than two values or while an infinity is in the window."""
+    NaN with fewer than two values or while an infinity is in the window,
+    exactly 0 on a flat window (``_Run``)."""
 
     def __init__(self, w, std=False):
         self.w = w
@@ -915,6 +971,7 @@ class TimeVar:
         self.pivot = NAN
         self.mean = 0.0
         self.m2 = 0.0
+        self.run = _Run()
 
     _add = RollVar._add
     _remove = RollVar._remove
@@ -954,6 +1011,7 @@ class TimeVar:
                 self.inf -= 1
         if not _isnan(x):
             dq.append((t, x))
+            self.run.push(x)
             if math.isfinite(x):
                 self._add(x)
             else:
@@ -964,6 +1022,8 @@ class TimeVar:
             self._recompute()
         if self.inf or self.k < 2:
             return NAN
+        if self.run.covers(self.k):
+            return 0.0
         v = self.m2 / (self.k - 1)
         if v < 0.0:
             v = 0.0
@@ -983,6 +1043,7 @@ class TimeVar:
         finite = sum(1 for _, v in self.dq if math.isfinite(v))
         r.check(self.k == finite and self.inf == len(self.dq) - finite, "value counts that don't match the window")
         r.check(self.since < max(len(self.dq), 1), "a recompute counter out of range")
+        self.run.count(v for _, v in reversed(self.dq))
 
 
 class TimeExt:
@@ -1232,6 +1293,15 @@ class TimeOrder(_Order):
         self.sorted = _sorted_window(x for _, x in self.dq)
 
 
+_TINY = 2.2250738585072014e-308  # the smallest normal float (f64::MIN_POSITIVE)
+
+
+def _geometric(a, b) -> float:
+    """``sqrt(a * b)`` for positive ``a`` and ``b``, by their own roots where the product is too small for a float."""
+    p = a * b
+    return math.sqrt(p) if p >= _TINY else math.sqrt(a) * math.sqrt(b)
+
+
 class _CoMoments:
     """Bivariate Welford add / remove on values shifted by a pivot per input,
     and the exact two-pass recompute that re-centres both (design 0019, D5)."""
@@ -1323,16 +1393,21 @@ class _CoMoments:
             if cxx <= 0.0 or cyy <= 0.0:
                 return NAN
             if kind == 1:
-                c = cxy / math.sqrt(cxx * cyy)
+                c = cxy / _geometric(cxx, cyy)
                 return -1.0 if c < -1.0 else 1.0 if c > 1.0 else c
-            r2 = cxy * cxy / (cxx * cyy)
+            p = cxx * cyy
+            if p >= _TINY:
+                r2 = cxy * cxy / p
+            else:  # the product is too small for a float, though r2 isn't
+                c = cxy / _geometric(cxx, cyy)
+                r2 = c * c
             return 1.0 if r2 > 1.0 else r2
         if cxx <= 0.0:
             return NAN
         slope = cxy / cxx
         if kind == 2:
             return slope
-        ybar = self.my + self.py
+        ybar = self.ly + 0.0 if self.ry >= k else self.my + self.py  # y constant: exactly its value
         if kind == 3 and has_x:
             return ybar - slope * (self.mx + self.px)
         fitted = ybar + slope * ((x - self.px) - self.mx)
@@ -1563,7 +1638,8 @@ class _Ring:
 
 class RollMeanDev(_Ring):
     """Mean absolute deviation around the window's mean (Pine's ``ta.dev``;
-    design 0019, §3.3): two compensated passes over the ring, oldest first. O(n)."""
+    design 0019, §3.3): two compensated passes over the ring, oldest first. O(n).
+    Exactly 0 on a flat window (design 0019, §13)."""
 
     def __init__(self, n):
         self._setup(int(n))
@@ -1572,6 +1648,8 @@ class RollMeanDev(_Ring):
         if not self.push(x):
             return NAN
         n, buf, head = self.n, self.buf, self.head
+        if math.isfinite(x) and all(v == x for v in buf):
+            return 0.0
         s = _Neumaier()
         for i in range(n):
             s.add(buf[(head + i) % n])
@@ -1758,7 +1836,9 @@ class Tf:
 
     Each row ``t``: (1) find its bucket; on the stream's first row, the bucket
     counts only if ``t`` is its start (D5: a day seen from 13:00 has the wrong
-    high); (2) finish an open bucket whose end ``t`` has reached (its last bar
+    high); if that partial bucket ends without a row in it (the stream began in a
+    break and nothing came after it), the buckets after it count: a row before
+    their start has been seen; (2) finish an open bucket whose end ``t`` has reached (its last bar
     never came), before this row counts; (3) open the row's bucket if none is
     open; (4) accumulate the value, skipping NaN; (5) the clock rule: finish
     the bucket if ``t + bar >= end``; (6) output.
@@ -1882,6 +1962,7 @@ class Tf:
             return NAN
         self.closed = False
         self.row_end = t + self.bar
+        before = self.cursor_t
         if self.table is None:
             start, end = tf_bucket(t, self.period, self.origin)
             inside = True
@@ -1890,6 +1971,8 @@ class Tf:
         if not self.started:                      # 1. the first row: a partial first bucket doesn't count
             self.started = True
             self.counting = t <= start           # the stream saw the bucket start (out of hours before it opened)
+        elif not self.counting and not self.open and before < start:
+            self.counting = True                 # the partial bucket ended without a row: this is one after it
         if self.open and t >= self.end:           # 2. a bucket whose last bar never came
             self._finish()
         if not self.open and inside:              # 3. open the row's bucket
@@ -2047,7 +2130,9 @@ class AdjustState:
     the factors so far. An action (its fields: ``effective``, ``split`` q, ``cash`` D, ``roll``) is taken when it
     becomes visible (design 0023's rule) and is due on the first row starting at or after its ``effective`` time:
     on that row q and roll multiply into their products and into the row's step (q / roll), and the cash amounts
-    are summed into the row's D. The due actions are folded in order of ``effective``, then in the order taken
+    are summed into the row's D, which is per share trading on the row: an amount is first divided by the q of each
+    split due on the row that takes effect after it, in other shares than its own day's (one taking effect with it is
+    in the same shares). The due actions are folded in order of ``effective``, then in the order taken
     (``e``, sequence), with ``*``, ``/`` and ``+`` only. Every factor starts at 1 on the lane's first row (its
     start ``first``): an action effective at or before it is absorbed, whenever it becomes visible, so ``M`` is
     anchored at the first row (§4.3) and the data's first row is already in the shares of every action before it.
@@ -2081,6 +2166,14 @@ class AdjustState:
         if due:
             self.pending = [a for a in self.pending if not a[0] <= t]
             due.sort(key=lambda a: a[0])  # stable: the order taken breaks ties
+            later = at = 1.0  # the splits taking effect after the action, and those at its own time and after
+            for i in range(len(due) - 1, -1, -1):
+                a = due[i]
+                if i + 1 == len(due) or a[0] < due[i + 1][0]:
+                    later = at
+                at *= a[1]
+                if a[2] != 0.0:
+                    a[2] = a[2] / later
         self.d, self.s = 0.0, 1.0
         for a in due:
             if a[0] <= self.first:  # effective before the data starts: its first row already trades after it
@@ -2387,7 +2480,7 @@ class EventSource:
         self.cursors = [EventCursor(spec.nodes, overflow, *needs[(k, mode)], shared=shared)
                         if (k, mode) in needs else None for mode in (0, 1)]
         self.h = -math.inf          # the end of the last row taken
-        self.last_known = -math.inf  # the last known_at pushed
+        self.last_known = -math.inf  # the last known_at pushed (an event log's `reported_known_at`)
         self.revisions: dict = {}   # period -> the highest revision pushed: one number per period, as D6 checks
         self.flagged: list = []     # events the last row made late for `at_open`
 
@@ -2399,12 +2492,24 @@ class EventSource:
         """Queue a checked event; returns whether it is late."""
         e = known_at + self.delay
         late = e <= self.h
-        self.queue.append([NAN if late else e, seq, known_at, list(values)])
-        self.last_known = known_at
+        ev = [NAN if late else e, seq, known_at, list(values)]
+        # an action of an event log that no row had taken is on time here, with a time after the last row's end: a late
+        # one pushed after it goes before it, with the other late events, and an on-time one in order of `e`
+        i = len(self.queue)
+        while i and not _isnan(self.queue[i - 1][0]) and (late or self.queue[i - 1][0] > e):
+            i -= 1
+        self.queue.insert(i, ev)
+        # an event log's `known_at` of a late event is the time it was used at: the last push is the time pushed
+        self.last_known = max(self.last_known, self._pushed_at(ev))
         p, rev = values[self.n_fields], values[self.n_fields + 1]
         if not _isnan(rev):
             self.revisions[p] = max(rev, self.revisions.get(p, -math.inf))
         return late
+
+    def _pushed_at(self, ev) -> float:
+        """The ``known_at`` a queued event was pushed with: the time the vendor gave, unless none is kept."""
+        reported = ev[3][self.n_fields + 2]
+        return ev[2] if _isnan(reported) else reported
 
     def add_lane(self) -> None:
         for c in self.cursors:
@@ -2507,9 +2612,11 @@ class EventSource:
                 r.check(queue and (prev is None or _isnan(prev[0])), "a late event out of place")
             else:
                 r.check(prev is None or _isnan(prev[0]) or prev[0] <= e, "queued events out of order")
-            if queue and prev is not None:
-                r.check(prev[2] <= known_at, "queued events out of order")
-            out.append([e, seq, known_at, values])
+            ev = [e, seq, known_at, values]
+            if queue and prev is not None:  # late events of an event log keep its times, those pushed after it theirs
+                r.check(prev[2] <= known_at or (_isnan(e) and self._pushed_at(prev) <= self._pushed_at(ev)),
+                        "queued events out of order")
+            out.append(ev)
         return out
 
     def save(self, w) -> None:
@@ -2534,7 +2641,7 @@ class EventSource:
         self.last_known = r.f64()
         self.queue = self._load_events(r, True)
         self.opened = self._load_events(r, False)
-        r.check(all(ev[2] <= self.last_known for ev in self.queue), "a queued event after the last push")
+        r.check(all(self._pushed_at(ev) <= self.last_known for ev in self.queue), "a queued event after the last push")
         pairs = [(r.f64(), r.f64()) for _ in range(r.len(16))]
         r.check(all(a[0] < b[0] for a, b in zip(pairs, pairs[1:])), "revisions out of order")
         self.revisions = dict(pairs)
@@ -3434,8 +3541,9 @@ def after_entry(reason) -> bool:
     at the close, a liquidation, which (in a bar with an entry) is always of the new position, or a stop or a
     target, which in a bar with an entry can only be a fill-bar bracket (design 0036, D6: without it brackets
     never act on an entry's bar, and a reversal puts `reverse` in slot 1), or an `account` or `flat_time` flatten
-    (design 0037: in a bar with an entry, only of the new position; a forced flatten at the open refuses the bar's
-    entry, and a reversal puts `reverse` in slot 1)."""
+    (design 0037: in a bar with an entry, of the new position; a reversal puts `reverse` in slot 1). Two exits of a
+    position held before the bar are not seen here, but by ``orders.roll_fills``: one at a futures roll's open, and an
+    `account` flatten at the open after a breach at the last close, which an entry asked for there can follow."""
     return (reason == CLOSE or reason == LIQUIDATION or reason == STOP or reason == TARGET or reason == ACCOUNT_EXIT
             or reason == FLAT_TIME)
 
@@ -3446,9 +3554,16 @@ def tv_exit_fill(side, o, h, l, stop, target, ticked=False, worst=False):
     the path goes to the extreme nearer the open first. Returns (price, reason)
     or (None, 0.0). It is ``path_exit`` from the open of ``tv_path`` (which
     never reads the close: the open stands in for it). ``worst``: the stop
-    first when the bar touches both (``worst_exit``)."""
+    first when the bar touches both (``worst_exit_at``)."""
+    fill, why, _ = tv_exit_at(side, o, h, l, stop, target, ticked, worst)
+    return fill, why
+
+
+def tv_exit_at(side, o, h, l, stop, target, ticked=False, worst=False):
+    """``tv_exit_fill`` with the point of the path where the exit happens, as ``path_exit_at`` gives it."""
     path = tv_path(o, h, l, o, ticked)
-    return (worst_exit if worst else path_exit)(side, path, 0, o, stop, target, 1 if path[1] == h else 2)
+    walk = worst_exit_at if worst else path_exit_at
+    return walk(side, path, 0, o, stop, target, 1 if path[1] == h else 2)
 
 
 def tv_path(o, h, l, c, ticked=False) -> tuple:
@@ -3520,11 +3635,6 @@ def worst_exit_at(side, path, seg, start, stop, target, high=None):
     return fill, why, k
 
 
-def worst_exit(side, path, seg, start, stop, target, high=None):
-    """``worst_exit_at`` without the point: (price, reason) or (None, 0.0)."""
-    return worst_exit_at(side, path, seg, start, stop, target, high)[:2]
-
-
 def path_favourable(k, high, side) -> bool:
     """Whether point ``k`` (1 to 3) of a path whose high is point ``high`` (1 or 2) is a favourable point for a
     position on ``side``: the target's extreme (a long's high, a short's low), or the close when the last leg
@@ -3591,6 +3701,30 @@ def broker_costs(params) -> dict:
         off = a_s + a_h
     return {"pv": float(params[3]), "adv": float(params[5]), "rate": float(params[6]), "unit": float(params[7]),
             "order": float(params[8]), "tick": tick, "fs": fs, "fh": fh, "off": off}
+
+
+def roll_level(x, r, up, tick, checked=float):
+    """A level in the contract a futures roll moves to (design 0038, §4.1 step 2): ``x * r``. On a tick grid (``tick`` =
+    ``(p, q)``) ``x`` is a tick count, and the result goes back on the grid by direction (``up`` for a level reached by
+    a rise), with 0002 D7's snap. ``checked`` counts a level beyond the grid (the broker's). The broker moves its
+    levels with it, and a live futures strategy lists its orders with it before the roll fills."""
+    if _isnan(x) or not tick:
+        return x * r
+    return checked(level_to_ticks(ticks_to_price(x, *tick) * r, *tick, up))
+
+
+def roll_brackets(side, stop, target, move) -> tuple:
+    """A position's ``(stop, target)`` after a roll, each rounded as a level of that side: ``move(x, up)`` is
+    ``roll_level`` with the roll's factor and the grid."""
+    return move(stop, Broker._stop_up(side)), move(target, Broker._target_up(side))
+
+
+def roll_entry(side, limit, stop, move) -> tuple:
+    """A resting entry's ``(limit, stop)`` after a roll (``move``: as in ``roll_brackets``). A stop-limit's limit takes
+    its stop's rounding, so the rounding can't put it on the wrong side of the stop."""
+    stop_limit = not _isnan(stop) and not _isnan(limit)
+    return (move(limit, Broker._target_up(side) if stop_limit else Broker._stop_up(side)),
+            move(stop, Broker._target_up(side)))
 
 
 class Broker:
@@ -3881,13 +4015,16 @@ class Broker:
         # design 0037, phase 1: account rules (§5.1), and the bar's path, which they need on every bar
         self.acct = bool(flags & FLAG_ACCOUNT)
         self.o_acct = names.index("eval_state") if self.acct else -1
+        self.realized = False  # a daily loss on closed trades only (`_init_account`)
         if self.acct:
             at, self.a_arg = self.blocks[FLAG_ACCOUNT]
             self._init_account([float(x) for x in params[at:at + BLOCK_PARAMS[FLAG_ACCOUNT]]], float(capital))
         # design 0038, phase 2: the roll block (§4.1): the roll's costs and fill mode, the args' first index
         self.roll = bool(flags & FLAG_ROLL)
         self.o_roll = names.index("roll_old_price") if self.roll else -1
-        self.roll_cash = 0.0     # the open trade's cash from its rolls: each roll's legs, adjustment and costs
+        # the open trade's cash from its rolls: each roll's legs, adjustment and costs. With `basis="realized"` the
+        # costs are in `entry_comm` instead: they are paid, and the rest is still the open trade's profit (0037, D3)
+        self.roll_cash = 0.0
         self.rolls = 0.0         # the open trade's rolls so far
         self.expired = False     # an `_expire` bar closed the contract: no entry fills until the next one is held
         self.last_c = NAN        # the last stepped close (an expiry with no bar fills there, §3.3)
@@ -3960,7 +4097,10 @@ class Broker:
         ps = self.pend if self.pend != 0.0 else (side if self.qty != 0.0 else 1.0)
         self.pend_stop = self._split_arg(self.pend_stop, self.stop_mode, q, True if self.trail else self._stop_up(ps))
         self.pend_target = self._split_arg(self.pend_target, self.target_mode, q, self._target_up(ps))
-        self.pend_limit = self._split_level(self.pend_limit, q, self._stop_up(ps))      # a buy limit: by a fall
+        # a buy limit is reached by a fall; a stop-limit's takes its stop's rounding, as at a roll (`_rescale`), so
+        # the rounding can't put it on the wrong side of the stop
+        stop_limit = not _isnan(self.pend_trigger) and not _isnan(self.pend_limit)
+        self.pend_limit = self._split_level(self.pend_limit, q, self._target_up(ps) if stop_limit else self._stop_up(ps))
         self.pend_trigger = self._split_level(self.pend_trigger, q, self._target_up(ps))  # a buy stop: by a rise
         if self.series:  # design 0039: a latched slippage or half spread is per unit (a price, or ticks rounded up)
             for j in range(2):
@@ -3988,15 +4128,27 @@ class Broker:
         stop_up, target_up = self._stop_up(side), self._target_up(side)
         row[2] = self._split_arg(row[2], self.stop_mode, q, True if self.trail else stop_up)
         row[3] = self._split_arg(row[3], self.target_mode, q, target_up)
-        row[4] = self._split_arg(row[4], 3.0 if self.entry_type == 2.0 else self.entry_type, q, stop_up)
+        # a stop-limit's limit takes its stop's rounding, as the pending one's (`_split`)
+        stop_limit = self.stop_type != 0.0 and self.entry_type != 0.0
+        behind = stop_limit and self._crossed(side, row[6], row[4])
+        row[4] = self._split_arg(row[4], 3.0 if self.entry_type == 2.0 else self.entry_type, q,
+                                 target_up if stop_limit else stop_up)
         row[5] = self._split_arg(row[5], self.be_mode, q, target_up if self.be_stop else stop_up)
         j = 6
         if self.entry_orders:
             row[6] = self._split_arg(row[6], 3.0 if self.stop_type == 2.0 else self.stop_type, q, target_up)
+            if stop_limit and not behind and self._crossed(side, row[6], row[4]):  # only the stop's rounding did that
+                row[4] = self._price(row[6]) if self.entry_type == 1.0 else row[6]
             j = 8
         if self.management:
             row[j] = self._split_arg(row[j], self.act_mode, q, target_up)
             row[j + 1] = self._split_arg(row[j + 1], self.off_mode, q, False)  # the floor rounds as a stop does
+
+    def _crossed(self, side, stop_in, limit_in) -> bool:
+        """Whether a stop-limit's limit is on the wrong side of its stop, as ``_place_rest`` compares them (prices)."""
+        s_px = self._price(stop_in) if self.stop_type == 2.0 else stop_in
+        l_px = self._price(limit_in) if self.entry_type == 2.0 else limit_in
+        return l_px < s_px if side > 0.0 else l_px > s_px
 
     def _delayed(self, args) -> list:
         """The bar's args with the order args the rules gave ``delay`` bars before; keeps this bar's in the line."""
@@ -4026,11 +4178,8 @@ class Broker:
 
     # --- design 0038, phase 2: a futures roll (§4.1) ---------------------------------------
     def _roll_level(self, x, r, up):
-        """A level held as a price (a tick count on a grid) in the new contract: ``x * r``, and on a grid back on
-        it by direction (``up`` for a level reached by a rise), with 0002 D7's snap."""
-        if _isnan(x) or not self.tick:
-            return x * r
-        return self._round_level(self._price(x) * r, up)
+        """``roll_level`` on this broker's grid."""
+        return roll_level(x, r, up, self.tick, self.overflow.checked if self.tick else float)
 
     def _roll_arg(self, v, mode, r, up):
         """A pending stop or target after a roll: an absolute price (mode 1) times ``r``, a tick count (mode 3)
@@ -4047,21 +4196,19 @@ class Broker:
         split), stop, target, best price and breakeven floor; a trail's distance is read as given (§9.1). Always,
         the pending entry's levels held as prices: a stop-limit's limit takes its stop's rounding, so the
         rounding can't put it on the wrong side of the stop."""
+        def move(x, up):
+            return self._roll_level(x, r, up)
         side = 1.0 if self.qty > 0.0 else -1.0
         if held:
             self.avg = self.avg * r
-            self.stop = self._roll_level(self.stop, r, self._stop_up(side))
-            self.target = self._roll_level(self.target, r, self._target_up(side))
+            self.stop, self.target = roll_brackets(side, self.stop, self.target, move)
             self.best = self._roll_level(self.best, r, self._stop_up(side))
             self.floor = self._roll_level(self.floor, r, self._stop_up(side))
         ps = self.pend if self.pend != 0.0 else (side if self.qty != 0.0 else 1.0)
         if not self.trail:
             self.pend_stop = self._roll_arg(self.pend_stop, self.stop_mode, r, self._stop_up(ps))
         self.pend_target = self._roll_arg(self.pend_target, self.target_mode, r, self._target_up(ps))
-        stop_limit = not _isnan(self.pend_trigger) and not _isnan(self.pend_limit)
-        self.pend_limit = self._roll_level(self.pend_limit, r,
-                                           self._target_up(ps) if stop_limit else self._stop_up(ps))
-        self.pend_trigger = self._roll_level(self.pend_trigger, r, self._target_up(ps))
+        self.pend_limit, self.pend_trigger = roll_entry(ps, self.pend_limit, self.pend_trigger, move)
 
     def _rc_adverse(self, raw):
         """The adverse move per unit of a roll leg at ``raw`` under ``roll_costs`` (in ticks on a grid)."""
@@ -4109,11 +4256,15 @@ class Broker:
         self._rescale(r, True)
         self.cash = self.cash - self._money_move(q, f_new)              # u * pv * (avg * r - f)
         self.cash = self.cash - c_new
-        self.roll_cash = self.roll_cash + (self.cash - before)
+        moved = self.cash - before
+        cost = (c_old + c_new) + (self._adv_money(q, a_old) + self._adv_money(q, a_new))
+        if self.realized:
+            moved = moved + cost
+            self.entry_comm = self.entry_comm + cost
+        self.roll_cash = self.roll_cash + moved
         self.rolls = self.rolls + 1.0
         at = self.o_roll
-        out[at], out[at + 1] = f_old, f_new
-        out[at + 2] = (c_old + c_new) + (self._adv_money(q, a_old) + self._adv_money(q, a_new))
+        out[at], out[at + 1], out[at + 2] = f_old, f_new, cost
         if self.acct:
             self._filled()
         return True
@@ -4188,8 +4339,10 @@ class Broker:
         """A row without full prices on a roll or expiry bar: the contract changes all the same. An expiry with no
         bar of the old contract fills at its last close (§3.3); a roll whose new contract has an open but no
         high, low or close trades its legs at the opens, or, when a pending exit or reversal replaces it, closes
-        the old contract at its open (a reversal opening at the new open); its account checks wait for the next
-        row with prices."""
+        the old contract at its open (a reversal opening at the new open). Account rules: the reversal's entry is cut
+        to ``max_contracts`` and counts toward the day's trades here; the checks of the equity wait for the next row
+        with prices. Where the position closed here and none is open, the equity is the cash, whatever the prices: there
+        may be no later row to count the exit on."""
         if expire:
             if self.qty != 0.0 and not _isnan(self.last_c):
                 self.pend_exit = False
@@ -4211,13 +4364,22 @@ class Broker:
                         self.pend_exit = False
                         if self._close(old_open, REVERSE if reverse else EXIT, out) and reverse \
                                 and self.qty == 0.0 and not self.expired:
+                            self.acct = acct  # the entry's own rules need no price of this row but its open
+                            if acct:  # not `min_days`: the row's day only starts on the next row with prices
+                                days = self.tdays, self.filled_today
                             self._open(self.pend, o, out)
+                            if acct:
+                                self.tdays, self.filled_today = days
+                                self._opened_today()
+                                out[self.o_acct:self.o_acct + len(ACCOUNT_OUTPUT_NAMES)] = self._account_outputs(NAN)
                 finally:
                     self.acct = acct
             else:
                 self._rescale(1.0 if _isnan(roll_r) else roll_r, False)
                 self.expired = False
         out[0], out[1], out[2] = self.qty, self.avg, self.cash
+        if self.exits and self.qty == 0.0:
+            out[3] = self.cash
         out[8], out[10], out[11], out[13] = self.pend, self.stop, self.target, self.pend_limit
         if self._fill_bar_roll or expire:  # the levels in force from here on: the new contract's, or none once closed
             if self.margin:
@@ -4386,7 +4548,8 @@ class Broker:
         """``sign(r) * min(|r|, max(0, B - u))`` with the budget ``B = cap * W``:
         0 when ``W`` is NaN, zero or negative (even with no cap, D3), +inf when
         ``W`` is +inf. ``r`` itself whenever it fits, so an uncapped fill is
-        today's quantity bit for bit."""
+        today's quantity bit for bit. Room of at most 2^-36 of what the bar has
+        already filled is only the rounding of ``cap * W`` and ``u``: none."""
         if W > 0.0:
             budget = math.inf if W == math.inf else self.cap * W
         else:
@@ -4394,7 +4557,9 @@ class Broker:
         room = budget - self.u
         if not room > 0.0:  # max(0, B - u), and a NaN (inf - inf) is no room
             return 0.0
-        return r if abs(r) <= room else math.copysign(room, r)
+        if abs(r) <= room:
+            return r
+        return 0.0 if room <= self.u * LEVEL_SNAP else math.copysign(room, r)
 
     def _impact(self, raw, W, u):
         """The impact of a fill that brings the bar's filled total to ``u``
@@ -4823,6 +4988,8 @@ class Broker:
         if self.capacity:
             if not forced:
                 q = self._capped(q, W)
+                if abs(q) >= abs(self.qty) * (1.0 - LEVEL_SNAP):
+                    q = -self.qty  # what the cap would leave is only the rounding of the fills before: a full close
             if q == 0.0:  # due, but nothing fills: the reason and a 0 quantity mark the slot, no price or P&L
                 self.due = True
                 slot = 5 if self.exits == 0 else 15
@@ -4977,8 +5144,8 @@ class Broker:
         o_close = old_open if rolling and self.qty != 0.0 and not _isnan(old_open) else o
         if self.acct:  # design 0037, §3.2 step 0: the evaluation's start or a new day, then a forced flatten
             t_acct = args[self.a_arg]
-            self._account_roll(t_acct)
-            if self._forced_open(self._worst(-self.qty, o_close, h, l), t_acct, out):
+            late = self._account_roll(t_acct)
+            if self._forced_open(self._worst(-self.qty, o_close, h, l), t_acct, out, late):
                 u_open = 0.0
         if expire:  # design 0038, §3.3: the contract can't be rolled in time: closed at this open, entries stop
             self._expire_open(o, out)
@@ -5023,9 +5190,8 @@ class Broker:
             out[self.o_held + 2] = 1.0
         elif self.pend != 0.0 and self.qty == 0.0:  # a resting entry: a limit, a stop or a stop-limit
             side = self.pend
-            raw = self._rest_fill(o, h, l)
-            if self.expired:
-                raw = NAN  # design 0038: it rests, and fills only once the next contract is held
+            # design 0038: from an expiry on it rests, and neither fills nor triggers until the next contract is held
+            raw = NAN if self.expired else self._rest_fill(o, h, l)
             if self.acct and not _isnan(raw) and self._refuse_entry(t_acct):
                 raw = NAN  # design 0037: it stays resting, and fills only once entries are allowed again
             w = w_open if raw == o else w_bar  # at the open on a gap (the open reference), else the bar's volume
@@ -5051,7 +5217,7 @@ class Broker:
             stop, is_liq = self.stop, False
             if self.margin:
                 stop, is_liq = self._with_level(side, self.stop)
-            fill, why = tv_exit_fill(side, o, h, l, stop, self.target, bool(self.tick), self.worst_fill)
+            fill, why, at = tv_exit_at(side, o, h, l, stop, self.target, bool(self.tick), self.worst_fill)
             if fill is not None:
                 if why == STOP and is_liq:
                     why = LIQUIDATION
@@ -5063,6 +5229,9 @@ class Broker:
                     self._close(px, why, out, *self._w(w_open if fill == o else w_bar))
                 if fill == o:
                     u_open = self._held_after_open()
+                if self.margin and self.capacity and self.qty != 0.0:  # the cap cut it
+                    u_open = self._liquidate_rest(tv_path(o, h, l, c, bool(self.tick)), max(at - 1, 0), fill,
+                                                  fill == o, h, out, w_open, w_bar, u_open)
         if self.acct:
             if not brackets and self.qty != 0.0:  # D2: the account level acts on the fill bar too
                 # with `path="worst"` the walk may take the other order: the rest of the bar (the best price since
@@ -5245,7 +5414,7 @@ class Broker:
         both extremes count): where that rule liquidates but the path never reaches the level after the fill,
         the liquidation wins; otherwise the earlier level on the path does, a stop at the level winning a tie.
         Returns the position held across the bar (0 when the exit filled at the open)."""
-        fill, why = self._fill_bar_decide(path, seg, start, h, l)
+        fill, why, at = self._fill_bar_decide(path, seg, start, h, l)
         if fill is None:
             return u_open
         at_open = start == o and fill == o
@@ -5254,7 +5423,26 @@ class Broker:
             self._liquidate(fill, out, w)
         else:
             self._close(self._worst(-self.qty, fill, h, l) if why == STOP else fill, why, out, *self._w(w))
-        return self._held_after_open() if at_open else u_open
+        if at_open:
+            u_open = self._held_after_open()
+        if self.margin and self.capacity and self.qty != 0.0:  # the cap cut it
+            u_open = self._liquidate_rest(path, max(at - 1, seg), fill, at_open, h, out, w_open, w_bar, u_open)
+        return u_open
+
+    def _liquidate_rest(self, path, seg, start, at_open, h, out, w_open, w_bar, u_open):
+        """What is left of a position whose stop or target the volume cap cut (or filled nothing of) keeps its
+        liquidation level (design 0022, §3.6 and §13): checked on the rest of the bar's path, from that exit's price
+        before costs ``start`` on segment ``seg``, and liquidated whole there, never capped, in the bar's second exit
+        slot. ``at_open``: that exit filled at the open (a price equal to the open's can also be reached later). The level is the one of the units, average and cash left. One already passed at ``start`` fills
+        there. Returns the position held across the bar (0 when it is liquidated at the open)."""
+        side = 1.0 if self.qty > 0.0 else -1.0
+        liq, _ = self._with_level(side, NAN)
+        fill, _ = path_exit(side, path, seg, start, liq, NAN, 1 if path[1] == h else 2)
+        if fill is None:
+            return u_open
+        at_open = at_open and fill == start
+        self._liquidate(fill, out, w_open if at_open else w_bar)
+        return 0.0 if at_open else u_open
 
     def _held_after_open(self) -> float:
         """The position held across the bar after a stop, target or liquidation filled at its open (design 0022,
@@ -5263,12 +5451,13 @@ class Broker:
         return self.qty if self.rest_funding else 0.0
 
     def _fill_bar_decide(self, path, seg, start, h, l):
-        """``_fill_bar_exits``' choice, ``(fill, reason)`` or ``(None, 0.0)``, without filling it."""
+        """``_fill_bar_exits``' choice, ``(fill, reason, k)`` or ``(None, 0.0, None)``, without filling it (``k`` as
+        ``path_exit_at`` gives it)."""
         side = 1.0 if self.qty > 0.0 else -1.0
         ticked = bool(self.tick)
         hi = 1 if path[1] == h else 2  # where the bar's high is on the path
         stop, is_liq = self.stop, False
-        fill = None
+        fill = at = None
         if self.margin:
             stop, is_liq = self._with_level(side, self.stop)
             liq = self._liq_check(self.m_l, self.m_s)
@@ -5277,11 +5466,11 @@ class Broker:
                 if f0 is not None and path_exit(side, path, seg, start, liq, NAN, hi)[0] is None:
                     fill, why = f0, LIQUIDATION  # only an extreme from before the fill reached it: 0022's rule wins
         if fill is None:
-            walk = worst_exit if self.worst_fill else path_exit
-            fill, why = walk(side, path, seg, start, stop, self.target, hi)
+            walk = worst_exit_at if self.worst_fill else path_exit_at
+            fill, why, at = walk(side, path, seg, start, stop, self.target, hi)
             if fill is not None and why == STOP and is_liq:
                 why = LIQUIDATION
-        return fill, why
+        return fill, why, at
 
     # --- design 0036, phase 1: stop and stop-limit entries, expiry and cancel ----------
     def _rests(self) -> bool:
@@ -5424,13 +5613,19 @@ class Broker:
             return self.a_S - self.dd
         return min((self.peak if peak is None else peak) - self.dd, self.lock)
 
+    def _settled(self) -> float:
+        """The realized balance: the cash less what futures rolls moved into it of the open trade's profit (design
+        0038, §4.1), which counts once the trade closes. The commissions and the rolls' costs paid are in it."""
+        return self.cash - self.roll_cash
+
     def _F(self, shown=False) -> float:
         """The daily floor (D3): the day's starting equity less the limit, NaN without a daily rule. With
-        ``basis="realized"`` the floor is on the cash (the cash at the day's roll less the limit) and has no level
-        on the path: NaN, unless ``shown`` (the ``daily_floor`` output)."""
+        ``basis="realized"`` the floor is on the cash (the realized balance at the day's start less the limit, and
+        what rolls moved into the cash for the open trade) and has no level on the path: NaN, unless ``shown`` (the
+        ``daily_floor`` output)."""
         if _isnan(self.daily) or (self.realized and not shown):
             return NAN
-        return (self.day_cash if self.realized else self.day_start) - self.daily
+        return (self.day_cash + self.roll_cash if self.realized else self.day_start) - self.daily
 
     def _a_level(self, H) -> float:
         """§3.3: the price at which equity meets ``H`` with the position, average and cash now, ``avg + (H - cash) /
@@ -5453,9 +5648,10 @@ class Broker:
             return NAN if up else -float(MAX_TICKS)
         return n
 
-    def _a_nearer(self, T):
-        """(the account level, its rule): the nearer of ``A(F)`` and ``A(T)``, the drawdown at a tie (§3.3)."""
-        a_f, a_t = self._a_level(self._F()), self._a_level(T)
+    def _a_nearer(self, T, F=None):
+        """(the account level, its rule): the nearer of ``A(F)`` and ``A(T)``, the drawdown at a tie (§3.3). ``F``: the
+        daily floor, today's unless given."""
+        a_f, a_t = self._a_level(self._F() if F is None else F), self._a_level(T)
         if _isnan(a_f):
             return a_t, EV_DRAWDOWN
         if _isnan(a_t):
@@ -5466,12 +5662,12 @@ class Broker:
 
     def _reached(self, equity, exit_fill=False) -> float:
         """The rule ``equity`` reaches (``EV_DRAWDOWN`` first), 0 for none; with ``basis="realized"`` the daily rule
-        is checked on the cash at exit fills only, and never again on a day it has paused."""
+        is checked on the realized balance at exit fills and rolls only, and never again on a day it has paused."""
         if not _isnan(self.dd) and equity <= self._T():
             return EV_DRAWDOWN
         if not _isnan(self.daily) and self.ev_state != S_PAUSED:  # a paused day's limit has already acted
             if self.realized:
-                if exit_fill and self.cash - self.day_cash <= -self.daily:
+                if exit_fill and self._settled() - self.day_cash <= -self.daily:
                     return EV_DAILY
             elif equity <= self._F():
                 return EV_DAILY
@@ -5511,6 +5707,11 @@ class Broker:
         if rule:
             self._breach(rule)
 
+    def _day_over(self) -> bool:
+        """Whether the next row starts a new day: this day was closed by its own row, or the last row, one without
+        prices, reaches its end."""
+        return self.day_closed or self.last_t + self.a_bar >= self.day_end
+
     def _entry_blocked(self) -> bool:
         """§3.2 step 5 (D6): whether no entry can fill on the next bar, decided at the last row (``last_t``: this
         close, or a later row without prices) from what it knows: the evaluation not running (before its start,
@@ -5520,7 +5721,7 @@ class Broker:
         state, so the next step reads it again before its day roll (``a_blocked``)."""
         if not self._armed():
             return True
-        if self.day_closed or self.last_t + self.a_bar >= self.day_end:
+        if self._day_over():
             return False
         return (self.ev_state == S_PAUSED or (self.max_trades != 0.0 and self.trades >= self.max_trades)
                 or self.last_t + 2.0 * self.a_bar > self.flat_at)
@@ -5542,8 +5743,16 @@ class Broker:
         return not refused
 
     def _rule_level(self) -> float:
-        """The price at which the account would hit the nearer of its limits now (``rule_level``); NaN: none."""
-        return self._a_nearer(self._T())[0] if self._armed() and self.qty != 0.0 else NAN
+        """The price at which the account would hit the nearer of its limits on the next bar (``rule_level``); NaN: none.
+        Once the day is over (``_day_over``) those are the next day's: its daily floor starts from the equity at the
+        last close with prices, and an end-of-day trail has moved with it, as ``_account_roll`` does on the next
+        row."""
+        if not self._armed() or self.qty == 0.0:
+            return NAN
+        if not self._day_over():
+            return self._a_nearer(self._T())[0]
+        peak = max(self.peak, self.last_eq) if self.a_trail == 1.0 else self.peak
+        return self._a_nearer(self._T(peak), NAN if self.realized else self.last_eq - self.daily)[0]
 
     def _account_outputs(self, equity) -> list:
         """The account block's outputs (``ACCOUNT_OUTPUT_NAMES``) with the state now and the bar's ``equity`` at the
@@ -5570,15 +5779,20 @@ class Broker:
             self.filled_today = True
             self.tdays = self.tdays + 1.0
 
+    def _entry_allowed(self, t) -> bool:
+        """Whether the account rules let an entry fill on the bar at ``t`` (``_refuse_entry``)."""
+        return (not self.a_blocked and self._trading() and not (t + self.a_bar > self.flat_at)
+                and not (self.max_trades != 0.0 and self.trades >= self.max_trades))
+
     def _refuse_entry(self, t) -> bool:
         """§3.2 step 1: an entry fill on the bar at ``t`` is refused (and counted, W0959) when the last close blocked
         entries (``_entry_blocked``: a resting entry placed earlier, which stays resting), and, as the backstop of
         that decision, when what the close couldn't know refuses it: the account no longer trades (a breach on
         a reversal's closing leg at this open), this bar ends after today's flat-by instant (a row later than the
-        close expected, or the first row of a day already in its flat window), or today's entries are at
-        ``max_trades_per_day``."""
-        if (not self.a_blocked and self._trading() and not (t + self.a_bar > self.flat_at)
-                and not (self.max_trades != 0.0 and self.trades >= self.max_trades)):
+        close expected, or the first row of a day already in its flat window), today's entries are at
+        ``max_trades_per_day``, or this open closed a position held too long from an earlier day (a
+        resting entry fills from the bar after the position closes)."""
+        if self._entry_allowed(t):
             return False
         if self._armed():  # once the evaluation is over, nothing is counted (as at step 5)
             self.a_refused = 1.0
@@ -5609,7 +5823,7 @@ class Broker:
 
     def _new_day(self, start, end, equity) -> None:
         """§3.2 step 0: a new day starts from ``equity``, the equity at the last stepped close."""
-        self.day_end, self.day_start, self.day_cash = end, equity, self.cash
+        self.day_end, self.day_start, self.day_cash = end, equity, self._settled()
         self.trades = 0.0
         if self.ev_state == S_PAUSED:
             self.ev_state = S_ACTIVE
@@ -5640,39 +5854,62 @@ class Broker:
             self._drop_rest()
             self.pend_exit = False
 
-    def _account_roll(self, t) -> None:
+    def _account_roll(self, t) -> bool:
         """§3.2 step 0 on a stepped row: the evaluation's start, or a new day (closing a day its own row didn't).
-        First, the last close's decision on entries for this bar (``_entry_blocked``), from the state it left."""
+        First, the last close's decision on entries for this bar (``_entry_blocked``), from the state it left.
+        Returns whether the position is late: still held from an earlier day, past that day's flat-by instant."""
         if _isnan(t):
-            return
+            return False
         self.a_blocked = self._entry_blocked()
         self.last_t = t
         if self.ev_state == S_WAIT:
             if not t >= self.a_start:
-                return
+                return False
             start, end = self._day_of(t)
             self.a_S = self.cash
             self.ev_state = S_ACTIVE
             self.peak = self.a_S
             self._new_day(start, end, self.a_S)
-            return
+            return False
         start, end = self._day_of(t)
-        if end != self.day_end:
-            if not self.day_closed:
-                self._close_day(self.last_eq)
-            self._new_day(start, end, self.last_eq)
+        if end == self.day_end:
+            return False
+        if not self.day_closed:
+            self._close_day(self.last_eq)
+        flat_at = self.flat_at
+        self._new_day(start, end, self.last_eq)
+        # no two days share an instant; without `flat_by` both are +inf
+        return self.qty != 0.0 and self.flat_at != flat_at
 
-    def _forced_open(self, o, t, out) -> bool:
+    def _opened_today(self) -> None:
+        """A reversal on a row without prices, where a roll fills. The day only changes on the next row with prices, so
+        where this row starts a new one, the position it closed was late (``flat_gap``), and the new position isn't:
+        the flat-by instant is this row's day's from here on."""
+        if not self.a_table.contains(self.last_t):
+            return
+        start, end, _, _ = self.a_table.bucket(self.a_table.locate(self.last_t))
+        flat_at = self._flat_instant(start, end)
+        if end != self.day_end and flat_at != self.flat_at:
+            self.flat_at, self.a_gap = flat_at, 1.0
+
+    def _forced_open(self, o, t, out, late) -> bool:
         """§3.2 step 0 / D6: a forced flatten at the open, before any entry: a breach pending from the last close or
-        from a flatten that couldn't fill (``account``), else a position on a bar that ends after today's flat-by
-        instant (``flat_time``, W0962). Returns whether one filled; an ``account`` flatten whose ticked price
+        from a flatten that couldn't fill (``account``), else a position held from an earlier day past that day's
+        flat-by instant (``late``: its last rows are missing), or on a bar that ends after today's (``flat_time``, W0962). A
+        reversal waiting for this open, which the rules allow, closes a position from an earlier day itself: only
+        ``flat_gap`` says it was late. Returns whether one filled; an ``account`` flatten whose ticked price
         overflows is tried again at the next open."""
         if self.qty == 0.0 or _isnan(t):
             self.force_pend = False
             return False
+        if late:
+            if not self.force_pend and self.pend != 0.0 and not self._rests() and self._entry_allowed(t):
+                self.a_gap = 1.0
+                return False
+            self.a_blocked = True  # no entry on the bar that opens with this flatten
         if self.force_pend:
             reason = ACCOUNT_EXIT
-        elif t + self.a_bar > self.flat_at:
+        elif late or t + self.a_bar > self.flat_at:
             reason, self.a_gap = FLAT_TIME, 1.0
         else:
             return False
@@ -5763,7 +6000,7 @@ class Broker:
                 why = LIQUIDATION
             return fill, why, (self.target if why == TARGET else stop), k
         if fill_bar:
-            fill, why = self._fill_bar_decide(path, seg, start, bar.h, bar.l)
+            fill, why, _ = self._fill_bar_decide(path, seg, start, bar.h, bar.l)
             if why == TARGET:
                 level = self.target
             elif why == LIQUIDATION:
@@ -6078,6 +6315,21 @@ def lot_units(u, lot):
     return ticks_to_price(n, scale[0], scale[1])
 
 
+LOT_NOISE = 2.0 ** -20  # of a lot: a difference this small is the rounding of ``units + order``, never an order
+
+
+def lot_noise(d, target, lot) -> bool:
+    """Whether the order ``d``, a ``target`` in whole lots less the units held, is only float noise: the units already
+    are that many lots. A fill leaves ``units + order`` at most half an ulp of the larger one off its lots: under
+    ``LOT_NOISE`` of a lot for positions up to 2^32 lots, while a real order is a lot or more. A target of 0 always
+    trades, so a close is exact. Rust: `portfolio::lot_noise`."""
+    return target != 0.0 and d != 0.0 and lot > 0.0 and abs(d) <= lot * LOT_NOISE  # False for a NaN lot
+
+
+ORDER_NOISE = 2.0 ** -40  # of an instrument's share of the account's size, or of that size in an instrument already
+# held: money this small is the rounding of the account's sums, never an order. On random portfolios the rounding stays below 1e-14 and real orders start at 1e-11
+
+
 def solve_equity(T, w, c, idx, k, cost, base=None) -> float:
     """The equity left after a rebalance's costs (design 0015, §5.3): the fixed
     point of ``f(x) = T - sum_i cost(i, w_i * x - c_i)`` over the lanes
@@ -6131,7 +6383,8 @@ class Portfolio:
          (long only, ``max_gross <= 1``) the buys are scaled by one factor
          when the cash after the sells can't pay for them (W0906):
          ``k = (cash - F) / (needed - F)``, with ``F`` the buys' per-order
-         commissions, which don't shrink with the quantity.
+         commissions, which don't shrink with the quantity. Cash that is only
+         rounding (``ORDER_NOISE``) buys nothing.
     At the close:
       2. a delisting lane holding units closes at the close (``delist_*``);
       3. each present lane with a non-NaN close marks to it; equity is cash
@@ -6179,6 +6432,7 @@ class Portfolio:
         self.mark: list = []      # the last non-NaN close; NaN before the first
         self.pending: list = []   # the order waiting for the next open (units, signed)
         self.pend_comm: list = []  # its commission, with cost_basis="pre_trade"
+        self.pend_lot: list = []  # with absent="last_close", the lot it was sized with (0: none)
         self.missed: list = []
         # per-lane scratch, sized with the lanes
         self._w: list = []
@@ -6188,6 +6442,7 @@ class Portfolio:
         self._comm: list = []
         self._idx: list = []
         self._lot: list = []
+        self._dust = 0.0  # `ORDER_NOISE` of the account's size on this decision (times a weight: `_noise`)
         # account
         self.cash = float(capital)
         self.last_t = NAN
@@ -6203,7 +6458,8 @@ class Portfolio:
         """Grow to ``n`` lanes; each new lane holds nothing and has no mark."""
         while self.n < n:
             for arr, v in ((self.units, 0.0), (self.mark, NAN), (self.pending, 0.0), (self.pend_comm, 0.0),
-                           (self.missed, 0.0), (self._w, 0.0), (self._c, 0.0), (self._px, NAN), (self._q, 0.0),
+                           (self.pend_lot, 0.0), (self.missed, 0.0), (self._w, 0.0), (self._c, 0.0),
+                           (self._px, NAN), (self._q, 0.0),
                            (self._comm, 0.0), (self._idx, 0), (self._lot, NAN)):
                 arr.append(v)
             self.n += 1
@@ -6214,7 +6470,9 @@ class Portfolio:
     # the account: cash, the last timestamp, the costs and borrow so far, the
     # stopped and liquidating flags, and the scaled, clipped and shortfall
     # counters. The scratch arrays (`_w` ... `_idx`) are rewritten before they
-    # are read on every row, so they are not state.
+    # are read on every row, so they are not state. With absent="last_close" (never
+    # live from Python) and an order waiting that was sized in lots, 2 is added to
+    # the stopped flag and each lane's lot follows the counters.
     _LANE = ("units", "mark", "pending", "pend_comm", "missed")
 
     def save(self, w) -> None:
@@ -6224,10 +6482,15 @@ class Portfolio:
                 w.f64(getattr(self, name)[j])
         for v in (self.cash, self.last_t, self.costs, self.borrowed):
             w.f64(v)
-        w.bool(self.stopped)
+        lots = [self.pend_lot[j] if self.pending[j] != 0.0 else 0.0 for j in range(self.n)]
+        kept = any(v != 0.0 for v in lots)
+        w.u8(int(self.stopped) + 2 * kept)
         w.bool(self.liquidating)
         for v in (self.scaled, self.clipped, self.shortfalls):
             w.u64(v)
+        if kept:
+            for v in lots:
+                w.f64(v)
 
     def load(self, r, lanes: int) -> None:
         """Load into a fresh portfolio of ``lanes`` lanes (the stream's); another count is corrupt."""
@@ -6237,8 +6500,12 @@ class Portfolio:
             for name in self._LANE:
                 getattr(self, name)[j] = r.f64()
         self.cash, self.last_t, self.costs, self.borrowed = r.f64(), r.f64(), r.f64(), r.f64()
-        self.stopped, self.liquidating = r.bool(), r.bool()
+        flags = r.u8()
+        r.check(flags <= (3 if self.last_close else 1), "a flag that is neither 0 nor 1")
+        self.stopped, self.liquidating = flags & 1 == 1, r.bool()
         self.scaled, self.clipped, self.shortfalls = r.u64(), r.u64(), r.u64()
+        if flags & 2:
+            self.pend_lot[:] = [r.f64() for _ in range(n)]
 
     # --- pieces --------------------------------------------------------------------
     def _p(self, x) -> float:
@@ -6264,29 +6531,66 @@ class Portfolio:
         return ((a * 1.0) * abs(px)) * self.c_rate + a * self.c_unit + self.c_order
 
     def _cost(self, i, d) -> float:
-        """The cost of trading notional ``d`` (signed) in lane ``i`` at ``_px[i]``:
-        commission at the fill price plus the adverse move on every unit."""
-        px = self._px[i]
-        if not self._p(px) > 0.0:
-            q, side = self._closing(i)
-        elif d == 0.0:
-            return 0.0
-        else:
-            q = abs(d) / self._p(px)
-            side = 1.0 if d > 0.0 else -1.0
-        return self._comm_at(q, self._p(px + side * self.adv)) + self._money(q, self.adv)
+        """The cost of trading notional ``d`` (signed) in lane ``i`` at ``_px[i]``: ``_commission`` plus the adverse
+        move on every unit."""
+        q, side = self._trade(i, d)
+        return 0.0 if q == 0.0 else self._comm_at(q, self._p(self._px[i] + side * self.adv)) + self._money(q, self.adv)
 
     def _commission(self, i, d) -> float:
-        """The commission part of ``_cost`` (the pre-trade basis books it on each fill)."""
-        px = self._px[i]
-        if not self._p(px) > 0.0:
-            q, side = self._closing(i)
-        elif d == 0.0:
+        """The commission part of ``_cost``, at the fill price (the pre-trade basis books it on each fill)."""
+        q, side = self._trade(i, d)
+        return 0.0 if q == 0.0 else self._comm_at(q, self._p(self._px[i] + side * self.adv))
+
+    def _pre_cost(self, i, d) -> float:
+        """What the order for a change of ``d`` of money in lane ``i`` is charged on the pre-trade basis: the
+        commission estimated before the costs, in ``_comm``, or its own if there was none, plus the adverse move on
+        its units."""
+        q, side = self._trade(i, d)
+        if q == 0.0:
             return 0.0
-        else:
-            q = abs(d) / self._p(px)
-            side = 1.0 if d > 0.0 else -1.0
-        return self._comm_at(q, self._p(px + side * self.adv))
+        comm = self._comm[i] if self._comm[i] != 0.0 else self._comm_at(q, self._p(self._px[i] + side * self.adv))
+        return comm + self._money(q, self.adv)
+
+    def _trade(self, i, d) -> tuple:
+        """The units and the side that a change of ``d`` of money in lane ``i`` pays for: without a commission per
+        order, ``d`` as it is; with one, the order that ``d`` makes (§14). At a price at or below 0 a notional gives no
+        number of units, and the only order is the one that closes the lane (LUC-173)."""
+        p = self._p(self._px[i])
+        if not p > 0.0:
+            return self._closing(i)
+        if d == 0.0:
+            return 0.0, 1.0
+        q = self._order(i, d, p) if self.c_order != 0.0 else 0.0 if self._noise(i, d) else d / p
+        return abs(q), 1.0 if q > 0.0 else -1.0
+
+    def _order(self, i, d, p) -> float:
+        """The order, in units, for a change of ``d`` of money in lane ``i`` at the price ``p``: with a lot, the target
+        rounded to it less the units held. 0 for noise, and for an order that the minimum notional drops. ``_decide``
+        does the same with its last targets."""
+        u, lot, q = self.units[i], self._lot[i], d / p
+        if not (_isnan(lot) or lot == 0.0):
+            target = 0.0 if self._w[i] == 0.0 else lot_units(u + q, lot)
+            q = target - u
+            if _isnan(q) or lot_noise(q, target, lot):  # NaN: a lot that can't be applied makes no order
+                return 0.0
+        elif self._noise(i, d):
+            return 0.0
+        return 0.0 if self.min_notional > 0.0 and abs(self._money(q, self._px[i])) < self.min_notional else q
+
+    def _noise(self, i, d) -> bool:
+        """Whether an order for ``d`` of money in lane ``i`` is only float noise: the lane is at its target already, and
+        the target, its weight's share of the account's sum, is rounded as that sum is. In a lane that holds units, so
+        is what is worth no more than the rounding of the whole account: a small position keeps the rounding of a large
+        one it was cut from. No order is sent for it and it costs nothing. A target of 0 always trades, so a close is
+        exact, and so does an opening from 0 units. ``d`` is from the units held, so steps too small to trade add up.
+        With a lot, an order is whole lots, however little they are worth: ``d`` is noise if it makes none."""
+        w, u, lot = abs(self._w[i]), self.units[i], self._lot[i]
+        if not (w != 0.0 and abs(d) <= self._dust * (1.0 if u != 0.0 and w < 1.0 else w)):
+            return False
+        if _isnan(lot) or lot == 0.0:
+            return True
+        target = lot_units(u + d / self._p(self._px[i]), lot)
+        return target == u or lot_noise(target - u, target, lot)
 
     def _closing(self, i) -> tuple:
         """The units and the side of closing lane ``i``: the only order at a price at or below 0 (LUC-173), where a
@@ -6375,7 +6679,13 @@ class Portfolio:
             need = needed.value()
             if any_buy and need - self.cash > SHORTFALL_TOL * need:
                 f = fixed.value()
-                k = (self.cash - f) / (need - f) if self.cash > f else 0.0
+                size = _Neumaier()  # the account's size, which the cash was rounded on (not what the buys need)
+                size.add(abs(self.cash))
+                for j in range(n):
+                    if self.units[j] != 0.0:
+                        size.add(abs(self._money(self.units[j], self.mark[j])))
+                spare = self.cash - f
+                k = spare / (need - f) if spare > ORDER_NOISE * size.value() else 0.0  # noise: the cash has run out
                 self.shortfalls += 1
         for j in range(n):
             if q[j] > 0.0:
@@ -6387,7 +6697,10 @@ class Portfolio:
                     # (the order is that position minus the units held), and the buy is dropped below the
                     # minimum notional at the close it was sized at (the lane's mark, before this row marks)
                     if not (_isnan(lot[j]) or lot[j] == 0.0):
-                        qj = lot_units(self.units[j] + qj, lot[j]) - self.units[j]
+                        target = lot_units(self.units[j] + qj, lot[j])
+                        qj = target - self.units[j]
+                        if lot_noise(qj, target, lot[j]):
+                            qj = 0.0
                         if _isnan(qj):
                             self._lot_failed(j)
                     if qj > 0.0 and self.min_notional > 0.0 and abs(self._money(qj, self.mark[j])) < self.min_notional:
@@ -6551,11 +6864,12 @@ class Portfolio:
             oj[nl:] = acct
 
     def _lots(self, present, lot) -> list:
-        """Each lane's lot on this row: its ``lot`` arg if present, else NaN
-        (fractional: an absent lane's arg isn't read). Scratch, sized with the lanes."""
+        """Each lane's lot on this row: its ``lot`` arg if present. An absent lane's arg isn't read: with
+        ``absent="last_close"``, where it can still trade, its lot is the one its order was sized with; else 0
+        (fractional). Scratch, sized with the lanes."""
         lots = self._lot
         for j in range(self.n):
-            lots[j] = lot[j] if present[j] else NAN
+            lots[j] = lot[j] if present[j] else self.pend_lot[j]
         return lots
 
     def _rebalancing(self, present, reb) -> bool:
@@ -6605,6 +6919,7 @@ class Portfolio:
         ww, cv, px, q, comm, idx = self._w, self._c, self._px, self._q, self._comm, self._idx
         part = 0  # participating lanes, in lane order, go to idx[:part]
         clipped = False
+        self._dust = 0.0
         most = _Neumaier()  # LUC-173: the equity plus every holding's size, at least what the targets are sized on
         most.add(equity)
         for j in range(n):
@@ -6665,6 +6980,7 @@ class Portfolio:
                     held.add(v)
         if equity <= 0.0:
             return NAN  # a bust account doesn't rebalance (step 6 liquidates it)
+        self._dust = ORDER_NOISE * most.value()
         T, base = equity - held.value(), None
         closes = unpriced  # with nothing to size with, the targets of 0 still close
         if self.whole and not unpriced:  # LUC-176; a row with a price at or below 0 keeps LUC-173's rule
@@ -6676,11 +6992,17 @@ class Portfolio:
             return self._only_closes(k, equity) if closes else NAN
         if self.pre_trade:
             x_cost = T if base is None else base(T)
-            acc = _Neumaier()
-            for m in range(k):
-                i = idx[m]
-                acc.add(self._cost(i, ww[i] * x_cost - cv[i]))
-            v_after = T - acc.value()
+            if self.c_order != 0.0:  # set aside what the orders are charged: the costs can make or undo one (§14)
+                for m in range(k):
+                    i = idx[m]
+                    comm[i] = self._commission(i, ww[i] * x_cost - cv[i])
+                v_after = solve_equity(T, ww, cv, idx, k, self._pre_cost, base)
+            else:
+                acc = _Neumaier()
+                for m in range(k):
+                    i = idx[m]
+                    acc.add(self._cost(i, ww[i] * x_cost - cv[i]))
+                v_after = T - acc.value()
         else:
             v_after = (solve_equity(T, ww, cv, idx, k, self._cost) if base is None else
                        solve_equity(T, ww, cv, idx, k, self._cost, base))
@@ -6702,21 +7024,29 @@ class Portfolio:
             # at this close is dropped (the lane keeps its units)
             # (a lane at a price at or below 0 is here only to be closed: its target is 0 units)
             p = self._p(px[i])
-            d = (lot_units((ww[i] * v_after) / p, lot[i]) if p > 0.0 else 0.0) - self.units[i]
+            target = lot_units((ww[i] * v_after) / p, lot[i]) if p > 0.0 else 0.0
+            d = target - self.units[i]
+            whole = not (_isnan(lot[i]) or lot[i] == 0.0)
+            if lot_noise(d, target, lot[i]) if whole else self._noise(i, self._money(d, px[i])):
+                d = 0.0
             # a lot in use that can't be applied: no order, counted; without a lot a NaN order stays NaN
-            lot_nan = _isnan(d) and not (_isnan(lot[i]) or lot[i] == 0.0)
+            lot_nan = _isnan(d) and whole
             if lot_nan:
                 self._lot_failed(i)
             if lot_nan or (d != 0.0 and self.min_notional > 0.0
                              and abs(self._money(d, px[i])) < self.min_notional):
                 d = 0.0
             if self.pre_trade:
-                comm[i] = self._commission(i, ww[i] * x_cost - cv[i])
+                if self.c_order == 0.0:
+                    comm[i] = self._commission(i, ww[i] * x_cost - cv[i])
+                elif comm[i] == 0.0 and d != 0.0:  # an order that only the costs make pays its own commission
+                    comm[i] = self._comm_at(d, self._p(px[i] + (self.adv if d > 0.0 else -self.adv)))
             if self.at_close:
                 q[i] = d
             else:
                 self.pending[i] = d
                 self.pend_comm[i] = comm[i] if self.pre_trade else 0.0
+                self.pend_lot[i] = lot[i] if self.last_close and whole else 0.0
         return traded.value() / equity
 
 
@@ -7524,6 +7854,18 @@ class PyStream:
         r.finish()
         return s
 
+    @classmethod
+    def kernels_in(cls, ir, data) -> list:
+        """The kernels, one per node, in ``data``, a snapshot either engine just made of a stream of ``ir``. What comes
+        after them (events, a chain's stage) isn't read, so a futures program needs no chain."""
+        s = cls(ir)
+        r, _, _ = _snap.open_snapshot(data, _snap.KIND_STREAM, _snap.header_of(data)["fingerprint"],
+                                      [i for i, _ in s._times])
+        for _ in s._times:
+            _load_time(r)
+        s.rows.load(r)
+        return s.rows.fns
+
     def update(self, inputs) -> float:
         """One tick; the first output (the only one for most signals)."""
         inputs = [float(v) for v in inputs]  # what isn't a number is refused here, before any node runs
@@ -7561,6 +7903,8 @@ class PyStream:
         for t in range(T):
             for k, (_, h) in enumerate(ends):
                 pos[k] = self._push_table(k, events[k][1], pos[k], h[t])
+            for k, (tt, h) in enumerate(ends):  # as `update` does; a warmup it refuses is undone
+                self.sources[k].check_actions(k, None, float(tt[t]), float(h[t]))
             vals = self._run([c[t] for c in columns], [(float(tt[t]), float(h[t])) for tt, h in ends])
             out[:, t] = [vals[o] for o in self.ir.outputs]
             if adjust is not None:

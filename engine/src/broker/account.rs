@@ -60,7 +60,7 @@ pub(crate) struct AccountRules {
     flat_value: f64,
     flat: Option<FlatBy>,
     daily: f64,
-    realized: bool,
+    pub(super) realized: bool,
     daily_fails: bool,
     dd: f64,
     trail: f64,
@@ -159,8 +159,8 @@ impl Default for Evaluation {
         Evaluation { state: S_WAIT, day: 0.0, day_end: NAN, day_start: NAN, day_cash: NAN, s: NAN, peak: NAN,
                      trades: 0.0, tdays: 0.0, best_day: f64::NEG_INFINITY, last_eq: NAN, flat_at: NAN,
                      cursor_t: NAN, last_t: NAN, day_closed: false, filled_today: false, force_pend: false,
-                     passed_once: false, cursor: None, blocked: false, refused: 0.0, cut: 0.0, amb: 0.0, gap: 0.0,
-                     event: 0.0, low: f64::INFINITY, fill: NAN }
+                     passed_once: false, cursor: None, blocked: false, refused: 0.0, cut: 0.0, amb: 0.0,
+                     gap: 0.0, event: 0.0, low: f64::INFINITY, fill: NAN }
     }
 }
 
@@ -284,14 +284,21 @@ impl Broker {
         py_min(peak - r.dd, r.lock)
     }
 
+    /// The realized balance: the cash less what futures rolls moved into it of the open trade's profit (design 0038,
+    /// §4.1), which counts once the trade closes. The commissions and the rolls' costs paid are in it.
+    fn settled(&self) -> f64 {
+        self.cash - self.roll_cash
+    }
+
     /// The daily floor (D3): the day's starting equity less the limit, NaN without a daily rule; with
-    /// `basis="realized"` on the cash at the day's roll, and no level on the path (NaN unless `shown`).
+    /// `basis="realized"` on the cash (the realized balance at the day's start, and what rolls moved into the cash
+    /// for the open trade), and no level on the path (NaN unless `shown`).
     fn floor_f(&self, shown: bool) -> f64 {
         let Some(r) = self.rules() else { return NAN };
         if r.daily.is_nan() || (r.realized && !shown) {
             return NAN;
         }
-        (if r.realized { self.ev.day_cash } else { self.ev.day_start }) - r.daily
+        (if r.realized { self.ev.day_cash + self.roll_cash } else { self.ev.day_start }) - r.daily
     }
 
     /// §3.3: the price at which equity meets `h` with the position, average and cash now; on a tick grid rounded
@@ -325,7 +332,12 @@ impl Broker {
 
     /// (the account level, its rule): the nearer of `A(F)` and `A(T)`, the drawdown at a tie (§3.3).
     fn a_nearer(&self, t: f64) -> (f64, f64) {
-        let (a_f, a_t) = (self.a_level(self.floor_f(false)), self.a_level(t));
+        self.nearer_of(self.floor_f(false), t)
+    }
+
+    /// `a_nearer` with the daily floor `f`.
+    fn nearer_of(&self, f: f64, t: f64) -> (f64, f64) {
+        let (a_f, a_t) = (self.a_level(f), self.a_level(t));
         if a_f.is_nan() {
             return (a_t, EV_DRAWDOWN);
         }
@@ -340,7 +352,7 @@ impl Broker {
     }
 
     /// The rule `equity` reaches (the drawdown first), 0 for none; with `basis="realized"` the daily rule is
-    /// checked on the cash at exit fills only, and never again on a day it has paused.
+    /// checked on the realized balance at exit fills and rolls only, and never again on a day it has paused.
     fn reached(&self, equity: f64, exit_fill: bool) -> f64 {
         let Some(r) = self.rules() else { return 0.0 };
         if !r.dd.is_nan() && equity <= self.threshold(self.ev.peak) {
@@ -349,7 +361,7 @@ impl Broker {
         let paused = self.ev.state == S_PAUSED && !planted(Bug::AccountPausedLimitFiresAgain);
         if !r.daily.is_nan() && !paused {
             if r.realized {
-                if exit_fill && self.cash - self.ev.day_cash <= -r.daily {
+                if exit_fill && self.settled() - self.ev.day_cash <= -r.daily {
                     return EV_DAILY;
                 }
             } else if equity <= self.floor_f(false) {
@@ -442,6 +454,13 @@ impl Broker {
         }
     }
 
+    /// Whether the next row starts a new day: this day was closed by its own row, or the last row, one without
+    /// prices, reaches its end.
+    fn day_over(&self) -> bool {
+        let Some(r) = self.rules() else { return false };
+        self.ev.day_closed || self.ev.last_t + r.bar >= self.ev.day_end
+    }
+
     /// §3.2 step 5 (D6): whether no entry can fill on the next bar, decided at the last row from what it knows.
     fn entry_blocked(&self) -> bool {
         let Some(r) = self.rules() else { return false };
@@ -452,7 +471,7 @@ impl Broker {
             return self.ev.state == S_PAUSED && !self.ev.day_closed;
         }
         let ev = &self.ev;
-        if ev.day_closed || ev.last_t + r.bar >= ev.day_end {
+        if self.day_over() {
             return false;
         }
         ev.state == S_PAUSED || (r.max_trades != 0.0 && ev.trades >= r.max_trades)
@@ -475,9 +494,20 @@ impl Broker {
         !refused
     }
 
-    /// The price at which the account would hit the nearer of its limits now (`rule_level`); NaN: none.
+    /// The price at which the account would hit the nearer of its limits on the next bar (`rule_level`); NaN: none.
+    /// Once the day is over (`day_over`) those are the next day's: its daily floor starts from the equity at the last
+    /// close with prices, and an end-of-day trail has moved with it, as `account_roll` does on the next row.
     pub(super) fn rule_level(&self) -> f64 {
-        if self.armed() && self.qty != 0.0 { self.a_nearer(self.threshold(self.ev.peak)).0 } else { NAN }
+        let Some(r) = self.rules() else { return NAN };
+        if !self.armed() || self.qty == 0.0 {
+            return NAN;
+        }
+        if !self.day_over() {
+            return self.a_nearer(self.threshold(self.ev.peak)).0;
+        }
+        let peak = if r.trail == 1.0 { py_max(self.ev.peak, self.ev.last_eq) } else { self.ev.peak };
+        let floor = if r.realized { NAN } else { self.ev.last_eq - r.daily };
+        self.nearer_of(floor, self.threshold(peak)).0
     }
 
     /// The account block's outputs at their fixed positions, with the state now and the bar's `equity` at the
@@ -530,13 +560,32 @@ impl Broker {
         }
     }
 
+    /// The trading days so far, and whether today is one (`min_days`).
+    pub(super) fn trading_days(&self) -> (f64, bool) {
+        (self.ev.tdays, self.ev.filled_today)
+    }
+
+    /// Puts `trading_days` back.
+    pub(super) fn set_trading_days(&mut self, days: (f64, bool)) {
+        (self.ev.tdays, self.ev.filled_today) = days;
+    }
+
+    /// Whether the account rules let an entry fill on the bar at `t` (`refuse_entry`).
+    fn entry_allowed(&self, t: f64) -> bool {
+        let Some(r) = self.rules() else { return true };
+        let ev = &self.ev;
+        !ev.blocked && self.trading() && !(t + r.bar > ev.flat_at)
+            && !(r.max_trades != 0.0 && ev.trades >= r.max_trades)
+    }
+
     /// §3.2 step 1: an entry fill on the bar at `t` is refused (and counted, W0959) when the last close blocked
-    /// entries, and, as the backstop of that decision, when what the close couldn't know refuses it.
+    /// entries, and, as the backstop of that decision, when what the close couldn't know refuses it, or when this open
+    /// closed a position held too long from an earlier day (a resting entry fills from the bar after).
     pub(super) fn refuse_entry(&mut self, t: f64) -> bool {
-        let Some(r) = self.rules() else { return false };
-        let (bar, max_trades) = (r.bar, r.max_trades);
-        if !self.ev.blocked && self.trading() && !(t + bar > self.ev.flat_at)
-            && !(max_trades != 0.0 && self.ev.trades >= max_trades) {
+        if self.rules().is_none() {
+            return false;
+        }
+        if self.entry_allowed(t) {
             return false;
         }
         if self.armed() {
@@ -586,7 +635,7 @@ impl Broker {
     fn new_day(&mut self, start: f64, end: f64, equity: f64) {
         self.ev.day_end = end;
         self.ev.day_start = equity;
-        self.ev.day_cash = self.cash;
+        self.ev.day_cash = self.settled();
         self.ev.trades = 0.0;
         if self.ev.state == S_PAUSED && !planted(Bug::AccountPausedDayCarried) {
             self.ev.state = S_ACTIVE;
@@ -636,51 +685,86 @@ impl Broker {
     }
 
     /// §3.2 step 0 on a stepped row: the evaluation's start, or a new day (closing a day its own row didn't).
-    /// First, the last close's decision on entries for this bar, from the state it left.
-    pub(super) fn account_roll(&mut self, t: f64) {
-        let Some(r) = self.rules() else { return };
+    /// First, the last close's decision on entries for this bar, from the state it left. Returns whether the
+    /// position is late: still held from an earlier day, past that day's flat-by instant.
+    pub(super) fn account_roll(&mut self, t: f64) -> bool {
+        let Some(r) = self.rules() else { return false };
         let a_start = r.start;
         if t.is_nan() {
-            return;
+            return false;
         }
         self.ev.blocked = self.entry_blocked();
         self.ev.last_t = t;
         if self.ev.state == S_WAIT {
             if !(t >= a_start) {
-                return;
+                return false;
             }
-            let Some((start, end)) = self.day_of(t) else { return };
+            let Some((start, end)) = self.day_of(t) else { return false };
             self.ev.s = self.cash;
             self.ev.state = S_ACTIVE;
             self.ev.peak = self.ev.s;
             self.new_day(start, end, self.ev.s);
+            return false;
+        }
+        let Some((start, end)) = self.day_of(t) else { return false };
+        if end == self.ev.day_end {
+            return false;
+        }
+        if !self.ev.day_closed {
+            if planted(Bug::AccountLateDayClosedOnNextClose) {
+                self.ev.day_closed = true;
+            } else {
+                self.close_day(self.ev.last_eq);
+            }
+        }
+        let flat_at = self.ev.flat_at;
+        self.new_day(start, end, self.ev.last_eq);
+        // no two days share an instant; without `flat_by` both are +inf
+        self.qty != 0.0 && self.ev.flat_at != flat_at
+    }
+
+    /// A reversal on a row without prices, where a roll fills. The day only changes on the next row with prices, so
+    /// where this row starts a new one, the position it closed was late (`flat_gap`), and the new position isn't: the
+    /// flat-by instant is this row's day's from here on.
+    pub(super) fn opened_today(&mut self) {
+        let Some(r) = self.rules() else { return };
+        let t = self.ev.last_t;
+        if !r.table.contains(t) {
             return;
         }
-        let Some((start, end)) = self.day_of(t) else { return };
-        if end != self.ev.day_end {
-            if !self.ev.day_closed {
-                if planted(Bug::AccountLateDayClosedOnNextClose) {
-                    self.ev.day_closed = true;
-                } else {
-                    self.close_day(self.ev.last_eq);
-                }
-            }
-            self.new_day(start, end, self.ev.last_eq);
+        let mut c = r.table.locate(t);
+        if !r.table.seek(&mut c, t) {
+            return;
+        }
+        let at = r.table.at(&c);
+        let flat_at = self.flat_instant(at.start, at.end);
+        if at.end != self.ev.day_end && flat_at != self.ev.flat_at {
+            self.ev.flat_at = flat_at;
+            self.ev.gap = 1.0;
         }
     }
 
     /// §3.2 step 0 / D6: a forced flatten at the open, before any entry: a breach pending (`account`), else a
-    /// position on a bar that ends after today's flat-by instant (`flat_time`, W0962). Returns whether one filled.
-    pub(super) fn forced_open(&mut self, o: f64, t: f64, overflow: &mut Overflow, row: usize) -> bool {
+    /// position held from an earlier day past that day's flat-by instant (`late`: its last rows are missing), or on a bar that
+    /// ends after today's (`flat_time`, W0962). A reversal waiting for this open, which the rules allow, closes a
+    /// position from an earlier day itself: only `flat_gap` says it was late. Returns whether one filled.
+    pub(super) fn forced_open(&mut self, o: f64, t: f64, late: bool, overflow: &mut Overflow, row: usize) -> bool {
         let Some(r) = self.rules() else { return false };
         let bar = r.bar;
         if self.qty == 0.0 || t.is_nan() {
             self.ev.force_pend = false;
             return false;
         }
+        if late {
+            if !self.ev.force_pend && self.pend != 0.0 && !self.rests() && self.entry_allowed(t) {
+                self.ev.gap = 1.0;
+                return false;
+            }
+            self.ev.blocked = true; // no entry on the bar that opens with this flatten
+        }
         let reason = if self.ev.force_pend {
             ACCOUNT_EXIT
-        } else if t + bar > self.ev.flat_at {
+        } else if late || t + bar > self.ev.flat_at {
             self.ev.gap = 1.0;
             FLAT_TIME
         } else {
@@ -832,7 +916,7 @@ impl Broker {
         }
         let (fill, why, level) = if fill_bar {
             let (fill, why) = match self.fill_bar_decide(&path, seg, start, bar.h, bar.l) {
-                Some((f, w)) => (Some(f), w),
+                Some((f, w, _)) => (Some(f), w),
                 None => (None, 0.0),
             };
             let level = if why == TARGET {

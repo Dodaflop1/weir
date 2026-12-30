@@ -168,7 +168,8 @@ pub(crate) struct Need {
 /// the actions visible but not yet effective, and the factors so far. An action (`effective`, split `q`, cash `D`,
 /// `roll`) is taken when it becomes visible and is due on the first row starting at or after its `effective` time:
 /// on that row `q` and `roll` multiply into their products and into the row's step (`q / roll`), and the cash
-/// amounts are summed into the row's `D`. Due actions are folded in order of `effective`, then in the order taken,
+/// amounts are summed into the row's `D`, each first divided by the `q` of the splits due on the row that take effect
+/// after it (`D` is per share trading on the row). Due actions are folded in order of `effective`, then in the order taken,
 /// with `*`, `/` and `+` only. Every factor starts at 1 on the lane's first row (its start `first`): an action
 /// effective at or before it is absorbed, whenever it becomes visible.
 ///
@@ -244,6 +245,19 @@ impl Adjust {
                 Ordering::Equal
             }).then(i.cmp(j))
         });
+        // each cash amount in the row's shares: divided by the splits due on the row that take effect after it
+        let (mut later, mut at) = (1.0, 1.0); // the splits after the action, and those at its own time and after
+        let mut next = f64::NAN;
+        for (a, _) in self.pending.iter_mut().take(due).rev() {
+            if a[0] != next {
+                later = at;
+            }
+            next = a[0];
+            at *= a[1];
+            if a[2] != 0.0 {
+                a[2] /= later;
+            }
+        }
         let first = self.first;
         for (a, _) in self.pending.drain(..due) {
             if a[0] <= first {
@@ -821,7 +835,7 @@ pub(crate) struct Source {
     cursors: [Option<Cursor>; 2],
     /// The end of the last row taken.
     pub h: f64,
-    /// The last `known_at` pushed.
+    /// The last `known_at` pushed (an event log's `reported_known_at`).
     last_known: f64,
     /// Period -> the highest revision pushed, in period order.
     revisions: Vec<(f64, f64)>,
@@ -847,6 +861,11 @@ impl Clone for Source {
             ..*self
         }
     }
+}
+
+/// The `known_at` an event was pushed with: the time the vendor gave (`reported`), unless none is kept.
+fn pushed_at(known_at: f64, reported: Option<&f64>) -> f64 {
+    reported.copied().filter(|r| !r.is_nan()).unwrap_or(known_at)
 }
 
 impl Source {
@@ -987,9 +1006,18 @@ impl Source {
     pub fn push(&mut self, seq: u64, known_at: f64, values: &[f64]) -> bool {
         let e = known_at + self.delay;
         let late = e <= self.h;
+        // an action of an event log that no row had taken is on time here, with a time after the last row's end: a late
+        // one pushed after it goes before it, with the other late events, and an on-time one in order of `e`
+        let after = self.queue.iter().rev().take_while(|m| !m.e.is_nan() && (late || m.e > e)).count();
         self.queue.push_back(Meta { e: if late { NAN } else { e }, seq, known_at });
         self.qvals.extend(values.iter().copied());
-        self.last_known = known_at;
+        if after > 0 {
+            let (n, w) = (self.queue.len(), self.width);
+            self.queue.make_contiguous()[n - 1 - after..].rotate_right(1);
+            self.qvals.make_contiguous()[(n - 1 - after) * w..].rotate_right(w);
+        }
+        // an event log's `known_at` of a late event is the time it was used at: the last push is the time pushed
+        self.last_known = self.last_known.max(pushed_at(known_at, values.get(self.nf + 2)));
         let (p, rev) = (values[self.nf], values[self.nf + 1]);
         if !rev.is_nan() && !p.is_nan() {
             // `-0.0` and `0.0` are one period, as in Python's dict (which keeps the first key)
@@ -1160,7 +1188,11 @@ impl Source {
                 r.check(prev.map_or(true, |p| p.e.is_nan() || p.e <= e), "queued events out of order")?;
             }
             if let (true, Some(p)) = (queue, prev) {
-                r.check(p.known_at <= known_at, "queued events out of order")?;
+                // late events of an event log keep its times, those pushed after it theirs
+                let back = |i: usize| vals.len().checked_sub(i).and_then(|j| vals.get(j));
+                let (last, this) = (back(2 * self.width - self.nf - 2), back(self.width - self.nf - 2));
+                let pushed = pushed_at(p.known_at, last) <= pushed_at(known_at, this);
+                r.check(p.known_at <= known_at || (e.is_nan() && pushed), "queued events out of order")?;
             }
             metas.push_back(Meta { e, seq, known_at });
         }
@@ -1200,7 +1232,8 @@ impl Source {
         self.load_events(r, true, &mut q, &mut qv)?;
         self.load_events(r, false, &mut o, &mut ov)?;
         let last = self.last_known;
-        r.check(q.iter().all(|m| m.known_at <= last), "a queued event after the last push")?;
+        let reported = |i: usize| qv.get(i * self.width + self.nf + 2);
+        r.check(q.iter().enumerate().all(|(i, m)| pushed_at(m.known_at, reported(i)) <= last), "a queued event after the last push")?;
         let n = r.len(16)?;
         let mut revisions = Vec::with_capacity(n);
         for _ in 0..n {

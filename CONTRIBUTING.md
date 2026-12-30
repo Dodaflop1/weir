@@ -160,7 +160,7 @@ From then on, every release is [Each release](#each-release) with `CRATES_PUBLIS
 ### Each release
 
 1. Set the same version in `pyproject.toml` (`version`), `engine/Cargo.toml` and `engine-capi/Cargo.toml` (`version`) and `python/weir/__init__.py` (`__version__`), then run `cargo build` at the repository root so `Cargo.lock` picks it up (the build uses `--locked`), and `cargo metadata --format-version 1 --manifest-path engine/fuzz/Cargo.toml` so `engine/fuzz/Cargo.lock` does too (the `audit` workflow uses `--locked`). Commit, open a PR, merge it to `main` with the `wheels` workflow green. Merge this PR by hand, from a branch whose name doesn't start with `luc-`: GitHub runs no workflows on `main` for a PR that auto-merge merged, and a commit without that run can't be released.
-2. Wait until `wheel / macos-arm64` has passed in the `wheels` run on `main` for the merge commit. If it was cancelled because GitHub had no Mac free, re-run the failed jobs of that run. Tag the merge commit and push the tag:
+2. Wait until `wheel / macos-arm64` has passed in the `wheels` run on `main` for the merge commit. If it was cancelled because GitHub had no Mac free, re-run the failed jobs of that run. The `retry-mac.yml` workflow also does this every hour, but only for `main`'s newest commit. Tag the merge commit and push the tag:
 
    ```bash
    git fetch origin main

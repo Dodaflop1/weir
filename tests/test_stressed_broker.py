@@ -29,6 +29,7 @@ sys.path.insert(0, HERE)
 import sweep_factories as sf  # noqa: E402
 import test_account_rules as ta  # noqa: E402
 import test_capacity as tc  # noqa: E402
+import test_margin as tg  # noqa: E402
 import test_snapshots as ts  # noqa: E402
 import test_trade_management as tm  # noqa: E402
 import weir  # noqa: E402
@@ -130,6 +131,14 @@ def account_cases():
     return out + [(f"account wide {seed}", *ta.wide(seed)) for seed in range(12)]
 
 
+def margin_cases():
+    """Design 0022's random strategies: margin and financing, with a volume cap for some, so that what the cap leaves of
+    a stop is liquidated on the same bar."""
+    out = [(f"margin {sp['seed']}", s, df) for sp, s, df, _ in tg.single_corpus()]
+    both = [c for c in out if c[1].margin is not None and c[1].capacity is not None]
+    return both[:12] + [c for c in out if c not in both][:6]
+
+
 def oracle_failures(all_cases, engine, delays=(1, 2, 5)) -> list:
     out = []
     for i, (name, s, df) in enumerate(all_cases):
@@ -225,6 +234,23 @@ class Delay(unittest.TestCase):
         """Design 0037, §9: the delay holds back the orders, not the account's checks."""
         for engine in ENGINES:
             self.assertEqual(oracle_failures(account_cases(), engine), [])
+
+    def test_the_lagged_rules_with_margin(self):
+        self.assertGreater(sum(s.margin is not None and s.capacity is not None for _, s, _ in margin_cases()), 5)
+        for engine in ENGINES:
+            self.assertEqual(oracle_failures(margin_cases(), engine), [])
+
+    def test_the_live_orders_give_the_fills(self):
+        """backtest == live as an executor sees it: a matcher that knows only each step's intents and the next bar
+        makes the fills of the delayed strategy."""
+        n = 0
+        for seed, s, df, _ in [c for c in tc.single_corpus() if tc.tick_of(c[0]) is None][:12]:  # its matcher has no grid
+            p = s._stressed(delay=2)
+            steps, _ = quiet(tc.live_bars, p, df)
+            n += sum(len(st.expected_fills) for st in steps)
+            with self.subTest(seed=seed):
+                self.assertEqual(tc.replay_failures(p, df, steps), [])
+        self.assertGreater(n, 100)
 
     def test_the_corpus_trades(self):
         n = sum(len(quiet(s._stressed(delay=2).backtest, df, engine="python").trades) for _, s, df in cases())
@@ -377,6 +403,31 @@ class AcrossASplit(unittest.TestCase):
             for engine in ENGINES:
                 b = quiet(s.backtest, df, engine=engine).bars
                 self.assertEqual((b["stop"][3], b["target"][3]), (stop_, target))
+
+
+    def test_a_stop_limits_rounding_cannot_cross_it(self):
+        """A stop-limit with both levels at one price: a split's rounding keeps the limit on its stop's side, as it does
+        for one already resting, whatever form each level has. So it's placed, not refused (W0955)."""
+        P = Price(tick=0.01)
+        from weir import as_float
+
+        def rules(kind):
+            def fn(open: P, high: P, low: P, close: P, sig: Ratio, lv: P) -> Orders:
+                a, b = (as_float(lv) if k == "f" else lv for k in kind)
+                return Orders(entry=sig, entry_type=stop_limit(a, b))
+            return fn
+        for side in (1.0, -1.0):
+            px = np.array([100.0, 100.0, 33.0, 33.0, 33.0]) if side > 0.0 else np.array([100.0, 100.0, 34.0, 34.0, 34.0])
+            df = pd.DataFrame({"open": px, "high": px, "low": px, "close": px, "sig": [side, 0.0, 0.0, 0.0, 0.0],
+                               "lv": 100.0, "_split": [1.0, 1.0, 3.0, 1.0, 1.0]})
+            want = 33.34 if side > 0.0 else 33.33
+            for kind in ("tt", "tf", "ft", "ff"):
+                s = Strategy(rules(kind), "sl", splits=True)._stressed(delay=2)
+                for engine in ENGINES:
+                    b = quiet(s.backtest, df, engine=engine).bars
+                    with self.subTest(side=side, kind=kind, engine=engine):
+                        self.assertEqual(b["stop_limit_refused"].sum(), 0.0)
+                        self.assertEqual((b["entry_stop"][2], b["entry_limit"][2]), (want, want))
 
 
 # ----------------------------------------------------------------------------- the worst fill (§3.3)
@@ -583,7 +634,7 @@ class Guarantees(unittest.TestCase):
 
     @unittest.skipUnless("rust" in ENGINES, "needs the Rust engine")
     def test_rust_equals_python(self):
-        for i, (name, s, df) in enumerate(cases() + panel_cases() + account_cases()):
+        for i, (name, s, df) in enumerate(cases() + panel_cases() + account_cases() + margin_cases()):
             p = s._stressed(**self.HOW[i % 4])
             with self.subTest(name, how=self.HOW[i % 4]):
                 self.assertTrue(same(matrix(quiet(p.backtest, df, engine="rust")),
@@ -727,6 +778,7 @@ class Results(unittest.TestCase):
         capacity it rebuilds each fill's impact from its price, and raises where that isn't the broker's."""
         n = 0
         corpus = cases() + [(f"capacity {seed}", s, df) for seed, s, df, _ in tc.single_corpus()[:12]]
+        corpus += margin_cases()
         for name, s, df in corpus:
             for how in ({"worst_fill": True}, {"delay": 2}):
                 res = quiet(s._stressed(**how).backtest, df, engine="python")
@@ -845,7 +897,7 @@ class PlantedBugs(unittest.TestCase):
             self.assertTrue(any(x[0].startswith("a target") for x in self.table()))
 
     def test_both_touched_still_nearer_the_open(self):
-        with mock.patch.object(ep, "worst_exit", ep.path_exit):
+        with mock.patch.object(ep, "worst_exit_at", ep.path_exit_at):
             self.assertTrue(any(x[0].startswith("both, the high nearer") for x in self.table()))
 
     def test_the_delay_not_carried_through_with_entries(self):
