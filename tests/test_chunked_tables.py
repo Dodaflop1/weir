@@ -52,7 +52,8 @@ def rows(df):
 def every_index(n=40):
     """The times of ``n`` daily bars in each type that ``clock.time_index`` reads."""
     t = pd.date_range("2024-01-01", periods=n, freq="D", name="when")
-    out = [t, t.tz_localize("Europe/Malta"), pd.Index(t.date), t.to_period("D")]
+    out = [t, t.tz_localize("Europe/Malta"), pd.Index(t.date, name="when"), t.to_period("D"),
+           pd.Index(t.to_pydatetime(), dtype=object, name="when")]
     if pa is not None and hasattr(pd, "ArrowDtype"):
         out += [t.astype(pd.ArrowDtype(pa.timestamp("us"))),
                 t.tz_localize("UTC").astype(pd.ArrowDtype(pa.timestamp("us", tz="UTC")))]
@@ -172,6 +173,11 @@ class Layouts(Refusals):
         self.assertIn("is indexed by instrument, then time", self.same_error(drift, df, [[df]]))
         with self.assertRaisesRegex(ValueError, "is indexed by instrument, then time"):
             drift.backtest(weir.chunks(rows(df)))
+
+    def test_a_panel_whose_times_are_text(self):
+        for text in ("2024-01-0{}", "day {}"):
+            df = bars(pd.MultiIndex.from_product([[text.format(i) for i in range(1, 6)], ["a", "b"]]))
+            self.assertIn("Turn it into times first", self.same_error(drift, df, [[df], [df[:2], df[2:]]]))
 
     def test_a_repeated_column(self):
         index = pd.date_range("2024-01-01", periods=30, freq="D")

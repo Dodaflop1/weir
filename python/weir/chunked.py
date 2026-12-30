@@ -442,7 +442,7 @@ def _whole_timestamps(source, prog=None, names=None):
         piece = _Piece(frame)
         if piece.inst is None:
             raise ValueError("a chunk without a (timestamp, instrument) index came after one with it")
-        us = _index_us(piece.time, "the timestamp level of the index")
+        us = panel._time_us(piece.time, "the timestamp level of the index", "")
         _in_order(us, last, rows, piece.names[0] or "the index", "the panel's timestamp")
         rows += piece.n
         if not piece.n:
@@ -539,8 +539,10 @@ class _Labels:
         for name, seen in self.seen.items():
             if name in piece.cols:
                 col = frames.one_column(piece.cols[name], name)
-                self.text[name] |= not _is_numbers(col)
-                seen.update(dict.fromkeys(_distinct(_objects(col))))
+                arr = _array(col)
+                number = arr.dtype.kind in "biuf"
+                self.text[name] |= not number
+                seen.update(dict.fromkeys(_distinct(arr) if number else _distinct(_objects(arr))))
         for name, some in self.numbers.items():
             if not some and name in piece.cols:
                 self.numbers[name] = not np.isnan(frames.as_float64(piece.cols[name], name)).all()
@@ -582,7 +584,7 @@ def _objects(col) -> np.ndarray:
 
 def _distinct(arr) -> list:
     import pandas as pd
-    return [v for v in pd.unique(arr) if not pd.isna(v)]
+    return [v for v in pd.unique(arr).tolist() if not pd.isna(v)]
 
 
 def _coded(piece, names, numbered) -> dict:
@@ -650,9 +652,10 @@ def _pre_pass(source, prog) -> _Pre:
 def _few_times(was, us):
     """What ``checks.units`` reads of times: the first, the first after it and the last, in order, of those seen (``was``)
     and ``us``."""
-    few = np.unique(us)
-    few = np.unique(np.r_[few[:2], few[-1:], () if was is None else was])
-    return tuple(np.unique(np.r_[few[:2], few[-1:]]).tolist())
+    first = us.min()
+    after = us[us > first]
+    few = np.unique(np.r_[first, after.min() if len(after) else first, us.max(), () if was is None else was])
+    return tuple(np.r_[few[:2], few[2:][-1:]].tolist())
 
 
 def _first_value(col):
@@ -817,7 +820,11 @@ def _named(labels, kind):
 
 
 def _append(parts):
-    """Pandas indexes as one."""
+    """Pandas indexes as one. Objects stay objects: pandas would make dates of datetime objects."""
+    if len(parts) > 1 and all(p.dtype == object for p in parts):
+        import pandas as pd
+        return pd.Index(np.concatenate([p.to_numpy() for p in parts]), dtype=object, name=parts[0].name,
+                        tupleize_cols=False)
     return parts[0] if len(parts) == 1 else parts[0].append(parts[1:])
 
 

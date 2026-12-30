@@ -201,7 +201,17 @@ Every question was accepted as recommended.
 - **Warnings** are the whole backtest's, given once at the end, with its counts and first rows. An error inside a chunk that names a row says where the chunk starts; the order, spacing and duplicate checks name the whole run's row.
 - **Not carried over:** `ChunkedResult` has no `by_year`, `costs()`, `excursions()`, `margin`, `capacity` or `evaluation`, and `stats()` takes no `benchmark=`. Event inputs, adjusted prices and sweeps are phase 4; futures chains are refused.
 
-**Tests.** `engine/src/chunks_tests.rs`: every golden and random panels, portfolios and strategies in random cuts, against the whole call (outputs, overflows, fills in absent lanes), and the schedule's own blocks of any size. `tests/test_chunked_engines.py`: the same on random programs through both Python-side engines. `tests/test_chunked.py`: everything `ChunkedResult` gives, the warnings included, against the whole backtest, on the random corpora of the order layer, capacity, margin, cost series, trade management, account rules, splits, panels and portfolios. Memory: `engine/tests/panel_memory.rs` (the peak of 50 chunks is that of 5) and `tests/test_chunked_memory.py` (§5's test, on both readers). **Planted bugs, each caught:** fresh kernels per chunk (in Rust and Python), lanes renumbered per chunk, lanes in arrival order, a day's bin closed at a chunk's end, and pyarrow's default `pre_buffer`.
+**What 0.9.0 added, and how it is read in chunks.** The first version was built on 0.8.1. 0.9.0 then added checks and reports that look at the whole table:
+
+- *Bars' times in any pandas type* become dates chunk by chunk. Datetime objects whose offset changes with the clocks are read in UTC over the whole index, so the first pass finds that out.
+- *W0939* (an `instrument` column that nothing reads), *W0983* (times in another unit, dates as text) and *W0984* (a panel that may be the wrong way round) need the distinct names, the first, second and last times, and the values of both index levels. They are collected as the chunks go by, and the warnings are given once, at the end. *W0937* (rows back in time) can't come: such a source is refused (D9), an index of dates written as text included, where a whole backtest only warns.
+- *`Category` columns.* Whether a column holds labels or codes, and the numbers that columns compared with each other share, are settled in the pass that numbers the labels (D7). So a column whose first chunk holds only blanks or codes is read as the whole one is.
+- *Splits from `actions=`*: whose they are is checked against the instruments of the whole panel.
+- *Results.* `stats()` counts the drawdown from the opening equity. An account rule's close at the open and the entry after it are two trades: which came first is read from the rows around them, all of which are kept.
+
+As a check beyond the tests in the repository, up to two backtests of a pandas frame from every test in 91 of the other test files were also run in chunks cut at random (30 December 2026, by hand), and compared (outputs, trades, fills, warnings, errors, `stats()`). 1,978 were compared. It found five faults, now fixed and tested: the type of a panel's instrument names, the name of a one-instrument portfolio's index, offsets that change with the clocks, a repeated `volume` column that nothing reads, and an overflow of an instrument with no row in the chunk. What still differs is by design: tests that plant a fault, and the refusal of a panel that is the wrong way round, which quotes the values of the first chunk instead of the whole index.
+
+**Tests.** `engine/src/chunks_tests.rs`: every golden and random panels, portfolios and strategies in random cuts, against the whole call (outputs, overflows, fills in absent lanes), and the schedule's own blocks of any size. `tests/test_chunked_engines.py`: the same on random programs through both Python-side engines. `tests/test_chunked.py`: everything `ChunkedResult` gives, the warnings included, against the whole backtest, on the random corpora of the order layer, capacity, margin, cost series, trade management, account rules, splits, panels and portfolios. `tests/test_chunked_tables.py`: the same for what 0.9.0 reads of a whole table (below). Memory: `engine/tests/panel_memory.rs` (the peak of 50 chunks is that of 5) and `tests/test_chunked_memory.py` (§5's test, on both readers). **Planted bugs, each caught:** fresh kernels per chunk (in Rust and Python), lanes renumbered per chunk, lanes in arrival order, a day's bin closed at a chunk's end, and pyarrow's default `pre_buffer`.
 
 **Measured** (`bench/chunked_bench.py`; Linux, 4 vCPUs, 15 GB RAM, Python 3.13.18, pyarrow 27.0.0, Rust engine; reading included, the peak is what the run added to the process). "D6's columns" is D6's bound without its state and trades terms.
 
@@ -249,7 +259,7 @@ The time blocks also run every ordinary panel backtest (`backtest_panel`, `backt
 | A panel of 288,609 cells, which crosses a block end at the shipped size: a signal against the Python engine, and a strategy (53,822 trades) and a portfolio (24,015 fills) against hashes recorded with the engine before the change (9557bd8). Fresh state from the block's end on gives other bits | the shipped block size, on every run of the suite | `tests/test_panel_blocks.py` |
 | Fresh kernels per call, and lanes renumbered per call, planted | the checks above can fail | `planted_fresh_kernels_per_chunk_are_caught`, `planted_lanes_renumbered_per_chunk_are_caught` |
 
-### PROPOSAL, not approved: an honest memory limit for D6
+### PROPOSAL, not approved: an honest memory estimate for D6
 
 D6's formula leaves out what the measurements show: pyarrow's buffers, the copies between it, pandas and the engine, a panel's keys and positions, and the real size of a trade and of a lane's state. Proposed in its place, for a plain backtest (one worker, one setting):
 
@@ -257,7 +267,7 @@ D6's formula leaves out what the measurements show: pyarrow's buffers, the copie
 
 with `r` = 70 B a row for one instrument and 230 B for a panel. The other terms of D6 are unchanged: 8 B a period, and a sweep's multiplication by settings and workers, which has not been built or measured. A program with long windows can hold more than 60 kB a lane.
 
-| run | measured | D6's columns | proposed limit | measured / limit |
+| run | measured | D6's columns | formula | measured / formula |
 |---|---:|---:|---:|---:|
 | `zscore_100`, chunks of 100k / 1M / 10M | 36 / 96 / 543 MB | 4 / 40 / 400 MB | 51 / 150 / 1,140 MB | 0.71 / 0.64 / 0.48 |
 | `ut_bot`, chunks of 100k / 1M / 10M | 54 / 160 / 890 MB | 9 / 88 / 880 MB | 56 / 198 / 1,620 MB | 0.96 / 0.81 / 0.55 |
@@ -278,7 +288,32 @@ The constants were fitted to these runs, on one machine and one pyarrow version,
 | 50 instruments, a portfolio (fills for trades) | 4.4M | 95,711 | 621 MB | 813 MB | 0.76 | 815 MB | 0.76 |
 | one instrument, few trades, chunks of 3M | 20M | 2,061 | 1,082 MB | 1,236 MB | 0.88 | 1,236 MB | 0.88 |
 
-The first fit had put memory of the lanes down to trades. At 60 kB a lane all 19 runs fit, but that constant was chosen after seeing them, so **the corrected formula has not been tried on anything new**. It is loose for signals on many instruments (0.43). If this is approved, the memory test in CI should use the formula, and `memory=` should pick `chunk_rows` from it; today `memory=` allows twice D6's columns and nothing for lanes or trades.
+The first fit had put memory of the lanes down to trades. At 60 kB a lane all 19 runs fit, but that constant was chosen after seeing them.
+
+**The corrected formula was then tried on shapes that neither fit had seen** (30 December 2026, after main's 0.9.0 was merged; same machine). The first ten were chosen beforehand to differ in lanes, chunks, trades, outputs, capacity and windows. **Nine are under it and one is over, by 10%.** The other six vary that one, to find out why: **four of them are over too, by up to 23%.**
+
+| new shape | rows | trades | measured | limit | measured / limit |
+|---|---:|---:|---:|---:|---:|
+| signal with 12 outputs, 300 instruments, chunks of 500k | 3.2M | | 215 MB | 281 MB | 0.76 |
+| signal with 12 outputs, one instrument, chunks of 700k | 15M | | 141 MB | 240 MB | 0.59 |
+| a portfolio, 1,000 instruments, chunks of 600k (fills for trades) | 6.9M | 14,903 | 421 MB | 525 MB | 0.80 |
+| many trades, 1,000 instruments, chunks of 200k | 6.9M | 239,607 | 355 MB | 430 MB | 0.83 |
+| few trades, 10,000 instruments, chunks of 1M | 14.2M | 1,734 | 746 MB | 1,216 MB | 0.61 |
+| the same, chunks of 250k | 14.2M | 1,734 | 344 MB | 785 MB | 0.44 |
+| `capacity=`, 3,000 instruments, chunks of 700k | 8.4M | 287,689 | 903 MB | 987 MB | 0.91 |
+| a 3,900-bar mean, 400 instruments, chunks of 400k | 5.5M | 1,058 | 323 MB | 295 MB | **1.10** |
+| many trades, one instrument, chunks of 50k | 15M | 456,315 | 453 MB | 471 MB | 0.96 |
+| few trades, 10 instruments, chunks of 2M | 5.6M | 1,148 | 1,028 MB | 1,190 MB | 0.86 |
+| the eighth with a 14-bar mean | 5.5M | 0 | 313 MB | 294 MB | **1.07** |
+| with a 7,800-bar mean | 5.5M | 478 | 341 MB | 294 MB | **1.16** |
+| with a 15,000-bar mean | 5.5M | 11 | 360 MB | 294 MB | **1.23** |
+| a 14-bar mean, chunks of 800k | 5.5M | 0 | 510 MB | 523 MB | 0.97 |
+| a 3,900-bar mean, 1,000 instruments | 6.9M | 856 | 351 MB | 330 MB | **1.06** |
+| a 14-bar mean, 1,000 instruments | 6.9M | 0 | 317 MB | 330 MB | 0.96 |
+
+Two terms are too small. A panel's fixed part is nearer 100 MB than 40 MB: it shows where chunks are small and instruments few, and elsewhere the generous 230 B a row and 60 kB a lane hide it. And a window's own memory is missing (about 8 B a bar of the window, for each instrument). The merge didn't cause it: the version before it measures the same (311 MB in place of 309 MB).
+
+**So the formula is an estimate, not a limit.** Over all 35 runs the peak was between 0.43 and 1.23 times it. A third fit to the same runs would only look better. Recommended: say "about", never "at most", in the docs; let the memory test in CI fail above 1.5 times the formula; and let `memory=` pick `chunk_rows` so that 1.5 times the formula fits. Today `memory=` allows twice D6's columns, and nothing for lanes or trades.
 
 ### PROPOSAL, not approved and not built: event tables for a batch run (phase 4)
 
