@@ -4,6 +4,7 @@ A replay that must not pass (a run that failed its own check, a refusal that was
 a missing borrow rate cuts a reversal, daily bars on a day of 23 or 25 hours, values the backtest refuses and live
 takes, damaged and hand-edited files, and what the command line says when something is wrong."""
 
+import gc
 import io
 import math
 import os
@@ -484,6 +485,28 @@ class DamagedFiles(Runs):
             journal_module.Lock(run.run_dir).release()
             self.assertGreaterEqual(replay(run.run_dir, cross).steps, 10)
 
+    def test_a_full_disk_when_a_files_header_is_written(self):
+        """The file is closed: what it still holds must not be tried again, and complained of, when Python lets it go."""
+        from weir.run import WriteError
+
+        class Full(io.RawIOBase):
+            def writable(self):
+                return True
+
+            def write(self, data):
+                raise OSError(28, "No space left on device")
+
+        def full(path, mode="r", **kw):
+            if mode == "x":
+                return io.TextIOWrapper(io.BufferedWriter(Full()), encoding="utf-8")
+            return open(path, mode, **kw)
+        said = []
+        with mock.patch.object(journal_module, "open", full, create=True), mock.patch.object(sys, "unraisablehook", said.append):
+            with self.assertRaisesRegex(WriteError, "No space left"):
+                journal_module._File(os.path.join(self.tmp, "2024-01-02.csv"), ("t", "close"))
+            gc.collect()
+        self.assertEqual(said, [])
+
     def test_files_that_were_there_before(self):
         """Item 12."""
         d = self.dir()
@@ -549,7 +572,8 @@ class DamagedFiles(Runs):
 # --- item 16: times that aren't ------------------------------------------------------------------------
 class Times(unittest.TestCase):
     def test_numbers_that_are_not_microseconds(self):
-        for unit, x in (("seconds", 1_704_067_200), ("milliseconds", 1_704_067_200_000), ("a date", 20_240_101)):
+        for unit, x in (("seconds", 1_704_067_200), ("milliseconds", 1_704_067_200_000), ("a date", 20_240_101),
+                        ("a date such as 202401010930", 202_401_010_930)):
             for arrived in (False, True):
                 df = pd.DataFrame({"t": [T0, T0 + MIN] if arrived else [x, x + 1], "x": 1.0})
                 if arrived:

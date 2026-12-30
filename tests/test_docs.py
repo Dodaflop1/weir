@@ -409,11 +409,11 @@ SKIP = {
     ("README.md", "9e5217c914ed"): "one line of an annotation, not a program",
     ("README.md", "31c759b1d285"): "a sketch: its RSI is elided (`rsi = ...`)",
     ("README.md", "2a8aa41c990c"): "a live feed: reads the reader's `feed`, `act` and `recorded`",
-    ("README.md", "9a34f7a9bea2"): "restarts a live panel (`panel`, `momentum`) defined elsewhere",
-    ("README.md", "f8b811f9b86f"): "a live feed with its values elided (`open=...`, `{...}`)",
+    ("README.md", "4087a42cd18d"): "restarts a live panel (`panel`, `momentum`) defined elsewhere",
+    ("README.md", "64f2015869bb"): "a live feed with its values elided (`open=...`, `{...}`)",
     ("README.md", "5dfc65a8ed18"): "a live update with its values elided (`open=...`)",
     ("README.md", "88bf9feac656"): "a sketch: the strategy's body is elided (`-> Orders: ...`)",
-    ("README.md", "72d5d1e2d046"): "a sketch: reads the reader's `ut_bot` and data, and runs 2,000 backtests",
+    ("README.md", "a2887cc10ef2"): "a sketch: reads the reader's `ut_bot` and data, and runs 2,000 backtests",
     ("README.md", "ca36f3c11784"): "continues the sweep above, which is skipped",
     ("README.md", "058392d2b782"): "a sketch: reads the reader's `strategy`, `bars` and `minute_bars`",
     ("case-studies/lookahead-replay/README.md", "97941a8babc7"):
@@ -422,6 +422,7 @@ SKIP = {
 
 # Blocks that need an optional package, left out (with a message) when it isn't installed.
 NEEDS = {
+    ("README.md", "7093492b3785"): "exchange_calendars",   # the monthly portfolio
 }
 
 # Each document's setup: seeded synthetic data under the names its blocks assume are the reader's.
@@ -451,6 +452,10 @@ PRELUDE = {
                              sector_by_ticker.items()}, names=["instrument", "timestamp"])
         df_long = df_long.reorder_levels(["timestamp", "instrument"]).sort_index()
         wide_close, wide_vol = df_long["close"].unstack(), df_long["volume"].unstack()
+        stock_days = pd.bdate_range("2024-01-02", "2024-06-28", freq="C", holidays=[
+            "2024-01-15", "2024-02-19", "2024-03-29", "2024-05-27", "2024-06-19"])   # New York's trading days
+        daily = pd.concat({name: ohlcv(len(stock_days), stock_days) for name in ("AAPL", "MSFT", "XOM")},
+                          names=["stock", "date"]).reorder_levels(["date", "stock"]).sort_index()
         prices = pd.DataFrame({"SPY": 400 * np.exp(np.cumsum(rng.normal(0, 0.01, 300)))}, index=days)
         daily_returns = prices["SPY"].pct_change()
 

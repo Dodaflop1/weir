@@ -31,35 +31,70 @@ class StrategyTrades:
     """One instrument's closed trades as they close, by the backtest's own trade table over the bars since the open
     trade's entry."""
 
+    MORE = ("position", "cash", "flat_gap")
+    rules = False
+
     def __init__(self, instrument, strategy):
         from ..orders import _EXIT_QTY_COLUMNS, _TRADE_COLUMNS
         self.instrument = instrument
         self.capacity, self.splits = strategy.capacity is not None, strategy.splits
         self.columns = _TRADE_COLUMNS + _EXIT_QTY_COLUMNS
         self.bars = []  # (t, values, split) since the open trade's entry
+        # with account rules the table also reads the position and the cash (``orders.roll_fills``): the cash when the
+        # account was last flat (NaN: not seen yet), and the P&L booked since in trades whose bars are gone
+        if strategy._account_params is not None:
+            self.rules, self.flat_cash, self.booked = True, NAN, 0.0
 
     def step(self, t, v, split) -> list:
+        rows = self._step(t, v, split)
+        if self.rules and v["position"] == 0.0:
+            self.flat_cash, self.booked = v["cash"], 0.0
+        return rows
+
+    def _frame(self):
+        """The bars as the trade table reads them, and how many rows stand before them (with account rules, the last
+        one without a position; what was booked since goes to the first bar's own result)."""
+        import pandas as pd
+        if not self.rules:
+            return pd.DataFrame([b[1] for b in self.bars], columns=self.columns, dtype=np.float64), 0
+        rows = [{**dict(zip(self.columns, b[1])), **b[5]} for b in self.bars]
+        if self.booked != 0.0:
+            own = rows[0]["trade_pnl"]
+            rows[0]["trade_pnl"] = self.booked + (own if own == own else 0.0)
+        if self.flat_cash == self.flat_cash:
+            none = {**dict.fromkeys(self.columns, NAN), "exit_reason": 0.0, "exit2_reason": 0.0, "flat_gap": 0.0}
+            rows.insert(0, {**none, "position": 0.0, "cash": self.flat_cash})
+        return pd.DataFrame(rows, columns=self.columns + self.MORE, dtype=np.float64), len(rows) - len(self.bars)
+
+    def _step(self, t, v, split) -> list:
         entered = not math.isnan(v["entry_price"])
         if not self.bars and not entered:
             return []
         self.bars.append((t, tuple(v[c] for c in self.columns), split, v["stop"], v["target"]))
+        if self.rules:  # what else the table reads
+            self.bars[-1] += ({c: v[c] for c in self.MORE},)
         if math.isnan(v["exit_price"]) and math.isnan(v["exit2_price"]):
             return []
-        import pandas as pd
         from ..orders import trades_from_bars
-        frame = pd.DataFrame([b[1] for b in self.bars], columns=self.columns, dtype=np.float64)
-        closed, open_trade = trades_from_bars(
-            frame, capacity=self.capacity, split=np.array([b[2] for b in self.bars]) if self.splits else None)
+        frame, k = self._frame()
+        closed, open_trade = trades_from_bars(frame, capacity=self.capacity, split=np.array(
+            [1.0] * k + [b[2] for b in self.bars]) if self.splits else None)
         rows = []
         for r in closed.itertuples(index=False):
-            entry = self.bars[r.entry_bar]
+            entry = self.bars[r.entry_bar - k]
             rows.append([self.instrument, iso(entry[0]), iso(t), "long" if r.side > 0 else "short", number(r.qty),
                          number(r.entry_price), number(r.exit_price), number(r.pnl), r.reason, number(entry[3]),
                          number(entry[4]), str(getattr(r, "exit_fills", 1))])
         if open_trade is None:
             self.bars = []
         elif rows:  # a reversal: the new trade's bars start here
-            self.bars = self.bars[open_trade["entry_bar"]:]
+            at = open_trade["entry_bar"] - k
+            if self.rules:  # what the bars let go of booked, one by one as ``roll_fills`` adds it
+                for b in self.bars[:at]:
+                    for c in ("trade_pnl", "exit2_pnl"):
+                        x = b[1][self.columns.index(c)]
+                        self.booked = self.booked + (x if x == x else 0.0)
+            self.bars = self.bars[at:]
         return rows
 
 
@@ -113,6 +148,13 @@ class Book:
         """This book as it stands, to go on from separately."""
         return copy.deepcopy(self, {id(self.program): self.program, id(self.broker): self.broker})
 
+    def held(self) -> dict:
+        """A strategy with account rules: each instrument's position after the last step, which tells the order of the
+        next one's fills (``orders.account_fills``). Nothing for the others, which don't need it."""
+        if self.portfolio or self.program._account_params is None:
+            return {}
+        return {inst: o.position for inst, o in self._orders.items()}
+
     def step(self, t: int, step, bars: dict) -> Rows:
         """``step`` is a ``PortfolioStep``, or a strategy's ``({instrument: Step}, equity, cash)``; ``bars`` each
         instrument's inputs, by name."""
@@ -154,7 +196,8 @@ class Rebuild:
     def __init__(self, program, instrument=None):
         self.program, self.instrument = program, instrument
         self.portfolio = hasattr(program, "long_only")
-        self.held: dict = {}  # instrument -> its units, in lane order (an absent one keeps them)
+        # instrument -> its units, in lane order (an absent one keeps them): a portfolio's, or with account rules
+        self.held: dict = {}
 
     def steps(self, bars, start: int, stop: int):
         """``(t, step)`` for the cross-sections in rows ``start`` to ``stop``."""
@@ -171,15 +214,19 @@ class Rebuild:
             while b < len(us) and us[b] == us[a]:
                 b += 1
             rows = {insts[r]: dict(zip(names, values[r].tolist())) for r in range(a, b)}
-            yield us[a], (self._portfolio(us[a], rows) if self.portfolio else self._strategy(rows, panel))
+            yield us[a], (self._portfolio(us[a], rows) if self.portfolio else self._strategy(us[a], rows, panel))
             a = b
 
-    def _strategy(self, rows, panel):
+    def _strategy(self, t, rows, panel):
         from ..orders import _step
         steps, equity, cash = {}, NAN, NAN
         for inst, v in rows.items():
             equity, cash = ((v.pop("account_equity"), v.pop("account_cash")) if panel else (v["equity"], v["cash"]))
-            steps[inst] = _step(self.program, v)
+            if self.program._account_params is None:
+                steps[inst] = _step(self.program, v)
+            else:
+                steps[inst] = _step(self.program, v, self.held.get(inst, NAN), t)
+                self.held[inst] = v["position"]
         return steps, equity, cash
 
     def _portfolio(self, t, rows):

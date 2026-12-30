@@ -19,7 +19,7 @@ import pandas as pd
 
 import weir
 import weir.futures
-from exceptions import EXCEPTIONS
+from exceptions import CORRECTED, EXCEPTIONS
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -477,36 +477,50 @@ def check_prices(name, run) -> None:
 
 
 # --- checking a release ---------------------------------------------------------------------------------------------
-def problems(folder, engine, only=None, exceptions=EXCEPTIONS) -> list:
+def problems(folder, engine, only=None, exceptions=EXCEPTIONS, corrected=CORRECTED) -> list:
     """What this Weir does differently from the release saved in ``folder``, on ``engine``: a line for each problem.
 
     ``engine`` is ``"python"`` or ``"rust"``, both from the source, or ``"saved"``: the saved file alone, live on the
     Rust engine, as a C program runs it. ``engine/tests/release_fixtures.rs`` also runs it as a backtest.
 
     A program in ``exceptions`` (``exceptions.py``) must compile to another fingerprint; then only its saved file is
-    held to what was saved."""
+    held to what was saved. The values in ``corrected`` take the place of the saved ones."""
     release, found = os.path.basename(folder), []
     programs = load_programs(os.path.join(folder, "programs.py"))
     if only is None:
         found += [f"{name}: exceptions.py names it, but the release has no such program" for version, name in exceptions
                   if version == release and name not in programs]
+        found += [f"{name}: exceptions.py corrects it, but the release has no such program"
+                  for version, name, _ in corrected if version == release and name not in programs]
     for name, (program, data) in programs.items():
         if only is not None and name not in only:
             continue
         try:
             for problem in _problems(os.path.join(folder, name), program, data, engine,
-                                     (release, name) in exceptions):
+                                     (release, name) in exceptions,
+                                     {o: rows for (v, n, o), (_, rows) in corrected.items() if (v, n) == (release, name)}):
                 found.append(f"{name}: {problem}")
         except Exception as e:  # it no longer runs, or its snapshot is refused
             found.append(f"{name}: {type(e).__name__}: {e}")
     return found
 
 
-def _problems(path, program, data, engine, excepted=False):
+def _correct(text, outputs, corrected) -> None:
+    """Put the values of ``corrected`` (``{output: {row: value}}``) in the saved ``outputs``."""
+    for output, rows in corrected.items():
+        column = [line.split()[2] for line in text.splitlines() if line.startswith("output ")].index(output)
+        for row, value in rows.items():
+            if same(outputs[row, column], value):
+                raise ValueError(f"`{output}` at row {row} is the saved value: take it out of exceptions.py")
+            outputs[row, column] = value
+
+
+def _problems(path, program, data, engine, excepted=False, corrected=None):
     with open(path + ".weir-ir", encoding="utf-8") as f:
         text = f.read()
     with open(path + ".data", encoding="utf-8") as f:
         want = read_data(f.read())
+    _correct(text, want["outputs"], corrected or {})
     state = None
     if want["k"] is not None:
         with open(path + ".weir-state", "rb") as f:

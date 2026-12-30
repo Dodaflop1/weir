@@ -39,7 +39,9 @@ Until the first release that ships ``weir.ta``, a definition may still be correc
 with the owner's approval, by re-pinning its goldens. From that release on it never
 changes: a definition found wrong keeps its output, every call to it warns **W0920**
 at compile time and names the corrected convention, which a program opts into with
-``convention=``.
+``convention=``. One exception was made before 1.0, allowed by the owner on 25 December
+2026: ``stoch_kd``'s outputs moved by one last digit on 16 values, when windows of equal
+values became exact (design 0019, §13).
 
 **Clocks.** Every function takes ``on=`` and passes it to every stateful op it
 builds: ``ta.rsi(day.last(close), 14)`` is a daily RSI (design 0018).

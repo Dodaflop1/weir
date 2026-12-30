@@ -618,8 +618,8 @@ class DeflatedSharpeUnderOverlap(unittest.TestCase):
 # ------------------------------------------------------------------ the sweep and W0977
 
 
-def _panel_and_forward(H):
-    df = F.a_panel(21, n=10, T=260)
+def _panel_and_forward(H, T=260):
+    df = F.a_panel(21, n=10, T=T)
     close = df["close"].unstack(level=1)
     return df, (close.shift(-H) / close - 1.0)
 
@@ -655,7 +655,7 @@ class SweepWithAHorizon(unittest.TestCase):
 
     def _statistics_read_the_horizon(self):
         H = 5
-        df, fwd = _panel_and_forward(H)
+        df, fwd = _panel_and_forward(H, T=420)  # over ten blocks of 3 * H periods
         sw, _ = self.run_sweep(ic_series(fwd, horizon=H), df)
         plain, _ = self.run_sweep(ic_series(fwd), df)
         self.assertEqual(sw.horizon, H)
@@ -690,6 +690,18 @@ class SweepWithAHorizon(unittest.TestCase):
         self.assertNotIn("horizon", old.index)  # no horizon: the report has today's rows
         self.assertNotIn("dsr_serial", old.index)
         self.assertEqual(old["p_max"], deflated_sharpe(R, draws=500)["p_max"])
+
+    def test_a_sweep_too_short_for_its_horizon(self):
+        """Fewer than ten blocks of 3 * H periods: no p-value, in the report too, and W0977 says why."""
+        df, fwd = _panel_and_forward(5)
+        sw, _ = self.run_sweep(ic_series(fwd, horizon=5), df)
+        with self.assertWarnsRegex(WeirWarning, "W0977: .* blocks of 15: .*Use at least 150 periods"):
+            d = sw.deflated_sharpe(draws=200)
+        with self.assertWarnsRegex(WeirWarning, "W0977"):
+            rep = sw.report(draws=200, blocks=4)
+        for name in ("p_max", "n_eff", "dsr_eff", "dsr_serial"):
+            self.assertTrue(np.isnan(d[name]) and np.isnan(rep[name]), name)
+        self.assertEqual(rep["dsr"], d["dsr"])
 
     def test_a_score_of_your_own_with_a_horizon(self):
         df, fwd = _panel_and_forward(5)

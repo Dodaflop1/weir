@@ -1358,8 +1358,8 @@
   "version": "weir-ir 7"
  },
  "program4": {
-  "bars_python": "f8d6b29047a12793658280b6e6ca051e954dd0289e49ce5f188e20522ad7c33b",
-  "bars_rust": "f8d6b29047a12793658280b6e6ca051e954dd0289e49ce5f188e20522ad7c33b",
+  "bars_python": "a89a7b2ecda209a06835454c8b3f9819c98fbc95199ccaf4b65486d6578df7ed",
+  "bars_rust": "a89a7b2ecda209a06835454c8b3f9819c98fbc95199ccaf4b65486d6578df7ed",
   "fingerprint": "60b9a39a0c878fa6",
   "saved": "ae8eb0bb2e6b0d2d4f057396b81b32757d3ff715edcb77b0c06bfb50cb94a538",
   "snapshot_python": "9ed9b12fadbf12f1885f8267d33031e858ffd70fedbe1c124ec67737f50642ee",
@@ -1448,15 +1448,15 @@
   "version": "weir-ir 7"
  },
  "program47": {
-  "bars_python": "02411fe652473a90deea70069281f1985c1f5e4f0a24b071995811333023e6b9",
-  "bars_rust": "02411fe652473a90deea70069281f1985c1f5e4f0a24b071995811333023e6b9",
+  "bars_python": "94f403ef2171529d5f59740d5d960e49e2790a5bc5c60f059807d241bbd243f3",
+  "bars_rust": "94f403ef2171529d5f59740d5d960e49e2790a5bc5c60f059807d241bbd243f3",
   "fingerprint": "5845111dbcaa1b44",
   "saved": "ac542a76ff3e46abdef6a3f432e95076bbc60d7a7da5ebd4b8daa0fcc4583051",
-  "snapshot_python": "678165f32853db29fd011d6759e922f2e4218f435dc477361ae0cf9bd89a81b6",
-  "snapshot_rust": "678165f32853db29fd011d6759e922f2e4218f435dc477361ae0cf9bd89a81b6",
+  "snapshot_python": "dc709abcf46c4628c6a661e00ae219b254dbefa4420812199f2c9553262cbf45",
+  "snapshot_rust": "dc709abcf46c4628c6a661e00ae219b254dbefa4420812199f2c9553262cbf45",
   "text": "ca140b068497e7fd5c7b07056bb65ae0a61700a187e603bb74cd8e07a414055c",
-  "trades_python": "ee823d450368cd1dff1cd5087dfc2ad9cf4566d52a4eb3469f069ed0a73ee5b7",
-  "trades_rust": "ee823d450368cd1dff1cd5087dfc2ad9cf4566d52a4eb3469f069ed0a73ee5b7",
+  "trades_python": "c4fd146f5be2832b15ce0c86933ecf3956fde3a16fb765e98b74d29928a942cd",
+  "trades_rust": "c4fd146f5be2832b15ce0c86933ecf3956fde3a16fb765e98b74d29928a942cd",
   "version": "weir-ir 7"
  },
  "program48": {
@@ -1598,8 +1598,8 @@
   "version": "weir-ir 7"
  },
  "program6": {
-  "bars_python": "3fbc44b68a979b624a86efb4dcc6b10d427ddedb55ccb91f54ae2a856ea675cf",
-  "bars_rust": "3fbc44b68a979b624a86efb4dcc6b10d427ddedb55ccb91f54ae2a856ea675cf",
+  "bars_python": "043cce137e3abdeecaf353da499d386e4c61d0b26cc8c3bdba25e45e0196592c",
+  "bars_rust": "043cce137e3abdeecaf353da499d386e4c61d0b26cc8c3bdba25e45e0196592c",
   "fingerprint": "8c133e71c730436f",
   "saved": "d8aa3c053b00edadce3cb994daac07674e6e96ba62b1b43f9f7675d5ad12a3c3",
   "snapshot_python": "bb30273834e324d401fa1fbba72ff28affe15ed921a804ba57ea31160f1d43bd",
