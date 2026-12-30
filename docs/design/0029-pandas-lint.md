@@ -1,6 +1,6 @@
 # Design: `weir lint`, a lookahead linter for pandas research (LUC-91)
 
-Status: **Approved (owner, 11 Dec 2026)**, with every recommended answer to §10's questions accepted. Phases 1 and 2 are built (§11 and §12); phase 3 is not. §13 measures each rule: only L0101 and L0105 reach the 80% bound. The measurements in §7 come from a throwaway prototype run on public notebooks and scripts. Neither the prototype nor any of that code is committed; the corpus is described by link.
+Status: **Approved (owner, 11 Dec 2026)**, with every recommended answer to §10's questions accepted. Phases 1 and 2 are built (§11 and §12); phase 3 is not. §13 and §14 measure each rule. **Awaiting the owner's yes:** only L0101 and L0105 give warnings, and the other six rules give notes (§14). The measurements in §7 come from a throwaway prototype run on public notebooks and scripts. Neither the prototype nor any of that code is committed; the corpus is described by link.
 
 ## 1. Problem
 
@@ -523,7 +523,7 @@ The second set of queries:
 
 ## 13. Independent evidence for each rule
 
-A fresh sample, asked for after §11 and §12, to say how far each rule can be trusted. The linter was frozen at `c24c626` and no rule changed while measuring or since.
+A fresh sample, asked for after §11 and §12, to say how far each rule can be trusted. The linter was frozen at `c24c626`, and no rule changed while measuring. §14 says what changed afterwards.
 
 **The method was written down before the first search:**
 
@@ -555,7 +555,7 @@ Counting the 11 disputed warnings as correct changes no answer in the "at least 
 - **L0103** is wrong mostly where nothing is left to fill (7 of 10, 3 of them disputed).
 - **§12's 35 of 35 for L0104 and 10 of 10 for L0152 were too kind.** One reader judged them, and counted at least two windows whose rows weren't times as correct.
 
-The files, with their commits, are in [`0029-evidence-files.txt`](0029-evidence-files.txt). The lists' SHA-256 are `bc39ce2cab06337504732e05727b524efa6d048078e14c14845449b9a4085865` and, for the second search, `7e3cc6f0f0b16734ada09e3f968fdfd986e3727d7794232332ea956936e5ff45`.
+The files read, with their commits, are in [`0029-evidence-files.txt`](0029-evidence-files.txt), which says what was sampled and nothing about what was found. Searches 13.1 to 13.9 are the first search's, in the order below, and 13.10 to 13.12 the second's. The lists' SHA-256 are `bc39ce2cab06337504732e05727b524efa6d048078e14c14845449b9a4085865` and, for the second search, `7e3cc6f0f0b16734ada09e3f968fdfd986e3727d7794232332ea956936e5ff45`.
 
 <details><summary>Queries</summary>
 
@@ -576,5 +576,47 @@ The second search (two L0102 queries were refused by GitHub's parser, and two fo
 - L0102: `(x - x.mean()) / x.std() returns factor pandas language:python`; `min max normalize (df - df.min()) / (df.max() - df.min()) price language:python`; `stats.zscore close returns pandas language:python`; `quantile(0.95) volume close dataframe filter language:python`; `normalize mean std returns price series language:"Jupyter Notebook"`
 - L0105: `shift(-1) dt.date last bar of day intraday language:python`; `index.date shift(-1) end of day close intraday language:python`; `next_date shift(-1) dataframe trading language:python`; `"timestamp"].shift(-1) price bars language:python`; `date shift(-1) trades holding period language:"Jupyter Notebook"`
 - L0151: `resample 1D last reindex(df.index, method="ffill") language:python`; `htf resample agg reindex ffill trend language:python`; `df_4h resample reindex df.index ffill rsi language:python`; `daily resample("D") last df["daily"] ffill intraday language:python`; `weekly resample("W") reindex ffill sma daily language:python`; `resample("1h") last merge_asof 5min close language:python`; `higher timeframe resample 1h ema reindex method ffill language:python`; `resample("ME") last reindex ffill momentum weights language:python`; `resample("M") last reindex method ffill signal positions language:python`; `daily_close resample reindex ffill minute language:python`; `resample reindex ffill language:"Jupyter Notebook"`; `resample("W-FRI") reindex ffill language:"Jupyter Notebook"`; `multi timeframe resample ffill join close language:"Jupyter Notebook"`
+
+</details>
+
+## 14. Warnings and notes, and a second measurement
+
+**Awaiting the owner's yes.** (Proposed wording)
+
+**Only L0101 and L0105 give warnings.** They are the rules whose precision has a lower bound of at least 80% in §13. The other six give notes, which don't fail a run without `--strict`; that includes L0151's week, month and quarter bins. `WARNS` in `lint.py` is the list. D3's notes for forward returns and labels stay as they are.
+
+**The rules were made more precise from §13's false alarms:**
+
+- **L0102** needs a sign that the rows are a history: a name such as `close` or `returns`, a date index, or something the file does only to ordered rows (`shift`, `rolling`, `resample`...). It loses some real findings on series with other names.
+- **L0152** needs a join on the index or on a key named like a time.
+- **L0103** leaves out a back-fill that only looks up the first value, and data whose gaps were just dropped.
+- **L0104** leaves out a window that is shifted back in the same expression, and rows named like something else than times (`thresholds`, `precisions`).
+
+**They were then measured on code neither they nor their author had seen.** §13's sample was used for tuning, so it isn't quoted for them. The method is §13's, written down first and with one look at each rule. What differs: every query names markets or trading, which is what the linter is for; a list was read until 60 findings of its rule; no list was extended. No owner is in an earlier sample. 674 files were read, and 226 findings from 172 owners were judged by two AI readers each.
+
+| Rule | Judged | Correct | 95% lower bound | At least 80%? | Readers disagreed | Actionable |
+|---|---:|---:|---:|---|---:|---:|
+| L0103 | 60 | 55 (92%) | 81.6% | yes, narrowly | 0 | 33 |
+| L0153 | 42 | 38 (90%) | 77.4% | no | 1 | 37 |
+| L0102 | 23 | 19 (83%) | 61.2% | no | 0 | 10 |
+| L0104 | 60 | 49 (82%) | 69.6% | no | 8 | 28 |
+| L0152 | 38 | 30 (79%) | 62.7% | no | 3 | 11 |
+| L0151 | 3 | 1 | 0.8% | no | 0 | 1 |
+
+- **L0103 passes, but stays a note here.** One more wrong finding would have failed it, six rules were tried at once, and its changes removed only one of §13's ten false alarms: most of the gain comes from sampling trading code only. With §13's findings that it still gives, it is right in 98 of 112, a lower bound of 79.9%. Whether that is enough is the owner's decision.
+- **L0104 turns on one question.** All eight disputes are centred highs and lows in a function that only reports on the last bar, by when the window is complete. One reader called that right by the letter, the other wrong. Counted as right, the rule is at 57 of 60 and would pass.
+- **L0102 is much better on trading code than §13's 30%,** but fires seldom, so its bound is wide. L0151 was found three times in 94 files.
+- **Recall** on the 97 files of §11: 13 of 45 actionable instances, one fewer than before. L0102 no longer sees a frame whose name says nothing.
+
+<details><summary>Queries</summary>
+
+Searches 14.1 to 14.6, in this order; five of the 46 queries failed on a page. The lists' SHA-256 is `d4e71ac7a33e78221aec2780262fea093f88c3bf8335dc5fcb9a5e2d9dbde59d`.
+
+1. L0102: `close price zscore mean std spread trading pandas language:python`; `spread.mean() spread.std() zscore cointegration language:python`; `spread.mean() spread.std() zscore pairs trading language:"Jupyter Notebook"`; `fillna mean median stock features close language:python`; `close quantile returns threshold backtest pandas language:python`; `stats.zscore returns stock pandas language:"Jupyter Notebook"`; `normalize close min max stock price dataframe language:"Jupyter Notebook"`
+2. L0103: `bfill close prices returns yfinance language:python`; `ffill bfill prices portfolio backtest language:python`; `fillna method bfill stock price language:python`; `interpolate stock price close dataframe language:"Jupyter Notebook"`; `bfill yfinance Close language:"Jupyter Notebook"`; `backfill indicators rsi macd trading language:python`
+3. L0104: `swing high rolling center=True trading language:python`; `pivot support resistance rolling center=True close language:python`; `rolling center=True close smoothed trend stock language:"Jupyter Notebook"`; `rolling center=True returns volatility price language:python`; `center=True rolling ohlc fractal language:python`
+4. L0151: `resample 1D last reindex ffill btc close backtest language:python`; `resample 4h ema reindex ffill trading strategy language:python`; `resample daily atr reindex ffill intraday strategy language:python`; `resample 1h rsi join ffill 5min candles language:python`; `htf_close resample reindex ffill language:python`; `daily high low resample D map intraday previous day language:python`; `resample W reindex ffill trend filter backtest language:python`; `df_1h resample ema df_5m reindex language:python`; `resample vwap daily reindex futures minute bars language:python`; `regime daily resample reindex hourly ffill crypto language:python`; `multi timeframe resample reindex trading language:"Jupyter Notebook"`; `resample last reindex ffill btc language:"Jupyter Notebook"`
+5. L0152: `merge_asof nearest trades quotes price language:python`; `merge_asof forward entry price signal trades language:python`; `merge_asof direction forward earnings stock returns language:python`; `merge_asof nearest option underlying price timestamp language:python`; `merge_asof nearest stock price news date language:python`; `merge_asof forward stock language:"Jupyter Notebook"`; `merge_asof nearest btc price language:python`; `merge_asof direction nearest sentiment close language:"Jupyter Notebook"`
+6. L0153: `MinMaxScaler fit_transform close lstm train test split stock language:python`; `StandardScaler fit_transform X train_test_split stock returns direction language:python`; `scaler.fit_transform close training_data_len stock language:"Jupyter Notebook"`; `StandardScaler fit_transform features stock train_test_split language:"Jupyter Notebook"`; `MinMaxScaler bitcoin price fit_transform train_size language:python`; `scaler fit_transform forex train test language:python`; `MinMaxScaler fit_transform crypto train test language:"Jupyter Notebook"`; `PCA fit_transform returns stock train test language:python`
 
 </details>

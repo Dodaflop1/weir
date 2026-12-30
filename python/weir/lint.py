@@ -429,6 +429,7 @@ class _File:
         """Parents, scopes, imports and the values each name is given, over all cells in file order."""
         self.parent: dict = {}
         self.nodes: list = []               # (unit, node) of the calls, operations and comparisons, in file order
+        self.assigned: list = []            # (unit, `a = b`), in file order
         self.modules: dict = {}             # a name an `import` bound -> the module's dotted name
         self.imported: dict = {}            # a name a `from x import y` bound -> "x.y"
         self.bound: dict = {}               # (scope, name) -> [(position, kind, value)]
@@ -476,6 +477,7 @@ class _File:
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             self.defs.setdefault(node.name, []).append(node)
         elif isinstance(node, ast.Assign):
+            self.assigned.append((unit, node))
             for target in node.targets:
                 self._bind(target, node.value, at, scope)
         elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
@@ -974,9 +976,11 @@ class _Rules:
         return [target.id] if isinstance(target, ast.Name) else []
 
     # --- L0103 ------------------------------------------------------------------------
+    _FILLERS = frozenset(("bfill", "backfill", "fillna", "reindex", "asfreq", "resample", "fill_null", "interpolate"))
+
     def fill(self, call) -> None:
         name = _method(call)
-        if name is None or self.file.is_module(call.func.value) or _across(call) or self.no_gaps(call.func.value) or \
+        if name not in self._FILLERS or self.file.is_module(call.func.value) or _across(call) or self.no_gaps(call.func.value) or \
                 self.first_only(call):
             return
         back, x, text = False, _short(call.func.value), _text(call.func.value)
@@ -1483,17 +1487,14 @@ class _Flow(_Rules):
         self.columns_set: dict = {}         # a frame's name -> [(position, scope, value)] of `df["x"] = value`
         self.reindexed: set = set()         # frames whose index is set by hand
         self.positions = {id(u.tree): u.index for u in self.file.units if u.tree is not None}
-        assigned = []
-        for unit in self.file.units:
-            for node in ast.walk(unit.tree) if unit.tree is not None else ():
-                if isinstance(node, ast.Assign):
-                    assigned.append((unit, node))
-                    for t in node.targets:
-                        if isinstance(t, ast.Subscript) and _root(t):
-                            self.columns_set.setdefault(_root(t), []).append(
-                                ((unit.index, node.lineno), self.file.scope(node), node.value))
-                        elif isinstance(t, ast.Attribute) and t.attr == "index" and _root(t):
-                            self.reindexed.add(_root(t))
+        assigned = self.file.assigned
+        for unit, node in assigned:
+            for t in node.targets:
+                if isinstance(t, ast.Subscript) and _root(t):
+                    self.columns_set.setdefault(_root(t), []).append(
+                        ((unit.index, node.lineno), self.file.scope(node), node.value))
+                elif isinstance(t, ast.Attribute) and t.attr == "index" and _root(t):
+                    self.reindexed.add(_root(t))
         calls = [(u, n) for u, n in self.file.nodes if isinstance(n, ast.Call)]
         self.calls = calls
         if any(_method(n) == "resample" for _, n in calls):
