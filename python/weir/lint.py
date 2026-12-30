@@ -159,15 +159,15 @@ Intended? `# weir: ignore[L0105]` on the line.
 The same mistake inside a Weir signal is W0105 (`weir explain W0105`).""",
     "L0151": """Lookahead bias in pandas: a resampled value joined back at its bin's label.
 
-`daily = df.close.resample("D").last()` labels each day by its start, 00:00.
-Joined back onto the hourly rows, the day's close is on the 00:00 row, a day
-before it is known. Period-end bins (`"ME"`, `"W"`) are labelled by their
-last day at 00:00: on hourly rows that is up to a day early, and on daily
-rows it is right only for a decision taken at that day's close.
+Taking each day's last close with `resample("D").last()` labels the day by its
+start, 00:00. Joined back onto the hourly rows, the day's close is on the
+00:00 row, a day before it is known. Period-end bins (`"ME"`, `"W"`) are
+labelled by their last day at 00:00: on hourly rows that is up to a day early,
+and on daily rows it is right only for a decision taken at that day's close.
 
-In pandas: join `daily.shift(1)`, or resample a fixed-length bin with
-`label="right", closed="left"`, so that a value lands on the first row after
-its bin has closed.
+In pandas: join the daily values after `.shift(1)`, or resample a fixed-length
+bin with `label="right", closed="left"`, so that a value lands on the first
+row after its bin has closed.
 In Weir: `day = timeframe("1D", bar="1h")`, then `day.last(close)`, which is
 the last completed day's close on every row.
 Intended? `# weir: ignore[L0151]` on the line.
