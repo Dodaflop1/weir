@@ -16,7 +16,9 @@ The module uses only the standard library.
 from __future__ import annotations
 
 import ast
+import bisect
 import fnmatch
+import functools
 import io
 import json
 import os
@@ -64,6 +66,8 @@ reads the syntax tree only, so it can't see:
 
 - values: `shift(k)` with `k = -1` set three cells earlier, or a window
   length read from a file;
+- a statistic that gets a name first: `m = close.mean()`, and then
+  `(close - m) / s`;
 - data: whether a timestamp is a bar's start or end, whether a vendor
   restated history, whether a universe was chosen from today's index members;
 - intent: whether a forward return is a label (fine) or a feature
@@ -85,7 +89,9 @@ would not have had. As a label, or to judge a signal, it is what you want.
 
 So a forward return (`x.shift(-k) / x - 1`, `x.pct_change(k).shift(-k)`,
 `x.diff().shift(-k)`), and a shift stored under a name such as `fwd_ret`,
-`target` or `y`, is a note and doesn't fail the run. Check that it never
+`target` or `y`, is a note and doesn't fail the run. So is this row's
+position times the next return, stored as a profit
+(`df["pnl"] = df["signal"] * df["ret"].shift(-1)`). Check that it never
 reaches a feature or a signal.
 
 In pandas: use `x.shift(k)` for past values, and keep labels in a frame of
@@ -364,7 +370,7 @@ def _code_cells(book) -> list:
         raise Unreadable("not a notebook")
     cells = book.get("cells")
     if cells is None and isinstance(book.get("worksheets"), list):
-        cells = [c for sheet in book["worksheets"] if isinstance(sheet, dict) for c in sheet.get("cells", [])]
+        cells = [c for sheet in book["worksheets"] if isinstance(sheet, dict) for c in sheet.get("cells") or []]
     if not isinstance(cells, list):
         raise Unreadable("not a notebook: it has no cells")
     found = []
@@ -421,7 +427,7 @@ class _File:
             return cls(path, data.decode(encoding), notebook)
         except OSError as e:
             raise Unreadable(e.strerror or str(e)) from None
-        except (SyntaxError, UnicodeDecodeError, LookupError) as e:
+        except (SyntaxError, ValueError, LookupError) as e:      # a UnicodeError is a ValueError
             raise Unreadable(str(e)) from None
 
     # --- names --------------------------------------------------------------------
@@ -435,6 +441,7 @@ class _File:
         self.bound: dict = {}               # (scope, name) -> [(position, kind, value)]
         self.defs: dict = {}                # a function's name -> its def nodes
         self.uses: dict = {}                # a name -> the Name nodes that read it
+        self.places = {id(u.tree): u.index for u in self.units if u.tree is not None}
         self.indexed: dict = {}             # a frame's name -> the key it was indexed by, `set_index(...)`
         for unit in self.units:
             if unit.tree is None:
@@ -525,24 +532,24 @@ class _File:
     def binding(self, name: ast.Name):
         """What the name was last given before this use: ``(kind, value)``; ``("param", function)`` for an argument
         never given anything else; or None."""
-        scope, position = self.scope(name), None
-        for unit, tree in ((u, u.tree) for u in self.units):    # the unit it is in
-            if tree is not None and self.top(name) is tree:
-                position = (unit.index, name.lineno)
-        own = True
+        scope, position, own = self.scope(name), self.position(name), True
         while True:
             given = self.bound.get((scope, name.id), ())
-            before = [b for b in given if not own or b[0] <= position]
-            # `x = x.rolling(5)`: the x on the right is the one before it
-            before = [b for b in before if not own or not self.inside(name, b[2]) or isinstance(b[1], tuple)]
-            if before:
-                return before[-1][1:]
+            last = bisect.bisect_right(given, position, key=lambda b: b[0]) if own else len(given)
+            for _, kind, value in (given[i] for i in range(last - 1, -1, -1)):
+                # `x = x.rolling(5)`: the x on the right is the one before it
+                if not own or isinstance(kind, tuple) or not self.inside(name, value):
+                    return kind, value
             if scope is None:
                 return None
             a = scope.args
             if name.id in {p.arg for p in (*a.posonlyargs, *a.args, *a.kwonlyargs)}:
                 return "param", scope
             scope, own = self.scope(scope), False
+
+    def position(self, node) -> tuple:
+        """Where it is: the cell's place in the file, and the line."""
+        return self.places.get(id(self.top(node)), 0), node.lineno
 
     def top(self, node):
         while node in self.parent:
@@ -594,6 +601,14 @@ _KNOWN_MODULES = {"scipy.stats", "scipy.ndimage", "scipy.interpolate", "scipy.si
 # Small questions about expressions
 # --------------------------------------------------------------------------
 
+def _unparse(node) -> str:
+    """``ast.unparse``, also for a number too long to write in decimal."""
+    try:
+        return ast.unparse(node)
+    except ValueError:
+        return f"<{type(node).__name__} {id(node)}>"
+
+
 def _method(node) -> str | None:
     """``"shift"`` for ``anything.shift(...)``."""
     return node.func.attr if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) else None
@@ -608,6 +623,13 @@ def _const(node):
             and isinstance(node.operand.value, (int, float)):
         return -node.operand.value
     return node.value if isinstance(node, ast.Constant) else None
+
+
+def _digits(number) -> str:
+    try:
+        return str(number)
+    except ValueError:                      # more digits than Python writes
+        return "very many"
 
 
 def _number(node) -> bool:
@@ -672,8 +694,8 @@ def _key(node) -> str:
     if isinstance(node, ast.Attribute):
         return f"{_key(node.value)}[{node.attr!r}]"
     if isinstance(node, ast.Subscript):
-        return f"{_key(node.value)}[{ast.unparse(node.slice)}]"
-    return ast.unparse(node)
+        return f"{_key(node.value)}[{_unparse(node.slice)}]"
+    return _unparse(node)
 
 
 def _column(node):
@@ -686,7 +708,7 @@ def _column(node):
     if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
         s = node.slice
         if isinstance(s, (ast.Name, ast.JoinedStr, ast.List)) or isinstance(_const(s), str):
-            return node.value.id, ast.unparse(s) if _const(s) is None else _const(s)
+            return node.value.id, _unparse(s) if _const(s) is None else _const(s)
     return None
 
 
@@ -707,7 +729,7 @@ def _short(node) -> str:
 
 def _text(node) -> str:
     """The value in a pandas expression, if it is short."""
-    text = ast.unparse(_peel(node)).replace("'", '"')
+    text = _unparse(_peel(node)).replace("'", '"')
     return text if len(text) <= 40 and "\n" not in text else "x"
 
 
@@ -722,8 +744,16 @@ def _words(name: str) -> list:
 _LABEL_WORD = re.compile(r"(?:fwd|forward|future|fut|target|label|outcome).*|y|lead|leads|next|tomorrow|ahead")
 
 
+# `target_position` is what to hold, not what to predict.
+_HOLDING_WORDS = {"position", "positions", "weight", "weights", "size", "sizes", "allocation", "allocations",
+                  "exposure", "quantity", "qty", "shares", "leverage"}
+_PROFIT_WORDS = {"pnl", "profit", "profits", "strategy", "strat", "equity", "performance", "perf"}
+
+
 def _is_label_name(name: str) -> bool:
-    return any(_LABEL_WORD.fullmatch(w) for w in _words(name))
+    words = _words(name)
+    return _HOLDING_WORDS.isdisjoint(words) and any(
+        _LABEL_WORD.fullmatch(w) and w != "futures" for w in words)     # futures: the contracts
 
 
 _TIME_WORDS = {"date", "dates", "datetime", "time", "times", "timestamp", "timestamps"}
@@ -790,14 +820,32 @@ _ORDERED = {"shift", "rolling", "pct_change", "diff", "ewm", "expanding", "resam
 _Stat = namedtuple("_Stat", "node name shown of")        # `.mean()` as shown; `of`: what it is taken over
 
 
+def _remembered(method):
+    """Each question about a node is answered once: asked again at every name on the way, the work would double."""
+    @functools.wraps(method)
+    def ask(self, node, depth=0):
+        key = method.__name__, id(node), depth
+        if key not in self.answers:
+            self.answers[key] = False               # a name that leads back to itself
+            self.answers[key] = method(self, node, depth)
+        return self.answers[key]
+    return ask
+
+
 class _Rules:
     """The rules that look at one place at a time (design 0029, §5)."""
 
     def __init__(self, file: _File):
         self.file = file
         self.found: list = []           # (unit, node, code, severity, message, label, help)
+        self.answers: dict = {}         # what `_remembered` has answered
         self.done: set = set()          # statistics already in a finding
         # (scope, name) of what the file shifts, rolls, resamples...: its rows are in order
+        self.sorted_in_place: dict = {}     # (scope, name) -> its `x.sort_values(..., inplace=True)` calls
+        for _, n in file.nodes:
+            if isinstance(n, ast.Call) and _method(n) in self._SORTS and _const(_kw(n, "inplace")) is True and \
+                    isinstance(n.func.value, ast.Name):
+                self.sorted_in_place.setdefault((file.scope(n), n.func.value.id), []).append(n)
         self.ordered = {(file.scope(n), _root(n.func.value)) for _, n in file.nodes
                         if isinstance(n, ast.Call) and _method(n) in _ORDERED}
 
@@ -830,40 +878,115 @@ class _Rules:
     def negative(node) -> str | None:
         """How far a negative number reaches, as text: ``5`` for ``-5``, ``h`` for ``-h``; None if it isn't one."""
         if _number(node):
-            return str(-_const(node)) if _const(node) < 0 else None
+            return _digits(-_const(node)) if _const(node) < 0 else None
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
             inner = node.operand
             if isinstance(inner, ast.UnaryOp) or _number(inner):
                 return None                     # -(-1)
-            return ast.unparse(inner)
+            return _unparse(inner)
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
             for a, b in ((node.left, node.right), (node.right, node.left)):
                 if _const(a) == -1 and not _number(b) and _Rules.negative(b) is None:
-                    return ast.unparse(b)       # -1 * h
+                    return _unparse(b)       # -1 * h
         return None
 
-    def reach(self, call) -> str | None:
-        """How many rows ahead a ``shift``, ``diff`` or ``pct_change`` reads, as text."""
-        if _method(call) not in ("shift", "diff", "pct_change") or self.file.is_module(call.func.value):
-            return None
-        k = call.args[0] if call.args else _kw(call, "periods") or _kw(call, "n")
-        if k is None or _across(call) or self.reversed(call.func.value):
-            return None
-        return self.negative(k)
+    _MOVES = ("shift", "diff", "pct_change")
 
-    def reversed(self, node, depth=0) -> bool:
-        """Rows newest first: ``x[::-1]``, ``sort_index(ascending=False)``."""
+    def rows(self, call):
+        """The number of rows a ``shift``, ``diff`` or ``pct_change`` is given, or None."""
+        if _method(call) not in self._MOVES or self.file.is_module(call.func.value) or _across(call):
+            return None
+        return call.args[0] if call.args else _kw(call, "periods") or _kw(call, "n")
+
+    def reach(self, call) -> str | None:
+        """How many rows ahead the value of a ``shift``, ``diff`` or ``pct_change`` lies, as text, with the other shifts
+        in its chain counted: ``x.shift(-1).shift(1)`` reads no later row."""
+        k = self.rows(call)
+        if k is None or self.negative(k) is None or self.newest_first(call.func.value):
+            return None
+        chain, up = [], call
+        while up is not None:                       # the calls around it...
+            call_, up = up, self.around(up)
+            chain.append(call_)
+        if any((n := self.rows(c)) is not None and self.negative(n) is not None for c in chain[1:]):
+            return None                             # the outer one is the one to report
+        inner = _peel(call.func.value)
+        while _method(inner) in self._MOVES:        # ...and inside it
+            chain.append(inner)
+            inner = _peel(inner.func.value)
+        number, ahead, back = 0, [], []
+        for c in chain:
+            n = self.rows(c)
+            if n is None:
+                if _method(c) == "shift" and not c.args and not c.keywords:
+                    number -= 1                     # shift() is shift(1)
+                continue
+            text = self.negative(n)
+            if _method(c) != "shift" and text is None:
+                continue                            # diff(3) reads this row and one before it
+            if _number(n):
+                number -= _const(n)
+            else:
+                (back if text is None else ahead).append(text or _unparse(n))
+        for text in list(ahead):
+            if text in back:
+                ahead.remove(text)
+                back.remove(text)
+        if back or not ahead and number <= 0:       # x.shift(n).shift(-1): back, for any n from 1
+            return None
+        if not ahead:
+            return _digits(number)
+        return " + ".join(ahead) + (f" {'+' if number > 0 else '-'} {_digits(abs(number))}" if number else "")
+
+    def around(self, node):
+        """The ``shift``, ``diff`` or ``pct_change`` called on this value; None if something else is done to it first."""
+        while True:
+            up = self.file.parent.get(node)
+            call = self.file.parent.get(up)
+            if isinstance(up, ast.Attribute) and isinstance(call, ast.Call) and call.func is up and (
+                    up.attr in self._MOVES or up.attr in _SAME_VALUES):
+                if up.attr in self._MOVES:
+                    return call
+                node = call
+            else:
+                return None
+
+    def newest_first(self, node, depth=0) -> bool:
+        """Whether the rows run backwards in time, by the last thing that ordered them: ``x[::-1]``,
+        ``sort_index(ascending=False)``, ``x.sort_values("date", ascending=False, inplace=True)``."""
+        turned = False
         for part in _chain(node):
             if isinstance(part, ast.Subscript) and isinstance(part.slice, ast.Slice) and part.slice.step is not None \
                     and _number(part.slice.step) and _const(part.slice.step) < 0:
-                return True
-            if _method(part) in ("sort_index", "sort_values", "sort") and (
-                    _const(_kw(part, "ascending")) is False or _const(_kw(part, "descending")) is True):
-                return True
-            if isinstance(part, ast.Name) and depth < 4:
+                turned = not turned
+            elif _method(part) in self._SORTS:
+                return self.descending(part) != turned
+            elif isinstance(part, ast.Name) and depth < 4:
                 given = self.file.binding(part)
-                if given and given[0] == "=" and self.reversed(given[1], depth + 1):
-                    return True
+                here = self.file.position(part)
+                made = self.file.position(given[1]) if given and given[0] == "=" and hasattr(given[1], "lineno") else (-1, 0)
+                sorts = [c for c in self.sorted_in_place.get((self.file.scope(part), part.id), ())
+                         if made <= self.file.position(c) < here]
+                if sorts:
+                    return self.descending(sorts[-1]) != turned
+                if given and given[0] == "=":
+                    return self.newest_first(given[1], depth + 1) != turned
+        return turned
+
+    _SORTS = ("sort_index", "sort_values", "sort")
+
+    @staticmethod
+    def descending(sort) -> bool:
+        """The order a sort leaves the times in: its time key's, or its last key's."""
+        for name, down in (("ascending", False), ("descending", True)):
+            order = _kw(sort, name)
+            if isinstance(order, (ast.List, ast.Tuple)) and order.elts:
+                by = sort.args[0] if sort.args else _kw(sort, "by")
+                keys = [_string_key(k) for k in by.elts] if isinstance(by, (ast.List, ast.Tuple)) else []
+                times = [i for i, k in enumerate(keys) if k and _is_time_name(k) and i < len(order.elts)]
+                order = order.elts[times[0] if times else -1]
+            if order is not None:
+                return _const(order) is down
         return False
 
     def shift(self, call) -> None:
@@ -873,6 +996,8 @@ class _Rules:
         rows = f"{k} row{'' if k == '1' else 's'}"
         of = call.func.value
         ignore = "`# weir: ignore[{}]`"
+        if isinstance(of, ast.Attribute) and of.attr == "index" or self.is_time(of) and _kw(call, "freq") is not None:
+            return                                  # it moves the timestamps themselves, and reads no other row
         if self.is_time(of):
             self.report(call, "L0105", "lookahead bias: this reads the next row's timestamp",
                         f"the date or time {rows} ahead",
@@ -883,7 +1008,7 @@ class _Rules:
             return
         x, digits = _short(of), k if re.fullmatch(r"\w+", k) else "k"
         judge = f"{_weir('forward_returns', k=digits)}, outside the signal"
-        if self.is_forward_return(call) or any(map(_is_label_name, self.stored_under(call))):
+        if self.is_forward_return(call) or any(map(_is_label_name, self.stored_under(call))) or self.is_profit(call):
             self.report(call, "L0101", NOTE_L0101, f"value from {rows} in the future",
                         [f"in Weir: {judge}", "if this is intended: " + ignore.format("L0101")], "note")
             return
@@ -937,6 +1062,21 @@ class _Rules:
         return isinstance(up.op, ast.Div) and any(      # (x.shift(-2) - x.shift(-1)) / x.shift(-1)
             isinstance(n, ast.Call) and self.reach(n) is not None and _root(n) == _root(of)
             for n in ast.walk(other))
+
+    def is_profit(self, call) -> bool:
+        """``df["pnl"] = df["signal"] * df["ret"].shift(-1)``: this row's position times the next return, which judges
+        the signal. Only for something named like a return, multiplied, and stored under a name that says profit."""
+        node, up = call, self.file.parent.get(call)
+        while isinstance(up, ast.Attribute) and up.attr in _SAME_VALUES:
+            node = self.file.parent.get(up)
+            up = self.file.parent.get(node)
+        if not (isinstance(up, ast.BinOp) and isinstance(up.op, ast.Mult)):
+            return False
+        named = _words(_short(call.func.value))
+        other = up.right if up.left is node else up.left
+        return any(w in ("ret", "rets", "return", "returns") for w in named) and \
+            not any(isinstance(n, ast.Call) and self.reach(n) is not None for n in ast.walk(other)) and \
+            any(w in _PROFIT_WORDS for name in self.stored_under(call) for w in _words(name))
 
     def stored_under(self, node) -> list:
         """The names a value is given: an assignment's target, a column's key, a keyword, an alias."""
@@ -1011,10 +1151,10 @@ class _Rules:
 
     def no_gaps(self, node) -> bool:
         """``x.dropna()``, or a name last given one."""
-        if _method(node) in ("dropna", "drop_nulls"):
-            return True
+        def bare(call) -> bool:                     # how="all", subset= and thresh= leave gaps
+            return _method(call) in ("dropna", "drop_nulls") and not call.args and not call.keywords
         given = self.file.binding(node) if isinstance(node, ast.Name) else None
-        return given is not None and given[0] == "=" and _method(given[1]) in ("dropna", "drop_nulls")
+        return bare(node) or given is not None and given[0] == "=" and bare(given[1])
 
     def first_only(self, call) -> bool:
         """``x.bfill().iloc[0]``: the first valid value, put on no earlier row."""
@@ -1038,14 +1178,18 @@ class _Rules:
                          "if this is intended: `# weir: ignore[L0104]`"])
 
     def moved_back(self, node) -> bool:
-        """``x.rolling(5, center=True).max().shift(2)``: put on a row after the window, in the same expression."""
+        """``x.rolling(5, center=True).max().shift(2)``: put where the window ends, or later, in the same expression."""
+        first = node
         while True:
             up = self.file.parent.get(node)
             call = self.file.parent.get(up)
             if not (isinstance(up, ast.Attribute) and isinstance(call, ast.Call) and call.func is up):
                 return False
-            if up.attr == "shift" and call.args and self.negative(call.args[0]) is None and _const(call.args[0]) != 0:
-                return True
+            if up.attr == "shift" and call.args and self.negative(call.args[0]) is None:
+                back, window = call.args[0], first.args[0] if first.args else _kw(first, "window")
+                if not _number(back):
+                    return True                     # shift(k), after rolling(2 * k + 1)
+                return window is not None and _number(window) and _const(back) >= (_const(window) - 1) // 2
             node = call
 
     @staticmethod
@@ -1092,13 +1236,14 @@ class _Rules:
             name = _NP_STATS.get(name)
             if name is None or not node.args or _across(node, 2 if name == "quantile" else 1):
                 return None
-            stat = _Stat(node, name, f"{ast.unparse(node.func)}()", node.args[0])
+            stat = _Stat(node, name, f"{_unparse(node.func)}()", node.args[0])
         else:
             if name not in _STATS or _across(node, None if name == "quantile" else 0):
                 return None
             stat = _Stat(node, name, f".{name}()", base)
         return None if self.is_part(stat.of) else stat
 
+    @_remembered
     def is_part(self, node, depth=0) -> bool:
         """Whether the value is a window, one row, one time's rows or a training set, rather than the whole history. Also
         True for what its name says isn't a history (``rewards``)."""
@@ -1444,7 +1589,7 @@ class _Rules:
         """``scipy.stats.zscore(x)``, ``sklearn.preprocessing.scale(x)``."""
         name = self.whole_sample_function(call.func)
         if name and call.args and not _across(call, 1) and not self.is_part(call.args[0]):
-            self.flag_function(call, name, ast.unparse(call.func), call.args[0])
+            self.flag_function(call, name, _unparse(call.func), call.args[0])
 
     def passed_zscore(self, call) -> None:
         """``x.apply(zscore)``, ``x.groupby("ticker").transform(stats.zscore)``."""
@@ -1454,7 +1599,7 @@ class _Rules:
         node = call.args[0]
         name = self.whole_sample_function(node)
         if name and not _across(call, 1) and not self.is_part(call.func.value):
-            self.flag_function(call, name, ast.unparse(node), None)
+            self.flag_function(call, name, _unparse(node), None)
 
 
 # --------------------------------------------------------------------------
@@ -1486,7 +1631,6 @@ class _Flow(_Rules):
     def run(self) -> list:
         self.columns_set: dict = {}         # a frame's name -> [(position, scope, value)] of `df["x"] = value`
         self.reindexed: set = set()         # frames whose index is set by hand
-        self.positions = {id(u.tree): u.index for u in self.file.units if u.tree is not None}
         assigned = self.file.assigned
         for unit, node in assigned:
             for t in node.targets:
@@ -1523,7 +1667,7 @@ class _Flow(_Rules):
         return self.found
 
     def at(self, node) -> tuple:
-        return self.positions.get(id(self.file.top(node)), 0), node.lineno
+        return self.file.position(node)
 
     # --- L0151 ------------------------------------------------------------------------
     def bins(self, node, depth=0):
@@ -1586,6 +1730,7 @@ class _Flow(_Rules):
         closed, rule = _const(_kw(resample, "closed")), self.rule_of(resample)
         return closed == "left" or closed is None and rule is not None and bool(_BIN_START.fullmatch(rule))
 
+    @_remembered
     def is_aggregate(self, node, depth=0) -> bool:
         """Whether a frame's rows are bins already, or are made from nothing."""
         if depth > self.DEPTH:
@@ -1768,8 +1913,13 @@ class _Flow(_Rules):
         """The ``m.fit(...)`` before ``m.predict(...)``, in the same function."""
         before = [n for at, _, n in self.fits.get((self.file.scope(call), _key(call.func.value)), ())
                   if at <= self.at(call) and n is not call]
+        made = self.file.binding(call.func.value) if isinstance(call.func.value, ast.Name) else None
+        if made and made[0] == "=" and _method(made[1]) == "fit" and made[1].args and (     # s = StandardScaler().fit(x)
+                not before or self.at(before[-1]) < self.at(made[1])):
+            return made[1]
         return before[-1] if before else None
 
+    @_remembered
     def is_partial(self, node, depth=0) -> bool:
         """A training set, a test set or some of the rows, by its name or by where it came from."""
         if node is None or depth > self.DEPTH:
@@ -1799,7 +1949,7 @@ class _Flow(_Rules):
                     return self.is_partial(value, depth + 1)
                 return value is not node and self.is_partial(value, depth + 1)
             if isinstance(part, ast.Attribute) and _is_test_name(part.attr) or \
-                    isinstance(part, ast.Subscript) and self.picks_rows(part, by_name=False):
+                    isinstance(part, ast.Subscript) and self.picks_rows(part):
                 return True
             if isinstance(part, ast.Call) and any(self.is_partial(a, depth + 1) for a in (
                     *part.args, *(k.value for k in part.keywords)) if not isinstance(a, ast.Constant)):
@@ -1812,9 +1962,10 @@ class _Flow(_Rules):
             given = self.file.binding(made)
             made = given[1] if given and given[0] == "=" else made
         kind = getattr(made.func, "id", None) or _method(made) if isinstance(made, ast.Call) else None
-        return kind not in _LEARNS_NO_VALUES and not self.is_partial(fit.args[0])
+        # training targets say that the features are the training rows too
+        return kind not in _LEARNS_NO_VALUES and not any(self.is_partial(a) for a in fit.args[:2])
 
-    def picks_rows(self, sub, by_name=True) -> bool:
+    def picks_rows(self, sub) -> bool:
         """``x[:n]``, ``x.loc[:"2018"]``, ``x["2019"]``, ``x[dates < cut]``: some of the rows, by position or date."""
         s = sub.slice.elts[0] if isinstance(sub.slice, ast.Tuple) and sub.slice.elts else sub.slice
         if isinstance(s, ast.Slice):
@@ -1824,7 +1975,7 @@ class _Flow(_Rules):
         if isinstance(s, (ast.Compare, ast.BoolOp)) or isinstance(s, ast.BinOp) and \
                 isinstance(s.op, (ast.BitAnd, ast.BitOr)):
             return True
-        return by_name and isinstance(s, ast.Name) and (_is_train_name(s.id) or _is_test_name(s.id))
+        return isinstance(s, ast.Name) and (_is_train_name(s.id) or _is_test_name(s.id))
 
     def sliced(self, target, value, stmt) -> None:
         """``train, test = x[:n], x[n:]``."""
@@ -1856,24 +2007,27 @@ class _Flow(_Rules):
         if self.made_of(fit.args[0]) & self.made_of(given):     # the test rows are among the fitted ones
             self.flag_fit(fit, f"then used on a test set on line {call.lineno}", call)
 
-    def made_of(self, node, depth=0) -> set:
+    def made_of(self, node) -> set:
         """The names a value was made from, by where each was given its value."""
-        out: set = set()
-        if node is None or depth > self.DEPTH:
-            return out
-        for name in ast.walk(node):
-            if not isinstance(name, ast.Name) or name.id in self.file.modules or name.id in self.file.imported or \
-                    name.id in self.file.defs or self.file.binding(name) is None:
-                continue
-            kind, value = self.file.binding(name)
-            if isinstance(value, ast.Constant) or isinstance(value, ast.Call) and \
-                    getattr(value.func, "id", None) in ("int", "len", "round", "float", "range"):
-                continue                            # `n`, in both x[:n] and x[n:]
-            if kind == "param":
-                out.add((id(value), name.id))
-            else:
-                out.add(id(value))
-                out |= self.made_of(value, depth + 1) if not isinstance(kind, tuple) else set()
+        out, level = set(), [node] if node is not None else []
+        for _ in range(self.DEPTH + 1):             # each value once: `df = df[df.a > df.b]`, over and over
+            after = []
+            for name in (n for value in level for n in ast.walk(value) if isinstance(n, ast.Name)):
+                if name.id in self.file.modules or name.id in self.file.imported or name.id in self.file.defs:
+                    continue
+                given = self.file.binding(name)
+                if given is None:
+                    continue
+                kind, value = given
+                if isinstance(value, ast.Constant) or isinstance(value, ast.Call) and \
+                        getattr(value.func, "id", None) in ("int", "len", "round", "float", "range"):
+                    continue                        # `n`, in both x[:n] and x[n:]
+                key = (id(value), name.id) if kind == "param" else id(value)
+                if key not in out:
+                    out.add(key)
+                    if kind != "param" and not isinstance(kind, tuple):
+                        after.append(value)
+            level = after
         return out
 
     def flag_fit(self, fit, label, where) -> None:
@@ -2015,19 +2169,28 @@ def lint_paths(paths) -> list:
 _SKIPPED = {"__pycache__", "site-packages"}
 
 
-def _files(paths, excluded=lambda path: False) -> list:
-    """The files to read, sorted, each once."""
+def _files(paths, excluded=lambda path: False, problem=None) -> list:
+    """The files to read, sorted, each once. ``problem`` is told of a directory that can't be read; without it, that
+    raises. A pipe, or a link to nothing, isn't a file to read."""
     found = {}
+
+    def unread(error):
+        message = f"{error.filename}: {error.strerror or error}"
+        if problem is None:
+            raise ValueError(message)
+        problem(message)
     for path in paths:
         if os.path.isdir(path):
-            for folder, dirs, names in os.walk(path):
+            for folder, dirs, names in os.walk(path, onerror=unread):
                 dirs[:] = sorted(d for d in dirs if d not in _SKIPPED and not d.startswith("."))
                 for name in names:
                     full = os.path.normpath(os.path.join(folder, name))
-                    if name.endswith((".py", ".ipynb")) and not excluded(full):
+                    if name.endswith((".py", ".ipynb")) and not excluded(full) and os.path.isfile(full):
                         found.setdefault(os.path.abspath(full), full)
         elif not os.path.exists(path):
             raise ValueError(f"{path}: no such file or directory")
+        elif not os.path.isfile(path):
+            raise ValueError(f"{path}: not a regular file")
         elif not path.endswith((".py", ".ipynb")):
             raise ValueError(f"{path}: not a .py or .ipynb file")
         else:
@@ -2088,9 +2251,15 @@ def _codes(names, where: str) -> frozenset:
 # Output
 # --------------------------------------------------------------------------
 
+def _printable(text: str) -> str:
+    """Without what would act on the terminal: escape codes, and marks that turn the text's direction."""
+    return re.sub("[\x00-\x08\x0a-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]",
+                  lambda m: ascii(m[0])[1:-1], text)
+
+
 def _place(f: Finding) -> str:
     cell = f"cell {f.cell}:" if f.cell is not None else ""
-    return f"{f.path}:{cell}{f.line}:{f.col}"
+    return f"{_printable(f.path)}:{cell}{f.line}:{f.col}"
 
 
 def _render(f: Finding, source: str, color: bool) -> str:
@@ -2099,18 +2268,20 @@ def _render(f: Finding, source: str, color: bool) -> str:
         ("\x1b[31m", "\x1b[33m", "\x1b[34m", "\x1b[1m", "\x1b[36m", "\x1b[0m") if color else ("",) * 6
     hue = yellow if f.severity == "warning" else cyan
     if f.code is None:
-        return f"{bold}{hue}note{reset}{bold}: {f.message}{reset}\n --> " + \
-            f.path + (f":cell {f.cell}" if f.cell is not None else "")
+        return f"{bold}{hue}note{reset}{bold}: {_printable(f.message)}{reset}\n --> " + \
+            _printable(f.path) + (f":cell {f.cell}" if f.cell is not None else "")
     gutter = " " * len(str(f.line))
     end = f.end_col - 1 if f.end_line == f.line else len(source.rstrip())
-    carets = re.sub(r"[^\t]", " ", source[:f.col - 1]) + "^" * max(1, end - f.col + 1)
+    before, under = _printable(source[:f.col - 1]), _printable(source[f.col - 1:end])
+    carets = re.sub(r"[^\t]", " ", before) + "^" * max(1, len(under))
+    source = before + under + _printable(source[max(end, f.col - 1):])
     out = [f"{bold}{hue}{f.severity}[{f.code}]{reset}{bold}: {f.message}{reset}",
            f"{gutter} {blue}-->{reset} {_place(f)}",
            f"{gutter} {blue} |{reset}",
            f"{blue} {f.line} |{reset} {source}",
            f"{gutter} {blue} |{reset} {hue}{carets} {f.label}{reset}",
            f"{gutter} {blue} |{reset}"]
-    for i, line in enumerate(f.help):
+    for i, line in enumerate(map(_printable, f.help)):
         out.append(f"{gutter} {blue} ={reset} {bold}help{reset}: {line}" if i == 0 else f"{gutter}          {line}")
     return "\n".join(out)
 
@@ -2227,7 +2398,7 @@ def _uri(path: str) -> str:
         relative = os.path.relpath(path)
     except ValueError:                      # another drive on Windows
         relative = path
-    return quote(relative.replace(os.sep, "/"))
+    return quote(os.fsencode(relative.replace(os.sep, "/")))     # bytes: a name needn't be text
 
 
 def _sarif(findings, files) -> str:
@@ -2310,8 +2481,12 @@ def _use_color(stream) -> bool:
 
 def command(args) -> int:
     """``weir lint``: 0 without warnings, 1 with one, 2 for a bad argument or a file that can't be read."""
+    failed = False
+
     def fail(message) -> int:
-        print(f"weir lint: {message}", file=sys.stderr)
+        nonlocal failed
+        failed = True
+        print(f"weir lint: {_printable(str(message))}", file=sys.stderr)
         return 2
     try:
         table, folder = _settings(args.paths[0])
@@ -2319,6 +2494,8 @@ def command(args) -> int:
             _codes(table["select"], "pyproject.toml select") if "select" in table else frozenset(RULES)
         ignore = _codes(args.ignore.split(","), "--ignore") if args.ignore is not None else \
             _codes(table.get("ignore", ()), "pyproject.toml ignore")
+        if not select:
+            raise ValueError(f"{'--select' if args.select is not None else 'pyproject.toml select'} names no code")
 
         def excluded(path) -> bool:
             relative = os.path.relpath(os.path.abspath(path), folder).replace(os.sep, "/")
@@ -2326,27 +2503,30 @@ def command(args) -> int:
             heads = ["/".join(parts[:n]) for n in range(1, len(parts) + 1)]
             return any(fnmatch.fnmatchcase(h, g.strip("/")) for g in table.get("exclude", ())
                        for h in (heads if "/" in g.strip("/") else parts))      # `old` anywhere, `src/old` there
-        paths = _files(args.paths, excluded)
+        paths = _files(args.paths, excluded, fail)
     except ValueError as e:
         return fail(e)
     options = _Options(select - ignore, table.get("notes", True) and not args.no_notes)
-    findings, files, failed = [], [], False
+    findings, files = [], []
     for path in paths:
         try:
             file = _File.read(path)
+            found = _check(file, options)
         except Unreadable as e:
             fail(f"{path}: {e}")
-            failed = True
+            continue
+        except Exception as e:                      # a bug of the linter's: this file's findings, not the others'
+            fail(f"{path}: not checked, by a fault in weir lint: {type(e).__name__}: {e}")
             continue
         files.append(file)
-        findings += _check(file, options)
+        findings += found
     if args.format == "sarif":
         text = _sarif(findings, files)
     else:
         text = _text_report(findings, files, args.output is None and _use_color(sys.stdout))
     if args.output is not None:
         try:
-            with open(args.output, "w", encoding="utf-8", newline="\n") as f:
+            with open(args.output, "w", encoding="utf-8", errors="backslashreplace", newline="\n") as f:
                 f.write(text)
         except OSError as e:
             return fail(f"{args.output}: {e.strerror or e}")

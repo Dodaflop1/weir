@@ -34,6 +34,10 @@ last = df["x"].bfill().iloc[5]  # expect: L0103 note
 full = df["x"].dropna().bfill()  # expect: none
 full = df["x"].dropna()
 full = full.interpolate()  # expect: none
+part = df.dropna(how="all").bfill()  # expect: L0103 note
+part = df.dropna(thresh=3).bfill()  # expect: L0103 note
+part = df.dropna(subset=["x"])
+part = part.bfill()  # expect: L0103 note
 how = "pad"
 df["x"] = df["x"].interpolate(method=how)  # expect: none
 p = pl.col("x").fill_null(strategy="forward")  # expect: none

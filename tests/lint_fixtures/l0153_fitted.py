@@ -69,6 +69,11 @@ model = LinearRegression()
 model.fit(frame[["a"]], frame["ret"])  # expect: L0153 note
 model.predict(frame_test[["a"]])
 
+named = pd.read_csv("named.csv")
+fitted_before = MinMaxScaler().fit(named)  # expect: L0153 note
+named_scaled = fitted_before.transform(named)
+train_named = named_scaled[:n]
+
 # --- the training rows only
 clean = pd.read_csv("clean.csv")
 clean_train, clean_test = clean[:n], clean[n:]
@@ -98,7 +103,7 @@ m4.fit(both, y1)  # expect: none
 m4.predict(clean_test)
 every = np.vstack([clean_train, clean_test])
 m5 = LinearRegression()
-m5.fit(every, y1)  # expect: L0153 note
+m5.fit(every, y)  # expect: L0153 note
 m5.predict(clean_test)
 
 
@@ -110,6 +115,9 @@ part = scale_rows(clean_train)
 
 # --- no split, or nothing learned from a value
 whole = pd.read_csv("whole.csv")
+m6 = LinearRegression()
+m6.fit(whole[["a"]], whole["ret"][train_index])  # expect: none
+m6.predict(whole[["a"]][test_index])
 e = StandardScaler().fit_transform(whole)  # expect: none
 f = LabelEncoder().fit_transform(whole["ticker"])  # expect: none
 train_f = f[:n]

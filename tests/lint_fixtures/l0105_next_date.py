@@ -17,4 +17,6 @@ last_bar = pl.col("timestamp").shift(-1).over("ticker")  # expect: L0105
 
 first_bar = date.shift(1) != date  # expect: none
 first_bar = df["date"].shift() != df["date"]  # expect: none
+df.index = df.index.shift(-1, freq="D")  # expect: none
+moved = df["date"].shift(-1, freq="D")  # expect: none
 signal = df["day_close"].shift(-1)  # expect: L0101

@@ -17,7 +17,9 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "python"))
@@ -158,7 +160,8 @@ class Names(unittest.TestCase):
 
     def test_words(self):
         for name, label in (("fwd_ret", True), ("ret_fwd5", True), ("FwdRet", True), ("targetReturn", True),
-                            ("y", True), ("y1", True), ("leading", False), ("leader", False), ("yield", False),
+                            ("y", True), ("y1", True), ("future_ret", True), ("futures", False), ("futures_close", False),
+                            ("target_position", False), ("target_weights", False), ("leading", False), ("leader", False), ("yield", False),
                             ("family", False), ("signal", False)):
             self.assertEqual(lint._is_label_name(name), label, name)
         for name, train in (("X_train", True), ("train", True), ("in_sample", True), ("xtrain", True), ("trend", False),
@@ -266,6 +269,117 @@ class WeirForms(unittest.TestCase):
 PYTHON_2 = '%matplotlib inline\nprint "before", x\nprint [1, 2]\nz = x.shift(-1); print "%s" % (z,\n    1)'
 BROKEN = "y = x.bfill(\nprint('no bracket')"
 LATE = "!pip install pandas\nif x:\n    %time run()\n    a = 1; s = x.rolling(5, center=True)"
+
+
+class OneBadFile(unittest.TestCase):
+    """One file that can't be read, or that the linter fails on, costs its own findings only."""
+
+    WARN = "s = x.shift(-1)\n"
+
+    def others_are_reported(self, status, stderr=""):
+        code, out, err = said("lint", ".")
+        self.assertEqual(code, status, err)
+        self.assertIn("--> w.py:1:5", out)
+        self.assertRegex(err, stderr) if stderr else self.assertEqual(err, "")
+        return out
+
+    def test_an_encoding_that_refuses(self):
+        for name in ("undefined", "no-such-codec", "rot13"):
+            with self.subTest(name=name), folder(a_py=f"# coding: {name}\ns = 1\n", w_py=self.WARN):
+                self.others_are_reported(2, r"^weir lint: a\.py: .+\n$")
+
+    def test_a_number_with_too_many_digits(self):
+        big = "0x" + "f" * 6000
+        with folder(a_py=f"s = x.shift(-{big})\nz = (close - close.mean()) / {big}\nf = x[{big}].bfill()\n"
+                         f"q = x[{big}].shift(-h)\n", w_py=self.WARN):
+            self.assertIn("value from very many rows in the future", self.others_are_reported(1))
+
+    def test_an_odd_notebook(self):
+        for text in ('{"worksheets": [{"cells": null}]}', '{"worksheets": [null]}', '{"cells": [null, 3]}',
+                     '{"cells": [{"cell_type": "code", "source": null}], "metadata": null}'):
+            with self.subTest(text=text), folder(a_ipynb=text, w_py=self.WARN):
+                self.others_are_reported(1)
+                self.assertEqual(json.loads(said("lint", ".", "--format", "sarif")[1])["version"], "2.1.0")
+
+    def test_a_fault_of_the_linters(self):
+        real = lint._Rules.run
+
+        def run(rules):
+            if rules.file.path == "a.py":
+                raise KeyError("planted")
+            return real(rules)
+        with folder(a_py=self.WARN, w_py=self.WARN), mock.patch.object(lint._Rules, "run", run):
+            self.others_are_reported(2, r"^weir lint: a\.py: not checked, by a fault in weir lint: KeyError: 'planted'\n$")
+
+    @unittest.skipUnless(sys.platform == "linux", "a name that isn't text needs a Linux file system")
+    def test_a_name_that_is_not_text(self):
+        with folder(w_py=self.WARN) as tmp:
+            with open(os.path.join(os.fsencode(tmp), b"\xff.py"), "w") as f:
+                f.write(self.WARN)
+            for form, name in (("text", r"\udcff.py:1:5"), ("sarif", '"uri": "%FF.py"')):
+                code, out, err = said("lint", ".", "--format", form, "--output", "report")
+                self.assertEqual((code, out, err), (1, "", ""))
+                with open("report", encoding="utf-8") as f:
+                    self.assertIn(name, f.read())
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "pipes with a name are POSIX's")
+    def test_a_pipe_and_a_link_to_nothing(self):
+        with folder(w_py=self.WARN):
+            os.mkfifo("a.py")
+            os.symlink("nowhere", "l.py")
+            env = {**os.environ, "NO_COLOR": "1",
+                   "PYTHONPATH": os.path.dirname(os.path.dirname(os.path.abspath(weir.__file__)))}
+            res = subprocess.run([sys.executable, "-m", "weir", "lint", "."], capture_output=True, text=True, env=env,
+                                 timeout=120)            # it used to wait for the pipe for ever
+            self.assertEqual((res.returncode, res.stderr), (1, ""))
+            self.assertIn("(1 file checked;", res.stdout)
+            self.assertEqual(said("lint", "a.py")[::2], (2, "weir lint: a.py: not a regular file\n"))
+
+    def test_a_directory_that_cannot_be_read(self):
+        real = os.scandir
+
+        def scandir(path):
+            if os.path.basename(path) == "shut":
+                raise PermissionError(13, "Permission denied", path)
+            return real(path)
+        with folder(**{"w.py": self.WARN, "shut/a.py": self.WARN}), mock.patch.object(os, "scandir", scandir):
+            self.others_are_reported(2, r"^weir lint: .*shut: Permission denied\n$")
+            with self.assertRaisesRegex(ValueError, "shut: Permission denied"):
+                lint_paths(["."])
+
+    def test_escape_codes_stay_text(self):
+        source = "s = x.shift(-1)  # \x1b[31mred \u202e\x9b\n"
+        with folder(a_py=source):
+            _, out, _ = said("lint", "a.py")
+        self.assertIn(r"1 | s = x.shift(-1)  # \x1b[31mred \u202e\x9b", out)
+        self.assertNotRegex(out, "[\x1b\u202e\x9b]")
+        f, = lint_source("q = '\x1b'; s = x.shift(-1)")
+        lines = lint._render(f, "q = '\x1b'; s = x.shift(-1)", False).split("\n")
+        self.assertEqual(lines[4].index("^"), lines[3].index("x.shift"))     # the carets moved with the text
+
+
+class Time(unittest.TestCase):
+    """Work that once doubled with every line."""
+
+    STEP = "df = df[(df.close > 0) & (df.volume > df.open) & (df.high > df.low)]\n"
+    SOURCES = {
+        "a frame filtered 2,000 times": ("df = pd.read_csv('a')\n" + STEP * 2000 + "d = df.close.resample('D').last()\n"
+                                         "s = d.reindex(df.index)", ["L0151 note"]),
+        "made from itself": ("x = pd.read_csv('a')\n" + "x = f(x, x, x, x, x)\n" * 500 +
+                             "m.fit(x)\nX_test = x[9:]\nm.predict(X_test)", ["L0153 note"]),
+        "sums of itself": ("x = pd.read_csv('a')\n" + "x = x + x * x - x\n" * 500 + "d = x.resample('D').last()\n"
+                           "y = d.reindex(x.index)", ["L0151 note"]),
+        "functions that call each other": (
+            "def f(a, b):\n    return g(b, a)\ndef g(a, b):\n    return f(b, a)\n" + "z = f(q, q) + g(q, q)\n" * 500 +
+            "def h(price):\n    return (price - price.mean()) / price.std()\n" + "h(f(q, q))\n" * 500, ["L0102 note"]),
+    }
+
+    def test_it_ends(self):
+        for name, (source, want) in self.SOURCES.items():
+            with self.subTest(name):
+                start = time.process_time()
+                self.assertEqual(shown(lint_source(source)), want)
+                self.assertLess(time.process_time() - start, 20)         # it takes well under a second
 
 
 class Severity(unittest.TestCase):
@@ -491,7 +605,7 @@ class Command(unittest.TestCase):
                     (["note.py", "--strict"], 1), (["broken.py", "--strict"], 1), (["clean.py", "--strict"], 0),
                     (["note.py", "--strict", "--no-notes"], 0), (["warn.py", "--ignore", "L0101"], 0),
                     (["warn.py", "--select", "L0102,l0103"], 0), (["warn.py", "--select", "L0101"], 1),
-                    (["missing.py"], 2), (["c.txt"], 2), (["bad.ipynb"], 2), (["bad.ipynb", "warn.py"], 2),
+                    (["warn.py", "--select", ""], 2), (["missing.py"], 2), (["c.txt"], 2), (["bad.ipynb"], 2), (["bad.ipynb", "warn.py"], 2),
                     (["warn.py", "--select", "W0101"], 2), (["warn.py", "--format", "xml"], 2), ([], 2),
                     (["warn.py", "--output", os.path.join("no", "such", "folder")], 2)):
                 with self.subTest(args=args):
@@ -540,6 +654,7 @@ class Command(unittest.TestCase):
         for bad, why in (('[tool.weir.lint]\nselct = []', "no setting 'selct'"), ("[tool.weir", "pyproject.toml"),
                          ('[tool.weir.lint]\nselect = "L0101"', "must be a list of strings"),
                          ('[tool.weir.lint]\nignore = ["L9"]', "no such code: L9"),
+                         ("[tool.weir.lint]\nselect = []", "select names no code"),
                          ("[tool.weir.lint]\nnotes = 1", "must be true or false")):
             with self.subTest(bad=bad), folder(pyproject_toml=bad, a_py=code):
                 status, _, err = said("lint", "a.py")
