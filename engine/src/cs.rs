@@ -624,9 +624,10 @@ fn group(op: CsOp, x: &[f64], lanes: &mut [usize], out: &mut [f64], keys: &mut [
                     let first = x[lanes[0]];
                     let is_std = matches!(op, CsOp::Std { .. });
                     if n <= ddof || lanes.iter().all(|&j| x[j] == first) {
-                        if is_std && n > ddof && !planted(Bug::StdNanAtZeroSpread) {
+                        // no spread is a spread of exactly 0, but infinities have none (inf - inf), as in pandas
+                        if is_std && n > ddof && first.is_finite() && !planted(Bug::StdNanAtZeroSpread) {
                             for &j in lanes.iter() {
-                                out[j] = 0.0; // no spread is a spread of exactly 0
+                                out[j] = 0.0;
                             }
                         }
                         return;

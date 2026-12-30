@@ -561,6 +561,8 @@ class HandCases(unittest.TestCase):
     def test_zeros_of_both_signs_are_one_tie(self):
         self.assertEqual(values(lambda a, s, f: cs_bucket(a, 2), [0.0, -0.0, 1.0, 2.0]), [1.0, 1.0, 2.0, 2.0])
         self.assertEqual(values(lambda a, s, f: cs_std(a), [0.0, -0.0]), [0.0, 0.0])
+        for inf in (math.inf, -math.inf):  # infinities have no spread to measure (inf - inf), as in pandas
+            self.assertTrue(all(map(math.isnan, values(lambda a, s, f: cs_std(a), [inf] * 3))))
         lowest = values(lambda a, s, f: cs_quantile(a, 0.0), [0.0, -0.0])
         self.assertEqual([math.copysign(1.0, v) for v in lowest], [-1.0, -1.0])
 
@@ -888,7 +890,7 @@ class PlantedBugs(unittest.TestCase):
                     "quantile linear")
 
     def test_std_nan_at_zero_spread(self):
-        self.caught(planted("_cs_group", 'if op == "cs_std" and n > ddof:', "if False:"), "std")
+        self.caught(planted("_cs_group", 'if op == "cs_std" and n > ddof and', "if False and"), "std")
 
     def test_std_summed_in_value_order(self):
         with planted("_cs_group", "acc = _Neumaier()\n            for j in lanes:",

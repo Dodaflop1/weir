@@ -432,14 +432,15 @@ The error grows like 1 / min(Dⱼ/Cⱼⱼ), as the last column shows. The pivot 
 
 ## 11. Phases 1 to 3 as built
 
-The operators, the regression, their Rust kernels and IR 28. IR N is 28, and the codes are the ones §2's D11 names. What the text above left open, or what the build made concrete:
+The operators, the regression, their Rust kernels and IR 28. IR N is 28 (provisional: the final number is taken at the merge), and the codes are the ones §2's D11 names. What the text above left open, or what the build made concrete:
 
-- **The hidden outputs (D9)** come after the signal's own, in the program and so in a saved file: a Rust or C user sees them, named `_cs_check0`, `_cs_check1`, and so on. A program has them when it uses `min_count=` above 1, `cs_bucket`, `cs_winsorize` with a tail above 0, or a regression, and an output reads the result. `min_count=1` compiles to the operator alone.
+- **The hidden outputs (D9)** come after the signal's own, in the program and so in a saved file: a Rust or C user sees them, named `_cs_check0`, `_cs_check1`, and so on. *(Awaits the owner's yes.)* A program has them when it uses `min_count=` above 1, `cs_bucket`, `cs_winsorize` with a tail above 0, or a regression, and an output reads the result. `min_count=1` compiles to the operator alone.
 - **Groups are counted from their members' rows.** Every member's row holds its group's size *n*, so the rows holding *n*, over *n*, are the number of groups. No group key is needed.
 - **A group below a regression's floor has the status NaN**, a collinear one 0, a fitted one 1. That is how W0921 and W0922 are told apart.
-- **An infinite exposure fails the pivot test** (its variation is NaN), so its group is counted under W0922, whose message says so. An infinite *y* gives NaN outputs with status 1, and no warning.
+- **An infinite exposure fails the pivot test** (its variation is NaN), so its group is counted under W0922, whose message says so. *(Awaits the owner's yes.)* An infinite *y* gives NaN outputs with status 1, and no warning.
 - **r² with one exposure is clamped to at most 1**, as design 0019's amendment does for `rolling_regression`: on an exact fit the unclamped value can be 1 + 1 ulp.
-- **`cs_std` of members that are all the same infinity is 0**, by "exactly 0.0 when every member is equal". pandas gives NaN.
+- **`cs_std` of members that are all the same infinity is NaN,** as in pandas: an infinity has no distance to itself (`inf - inf`). "Exactly 0.0 when every member is equal" (§3.1) holds for finite values. *(Awaits the owner's yes.)*
+- **`absorb=` takes text labels, as `by=` does:** both only ask which instruments share a group, so a backtest reads a column of names.
 - **W0228 also covers a bucket passed to any function that takes numbers** (`rolling_mean(bucket, 3)`, a branch of `where`), and an ordering against a series. A bucket's type equals `Category`, so it can be returned as one and a sweep can vary `k`.
 - **`live.short_groups` and `live.collinear`** are on a live panel and start at 0 again after a restore: they are not in the snapshot. Live doesn't warn.
 - **The regression's oracle** (§6.1) scales its tolerance by the group's largest residual. A group with as many members as the fit has coefficients has none, so there the spread of *y* is the scale.
@@ -452,6 +453,7 @@ The operators, the regression, their Rust kernels and IR 28. IR N is 28, and the
 
 - **The last period** ends at the panel's last close in both `entry` modes: there is no open after it. A rebalance on the panel's last timestamp starts no period.
 - **An empty bucket's return is NaN,** and the period is cash in `cumulative()`. So is a spread with an empty side, and the book behind `spread_turnover` holds nothing then.
+- **A panel indexed (instrument, time)** is refused, or warned of where it isn't certain (W0984), as in the functions of 0.9.0.
 - **An instrument in `buckets` that `prices` doesn't have** is `missed`.
 - **`QuantileReport` also holds** `k`, `entry` and `periods`, the rebalances per year it used.
 - **The study's size exposure is `log(volume / cs_mean(volume))`,** with *volume* the 30-day mean quote volume. The logarithm of the volume itself, as §4 sketches it, is an amount of money and doesn't compile (W0203). Dividing by the cross-section's mean adds the same constant to every member's logarithm, which the regression's intercept absorbs, so the residual is the same.

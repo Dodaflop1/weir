@@ -3206,7 +3206,7 @@ def cs_std(x, *, by=None, among=None, min_count=None) -> Expr:
     """Sample standard deviation of ``x`` (``ddof=1``, like pandas) over the
     instruments at the same timestamp (per group with ``by=``): the one
     ``cs_zscore`` divides by. NaN with fewer than 2 instruments, exactly 0 when
-    they are all equal. Keeps the unit (a plain ``Price`` for a ticked one)."""
+    they are all equal, and NaN with an infinity among them. Keeps the unit (a plain ``Price`` for a ticked one)."""
     return _cs("cs_std", x, by, among, (1.0,), caller_loc(), min_count)
 
 

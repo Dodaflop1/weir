@@ -7036,7 +7036,8 @@ def _cs_group(op, params, x, lanes, out) -> None:
         else:  # cs_zscore, cs_std: two-pass sample std, squares summed in lane order
             ddof = int(params[0])
             if n <= ddof or all(x[j] == x[lanes[0]] for j in lanes):
-                if op == "cs_std" and n > ddof:  # no spread is a spread of exactly 0
+                # no spread is a spread of exactly 0, but infinities have none (inf - inf), as in pandas
+                if op == "cs_std" and n > ddof and abs(x[lanes[0]]) != _INF:
                     for j in lanes:
                         out[j] = 0.0
                 return  # too few values, or zero spread (exactly: a mean of equal values may round off them)

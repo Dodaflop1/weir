@@ -71,6 +71,8 @@ fn buckets_ties_and_small_groups() {
     assert_eq!(row("cs_bucket 3 0 1 1 1 1000.0", &[&[5.0]]), [1000.0]);
     assert_eq!(differs(&row("cs_std 3 0 1 1 1 1.0", &[&[4.0]]), &[nan]), None);
     assert_eq!(row("cs_std 3 0 1 1 1 1.0", &[&[0.1, 0.1, 0.1]]), [0.0; 3]);
+    // infinities have no spread to measure (inf - inf), as in pandas
+    assert_eq!(differs(&row("cs_std 3 0 1 1 1 1.0", &[&[f64::NEG_INFINITY; 3]]), &[nan; 3]), None);
 }
 
 #[test]

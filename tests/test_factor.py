@@ -272,6 +272,9 @@ class Report(unittest.TestCase):
             quantile_report(b, pd.concat([df, df]))
         with self.assertRaises(TypeError):
             quantile_report(b.droplevel(1), df)
+        for args, name in (((b.swaplevel(), df), "buckets"), ((b, df.swaplevel()), "prices")):
+            with self.assertRaisesRegex(ValueError, f"`{name}`.*indexed by"):
+                quantile_report(*args)
 
     def test_a_rebalance_column_is_any_instruments(self):
         b, df, days = small()

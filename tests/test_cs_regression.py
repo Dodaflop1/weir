@@ -451,6 +451,19 @@ class HandCases(unittest.TestCase):
         rho = 1 - 1e-6
         self.assertFalse(fit(y, x, rho * x + math.sqrt(1 - rho * rho) * z).isna().any().any())
 
+    def test_groups_named_by_text(self):
+        """``absorb=`` and ``by=`` only ask which instruments share a group, so labels do as well as codes."""
+        rng = np.random.default_rng(3)
+        g = np.arange(12) % 3.0
+        g[5] = np.nan
+        df = section(rng.normal(size=12), rng.normal(size=12), s=np.arange(12) // 6, g=g)
+        text = df.assign(s=df["s"].map({0.0: "US", 1.0: "EU"}), g=df["g"].map({0.0: "tech", 1.0: "bank", 2.0: "oil"}))
+        sig = SIGNALS[1, True, False, True]
+        for engine in ("python", "rust"):
+            want = quiet(sig.backtest, df, engine=engine)
+            pd.testing.assert_frame_equal(quiet(sig.backtest, text, engine=engine), want, check_exact=True)
+            self.assertEqual(int(want["residual"].isna().sum()), 1)
+
     def test_a_singleton_absorb_group_has_no_residual(self):
         out = fit([0.1, 0.7, 0.2, 0.5, 0.3], [0.3, 0.1, 0.9, 0.4, 0.8], g=[0, 0, 0, 0, 1.0])
         self.assertEqual(out["residual"].iloc[4], 0.0)

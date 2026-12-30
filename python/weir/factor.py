@@ -12,6 +12,7 @@ import warnings
 
 import numpy as np
 
+from . import checks
 from .diagnostics import WeirWarning
 
 __all__ = ["quantile_report", "QuantileReport"]
@@ -60,6 +61,8 @@ def quantile_report(buckets, prices, *, rebalance=None, entry="next_open", signa
         raise KeyError(f"`prices` has no column {lost[0]!r}, which entry={entry!r} needs")
     if prices.index.has_duplicates:
         raise ValueError("`prices` has two rows for one instrument at one timestamp")
+    for index, name in ((b.index, "buckets"), (prices.index, "prices")):
+        checks.index_way(index, name)
     if not cost >= 0.0 or math.isinf(cost):
         raise ValueError(f"cost={cost!r}: use a fraction of the turnover, such as 0.001")
     values = b.to_numpy()
