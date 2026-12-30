@@ -353,6 +353,13 @@ class Unparsed(unittest.TestCase):
         self.assertEqual((f.code, f.severity, f.cell), (None, "note", None))
         self.assertRegex(f.message, "^file not checked: ")
 
+    def test_a_very_long_chain_costs_its_own_file_only(self):
+        with folder(a_py="s = x" + ".a()" * 1500 + ".shift(-1)", b_py="s = x.shift(-1)"):
+            code, out, _ = said("lint", ".")
+        self.assertEqual(code, 1)
+        self.assertIn("note: file not checked: ", out)
+        self.assertIn("--> b.py:1:5", out)
+
     def test_odd_text(self):
         for text in ("", "\n", "#", "\ufeffx = 1", "x = 1\r\ny = x.shift(-1)\r\n", "x = '\\d'", "(" * 500, "\x00", "x\x0c"):
             with self.subTest(text=text[:20]):

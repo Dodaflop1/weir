@@ -1963,7 +1963,12 @@ def _check(file: _File, options: _Options) -> list:
         out.append(Finding(None, "note", f"file not checked: a notebook in {file.other_language}, not Python", "", (),
                            file.path, None, 1, 1, 1, 1))
     ignores = _Ignores(file)
-    found = _Rules(file).run() + _Flow(file).run()
+    try:
+        found = _Rules(file).run() + _Flow(file).run()
+    except RecursionError:                          # thousands of chained calls: this file, not the whole run
+        out.append(Finding(None, "note", "file not checked: an expression is nested too deeply", "", (), file.path, None,
+                           1, 1, 1, 1))
+        return out
     fitted = {id(node) for _, node, code, *_ in found if code == "L0153" and code in options.select}
     for unit, node, code, severity, message, label, help in found:
         if code == "L0102" and id(node) in fitted:      # `scale(x)` before a split: the finding that names the split
