@@ -14,44 +14,44 @@ df = pd.read_csv("bars.csv")
 x = df["ret"]
 
 # --- scaled by the whole sample
-z = (x - x.mean()) / x.std()  # expect: L0102
-z = (x - np.mean(x)) / np.std(x)  # expect: L0102
-z = (df["ret"] - df.ret.mean()) / df["ret"].std()  # expect: L0102
-z = (x - x.median()) / x.std()  # expect: L0102
-z = (df - df.mean()) / df.std()  # expect: L0102
-z = (df - df.mean(axis=0)) / df.std(axis=0)  # expect: L0102
-z = (x.values - x.values.mean()) / (x.values.std() + 1e-9)  # expect: L0102
-z = x.sub(x.mean()).div(x.std())  # expect: L0102
-z = x.sub(x.mean()) / x.std()  # expect: L0102
-z = (x - x.min()) / (x.max() - x.min())  # expect: L0102
-z = (pl.col("ret") - pl.col("ret").mean()) / pl.col("ret").std()  # expect: L0102
-z = (pl.col("ret") - pl.col("ret").mean().over("ticker")) / pl.col("ret").std().over("ticker")  # expect: L0102
-z = stats.zscore(x)  # expect: L0102
-z = zscore(x)  # expect: L0102
-z = scale(x)  # expect: L0102
-z = preprocessing.minmax_scale(df[["ret"]])  # expect: L0102
-z = df.apply(minmax_scale)  # expect: L0102
-z = df.apply(zscore)  # expect: L0102
+z = (x - x.mean()) / x.std()  # expect: L0102 note
+z = (x - np.mean(x)) / np.std(x)  # expect: L0102 note
+z = (df["ret"] - df.ret.mean()) / df["ret"].std()  # expect: L0102 note
+z = (x - x.median()) / x.std()  # expect: L0102 note
+z = (df - df.mean()) / df.std()  # expect: L0102 note
+z = (df - df.mean(axis=0)) / df.std(axis=0)  # expect: L0102 note
+z = (x.values - x.values.mean()) / (x.values.std() + 1e-9)  # expect: L0102 note
+z = x.sub(x.mean()).div(x.std())  # expect: L0102 note
+z = x.sub(x.mean()) / x.std()  # expect: L0102 note
+z = (x - x.min()) / (x.max() - x.min())  # expect: L0102 note
+z = (pl.col("ret") - pl.col("ret").mean()) / pl.col("ret").std()  # expect: L0102 note
+z = (pl.col("ret") - pl.col("ret").mean().over("ticker")) / pl.col("ret").std().over("ticker")  # expect: L0102 note
+z = stats.zscore(x)  # expect: L0102 note
+z = zscore(x)  # expect: L0102 note
+z = scale(x)  # expect: L0102 note
+z = preprocessing.minmax_scale(df[["ret"]])  # expect: L0102 note
+z = df.apply(minmax_scale)  # expect: L0102 note
+z = df.apply(zscore)  # expect: L0102 note
 
 # --- per instrument: still that instrument's future
-z = df.groupby("ticker")["ret"].transform(lambda x: (x - x.mean()) / x.std())  # expect: L0102
-z = df.groupby("ticker")["ret"].transform(zscore)  # expect: L0102
-z = df.groupby(level="ticker")["ret"].transform(lambda x: x.fillna(x.mean()))  # expect: L0102
-z = df.groupby("day_of_week")["ret"].transform(lambda x: (x - x.mean()) / x.std())  # expect: L0102
+z = df.groupby("ticker")["ret"].transform(lambda x: (x - x.mean()) / x.std())  # expect: L0102 note
+z = df.groupby("ticker")["ret"].transform(zscore)  # expect: L0102 note
+z = df.groupby(level="ticker")["ret"].transform(lambda x: x.fillna(x.mean()))  # expect: L0102 note
+z = df.groupby("day_of_week")["ret"].transform(lambda x: (x - x.mean()) / x.std())  # expect: L0102 note
 
 # --- filled with it, compared with it
-df["ret"] = df["ret"].fillna(df["ret"].mean())  # expect: L0102
-df = df.fillna(df.median())  # expect: L0102
-df["ret"].fillna(value=df["ret"].mean(), inplace=True)  # expect: L0102
-high = df["vol"] > df["vol"].quantile(0.9)  # expect: L0102
-high = df["vol"] > df["vol"].mean() + 2 * df["vol"].std()  # expect: L0102
-high = df["vol"].mean() < df["vol"]  # expect: L0102
-high = np.abs(x - x.mean()) > 3 * x.std()  # expect: L0102
-high = df["vol"] > np.percentile(df["vol"], 95)  # expect: L0102
+df["ret"] = df["ret"].fillna(df["ret"].mean())  # expect: L0102 note
+df = df.fillna(df.median())  # expect: L0102 note
+df["ret"].fillna(value=df["ret"].mean(), inplace=True)  # expect: L0102 note
+high = df["vol"] > df["vol"].quantile(0.9)  # expect: L0102 note
+high = df["vol"] > df["vol"].mean() + 2 * df["vol"].std()  # expect: L0102 note
+high = df["vol"].mean() < df["vol"]  # expect: L0102 note
+high = np.abs(x - x.mean()) > 3 * x.std()  # expect: L0102 note
+high = df["vol"] > np.percentile(df["vol"], 95)  # expect: L0102 note
 
 
 def standardise(series):
-    return (series - series.mean()) / series.std()  # expect: L0102
+    return (series - series.mean()) / series.std()  # expect: L0102 note
 
 
 z = standardise(df["ret"])
@@ -119,4 +119,8 @@ rewards = (rewards - rewards.mean()) / rewards.std()  # expect: none
 rand = (rand - rand.mean()) / rand.std()  # expect: none
 z = df.groupby(["sector", "eom"]).transform(lambda x: x.fillna(x.median()))  # expect: none
 minutes = (df["m"] - df["m"].min()) / 60  # expect: none
+people = pd.read_csv("patients.csv")
+people["age"] = people["age"].fillna(people["age"].mean())  # expect: none
+z = (people["height"] - people["height"].mean()) / people["height"].std()  # expect: none
+z = zscore(people["height"])  # expect: none
 share = x / x.sum()  # expect: none

@@ -12,30 +12,30 @@ X, y = df[["a", "b"]], df["ret"]
 n = int(len(df) * 0.8)
 
 # --- (a) the output is split later
-scaled = StandardScaler().fit_transform(X)  # expect: L0153
+scaled = StandardScaler().fit_transform(X)  # expect: L0153 note
 X_train, X_test = scaled[:n], scaled[n:]
 
 scaler = MinMaxScaler()
-values = scaler.fit_transform(df[["close"]].values)  # expect: L0153
+values = scaler.fit_transform(df[["close"]].values)  # expect: L0153 note
 values = pd.DataFrame(values, index=df.index).astype("float32")
 X_tr, X_te, y_tr, y_te = train_test_split(values, y, shuffle=False)
 
 scaler2 = StandardScaler()
-scaler2.fit(X)  # expect: L0153
+scaler2.fit(X)  # expect: L0153 note
 Z = scaler2.transform(X)
 train = Z[:n]
 
 fitted = StandardScaler().fit(X)
-Z = PCA(2).fit(X).transform(X)  # expect: L0153
+Z = PCA(2).fit(X).transform(X)  # expect: L0153 note
 test = Z[n:, :]
 
-imputed = pd.DataFrame(SimpleImputer().fit_transform(X), index=df.index)  # expect: L0153
+imputed = pd.DataFrame(SimpleImputer().fit_transform(X), index=df.index)  # expect: L0153 note
 train_x, test_x = imputed.loc[:"2018"], imputed.loc["2019":]
 
-by_year = pd.DataFrame(minmax_scale(X), index=df.index)  # expect: L0153
+by_year = pd.DataFrame(minmax_scale(X), index=df.index)  # expect: L0153 note
 test_y = by_year["2019"]
 
-df[["a"]] = StandardScaler().fit_transform(df[["a"]])  # expect: L0153
+df[["a"]] = StandardScaler().fit_transform(df[["a"]])  # expect: L0153 note
 train_df = df[df["date"] < "2019"]
 test_df = df[df["date"] >= "2019"]
 
@@ -48,7 +48,7 @@ def windows(data, length):
 
 
 prices = pd.read_csv("prices.csv")
-scaled_prices = MinMaxScaler().fit_transform(prices)  # expect: L0153
+scaled_prices = MinMaxScaler().fit_transform(prices)  # expect: L0153 note
 samples = windows(scaled_prices, 60)
 train_samples = samples[:n]
 
@@ -60,13 +60,13 @@ def split(data):
 
 
 volumes = pd.read_csv("volumes.csv")
-split(MinMaxScaler().fit_transform(volumes))  # expect: L0153
+split(MinMaxScaler().fit_transform(volumes))  # expect: L0153 note
 
 # --- (b) fitted on every row, used on the test rows
 frame = pd.read_csv("frame.csv")
 frame_test = frame[n:]
 model = LinearRegression()
-model.fit(frame[["a"]], frame["ret"])  # expect: L0153
+model.fit(frame[["a"]], frame["ret"])  # expect: L0153 note
 model.predict(frame_test[["a"]])
 
 # --- the training rows only
@@ -98,7 +98,7 @@ m4.fit(both, y1)  # expect: none
 m4.predict(clean_test)
 every = np.vstack([clean_train, clean_test])
 m5 = LinearRegression()
-m5.fit(every, y1)  # expect: L0153
+m5.fit(every, y1)  # expect: L0153 note
 m5.predict(clean_test)
 
 

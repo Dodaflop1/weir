@@ -7,27 +7,27 @@ other = pd.read_csv("other.csv")
 daily = df["close"].resample("D").last()
 
 # --- joined back
-a = df["close"].resample("D").last().reindex(df.index, method="ffill")  # expect: L0151
-a = daily.reindex(df.index).ffill()  # expect: L0151
-a = daily.pct_change().reindex(df.index).ffill()  # expect: L0151
-a = daily.rolling(20).mean().reindex(df.index, method="ffill")  # expect: L0151
-a = df.join(daily, rsuffix="_day")  # expect: L0151
-a = df.merge(daily, left_index=True, right_index=True, how="left")  # expect: L0151
-a = pd.merge(df, daily, left_index=True, right_index=True)  # expect: L0151
-a = pd.merge_asof(df, daily, left_index=True, right_index=True)  # expect: L0151
-a = daily.asfreq("h", method="ffill")  # expect: L0151
-a = daily.resample("h").ffill()  # expect: L0151
-df["day_close"] = daily  # expect: L0151
-df["month"] = df["close"].resample("ME").last()  # expect: L0151
-other["day_close"] = daily  # expect: L0151
+a = df["close"].resample("D").last().reindex(df.index, method="ffill")  # expect: L0151 note
+a = daily.reindex(df.index).ffill()  # expect: L0151 note
+a = daily.pct_change().reindex(df.index).ffill()  # expect: L0151 note
+a = daily.rolling(20).mean().reindex(df.index, method="ffill")  # expect: L0151 note
+a = df.join(daily, rsuffix="_day")  # expect: L0151 note
+a = df.merge(daily, left_index=True, right_index=True, how="left")  # expect: L0151 note
+a = pd.merge(df, daily, left_index=True, right_index=True)  # expect: L0151 note
+a = pd.merge_asof(df, daily, left_index=True, right_index=True)  # expect: L0151 note
+a = daily.asfreq("h", method="ffill")  # expect: L0151 note
+a = daily.resample("h").ffill()  # expect: L0151 note
+df["day_close"] = daily  # expect: L0151 note
+df["month"] = df["close"].resample("ME").last()  # expect: L0151 note
+other["day_close"] = daily  # expect: L0151 note
 other["day_close"] = other["day_close"].ffill()
-a = other[["x"]].join(daily).ffill()  # expect: L0151
+a = other[["x"]].join(daily).ffill()  # expect: L0151 note
 bars = df.resample("h")
-a = bars["close"].max().reindex(df.index)  # expect: L0151
+a = bars["close"].max().reindex(df.index)  # expect: L0151 note
 rows = df.index
-a = daily.reindex(rows, method="ffill")  # expect: L0151
-a = df["close"].resample("D", label="right", closed="right").last().reindex(df.index)  # expect: L0151
-a = df["close"].resample("D").last().shift(-1).reindex(df.index)  # expect: L0101 L0151
+a = daily.reindex(rows, method="ffill")  # expect: L0151 note
+a = df["close"].resample("D", label="right", closed="right").last().reindex(df.index)  # expect: L0151 note
+a = df["close"].resample("D").last().shift(-1).reindex(df.index)  # expect: L0101 L0151 note
 
 # --- after the bin has closed
 a = daily.shift(1).reindex(df.index, method="ffill")  # expect: none

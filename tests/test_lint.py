@@ -122,7 +122,7 @@ class Fixtures(unittest.TestCase):
             s = lag(x, -1) + zscore(x, 20) + rolling_mean(x, 20) + ffill(x) + bfill(x)
         """), [])
         # a Weir expression in its pandas spelling is flagged, as the compiler flags it
-        self.assertEqual(codes("s = close.shift(-1) + x.rolling(5, center=True).mean()"), ["L0101", "L0104"])
+        self.assertEqual(codes("s = close.shift(-1) + x.rolling(5, center=True).mean()"), ["L0101", "L0104 note"])
 
 
 class Names(unittest.TestCase):
@@ -130,27 +130,27 @@ class Names(unittest.TestCase):
 
     def test_the_last_value_before_the_use(self):
         self.assertEqual(codes("""
-            w = x.rolling(20)
-            w = x
+            w = close.rolling(20)
+            w = close
             z = (w - w.mean()) / w.std()
-        """), ["L0102"])
+        """), ["L0102 note"])
         self.assertEqual(codes("""
-            w = x
+            w = close
             w = w[i - 20:i]
             z = (w - w.mean()) / w.std()
-            w = x
+            w = close
         """), [])
 
     def test_a_function_given_windows_only(self):
-        rule = "def f(w):\n    return (w - w.mean()) / w.std()\n"
-        self.assertEqual(codes(rule + "a = x.rolling(5).apply(f)\nb = f(x[i - 5:i])"), [])
-        self.assertEqual(codes(rule + "a = x.rolling(5).apply(f)\nb = f(x)"), ["L0102"])
-        self.assertEqual(codes(rule), ["L0102"])
-        self.assertEqual(codes(rule + "a = x.groupby('ticker').transform(f)"), ["L0102"])
-        self.assertEqual(codes(rule + "a = x.groupby('date').transform(f)"), [])
+        rule = "def f(price):\n    return (price - price.mean()) / price.std()\n"
+        self.assertEqual(codes(rule + "a = close.rolling(5).apply(f)\nb = f(close[i - 5:i])"), [])
+        self.assertEqual(codes(rule + "a = close.rolling(5).apply(f)\nb = f(close)"), ["L0102 note"])
+        self.assertEqual(codes(rule), ["L0102 note"])
+        self.assertEqual(codes(rule + "a = close.groupby('ticker').transform(f)"), ["L0102 note"])
+        self.assertEqual(codes(rule + "a = close.groupby('date').transform(f)"), [])
 
     def test_a_name_that_refers_to_itself(self):
-        self.assertEqual(codes("x = x\ny = x\nx = y\nz = (x - x.mean()) / x.std()"), ["L0102"])
+        self.assertEqual(codes("close = close\ny = close\nx = y\nz = (close - close.mean()) / close.std()"), ["L0102 note"])
 
     def test_modules_are_not_frames(self):
         self.assertEqual(codes("import scipy.ndimage as nd\na = nd.shift(x, -1)\nfrom data import prices\n"
@@ -171,7 +171,7 @@ class WordsOfTheCompiler(unittest.TestCase):
 
     PANDAS = {
         "L0101": "s = x.shift(-1)",
-        "L0102": "s = (x - x.mean()) / x.std()",
+        "L0102": "s = (close - close.mean()) / close.std()",
         "L0103": "s = x.bfill()",
         "L0104": "s = x.rolling(5, center=True).mean()",
         "L0105": "s = t.dt.date.shift(-1)",
@@ -208,12 +208,12 @@ class WordsOfTheCompiler(unittest.TestCase):
         self.assertFalse(set(lint.EXPLANATIONS) & set(EXPLANATIONS))
 
     def test_the_layout_is_the_compilers(self):
-        text = 'import y\nz = (x - x.mean()) / x.std()  # scaled'
+        text = 'import y\nz = (ret - ret.mean()) / ret.std()  # scaled'
         f, = lint_source(text, "a.py")
         d = Diagnostic(f.code, f.message, Loc("a.py", f.line, f.end_line, f.col - 1, f.end_col - 1), f.label,
                        list(f.help))
         with folder(a_py=text):
-            want = render(d, color=False).replace("error[", "warning[").split("\n")
+            want = render(d, color=False).replace("error[", "note[").split("\n")
         got = lint._render(f, text.split("\n")[1], color=False).split("\n")
         self.assertEqual(got[0], want[0])
         # one more column for the line numbers, as the design draws it
@@ -268,6 +268,31 @@ BROKEN = "y = x.bfill(\nprint('no bracket')"
 LATE = "!pip install pandas\nif x:\n    %time run()\n    a = 1; s = x.rolling(5, center=True)"
 
 
+class Severity(unittest.TestCase):
+    """Only the rules whose measured precision reaches the design's bound fail a run (D8)."""
+
+    ONE_EACH = {"L0101": "s = x.shift(-1)", "L0102": "s = (close - close.mean()) / close.std()", "L0103": "s = x.bfill()",
+                "L0104": "s = x.rolling(5, center=True).mean()", "L0105": "s = date.shift(-1)",
+                "L0151": "x = pd.read_csv('b.csv')\ns = x.resample('D').last().reindex(x.index)",
+                "L0152": "s = pd.merge_asof(a, b, on='time', direction='forward')",
+                "L0153": "s = StandardScaler().fit_transform(x)\ntrain = s[:9]"}
+
+    def test_warnings_and_notes(self):
+        self.assertEqual(set(self.ONE_EACH), set(lint.RULES))
+        for code, source in self.ONE_EACH.items():
+            with self.subTest(code=code), folder(a_py=source):
+                warns = code in ("L0101", "L0105")
+                self.assertEqual(shown(lint_paths(["a.py"])), [code + ("" if warns else " note")])
+                self.assertEqual(said("lint", "a.py")[0], int(warns))
+                self.assertEqual(said("lint", "a.py", "--strict")[0], 1)
+                run = json.loads(said("lint", "a.py", "--format", "sarif")[1])["runs"][0]
+                level = "warning" if warns else "note"
+                self.assertEqual(run["results"][0]["level"], level)
+                rule, = [r for r in run["tool"]["driver"]["rules"] if r["id"] == code]
+                self.assertEqual(rule["defaultConfiguration"], {"level": level})
+                self.assertEqual("This rule gives notes" in lint.EXPLANATIONS[code], not warns)
+
+
 class Notebooks(unittest.TestCase):
     TEXT = notebook("import pandas as pd", {"cell_type": "markdown", "metadata": {}, "source": ["x.shift(-1)"]},
                     PYTHON_2, BROKEN, LATE)
@@ -288,7 +313,7 @@ class Notebooks(unittest.TestCase):
             self.assertEqual((code, err), (1, ""))
             self.assertIn("a.ipynb:cell 2:4:5\n", out)
             self.assertIn("note: cell 3 not checked: ", out)
-            self.assertIn("weir lint: 2 warnings, 0 notes in 1 file (1 file checked; 1 cell not parsed).", out)
+            self.assertIn("weir lint: 1 warning, 1 note in 1 file (1 file checked; 1 cell not parsed).", out)
 
     def test_names_reach_later_cells(self):
         text = notebook("w = x.rolling(20)", "s = x > w.mean()", "w = x", "s = x > w.mean()\nt = w > w.mean()")
@@ -414,7 +439,7 @@ class NeverRuns(unittest.TestCase):
         with folder(a_py=self.CODE, b_ipynb=notebook(self.CODE, "!touch ran\ns = x.bfill()")) as tmp:
             code, out, _ = said("lint", ".")
             self.assertEqual(code, 1)
-            self.assertEqual(re.findall(r"^warning\[(\w+)\]", out, re.M), ["L0101", "L0101", "L0103"])
+            self.assertEqual(re.findall(r"^\w+\[(\w+)\]", out, re.M), ["L0101", "L0101", "L0103"])
             self.assertEqual(sorted(os.listdir(tmp)), ["a.py", "b.ipynb"])
             self.assertNotIn("weir_no_such_module", sys.modules)
 
@@ -495,15 +520,15 @@ class Command(unittest.TestCase):
             self.assertEqual(len(lint_paths(os.path.join(".hidden", "x.py"))), 1)              # named, so read
 
     def test_pyproject(self):
-        table = '[tool.weir.lint]\nignore = ["L0103"]\nexclude = ["old", "gen_*.py"]\nnotes = false\n'
-        code = "s = x.shift(-1)\ny = x.shift(-1)\nz = x.bfill()\n"
+        table = '[tool.weir.lint]\nignore = ["L0105"]\nexclude = ["old", "gen_*.py"]\nnotes = false\n'
+        code = "s = x.shift(-1)\ny = x.shift(-1)\nz = date.shift(-1)\nw = x.bfill()\n"
         with folder(**{"pyproject.toml": table, "src/a.py": code, "src/gen_b.py": code, "old/c.py": code}):
             def found(*args):
                 return re.findall(r"^\w+\[(\w+)\].*\n +--> (.*?):", said("lint", *args)[1], re.M)
             a = os.path.join("src", "a.py")
             self.assertEqual(found("."), [("L0101", a)])
             self.assertEqual(found("src"), [("L0101", a)])                      # found upwards from the path
-            self.assertEqual(found(a, "--ignore", "L0101"), [("L0103", a)])     # a flag replaces the setting
+            self.assertEqual(found(a, "--ignore", "L0101"), [("L0105", a)])     # a flag replaces the setting
             self.assertEqual(len(found(os.path.join("old", "c.py"))), 1)        # named, so read
         for bad, why in (('[tool.weir.lint]\nselct = []', "no setting 'selct'"), ("[tool.weir", "pyproject.toml"),
                          ('[tool.weir.lint]\nselect = "L0101"', "must be a list of strings"),

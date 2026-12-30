@@ -104,13 +104,17 @@ scikit-learn's `scale(x)`. Doing it per instrument
 (`groupby("ticker").transform(...)`) still reads each instrument's future.
 
 A statistic across instruments at one time is causal and isn't flagged:
-`axis=1`, or a `groupby` on a date.
+`axis=1`, or a `groupby` on a date. Nor is data that nothing says is a
+history: a column of prices or returns is, or one the file shifts or rolls.
 
 In pandas: `x.rolling(n).mean()` or `x.expanding().mean()`.
 In Weir: `zscore(x, n)`, or `(x - expanding_mean(x)) / expanding_std(x)`.
 Only for a chart? `# weir: ignore[L0102]` on the line.
 
-The same mistake inside a Weir signal is W0102 (`weir explain W0102`).""",
+The same mistake inside a Weir signal is W0102 (`weir explain W0102`).
+
+This rule gives notes, not warnings, so it doesn't fail a run: on public code
+it was wrong too often, or was right too few times to be sure.""",
     "L0103": """Lookahead bias in pandas: filling a gap from after it.
 
 `bfill()`, `fillna(method="bfill")` and `reindex(method="nearest")` copy a
@@ -122,7 +126,10 @@ In pandas: `x.ffill()`, or `x.fillna(value)` with a constant.
 In Weir: `ffill(x)` or `fillna(x, value)`.
 Intended? `# weir: ignore[L0103]` on the line.
 
-The same mistake inside a Weir signal is W0103 (`weir explain W0103`).""",
+The same mistake inside a Weir signal is W0103 (`weir explain W0103`).
+
+This rule gives notes, not warnings, so it doesn't fail a run: on public code
+it was wrong too often, or was right too few times to be sure.""",
     "L0104": """Lookahead bias in pandas: a centred window.
 
 `x.rolling(n, center=True)` puts each window's middle on the row, so half of
@@ -133,7 +140,10 @@ In Weir: `rolling_mean(x, n)` and the other `rolling_*` operators, whose
 windows always end at the current tick.
 Intended? `# weir: ignore[L0104]` on the line.
 
-The same mistake inside a Weir signal is W0104 (`weir explain W0104`).""",
+The same mistake inside a Weir signal is W0104 (`weir explain W0104`).
+
+This rule gives notes, not warnings, so it doesn't fail a run: on public code
+it was wrong too often, or was right too few times to be sure.""",
     "L0105": """Lookahead bias in pandas: reading the next row's date or time.
 
 `date.shift(-1) != date` is the usual way to find a session's last bar. It
@@ -160,19 +170,26 @@ In pandas: join `daily.shift(1)`, or resample a fixed-length bin with
 its bin has closed.
 In Weir: `day = timeframe("1D", bar="1h")`, then `day.last(close)`, which is
 the last completed day's close on every row.
-Intended? `# weir: ignore[L0151]` on the line.""",
+Intended? `# weir: ignore[L0151]` on the line.
+
+This rule gives notes, not warnings, so it doesn't fail a run: on public code
+it was wrong too often, or was right too few times to be sure.""",
     "L0152": """Lookahead bias in pandas: `merge_asof` that joins to a later row.
 
 `pd.merge_asof(a, b, direction="forward")` gives each row of `a` the first
 row of `b` at or after its time. `direction="nearest"` does the same whenever
-the later row is the nearer one.
+the later row is the nearer one. Only a join on the index, or on a key named
+like a time (`on="date"`, `left_on="ts"`), counts: a depth has no later.
 
 In pandas: use `direction="backward"`, the default, on the time each value
 was published, not the time it describes.
 In Weir: there is no equivalent, because an input is a column on the signal's
 own rows. Join backward in pandas before passing it in.
 Intended (say, to find the next trade after an order)?
-`# weir: ignore[L0152]` on the line.""",
+`# weir: ignore[L0152]` on the line.
+
+This rule gives notes, not warnings, so it doesn't fail a run: on public code
+it was wrong too often, or was right too few times to be sure.""",
     "L0153": """Lookahead bias in pandas: fitted on data that includes the test period.
 
 A scaler, a PCA or an imputer fitted on every row before the split has seen
@@ -183,7 +200,10 @@ In Python: split first, `fit` on the training rows only, and `transform` both
 parts. scikit-learn's `Pipeline` with `TimeSeriesSplit` does it for each fold.
 In Weir: operators such as `zscore(x, n)` read past rows only. Choose
 parameters out of sample with `weir.sweep(...).walk_forward(...)`.
-Intended? `# weir: ignore[L0153]` on the line.""",
+Intended? `# weir: ignore[L0153]` on the line.
+
+This rule gives notes, not warnings, so it doesn't fail a run: on public code
+it was wrong too often, or was right too few times to be sure.""",
 }
 
 # What `weir explain W0101` points to.
@@ -200,6 +220,10 @@ RULES = {
     "L0152": "lookahead bias: `merge_asof` joins each row to a later one",
     "L0153": "lookahead bias: fitted on data that includes the test period",
 }
+
+# The rules that a run fails on: on public code, the lower end of the 95% interval of their precision is at least 80%
+# (design 0029, D8). A finding of any other rule is a note.
+WARNS = frozenset(("L0101", "L0105"))
 
 NOTE_L0101 = ("a forward return: fine as a label or for evaluation, a lookahead if it reaches a feature or a signal")
 
@@ -751,7 +775,15 @@ _WINDOWS = {"rolling", "expanding", "ewm", "resample", "group_by_dynamic", "grou
 
 # What isn't a history, by its name: a table of a grid's results, an agent's rewards, random draws.
 _NO_HISTORY = {"reward", "rewards", "advantage", "advantages", "adv", "loss", "losses", "result", "results", "params",
-               "rand", "random", "randn", "noise", "simulated"}
+               "rand", "random", "randn", "noise", "simulated", "hist", "histogram", "threshold", "thresholds",
+               "precision", "precisions", "recall", "recalls"}
+
+# What a market's history is called, and what is only done to rows in order.
+_MARKET = {"close", "open", "high", "low", "price", "prices", "px", "ret", "rets", "return", "returns", "spread", "bid",
+           "ask", "equity", "pnl", "nav", "ohlc", "ohlcv", "vwap", "rsi", "macd", "atr", "ema", "sma", "momentum",
+           "volatility", "volume", "drawdown", "yield", "yields", "features", "indicators", "signals"}
+_ORDERED = {"shift", "rolling", "pct_change", "diff", "ewm", "expanding", "resample", "ffill", "bfill", "cumsum", "cumprod",
+            "interpolate", "asfreq", "merge_asof", "tz_localize", "tz_convert"}
 
 _Stat = namedtuple("_Stat", "node name shown of")        # `.mean()` as shown; `of`: what it is taken over
 
@@ -763,6 +795,9 @@ class _Rules:
         self.file = file
         self.found: list = []           # (unit, node, code, severity, message, label, help)
         self.done: set = set()          # statistics already in a finding
+        # (scope, name) of what the file shifts, rolls, resamples...: its rows are in order
+        self.ordered = {(file.scope(n), _root(n.func.value)) for _, n in file.nodes
+                        if isinstance(n, ast.Call) and _method(n) in _ORDERED}
 
     def run(self) -> list:
         for unit, node in self.file.nodes:
@@ -785,6 +820,7 @@ class _Rules:
         return self.found
 
     def report(self, node, code, message, label, help, severity="warning") -> None:
+        severity = severity if code in WARNS else "note"
         self.found.append((self.unit, node, code, severity, message, label, tuple(help)))
 
     # --- L0101 and L0105 ------------------------------------------------------------
@@ -940,7 +976,8 @@ class _Rules:
     # --- L0103 ------------------------------------------------------------------------
     def fill(self, call) -> None:
         name = _method(call)
-        if name is None or self.file.is_module(call.func.value) or _across(call):
+        if name is None or self.file.is_module(call.func.value) or _across(call) or self.no_gaps(call.func.value) or \
+                self.first_only(call):
             return
         back, x, text = False, _short(call.func.value), _text(call.func.value)
         method = _const(_kw(call, "method"))
@@ -968,13 +1005,27 @@ class _Rules:
                          f"in Weir: {_weir('fill_last', x)} or {_weir('fill_value', x)}",
                          "if this is intended: `# weir: ignore[L0103]`"])
 
+    def no_gaps(self, node) -> bool:
+        """``x.dropna()``, or a name last given one."""
+        if _method(node) in ("dropna", "drop_nulls"):
+            return True
+        given = self.file.binding(node) if isinstance(node, ast.Name) else None
+        return given is not None and given[0] == "=" and _method(given[1]) in ("dropna", "drop_nulls")
+
+    def first_only(self, call) -> bool:
+        """``x.bfill().iloc[0]``: the first valid value, put on no earlier row."""
+        at = self.file.parent.get(call)
+        sub = self.file.parent.get(at)
+        return isinstance(at, ast.Attribute) and at.attr == "iloc" and isinstance(sub, ast.Subscript) and \
+            _const(sub.slice) == 0
+
     # --- L0104 ------------------------------------------------------------------------
     def centred(self, call) -> None:
         name = _method(call)
         if name is None or not (name == "rolling" or name.startswith("rolling_")) or _across(call):
             return
         center = _kw(call, "center") or (call.args[2] if name == "rolling" and len(call.args) > 2 else None)
-        if _const(center) is True:
+        if _const(center) is True and not self.moved_back(call) and _NO_HISTORY.isdisjoint(self.said_in(call.func.value)):
             stat = name.removeprefix("rolling_") if name != "rolling" else "mean"
             self.report(call, "L0104", RULES["L0104"], "center=True",
                         ["drop `center=True`: the window then ends at the row",
@@ -982,11 +1033,30 @@ class _Rules:
                          "window ends at the current tick",
                          "if this is intended: `# weir: ignore[L0104]`"])
 
+    def moved_back(self, node) -> bool:
+        """``x.rolling(5, center=True).max().shift(2)``: put on a row after the window, in the same expression."""
+        while True:
+            up = self.file.parent.get(node)
+            call = self.file.parent.get(up)
+            if not (isinstance(up, ast.Attribute) and isinstance(call, ast.Call) and call.func is up):
+                return False
+            if up.attr == "shift" and call.args and self.negative(call.args[0]) is None and _const(call.args[0]) != 0:
+                return True
+            node = call
+
+    @staticmethod
+    def said_in(node) -> set:
+        """The words of the names and column keys in an expression."""
+        names = [n.id if isinstance(n, ast.Name) else n.attr if isinstance(n, ast.Attribute) else
+                 n.value for n in ast.walk(node) if isinstance(n, (ast.Name, ast.Attribute)) or
+                 isinstance(n, ast.Constant) and isinstance(n.value, str)]
+        return {w for name in names for w in _words(name)}
+
     # --- L0152 ------------------------------------------------------------------------
     def asof(self, call) -> None:
         name = _method(call) or (call.func.id if isinstance(call.func, ast.Name) else None)
         way = _const(_kw(call, "direction"))
-        if name != "merge_asof" or way not in ("forward", "nearest"):
+        if name != "merge_asof" or way not in ("forward", "nearest") or not self.joins_on_time(call):
             return
         self.report(call, "L0152", f'lookahead bias: `merge_asof(direction="{way}")` '
                     + ("joins each row to a later one" if way == "forward" else "can join a row to a later one"),
@@ -994,6 +1064,15 @@ class _Rules:
                     ['join backward (the default), on the time each value was published',
                      "in Weir: no equivalent; an input is a column on the signal's own rows, so join in pandas first",
                      "if this is intended: `# weir: ignore[L0152]`"])
+
+    @staticmethod
+    def joins_on_time(call) -> bool:
+        """By the index, or on a key named like a time: a depth or a battery's charge has no later."""
+        keys = [k.value for k in call.keywords if k.arg in ("on", "left_on", "right_on")]
+        if not keys:
+            return True
+        names = [_string_key(e) for k in keys for e in (k.elts if isinstance(k, (ast.List, ast.Tuple)) else [k])]
+        return any(_is_time_name(w) or w in ("t", "ts", "dt") for name in names if name for w in _words(name))
 
     # --- L0102 ------------------------------------------------------------------------
     def statistic(self, node) -> _Stat | None:
@@ -1171,7 +1250,58 @@ class _Rules:
             child = up
         return False
 
+    def is_history(self, node, depth=0, seen=None) -> bool:
+        """Whether something says that the value's rows are times: what it is called, what the file does to it, or how it
+        was read. The statistic of a table of patients reads no future."""
+        seen = set() if seen is None else seen
+        if node is None or depth > 6 or id(node) in seen:
+            return False
+        seen.add(id(node))
+        if self.said_in(node) & (_MARKET | _TIME_WORDS):
+            return True
+        for name in ast.walk(node):
+            if isinstance(name, ast.Call) and (_method(name) in _ORDERED or any(
+                    k.arg in ("parse_dates", "index_col") and _const(k.value) is not None and _const(k.value) is not False
+                    and (k.arg == "parse_dates" or _is_time_name(str(_const(k.value)))) for k in name.keywords)):
+                return True
+            if not isinstance(name, ast.Name) or name.id in self.file.modules:
+                continue
+            key = self.file.indexed.get(name.id)
+            if key is not None and _is_time_name(_string_key(key) or ""):
+                return True
+            if (self.file.scope(name), name.id) in self.ordered:
+                return True
+            given = self.file.binding(name)
+            if given is None:
+                continue
+            kind, value = given
+            if kind == "param":
+                if any(self.is_history(v, depth + 1, seen) for v in self.passed(value, name.id)):
+                    return True
+            elif self.is_history(value, depth + 1, seen):
+                return True
+        return False
+
+    def passed(self, function, name: str) -> list:
+        """What the file's calls give a function's argument; for a lambda in ``x.apply(...)``, x."""
+        file, uses = self.file, [function]
+        if not isinstance(function, ast.Lambda):
+            uses = file.uses.get(function.name, [])
+        a = function.args
+        params = [p.arg for p in (*a.posonlyargs, *a.args)]
+        i, out = params.index(name) if name in params else -1, []
+        for use in uses:
+            call = file.parent.get(use)
+            if isinstance(call, ast.Call) and call.func is use:
+                value = _kw(call, name) or (call.args[i] if 0 <= i < len(call.args) else None)
+                out += [value] if value is not None else []
+            elif isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute):
+                out.append(call.func.value)
+        return out
+
     def flag_statistic(self, node, stats, help) -> None:
+        if not any(self.is_history(s.of) for s in stats):
+            return
         if all(s.node in self.done for s in stats) or self.only_shown(node) or self.in_date_group(node):
             return
         self.done.update(s.node for s in stats)
@@ -1290,6 +1420,8 @@ class _Rules:
         return None
 
     def flag_function(self, node, name, shown, of) -> None:
+        if not self.is_history(node if of is None else of):
+            return
         if self.only_shown(node) or self.in_date_group(node):
             return
         x = _short(of) if of is not None else "x"
@@ -2125,7 +2257,7 @@ def _sarif(findings, files) -> str:
                         "message": {"text": "\n".join([message, *f.help])},
                         "locations": [{"physicalLocation": location}]})
     rules = [{"id": code, "shortDescription": {"text": text}, "fullDescription": {"text": EXPLANATIONS[code]},
-              "help": {"text": EXPLANATIONS[code]}, "defaultConfiguration": {"level": "warning"}}
+              "help": {"text": EXPLANATIONS[code]}, "defaultConfiguration": {"level": "warning" if code in WARNS else "note"}}
              for code, text in RULES.items()]
     log = {"$schema": "https://json.schemastore.org/sarif-2.1.0.json", "version": "2.1.0", "runs": [{
         "tool": {"driver": {"name": "weir lint", "version": __version__,
@@ -2147,7 +2279,9 @@ def add_parser(sub) -> None:
                      "statistics, back-fills and the like. The files are read, never imported or run. A clean run does "
                      "not mean the code has no lookahead (`weir explain L0100`). Silence a finding with "
                      "`# weir: ignore[L0102]` on its line, or `# weir: ignore-file[L0102]` at the top of the file. "
-                     "[tool.weir.lint] in pyproject.toml can set select, ignore, exclude and notes."),
+                     "[tool.weir.lint] in pyproject.toml can set select, ignore, exclude and notes. L0101 and L0105 give "
+                     "warnings. The other rules are less sure and give notes, which don't fail the run without "
+                     "--strict."),
         epilog="Exit codes: 0 no warnings; 1 at least one warning; 2 a bad argument, or a file that can't be read.")
     p.add_argument("paths", nargs="+", metavar="PATH", help="A .py or .ipynb file, or a directory to search for both.")
     p.add_argument("--format", choices=("text", "sarif"), default="text",
@@ -2155,7 +2289,7 @@ def add_parser(sub) -> None:
     p.add_argument("--output", metavar="FILE", help="Write the report to FILE instead of the screen.")
     p.add_argument("--select", metavar="CODES", help="Only these codes, e.g. L0101,L0102.")
     p.add_argument("--ignore", metavar="CODES", help="Not these codes.")
-    p.add_argument("--no-notes", action="store_true", help="Leave out the notes on forward returns.")
+    p.add_argument("--no-notes", action="store_true", help="Leave out the notes: the less sure rules, and forward returns.")
     p.add_argument("--strict", action="store_true", help="Notes fail the run too, and so do cells that don't parse.")
 
 
