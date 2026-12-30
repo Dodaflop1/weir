@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 import weir  # noqa: E402
 from weir import Category, Price, Ratio, Time, chunked  # noqa: E402
+from weir.relative import resampled  # noqa: E402
 
 try:
     import pyarrow.parquet as pq
@@ -90,7 +91,7 @@ def compare(test, prog, df, rng, engine=None, *, freqs=("B", "D", "W", "MS"), mo
             a, b = told(res.stats, freq=freq), told(whole.stats, freq=freq)
             test.assertEqual((plain(a[0]), a[1]), (plain(b[0]), b[1]), freq)
         if dated and len(df):
-            bins = whole.equity.resample("B").last()
+            bins = resampled(whole.equity, "B", "last")
             exact(test, res.period_equity(), bins, "period equity")
     elif keep:
         exact(test, res.outputs, whole, "outputs")
@@ -363,6 +364,10 @@ class Panels(unittest.TestCase):
     def test_categories_are_numbered_over_the_whole_history(self):
         @weir.signal
         def sector(x: Ratio, s: Category) -> Ratio:
+            return weir.cs_demean(x, by=s)
+
+        @weir.signal
+        def coded(x: Ratio, s: Category) -> Ratio:  # takes codes alone: a label's number may not reach a result
             return weir.cs_demean(x, by=s) + weir.where(s == 1, 1.0, 0.0)
         r = np.random.default_rng(4)
         keys = [(t, n) for t in pd.date_range("2024-01-01", periods=40, freq="1h") for n in "abcd"]
@@ -370,9 +375,10 @@ class Panels(unittest.TestCase):
         late = np.where(np.arange(160) < 80, r.choice(["tech", "oil"], 160), r.choice(["bank", "tech"], 160))
         for labels in (late, np.where(r.random(160) < 0.1, None, late), r.integers(0, 3, 160)):
             df = pd.DataFrame({"x": r.normal(0, 1, 160), "s": labels}, index=index)
-            compare(self, sector, df, random.Random(2))
-            one = df.xs("a", level=1)
-            compare(self, sector, one, random.Random(2))
+            for prog in (sector, coded) if labels.dtype.kind == "i" else (sector,):
+                compare(self, prog, df, random.Random(2))
+                one = df.xs("a", level=1)
+                compare(self, prog, one, random.Random(2))
 
     def test_a_timestamp_across_chunks(self):
         """The chunks of a source may split a timestamp: they are cut again, never the timestamp."""

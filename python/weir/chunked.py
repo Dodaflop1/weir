@@ -25,10 +25,12 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from . import checks, clock, engine_py, frames, orders, panel, ticks
+from . import categories, checks, clock, engine_py, frames, index_order, orders, panel, ticks
 from .diagnostics import WeirWarning
+from .relative import from_opening, resampled, stats
 
 DAY_US = 86_400_000_000
+LABELS_TWICE = "a `Category` input holds labels, numbered over the whole history"
 CHUNK_ROWS = 1_000_000
 BUFFER = 1 << 16  # bytes read at a time from each column of a Parquet file
 SORT_HINT = ("a source read in chunks is read in order and never sorted: write the dataset sorted by time first, "
@@ -269,14 +271,15 @@ def _columns_per_row(prog) -> int:
 # --- one chunk ----------------------------------------------------------------------------------------------
 class _Piece:
     """One frame of a source: ``cols`` (name -> its column, as the library gives it), ``time`` (its pandas index,
-    or a panel's timestamp level; None without one), and for a panel ``inst``: ``(codes (R,), the label of each
-    code)``. ``frame`` is what ``backtest`` would take for one instrument."""
+    or a panel's timestamp level, as a ``DatetimeIndex`` if it holds times: ``clock.time_index``; None without one),
+    ``own`` (the same as the data has it, which labels a signal's output), and for a panel ``inst``: ``(codes (R,),
+    the label of each code)`` and ``kind``, those labels' type. ``frame`` is what ``backtest`` would take for one instrument."""
 
-    __slots__ = ("frame", "cols", "time", "inst", "names", "n")
+    __slots__ = ("frame", "cols", "time", "own", "inst", "kind", "names", "n")
 
     def __init__(self, frame):
         import pandas as pd
-        self.inst = None
+        self.inst = self.kind = None
         kind = frames.frame_kind(frame)
         if kind == frames.ARROW:
             index = _arrow_index(frame.schema)
@@ -289,6 +292,7 @@ class _Piece:
                 times, insts = (cols.pop(c) for c in index)
                 self.time = pd.Index(times.to_pandas(), name=self.names[0])
                 self.inst = _codes(insts)
+                self.kind = frame.slice(0, 1).to_pandas().index.levels[1].dtype
             elif index:  # one instrument, with the index pandas wrote: the frame `pd.read_parquet` gives
                 frame = frame.to_pandas(split_blocks=True)
                 self.time, cols = frame.index, {c: frame[c] for c in frame.columns}
@@ -307,16 +311,42 @@ class _Piece:
                     raise ValueError(_levels(idx.nlevels))
                 self.time = idx.get_level_values(0)
                 self.inst = (np.asarray(idx.codes[1], dtype=np.intp), np.asarray(idx.levels[1], dtype=object))
+                self.kind = idx.levels[1].dtype
             else:
                 self.time = None if isinstance(idx, pd.RangeIndex) else idx
         else:
             raise TypeError("a chunk must be a pandas or Polars DataFrame, or a pyarrow Table or RecordBatch, not "
                             f"{type(frame).__name__}")
+        self.own = self.time
+        self.time = clock.time_index(self.time)
+
+    def in_zone(self, zone) -> "_Piece":
+        """The same with its times in ``zone`` (``_zone``), None to keep them."""
+        if zone is not None and self.dated:
+            self.time = self.time.tz_convert(zone)
+        return self
 
     @property
     def dated(self) -> bool:
         import pandas as pd
         return isinstance(self.time, pd.DatetimeIndex)
+
+
+class _Zones:
+    """The time zones of the chunks' dates. Datetime objects can have offsets that change within the data, when the
+    clocks do: ``clock.time_index`` then reads the whole index in UTC, so every chunk is."""
+
+    def __init__(self):
+        self.seen = {}
+
+    def take(self, time) -> None:
+        zone = getattr(time, "tz", None)
+        if zone is not None and len(time):
+            self.seen[str(zone)] = zone
+
+    @property
+    def one(self):
+        return "UTC" if len(self.seen) > 1 else None
 
 
 def _levels(n) -> str:
@@ -445,16 +475,28 @@ def _whole_timestamps(source, prog=None, names=None):
 class _Pre:
     """What a pass over the keys finds: ``labels`` (the instruments, in lane order), ``last`` (each lane's last grid
     row), ``rows`` and ``cells`` (the grid's rows and the panel's), ``ends`` (the first and the last timestamp's
-    label), and ``categories``: column -> the code of each label."""
+    label), ``us`` (the first, second and last timestamps), ``stamps`` (the timestamps, unless they are dates) and
+    ``categories``: column -> the code of each label."""
 
     def __init__(self):
         self.labels, self.last, self.rows, self.cells = [], np.zeros(0, dtype=np.intp), 0, 0
-        self.ends, self.us, self.categories = None, None, {}
+        self.ends, self.us, self.stamps, self.categories, self.zone = None, None, [], {}, None
 
     def grid(self):
         """What ``panel.survivor_only`` and ``Signal._panel_warnings`` read of a grid."""
         return SimpleNamespace(shape=(self.rows, len(self.labels)), t=range(self.cells), last=self.last,
                                times=self.us or (0.0, 0.0))
+
+    def order(self, names):
+        """``index_order.levels`` of the whole panel's index, which reads the values of both levels: of dates, the
+        first and the last say all it shows."""
+        import pandas as pd
+        if not self.cells:
+            return None
+        times = self.ends if isinstance(self.ends, pd.DatetimeIndex) else _append(self.stamps)
+        of = panel.labels_array(self.labels)
+        at = np.arange(max(len(times), len(of)))
+        return index_order.refuse(pd.MultiIndex.from_arrays([times[at % len(times)], of[at % len(of)]], names=names))
 
 
 def _category_columns(prog) -> list:
@@ -462,38 +504,80 @@ def _category_columns(prog) -> list:
 
 
 class _Labels:
-    """The distinct values of the ``Category`` columns that hold labels, numbered as ``panel.category_codes``
-    numbers the whole column."""
+    """The distinct values of the ``Category`` columns, in the order they come, for what the whole column decides: the
+    number of each label (``panel.category_codes``, or ``categories.check`` for columns compared with each other) and
+    the refusals of ``categories.check``. ``numbers``: the columns whose type says that they hold codes, of which only
+    whether they have one is kept."""
 
-    def __init__(self, names):
+    def __init__(self, prog, names, numbers=()):
+        self.prog = prog
         self.seen = {n: {} for n in names}
+        self.text = dict.fromkeys(names, False)
+        self.numbers = dict.fromkeys(numbers, False)
+
+    @classmethod
+    def of(cls, source, prog, first=None) -> "_Labels":
+        """The columns a pass has to read, none if there is nothing to number. ``first``: the first chunk of an
+        iterator, which can't be read for them."""
+        names = _category_columns(prog)
+        if first is not None:
+            return cls(prog, [n for n in names if n in first.cols and not _is_numbers(first.cols[n])])
+        if source.schema is None:
+            return cls(prog, names)
+        import pyarrow as pa
+        plain = [n for n in names if n in source.schema.names and any(
+            is_(source.schema.field(n).type) for is_ in (pa.types.is_integer, pa.types.is_floating,
+                                                          pa.types.is_boolean))]
+        names = [n for n in names if n not in plain]
+        return cls(prog, names, plain if names else ())
+
+    @property
+    def columns(self) -> set:
+        return {*self.seen, *self.numbers}
 
     def take(self, piece) -> None:
         for name, seen in self.seen.items():
             if name in piece.cols:
-                col = _objects(piece.cols[name])
-                if col is not None:
-                    seen.update(dict.fromkeys(_distinct(col)))
+                col = frames.one_column(piece.cols[name], name)
+                self.text[name] |= not _is_numbers(col)
+                seen.update(dict.fromkeys(_distinct(_objects(col))))
+        for name, some in self.numbers.items():
+            if not some and name in piece.cols:
+                self.numbers[name] = not np.isnan(frames.as_float64(piece.cols[name], name)).all()
 
     def codes(self) -> dict:
-        out = {}
+        """Column -> {label: its number}, for the columns that hold labels."""
+        if not self.seen:
+            return {}
+        names = [n for n, _ in self.prog.inputs]
+        src = {n: np.array([0.0 if some else np.nan]) for n, some in self.numbers.items()}
         for name, seen in self.seen.items():
-            values = list(seen)
-            if values:
-                arr = np.empty(len(values), dtype=object)
-                arr[:] = values
-                try:
-                    out[name] = dict(zip(values, panel.category_codes(arr, name).tolist()))
-                except ValueError:
-                    pass  # a number that is no code: the chunk that holds it says so, with its row
+            src[name] = panel.labels_array(list(seen))
+        arrays = [None] * len(names)
+        categories.check(self.prog, arrays, src)
+        out = {}
+        for name in (n for n, text in self.text.items() if text):
+            shared = arrays[names.index(name)]
+            try:
+                numbered = panel.category_codes(src[name], name) if shared is None else shared
+            except ValueError:
+                continue  # a number that is no code: the chunk that holds it says so, with its row
+            out[name] = dict(zip(self.seen[name], numbered.tolist()))
         return out
 
 
-def _objects(col):
-    """A column of labels as an object array, or None for one of numbers, whose codes are its values."""
-    arr = np.asarray(col.to_pandas() if frames._lib(col) == frames.ARROW else
-                     col.to_numpy() if hasattr(col, "to_numpy") else col)
-    return None if arr.dtype.kind in "biuf" else arr.astype(object)
+def _array(col) -> np.ndarray:
+    return np.asarray(col.to_pandas() if frames._lib(col) == frames.ARROW else
+                      col.to_numpy() if hasattr(col, "to_numpy") else col)
+
+
+def _is_numbers(col) -> bool:
+    return _array(col).dtype.kind in "biuf"
+
+
+def _objects(col) -> np.ndarray:
+    """A column's values as Python objects."""
+    return panel.unwrapped(categories._objects(_array(col)))
 
 
 def _distinct(arr) -> list:
@@ -501,14 +585,15 @@ def _distinct(arr) -> list:
     return [v for v in pd.unique(arr) if not pd.isna(v)]
 
 
-def _coded(piece, categories) -> dict:
-    """The ``Category`` columns of ``piece`` that hold labels, as the whole column's codes."""
+def _coded(piece, names, numbered) -> dict:
+    """The ``Category`` columns of ``piece`` in ``numbered``, as the whole column's codes, and the others of an Arrow
+    frame as numpy arrays (pyarrow gives a record batch's column with nulls as no other)."""
     import pandas as pd
-    out = {}
-    for name, codes in categories.items():
-        arr = _objects(piece.cols[name]) if name in piece.cols else None
-        if arr is not None:
-            at, uniques = pd.factorize(arr)
+    out = {n: _array(piece.cols[n]) for n in names
+           if n not in numbered and n in piece.cols and frames._lib(piece.cols[n]) == frames.ARROW}
+    for name, codes in numbered.items():
+        if name in piece.cols:
+            at, uniques = pd.factorize(_objects(frames.one_column(piece.cols[name], name)))
             table = np.array([codes[v] for v in uniques] + [np.nan], dtype=np.float64)
             out[name] = table[at]
     return out
@@ -516,11 +601,13 @@ def _coded(piece, categories) -> dict:
 
 def _pre_pass(source, prog) -> _Pre:
     """A panel's pre-pass: the lanes in the whole panel's order, by first timestamp, then name."""
+    import pandas as pd
     pre = _Pre()
-    cats = _Labels(_category_columns(prog))
+    cats = _Labels.of(source, prog)
+    zones, ends = _Zones(), None
     number: dict = {}  # label -> its position in `first` and `last`
     first, last = [], []
-    for piece, us, base in _whole_timestamps(source, prog, set(cats.seen)):
+    for piece, us, base in _whole_timestamps(source, prog, cats.columns):
         n = len(us)
         if not n:
             continue
@@ -539,10 +626,16 @@ def _pre_pass(source, prog) -> _Pre:
                 last.append(0)
             last[j] = int(seen_last[c])
         cats.take(piece)
+        zones.take(piece.time)
         pre.rows, pre.cells = int(t[-1]) + 1, pre.cells + n
         at = piece.time[[0, n - 1]]
-        pre.ends = at if pre.ends is None else pre.ends[:1].append(at[1:])
-        pre.us = (float(us[0]) if pre.us is None else pre.us[0], float(us[-1]))
+        ends = (at[:1] if ends is None else ends[0], at[1:])
+        pre.us = _few_times(pre.us, us)
+        if not isinstance(piece.time, pd.DatetimeIndex):
+            pre.stamps.append(piece.time[np.flatnonzero(np.r_[True, us[1:] != us[:-1]])])
+    pre.zone = zones.one
+    if ends is not None:
+        pre.ends = _append([e if pre.zone is None else e.tz_convert(pre.zone) for e in ends])
     names = list(number)
     try:
         order = sorted(range(len(names)), key=lambda j: (first[j], names[j]))
@@ -554,11 +647,98 @@ def _pre_pass(source, prog) -> _Pre:
     return pre
 
 
+def _few_times(was, us):
+    """What ``checks.units`` reads of times: the first, the first after it and the last, in order, of those seen (``was``)
+    and ``us``."""
+    few = np.unique(us)
+    few = np.unique(np.r_[few[:2], few[-1:], () if was is None else was])
+    return tuple(np.unique(np.r_[few[:2], few[-1:]]).tolist())
+
+
+def _first_value(col):
+    """A column's first value, in its type, without the rest of it."""
+    if frames._lib(col) is not None:
+        return np.array(frames.time_values(col.slice(0, 1)))
+    return col.iloc[:1].copy() if hasattr(col, "iloc") else np.array(col[:1])
+
+
 def _read_twice(source, prog, why) -> None:
     if not source._again:
         raise ValueError(f"`{prog.name}`: {why}, so the chunks are read twice, and an iterator can be read only once: "
                          "give `weir.chunks` a list, or an object that can be iterated again, or use "
                          "`weir.read_parquet`")
+
+
+# --- how the data is laid out: W0939, W0983 -------------------------------------------------------------------
+class _Given:
+    """``checks.given`` and ``checks.given_panel`` from chunk to chunk. Rows back in time (W0937) are refused before."""
+
+    def __init__(self, prog, account, single):
+        self.prog, self.account, self.single = prog, account, single
+        self.times: dict = {}  # a `Time` input's column -> [its first values, the first, second and last times]
+        self.names: dict = {}
+        self.index = None      # the first chunk's index, as a DatetimeIndex if it holds times
+        self.text = None       # an index of dates as text: [the first, its form, distinct times, first and last day]
+        self.last = None
+        self.rows = 0
+
+    def take(self, piece, arrays, base) -> None:
+        inputs = self.prog.inputs
+        for i, (n, ty) in enumerate(inputs):
+            if ty.is_time and n in piece.cols and len(arrays[i]):
+                raw, was = self.times.get(n) or (_first_value(piece.cols[n]), None)
+                self.times[n] = raw, np.array(_few_times(was, arrays[i]))
+        if not self.single:
+            return
+        if "instrument" in piece.cols and not any(n == "instrument" for n, _ in inputs):
+            col = piece.cols["instrument"]
+            if getattr(col, "ndim", 1) == 1:
+                self.names.update(dict.fromkeys(checks.safely(checks._distinct, col) or ()))
+        if self.index is None and piece.time is not None and piece.n:
+            self.index = piece.time[:1]
+        if piece.n and piece.time is not None and not piece.dated and self.text is not False:
+            self._text(piece.time, base)
+
+    def _text(self, index, base) -> None:
+        times = checks.safely(checks._text_times, index)
+        form = None if times is None else tuple(bool(g) and (g if k == 0 else True) for k, g in
+                                                enumerate(checks._ISO.fullmatch(index[0]).groups()))
+        if times is None or self.text is not None and self.text[1] != form:
+            self.text = False  # not all of them, or not in one form
+            return
+        us = _index_us(times)
+        _in_order(us, self.last, base, index.name or "the index")
+        new = int(np.count_nonzero(us[1:] != us[:-1])) + (self.last is None or us[0] != self.last)
+        self.last = float(us[-1])
+        if self.text is None:
+            self.text = [index[:1], form, new, times[:1], times[-1:]]
+        else:
+            self.text[2] += new
+            self.text[4] = times[-1:]
+
+    def found(self, order=None, splits=False, pre=None, index=None) -> list:
+        inputs = self.prog.inputs
+        units = lambda n: checks.safely(checks.units, n, *self.times[n])  # noqa: E731
+        if self.single:
+            dated = checks._is_datetime(self.index) or bool(self.text)
+            out = [checks.safely(checks._instruments, {"instrument": panel.labels_array(list(self.names))}, inputs,
+                                 dated) if self.names else None]
+            out += [units(n) for n, _ in inputs if n in self.times]
+            if self.text and self.account:
+                first, _, count, a, b = self.text
+                if checks.safely(checks._far_from_daily, count, a[0], b[0]):
+                    out.append(checks._text_dates(self.prog.name, first))
+            return [f for f in out if f is not None]
+        out, key = [None if order is None else checks.wrong_way_round(order, "the panel", "data")], False
+        for n, ty in inputs:
+            if n in self.times:
+                out.append(units(n))
+            elif ty.is_time and not key and pre.us is not None:
+                key = True
+                out.append(checks.safely(checks.units, "the index", index, np.array(pre.us)))
+        if splits and not key and pre.us is not None:
+            out.append(checks.safely(checks.units, "the index", index, np.array(pre.us)))
+        return [f for f in out if f is not None]
 
 
 # --- equity, for the statistics (D5) ------------------------------------------------------------------------
@@ -628,6 +808,12 @@ class _Equity:
             return pd.Series(np.zeros(0), index=pd.DatetimeIndex([]), name=name)
         self._thin()
         return pd.Series(self.values[0], index=self.index[0], name=name)
+
+
+def _named(labels, kind):
+    """The instruments as a pandas index of the type ``kind`` (None: pandas picks it), so that a table's index has the data's."""
+    import pandas as pd
+    return pd.Index(panel.labels_array(labels), dtype=kind, tupleize_cols=False)
 
 
 def _append(parts):
@@ -733,7 +919,7 @@ class _Bars:
         self.facts = _BrokerFacts(prog, lanes, labels) if self.is_strategy else None
         self.needs_previous = prog.splits if not self.is_strategy else prog.capacity is not None
         self.counters = np.zeros(3)  # a portfolio's, on the last row so far
-        self.has_volume = False
+        self.has_volume = self.no_volume = False
         self.named = []  # one instrument's kept rows and how the data checks name them
         self.level_names = [None, None]
 
@@ -748,7 +934,7 @@ class _Bars:
         if self.prog.capacity is not None:
             reads |= {"entry_req", "impact", "volume", "open_volume"}
         if self.prog._account_params is not None:
-            reads |= {*engine_py.ACCOUNT_OUTPUT_NAMES, "equity", "cash"}
+            reads |= {*engine_py.ACCOUNT_OUTPUT_NAMES, "equity", "cash", "position"}
         return reads
 
     def take(self, chunk, out) -> None:
@@ -767,6 +953,7 @@ class _Bars:
         at = np.flatnonzero(mask)
         self.kept.take(at, row, chunk.lane, bar, chunk.t, chunk.time, cols, extra)
         self.has_volume |= chunk.volume is not None
+        self.no_volume |= chunk.volume is None and chunk.n > 0 and checks.VOLUME in chunk.cols  # text, or not one column
         self.level_names = chunk.level_names
         if chunk.names_of is not None and len(at):
             self.named.append((row[at], chunk.names_of[at]))
@@ -799,16 +986,17 @@ class _Bars:
 
     @staticmethod
     def _account_days(cols, mask) -> None:
-        """Each evaluation day's rows that ``EvaluationReport.days`` reads: the first, the last, the last with an
-        equity and the lowest."""
-        day, equity, low = cols["eval_day"], cols["equity"], cols["eval_low"]
+        """Each evaluation day's rows that ``EvaluationReport`` reads: the first, the last, the first and the last with
+        prices and the lowest. ``orders.roll_fills`` reads them too: with every fill's row, they say whether a position
+        was held into a bar, and the cash before it was opened."""
+        day, pnl, low = cols["eval_day"], cols["day_pnl"], cols["eval_low"]
         if not len(day):
             return
         start = np.flatnonzero(np.r_[True, day[1:] != day[:-1]])
         for a, b in zip(start, np.r_[start[1:], len(day)]):
             mask[[a, b - 1]] = True
-            stepped = np.flatnonzero(~np.isnan(equity[a:b]))
-            mask[a + stepped[-1:]] = True
+            stepped = np.flatnonzero(~np.isnan(pnl[a:b]))
+            mask[a + stepped[:1]] = mask[a + stepped[-1:]] = True
             if not np.isnan(low[a:b]).all():
                 mask[a + int(np.nanargmin(low[a:b]))] = True
 
@@ -873,8 +1061,8 @@ class _Bars:
         if self.is_strategy and self.single:
             bars = pd.DataFrame(k.cols, columns=self.shown_names, index=k.time)
             res = orders.Result(bars, prog, split=split)
-            res.trades["entry_bar"] = k.bar[res.trades["entry_bar"].to_numpy()]
-            res.trades["exit_bar"] = k.bar[res.trades["exit_bar"].to_numpy()]
+            res.trades["entry_bar"] = k.bar[res.trades["entry_bar"].to_numpy(dtype=np.intp)]
+            res.trades["exit_bar"] = k.bar[res.trades["exit_bar"].to_numpy(dtype=np.intp)]
             if res.open_trade is not None:
                 res.open_trade["entry_bar"] = int(k.bar[res.open_trade["entry_bar"]])
             self.shown = res
@@ -890,8 +1078,7 @@ class _Bars:
         time = pd.Index(k.row) if k.time is None else k.time
         times, t = np.unique(k.t, return_inverse=True)
         t = np.asarray(t, dtype=np.intp).reshape(-1)
-        of = np.empty(len(labels), dtype=object)
-        of[:] = labels
+        of = panel.labels_array(labels)
         index = pd.MultiIndex.from_arrays([time, pd.Index(of[k.lane], dtype=object)],
                                           names=[None, None] if self.single else self.level_names)
         bars = pd.DataFrame(k.cols, columns=self.shown_names, index=index)
@@ -946,7 +1133,9 @@ class _BarChecks:
                 self._add("W0930", len(same), None, chunk.name(int(same[0])))
             self.clock = chunk.bar_clock
         for f in chunk.checks.bars if chunk.checks is not None else ():
-            if f.code != "W0930":
+            if f.code == checks.FILL_CODE:  # the check of the fills was skipped
+                self.found.setdefault(f.code, [0, f, None])
+            elif f.code != "W0930":
                 r = chunk.checks.where.first(f.rows)
                 self._add(f.code, f.count, r, chunk.name(r), chunk)
 
@@ -961,7 +1150,9 @@ class _BarChecks:
     def warn(self) -> None:
         for code, (count, prices, name) in sorted(self.found.items()):
             where = SimpleNamespace(first=lambda rows: 0, name=lambda r, name=name: name)
-            if prices is None:
+            if code == checks.FILL_CODE:
+                checks.warn(prices)
+            elif prices is None:
                 checks.warn(checks.w0930(range(count), where, self.clock))
             else:
                 checks.warn(checks.Finding(code, count, *checks._describe(code, prices, count, 0, where), None))
@@ -1119,23 +1310,28 @@ class _Rows:
         self.path = None if out is None else os.fspath(out)
         self.part = None if out is None else self.path + ".partial"
         self.writer = None
-        self.parts, self.times, self.lanes, self.level_names = [], [], [], None
+        self.one = None  # the name of a portfolio run on one instrument
+        self.parts, self.times, self.lanes, self.level_names, self.kind = [], [], [], None, None
 
     def take(self, chunk, out) -> None:
         if self.keep:
             self.parts.append(np.array(out))
-            self.times.append(chunk.time)
+            self.times.append(chunk.own)
             self.lanes.append(chunk.lane)
             self.level_names = chunk.level_names
+            self.kind = chunk.kind
         if self.path is not None:
             self._write(chunk, out)
 
     def _write(self, chunk, out) -> None:
         import pyarrow as pa
         import pyarrow.parquet as pq
-        keys = [] if chunk.time is None else [chunk.time]
-        if chunk.labels is not None:
-            keys.append(np.asarray(chunk.labels, dtype=object)[chunk.lane])
+        keys = [] if chunk.own is None else [chunk.own]
+        if self.one is not None:  # as `PortfolioResult.bars` is indexed
+            keys = keys or [chunk.base + np.arange(chunk.n)]
+            keys.append(_named([self.one], None)[np.zeros(chunk.n, dtype=np.intp)])
+        elif chunk.labels is not None:
+            keys.append(_named(chunk.labels, chunk.kind)[chunk.lane])
         if self.writer is None:
             self.schema = self._schema(pa, chunk, [k[:1] for k in keys])
             self.writer = pq.ParquetWriter(self.part, self.schema)
@@ -1150,7 +1346,7 @@ class _Rows:
         import pandas as pd
         df = pd.DataFrame(np.zeros((len(keys[0]) if keys else 0, len(self.names))), columns=self.names)
         if len(keys) == 2:
-            df.index = pd.MultiIndex.from_arrays(keys, names=chunk.level_names)
+            df.index = pd.MultiIndex.from_arrays(keys, names=[chunk.level_names[0], None] if self.one is not None else chunk.level_names)
         elif keys:
             df.index = keys[0]
         return pa.Table.from_pandas(df, preserve_index=bool(keys)).schema
@@ -1173,17 +1369,18 @@ class _Rows:
         if labels is not None:
             index = pd.MultiIndex.from_arrays(
                 [pd.RangeIndex(out.shape[1]) if times is None else times,
-                 np.asarray(labels, dtype=object)[np.concatenate(self.lanes)]], names=self.level_names)
+                 _named(labels, self.kind)[np.concatenate(self.lanes)]], names=self.level_names)
         return pd.DataFrame(out.T, columns=self.names, index=index, copy=False)
 
 
 # --- the backtest -------------------------------------------------------------------------------------------
 class _Chunk:
     """One chunk laid out for the engine and the sinks. ``t`` and ``lane``: each row's grid row in the whole run and
-    its lane; ``first_rows``: a row of each of its grid rows; ``us``: the rows' times when they are dated."""
+    its lane; ``first_rows``: a row of each of its grid rows; ``us``: the rows' times when they are dated; ``own``:
+    what its outputs are indexed by."""
 
-    __slots__ = ("n", "base", "t", "lane", "time", "us", "cols", "arrays", "checks", "volume", "delist", "split",
-                 "open", "bar_us", "bar_clock", "labels", "level_names", "absent", "first_rows", "names_of")
+    __slots__ = ("n", "base", "t", "lane", "time", "own", "us", "cols", "arrays", "checks", "volume", "delist", "split",
+                 "open", "bar_us", "bar_clock", "labels", "kind", "level_names", "absent", "first_rows", "names_of")
 
     def let_go(self) -> None:
         for slot in self.__slots__:
@@ -1245,14 +1442,18 @@ class _Run:
         if self.is_strategy:
             self.written = list(prog._broker_names) + names[len(prog._base_columns):]
         self.splits = bool(getattr(prog, "splits", False))
+        self.zone = None  # the one the chunks' times are read in, where they have several
+        self.placed = False  # whether a panel's splits come from `actions=`
 
     def _actions(self, table):
         """``actions=`` of a program whose broker splits, read whole (D8): each split's effective time, ratio and
         instrument."""
+        self.split_events = None
         if table is None:
             return None
         from . import actions
-        ev = actions.events(table)
+        actions.events(table)  # the checks and W0911, once
+        self.split_events = ev = orders._quiet_events(table)
         return (actions.effective_us(ev), np.asarray(ev["split"], dtype=np.float64),
                 ev["instrument"].to_numpy() if "instrument" in ev else None)
 
@@ -1264,6 +1465,8 @@ class _Run:
         if schema is not None and any(n not in schema.names for n, ty in self.prog.inputs
                                       if not ty.is_time and n not in (orders.SPLIT_INPUT, "_delist")):
             return None  # read everything, so that the error lists what there is
+        if not self.panel:
+            names.add("instrument")  # W0939 counts them
         return names | {checks.VOLUME, orders.SPLIT_INPUT, "_delist"} if self.fills else names
 
     def backtest(self):
@@ -1271,6 +1474,7 @@ class _Run:
         if self.source._again:
             first = next(iter(self.source._frames(self.prog, set(_category_columns(self.prog)))), None)
         else:
+            self.panel = False
             frames_ = iter(self.source._frames(self.prog, self._wanted()))
             first = next(frames_, None)
         if first is None:
@@ -1283,7 +1487,7 @@ class _Run:
         done = False
         try:
             if self.panel:
-                pieces = self._start_panel()
+                pieces = self._start_panel(_Piece(first))
             else:
                 pieces = self._start_single(frames_, first)
             for chunk in pieces:
@@ -1296,18 +1500,19 @@ class _Run:
 
     def _start_single(self, frames_, first):
         prog, piece = self.prog, _Piece(first)
-        cats = _Labels([n for n in _category_columns(prog)
-                        if n in piece.cols and _objects(piece.cols[n]) is not None])
+        cats = _Labels.of(self.source, prog, None if self.source._again else piece)
         ends = None
         if cats.seen:
-            _read_twice(self.source, prog, "a `Category` input holds labels, numbered over the whole history")
-            for f in self.source._frames(prog, set(cats.seen)):
+            _read_twice(self.source, prog, LABELS_TWICE)
+            for f in self.source._frames(prog, cats.columns):
                 cats.take(_Piece(f))
         if self.fills and piece.dated:
             _read_twice(self.source, prog, "`stats()` cuts the sample in halves at the middle of its dates")
             ends = self._sample(piece)
         self.categories = cats.codes()
         self.lanes, self.labels = 1, None
+        self.rows_out.one = prog.name if self.is_portfolio else None
+        self.given = _Given(prog, self.fills, True)
         self.run = self.program.batch_run()
         self._sinks(ends)
         if frames_ is not None:
@@ -1320,12 +1525,18 @@ class _Run:
     def _sample(self, piece) -> tuple:
         """The first and the last bar's times, or () without a bar."""
         ends = self.source._ends()
-        if ends is None:
-            ends = [None, None]
+        if ends is not None:
+            ends = [clock.time_index(e) for e in ends]
+        else:
+            ends, zones = [None, None], _Zones()
             for f in self.source._frames(self.prog, set()):
                 time = _Piece(f).time
                 if time is not None and len(time):
+                    zones.take(time)
                     ends = [time[:1] if ends[0] is None else ends[0], time[-1:]]
+            self.zone = zones.one
+            if self.zone is not None:
+                ends = [e.tz_convert(self.zone) for e in ends]
         return () if ends[0] is None or not len(ends[0]) else (ends[0][0], ends[1][0])
 
     def _singles(self, source):
@@ -1337,7 +1548,7 @@ class _Run:
         wants_us = self.splits or self.is_strategy and (ir.cost_series or prog.bar is not None)
         dated = None
         for frame in source:
-            piece = _Piece(frame)
+            piece = _Piece(frame).in_zone(self.zone)
             if piece.inst is not None:
                 raise ValueError("a chunk with a (timestamp, instrument) index came after one without it")
             if dated is None:
@@ -1359,13 +1570,18 @@ class _Run:
                     _in_order(col, last.get(i), base, name, "timestamp input")
                     if len(col):
                         last[i] = float(col[-1])
-            cols = _coded(piece, self.categories)
+            if not self.source._again:
+                for name in _category_columns(prog):
+                    if name in piece.cols and not _is_numbers(piece.cols[name]):
+                        _read_twice(self.source, prog, LABELS_TWICE)
+            cols = _coded(piece, _category_columns(prog), self.categories)
             if self.splits and orders.SPLIT_INPUT not in piece.cols:
                 at = self._bar_us(piece, us)
                 cols[orders.SPLIT_INPUT] = self._split(at, split_last, None)
                 split_last = float(at[-1]) if len(at) else split_last
             with _counted_from(base):
                 layout = prog._prepare_single(piece.frame, cols)
+            self.given.take(piece, layout.arrays, base)
             c = _Chunk()
             c.n = len(layout.arrays[0]) if layout.arrays else piece.n
             c.base, c.t, c.lane, c.first_rows = base, None, None, None
@@ -1373,7 +1589,8 @@ class _Run:
                 c.first_rows, c.lane = np.arange(c.n), np.zeros(c.n, dtype=np.intp)
                 c.t = base + c.first_rows
             c.time, c.us, c.cols, c.arrays = piece.time, us, piece.cols, layout.arrays
-            c.absent, c.labels, c.level_names = [], None, piece.names
+            c.own = piece.time if self.fills else piece.own
+            c.absent, c.labels, c.kind, c.level_names = [], None, None, piece.names
             self._bar_inputs(c, layout, piece)
             base += c.n
             frame = piece = layout = col = us = None  # the chunk alone holds its rows, until it has run
@@ -1405,9 +1622,11 @@ class _Run:
             c.bar_us = piece.time.asi8 if piece.dated else None
 
     def _bar_us(self, piece, us):
+        from . import actions
         if self.actions is None:
             raise orders.MissingActionsError(f"`{self.prog.name}` rescales across splits (design 0020): "
                                              f"{orders.SPLIT_NEEDED}")
+        actions.of_one(self.split_events)
         return us if us is not None else orders._bar_times_us(self.prog, piece.frame, {})
 
     def _split(self, us, last, lane):
@@ -1416,31 +1635,45 @@ class _Run:
         from . import actions
         eff, q, inst = self.actions
         if lane is not None and inst is not None:
-            mine = inst == lane
+            mine = panel.named(inst, lane)
             eff, q = eff[mine], q[mine]
         if last is None:
             return actions.split_rows(us, eff, q)
         return actions.split_rows(np.r_[last, us], eff, q)[1:]
 
-    def _start_panel(self):
+    def _start_panel(self, first):
         prog = self.prog
         _read_twice(self.source, prog, "a panel's instruments are numbered by a first pass over their dates")
         if self.is_strategy and not prog.sleeves:
             raise ValueError(f"`{prog.name}` got several instruments (a panel), but has no sleeves: give the "
                              f"strategy `sleeves=n` (each instrument trades capital / n with its own broker; "
                              f"design 0004, D7), e.g. `@strategy(..., sleeves=<number of instruments>)`")
+        self._first_order(first)
         pre = self.pre = _pre_pass(self.source, prog)
         if self.is_strategy and len(pre.labels) > prog.sleeves:
             raise ValueError(f"`{prog.name}` has {prog.sleeves} sleeves, but the panel has {len(pre.labels)} "
                              f"instruments; each instrument needs a sleeve of its own: use "
                              f"`sleeves={len(pre.labels)}` or more")
+        self.order = pre.order(first.names)
+        self.stamp = first.time[:1]
         prog._panel_warnings(pre.grid(), engine_py._user_stacklevel() + 1)
+        self.given = _Given(prog, self.fills, False)
         self.categories = pre.categories
         self.lanes, self.labels = len(pre.labels), pre.labels
         self.run = self.program.panel_batch_run(self.lanes)
         import pandas as pd
         self._sinks(() if pre.ends is None else tuple(pre.ends) if isinstance(pre.ends, pd.DatetimeIndex) else None)
         return self._panels()
+
+    @staticmethod
+    def _first_order(first) -> None:
+        """Refuse a panel whose index is surely (instrument, time) from its first chunk, before the pass over the keys
+        finds its dates out of order."""
+        import pandas as pd
+        codes, labels = first.inst
+        if first.n and (codes >= 0).all():
+            index_order.refuse(pd.MultiIndex.from_arrays([first.time, panel.labels_array(labels)[codes]],
+                                                         names=first.names))
 
     def _panels(self):
         """A panel's chunks: whole timestamps, every row in its lane."""
@@ -1451,16 +1684,20 @@ class _Run:
         time_last = {n: np.full(self.lanes, -np.inf) for n, ty in prog.inputs if ty.is_time}
         for piece, us, base in _whole_timestamps(self.source, prog, self._wanted()):
             n = len(us)
+            piece.in_zone(pre.zone)
             codes, labels = piece.inst
             table = np.array([lane_of.get(v, -1) for v in labels], dtype=np.intp)
             lane = table[codes] if n else np.zeros(0, dtype=np.intp)
             new = np.r_[True, us[1:] != us[:-1]] if n else np.zeros(0, dtype=bool)
             t = rows + np.cumsum(new) - 1
             _no_repeats(t, lane, piece, base, self.lanes)
-            long = panel.Long(us, None, None, {**piece.cols, **_coded(piece, self.categories)}, None, piece.time)
+            long = panel.Long(us, None, None, {**piece.cols, **_coded(piece, _category_columns(prog), self.categories)}, None, piece.time)
             g = panel.Grid(t - rows, lane, pre.labels, us[new])
             if self.fills and "_delist" not in long.src and "_delist" in dict(prog.inputs):
                 long.src["_delist"] = ((t == pre.last[lane]) & (pre.last[lane] < pre.rows - 1)).astype(np.float64)
+            for name, _ in prog.inputs:
+                if name in long.src:
+                    long.src[name] = frames.one_column(long.src[name], name)
             if self.splits and orders.SPLIT_INPUT not in long.src:
                 long.src[orders.SPLIT_INPUT] = self._panel_splits(us, lane, last)
                 last[lane] = us
@@ -1471,10 +1708,12 @@ class _Run:
                 arrays = prog._panel_arrays(long, g)
                 if self.splits:
                     orders.check_split_column(prog, arrays)
+            self.given.take(piece, arrays, base)
             c = _Chunk()
             c.n, c.base, c.t, c.lane, c.time, c.us = n, base, t, lane, piece.time, us
             c.cols, c.arrays, c.first_rows, c.absent = long.src, arrays, np.flatnonzero(new), []
-            c.labels, c.level_names = pre.labels, piece.names
+            c.own = piece.time if self.fills else piece.own
+            c.labels, c.kind, c.level_names = pre.labels, piece.kind, piece.names
             c.checks = c.volume = c.delist = c.split = c.open = c.bar_us = c.bar_clock = c.names_of = None
             if self.fills:
                 if prog._fills_bars:
@@ -1492,10 +1731,15 @@ class _Run:
         if self.actions is None:
             raise orders.MissingActionsError(f"`{self.prog.name}` rescales across splits (design 0020): "
                                              f"{orders.SPLIT_NEEDED}")
+        if not self.placed:
+            from . import actions
+            self.placed = True
+            actions.of_many(self.split_events)
+            actions.strangers(self.split_events, self.labels)
         out = np.ones(len(us))
         inst = self.actions[2]
         for j in np.unique(lane).tolist():
-            if inst is None or (inst == self.labels[j]).any():
+            if inst is None or panel.named(inst, self.labels[j]).any():
                 at = np.flatnonzero(lane == j)
                 out[at] = self._split(us[at], None if np.isnan(last[j]) else last[j], self.labels[j])
         return out
@@ -1558,6 +1802,9 @@ class _Run:
         res.outputs = self._outputs() if self.rows_out.keep else None
         res._equity, res._held = None, self.bars is not None
         res._column = None if self.bars is None else self.bars.column
+        found = (self.given.found() if not self.panel else
+                 self.given.found(self.order, self.placed and self._splits_among(), self.pre, self.stamp))
+        prog._given_warnings(found, not self.panel, self.given.index)
         if self.bars is not None:
             self.bars.dc.warn()
             res._fill(self.bars, self.absent)
@@ -1569,13 +1816,17 @@ class _Run:
             del res._inner, res._shown
         return res
 
+    def _splits_among(self) -> bool:
+        """``orders.splits_among`` of the actions table and the panel's instruments."""
+        return orders.splits_among(self.split_events, self.labels)
+
     def _outputs(self):
         """``keep=True``: what the whole backtest returns for a signal, or its result's ``bars``."""
         prog = self.prog
         labels = self.labels
         if self.is_portfolio and not self.panel:
             labels = [prog.name]
-            self.rows_out.level_names = None
+            self.rows_out.level_names = [self.rows_out.level_names[0], None]
         frame = self.rows_out.frame(labels)
         if not self.fills and prog.output_names is None:
             frame = frame[prog.name]
@@ -1585,7 +1836,7 @@ class _Run:
         """W0934 (design 0028), from the kept rows."""
         k = self.bars.kept
         volume = k.extra["volume"]
-        if not self.prog._fills_bars or not self.bars.has_volume:
+        if not self.prog._fills_bars or not self.bars.has_volume or self.bars.no_volume:
             return None
         names = SimpleNamespace(first=self._first_kept, name=self.bars.name)
         dc = SimpleNamespace(volume=volume, dry=checks._dry(volume), where=names,
@@ -1661,7 +1912,7 @@ class ChunkedResult:
         """Equity at the end of each period of ``freq`` (a pandas offset of one or more whole days), as ``stats()``
         samples it: a Series, NaN for a period without bars."""
         e = self._points(freq, "period_equity(freq=...)")
-        return e.resample(freq).last()
+        return resampled(e, freq, "last")
 
     def _points(self, freq, what):
         """The equity ``stats()`` reads: the kept points for a grid of whole days, else every bar."""
@@ -1691,9 +1942,9 @@ class ChunkedResult:
         equity, so ``freq`` must be made of whole days. ``freq=None`` (one period per bar), a shorter one such as
         ``"h"``, and bars without dates need every bar's equity: they read it back from the ``out=`` file, a column
         at a time, or from ``keep=True``."""
-        from .research import stats
         e = self._points(freq, "stats()")
         out = stats(e, self.trades["pnl"].to_numpy(dtype=float), self.capital, periods=periods, freq=freq)
+        out = from_opening(out, e, self.capital, freq)
         return orders._point_in_time(self.program, out)
 
     @property

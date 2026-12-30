@@ -1,0 +1,366 @@
+"""Design 0032, on what 0.9.0 reads of a whole table: the types of its index, how it is laid out (W0937 to W0939,
+W0983, W0984), what its ``Category`` columns hold, whose actions a table names, and the order of an account rule's close
+and the entry after it. A backtest in chunks gives the same results, warnings and errors, however the rows are cut."""
+
+import os
+import random
+import tempfile
+import unittest
+
+import numpy as np
+import pandas as pd
+
+import test_chunked as base  # first: it finds the package
+from test_chunked import compare, cut, exact, told
+
+import weir
+from weir import Category, Price, Ratio, Time
+from weir.engine_py import ACCOUNT_EXIT
+
+try:
+    import pyarrow as pa
+except ImportError:
+    pa = None
+
+ENGINES = base.ENGINES
+
+
+@weir.signal
+def drift(close: Price) -> Ratio:
+    return close / weir.rolling_mean(close, 3) - 1.0
+
+
+@weir.strategy(size=weir.units(1), sleeves=3)
+def swing(open: Price, high: Price, low: Price, close: Price) -> weir.Orders:
+    return weir.Orders(entry=weir.where(close > weir.rolling_mean(close, 3), 1.0, -1.0))
+
+
+@weir.portfolio(capital=1e5)
+def hold(open: Price, close: Price) -> weir.Weights:
+    return weir.Weights(weir.where(close > 7.0, 0.2, 0.3), rebalance=close > 6.0)
+
+
+def bars(index, seed=0):
+    close = np.random.default_rng(seed).uniform(5, 10, len(index))
+    return pd.DataFrame({"open": close, "high": close + 1, "low": close - 1, "close": close}, index=index)
+
+
+def rows(df):
+    return [df.iloc[i:i + 1] for i in range(len(df))]
+
+
+def every_index(n=40):
+    """The times of ``n`` daily bars in each type that ``clock.time_index`` reads."""
+    t = pd.date_range("2024-01-01", periods=n, freq="D", name="when")
+    out = [t, t.tz_localize("Europe/Malta"), pd.Index(t.date), t.to_period("D")]
+    if pa is not None and hasattr(pd, "ArrowDtype"):
+        out += [t.astype(pd.ArrowDtype(pa.timestamp("us"))),
+                t.tz_localize("UTC").astype(pd.ArrowDtype(pa.timestamp("us", tz="UTC")))]
+    return out
+
+
+class Refusals(unittest.TestCase):
+    def same_error(self, prog, df, parts=None, **cols):
+        """The whole backtest and the one in chunks refuse ``df`` with the same words."""
+        with self.assertRaises(Exception) as whole:
+            told(prog.backtest, df, **cols)
+        for some in parts or [rows(df), cut(df, random.Random(1)), [df]]:
+            with self.assertRaises(type(whole.exception)) as chunks:
+                told(prog.backtest, weir.chunks(some), **cols)
+            self.assertEqual(str(chunks.exception), str(whole.exception))
+        return str(whole.exception)
+
+
+class Indexes(unittest.TestCase):
+    def test_one_instrument(self):
+        for index in every_index() + [pd.Index(every_index()[0].strftime("%Y-%m-%d"))]:
+            for prog in (drift, swing, hold):
+                with self.subTest(index=index.dtype, prog=prog.name):
+                    compare(self, prog, bars(index), random.Random(1), freqs=("B",))
+
+    def test_panels_and_the_types_of_their_instruments(self):
+        names = [pd.Index(list("abc"), dtype=object), pd.Index([10, 20, 30]), pd.CategoricalIndex(list("abc")),
+                 pd.Index([("a", 1), ("b", 2), ("c", 3)], tupleize_cols=False)]
+        for index in every_index():
+            for name in names:
+                df = bars(pd.MultiIndex.from_product([index, name], names=["t", "i"]))
+                for prog in (drift, swing, hold):
+                    with self.subTest(index=index.dtype, names=str(name[0]), prog=prog.name):
+                        compare(self, prog, df, random.Random(1), freqs=("B",))
+
+    def test_offsets_that_change_with_the_clocks(self):
+        """Datetime objects with a fixed offset each: with more than one, the whole index is in UTC."""
+        t = pd.date_range("2024-03-29", periods=90, freq="1h", tz="Europe/Malta")
+        index = pd.Index([pd.Timestamp(str(x)) for x in t], dtype=object)
+        for at in (index, pd.MultiIndex.from_product([index, ["a", "b"]], names=["t", "i"])):
+            for prog in (drift, swing, hold):
+                compare(self, prog, bars(at), random.Random(1), freqs=("B", "D"), most=9)
+
+    @unittest.skipUnless(pa is not None, "needs pyarrow")
+    def test_the_output_file_has_the_tables_index(self):
+        """``pd.read_parquet(res.out)`` is the signal's output, or the result's ``bars``, saved and read."""
+        with tempfile.TemporaryDirectory() as d:
+            a, b = os.path.join(d, "a.parquet"), os.path.join(d, "b.parquet")
+            for index in every_index():
+                panel = pd.MultiIndex.from_product([index, [10, 20]], names=["t", "i"])
+                for prog, at in ((drift, index), (swing, index), (hold, index), (drift, panel), (hold, panel)):
+                    with self.subTest(index=index.dtype, prog=prog.name, panel=at is panel):
+                        df = bars(at)
+                        whole = told(prog.backtest, df)[0]
+                        told(prog.backtest, weir.chunks(cut(df, random.Random(1))), out=a)
+                        (whole.to_frame() if prog is drift else whole.bars).to_parquet(b)
+                        exact(self, pd.read_parquet(a), pd.read_parquet(b), "out=")
+
+    def test_statistics_where_the_clocks_skip_or_repeat_midnight(self):
+        for tz, start in (("America/Sao_Paulo", "2018-11-04 03:00"), ("America/Havana", "2018-11-04 04:00")):
+            index = pd.date_range(start, periods=300, freq="1h", tz="UTC").tz_convert(tz)
+            compare(self, swing, bars(index), random.Random(3), freqs=("B", "D", "W"))
+
+
+class Layouts(Refusals):
+    def said(self, prog, df, code, **cols):
+        for most in (1, 5, 100):
+            compare(self, prog, df, random.Random(most), freqs=("B",), most=most, cols=cols)
+        said = told(prog.backtest, df, **cols)[1]
+        self.assertEqual(code is None or any(code in w for w in said), True, said)
+        return said
+
+    def test_a_table_of_several_instruments_as_one(self):
+        df = bars(pd.date_range("2024-01-01", periods=30, freq="D"))
+        df["instrument"] = np.repeat(["b", "a", "c", "d", "a"], 6)
+        for prog in (drift, swing, hold):
+            self.said(prog, df, "W0939")
+        self.said(drift, df.reset_index(drop=True), "W0939")
+        self.assertEqual(self.said(drift, df.assign(instrument="a"), None), [])
+
+    def test_one_instrument_for_a_program_about_several(self):
+        self.said(swing, bars(pd.date_range("2024-01-01", periods=30, freq="D")), "W0938")
+
+    def test_whole_number_times_in_another_unit(self):
+        @weir.signal
+        def recent(close: Price, t: Time) -> Ratio:
+            return weir.rolling_sum(weir.pct_change(close), "3h", t=t)
+        at = pd.date_range("2024-01-01", periods=30, freq="1h")
+        seconds = (at.as_unit("us").asi8 // 1_000_000)
+        for t in (seconds, seconds.astype(float), seconds * 1000):
+            self.said(recent, bars(None if t is None else pd.RangeIndex(30)).assign(t=t), "W0983")
+        self.assertEqual(self.said(recent, bars(pd.RangeIndex(30)).assign(t=at), None), [])
+        panel = bars(pd.MultiIndex.from_product([seconds, ["a", "b"]], names=["t", "i"]))
+        self.said(recent, panel, "W0983")
+        self.said(recent, panel.assign(t=np.repeat(seconds, 2)).set_axis(
+            pd.MultiIndex.from_product([at, ["a", "b"]], names=["t", "i"])), "W0983")
+
+    def test_dates_as_text(self):
+        weekly = pd.Index(pd.date_range("2024-01-01", periods=30, freq="7D").strftime("%Y-%m-%d"))
+        self.said(swing, bars(weekly), "W0983")
+        clock = pd.Index(pd.date_range("2024-01-01", periods=60, freq="7h").strftime("%Y-%m-%d %H:%M"))
+        self.said(swing, bars(clock), "W0983")
+        self.assertFalse([w for w in self.said(swing, bars(weekly.where(weekly != weekly[20], "soon")), None)
+                          if "W0983" in w])  # not all of them are dates
+        with self.assertRaisesRegex(ValueError, "goes backwards at row 12 .*sort"):
+            swing.backtest(weir.chunks([bars(weekly[:12]), bars(weekly[5:9])]))
+
+    def test_a_panel_that_may_be_the_wrong_way_round(self):
+        days = pd.date_range("2024-01-01", periods=5, freq="D")
+        df = bars(pd.MultiIndex.from_product([[10001, 10002, 10007, 10013], days]))
+        self.said(drift, df, "W0984")
+        self.said(hold, df, "W0984")
+
+    def test_a_panel_that_is_the_wrong_way_round(self):
+        days = pd.date_range("2024-01-01", periods=5, freq="D")
+        df = bars(pd.MultiIndex.from_product([["a", "b", "c"], days], names=["symbol", "date"]))
+        self.assertIn("is indexed by instrument, then time", self.same_error(drift, df, [[df]]))
+        with self.assertRaisesRegex(ValueError, "is indexed by instrument, then time"):
+            drift.backtest(weir.chunks(rows(df)))
+
+    def test_a_repeated_column(self):
+        index = pd.date_range("2024-01-01", periods=30, freq="D")
+        for at in (index, pd.MultiIndex.from_product([index, ["a", "b"]])):
+            df = bars(at)
+            twice = pd.concat([df, df[["close"]] * 2], axis=1)
+            self.assertIn("2 columns named `close`", self.same_error(swing, twice))
+            unread = pd.concat([df, df[["close"]].set_axis(["note"], axis=1), df[["low"]].set_axis(["note"], axis=1)],
+                               axis=1)
+            compare(self, swing, unread, random.Random(1), freqs=("B",))
+            for volume in (df[["low", "low"]].set_axis(["volume"] * 2, axis=1), pd.Series("some", at, name="volume"),
+                           pd.Series(["some"] * 20 + [0] * (len(df) - 20), at, dtype=object, name="volume")):
+                compare(self, swing, pd.concat([df, volume], axis=1), random.Random(1), freqs=("B",), most=4)
+
+
+class Categories(Refusals):
+    def setUp(self):
+        @weir.signal
+        def moved(x: Ratio, was: Category, now: Category) -> Ratio:
+            return weir.cumsum(weir.where(was == now, x, -x))
+
+        @weir.signal
+        def grouped(x: Ratio, was: Category, now: Category) -> Ratio:
+            return weir.cs_demean(x, by=was) + weir.cs_demean(x, by=now)
+        self.moved, self.grouped = moved, grouped
+        self.r = np.random.default_rng(7)
+        self.panel = pd.MultiIndex.from_product([pd.date_range("2024-01-01", periods=30, freq="D"), list("abcd")])
+
+    def frame(self, was, now):
+        return pd.DataFrame({"x": self.r.normal(0, 1, 120), "was": was, "now": now}, index=self.panel)
+
+    def each(self, prog, df):
+        compare(self, prog, df, random.Random(1), most=5)
+        for part in (df.xs("a", level=1), df.xs("a", level=1).reset_index(drop=True)):
+            compare(self, prog, part, random.Random(1), most=5)
+            for size in (1, 7):
+                parts = [part.iloc[i:i + size].infer_objects() for i in range(0, len(part), size)]
+                res = told(prog.backtest, weir.chunks(parts), keep=True)[0]
+                exact(self, res.outputs, told(prog.backtest, part)[0], size)
+
+    def draw(self, *labels):
+        out = np.empty(120, dtype=object)
+        out[:] = [labels[i] for i in self.r.integers(0, len(labels), 120)]
+        return out
+
+    def test_columns_compared_with_each_other_share_their_numbers(self):
+        late = self.draw("oil", "tech", None)
+        late[:60] = self.draw("tech", None)[:60]
+        days = self.draw(*pd.date_range("2024-03-01", periods=3).date)
+        for was, now in ((late, self.draw("bank", "oil", "tech")), (late, np.full(120, None)),
+                         (days, pd.to_datetime(self.draw(*pd.date_range("2024-03-02", periods=3)))),
+                         (self.r.integers(0, 3, 120), self.r.integers(0, 3, 120).astype(float))):
+            for prog in (self.moved, self.grouped):
+                self.each(prog, self.frame(was, now))
+
+    def test_the_first_chunks_have_no_label(self):
+        """Their column is one of numbers there, and holds labels later."""
+        late = self.draw("oil", "tech")
+        late[:70] = np.nan
+        mixed = self.draw("oil", "tech")
+        mixed[:70] = self.r.integers(0, 3, 70)
+        self.each(self.grouped, self.frame(late, mixed))
+        self.each(self.moved, self.frame(late, self.draw("oil", "bank")))
+
+    def test_an_iterator_whose_labels_come_later(self):
+        a = pd.DataFrame({"x": 1.0, "was": 0.0, "now": 1.0}, index=range(5))
+        with self.assertRaisesRegex(ValueError, "an iterator can be read only once"):
+            self.moved.backtest(weir.chunks(iter([a, a.assign(was="oil")])))
+
+    def test_labels_whose_number_would_reach_the_result(self):
+        @weir.signal
+        def first(x: Ratio, was: Category, now: Category) -> Ratio:
+            return weir.where(was == 1, x, 0.0)
+        late = self.draw(1, 2)
+        late[100:] = "oil"
+        text = self.draw("oil", "tech")
+        for df in (self.frame(late, 1), self.frame(text, 1)):
+            self.assertIn("would change earlier results", self.same_error(first, df))
+            self.same_error(first, df.xs("b", level=1))
+        self.assertIn("they can never mean the same", self.same_error(self.moved, self.frame(text, 1)))
+        self.assertIn("mixes numbers with labels", self.same_error(self.moved, self.frame(late, text)))
+        self.each(first, self.frame(self.r.integers(0, 3, 120), text))
+
+    @unittest.skipUnless(pa is not None, "needs pyarrow")
+    def test_a_file(self):
+        text, codes = self.draw("oil", "tech", None), self.r.integers(0, 3, 120)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.parquet")
+            for prog, df in ((self.moved, self.frame(text, self.draw("bank", "oil"))),
+                             (self.grouped, self.frame(text, codes)), (self.moved, self.frame(codes, codes[::-1])),
+                             (self.moved, self.frame(codes, np.where(codes > 1, np.nan, codes))),
+                             (self.moved, self.frame(text, np.full(120, np.nan)))):
+                for part in (df, df.xs("a", level=1)):
+                    part.to_parquet(path)
+                    res = prog.backtest(weir.read_parquet(path, chunk_rows=7), keep=True)
+                    exact(self, res.outputs, prog.backtest(part), "file")
+            self.frame(text, codes).to_parquet(path)
+            with self.assertRaisesRegex(ValueError, "they can never mean the same"):
+                self.moved.backtest(weir.read_parquet(path))
+
+
+class Actions(Refusals):
+    def setUp(self):
+        @weir.strategy(size=weir.units(1), sleeves=3, splits=True)
+        def split(open: Price, high: Price, low: Price, close: Price) -> weir.Orders:
+            return weir.Orders(entry=weir.where(close > weir.rolling_mean(close, 3), 1.0, -1.0))
+        self.prog = split
+        self.days = pd.date_range("2024-01-01", periods=30, freq="D")
+
+    def table(self, *names):
+        days = pd.to_datetime(["2024-01-05", "2024-01-12", "2024-01-12", "2024-01-20"])
+        out = pd.DataFrame({"effective": days, "announced": days, "kind": "split", "value": [2.0, 3.0, 0.5, 4.0]})
+        return out.assign(instrument=[names[i % len(names)] for i in range(4)]) if names else out
+
+    def test_whose_they_are(self):
+        panel = pd.MultiIndex.from_product([self.days, ["a", "b"]])
+        one = self.same_error(self.prog, bars(self.days), actions=self.table("a", "b"))
+        self.assertIn("has events for 2 instruments", one)
+        self.assertIn("needs an `instrument` column", self.same_error(self.prog, bars(panel), actions=self.table()))
+
+    def test_of_instruments_the_panel_does_not_have(self):
+        panel = bars(pd.MultiIndex.from_product([self.days, ["a", "b"]]))
+        for names, code in ((("a", "z"), "W0918"), (("a", "b"), None)):
+            compare(self, self.prog, panel, random.Random(2), freqs=("B",), most=3, cols={"actions": self.table(*names)})
+            said = told(self.prog.backtest, panel, actions=self.table(*names))[1]
+            self.assertEqual(code is not None, any(w.startswith("W0918") for w in said))
+
+    def test_tuples_as_names(self):
+        names = [("a", 1), ("b", 2)]
+        panel = bars(pd.MultiIndex.from_product([self.days, pd.Index(names, tupleize_cols=False)]))
+        compare(self, self.prog, panel, random.Random(2), freqs=("B",), most=3, cols={"actions": self.table(*names)})
+
+    def test_an_index_of_whole_numbers(self):
+        """The table's splits are placed by the index's times (W0983)."""
+        at = pd.date_range("2024-01-01", periods=30, freq="D").as_unit("us").asi8 // 1_000_000
+        panel = bars(pd.MultiIndex.from_product([at, ["a", "b"]]))
+        compare(self, self.prog, panel, random.Random(2), most=3, cols={"actions": self.table("a", "b")})
+        self.assertTrue(any(w.startswith("W0983") for w in
+                            told(self.prog.backtest, panel, actions=self.table("a", "b"))[1]))
+
+
+class AccountRules(unittest.TestCase):
+    """Both are read from the bars around an exit, which a result in chunks keeps none of unless it asks."""
+
+    def every_cut(self, prog, df):
+        for engine in ENGINES:
+            for most in range(1, len(df) + 1):
+                whole = compare(self, prog, df, random.Random(most), engine, freqs=("B",), most=most)
+        return whole
+
+    def test_a_close_and_the_entry_after_it(self):
+        import test_trades_after_account_close as cases
+        day = cases.bar(18048.25, 18070, 17900, 17950)
+        end = (cases.bar(18060, ex=True), cases.bar(18060))
+        for prog, df, reasons in (
+                (cases.program(), cases.breach(1, after=(cases.bar(18048.25), *end)), ["account", "exit"]),
+                (cases.program(stop=0.003, fill_bar=True), cases.breach(1, after=(day, *end)), ["account", "account"]),
+                # one exit slot: the P&L of the second is what the cash shows since the last bar without a position
+                (cases.program("limit", "ignore", stop=0.003, fill_bar=True, costs=weir.Costs(commission_per_unit=1.0)),
+                 cases.breach(1, 18000.0, after=(day, *end)), ["account", "unknown"])):
+            quiet = cases.frame([cases.bar(18000)] * 5, "2024-01-02 17:00")
+            self.assertEqual(self.every_cut(prog, pd.concat([quiet, df])).trades["reason"].tolist(), reasons)
+
+    def test_random_runs(self):
+        """Many closes by a rule, on days whose last rows are missing and beside entries, and passes that come late."""
+        import test_flat_by_missing_rows as missing
+        import test_trades_after_account_close as closes
+        gaps = swapped = 0
+        for seed in range(24):
+            prog, df = missing.random_case(seed)[1:] if seed % 2 else closes.drawn(seed)
+            with self.subTest(seed=seed):
+                b = compare(self, prog, df, random.Random(seed), ENGINES[seed // 2 % len(ENGINES)], freqs=("B",)).bars
+            gaps += int((b["flat_gap"] != 0).sum())
+            swapped += int((b["entry_price"].notna() & (b["exit_reason"] == ACCOUNT_EXIT)).sum())
+        self.assertGreater(gaps, 20)
+        self.assertGreater(swapped, 5)
+
+
+class Overflows(unittest.TestCase):
+    def test_a_fill_of_an_instrument_that_is_not_in_the_chunk(self):
+        """Its overflow is named by the instrument's last row, which came in an earlier chunk."""
+        from test_absent_fills import panel, portfolio
+        prog = portfolio(price=Price(tick=0.25), costs=weir.Costs(slippage_ticks=2.0 ** 53), max_gross=1.0)
+        df = panel(A=[(10, 0, 1), (10, 0, 0), (12, 0, 1), (12, 0, 0)], B=[(10, .5, 1), (10, 0, 0), None, None])
+        df = df.assign(_delist=0.0)
+        for engine in ENGINES:
+            for most in (1, 2, 8):
+                compare(self, prog, df, random.Random(1), engine, freqs=("B",), most=most)
+
+
+if __name__ == "__main__":
+    unittest.main()

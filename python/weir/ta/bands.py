@@ -99,8 +99,7 @@ def stdev(source, length, biased=True):
     ``biased=False`` is ``rolling_std`` (``length`` at least 2). Pine's manual sums the
     squared deviations from the mean, snapping each deviation within 1e-10 to 0.
     Here both are exactly 0 where every value of the window is within 1e-10 of the
-    mean (a window of equal prices, where ``rolling_std``'s running update would
-    leave about 1e-8 of the price). A window where only some deviations are that
+    mean (a window of equal prices). A window where only some deviations are that
     small isn't snapped: those terms add at most 1e-20 each to the sum of squares.
     **Warm-up:** NaN until ``length`` bars have been seen.
     **NaN:** NaN while a NaN is among the last ``length`` bars.
