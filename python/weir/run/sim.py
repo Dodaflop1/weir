@@ -38,7 +38,7 @@ class Faults:
 
     * Orders: ``latency`` (an order's way there), ``partial`` (filled in two or three pieces, up to bars apart),
       ``reject``, ``cancel`` (the venue ends an order by itself).
-    * Reports: ``report_latency``, ``duplicate`` (told twice), ``reorder`` (told after later ones).
+    * Reports: ``positions_lag`` (how long ``positions`` is without an execution), ``report_latency``, ``duplicate`` (told twice), ``reorder`` (told after later ones).
     * Bars: ``late`` (after the next one), ``repeat``, ``missing`` (the venue traded, and the bar never comes),
       ``revised`` (told again with another close).
     * The connection: ``disconnect`` (a chance per bar) for ``disconnect_for``; ``hang`` names a call that never gives
@@ -61,6 +61,7 @@ class Faults:
     hang: str | None = None
     crash: int | None = None
     clock_skew_ms: float = 0.0
+    positions_lag: str = "0s"
 
 
 class _Resting:
@@ -138,6 +139,7 @@ class SimExchange:
         self._bar_us = durations.parse(bar)
         self._latency = durations.parse(self.faults.latency, zero=True)
         self._report_latency = durations.parse(self.faults.report_latency, zero=True)
+        self._lag = durations.parse(self.faults.positions_lag, zero=True)
         self._away = durations.parse(self.faults.disconnect_for)
         self._skew = int(self.faults.clock_skew_ms * 1000)
         self._random = random.Random(self.faults.seed)
@@ -417,7 +419,11 @@ class SimExchange:
 
     def positions(self) -> dict:
         self._call("positions")
-        return {i: q for i, q in self._units.items() if q}
+        out = dict(self._units)
+        for x in self._reports if self._lag else ():
+            if isinstance(x, Execution) and x.time_us > self.now - self._lag:
+                out[x.instrument] -= Decimal(x.qty) * (1 if x.side == "buy" else -1)
+        return {i: q for i, q in out.items() if q}
 
     def account(self) -> Account:
         self._call("account")

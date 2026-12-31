@@ -313,6 +313,110 @@ class OrderStates(Safety):
         self.assertLess(sim.executed[-1].time_us, T0 + 7 * QUARTER)
         self.assertEqual((sim._units["A"], sim._orders), (0, {}))
 
+    def test_what_is_left_of_an_entry_is_never_raised(self):
+        """Half of a resting entry fills, the connection is lost and back, and the venue lists what is left of it. The
+        fill is told later. The entry isn't brought back to its size; nor is a stop that filled in part."""
+        class Slow(SimExchange):
+            def _on_back(self):
+                self.connected = True
+                self._out = [Notice("reconnected", self.now)]
+
+            def _pieces(self, o):
+                return [Decimal(50)] if o.order.reason == self.what else []
+
+            def _pause(self):
+                self._at(self.now + 1_000_000, 3, ("drop",))
+                self._at(self.now + 2_000_000, 3, ("back",))
+                return 2
+
+        @strategy(size=units(100))
+        def rests(open: Price, high: Price, low: Price, close: Price, go: weir.Ratio) -> Orders:
+            return Orders(entry=go, entry_type=weir.limit(95.0), stop=weir.from_entry(-0.05))
+        prices = {5: (100.0, 101.0, 94.0, 94.5), 6: (94.0, 94.5, 93.5, 94.0), 8: (94.0, 94.0, 85.0, 86.0)}
+        for what in ("entry", "stop"):
+            sim = Slow(told_bars(12, {2: 1}, prices=prices), bar=BAR, faults=Faults(report_latency="5s"))
+            sim.what = what
+            run, most, real = self.begin(rests, sim), [], SimExchange._fill
+
+            def fill(self_, o, raw):
+                real(self_, o, raw)
+                most.append(self_._units["A"])
+            with mock.patch.object(SimExchange, "_fill", fill):
+                quiet(run.until_end)
+            self.assertEqual(max(most), 100, what)
+            self.assertEqual(most[-1], 0)
+            ids = {o.id for o in sim.received if o.reason == what}  # a stop follows the entry's pieces
+            self.assertEqual([e["detail"] for e in events_of(run.run_dir, "amended") if '"qty"' in e["detail"]
+                              and json.loads(e["detail"])["id"] in ids], [])
+
+    def test_a_venue_whose_positions_come_late(self):
+        """Up to five seconds behind its own executions: no halt, also after a reconnect. Somebody else's trade halts
+        the run within a step, and a venue that is further behind isn't within the contract."""
+        go = {i: 1 if i % 4 == 1 else 0 for i in range(40)}
+        for lag, fine in (("200ms", True), ("4900ms", True), ("20min", False)):
+            sim = SimExchange(told_bars(40, go, out=[i for i in range(40) if i % 4 == 3], sl=90.0), bar=BAR,
+                              faults=Faults(positions_lag=lag))
+            run = self.begin(guarded, sim)
+            for k in range(2, 40, 3):
+                sim._at(T0 + k * QUARTER + 500_000, 3, ("drop",))
+                sim._at(T0 + k * QUARTER + 1_000_000, 3, ("back",))
+            with contextlib.nullcontext() if fine else self.assertRaisesRegex(Halted, "divergence"):
+                quiet(run.until_end)
+            if fine:
+                self.assertEqual(events_of(run.run_dir, "halt", "differs", "apart"), [], lag)
+        for bar in (4, 5, 6):  # just as the run's own order fills, and between
+            sim = SimExchange(told_bars(40, {3: 1}, sl=90.0), bar=BAR, faults=Faults(positions_lag="3s"))
+            run = self.begin(guarded, sim)
+            for _ in range(bar):
+                quiet(run.step)
+            sim._price["A"] = 100.0
+            sim._units["A"] = sim._units.get("A", Decimal(0)) + 30
+            with self.assertRaisesRegex(Halted, "something else trades on it"):
+                for _ in range(3):
+                    quiet(run.step)
+
+    def test_a_stop_that_was_only_written_down(self):
+        """The runner dies between writing the stop down and sending it. A halt by hand, or one that the next start
+        finishes, sends it; so with the order that closes, and the second half of a reversal."""
+        for how in ("by hand", "a halt of its own", "goes on"):
+            sim, d = SimExchange(told_bars(14, {1: 1}, sl=90.0), bar=BAR), self.dir()
+            self.dies_sending(guarded, sim, d, "stop")
+            self.assertEqual(sim._orders, {})
+            if how == "by hand":
+                self.assertIn("open: 100.0 of A", quiet(halt, d, broker=sim))
+            elif how == "a halt of its own":
+                halting.ask(d, False)
+                with self.assertRaises(Halted):
+                    self.go(guarded, sim, d)
+            else:
+                self.go(guarded, sim, d)
+            self.assertEqual([(o.order.reason, o.order.id.count(".")) for o in sim._orders.values()], [("stop", 1)], how)
+        for how in ("by hand", "goes on"):  # the order that closes
+            sim, d = SimExchange(told_bars(14, {1: 1}, out=[5], sl=90.0), bar=BAR), self.dir()
+            self.dies_sending(guarded, sim, d, "exit")
+            if how == "by hand":
+                quiet(halt, d, broker=sim)
+                self.assertEqual([o.order.reason for o in sim._orders.values()], ["stop"])
+                quiet(halt, d, flatten=True, broker=sim)
+            else:
+                self.go(guarded, sim, d)
+            self.assertEqual((sim._units["A"], sim._orders), (0, {}))
+        sim, d = SimExchange(told_bars(14, {1: 1, 5: -1}, sl={0: 95.0, 5: 110.0}), bar=BAR), self.dir()
+        self.dies_sending(turned, sim, d, "entry", 3)
+        self.go(turned, sim, d)
+        self.assertEqual((sim._units["A"], events_of(d, "apart")), (-100, []))
+
+    def dies_sending(self, s, sim, d, reason, nth=1):
+        real, n = SimExchange.submit, [0]
+
+        def submit(self_, order):
+            n[0] += order.reason == reason
+            if order.reason == reason and n[0] == nth:
+                raise SimCrash
+            real(self_, order)
+        with mock.patch.object(SimExchange, "submit", submit), self.assertRaises(SimCrash):
+            self.go(s, sim, d)
+
     def test_whatever_happens(self):
         """At every moment a position that had a stop has one at the venue, or an order that closes it is under way; and
         there is never more of it than the strategy's size. With slow orders, pieces, refusals, lost connections, kills,
@@ -336,7 +440,7 @@ class OrderStates(Safety):
             faults = dict(seed=seed, latency=rng.choice(["0s", "3s", "20s", "40s", "11min"]),
                           report_latency=rng.choice(["0s", "0s", "5s", "50s"]), partial=rng.choice([0, 0.4]),
                           reject=rng.choice([0, 0.1]) if rough else 0, cancel=rng.choice([0, 0.05]) if rough else 0,
-                          disconnect=rng.choice([0, 0.05]))
+                          disconnect=rng.choice([0, 0.05]), positions_lag=rng.choice(["0s", "200ms", "4s"]))
             sim = Blind(told_bars(n, go, out=[i for i in range(n) if rng.random() < 0.1], prices=prices), bar=BAR,
                         faults=Faults(**faults), capabilities=Capabilities(amend=rng.random() < 0.5))
             sim.at, sim.bars = rng.randrange(n), rng.choice([0, 0.003, 2])
@@ -386,10 +490,19 @@ class OrderStates(Safety):
                         left = [i for i, o in sim._orders.items() if not o.order.reduce_only and o.order.type == "limit"]
                         said = " ".join(e["detail"] for e in events_of(d, "still_working"))
                         self.assertTrue(all(i in said for i in left), (seed, left, said))
-                    except SimCrash:
+                    except SimCrash:  # also between writing an order down and sending it
                         kills -= 1
                         if rng.random() < 0.5:
                             sim.pass_time(rng.choice(["20s", "2min", "40min"]))
+                        if rng.random() < 0.4 and os.path.exists(os.path.join(d, "run.toml")) and events_of(d, "start"):
+                            sim.faults, flatten = Faults(**faults), rng.random() < 0.5
+                            said = quiet(halt, d, flatten=flatten, broker=sim)
+                            clear = {"clear_halt": True}
+                            ends["by hand"] += 1
+                            stops_ = [o for o in sim._orders.values() if o.order.type == "stop"] + [
+                                w for *_, w in sim._queue if w[0] == "arrive" and w[1].order.type == "stop"]
+                            if sim._units.get("A") and not stops_ and not faults["reject"]:
+                                self.assertRegex(said, "WITHOUT A STOP|on its way closes|the book is flat", (seed, said))
                     except Refused as e:
                         self.assertIn("is halted", str(e), seed)
                         clear = {"clear_halt": True}
@@ -404,7 +517,7 @@ class OrderStates(Safety):
             quiet(replay, d, goes)
         self.assertGreater(looks, 1000)
         self.assertLessEqual({"stop", "closing"}, seen)
-        self.assertGreater(min(ends["stop"], ends["halt"]), 3, ends)
+        self.assertGreater(min(ends["stop"], ends["halt"], ends["by hand"]), 3, ends)
 
     def test_whatever_happens_finds_faults(self):
         """Each of the rules, left out, is found."""

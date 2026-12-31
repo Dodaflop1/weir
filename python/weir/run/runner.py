@@ -1563,7 +1563,7 @@ class Runner:
         if self._desk.bare:
             self._warn(f"W0985: after the halt the position of {', '.join(self._desk.bare)} has no stop at the venue: "
                        f"{done}")
-        self._desk.compared()
+        self._desk.compared(self._next_events)
         self._event("halted" if finished else "notice", detail=done)
         return done
 
@@ -1644,7 +1644,7 @@ class Runner:
                 self._desk.behind = True
                 self._desk.take(self._events_from.drain())
                 self._desk.stand_down(CLOSING_S, self._next_events)
-                self._desk.compared()
+                self._desk.compared(self._next_events)
             if self._missing is not None:
                 self._tell_missing(self._missing.report())
             with self._dog or contextlib.nullcontext():

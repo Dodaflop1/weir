@@ -15,7 +15,7 @@ from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Callable
 
-from .contract import (CALL_TIMEOUT_S, Bar, BarSource, Broker, Capabilities, Execution, Notice, Order,
+from .contract import (CALL_TIMEOUT_S, POSITIONS_LAG_S, Bar, BarSource, Broker, Capabilities, Execution, Notice, Order,
                        OrderUpdate)
 from .secrets import Secret, spellings
 
@@ -313,9 +313,14 @@ def _account(rig, broker) -> None:
 
 
 def _holds(rig, broker, want) -> None:
-    got = {i: Decimal(q) for i, q in broker.positions().items() if q}
+    start = broker.time()
+    while True:
+        got = {i: Decimal(q) for i, q in broker.positions().items() if q}
+        if got == ({rig.instrument: want} if want else {}) or broker.time() - start > POSITIONS_LAG_S * 1e6:
+            break
+        broker.poll(0.2)
     assert got == ({rig.instrument: want} if want else {}), (
-        f"`positions` gives {got}, and the executions add up to {want} of {rig.instrument}")
+        f"`positions` gives {got} after {POSITIONS_LAG_S:g} s, and the executions add up to {want} of {rig.instrument}")
 
 
 def _reduces(rig, broker) -> None:

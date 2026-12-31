@@ -272,7 +272,7 @@ class _Hand:
             if desk.bare:
                 self._warn(f"W0985: after the halt the position of {', '.join(desk.bare)} has no stop at the venue: "
                            f"{done[0]}")
-            desk.compared()
+            desk.compared(next_events)
             return done
         finally:
             self._hang_up(broker)

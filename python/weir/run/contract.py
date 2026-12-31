@@ -18,6 +18,7 @@ from typing import Iterable, Protocol, runtime_checkable
 from .secrets import Secret
 from .sources import Bar
 
+POSITIONS_LAG_S = 5.0  # how long after an execution `positions` may still be without it
 CALL_TIMEOUT_S = 10.0  # every call of a connector gives back, or raises, within this
 
 
@@ -152,7 +153,9 @@ class Broker(Protocol):
     the venue raises ``ConnectionError`` or ``TimeoutError``, and the runner tries again; any other error stops the run.
 
     ``submit`` does nothing for an id the venue already has, whatever became of that order. ``cancel`` and ``amend`` do
-    nothing for an order that isn't working any more. ``amend``'s ``qty`` is what is still to fill. After
+    nothing for an order that isn't working any more. ``amend``'s ``qty`` is what is still to fill,
+    never the whole order with what has filled already; None leaves it as it is. ``positions`` has every execution
+    within ``POSITIONS_LAG_S`` (5 seconds). After
     ``connect``, and after a ``reconnected`` notice, ``poll`` reports the executions and outcomes again, also those it
     gave before, since the runner may have died before it wrote them down; it drops the ones it has. ``positions`` is
     signed, and it and ``open_orders`` are the whole account's: with what isn't the run's own, under the ids the venue
