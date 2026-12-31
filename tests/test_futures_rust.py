@@ -83,6 +83,7 @@ class Compatibility(unittest.TestCase):
     NEW |= {"p1_explain_W0945", "p1_explain_W0946"}  # design 0031: real fills against the model's
     NEW |= {"p1_explain_W0108", "p1_explain_W0109", "p1_explain_W0110", "p1_explain_W0978", "p1_explain_W0979", "p1_explain_W0981",
             "p1_explain_W0982"}  # design 0030: training sets
+    NEW |= {f"p1_explain_W0{c}" for c in (925, 926, 927, 928, 929)}  # design 0027's dataset ledger
     NEW |= {"p1_explain_W0917", "p1_explain_W0919"}  # the documentation check before 0.9.0: two live warnings had no explanation
     NEW |= {f"p1_explain_W0{c}" for c in (937, 938, 939, 983, 984)}  # how a table is laid out
     NEW |= {"p1_explain_W0935", "p1_explain_W0936"}  # design 0028's calendar checks (phase 2)
