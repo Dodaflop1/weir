@@ -984,9 +984,12 @@ class Trade:
                                               "2 target, 3 exit, 4 reverse, 5 close, ...), 0 without one.")
     open_profit = _trade_field("open_profit", "How far the close is from the entry price, in the trade's favour.")
     open_pnl = _trade_field("open_pnl", "The open trade's profit in money at the close, less its entry commission and "
-                                        "its financing so far. After an exit in part it is the profit of what is "
+                                        "its financing so far, and with the cash dividends it was paid "
+                                        "(``dividends=\"cash\"``; a short pays them). After an exit in part it is the "
+                                        "profit of what is "
                                         "still held, less the whole entry commission and all the financing so far: "
-                                        "the part that was sold takes no share of them. (Proposed wording.)")
+                                        "the part that was sold takes no share of them. It does take its share of the "
+                                        "dividends, also when a volume cap cut the exit. (Proposed wording.)")
     open_r = _trade_field("open_r", "The open profit in multiples of the risk: ``open_profit`` over the distance from "
                                     "the fill to the stop the trade started with. Needs ``stop=``.")
     best = _trade_field("best", "The best price since the entry filled: the highest for a long, the lowest for "

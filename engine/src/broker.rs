@@ -3428,6 +3428,11 @@ impl Broker {
                 self.div = 0.0;
             }
             self.closed_slot = Some(slot);
+        } else if self.dividend {
+            // an exit cut by the volume cap takes its share of the dividends paid so far, as a part or a leg does
+            let share = self.div * (q.abs() / self.qty.abs());
+            value += share;
+            self.div -= share;
         }
         self.out[slot] = px;
         self.out[slot + 1] = reason;

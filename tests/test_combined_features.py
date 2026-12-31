@@ -196,6 +196,39 @@ class DividendsOnTheOrderLayer(unittest.TestCase):
                 np.testing.assert_allclose(got, b["equity"][held], atol=1e-6)
 
 
+    def test_an_exit_cut_by_the_volume_cap_takes_its_share(self):
+        """As a ``part()`` or a leg: what is left of the trade keeps the dividends of the shares still held."""
+        n = 9
+        df = pd.DataFrame({"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1000.0, "_split": 1.0,
+                           "_cash": 0.0}, index=pd.date_range("2026-01-05", periods=n, freq="D", tz="UTC"))
+        df.iloc[3, -1] = 0.5
+        df.iloc[4:6, 4] = [30.0, 20.0]  # each cuts the next bar's open: of 100 shares 30 are sold, then 20, then 50
+
+        def rules(parts):
+            def f(open: Price, high: Price, low: Price, close: Price, volume: weir.Volume, trade: weir.Trade):
+                k = weir.cumsum(close / close)
+                out = k == 5.0
+                if parts:
+                    out = weir.part(where(k == 5.0, 0.3, where(k == 6.0, 2.0 / 7.0, where(k == 7.0, 1.0, 0.0))))
+                return Orders(entry=where((k == 1.0) & ~trade.in_position, 1.0, 0.0), exit=out)
+            return f
+
+        def read(s):
+            f = ts.trade_fields(s, df)["open_pnl"].to_numpy()
+            r = [quiet(s.backtest, df, engine=e) for e in ENGINES]
+            self.assertTrue(same(r[0].bars.to_numpy(dtype=float), r[-1].bars.to_numpy(dtype=float)))
+            self.assertEqual((r[0].trades["pnl"].tolist(), r[0].trades["dividends"].tolist()), ([50.0], [50.0]))
+            b = r[0].bars
+            return f, [b[c].dropna().tolist() for c in ("exit_pnl", "trade_pnl") if c in b]
+
+        kw = dict(size=units(100), dividends="cash", capital=1e5)
+        cut, a = read(Strategy(rules(False), "cut", capacity=weir.Capacity(1.0), **kw))
+        part, b = read(Strategy(rules(True), "part", **kw))
+        np.testing.assert_allclose(cut, [np.nan, 0, 0, 50, 50, 35, 25, np.nan, np.nan], atol=1e-9)
+        np.testing.assert_allclose(cut, part, atol=1e-9)
+        np.testing.assert_allclose(a, b, atol=1e-9)
+
+
 class StressesOfTheOrderLayer(unittest.TestCase):
     """0026's delay and worst fill on 0020's and 0036's brokers."""
 
