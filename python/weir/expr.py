@@ -3385,9 +3385,11 @@ def cs_quantile(x, q, interpolation="linear", *, by=None, among=None, min_count=
 
     ``interpolation`` is ``rolling_quantile``'s: ``"linear"`` (the default),
     ``"lower"``, ``"higher"``, ``"nearest"``, ``"midpoint"`` or
-    ``"nearest_rank"``. The modes that select a value keep a ticked price's
-    tick; ``"linear"`` and ``"midpoint"`` give a plain ``Price``. ``by=``,
-    ``among=`` and ``min_count=`` are ``cs_rank``'s."""
+    ``"nearest_rank"``. Halfway between two values, ``"nearest"`` takes the one
+    whose position, counted from 0, is even, as pandas' ``Series.quantile``;
+    before pandas 3, its ``groupby`` takes the other. The modes that select a
+    value keep a ticked price's tick; ``"linear"`` and ``"midpoint"`` give a
+    plain ``Price``. ``by=``, ``among=`` and ``min_count=`` are ``cs_rank``'s."""
     return _cs_quantile("cs_quantile", x, q, interpolation, by, among, min_count, caller_loc())
 
 

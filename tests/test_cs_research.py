@@ -103,6 +103,13 @@ def nearest_rank(x, q):
     return s[max(math.ceil(Fraction(repr(q)) * len(s)), 1) - 1]
 
 
+def nearest(x, q):
+    """The value whose position is nearest to ``q (n - 1)``, the even one of two equally near. Not pandas' ``groupby``,
+    which takes the odd one before pandas 3, unlike its ``Series.quantile`` and ``rolling().quantile``."""
+    s = sorted(x, key=lambda v: (v, math.copysign(1.0, v)))
+    return s[round(q * (len(s) - 1))]
+
+
 def std(x):
     n = len(x)
     if n < 2:
@@ -193,6 +200,8 @@ def check_oracles(seeds=range(N_PANELS), engine="python") -> set:
                 for j, m in enumerate(INTERPOLATIONS):
                     if m == "nearest_rank":
                         want = expected(df, by, among, lambda x: nearest_rank(x, q))
+                    elif m == "nearest":
+                        want = expected(df, by, among, lambda x: nearest(x, q))
                     else:
                         want = np.full(len(df), np.nan)
                         want[inside] = grouped.quantile(q, interpolation=m).to_numpy()[gid[inside].astype(int)]
@@ -307,6 +316,15 @@ def live_run(sig, df, engine="python"):
 
 
 class Oracles(unittest.TestCase):
+    def test_nearest_is_pandas(self):
+        """The oracle of ``"nearest"`` against ``Series.quantile`` and ``rolling().quantile``, in every pandas."""
+        for q in (*QS, 0.7, 0.25):
+            for n in range(1, 41):
+                x = pd.Series(np.random.default_rng(n).permutation(n) / 8.0)
+                want = nearest(x.to_numpy(), q)
+                self.assertEqual(want, x.quantile(q, interpolation="nearest"), (q, n))
+                self.assertEqual(want, x.rolling(n).quantile(q, interpolation="nearest").iloc[-1], (q, n))
+
     def test_every_op_matches_its_oracle(self):
         self.assertEqual(check_oracles(), set())
 

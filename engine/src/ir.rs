@@ -2720,7 +2720,7 @@ pub(crate) fn args_of(op: &Op) -> Vec<usize> {
         Op::Where(c, a, b) => vec![*c, *a, *b],
         Op::Scan(s) => s.caps.clone(),
         Op::Broker(b) => b.args().to_vec(),
-        Op::Cs(c) => c.args.iter().chain(&c.more).copied().collect(),
+        Op::Cs(c) => c.args.iter().chain(c.more.iter()).copied().collect(),
         Op::Portfolio(p) => p.args().to_vec(),
         Op::Trade(t) => t.args.clone(),
         Op::Tf(_, x, t) | Op::When(_, x, t) | Op::Per(_, x, t) => vec![*x, *t],

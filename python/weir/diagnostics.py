@@ -1895,7 +1895,6 @@ first timestamp:
 * **`cs_winsorize` with nothing to clip:** a tail of `q` clips `floor(q * n)` of
   `n` values, which is none when `q * n` is below 1 (1% of 20 instruments). The
   values pass through unchanged.
-
 * **A bucket that is often empty:** `weir.factor.quantile_report` warns when a
   bucket holds no instrument in more than 5% of the periods. Its mean return then
   covers the other periods only. Many equal values in the signal do this.
@@ -1909,10 +1908,11 @@ EXPLANATIONS["W0922"] = """Runtime warning: a cross-sectional regression with co
 
 On some timestamps the exposures of `cs_regression` or `cs_residual` don't
 determine their slopes: one is the same for every instrument of the group (to
-about 1e-12 of its size, which is rounding), or (almost) a combination of the others. Every instrument of the group gets NaN,
-rather than huge slopes fitted to rounding errors. An infinite exposure is
-counted here too. The warning gives the number of groups and the first
-timestamp, once per backtest; a live panel counts them in `live.collinear`.
+about 1e-12 of its size, which is rounding), or (almost) a combination of the
+others. Every instrument of the group gets NaN, rather than huge slopes fitted to
+rounding errors. An infinite exposure is counted here too. The warning gives the
+number of groups and the first timestamp, once per backtest; a live panel counts
+them in `live.collinear`.
 
 Typical causes are a market-wide series used as an exposure (`cs_mean(x)` is
 one number for every instrument), an exposure constant within each `absorb=`
