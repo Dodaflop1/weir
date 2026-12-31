@@ -3236,7 +3236,7 @@ FLAG_ROLL = 4096
 # bit 13: a stop or target that fills only in part at the open leaves the rest paying the bar's funding (LUC-178, IR
 # 27). No params, args or outputs. Without it (a program saved before) that bar charges the rest nothing.
 FLAG_REST_FUNDING = 8192
-# bits 5 and 6: design 0026's stresses (IR 29). Bit 5, the worst fill: market orders and stops fill at the bar's worst
+# bits 5 and 6: design 0026's stresses (IR 33). Bit 5, the worst fill: market orders and stops fill at the bar's worst
 # price (§3.3), a bound for a backtest only; no params, args or outputs. Bit 6, the delay: one param `d` (1 to
 # MAX_DELAY), no args or outputs: the broker reads the order args the rules gave `d` bars before (§3.2).
 FLAG_WORST_FILL = 32

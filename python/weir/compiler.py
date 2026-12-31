@@ -176,11 +176,11 @@ FUTURES_IR_VERSION = 26
 # of an exit part-filled at the open pays the bar's funding (LUC-178). Such a program is IR 27 by `save()` and
 # `to_text()` alike, whatever else it has; every other program keeps its version and its text.
 CORRECTED_IR_VERSION = 27
-# IR 29 adds design 0026's stresses to the broker's flag word: bit 5, the worst fill (no params, args or outputs; a
+# IR 33 adds design 0026's stresses to the broker's flag word: bit 5, the worst fill (no params, args or outputs; a
 # program with it runs but is never saved), and bit 6, the delay (one param, its bars from 1 to 64; no args or
-# outputs). Such a program is IR 29 by `save()` and `to_text()` alike, whatever else it has; every other program keeps
+# outputs). Such a program is IR 33 by `save()` and `to_text()` alike, whatever else it has; every other program keeps
 # its version and its text. IR 28 is another design's: this engine doesn't read it.
-STRESSED_IR_VERSION = 29
+STRESSED_IR_VERSION = 33
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
@@ -423,7 +423,7 @@ class IR:
         ``absent="hold"`` (LUC-176) and a strategy with capacity, funding and
         a stop, target or breakeven (LUC-178) are IR 27, whatever else they
         have. A strategy whose orders are delayed or fill at the worst price
-        (design 0026's stresses) is IR 29, whatever else it has."""
+        (design 0026's stresses) is IR 33, whatever else it has."""
         if self.stressed:  # design 0026
             lines = [f"weir-ir {STRESSED_IR_VERSION}", *self.declarations()]
         elif self.corrected:  # LUC-176, LUC-178
@@ -687,7 +687,7 @@ class IR:
 
     @cached_property
     def stressed(self) -> bool:
-        """Whether the program has a broker with a delay or the worst fill (design 0026, phase 2; IR 29)."""
+        """Whether the program has a broker with a delay or the worst fill (design 0026, phase 2; IR 33)."""
         return any(n.op == "broker" and (engine_py.broker_delay(n.params) or engine_py.broker_worst_fill(n.params))
                    for n in self.walk())
 
@@ -2197,7 +2197,7 @@ class Signal:
         calendar. A portfolio with ``absent="hold"`` (LUC-176) and a strategy
         with capacity, funding and a stop, target or breakeven (LUC-178) are
         IR 27, whatever else they have. A strategy whose orders are delayed
-        (design 0026's stress) is IR 29, whatever else it has; one that fills
+        (design 0026's stress) is IR 33, whatever else it has; one that fills
         at the worst price is refused (W0501)."""
         self._check_saveable()
         table = self._saved_table(contracts)
@@ -2262,7 +2262,7 @@ class Signal:
         ``derived``) among the declarations, where the fingerprint doesn't read them."""
         from . import __version__
         from . import calendars as cals
-        version = (STRESSED_IR_VERSION if self.ir.stressed  # design 0026: IR 29
+        version = (STRESSED_IR_VERSION if self.ir.stressed  # design 0026: IR 33
                    else CORRECTED_IR_VERSION if self.ir.corrected  # LUC-176, LUC-178: IR 27
                    else FUTURES_IR_VERSION if self.ir.futures is not None  # design 0038: IR 26
                    else ACCOUNT_RULES_IR_VERSION if self.ir.account_rules else CALENDAR_IR_VERSION)  # 0037: IR 25

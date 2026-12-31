@@ -51,9 +51,9 @@
 //! limits, and the pass (`account`, a child module): eighteen more params (the calendar table and flat-by table
 //! they name among them), one more arg (the bar's time), sixteen more outputs and the evaluation's state.
 //!
-//! A broker with the worst fill (bit 5, design 0026 phase 2, IR 29) prices market orders and triggered stops at the
+//! A broker with the worst fill (bit 5, design 0026 phase 2, IR 33) prices market orders and triggered stops at the
 //! bar's high (a buy) or low (a sell), and fills the stop on a bar that reaches both brackets: a bound for a backtest
-//! only, with no params, args, outputs or state. One with a delay (bit 6, IR 29; one param, its bars) reads the order
+//! only, with no params, args, outputs or state. One with a delay (bit 6, IR 33; one param, its bars) reads the order
 //! args the rules gave that many bars before (`DelayLine`, its state).
 //!
 //! On the tick path (design 0006, §4.2): no `unwrap`, `expect`, `panic!` or
@@ -216,7 +216,7 @@ pub(crate) const REST_FUNDING_VERSION: u32 = 27;
 
 /// The first IR version with the worst fill and the delay (design 0026, phase 2): bits 5 and 6 of the flag word. IR 28
 /// is another design's (`ir::RESERVED_VERSIONS`).
-pub(crate) const STRESSED_VERSION: u32 = 29;
+pub(crate) const STRESSED_VERSION: u32 = 33;
 
 /// Bit 0 of the broker flag word (design 0022, §5.1): capacity (design 0021).
 pub(crate) const FLAG_CAPACITY: u64 = 1;
@@ -4451,8 +4451,8 @@ mod tests {
         assert!(err("8", 15).contains("bit 3, financing (design 0022), needs IR 16"));
         assert!(err("2", 15).contains("bit 1, split adjustment (design 0020), needs IR 18"));
         assert!(err("16", 15).contains("bit 4, cash dividends (design 0020), needs IR 18"));
-        assert!(err("32", 15).contains("bit 5, worst fill (design 0026), needs IR 29"));
-        assert!(err("64", 15).contains("bit 6, delay (design 0026), needs IR 29"));
+        assert!(err("32", 15).contains("bit 5, worst fill (design 0026), needs IR 33"));
+        assert!(err("64", 15).contains("bit 6, delay (design 0026), needs IR 33"));
         assert!(err("129", 15).contains("bit 7, entry orders (design 0036), needs IR 19 or later (this file is IR 15)"));
         assert!(err("257", 19).contains("bit 8, percent costs (design 0039), needs IR 21 or later (this file is IR 19)"));
         assert!(err("513", 21)
@@ -4998,8 +4998,8 @@ mod tests {
         assert!(err("8", 15).contains("bit 3, financing (design 0022), needs IR 16 or later"));
         assert!(err("2", 16).contains("bit 1, split adjustment (design 0020), needs IR 18"));
         assert!(err("16", 16).contains("bit 4, cash dividends (design 0020), needs IR 18"));
-        assert!(err("32", 16).contains("bit 5, worst fill (design 0026), needs IR 29"));
-        assert!(err("64", 27).contains("bit 6, delay (design 0026), needs IR 29"));
+        assert!(err("32", 16).contains("bit 5, worst fill (design 0026), needs IR 33"));
+        assert!(err("64", 27).contains("bit 6, delay (design 0026), needs IR 33"));
         assert!(err("140", 16).contains("bit 7, entry orders (design 0036), needs IR 19"));
         assert!(err("268", 16).contains("bit 8, percent costs (design 0039), needs IR 21"));
         assert!(err("524", 16).contains("bit 9, trade management (design 0036), needs IR 22"));
@@ -5665,7 +5665,7 @@ mod tests {
     #[test]
     fn the_flag_word_at_ir_23() {
         // IR 24: calendar fields, no broker bit; IR 25: account rules, bit 11
-        assert_eq!(crate::ir::MAX_VERSION, STRESSED_VERSION); // IR 29: design 0026, bits 5 and 6; IR 28 is reserved
+        assert_eq!(crate::ir::MAX_VERSION, STRESSED_VERSION); // IR 33: design 0026, bits 5 and 6; IR 28 is reserved
         assert_eq!(REST_FUNDING_VERSION, ROLL_VERSION + 1); // IR 27: LUC-178, bit 13; IR 26: rolls, bit 12
         assert_eq!(parse_flag_word("8201", 27), Ok(8201));
         assert_eq!(flagged_params(8201), flagged_params(9)); // the bit adds no params
@@ -6201,7 +6201,7 @@ mod tests {
             .or_else(first_reads)
             .or_else(worst_rests)
             .or_else(delay_by_hand)
-            .or_else(|| ["v29_delay", "v29_worst_fill"].iter()
+            .or_else(|| ["v33_delay", "v33_worst_fill"].iter()
                 .find_map(|g| golden_mismatch(g).or_else(|| golden_split_mismatch(g, 7))))
     }
 
@@ -6231,9 +6231,9 @@ mod tests {
         }
         let b = xbroker(xparams(0.0, 0.0), None, 64.0, true, false);
         assert_eq!(b.n_out(), N_OUT_ONE_EXIT); // no outputs of their own
-        assert!(b.check_version(27).unwrap_err().contains("needs IR 29"));
-        assert!(b.check_version(29).is_ok());
-        assert_eq!((parse_flag_word("96", 29), flagged_params(96), flagged_params(32)),
+        assert!(b.check_version(27).unwrap_err().contains("needs IR 33"));
+        assert!(b.check_version(33).is_ok());
+        assert_eq!((parse_flag_word("96", 33), flagged_params(96), flagged_params(32)),
                    (Ok(96), N_PARAMS + 4, N_PARAMS + 3));
         let roll = RollBlock::new(&[0.0; ROLL_PARAMS]).ok();
         for (worst_fill, delay) in [(true, None), (false, DelayLine::new(1.0).ok())] {

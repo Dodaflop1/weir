@@ -78,11 +78,11 @@ use crate::stream::run_row;
 /// program saved before keeps its results (design 0042, D9): a portfolio's
 /// absent rule 2 (LUC-176, `portfolio::HOLD_WHOLE_VERSION`) and bit 13 of the
 /// broker's flag word (LUC-178, `broker::REST_FUNDING_VERSION`). IR 28 is
-/// another design's. IR 29 adds design 0026's stresses to the broker's flag
+/// another design's. IR 33 adds design 0026's stresses to the broker's flag
 /// word (`broker::STRESSED_VERSION`): bit 5, the worst fill, with nothing of
 /// its own, and bit 6, the delay, with one param (its bars).
 pub(crate) const MIN_VERSION: u32 = 1;
-pub(crate) const MAX_VERSION: u32 = 29;
+pub(crate) const MAX_VERSION: u32 = 33;
 
 /// The first version with futures chains (design 0038, phase 3): the `chain` section and the broker's roll block
 /// (bit 12 of its flag word, `broker::ROLL_VERSION`).
@@ -1572,8 +1572,8 @@ fn tick_scale(op: &str, p: &str, q: &str, ln: usize) -> Res<TickScale> {
 /// fee, the deficit rule) and 2 more args (the initial and maintenance
 /// series); and bit 3, financing (IR 16): 5 more params (borrow, carry,
 /// funding, the funding interval and the bar length) and 3 more args (`t`, the
-/// borrow and funding series); bit 5, the worst fill (design 0026, IR 29): no
-/// params or args; bit 6, the delay (design 0026, IR 29): 1 more param (its
+/// borrow and funding series); bit 5, the worst fill (design 0026, IR 33): no
+/// params or args; bit 6, the delay (design 0026, IR 33): 1 more param (its
 /// bars) and no arg; bit 7, entry orders (design 0036, IR 19): 2
 /// more params (the stop type and `expire`) and 2 more args (the stop level
 /// and `cancel`); bit 8, percent costs (design 0039, IR 21): 4 more params

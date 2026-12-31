@@ -182,7 +182,7 @@ class Programs(unittest.TestCase):
                     diff = [(x, y) for x, y in zip(a, b) if x != y]
                     self.assertEqual((len(a), len(diff)), (len(b), 1))
                     self.assertTrue(diff[0][0].startswith("broker ") and diff[0][1].startswith("broker "))
-                    self.assertTrue(p.ir.to_text().startswith("weir-ir 29\n"))
+                    self.assertTrue(p.ir.to_text().startswith("weir-ir 33\n"))
                     params = next(n for n in p.ir.nodes if n.op == "broker").params
                     self.assertTrue(ep.broker_flags(params) & bit)
                     self.assertEqual(p.bar_columns, s.bar_columns)
@@ -221,9 +221,9 @@ class Programs(unittest.TestCase):
         from weir import engine_rust
         p = sf.orders_factory(2)._stressed(delay=1)
         text = p.ir.to_text()
-        for v, says in ((27, "needs IR 29"), (28, "unsupported IR version 28")):
+        for v, says in ((27, "needs IR 33"), (28, "unsupported IR version 28")):
             with self.subTest(v), self.assertRaisesRegex(Exception, says):
-                engine_rust.RustProgram(p.ir, text.replace("weir-ir 29", f"weir-ir {v}", 1))
+                engine_rust.RustProgram(p.ir, text.replace("weir-ir 33", f"weir-ir {v}", 1))
 
     def test_what_isnt_supported(self):
         import weir.futures as wf
@@ -967,7 +967,7 @@ class Results(unittest.TestCase):
 
 # ----------------------------------------------------------------------------- the goldens
 class Goldens(unittest.TestCase):
-    """``tests/golden/v29_*`` were written once from ``stressed_golden_program``: its programs and data still match
+    """``tests/golden/v33_*`` were written once from ``stressed_golden_program``: its programs and data still match
     them. (``cargo test`` checks that Rust reproduces them.)"""
 
     def lines(self, name):
