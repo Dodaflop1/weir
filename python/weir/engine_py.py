@@ -4122,9 +4122,9 @@ class Broker:
 
     def _split_line(self, q) -> None:
         """The delay's waiting rows across a split, in the order their turns come. A row's levels are its own
-        entry's, else those of the position held when its turn comes, as far as the orders ahead of it say: a market
-        entry placed or waiting ahead (one the policy ignores isn't), else the position unless an exit is, else a
-        resting entry, which fills only once flat."""
+        entry's (not one the policy will ignore), else those of the position held when its turn comes, as far as the
+        orders ahead of it say: a market entry placed or waiting ahead (nor one ignored), else the position unless an
+        exit is, else a resting entry, which fills only once flat."""
         resting = self.entry_type != 0.0 or self.stop_type != 0.0
         held = 0.0 if self.qty == 0.0 else (1.0 if self.qty > 0.0 else -1.0)
         rest = self.pend if self._rests() else 0.0
@@ -4135,8 +4135,11 @@ class Broker:
         for k in range(self.delay):
             row = self.line[(self.d_at + k) % self.delay]
             own = 0.0 if row[0] == 0.0 or _isnan(row[0]) else (1.0 if row[0] > 0.0 else -1.0)
-            self._split_row(row, q, own or held or rest or 1.0)
-            if own != 0.0 and not resting and (held == 0.0 or (self.policy == 1.0 and held != own)):
+            taken = own != 0.0 and (resting or held == 0.0 or self.policy == 1.0)
+            side = own if taken else held or rest or 1.0
+            # frozen levels are read with an entry only: this one's, should the position close before its turn
+            self._split_row(row, q, side, own if self.frozen != 0.0 and own != 0.0 else side)
+            if taken and not resting and held != own:
                 held = own
                 continue
             if own != 0.0 and resting:
@@ -4144,12 +4147,12 @@ class Broker:
             if not _isnan(row[1]) and row[1] != 0.0:
                 held = 0.0
 
-    def _split_row(self, row, q, side) -> None:
+    def _split_row(self, row, q, side, bracket) -> None:
         """A waiting row of the delay across a split (design 0020, §6.3): its prices as ``_split`` rescales the
-        pending ones, for a trade on ``side``."""
+        pending ones, for a trade on ``side`` (its stop and target for one on ``bracket``)."""
+        row[2] = self._split_arg(row[2], self.stop_mode, q, True if self.trail else self._stop_up(bracket))
+        row[3] = self._split_arg(row[3], self.target_mode, q, self._target_up(bracket))
         stop_up, target_up = self._stop_up(side), self._target_up(side)
-        row[2] = self._split_arg(row[2], self.stop_mode, q, True if self.trail else stop_up)
-        row[3] = self._split_arg(row[3], self.target_mode, q, target_up)
         # a stop-limit's limit takes its stop's rounding, as the pending one's (`_split`)
         stop_limit = self.stop_type != 0.0 and self.entry_type != 0.0
         behind = stop_limit and self._crossed(side, row[6], row[4])

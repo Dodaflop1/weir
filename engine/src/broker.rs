@@ -1543,10 +1543,10 @@ impl Broker {
 
     // --- design 0026: the delay (§3.2) and the worst fill (§3.3) ---------------------------
 
-    /// The delay's waiting rows across a split, in the order their turns come. A row's levels are its own entry's, else
-    /// those of the position held when its turn comes, as far as the orders ahead of it say: a market entry placed or
-    /// waiting ahead (one the policy ignores isn't), else the position unless an exit is, else a resting entry, which
-    /// fills only once flat. Mirrors `Broker._split_line`.
+    /// The delay's waiting rows across a split, in the order their turns come. A row's levels are its own entry's (not
+    /// one the policy will ignore), else those of the position held when its turn comes, as far as the orders ahead of
+    /// it say: a market entry placed or waiting ahead (nor one ignored), else the position unless an exit is, else a
+    /// resting entry, which fills only once flat. Mirrors `Broker._split_line`.
     fn split_line(&self, line: &mut DelayLine, q: f64, overflow: &mut Overflow, row: usize) {
         let sign = |x: f64| if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 }; // 0 for a NaN too
         let resting = self.entry_type != 0.0 || self.stop_type != 0.0;
@@ -1562,9 +1562,13 @@ impl Broker {
         let (later, next) = line.rows.split_at_mut(at);
         for v in next.iter_mut().chain(later) {
             let own = sign(v[0]);
-            let side = [own, held, rest].into_iter().find(|s| *s != 0.0).unwrap_or(1.0);
-            self.split_row(v, q, side, overflow, row);
-            if own != 0.0 && !resting && (held == 0.0 || (self.policy == 1.0 && held != own)) {
+            let taken = own != 0.0 && (resting || held == 0.0 || self.policy == 1.0);
+            let first = if taken { own } else { held };
+            let side = [first, rest].into_iter().find(|s| *s != 0.0).unwrap_or(1.0);
+            // frozen levels are read with an entry only: this one's, should the position close before its turn
+            let bracket = if self.frozen != 0.0 && own != 0.0 { own } else { side };
+            self.split_row(v, q, side, bracket, overflow, row);
+            if taken && !resting && held != own {
                 held = own;
                 continue;
             }
@@ -1578,13 +1582,14 @@ impl Broker {
     }
 
     /// A waiting row of the delay across a split (design 0020, §6.3): its prices as `split` rescales the pending ones,
-    /// for a trade on `own`. Mirrors `Broker._split_row`.
-    fn split_row(&self, v: &mut [f64; N_ORDER_ARGS], q: f64, own: f64, overflow: &mut Overflow, row: usize) {
+    /// for a trade on `own` (its stop and target for one on `bracket`). Mirrors `Broker._split_row`.
+    fn split_row(&self, v: &mut [f64; N_ORDER_ARGS], q: f64, own: f64, bracket: f64, overflow: &mut Overflow,
+                 row: usize) {
         let (su, tu) = (stop_up(own), target_up(own));
         // the entry's own levels count their modes 1 (a price) and 2 (ticks)
         let resting = |kind: f64| if kind == 2.0 { 3.0 } else { kind };
-        v[2] = self.split_arg(v[2], self.stop_mode, q, self.mgmt.trail || su, overflow, row);
-        v[3] = self.split_arg(v[3], self.target_mode, q, tu, overflow, row);
+        v[2] = self.split_arg(v[2], self.stop_mode, q, self.mgmt.trail || stop_up(bracket), overflow, row);
+        v[3] = self.split_arg(v[3], self.target_mode, q, target_up(bracket), overflow, row);
         // a stop-limit's limit takes its stop's rounding, as the pending one's (`split`)
         let stop_limit = self.stop_type != 0.0 && self.entry_type != 0.0;
         let behind = stop_limit && self.crossed(own, v[6], v[4]);

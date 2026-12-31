@@ -481,7 +481,7 @@ class AcrossASplit(unittest.TestCase):
             self.assertEqual(self.failures(engine), [])
 
     def test_waiting_prices_left_in_the_old_shares(self):
-        with mock.patch.object(ep.Broker, "_split_row", lambda self, row, q, side: None):
+        with mock.patch.object(ep.Broker, "_split_row", lambda self, row, q, side, bracket: None):
             self.assertNotEqual(self.failures("python"), [])
 
     def test_levels_go_back_on_a_tick_grid_by_direction(self):
@@ -504,9 +504,9 @@ class AcrossASplit(unittest.TestCase):
         without its own entry takes the side of the trade its levels will act on. By hand."""
         P = Price(tick=0.01)
 
-        def first_stop(policy, d, sig, out=(), level=3, split=4, resting=None, lv=100.0):
+        def first_stop(policy, d, sig, out=(), level=3, split=4, resting=None, lv=100.0, frozen=False):
             def fn(open: P, high: P, low: P, close: P, sig: Ratio, out: Bool, sl: P, lv: P) -> Orders:
-                return Orders(entry=sig, exit=out, stop=sl, when_in_position=policy,
+                return Orders(entry=sig, exit=out, stop=sl, when_in_position=policy, frozen=frozen,
                               entry_type="market" if resting is None else resting(lv))
             n = 12
             df = pd.DataFrame({k: np.where(np.arange(n) < split, 100.0, 33.0) for k in ("open", "high", "low", "close")})
@@ -527,7 +527,13 @@ class AcrossASplit(unittest.TestCase):
                 ("ignore", 2, {2: 1.0}, {}, long_),
                 ("reverse", 1, {0: 1.0, 2: -1.0}, {}, short), ("reverse", 1, {0: -1.0, 2: 1.0}, {}, long_),  # reversals,
                 ("reverse", 2, {0: 1.0, 2: -1.0}, {}, short), ("reverse", 3, {0: 1.0, 2: -1.0}, {}, short),  # and waiting
-                ("ignore", 2, {0: 1.0, 2: -1.0}, {}, long_),  # an entry the policy ignores changes no side
+                # an entry the policy ignores changes no side, on a row ahead of the level's or on its own
+                ("ignore", 2, {0: 1.0, 2: -1.0}, {}, long_), ("ignore", 1, {0: -1.0, 3: 1.0}, {}, short),
+                ("ignore", 1, {0: 1.0, 3: -1.0}, {}, long_), ("ignore", 1, {0: -1.0, 3: -1.0}, {}, short),
+                ("ignore", 3, {0: -1.0, 3: 1.0}, {}, short),
+                # ... but one an exit on an earlier row makes room for is taken: its own side, with frozen levels
+                ("ignore", 2, {0: 1.0, 3: -1.0}, {"out": (2,), "frozen": True}, short),
+                ("ignore", 1, {3: -1.0}, {"frozen": True}, short), ("ignore", 1, {3: 1.0}, {"frozen": True}, long_),
                 # an exit ahead of the entry: the long is closed, and the short taken
                 ("ignore", 3, {0: 1.0, 3: -1.0}, {"out": (2,), "level": 4, "split": 5}, short),
                 ("ignore", 1, {2: -1.0}, {"resting": limit, "lv": 90.0}, short), ("ignore", 2, {2: -1.0}, {"resting": stop}, short)):
@@ -535,14 +541,16 @@ class AcrossASplit(unittest.TestCase):
                 self.assertEqual(first_stop(policy, d, sig, **more), want)
 
     def test_the_side_of_a_waiting_level_at_random(self):
-        """On random reversing rules with splits, each stop is the level given `d` bars before in the new shares, back
+        """On random rules with splits, reversing or not, each stop is the level given `d` bars before in the new shares, back
         on the grid by the side of the position it protects."""
         P = Price(tick=0.01)
 
-        def fn(open: P, high: P, low: P, close: P, sig: Ratio, out: Bool, sl: P) -> Orders:
-            return Orders(entry=sig, exit=out, stop=sl, when_in_position="reverse")
-        checked = 0
-        for seed in range(12):
+        def rules(policy):
+            def fn(open: P, high: P, low: P, close: P, sig: Ratio, out: Bool, sl: P) -> Orders:
+                return Orders(entry=sig, exit=out, stop=sl, when_in_position=policy)
+            return fn
+        checked, ignored = 0, 0
+        for policy, seed in [(p, n) for p in ("reverse", "ignore") for n in range(12)]:
             rng, T, d = np.random.default_rng(seed), 300, 1 + seed % 4
             q = np.where(rng.random(T) < 0.12, rng.choice([3.0, 1.5, 7.0, 1.0 / 3.0], T), 1.0)
             cents = np.round(20000.0 / np.cumprod(q) + 500.0)
@@ -552,17 +560,23 @@ class AcrossASplit(unittest.TestCase):
             sl = np.round(cents * rng.uniform(0.8, 1.2, T))
             df["sl"] = sl / 100.0
             for engine in ENGINES:
-                b = quiet(Strategy(fn, "r", splits=True)._stressed(delay=d).backtest, df, engine=engine).bars
+                b = quiet(Strategy(rules(policy), "r", splits=True)._stressed(delay=d).backtest, df, engine=engine).bars
                 for t in range(d, T):
                     side, qs = b["position"][t], q[t - d + 1:t + 1]
                     if side == 0.0 or b["next_entry"][t] != 0.0 or (qs != 1.0).sum() != 1:  # one split: one rounding
                         continue
+                    if policy == "ignore":
+                        at = t - d + 1 + int(np.flatnonzero(qs != 1.0)[0])
+                        if (b["exit_reason"][at:t + 1] == ep.STOP).any():
+                            continue  # a stop filled after the split: nobody could know then which entry is taken
+                        ignored += df["sig"][t - d] == -side
                     exact = Fraction(int(sl[t - d])) / Fraction(qs.prod()).limit_denominator(100)
                     want = math.floor(exact) if side > 0.0 else math.ceil(exact)
                     checked += 1
-                    with self.subTest(seed=seed, t=t, engine=engine):
+                    with self.subTest(policy=policy, seed=seed, t=t, engine=engine):
                         self.assertEqual(round(b["stop"][t] * 100.0), want)
-        self.assertGreater(checked, 300)
+        self.assertGreater(checked, 600)
+        self.assertGreater(ignored, 40)
 
     def test_a_stop_limits_rounding_cannot_cross_it(self):
         """A stop-limit with both levels at one price: a split's rounding keeps the limit on its stop's side, as it does
