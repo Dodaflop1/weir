@@ -376,17 +376,19 @@ class _Times:
         self.zones, self.units, self.naive = {}, {}, None
 
     def take(self, piece) -> None:
-        if not piece.n or not piece.dated:
+        if not piece.dated:
             return
-        zone = piece.time.tz
+        zone, time = piece.time.tz, piece.time[:1]  # none of a chunk without rows, whose unit counts too
+        if piece.n or time.unit not in self.units:
+            self.units[time.unit] = time if zone is None else time.tz_convert("UTC").tz_localize(None)
+        if not piece.n:
+            return
         if self.naive not in (None, zone is None):
             raise ValueError("some chunks have times with a time zone and others without: give them all one, such as "
                              "`frame.index = frame.index.tz_localize(\"UTC\")`")
         self.naive = zone is None
         if zone is not None:
             self.zones[str(zone)] = zone
-        time = piece.time[:1]
-        self.units.setdefault(time.unit, time if zone is None else time.tz_convert("UTC").tz_localize(None))
 
     def like(self, index):
         """``index`` in the whole one's unit and zone."""
@@ -1499,6 +1501,12 @@ class _TfChecks:
 
 
 # --- the outputs, row by row --------------------------------------------------------------------------------
+def _remove(path) -> None:
+    """Remove a file, if it is there: after an error it may not have been made."""
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(path)
+
+
 class _Rows:
     """Where the per-row outputs go: a Parquet file (``out=``), memory (``keep=True``), or nowhere."""
 
@@ -1506,7 +1514,7 @@ class _Rows:
         self.names, self.keep = list(names), keep
         self.path = None if out is None else os.fspath(out)
         self.part = None if out is None else self.path + ".partial"
-        self.writer = None
+        self.writer = self.schema = None
         self.units, self.unit = _Times(), None
         self.one = None  # the name of a portfolio run on one instrument
         self.parts, self.times, self.lanes, self.level_names, self.kind = [], [], [], None, None
@@ -1534,6 +1542,8 @@ class _Rows:
             keys[0] = self._in_unit(pa, pq, chunk, keys)
         if self.writer is None:
             self.schema = self._schema(pa, chunk, [k[:1] for k in keys])
+            if not chunk.n:  # no value to tell a column's type from: for a run without rows alone
+                return
             self.writer = pq.ParquetWriter(self.part, self.schema)
         arrays = [pa.array(np.asarray(c), from_pandas=False) for c in out]
         arrays += [pa.array(k, from_pandas=True) for k in keys]
@@ -1549,14 +1559,14 @@ class _Rows:
         if self.writer is not None and times.unit != self.unit:
             self.writer.close()
             old, self.schema = self.part + ".old", self._schema(pa, chunk, [times[:1], *(k[:1] for k in keys[1:])])
-            os.replace(self.part, old)
-            self.writer = pq.ParquetWriter(self.part, self.schema)
             try:
+                os.replace(self.part, old)
+                self.writer = pq.ParquetWriter(self.part, self.schema)
                 with pq.ParquetFile(old) as f:
                     for batch in f.iter_batches(CHUNK_ROWS // 10):
                         self.writer.write_table(pa.Table.from_batches([batch]).cast(self.schema))
             finally:
-                os.remove(old)
+                _remove(old)
         self.unit = times.unit
         return times
 
@@ -1571,10 +1581,13 @@ class _Rows:
         return pa.Table.from_pandas(df, preserve_index=bool(keys)).schema
 
     def close(self, failed: bool) -> None:
+        if self.writer is None and self.schema is not None and not failed:
+            import pyarrow.parquet as pq
+            self.writer = pq.ParquetWriter(self.part, self.schema)
         if self.writer is not None:
             self.writer.close()
             if failed:
-                os.remove(self.part)
+                _remove(self.part)
             else:
                 os.replace(self.part, self.path)
 
@@ -1987,7 +2000,8 @@ class _Run:
             c = _Chunk()
             c.n, c.base, c.t, c.lane, c.time, c.us = n, base, t, lane, piece.time, us
             c.cols, c.arrays, c.first_rows, c.absent = long.src, arrays, np.flatnonzero(new), []
-            c.own = piece.time if self.fills else piece.own
+            dates = checks._is_datetime(piece.own)  # with the unit of the whole index
+            c.own = piece.time if self.fills or dates else piece.own
             c.labels, c.kind, c.level_names = pre.labels, piece.kind, piece.names
             c.checks = c.volume = c.delist = c.split = c.open = c.bar_us = c.bar_clock = c.names_of = None
             if self.fills:
@@ -2173,6 +2187,7 @@ class ChunkedResult:
     **Nothing per row is kept**, equity included, unless you ask. ``backtest(source, out="run.parquet")`` writes
     every per-row output to a Parquet file as it runs, with the index of the data: ``pd.read_parquet(res.out)`` is
     the signal's output, or a result's ``bars``. A file that is there already is replaced, once the run is complete.
+    ``out`` can't be a file that is read, nor in the folder that is read.
     ``backtest(source, keep=True)`` keeps them in memory, in ``outputs``, which costs what a whole backtest's do."""
 
     def _fill(self, bars, absent) -> None:

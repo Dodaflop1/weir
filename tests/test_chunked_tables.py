@@ -6,6 +6,7 @@ import os
 import random
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 import pandas as pd
@@ -428,6 +429,43 @@ class Units(unittest.TestCase):
                     exact(self, pd.read_parquet(a), pd.read_parquet(b), "out=")
             self.assertEqual(sorted(os.listdir(d)), ["a.parquet", "b.parquet"])
 
+    @unittest.skipUnless(pa is not None, "needs pyarrow")
+    def test_a_chunk_without_rows_has_a_unit_too(self):
+        panel = pd.MultiIndex.from_product([self.index, ["a", "b"]], names=["t", "i"])
+        with tempfile.TemporaryDirectory() as d:
+            a, b = os.path.join(d, "a.parquet"), os.path.join(d, "b.parquet")
+            for at in (self.index, self.index.tz_localize("Europe/Malta"), panel):
+                ns, us = self.split(bars(at), "ns")[0], self.split(bars(at), "us")[0]
+                for parts in ([ns[:0], us[:40], us[40:]], [us[:40], ns[:0], us[40:]], [us, ns[:0]], [us[:0], ns]):
+                    for prog in (drift, swing, hold):
+                        whole = told(prog.backtest, pd.concat(parts))[0]
+                        res = told(prog.backtest, weir.chunks(parts), keep=True, out=a)[0]
+                        want = whole if prog is drift else whole.bars
+                        exact(self, res.outputs, want, "keep=")
+                        (want.to_frame() if prog is drift else want).to_parquet(b)
+                        exact(self, pd.read_parquet(a), pd.read_parquet(b), "out=")
+
+    @unittest.skipUnless(pa is not None, "needs pyarrow")
+    def test_a_disk_that_is_full_when_the_unit_changes(self):
+        """The error is the disk's, and no file is left behind."""
+        import pyarrow.parquet as pq
+        real, parts = pq.ParquetWriter, self.split(bars(self.index), "us", "ns")
+        for fails in (2, "write"):
+            opened = []
+
+            def writer(path, schema):
+                opened.append(path)
+                if len(opened) == fails:
+                    raise OSError(28, "No space left on device")
+                w = real(path, schema)
+                if len(opened) == 2:
+                    w.write_table = mock.Mock(side_effect=OSError(28, "No space left on device"))
+                return w
+            with tempfile.TemporaryDirectory() as d, mock.patch.object(pq, "ParquetWriter", writer):
+                with self.assertRaisesRegex(OSError, "No space left"):
+                    drift.backtest(weir.chunks(parts), out=os.path.join(d, "a.parquet"))
+                self.assertEqual((len(opened), os.listdir(d)), (2, []))
+
     def test_times_with_and_without_a_zone(self):
         df = bars(self.index)
         for prog in (drift, swing):
@@ -607,7 +645,6 @@ class Kept(unittest.TestCase):
     """Nothing that can come on every bar is kept but what the result shows of it."""
 
     def rows(self, prog, df):
-        from unittest import mock
         seen = []
         real = weir.chunked._Kept.done
         with mock.patch.object(weir.chunked._Kept, "done", lambda k: seen.append(len(real(k).row)) or k):
