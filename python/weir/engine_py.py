@@ -8874,8 +8874,8 @@ class PyProgram:
             node = ir.nodes[i]
             if node.op == TRADE:  # design 0036, D11: the feedback region, row by row, each lane on its own rows
                 for lane in range(N):
-                    self._region_columns(split[1], ir.nodes, cols[lane], Ts[lane], overflow, labels[lane],
-                                         None if kept is None else kept[lane])
+                    more = {} if kept is None else {"kept": kept[lane]}
+                    self._region_columns(split[1], ir.nodes, cols[lane], Ts[lane], overflow, labels[lane], **more)
                 continue
             if node.op == "ev":
                 for lane in range(N):
