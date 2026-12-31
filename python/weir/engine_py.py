@@ -3163,6 +3163,8 @@ def make_multi(node, overflow=None):
         return Broker(node.params, overflow)
     if node.op == PORTFOLIO:
         return PortfolioOne(node.params, overflow)
+    if node.op == TRADE:
+        return None  # half of its broker's: ``link_trade``
     raise ValueError(f"unknown multi-output op {node.op!r}")
 
 
@@ -3252,19 +3254,35 @@ FLAG_ROLL = 4096
 # bit 13: a stop or target that fills only in part at the open leaves the rest paying the bar's funding (LUC-178, IR
 # 27). No params, args or outputs. Without it (a program saved before) that bar charges the rest nothing.
 FLAG_REST_FUNDING = 8192
-FLAG_KNOWN = (FLAG_CAPACITY | FLAG_SPLIT | FLAG_MARGIN | FLAG_FINANCING | FLAG_DIVIDEND | FLAG_ENTRY_ORDERS
-              | FLAG_PERCENT_COSTS | FLAG_MANAGEMENT | FLAG_COST_SERIES | FLAG_ACCOUNT | FLAG_ROLL | FLAG_REST_FUNDING)
-FLAG_RESERVED = ~((1 << 14) - 1)  # bits 14 and up must be 0 (bits 5 and 6 belong to design 0026)
-FLAG_ORDER = (FLAG_CAPACITY, FLAG_SPLIT, FLAG_MARGIN, FLAG_FINANCING, FLAG_DIVIDEND, FLAG_ENTRY_ORDERS,
-              FLAG_PERCENT_COSTS, FLAG_MANAGEMENT, FLAG_COST_SERIES, FLAG_ACCOUNT, FLAG_ROLL, FLAG_REST_FUNDING)
+# bit 14: design 0036's sizing (phase 3, IR 29): two params (whether the size is a series, read from the block's
+# first arg in place of param 2; whether the quantity is fixed at the decision close, D5), two args (the size, the
+# lot: a constant NaN without one) and four outputs (`SIZING_OUTPUT_NAMES`).
+FLAG_SIZING = 16384
+# bit 15: design 0036's trade state (phase 4, IR 30): the broker's step is split between two nodes over its one state.
+# The `trade` node runs the bar's fills and gives the rules the trade as it stands at the close (`TRADE_FIELDS`); the
+# broker node then places the orders they return. No params, no outputs, one arg: the `trade` node.
+FLAG_TRADE = 32768
+# bit 16: design 0036's scaling (phase 5, IR 31): several entries in one position and exits in parts. Five params: the
+# most entries a position takes (`pyramiding`, 1 to 16), whether the exit arg is `part(x)`'s fraction, the number of
+# target legs (1: the plain target), and the level modes of the second and third leg (0 none). Four args: the first
+# and second leg's fractions, the second and third leg's levels. The outputs are `scaling_output_names`.
+FLAG_SCALING = 65536
+FLAG_KNOWN = (FLAG_CAPACITY | FLAG_SPLIT | FLAG_MARGIN | FLAG_FINANCING | FLAG_DIVIDEND | FLAG_ENTRY_ORDERS | FLAG_PERCENT_COSTS
+              | FLAG_MANAGEMENT | FLAG_COST_SERIES | FLAG_ACCOUNT | FLAG_ROLL | FLAG_REST_FUNDING | FLAG_SIZING
+              | FLAG_TRADE | FLAG_SCALING)
+FLAG_RESERVED = ~((1 << 17) - 1)  # bits 17 and up must be 0 (bits 5 and 6 belong to design 0026)
+FLAG_ORDER = (FLAG_CAPACITY, FLAG_SPLIT, FLAG_MARGIN, FLAG_FINANCING, FLAG_DIVIDEND, FLAG_ENTRY_ORDERS, FLAG_PERCENT_COSTS,
+              FLAG_MANAGEMENT, FLAG_COST_SERIES, FLAG_ACCOUNT, FLAG_ROLL, FLAG_REST_FUNDING, FLAG_SIZING,
+              FLAG_TRADE, FLAG_SCALING)
 CAPACITY_PARAMS = 21             # 15 + the tick pair + the flag word + 3
 # design 0022 (§5.1): each set bit's params, args and outputs follow in bit order
-BLOCK_PARAMS = {FLAG_CAPACITY: 3, FLAG_SPLIT: 0, FLAG_MARGIN: 6, FLAG_FINANCING: 5, FLAG_DIVIDEND: 0,
-                FLAG_ENTRY_ORDERS: 2, FLAG_PERCENT_COSTS: 4, FLAG_MANAGEMENT: 5, FLAG_COST_SERIES: 10, FLAG_ACCOUNT: 18, FLAG_ROLL: 9,
-                FLAG_REST_FUNDING: 0}
-BLOCK_ARGS = {FLAG_CAPACITY: 3, FLAG_SPLIT: 1, FLAG_MARGIN: 2, FLAG_FINANCING: 3, FLAG_DIVIDEND: 1,
-              FLAG_ENTRY_ORDERS: 2, FLAG_PERCENT_COSTS: 0, FLAG_MANAGEMENT: 2, FLAG_ACCOUNT: 1, FLAG_ROLL: 3,
-              FLAG_REST_FUNDING: 0}
+BLOCK_PARAMS = {FLAG_CAPACITY: 3, FLAG_SPLIT: 0, FLAG_MARGIN: 6, FLAG_FINANCING: 5, FLAG_DIVIDEND: 0, FLAG_ENTRY_ORDERS: 2,
+                FLAG_PERCENT_COSTS: 4, FLAG_MANAGEMENT: 5, FLAG_COST_SERIES: 10, FLAG_ACCOUNT: 18, FLAG_ROLL: 9,
+                FLAG_REST_FUNDING: 0, FLAG_SIZING: 2, FLAG_TRADE: 0,
+                FLAG_SCALING: 5}
+BLOCK_ARGS = {FLAG_CAPACITY: 3, FLAG_SPLIT: 1, FLAG_MARGIN: 2, FLAG_FINANCING: 3, FLAG_DIVIDEND: 1, FLAG_ENTRY_ORDERS: 2,
+              FLAG_PERCENT_COSTS: 0, FLAG_MANAGEMENT: 2, FLAG_ACCOUNT: 1, FLAG_ROLL: 3,
+              FLAG_REST_FUNDING: 0, FLAG_SIZING: 2, FLAG_TRADE: 1, FLAG_SCALING: 4}
 CAPACITY_OUTPUT_NAMES = BROKER_OUTPUTS[18:22]
 # margin (bit 2): the level for the next bar, the requirement at the close, and per-bar counts: an entry cut by
 # initial margin (W0914), a margin series value clamped (W0916), the deficit forgiven (deficit="forgive")
@@ -3314,6 +3332,20 @@ RULE_LEVEL = ACCOUNT_OUTPUT_NAMES.index("rule_level")
 # design 0038, phase 2 (bit 12): a roll's legs on its fill bar (the old contract's fill, the new one's, the roll's
 # costs in money: commissions and adverse moves), NaN and 0 elsewhere, and an entry whose size rounded to 0 contracts
 ROLL_OUTPUT_NAMES = ("roll_old_price", "roll_new_price", "roll_cost", "zero_size")
+# design 0036, phase 3 (bit 14): the quantity decided for the entry waiting or resting now (signed, NaN with
+# `size_at="fill"` or without one), then per bar: an entry not placed because its size was no size (W0952), an entry
+# rounded to 0 lots (W0953), a decision-sized buy that cost more than the cash (W0954)
+SIZING_OUTPUT_NAMES = ("entry_size", "size_invalid", "size_zero", "cash_short")
+# design 0036, phase 4: the `trade` node's outputs, `Trade`'s fields (D9, §4.3), as of the bar's close after its fills
+TRADE = "trade"
+TRADE_FIELDS = ("position", "side", "in_position", "entry_price", "bars", "entries", "filled", "exited", "exit_reason",
+                "open_profit", "open_pnl", "open_r", "best", "worst", "stop", "target", "pending")
+MAX_PYRAMIDING = 16  # design 0036, D13
+MAX_LEGS = 3         # design 0036, D14
+# a part or a leg that would leave at most this fraction of what is held closes all of it: the rest is rounding, not a
+# position to pay a commission on
+CRUMB = 1e-12
+SCALING_REFUSED = "pyramiding or partial exits with capacity or margin are not supported (design 0036, D16)"
 S_WAIT, S_ACTIVE, S_PAUSED, S_FAILED, S_PASSED = 0.0, 1.0, 2.0, 3.0, 4.0
 ACCOUNT_STATES = {S_WAIT: "not started", S_ACTIVE: "active", S_PAUSED: "paused", S_FAILED: "failed",
                   S_PASSED: "passed"}
@@ -3410,6 +3442,69 @@ def broker_roll(params) -> bool:
     return bool(broker_flags(params) & FLAG_ROLL)
 
 
+def broker_sizing(params) -> bool:
+    """Whether a broker has design 0036's sizing block: a size series, sizing at the decision, or lots (phase 3:
+    flag bit 14)."""
+    return bool(broker_flags(params) & FLAG_SIZING)
+
+
+def broker_trade(params) -> bool:
+    """Whether a broker's step is split with a ``trade`` node (design 0036, phase 4: flag bit 15)."""
+    return bool(broker_flags(params) & FLAG_TRADE)
+
+
+def broker_scaling(params) -> bool:
+    """Whether a broker adds to a position or closes it in parts (design 0036, phase 5: flag bit 16)."""
+    return bool(broker_flags(params) & FLAG_SCALING)
+
+
+def broker_legs(params) -> int:
+    """The number of target legs of a scaling broker (1: the plain target, or none); 0 for any other broker."""
+    return int(params[broker_blocks(params)[FLAG_SCALING][0] + 2]) if broker_scaling(params) else 0
+
+
+def scaling_output_names(params) -> tuple:
+    """A scaling broker's own outputs (design 0036, D15): the units each of the first two exit slots closed (signed,
+    as with capacity), then for each slot beyond the second, up to one more than its legs, its price, reason, P&L,
+    units and (with a cost bit) adverse move; then the position's entry fills so far, how many of the bar's exits
+    came before its entry (NaN without one), the units a pending ``part()`` exit closes (NaN without one), whether a
+    leg rounded to 0 lots on this bar (W0956), with legs the units each still has to close, the second and
+    third leg's levels (the first leg's is ``target``) and which leg filled each exit slot (from 1; 0 for none), and
+    with futures rolls the units rolled on this bar (NaN without a roll): a part, or a leg passed at the old
+    contract's open, closes before the rest rolls."""
+    legs = broker_legs(params)
+    names = ("exit_qty", "exit2_qty")
+    for i in range(3, legs + 2):
+        names += (f"exit{i}_price", f"exit{i}_reason", f"exit{i}_pnl", f"exit{i}_qty")
+        if broker_cost_bits(params):
+            names += (f"exit{i}_adverse",)
+    names += ("entries", "entry_after", "exit_size", "leg_merged")
+    if legs > 1:
+        names += ("target_qty", "target2_qty", "target3_qty")[:legs] + ("target2", "target3")[:legs - 1]
+        names += ("exit_leg", "exit2_leg", "exit3_leg", "exit4_leg")[:legs + 1]
+    if broker_roll(params):
+        names += ("roll_qty",)
+    return names
+
+
+def broker_fill_args(params) -> list:
+    """The positions of the args the broker reads during the bar's fills (design 0036, D12), which are the ``trade``
+    node's own args, in this order: open, high, low, close, exit-on-close, then in bit order capacity's three, the
+    split, financing's three, the bar's cash dividend, the cost timetables' clock, the account rules' clock and the roll's three."""
+    out, blocks = [0, 1, 2, 3, 9], broker_blocks(params)
+    for bit in (FLAG_CAPACITY, FLAG_SPLIT, FLAG_FINANCING, FLAG_DIVIDEND, FLAG_COST_SERIES, FLAG_ACCOUNT, FLAG_ROLL):
+        if bit not in blocks:
+            continue
+        a = blocks[bit][1]
+        if bit == FLAG_COST_SERIES:
+            kinds = [k for k, _ in series_kinds(params)]
+            if SERIES_TIMETABLE in kinds:
+                out.append(a + sum(k in (1.0, 2.0) for k in kinds))
+        else:
+            out += range(a, a + BLOCK_ARGS[bit])
+    return out
+
+
 def broker_rest_funding(params) -> bool:
     """Whether the rest of a stop or target part-filled at the open pays the bar's funding (LUC-178: flag bit 13)."""
     return bool(broker_flags(params) & FLAG_REST_FUNDING)
@@ -3476,9 +3571,10 @@ def broker_two_exits(params) -> bool:
     brackets act on the fill bar (design 0036, D6: a reversal at the open and
     a stop or target of the new position intrabar), or a reversing broker
     with account rules (design 0037, D13: a reversal at the open, then an
-    `account` or `flat_time` flatten of the new position)."""
+    `account` or `flat_time` flatten of the new position), or a scaling broker
+    (design 0036, D15: one slot more than its legs, so two at least)."""
     reverse = float(params[0]) == 1.0
-    return ((reverse and float(params[14]) != 0.0) or broker_capacity(params)
+    return (broker_scaling(params) or (reverse and float(params[14]) != 0.0) or broker_capacity(params)
             or (reverse and broker_margin(params)) or (reverse and broker_fill_bar(params))
             or (reverse and broker_account(params)))
 
@@ -3507,13 +3603,18 @@ def broker_output_names(params) -> tuple:
         names += ACCOUNT_OUTPUT_NAMES
     if broker_roll(params):
         names += ROLL_OUTPUT_NAMES
+    if broker_sizing(params):
+        names += SIZING_OUTPUT_NAMES
+    if broker_scaling(params):
+        names += scaling_output_names(params)
     return names
 
 
 def broker_outputs(params) -> int:
     """The broker's output count: 15 or 18 (two exit slots), plus 4 with capacity, 5 with margin, 4 with
     financing, 3 with entry orders, one per slot (2 or 3) with a cost bit (3 more with capacity too), 2 with trade
-    management, then with cost series one per field it gives and 3 counts, and 16 with account rules."""
+    management, then with cost series one per field it gives and 3 counts, 16 with account rules, 4 with futures
+    rolls, 4 with sizing (design 0036, phase 3) and ``scaling_output_names`` with scaling (its phase 5)."""
     if not broker_flags(params):
         return TWO_EXIT_OUTPUTS if broker_two_exits(params) else ONE_EXIT_OUTPUTS
     return len(broker_output_names(params))
@@ -3771,6 +3872,38 @@ class Broker:
     fill bar, the path after the fill), the stop is floored at the entry
     price plus the offset for the rest of the trade.
 
+    Sizing (design 0036, phase 3, flag bit 14). The size may be a series, read
+    at the decision close and kept with the order (D4): a value that is NaN,
+    0, negative or infinite places no order. With sizing at the decision (D5,
+    §3.6) the quantity itself is fixed at that close, priced at the close for
+    a market entry and at its own level for a resting one (a stop-limit: the
+    stop), each moved by the adverse costs known there; ``percent_of_equity``
+    reads that close's equity. A lot, also read at the decision, rounds the
+    quantity toward zero (``lot_units``), at the decision or, sized at the
+    fill, after the size; a quantity of 0 lots places nothing. The volume cap
+    and the initial margin still cut at the fill, as without it.
+
+    Trade state (design 0036, phase 4, flag bit 15). A bar's step has two
+    halves: ``_fill`` (everything up to the close's mark: the fills,
+    financing, the account rules' checks) and ``_place`` (the levels, this
+    close's orders, the outputs). With the bit the ``trade`` node calls
+    ``fill``, the rules read the trade it returns (``TRADE_FIELDS``), and the
+    broker node calls ``_place``; without it ``step`` calls both, in the same
+    order. The bit adds state only the ``trade`` node reads: the bars since the
+    entry's fill, the best and worst prices since it (§3.5), ``R`` per unit (the
+    distance from the fill to the decision's stop priced from it, D9), and the
+    stop, target and pending side last shown, which a bar with NaN prices
+    repeats.
+
+    Scaling (design 0036, phase 5, flag bit 16). An entry on the side of the
+    position held adds to it (D13), up to ``pyramiding`` entries, at one
+    average price, which is a float even on a tick grid; ``part()`` closes a
+    fraction of it at the next open; and up to three target legs each close
+    their part, the last what is left (D14). A bar has one exit slot more than
+    there are legs (D15). The rest of a bar is walked event by event along its
+    path (``_scaled_walk``): the stop, the nearest leg, the account level and
+    the resting add, an exit first at one price.
+
     The arithmetic order (``gross = (qty * pv) * (px - avg)``, ``pnl = gross -
     commission``) is part of the specification: the Rust kernel mirrors it."""
 
@@ -3784,8 +3917,9 @@ class Broker:
                              "0020), 2 (margin) and 3 (financing, design 0022), 4 (cash dividends, design 0020), 7 "
                              "(entry orders, design 0036), 8 "
                              "(percent costs, design 0039), 9 (trade management, design 0036), 10 (cost series, "
-                             "design 0039), 11 (account rules, design 0037), 12 (futures rolls, design 0038) and 13 (funding "
-                             "on a part-filled exit's rest, LUC-178) are supported")
+                             "design 0039), 11 (account rules, design 0037), 12 (futures rolls, design 0038), 13 (funding "
+                             "on a part-filled exit's rest, LUC-178), 14 (sizing, design 0036), 15 (trade state, design "
+                             "0036) and 16 (scaling, design 0036) are supported")
         self.rest_funding = bool(flags & FLAG_REST_FUNDING)
         if self.rest_funding and not (flags & FLAG_CAPACITY and flags & FLAG_FINANCING):
             raise ValueError("broker flag bit 13 (funding on a part-filled exit's rest) needs capacity and financing")
@@ -4001,15 +4135,66 @@ class Broker:
                                  "(design 0038, phase 2)")
             self.rc_given, self.rc_spread = given == 1.0, mode == 1.0
             self.rc = (adv, rate, unit, order, fsum, off)
+        # design 0036, phase 3: whether the size is a series and whether the quantity is fixed at the decision; the
+        # waiting entry's size, lot and decided quantity
+        self.sizing = bool(flags & FLAG_SIZING)
+        self.size_series = self.at_decision = False
+        self.o_size = names.index("entry_size") if self.sizing else -1
+        self.pend_size = self.pend_lot = self.pend_qty = NAN
+        if self.sizing:
+            at, self.z_arg = self.blocks[FLAG_SIZING]
+            ser, dec = (float(x) for x in params[at:at + 2])
+            if ser not in (0.0, 1.0) or dec not in (0.0, 1.0):
+                raise ValueError(f"broker: invalid sizing block {params[at:at + 2]}")
+            self.size_series, self.at_decision = ser == 1.0, dec == 1.0
+        # design 0036, phase 4: the trade's running values (`best` is phase 2's), and what the bar's fills hand to its
+        # orders
+        self.trade = bool(flags & FLAG_TRADE)
+        self.t_bars = self.t_worst = self.r_unit = self.t_stop = self.t_target = NAN
+        self.t_pend = 0.0
+        self.t_reason = 0.0      # per step: the reason of the bar's last exit fill (0: none)
+        self.fill_args = broker_fill_args(params) if self.trade else []
+        self._carry = None
+        # design 0036, phase 5: the position's entry fills, its legs (the units each still closes, which have filled,
+        # the second and third's levels, the fractions, from_entry ratios and lot decided with the entry), and the
+        # units a pending `part()` exit closes with the lot they are rounded to
+        self.scaling = bool(flags & FLAG_SCALING)
+        self.pyramiding, self.legs, self.part = 1.0, 1, False
+        self.leg_modes = (self.target_mode, 0.0, 0.0)
+        self.entries, self.added = 0.0, False
+        self.leg_qty, self.leg_done, self.leg_levels = [0.0] * 3, [False] * 3, [NAN] * 2
+        self.pend_x, self.pend_levels, self.first = [NAN] * 2, [NAN] * 2, [NAN] * 4
+        self.leg_lot = self.part_qty = self.part_lot = NAN
+        if self.scaling:
+            at, self.g_arg = self.blocks[FLAG_SCALING]
+            pyr, part, legs, m2, m3 = block = tuple(float(x) for x in params[at:at + 5])
+            modes = (1.0, 2.0, 3.0) if self.tick else (1.0, 2.0)
+            if (not (1.0 <= pyr <= MAX_PYRAMIDING and pyr == math.floor(pyr)) or part not in (0.0, 1.0)
+                    or legs not in (1.0, 2.0, 3.0) or (pyr == 1.0 and part == 0.0 and legs == 1.0)
+                    or (m2 not in modes if legs > 1.0 else m2 != 0.0) or (m3 not in modes if legs > 2.0 else m3 != 0.0)
+                    or (legs > 1.0 and (self.target_mode == 0.0 or (self.be_mode != 0.0 and not self.be_stop)))):
+                raise ValueError(f"broker: invalid scaling block {block}")
+            if self.capacity or self.margin:
+                raise ValueError(f"broker: {SCALING_REFUSED}")
+            self.pyramiding, self.part, self.legs = pyr, part == 1.0, int(legs)
+            self.leg_modes = (self.target_mode, m2, m3)
+            self.o_scale = names.index("entries")
+            self.o_slot = names.index("exit_qty")
+            self.slot_step = 5 if self.costbits else 4
 
     def _price(self, px):
         return count_to_price(px, *self.tick) if self.tick else px
 
+    def _avg_price(self):
+        """The average price as a price: itself for a scaling broker, whose average is always one (design 0036, §3.7),
+        else the tick count converted."""
+        return self.avg if self.scaling else self._price(self.avg)
+
     def _avg_level(self, up):
         """The average price as a level (a breakeven floor, a target pinned at the entry): itself, but on a tick grid
         after a split, where it is a fraction of a tick (design 0020), back on the grid by direction."""
-        if self.tick and _fractional(self.avg):
-            return self._round_level(self._price(self.avg), up)
+        if self.tick and (self.scaling or _fractional(self.avg)):
+            return self._round_level(self._avg_price(), up)
         return self.avg
 
     # --- design 0020, phase 3: a split (§6.3) ------------------------------------------
@@ -4056,6 +4241,17 @@ class Broker:
         stop_limit = not _isnan(self.pend_trigger) and not _isnan(self.pend_limit)
         self.pend_limit = self._split_level(self.pend_limit, q, self._target_up(ps) if stop_limit else self._stop_up(ps))
         self.pend_trigger = self._split_level(self.pend_trigger, q, self._target_up(ps))  # a buy stop: by a rise
+        if self.sizing:  # design 0036, phase 3: a quantity read or decided before the split is in the old shares
+            if self.size_series and self.size_mode == 0.0:
+                self.pend_size = self.pend_size * q
+            self.pend_qty = lot_units(self.pend_qty * q, self.pend_lot)
+        if self.scaling:
+            self._split_scaling(q, side, ps)
+        if self.trade and self.qty != 0.0:  # design 0036, phase 4: the trade's prices, rounded as the stop and target
+            self.t_worst = self._split_level(self.t_worst, q, self._stop_up(side))
+            self.r_unit = self.r_unit / q
+            self.t_stop = self._split_level(self.t_stop, q, self._stop_up(side))
+            self.t_target = self._split_level(self.t_target, q, self._target_up(side))
         if self.series:  # design 0039: a latched slippage or half spread is per unit (a price, or ticks rounded up)
             for j in range(2):
                 if self.kinds[j] == 1.0:
@@ -4103,11 +4299,20 @@ class Broker:
             self.stop, self.target = roll_brackets(side, self.stop, self.target, move)
             self.best = self._roll_level(self.best, r, self._stop_up(side))
             self.floor = self._roll_level(self.floor, r, self._stop_up(side))
+            if self.trade:  # design 0036, phase 4
+                self.t_worst = self._roll_level(self.t_worst, r, self._stop_up(side))
+                self.r_unit = self.r_unit * r
+                self.t_stop = self._roll_level(self.t_stop, r, self._stop_up(side))
+                self.t_target = self._roll_level(self.t_target, r, self._target_up(side))
         ps = self.pend if self.pend != 0.0 else (side if self.qty != 0.0 else 1.0)
         if not self.trail:
             self.pend_stop = self._roll_arg(self.pend_stop, self.stop_mode, r, self._stop_up(ps))
         self.pend_target = self._roll_arg(self.pend_target, self.target_mode, r, self._target_up(ps))
         self.pend_limit, self.pend_trigger = roll_entry(ps, self.pend_limit, self.pend_trigger, move)
+        for i in range(self.legs - 1):  # design 0036, phase 5: the second and third leg's levels, held and decided
+            if held:
+                self.leg_levels[i] = self._roll_level(self.leg_levels[i], r, self._target_up(side))
+            self.pend_levels[i] = self._roll_arg(self.pend_levels[i], self.leg_modes[i + 1], r, self._target_up(ps))
 
     def _rc_adverse(self, raw):
         """The adverse move per unit of a roll leg at ``raw`` under ``roll_costs`` (in ticks on a grid)."""
@@ -4164,6 +4369,8 @@ class Broker:
         self.rolls = self.rolls + 1.0
         at = self.o_roll
         out[at], out[at + 1], out[at + 2] = f_old, f_new, cost
+        if self.scaling:
+            out[-1] = q
         if self.acct:
             self._filled()
         return True
@@ -4178,9 +4385,15 @@ class Broker:
         if self.qty != 0.0 and _isnan(old_open) and not _isnan(self.last_c):
             self._close(self.last_c, EXPIRY, out)  # nothing to roll from (the old contract is gone): its last close
         roll = False
+        if self.qty != 0.0 and not _isnan(old_open) and self.scaling and self.pend_exit and not _isnan(self.part_qty):
+            # design 0036, phase 5: a part closes at the old contract's open; the rest rolls
+            self.pend_exit = False
+            self._exit_part(old_open, out)
         if self.qty != 0.0 and not _isnan(old_open):
-            replaced = self.pend_exit or (self.pend != 0.0 and not self._rests())
-            if not replaced:
+            replaced = self.pend_exit or (self.pend != 0.0 and not self._rests() and not self._adds())
+            if not replaced and self.scaling:
+                roll = not self._scaled_gap(old_open, out)
+            elif not replaced:
                 side = 1.0 if self.qty > 0.0 else -1.0
                 stop, is_liq = self.stop, False
                 if self.margin:
@@ -4255,7 +4468,7 @@ class Broker:
                 try:
                     self._roll_open(roll_r, old_open, o, out)
                     if self.qty != 0.0 and not _isnan(old_open) and (
-                            self.pend_exit or (self.pend != 0.0 and not self._rests())):
+                            self.pend_exit or (self.pend != 0.0 and not self._rests() and not self._adds())):
                         # a pending exit or reversal replaced the roll (§4.1): the old contract closes at its open
                         # here, as on a row with prices, and a reversal's new position opens at the new open; the
                         # old contract has no later row to close on, so waiting for one would book the carry
@@ -4314,12 +4527,13 @@ class Broker:
         return px
 
     def _level(self, mode, v, side, px, up):
+        """The level an order's value ``v`` gives a position on ``side`` filled at ``px`` (None: at its average)."""
         if mode == 3.0:
             return v
         if mode == 1.0:
             return self._round_level(v, up)
         if mode == 2.0:
-            p = self._price(px)
+            p = self._price(px) if px is not None else self._avg_price()
             # LUC-175's rule for `from_entry`: a fraction of the fill price's size, so below 0 the sign turns
             return self._round_level(p * (1.0 - side * v) if p < 0.0 else p * (1.0 + side * v), up)
         return NAN
@@ -4334,7 +4548,7 @@ class Broker:
         m, up = self.stop_mode, self._stop_up(side)
         if m == 3.0:
             return self.overflow.checked(int(best) - int(side * d))
-        dist = d if m == 1.0 else abs(self._price(ref)) * d
+        dist = d if m == 1.0 else abs(self._avg_price() if ref is None else self._price(ref)) * d
         return self._round_level(self._price(best) - side * dist, up)
 
     def _entry_stop(self, v, side, px, raw):
@@ -4355,8 +4569,8 @@ class Broker:
             return (NAN if not abs(off) < math.inf
                     else self.overflow.checked(int(self._avg_level(self._stop_up(side))) + int(side * off)))
         if m == 2.0:
-            return self._level(2.0, off, side, self.avg, self._stop_up(side))
-        return self._round_level(self._price(self.avg) + side * off, self._stop_up(side))
+            return self._level(2.0, off, side, None, self._stop_up(side))
+        return self._round_level(self._avg_price() + side * off, self._stop_up(side))
 
     def _floored(self, side):
         """The stop floored at the breakeven floor (D8): never looser than it, once it is set."""
@@ -4375,7 +4589,7 @@ class Broker:
         looser than the stop in force; the stop unchanged while the trail waits for its activation level."""
         if not self.trail_on:
             return self.stop
-        return self._tighter(side, self.stop, self._trail_level(self.best, d, side, self.avg))
+        return self._tighter(side, self.stop, self._trail_level(self.best, d, side, None))
 
     # Which way each level rounds, for a position or entry on `side`: the way
     # price must move to reach it. A long's stop (a sell stop), break-even
@@ -4400,6 +4614,8 @@ class Broker:
         weight = q * self.pv
         if not self.tick:
             return weight * (px - self.avg)
+        if self.scaling:  # design 0036, §3.7: the average is a price
+            return weight * (self._price(px) - self.avg)
         p, denom = self.tick
         if _fractional(self.avg):  # design 0020: a fractional average after a split
             return (weight * ((px - self.avg) * p)) / denom
@@ -4412,18 +4628,26 @@ class Broker:
         return ((a * self.pv) * abs(self._price(px))) * self.c_rate + a * self.c_unit + self.c_order
 
     def _size(self, side, px, stop):
-        q = self._size_units(side, px, stop)
+        """The quantity sized at the fill, from the size and the lot read at the decision (design 0036, D4, D5)."""
+        size = self.pend_size if self.size_series else self.size_value
+        # an add (design 0036, phase 5) takes a percentage of the equity marked at its own fill
+        equity = self._equity_at(px) if self.scaling else self.cash
+        return self._whole_lots(self._size_units(side, px, stop, size, equity), self.pend_lot)
+
+    def _whole_lots(self, q, lot):
+        """``q`` toward zero to whole contracts (design 0038, D7) and to whole lots (design 0036, §3.6: 0015 D8's
+        rule); itself for a broker with neither."""
         if self.roll and not _isnan(q):  # design 0038, D7: whole contracts, rounded toward zero
             q = float(math.trunc(q)) if abs(q) < math.inf else q
-        return q
+        return lot_units(q, lot) if self.sizing and abs(q) < math.inf else q
 
-    def _size_units(self, side, px, stop):
+    def _size_units(self, side, px, stop, size, equity):
         m = self.size_mode
         if m == 0.0:
-            return side * self.size_value
+            return side * size
         if m == 1.0 or m == 2.0:
-            value = self.size_value if m == 1.0 else self.size_value * self.cash
-            if m == 2.0 and self.cash <= 0.0 and not self.margin:
+            value = size if m == 1.0 else size * equity
+            if m == 2.0 and equity <= 0.0 and not self.margin:
                 # LUC-128: no equity to take a percentage of (the negative one flipped the side); with margin,
                 # the initial-margin cut already refuses it, and counts it (design 0022, D8)
                 return NAN
@@ -4439,8 +4663,83 @@ class Broker:
         dist = self._price(abs(delta)) * self.pv
         if not dist > 0.0:
             return NAN
-        q = self.size_value / dist
+        q = size / dist
         return side * q if abs(q) < math.inf else NAN  # LUC-111: a subnormal distance overflows: no entry
+
+    # --- design 0036, phase 3: sizes and lots read at the decision close (D4, D5, §3.6) ----------
+    def _sized(self, side, raw, stop_in, args, c, out):
+        """This close's size for an entry on ``side`` that will fill near ``raw`` (its level, or the close for a
+        market entry), as ``(size, lot, quantity)`` to keep with the order, or None when it places nothing: the
+        size is NaN, 0, negative or infinite, or the lot isn't one (W0952), or the quantity rounds to 0 lots
+        (W0953). The quantity is NaN when the fill sizes it."""
+        size = args[self.z_arg] if self.size_series else self.size_value
+        lot = args[self.z_arg + 1]
+        bad_lot = not (_isnan(lot) or lot == 0.0) and lot_scale(lot) is None
+        if bad_lot or (self.size_series and not 0.0 < size < math.inf):
+            out[self.o_size + 1] = 1.0
+            return None
+        if not self.at_decision:
+            return size, lot, NAN
+        q = self._decided(side, raw, stop_in, size, args, c)
+        if not 0.0 < side * q < math.inf:
+            out[self.o_size + 1] = 1.0
+            return None
+        q = self._whole_lots(q, lot)
+        if self.acct and not _isnan(q):  # design 0037, §9: the contract limit after the lot, toward zero to the lot
+            q = self._whole_lots(self._contract_cut(q), lot)
+        if _isnan(q):  # more lots than a double counts
+            out[self.o_size + 1] = 1.0
+            return None
+        if q == 0.0:
+            if not self._at_limit(side):
+                self._zero_lots(out)
+            return None
+        return size, lot, q
+
+    def _decided(self, side, raw, stop_in, size, args, c):
+        """§3.6: the quantity at the decision close, before lots: the entry's price ``raw`` moved by the adverse costs
+        known at this close (a cost series' value just latched; a timetable's at this bar), the equity marked at
+        this close, and for ``risk()`` the stop priced from that price as the fill prices it."""
+        if self.series:
+            self.v_fill = self._field_values(args)
+        px = self._fill_price(raw, side * self._adverse(raw))
+        if self.tick and _isnan(px):
+            return NAN
+        stop = NAN
+        if self.size_mode == 3.0:  # an add's risk is to the stop in force (design 0036, §3.7)
+            stop = self.stop if self._adding(side) else self._entry_stop(stop_in, side, px, raw)
+        equity = self._equity_at(c)
+        if self.size_mode == 2.0 and not equity > 0.0:
+            return NAN  # nothing to take a percentage of, with margin too: the order can't be sized
+        return self._size_units(side, px, stop, size, equity)
+
+    def _cut_lots(self, q, out):
+        """An entry's quantity after a margin cut or a volume cap, toward zero to whole lots again (design 0036, §18):
+        a venue doesn't fill part of a lot. Nothing left is an entry of 0 lots (W0953). Exits are never rounded."""
+        if not self.sizing or q == 0.0:
+            return q
+        cut = self._whole_lots(q, self.pend_lot)
+        if cut == 0.0:
+            self._zero_lots(out)
+        return cut
+
+    def _zero_lots(self, out) -> None:
+        """An entry whose quantity is 0 lots (W0953), or 0 whole contracts (design 0038, D7)."""
+        out[self.o_size + 2] = 1.0
+        if self.roll:
+            out[self.o_roll + 3] = 1.0
+
+    def _cash_short(self, q, fill, comm) -> bool:
+        """D5: whether a buy sized at the decision costs more at its fill than the account's cash (W0954). Without
+        margin, and not for contracts, which are margined and not paid for (a point value other than 1, or a
+        futures chain)."""
+        return (q > 0.0 and not self.margin and not self.roll and self.pv == 1.0
+                and (q * self._price(fill) + (self.qty * self.avg if self.scaling and self.qty != 0.0 else 0.0)) + comm
+                > self.cash)
+
+    def _entry_size(self) -> float:
+        """``entry_size``: the quantity decided for the entry waiting or resting now, NaN without one."""
+        return self.pend_qty if self.at_decision and self.pend != 0.0 else NAN
 
     # --- design 0021: the volume cap and price impact (§3.1) ---------------------
     def _capped(self, r, W):
@@ -4813,8 +5112,10 @@ class Broker:
         a = self._adverse(raw)
         px = self._fill_price(raw, side * a)
         valid = not (self.tick and _isnan(px))
-        stop = self._entry_stop(self.pend_stop, side, px, raw) if valid and self.size_mode == 3.0 else NAN
-        q = self._size(side, px, stop) if valid else NAN
+        stop = NAN
+        if valid and self.size_mode == 3.0:  # an add's risk is to the stop in force (design 0036, §3.7)
+            stop = self.stop if self.scaling and self.qty != 0.0 else self._entry_stop(self.pend_stop, side, px, raw)
+        q = (self.pend_qty if self.at_decision else self._size(side, px, stop)) if valid else NAN
         return px, valid, stop, q, a
 
     def _open(self, side, raw, out, W=NAN):
@@ -4825,17 +5126,22 @@ class Broker:
             q = self._contract_cut(q)
             if self.roll and not _isnan(q):  # design 0038, D7: the cut rounds toward zero, to whole contracts
                 q = float(math.trunc(q))
+            if self.sizing:  # design 0036, phase 3: and to whole lots
+                q = lot_units(q, self.pend_lot)
+        if self.sizing and q == 0.0 and not self._at_limit(side):
+            self._zero_lots(out)
         if self.margin and valid and not _isnan(q):
             q = self._margin_cut(q, px, out)  # design 0022, §3.3: after the size, before the volume cap
             if self.roll:  # design 0038, D7: the cut rounds toward zero, to whole contracts
                 q = float(math.trunc(q))
-        if self.roll and valid and q == 0.0:
+            q = self._cut_lots(q, out)
+        if self.roll and valid and q == 0.0 and not self._at_limit(side):
             out[self.o_roll + 3] = 1.0  # design 0038, D7: a size that rounds to 0 contracts places nothing
         if self.capacity and valid:
             out[18] = q
         fill = px
         if not _isnan(q) and q != 0.0 and self.capacity:
-            q = self._capped(q, W)
+            q = self._cut_lots(self._capped(q, W), out)
             if q != 0.0:
                 u = self.u + abs(q)
                 imp = self._impact(raw, W, u)
@@ -4847,8 +5153,16 @@ class Broker:
                     out[21] = out[21] + self._impact_money(q, imp)
         if not _isnan(q) and q != 0.0:
             comm = self._comm(q, fill)
+            if self.at_decision and self._cash_short(q, fill, comm):
+                out[self.o_size + 3] = 1.0
             self.cash = self.cash - comm
-            self.qty, self.avg, self.entry_comm = q, fill, comm
+            if self.scaling:
+                out[self.o_scale + 1] = float(self.exits)
+                if self.qty != 0.0:
+                    self._added(q, fill, comm, adverse, out)
+                    self.pend, self.pend_limit, self.pend_trigger = 0.0, NAN, NAN
+                    return
+            self.qty, self.avg, self.entry_comm = q, (self._price(fill) if self.scaling else fill), comm
             self.roll_cash, self.rolls = 0.0, 0.0
             self.pinned = False
             if self.acct:  # design 0037, D6: an entry fill counts toward the day's trades and trading days
@@ -4857,6 +5171,9 @@ class Broker:
             if self.management:  # design 0036, phase 2: the trade's own state starts at its fill
                 self.best, self.floor, self.trail_d = NAN, NAN, self.pend_stop
                 self.trail_on = self.trail and self.act_mode == 0.0
+            if self.trade:  # design 0036, phase 4
+                self.best = self.t_worst = self.t_stop = self.t_target = NAN
+                self.t_bars, self.r_unit = -1.0, self._initial_r(side, fill, raw)
             if self.frozen != 0.0 or self.fill_bar:
                 # brackets from_entry are relative to the fill price, impact included (D10); with fill-bar brackets
                 # (design 0036, D6) they act from the fill on at these levels, re-read at the close unless frozen
@@ -4867,6 +5184,15 @@ class Broker:
                     self.stop = (stop if self.size_mode == 3.0 and fill == px
                                  else self._level(self.stop_mode, self.pend_stop, side, fill, self._stop_up(side)))
                 self.target = self._level(self.target_mode, self.pend_target, side, fill, self._target_up(side))
+            if self.scaling:
+                # design 0036, phase 5: the first entry of a position
+                self.entries, self.leg_done = 1.0, [False] * 3
+                self.first = [self.pend_stop, self.pend_target, *self.pend_levels]
+                self._size_legs(out)
+                for i in range(self.legs - 1):
+                    self.leg_levels[i] = (self._level(self.leg_modes[i + 1], self.pend_levels[i], side, fill,
+                                                      self._target_up(side))
+                                          if self.frozen != 0.0 or self.fill_bar else NAN)
             out[4], out[12] = fill, q
             if self.costbits:
                 out[self.o_adverse] = adverse
@@ -4874,16 +5200,26 @@ class Broker:
                 out[self.o_impact] = imp
         self.pend, self.pend_limit, self.pend_trigger = 0.0, NAN, NAN
 
-    def _close(self, px, reason, out, W=NAN, forced=False):
+    def _slot(self) -> int:
+        """The output index of the next exit slot (its price; then its reason and P&L), -1 when the broker has none
+        left."""
+        if self.exits == 0:
+            return 5
+        if self.exits == 1 or not self.scaling:
+            return 15
+        return self.o_slot + 2 + (self.exits - 2) * self.slot_step if self.exits <= self.legs else -1
+
+    def _close(self, px, reason, out, W=NAN, forced=False, units=math.inf):
         """Close the position at ``px`` (before costs). A capacity broker
         closes what the budget of ``W`` allows (all of it when ``forced``: a
         delisting, D7) and keeps the rest (D5). Returns False only when a
         ticked fill price overflows (nothing happens, as without capacity);
         an exit capped to nothing returns True, writes only its reason and a
         quantity of 0 in its slot (no price, P&L or commission), and the rest
-        carries."""
+        carries. ``units`` closes only so many (design 0036, D14: a part or a
+        leg), the brackets staying in force on the rest."""
         side = 1.0 if self.qty > 0.0 else -1.0
-        q = -self.qty
+        q = -self.qty if abs(self.qty) - units <= CRUMB * abs(self.qty) else -side * units
         if self.capacity:
             if not forced:
                 q = self._capped(q, W)
@@ -4914,7 +5250,7 @@ class Broker:
         if reason == LIQUIDATION:  # design 0022, D6: the fee, a fraction of the fill's notional
             pnl = pnl - self.liq_fee * ((abs(q) * self.pv) * abs(self._price(px)))
         self.cash = self.cash + pnl
-        slot = 5 if self.exits == 0 else 15  # the first empty slot (design 0016, §3.1)
+        slot = self._slot()  # the first empty slot (design 0016, §3.1; design 0036, D15)
         # the entry commission is subtracted in the slot of the fill that brings the position to 0 (0021, §3.3),
         # and so is the trade's financing (design 0022, §3.2 step 2)
         if left == 0.0:
@@ -4929,9 +5265,19 @@ class Broker:
                 closing = closing + self.div
                 self.div = 0.0
             self.closed_slot = slot
+        elif self.scaling:
+            part = abs(q) / abs(self.qty)
+            if self.roll:  # design 0036, phase 5: the part's share of what the rolls so far made
+                share = self.roll_cash * part
+                pnl = pnl + share
+                self.roll_cash = self.roll_cash - share
+            if self.dividend:  # and of the dividends paid so far (design 0020, phase 4)
+                share = self.div * part
+                pnl = pnl + share
+                self.div = self.div - share
         # a futures position closed at a roll's open and the bar's new one closed too are two exits, whatever the
         # broker: with one slot, the second is in no column (`Broker::settle` in Rust)
-        shown = slot == 5 or self.two_exits
+        shown = slot == 5 or (self.two_exits and slot >= 0)
         if shown:
             out[slot], out[slot + 1], out[slot + 2] = px, reason, closing if left == 0.0 else pnl
         if reason == LIQUIDATION and self.forgive and self.cash < 0.0:
@@ -4945,23 +5291,90 @@ class Broker:
         if self.acct:
             self._filled()
         if self.costbits and shown:
-            out[self.o_adverse + (1 if slot == 5 else 2)] = adverse
+            out[slot + 4 if slot > 15 else self.o_adverse + (1 if slot == 5 else 2)] = adverse
+        if self.scaling and shown:
+            out[slot + 3 if slot > 15 else self.o_slot + (0 if slot == 5 else 1)] = q
         if self.o_impact >= 0:
             out[self.o_impact + (1 if slot == 5 else 2)] = imp
         self.exits += 1
+        self.t_reason = reason
         if left == 0.0:
             self.qty, self.avg, self.entry_comm = 0.0, NAN, 0.0
+            if self.scaling:
+                self._flattened(side)
         else:
             self.qty = left
+            if self.scaling:  # a part or a leg: the levels keep acting on the rest
+                return True
         self.stop = self.target = NAN
         self.pinned = False
         self.trail_on, self.floor = False, NAN
         if left == 0.0:
             self.best = NAN
+            if self.trade:
+                self.t_bars = self.t_worst = self.r_unit = self.t_stop = self.t_target = NAN
         return True
 
+    # --- design 0036, phase 4: the trade as the rules read it (D9, §3.9) ------------------------
+    def _gap(self, a, b):
+        """``a - b`` as a price: on a grid the difference in ticks, converted once."""
+        return self._price(a - b)
+
+    def _initial_r(self, side, fill, raw):
+        """R per unit (D9): the distance from the entry's fill to the decision's stop priced from it, or NaN without a
+        stop. Read only by the trade, so a level beyond the grid's range isn't counted a second time here."""
+        if self.stop_mode == 0.0:
+            return NAN
+        overflow, self.overflow = self.overflow, _Overflow()
+        try:
+            stop = self._entry_stop(self.pend_stop, side, fill, raw)
+        finally:
+            self.overflow = overflow
+        return NAN if _isnan(stop) else abs(self._gap(fill, stop))
+
+    def _trade_values(self, out, c) -> list:
+        """``TRADE_FIELDS`` after the bar's fills, ``c`` its close (NaN on a bar without prices: no mark)."""
+        qty = self.qty
+        side = 0.0 if qty == 0.0 else (1.0 if qty > 0.0 else -1.0)
+        profit = pnl = r = NAN
+        if qty != 0.0 and not _isnan(c):
+            profit = side * (self._price(c) - self.avg if self.scaling else self._gap(c, self.avg))
+            pnl = self._money_move(qty, c) - self.entry_comm
+            if self.financing:
+                pnl = pnl - self.fin
+            if self.roll:
+                pnl = pnl + self.roll_cash
+            if self.dividend:  # design 0020, phase 4
+                pnl = pnl + self.div
+            if 0.0 < self.r_unit < math.inf:
+                r = profit / self.r_unit
+        held = 1.0 if qty != 0.0 else 0.0
+        entries = self.entries if self.scaling else held
+        return [qty, side, held, self.avg, self.t_bars, entries, 0.0 if _isnan(out[4]) else 1.0,
+                1.0 if self.t_reason != 0.0 else 0.0, self.t_reason, profit, pnl, r, self.best,
+                self.t_worst, self.t_stop, self.t_target, self.t_pend]
+
+    def fill(self, targs) -> list:
+        """The ``trade`` node's step: the bar's fills, from its own args (``broker_fill_args``), and the trade after
+        them. The broker node's ``step`` then places this close's orders."""
+        args = [NAN] * (self.blocks[FLAG_TRADE][1] + 1)
+        for i, x in zip(self.fill_args, targs):
+            args[i] = x
+        self._carry = self._fill(args)
+        return self._carry[-1]
+
     def step(self, args) -> list:
-        o, h, l, c, entry, exit_, stop_in, target_in, limit_in, on_close, be_in = args[:11]
+        """One bar: its fills, then the orders its close decides. With a ``trade`` node, which ran the fills
+        (``fill``), only the orders."""
+        return self._place(args, self._carry if self.trade else self._fill(args))
+
+    def _fill(self, args) -> tuple:
+        """The first half of a bar (§3.1, steps 1 to 4): every fill, the financing and the trade's running values, from
+        the args known by then (``broker_fill_args``). Returns what ``_place`` needs: the outputs so far, whether the
+        bar had prices, the market-on-close flag, whether a rest was pending, the bar's best price for the position
+        (NaN without trade management) and the trade's fields (empty without a ``trade`` node)."""
+        o, h, l, c = args[:4]
+        on_close = args[9]
         if self.split:  # design 0020, §6.3: before anything else on the row, a bar with NaN prices included
             q = split_ratio(args[self.q_arg])
             if q != 1.0:
@@ -5004,6 +5417,12 @@ class Broker:
         roll_r, old_open, expire = 1.0, NAN, False
         if self.roll:  # design 0038: the roll's legs, its costs, an entry rounded to 0 contracts
             out += [NAN, NAN, 0.0, 0.0]
+        if self.sizing:  # design 0036, phase 3: entry_size, size_invalid, size_zero, cash_short
+            out += [self._entry_size(), 0.0, 0.0, 0.0]
+        self.added = False
+        if self.scaling:  # design 0036, phase 5
+            out += self._scaling_outputs()
+        if self.roll:
             roll_r, old_open = args[self.r_arg], args[self.r_arg + 1]
             expire = args[self.r_arg + 2] == 1.0
             # a roll's fill bar: a factor other than 1, the old contract's open, or the next contract held after an
@@ -5013,15 +5432,27 @@ class Broker:
             else:
                 self._fill_bar_roll = roll_r != 1.0
         self.exits = 0
+        self.t_reason = 0.0
+        if self.trade and not (_isnan(o) or _isnan(h) or _isnan(l) or _isnan(c)):
+            self.t_pend = self.pend  # the entry the last close left pending or resting
         if _isnan(o) or _isnan(h) or _isnan(l) or _isnan(c):
             if self.roll:
                 self._roll_skipped(roll_r, old_open, o, expire, out)
+            if self.sizing:
+                out[self.o_size] = self._entry_size()  # a roll or an expiry can drop the entry on a row without prices
             out[9] = 1.0 if self.pend_exit else 0.0
+            if self.scaling:
+                self._show_scaling(out)
             if self.financing:  # a skipped bar charges nothing; its funding goes to the next stepped bar (§3.2)
                 funding_in = args[self.blocks[FLAG_FINANCING][1] + 2]
                 if not _isnan(funding_in):
                     self.g_skip = self.g_skip + funding_in
-            return out
+            trade = ()
+            if self.trade:  # the last bar's values: no mark, and no fill but a futures roll's or expiry's
+                if self.t_bars == -1.0:
+                    self.t_bars, self.t_stop, self.t_target = 0.0, self.stop, self._shown_target()
+                trade = self._trade_values(out, NAN)
+            return out, False, False, False, NAN, trade
 
         # design 0021: the two reference volumes (D1). A fill at the open reads the open reference, known at the
         # decision close (or, with the backtest-only open_from="fill_bar", this bar's volume); a fill inside the
@@ -5065,17 +5496,26 @@ class Broker:
         start = o  # design 0022: where the path after the fills starts (a limit filled inside the bar: there)
         # design 0036, phase 2: the bar's intrabar path, and the segment of it where this bar's entry filled (-1: no
         # entry filled on this bar)
-        path = tv_path(o, h, l, c, bool(self.tick)) if self.management or self.acct else ()
+        walks = self.management or self.acct or self.trade or self.scaling
+        path = tv_path(o, h, l, c, bool(self.tick)) if walks else ()
         seg = -1
         if self.expired and self.pend != 0.0 and not self._rests():
             self.pend = 0.0  # design 0038: no entry from an expiry until the next contract is held
         if self.pend != 0.0 and not self._rests():
             side = self.pend
             held = self.qty != 0.0
-            closed = self.qty == 0.0 or self._close(o_close, REVERSE, out, *self._w(w_open))
-            if self.acct and held and closed:  # design 0037: a breach on the closing leg cancels the new leg (D5)
+            add = self.scaling and self._adds()  # design 0036, D13: it joins the position
+            closed = add or self.qty == 0.0 or self._close(o_close, REVERSE, out, *self._w(w_open))
+            if self.acct and held and closed and not add:  # design 0037: a breach on the closing leg cancels it (D5)
                 self._post_fill(o_close)
-            if self.acct and closed and self.qty == 0.0 and (self.pend == 0.0 or self._refuse_entry(t_acct)):
+            if add:
+                if self.acct and self._refuse_entry(t_acct):
+                    self.pend = 0.0
+                else:
+                    self._open(side, o, out)
+                u_open = self._scaled_bar(_AcctBar(o, h, l, out, NAN, NAN), _Walk(path, 0, o), True, NAN, t_acct)[0]
+                brackets = True
+            elif self.acct and closed and self.qty == 0.0 and (self.pend == 0.0 or self._refuse_entry(t_acct)):
                 self.pend = 0.0
             elif closed and self.qty == 0.0:
                 self._open(side, o, out, *self._w(w_open))
@@ -5086,7 +5526,8 @@ class Broker:
                     if valid:
                         out[18] = r
                 self.pend = 0.0
-            u_open = self.qty
+            if not add:
+                u_open = self.qty
         elif self.pend != 0.0 and self.qty == 0.0 and self.series and self._stale():
             # design 0039, D4: while a cost is older than max_age a resting entry is a new trade that can't open:
             # it keeps resting (its age still counts at the close), and the bar is counted (W0972)
@@ -5100,11 +5541,23 @@ class Broker:
             w = w_open if raw == o else w_bar  # at the open on a gap (the open reference), else the bar's volume
             if not _isnan(raw):
                 self._open(side, raw, out, *self._w(w))
-                seg = 0 if raw == o or not (self.management or self.acct) else path_segment(path, raw)
+                seg = 0 if raw == o or not path else path_segment(path, raw)
                 if raw == o:  # filled at the open; a limit filled inside the bar holds nothing across it (D10)
                     u_open = self.qty
                 else:
                     start = raw  # its position exists from the limit on: the level's path starts there
+        elif self.scaling and self.qty != 0.0 and not (self.pend_exit and _isnan(self.part_qty)):
+            # design 0036, phase 5: a part at the open, then the brackets, the legs and a resting add along the path
+            if self.pend_exit:
+                self._exit_part(o_close, out)
+            if self.qty != 0.0:
+                # a stale cost keeps an add waiting, as it does an entry: it neither fills nor triggers (0039, D4)
+                raw = self._rest_fill(o, h, l) if self._adds() and self._rests() and not (
+                    self.series and self._stale_add(out)) else NAN
+                u_open = self._scaled_bar(_AcctBar(o, h, l, out, NAN, NAN), _Walk(path, 0, o), True, raw, t_acct)[0]
+            else:
+                u_open = 0.0
+            brackets = True
         elif self.pend_exit and self.qty != 0.0:
             if self._close(o_close, REST if resting else EXIT, out, *self._w(w_open)) and self.acct:
                 self._post_fill(o_close)
@@ -5133,7 +5586,13 @@ class Broker:
                 if self.margin and self.capacity and self.qty != 0.0:  # the cap cut it
                     u_open = self._liquidate_rest(tv_path(o, h, l, c, bool(self.tick)), max(at - 1, 0), fill,
                                                   fill == o, h, out, w_open, w_bar, u_open)
-        if self.acct:
+        if self.scaling:
+            if not brackets and self.qty != 0.0:
+                u_open, walk = self._scaled_bar(_AcctBar(o, h, l, out, NAN, NAN), _Walk(path, max(seg, 0), start),
+                                                self.fill_bar and seg >= 0, NAN, t_acct)
+                if seg >= 0:
+                    path, seg = walk.path, walk.seg
+        elif self.acct:
             if not brackets and self.qty != 0.0:  # D2: the account level acts on the fill bar too
                 # with `path="worst"` the walk may take the other order: the rest of the bar (the best price since
                 # the fill) follows it
@@ -5183,6 +5642,28 @@ class Broker:
                     and t_acct + self.a_bar >= self.day_end):
                 self._close_day(equity_c)
             self.last_eq = equity_c
+        # design 0036, §3.5: the best (and worst) price since the fill (on the fill bar, the path after the fill)
+        bar_best = NAN
+        if (self.management or self.trade) and self.qty != 0.0:
+            side = 1.0 if self.qty > 0.0 else -1.0
+            bar_best = path_best(side, path, seg, start) if seg >= 0 else (h if side > 0.0 else l)
+            self.best = self._tighter(side, self.best, bar_best)  # the more favourable of the two
+        trade = ()
+        if self.trade:
+            if self.qty != 0.0:
+                bar_worst = path_best(-side, path, seg, start) if seg >= 0 else (l if side > 0.0 else h)
+                self.t_worst = self._tighter(-side, self.t_worst, bar_worst)
+                self.t_bars = self.t_bars + 1.0
+                self.t_stop, self.t_target = self.stop, self._shown_target()
+            trade = self._trade_values(out, c)
+        return out, True, moc, resting, bar_best, trade
+
+    def _place(self, args, filled) -> list:
+        """The second half of a bar (§3.1, steps 5 to 10): what the close decides for the next one, and the outputs."""
+        out, priced, moc, resting, bar_best, _ = filled
+        if not priced:
+            return out
+        _, h, l, c, entry, exit_, stop_in, target_in, limit_in, _, be_in = args[:11]
 
         # 3. the rest (design 0021, D5): an exit due on this bar, or a rest that was pending, that left a
         # position carries it to the next open, with the brackets off and no new entry until flat
@@ -5194,52 +5675,57 @@ class Broker:
                 self.trail_on, self.floor = False, NAN
             elif self.qty == 0.0:
                 self.exiting = False
-        # design 0036, phase 2: the best price since the fill (on the fill bar, the path after the fill), and the
-        # trail's activation by this bar
-        bar_best = NAN
-        if self.management and self.qty != 0.0:
+        if self.trail and self.qty != 0.0 and not self.trail_on and not self.exiting:
+            # design 0036, phase 2: the trail's activation by this bar
             side = 1.0 if self.qty > 0.0 else -1.0
-            bar_best = path_best(side, path, seg, start) if seg >= 0 else (h if side > 0.0 else l)
-            self.best = self._tighter(side, self.best, bar_best)  # the more favourable of the two
-            if self.trail and not self.trail_on and not self.exiting:
-                act = self._level(self.act_mode, args[self.blocks[FLAG_MANAGEMENT][1]], side, self.avg,
-                                  self._target_up(side))
-                if (bar_best > act) if side > 0.0 else (bar_best < act):  # False for a NaN level
-                    self.trail_on = True
+            act = self._level(self.act_mode, args[self.blocks[FLAG_MANAGEMENT][1]], side, None,
+                              self._target_up(side))
+            if (bar_best > act) if side > 0.0 else (bar_best < act):  # False for a NaN level
+                self.trail_on = True
         if self.exiting:
             self.pend_exit = True
         elif self.qty != 0.0 and self.frozen == 0.0:
             side = 1.0 if self.qty > 0.0 else -1.0
             s_on, t_on = self.stop_mode != 0.0, self.target_mode != 0.0
-            any_nan = (s_on and _isnan(stop_in)) or (t_on and _isnan(target_in))
+            # a leg that has filled has no level left to move (design 0036, D14)
+            t1 = t_on and not (self.scaling and self.leg_done[0])
+            any_nan = (s_on and _isnan(stop_in)) or (t1 and _isnan(target_in)) or self._legs_nan(args)
             if (s_on or t_on) and not any_nan:  # levels are replaced together
                 if self.trail:  # the ratchet (D7): a trail level that is NaN keeps the stop, and blocks nothing
                     stop = self._trailed(side, stop_in)
                 else:
-                    stop = self._level(self.stop_mode, stop_in, side, self.avg, self._stop_up(side))
-                target = (self._level(self.target_mode, target_in, side, self.avg, self._target_up(side))
-                          if not self.pinned else self.target)
-                if not self.tick or not ((s_on and not self.trail and _isnan(stop))
-                                         or (t_on and not self.pinned and _isnan(target))):
+                    stop = self._level(self.stop_mode, stop_in, side, None, self._stop_up(side))
+                target = (self._level(self.target_mode, target_in, side, None, self._target_up(side))
+                          if not self.pinned and t1 else self.target)
+                levels = self._leg_targets(args, side) if self.legs > 1 else ()
+                bad_leg = any(_isnan(x) and not done for x, done in zip(levels, self.leg_done[1:]))
+                if not self.tick or not (bad_leg or (s_on and not self.trail and _isnan(stop))
+                                         or (t1 and not self.pinned and _isnan(target))):
                     if s_on:
                         self.stop = stop
                     if t_on and not self.pinned:
                         self.target = target
+                    for i, x in enumerate(levels):
+                        self.leg_levels[i] = x
+        elif self.added and self.qty != 0.0 and not self.trail:
+            self._replace_levels()
         elif self.qty != 0.0 and self.trail:  # a frozen trail: the distance decided with the entry
+            if self.added:
+                self._replace_levels()
             self.stop = self._trailed(1.0 if self.qty > 0.0 else -1.0, self.trail_d)
         if self.be_stop and self.qty != 0.0 and not self.exiting:
             # design 0036, D8: once a bar trades beyond the trigger in the trade's favour (on the fill bar, the path
             # after the fill), the stop is floored at the entry price plus the offset, for the rest of the trade
             side = 1.0 if self.qty > 0.0 else -1.0
             if _isnan(self.floor):
-                trigger = self._level(self.be_mode, be_in, side, self.avg, self._target_up(side))
+                trigger = self._level(self.be_mode, be_in, side, None, self._target_up(side))
                 if (bar_best > trigger) if side > 0.0 else (bar_best < trigger):  # False for a NaN trigger
                     self.floor = self._floor_level(args[self.blocks[FLAG_MANAGEMENT][1] + 1], side)
             self.stop = self._floored(side)
         if self.qty != 0.0 and self.be_mode != 0.0 and not self.be_stop and not self.pinned and not self.exiting:
             side = 1.0 if self.qty > 0.0 else -1.0
             # reached by a fall for a long
-            trigger = self._level(self.be_mode, be_in, side, self.avg, self._stop_up(side))
+            trigger = self._level(self.be_mode, be_in, side, None, self._stop_up(side))
             if (l < trigger) if side > 0.0 else (h > trigger):  # False for a NaN trigger
                 self.target, self.pinned = self._avg_level(self._target_up(side)), True
         if self.entry_orders:
@@ -5256,9 +5742,16 @@ class Broker:
         if self.series:  # design 0039, §3.3: after every fill of the bar, before this close's requests
             self._latch(args, out)
         resting_type = self.entry_type != 0.0 or self.stop_type != 0.0
+        wants_exit = not _isnan(exit_) and exit_ != 0.0
+        part = NAN
+        if self.part and wants_exit:
+            part, part_lot = self._part_units(exit_, args)
+            wants_exit = part != 0.0
         if not _isnan(entry) and entry != 0.0 and not self.exiting:  # an exit in progress finishes first (D5)
             side = 1.0 if entry > 0.0 else -1.0
             held = 0.0 if self.qty == 0.0 else (1.0 if self.qty > 0.0 else -1.0)
+            if self._adding(side) and not (wants_exit and not resting_type):
+                held = 0.0  # design 0036, D13: an add is placed as an entry from flat is, but not over a market exit
             if side < 0.0 and self.financing and _isnan(args[self.blocks[FLAG_FINANCING][1] + 1]) and (
                     resting_type or held == 0.0 or (self.policy == 1.0 and held != side)):
                 # design 0022 (D9): a NaN borrow rate at the decision close means the instrument can't be borrowed:
@@ -5269,10 +5762,16 @@ class Broker:
                 pass  # design 0039, D4: no entry without a valid cost, nor with one older than max_age
             elif resting_type:  # a limit, stop or stop-limit rests even while in a position, and fills once flat
                 if self._placing(True):
-                    self._place_rest(side, limit_in, args, out, stop_in, target_in)
+                    self._place_rest(side, limit_in, args, out, stop_in, target_in, c)
             elif held == 0.0 or (self.policy == 1.0 and held != side):
                 if self._placing(False):
-                    self.pend, self.pend_stop, self.pend_target = side, stop_in, target_in
+                    sized = self._sized(side, c, stop_in, args, c, out) if self.sizing else ()
+                    if sized is not None:  # design 0036, D4: an entry without a size is not placed (a reversal too)
+                        self.pend, self.pend_stop, self.pend_target = side, stop_in, target_in
+                        if sized:
+                            self.pend_size, self.pend_lot, self.pend_qty = sized
+                        if self.scaling:
+                            self._decide_legs(args)
                 elif held != 0.0 and self._armed():
                     # design 0037: a reversal whose new leg the account rules refuse still closes the position, as a
                     # market exit at the next open (the trade limit: a pause or the flat window has flattened it)
@@ -5284,8 +5783,10 @@ class Broker:
             self._drop_rest()
             out[self.o_funding + 3] = 1.0
         market_entry = self.pend != 0.0 and not self._rests()
-        if not market_entry and self.qty != 0.0 and not _isnan(exit_) and exit_ != 0.0:
+        if not market_entry and self.qty != 0.0 and wants_exit:
             self.pend_exit = True
+            if self.part:
+                self.part_qty, self.part_lot = part, part_lot
 
         equity = self.cash + (self._money_move(self.qty, c) if self.qty != 0.0 else 0.0)
         out[0], out[1], out[2], out[3] = self.qty, self.avg, self.cash, equity
@@ -5307,6 +5808,10 @@ class Broker:
             out[self.o_best], out[self.o_best + 1] = self.best, self.floor
         if self.acct:
             out[self.o_acct:self.o_acct + len(ACCOUNT_OUTPUT_NAMES)] = self._account_outputs(equity)
+        if self.sizing:
+            out[self.o_size] = self._entry_size()
+        if self.scaling:
+            self._show_scaling(out)
         return out
 
     def _fill_bar_exits(self, path, seg, start, o, h, l, out, w_open, w_bar, u_open):
@@ -5401,7 +5906,7 @@ class Broker:
             return o if o >= stop else (stop if h >= stop else NAN)
         return o if o <= stop else (stop if l <= stop else NAN)
 
-    def _place_rest(self, side, limit_in, args, out, stop_in, target_in) -> None:
+    def _place_rest(self, side, limit_in, args, out, stop_in, target_in, c) -> None:
         """This close's resting entry request (§3.2): levels on the grid the way price must move to reach them
         (a buy stop up, a buy limit down; the stop first, then the limit), a NaN level places nothing, and a
         stop-limit whose limit is on the wrong side of its stop places nothing and is counted (W0955), unless
@@ -5425,8 +5930,15 @@ class Broker:
         # 0014's rule (NaN places nothing), so a stop-limit with an infinite cap off a grid is a plain stop
         if (self.stop_type != 0.0 and not abs(stop) < math.inf) or (self.entry_type != 0.0 and _isnan(lim)):
             return
+        if self.sizing:  # design 0036, §3.6: sized at its own level (a stop-limit at its stop)
+            sized = self._sized(side, lim if self.stop_type == 0.0 else stop, stop_in, args, c, out)
+            if sized is None:
+                return
+            self.pend_size, self.pend_lot, self.pend_qty = sized
         self.pend, self.pend_limit, self.pend_trigger = side, lim, stop
         self.pend_stop, self.pend_target, self.age = stop_in, target_in, 0.0
+        if self.scaling:
+            self._decide_legs(args)
 
     def _with_level(self, side, stop):
         """(the adverse level the path checks, whether it is the liquidation level ``L``): the bracket stop or
@@ -5445,6 +5957,388 @@ class Broker:
         self._close(px, LIQUIDATION, out, *self._w(W, True))
         self.liquidated = True
         self.pend_exit = False
+
+    # --- design 0036, phase 5: several entries, exits in parts (D13 to D15, §3.7, §3.8) ------------
+    def _adding(self, side) -> bool:
+        """Whether an entry on ``side`` placed now adds to the position held (D13)."""
+        return self.scaling and self.qty * side > 0.0 and self.entries < self.pyramiding
+
+    def _adds(self) -> bool:
+        """Whether the pending entry adds to the position held."""
+        return self.pend != 0.0 and self._adding(self.pend)
+
+    def _at_limit(self, side) -> bool:
+        """Whether an add has no room under the account's ``max_contracts``: refused, and counted as cut (W0960)."""
+        return self.acct and self._adding(side) and abs(self.qty) >= self.max_contracts
+
+    def _added(self, dq, fill, comm, adverse, out) -> None:
+        """An add's fill (§3.7): the average price of what is held, in this order of operations. The levels in force
+        stay until the close; the legs' quantities are those of the larger position."""
+        q = self.qty + dq
+        basis = (self.qty * self.pv) * self.avg + (dq * self.pv) * self._price(fill)
+        self.avg = basis / (q * self.pv)
+        self.qty = q
+        self.entry_comm = self.entry_comm + comm
+        self.entries = self.entries + 1.0
+        self.added = True
+        if self.acct:  # design 0037, §9: an add is an entry fill
+            self.trades = self.trades + 1.0
+            self._filled()
+        self._size_legs(out)
+        out[4], out[12] = fill, dq
+        if self.costbits:
+            out[self.o_adverse] = adverse
+
+    def _size_legs(self, out) -> None:
+        """The units each leg closes, fixed when the position opens or adds (D14): its fraction of the position,
+        toward zero to the lot. A leg of 0 units, or whose fraction is NaN or not above 0, passes its fraction on to
+        the next (W0956); the last closes what is left when it fills."""
+        carry = 0.0
+        self.leg_lot = self.pend_lot
+        for i in range(self.legs - 1):
+            if self.leg_done[i]:
+                continue
+            x = self.pend_x[i]
+            carry = min(carry + (x if x > 0.0 else 0.0), 1.0)
+            self.leg_qty[i] = self._lots_after(carry * abs(self.qty), self.leg_lot)
+            if self.leg_qty[i] > 0.0:
+                carry = 0.0
+            else:
+                out[self.o_scale + 3] = 1.0
+
+    def _leg_level(self, i) -> float:
+        return self.target if i == 0 else self.leg_levels[i - 1]
+
+    def _leg_works(self, i) -> bool:
+        """Whether leg ``i`` can still fill: the last while a position is held, an earlier one until it has filled,
+        unless it was merged into the next."""
+        return self.qty != 0.0 and (i == self.legs - 1 or (not self.leg_done[i] and self.leg_qty[i] > 0.0))
+
+    def _next_leg(self, side):
+        """(the nearest working leg's level, the leg), the earlier leg at a tie; (NaN, 0) for none."""
+        level, leg = NAN, 0
+        for i in range(self.legs):
+            x = self._leg_level(i)
+            if not self._leg_works(i) or _isnan(x) or math.isinf(x):
+                continue
+            if _isnan(level) or (x < level if side > 0.0 else x > level):
+                level, leg = x, i
+        return level, leg
+
+    def _leg_units(self, i) -> float:
+        return math.inf if i == self.legs - 1 else self.leg_qty[i]
+
+    def _shown_target(self) -> float:
+        """``trade.target``: the level of the first leg still working (the target itself without legs)."""
+        for i in range(self.legs - 1):
+            if self._leg_works(i):
+                return self._leg_level(i)
+        return self._leg_level(self.legs - 1)
+
+    def _flattened(self, side) -> None:
+        """The position on ``side`` is closed: nothing is left of its entries and legs, and a resting add is
+        cancelled (§3.7)."""
+        if self.pend != 0.0 and self._rests() and self.entries < self.pyramiding and self.pend == side:
+            self._drop_rest()
+        self.entries, self.added = 0.0, False
+        self.leg_qty, self.leg_done, self.leg_levels = [0.0] * 3, [False] * 3, [NAN] * 2
+        self.first = [NAN] * 4
+        self.leg_lot = NAN
+
+    def _decide_legs(self, args) -> None:
+        """The legs' fractions and levels, read with the entry or add placed at this close."""
+        a = self.g_arg
+        for i in range(self.legs - 1):
+            self.pend_x[i], self.pend_levels[i] = args[a + i], args[a + 2 + i]
+
+    def _legs_nan(self, args) -> bool:
+        """Whether a leg after the first that hasn't filled has no level at this close."""
+        return any(not self.leg_done[i] and _isnan(args[self.g_arg + 1 + i]) for i in range(1, self.legs))
+
+    def _leg_targets(self, args, side) -> list:
+        """The second and third leg's levels from this close's args; a filled leg keeps none."""
+        return [NAN if self.leg_done[i] else self._level(self.leg_modes[i], args[self.g_arg + 1 + i], side, None,
+                                                         self._target_up(side)) for i in range(1, self.legs)]
+
+    def _replace_levels(self) -> None:
+        """§3.7: at the close after an add, the ``from_entry`` levels fixed with the first entry are priced again from
+        the new average. Levels given as prices stay, and so does a breakeven's floor or pinned target."""
+        side = 1.0 if self.qty > 0.0 else -1.0
+        if self.stop_mode == 2.0 and not self.trail:
+            stop = self._level(2.0, self.first[0], side, None, self._stop_up(side))
+            self.stop = self.stop if _isnan(stop) else stop
+        for i in range(self.legs):
+            if self.leg_modes[i] != 2.0 or self.leg_done[i] or (i == 0 and self.pinned):
+                continue
+            x = self._level(2.0, self.first[i + 1], side, None, self._target_up(side))
+            if _isnan(x):
+                continue
+            if i == 0:
+                self.target = x
+            else:
+                self.leg_levels[i - 1] = x
+
+    def _part_units(self, x, args):
+        """(the units ``part(x)`` closes at the next open, their lot): the fraction of what is held at this close,
+        toward zero to the lot; NaN for all of it (``x`` of 1 or more), 0 for nothing."""
+        lot = args[self.z_arg + 1] if self.sizing else NAN
+        if not x > 0.0 or self.qty == 0.0:
+            return 0.0, lot
+        if x >= 1.0:
+            return NAN, lot
+        q = self._whole_lots(x * abs(self.qty), lot)
+        return (q if q > 0.0 else 0.0), lot
+
+    def _exit_part(self, px, out) -> None:
+        """The pending ``part()`` exit at the open, and the account's check after it."""
+        if self.part_qty > 0.0 and self._close(px, EXIT, out, units=self.part_qty) and self.acct:
+            self._post_part(px, out)
+
+    def _post_part(self, raw, out) -> None:
+        """Design 0037, §3.2, after an exit that may leave part of the position: a breach flattens the rest at the
+        same price."""
+        if self._post_fill(raw) and self.qty != 0.0:
+            if self._close(raw, ACCOUNT_EXIT, out):
+                self.a_fill = raw
+                self._post_fill(raw)
+            else:
+                self.force_pend = True
+
+    def _scaled_gap(self, old_open, out) -> bool:
+        """Design 0038, §4.1 step 0: the old contract's open against the stop and the legs. Returns whether the
+        position was closed; legs that leave a rest let it roll."""
+        self._scaled_bar(_AcctBar(old_open, old_open, old_open, out, NAN, NAN),
+                         _Walk((old_open,) * 4, 0, old_open), True, NAN, NAN, False)
+        return self.qty == 0.0
+
+    def _scaled_bar(self, bar, walk, brackets, add, t, level=True):
+        """The rest of the bar for the position held on it: the brackets (with ``brackets``), the legs and the resting
+        add that fills at ``add`` (NaN: none), in the order the path reaches them, with the account level (``level``)
+        and §3.4 of design 0037's check of the bar's other order. Returns the position held across the bar and the
+        walk taken."""
+        alt = self._other_walk(bar, walk) if level and self.acct and self._armed() else None
+        if alt is None:
+            return self._scaled_walk(bar, walk, brackets, add, t, level)[0], walk
+        before = self._scaling_state(bar.out)
+        u_open, reached = self._scaled_walk(bar, walk, brackets, add, t, level)
+        after = self._scaling_state(bar.out)
+        self._restore_scaling(before, bar.out)
+        u_other, other = self._scaled_walk(bar, alt, brackets, add, t, level)
+        amb, use_other = self._ambiguity(reached, other)
+        if use_other:
+            u_open, walk = u_other, alt
+        else:
+            self._restore_scaling(after, bar.out)
+        self.a_amb = amb
+        return u_open, walk
+
+    def _scaled_walk(self, bar, walk, brackets, add, t, level):
+        """One order of the bar, event by event: at each point the first of the stop, the nearest leg, the account
+        level and the add. At one price the stop comes before the account level, which comes before a leg only when
+        reached first (design 0037, D7), and any exit before the add (§3.7). Returns (the position held after the
+        open, whether an account rule was reached)."""
+        path, seg, start = walk
+        side = 1.0 if self.qty > 0.0 else -1.0
+        hi = 1 if path[1] == bar.h else 2
+        # a position held from the open is never closed by the bar's close alone (``tv_exit_fill``). That holds until an
+        # add inside the bar: it can give units to a leg that had none, which the path has passed already
+        held = (path[0], path[1], path[2], path[0]) if seg == 0 and start == path[0] else path
+        add_seg = -1
+        if not _isnan(add):
+            add_seg = 0 if add == bar.o else path_segment(path, add)
+        u_open = self.qty if start == bar.o and seg == 0 else 0.0
+        reached = False
+        while self.qty != 0.0:
+            fill, why, k, leg, lv = None, 0.0, None, 0, NAN
+            if brackets:
+                target, leg = self._next_leg(side)
+                fill, why, k = path_exit_at(side, held, seg, start, self.stop, target, hi)
+                lv = target if why == TARGET else self.stop
+            account, rule, updates = False, 0.0, ()
+            armed = level and self.acct and self._armed()
+            if armed:
+                a_fill, ak, a_rule, a_level, updates = self._account_event(side, _Walk(path, seg, start), hi)
+                if ak is not None:
+                    if k is None or ak < k:
+                        account = True
+                    elif ak == k and why == STOP:
+                        account = (a_level > lv) if side > 0.0 else (a_level < lv)
+                    reached = reached or account or (ak == k and (ak == 0 or a_level == lv))
+                    if account:
+                        fill, why, k, rule = a_fill, ACCOUNT_EXIT, ak, a_rule
+            adds = add_seg >= 0 and self._add_first(path, seg, start, add_seg, add, k, fill)
+            if adds:
+                k = 0 if add_seg <= seg and add == start else add_seg + 1
+            if armed:
+                self.a_low = min(self.a_low, self._equity_at(start))
+                for j in range(seg + 1, 4 if k is None else k):
+                    self.a_low = min(self.a_low, self._equity_at(path[j]))
+                if self.a_trail == 2.0:
+                    for j, e in updates:
+                        if k is None or j < k:
+                            self.peak = max(self.peak, e)
+            if k is None:
+                break
+            at_open = seg == 0 and start == bar.o and (k == 0 or (add if adds else fill) == bar.o)
+            if adds:
+                add_seg = -1
+                if not self.expired and not (self.acct and level and self._refuse_entry(t)):
+                    self._open(self.pend, add, bar.out)
+                fill = add
+                if k > 0:
+                    held = path
+            elif account:
+                if self._close(fill, ACCOUNT_EXIT, bar.out):
+                    self.a_fill = fill
+                    self._post_fill(fill)
+                    self._breach(rule)
+                else:  # its ticked price overflows: the breach stands, and the flatten is tried at the next open
+                    self._breach(rule)
+                    self.force_pend = True
+                    break
+            else:
+                slot = self.exits
+                done = self._close(fill, why, bar.out, units=self._leg_units(leg) if why == TARGET else math.inf)
+                if done and why == TARGET and 1 < self.legs >= slot:
+                    bar.out[self.o_scale + 4 + 2 * self.legs - 1 + slot] = leg + 1.0
+                if done and why == TARGET and self.qty != 0.0:
+                    self.leg_done[leg], self.leg_qty[leg] = True, 0.0
+                    if leg == 0:
+                        self.target = NAN
+                    else:
+                        self.leg_levels[leg - 1] = NAN
+                if done and self.acct:
+                    self._post_part(fill, bar.out)
+                if not done:
+                    break
+            if at_open:
+                u_open = self.qty
+            if k > 0:
+                seg, start = k - 1, fill
+        return u_open, reached
+
+    @staticmethod
+    def _add_first(path, seg, start, add_seg, add, k, fill) -> bool:
+        """Whether the path reaches the add at ``add`` on segment ``add_seg`` before the exit at ``fill``, point ``k``
+        (None: no exit). An exit at the same place comes first."""
+        if k is None:
+            return True
+        if k == 0:
+            return False
+        if add_seg != k - 1:
+            return add_seg < k - 1
+        a = start if add_seg == seg else path[add_seg]
+        return (add < fill) if path[k] > a else (add > fill)
+
+    def _stale_add(self, out) -> bool:
+        """Design 0039, D4: a resting add waits, as a resting entry does, while a cost is older than ``max_age``."""
+        if not self._stale():
+            return False
+        out[self.o_held + 2] = 1.0
+        return True
+
+    _WALK_STATE = ("cash", "qty", "avg", "entry_comm", "fin", "roll_cash", "rolls", "pend", "pend_limit",
+                   "pend_trigger", "pend_exit", "stop", "target", "pinned", "best", "trail_on", "trail_d", "floor",
+                   "exits", "closed_slot", "t_bars", "t_worst", "r_unit", "t_stop", "t_target", "t_reason", "entries",
+                   "added", "leg_lot", "div")
+    _WALK_ACCOUNT = ("ev_state", "peak", "trades", "tdays", "filled_today", "force_pend", "a_refused", "a_cut",
+                     "a_event", "a_low", "a_fill")
+    _WALK_LISTS = ("leg_qty", "leg_done", "leg_levels", "first")
+
+    def _scaling_state(self, out) -> tuple:
+        """Everything a walk changes, to take it back when the bar's other order is only looked at."""
+        names = self._WALK_STATE + (self._WALK_ACCOUNT if self.acct else ())
+        over = self.overflow.header() if self.overflow is not None else None
+        return ([getattr(self, n) for n in names], [list(getattr(self, n)) for n in self._WALK_LISTS], list(out), over)
+
+    def _restore_scaling(self, saved, out) -> None:
+        values, lists, columns, over = saved
+        for n, v in zip(self._WALK_STATE + (self._WALK_ACCOUNT if self.acct else ()), values):
+            setattr(self, n, v)
+        for n, v in zip(self._WALK_LISTS, lists):
+            setattr(self, n, list(v))
+        out[:] = columns
+        if over is not None:
+            self.overflow.restore(*over)
+
+    def _split_scaling(self, q, side, ps) -> None:
+        """Design 0020: the legs and a pending part in the shares after a split of ``q``, back to whole lots."""
+        for i in range(self.legs - 1):
+            self.leg_qty[i] = self._lots_after(self.leg_qty[i] * q, self.leg_lot)
+            self.leg_levels[i] = self._split_level(self.leg_levels[i], q, self._target_up(side))
+            self.pend_levels[i] = self._split_arg(self.pend_levels[i], self.leg_modes[i + 1], q, self._target_up(ps))
+        if not _isnan(self.part_qty):
+            self.part_qty = self._lots_after(self.part_qty * q, self.part_lot)
+
+    def _lots_after(self, q, lot) -> float:
+        q = self._whole_lots(q, lot)
+        return q if q > 0.0 else 0.0
+
+    def _scaling_outputs(self) -> list:
+        """The scaling columns of a bar before its fills, in ``scaling_output_names``' order."""
+        slot = [NAN, 0.0, NAN, NAN] + ([NAN] if self.costbits else [])
+        out = [NAN, NAN] + slot * (self.legs - 1) + [self.entries, NAN, NAN, 0.0]
+        if self.legs > 1:
+            out += [NAN] * (2 * self.legs - 1) + [0.0] * (self.legs + 1)
+        return out + ([NAN] if self.roll else [])
+
+    def _legs_by_reach(self, side) -> list:
+        """The working legs in the order the price reaches them, as ``_next_leg`` takes them; those without a level
+        last."""
+        def far(i):
+            level = self._leg_level(i)
+            return side * level if math.isfinite(level) else math.inf
+        return sorted((i for i in range(self.legs) if self._leg_works(i)), key=far)
+
+    def _show_scaling(self, out) -> None:
+        """The scaling state after the bar: the entries, the pending part and the legs still working. Each leg's units
+        are what it would sell when reached: the legs nearer to the price sell first, and none more than is left."""
+        at = self.o_scale
+        out[at] = self.entries
+        out[at + 2] = self.part_qty if self.pend_exit else NAN
+        n = self.legs
+        if n == 1:
+            return
+        left, side = abs(self.qty), 1.0 if self.qty > 0.0 else -1.0
+        for i in self._legs_by_reach(side):
+            units = min(self.leg_qty[i], left) if i < n - 1 else left
+            out[at + 4 + i] = units
+            left = left - units
+        for i in range(n):
+            works = self._leg_works(i)
+            if not works:
+                out[at + 4 + i] = NAN
+            level = self._leg_level(i) if works else NAN
+            if i == 0:
+                out[11] = level
+            else:
+                out[at + 4 + n + i - 1] = level
+
+    _LEG_STATE = ("leg_qty", "leg_levels", "pend_x", "pend_levels")
+
+    def _save_scaling(self, w) -> None:
+        """Snapshots: the entries, the part and its lot, the legs' lot, the four values fixed with the first entry,
+        then for each leg but the last whether it filled, its units, the next leg's level, and the fraction and
+        level decided with the pending entry."""
+        for x in (self.entries, self.part_qty, self.part_lot, self.leg_lot, *self.first):
+            w.f64(x)
+        for i in range(self.legs - 1):
+            w.bool(self.leg_done[i])
+            for name in self._LEG_STATE:
+                w.f64(getattr(self, name)[i])
+
+    def _load_scaling(self, r) -> None:
+        self.entries, self.part_qty, self.part_lot, self.leg_lot = (r.f64() for _ in range(4))
+        self.first = [r.f64() for _ in range(4)]
+        for i in range(self.legs - 1):
+            self.leg_done[i] = r.bool()
+            for name in self._LEG_STATE:
+                getattr(self, name)[i] = r.f64()
+        n = self.entries
+        r.check(n == 0.0 if self.qty == 0.0 else (1.0 <= n <= self.pyramiding and n == math.floor(n)),
+                "a broker's entries out of range")
+        r.check(all(0.0 <= q < math.inf for q in self.leg_qty), "a broker's leg out of range")
+        r.check(_isnan(self.part_qty) or 0.0 <= self.part_qty < math.inf, "a broker's part out of range")
 
     # --- design 0037, phase 1: account rules (§3) --------------------------------------------
     def _init_account(self, p, capital):
@@ -5534,7 +6428,7 @@ class Broker:
         the grid always reached on the side the position fears and never on the other; NaN: no level."""
         if self.qty == 0.0 or _isnan(H):
             return NAN
-        level = self._price(self.avg) + (H - self.cash) / (self.qty * self.pv)
+        level = self._avg_price() + (H - self.cash) / (self.qty * self.pv)
         if not (level > -math.inf and level < math.inf):
             return NAN
         if not self.tick:
@@ -5595,11 +6489,12 @@ class Broker:
         self._drop_rest()
         self.pend_exit = False
 
-    def _post_fill(self, raw, exit_fill=True) -> None:
+    def _post_fill(self, raw, exit_fill=True) -> float:
         """§3.2 step 2: after an exit fill, the equity (marked at the fill's price before costs) is checked against
-        the thresholds; a breach is recorded (the account is flat after an exit)."""
+        the thresholds; a breach is recorded (the account is flat after an exit, but a part's or a leg's: see
+        ``_post_part``). Returns the rule reached, 0 for none."""
         if not self._armed():
-            return
+            return 0.0
         equity = self._equity_at(raw)
         self.a_low = min(self.a_low, equity)
         if self.a_trail == 2.0:
@@ -5607,6 +6502,7 @@ class Broker:
         rule = self._reached(equity, exit_fill)
         if rule:
             self._breach(rule)
+        return rule
 
     def _day_over(self) -> bool:
         """Whether the next row starts a new day: this day was closed by its own row, or the last row, one without
@@ -5669,6 +6565,12 @@ class Broker:
 
     def _contract_cut(self, q):
         """D6: an entry larger than ``max_contracts`` is cut to it, toward zero, and counted (W0960)."""
+        if self._adding(q):  # an add: the position after it is at most the limit
+            room = max(self.max_contracts - abs(self.qty), 0.0)
+            if abs(q) > room:
+                self.a_cut = 1.0
+                return math.copysign(room, q)
+            return q
         if abs(q) > self.max_contracts:
             self.a_cut = 1.0
             return math.copysign(self.max_contracts, q)
@@ -5804,7 +6706,8 @@ class Broker:
             self.force_pend = False
             return False
         if late:
-            if not self.force_pend and self.pend != 0.0 and not self._rests() and self._entry_allowed(t):
+            if not self.force_pend and self.pend != 0.0 and not self._rests() and not self._adds() \
+                    and self._entry_allowed(t):
                 self.a_gap = 1.0
                 return False
             self.a_blocked = True  # no entry on the bar that opens with this flatten
@@ -6069,6 +6972,15 @@ class Broker:
             w.f64(self.rolls)
             w.f64(self.last_c)
             w.bool(self.expired)
+        if self.sizing:  # design 0036, phase 3: the waiting entry's size, lot and decided quantity
+            for x in (self.pend_size, self.pend_lot, self.pend_qty):
+                w.f64(x)
+        if self.trade:  # design 0036, phase 4: the trade's running values (`best` is saved once, by phase 2's block)
+            for x in ((() if self.management else (self.best,))
+                      + (self.t_bars, self.t_worst, self.r_unit, self.t_stop, self.t_target, self.t_pend)):
+                w.f64(x)
+        if self.scaling:
+            self._save_scaling(w)
 
     def _series_fields(self) -> list:
         return [j for j, k in enumerate(self.kinds) if k in (1.0, 2.0)]
@@ -6106,6 +7018,22 @@ class Broker:
             self.expired = r.bool()
             r.check(self.rolls >= 0.0 and self.rolls == math.floor(self.rolls) and self.rolls < 2.0 ** 53,
                     "a broker's roll count out of range")
+        if self.sizing:
+            self.pend_size, self.pend_lot, self.pend_qty = r.f64(), r.f64(), r.f64()
+            # a waiting entry's decided quantity is on its side and finite (0 only after a split), as Rust checks
+            r.check(not self.at_decision or self.pend == 0.0
+                    or (0.0 <= self.pend * self.pend_qty < math.inf), "a broker's decided size out of range")
+        if self.trade:
+            if not self.management:
+                self.best = r.f64()
+            self.t_bars, self.t_worst, self.r_unit, self.t_stop, self.t_target, self.t_pend = (r.f64() for _ in range(6))
+            # in a position the bars since its fill are a whole number, flat there are none (as Rust checks)
+            r.check(_isnan(self.t_bars) if self.qty == 0.0
+                    else 0.0 <= self.t_bars < 2.0 ** 53 and self.t_bars == math.floor(self.t_bars),
+                    "a broker's bars in the trade out of range")
+            r.check(self.t_pend in (-1.0, 0.0, 1.0), "a broker's pending side out of range")
+        if self.scaling:
+            self._load_scaling(r)
 
     _MARGIN_STATE = ("i_l", "i_s", "m_l", "m_s")  # the rates read at the last close
     _FINANCING_STATE = ("fin", "t_prev", "g_skip", "cum_funding", "cum_borrow", "cum_carry")
@@ -7160,15 +8088,65 @@ def _kernel(fn):
     return getattr(fn, "__self__", fn)
 
 
-class _Rows:
-    """Row schedule over a list of IR nodes: every node runs once per call."""
+class _FillHalf:
+    """A ``trade`` node's kernel: the first half of its broker's step (design 0036, D10). The state is the
+    broker's."""
 
-    def __init__(self, nodes, overflow=None):
+    def __init__(self, broker):
+        self.broker = broker
+
+    def step(self, args) -> list:
+        return self.broker.fill(args)
+
+
+def link_trade(nodes, kernels) -> None:
+    """Give a program's ``trade`` node its kernel, the first half of its broker's (``kernels``: one per node)."""
+    for node, k in zip(nodes, kernels):
+        if node.op == "broker" and k is not None and k.trade:
+            kernels[node.args[broker_blocks(node.params)[FLAG_TRADE][1]]] = _FillHalf(k)
+
+
+def trade_region(nodes):
+    """The feedback region of a program with a ``trade`` node (design 0036, D11): ``(before, region, after)``, node
+    indices in order, or None without one. The region is every node that reads the trade, by any path, and that the
+    broker reads, with ``trade``, the broker and their slots. Its nodes run row by row, because the broker's orders on
+    one bar decide the trade the rules read on the next; the others run as columns, before it or, when they read it,
+    after."""
+    trade = next((i for i, n in enumerate(nodes) if n.op == TRADE), None)
+    if trade is None:
+        return None
+    broker = next(i for i, n in enumerate(nodes) if n.op == "broker" and broker_trade(n.params))
+    reads = [False] * len(nodes)
+    for i, n in enumerate(nodes):
+        reads[i] = i == trade or any(reads[a] for a in n.args) or (n.gate is not None and reads[n.gate])
+    needed = [False] * len(nodes)
+    needed[broker] = True
+    for i in range(broker, -1, -1):
+        if needed[i]:
+            for a in nodes[i].args if nodes[i].gate is None else (*nodes[i].args, nodes[i].gate):
+                needed[a] = True
+    region = [reads[i] and needed[i] for i in range(len(nodes))]
+    for i, n in enumerate(nodes):
+        if n.op == "slot":  # a multi-output node's outputs are written with it
+            region[i] = region[n.args[0]]
+    return ([i for i in range(len(nodes)) if not reads[i]],
+            [i for i in range(len(nodes)) if region[i]],
+            [i for i in range(len(nodes)) if reads[i] and not region[i]])
+
+
+class _Rows:
+    """Row schedule over a list of IR nodes: every node runs once per call. ``only`` (node indices, in order): the
+    nodes of a feedback region, whose other values the caller writes into ``vals`` before each row."""
+
+    def __init__(self, nodes, overflow=None, only=None):
         self.nodes = nodes
+        self.only = only
         self.fns = []
         self.multi = [node.n_out > 1 or node.op == "scan" for node in nodes]
-        for node, multi in zip(nodes, self.multi):
-            if node.op == ACCOUNT:
+        for i, (node, multi) in enumerate(zip(nodes, self.multi)):
+            if only is not None and i not in only:
+                self.fns.append(None)
+            elif node.op == ACCOUNT:
                 self.fns.append(AccountOne(node.params))
             elif node.op in CS_OPS:  # one instrument: a cross-section of one lane
                 has_by, has_among = cs_slots(nodes, node)
@@ -7181,11 +8159,12 @@ class _Rows:
                 self.fns.append(make_multi(node, overflow))
             else:
                 self.fns.append(_node_fn(node.op, node.params, overflow))
+        link_trade(nodes, self.fns)
         self.vals = [NAN] * len(nodes)
 
     def run(self, inputs) -> list:
         vals = self.vals
-        for i, node in enumerate(self.nodes):
+        for i, node in enumerate(self.nodes) if self.only is None else [(i, self.nodes[i]) for i in self.only]:
             op = node.op
             if op == "input":
                 vals[i] = float(inputs[int(node.params[0])])
@@ -7430,7 +8409,14 @@ class PyProgram:
             if events is None:
                 raise ValueError("this program has event inputs: pass their tables")
             reads = _event_reads(ir, events, lane_cols, labels, actions)
-        for i, node in enumerate(ir.nodes):
+        split = trade_region(ir.nodes)
+        order = range(len(ir.nodes)) if split is None else [*split[0], split[1][0], *split[2]]
+        for i in order:
+            node = ir.nodes[i]
+            if node.op == TRADE:  # design 0036, D11: the feedback region, row by row, each lane on its own rows
+                for lane in range(N):
+                    self._region_columns(split[1], ir.nodes, cols[lane], Ts[lane], overflow, labels[lane])
+                continue
             if node.op == "ev":
                 for lane in range(N):
                     cols[lane][i] = reads[lane][int(node.params[0])].column(node.params)
@@ -7552,6 +8538,26 @@ class PyProgram:
         else:
             a0, a1, a2 = args
             cols[i] = [f(a0[t], a1[t], a2[t]) for t in range(T)]
+
+    @staticmethod
+    def _region_columns(region, nodes, cols, T, overflow, rows) -> None:
+        """The feedback region over one lane's rows (design 0036, D11): the row schedule on the region's nodes, the
+        columns they read from outside it already computed."""
+        k = _Rows(nodes, overflow, region)
+        inside = set(region)
+        read = sorted({a for i in region for a in (*nodes[i].args, *(() if nodes[i].gate is None else (nodes[i].gate,)))
+                       if a not in inside})
+        out = [[NAN] * T for _ in region]
+        for t in range(T):
+            if overflow is not None:
+                overflow.row = t if rows is None else rows[t]
+            for a in read:
+                k.vals[a] = cols[a][t]
+            vals = k.run(())
+            for o, i in zip(out, region):
+                o[t] = vals[i]
+        for o, i in zip(out, region):
+            cols[i] = o
 
     @staticmethod
     def _gated_column(i, node, cols, T, overflow, label) -> None:
@@ -7940,6 +8946,7 @@ class PyPanelStream:
                 kernels.append(_node_fn(node.op, node.params, self._kov))
             else:
                 kernels.append(None)
+        link_trade(self.ir.nodes, kernels)
         ev = self.events
         sources = ([None if g else ev.source(k) for k, g in enumerate(ev.global_)] if ev is not None else [])
         return _Lane(kernels, [NAN] * len(self.ir.nodes), [-math.inf] * len(self._times), sources)

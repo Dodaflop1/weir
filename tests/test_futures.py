@@ -205,6 +205,10 @@ class Compatibility(unittest.TestCase):
         new.add("p1_explain_W0948")  # LUC-179: a paper run's bars that never came
         new |= {"p1_explain_W0945", "p1_explain_W0946"}  # design 0031: real fills against the model's
         new |= {f"p1_explain_W0{c}" for c in (925, 926, 927, 928, 929)}  # design 0027's dataset ledger
+        new |= {f"p1_explain_{c}" for c in ("W0233", "W0952", "W0953", "W0954")}  # design 0036's phase 3: sizing
+        new |= {f"p1_explain_{c}" for c in ("W0230", "W0231")}  # design 0036's phase 4: trade state
+        new |= {f"p1_explain_{c}" for c in ("W0956",)}  # design 0036's phase 5: scaling
+        new |= {f"p1_explain_{c}" for c in ("W0949", "W0957")}  # design 0036, §18: a trade without its stop, a dead entry
         new |= {"p1_explain_W0917", "p1_explain_W0919"}  # the documentation check before 0.9.0: two live warnings had no explanation
         # the documentation check before 0.9.0 corrects these explanations
         reworded = {f"p1_explain_W{c:04}" for c in (105, 212, 301, 401, 402, 501, 934)}
@@ -228,6 +232,9 @@ class Compatibility(unittest.TestCase):
             if name == "p1_explain_W0219":  # design 0020's phase 4, merged since: a dividend pushed twice too
                 continue
             if name in [f"p1_explain_W021{c}" for c in (4, 5, 6)]:  # design 0020's phase 5: back-adjusted prices
+                continue
+            # design 0036's phase 5 adds a paragraph to each: test_scaling checks the rest
+            if name in ("p1_explain_W0232", "p1_explain_W0405"):
                 continue
             with self.subTest(name=name):
                 self.assertEqual(now[name], before[name])

@@ -20,6 +20,25 @@ What changed in each release of Weir (`weir-signals` on PyPI and crates.io), wri
 - **A locked holdout.** `weir.dataset(..., holdout="2025-07-01")` keeps every row from that time on out of every backtest, sweep and frame, until `ds.unlock(program, reason=...)` tests a program on it, once, and records it.
 - **Plain frames of a tracked file are recognised.** While a tracked dataset is open, a frame of its rows passed to `backtest` or `weir.sweep` is recorded as a run on it. `weir.ledger.recognise(False)` turns this off.
 - Warnings: W0925 (a tracked file's rows changed), W0926 (a damaged ledger), W0927 (a plain frame that holds locked rows), W0928 (a run on a holdout that is already unlocked) and W0929 (a sweep's own statistics, when the ledger holds more trials).
+- **Sizing: a size that changes, whole shares, and the size known before the order goes out** ([design 0036](docs/design/0036-order-layer-v2.md), phase 3). Three options, each off unless you ask for it:
+  - `Orders(size=risk(x))` takes a size that changes bar by bar, with any sizing rule. It is read at the close that decides the entry.
+  - `@strategy(lot=1)` rounds every entry down to whole shares or lots. `lot=` can also name an input with each instrument's lot.
+  - `@strategy(size_at="decision")` fixes the quantity when the order is decided, from that close or from the order's own level, instead of at the fill. Live entry intents then carry `qty`, so you know how much to send.
+
+  `res.bars` gains `entry_size`, `size_invalid`, `size_zero` and `cash_short` for these strategies. New warnings: W0952 (entries with no valid size), W0953 (sizes that rounded to 0 lots) and W0954 (a buy that cost more than the cash because the price rose after the size was fixed). W0233 refuses a lot that isn't one. Both engines give the same results bit for bit, live included. These strategies save as **file format 29**, which 0.9.0 and older refuse. Every other strategy keeps its file format and its results.
+
+  An entry that `capacity=` or `margin=` cuts at the fill is rounded down to whole lots again, and buys nothing when no lot is left.
+- **Rules that know about the open trade** ([design 0036](docs/design/0036-order-layer-v2.md), phase 4). Give a strategy a parameter `trade: Trade` and its rules can read the trade it is in: its side, entry price, how many bars ago it was bought, its profit as a price, in money and in multiples of the risk (`open_r`), the best and worst prices since, and the levels in force. `exit=(trade.bars >= 10) & (trade.open_r < 1.0)` sells after 10 bars unless the trade is up 1 R.
+
+  The rules see the trade at the bar's close, and what they decide fills on the next bar at the earliest. New errors: W0230 (an order that fills with the bar, such as `exit_on_close=`, can't read the trade; use `exit=`) and W0231 (a `Trade` where there is none, or `open_r` without a stop). Both engines give the same results bit for bit, live included. These strategies save as **file format 30**, which 0.9.0 and older refuse, and their backtests take about 1.5 to 2 times as long. Every other strategy keeps its file format and its results.
+- **Adding to a trade, and selling it in pieces** ([design 0036](docs/design/0036-order-layer-v2.md), phase 5).
+
+  - `Orders(pyramiding=3)` lets one trade buy up to three times (16 at most). Profit is measured from the average price paid.
+  - `target=[leg(from_entry(0.03), 0.5), leg(from_entry(0.06))]` takes profit in up to 3 pieces: here half at +3% and the rest at +6%.
+  - `exit=part(0.5)` sells half of what is held at the next open. The stop and the targets keep working on the rest.
+
+  `res.trades` keeps one row per trade, with its number of purchases (`entries`) and sales (`exit_fills`). `res.trades_by_entry()` splits the same money purchase by purchase, as TradingView lists trades. New warning: W0956 (a target whose piece rounded to 0 lots, so it was joined to the next one). W0232 refuses options out of range, and W0405 refuses these with `capacity=` or `margin=`. Both engines give the same results bit for bit, live included. These strategies save as **file format 31**, which 0.9.0 and older refuse. Every other strategy keeps its file format and its results.
+- **Two new warnings** about orders that don't do what they say ([design 0036](docs/design/0036-order-layer-v2.md)). W0949: the strategy sets `stop=`, but some of its closed trades never had a stop, because it was missing (NaN) the whole time. W0957: the entry can never open a trade, because it waits for something only an open trade has. Results don't change.
 
 ## 0.9.0 (January 2027)
 

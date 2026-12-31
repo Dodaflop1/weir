@@ -166,8 +166,8 @@ class PlantedInPython(unittest.TestCase):
             if (order["type"], order["reason"]) == ("stop", "entry"):
                 order["level"] = order.pop("price")
 
-        def intents(v, cap=None):   # an order without its size
-            out = real_intents(v, cap)
+        def intents(v, cap=None, pyramiding=1):   # an order without its size
+            out = real_intents(v, cap, pyramiding)
             for o in out:
                 if (o["type"], o["reason"]) == ("market", "account"):
                     del o["qty"]

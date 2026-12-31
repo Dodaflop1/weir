@@ -35,14 +35,17 @@ class StrategyTrades:
     rules = False
 
     def __init__(self, instrument, strategy):
-        from ..orders import _EXIT_QTY_COLUMNS, _TRADE_COLUMNS
+        from ..orders import _EXIT_QTY_COLUMNS, _TRADE_COLUMNS, SCALED_FILL_COLUMNS
         self.instrument = instrument
         self.capacity, self.splits = strategy.capacity is not None, strategy.splits
         self.columns = _TRADE_COLUMNS + _EXIT_QTY_COLUMNS
+        if strategy.ir.scaling:  # design 0036, phase 5
+            self.columns = tuple(c for c in SCALED_FILL_COLUMNS if c in strategy.bar_columns)
         self.bars = []  # (t, values, split) since the open trade's entry
         # with account rules the table also reads the position and the cash (``orders.roll_fills``): the cash when the
         # account was last flat (NaN: not seen yet), and the P&L booked since in trades whose bars are gone
-        if strategy._account_params is not None:
+        # (a scaling strategy's bars say the order of their fills: design 0036, phase 5)
+        if strategy._account_params is not None and not strategy.ir.scaling:
             self.rules, self.flat_cash, self.booked = True, NAN, 0.0
 
     def step(self, t, v, split) -> list:

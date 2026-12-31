@@ -84,6 +84,10 @@ class Compatibility(unittest.TestCase):
     NEW |= {"p1_explain_W0108", "p1_explain_W0109", "p1_explain_W0110", "p1_explain_W0978", "p1_explain_W0979", "p1_explain_W0981",
             "p1_explain_W0982"}  # design 0030: training sets
     NEW |= {f"p1_explain_W0{c}" for c in (925, 926, 927, 928, 929)}  # design 0027's dataset ledger
+    NEW |= {f"p1_explain_{c}" for c in ("W0233", "W0952", "W0953", "W0954")}  # design 0036's phase 3: sizing
+    NEW |= {f"p1_explain_{c}" for c in ("W0230", "W0231")}  # design 0036's phase 4: trade state
+    NEW |= {f"p1_explain_{c}" for c in ("W0956",)}  # design 0036's phase 5: scaling
+    NEW |= {f"p1_explain_{c}" for c in ("W0949", "W0957")}  # design 0036, §18: a trade without its stop, a dead entry
     NEW |= {"p1_explain_W0917", "p1_explain_W0919"}  # the documentation check before 0.9.0: two live warnings had no explanation
     NEW |= {f"p1_explain_W0{c}" for c in (937, 938, 939, 983, 984)}  # how a table is laid out
     NEW |= {"p1_explain_W0935", "p1_explain_W0936"}  # design 0028's calendar checks (phase 2)
@@ -97,6 +101,8 @@ class Compatibility(unittest.TestCase):
     CHANGED |= {"p1_explain_W0209"}  # W0209 says when a Category column must hold codes
     CHANGED |= {"p1_explain_W0977"}  # it says when `deflated_sharpe` has too few blocks
     CHANGED |= {f"p1_explain_W0{c}" for c in (930, 931, 932, 933)}  # and the data checks' say that a signal skips them
+    # design 0036's phase 5 adds a paragraph to each: test_scaling checks the rest
+    CHANGED |= {"p1_explain_W0232", "p1_explain_W0405"}
 
     def test_everything_recorded_before_this_phase_is_unchanged(self):
         import futures_rust_compat
