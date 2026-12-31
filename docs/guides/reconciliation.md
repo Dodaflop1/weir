@@ -202,4 +202,4 @@ A fill record is account data.
 
 ## What it can't do yet
 
-Strategies that read event inputs or `adjusted()` prices, trade a futures chain, are paid cash dividends, or add to a trade or close it in parts (`pyramiding=`, `leg()`, `part()`), and portfolios that trade whole lots across a split are refused. So are bars where an account rule closed a position and the entry after it closed on the same bar, if the backtest can't say at what price: start after them with `start=`, or cut the log there.
+The fragility report's `rep.program("worst_fill")` is refused, since its prices are a bound. Strategies that read event inputs or `adjusted()` prices, trade a futures chain, are paid cash dividends, or add to a trade or close it in parts (`pyramiding=`, `leg()`, `part()`), and portfolios that trade whole lots across a split are refused. So are bars where an account rule closed a position and the entry after it closed on the same bar, if the backtest can't say at what price: start after them with `start=`, or cut the log there.

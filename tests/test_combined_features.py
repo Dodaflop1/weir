@@ -67,6 +67,18 @@ class ReconcileRefuses(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "`legs` adds to its trades or closes them in parts"):
             SimBroker().fills(legs, bars())
 
+    def test_the_fragility_stresses(self):
+        """0026: a delayed strategy's orders reconcile; the worst fill is a bound, not a price to compare with."""
+        @strategy(size=units(10))
+        def turns(t: Time, open: Price, high: Price, low: Price, close: Price):
+            return Orders(entry=where(close > rolling_mean(close, 5), 1.0, -1.0), stop=from_entry(-0.02),
+                          exit=lag(close, 4) > close)
+
+        df, late = bars(), turns._stressed(delay=2)
+        self.assertGreater(len(reconcile(late, df, SimBroker().fills(late, df)).orders), 5)
+        with self.assertRaisesRegex(ValueError, "`turns` fills at the bar's worst price"):
+            SimBroker().fills(turns._stressed(worst_fill=True), df)
+
 
 def dividend_cases():
     """0036's random strategies (sizes, lots, rules that read the trade, adds, parts and legs), paid 0020's dividends."""

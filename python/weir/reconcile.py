@@ -426,6 +426,9 @@ class _Model:
         if p.dividends is not None:  # their cash is in no fill and no charge: the record would need a kind for it
             raise ValueError(f"`{p.name}` is paid cash dividends (`dividends=\"cash\"`, design 0020): they can't be "
                              "reconciled yet")
+        if getattr(p, "_worst_fill", False):  # design 0026: a bound for a backtest, not a price an order could get
+            raise ValueError(f"`{p.name}` fills at the bar's worst price (`fragility()`'s `worst_fill` row, design 0026), "
+                             "which no real order is meant to match: reconcile the strategy itself")
         if not self.portfolio and p.ir.scaling:  # adds, parts and legs: a bar has more fills than two exits and an entry
             raise ValueError(f"`{p.name}` adds to its trades or closes them in parts (`pyramiding=`, `leg()`, `part()`, "
                              "design 0036, phase 5): it can't be reconciled yet")
