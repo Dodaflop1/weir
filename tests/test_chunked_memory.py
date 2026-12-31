@@ -42,21 +42,27 @@ def always(open: Price, close: Price) -> weir.Weights:     # a rebalance on ever
 def busy(open: Price, close: Price) -> weir.Weights:       # a fill on most rebalances
     return weir.Weights(where(close > lag(close, 5), 0.04, 0.0), rebalance=cumsum(close / close) % 8.0 == 0.0)
 
+@strategy
+def parts(open: Price, high: Price, low: Price, close: Price) -> Orders:   # a trade every 24 bars, sold in three parts
+    n = cumsum(close / close) % 24.0
+    return Orders(entry=where(n == 1.0, 1.0, 0.0), exit=weir.part(where(n == 4.0, 1.0, where(n < 4.0, 0.5, 0.0))))
+
 def peak():
     with open("/proc/self/status") as f:
         return next(int(x.split()[1]) * 1024 for x in f if x.startswith("VmHWM"))
 
 warnings.simplefilter("ignore")
 path = sys.argv[1].split(",") if "," in sys.argv[1] else sys.argv[1]
-prog = {"portfolio": always, "busy": busy, "strategy": rare}[sys.argv[5]]
+prog = {"portfolio": always, "busy": busy, "strategy": rare, "parts": parts}[sys.argv[5]]
 prog.backtest(weir.read_parquet([sys.argv[4]] if isinstance(path, list) else sys.argv[4]))   # what every run loads
 before = peak()
 res = prog.backtest(weir.read_parquet(path, chunk_rows=int(sys.argv[2])))
 added = peak() - before
 lanes = 0 if res.instruments is None else len(res.instruments)
-traded = {} if prog is rare else {"fills": len(res.fills), "rebalances": len(res.turnover)}
+sales = int(res.trades["exit_fills"].sum()) if prog is parts else 0
+traded = {} if prog is rare else {"fills": sales - len(res.trades)} if prog is parts else {"fills": len(res.fills), "rebalances": len(res.turnover)}
 about = chunked.about(prog, int(sys.argv[2]), lanes > 0, lanes, len(res.trades), **traded)
-print(added, int(about), res.rows, {always: len(res.turnover) if prog is always else 0, rare: len(res.trades),
+print(added, int(about), res.rows, {always: len(res.turnover) if prog is always else 0, rare: len(res.trades), parts: sales,
                                     busy: len(res.fills) if prog is busy else 0}[prog])
 """
 
@@ -107,7 +113,9 @@ class Memory(unittest.TestCase):
         self.assertEqual(got.returncode, 0, got.stderr)
         added, about, rows, trades = map(int, got.stdout.split())
         self.assertEqual(rows, ROWS // (1 if "," in path else 2))
-        if prog == "busy":
+        if prog == "parts":
+            self.assertEqual(trades, 3 * -(-rows // 24))
+        elif prog == "busy":
             self.assertGreater(trades, 50_000)
         else:
             self.assertEqual(trades, rebalances or rows // CHUNK)
@@ -134,6 +142,11 @@ class Memory(unittest.TestCase):
         for path in (self.paths[0], self.panel):
             added, about = self.added(path, prog="busy")
             self.assertLess(added, MARGIN * about, f"{added / 1e6:.0f} MB for about {about / 1e6:.0f} MB")
+
+    def test_a_strategy_that_sells_in_parts(self):
+        """Design 0036's ``part()``: a trade with more fills than two."""
+        added, about = self.added(self.paths[0], prog="parts")
+        self.assertLess(added, MARGIN * about, f"{added / 1e6:.0f} MB for about {about / 1e6:.0f} MB")
 
     def test_pyarrows_default_is_caught(self):
         """The planted regression of D10: `pre_buffer` left on. (The scanner reads a row group at a time, so there it
