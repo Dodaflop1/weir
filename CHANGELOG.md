@@ -4,8 +4,6 @@ What changed in each release of Weir (`weir-signals` on PyPI and crates.io), wri
 
 ## Unreleased, after 0.9.0
 
-*(Proposed wording)*
-
 - **New: `weir lint` finds lookahead in pandas code.** It reads `.py` files and notebooks, without running them, and points at eight common mistakes: negative shifts, full-sample statistics, back-fills, centred windows, the next row's date, resampled values joined back too early, forward `merge_asof` joins, and scalers or models fitted before the train/test split. Each finding explains the mistake and shows the Weir equivalent when there is one. A negative shift and the next row's date are warnings, which fail the run; the other six are notes, which are less sure and don't. It can write SARIF for CI. A clean run doesn't mean that the code has no lookahead: the README says how often it is right and how much it misses ([design 0029](docs/design/0029-pandas-lint.md)).
 - **`weir explain` knows the linter's codes** (`weir explain L0101`). For W0101 to W0105 it also names the linter's twin, on the error stream, so what it prints on standard output is unchanged.
 

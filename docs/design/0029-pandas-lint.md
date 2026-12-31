@@ -1,6 +1,6 @@
 # Design: `weir lint`, a lookahead linter for pandas research (LUC-91)
 
-Status: **Approved (owner, 11 Dec 2026)**, with every recommended answer to §10's questions accepted. Phases 1 and 2 are built (§11 and §12); phase 3 is not. §13 and §14 measure each rule. **Awaiting the owner's yes:** only L0101 and L0105 give warnings, and the other six rules give notes (§14). The measurements in §7 come from a throwaway prototype run on public notebooks and scripts. Neither the prototype nor any of that code is committed; the corpus is described by link.
+Status: **Approved (owner, 11 Dec 2026)**, with every recommended answer to §10's questions accepted. Phases 1 and 2 are built (§11 and §12); phase 3 is not. §13 and §14 measure each rule. Only L0101 and L0105 give warnings, and the other six rules give notes (§14). §14 and §15 were approved by the owner on 31 December 2026. The measurements in §7 come from a throwaway prototype run on public notebooks and scripts. Neither the prototype nor any of that code is committed; the corpus is described by link.
 
 ## 1. Problem
 
@@ -343,7 +343,7 @@ The second search (two L0102 queries were refused by GitHub's parser, and two fo
 
 ## 14. Warnings and notes, and a second measurement
 
-**Awaiting the owner's yes.** (Proposed wording)
+**Approved by the owner, 31 December 2026.**
 
 **Only L0101 and L0105 give warnings.** They are the rules whose precision has a lower bound of at least 80% in §13. The other six give notes, which don't fail a run without `--strict`; that includes L0151's week, month and quarter bins. `WARNS` in `lint.py` is the list. D3's notes for forward returns and labels stay as they are.
 
@@ -365,7 +365,7 @@ The second search (two L0102 queries were refused by GitHub's parser, and two fo
 | L0152 | 38 | 30 (79%) | 62.7% | no | 3 | 11 |
 | L0151 | 3 | 1 | 0.8% | no | 0 | 1 |
 
-- **L0103 passes, but stays a note here.** One more wrong finding would have failed it, six rules were tried at once, and its changes removed only one of §13's ten false alarms: most of the gain comes from sampling trading code only. With §13's findings that it still gives, it is right in 98 of 112, a lower bound of 79.9%. Whether that is enough is the owner's decision.
+- **L0103 passes, but stays a note here.** One more wrong finding would have failed it, six rules were tried at once, and its changes removed only one of §13's ten false alarms: most of the gain comes from sampling trading code only. With §13's findings that it still gives, it is right in 98 of 112, a lower bound of 79.9%. The owner decided to keep it a note.
 - **L0104 turns on one question.** All eight disputes are centred highs and lows in a function that only reports on the last bar, by when the window is complete. One reader called that right by the letter, the other wrong. Counted as right, the rule is at 57 of 60 and would pass.
 - **L0102 is much better on trading code than §13's 30%,** but fires seldom, so its bound is wide. L0151 was found three times in 94 files.
 - **Recall** on the 97 files of §11: 13 of 45 actionable instances, one fewer than before. L0102 no longer sees a frame whose name says nothing.
@@ -385,7 +385,7 @@ Searches 14.1 to 14.6, in this order; five of the 46 queries failed on a page. T
 
 ## 15. After an independent review
 
-(Proposed wording)
+**Approved by the owner, 31 December 2026.**
 
 A review of `6f95dfd7` found faults, all reproduced and fixed, each with a test:
 

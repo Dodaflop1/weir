@@ -30,6 +30,7 @@ These hold for every 1.x release. "The same" means the same to the last digit.
 - **New errors.** Python source that worked is refused only if Weir finds that it was looking into the future. Saved strategies are never checked again.
 - **Futures are provisional.** The commands for futures may change in a feature release, and the changelog will say so. That means `weir.futures`, `futures=`, the options that only work with them, such as `roll_costs=`, and the chain functions in Rust and C. Saved futures strategies, their results and their live state are covered in full.
 - **Paper trading is provisional too.** `weir run`, `weir replay` and `weir.run` may change in a feature release, and the changelog will say so. So may the files a run writes.
+- **`weir lint` is provisional too.** `weir lint` and `weir.lint` may change in a feature release, and the changelog will say so.
 - **Old versions of other software.** Weir needs Python 3.11 or newer, numpy 1.24 or newer and pandas 2.0 or newer. A feature release may stop supporting an old version once its own makers have, and the feature release before it will say so. The Rust crate needs Rust 1.66 or newer. A feature release may raise that, to a version at least a year old.
 
 ## Limits
@@ -41,7 +42,7 @@ These hold for every 1.x release. "The same" means the same to the last digit.
 
 ## What is public
 
-- **Python:** the names in `weir.__all__`, which are the ones the reference lists, and `weir.__version__`; the names that design 0042 lists from `weir.research`, `weir.ta`, `weir.margin`, `weir.actions`, `weir.account_rules`, `weir.calendars`, `weir.futures` (provisional) and `weir.run` (provisional), and those of `weir.lint` (proposed wording); the attributes of what they return, except those the reference lists as private; the columns of result tables and the names in `stats()`; and the commands `weir explain`, `weir check`, `weir lint`, `weir run` (provisional) and `weir replay` (provisional). Result tables may gain columns, so pick columns by name, not by position.
+- **Python:** the names in `weir.__all__`, which are the ones the reference lists, and `weir.__version__`; the names that design 0042 lists from `weir.research`, `weir.ta`, `weir.margin`, `weir.actions`, `weir.account_rules`, `weir.calendars`, `weir.futures` (provisional) and `weir.run` (provisional), and those of `weir.lint` (provisional); the attributes of what they return, except those the reference lists as private; the columns of result tables and the names in `stats()`; and the commands `weir explain`, `weir check`, `weir lint` (provisional), `weir run` (provisional) and `weir replay` (provisional). Result tables may gain columns, so pick columns by name, not by position.
 - **Rust:** what the crate's page on [docs.rs](https://docs.rs/weir-signals) shows.
 - **C:** everything in [`weir.h`](../../engine-capi/include/weir.h) except its last section, marked private. A compiled C program works with a newer 1.x library without being compiled again, unless it uses the futures functions.
 - **Not public:** everything else, including the wording of warnings and errors, how objects print, and pickled objects.

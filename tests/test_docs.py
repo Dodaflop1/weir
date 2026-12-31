@@ -728,7 +728,7 @@ class Reference(unittest.TestCase):
         self.assertIn("| `IR` | everything but `to_text` |", page)
         self.assertIn("| `res.futures` | `names`, `oi_column`, ", page)
         self.assertLessEqual(set(wr.SHOWN_AS), set(wr.PRIVATE_ATTRIBUTES))
-        self.assertEqual(page.count(wr.PROVISIONAL), 2)   # futures and run
+        self.assertEqual(page.count(wr.PROVISIONAL), 3)   # futures, run and lint
 
     def test_a_stale_submodule_list_fails(self):
         def changed(mod, names):

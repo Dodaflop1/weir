@@ -406,7 +406,7 @@ repos:
 
 ### Lookahead in pandas code: `weir lint`
 
-*(Proposed wording)* `weir lint` reads the pandas code you already have and points at common lookahead mistakes. It never runs or imports the files, so it is safe on a notebook from anywhere.
+`weir lint` reads the pandas code you already have and points at common lookahead mistakes. It never runs or imports the files, so it is safe on a notebook from anywhere.
 
 ```bash
 weir lint research/ notebook.ipynb                               # exit code 1 if there is a warning

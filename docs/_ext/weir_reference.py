@@ -144,7 +144,8 @@ SUBMODULES: list[tuple[str, str, list[str] | None]] = [
       "check_continuous"]),
     ("run", PROVISIONAL + "Paper trading. The names below, `weir run` and `weir replay` may change in a 1.x feature "
      "release, with a changelog entry. So may the files a run writes.", None),
-    ("lint", "What `weir lint` finds in pandas code, as objects. It reads files and never runs them.", None),
+    ("lint", PROVISIONAL + "What `weir lint` finds in pandas code, as objects. It reads files and never runs them. The names "
+     "below and `weir lint` may change in a 1.x feature release, with a changelog entry.", None),
 ]
 
 # How a private module's docstring says so.
