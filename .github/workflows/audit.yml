@@ -52,7 +52,21 @@ jobs:
         with:
           python-version: "3.13"
       - name: Install pip-audit
-        run: python -m pip install pip-audit
+        # `audit` runs pip-audit, and once more when it fails: pip-audit stops
+        # at the first request PyPI doesn't answer in time, with the same exit
+        # code as for an advisory. A real advisory fails both times.
+        run: |
+          python -m pip install pip-audit
+          mkdir -p "$RUNNER_TEMP/bin"
+          cat > "$RUNNER_TEMP/bin/audit" <<'EOF'
+          #!/usr/bin/env bash
+          pip-audit --progress-spinner off --timeout 60 "$@" && exit 0
+          echo "pip-audit failed; trying once more in 30 seconds"
+          sleep 30
+          exec pip-audit --progress-spinner off --timeout 60 "$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/bin/audit"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       # Each list is resolved the way pip would install it today, so a new
       # release of a dependency, or a new advisory against one, is seen.
       - name: Runtime dependencies (pyproject.toml) and the build backend
@@ -63,13 +77,13 @@ jobs:
           print("\n".join(p["project"]["dependencies"] + p["build-system"]["requires"]))
           EOF
           cat runtime.txt
-          pip-audit --progress-spinner off -r runtime.txt
+          audit -r runtime.txt
       - name: CI test dependencies (the tests workflow's install line)
         if: ${{ !cancelled() }}
         run: |
           # Keep in step with "Install Python dependencies" in ci.yml.
           printf '%s\n' numpy pandas polars pyarrow exchange_calendars "TA-Lib==0.8.4" "pytest>=8" "pytest-xdist>=3.6" > ci.txt
-          pip-audit --progress-spinner off -r ci.txt
+          audit -r ci.txt
       - name: Docs toolchain (docs/constraints.txt, pinned)
         if: ${{ !cancelled() }}
-        run: pip-audit --progress-spinner off --no-deps -r docs/constraints.txt
+        run: audit --no-deps -r docs/constraints.txt
