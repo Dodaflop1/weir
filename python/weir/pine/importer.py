@@ -28,6 +28,7 @@ from .ssa import Program
 
 LICENCE = re.compile(r"licen[cs]e|copyright|©|\(c\)|mozilla|\bMPL\b|creative commons|\bCC[ -]BY", re.IGNORECASE)
 MAX_LENGTH = 1_000_000
+RESTS = "another value could bring `na` into an average"
 MAX_LINES = 5000        # of the output: Weir's compiler takes time with the square of them
 MAX_SHOWN = 100         # diagnostics in one report
 BROKEN = "the importer wrote a file that doesn't run"
@@ -459,12 +460,15 @@ class _Import:
         for v in [v for s in an.statements if isinstance(s, Set) for v in [s.var] if v.fixed and not v.is_input]:
             if id(v) in self.needed.vars and v.current is None:
                 pinned.setdefault(id(v), (v, None))
+        for v in program.rests:
+            pinned.setdefault(id(v), (v, RESTS))
         extra = []
         for v, f in sorted(pinned.values(), key=lambda x: (x[0].span.line, x[0].span.col)):
             extra.append(PineDiagnostic(
-                "P0904", f"the input `{v.pine}` is fixed at its default", v.span, f"chooses the code at line "
-                f"{f.span.line}" if f else "the series it names",
-                ["to translate another choice, change the default in the script and import it again"],
+                "P0904", f"the input `{v.pine}` is fixed at its default", v.span, RESTS if f is RESTS else
+                f"chooses the code at line {f.span.line}" if f else "the series it names",
+                ["limit it in the script (`minval`, `maxval`) to values that can't, and it stays an argument"] if f is RESTS
+                else ["to translate another choice, change the default in the script and import it again"],
                 severity="warning"))
         for v in {id(n.var): n.var for n in program.nodes if n.var is not None}.values():
             v.name = ""

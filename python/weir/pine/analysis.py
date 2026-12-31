@@ -51,6 +51,9 @@ class Var:
     loop_only: bool = False        # a condition on a loop's variable: Python's own, not a series
     name: str = ""                 # its name in the output
     problem: object = None         # why an input was refused
+    low: object = None             # the least and the greatest value an input can be given, or the list of them
+    high: object = None
+    options: tuple | None = None
 
 
 @dataclass(eq=False)
@@ -753,6 +756,7 @@ class Analyzer:
         v = self.new(s.name, s.name_span or s.span)
         if e.cls is not None and not isinstance(e.val, (str, Stamp)) and e.op != "bad":
             v.is_input, v.default = True, e.val
+            v.low, v.high, v.options = self.limits(c)
             title = c.kwargs.get("title") or (c.args[1] if len(c.args) > 1 else None)
             v.title = title.value if isinstance(title, P.Str) else ""
             v.current = ("input", e.val)
@@ -800,6 +804,18 @@ class Analyzer:
         if kind == "color":
             return bad("P0105", "a colour", c.span, "this input")
         return e
+
+    def limits(self, c: P.Call) -> tuple:
+        """(least, greatest, options) of an accepted ``input.*``; None for what it doesn't say, or another input decides."""
+        names = T.INPUT_ARGS[c.func.id.partition(".")[2]]
+        listed = len(c.args) > 2 and isinstance(c.args[2], P.Tuple)
+        names = [n for n in names if n not in (("minval", "maxval", "step") if listed else ("options",))]
+        given = dict(zip(names, c.args)) | c.kwargs
+        found = {k: self.ex(given[k]) for k in ("minval", "maxval", "options") if k in given}
+        low, high = (found[k].val if k in found and found[k].cls == "lit" else None for k in ("minval", "maxval"))
+        x = found.get("options")
+        sure = x is not None and all(y.cls == "lit" and isinstance(y.val, (int, float)) for y in x.args)
+        return low, high, tuple(y.val for y in x.args) if sure else None
 
     def outside(self, e: E, given: dict) -> E | None:
         """The refusal of a default that the input's own limits leave out, which TradingView refuses too."""

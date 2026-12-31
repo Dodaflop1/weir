@@ -163,10 +163,13 @@ and Weir; `math.round`, which rounds halves differently; arithmetic on `time`
 or `bar_index`; a number used as a condition; a condition tested with `na()`; a
 division of two whole numbers in v5, which drops the fraction; an average over
 a value that is `na` on some bars, which Pine leaves out of the window. A
-division counts as such a value unless the divisor is a price, an average of
-prices, or checked: write `b == 0 ? 0 : a / b`. An average of `ta.stoch` or
-`ta.cci` is translated with a warning: they are `na` only while every value in
-their window is equal.
+division counts as such a value unless its divisor can't be 0: a price, an
+average of prices (the middle of `ta.bb` too), something at least 0 with a
+number above 0 added (`high - low + 0.01`), or one that the script checks.
+Write `b == 0 ? 0 : a / b`, or the same as an `if` with an `else`, in the
+script on TradingView too, so that both compute the same. An average of
+`ta.stoch` or `ta.cci` is translated with a warning: they are `na` only while
+every value in their window is equal.
 A close match would give different trades on some bars, so the importer refuses
 instead.""",
     "P0110": """A calculation with history that Pine runs only on some bars.
@@ -323,7 +326,9 @@ refused, where Weir places it.""",
 The input chooses which code runs (a switch, or the name of a moving average).
 The importer translated the choice its default makes, and the output has no
 argument for it. To get another version, change the default in the script and
-import it again.""",
+import it again. An input is fixed too if some value it can be given would
+bring `na` into an average, such as 0 for a divisor: give it a `minval` that
+rules this out, and it stays an argument.""",
     "P0905": """A buy and a sell can come on the same bar.
 
 The script's long and short conditions aren't exclusive. When both hold on one

@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 
 from ..units import Bool, Price, Ratio, Type, Volume
 from . import tables as T
-from .analysis import COMPARE, E, Loop, Set, Var, bad, num, walk
+from .analysis import COMPARE, E, Loop, Set, Var, bad, inputs_of, num, walk
 from .diagnostics import PineDiagnostic
 
 MAX_HISTORY = 8    # bars of its own past a state variable may carry
@@ -107,6 +107,7 @@ class Program:
         self.nan_free()
         self.slow = self.find_slow()
         self.cautions: list = []                   # warnings that `gaps` found
+        self.rests: list = []                      # inputs whose default it relied on
 
     # --- versions ---
     def new(self, var: Var, node: Node) -> Version:
@@ -402,10 +403,28 @@ class Program:
     def gaps(self) -> list:
         """(diagnostic, node) for each average over a value that can be ``na`` again once it has begun: Pine leaves such
         bars out of the window, and Weir's result is NaN while one is in it. An average of ``ta.stoch`` or ``ta.cci``,
-        which are ``na`` only while the price stands still, is warned about instead (``cautions``)."""
-        facts = Facts(self)
+        which are ``na`` only while the price stands still, is warned about instead (``cautions``).
+
+        An input counts for every value it can be given. Where only its default makes an average safe, it is one of
+        ``rests``: the output fixes it there."""
+        out, self.cautions, _ = self.windows(frozenset())
+        self.rests: list = []
+        if out:
+            better, cautions, facts = self.windows(None)
+            if len(better) < len(out):
+                rests = list(facts.leaned.values())
+                for v in rests[:MAX_RESTS]:      # those that aren't needed for it stay arguments
+                    less = frozenset(id(x) for x in rests if x is not v)
+                    if len(self.windows(less)[0]) == len(better):
+                        rests = [x for x in rests if x is not v]
+                self.rests, out, self.cautions = rests, better, cautions
+        return out
+
+    def windows(self, trusted) -> tuple:
+        """The refusals and warnings of ``gaps``, with the inputs in ``trusted`` (None: all) taken at their defaults."""
+        facts = Facts(self, trusted)
         facts.solve()
-        out, self.cautions = [], []
+        out, cautions = [], []
         for n in self.nodes:
             known = facts.of(n.conds)
             for x in n.all_exprs():
@@ -420,21 +439,22 @@ class Program:
                         d = bad("P0109", f"`{e.data[0]}` of `{why}`, which is `na` while its values are all equal", e.span,
                                 "Pine leaves those bars out, Weir doesn't",
                                 ["after such bars (a halted or barely traded market), signals can come later here than on "
-                                 "TradingView, or not at all; to trade the same on both, give it a value there: "
-                                 f"`nz({why}(...), {50 if why == 'ta.stoch' else 0})`"]).data
+                                 "TradingView, or not at all; to trade the same on both, write "
+                                 f"`nz({why}(...), {50 if why == 'ta.stoch' else 0})` in the script on TradingView too"]).data
                         d.severity = "warning"
-                        if all(c.span != d.span for c in self.cautions):
-                            self.cautions.append(d)
+                        if all(c.span != d.span for c in cautions):
+                            cautions.append(d)
                     elif level == LOOSE:
                         help_ = [f"{why}: give it one, such as `nz(x)`, if that is what you mean"]
                         if why in LATE:
-                            help_ = [f"{why}: give the later one a value until then, such as `nz(x, close)`"]
+                            help_ = [f"{why}: give the later one a value until then, such as `nz(x, y)` with a `y` of the same kind (a price for a price, a number "
+                                     "for a number)"]
                         elif why and why != EMPTY:
                             help_ = [f"{why}; choose a value for that case" + (
                                 ", such as `b == 0 ? 0 : a / b`" if why in (DIVIDES, ENDLESS) else "")]
                         out.append((bad("P0109", f"`{e.data[0]}` of a value that is `na` on some bars", e.span,
                                         "Pine leaves those bars out, Weir doesn't", help_).data, n))
-        return out
+        return out, cautions, facts
 
     # --- where a value can be NaN ---
     def nan_free(self) -> None:
@@ -501,6 +521,7 @@ class Program:
         return False
 
 
+MAX_RESTS = 20                     # inputs looked at one by one
 SPLITS = 200                       # conditions looked at one by one for one variable
 LOOSE, RARELY, SURE = 0, 1, 2      # can be na again; only while the price stands still; never, once it has begun
 NOW = NOTHING = frozenset()
@@ -513,7 +534,9 @@ BEST = (SURE, "", NOW)
 POSITIVE, AT_LEAST_0 = 2, 1        # what is known of a value's sign
 KEEP_SIGN = {"ta.sma", "ta.ema", "ta.rma", "ta.wma", "ta.highest", "ta.lowest", "ta.valuewhen", "fixnan", "math.sum",
              "ta.percentile_nearest_rank", "math.floor", "math.ceil", "math.sign"}
-NEVER_BELOW_0 = {"math.abs", "ta.atr", "ta.tr", "ta.stdev", "ta.dev", "ta.barssince", "ta.rsi", "ta.stoch"}
+ANY = frozenset({-1, 0, 1})
+ROUNDED = ("hlc3", "ohlc4", "hlcc4")   # three or four prices added: a last digit above the high or below the low
+NEVER_BELOW_0 = {"math.abs", "math.exp", "ta.atr", "ta.tr", "ta.stdev", "ta.dev", "ta.barssince", "ta.rsi"}
 FLIPPED = {"<": ">", ">": "<", "<=": ">=", ">=": "<=", "==": "==", "!=": "!="}
 OTHERWISE = {"<": ">=", ">": "<=", "<=": ">", ">=": "<", "==": "!=", "!=": "=="}
 
@@ -522,8 +545,9 @@ class Facts:
     """What can be said of a program's values without running it: which can go back to ``na``, which can be 0 or
     negative. Prices count as above 0. Whatever isn't certain counts as possible."""
 
-    def __init__(self, program: Program):
-        self.program = program
+    def __init__(self, program: Program, trusted=None):
+        self.program, self.trusted = program, trusted
+        self.leaned: dict[int, object] = {}      # the inputs whose default something here rests on
         self.levels: dict[int, tuple] = {}       # version -> (level, why, when it begins)
         self.signs: dict[int, int] = {}
         self.wanted = {id(e.ver) for n in program.nodes for x in n.all_exprs() for e in walk(x) if e.op == "var"} | {
@@ -546,6 +570,54 @@ class Facts:
         if e.op != "var" or not isinstance(v, Version) or v.node.kind != "set" or v.node.conds or e.cls is not None:
             return None
         return v.node.expr if self.program.unchanged(v.node.expr, len(self.program.nodes) + 1) else None
+
+    # --- constants ---
+    def constant(self, e: E) -> frozenset:
+        """The signs a constant can have: -1, 0 and 1, for every value its inputs can be given."""
+        if e.op == "var" and e.data.is_input:
+            v = e.data
+            if v.options is not None:
+                found = frozenset(self.of_number(x) for x in v.options)
+            else:
+                found = frozenset(s for s in ANY if (v.low is None or s > 0 or s == 0 and v.low <= 0 or v.low < 0)
+                                  and (v.high is None or s < 0 or s == 0 and v.high >= 0 or v.high > 0))
+        elif e.cls == "lit":
+            return frozenset({self.of_number(e.val)}) if isinstance(e.val, (int, float)) else ANY
+        elif e.op == "var" and e.data.expr is not None:
+            return self.constant(e.data.expr)
+        else:
+            a = [self.constant(x) for x in e.args]
+            found = ANY
+            if e.op == "neg":
+                return frozenset(-s for s in a[0])
+            if e.op in ("+", "-"):
+                b = a[1] if e.op == "+" else frozenset(-s for s in a[1])
+                if {-1, 1} <= a[0] | b:
+                    found = ANY
+                else:                            # of one sign: 0 only if both are
+                    found = a[0] | b if 0 in a[0] & b else (a[0] | b) - {0}
+            elif e.op in ("*", "/") and (e.op == "*" or 0 not in a[1]):
+                found = frozenset(x * y for x in a[0] for y in a[1])
+        if len(found) > 1 and e.cls == "input" and isinstance(e.val, (int, float)):
+            inputs = {id(v): v for v in inputs_of(e)}
+            if self.trusted is None or set(inputs) <= self.trusted:
+                self.leaned.update(inputs)
+                return frozenset({self.of_number(e.val)})
+        return found
+
+    @staticmethod
+    def of_number(v) -> int:
+        return (v > 0) - (v < 0)
+
+    def number(self, e: E):
+        """A constant's value, for a rule that needs more than its sign; None if an input could change it."""
+        if e.cls == "lit":
+            return e.val
+        inputs = {id(v): v for v in inputs_of(e)}
+        if e.cls == "input" and (self.trusted is None or set(inputs) <= self.trusted):
+            self.leaned.update(inputs)
+            return e.val
+        return None
 
     # --- what a condition says ---
     def of(self, conds) -> frozenset:
@@ -582,17 +654,17 @@ class Facts:
         if b.cls is None:                        # hh > ll: their difference isn't 0
             return {("-", None, self.key(a), self.key(b)), ("-", None, self.key(b), self.key(a))} \
                 if op in ("!=", "<", ">") else set()
-        v = b.val
-        if a.cls is not None or isinstance(v, (bool, str)) or v is None:
+        if a.cls is not None or isinstance(b.val, (bool, str)) or b.val is None:
             return set()
-        sure = {"!=": v == 0, "==": v != 0, ">": v >= 0, "<": v <= 0, ">=": v > 0, "<=": v < 0}[op]
+        v = self.constant(b)
+        sure = {"!=": v == {0}, "==": 0 not in v, ">": -1 not in v, "<": 1 not in v, ">=": v == {1}, "<=": v == {-1}}[op]
         return {self.key(a)} if sure else set()
 
     def nonzero(self, e: E, known, depth=0) -> bool:
         if depth > 50:
             return False
         if e.cls is not None:
-            return isinstance(e.val, (int, float)) and e.val != 0
+            return isinstance(e.val, (int, float)) and 0 not in self.constant(e)
         if self.key(e) in known or self.sign(e, known) == POSITIVE:
             return True
         if e.op in ("*", "/"):
@@ -614,7 +686,10 @@ class Facts:
             spec, name = e.data if isinstance(e.data, tuple) else ("", e.data)
             if T.SERIES.get(name) != "Price":
                 return set()
-            names = T.SERIES if name == ("high" if below else "low") else (name, "low" if below else "high")
+            if name in ROUNDED:
+                return {(spec, name)}
+            names = [x for x in T.SERIES if x not in ROUNDED] if name == ("high" if below else "low") else (
+                name, "low" if below else "high")
             return {(spec, x) for x in names if T.SERIES[x] == "Price"}
         if e.op == "var":
             f = self.formula(e)
@@ -630,8 +705,10 @@ class Facts:
 
     def _sign(self, e: E, known, depth) -> int:
         if e.cls is not None:
-            v = e.val
-            return 0 if isinstance(v, (bool, str)) or v is None or v < 0 else POSITIVE if v > 0 else AT_LEAST_0
+            if isinstance(e.val, (bool, str)) or e.val is None:
+                return 0
+            v = self.constant(e)
+            return POSITIVE if v == {1} else AT_LEAST_0 if -1 not in v else 0
         if depth > 50:
             return 0
         of = [self.sign(a, known, depth + 1) for a in e.args] if e.op != "var" else []
@@ -653,7 +730,7 @@ class Facts:
         if e.op == "neg":                        # -min(x, 0)
             x = e.args[0]
             return AT_LEAST_0 if x.op == "minmax" and x.data == "minimum" and any(
-                a.cls is not None and self.sign(E("neg", (a,), cls=a.cls, val=-a.val)) for a in x.args) else 0
+                a.cls is not None and isinstance(a.val, (int, float)) and 1 not in self.constant(a) for a in x.args) else 0
         if e.op == "+":
             return max(of) if min(of) > 0 else 0
         if e.op == "*":
@@ -677,15 +754,19 @@ class Facts:
         name = e.data[0]
         if name in NEVER_BELOW_0:
             return AT_LEAST_0
-        if name == "math.exp":
-            return POSITIVE
+        if name == "ta.stoch":                   # of a source that isn't below the lows
+            return AT_LEAST_0 if self.bounds(e.args[0], True) & self.bounds(e.args[2], False) or \
+                self.key(e.args[0]) == self.key(e.args[2]) else 0
+        if name == "math.sum" and not self.bounds(e.args[0], True):
+            return 0                             # kept as a running total, which can end a last digit below 0
         if name in ("math.floor", "math.ceil", "math.sqrt") or name in KEEP_SIGN:
             s = of[1] if name == "ta.valuewhen" else of[0]
             return min(s, AT_LEAST_0) if name == "math.floor" else s
         if name == "nz":
             return min(of[0], of[1] if len(of) > 1 else AT_LEAST_0)
         if name == "math.pow":
-            return of[0] or (AT_LEAST_0 if e.args[1].val == int(e.args[1].val) and e.args[1].val % 2 == 0 else 0)
+            k = self.number(e.args[1])
+            return of[0] or (AT_LEAST_0 if k is not None and k == int(k) and k % 2 == 0 else 0)
         return 0
 
     def infinite(self, e: E, known=NOTHING, depth=0) -> bool:
@@ -706,7 +787,7 @@ class Facts:
         name = e.data[0] if e.op == "fn" else ""
         if e.op == "/" and not self.nonzero(e.args[1], known) or name == "math.log" and self.sign(e.args[0], known) != POSITIVE \
                 or name == "ta.roc" and not self.nonzero(e.args[0], known) \
-                or name == "math.pow" and e.args[1].val < 0 and not self.nonzero(e.args[0], known):
+                or name == "math.pow" and -1 in self.constant(e.args[1]) and not self.nonzero(e.args[0], known):
             return True
         return name != "na" and any(self.infinite(a, known, depth + 1) for a in e.args)
 
@@ -768,7 +849,7 @@ class Facts:
         if e.op in ("if", "pyif"):
             c, a, b = e.args
             yes, no = known | self.says(c, True), known | self.says(c, False)
-            keeps = [var is not None and (x.op == "hist" and x.args[0].op == "var" and x.args[0].data is var or x.op == "var"
+            keeps = [var is not None and (x.op == "hist" and x.data.cls == "lit" and x.data.val == 1 and x.args[0].op == "var" and x.args[0].data is var or x.op == "var"
                                           and x.data is var and isinstance(x.ver, Version) and x.ver.node.kind == "start")
                      for x in (a, b)]
             if c.op == "fn" and c.data[0] == "na" and a.op == "nan":     # na(x) ? na : ..., x's own first bars
@@ -798,7 +879,7 @@ class Facts:
         if e.op == "/" and not self.nonzero(e.args[1], known):
             found.append((LOOSE, DIVIDES, NOW))
         elif e.op in ("+", "-", "*", "/") and any(self.infinite(a, known) for a in e.args) and not any(
-                a.cls is not None and a.val for a in e.args):
+                a.cls is not None and 0 not in self.constant(a) for a in e.args):
             found.append((LOOSE, ENDLESS, NOW))
         return self.least(found)
 
@@ -825,8 +906,9 @@ class Facts:
         elif name == "math.log" and self.sign(x, known) != POSITIVE:
             found.append((LOOSE, "`math.log` has no value at 0 or below", NOW))
         elif name == "math.pow":
-            k = e.args[1].val
-            if not (k == int(k) or self.sign(x, known)) or k < 0 and not self.nonzero(x, known):
+            k = self.number(e.args[1])
+            if not (k is not None and k == int(k) or self.sign(x, known)) or \
+                    -1 in self.constant(e.args[1]) and not self.nonzero(x, known):
                 found.append((LOOSE, "`math.pow` can have no value for this base and exponent", NOW))
         elif name == "ta.roc" and not self.nonzero(x, known):
             found.append((LOOSE, "`ta.roc` divides by an earlier value, which can be 0", NOW))
@@ -838,7 +920,7 @@ class Facts:
         elif name == "ta.dmi":
             start = self.later(self.ranges(e), self.bars(e.args[1], 1))
         elif name == "ta.tr":
-            start = self.later(start, 0 if e.args[0].val else 1)
+            start = self.later(start, 0 if self.number(e.args[0]) else 1)
         elif name == "ta.kc":
             start = self.later(start, 1) | self.later(NOW, 1)
         elif length is not None and name != "ta.ema":

@@ -372,6 +372,56 @@ class Gaps(unittest.TestCase):
                 t = pine.translate(script(body + "\nif ta.sma(x, 3) > 0.2" + BUY + SELL, 5))
                 self.assertEqual(t.ok, ok, t.report())
 
+    def test_only_the_last_value_is_kept(self):
+        for k, ok in ((1, True), (2, False), (3, False)):
+            t = pine.translate(script(f"float x = na\nx := close > open ? close : x[{k}]\nif ta.sma(x, 3) > close" + BUY + SELL))
+            self.assertEqual({d.code for d in t.errors}, set() if ok else {"P0109"}, t.report())
+
+    def test_bounds_that_rest_on_rounding(self):
+        for text, ok in (("high - low", True), ("high - hl2", True), ("hl2 - low", True), ("hlc3 - low", False),
+                         ("high - hlc3", False), ("ohlc4 - low", False), ("high - hlcc4", False),
+                         ("ta.highest(hlc3, 5) - hlc3", True), ("ta.highest(high, 5) - hlc3", False),
+                         ("math.max(high, hlc3) - hlc3", True), ("ta.sma(volume, 5)", True), ("math.sum(volume, 5)", False),
+                         ("math.sum(close, 5)", True), ("nz(ta.stoch(close, high, low, 5), 0)", True),
+                         ("nz(ta.stoch(open - 5, high, low, 5), 0)", False), ("nz(ta.stoch(hlc3, high, low, 5), 0)", False)):
+            with self.subTest(text):
+                t = pine.translate(script(f"x = ta.sma(math.sqrt({text}), 2)\nif x > 1" + BUY + SELL))
+                self.assertEqual({d.code for d in t.errors}, set() if ok else {"P0109"}, t.report())
+                if ok:
+                    for seed in range(4):
+                        x = tools.weir_values(t, standing(seed), "python")["x"]
+                        self.assertFalse(np.isnan(x[20:]).any())
+
+    def test_an_input_counts_for_all_its_values(self):
+        for given, how in (("0.01", "fixed"), ("0.01, minval = 0", "fixed"), ("0.01, minval = 0.001", "free"),
+                           ("0.01, options = [0.01, 0.5]", "free"), ("0.01, options = [0.0, 0.01]", "fixed"),
+                           ("0.01, maxval = 1", "fixed"), ("0.0, minval = 0", "refused"), ("-0.01", "refused")):
+            for divisor in ("high - low + e", "high - low + 2 * e / 3"):
+                with self.subTest(given, divisor=divisor):
+                    t = pine.translate(script(f"e = input.float({given})\nn = input.int(3)\nx = ta.sma(close / ({divisor}), n)\n"
+                                              "if x > 9" + BUY + SELL))
+                    self.assertEqual(t.ok, how != "refused", t.report())
+                    self.assertEqual([d.code for d in t.warnings if d.code == "P0904"], ["P0904"] * (how == "fixed"))
+                    if t.ok:
+                        self.assertIn("def make(e=0.01, n=3)" if how == "free" else "def make(n=3)", t.source)
+        for body, inputs in (("t = input.float(0.0)\nr = high - low\nx = r > t ? close / r : 0", ""),
+                             ("t = input.float(0.0, minval = 0)\nr = high - low\nx = r > t ? close / r : 0", "t_=0.0"),
+                             ("p = input.int(2)\nx = math.pow(close / open - 1, p)", ""), ("d = input.int(14)\nx = close / d", ""),
+                             ("d = input.int(14, minval = 1)\nx = close / (2 / (d + 1))", "d=14")):
+            t = pine.translate(script(body + "\nif ta.sma(x, 3) > 0" + BUY + SELL, 5))
+            self.assertTrue(t.ok, t.report())
+            self.assertIn(f"def make({inputs})", t.source)
+        t = pine.translate(script("d = input.int(14)\nif close / d > open" + BUY + SELL))
+        self.assertIn("def make(d=14)", t.source)       # nothing rests on it
+
+    def test_the_hints_translate(self):
+        body = "a = {}\nb = {}\nx = close > open ? {} : {}\nif ta.sma(x, 3) > 1" + BUY + SELL
+        for a, b, y in (("ta.sma(close, 9)", "ta.sma(close, 20)", "close"), ("ta.rsi(close, 5)", "ta.sma(close, 20) / close", "1")):
+            t = pine.translate(script(body.format(a, b, "a", "b")))
+            self.assertIn("of the same kind", t.report())
+            t = pine.translate(script(body.format(a, b, f"nz(a, {y})", f"nz(b, {y})")))
+            self.assertTrue(t.ok, t.report())
+
     def test_requests_that_begin_on_different_days(self):
         ask = "request.security(syminfo.tickerid, 'D', {})"
         for other, ok in (("ta.sma(close, 10)", False), ("open", True)):
@@ -437,7 +487,8 @@ class Formula:
     """Random formulas, each step a variable of its own, all without a unit."""
 
     ATOMS = ("close / high[1]", "(high - low) / close", "(close - open) / close", "2.0", "0.5", "ta.change(close) / close",
-             "ta.atr(3) / close", "math.sign(volume)", "math.sign(close - open)", "close / close[1] - 1")
+             "ta.atr(3) / close", "math.sign(volume)", "math.sign(close - open)", "close / close[1] - 1", "(hlc3 - low) / close", "(high - hl2) / close",
+             "ta.stoch(open - 1, high, low, 3) / 100", "math.sum(volume, 3) / 100 / ta.highest(volume + 1, 3)")
 
     def __init__(self, seed):
         self.r, self.lines = random.Random(seed), []
@@ -456,7 +507,7 @@ class Formula:
                 f"math.abs({a}) + 0.01", f"{b} / (math.abs({a}) + 0.01)", f"({b}) / (close / open + (high - low) / close)",
                 f"if {a} == 0\n    0\nelse\n    {b} / {a}", f"if {a} > 0\n    {b} / {a}\nelse if {b} > 0\n    {a} / {b}\nelse\n    0",
                 f"if {a} > 0\n    {b}\nelse if {b} > 0\n    {a}", f"if {a} != 0\n    {b}\nelse\n    1 / {a}",
-                f"-{a}", f"na({a}) ? na : {a} + 1", f"{a}[{n}]", f"ta.sma({a}, {n})", f"ta.highest({a}, {n})"))
+                f"-{a}", f"na({a}) ? na : {a} + 1", f"{a}[{n}]", f"math.sum({a}, {n})", f"math.sqrt({a} + {b})", f"ta.sma({a}, {n})", f"ta.highest({a}, {n})"))
             names.append(f"v{i}")
             self.lines.append(f"v{i} = {e}")
             if i > 3 and r.random() < 0.3:
@@ -468,6 +519,7 @@ class Formula:
                     f"float k{i} = na\nk{i} := {b} > 0 ? v{i} : k{i}[1]", f"float k{i} = na\nk{i} := {b} > 0 ? v{i} : nz(k{i}[1], {a})",
                     f"float k{i} = 0.0\nk{i} := nz(k{i}[1]) * 0.5 + v{i}",
                     f"var float k{i} = {first}\nk{i} := {b} > 0 ? v{i} : k{i}",
+                    f"float k{i} = na\nk{i} := {b} > 0 ? v{i} : k{i}[2]",
                     f"[k{i}, m{i}, l{i}] = ta.dmi({n}, 3)", f"[m{i}, l{i}, k{i}] = ta.dmi({n}, 3)")))
                 names.append(f"k{i}")
         return "\n".join([*self.lines, f"x = {names[-1]} + 0"])
