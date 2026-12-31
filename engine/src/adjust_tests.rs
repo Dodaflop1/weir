@@ -38,7 +38,7 @@ fn rows(name: &str) -> Vec<(Vec<f64>, Vec<f64>)> {
     }).collect()
 }
 
-/// The golden program `name` (`v18_adjusted`, `v33_back_adjusted`) live, each action pushed just before the first row that can see it, with a snapshot and restore
+/// The golden program `name` (`v18_adjusted`, `v28_back_adjusted`) live, each action pushed just before the first row that can see it, with a snapshot and restore
 /// before row `split`: whether every output matches the golden file.
 fn live_matches(name: &str, split: usize) -> bool {
     let p = Program::from_ir(&golden(&format!("{name}.weir-ir"))).unwrap();
@@ -341,14 +341,14 @@ fn a_gap_field_needs_its_ir_and_its_channel_the_field() {
 #[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn planted_gap_bugs_are_caught() {
     let splits = [6, 30, 52, 68, 101];
-    let good = || live_matches("v33_back_adjusted", usize::MAX)
-        && splits.iter().all(|&k| live_matches("v33_back_adjusted", k));
+    let good = || live_matches("v28_back_adjusted", usize::MAX)
+        && splits.iter().all(|&k| live_matches("v28_back_adjusted", k));
     assert!(good());
     for bug in [Bug::GapsNotSaved, Bug::GapAddedWhenTaken, Bug::ActionAppliedWhenVisible, Bug::PendingActionsNotSaved] {
         plant(Some(bug));
         let caught = !good();
         plant(None);
-        assert!(caught, "{bug:?} wasn't caught by v33_back_adjusted");
+        assert!(caught, "{bug:?} wasn't caught by v28_back_adjusted");
     }
 }
 

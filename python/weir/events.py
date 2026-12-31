@@ -38,7 +38,7 @@ ADJUST = 6  # design 0020: the adjust kernel; `n` is its channel, an index into 
 # The adjust kernel's channels, in order (design 0020, §4.2): the product of the splits' q (new shares per old) so
 # far, the product of the rolls' ratios (new / old) so far, the cash per share due on the row, and the row's step:
 # q / roll of the splits and rolls due on the row (1 when none), the factor a raw price jumps by is 1 / step. The last
-# (phase 5, IR 33) is the sum of the difference rolls' gaps (new - old) so far, of an input with a `gap` field.
+# (phase 5, IR 28) is the sum of the difference rolls' gaps (new - old) so far, of an input with a `gap` field.
 ADJUST_CHANNELS = ("split", "roll", "cash", "step", "gap")
 SPLIT, ROLL, CASH, STEP, GAP = range(len(ADJUST_CHANNELS))
 KIND_NAMES = ("held", "age", "count", "arrived", "new_count", "new_sum", "adjust")

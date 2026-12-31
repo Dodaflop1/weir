@@ -1155,7 +1155,7 @@ class Saved(unittest.TestCase):
 
 
 class Goldens(unittest.TestCase):
-    """``tests/golden/v33_back_adjusted*``: their programs and data still match them, in both engines."""
+    """``tests/golden/v28_back_adjusted*``: their programs and data still match them, in both engines."""
 
     @staticmethod
     def lines(name):
@@ -1169,20 +1169,20 @@ class Goldens(unittest.TestCase):
     def test_the_files_describe_the_programs(self):
         def strip(text):
             return [ln for ln in text.splitlines() if not ln.startswith(("#", "writer "))]
-        for name in ("v33_back_adjusted", "v33_back_adjusted_panel"):
-            self.assertEqual(strip("".join(self.lines(name + ".weir-ir"))), strip(g.v33_back_adjusted.saved_ir()))
-        self.assertEqual(self.lines("v33_back_adjusted.events"), g.event_lines(g.single()[-1]))
-        self.assertEqual(self.lines("v33_back_adjusted_panel.events"),
+        for name in ("v28_back_adjusted", "v28_back_adjusted_panel"):
+            self.assertEqual(strip("".join(self.lines(name + ".weir-ir"))), strip(g.v28_back_adjusted.saved_ir()))
+        self.assertEqual(self.lines("v28_back_adjusted.events"), g.event_lines(g.single()[-1]))
+        self.assertEqual(self.lines("v28_back_adjusted_panel.events"),
                          g.event_lines(g.panel()[1], {n: j for j, n in enumerate(g.NAMES)}))
 
     def test_one_instrument(self):
         t, close, high, low, volume, ev = g.single()
-        golden = [ln.split("->") for ln in self.lines("v33_back_adjusted.golden")]
+        golden = [ln.split("->") for ln in self.lines("v28_back_adjusted.golden")]
         self.assertTrue(same([self.unhex(i) for i, _ in golden], np.column_stack([t, close, high, low, volume])))
         want = np.array([self.unhex(o) for _, o in golden])
         for engine in ENGINES:
             with quiet():
-                out = g.v33_back_adjusted.backtest(t=t, close=close, high=high, low=low, volume=volume, actions=ev,
+                out = g.v28_back_adjusted.backtest(t=t, close=close, high=high, low=low, volume=volume, actions=ev,
                                                    engine=engine).to_numpy(dtype=np.float64)
             self.assertTrue(same(out, want), engine)
 
@@ -1190,11 +1190,11 @@ class Goldens(unittest.TestCase):
         df, pev = g.panel()
         grid = {u: r for r, u in enumerate(sorted({int(x.value // 1000) for x in df.index.get_level_values(0)}))}
         want = {}
-        for line in self.lines("v33_back_adjusted_panel.panel-golden")[1:]:
+        for line in self.lines("v28_back_adjusted_panel.panel-golden")[1:]:
             at, rest = line.split(":")
             want[tuple(map(int, at.split()))] = self.unhex(rest.split("->")[1])
         for engine in ENGINES:
-            res = run(g.v33_back_adjusted, df, pev, engine=engine)
+            res = run(g.v28_back_adjusted, df, pev, engine=engine)
             got = {(grid[int(x.value // 1000)], g.NAMES.index(n)): v for (x, n), v in zip(df.index, res)}
             self.assertEqual(got.keys(), want.keys())
             self.assertTrue(all(same(got[c], want[c]) for c in want), engine)

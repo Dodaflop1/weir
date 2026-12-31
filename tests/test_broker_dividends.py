@@ -981,7 +981,7 @@ class SavedPrograms(unittest.TestCase):
 
 
 class Goldens(bs.Goldens):
-    """``tests/golden/v33_dividends*`` and ``v33_portfolio_dividends*``, as ``test_broker_splits.Goldens`` checks
+    """``tests/golden/v28_dividends*`` and ``v28_portfolio_dividends*``, as ``test_broker_splits.Goldens`` checks
     phase 3's: written once by the Python engine from ``dividends_golden_program``."""
 
     def test_the_goldens(self):
@@ -989,18 +989,18 @@ class Goldens(bs.Goldens):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             s, cols = d.columns()
-            self.check_one("v33_dividends", s, cols)
+            self.check_one("v28_dividends", s, cols)
             res = s.backtest(d.frame(), engine="python")
             held = res.bars["position"].shift(fill_value=0.0).to_numpy()
             cash = d.frame()["_cash"].to_numpy()
             self.assertGreaterEqual(min(int(((held > 0) & (cash > 0)).sum()), int(((held < 0) & (cash > 0)).sum())), 5)
             p = d.panel_strategy()
             _, grids, presence = d.g.panel_columns(p, d.panel_frame())
-            self.check_panel("v33_dividends_panel", p, grids, presence)
+            self.check_panel("v28_dividends_panel", p, grids, presence)
             _, cols = d.portfolio_one()
-            self.check_one("v33_portfolio_dividends", d.pf, cols)
+            self.check_one("v28_portfolio_dividends", d.pf, cols)
             _, grids, presence = d.g.panel_columns(d.pf, d.portfolio_frame())
-            self.check_panel("v33_portfolio_dividends", d.pf, grids, presence)
+            self.check_panel("v28_portfolio_dividends", d.pf, grids, presence)
 
 
 class PaperRuns(unittest.TestCase):

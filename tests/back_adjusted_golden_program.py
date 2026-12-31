@@ -1,14 +1,14 @@
-"""The program and data of ``tests/golden/v33_back_adjusted*`` (design 0020, phase 5). Imported by the tests
+"""The program and data of ``tests/golden/v28_back_adjusted*`` (design 0020, phase 5). Imported by the tests
 (``tests/test_back_adjusted.py``, ``Goldens``), which check that the golden files still describe them; the files
 were written once by the Python engine (``write``) and are never regenerated.
 
-``v33_back_adjusted`` (one contract chain spliced by hand, ``.golden``): daily rows with gaps; the kernel's offset
+``v28_back_adjusted`` (one contract chain spliced by hand, ``.golden``): daily rows with gaps; the kernel's offset
 itself, differences, averages, a volume-weighted average, comparisons and spreads of back-adjusted closes, and levels
 put back in the traded contract's prices. The actions table has difference rolls with positive and negative gaps:
 two on one row, effective on a row's start, between rows and in a gap, one before the first row and announced after it
 (absorbed), one after the last row, and announcements before, at and after the effective time.
 
-``v33_back_adjusted_panel`` (``.panel-golden``): the same program on four instruments (``adjusted_golden_program``'s
+``v28_back_adjusted_panel`` (``.panel-golden``): the same program on four instruments (``adjusted_golden_program``'s
 panel: a late listing, an early delisting, gaps), each with its own rolls.
 
 The ``.events`` files hold the actions in the event form, one line per action in the table's order: ``0 lane:
@@ -33,7 +33,7 @@ FIELDS = ["effective", "split", "cash", "roll", "gap"]
 
 
 @signal
-def v33_back_adjusted(t: Time, close: Price, high: Price, low: Price, volume: Volume):
+def v28_back_adjusted(t: Time, close: Price, high: Price, low: Price, volume: Volume):
     p = adjusted(close, method="difference")
     top, bottom = adjusted(high, method="difference"), adjusted(low, method="difference")
     return {
@@ -109,37 +109,37 @@ def write(golden_dir):  # pragma: no cover - run once, by hand
     """Write the files with the Python engine."""
     warnings.simplefilter("ignore", WeirWarning)
     t, close, high, low, volume, ev = single()
-    path = os.path.join(golden_dir, "v33_back_adjusted")
+    path = os.path.join(golden_dir, "v28_back_adjusted")
     with open(path + ".weir-ir", "w") as f:
-        f.write("# design 0020's back-adjusted prices (IR 33): the adjust kernel's fifth channel, the sum of the "
+        f.write("# design 0020's back-adjusted prices (IR 28): the adjust kernel's fifth channel, the sum of the "
                 "difference rolls' gaps\n")
-        f.write(v33_back_adjusted.saved_ir())
-    out = v33_back_adjusted.backtest(t=t, close=close, high=high, low=low, volume=volume, actions=ev,
+        f.write(v28_back_adjusted.saved_ir())
+    out = v28_back_adjusted.backtest(t=t, close=close, high=high, low=low, volume=volume, actions=ev,
                                      engine="python").to_numpy(dtype=np.float64).T
     with open(path + ".golden", "w") as f:
-        f.write("# Expected output of v33_back_adjusted.weir-ir, written once by Weir's Python reference engine "
-                "(the Rust engine agreed), with the actions in v33_back_adjusted.events.\n" + HEADER +
+        f.write("# Expected output of v28_back_adjusted.weir-ir, written once by Weir's Python reference engine "
+                "(the Rust engine agreed), with the actions in v28_back_adjusted.events.\n" + HEADER +
                 "# One row per tick: each input's f64 bits, `->`, each output's f64 bits (16 hex digits). "
                 "Outputs match bit for bit, NaNs included.\n")
         for i in range(len(t)):
             ins = [t[i], close[i], high[i], low[i], volume[i]]
             f.write(" ".join(_hex(v) for v in ins) + " -> " + " ".join(_hex(v) for v in out[:, i]) + "\n")
     with open(path + ".events", "w") as f:
-        f.write("# The actions of v33_back_adjusted.golden, one line per action in the table's order: `0 -:`, then "
+        f.write("# The actions of v28_back_adjusted.golden, one line per action in the table's order: `0 -:`, then "
                 "known_at, effective, split, cash, roll and gap, as f64 bits.\n" + HEADER)
         f.writelines(event_lines(ev))
     df, pev = panel()
-    path = os.path.join(golden_dir, "v33_back_adjusted_panel")
+    path = os.path.join(golden_dir, "v28_back_adjusted_panel")
     with open(path + ".weir-ir", "w") as f:
-        f.write("# design 0020's back-adjusted prices (IR 33) on a panel: each instrument's own rolls\n")
-        f.write(v33_back_adjusted.saved_ir())
-    res = v33_back_adjusted.backtest(df, actions=pev, engine="python")
+        f.write("# design 0020's back-adjusted prices (IR 28) on a panel: each instrument's own rolls\n")
+        f.write(v28_back_adjusted.saved_ir())
+    res = v28_back_adjusted.backtest(df, actions=pev, engine="python")
     grid = sorted({int(ts.value // 1000) for ts in df.index.get_level_values(0)})
     row_of = {g: r for r, g in enumerate(grid)}
     lanes = {name: j for j, name in enumerate(NAMES)}
     with open(path + ".panel-golden", "w") as f:
-        f.write("# Expected output of v33_back_adjusted_panel.weir-ir on a panel, written once by Weir's Python "
-                "reference engine (the Rust engine agreed), with the actions in v33_back_adjusted_panel.events.\n"
+        f.write("# Expected output of v28_back_adjusted_panel.weir-ir on a panel, written once by Weir's Python "
+                "reference engine (the Rust engine agreed), with the actions in v28_back_adjusted_panel.events.\n"
                 + HEADER +
                 "# `lanes N rows T`, then one line per present cell, by row then lane:\n"
                 "# `row lane: each input's f64 bits -> each output's f64 bits` (16 hex digits). Outputs match bit "
@@ -153,7 +153,7 @@ def write(golden_dir):  # pragma: no cover - run once, by hand
         for r, lane, ins, outs in sorted(cells, key=lambda c: (c[0], c[1])):
             f.write(f"{r} {lane}: " + " ".join(_hex(v) for v in ins) + " -> " + " ".join(_hex(v) for v in outs) + "\n")
     with open(path + ".events", "w") as f:
-        f.write("# The actions of v33_back_adjusted_panel.panel-golden, one line per action in the table's order: "
+        f.write("# The actions of v28_back_adjusted_panel.panel-golden, one line per action in the table's order: "
                 "`0 lane:`, then known_at, effective, split, cash, roll and gap, as f64 bits.\n" + HEADER)
         f.writelines(event_lines(pev, lanes))
 

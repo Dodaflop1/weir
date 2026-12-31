@@ -384,7 +384,7 @@ impl Portfolio {
         self.split
     }
 
-    /// Whether its lanes are paid cash dividends (flag bit 4, IR 33).
+    /// Whether its lanes are paid cash dividends (flag bit 4, IR 28).
     #[inline]
     pub(crate) fn dividends(&self) -> bool {
         self.dividend

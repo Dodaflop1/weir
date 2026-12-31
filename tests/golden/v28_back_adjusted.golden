@@ -1,4 +1,4 @@
-# Expected output of v33_back_adjusted.weir-ir, written once by Weir's Python reference engine (the Rust engine agreed), with the actions in v33_back_adjusted.events.
+# Expected output of v28_back_adjusted.weir-ir, written once by Weir's Python reference engine (the Rust engine agreed), with the actions in v28_back_adjusted.events.
 # Never regenerate it: a change to these bits is a change to what saved programs compute.
 # One row per tick: each input's f64 bits, `->`, each output's f64 bits (16 hex digits). Outputs match bit for bit, NaNs included.
 4318378cddf7a800 4033980000000000 40339c0000000000 4033700000000000 40ea8a6000000000 -> 7ff8000000000000 7ff8000000000000 7ff8000000000000 7ff8000000000000 7ff8000000000000 7ff8000000000000 7ff8000000000000 7ff8000000000000 bfb2000000000000

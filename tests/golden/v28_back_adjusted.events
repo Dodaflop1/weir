@@ -1,4 +1,4 @@
-# The actions of v33_back_adjusted.golden, one line per action in the table's order: `0 -:`, then known_at, effective, split, cash, roll and gap, as f64 bits.
+# The actions of v28_back_adjusted.golden, one line per action in the table's order: `0 -:`, then known_at, effective, split, cash, roll and gap, as f64 bits.
 # Never regenerate it: a change to these bits is a change to what saved programs compute.
 0 -: 4318387e44102800 431839c021862800 3ff0000000000000 0000000000000000 3ff0000000000000 3fe8000000000000
 0 -: 4318396faa28a800 4318369b77df2800 3ff0000000000000 0000000000000000 3ff0000000000000 3ff8000000000000

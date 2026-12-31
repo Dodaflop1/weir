@@ -176,12 +176,12 @@ FUTURES_IR_VERSION = 26
 # of an exit part-filled at the open pays the bar's funding (LUC-178). Such a program is IR 27 by `save()` and
 # `to_text()` alike, whatever else it has; every other program keeps its version and its text.
 CORRECTED_IR_VERSION = 27
-# IR 33 adds cash dividends in the broker (design 0020, phase 4): bit 4 of the `broker` and `portfolio` lines' flag
-# word, no params and one arg (the bar's `_cash`, the dividend per share on its ex-date's bar). Such a program is IR 33
+# IR 28 adds cash dividends in the broker (design 0020, phase 4): bit 4 of the `broker` and `portfolio` lines' flag
+# word, no params and one arg (the bar's `_cash`, the dividend per share on its ex-date's bar). Such a program is IR 28
 # by `save()` and `to_text()` alike, whatever else it has; every other program keeps its version and its text. (Design
 # 0022 had given the bit IR 18's slot, but released engines read IR 18 without it.) The number is provisional: the feature takes the next free one when it
 # merges. Here and `ir::MAX_VERSION` in Rust are the only places that set it (that comment lists the files to rename).
-DIVIDENDS_IR_VERSION = 33
+DIVIDENDS_IR_VERSION = 28
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
@@ -389,7 +389,7 @@ class IR:
 
     @cached_property
     def gaps(self) -> bool:
-        """Whether the `actions` input has a `gap` field, for back-adjusted prices (design 0020, phase 5): IR 33."""
+        """Whether the `actions` input has a `gap` field, for back-adjusted prices (design 0020, phase 5): IR 28."""
         return any(spec.decl.gaps for spec in self.events)
 
     @property
@@ -429,7 +429,7 @@ class IR:
         ``absent="hold"`` (LUC-176) and a strategy with capacity, funding and
         a stop, target or breakeven (LUC-178) are IR 27, whatever else they
         have. A broker or portfolio paid cash dividends (design 0020, phase
-        4) and a program with back-adjusted prices (its phase 5) are IR 33,
+        4) and a program with back-adjusted prices (its phase 5) are IR 28,
         whatever else they have."""
         if self.dividends or self.gaps:  # design 0020, phases 4 and 5
             lines = [f"weir-ir {DIVIDENDS_IR_VERSION}", *self.declarations()]
@@ -658,7 +658,7 @@ class IR:
     @cached_property
     def dividends(self) -> bool:
         """Whether the program has a broker or portfolio paid cash dividends (design 0020, phase 4: flag bit 4; IR
-        33)."""
+        28)."""
         return any((n.op == "broker" and engine_py.broker_dividends(n.params))
                    or (n.op == "portfolio" and engine_py.portfolio_dividends(n.params)) for n in self.walk())
 
@@ -1072,7 +1072,7 @@ def _adjusted_return(name, ty, loc) -> Diagnostic:
 # design 0020: the event input a program that adjusts prices reads, and its fields (§4.2)
 ACTIONS = "actions"
 ACTION_FIELDS = (("effective", Time), ("split", Ratio), ("cash", Price), ("roll", Ratio))
-GAP_FIELD = ("gap", Price)  # phase 5: a difference roll's new - old, in a program with back-adjusted prices (IR 33)
+GAP_FIELD = ("gap", Price)  # phase 5: a difference roll's new - old, in a program with back-adjusted prices (IR 28)
 
 
 def _futures_arg(futures):
@@ -2214,7 +2214,7 @@ class Signal:
         calendar. A portfolio with ``absent="hold"`` (LUC-176) and a strategy
         with capacity, funding and a stop, target or breakeven (LUC-178) are
         IR 27, whatever else they have. A strategy or portfolio with
-        ``dividends="cash"`` (design 0020, phase 4) is IR 33, whatever else
+        ``dividends="cash"`` (design 0020, phase 4) is IR 28, whatever else
         it has."""
         self._check_saveable()
         table = self._saved_table(contracts)
@@ -2279,7 +2279,7 @@ class Signal:
         ``derived``) among the declarations, where the fingerprint doesn't read them."""
         from . import __version__
         from . import calendars as cals
-        version = (DIVIDENDS_IR_VERSION if self.ir.dividends or self.ir.gaps  # design 0020, phases 4 and 5: IR 33
+        version = (DIVIDENDS_IR_VERSION if self.ir.dividends or self.ir.gaps  # design 0020, phases 4 and 5: IR 28
                    else CORRECTED_IR_VERSION if self.ir.corrected  # LUC-176, LUC-178: IR 27
                    else FUTURES_IR_VERSION if self.ir.futures is not None  # design 0038: IR 26
                    else ACCOUNT_RULES_IR_VERSION if self.ir.account_rules else CALENDAR_IR_VERSION)  # 0037: IR 25

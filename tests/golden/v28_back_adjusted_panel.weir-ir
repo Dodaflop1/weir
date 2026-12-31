@@ -1,7 +1,7 @@
-# design 0020's back-adjusted prices (IR 33): the adjust kernel's fifth channel, the sum of the difference rolls' gaps
-weir-ir 33
+# design 0020's back-adjusted prices (IR 28) on a panel: each instrument's own rolls
+weir-ir 28
 writer weir-signals 0.9.0
-signal v33_back_adjusted
+signal v28_back_adjusted
 input 0 t Time time
 input 1 close Price
 input 2 high Price
