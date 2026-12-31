@@ -183,3 +183,169 @@ Every question was accepted as recommended.
 - Parallel chunks: chunks are sequential by construction. Running instruments in parallel is #4.
 - Re-sorting unsorted datasets (D9).
 - Out-of-core result analysis beyond trades and stats: `out=` is a Parquet file for the user's own tools.
+
+## 9. Phases 1 to 3 as built
+
+**The engine.** `Program::batch_run()` gives a `BatchRun` and `Program::panel_batch_run(lanes)` a `PanelBatchRun` (`engine/src/chunks.rs`). They are the schedules `backtest` and `backtest_panel_long` run, with the state kept: `batch::Run` and `panel::Run` hold the kernels, and a whole backtest is one call of a fresh one. `rows` and `row` count from 0 at each call, and so do the rows an overflow or an error names. Timestamps, and a timeframe's `bar=` spacing, are checked from one call to the next, before anything runs, so a refused chunk changes nothing. `add_lanes(n)` adds `n` lanes.
+
+- **The panel schedule is blocked in time (D4), inside a call too.** It runs blocks of 2¹⁸ cells, whole grid rows. What a node keeps between two rows of the panel moved from the call to the run: each lane's kernels, `cs_account`'s held values and the portfolio. So its working memory is a block, not the history, for a whole backtest as well.
+- **C:** `weir_batch_run_new`, `_free` and `_rows`, and `weir_panel_batch_run_new`, `_free`, `_add_lanes`, `_lanes` and `_rows`. The fills in absent lanes (0015's `absent="last_close"`) are in a private function, as for a whole backtest.
+- **Python:** `PyProgram.batch_run()` and `panel_batch_run(lanes)` run the reference engine's column code over each chunk from kept kernels, and `RustProgram` has the same two.
+
+**Around it** (`python/weir/chunked.py`):
+
+- **Sources.** `weir.read_parquet` and `weir.chunks` give a `Chunks`. The index is the one pandas wrote to the file (its metadata), so `backtest(read_parquet(path))` is `backtest(pd.read_parquet(path))`: a DatetimeIndex, a (timestamp, instrument) MultiIndex for a panel, or none. D1 names no argument for the timestamp and instrument columns, so a panel written without pandas has no way yet to say which they are (`weir.chunks` over frames with `set_index` does it).
+- **What reads the data twice (D7).** A panel, always; a `Category` input of labels; and a strategy or portfolio on dated bars, whose `stats()` halves are cut at the middle of its dates (from the first and last row group of a file, else a pass over the index). An iterator that can be read only once is refused there.
+- **D10 needed more than `pre_buffer=False`.** pyarrow also reads each row group's whole column chunks, decodes on several threads and, in the scanner, reads ahead of a slower consumer. The files are read through a 64 kB buffer, on one thread below 1M-row chunks, and the scanner is given one row group at a time.
+- **The result (D5).** From each chunk it keeps the few rows a result is read from (fills, the first bar of an exit that waits, splits) and hands them at the end to the code of `Result`, `PanelResult` and `PortfolioResult`, with the bar numbers put back. So the trades, a portfolio's fills and the warnings come from one implementation. Equity is kept at each local day's last value, with the points around the middle of the sample and the ruin, and `weir.research.stats` runs on those points. So any `freq` made of whole days works, not only the default; others need `out=` or `keep=True`, and read the one equity column whole.
+- **What is kept per row.** Nothing that can come on every bar, but what the result shows of it. A rebalance keeps its turnover and its time (about 16 bytes; the first version kept the whole row, and a portfolio that rebalanced on every one of 20M bars added 11.5 GB; now 0.84 GB, with 0.32 GB of turnover in the result). An exit that waits for volume keeps its first bar. Refused entries, refused stop-limits, ambiguous bars and volume caps are counted. Two things can still grow with the rows without a trade: the turnover, and with funding the distinct distances between bars (W0951), one number each.
+- **A source read twice must give the same rows.** An object whose `__iter__` returns the same iterator each time counts as one that can be read once. Every pass counts its rows and takes a checksum of their times, and a source that differs from one pass to the next is refused.
+- **One index from many chunks.** Chunks can have their times in different units: they are compared as times and joined in the unit pandas gives one frame made of them. Times with a zone beside times without are refused, and so is a row without a time (NaT), since the order could not be checked. (A whole backtest runs such a row.)
+- **Periods.** `"24h"` is not a day on bars across a clock change, because pandas counts the hours that pass: there it reads every bar's equity, from `out=` or `keep=True`.
+- **Partitioned folders** (`day=1/x.parquet`) give their columns as `pd.read_parquet` does.
+- **`out=`** can't name a file that is being read, a file in the folder that is read, or a folder. A folder's files are listed once, when the source is made. Another file that is there is replaced once the run is complete. `out=` and `keep=` on a whole table are refused, and sweeps and `check_data` say that they need one.
+- **Warnings** are the whole backtest's, given once at the end, with its counts and first rows. An error inside a chunk that names a row says where the chunk starts; the order, spacing and duplicate checks name the whole run's row.
+- **Not carried over:** `ChunkedResult` has no `by_year`, `costs()`, `excursions()`, `margin`, `capacity` or `evaluation`, and `stats()` takes no `benchmark=`. Event inputs, adjusted prices and sweeps are phase 4; futures chains are refused.
+
+**What 0.9.0 added, and how it is read in chunks.** The first version was built on 0.8.1. 0.9.0 then added checks and reports that look at the whole table:
+
+- *Bars' times in any pandas type* become dates chunk by chunk. Datetime objects whose offset changes with the clocks are read in UTC over the whole index, so the first pass finds that out.
+- *W0939* (an `instrument` column that nothing reads), *W0983* (times in another unit, dates as text) and *W0984* (a panel that may be the wrong way round) need the distinct names, the first, second and last times, and the values of both index levels. They are collected as the chunks go by, and the warnings are given once, at the end. *W0937* (rows back in time) can't come: such a source is refused (D9), an index of dates written as text included, where a whole backtest only warns.
+- *`Category` columns.* Whether a column holds labels or codes, and the numbers that columns compared with each other share, are settled in the pass that numbers the labels (D7). So a column whose first chunk holds only blanks or codes is read as the whole one is.
+- *Splits from `actions=`*: whose they are is checked against the instruments of the whole panel.
+- *Results.* `stats()` counts the drawdown from the opening equity. An account rule's close at the open and the entry after it are two trades: which came first is read from the rows around them, all of which are kept.
+
+As a check beyond the tests in the repository, up to two backtests of a pandas frame from every test in 91 of the other test files were also run in chunks cut at random (30 December 2026, by hand), and compared (outputs, trades, fills, warnings, errors, `stats()`). 1,978 were compared. It found five faults, now fixed and tested: the type of a panel's instrument names, the name of a one-instrument portfolio's index, offsets that change with the clocks, a repeated `volume` column that nothing reads, and an overflow of an instrument with no row in the chunk. What still differs is by design: tests that plant a fault, and the refusal of a panel that is the wrong way round, which quotes the values of the first chunk instead of the whole index.
+
+**Tests.** `engine/src/chunks_tests.rs`: every golden and random panels, portfolios and strategies in random cuts, against the whole call (outputs, overflows, fills in absent lanes), and the schedule's own blocks of any size. `tests/test_chunked_engines.py`: the same on random programs through both Python-side engines. `tests/test_chunked.py`: everything `ChunkedResult` gives, the warnings included, against the whole backtest, on the random corpora of the order layer, capacity, margin, cost series, trade management, account rules, splits, panels and portfolios. `tests/test_chunked_tables.py`: the same for what 0.9.0 reads of a whole table (below). Memory: `engine/tests/panel_memory.rs` (the peak of 50 chunks is that of 5) and `tests/test_chunked_memory.py` (§5's test, on both readers). **Planted bugs, each caught:** fresh kernels per chunk (in Rust and Python), lanes renumbered per chunk, lanes in arrival order, a day's bin closed at a chunk's end, and pyarrow's default `pre_buffer`.
+
+**Measured** (`bench/chunked_bench.py`; Linux, 4 vCPUs, 15 GB RAM, Python 3.13.18, pyarrow 27.0.0, Rust engine; reading included, the peak is what the run added to the process). "D6's columns" is D6's bound without its state and trades terms.
+
+| program | rows | run | ns/row | peak added | D6's columns |
+|---|---:|---|---:|---:|---:|
+| `zscore_100` | 100M | whole | 47 | 5,165 MB | |
+| | | chunks of 1M | 49 | 96 MB | 40 MB |
+| `ut_bot` | 100M | whole | 83 | 8,772 MB | |
+| | | chunks of 1M | 84 | 160 MB | 88 MB |
+| a strategy, 304,453 trades | 10M | whole | 279 | 5,072 MB | |
+| | | chunks of 1M | 259 | 439 MB | 328 MB |
+| panel, `cs_zscore`, 500 instruments | 17M | whole | 114 | 1,835 MB | |
+| | | chunks of 1M | 221 | 253 MB | 48 MB |
+| panel strategy, 500 instruments | 17M | whole | 731 | 10,286 MB | |
+| | | chunks of 1M | 782 | 589 MB | 344 MB |
+| `zscore_100` * | 1B | chunks of 1M | 60 | 91 MB | 40 MB |
+| `ut_bot` * | 1B | chunks of 1M | 105 | 133 MB | 88 MB |
+| panel, `cs_zscore`, 5,000 instruments * | 429M | chunks of 1M | 282 | 264 MB | 48 MB |
+| panel strategy, 5,000 instruments * | 429M | chunks of 1M | 740 | 835 MB | 344 MB |
+
+\* Before the last change to the reader, which decodes a file's columns on several threads for chunks of 1M rows or more (`ut_bot` at 100M went from 95 to 84 ns).
+
+Every row with a whole run gave its bits: a SHA-256 of every per-row output, and the trades and `stats()`. Against §5's criteria:
+
+- **Time, single instruments, chunks of 1M:** within 1.2× of the whole backtest (1.04× and 1.01×). Chunks of 100,000 took about 1.4×. A panel has no criterion: the strategy took 1.07×, and the cheap `cs_zscore` signal 1.9×, since the keys are read twice and the instruments decoded.
+- **The one-year minute panel completes** (429M rows, 5,000 instruments, 250 days): 5.3 minutes for the strategy, with 835 MB added.
+- **The panel strategy's peak is over D6's column term:** 1.7× at 500 instruments and 2.4× at 5,000, where the state of 5,000 brokers and 228,461 trades add to it. D6 counts neither pyarrow's own buffers nor the copies between it, pandas and the engine. So the bound is right in kind (flat in the rows) and low in size.
+- **The memory test** (5M rows, chunks of 100,000) passes at under 2× the bound on both readers.
+- **Trades are kept**, so a strategy that trades often grows with them: 3.0M trades over 100M rows added 2.8 GB.
+
+**In memory, the blocked panel schedule** (0004 §12's benchmark, `bench/panel_memory.py`, 1.5M rows; the peak RSS a backtest adds, before and after on this machine): plain signal 71 to 14 MB, `cs_*` signal 82 to 14 MB, portfolio 722 to 366 MB. The strategy stayed at 645 MB: its engine buffers went from 308 to 27 MB, but the peak is now set after the engine, by the result's own columns. Time over the four: 0.13 to 0.12 s, 0.18 to 0.17 s, 1.34 to 1.57 s (portfolio) and 1.58 to 1.53 s, one run each; the engine call alone, best of three, was 4% to 34% faster on six other panels, the portfolio's 8% faster.
+
+### What proves the time blocks keep every bit
+
+The time blocks also run every ordinary panel backtest (`backtest_panel`, `backtest_panel_long` and what calls them), so they need their own evidence. Why it should hold: a block is whole grid rows, every node runs the same kernel `step`s on the same values in the same order per lane, and what a node carries from row to row (lane kernels, `cs_account`'s held values, the portfolio) is kept between blocks. What checks it:
+
+| check | what it shows | where |
+|---|---|---|
+| Every panel golden, its bits written by the Python engine or an earlier version, reproduced with no file changed | the new schedule gives the old bits | `golden.rs::panel_golden_programs_reproduce_their_bits`, `panel_tests.rs::goldens_reproduce_the_python_engine` |
+| The programs saved by past releases | the same, for released programs | `release_fixtures.rs`, `tests/test_release_fixtures.py` |
+| Blocks of one row, of 1 to 40 cells and of the whole panel, on both layouts, for every golden, random `cs_*` programs, strategies and 120 portfolios: outputs and overflow reports | no result depends on where a block ends | `chunks_tests.rs`, `any_cut_of_a_golden_panel_…`, `…_random_panel_…`, `…_random_portfolio_gives_the_whole_backtest` (`panel_mismatch`) |
+| Batch against the live row schedule, which has no blocks | backtest == live | `batch_equals_live_on_random_panels`, `portfolio_backtest_equals_live` |
+| Rust against the Python engine, which has no blocks | an independent schedule agrees | `tests/test_chunked_engines.py::Panels`, and the panel suites that were there before |
+| The engine before the change against the one after, on six panels of 0.9M to 2M cells (a `cs_*` signal, a plain signal, a strategy, a portfolio; 20 to 3,000 instruments): the same hash of all outputs | the shipped block size, over several blocks | run once by hand; the next row is the test for it |
+| A panel of 288,609 cells, which crosses a block end at the shipped size: a signal against the Python engine, and a strategy (53,822 trades) and a portfolio (24,015 fills) against hashes recorded with the engine before the change (9557bd8). Fresh state from the block's end on gives other bits | the shipped block size, on every run of the suite | `tests/test_panel_blocks.py` |
+| Fresh kernels per call, and lanes renumbered per call, planted | the checks above can fail | `planted_fresh_kernels_per_chunk_are_caught`, `planted_lanes_renumbered_per_chunk_are_caught` |
+
+### PROPOSAL, not approved: an honest memory estimate for D6
+
+D6's formula leaves out what the measurements show: pyarrow's buffers, the copies between it, pandas and the engine, a panel's keys and positions, and the real size of a trade and of a lane's state. Proposed in its place, for a plain backtest (one worker, one setting):
+
+`40 MB + chunk_rows × (8 B × (inputs + live buffers + outputs) + r) + lanes × 60 kB + trades × 900 B`
+
+with `r` = 70 B a row for one instrument and 230 B for a panel. The other terms of D6 are unchanged: 8 B a period, and a sweep's multiplication by settings and workers, which has not been built or measured. A program with long windows can hold more than 60 kB a lane.
+
+| run | measured | D6's columns | formula | measured / formula |
+|---|---:|---:|---:|---:|
+| `zscore_100`, chunks of 100k / 1M / 10M | 36 / 96 / 543 MB | 4 / 40 / 400 MB | 51 / 150 / 1,140 MB | 0.71 / 0.64 / 0.48 |
+| `ut_bot`, chunks of 100k / 1M / 10M | 54 / 160 / 890 MB | 9 / 88 / 880 MB | 56 / 198 / 1,620 MB | 0.96 / 0.81 / 0.55 |
+| `zscore_100`, `ut_bot`, 1B rows | 91, 133 MB | 40, 88 MB | 150, 198 MB | 0.61, 0.67 |
+| strategy, 304,453 trades | 439 MB | 328 MB | 712 MB | 0.62 |
+| strategy, 3,034,782 trades | 2,825 MB | 328 MB | 3,169 MB | 0.89 |
+| panel `cs_zscore`, 500 / 5,000 lanes | 253 / 264 MB | 48 / 48 MB | 348 / 618 MB | 0.73 / 0.43 |
+| panel strategy, 500 lanes, 9,147 trades | 589 MB | 344 MB | 652 MB | 0.90 |
+| panel strategy, 5,000 lanes, 228,461 trades | 835 MB | 344 MB | 1,120 MB | 0.75 |
+
+The constants were fitted to these runs, on one machine and one pyarrow version, first with **12 kB** a lane. That version was then tried on five shapes it had not seen, and **two of them went over it**, both with 2,000 instruments:
+
+| new shape | rows | trades | measured | limit at 12 kB a lane | measured / limit | limit at 60 kB | measured / limit |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 50 instruments, many trades | 4.4M | 152,211 | 620 MB | 752 MB | 0.82 | 754 MB | 0.82 |
+| 2,000 instruments, few trades | 27.8M | 5,605 | 660 MB | 643 MB | **1.03** | 739 MB | 0.89 |
+| the same, chunks of 300k | 27.8M | 5,605 | 322 MB | 241 MB | **1.34** | 337 MB | 0.96 |
+| 50 instruments, a portfolio (fills for trades) | 4.4M | 95,711 | 621 MB | 813 MB | 0.76 | 815 MB | 0.76 |
+| one instrument, few trades, chunks of 3M | 20M | 2,061 | 1,082 MB | 1,236 MB | 0.88 | 1,236 MB | 0.88 |
+
+The first fit had put memory of the lanes down to trades. At 60 kB a lane all 19 runs fit, but that constant was chosen after seeing them.
+
+**The corrected formula was then tried on shapes that neither fit had seen** (30 December 2026, after main's 0.9.0 was merged; same machine). The first ten were chosen beforehand to differ in lanes, chunks, trades, outputs, capacity and windows. **Nine are under it and one is over, by 10%.** The other six vary that one, to find out why: **four of them are over too, by up to 23%.**
+
+| new shape | rows | trades | measured | limit | measured / limit |
+|---|---:|---:|---:|---:|---:|
+| signal with 12 outputs, 300 instruments, chunks of 500k | 3.2M | | 215 MB | 281 MB | 0.76 |
+| signal with 12 outputs, one instrument, chunks of 700k | 15M | | 141 MB | 240 MB | 0.59 |
+| a portfolio, 1,000 instruments, chunks of 600k (fills for trades) | 6.9M | 14,903 | 421 MB | 525 MB | 0.80 |
+| many trades, 1,000 instruments, chunks of 200k | 6.9M | 239,607 | 355 MB | 430 MB | 0.83 |
+| few trades, 10,000 instruments, chunks of 1M | 14.2M | 1,734 | 746 MB | 1,216 MB | 0.61 |
+| the same, chunks of 250k | 14.2M | 1,734 | 344 MB | 785 MB | 0.44 |
+| `capacity=`, 3,000 instruments, chunks of 700k | 8.4M | 287,689 | 903 MB | 987 MB | 0.91 |
+| a 3,900-bar mean, 400 instruments, chunks of 400k | 5.5M | 1,058 | 323 MB | 295 MB | **1.10** |
+| many trades, one instrument, chunks of 50k | 15M | 456,315 | 453 MB | 471 MB | 0.96 |
+| few trades, 10 instruments, chunks of 2M | 5.6M | 1,148 | 1,028 MB | 1,190 MB | 0.86 |
+| the eighth with a 14-bar mean | 5.5M | 0 | 313 MB | 294 MB | **1.07** |
+| with a 7,800-bar mean | 5.5M | 478 | 341 MB | 294 MB | **1.16** |
+| with a 15,000-bar mean | 5.5M | 11 | 360 MB | 294 MB | **1.23** |
+| a 14-bar mean, chunks of 800k | 5.5M | 0 | 510 MB | 523 MB | 0.97 |
+| a 3,900-bar mean, 1,000 instruments | 6.9M | 856 | 351 MB | 330 MB | **1.06** |
+| a 14-bar mean, 1,000 instruments | 6.9M | 0 | 317 MB | 330 MB | 0.96 |
+
+Two terms are too small. A panel's fixed part is nearer 100 MB than 40 MB: it shows where chunks are small and instruments few, and elsewhere the generous 230 B a row and 60 kB a lane hide it. And a window's own memory is missing (about 8 B a bar of the window, for each instrument). The merge didn't cause it: the version before it measures the same (311 MB in place of 309 MB).
+
+**So the formula is an estimate, not a limit.** Over all 35 runs the peak was between 0.43 and 1.23 times it. A third fit to the same runs would only look better.
+
+**Built from it, and awaiting the owner's yes:** `chunked.about` is the formula, and the docs say "about", never "at most". The memory test in CI fails above 1.5 times it. `memory=` picks `chunk_rows` so that 1.5 times the formula, without the trades, fits, and it refuses a size too small for chunks of 1,000 rows. Before, `memory=` allowed twice D6's columns, and nothing for lanes or trades.
+
+### PROPOSAL, not approved and not built: event tables for a batch run (phase 4)
+
+D8 says the event pass runs once up front and the cursor becomes part of the run's state, but names no signature. Proposed, from the types `backtest_events_with_actions` already takes:
+
+```rust
+impl Program {
+    /// One table per event input, in `event_inputs()` order; `actions` as in `backtest_events_with_actions`.
+    pub fn batch_run_events(&self, events: &[EventColumns], actions: usize) -> Result<BatchRun, TickError>;
+    /// A per-instrument table names each event's lane (`EventColumns::lane`), as in `backtest_panel_long_events`.
+    pub fn panel_batch_run_events(&self, lanes: usize, events: &[EventColumns], actions: usize)
+                                  -> Result<PanelBatchRun, TickError>;
+}
+```
+
+```c
+WeirBatchRun *weir_batch_run_new_events(const WeirProgram *p, const WeirEventTable *tables, size_t n_tables,
+                                        size_t actions, char *err, size_t err_len);
+WeirPanelBatchRun *weir_panel_batch_run_new_events(const WeirProgram *p, size_t lanes, const WeirEventTable *tables,
+                                                   size_t n_tables, size_t actions, char *err, size_t err_len);
+```
+
+- **The run is the same type**, and `run` and `weir_*_rows` don't change. The run copies what it needs of the tables, so they may be freed after the call.
+- **Errors in a table** (its shape, order, lanes, revisions, a capacity of 0) come from the constructor. Errors that need a row (`EventRow`, `ActionsFull`) come from `run`, before any row of that chunk runs, with the row counted from 0 in the chunk.
+- **`batch_run()` keeps refusing** a program with event inputs, at `run`, as now.
+- **`add_lanes` on a run with per-instrument tables** adds lanes without events. A caller who knows the events knows the lanes, so all of them are normally given at the start.
+- All four are additions: nothing in the frozen header or the Rust API changes.

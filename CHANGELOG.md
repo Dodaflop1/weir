@@ -45,6 +45,14 @@ What changed in each release of Weir (`weir-signals` on PyPI and crates.io), wri
 - **A quantile report:** `weir.factor.quantile_report` gives what each bucket of a `cs_bucket` signal earned, the spread between the top and the bottom one with its turnover and costs, and the signal's rank correlation with the returns. The [crypto study](case-studies/crypto-momentum/) uses both (proposed wording).
 - **`fragility()` runs four more stresses** ([design 0026](docs/design/0026-fragility.md), phases 2 and 4). `delay_1` sends every order to the broker one bar late, except a market-on-close and a delisting, which are placed ahead of time (`delay=` takes 1 to 64 bars). `worst_fill` fills every market order and stop at the bar's worst price, its high for a buy and its low for a sell. `volume_cap_10pct` caps each bar's fills at 10% of its volume; it needs a `volume: Volume` input, and halves the cap of a strategy that has its own `capacity=`. `combined` puts one bar of delay, costs ×2 and the volume cap together. They were listed as "not run". A report now takes longer, because it runs up to four more backtests, and up to four more for each random run with `control=`. Turn a row off with `delay=0`, `worst_fill=False`, `max_participation=None` or `combined=False`. (Proposed wording)
 - **`rep.program("delay_1")` runs live and saves**, as file format 33, which 0.9.0 and older refuse. `rep.program("worst_fill")` runs in a backtest only: `live()` and `save()` refuse it, because it fills at a price known only when the bar has closed. (Proposed wording)
+- **Backtests over data larger than memory** ([design 0032](docs/design/0032-chunked-input.md)). `my_strategy.backtest(weir.read_parquet("bars.parquet"))` reads a Parquet file, a directory or a list of files a chunk at a time, for signals, strategies and portfolios, on one instrument or a panel. The numbers are the ones a backtest of the whole frame gives, bit for bit. `weir.chunks(...)` does the same for any iterable of pandas, Polars or Arrow frames. The data must be sorted by time.
+  - The result is a `ChunkedResult`: the trades, `stats()`, equity per period and, for a portfolio, the fills. It keeps nothing per row unless you ask: `out="run.parquet"` writes every row's outputs to a file, and `keep=True` keeps them in memory.
+  - Not yet: event tables and adjusted prices, futures chains, and sweeps.
+- **Rust and C:** `Program::batch_run()` and `Program::panel_batch_run(lanes)`, a backtest in several calls (`weir_batch_run_*` and `weir_panel_batch_run_*` in C).
+
+### Changed
+
+- **A panel backtest needs less memory.** The engine now works through a panel a block of timestamps at a time, instead of holding its working columns for the whole history. Results are the same bits.
 
 ## 0.9.0 (January 2027)
 

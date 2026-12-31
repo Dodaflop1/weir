@@ -463,12 +463,17 @@ _ISO = re.compile(r"\d{4}-\d\d-\d\d(?:([ T])(\d\d:\d\d)((:\d\d)(\.\d{1,6})?)?(Z|
 def _not_daily(times) -> bool:
     """Whether counting each bar as one business day is far off: the bars' times, over the business days they span.
     One for daily bars, a little less with holidays and gaps, a fifth for weekly ones, 1.4 with every weekend."""
-    if times.tz is not None:
-        times = times.tz_convert("UTC").tz_localize(None)
-    days = np.asarray(times.dropna().unique()).astype("datetime64[D]")
-    if len(days) < 3:
+    times = times.dropna().unique()
+    return len(times) > 0 and _far_from_daily(len(times), times.min(), times.max())
+
+
+def _far_from_daily(n: int, first, last) -> bool:
+    """``_not_daily`` of ``n`` distinct times from ``first`` to ``last``."""
+    if n < 3:
         return False
-    ratio = len(days) / max(int(np.busday_count(days.min(), days.max() + np.timedelta64(1, "D"))), 1)
+    first, last = (np.datetime64((t if t.tz is None else t.tz_convert("UTC").tz_localize(None)).date(), "D")
+                   for t in (first, last))
+    ratio = n / max(int(np.busday_count(first, last + np.timedelta64(1, "D"))), 1)
     return not 0.5 <= ratio <= 1.25
 
 
