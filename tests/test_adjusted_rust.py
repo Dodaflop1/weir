@@ -90,6 +90,7 @@ class Compatibility(unittest.TestCase):
         account.add("p1_explain_W0948")  # LUC-179: a paper run's bars that never came
         account |= {"p1_explain_W0917", "p1_explain_W0919"}  # the documentation check before 0.9.0: two live warnings had no explanation
         account |= {f"p1_explain_W0{c}" for c in (937, 938, 939, 983, 984)}  # how a table is laid out
+        account |= {"p1_explain_W0935", "p1_explain_W0936"}  # design 0028's calendar checks (phase 2)
         self.assertEqual(sorted(set(now) ^ set(before)), sorted(account))
         now = {k: v for k, v in now.items() if k not in account}
         import calendar_fields_compat
