@@ -4587,14 +4587,6 @@ weir check: command
 weir check argument 1: argument, one or more, required
 weir explain: command
 weir explain argument 1: argument, required
-weir lint: command [provisional]
-weir lint --format: option, one of text, sarif, default 'text' [provisional]
-weir lint --ignore: option, default None [provisional]
-weir lint --no-notes: option, no value [provisional]
-weir lint --output: option, default None [provisional]
-weir lint --select: option, default None [provisional]
-weir lint --strict: option, no value [provisional]
-weir lint argument 1: argument, one or more, required [provisional]
 weir import-pine: command
 weir import-pine --bar: option, default None
 weir import-pine --bars: option, default None
@@ -4612,6 +4604,14 @@ weir import-pine --trades-tz: option, default None
 weir import-pine --tz: option, default None
 weir import-pine -o: option, default None
 weir import-pine argument 1: argument, required
+weir lint: command [provisional]
+weir lint --format: option, one of text, sarif, default 'text' [provisional]
+weir lint --ignore: option, default None [provisional]
+weir lint --no-notes: option, no value [provisional]
+weir lint --output: option, default None [provisional]
+weir lint --select: option, default None [provisional]
+weir lint --strict: option, no value [provisional]
+weir lint argument 1: argument, one or more, required [provisional]
 weir replay: command [provisional]
 weir replay --against: option, default None [provisional]
 weir replay --engine: option, one of rust, python, default None [provisional]
