@@ -1,5 +1,5 @@
-//! Design 0036, phase 4: the trade state (IR 31, §3.9, §5.2). A hand case through both schedules and every block
-//! size, the goldens (`v31_trade_state*`, which the Python engine wrote), what the parser refuses, and the planted
+//! Design 0036, phase 4: the trade state (IR 30, §3.9, §5.2). A hand case through both schedules and every block
+//! size, the goldens (`v30_trade_state*`, which the Python engine wrote), what the parser refuses, and the planted
 //! bugs of §8 that phase 4 can hold, each caught. (The Python suite checks random strategies bit for bit against the
 //! Python engine, and the shared generator draws `trade` nodes for the no-allocation, snapshot and robustness tests.)
 
@@ -43,7 +43,7 @@ fn program(edit: impl Fn(&str) -> String) -> Result<Program, crate::LoadError> {
     lines.extend(nodes);
     let o: Vec<String> = outs.iter().map(usize::to_string).collect();
     lines.push(format!("outputs {} {}", o.len(), o.join(" ")));
-    Program::from_ir(&format!("weir-ir 31\n{}\n", lines.iter().map(|l| edit(l)).collect::<Vec<_>>().join("\n")))
+    Program::from_ir(&format!("weir-ir 30\n{}\n", lines.iter().map(|l| edit(l)).collect::<Vec<_>>().join("\n")))
 }
 
 /// Seven bars: decided at the first close, filled at 100, one of them without prices, out at the open of the sixth.
@@ -90,9 +90,9 @@ fn hand_mismatch() -> Option<String> {
     })
 }
 
-/// `v31_trade_state` in blocks of every size and through a stream snapshotted every seven rows, then the panel goldens.
+/// `v30_trade_state` in blocks of every size and through a stream snapshotted every seven rows, then the panel goldens.
 fn goldens_mismatch() -> Option<String> {
-    replay_mismatch("v31_trade_state").or_else(check_goldens)
+    replay_mismatch("v30_trade_state").or_else(check_goldens)
 }
 
 /// A one-instrument golden in blocks of every size, then through a stream snapshotted every seven rows.
@@ -179,10 +179,10 @@ fn what_the_parser_refuses() {
     let e = program(|l| l.replace("broker 12", "broker 11").replace("29 6 18 0.0", "29 18 0.0").replace(" 32768", " 0"))
         .unwrap_err().to_string();
     assert!(e.contains("flag word") || e.contains("1 `trade` nodes and 0 brokers"), "{e}");
-    // an older file, as one of IR 30 with the op
-    let text = std::fs::read_to_string(golden_dir().join("v31_trade_state.weir-ir")).unwrap();
-    let e = Program::from_ir(&text.replace("weir-ir 31", "weir-ir 30")).unwrap_err().to_string();
-    assert!(e.contains("needs IR 31 or later"), "{e}");
+    // an older file, as one of IR 29 with the op
+    let text = std::fs::read_to_string(golden_dir().join("v30_trade_state.weir-ir")).unwrap();
+    let e = Program::from_ir(&text.replace("weir-ir 30", "weir-ir 29")).unwrap_err().to_string();
+    assert!(e.contains("needs IR 30 or later"), "{e}");
     // a comparison across instruments in the region
     let ranked = |l: &str| match l {
         "inputs 5" => "inputs 5\nlanes 1".to_string(),

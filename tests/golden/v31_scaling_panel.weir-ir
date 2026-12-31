@@ -1,7 +1,7 @@
-# design 0036's scaling (IR 32) with sleeves: stop-and-reverse that adds once, two target legs, percent costs, on five instruments with late listings, delistings and gaps
-weir-ir 32
+# design 0036's scaling (IR 31) with sleeves: stop-and-reverse that adds once, two target legs, percent costs, on five instruments with late listings, delistings and gaps
+weir-ir 31
 writer weir-signals 0.9.0
-signal v32_scaling_panel
+signal v31_scaling_panel
 input 0 open Price
 input 1 high Price
 input 2 low Price

@@ -1,5 +1,5 @@
 //! Several entries in one position, and exits in parts (design 0036, phase 5: D13 to D15, §3.7, §3.8), a child module
-//! of the broker: flag bit 16, IR 32. Mirrors `engine_py.Broker`'s methods of the same names, operation for operation.
+//! of the broker: flag bit 16, IR 31. Mirrors `engine_py.Broker`'s methods of the same names, operation for operation.
 //!
 //! A broker with the block takes up to `pyramiding` entries in one position, whose average is then a float price even
 //! on a tick grid; closes a fraction of it at the next open (`part()`); and has up to three targets, each closing a part

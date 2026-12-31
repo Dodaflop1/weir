@@ -146,22 +146,22 @@ pub enum Kind {
     /// percent costs and trade management now and then. Not on panels: sleeves with account rules are refused
     /// (W0238, phase 3).
     Account,
-    /// A strategy whose broker has sizing (IR 30, design 0036 phase 3): bit 14 of the flag word, a size series and
+    /// A strategy whose broker has sizing (IR 29, design 0036 phase 3): bit 14 of the flag word, a size series and
     /// lots from any nodes, sizing at the decision, and the other blocks now and then.
     Sizing,
-    /// A panel strategy with a sizing broker per lane and the account totals (IR 30).
+    /// A panel strategy with a sizing broker per lane and the account totals (IR 29).
     PanelSizing,
-    /// A strategy whose rules read their trade (IR 31, design 0036 phase 4): a `trade` node on the args its broker's
+    /// A strategy whose rules read their trade (IR 30, design 0036 phase 4): a `trade` node on the args its broker's
     /// fills read, random nodes that may read its outputs (windows, scans and other brokers among them), then the broker
     /// with bit 15 of the flag word, and the other blocks now and then.
     TradeState,
-    /// A panel strategy whose rules read each lane's trade, and the account totals (IR 31).
+    /// A panel strategy whose rules read each lane's trade, and the account totals (IR 30).
     PanelTradeState,
-    /// A strategy whose broker adds to a position or closes it in parts (IR 32, design 0036 phase 5): bit 16 of the
+    /// A strategy whose broker adds to a position or closes it in parts (IR 31, design 0036 phase 5): bit 16 of the
     /// flag word, up to 16 entries, `part()` exits, up to three legs from any nodes, and the other blocks now and then
     /// (never capacity or margin, which are refused), a `trade` node among them.
     Scaling,
-    /// A panel strategy with a scaling broker per lane and the account totals (IR 32).
+    /// A panel strategy with a scaling broker per lane and the account totals (IR 31).
     PanelScaling,
 }
 
@@ -227,11 +227,11 @@ struct Gen<'a> {
     series: bool,
     /// Brokers have account rules (IR 25, design 0037 phase 2).
     account: bool,
-    /// Brokers have sizing (IR 30, design 0036 phase 3).
+    /// Brokers have sizing (IR 29, design 0036 phase 3).
     sizing: bool,
-    /// Brokers have scaling (IR 32, design 0036 phase 5).
+    /// Brokers have scaling (IR 31, design 0036 phase 5).
     scaling: bool,
-    /// The next broker is the drawn `trade` node's (IR 31, design 0036 phase 4).
+    /// The next broker is the drawn `trade` node's (IR 30, design 0036 phase 4).
     trade: Option<TradeNode>,
 }
 
@@ -1052,7 +1052,7 @@ impl Gen<'_> {
 }
 
 /// A random valid program of `kind` (IR 7, IR 8 for a panel strategy, IR 9
-/// for a portfolio, IR 10 with a broker that has two exit slots, IR 11 with a portfolio on a tick grid, IR 12 or 13 with timeframes, IR 14 with design 0019's rolling ops, IR 15 with capacity brokers, IR 16 with margin and financing brokers, IR 19 with entry-orders brokers, IR 20 with design 0040's operators, IR 21 with percent-costs brokers, IR 22 with trade-management brokers, IR 30 with sizing brokers, IR 31 with a `trade` node, IR 32 with scaling brokers). Its inputs are numbered values, then a timestamp `t`; a
+/// for a portfolio, IR 10 with a broker that has two exit slots, IR 11 with a portfolio on a tick grid, IR 12 or 13 with timeframes, IR 14 with design 0019's rolling ops, IR 15 with capacity brokers, IR 16 with margin and financing brokers, IR 19 with entry-orders brokers, IR 20 with design 0040's operators, IR 21 with percent-costs brokers, IR 22 with trade-management brokers, IR 29 with sizing brokers, IR 30 with a `trade` node, IR 31 with scaling brokers). Its inputs are numbered values, then a timestamp `t`; a
 /// strategy's and a portfolio's are `open`, `high`, `low`, `close`, then `t`.
 pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
     let capacity = matches!(kind, Kind::Capacity | Kind::PanelCapacity);
@@ -1132,9 +1132,9 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
         outs
     };
     let version = match kind {
-        Kind::Scaling | Kind::PanelScaling => 32,
-        Kind::TradeState | Kind::PanelTradeState => 31,
-        Kind::Sizing | Kind::PanelSizing => 30,
+        Kind::Scaling | Kind::PanelScaling => 31,
+        Kind::TradeState | Kind::PanelTradeState => 30,
+        Kind::Sizing | Kind::PanelSizing => 29,
         Kind::Account => 25,
         Kind::Management | Kind::PanelManagement => 22,
         Kind::CostSeries | Kind::PanelCostSeries => 23,

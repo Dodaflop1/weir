@@ -1,5 +1,5 @@
 """Design 0036, phase 5: several entries in one position and exits in parts (D13 to D15, §3.7, §3.8; the scaling bit,
-IR 32).
+IR 31).
 
 - Compatibility: strategies that don't scale keep their IR version, text,
   fingerprint, outputs, trades and snapshots (``scaling_compat.py``, a
@@ -1459,13 +1459,13 @@ class Checks(unittest.TestCase):
         self.assertIn("`capacity=`", str(e.exception))
 
     def test_the_program(self):
-        """IR 32 and bit 16, only for a strategy that uses it; one leg, and ``pyramiding=1``, are the plain broker's."""
+        """IR 31 and bit 16, only for a strategy that uses it; one leg, and ``pyramiding=1``, are the plain broker's."""
         plain = hand([flat(10.0)], lambda c, s, x: Orders(entry=s, target=from_entry(0.1), exit=x > 0.0)).strategy
         same_ = hand([flat(10.0)], lambda c, s, x: Orders(entry=s, target=[leg(from_entry(0.1))], exit=x > 0.0,
                                                           pyramiding=1)).strategy
         self.assertEqual(plain.ir.to_text(), same_.ir.to_text())
         s = hand([flat(10.0)], lambda c, s, x: Orders(entry=s, pyramiding=2)).strategy
-        self.assertTrue(s.ir.to_text().startswith("weir-ir 32\n"))
+        self.assertTrue(s.ir.to_text().startswith("weir-ir 31\n"))
         node = next(n for n in s.ir.nodes if n.op == "broker")
         self.assertEqual(engine_py.broker_flags(node.params), engine_py.FLAG_SCALING)
         self.assertEqual(node.params[-5:], (2.0, 0.0, 1.0, 0.0, 0.0))
@@ -1495,7 +1495,7 @@ class Checks(unittest.TestCase):
 
 
 class Goldens(unittest.TestCase):
-    """``tests/golden/v32_scaling*`` (IR 32) were written once from ``scaling_golden_program`` by the Python engine: its
+    """``tests/golden/v31_scaling*`` (IR 31) were written once from ``scaling_golden_program`` by the Python engine: its
     programs and data still match them. (``cargo test`` checks that Rust reproduces them.)"""
 
     def lines(self, name):
@@ -1509,10 +1509,10 @@ class Goldens(unittest.TestCase):
         import scaling_golden_program as g
         from test_margin_rust import _unhex
         s, cols = g.columns()
-        with open(os.path.join(HERE, "golden", "v32_scaling.weir-ir"), encoding="utf-8") as f:
+        with open(os.path.join(HERE, "golden", "v31_scaling.weir-ir"), encoding="utf-8") as f:
             self.assertEqual(self.strip(f.read()), self.strip(s.saved_ir()))
         out = np.asarray(quiet(s._program(None).batch, cols))
-        golden = self.lines("v32_scaling.golden")
+        golden = self.lines("v31_scaling.golden")
         self.assertEqual(len(golden), g.ROWS)
         for i, line in enumerate(golden):
             ins, outs = line.split("->")
@@ -1532,10 +1532,10 @@ class Goldens(unittest.TestCase):
         import scaling_golden_program as g
         from test_margin_rust import _unhex
         s, grids, presence = g.panel_columns()
-        with open(os.path.join(HERE, "golden", "v32_scaling_panel.weir-ir"), encoding="utf-8") as f:
+        with open(os.path.join(HERE, "golden", "v31_scaling_panel.weir-ir"), encoding="utf-8") as f:
             self.assertEqual(self.strip(f.read()), self.strip(s.saved_ir()))
         cube = np.asarray(quiet(s._program(None).batch_panel, grids, presence))
-        golden = self.lines("v32_scaling_panel.panel-golden")
+        golden = self.lines("v31_scaling_panel.panel-golden")
         self.assertEqual(golden[0].split(), ["lanes", str(g.LANES), "rows", str(presence.shape[0])])
         self.assertEqual(len(golden) - 1, int(presence.sum()))
         for line in golden[1:]:

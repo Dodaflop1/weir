@@ -1,7 +1,7 @@
-# design 0036's trade state (IR 31) with sleeves: stop-and-reverse whose exits read R and the bars in the trade, margin, on five instruments with late listings, delistings and gaps
-weir-ir 31
+# design 0036's trade state (IR 30) with sleeves: stop-and-reverse whose exits read R and the bars in the trade, margin, on five instruments with late listings, delistings and gaps
+weir-ir 30
 writer weir-signals 0.9.0
-signal v31_trade_state_panel
+signal v30_trade_state_panel
 input 0 open Price
 input 1 high Price
 input 2 low Price

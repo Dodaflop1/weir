@@ -458,10 +458,10 @@ class Format(_Saved):
         # IR 20 adds design 0040's operators, IR 21 percent costs (0039), IR 22 trade management (0036, phase 2),
         # IR 23 cost series (0039, phase 2), IR 24 calendar fields (LUC-119), IR 25 account rules (0037, phase 2)
         # and IR 26 futures chains (0038, phase 3), IR 27 the two corrections (LUC-176, LUC-178);
-        # IR 17 is design 0023's event inputs and IR 18 design 0020's adjusted prices (phase 2); IR 28 and 29 belong
-        # to other designs, IR 30 is sizing, IR 31 the trade state and IR 32 scaling (0036, phases 3 to 5)
-        self.assertIn(f"reads IR 1 to {SCALING_IR_VERSION} except 28 and 29\n", out)
-        self.assertEqual(SCALING_IR_VERSION, 32)
+        # IR 17 is design 0023's event inputs and IR 18 design 0020's adjusted prices (phase 2);
+        # IR 29 is sizing, IR 30 the trade state and IR 31 scaling (0036, phases 3 to 5)
+        self.assertIn(f"reads IR 1 to {SCALING_IR_VERSION}\\n", out)
+        self.assertEqual(SCALING_IR_VERSION, 31)
         self.assertEqual(CORRECTED_IR_VERSION, 27)
         self.assertEqual(FUTURES_IR_VERSION, 26)
         self.assertEqual(CALENDAR_IR_VERSION, 24)

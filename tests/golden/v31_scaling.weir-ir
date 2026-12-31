@@ -1,7 +1,7 @@
-# design 0036's scaling (IR 32): up to four stop entries a position on a quarter grid, across splits, three target legs, parts, lots and account rules
-weir-ir 32
+# design 0036's scaling (IR 31): up to four stop entries a position on a quarter grid, across splits, three target legs, parts, lots and account rules
+weir-ir 31
 writer weir-signals 0.9.0
-signal v32_scaling
+signal v31_scaling
 input 0 open Price tick=1/4
 input 1 high Price tick=1/4
 input 2 low Price tick=1/4
