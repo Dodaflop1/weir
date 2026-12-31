@@ -45,7 +45,7 @@ def make(fastLen=20, slowLen=50, riskAtr=2.0):
 - **An input that chooses which code runs** (an on/off switch, the name of a moving average) is fixed at its default, and a warning says so (P0904).
 - **The file is checked before it is written:** it compiles, so it passed Weir's lookahead and unit checks.
 
-Import it again after a change to the script. The importer won't overwrite a file you have edited; `--force` does.
+Import it again after a change to the script. The importer won't overwrite a file you have edited, or a `.map.json` or `.validation.json` it didn't write; `--force` does.
 
 ## What translates
 
@@ -57,7 +57,9 @@ Import it again after a change to the script. The importer won't overwrite a fil
 - `request.security` for the chart's own symbol on a higher timeframe (minutes and hours that divide a day, days, weeks, months). A request that reads a day's close before the day is over is refused ([P0201](../reference/diagnostics/P0201.md)).
 - `hour`, `minute`, `dayofweek` and the like, with `--tz`, and the first and last bar of the session.
 
-Arrays, `while`, `switch`, pyramiding, partial exits, stop entries, trailing stops, exits in ticks, other symbols and indicators (`indicator(...)`) are refused. So is an average over a value that is `na` on some bars: Pine skips those bars and Weir doesn't, so give it a value there (`nz(x)`) if that is what you mean.
+Arrays, `while`, `switch`, pyramiding, partial exits, stop entries, trailing stops, exits in ticks, other symbols and indicators (`indicator(...)`) are refused. 
+
+**An average or another window over a value that is `na` on some bars is refused** too: Pine skips those bars and Weir doesn't. That includes a division whose divisor can be 0, as in `ta.sma((close - open) / (high - low), 5)` on a bar without a range. Say what the value is there, `high == low ? 0 : (close - open) / (high - low)`, and the script translates. The smoothed stochastic, `ta.sma(ta.stoch(...), 3)`, and a smoothed `ta.cci` translate with a warning: they are `na` only while every price in their window is equal, as in a halted market.
 
 ## When a script needs more than its text
 
@@ -66,7 +68,7 @@ Some facts are in TradingView's chart, not in the script. The importer asks for 
 | Option | What it is | Needed for |
 |---|---|---|
 | `--tick 0.25` | the size of a tick | slippage in ticks, `syminfo.mintick` |
-| `--point-value 20` | what one point of one contract is worth | futures |
+| `--point-value 20` | what one point of one contract is worth; sizes in money or percent are then refused, so set a number of contracts | futures |
 | `--tz America/New_York` | the exchange's time zone | `hour`, `dayofweek` and the like |
 | `--bar 1h` | the chart's timeframe | higher timeframes |
 | `--calendar XNYS` | the market's calendar: `24/7`, `FX` or an exchange | higher timeframes |
@@ -88,7 +90,7 @@ If your TradingView plan can export them, you can compare the translation with T
 weir import-pine my_strategy.pine --tick 0.25 --bars chart.csv --trades trades.csv --trades-tz America/New_York
 ```
 
-Weir runs the translation on those bars. Every trade must have the same side, the same entry and exit bar, and the same prices to half a tick. Quantities and profits are compared too, and reported apart. The answer is one of three:
+Weir runs the translation on those bars. A trade dated after the last bar, or on a bar the file doesn't have, is an error: export both files from the same chart. Every trade must have the same side, the same entry and exit bar, and the same prices to half a tick. Quantities and profits are compared too, and reported apart. The answer is one of three:
 
 - **matched:** the two make the same trades;
 - **matched on timing and prices; sizes differ:** the report gives the largest difference;
@@ -115,7 +117,7 @@ What nobody has checked yet is TradingView itself. These points follow Pine's ma
 - the bar on which `request.security` first shows a completed value;
 - comparisons: Pine's manual says they round both sides to nine decimal places. Weir compares the values as they are. The two differ only when the sides are closer than about 0.000000001, as two averages can be, or a price and its average while the price stands still. `==` between calculated values, and prices that need more than nine decimal places, are the most exposed;
 - division by zero, which gives infinity in Weir (and no value for `0 / 0`);
-- margin: a v6 script needs the full price of a position by default, so TradingView can cut or refuse an order for the whole account. Weir places it, and a warning says so (P0903).
+- margin: a v6 script needs the full price of a position by default, so TradingView can cut or refuse an order, or close part of a losing short. Weir does neither, and a warning says so for every v6 script that doesn't set `margin_long` and `margin_short` (P0903). Set both to 0 to compare the two without it.
 
 ### The indicators
 

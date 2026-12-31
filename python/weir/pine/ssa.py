@@ -417,9 +417,10 @@ class Program:
                     if any(facts.infinite(a, known) for a in over) and level != LOOSE:
                         level, why = LOOSE, ENDLESS
                     if level == RARELY:
-                        d = bad("P0109", f"`{e.data[0]}` of `{why}`, which is `na` while the price stands still", e.span,
+                        d = bad("P0109", f"`{e.data[0]}` of `{why}`, which is `na` while its values are all equal", e.span,
                                 "Pine leaves those bars out, Weir doesn't",
-                                ["after such bars, signals can come later here than on TradingView, or not at all"]).data
+                                ["after such bars (a halted or barely traded market), signals can come later here than on "
+                                 "TradingView, or not at all"]).data
                         d.severity = "warning"
                         if all(c.span != d.span for c in self.cautions):
                             self.cautions.append(d)

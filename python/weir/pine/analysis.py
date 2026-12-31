@@ -23,6 +23,7 @@ MAX_STATEMENTS = 5000   # after functions are written out
 MAX_CALLS = 20000       # of the script's own functions
 MAX_SIZE = 20000        # names, numbers and operators of one expression, with what it stands for written out
 MAX_TEXT = 10000        # characters of one text
+MAX_CHAIN = 50          # `else if`s on a loop's variable
 CHAIN = 8               # conditions of an `else if` chain before they get one name
 MAX_PASSES = 1000       # of one loop at the inputs' defaults, nested loops multiplied
 
@@ -601,6 +602,9 @@ class Analyzer:
             self.path = (*before, (cv, True))
             if not cv.loop_only:
                 chain.append(cv)
+            elif len(self.path) - len(path) > MAX_CHAIN:       # each becomes Python's own, inside the one before
+                raise PineSyntaxError(f"more than {MAX_CHAIN} `else if` on a loop's variable", cond.span,
+                                      "too long to write out", "P0106")
         else:
             if node.other is not None:
                 run(node.other)

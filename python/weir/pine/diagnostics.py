@@ -162,7 +162,11 @@ Some examples: `%`, whose sign rule for negative numbers differs between Pine
 and Weir; `math.round`, which rounds halves differently; arithmetic on `time`
 or `bar_index`; a number used as a condition; a condition tested with `na()`; a
 division of two whole numbers in v5, which drops the fraction; an average over
-a value that is `na` on some bars, which Pine leaves out of the window.
+a value that is `na` on some bars, which Pine leaves out of the window. A
+division counts as such a value unless the divisor is a price, an average of
+prices, or checked: write `b == 0 ? 0 : a / b`. An average of `ta.stoch` or
+`ta.cci` is translated with a warning: they are `na` only while every value in
+their window is equal.
 A close match would give different trades on some bars, so the importer refuses
 instead.""",
     "P0110": """A calculation with history that Pine runs only on some bars.
@@ -230,7 +234,8 @@ moved to the entry price, the strategy's equity or its closed trades.""",
 
 Weir's broker holds one position at a time. `pyramiding` above 0,
 `close_entries_rule = "ANY"` and `backtest_fill_limits_assumption` ask for
-something else.""",
+something else. So does a size in money or in percent of the equity on a market
+whose point is worth more than 1 (`--point-value`): set a number of contracts.""",
     "P0303": """A partial exit.
 
 `qty` or `qty_percent` on `strategy.exit` or `strategy.close` closes a part of

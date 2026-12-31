@@ -575,6 +575,19 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(code, 4)
         self.assertIn("too long for a script", err)
 
+    def test_files_beside_the_output(self):
+        for text in ('{"mine": 1}', "notes", '{"3": [4], "x": [1]}', '{"3":[4]}', '["3"]'):
+            with open(self.path("a b.map.json"), "w", encoding="utf-8") as f:
+                f.write(text)
+            code, _, err = weir(self.script, "--map")
+            self.assertEqual(code, 4)
+            self.assertIn("was not written by import-pine", err)
+            self.assertEqual(self.read("a b.map.json"), text)
+            self.assertFalse(os.path.exists(self.path("a b.py")))       # nothing is written at all
+        self.assertEqual(weir(self.script, "--map", "--force")[0], 0)
+        self.assertEqual(weir(self.script, "--map")[0], 0)              # its own file, again
+        self.assertEqual(weir(self.script)[0], 0)
+
     def test_the_line_map(self):
         self.assertEqual(weir(self.script, "--map")[0], 0)
         self.assertNotIn("# pine:", self.read("a b.py"))

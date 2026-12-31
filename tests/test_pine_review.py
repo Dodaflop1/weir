@@ -568,6 +568,12 @@ class Chain(unittest.TestCase):
                 for engine in tools.ENGINES:
                     self.assertEqual(tools.weir_trades(t.make(), df, engine), (run.trades, run.open), f"{n} branches")
 
+    def test_a_long_one_on_a_loops_variable(self):
+        for n, code in ((40, None), (200, "P0106")):
+            t = pine.translate(script("x = 0.0\nfor i = 0 to 5\n    if i > 1000\n        x := 1.0\n" + "".join(
+                f"    else if i > {999 - k}\n        x := x + close[i] * {k}.0\n" for k in range(n)) + "if x > 5" + BUY + SELL))
+            self.assertEqual({d.code for d in t.errors}, {code} - {None}, t.report())
+
     def test_a_guard_and_history_in_it(self):
         rows = "".join(f"else if close > {150 - i}\n    y := y[1] + {i}\n    if y > 40\n        z = close * {i}\n        y := z > 900 ? 0 : y\n"
                        for i in range(1, 30))

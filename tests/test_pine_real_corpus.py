@@ -90,7 +90,7 @@ class RealCorpus(unittest.TestCase):
             self.assertTrue(all(isinstance(n, int) for n in e["counts"]) and len(e["counts"]) == 6)
 
     def test_what_is_recorded(self):
-        entry = expected('//@version=6\nstrategy("A secret title")\n// by somebody\nif close > open\n'
+        entry = expected('//@version=6\nstrategy("A secret title", margin_long = 0, margin_short = 0)\n// by somebody\nif close > open\n'
                          '    strategy.entry("L", strategy.long)\n')
         self.assertEqual((entry["result"], entry["codes"], entry["counts"]), ("translated", [], [2, 1, 0, 1, 1, 0]))
         self.assertNotIn("secret", json.dumps(entry))

@@ -133,6 +133,28 @@ class Verdicts(Files):
         self.assertIn("trade 2", v.message)
         self.assertEqual(self.compare(source, change=lambda t: t.pop()).verdict, "mismatch")
 
+    def test_a_trade_without_a_bar(self):
+        """It used to land on the last bar before it, and could match there (second review, finding 5)."""
+        source = '//@version=6\nstrategy("T")\nif close > 0\n    strategy.entry("L", strategy.long)\nif close < 0\n    strategy.close("L")'
+        df = prices(60)
+        text = trades_csv(source, df)
+        self.assertEqual(self.compare(source, df, trades=text).verdict, "matched")
+        first = text.split("\n")[1:3]
+        entry = next(x for x in first if "Entry" in x)
+        stamp = re.search(r"\d{4}-\d\d-\d\d \d\d:\d\d", entry).group()
+        step = df.index[1] - df.index[0]
+        for when, ok in ((df.index[-1] + step, False), (df.index[-1] + 400 * step, False), (df.index[-1] + step / 2, True)):
+            with self.subTest(when=when):
+                moved = text.replace(entry, entry.replace(stamp, when.strftime("%Y-%m-%d %H:%M")))
+                if ok:
+                    self.assertEqual(self.compare(source, df, trades=moved).verdict, "mismatch")
+                else:
+                    with self.assertRaisesRegex(pine.ExportError, "no bar of the bars file"):
+                        self.compare(source, df, trades=moved)
+        with self.assertRaisesRegex(pine.ExportError, "no bar of the bars file"):       # a hole where the trade is
+            self.compare(source, df, trades=text, bars=bars_csv(df.drop(df.index[1])))
+        self.assertEqual(self.compare(source, df, trades=text, bars=bars_csv(df.iloc[5:])).verdict, "mismatch")
+
     def test_likely_reasons(self):
         source = tools.corpus()["reversal.pine"]
         df = prices()
