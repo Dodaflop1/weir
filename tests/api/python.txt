@@ -1637,6 +1637,7 @@ weir.Strategy.live().update().expected_fills[account][kind]: key: str
 weir.Strategy.live().update().expected_fills[account][pnl]: key: number
 weir.Strategy.live().update().expected_fills[account][price]: key: number
 weir.Strategy.live().update().expected_fills[account][qty]: key, with pyramiding=: number
+weir.Strategy.live().update().expected_fills[add][id]: key: str
 weir.Strategy.live().update().expected_fills[add][kind]: key: str
 weir.Strategy.live().update().expected_fills[add][price]: key: number
 weir.Strategy.live().update().expected_fills[add][qty]: key: number
@@ -1703,7 +1704,7 @@ weir.Strategy.live().update().expected_fills[target][qty]: key, with capacity=: 
 weir.Strategy.live().update().expected_fills[target][requested]: key, with capacity=: number
 weir.Strategy.live().update().intents: attribute, list
 weir.Strategy.live().update().intents[limit entry][expires_after]: key, with a resting entry: number
-weir.Strategy.live().update().intents[limit entry][id]: key, sometimes: str
+weir.Strategy.live().update().intents[limit entry][id]: key, with dividends="cash": str
 weir.Strategy.live().update().intents[limit entry][participation]: key, with splits=True: number
 weir.Strategy.live().update().intents[limit entry][price]: key: number
 weir.Strategy.live().update().intents[limit entry][reason]: key: str
@@ -1740,6 +1741,7 @@ weir.Strategy.live().update().intents[stop account][reason]: key: str
 weir.Strategy.live().update().intents[stop account][side]: key: number
 weir.Strategy.live().update().intents[stop account][type]: key: str
 weir.Strategy.live().update().intents[stop add][expires_after]: key: number
+weir.Strategy.live().update().intents[stop add][id]: key: str
 weir.Strategy.live().update().intents[stop add][price]: key: number
 weir.Strategy.live().update().intents[stop add][reason]: key: str
 weir.Strategy.live().update().intents[stop add][side]: key: number
@@ -2489,6 +2491,24 @@ weir.Timeframe.start: attribute, weir.Expr
 weir.Timeframe.sum: method
 weir.Timeframe.sum(): gives weir.Expr
 weir.Timeframe.sum(x): argument 1, required
+weir.Trade: class
+weir.Trade.bars: attribute
+weir.Trade.best: attribute
+weir.Trade.entries: attribute
+weir.Trade.entry_price: attribute
+weir.Trade.exit_reason: attribute
+weir.Trade.exited: attribute
+weir.Trade.filled: attribute
+weir.Trade.in_position: attribute
+weir.Trade.open_pnl: attribute
+weir.Trade.open_profit: attribute
+weir.Trade.open_r: attribute
+weir.Trade.pending: attribute
+weir.Trade.position: attribute
+weir.Trade.side: attribute
+weir.Trade.stop: attribute
+weir.Trade.target: attribute
+weir.Trade.worst: attribute
 weir.TrainingSet: class
 weir.TrainingSet(features): argument 1, required
 weir.TrainingSet(labels): argument 2, required
@@ -2515,24 +2535,6 @@ weir.TrainingSet.save(*args): any more arguments
 weir.TrainingSet.warmup: method
 weir.TrainingSet.warmup(**kwargs): any more keywords
 weir.TrainingSet.warmup(*args): any more arguments
-weir.Trade: class
-weir.Trade.bars: attribute
-weir.Trade.best: attribute
-weir.Trade.entries: attribute
-weir.Trade.entry_price: attribute
-weir.Trade.exit_reason: attribute
-weir.Trade.exited: attribute
-weir.Trade.filled: attribute
-weir.Trade.in_position: attribute
-weir.Trade.open_pnl: attribute
-weir.Trade.open_profit: attribute
-weir.Trade.open_r: attribute
-weir.Trade.pending: attribute
-weir.Trade.position: attribute
-weir.Trade.side: attribute
-weir.Trade.stop: attribute
-weir.Trade.target: attribute
-weir.Trade.worst: attribute
 weir.TruncatedSnapshotError: exception (SnapshotError, ValueError)
 weir.TruncatedSnapshotError.got: attribute
 weir.TruncatedSnapshotError.needed: attribute
