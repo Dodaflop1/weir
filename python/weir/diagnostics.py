@@ -1151,6 +1151,10 @@ again didn't help. The run then halts (W0947) and closes that position. Or the
 run halted for another reason and couldn't place the stop, or doesn't know its
 level yet.
 
+The strategy may also have ended a position before it gave it a stop, and the
+order that closes it hasn't filled within five seconds. No level is known for a
+stop then. The run says so and goes on: the closing order is still waiting.
+
 With other positions on the account (`dedicated=False`) the run can't tell a stop
 that filled from one that is gone. It then says that the position *may* be
 without its stop, and goes on.

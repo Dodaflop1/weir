@@ -570,6 +570,8 @@ Technical choices, not owner decisions:
 35. **One question decides whether a position is protected:** do the stops in the venue's own list cover it? The run asks at every step, after every change of a stop, and as a halt begins. What is on its way (a late position, a closing order, a report) explains a gap for five seconds. Then the stop is placed again, and if the venue doesn't list it after that, decision 5 applies. A position whose strategy gives it no stop isn't asked about.
 36. **An amendment is looked up right after it is sent.** One for an order the venue hasn't accepted yet does nothing, so the order is replaced. One for an order that was over by then changes nothing in the record.
 37. **Beside other positions on the account a stop that filled can't be told from one that is gone.** It isn't put back, since it could close what others hold. The run says so once (`untold`), and warns with W0985 that the position may be without its stop. It doesn't halt: decision 6 closes nothing in doubt.
+38. **A position whose stop nobody knows is told, not closed.** A strategy that uses stops can end a position at the first step after its entry filled, before it gave the stop. If the order that closes it hasn't filled after five seconds, the run warns (W0985) and goes on.
+39. **A cancel is sent again after five seconds** if the venue still lists the order: one that came before its order did nothing.
 
 ### Owner's decisions, 31 December 2026
 

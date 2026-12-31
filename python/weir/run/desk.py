@@ -73,6 +73,7 @@ class _Instrument:
     naked: str = ""               # why the stop couldn't be
     lacking: int | None = None    # when the position was first seen to be short of its stop
     mended: bool = False          # whether the stop was placed again since then
+    unknown: int | None = None    # when it was first seen to need a stop whose level nobody gave; 0 once that is said
     queued: bool = False          # an order that opens waits for older ones to be over: it is sent between two steps
     closes: bool = False          # a halt closes it
     guard: Order | None = None    # the last stop sent for the position the book holds
@@ -194,6 +195,7 @@ class Desk:
                 self._naked(x)
                 self._trouble(x)
                 self._arrange(x, between=True)
+                self._eased(x)
 
     def _row(self, **cells) -> list:
         return [cells.get(c, self.book_name if c == "book" else "") or "" for c in FILL_COLUMNS]
@@ -334,6 +336,7 @@ class Desk:
         the stop is placed again, and if that can't be done either, the position is bare."""
         if x.flat(x.book) or not (x.naked or not self.behind and self._short(x)):
             x.naked, x.lacking, x.mended = "", None, False
+            self._levelless(x)
             return ""
         now = self.run._time()
         x.lacking = now if x.lacking is None else x.lacking
@@ -365,7 +368,10 @@ class Desk:
             except (ConnectionError, TimeoutError) as e:
                 self._failed(e)
             there = self._there(x)
-            if self.again or there >= abs(x.book) - SAME * x.most:
+            if there >= abs(x.book) - SAME * x.most:
+                x.lacking, x.mended = None, False  # a new gap has its own time
+                return ""
+            if self.again:
                 return ""
             if first and self._doubts(x):  # one just sent that isn't listed may have filled at once
                 self._watch(now + LAG_US)
@@ -375,6 +381,40 @@ class Desk:
         self.run._warn(f"W0985: {_text(x.book)} of {x.name} is without its stop: {why}")
         self.run._event("unprotected", x.t, x.name, f"{_text(x.book)} of {x.name} IS WITHOUT ITS STOP: {why}")
         return why
+
+    def _eased(self, x) -> None:
+        """A gap that was closed before its time was up is over: a new one has its own."""
+        if not x.naked and not x.mended and self._there(x) >= abs(x.book) - SAME * x.most:
+            x.lacking = None
+
+    def _levelless(self, x) -> None:
+        """A strategy that gives stops may be over with a position before it gave this one's, and the order that closes
+        it may wait. Nobody knows a level for a stop, so that is only said. On the bar an entry fills on that is as it
+        should be: its stop comes with the next step."""
+        side = _sign(ZERO if x.flat(x.book) else x.book)
+        if not side or not self.stops or self.behind or x.t is None or x.guard is not None or (
+                x.flat(x.then()) or _sign(x.then()) != side) or _sign(x.model) == side and not any(
+                o.type == "market" and o.reduce_only for o in self._wanted(x)):
+            x.unknown = None
+            return
+        if x.unknown == 0:
+            return
+        now = self.run._time()
+        x.unknown = now if x.unknown is None else x.unknown
+        if now - x.unknown < LAG_US:
+            self._watch(x.unknown + LAG_US)
+            return
+        try:
+            if self._needs(x)[1] <= SAME * x.most:  # it is closed, which is told soon
+                self._watch(now + LAG_US)
+                return
+        except (ConnectionError, TimeoutError) as e:
+            self._failed(e)
+            return
+        x.unknown = 0
+        why = "the strategy ended it before it gave one, and the order that closes it hasn't filled yet"
+        self.run._warn(f"W0985: {_text(x.book)} of {x.name} has no stop: {why}")
+        self.run._event("unprotected", x.t, x.name, f"{_text(x.book)} of {x.name} HAS NO STOP: {why}")
 
     def _watch(self, at) -> None:
         self.watch_at = at if self.watch_at is None else min(at, self.watch_at)
@@ -473,6 +513,7 @@ class Desk:
             # what makes positions smaller goes first
             for x in sorted(todo, key=self._opens):
                 self._arrange(x, between=bool(x.since()))
+                self._eased(x)
         except (ConnectionError, TimeoutError) as e:
             self._failed(e)
 
@@ -1008,6 +1049,7 @@ class Desk:
         self.cancelled.add(oid)
         w.cancelling = True
         call("cancel", self.broker.cancel, oid)
+        self._watch(self.run._time() + LAG_US)  # one that came before its order did nothing, and is sent again
 
     def _change(self, x, base, w, o) -> None:
         """A working order whose level or quantity moved: amended where the venue can, else cancelled and placed
@@ -1325,6 +1367,8 @@ class Desk:
             elif kind in ("joined", "apart"):
                 x = self.of(e["instrument"])
                 x.joined, x.ever = kind == "joined", True
+            elif kind == "unprotected":
+                self.stops = True
             elif kind == "waiting":
                 self.of(e["instrument"]).aside = True
             elif kind == "account":

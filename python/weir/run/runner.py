@@ -342,6 +342,7 @@ class Runner:
                           None if self.limits is None else self.limits._dead_man_us)
         self._desk.limits, self._desk.next_end = self.limits, self._next_end
         self._desk.names = set(self.universe)
+        self._desk.stops = checks._needs(self.strategy)[1]
         if not isinstance(self.source, Feed) or self.source.bars is not self.broker:
             if hasattr(self.broker, "clock"):
                 raise ValueError("a simulated exchange keeps its own time, so its bars must be the run's too: give the "

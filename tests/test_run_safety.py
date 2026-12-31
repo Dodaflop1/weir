@@ -519,6 +519,84 @@ class OrderStates(Safety):
         self.assertEqual((sim._units["A"], [o.left for o in sim._orders.values()]), (50, [50]))
         self.assertEqual(events_of(run.run_dir, "unprotected", "halt"), [])
 
+    def test_a_position_over_before_its_stop_was_known(self):
+        """The strategy exits at the first step after its entry filled, so it never gave a stop, and the closing order
+        waits, for the venue is halted or slow. After five seconds that is said, once, and the run goes on. A strategy
+        without stops, or an exit that fills in time, says nothing."""
+        class Closed(SimExchange):
+            until = 99
+
+            def _match(self, inst, to):
+                if not T0 + 3 * QUARTER <= self.now < T0 + self.until * QUARTER:
+                    super()._match(inst, to)
+        for s, until, latency, says in ((guarded, 99, 0, 1), (guarded, 6, 0, 1), (guarded, 0, 20_000_000, 1),
+                                        (guarded, 0, 3_000_000, 0), (guarded, 0, 0, 0), (told, 99, 0, 0)):
+            sim = Closed(told_bars(12, {1: 1}, out=[2], sl=90.0), bar=BAR)
+            if s is told:
+                @strategy(size=units(100), capital=100_000.0)
+                def s(open: Price, high: Price, low: Price, close: Price, go: weir.Ratio, out: weir.Bool) -> Orders:
+                    return Orders(entry=go, exit=out)
+            sim.until, sim._latency = until, 0
+            run = self.begin(s, sim)
+            for _ in range(2):
+                quiet(run.step)
+            sim._latency = latency
+            with warnings.catch_warnings(record=True) as told_:
+                warnings.simplefilter("always")
+                run.until_end()
+            case = (until, latency)
+            self.assertEqual(sum("W0985: 100.0 of A has no stop" in str(w.message) for w in told_), says, case)
+            e = events_of(run.run_dir, "unprotected")
+            self.assertEqual(len(e), says, case)
+            if says:
+                self.assertLess(int(e[0]["at"]), T0 + 3 * QUARTER + 7_000_000)
+            self.assertEqual(sim._units["A"], 100 if until == 99 else 0)
+            self.assertEqual(events_of(run.run_dir, "halt"), [])
+
+    def test_a_gap_after_a_repair_has_its_own_time(self):
+        """A stop vanished and was placed again. Then that one fills, and its report takes three seconds: the position
+        is flat at the venue, whose positions come late too, and nothing is wrong."""
+        for after in (500_000, 2_000_000, 4_000_000, 7_000_000):
+            sim = SimExchange(told_bars(12, {1: 1}, sl=90.0), bar=BAR, faults=Faults(positions_lag="4s"))
+            run = self.begin(guarded, sim)
+            for _ in range(4):
+                quiet(run.step)
+
+            def filled(sim=sim):
+                sim._report_latency = 3_000_000
+                sim._fill(next(o for o in sim._orders.values() if o.order.type == "stop"), 90.0)
+                sim._at(sim.now + 1_000_000, 3, ("drop",))
+                sim._at(sim.now + 1_100_000, 3, ("back",))
+            sim._on_filled, at = filled, T0 + 5 * QUARTER
+            sim._on_back = lambda sim=sim: (setattr(sim, "connected", True), sim._out.append(Notice("reconnected", sim.now)))
+            sim._orders.clear()
+            sim._at(at + 5_000_000 + after, 3, ("filled",))
+            quiet(run.until_end)
+            self.assertEqual(sim._units["A"], 0)
+            self.assertEqual(events_of(run.run_dir, "halt", "unprotected"), [], after)
+
+    def test_a_cancel_that_comes_before_its_order(self):
+        """Orders take three seconds and cancels none, so one of an order on its way does nothing. It is sent again:
+        no second stop rests, nor one without a position."""
+        class Quick(SimExchange):
+            def cancel(self, order_id):
+                self._call("cancel")
+                self._on_cancel(order_id)
+        sim = Quick(told_bars(12, {1: 1, 6: -1}, sl={0: 95.0, 6: 110.0}), bar=BAR, capabilities=Capabilities(amend=False),
+                    faults=Faults(latency="3s"))
+        run = self.begin(guarded, sim)
+        for _ in range(3):
+            quiet(run.step)
+        x, desk = run._desk.of("A"), run._desk
+        (w,) = desk._mine(x)
+        desk.watch_at = None  # nothing else makes it look
+        desk._replace(x, w.base, w, desk_module.replace(w.order, id=w.order.id.partition(".")[0] + ".9", price="94"))
+        rest = []
+        real = SimExchange._on_price
+        with mock.patch.object(SimExchange, "_on_price", lambda sim_, *a: (rest.append(len(sim_._orders)), real(sim_, *a))):
+            quiet(run.step)
+        self.assertEqual(rest[1], 1)
+
     def test_a_stop_the_venue_has_no_more(self):
         """It is gone, or shrunk, and nothing tells of it. The next step finds that, and five seconds later the stop is
         placed again; if it isn't taken, the run says so and halts. Beside other positions the run can't tell a stop
@@ -628,7 +706,8 @@ class OrderStates(Safety):
     def test_whatever_happens(self):
         """At every moment a position that had a stop has one at the venue, or an order that closes it is under way; and
         there is never more of it than the strategy's size. By the venue's own list it is never short of its stop, or of
-        a part of it, for more than five seconds, or the run says so with W0985. With slow orders, pieces, refusals,
+        a part of it, for more than five seconds, or the run says so with W0985; so with one that is closed before its
+        stop was known. With slow orders, pieces, refusals,
         lost connections, kills, ordinary stops, an equity that can't be read, halted instruments, stops that expire,
         positions that come late, one instrument or two, and an account of its own or not. A run that halts, because
         the venue doesn't take the stop, leaves no position, or says that it does; it goes on from there."""
@@ -675,12 +754,21 @@ class OrderStates(Safety):
                 if o.order.reason in ("sync", "stop", "exit"):
                     self.assertGreaterEqual(before * after, 0, (seed, o.order))
 
-            bare = {}  # instrument -> since when, and the step then
+            bare, levelless = {}, {}  # instrument -> since when, and for the first the step then
 
             def covered(desk, x):
                 """Whether the venue's stops cover what is held. The time counts from when the run could know: it was
                 told, or a step came since."""
                 held, side = sim._units.get(x.name, Decimal(0)), 1 if x.book > 0 else -1
+                since = [e.time_us for e in sim.executed if e.instrument == x.name and e.time_us < x.end]
+                before = x.then() * side > 0 and since  # it was there as the latest step came
+                if not (before and x.guard is None and held * side > 0 and not x.flat(x.book) and any(
+                        o.type == "market" and o.reduce_only for o in desk._wanted(x))):
+                    levelless.pop(x.name, None)
+                elif x.unknown != 0:  # it has no stop, as nobody knows its level, and that wasn't said
+                    ends["no level"] += 1
+                    at = levelless.setdefault(x.name, sim.now)
+                    self.assertLessEqual(sim.now - at, 6_000_000, (seed, x, sim.now))
                 lacks = not x.flat(x.book) and x.guard is not None and any(
                     o.type == "stop" for o in desk._wanted(x)) and min(abs(x.book), held * side) > sim.cover(x.name)
                 if not lacks or set(desk._doubts(x)) & desk.told_of:  # beside others it can't tell, and said so
@@ -698,6 +786,7 @@ class OrderStates(Safety):
                 real_look(desk)
                 if desk.behind or desk.again or not sim.connected:
                     bare.clear()
+                    levelless.clear()
                     return  # nothing can be sent
                 for x in desk.instruments.values():
                     covered(desk, x)
@@ -719,6 +808,7 @@ class OrderStates(Safety):
                     sim.faults = Faults(**faults, crash=sim._calls + rng.randint(20, 200) if kills else None)
                     try:
                         bare.clear()  # a new run finds out for itself
+                        levelless.clear()
                         run = self.begin(goes, sim, d, limits=limits, dedicated=dedicated, **clear)
                         clear = {}
                         if not stops:
@@ -764,7 +854,7 @@ class OrderStates(Safety):
             quiet(replay, d, goes)
         self.assertGreater(looks, 1000)
         self.assertLessEqual({"stop", "closing"}, seen)
-        self.assertGreater(min(ends["stop"], ends["halt"], ends["by hand"]), 3, ends)
+        self.assertGreater(min(ends["stop"], ends["halt"], ends["by hand"], ends["no level"]), 3, ends)
 
     def test_whatever_happens_finds_faults(self):
         """Each of the rules, left out, is found."""
@@ -776,7 +866,8 @@ class OrderStates(Safety):
         def only_working(self_, x):
             return [w.order.id for w in self_._mine(x) if not w.order.reduce_only]
         for name, change in (("_kept", none_open), ("_pending", none_open), ("_pending", only_working),
-                             ("_bared", lambda self_, x: ""), ("_short", lambda self_, x: False)):
+                             ("_bared", lambda self_, x: ""), ("_short", lambda self_, x: False),
+                             ("_levelless", lambda self_, x: None)):
             test = OrderStates("test_a_reversal_out_of_time_whose_close_is_refused" if name == "_kept" else
                                "test_whatever_happens")
             with self.subTest(name), mock.patch.object(desk, name, change), mock.patch.object(
