@@ -7178,7 +7178,9 @@ def _cs_reg_group(params, y, absorb, xs, lanes, out) -> None:
         for k in range(j):
             s += L[j][k] * L[j][k] * D[k]
         D[j] = C[j][j] - s
-        level = LEVEL_TOL * _lane_dot(xs[j], xs[j], lanes)
+        # an absorbed group in which it is constant (one member, say) adds no variation, so none that is rounding
+        live = lanes if absorb is None else [m for m in lanes if xc[j][m] != 0.0]
+        level = LEVEL_TOL * _lane_dot(xs[j], xs[j], live)
         if not (D[j] > PIVOT_TOL * C[j][j] and C[j][j] > level):  # collinear, or constant, or infinite
             if kind == REG_STATUS:
                 for m in lanes:

@@ -438,7 +438,7 @@ The operators, the regression, their Rust kernels and IR 28. IR N is 28 (provisi
 - **Groups are counted from their members' rows.** Every member's row holds its group's size *n*, so the rows holding *n*, over *n*, are the number of groups. No group key is needed.
 - **A group below a regression's floor has the status NaN**, a collinear one 0, a fitted one 1. That is how W0921 and W0922 are told apart.
 - **An infinite exposure fails the pivot test** (its variation is NaN), so its group is counted under W0922, whose message says so. *(Awaits the owner's yes.)* An infinite *y* gives NaN outputs with status 1, and no warning.
-- **An exposure that is constant up to rounding is collinear too.** §3.4's pivot is a share of the exposure's own variation, which rounding alone can make: a constant 0.1 computed row by row gave slopes of about 1e16. So a variation at or below 2⁻⁸⁰ of the exposure's sum of squares, about 1e-12 of its size, gives NaN and W0922. For one exposure this is stricter than 0019's `Cxx ≤ 0`; every fit it lets through keeps 0019's bits. *(Awaits the owner's yes.)*
+- **An exposure that is constant up to rounding is collinear too.** §3.4's pivot is a share of the exposure's own variation, which rounding alone can make: a constant 0.1 computed row by row gave slopes of about 1e16. So a variation at or below 2⁻⁸⁰ of the exposure's sum of squares, about 1e-12 of its size, gives NaN and W0922. For one exposure this is stricter than 0019's `Cxx ≤ 0`; every fit it lets through keeps 0019's bits. With `absorb=`, a group in which the exposure is constant (one member, say) is left out of the sum: it adds no variation. *(Awaits the owner's yes.)*
 - **W0938 names the function the signal calls** (`cs_bucket`), not the op it compiles to.
 - **An output can't be named `_cs_check0`,** or as any other hidden output of its program (W0401). A program without hidden outputs may use the name, so none that ran before stops.
 - **r² with one exposure is clamped to at most 1**, as design 0019's amendment does for `rolling_regression`: on an exact fit the unclamped value can be 1 + 1 ulp.
@@ -456,9 +456,9 @@ The operators, the regression, their Rust kernels and IR 28. IR N is 28 (provisi
 
 - **The last period** ends at the panel's last close in both `entry` modes: there is no open after it. A rebalance on the panel's last timestamp starts no period.
 - **An empty bucket's return is NaN,** and the period is cash in `cumulative()`. So is a spread with an empty side, and the book behind `spread_turnover` holds nothing then.
-- **Rebalances per year** are counted: the periods between the first and the last rebalance, over the years between them. §3.6's median gap gives 365 for weekdays, which have 261, and 8,766 for the hourly bars of a session.
+- **Rebalances per year** are counted: the periods between the first and the last rebalance, over the years between them, rounded from 1 up. §3.6's median gap gives 365 for weekdays, which have 261, and 8,766 for the hourly bars of a session.
 - **The spread's mean, t, Sharpe ratio and `periods` cover the same periods,** those in which both its buckets held something. `cumulative()` still holds cash in the others, so the Sharpe ratio is of the compounded spread without them.
-- **Splits:** the prices must be split-adjusted, or `actions=` takes the table that `backtest(actions=)` does and puts the prices on the first row's shares with `weir.actions.split_column`. Dividends aren't added to the returns. *(Awaits the owner's yes.)*
+- **Splits:** the prices must be split-adjusted, or `actions=` takes the table that `backtest(actions=)` does and puts the prices on the first row's shares with `weir.actions.split_column`. The table's dividends and rolls are ignored, and so is W0911, which is about what a signal knew. *(Awaits the owner's yes.)*
 - **An entry price must be finite and above 0.** Otherwise the instrument is `missed`, and is left out of `ic`.
 - **A panel indexed (instrument, time)** is refused, or warned of where it isn't certain (W0984), as in the functions of 0.9.0.
 - **An instrument in `buckets` that `prices` doesn't have** is `missed`.

@@ -879,7 +879,14 @@ impl Fit {
             }
             d[j] = cc[j][j] - s;
             let x = &e.xs[j * nl..(j + 1) * nl];
-            let level = LEVEL_TOL * lane_dot(x, x, lanes);
+            // an absorbed group in which it is constant (one member, say) adds no variation, so none that is rounding
+            let mut squares = Neumaier::default();
+            for &m in lanes {
+                if e.absorb.is_none() || xc(j)[m] != 0.0 {
+                    squares.add(x[m] * x[m]);
+                }
+            }
+            let level = LEVEL_TOL * squares.value();
             // false for a constant, and for a NaN: an infinite exposure
             let solvable = d[j] > PIVOT_TOL * cc[j][j] && (cc[j][j] > level || planted(Bug::RegNoLevelTest));
             if !solvable && !planted(Bug::RegNoPivotTest) {

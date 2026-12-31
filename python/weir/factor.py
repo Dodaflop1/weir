@@ -43,8 +43,8 @@ def quantile_report(buckets, prices, *, rebalance=None, entry="next_open", signa
     ``periods``: rebalances per year, counted from the first one to the last unless given: about 52 for weekly
     ones, 261 for every weekday.
     ``actions``: the splits, if ``prices`` are the ones that traded: the table that ``backtest(actions=)`` takes.
-    Without it the prices must be split-adjusted, or a 2-for-1 split reads as a loss of half. Dividends aren't
-    added to the returns.
+    Without it the prices must be split-adjusted, or a 2-for-1 split reads as a loss of half. The
+    table's dividends and rolls are ignored: neither is added to the returns.
 
     A period runs from one rebalance to the next, the last one to the panel's
     last timestamp. An instrument without a price to enter at is counted in
@@ -178,8 +178,8 @@ class QuantileReport:
         (the mean over its standard error; the periods don't overlap) and ``periods``, how many it counts: those in
         which the bucket held something, and for the spread those in which both its buckets did. For the spread also
         its Sharpe ratio with Lo's 95% interval, over the same periods (``weir.research.stats`` on the compounded
-        spread), and ``monotonicity``, the rank correlation of the buckets' numbers and their mean returns: 1 when every bucket
-        earned more than the one below it."""
+        spread), and ``monotonicity``, the rank correlation of the buckets' numbers and their mean returns: 1 when
+        every bucket earned more than the one below it."""
         import pandas as pd
 
         from .research import stats
@@ -189,8 +189,9 @@ class QuantileReport:
             n = len(r)
             sd = r.std(ddof=1) if n > 1 else math.nan
             growth = float(np.prod(1.0 + r)) if n and (r > -1.0).all() else 0.0 if n else math.nan
-            rows[name] = {"mean": r.mean() if n else math.nan,
-                          "annualised": growth ** (self.periods / n) - 1.0 if n else math.nan,
+            with np.errstate(over="ignore"):  # a few minutes' gain, held for a year, can be more than a float holds
+                annualised = float(np.float64(growth) ** (self.periods / n)) - 1.0 if n else math.nan
+            rows[name] = {"mean": r.mean() if n else math.nan, "annualised": annualised,
                           "t": r.mean() / (sd / math.sqrt(n)) if sd > 0 else math.nan, "periods": n}
         out = pd.DataFrame(rows).T.astype({"periods": int})
         both = self.spread.notna().to_numpy()  # an empty period is cash in `cumulative`, but no return to judge
@@ -248,7 +249,11 @@ class _Grid:
 def _in_first_shares(prices, actions):
     """``prices`` times the shares that one share at the instrument's first row has become, so a split is no return."""
     from .actions import split_column
-    split = split_column(prices, actions).unstack().sort_index().fillna(1.0)
+    with warnings.catch_warnings():
+        # W0911, an action announced late, is about what a signal knew: the report looks back, and the split was one
+        warnings.filterwarnings("ignore", message="W0911")
+        split = split_column(prices, actions)
+    split = split.unstack().sort_index().fillna(1.0)
     shares = split.cumprod().stack().reindex(prices.index)
     return prices.mul(shares, axis=0)
 
@@ -280,7 +285,8 @@ def _periods_per_year(starts, ends):
         raise ValueError("pass `periods=`, the rebalances per year: these timestamps aren't dates")
     # the last period may be cut short by the panel's end, so it counts only when it is the only one
     n, span = (len(starts) - 1, starts[-1] - starts[0]) if len(starts) > 1 else (1, ends[0] - starts[0])
-    return max(1, round(n * (pd.Timedelta(days=365.25) / span)))
+    rate = n * (pd.Timedelta(days=365.25) / span)
+    return round(rate) if rate >= 1.0 else rate  # 0.5 for a rebalance every two years
 
 
 def _by_period(period, P):

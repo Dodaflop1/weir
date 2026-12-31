@@ -10,6 +10,7 @@ import math
 import os
 import sys
 import unittest
+import warnings
 from unittest import mock
 
 import numpy as np
@@ -254,6 +255,35 @@ class Report(unittest.TestCase):
         session = pd.DatetimeIndex([d + pd.Timedelta(hours=h) for d in weekdays for h in range(10, 17)])
         self.assertAlmostEqual(periods(session), 261 * 7, delta=5)
         self.assertEqual(periods(pd.to_datetime(["2024-01-01", "2024-01-08"])), 52)  # one period
+        self.assertAlmostEqual(periods(pd.to_datetime(["2018-01-01", "2020-01-01", "2022-01-01", "2024-01-01"])), 0.5,
+                               delta=0.001)
+
+    def test_a_gain_too_large_to_annualise(self):
+        """Ten one-minute bars, one bucket up 0.2% a bar: infinite over a year, without an error or a warning."""
+        minutes = pd.date_range("2024-01-02 10:00", periods=10, freq="min")
+        index = pd.MultiIndex.from_product([minutes, ["A", "B"]])
+        up = 100 * 1.002 ** np.arange(10)
+        px = pd.DataFrame({"open": np.column_stack([np.full(10, 50.0), up]).ravel()}, index=index)
+        rep = quantile_report(pd.Series([1.0, 2.0] * 10, index=index), px.assign(close=px["open"]))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            s = rep.summary()
+        self.assertEqual(s.loc["Q2", "annualised"], math.inf)
+        self.assertEqual(s.loc["Q1", "annualised"], 0.0)
+
+    def test_a_late_action_is_no_news_to_a_report(self):
+        days = pd.date_range("2024-01-01", periods=5)
+        index = pd.MultiIndex.from_product([days, ["A", "B"]])
+        px = pd.DataFrame({"open": [100.0, 50.0] * 2 + [50.0, 50.0] * 3}, index=index)
+        table = pd.DataFrame({"instrument": ["A", "B", "B"], "effective": [days[2], days[1], days[3]],
+                              "announced": [days[3], days[1], days[3]], "kind": ["split", "dividend", "roll"],
+                              "value": [2.0, 5.0, 1.5]})
+        with self.assertWarnsRegex(WeirWarning, "W0911"):  # it is late, as a split column says
+            weir.actions.split_column(px, table)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            rep = quantile_report(pd.Series([1.0, 2.0] * 5, index=index), px.assign(close=px["open"]), actions=table)
+        self.assertTrue((rep.returns == 0.0).all().all())  # the dividend and the roll are ignored
 
     def test_the_summary_leaves_out_empty_periods(self):
         """Before a signal has warmed up its buckets are empty: no return, not a return of 0."""

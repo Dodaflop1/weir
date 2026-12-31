@@ -464,6 +464,18 @@ class HandCases(unittest.TestCase):
                 wide = quiet(sig.backtest, section(y, level * (1 + 1e-9 * (np.arange(30) % 3))), engine=engine)
                 self.assertFalse(wide["b0"].isna().any())
 
+    def test_a_large_exposure_alone_in_its_group(self):
+        """It says nothing about the slope, so its size doesn't make the others' spread look like rounding."""
+        rng = np.random.default_rng(4)
+        x, g = rng.normal(size=9), np.array([0.0, 0, 0, 0, 1, 1, 1, 1, 2])
+        y = 2.0 * x + g + 0.01 * rng.normal(size=9)
+        sig = SIGNALS[1, False, True, True]
+        for level in (3e12, 1e13, 1e200):
+            x[8] = level
+            for engine in ("python", "rust"):
+                b = quiet(sig.backtest, section(y, x, g=g), engine=engine)["b0"]
+                self.assertTrue((abs(b - 2.0) < 0.1).all(), (level, engine))
+
     def test_groups_named_by_text(self):
         """``absorb=`` and ``by=`` only ask which instruments share a group, so labels do as well as codes."""
         rng = np.random.default_rng(3)
