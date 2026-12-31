@@ -2239,8 +2239,9 @@ class LivePanel(EventsMixin):
     _splits_by_time = False  # while a warmup feeds: whether it derives the rows' splits from their times
 
     def _feed(self, data, events=None):
-        from . import panel
+        from . import frames, panel
         from .frames import one_column
+        frames.refuse_labels(self.signal.name, data, events or {})
         if panel.kind(data, {}) != panel.LONG:
             raise TypeError("`warmup` takes a long pandas DataFrame indexed by (timestamp, instrument), "
                             "such as a live panel's `log`")

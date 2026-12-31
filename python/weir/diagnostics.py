@@ -979,6 +979,87 @@ A score function of your own can set
 design 0025 uses that.)"""
 
 
+EXPLANATIONS["W0978"] = """Runtime warning: `bar=` looks too short for the data.
+
+`my_set.frame(data, bar="1h")` reads from `bar=` when each row, and so each
+label, is known. With daily bars and `bar="1h"`, a label counts as known 23
+hours too early, and a model can train on it before anyone could.
+
+**The rule.** Weir warns, once per call, when for one instrument
+- at least 90% of its rows, and at least 10, are followed by a gap longer than
+  the bar, and
+- one length of gap is usual: at least 20% of its gaps are exactly that long.
+
+So nights, weekends, holidays and half days don't warn, nor does a stock that
+trades in few of its minutes: its gaps are of many lengths. Daily bars stamped
+when the session opens, with the session's length (`bar="390min"`), don't
+either: a bar of 3 to 24 hours, rows a day apart, and none at midnight in the
+data's own time zone (in UTC without one, where Tokyo's open is midnight).
+
+**What it misses.** A bar that is a little short (`"30D"` for months of 31
+days); a few long bars among many short ones; irregular data, such as ticks;
+a wrong length of 3 hours or more for daily bars stamped at the open.
+
+**When it is wrong.** If every short bar really has a break after it, nothing
+in the data tells it from a wrong `bar=`: one closing auction a day given as
+`"1min"`, a morning and an afternoon bar with lunch between them (Shanghai's two
+bars of two hours, at 09:30 and 13:00), or weekly bars of five days. Then `bar=` is right: silence this code.
+
+The bar can also come from a timeframe or an event input that declares it.
+Give the real length, the longest one where lengths differ."""
+
+
+EXPLANATIONS["W0979"] = """Runtime warning: a label waits for an instrument that stopped.
+
+A label that compares instruments, such as `cs_rank(fwd_return(close, 5))`, is
+known at a timestamp only when the label of every instrument compared there is.
+Until then more data can change it, and a model refitted live would train on
+other ranks than a backtest does.
+
+When an instrument's rows stop before the data does, its last labels never
+come. The data doesn't say why: it delisted, it is halted, or the download
+missed it. So the ranks it takes part in stay unknown, for every instrument, at
+the last timestamps where it has rows: as many as the label looks ahead. The
+warning says how many instruments stop, which one stopped first, and at how many
+timestamps each label is lost.
+
+**A label computed from such a rank** can lose more:
+- `rolling_mean(rank, 3)` is lost while its window holds an unknown rank. So are
+  `rolling_sum`, `rolling_max`, `rolling_min`, `rolling_median`, `rolling_rank`,
+  `rolling_skew` and `rolling_count`;
+- `ffill(rank)` is lost until the next rank that is known;
+- `ema`, `cumsum`, `scan`, the expanding statistics, `rolling_std`,
+  `rolling_var`, `zscore`, `rolling_corr`, `rolling_cov` and
+  `rolling_regression` are lost from the first unknown rank to the end of the
+  data. The first four carry every rank before. The others are updated from row
+  to row and keep a trace of older ranks in their last digits, enough to turn a
+  tie into a place in another rank. Smooth with one of the first list instead,
+  or say what happened to the instrument.
+
+`ts.X` and `ts.y` hold the rows where every label is known, so one lost label
+costs the others their rows too. `cross_validate(label=)` and
+`walk_forward_predict(label=)` use all the rows of the label they are given.
+
+A label that is known doesn't change when more data comes. One exception is
+left: a `rolling_sum` or `rolling_mean` can move in its last digits if values a
+billion times larger have left its window.
+
+**What to do.**
+
+- **It delisted:** add a `_delist` column that is 1 on its last row and 0 on
+  every other. Its last labels then end at that row's close, and the ranks are
+  known.
+- **Rows are missing:** add them.
+- **It left a universe** that you chose by data: keep its rows, and leave it out
+  of the comparison with `among=`. An instrument left out isn't waited for.
+
+It warns once per `frame()` call, and only if a label compares instruments. An
+instrument counts as stopped when the data goes on after its last row for longer
+than it usually pauses: Weir takes the longest gap that ends on each day, and
+of these the 99th percentile. So a stock doesn't warn over a night, a weekend or
+a holiday while coins trade on, if its data holds a pause as long."""
+
+
 EXPLANATIONS["W0980"] = """Runtime warning: an old `exchange_calendars` ends the CME day an hour late.
 
 A `CMES` calendar (or `CME`, `CBOT`, `COMEX` or `NYMEX`, which are the same
@@ -1252,8 +1333,10 @@ Bars are intervals: two bars at one time are usually a file appended twice,
 or bars stamped in local time across a daylight-saving change (the hour
 repeats when the clocks go back). Ticks may share a microsecond (design 0003),
 so only programs that fill on bars check this, and only one instrument's
-data: a panel already refuses a duplicate (timestamp, instrument) pair. Drop
-the duplicates, or stamp the bars in UTC.
+data: a panel already refuses a duplicate (timestamp, instrument) pair. A
+training set's `frame()` gives it for one instrument's rows that repeat a
+whole earlier row, its time and every value. Drop the duplicates, or stamp
+the bars in UTC.
 
 """ + _DATA_CHECKS.format(code="W0930")
 
@@ -1795,3 +1878,70 @@ inputs, the broker checks its stops and targets on them, and the roll stays
 pending; live, the roll's legs are listed again on each of these bars. If the
 wait reaches the old contract's deadline, the position is closed there
 (W0967, reason `expiry`) and the chain moves on to the next contract."""
+
+
+# design 0030 (labels), phase 1: compile time W0108-W0110, runtime W0981 and W0982 (the design's working codes for
+# those two were W0942 and W0943, which design 0025 uses)
+EXPLANATIONS["W0108"] = """Label leak: a value that must be known now is computed from a label.
+
+A label looks ahead: `fwd_return(open, 5, skip=1)` is the return over the
+next rows, known 6 rows later. In a `@weir.training_set` a label is a type of
+its own, and everything computed from it is a label too. So it can't be a
+feature, a signal's output, an order, a portfolio's weight, a filter
+(`among=`), a clock (`on=`), or the width or side of a triple barrier. In a
+pandas frame, where features and labels are columns side by side, one such
+column trains the model on the answer.
+
+`lag` is the way back: `lag(fwd, 6)` of a label known 6 rows later is the
+past return, an ordinary value, and may be a feature. `lag(fwd, 5)` is still
+known one row too late. A label computed across instruments (`cs_rank(fwd)`)
+never becomes an ordinary value, because its rows count one instrument's
+bars and it reads the others': rank a past return instead. Nor does a
+triple-barrier label, which isn't computed by the engine that runs live."""
+
+EXPLANATIONS["W0109"] = """A label whose horizon isn't a fixed number of rows.
+
+Cross-validation drops the training rows whose labels overlap the test rows,
+so it must know how many rows ahead each label looks. That number is fixed
+when the training set is compiled: `lead(x, k)` takes a positive whole
+number, and `triple_barrier` needs `max_bars=`. "The next event"
+(`lead(eps.actual, 1)`) has no such number, and neither has a higher
+timeframe's next bar, whose rows vary with gaps and sessions. A higher
+timeframe can't aggregate a label either: its buckets are spans of time, and
+a label's horizon counts rows. Look ahead on the base rows:
+`lead(close, 5)`, `fwd_return(open, 5, skip=1)`."""
+
+EXPLANATIONS["W0110"] = """A value that can't exist live is used where live needs it.
+
+A training set's labels are known only after their horizon, so a training
+set can't be saved, run live, warmed up, backtested, swept or called inside a
+signal, and its labels (`ts.y`) can't be given to a program as data. Its
+features can: `my_set.features` is an ordinary signal, the one to save and
+to run live beside the model. `my_set.frame(data)` exports both, in separate
+frames.
+
+Predictions from k-fold cross-validation are refused as an event input for
+the same reason: the models that made them were trained on later data. Use
+`weir.ml.walk_forward_predict`, whose models are trained on the past alone."""
+
+EXPLANATIONS["W0981"] = """Runtime warning: a splitter that leaks labels.
+
+A 5-row label shares its prices with the labels of the rows around it. A
+splitter that only looks at positions, such as scikit-learn's `KFold` and
+`TimeSeriesSplit`, leaves rows in the training set whose labels overlap the
+test rows, so the model is scored on answers it has partly seen. On a random
+walk, shuffled k-fold reports about 75% accuracy where the truth is 50%
+(design 0030, §10). The warning counts those training rows, fold by fold;
+the run goes on. `weir.ml.PurgedKFold` and `weir.ml.PurgedWalkForward` drop
+them, and work with scikit-learn through `.bind(ts)`."""
+
+EXPLANATIONS["W0982"] = """Runtime warning: the embargo can't tell how far back a feature or label looks.
+
+`PurgedKFold(embargo="auto")` drops the training rows after each test block
+for as long as the features and the labels look back, which Weir reads from
+their programs (a return divided by a trailing volatility looks back over it).
+Some operators never forget: `ema`, `scan`, `cumsum`, the expanding
+statistics, `ffill`, and what reads an event input. An `ema` counts for the
+rows until a value's weight falls below 1%; the others count only what they
+read on the row itself. The warning names the features and labels, and
+the embargo used. Pass `embargo=` (`"30D"`, or 0 for none) to set it yourself."""
