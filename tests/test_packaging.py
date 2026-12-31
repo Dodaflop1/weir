@@ -239,5 +239,41 @@ class EngineFallback(unittest.TestCase):
         self.assertEqual(len(warned), 1, warned)
 
 
+class PyPIReadme(unittest.TestCase):
+    """PyPI shows the README without the repository around it, so its relative links would lead nowhere there."""
+
+    def setUp(self):
+        if not os.path.exists(os.path.join(ROOT, "scripts", "pypi_readme.py")):
+            self.skipTest("not a source tree")
+        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        import pypi_readme
+        self.m = pypi_readme
+
+    def test_links_pictures_and_headings(self):
+        text = ('[a](docs/a.md#x) [b](#here) [c](https://example.com/c) [`d.py`](examples/d.py) <img src="docs/e.svg" '
+                'alt="e">\n`[f](docs/f.md)`\n```python\nx[0](docs/g)\n```\n')
+        page = "https://github.com/Dodaflop1/weir/blob/v1.2.3"
+        self.assertEqual(self.m.pypi_readme(text, "1.2.3"), (
+            f'[a]({page}/docs/a.md#x) [b]({page}/README.md#here) [c](https://example.com/c) '
+            f'[`d.py`]({page}/examples/d.py) <img '
+            'src="https://raw.githubusercontent.com/Dodaflop1/weir/v1.2.3/docs/e.svg" '
+            'alt="e">\n`[f](docs/f.md)`\n```python\nx[0](docs/g)\n```\n'))
+
+    def test_no_relative_link_is_left_and_every_file_exists(self):
+        with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as f:
+            source = f.read()
+        built = self.m.build(weir.__version__)
+        targets = re.findall(r"\]\(([^()\s]+)\)|<img\b[^>]*?\bsrc=\"([^\"]+)\"", self.m._CODE.sub("", built))
+        self.assertGreater(len(targets), 100)
+        prefix = re.compile(r"https://(github\.com/Dodaflop1/weir/blob|raw\.githubusercontent\.com/Dodaflop1/weir)/v"
+                            + re.escape(weir.__version__) + "/")
+        for a, b in targets:
+            link = a or b
+            self.assertRegex(link, "^https?://")
+            if m := prefix.match(link):
+                self.assertTrue(os.path.exists(os.path.join(ROOT, link[m.end():].split("#")[0])), link)
+        self.assertEqual(len(built.splitlines()), len(source.splitlines()))
+
+
 if __name__ == "__main__":
     unittest.main()
