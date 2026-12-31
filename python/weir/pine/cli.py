@@ -11,6 +11,7 @@ import os
 import sys
 import tempfile
 
+from .lexer import normal
 from .validate import KEPT, record_text
 
 BODY = "# Body: sha256 "
@@ -68,7 +69,7 @@ def edited(path: str) -> str | None:
     """Why the file at ``path`` shouldn't be overwritten, or None: it isn't there, or is as the importer wrote it."""
     try:
         with open(path, encoding="utf-8", newline="") as f:
-            text = f.read()
+            text = normal(f.read())             # git, or an editor, may have changed the line endings
     except FileNotFoundError:
         return None
     except (OSError, UnicodeDecodeError) as ex:
@@ -87,7 +88,7 @@ def foreign(path: str, kind: str) -> str | None:
     wrote (``kind`` is "map" or "validation")."""
     try:
         with open(path, encoding="utf-8", newline="") as f:
-            text = f.read()
+            text = normal(f.read())
         found = json.loads(text)
         if kind == "map":
             ours = isinstance(found, dict) and text == map_text(found) and all(
@@ -181,7 +182,7 @@ def cmd_import(args) -> int:
     out = args.output or ("-" if args.script == "-" else os.path.splitext(args.script)[0] + ".py")
     if out == "-":
         if hasattr(sys.stdout, "reconfigure"):
-            sys.stdout.reconfigure(encoding="utf-8")        # as Python reads the file
+            sys.stdout.reconfigure(encoding="utf-8", newline="\n")        # the file's own bytes, on Windows too
         sys.stdout.write(source)
         return done
     if not args.force and (why := edited(out)):

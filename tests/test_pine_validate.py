@@ -2,6 +2,7 @@
 TradingView's help pages, from the trades of the reference interpreter. No real export is in the repository."""
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -280,6 +281,18 @@ class Formats(Files):
         volume = '//@version=6\nstrategy("T")\nif volume > volume[1]\n    strategy.entry("L", strategy.long)'
         with self.assertRaisesRegex(pine.ExportError, "Volume"):
             self.compare(volume, df, bars=bars_csv(df.drop(columns="volume")))
+
+    def test_line_endings(self):
+        source, df = tools.corpus()["reversal.pine"], prices()
+        trades, bars = trades_csv(source, df).replace("\r\n", "\n"), bars_csv(df).replace("\r\n", "\n")
+        want = self.compare(source, df, trades=trades, bars=bars)
+        self.assertEqual(want.verdict, "matched")
+        for end in ("\r\n", "\r"):
+            v = self.compare(source, df, trades=trades.replace("\n", end), bars=bars.replace("\n", end))
+            self.assertEqual((v.verdict, v.trades), ("matched", want.trades))
+        table = pd.DataFrame({"time": ["2024-01-02"], "open": [1.0], "high": [1.0], "low": [1.0], "close": [1.0]})
+        text = "time,open,high,low,close\n2024-01-02,1.0,1.0,1.0,1.0\n"
+        self.assertEqual(read_bars(table, "UTC")[2], hashlib.sha256(text.encode()).hexdigest())
 
     def test_readers(self):
         df = prices(50)

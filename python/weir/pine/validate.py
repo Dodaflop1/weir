@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .diagnostics import _shown
+from .lexer import normal
 
 HEADER = "# Validated against TradingView: "
 RELATIVE = 1e-6    # of a quantity or a P&L, after the rounding TradingView prints
@@ -101,7 +102,7 @@ def record_text(found: dict) -> str:
 def _table(source, what: str) -> tuple[list, list, str]:
     """(columns, rows of text, hash) of a CSV file or a DataFrame."""
     if hasattr(source, "columns"):
-        text = source.to_csv(index=False)
+        text = source.to_csv(index=False, lineterminator="\n")
     else:
         with open(source, "rb") as f:
             data = f.read()
@@ -111,7 +112,7 @@ def _table(source, what: str) -> tuple[list, list, str]:
             raise ExportError(f"the {what} file is not UTF-8 text") from None
     digest = hashlib.sha256(text.encode() if hasattr(source, "columns") else data).hexdigest()
     try:
-        rows = [r for r in csv.reader(io.StringIO(text)) if any(c.strip() for c in r)]
+        rows = [r for r in csv.reader(io.StringIO(normal(text))) if any(c.strip() for c in r)]
     except csv.Error as ex:
         raise ExportError(f"the {what} file is not a table of comma-separated values: {ex}") from None
     if not rows:

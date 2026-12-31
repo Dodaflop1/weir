@@ -2,7 +2,7 @@
 
     from weir import pine
 
-    t = pine.translate(open("script.pine").read())
+    t = pine.translate(open("script.pine", encoding="utf-8").read())
     print(t.report())          # what was refused, and why; the coverage line
     t.source                   # the Weir file's text, or None if the script was refused
     t.make()                   # the strategy, compiled from that text

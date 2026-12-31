@@ -22,7 +22,7 @@ from . import parser as P
 from .analysis import Analyzer, E, Loop, Options, Order, Set, bads, leaves, reads, slice_script, walk, writes
 from .diagnostics import PineDiagnostic, render_pine
 from .emit import IMPORTER_VERSION, RESERVED, UnitError, Writer, file_label, plain, ranges
-from .lexer import PineSyntaxError, Span, find_version, source_lines
+from .lexer import PineSyntaxError, Span, find_version, source_lines, normal
 from .orders import Orders, settings, tainted
 from .ssa import Program
 
@@ -633,7 +633,7 @@ def translate(source, *, name="script.pine", tick=None, point_value=None, bar=No
     check_facts(bar, calendar, tz, session)
     options = Options(float(tick) if tick is not None else None, float(point_value) if point_value is not None else None,
                       bar, calendar, tz, session)
-    return _Import(source, name, options, partial, line_comments).run()
+    return _Import(normal(source), name, options, partial, line_comments).run()
 
 
 __all__ = ["Coverage", "Translation", "translate"]
