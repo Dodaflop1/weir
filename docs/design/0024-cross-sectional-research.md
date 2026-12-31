@@ -1,6 +1,6 @@
 # Design: cross-sectional research operators and a quantile-spread report (LUC-85)
 
-Status: **Approved (owner, 11 Dec 2026)**, with every recommended answer to §8's questions accepted; the answers are recorded there. Proposed in LUC-85 (8 December 2026) and revised the same day after review. **Phases 1 to 3 are built** (IR 28; [§11](#11-phases-1-to-3-as-built)), and phase 4, the report and case study 2 ([§12](#12-phase-4-as-built)). A throwaway prototype (§9, not committed) checked the bucket rule against case study 2 and pandas, compared three winsorising rules on outliers, and measured the regression solve against exact arithmetic.
+Status: **Approved (owner, 11 Dec 2026)**, with every recommended answer to §8's questions accepted; the answers are recorded there. Proposed in LUC-85 (8 December 2026) and revised the same day after review. **Phases 1 to 3 are built** (IR 32; [§11](#11-phases-1-to-3-as-built)), and phase 4, the report and case study 2 ([§12](#12-phase-4-as-built)). A throwaway prototype (§9, not committed) checked the bucket rule against case study 2 and pandas, compared three winsorising rules on outliers, and measured the regression solve against exact arithmetic.
 
 It extends [design 0004](0004-cross-sectional.md) (`cs_*`, `Category`, `by=`, `among=`), feeds [design 0015](0015-portfolio-broker.md)'s `@portfolio`, and shares the regression conventions of the approved [design 0019](0019-indicators.md) (§3.2 there; on branch `luc-80-indicators-design` until it merges).
 
@@ -432,7 +432,7 @@ The error grows like 1 / min(Dⱼ/Cⱼⱼ), as the last column shows. The pivot 
 
 ## 11. Phases 1 to 3 as built
 
-The operators, the regression, their Rust kernels and IR 28. IR N is 28 (provisional: the final number is taken at the merge), and the codes are the ones §2's D11 names. What the text above left open, or what the build made concrete:
+The operators, the regression, their Rust kernels and IR 32. IR N is 32, and the codes are the ones §2's D11 names. What the text above left open, or what the build made concrete:
 
 - **The hidden outputs (D9)** come after the signal's own, in the program and so in a saved file: a Rust or C user sees them, named `_cs_check0`, `_cs_check1`, and so on. *(Awaits the owner's yes.)* A program has them when it uses `min_count=` above 1, `cs_bucket`, `cs_winsorize` with a tail above 0, or a regression, and an output reads the result. `min_count=1` compiles to the operator alone.
 - **Groups are counted from their members' rows.** Every member's row holds its group's size *n*, so the rows holding *n*, over *n*, are the number of groups. No group key is needed.

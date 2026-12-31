@@ -177,11 +177,11 @@ FUTURES_IR_VERSION = 26
 # of an exit part-filled at the open pays the bar's funding (LUC-178). Such a program is IR 27 by `save()` and
 # `to_text()` alike, whatever else it has; every other program keeps its version and its text.
 CORRECTED_IR_VERSION = 27
-# IR 28 adds the cross-sectional research operators (design 0024): `cs_quantile`, `cs_std`, `cs_winsorize` and
+# IR 32 adds the cross-sectional research operators (design 0024): `cs_quantile`, `cs_std`, `cs_winsorize` and
 # `cs_bucket`, each with the three args of every cs op, and `cs_reg`, a regression across instruments. A program with
-# one is IR 28 by `save()` and `to_text()` alike, whatever else it has; every other program keeps its version and its
+# one is IR 32 by `save()` and `to_text()` alike, whatever else it has; every other program keeps its version and its
 # text (`min_count=` compiles to older ops).
-CS_RESEARCH_IR_VERSION = 28
+CS_RESEARCH_IR_VERSION = 32
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
@@ -204,7 +204,7 @@ ARITY = {
     # cross-sectional ops (design 0004): (value, by, among); an empty by / among slot is a constant NaN
     "cs_rank": 3, "cs_mean": 3, "cs_demean": 3, "cs_zscore": 3, "cs_count": 3, "cs_top": 3, "cs_bottom": 3,
     "cs_sum": 3,
-    # design 0024 (IR 28; see `expr.CS_0024`), params: (q, interpolation), (ddof), (lower, upper), (k)
+    # design 0024 (IR 32; see `expr.CS_0024`), params: (q, interpolation), (ddof), (lower, upper), (k)
     "cs_quantile": 3, "cs_std": 3, "cs_winsorize": 3, "cs_bucket": 3,
     # and the regression, (y, by, among, absorb, x1 .. xp), params (kind, exposure, p, min): 4 + p args
     "cs_reg": None,
@@ -442,7 +442,7 @@ class IR:
         ``absent="hold"`` (LUC-176) and a strategy with capacity, funding and
         a stop, target or breakeven (LUC-178) are IR 27, whatever else they
         have. A program with a cross-sectional operator of design 0024
-        (``cs_bucket``, ``cs_winsorize``, ...) is IR 28, whatever else it has."""
+        (``cs_bucket``, ``cs_winsorize``, ...) is IR 32, whatever else it has."""
         if self.cs_research:  # design 0024
             lines = [f"weir-ir {CS_RESEARCH_IR_VERSION}", *self.declarations()]
         elif self.corrected:  # LUC-176, LUC-178
@@ -645,7 +645,7 @@ class IR:
     @cached_property
     def cs_research(self) -> bool:
         """Whether the program uses an operator of design 0024 (`cs_quantile`, `cs_std`, `cs_winsorize`,
-        `cs_bucket`, `cs_reg`; IR 28)."""
+        `cs_bucket`, `cs_reg`; IR 32)."""
         return any(n.op in CS_0024 for n in self.walk())
 
     @cached_property
@@ -2301,7 +2301,7 @@ class Signal:
         calendar. A portfolio with ``absent="hold"`` (LUC-176) and a strategy
         with capacity, funding and a stop, target or breakeven (LUC-178) are
         IR 27, whatever else they have, and a program with a cross-sectional
-        operator of design 0024 (``cs_bucket``, ...) is IR 28. A program with
+        operator of design 0024 (``cs_bucket``, ...) is IR 32. A program with
         ``min_count=`` or one of those operators has outputs named
         ``_cs_check0``, ... after its own: the group sizes, and whether each
         regression was solved, which a backtest here reads for its warnings
@@ -2371,7 +2371,7 @@ class Signal:
         ``derived``) among the declarations, where the fingerprint doesn't read them."""
         from . import __version__
         from . import calendars as cals
-        version = (CS_RESEARCH_IR_VERSION if self.ir.cs_research  # design 0024: IR 28
+        version = (CS_RESEARCH_IR_VERSION if self.ir.cs_research  # design 0024: IR 32
                    else CORRECTED_IR_VERSION if self.ir.corrected  # LUC-176, LUC-178: IR 27
                    else FUTURES_IR_VERSION if self.ir.futures is not None  # design 0038: IR 26
                    else ACCOUNT_RULES_IR_VERSION if self.ir.account_rules else CALENDAR_IR_VERSION)  # 0037: IR 25

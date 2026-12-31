@@ -124,7 +124,7 @@ pub enum Kind {
     Operators,
     /// A panel signal with design 0040's operators: each lane keeps its own state.
     PanelOperators,
-    /// A panel signal with design 0024's cross-sectional research ops (IR 28), regressions among them.
+    /// A panel signal with design 0024's cross-sectional research ops (IR 32), regressions among them.
     PanelResearch,
     /// A strategy whose broker has percent costs (IR 21, design 0039): bit 8 of the flag word, the fractions at
     /// the edges of their range, off-grid constants on a tick grid, and the other blocks now and then.
@@ -196,7 +196,7 @@ struct Gen<'a> {
     node_line: Vec<usize>,
     /// Design 0019's rolling ops may be drawn (IR 14).
     rolling: bool,
-    /// Design 0024's cross-sectional ops may be drawn (IR 28).
+    /// Design 0024's cross-sectional ops may be drawn (IR 32).
     research: bool,
     /// Design 0040's operators may be drawn (IR 20).
     operators: bool,
@@ -933,7 +933,7 @@ impl Gen<'_> {
         self.push(format!("{op} 3 {x} {by} {among} {params}"))
     }
 
-    /// An op of design 0024 (IR 28).
+    /// An op of design 0024 (IR 32).
     fn cs_research(&mut self, x: usize, by: usize, among: usize) -> usize {
         const TAILS: [&str; 5] = ["0.0", "0.01", "0.1", "0.29", "0.49"];
         let (op, params) = match self.rng.below(6) {
@@ -957,7 +957,7 @@ impl Gen<'_> {
 }
 
 /// A random valid program of `kind` (IR 7, IR 8 for a panel strategy, IR 9
-/// for a portfolio, IR 10 with a broker that has two exit slots, IR 11 with a portfolio on a tick grid, IR 12 or 13 with timeframes, IR 14 with design 0019's rolling ops, IR 15 with capacity brokers, IR 16 with margin and financing brokers, IR 19 with entry-orders brokers, IR 20 with design 0040's operators, IR 21 with percent-costs brokers, IR 22 with trade-management brokers, IR 28 with design 0024's cross-sectional ops). Its inputs are numbered values, then a timestamp `t`; a
+/// for a portfolio, IR 10 with a broker that has two exit slots, IR 11 with a portfolio on a tick grid, IR 12 or 13 with timeframes, IR 14 with design 0019's rolling ops, IR 15 with capacity brokers, IR 16 with margin and financing brokers, IR 19 with entry-orders brokers, IR 20 with design 0040's operators, IR 21 with percent-costs brokers, IR 22 with trade-management brokers, IR 32 with design 0024's cross-sectional ops). Its inputs are numbered values, then a timestamp `t`; a
 /// strategy's and a portfolio's are `open`, `high`, `low`, `close`, then `t`.
 pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
     let capacity = matches!(kind, Kind::Capacity | Kind::PanelCapacity);
@@ -1018,7 +1018,7 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
         outs
     };
     let version = match kind {
-        Kind::PanelResearch => 28,
+        Kind::PanelResearch => 32,
         Kind::Account => 25,
         Kind::Management | Kind::PanelManagement => 22,
         Kind::CostSeries | Kind::PanelCostSeries => 23,

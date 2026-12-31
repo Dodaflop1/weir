@@ -77,16 +77,16 @@ use crate::stream::run_row;
 /// `_expire`) and four outputs. IR 27 marks two corrections, so that a
 /// program saved before keeps its results (design 0042, D9): a portfolio's
 /// absent rule 2 (LUC-176, `portfolio::HOLD_WHOLE_VERSION`) and bit 13 of the
-/// broker's flag word (LUC-178, `broker::REST_FUNDING_VERSION`). IR 28 adds
+/// broker's flag word (LUC-178, `broker::REST_FUNDING_VERSION`). IR 32 adds
 /// the cross-sectional research ops (design 0024, `CS_RESEARCH_VERSION`):
 /// `cs_quantile`, `cs_std`, `cs_winsorize` and `cs_bucket`, with the three
 /// args of every `cs_*` op, and `cs_reg`, a regression with
 /// `(y, by, among, absorb, x1 .. xp)`.
 pub(crate) const MIN_VERSION: u32 = 1;
-pub(crate) const MAX_VERSION: u32 = 28;
+pub(crate) const MAX_VERSION: u32 = 32;
 
 /// The first version with `CS_RESEARCH_OPS` (design 0024, phase 3).
-pub(crate) const CS_RESEARCH_VERSION: u32 = 28;
+pub(crate) const CS_RESEARCH_VERSION: u32 = 32;
 
 /// The first version with futures chains (design 0038, phase 3): the `chain` section and the broker's roll block
 /// (bit 12 of its flag word, `broker::ROLL_VERSION`).
@@ -115,7 +115,7 @@ pub(crate) const DECLS_VERSION: u32 = 7;
 const CS_OPS: [&str; 9] =
     ["cs_rank", "cs_mean", "cs_demean", "cs_zscore", "cs_count", "cs_top", "cs_bottom", "cs_sum", "cs_account"];
 
-/// The cross-sectional ops of IR 28 (design 0024).
+/// The cross-sectional ops of IR 32 (design 0024).
 const CS_RESEARCH_OPS: [&str; 5] = ["cs_quantile", "cs_std", "cs_winsorize", "cs_bucket", "cs_reg"];
 
 fn is_cs(op: &str) -> bool {
@@ -1510,7 +1510,7 @@ fn parse_flatby(ln: usize, line: &str, lines: &mut Lines, id: usize, tables: &[T
 
 /// A `cs_*` node: three args `(x, by, among)`, where an empty slot is a
 /// constant NaN, and its parameters: `pct` (0 or 1) for `cs_rank`, `n` for
-/// `cs_top` / `cs_bottom`, `ddof` for `cs_zscore`, none for the others. IR 28's
+/// `cs_top` / `cs_bottom`, `ddof` for `cs_zscore`, none for the others. IR 32's
 /// (design 0024): `q` and the interpolation for `cs_quantile`, `ddof` for
 /// `cs_std`, the two tails for `cs_winsorize` and `k` for `cs_bucket`.
 fn make_cs(op: &str, args: &[usize], params: &[f64], ops: &[Op], ln: usize) -> Res<Op> {

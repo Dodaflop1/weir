@@ -7,7 +7,7 @@
   formula, the ``cs_rank`` thresholds of case study 2 and ``pd.qcut``.
 * **The guarantees** on random panel programs: two schedules, backtest == live, dense == long, causal on both axes.
 * **Rust == Python** (phase 3) on the same programs, as a backtest and live, and on every op with every option.
-* **Goldens and compatibility.** The files of ``tests/golden/v28_panel_cs_research`` still describe their program, and
+* **Goldens and compatibility.** The files of ``tests/golden/v32_panel_cs_research`` still describe their program, and
   older programs keep their text, fingerprint and bits (``tests/cs_research_compat.py``).
 * **Hand cases**, the diagnostics W0228, W0301 and W0921, and **planted bugs**, each caught and reverted.
 """
@@ -486,7 +486,7 @@ class Rust(unittest.TestCase):
 
 
 class Goldens(unittest.TestCase):
-    """``tests/golden/v28_panel_cs_research*`` were written once from ``cs_research_golden_program`` by the Python
+    """``tests/golden/v32_panel_cs_research*`` were written once from ``cs_research_golden_program`` by the Python
     engine; the Rust engine is checked against them by ``cargo test``."""
 
     def lines(self, name) -> list:
@@ -495,13 +495,13 @@ class Goldens(unittest.TestCase):
 
     def test_the_program_still_compiles_to_the_file(self):
         import cs_research_golden_program as g
-        old = [x for x in self.lines(f"{g.v28_panel_cs_research.name}.weir-ir") if not x.startswith("writer ")]
-        new = [x for x in g.v28_panel_cs_research.saved_ir().splitlines() if not x.startswith("writer ")]
+        old = [x for x in self.lines(f"{g.v32_panel_cs_research.name}.weir-ir") if not x.startswith("writer ")]
+        new = [x for x in g.v32_panel_cs_research.saved_ir().splitlines() if not x.startswith("writer ")]
         self.assertEqual(new, old)
 
     def test_one_instrument_still_gives_the_bits(self):
         import cs_research_golden_program as g
-        sig = g.v28_panel_cs_research
+        sig = g.v32_panel_cs_research
         cols = g.single()
         out = engine_py.PyProgram(sig.ir, sig.program_text).batch(cols)
         golden = self.lines(f"{sig.name}.golden")
@@ -513,7 +513,7 @@ class Goldens(unittest.TestCase):
 
     def test_the_python_engine_still_gives_the_bits(self):
         import cs_research_golden_program as g
-        sig = g.v28_panel_cs_research
+        sig = g.v32_panel_cs_research
         cols, presence = g.panel()
         cube = g.run(engine_py.PyProgram(sig.ir, sig.program_text))
         golden = self.lines(f"{sig.name}.panel-golden")
@@ -822,7 +822,7 @@ class ShortGroups(unittest.TestCase):
 
         sig = Signal(prog)
         text = sig.saved_ir()
-        self.assertTrue(text.startswith("weir-ir 28\n"))
+        self.assertTrue(text.startswith("weir-ir 32\n"))
         self.assertIn("\nlabel 0 b\n", text)
         self.assertEqual(weir.snapshot.fingerprint(text), weir.snapshot.fingerprint(sig.program_text()))
         if weir.engine() == "rust":
@@ -838,7 +838,7 @@ class ShortGroups(unittest.TestCase):
         def new(a: Ratio):
             return cs_std(a)
 
-        self.assertTrue(Signal(new).ir.to_text().startswith("weir-ir 28\n"))
+        self.assertTrue(Signal(new).ir.to_text().startswith("weir-ir 32\n"))
 
     def test_strategies_portfolios_and_sweeps(self):
         rng = np.random.default_rng(0)
