@@ -70,9 +70,8 @@ class TheLimits(Halts):
             sim = SimExchange(told_bars(10, {3: 1}), bar=BAR)
             _, d = self.halted(told, sim, kw, broker=sim, limits=Limits(**{kw: most - 0.5}))
             self.assertEqual(sim.received, [])
-        # both halves of a reversal are one order
-        self.halted(flips, told_bars(10, {1: 1, 5: -1}), "the entry order of A decided at 2024-01-01T01:15:00.000000Z "
-                    "is 200.0, above 150.0", limits=Limits(max_order=150))
+        # of a reversal, only what it opens counts
+        self.run_it(flips, told_bars(10, {1: 1, 5: -1}), bar=BAR, limits=Limits(max_order=100))
 
     def test_the_other_sizing_rules(self):
         """Sized at the close it is decided on; ``risk()`` can't be, and is refused."""
@@ -132,11 +131,19 @@ class TheLimits(Halts):
         self.assertEqual({o.order.reason: o.order.instrument for o in sim._orders.values()}, {"stop": "A"})
 
     def test_a_position_without_a_stop_is_said(self):
-        """The step that trips is not sent, so the stop of a trade it opened isn't at the venue."""
+        """A trade opened on the very bar that trips: its stop is sent. If the venue doesn't take that either, and
+        refuses to close the position, the halt says so."""
         sim = SimExchange(told_bars(12, {1: 1}, sl=90.0, prices={2: (100.0, 101.0, 99.0, 101.0)}), bar=BAR)
-        self.halted(guarded, sim, "open: 100 of A WITHOUT A STOP AT THE VENUE|open: 100.0 of A WITHOUT A STOP",
-                    broker=sim, limits=Limits(max_order_notional=10_050))
-        self.assertEqual([o.reason for o in sim.received], ["entry"])
+        limits = Limits(max_loss=0.5, dead_man="16min")
+        for refuse, says, sent in (((), "open: 100.0 of A. ", ["entry", "stop"]), (
+                ("stop", *["sync"] * 9), "STILL OPEN: 100.0 of A, with its stop at the venue", None), (
+                (*["stop"] * 9, *["sync"] * 9), "STILL OPEN: 100.0 of A WITHOUT A STOP AT THE VENUE", None)):
+            sim = Pieces(told_bars(12, {1: 1}, sl=90.0), bar=BAR, refuse=refuse)
+            with mock.patch.object(limits_module.Watch, "step", lambda self, t, *a: [] if t < T0 + 2 * QUARTER else [
+                    limits_module.Trip(t, "max_order", 1.0, "max_order: planted")]):
+                self.halted(guarded, sim, says, broker=sim, limits=limits, calendar="24/7")
+            if sent:
+                self.assertEqual([o.reason for o in sim.received], sent)
 
     def test_max_session_loss(self):
         """A loss of yesterday doesn't count today. The session is a UTC day, or the calendar's."""
@@ -283,12 +290,12 @@ class TheLimits(Halts):
             down = False
 
             def _call(self, name, reach=True):
-                self.down |= name == "cancel" and not getattr(self, "back", False)
+                self.down |= name == "submit" and len(self.received) == 2 and not getattr(self, "back", False)
                 if self.down and name not in ("poll", "connect", "instrument", "time"):
                     raise ConnectionError("no route")
                 super()._call(name, reach)
         sim = Cut(falling(sl=10.0), bar=BAR)
-        e, d = self.halted(guarded, sim, "THE ORDERS COULDN'T BE CANCELLED; STILL OPEN: 100.0 of A", broker=sim,
+        e, d = self.halted(guarded, sim, "STILL OPEN: 100.0 of A, with its stop at the venue; submit: no route", broker=sim,
                            limits=Limits(max_loss=250.0))
         self.assertEqual(sim._units["A"], 100)
         sim.down, sim.back = False, True
@@ -551,7 +558,7 @@ class WaysPast(Halts):
             self.assertEqual((sim._units["A"], sim._orders), (0, {}))
 
     def test_two_runs_on_one_account(self):
-        """A halt, flattening or not, leaves the other run's orders alone; on an account of its own it takes all."""
+        """A halt, flattening or not, leaves the other run's orders alone."""
         for flatten in (False, True):
             for dedicated in (False, True):
                 sim = SimExchange(told_bars(30, {1: 1}, sl=90.0), bar=BAR)
@@ -562,7 +569,7 @@ class WaysPast(Halts):
                 halting.ask(run.run_dir, flatten)
                 with self.assertRaises(Halted):
                     quiet(run.until_end)
-                self.assertEqual("other.0" in sim._orders, not dedicated)
+                self.assertIn("other.0", sim._orders)
                 self.assertEqual(sim._units["A"], 0 if flatten else 100)
 
     def test_a_fill_that_crosses_the_halt(self):
@@ -645,7 +652,7 @@ class WaysPast(Halts):
                 self.assertEqual(sim.executed, [])
                 self.assertEqual({o.reason for o in sim.received}, {"entry"})
                 self.assertGreater(len(sim.received), 1)  # it is there again once the cost is
-                self.assertEqual(len(sim._orders), 1)
+                self.assertEqual(len(sim._orders), 0)  # taken back as the run ends
                 quiet(replay, d, rests)
 
     def test_an_old_resting_entry(self):
@@ -678,15 +685,11 @@ class PlantedHoles(Halts):
         def blind(self_, *args):
             self_.unchecked = False
 
-        def all_orders(self_, flatten):
-            self_.broker.cancel_all(keep_reduce_only=not flatten)
-            return []
         for what, name, change, test in (
                 (Desk, "let_go", lambda self_: None, "test_the_order_that_reached_the_limit_after_a_clear"),
                 (Desk, "_within", lambda *a: None, "test_the_runners_own_order_is_checked"),
                 (Desk, "_check_equity", blind, "test_an_equity_that_cannot_be_read"),
                 (Desk, "_fresh", lambda *a: True, "test_an_old_resting_entry"),
-                (Desk, "_to_cancel", all_orders, "test_two_runs_on_one_account"),
                 (Desk, "_distrust", lambda *a: None, "test_executions_that_cannot_be"),
                 (Runner, "_doubt_old_costs", lambda *a: None, "test_an_entry_that_waits_for_a_newer_cost"),
                 (runner_module, "unfinished", lambda *a: False, "test_a_halt_cut_short_before_it_said_flatten"),

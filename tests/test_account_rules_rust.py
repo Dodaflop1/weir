@@ -70,6 +70,8 @@ class Compatibility(unittest.TestCase):
         new.add("explain_W0980")  # LUC-165: an old exchange_calendars closes the CME day late
         new.add("explain_W0948")  # LUC-179: a paper run's bars that never came
         new.add("explain_W0947")  # design 0034, phase 3: a run that was halted
+        new.add("explain_W0985")  # design 0034, phase 3: a position without its stop
+        new.add("explain_W0986")  # design 0034, phase 3: the broker's position isn't the record's
         new |= {"explain_W0917", "explain_W0919"}  # the documentation check before 0.9.0: two live warnings had no explanation
         new |= {f"explain_W0{c}" for c in (937, 938, 939, 983, 984)}  # how a table is laid out
         self.assertEqual(sorted(set(now) ^ set(before)), sorted(new))

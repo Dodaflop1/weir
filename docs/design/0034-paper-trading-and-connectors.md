@@ -115,7 +115,7 @@ The Assembler's open timestamp is not state (0006 §11): ticks buffered there at
 
 ### 3.4 Limits and halts
 
-- **`max_order`**: the largest quantity, or notional at the decision close, of any one order. Checked on every intent of a step before any is sent.
+- **`max_order`**: the largest quantity, or notional at the decision close, that any one order may open. Checked on every intent of a step before any is sent. What only closes a position is never held up by it (owner, 31 December 2026).
 - **`max_loss`**: the largest fall of the model's equity from the run's start (`max_loss`) and from the session's start (`max_session_loss`), absolute or as a fraction. With a real broker the same thresholds are also checked on the venue's reported equity; that check is journalled with the value it read, since a replay can't recompute it.
 - **`dead_man`**: the longest time without a processed bar while the calendar says the market is open. Where the venue has a cancel-all-after timer, the connector declares it and the runner renews it every step, so the venue cancels the resting entries of a process that has died. Where it doesn't, this is what protects a dead process: **0014's brackets are resting orders at the venue**, so a position keeps its last stop when the runner is gone. A trailing stop stops trailing, and a strategy exit doesn't happen: the dead-man's job is to make that state short and visible, and `weir halt RUN --flatten` ends it (below).
 - **The operator: `weir halt RUN [--flatten]`.** It must work when the runner is healthy, hung or dead, so it has three stages:
@@ -124,13 +124,13 @@ The Assembler's open timestamp is not state (0006 §11): ticks buffered there at
   3. **Act.** Holding the lock, it restores nothing and steps nothing. It loads the broker's secrets by D12's lookup (so it must be run where they are available, and names any that are missing), connects, cancels the resting entries, and with `--flatten` cancels everything and closes the book's positions with reduce-only market orders. It records the executions that come back, journals the halt, and leaves the run latched.
 - **A hung loop also ends itself.** Every connector call takes a timeout (part of the contract, tested by the conformance kit). A watchdog thread, which does nothing but watch the loop's heartbeat, ends the process when the loop has not come round for `dead_man`: the lock is freed, the venue-side timer or the resting protective orders hold the position, and stage 2 is not needed. It never calls the connector, so D2's single order of effects holds.
 
-**A halt** is journalled first, then acted on: no new order is sent; resting entry orders are cancelled; protective exits (stops and targets of open positions) are left working. After `max_loss`, or with `--flatten`, everything is cancelled and every position closed at market. The run exits with code 7 and **W0947**, naming the limit, the step and the value. It stays halted: `weir run` refuses the directory until `weir run RUN --clear-halt`, an explicit act that is journalled. After a flatten the book no longer holds what the model holds, so each instrument rejoins by §3.5's rule.
+**A halt** is journalled first, then acted on: no new order is sent; resting entry orders are cancelled; protective exits (stops and targets of open positions) are left working, and those of the step that tripped are sent, with its other closing orders (owner, 31 December 2026). After `max_loss`, or with `--flatten`, everything is cancelled and every position closed at market. The run exits with code 7 and **W0947**, naming the limit, the step and the value. It stays halted: `weir run` refuses the directory until `weir run RUN --clear-halt`, an explicit act that is journalled. After a flatten the book no longer holds what the model holds, so each instrument rejoins by §3.5's rule.
 
 **In a paper run a halt stops the run and records the model's open positions at their last close.** The paper broker can't fill a flatten: the model has no such order, and inventing its fills would be D1's second simulator. A fuse that trips in paper is a finding about the limits or the strategy, not a simulated outcome. `Limits.check(result)` applied to the strategy's backtest shows beforehand whether the limits would ever have tripped on history.
 
 ### 3.5 The book and the model (real brokers only)
 
-The **book** is the sum of this run's own executions, by instrument, from the execution record. It is not the account's position: an account can hold other things. With `dedicated = true` in the configuration the runner also checks the book against the venue's `positions()` and treats a difference as a divergence.
+The **book** is the sum of this run's own executions, by instrument, from the execution record. It is not the account's position: an account can hold other things. A run has its instruments to itself on the account (`dedicated = true`, the default since the owner's decision of 31 December 2026): it refuses to start beside anything else in them, checks the book against the venue's `positions()`, and halts on a difference that isn't its own. With `dedicated = false` it does neither.
 
 An instrument is **in sync** when the model and the book are both flat, or the book's position has the same sign as the model's and is no larger in size, and every working order the model wants is at the venue.
 
@@ -388,7 +388,7 @@ The rest are technical choices made in the build, not owner decisions:
 
    | Order | Anchor | Reason in the key |
    |---|---|---|
-   | an entry, and the closing half of a reversal (one order) | the bar it was first listed on, for as long as every bar lists it and the broker holds it | `entry` |
+   | an entry, and both halves of a reversal (one order in the model's record; at a broker two, `base.N` and `base.N.1`, by the owner's decision of 31 December 2026) | the bar it was first listed on, for as long as every bar lists it and the broker holds it | `entry` |
    | a market exit | the bar it was first listed on | `exit` |
    | a stop, a target, a carried rest (0021), also one that fills on its entry's own bar (0036, D6) | the entry's anchor | `stop`, `target`, `rest` |
    | an account rule's level (0037), also one that fills on its entry's own bar | the entry's anchor | `account_level` |
@@ -535,8 +535,8 @@ Technical choices, not owner decisions:
 1. **Out of sync, stops, targets and exits of what the book still holds stay at the venue.** §3.5 says that the runner cancels the instrument's orders and sends one reduce-only order down to the model's position, and §3.3 that a protective order is re-placed whenever the book holds a position. Both are kept: entries are cancelled, the excess is closed, and what the book and the model both hold stays protected. All of it is reduce-only.
 2. **A venue without reduce-only orders is refused for every program,** not only for one with brackets, because the sync order needs them.
 3. **Whether a strategy sells short can't be told from its program.** At a venue without shorts, an instrument whose strategy wants one stands aside. A portfolio with `long_only=False` is refused at the start.
-4. **A step that trips a limit is written, after its halt.** Nothing of it is sent, as §3.1 says. So the stop of a trade that opened on that very bar isn't at the venue, and the halt says so in capitals.
-5. **`max_order` is checked on every intent, exits included,** as §3.4 says. An entry's size, where the rule needs a price, is worked out at the decision's close. With `risk()` it can't be, so `max_order` is refused there.
+4. **A step that trips a limit is written, and then its halt.** A run killed between the two finds the limit again at its next start. Nothing that opens is sent; what closes is, and the stops.
+5. **`max_order` is checked on what an order opens:** an entry, the opening half of a reversal, or the part of a portfolio's order that makes a position larger or turns it. An entry's size, where the rule needs a price, is worked out at the decision's close. With `risk()` it can't be, so `max_order` is refused there.
 6. **A loss counts from where the run began, also after `--clear-halt`,** so a run past `max_loss` halts again at its next step.
 7. **`dead_man` needs a calendar and must be longer than a bar.** Only the time the market is open counts, over the close and the next open together. The runner renews a venue's own timer at every step, and between steps too, since an evening is longer than any `dead_man`.
 8. **The watchdog leaves the request to halt before it ends the process** (exit code 7), so the next start finds the run halted. It doesn't count the time a day's check takes, where no connector is involved.
@@ -546,22 +546,40 @@ Technical choices, not owner decisions:
 12. **The closing orders of a halt have `sync` ids,** the reason 0031 has for orders that are the runner's own.
 13. **Equality of the book and the model is to 1e-9** of the largest position held, as 0031's D9 has it: a portfolio's units are sums of floats.
 14. **`Limits`:** below 1 a loss is a fraction, above 1 an amount, and exactly 1 is refused. `check(result, data)` needs the bars for `max_order`, since a backtest doesn't keep its closes.
-15. **A halt cancels the run's own orders one by one,** so another run on the account keeps its own. `cancel_all` is for `dedicated=True`. The halt waits for the venue's word, and closes what fills meanwhile.
+15. **A halt cancels the run's own entries one by one.** The contract has no `cancel_all`: another run may trade other instruments on the account. The halt waits for the venue's word, listens a moment for whether a stop it placed was taken, and closes what fills meanwhile. A position it closes keeps its stop until it is closed.
 16. **The venue's equity is read at every step** when a loss limit is set, and each reading is written down (`account`). A session starts from the last reading before it, so a night's loss counts. While the equity can't be read, or isn't a number, nothing that opens is sent, and entries that rest at the venue are cancelled.
 17. **`max_order` and `max_order_notional` are checked again on what is really sent,** since a portfolio's first order at a venue is its whole position. A replay can't find such a halt and reads it from the record.
 18. **An execution that can't be true halts the run** (`executions`): more than was ordered, another side or instrument, or a quantity or price that isn't a number.
 19. **After `--clear-halt` the entries of the step it halted at are not sent.** The next step decides again.
 20. **An entry that rests is placed only while the bar after its step isn't over,** so a run that was down doesn't place an old one. One that waits for a newer cost (`Costs(max_age=)`) isn't at the venue while it waits.
 21. **A halt goes on when its files can't be written.** The error is raised once the orders are cancelled and, if asked, the book closed.
-22. **A reversal waits for the old orders to be over.** It is one order (§13), for the old position and the new one, so a stop that filled on the way would make it too large. The old orders are cancelled first, and it is sent when the venue says that they are over, within `send_cutoff`. If it can't be sent, the old position is closed with a `sync` order, its stop is placed again once the old one's end is told, if the position is still there, and nothing is opened.
+22. **A reversal is two orders,** sent together: a reduce-only one for what the book holds, and one for the new side. Whatever fills first, the stop, the one or the other, the position never exceeds the strategy's size. If only one is taken, the book ends flat or keeps its stop.
 23. **A stop or a target stays until its position is closed,** also after the order that closes it is sent. Being reduce-only, it can't open anything.
-24. **`dedicated=True` halts on any position that isn't the run's,** in any instrument. A difference that the run's own orders can explain, because their report is late, may stay for one step. The step after, what the account held is compared with the executions told by then, as they were at that moment, so a trade of somebody else isn't hidden by the run's own. Every order counts whose end hasn't been told, also one the venue doesn't list any more.
+24. **A run that has its instruments to itself halts on any position in them that isn't its own.** Other instruments are other runs'. A difference that the run's own orders can explain, because their report is late, may stay for one step. The step after, what the account held is compared with the executions told by then, as they were at that moment, so a trade of somebody else isn't hidden by the run's own. Every order counts whose end hasn't been told, also one the venue doesn't list any more. Another order in the account is looked for at the start only.
 25. **A loss limit counts from the last equity that is a number,** where the warm-up ends on a bar without a close. It counts from there after a restart too.
 26. **A request to flatten that comes as another limit halts the run is carried out.**
 27. **A connector is called only once the run holds its lock,** and the watchdog runs from then on, so a restart that hangs can be ended.
-
-28. **An order that opens waits until every older one that opens is over.** A cancel that was sent isn't one that was carried out. An order the venue doesn't list any more, and whose end it hasn't told, may have filled: it is over once the venue's position, a step later, is the book. Beside other positions on the account that is never so, and no reading of the account can tell a fill of the run's from somebody else's trade: nothing new is opened in that instrument until the end is told (`untold`).
+28. **An order that opens waits until every older one that opens is over.** A cancel that was sent isn't one that was carried out. An order the venue doesn't list any more, and whose end it hasn't told, may have filled: it is over once the venue's position, a step later, is the book. With `dedicated=False` and other positions on the account that is never so, and no reading of the account can tell a fill of the run's from somebody else's trade: nothing new is opened in that instrument until the end is told (`untold`).
 29. **An order's end is told after all its executions.** The contract says so, the kit checks it wherever its fake fills a part and cancels the rest, and `SimExchange` keeps to it. An execution told later is still booked, but a run with an account of its own may have halted by then.
+
+30. **A refusal counts only for the stop of the position there is.** One whose position is over at the venue, by its `positions()`, needs no stop. Where the strategy uses stops, and none is known for a position yet, a refused closing order counts the same.
+31. **An ordinary stop is any end that isn't a halt:** Ctrl-C, `stop()`, `close()` and the end of `--until-end`. So a job that starts a run after each close and lets it end has no resting entry at the venue in between. A market order that waits for the next open is left.
+
+### Owner's decisions, 31 December 2026
+
+The choices are the owner's. How they are worded, here and in the guides, is still proposed.
+
+| | Question | Decided |
+|---|---|---|
+| 1 | The stop of a trade that opened on the step that trips a limit | It is sent. |
+| 2 | What `max_order` applies to | Orders that open a position only. It never blocks one that closes. |
+| 3 | Losses after `--clear-halt`; paper runs without limits | A loss still counts from where the run began. No new warning. |
+| 4 | An ordinary stop | It cancels the entries that rest. Stops and targets stay. |
+| 5 | The venue refuses a position's stop, or keeps ending it | The run halts and closes that position. |
+| 6 | A halt for a report that can't be true, or an account that doesn't match | It closes nothing. |
+| 7 | Other positions and orders on the account | One run per account and instrument, checked at the start. `dedicated=True` is the default, so something unexpected later halts the run. |
+| 8 | `unprotected` and `differs` | They are warnings too, W0985 and W0986. |
+| 9 | A reversal | Two orders, one that closes and one that opens. The old stop stays until the first has filled. |
 
 ### What protects a position, state by state
 
@@ -573,24 +591,20 @@ An order is *open* from the moment it is written down until its end is told: all
 | The stop rests | the stop, for the whole book | the position is closed |
 | The stop's level or size changes, the venue can amend | the stop, before and after | |
 | The same, and it can't | the old stop until the new one is sent; both can only make the position smaller | the old one's cancel |
-| An exit or a `sync` order is sent | that order, and the stop | both are over, or the position is |
+| An exit, the closing half of a reversal, or a `sync` order is sent | that order, and the stop | the position is closed |
 | That order is refused, too late, or over with a position left | the stop, and a new `sync` order: at once, or at the next step after a refusal | |
-| A reversal waits, because the equity can't be read | the stop. **A position that opened on the bar just closed has none yet: nothing** | it can be read, or `send_cutoff` is over |
-| A reversal waits for the stop's cancel | the stop, until the venue cancels it. **From then until the cancel is told: nothing** | the reversal is sent, at most `send_cutoff` |
-| The reversal is sent | the reversal itself | it fills |
-| `send_cutoff` is over and it wasn't sent, or it was refused | a `sync` order. The stop is placed again once the old one's end is told. **If the venue refuses the `sync` order before that: nothing** | |
-| The venue refuses the stop, or ends it four times in a bar | an order that closes the position, if one is under way; else nothing, and the record says `unprotected` | the next step |
-| The connection is lost, or the runner is dead | what is at the venue. In the wait for a stop's cancel that can be nothing | the run is back: it places the stop, or closes |
+| The venue refuses the stop, or ends it four times in a bar | the stop before it, if there was one, is placed again. The run halts and closes the position. **If the venue takes neither: nothing.** The halt says so in capitals, with W0985, and the next start or `weir halt` tries again | |
+| The connection is lost, or the runner is dead | what is at the venue | the run is back |
 
 The last stop sent for a position is kept with its level, also over a restart, and forgotten once the position is over.
 
 ### What the limits don't stop
 
 1. **A loss inside a bar.** Limits are looked at when a bar closes.
-2. **A position without a stop where the venue won't take one.** One that is refused, or that the venue ends four times within a bar, isn't tried again until the next bar (`unprotected`). The run goes on.
-3. **An entry left at the venue by an ordinary stop.** It can fill while nobody places its stop (`still_working`).
-4. **A position without a stop after a halt that doesn't close it.** `max_order`, `executions`, `dead_man` and `on_divergence="halt"` cancel entries only, and a step that trips a limit sends none of its orders. An exit another instrument wanted at that step isn't sent either.
-5. **Several runs on one account.** Limits are per run. Reduce-only orders and a venue's own dead man's timer are per account, so one run's stop can close another's position. An order that closes the run's position and its stop can both fill, and sell what others hold. A lost report can keep an instrument from opening anything (`untold`). Two runs of the same program on the same instrument even share order ids.
+2. **A position whose stop the venue won't take, and that it won't let the run close.** The halt says `WITHOUT A STOP AT THE VENUE`.
+3. **A venue that refuses a stop only after the run is over.** A halt listens for about a second after it placed one.
+4. **An entry that fills just as an ordinary stop cancels it.** It has no stop until the run goes on, and the record says so.
+5. **Anything else in the run's instruments, with `dedicated=False`.** Positions and reduce-only orders are the whole account's: an order that closes the run's position and its stop can both fill, and sell what others hold. A lost report can keep an instrument from opening anything (`untold`). Two runs of the same program on the same instrument even share order ids. A venue's own dead man's timer is the account's in any case, and so is the equity the loss limits read.
 6. **An entry that fills far from the close it was decided on.** Its value is worked out at that close.
 7. **A connector that fails with an error other than a lost connection.** The process ends, not halted, with its stops still at the venue.
 8. **A connector that hangs in compiled code without letting other threads run,** or in a loop of the user's own around `step()`. The watchdog is a thread. `weir halt` ends the process from outside.
@@ -608,4 +622,4 @@ One object is both the source and the broker, with a clock of its own that moves
 
 ### What the events of a broker's run are
 
-`sent` (the order, written before it goes out), `amended`, `cancel`, `not_sent`, `joined`, `apart`, `duplicate`, `unexpected`, `notice`, `waiting` (an instrument that isn't in step yet as the run begins), `unprotected` (a stop or target the venue doesn't take), `untold` (an order the venue doesn't list, and whose end it never told), `still_working` (the entries an ordinary stop leaves), `differs` (the venue holds something else than the record, at a stop or a halt) and `account` (the venue's equity, read at each step when a loss limit is set). `halt`, `flatten`, `open` (a position of the model at the halt), `halted` (what became of it), `unchecked` (a step without an equity to check) and `clear_halt` are written by any run. The columns of `events.csv` and `fills.csv` haven't changed.
+`sent` (the order, written before it goes out), `amended`, `cancel`, `not_sent`, `joined`, `apart`, `duplicate`, `unexpected`, `notice`, `waiting` (an instrument that isn't in step yet as the run begins), `unprotected` (a stop the venue doesn't take, or an entry that filled as the run ended), `not_placed` (another order it doesn't take), `untold` (an order the venue doesn't list, and whose end it never told), `still_working` (the entries that may still fill after an ordinary stop), `differs` (the venue holds something else than the record, at a stop or a halt) and `account` (the venue's equity, read at each step when a loss limit is set). `halt`, `flatten` (with an instrument: only that one's position), `open` (a position of the model at the halt), `halted` (what became of it), `unchecked` (a step without an equity to check) and `clear_halt` are written by any run. The columns of `events.csv` and `fills.csv` haven't changed.

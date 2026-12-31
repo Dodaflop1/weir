@@ -203,6 +203,8 @@ class Compatibility(unittest.TestCase):
         new.add("p1_explain_W0980")  # LUC-165: an old exchange_calendars closes the CME day late
         new.add("p1_explain_W0948")  # LUC-179: a paper run's bars that never came
         new.add("p1_explain_W0947")  # design 0034, phase 3: a run that was halted
+        new.add("p1_explain_W0985")  # design 0034, phase 3: a position without its stop
+        new.add("p1_explain_W0986")  # design 0034, phase 3: the broker's position isn't the record's
         new |= {"p1_explain_W0917", "p1_explain_W0919"}  # the documentation check before 0.9.0: two live warnings had no explanation
         # the documentation check before 0.9.0 corrects these explanations
         reworded = {f"p1_explain_W{c:04}" for c in (105, 212, 301, 401, 402, 501, 934)}

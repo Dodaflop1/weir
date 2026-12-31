@@ -33,7 +33,7 @@ from venue_cases import (BAR, QUARTER, base, book_of, by_order, events_of, fills
 import weir  # noqa: E402
 from weir import Bool, Orders, Price, Ratio, strategy, units, where  # noqa: E402
 from weir.run import (BrokerError, Capabilities, CsvBars, DataError, Execution, Faults, Halted, Order, OrderUpdate,  # noqa: E402
-                      Runner, SimCrash, SimExchange, replay)
+                      Refused, Runner, SimCrash, SimExchange, replay)
 from weir.run import desk as desk_module  # noqa: E402
 from weir.run import runner as runner_module  # noqa: E402
 from weir.run.orders import order_id  # noqa: E402
@@ -108,6 +108,18 @@ class AtTheExchange(Runs):
     def go(self, s, sim, d=None, **kw):
         run = self.begin(s, sim, d, **kw)
         return quiet(run.until_end)
+
+    def through(self, s, sim, d=None, **kw):
+        """``go``, and on after each halt: a venue that refuses a stop halts the run."""
+        d, more = self.dir() if d is None else d, {}
+        while True:
+            try:
+                return self.go(s, sim, d, **kw, **more)
+            except Refused as e:
+                self.assertIn("is halted", str(e))
+            except Halted as e:
+                self.assertIn("unprotected", str(e))
+            more = {"clear_halt": True}
 
     def assertOneBook(self, run_dir, sim, msg=None):
         """The record's executions, each once, are the exchange's, and so is their sum."""
@@ -245,11 +257,12 @@ class FaultsOn(AtTheExchange):
                 rng = random.Random(seed)
                 sim = SimExchange(df, bar=BAR, faults=Faults(seed=seed, **some_faults(rng)),
                                   capabilities=Capabilities(amend=rng.random() < 0.5))
-                run = self.go(s, sim)
+                run = self.through(s, sim)
                 d = run.run_dir
                 self.assertEqual(self.model(d), self.model(self.run_it(s, df, bar=BAR).run_dir))
                 self.assertOneBook(d, sim)
-                refused = [x for x in sim._reports if isinstance(x, OrderUpdate)]
+                said = " ".join(e["detail"] for e in events_of(d, "still_working"))  # whose end was yet to come
+                refused = [x for x in sim._reports if isinstance(x, OrderUpdate) and x.order_id not in said]
                 self.assertEqual(sorted((r["kind"], r["order_id"]) for r in fills_of(d, None) if r["kind"] != "fill"),
                                  sorted((x.kind, x.order_id) for x in refused))
                 if sim.planted["duplicate"] > 5:
@@ -293,7 +306,7 @@ class FaultsOn(AtTheExchange):
                         self.assertEqual([w.left for w in stops], [abs(x.book)], seed)
                         looked[0] += 1
             with mock.patch.object(SimExchange, "_fill", fill), mock.patch.object(desk_module.Desk, "settle", settle):
-                self.go(s, sim)
+                self.through(s, sim)
         self.assertGreater(looked[0], 300)
 
     def test_a_report_told_twice_counts_once(self):
@@ -420,7 +433,7 @@ class Kills(AtTheExchange):
             while True:
                 sim.faults = Faults(**faults, crash=sim._calls + rng.randint(1, 150) if n < 15 else None)
                 try:
-                    self.go(s, sim, d)
+                    self.through(s, sim, d)
                     break
                 except SimCrash:
                     n += 1
@@ -520,10 +533,11 @@ class Brackets(AtTheExchange):
         self.assertEqual(events_of(run.run_dir, "apart"), [])
 
     def test_a_stop_the_exchange_refuses(self):
-        """The instrument leaves sync, so nothing opens; the stop is tried again at the next bar."""
+        """The run halts and closes the position. Cleared, it goes on once both are flat."""
         sim = Pieces(told_bars(14, {1: 1, 8: 1}, sl=90.0, out=[5]), bar=BAR, refuse=["stop"])
-        run = self.go(guarded, sim)
-        self.assertEqual([o.id.partition(".")[2] for o in sim.received if o.reason == "stop"], ["1", "2", "1"])
+        run = self.through(guarded, sim)
+        self.assertEqual([o.reason for o in sim.received], ["entry", "stop", "sync", "stop", "entry", "stop"])
+        self.assertEqual(len(events_of(run.run_dir, "halt")), 1)
         self.assertEqual([e["event"] for e in events_of(run.run_dir, "apart", "joined")], ["joined", "apart", "joined"])
 
 
@@ -587,11 +601,11 @@ class TheSyncRule(AtTheExchange):
         self.assertEqual(len(events_of(run.run_dir, "apart")), 1)
 
     def test_a_reversal(self):
-        """One order closes the book and opens the other side; a partly filled book is closed for what it holds."""
+        """One order closes the book, for what it holds, and one opens the other side."""
         sim = Pieces(told_bars(10, {1: 1, 4: -1}), bar=BAR, pieces={"entry": [60]}, wait=1000)
         self.go(flips, sim)
         self.assertEqual([(o.reason, o.side, o.qty) for o in sim.received],
-                         [("entry", "buy", "100.0"), ("entry", "sell", "160.0")])
+                         [("entry", "buy", "100.0"), ("entry", "sell", "60"), ("entry", "sell", "100.0")])
         self.assertEqual(sim._units["A"], -100)
 
     def test_a_refused_reversal(self):
@@ -603,7 +617,7 @@ class TheSyncRule(AtTheExchange):
             run.step()
         sim.refuse = ["entry"]
         quiet(run.until_end)
-        self.assertEqual(self.reasons(sim), ["entry", "entry", "sync"])
+        self.assertEqual(self.reasons(sim), ["entry", "entry", "entry", "sync"])
         self.assertEqual(sim._units["A"], 0)
 
     def test_on_divergence_halt(self):

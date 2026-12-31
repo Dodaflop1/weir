@@ -152,10 +152,11 @@ class Broker(Protocol):
     the venue raises ``ConnectionError`` or ``TimeoutError``, and the runner tries again; any other error stops the run.
 
     ``submit`` does nothing for an id the venue already has, whatever became of that order. ``cancel`` and ``amend`` do
-    nothing for an order that isn't working any more. ``amend``'s ``qty`` is what is still to fill. ``cancel_all`` is
-    for the whole account, so the runner calls it only with ``dedicated=True``. After ``connect``, and after a
-    ``reconnected`` notice, ``poll`` reports the executions and outcomes again, also those it gave before, since the runner
-    may have died before it wrote them down; it drops the ones it has. ``positions`` is signed. An object that is a ``BarSource`` too gives its bars and its events from one ``poll``."""
+    nothing for an order that isn't working any more. ``amend``'s ``qty`` is what is still to fill. After
+    ``connect``, and after a ``reconnected`` notice, ``poll`` reports the executions and outcomes again, also those it
+    gave before, since the runner may have died before it wrote them down; it drops the ones it has. ``positions`` is
+    signed, and it and ``open_orders`` are the whole account's: with what isn't the run's own, under the ids the venue
+    has for it. An object that is a ``BarSource`` too gives its bars and its events from one ``poll``."""
     name: str
     secrets: tuple[str, ...]
     capabilities: Capabilities
@@ -165,7 +166,6 @@ class Broker(Protocol):
     def submit(self, order: Order) -> None: ...
     def cancel(self, order_id: str) -> None: ...
     def amend(self, order_id: str, *, qty: str | None = None, price: str | None = None) -> None: ...
-    def cancel_all(self, *, keep_reduce_only: bool = False) -> None: ...
     def poll(self, timeout: float) -> list: ...
     def open_orders(self) -> list[OrderState]: ...
     def positions(self) -> dict[str, Decimal]: ...

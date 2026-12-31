@@ -404,12 +404,8 @@ class SimExchange:
             o.price = float(price)
         self._match(o.order.instrument, None)
 
-    def cancel_all(self, *, keep_reduce_only: bool = False) -> None:
-        self._call("cancel_all")
-        self._cancel_entries(everything=not keep_reduce_only)
-
-    def _cancel_entries(self, everything=False) -> None:
-        for i in [i for i, o in self._orders.items() if everything or not o.order.reduce_only]:
+    def _cancel_entries(self) -> None:
+        for i in [i for i, o in self._orders.items() if not o.order.reduce_only]:
             self._on_cancel(i)
 
     def open_orders(self) -> list:

@@ -197,7 +197,7 @@ dead_man = "15min"       # the longest time without a finished bar while the mar
 ```
 
 - **No limit has a default.** If you set some of `max_order`, `max_loss` and `dead_man`, `weir run` tells you which you left out.
-- **An order is checked before any order of its step is sent,** at the close it is decided on. That includes exits, so an exit whose value has grown past `max_order_notional` halts the run too. A strategy that sizes with `risk()` can't have `max_order`: its quantity isn't known until it fills. `max_order` counts shares as they are after a split: a 2-for-1 split doubles the position, so its own stop or exit can then be larger than the limit and halt the run.
+- **`max_order` is about orders that open a position.** One that only closes is never held up, however large. An order is checked before any order of its step is sent, at the close it is decided on. Of a reversal, only the new position counts. A strategy that sizes with `risk()` can't have `max_order`: its quantity isn't known until it fills.
 - **Losses are looked at when a bar closes,** not inside a bar, so a loss can be larger than its limit by the time the run halts. A limit doesn't replace a stop. A bar without a close gives no equity to check: `events.csv` says `unchecked`, and the loss is checked again at the next step that has one.
 - **A session is a UTC day,** or with `--calendar` a session of that calendar.
 - **`dead_man` needs `--calendar`,** and must be longer than a bar. Nights and weekends don't count. If the run itself hangs for that long, a watchdog ends its process, and the next start finds it halted. The watchdog works while a run starts and in `until_end()` and `forever()`, not in a loop of your own around `step()`, and not on bars from a file. It is a thread of the same process, so it can't end a connector that is stuck inside compiled code which keeps other threads from running; `weir halt` can.
@@ -219,7 +219,7 @@ On paper the strategy's own fills are the account. At a broker they aren't: an o
 
 ```python
 from weir import Orders, Price, crossover, crossunder, ema, from_entry, strategy, units, where
-from weir.run import Faults, SimExchange
+from weir.run import Faults, Halted, SimExchange
 
 @strategy(size=units(40), capital=10_000)
 def fixed(open: Price, high: Price, low: Price, close: Price) -> Orders:
@@ -227,16 +227,21 @@ def fixed(open: Price, high: Price, low: Price, close: Price) -> Orders:
     return Orders(entry=where(crossover(fast, slow), 1.0, 0.0), exit=crossunder(fast, slow), stop=from_entry(-0.01))
 
 named = bars.assign(instrument="ACME")
-for name, faults in (("good", Faults()), ("bad", Faults(seed=1, reject=0.1, partial=0.3, latency="2s"))):
+for name, faults in (("good", Faults()), ("bad", Faults(seed=2, reject=0.05, partial=0.3, latency="2s"))):
     sim = SimExchange(named, bar="5min", faults=faults)
-    run = Runner(fixed, bars=sim, broker=sim, run_dir=f"runs/{name}", bar="5min").until_end()
+    run = Runner(fixed, bars=sim, broker=sim, run_dir=f"runs/{name}", bar="5min")
+    try:
+        run.until_end()
+    except Halted as e:
+        print(name, "halted:", str(e).partition("unprotected: ")[2].partition(", so")[0])
     left = sum(e["event"] == "apart" for e in run.events)
     print(name, len(run.ledger), "trades of the strategy;", len(sim.received), "orders sent; out of step", left, "times")
 ```
 
 ```text
 good 35 trades of the strategy; 104 orders sent; out of step 0 times
-bad 35 trades of the strategy; 112 orders sent; out of step 15 times
+bad halted: the venue refused the stop order wdfmg8qjdqw0fd.1
+bad 16 trades of the strategy; 53 orders sent; out of step 5 times
 ```
 
 **The simulated exchange is kinder than a real one,** even with every fault on. Any quantity fills as soon as its price is touched, and a stop fills at its level unless the price jumps past it. There is no spread, and no slippage unless you give it (`slippage=`). It never runs out of margin, halts trading or limits how often it is called. A run that goes well here may still go badly at a broker.
@@ -245,18 +250,19 @@ The strategy never sees what the broker did, so the run is still its backtest. T
 
 - **An instrument is in step** while the account holds what the strategy holds, or a part of it. Only then are its entries sent. It starts out of step, and joins when both are flat and the strategy has no entry waiting. A portfolio joins at a rebalance. Until then nothing is sent, and `events.csv` says so (`waiting`). **A strategy that is never flat, such as one that always reverses, never trades at a broker.**
 - **Out of step, nothing is opened.** What the account holds and the strategy doesn't is closed at the market. A trade that was missed is not entered late. `events.csv` has a line for each change, `apart` and `joined`. With `on_divergence="halt"` the run halts instead.
-- **Exits, stops and targets have the size of the account's position,** not the strategy's. When an order fills in pieces, the stop follows each piece at once. They can only make a position smaller, and a stop and a target are linked, so that one cancels the other. They stay at the broker until the position they protect is closed. If the broker refuses one, or ends it four times within a bar, the position is without it until the next bar, and `events.csv` says so in capitals (`unprotected`).
-- **A reversal waits until the old stop is cancelled,** since a stop that fills on the way would make the new position too large. If the broker doesn't confirm in time, or the reversal can't be sent, the old position is closed and no new one is opened. Its stop is placed again once the broker says that the old one is over, unless the position is closed by then.
+- **Exits, stops and targets have the size of the account's position,** not the strategy's. When an order fills in pieces, the stop follows each piece at once. They can only make a position smaller, and a stop and a target are linked, so that one cancels the other. They stay at the broker until the position they protect is closed.
+- **A position whose stop the broker doesn't take is closed.** If the broker refuses the stop, or ends it four times within a bar, the run warns (W0985), halts and closes that position. Other positions keep theirs, with their stops.
+- **A reversal is two orders,** one that closes the old position and one that opens the new one. The old stop stays until the position is closed. If the broker takes only the first, nothing new is opened.
 - **An entry waits until an older one is over,** cancelled or filled, so two can't both fill.
 - **A market order is sent only shortly after its bar's close:** a tenth of a bar, at most 30 seconds (`send_cutoff=`). After a longer break it is noted as `not_sent`. A stop is placed again after any break.
 - **`fills.csv` holds what the broker reported,** each execution once, however often it is told. The strategy's own fills are in `steps/`.
 - **Every order is written down before it is sent,** so a run that was killed goes on without sending one twice.
 - **The loss limits also watch the broker's own equity,** read at each step. While it can't be read, nothing new is opened and entries that rest at the broker are cancelled; exits, stops and targets are still sent.
 - **A report that can't be true halts the run:** an execution for more than was ordered, on the wrong side, without a proper quantity or price, or told twice with different values.
-- **Give each run an account of its own.** A run's limits count only its own orders, and at most brokers two runs that trade one instrument share one position, so one run's stop can close the other's. Beside other positions the run also can't tell whether an order filled whose report is lost: it then opens nothing new in that instrument, or doesn't put a stop back, until the broker says how the order ended. `events.csv` says so in capitals (`untold`). With an account of its own, `dedicated=True` also halts the run when the account holds something the run doesn't know of, in any instrument.
-- **An ordinary stop cancels nothing.** Ctrl-C, `stop()` and `close()` leave the run's orders at the broker. That is what you want of a stop or a target. But an entry that rests there can still fill, and nobody places its stop until the run goes on. `events.csv` lists such entries (`still_working`). `weir halt` cancels them.
-- **At every stop and halt the run compares its record with the broker's positions,** and `events.csv` says so where they differ (`differs`).
-- **After a halt** the run's own entries at the broker are cancelled, and stops and targets are left working. After a loss limit, or `weir.run.halt(..., flatten=True)`, everything is cancelled and closed. A step that reaches a limit sends nothing, so a trade opened on that very bar has no stop at the broker yet: the halt's message says `WITHOUT A STOP AT THE VENUE`.
+- **A run has its instruments to itself.** At most brokers an account has one position per instrument, so two runs in one instrument would close each other's. A run refuses to start if the account holds something in its instruments that isn't its own, or has an order there, and halts if something turns up later. Several runs may share an account if each trades other instruments; `max_loss` then watches the equity of them all. `dedicated=False` turns these checks off. The run then can't tell its own from the rest: its closing order and its stop can both fill and sell what others hold, and after a lost report it opens nothing more in that instrument, or doesn't put a stop back, until the broker says how the order ended. `events.csv` says that in capitals (`untold`).
+- **An ordinary stop cancels the entries that rest at the broker,** since nobody would place their stop. That goes for Ctrl-C, `stop()`, `close()` and the end of `--until-end`. They are placed again when the run goes on. Stops and targets stay. A market order that waits for the next open stays too. `events.csv` lists what may still fill (`still_working`). So if you start a run once a day and let it end, its limit and stop entries aren't at the broker in between: keep it running for those.
+- **At every stop and halt the run compares its record with the broker's positions,** warns where they differ (W0986), and writes it in `events.csv` (`differs`).
+- **After a halt** the run's own entries at the broker are cancelled, and stops and targets are left working. After a loss limit, or `weir.run.halt(..., flatten=True)`, everything is cancelled and closed; each stop stays until its position is. A step that reaches a limit still sends what closes a position, and its stops. After a report that can't be true, or when the account doesn't match, no position is closed, since the run's own count may be wrong. If a position is left without its stop, the halt's message says `WITHOUT A STOP AT THE VENUE`, and warns (W0985).
 
 A strategy that a broker can't be sent exactly is refused before the run starts: one that sizes by money, percent or risk (its quantity depends on the next open; use `units(n)` or `contracts(n)`), one that exits at a close (`exit_on_close=`, `flat_by=`, `_delist`), one with `exits_on_fill_bar=True` and one that applies splits. A portfolio is fine. All of them run on paper.
 

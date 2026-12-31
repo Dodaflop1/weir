@@ -340,7 +340,8 @@ def replay(run_dir, strategy=None, *, engine: str | None = None) -> Replay:
     if failed is not None:
         raise ParityError(f"the run found a difference itself, which its files don't show now: {failed}")
     _same_halts(check, [(int(e["t"]), e["detail"]) for e in halts if e["t"]
-                        and e["detail"].partition(":")[0] in pure and int(e["t"]) != before])
+                        and e["detail"].partition(":")[0] in pure and int(e["t"]) != before],
+                not events or events[-1]["event"] != "stop")
     used = set(zip(check.t.tolist(), check.labels.tolist()))
     rejected = {(int(e["t"]), e["instrument"]): e["detail"] for e in events if e["event"] == "rejected"}
     rejected = {k: why for k, why in rejected.items() if k not in used}  # one put right in the data since was used
@@ -366,9 +367,12 @@ def _watch(check, strategy, manifest) -> tuple:
     return tuple(n for n in PURE if table.get(n) is not None)
 
 
-def _same_halts(check, told) -> None:
-    """The limits must have been reached where the run says so, and nowhere else."""
+def _same_halts(check, told, killed) -> None:
+    """The limits must have been reached where the run says so, and nowhere else. A run that was killed may not have
+    come to say it of its last step: its next start does."""
     found = [(x.t, x.detail) for x in check.trips]
+    if killed and found and found[-1] not in told and found[-1][0] == int(check.t[-1]):
+        found.pop()
     if found != told:
         a = next((x for x in found if x not in told), None)
         b = next((x for x in told if x not in found), None)

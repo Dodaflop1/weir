@@ -32,7 +32,7 @@ from .contract import BarSource, Broker
 from .follow import FollowBars
 from .errors import BrokerError, DataError, Halted, ParityError, Refused, WriteError
 from .feed import Feed, call, came_back
-from .halting import CLOSING, answered, asked, halted, positions, unfinished
+from .halting import CLOSING, DOUBTFUL, answered, asked, halted, last_orders, positions, unfinished
 from .journal import (BARS_VERSION, FORMAT, MANIFEST, OURS, OVER, Journal, Lock, Reader, begun, day_of, in_warmup,
                       read_manifest, writing)
 from .limits import PURE, Limits, Sessions, Watch
@@ -111,8 +111,11 @@ class Runner:
     ``broker`` is ``PaperBroker()`` by default. With a connector, or a ``SimExchange``, the strategy's orders are sent to
     it, and what it reports goes into ``fills.csv``; the strategy itself still follows its own fills, so the run is still
     its backtest. An instrument whose account doesn't hold what the strategy holds is left alone until both are flat:
-    only what the strategy doesn't hold is closed. ``on_divergence="halt"`` halts the run instead. ``dedicated=True``
-    says that the account is this run's alone, and compares its positions too. ``send_cutoff`` is how long after its
+    only what the strategy doesn't hold is closed. ``on_divergence="halt"`` halts the run instead. A run has
+    its instruments to itself on the account: it refuses to start beside anything else in them, and halts if something
+    turns up later, unless ``dedicated=False``. A position whose stop the broker doesn't take is closed, and the run
+    halts (W0985). A stop, by ``stop()``, ``close()`` or the end of the data, takes back the entries that rest at the
+    broker; stops and targets stay. ``send_cutoff`` is how long after its
     bar's close a market order may still be sent (a tenth of the bar, at most 30 seconds, by default). ``secrets`` is the
     file with the connector's keys, if not the default one. There is no real money yet: a connector is always asked for
     its paper account.
@@ -328,7 +331,7 @@ class Runner:
             if dedicated is not None:
                 self._agree("`dedicated`", old["dedicated"], bool(dedicated))
             on_divergence, dedicated = old["on_divergence"], old["dedicated"]
-        on_divergence, dedicated = on_divergence or "stand_aside", bool(dedicated)
+        on_divergence, dedicated = on_divergence or "stand_aside", dedicated is None or bool(dedicated)
         if cutoff is None:
             cutoff = min(self.bar_us // 10, CUTOFF_US)
         self._broker_table = {"send_cutoff_us": cutoff, "on_divergence": on_divergence, "dedicated": dedicated}
@@ -338,6 +341,7 @@ class Runner:
                           self.tolerance if self.source.live else None,
                           None if self.limits is None else self.limits._dead_man_us)
         self._desk.limits, self._desk.next_end = self.limits, self._next_end
+        self._desk.names = set(self.universe)
         if not isinstance(self.source, Feed) or self.source.bars is not self.broker:
             if hasattr(self.broker, "clock"):
                 raise ValueError("a simulated exchange keeps its own time, so its bars must be the run's too: give the "
@@ -353,6 +357,8 @@ class Runner:
             infos = {i: call("instrument", self.broker.instrument, i) for i in self.universe}
             checks.venue(self.strategy, self.broker, infos, self.grid)
             self._desk.clocks()
+            if dedicated and old is None:
+                self._desk.alone()
         except (ConnectionError, TimeoutError) as e:
             self._disconnect()
             raise BrokerError(f"`{self.broker.name}` can't be reached: {e}") from None
@@ -753,7 +759,7 @@ class Runner:
                 self._desk.let_go()
         if self._tripped is not None:  # before anything of that step is sent
             trip = self._tripped
-            self._halt(trip.limit, trip.detail, trip.t)
+            self._halt(trip.limit, trip.detail, trip.t, step=not self._paper)
         self._asked()
         if isinstance(self.source, Feed):
             self._ask_for_missed(events)
@@ -772,6 +778,7 @@ class Runner:
             self._desk.take(self._events_from.drain())
             with contextlib.suppress(ConnectionError, TimeoutError):  # what can't be reached is told by the halt
                 self._desk.refresh()
+            self._desk.recall(last_orders(self.run_dir, self.universe))
             self._act(flatten, max((int(e["t"]) for e in events if e["event"] in ("halt", "sent") and e["t"]),
                                    default=0))
 
@@ -787,6 +794,8 @@ class Runner:
         desk.take(self._events_from.drain())
         try:
             desk.refresh()
+            if desk.dedicated:
+                desk.alone()
         except (ConnectionError, TimeoutError) as e:
             desk._failed(e)
 
@@ -1218,8 +1227,6 @@ class Runner:
             due.append(max(now, self._dead_man()) + 1)
         if self._held:
             due.append(self._held[0][0])
-        if not self._paper and self._desk.due() is not None:
-            due.append(max(now, self._desk.due()))
         a = self.assembler
         if a is not None and a.deadline is not None and a._open is not None:
             due.append(a._open.opened + a.deadline + 1)
@@ -1422,20 +1429,20 @@ class Runner:
         self._warmed(t, rows, out.equity)
         trips = () if self._watch is None or t <= self._warm else self._watch.step(t, booked, _closes(rows), out.equity)
         try:
-            if trips:  # said before anything else, so that a crash here can't lose it
-                self._say_halt(trips[0].detail, t, trips[0].limit in ("max_loss", "max_session_loss"))
             self._journal.output.write(out.outputs)
             self._journal.steps.write(out.steps)
             self._journal.trades.write(out.trades)
             self._journal.fills.write(out.fills)
         except WriteError as e:
             if trips:  # it halts all the same; the next start finds the limit again from the bars
-                self._halt(trips[0].limit, trips[0].detail, t, said=True, failure=e)
+                self._halt(trips[0].limit, trips[0].detail, t, failure=e)
             raise
         if self._warm < t:
             self._say_blind(t, out.equity)
-            if trips:
-                self._halt(trips[0].limit, trips[0].detail, t, said=True)
+            if trips:  # what the step opens isn't sent; what it closes is, and the stops
+                if not self._paper:
+                    self._tell_desk(t, booked, rows, out)
+                self._halt(trips[0].limit, trips[0].detail, t, step=not self._paper and not self._desk.behind)
             self._asked()
             if not self._paper:
                 self._send(t, booked, rows, out)
@@ -1499,32 +1506,34 @@ class Runner:
     # --- the halt (§3.4) ---------------------------------------------------------------------
     def _say_halt(self, detail, t=None, flatten=False) -> None:
         self._event("halt", t, "", detail)
-        if flatten and not self._paper:
-            self._event("flatten")
+        self._say_flatten(flatten)
 
-    def _halt(self, limit, detail, t=None, flatten=False, said=False, failure=None) -> None:
+    def _say_flatten(self, flatten) -> None:
+        """Which positions a halt closes: all of them, or those of some instruments."""
+        for name in () if self._paper or not flatten else ("",) if flatten is True else sorted(flatten):
+            self._event("flatten", None, name)
+
+    def _halt(self, limit, detail, t=None, flatten=False, step=False, failure=None) -> None:
         """Halt the run: say so first, then act, check the open day and stop. Raises ``Halted``, or ``failure``, an
-        error that kept the halt from being written."""
+        error that kept the halt from being written. ``flatten`` names the instruments whose positions are closed (True:
+        all), and ``step`` says that the latest step's orders aren't sent yet."""
         if self._halting:  # what comes back while it halts
             self._event("notice", t, "", detail)
             return
         self._halting = True
         request = asked(self.run_dir) or {"flatten": False}  # one that wasn't read yet: it may ask for more
-        told = said and limit in CLOSING
-        flatten = flatten or limit in CLOSING or request["flatten"]
+        flatten = limit in CLOSING or request["flatten"] or flatten
         try:
-            if not said:
-                self._say_halt(detail, t, flatten)
-            elif flatten and not told and not self._paper:
-                self._event("flatten")
+            self._say_halt(detail, t, flatten)
             for at, inst, words in positions(self.run_dir, self._halt_table()):
                 self._event("open", at, inst, words)
         except (WriteError, DataError) as e:  # a full disk must not keep the entries at the venue
             failure = e
-        done = "" if self._paper else self._act(flatten, self._account[0] if self._account is not None else 0)
-        if not self._paper and not flatten and (asked(self.run_dir) or request)["flatten"]:  # it came meanwhile
-            self._event("flatten")
-            done = self._act(True, self._account[0] if self._account is not None else 0)
+        at = self._account[0] if self._account is not None else 0
+        done = "" if self._paper else self._act(flatten, at, step, limit not in DOUBTFUL)
+        if not self._paper and flatten is not True and (asked(self.run_dir) or request)["flatten"]:  # it came meanwhile
+            self._say_flatten(True)
+            done = self._act(True, at)
         if self._paper and failure is None:
             self._event("halted", detail="a paper run: nothing to cancel or close")
         answered(self.run_dir)
@@ -1536,17 +1545,24 @@ class Runner:
         raise Halted(f"the run in {self.run_dir} was halted by {detail}" + (f". At the broker: {done}" if done else "")
                      + ". `clear_halt=True` (`--clear-halt`) goes on with it")
 
+    def _next_events(self, seconds) -> list:
+        self._events_from.poll(seconds)
+        return self._events_from.take()
+
     def _halt_table(self) -> dict:
         """What ``positions`` reads of the manifest."""
         kind = "portfolio" if programs.is_portfolio(self.strategy) else "strategy"
         return {"program": {"kind": kind}, "run": {"universe": self.universe},
                 "bars": {"instrument": self.name if self.single else None}}
 
-    def _act(self, flatten, t) -> str:
-        def next_events(seconds):
-            self._events_from.poll(seconds)
-            return self._events_from.take()
-        done, finished = self._desk.halt(flatten, CLOSING_S, next_events, t)
+    def _warn(self, text) -> None:
+        warnings.warn(text, _warning(), stacklevel=2)
+
+    def _act(self, flatten, t, step=False, trust=True) -> str:
+        done, finished = self._desk.halt(flatten, CLOSING_S, self._next_events, t, step, trust)
+        if self._desk.bare:
+            self._warn(f"W0985: after the halt the position of {', '.join(self._desk.bare)} has no stop at the venue: "
+                       f"{done}")
         self._desk.compared()
         self._event("halted" if finished else "notice", detail=done)
         return done
@@ -1627,6 +1643,7 @@ class Runner:
             if not self._paper and not self._halting:  # what came since the last look, and nothing more is sent
                 self._desk.behind = True
                 self._desk.take(self._events_from.drain())
+                self._desk.stand_down(CLOSING_S, self._next_events)
                 self._desk.compared()
             if self._missing is not None:
                 self._tell_missing(self._missing.report())
@@ -1636,8 +1653,8 @@ class Runner:
                 self._say_lost()
             left = "" if self._paper or self._halting else self._desk.left_working()
             if left:
-                self._event("still_working", detail=f"THESE ENTRIES STAY AT THE BROKER AND CAN STILL FILL, and nobody "
-                            f"places a stop until the run goes on: {left}. `weir halt` cancels them")
+                self._event("still_working", detail=f"THESE ENTRIES CAN STILL FILL AT THE BROKER, and nobody places a "
+                            f"stop until the run goes on: {left}. `weir halt` cancels them")
             self._event("stop", detail=f"{len(self._days)} days, {len(self._equity)} steps; {how}")
         finally:
             self._abandon()

@@ -42,8 +42,9 @@ class Limits:
     """Fuses that halt a run. None has a default, and none ever changes an order: a strategy that should trade smaller
     says so in its sizing.
 
-    * ``max_order``: the largest quantity of one order; ``max_order_notional``: the largest value of one, at the close
-      it is decided on. Every order of a step is checked before any is sent.
+    * ``max_order``: the largest quantity that one order may open; ``max_order_notional``: the largest value, at the
+      close it is decided on. Every order of a step is checked before any is sent. One that only closes a position is
+      never held up.
     * ``max_loss``: how far the strategy's equity may fall from where the run began, and ``max_session_loss`` from
       where the session began (a UTC day without a calendar). Below 1 it is a fraction of that equity, above 1 an
       amount of money.
@@ -260,26 +261,25 @@ class Watch:
         return 1.0 if self.portfolio else self.program.size.point_value
 
     def _orders(self, step, closes):
-        """``(instrument, reason, quantity, close)`` of every order of a step, by the instrument's name: a backtest has
-        them in another order than a run."""
+        """``(instrument, reason, quantity, close)`` of what each order of a step opens, by the instrument's name: a
+        backtest has them in another order than a run. What only closes a position isn't here: no limit holds it up."""
         if self.portfolio:
             for inst, it in sorted(step.intents.items()):
-                close = self.closes.get(inst, math.nan)
-                yield inst, it.reason, abs(it.qty), close
+                held = step.values[inst]["units"] if inst in step.values else 0.0
+                after = held + it.qty
+                q = abs(it.qty) if held * it.qty >= 0.0 else abs(after) if after * it.qty > 0.0 else 0.0
+                if it.reason != "liquidation" and not q <= 0.0:
+                    yield inst, it.reason, q, self.closes.get(inst, math.nan)
             return
         for inst, s in sorted(step[0].items()):
             close = self.closes.get(inst, math.nan)
             # an entry that waits for a newer cost counts: a backtest's columns don't say that it waits
             for it in [*getattr(s, "_waiting", ()), *s.intents]:
-                q = it.get("qty")
-                if it["reason"] == "entry":
-                    q = entry_quantity(self.program.size, s.values["equity"], close)
-                    if it["type"] == "market":  # one order closes the old position and opens the new one
-                        q = min(q + abs(s.values["position"]), it.get("max_qty", math.inf))
-                elif q is None:
-                    q = abs(s.values["position"])
-                elif "max_qty" in it:
-                    q = min(q, it["max_qty"])
+                if it["reason"] != "entry":
+                    continue
+                q = entry_quantity(self.program.size, s.values["equity"], close)
+                if it["type"] == "market":  # a reversal closes the old position first, out of the same capacity
+                    q = min(q, it.get("max_qty", math.inf) - abs(s.values["position"]))
                 if q > 0.0 or math.isnan(q):
                     yield inst, it["reason"], q, close
 

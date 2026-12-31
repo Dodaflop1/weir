@@ -89,7 +89,7 @@ class Secrets(AtTheExchange):
                 sim, d = Leaky(told_bars(20, {1: 1}, sl=90.0), bar=BAR), self.dir()
                 sim.at, sim.kind = at, kind
                 said = self.everything(lambda: Runner(
-                    guarded, bars=sim, broker=sim, run_dir=d, bar=BAR, limits=weir.run.Limits(max_loss=0.9)).until_end())
+                    guarded, bars=sim, broker=sim, run_dir=d, bar=BAR, dedicated=at != "open_orders", limits=weir.run.Limits(max_loss=0.9)).until_end())
                 self.assertIn("header: Authorization: Bearer ***", said)
                 if kind is ConnectionError:
                     self.assertIn("401 for key ***", events_of(d, "notice")[0]["detail"])
@@ -541,8 +541,13 @@ class TheKit(unittest.TestCase):
                 return weir.run.Account("nan", "0")
 
         class CancelsStops(real):
-            def cancel_all(self, *, keep_reduce_only=False):
-                real.cancel_all(self)
+            """Drops the stop as the position turns, and lets it open one."""
+            def _on_cancel(self, order_id, note=""):
+                o = self._orders.get(order_id)
+                if note == "nothing left to reduce" and o is not None:
+                    o.order = weir.run.desk.replace(o.order, reduce_only=False)
+                    return real._fill(self, o, 0.01)
+                return real._on_cancel(self, order_id, note)
 
         class KeepsPrice(real):
             def amend(self, order_id, *, qty=None, price=None):
@@ -579,7 +584,7 @@ class TheKit(unittest.TestCase):
                           (OtherLimit, "the limit"), (NotReduceOnly, "the reduce_only"),
                           (IgnoresReduceOnly, "`positions` gives"), (Unsigned, "`positions` gives"),
                           (NoPositions, "`positions` gives"), (NoEquity, "isn't a number"),
-                          (CancelsStops, "no reduce-only order"), (KeepsPrice, "changes the order's price"),
+                          (CancelsStops, "`positions` gives"), (KeepsPrice, "changes the order's price"),
                           (Ahead, "isn't the venue's"), (Swallows, "positions.. must raise"),
                           (Quiet, "poll.. must raise"), (LogsBase64, "secret"), (OpenBar, "hasn't closed"),
                           (Rounds, "changes nothing"), (NewIds, "already has"), (Drops, "none left out"),

@@ -81,6 +81,8 @@ class Compatibility(unittest.TestCase):
     NEW |= {"p1_explain_W0980"}  # LUC-165: an old exchange_calendars closes the CME day late
     NEW |= {"p1_explain_W0948"}  # LUC-179: a paper run's bars that never came
     NEW |= {"p1_explain_W0947"}  # design 0034, phase 3: a run that was halted
+    NEW |= {"p1_explain_W0985"}  # design 0034, phase 3: a position without its stop
+    NEW |= {"p1_explain_W0986"}  # design 0034, phase 3: the broker's position isn't the record's
     NEW |= {"p1_explain_W0917", "p1_explain_W0919"}  # the documentation check before 0.9.0: two live warnings had no explanation
     NEW |= {f"p1_explain_W0{c}" for c in (937, 938, 939, 983, 984)}  # how a table is laid out
     CHANGED = {"p1_explain_W0220", "p1_explain_W0221"}  # LUC-150: they name where `restated=` really is

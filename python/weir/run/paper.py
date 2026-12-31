@@ -56,9 +56,6 @@ class PaperBroker:
     def amend(self, order_id, *, qty=None, price=None) -> None:
         pass
 
-    def cancel_all(self, *, keep_reduce_only=False) -> None:
-        pass
-
     def poll(self, timeout=0.0) -> list:
         return []
 

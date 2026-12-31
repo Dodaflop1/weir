@@ -257,7 +257,8 @@ def _outcomes(rig, broker) -> None:
     orders = [o for o in (_resting(rig, broker, n) for n in range(3)) if o is not None]
     if not orders or not broker.open_orders():
         return
-    broker.cancel_all()
+    for o in orders:
+        broker.cancel(o.id)
     got = _events(rig, broker, lambda got: len(got) >= len(orders))
     assert {x.order_id for x in got if isinstance(x, OrderUpdate)} == {o.id for o in orders}
     assert not broker.open_orders()
@@ -318,23 +319,25 @@ def _holds(rig, broker, want) -> None:
 
 
 def _reduces(rig, broker) -> None:
-    """A reduce-only order opens nothing, and stays when only the entries are cancelled."""
+    """A reduce-only order opens nothing, also when the position turns or is gone."""
     caps = broker.capabilities
     if not caps.reduce_only or not _filled(rig, broker, _order(rig)):
         return
-    entry = _resting(rig, broker, 1)
     stop = None
     if "stop" in caps.order_types:
-        stop = _order(rig, 2, type="stop", side="sell", price="0.01", tif="gtc", reduce_only=True)
+        stop = _order(rig, 1, type="stop", side="sell", price="0.01", tif="gtc", reduce_only=True)
         broker.submit(stop)
-    broker.cancel_all(keep_reduce_only=True)
-    if entry is not None:
-        _events(rig, broker, lambda got: any(isinstance(x, OrderUpdate) and x.order_id == entry.id for x in got))
-    assert [s.order.id for s in broker.open_orders()] == ([] if stop is None else [stop.id]), (
-        "`cancel_all(keep_reduce_only=True)` cancels every entry and no reduce-only order")
-    broker.cancel_all()
-    broker.submit(_order(rig, 3, side="sell", qty=str(2 * Decimal(rig.qty)), reduce_only=True))
-    _events(rig, broker, lambda got: sum(isinstance(x, (Execution, OrderUpdate)) and x.order_id.endswith(".3")
+    q = Decimal(rig.qty)
+    if caps.short:  # as the run turns a position: one order closes it, the next opens the other side; the stop stays
+        broker.submit(_order(rig, 2, side="sell", reduce_only=True))
+        _filled(rig, broker, _order(rig, 3, side="sell"))
+        _holds(rig, broker, -q)
+        _filled(rig, broker, _order(rig, 4, side="buy", qty=str(2 * q)))
+        _holds(rig, broker, q)
+    if stop is not None:
+        broker.cancel(stop.id)
+    broker.submit(_order(rig, 5, side="sell", qty=str(2 * q), reduce_only=True))
+    _events(rig, broker, lambda got: sum(isinstance(x, (Execution, OrderUpdate)) and x.order_id.endswith(".5")
                                          for x in got) >= 2)
     _holds(rig, broker, Decimal(0))
 

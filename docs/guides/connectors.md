@@ -24,6 +24,8 @@ It says what the venue can do in `capabilities`, and what each instrument's tick
 - **Every call ends within 10 seconds,** also when the venue doesn't answer. When it can't be reached, raise `ConnectionError` or `TimeoutError`: the run tries again. Never answer with an empty list instead: the run would take it for the truth. Any other error stops the run with exit code 3.
 - **`poll` gives what happened since the last call:** closed bars as `Bar`, and from a broker `Execution`, `OrderUpdate` (an order cancelled, refused or expired), `Charge` and `Notice`. After `connect`, and after a `reconnected` notice, give the executions again, also those you have given before: the run may have died before it wrote them down. It drops the ones it has, by `exec_id`.
 - **An order's end comes last.** Tell every execution of an order before you tell that it was cancelled or expired. If the venue sends them the other way round, hold the end back until the quantity it says has filled is told. After an end the run counts on nothing more of that order.
+- **`positions` and `open_orders` are the whole account's,** with what isn't the run's: it refuses to start beside anything else in its instruments. Positions are signed.
+- **A reduce-only order must never open a position,** also when it arrives after the position is gone or has turned. The run sends the order that closes a position and the one that opens the other side together, and leaves the old stop until then. A venue that can't promise that isn't one for Weir: say `reduce_only=False` in `capabilities`.
 - **`history` gives the closed bars of the past.** A run that was down asks for the ones it missed.
 - **`link` names a group** in which a fill of one order cancels the others. A venue that attaches a stop and a target to the trade can use that instead.
 
@@ -71,6 +73,6 @@ Every order's end is told when all are cancelled
 The venue takes the orders the capabilities name
 Bars are told once they have closed, and the history has the same ones
 The account's equity is a number, and positions have their sign
-A reduce-only order opens nothing, and stays when only the entries are cancelled
+A reduce-only order opens nothing, also when the position turns or is gone
 A venue that can't be reached is an error, never an empty answer
 ```

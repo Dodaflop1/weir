@@ -26,6 +26,7 @@ from .paper import FILL_COLUMNS
 
 STEP_S = 0.05     # how often the record is looked at for an answer
 CLOSING_S = 10.0  # how long to wait for the venue to cancel and close
+DOUBTFUL = ("executions", "divergence")  # what makes the run's own count of a position doubtful, so that none is closed
 CLOSING = ("max_loss", "max_session_loss")  # the limits that also close the book
 
 
@@ -64,14 +65,15 @@ def halted(events) -> str | None:
     return last["detail"] if last is not None and last["event"] == "halt" else None
 
 
-def unfinished(events, run_dir) -> bool | None:
-    """Whether the last halt closes the book, when it was said and never carried out: its process died, perhaps before
-    it could write ``flatten``. None when there is no such halt."""
+def unfinished(events, run_dir):
+    """Which positions the last halt closes (True: all; else a set of instruments), when it was said and never carried
+    out: its process died, perhaps before it could write ``flatten``. None when there is no such halt."""
     i = max((k for k, e in enumerate(events) if e["event"] in ("halt", "clear_halt")), default=None)
     if i is None or events[i]["event"] != "halt" or any(e["event"] == "halted" for e in events[i:]):
         return None
-    return (any(e["event"] == "flatten" for e in events[i:]) or (asked(run_dir) or {"flatten": False})["flatten"]
-            or events[i]["detail"].partition(":")[0] in CLOSING)
+    names = {e["instrument"] for e in events[i:] if e["event"] == "flatten"}
+    return "" in names or (asked(run_dir) or {"flatten": False})["flatten"] or events[i]["detail"].partition(":")[
+        0] in CLOSING or frozenset(names)
 
 
 def _events(run_dir) -> list:
@@ -86,7 +88,7 @@ def halt(run_dir, *, flatten: bool = False, broker=None, secrets=None, wait="10s
     The runner is asked first, and halts itself within one look at the feed. If it doesn't answer for ``wait``, its
     process is stopped, and this one takes the run over: it cancels the resting entries at the broker, or with
     ``flatten`` cancels everything and closes the book's positions. Protective stops and targets are left working
-    without ``flatten``. The run stays halted until it is continued with ``clear_halt=True``.
+    without ``flatten``, and with it until their position is closed. The run stays halted until it is continued with ``clear_halt=True``.
 
     ``broker`` is the run's connector, needed when its runner can't do it (a paper run has none); its keys are looked up
     as the runner does, or in the file ``secrets``. Raises ``Locked`` when the run is held from another machine, and
@@ -128,7 +130,7 @@ def _itself(run_dir) -> str:
 
 def _flattened(run_dir) -> bool:
     events = _events(run_dir)
-    return any(e["event"] == "flatten" for e in events[_last(events, "halt"):])
+    return any(e["event"] == "flatten" and not e["instrument"] for e in events[_last(events, "halt"):])
 
 
 def _last(events, kind) -> int:
@@ -205,11 +207,11 @@ class _Hand:
 
     def act(self, flatten, broker, secrets) -> str:
         name = self.manifest["broker"]["name"]
-        flatten = flatten or bool(unfinished([dict(zip(EVENT_COLUMNS, r)) for r in self.events.rows], self.dir))
+        flatten = flatten or unfinished([dict(zip(EVENT_COLUMNS, r)) for r in self.events.rows], self.dir) or False
         why = (asked(self.dir) or {"why": "operator: `weir halt`"})["why"]
         self._event("halt", detail=why)
-        if flatten and name != "paper":
-            self._event("flatten")
+        for inst in () if name == "paper" or not flatten else ("",) if flatten is True else sorted(flatten):
+            self._event("flatten", None, inst)
         for t, inst, detail in positions(self.dir, self.manifest):
             self._event("open", t, inst, detail)
         answered(self.dir)
@@ -248,6 +250,7 @@ class _Hand:
         desk = Desk(broker, self, int(self.manifest["program"]["fingerprint"], 16),
                     dedicated=self.manifest["broker"].get("dedicated", False))
         desk.behind = True
+        desk.recall(last_orders(self.dir, self.manifest["run"]["universe"]))
         events = [dict(zip(EVENT_COLUMNS, r)) for r in self.events.rows]
         desk.restore(events, self.fills.rows)
         last = max((int(e["t"]) for e in events if e["event"] == "sent"), default=0)
@@ -266,6 +269,9 @@ class _Hand:
             raise Refused(f"`{name}` can't be reached: {e}. {nothing}. Give the command again") from None
         try:
             done = desk.halt(flatten, CLOSING_S, next_events, steps if steps is not None else last)
+            if desk.bare:
+                self._warn(f"W0985: after the halt the position of {', '.join(desk.bare)} has no stop at the venue: "
+                           f"{done[0]}")
             desk.compared()
             return done
         finally:
@@ -277,6 +283,11 @@ class _Hand:
             call("close", broker.close)
 
     # what a desk asks of a run
+    def _warn(self, text) -> None:
+        import warnings
+        from ..diagnostics import WeirWarning
+        warnings.warn(text, WeirWarning, stacklevel=2)
+
     def _time(self) -> int:
         return time.time_ns() // 1000 if self.clock is None else self.clock()
 
@@ -295,7 +306,7 @@ class _Hand:
         except WriteError as e:
             self.unwritten = self.unwritten or e
 
-    def _halt(self, limit, detail, t=None) -> None:  # it is halting already
+    def _halt(self, limit, detail, t=None, **_) -> None:  # it is halting already
         self._event("notice", t, "", detail)
 
 
@@ -307,6 +318,22 @@ def _last_step(run_dir) -> int | None:
         if rows:
             return int(rows[-1][0])
     return None
+
+
+def last_orders(run_dir, universe) -> list:
+    """The orders of the last step, by its rows, for whoever finishes a halt without the strategy."""
+    folder, out = os.path.join(run_dir, "steps"), []
+    for day in sorted(os.listdir(folder), reverse=True):
+        reader = Reader(os.path.join(folder, day), None)
+        rows = [dict(zip(reader.header, r)) for r in reader.read()]
+        for r in rows:
+            if r["kind"] == "order" and r["t"] == rows[-1]["t"] and r["side"]:
+                price, limit = (float(r[k]) if r[k] else None for k in ("price", "limit"))
+                out.append({k: r[k] for k in ("instrument", "id", "reason", "type", "side")} | {
+                    "qty": r["qty"], "price": price, "limit": limit, "link": None, "more": {}})
+        if rows:
+            break
+    return out
 
 
 def positions(run_dir, manifest) -> list:
