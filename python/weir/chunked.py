@@ -33,6 +33,7 @@ from .relative import from_opening, resampled, stats
 DAY_US = 86_400_000_000
 LABELS_TWICE = "a `Category` input holds labels, numbered over the whole history"
 CHUNK_ROWS = 1_000_000
+FEW_ROWS = 1 << 16  # of a file, read again to compare them with a tracked dataset's
 BUFFER = 1 << 16  # bytes read at a time from each column of a Parquet file
 SORT_HINT = ("a source read in chunks is read in order and never sorted: write the dataset sorted by time first, "
              "e.g. with Polars, `pl.scan_parquet(path).sort(\"t\").sink_parquet(new)`, or with "
@@ -196,6 +197,15 @@ class _Parquet(Chunks):
             del batch
         if held or not self.num_rows and self.num_rows is not None:
             yield _joined(pa, held) if held else pa.RecordBatch.from_pylist([], schema=_subset(pa, self.schema, read))
+
+    def _with(self, names):
+        """The rows again, a few at a time, with these columns of the files, whatever ``columns=`` leaves out, and the
+        times: what ``ledger.ChunkWatch`` compares before it refuses them."""
+        import pyarrow as pa
+        index = _arrow_index(self.schema)
+        read = [f.name for f in self.schema if f.name in names or f.name in index or pa.types.is_temporal(f.type)]
+        for batch in self._batches(read, FEW_ROWS):
+            yield _Piece(batch)
 
     def _rows_for(self, prog, lanes) -> int:
         """The rows of a chunk for ``memory=``: half as much again as ``about`` says must fit in it."""
@@ -1809,7 +1819,8 @@ class _Run:
         self.splits = bool(getattr(prog, "splits", False))
         self.times = _Times()
         self.before = None  # what the pass before this one read (`_Pass`)
-        self.watch = ledger.ChunkWatch()  # design 0027: these may be a tracked dataset's rows
+        file = _parquet(source)
+        self.watch = ledger.ChunkWatch(file and file._with)  # design 0027: these may be a tracked dataset's rows
         self.placed = False  # whether a panel's splits come from `actions=`
 
     def _actions(self, table):

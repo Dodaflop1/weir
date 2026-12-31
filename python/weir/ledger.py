@@ -2426,9 +2426,14 @@ def _tracked_in(folder) -> list:
 class ChunkWatch:
     """Refuses a backtest in chunks whose rows are an open dataset's, wherever they come from: its own frames, or a copy
     of its file. It compares them with the samples that recognise a plain frame (§4.7), added up over the chunks, since
-    a small chunk has few of the sampled rows. ``take`` each chunk, then ``end`` before the result is made."""
+    a small chunk has few of the sampled rows. ``take`` each chunk, then ``end`` before the result is made.
 
-    def __init__(self):
+    A chunk of a file holds only the columns the program reads, and one alone can be the dataset's where the data isn't:
+    a resampled copy keeps the close (or the open) of the bars at its own times. So before a file's rows are refused,
+    ``whole(names)`` gives its chunks again with those columns, and they are compared as a whole frame's are."""
+
+    def __init__(self, whole=None):
+        self.whole = whole
         self.of = [(ds, [[x, 0, 0] for x in ds._samples]) for ds in _still_open()] if _LOOKING[0] else []
         self.rows = 0
 
@@ -2436,7 +2441,7 @@ class ChunkWatch:
         if not self.of or not piece.n:
             return
         us, untimed = self._us(piece), None
-        for ds, counts in self.of:
+        for ds, counts in list(self.of):
             at = us
             if at is None and piece.inst is None and ds._times is not None:  # no times: the dataset's own, row by row
                 at = untimed = ds._times[self.rows:self.rows + piece.n]
@@ -2446,20 +2451,29 @@ class ChunkWatch:
                 found, same = _matches(self._sampled(piece, at, count[0]), count[0], ds._manifest["id"], telling=True)
                 count[1] += found
                 count[2] += same
-                if count[1] >= COMPARED:
-                    self._judge(ds, count)
+                if count[1] >= COMPARED and not self._judge(ds, count):
+                    break
         self.rows += piece.n
 
     def end(self) -> None:
-        for ds, counts in self.of:
-            for count in counts:
-                self._judge(ds, count)
+        for ds, counts in list(self.of):
+            all(self._judge(ds, count) for count in counts)
 
-    @staticmethod
-    def _judge(ds, count) -> None:
-        _, found, same = count
-        if found and 2 * same >= found:
-            raise ValueError(f"these chunks hold rows of {ds._name}, a tracked dataset: {IN_CHUNKS}")
+    def _judge(self, ds, count) -> bool:
+        """Whether to go on comparing with this dataset: not once the whole file is known to hold other rows."""
+        sample, found, same = count
+        if not found or 2 * same < found:
+            return True
+        if self.whole is not None:
+            all_of_it, counts = ChunkWatch(), [[x, 0, 0] for x in ds._samples]
+            all_of_it.of = [(ds, counts)]
+            for piece in self.whole({n for x in ds._samples for n in x["columns"]}):
+                all_of_it.take(piece)
+            all_of_it.end()
+            if any(n for x, n, _ in counts if x is sample):  # found again, with other values beside those read
+                self.of = [(other, c) for other, c in self.of if other is not ds]
+                return False
+        raise ValueError(f"these chunks hold rows of {ds._name}, a tracked dataset: {IN_CHUNKS}")
 
     @staticmethod
     def _us(piece) -> np.ndarray | None:

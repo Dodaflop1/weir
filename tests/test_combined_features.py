@@ -26,8 +26,8 @@ import test_stressed_broker as sb  # noqa: E402
 import test_trade_state as ts  # noqa: E402
 import weir  # noqa: E402
 from test_broker_dividends import ENGINES, quiet, same, swept, with_dividends  # noqa: E402
-from weir import (Orders, Price, Time, TrainingSet, Weights, lag, portfolio, rolling_mean, strategy,  # noqa: E402
-                  training_set, units, where)
+from weir import (Orders, Price, Time, TrainingSet, Weights, lag, portfolio, rolling_mean, signal,  # noqa: E402
+                  strategy, training_set, units, where)
 from weir import Category, Ratio, from_entry, leg  # noqa: E402
 from weir import fragility, lint  # noqa: E402
 from weir.labels import fwd_return  # noqa: E402
@@ -592,6 +592,57 @@ class TrackedDatasets(unittest.TestCase):
                     self.refused(ds, "bars.parquet", weir.read_parquet(path))
                 finally:
                     weir.ledger.recognise(True)
+
+    def test_a_file_that_shares_one_column_is_not_the_datasets(self):
+        """A program reads one column of a file. Where a resampled copy, or other data with the same closes, holds the
+        dataset's values, it runs, as it does whole; a copy is still refused, whatever is read of it."""
+        @signal
+        def of_open(open: Price):
+            return rolling_mean(open, 3)
+
+        @signal
+        def of_close(close: Price):
+            return rolling_mean(close, 3)
+
+        n = 3000
+        rng = np.random.default_rng(1)
+        c = (100.0 * np.exp(np.cumsum(rng.normal(0, 0.004, n)))).round(2)
+        one = pd.DataFrame({"open": np.r_[100.0, c[:-1]] + 0.01, "close": c, "volume": rng.integers(1, 5000, n) * 1.0},
+                           index=pd.date_range("2024-01-01", periods=n, freq="h", name="t"))
+        agg = {"open": "first", "close": "last", "volume": "sum"}
+        near = {"left": (of_open, one.resample("2h").agg(agg)),
+                "right": (of_close, one.resample("2h", label="right", closed="right").agg(agg)),
+                "daily": (of_open, one.resample("D").agg(agg)),
+                "same closes": (of_close, one.assign(open=one.open + 3.0, volume=np.arange(n) * 1.0))}
+        for many in (False, True):
+            wide = (lambda x: pd.concat({"a": x, "b": x * 1.5}, names=["i", "t"]).swaplevel().sort_index()) if many \
+                else (lambda x: x)
+            with tempfile.TemporaryDirectory() as d:
+                path, other = os.path.join(d, "bars.parquet"), os.path.join(d, "other.parquet")
+                wide(one).to_parquet(path)
+                ds = weir.dataset(path, track=True, holdout="2024-04-01", who="x")
+                lines = len(ds.ledger.entries())
+                for name, (sig, df) in near.items():
+                    df = wide(df)
+                    df.to_parquet(other)
+                    for how in ({}, {"chunk_rows": 70}, {"columns": [*df.index.names, sig.inputs[0][0]]},
+                                {"filters": [("volume", ">", 100.0)]}):
+                        with self.subTest(name, many=many, **how):
+                            read = weir.read_parquet(other, **how)
+                            self.assertGreater(quiet(sig.backtest, read).rows, 0)
+                            self.assertGreater(quiet(sig.backtest, weir.chunks(read)).rows, 0)
+                self.assertEqual(len(ds.ledger.entries()), lines)
+                copies = [wide(one), wide(one)[-len(wide(one)) // 4:], wide(one).drop(columns="volume")]
+                if not many:
+                    copies += [one.reset_index(names="when"), one.reset_index(drop=True)]
+                for i, df in enumerate(copies):
+                    df.to_parquet(other)
+                    for sig in (of_open, of_close):
+                        for how in ({}, {"chunk_rows": 70}, {"filters": [("close", ">", 0.0)]},
+                                    {"columns": [*(x for x in df.index.names if x), sig.inputs[0][0]]}):
+                            with self.subTest(copy=i, sig=sig.name, many=many, **how):
+                                with self.assertRaisesRegex(ValueError, "bars.parquet, a tracked dataset"):
+                                    quiet(sig.backtest, weir.read_parquet(other, **how))
 
     def test_other_names_of_a_tracked_file(self):
         """A link of either kind and a folder that is a dataset, in a process that hasn't opened it."""
