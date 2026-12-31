@@ -983,7 +983,7 @@ class Trade:
     open_pnl = _trade_field("open_pnl", "The open trade's profit in money at the close, less its entry commission and "
                                         "its financing so far. After an exit in part it is the profit of what is "
                                         "still held, less the whole entry commission and all the financing so far: "
-                                        "the part that was sold takes no share of them. (Proposed wording.)")
+                                        "the part that was sold takes no share of them.")
     open_r = _trade_field("open_r", "The open profit in multiples of the risk: ``open_profit`` over the distance from "
                                     "the fill to the stop the trade started with. Needs ``stop=``.")
     best = _trade_field("best", "The best price since the entry filled: the highest for a long, the lowest for "
