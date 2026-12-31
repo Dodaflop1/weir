@@ -104,8 +104,8 @@ def read_parquet(path, *, columns=None, chunk_rows=CHUNK_ROWS, filters=None, mem
     ``pd.read_parquet``.
 
     ``memory``, such as ``"2GB"``, picks ``chunk_rows`` for the program instead, so that the backtest adds about that
-    much. It is planned from an estimate, with half as much again to spare, and is not a limit: what the trades take
-    (about 900 bytes each) isn't known before. pyarrow reads a row group's columns at a time, so a file written in row
+    much. It is planned from an estimate, with half as much again to spare, and is not a limit: what the trades
+    (about 900 bytes each) and a portfolio's ``turnover`` (about 40 bytes a rebalance) take isn't known before. pyarrow reads a row group's columns at a time, so a file written in row
     groups much larger than a chunk needs more."""
     return _Parquet(path, columns, chunk_rows, filters, memory)
 
@@ -141,14 +141,16 @@ class _Parquet(Chunks):
         self._file = self._path if one and os.path.isfile(self._path) else None
         if self._file is None:
             # `day=1/x.parquet`: a column `day`, as `pd.read_parquet` reads it
-            self._hive = ds.HivePartitioning.discover(infer_dictionary=True)
-            found = ds.dataset(self._path, format="parquet", partitioning=self._hive)
-            files = sorted(found.files) if one else self._path
+            hive = ds.HivePartitioning.discover(infer_dictionary=True)
+            found = ds.dataset(self._path, format="parquet", partitioning=hive)
+            values = {f.path: f.partition_expression for f in found.get_fragments()}
+            files = sorted(values) if one else list(found.files)
             if not files:
                 raise FileNotFoundError(f"no Parquet file in {self._path!r}")
         else:
-            files = [self._file]
-        self._files = files
+            files, values = [self._file], {}
+        self._files = files      # those found now: every reading reads the same ones
+        self._values = values    # what a file's folders say of its rows
         self.schema = pq.read_schema(files[0])
         if self._file is None:
             for field in found.schema:
@@ -211,18 +213,15 @@ class _Parquet(Chunks):
         threads decode a file's columns only for large chunks, where the memory they keep is small beside the
         chunk's."""
         import pyarrow.dataset as ds
+        import pyarrow.fs as fs
         import pyarrow.parquet as pq
         if self._file is not None and self._filter is None:
             with pq.ParquetFile(self._file, pre_buffer=False, buffer_size=BUFFER) as f:
                 yield from f.iter_batches(batch_size=rows, columns=read, use_threads=rows >= CHUNK_ROWS)
             return
         options = ds.ParquetFragmentScanOptions(pre_buffer=False, use_buffered_stream=True, buffer_size=BUFFER)
-        hive = {} if self._file is not None else {"partitioning": self._hive}
-        found = ds.dataset(self._path, format="parquet", schema=self.schema, **hive)
-        fragments = list(found.get_fragments())
-        if isinstance(self._path, str):  # a list keeps its order
-            fragments.sort(key=lambda f: f.path)
-        for file in fragments:
+        for name in self._files:
+            file = ds.ParquetFileFormat().make_fragment(name, fs.LocalFileSystem(), self._values.get(name))
             for group in file.split_by_row_group(self._filter, schema=self.schema):
                 yield from group.scanner(schema=self.schema, columns=read, filter=self._filter, batch_size=rows,
                                          batch_readahead=0, fragment_readahead=0, use_threads=False,
@@ -399,6 +398,28 @@ class _Times:
             piece.time = self.like(piece.time)
 
 
+class _Opened:
+    """A source of frames, read on from the iterator that gave its first chunk. So a run that needs one reading takes
+    every chunk even where the source's iterators share one, and a second reading of such a source gives fewer rows,
+    which ``_Pass`` sees."""
+
+    def __init__(self, source):
+        self.source, self.schema, self._again, self._ends = source, source.schema, source._again, source._ends
+        self.iterator = iter(source)
+        self.first = next(self.iterator, None)
+
+    def _frames(self, prog=None, names=None, lanes=0):
+        if self.iterator is None:
+            yield from self.source
+            return
+        first, rest = self.first, self.iterator
+        self.first = self.iterator = None
+        if first is not None:
+            yield first
+            first = None
+            yield from rest
+
+
 class _Pass:
     """What one reading of a source gave: its rows, and a checksum of their times. A source read twice must give the
     same rows both times; an object whose iterators share a file or a generator doesn't."""
@@ -414,18 +435,14 @@ class _Pass:
         elif time is not None and time.dtype.kind in "iuf":
             self.sum = zlib.crc32(np.ascontiguousarray(time.to_numpy(np.float64)), self.sum)
         if self.first is None:
-            self.first = piece.n, self.sum, {str(k): repr(_first_value(v)) for k, v in piece.cols.items()
-                                             if piece.n and getattr(v, "ndim", 1) == 1
-                                             and not isinstance(v, frames.Repeated)}
+            self.first = {str(k): repr(_first_value(v)) for k, v in piece.cols.items()
+                          if piece.n and getattr(v, "ndim", 1) == 1 and not isinstance(v, frames.Repeated)}
 
-    def same(self, other, whole=True) -> bool:
-        """``whole`` False: only the first chunk of each was read. A pass may read fewer columns than another."""
-        if whole and (self.rows, self.sum) != (other.rows, other.sum):
-            return False
+    def same(self, other) -> bool:
+        """A pass may read fewer columns than another."""
         a, b = self.first, other.first
-        if a is None or b is None:
-            return a is b
-        return (whole or a[:2] == b[:2]) and all(b[2].get(k, v) == v for k, v in a[2].items())
+        return (self.rows, self.sum) == (other.rows, other.sum) and (a is None) == (b is None) and (
+            a is None or all(b.get(k, v) == v for k, v in a.items()))
 
 
 def _levels(n) -> str:
@@ -914,22 +931,31 @@ def _append(parts):
     return parts[0] if len(parts) == 1 else parts[0].append(parts[1:])
 
 
-def _whole_days(freq, tz=None) -> bool:
-    """Whether every period of ``resample(freq)`` is made of whole local days, in the time zone ``tz``. Hours are
-    counted as they pass, so 24 of them aren't a day where the clocks change."""
-    import datetime as dt
-
+def _whole_days(freq, index) -> bool:
+    """Whether every period of ``resample(freq)`` is made of whole local days, on bars at ``index`` (one of each day at
+    least). Hours are counted as they pass, so 24 of them aren't a day where the clocks change within the data."""
     import pandas as pd
     from pandas.tseries.frequencies import to_offset
     off = to_offset(freq)
     if isinstance(off, pd.offsets.Day):
         return True
     if isinstance(off, pd.offsets.Tick):
-        fixed = tz is None or isinstance(tz, dt.timezone) or str(tz) in ("UTC", "Etc/UTC")
-        return fixed and pd.Timedelta(off) % pd.Timedelta(days=1) == pd.Timedelta(0)
+        return _same_clock(index) and pd.Timedelta(off) % pd.Timedelta(days=1) == pd.Timedelta(0)
     if type(off) is pd.DateOffset or getattr(off, "offset", None):  # any span of time, or days moved by some hours
         return False
     return not isinstance(off, (pd.offsets.BusinessHour, pd.offsets.CustomBusinessHour))
+
+
+def _same_clock(index) -> bool:
+    """Whether the clocks are the same distance from UTC on every bar, and at the first day's midnight, from which
+    pandas counts."""
+    if index.tz is None or not len(index):
+        return True
+    from .relative import _day_start
+    at = index[:1].tz_localize(None).normalize()
+    every = _day_start(at, index.tz).append(index)
+    ahead = every.tz_localize(None) - every.tz_convert("UTC").tz_localize(None)
+    return bool((ahead == ahead[0]).all()) and bool((every[:1].tz_localize(None) == at).all())
 
 
 # --- the rows a result is made of ---------------------------------------------------------------------------
@@ -1480,6 +1506,7 @@ class _Rows:
         self.path = None if out is None else os.fspath(out)
         self.part = None if out is None else self.path + ".partial"
         self.writer = None
+        self.units, self.unit = _Times(), None
         self.one = None  # the name of a portfolio run on one instrument
         self.parts, self.times, self.lanes, self.level_names, self.kind = [], [], [], None, None
 
@@ -1502,6 +1529,8 @@ class _Rows:
             keys.append(_named([self.one], None)[np.zeros(chunk.n, dtype=np.intp)])
         elif chunk.labels is not None:
             keys.append(_named(chunk.labels, chunk.kind)[chunk.lane])
+        if keys and keys[0].__class__.__name__ == "DatetimeIndex":
+            keys[0] = self._in_unit(pa, pq, chunk, keys)
         if self.writer is None:
             self.schema = self._schema(pa, chunk, [k[:1] for k in keys])
             self.writer = pq.ParquetWriter(self.part, self.schema)
@@ -1510,6 +1539,25 @@ class _Rows:
         arrays = [a if a.type == f.type else a.cast(f.type) for a, f in zip(arrays, self.schema)]
         if chunk.n:
             self.writer.write_table(pa.Table.from_arrays(arrays, schema=self.schema))
+
+    def _in_unit(self, pa, pq, chunk, keys):
+        """The chunk's times in the unit of the whole index, which a later chunk can change: the file is then written
+        again in that one."""
+        self.units.take(SimpleNamespace(n=chunk.n, dated=True, time=keys[0]))
+        times = self.units.like(keys[0]) if len(self.units.zones) < 2 else keys[0]
+        if self.writer is not None and times.unit != self.unit:
+            self.writer.close()
+            old, self.schema = self.part + ".old", self._schema(pa, chunk, [times[:1], *(k[:1] for k in keys[1:])])
+            os.replace(self.part, old)
+            self.writer = pq.ParquetWriter(self.part, self.schema)
+            try:
+                with pq.ParquetFile(old) as f:
+                    for batch in f.iter_batches(CHUNK_ROWS // 10):
+                        self.writer.write_table(pa.Table.from_batches([batch]).cast(self.schema))
+            finally:
+                os.remove(old)
+        self.unit = times.unit
+        return times
 
     def _schema(self, pa, chunk, keys):
         """The file's schema, with the index as pandas would write it."""
@@ -1595,9 +1643,18 @@ def _check_out(out, source) -> None:
         raise IsADirectoryError(f"out= names a folder, {out!r}: give the path of the file to write in it")
     if not os.path.isdir(folder):
         raise FileNotFoundError(f"out= names a file in a folder that doesn't exist: {folder!r}")
+    while isinstance(source, Chunks) and not isinstance(source, _Parquet):  # `weir.chunks(weir.read_parquet(f))`
+        source = source._iterable
+    if not isinstance(source, _Parquet):
+        return
     for path in (out, out + ".partial"):
-        if os.path.exists(path) and any(os.path.samefile(path, f) for f in getattr(source, "_files", ())):
+        if os.path.exists(path) and any(os.path.samefile(path, f) for f in source._files):
             raise ValueError(f"out={out!r} would replace the data the backtest reads: give another path")
+    if isinstance(source._path, str) and source._file is None:
+        data = os.path.realpath(source._path)
+        if os.path.join(os.path.realpath(folder), "").startswith(os.path.join(data, "")):
+            raise ValueError(f"out={out!r} is in the folder the backtest reads, {source._path!r}, where it would be read "
+                             "as data the next time: give a path outside it")
 
 
 def backtest(prog, source, engine, cols):
@@ -1638,7 +1695,7 @@ class _Run:
             self.written = list(prog._broker_names) + names[len(prog._base_columns):]
         self.splits = bool(getattr(prog, "splits", False))
         self.times = _Times()
-        self.peek = self.before = None  # what the first look and the pass before this one read (`_Pass`)
+        self.before = None  # what the pass before this one read (`_Pass`)
         self.placed = False  # whether a panel's splits come from `actions=`
 
     def _actions(self, table):
@@ -1666,21 +1723,16 @@ class _Run:
         return names | {checks.VOLUME, orders.SPLIT_INPUT, "_delist"} if self.fills else names
 
     def backtest(self):
-        frames_ = None
-        if self.source._again:
+        if isinstance(self.source, _Parquet):
             first = next(iter(self.source._frames(self.prog, set(_category_columns(self.prog)))), None)
         else:
-            self.panel = False
-            frames_ = iter(self.source._frames(self.prog, self._wanted()))
-            first = next(frames_, None)
+            self.source = _Opened(self.source)
+            first = self.source.first
         if first is None:
             if getattr(self.source, "_filter", None) is not None:
                 raise ValueError(f"`{self.prog.name}`: no row of the data matches filters=")
             raise ValueError(f"`{self.prog.name}`: the source has no chunks")
         self.panel = _Piece(first).inst is not None
-        if self.source._again:
-            self.peek = _Pass()
-            self.peek.take(_Piece(first))
         if self.is_portfolio and self.prog.fills == "close":
             warnings.warn(f"W0907: `{self.prog.name}` fills at the close its weights read (fills=\"close\"): an "
                           "optimistic baseline no live process can trade; the default fills at the next open",
@@ -1690,7 +1742,7 @@ class _Run:
             if self.panel:
                 pieces = self._start_panel(_Piece(first))
             else:
-                pieces = self._start_single(frames_, first)
+                pieces = self._start_single(first)
             for chunk in pieces:
                 self._step(chunk)
                 chunk.let_go()
@@ -1699,7 +1751,7 @@ class _Run:
             self.rows_out.close(failed=not done)
         return self._finish()
 
-    def _start_single(self, frames_, first):
+    def _start_single(self, first):
         prog, piece = self.prog, _Piece(first)
         cats = _Labels.of(self.source, prog, None if self.source._again else piece)
         ends = None
@@ -1720,11 +1772,6 @@ class _Run:
         self.given = _Given(prog, self.fills, True)
         self.run = self.program.batch_run()
         self._sinks(ends)
-        if frames_ is not None:
-            def rest():
-                yield first
-                yield from frames_
-            return self._singles(rest())
         return self._singles(self.source._frames(prog, self._wanted()))
 
     def _sample(self, piece) -> tuple:
@@ -1748,12 +1795,11 @@ class _Run:
 
     def _same_rows(self, seen) -> None:
         """Refuse a source that gave other rows this time than the time before."""
-        if self.source._again and (self.peek is not None and not self.peek.same(seen, False)
-                                   or self.before is not None and not self.before.same(seen)):
+        if self.before is not None and not self.before.same(seen):
             raise ValueError(f"`{self.prog.name}`: the source is read more than once, and gave other rows the second "
                              "time (its iterators may share one file or generator): give `weir.chunks` a list, or an "
                              "object whose `__iter__` starts again from the beginning")
-        self.before, self.peek = seen, None
+        self.before = seen
 
     def _singles(self, source):
         """One instrument's chunks."""
@@ -2157,7 +2203,7 @@ class ChunkedResult:
             raise AttributeError(f"`{self.program.name}` is a signal: it has no equity")
         if self._equity is not None and freq:
             e = self._equity.series()
-            if _whole_days(freq, e.index.tz):
+            if _whole_days(freq, e.index):
                 return e
         if self.outputs is None and self.out is None:
             why = (f"`{what}` with freq={freq!r} reads the equity of every bar" if self._equity is not None else
@@ -2178,7 +2224,7 @@ class ChunkedResult:
     def stats(self, periods=252, freq="B") -> dict:
         """The statistics ``Result.stats()`` gives on the same rows, exactly. They come from each day's closing
         equity, so ``freq`` must be made of whole days. ``freq=None`` (one period per bar), a shorter one such as
-        ``"h"``, hours that make days (``"24h"``) in a time zone whose clocks change, and bars without dates need every bar's equity: they read it back from the ``out=`` file, a column
+        ``"h"``, hours that make days (``"24h"``) on bars across a clock change, and bars without dates need every bar's equity: they read it back from the ``out=`` file, a column
         at a time, or from ``keep=True``."""
         e = self._points(freq, "stats()")
         out = stats(e, self.trades["pnl"].to_numpy(dtype=float), self.capital, periods=periods, freq=freq)

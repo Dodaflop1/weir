@@ -410,6 +410,24 @@ class Units(unittest.TestCase):
                         exact(self, res.trades, whole.trades, "trades")
                         self.assertEqual(repr(told(res.stats)), repr(told(whole.stats)))
 
+    @unittest.skipUnless(pa is not None, "needs pyarrow")
+    def test_the_output_file(self):
+        """A later chunk can change the unit of the whole index, with finer times or not."""
+        fine = self.index.as_unit("ns") + pd.to_timedelta(np.where(np.arange(100) < 50, 0, 7), unit="ns")
+        panel = pd.MultiIndex.from_product([self.index, ["a", "b"]], names=["t", "i"])
+        with tempfile.TemporaryDirectory() as d:
+            a, b = os.path.join(d, "a.parquet"), os.path.join(d, "b.parquet")
+            for at, units in ((self.index, ("us", "ns")), (self.index, ("ms", "us", "ns")), (fine, ("us", "ns")),
+                              (self.index, ("ns", "us")), (panel, ("us", "ns")),
+                              (self.index.tz_localize("Europe/Malta"), ("us", "ns"))):
+                parts = self.split(bars(at), *units)
+                for prog in (drift, swing, hold):
+                    whole = told(prog.backtest, pd.concat(parts))[0]
+                    told(prog.backtest, weir.chunks(parts), out=a)
+                    (whole.to_frame() if prog is drift else whole.bars).to_parquet(b)
+                    exact(self, pd.read_parquet(a), pd.read_parquet(b), "out=")
+            self.assertEqual(sorted(os.listdir(d)), ["a.parquet", "b.parquet"])
+
     def test_times_with_and_without_a_zone(self):
         df = bars(self.index)
         for prog in (drift, swing):
@@ -453,6 +471,10 @@ class Periods(unittest.TestCase):
                     read += 1
                     self.assertEqual(repr(got), repr(want))
                     exact(self, res.period_equity(freq), base.resampled(whole.equity, freq, "last"), "period equity")
+        for tz, start in (("Asia/Tokyo", "2024-02-27"), ("America/New_York", "2024-06-01 09:00")):  # none change here
+            df = bars(pd.date_range(start, periods=900, freq="83min", tz=tz))
+            res = told(swing.backtest, weir.chunks(cut(df, random.Random(1), 200)))[0]
+            self.assertEqual(repr(told(res.stats, freq="24h")), repr(told(told(swing.backtest, df)[0].stats, freq="24h")))
         self.assertGreater(read, 100)
         self.assertGreater(refused, 20)
 
@@ -477,15 +499,20 @@ class Sources(unittest.TestCase):
             swing.backtest(self.object(lambda: kept))
 
     def test_iterators_that_share_one_generator(self):
-        """They are different objects, but the second goes on where the first stopped."""
-        for df in (self.df, self.df.reset_index(drop=True),
-                   bars(pd.MultiIndex.from_product([self.df.index, ["a", "b"]]))):
-            for size in (30, 40, 100):
-                for prog in (drift, swing, hold):
+        """They are different objects, but the second goes on where the first stopped. A run that reads once takes
+        every chunk; one that reads twice is refused."""
+        undated = self.df.reset_index(drop=True)
+        alike = pd.DataFrame({"close": [np.nan, 1.0, 2.0] * 4})
+        for df, size in ((undated, 30), (undated, 100), (self.df, 40), (alike, 3)):
+            for wrap in (lambda kept: (x for x in kept), lambda kept: (yield from kept)):
+                kept = iter([df[i:i + size] for i in range(0, len(df), size)])
+                exact(self, drift.backtest(self.object(lambda: wrap(kept)), keep=True).outputs, drift.backtest(df), "all")
+        for df in (self.df, bars(pd.MultiIndex.from_product([self.df.index, ["a", "b"]]))):
+            for size in (30, 40, 1000):
+                for prog in (swing, hold) if df is self.df else (drift, swing, hold):
                     kept = iter([df[i:i + size] for i in range(0, len(df), size)])
-                    with self.assertRaisesRegex(ValueError, "gave other rows|source has no chunks|KeyError") as e:
+                    with self.assertRaisesRegex(ValueError, "gave other rows"):
                         told(prog.backtest, self.object(lambda: (x for x in kept)))
-                    self.assertNotIn("KeyError", str(e.exception))
 
     def test_rows_that_change_between_two_readings(self):
         panel = bars(pd.MultiIndex.from_product([self.df.index, ["a", "b"]]))
@@ -495,7 +522,7 @@ class Sources(unittest.TestCase):
 
             def read():
                 count[0] += 1
-                return iter([df] if count[0] <= 4 else [other])
+                return iter([df] if count[0] <= 3 else [other])
             source = self.object(read)
             count[0] = 2
             with self.assertRaisesRegex(ValueError, "gave other rows"):
@@ -529,8 +556,9 @@ class Sources(unittest.TestCase):
             before = open(path, "rb").read()
             for out in [path] + [os.path.join(d, x) for x in os.listdir(d) if x == "link.parquet"]:
                 for source in (path, d + os.sep, [path]):
-                    with self.assertRaisesRegex(ValueError, "would replace the data"):
-                        drift.backtest(weir.read_parquet(source), out=out)
+                    for read in (weir.read_parquet(source), weir.chunks(weir.read_parquet(source))):
+                        with self.assertRaisesRegex(ValueError, "would replace the data"):
+                            drift.backtest(read, out=out)
             self.assertEqual(open(path, "rb").read(), before)
             with self.assertRaisesRegex(IsADirectoryError, "names a folder"):
                 drift.backtest(weir.read_parquet(path), out=d)
@@ -541,6 +569,22 @@ class Sources(unittest.TestCase):
                       drift.backtest(self.df), "out")
             with self.assertRaisesRegex(ValueError, "no row of the data matches filters="):
                 swing.backtest(weir.read_parquet(path, filters=[("close", ">", 1e9)]))
+
+    @unittest.skipUnless(pa is not None, "needs pyarrow")
+    def test_a_folder_is_what_it_was_when_the_source_was_made(self):
+        with tempfile.TemporaryDirectory() as d:
+            data = os.path.join(d, "data")
+            os.makedirs(os.path.join(data, "sub"))
+            self.df[:50].to_parquet(os.path.join(data, "a.parquet"))
+            self.df[50:].to_parquet(os.path.join(data, "b.parquet"))
+            source = weir.read_parquet(data)
+            for out in (os.path.join(data, "run.parquet"), os.path.join(data, "sub", "run.parquet"),
+                        os.path.join(d, "data", "..", "data", "run.parquet")):
+                with self.assertRaisesRegex(ValueError, "is in the folder the backtest reads"):
+                    drift.backtest(source, out=out)
+            drift.backtest(source, out=os.path.join(d, "data.parquet"))  # beside it
+            self.df[:50].to_parquet(os.path.join(data, "c.parquet"))
+            exact(self, drift.backtest(source, keep=True).outputs, drift.backtest(self.df), "the same files")
 
     def test_a_whole_table_takes_neither_out_nor_keep(self):
         @weir.signal

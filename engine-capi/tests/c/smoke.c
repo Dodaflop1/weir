@@ -851,10 +851,10 @@ static void batch_runs(void) {
     for (r = 0; r < rows; r++) {
         CHECK(same(out[r], whole[r]), "chunked panel row %zu", r);
     }
-    weir_panel_batch_run_free(q);
-    weir_panel_batch_run_free(NULL);
     CHECK(weir_panel_batch_run_add_lanes(q, (size_t)-1) == WEIR_REJECTED && weir_panel_batch_run_lanes(q) == 2,
           "more lanes than can be counted");
+    weir_panel_batch_run_free(q);
+    weir_panel_batch_run_free(NULL);
     CHECK(weir_panel_batch_run_add_lanes(NULL, 1) == WEIR_REJECTED && weir_panel_batch_run_lanes(NULL) == 0, "null");
     free(whole);
     free(out);
