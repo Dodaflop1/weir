@@ -31,12 +31,12 @@ from weir.pine.lexer import PineSyntaxError, source_lines, tokenize  # noqa: E40
 
 GOLDEN = os.path.join(tools.CORPUS, "golden")
 EXAMPLES = os.path.join(HERE, "..", "docs", "reference", "diagnostics")
-HEAD = '//@version=6\nstrategy("T")\n'
+HEAD = '//@version=6\nstrategy("T", margin_long = 0, margin_short = 0)\n'
 BUY = '    strategy.entry("L", strategy.long)\n'
 
 
 def translate(body, version=6, **kw):
-    return pine.translate(f'//@version={version}\nstrategy("T")\n{body}\n', **kw)
+    return pine.translate(f'//@version={version}\nstrategy("T", margin_long = 0, margin_short = 0)\n{body}\n', **kw)
 
 
 def codes(t) -> list:
@@ -221,7 +221,7 @@ class Refusals(unittest.TestCase):
     def test_versions(self):
         for head, code in (("", "P0001"), ("//@version=4\n", "P0001"), ("//@version=3\n", "P0001"),
                            ("//@version=7\n", "P0001"), ("//@version=5\n", None), ("// @version = 6\n", None)):
-            t = pine.translate(f'{head}strategy("T")\nif close > open\n{BUY}')
+            t = pine.translate(f'{head}strategy("T", margin_long = 0, margin_short = 0)\nif close > open\n{BUY}')
             self.assertEqual(codes(t), [code] if code else [], head)
 
     def test_a_call_with_history_that_skips_bars(self):
@@ -326,7 +326,7 @@ class Refusals(unittest.TestCase):
                             ("calc_on_order_fills = true", "P0202"), ("process_orders_on_close = true", "P0203"),
                             ("default_qty_value = 0", "P0307"), ("made_up = 1", "P0002"),
                             ("commission_value = close", "P0307")):
-            t = pine.translate(f'//@version=6\nstrategy("T", {given})\nif close > open\n{BUY}')
+            t = pine.translate(f'//@version=6\nstrategy("T", margin_long = 0, margin_short = 0, {given})\nif close > open\n{BUY}')
             self.assertEqual(codes(t), [code], given)
 
     def test_display_code_is_never_refused(self):

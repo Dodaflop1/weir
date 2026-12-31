@@ -3,21 +3,26 @@ either refused or trades as the reference interpreter does; the variants beside 
 place."""
 
 import os
+import random
 import re
 import sys
 import time
 import unittest
 import warnings
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "python"))
 sys.path.insert(0, HERE)
 
+import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
 import pine_interp  # noqa: E402
 import pine_tools as tools  # noqa: E402
 from weir import pine  # noqa: E402
+from weir.pine import ssa  # noqa: E402
+from weir.pine import tables as T  # noqa: E402
 from weir.pine.importer import BROKEN  # noqa: E402
 
 BUY = '\n    strategy.entry("L", strategy.long)\n'
@@ -34,7 +39,7 @@ else
 
 
 def script(body, version=6) -> str:
-    return f'//@version={version}\nstrategy("T")\n{body}'
+    return f'//@version={version}\nstrategy("T", margin_long = 0, margin_short = 0)\n{body}'
 
 
 # name -> (script, the code it is refused with, or None: it translates and makes Pine's trades)
@@ -182,15 +187,19 @@ class Review(unittest.TestCase):
         t = pine.translate(script("n = input.int(9)\nx = if n > 5\n    ta.sma(close, 3)\nelse\n    open\nif close > x" + BUY))
         self.assertEqual([d.code for d in t.warnings], ["P0904"])
         self.assertIn("def make():", t.source)
-        t = pine.translate('//@version=6\nq = input.int(3)\nstrategy("T", default_qty_value = q)\nif close > open + q' + BUY)
+        t = pine.translate('//@version=6\nq = input.int(3)\nstrategy("T", margin_long = 0, margin_short = 0, default_qty_value = q)\nif close > open + q' + BUY)
         self.assertEqual([d.code for d in t.warnings], ["P0904"])
         self.assertIn("def make():", t.source)
 
     def test_margin_in_v6(self):
-        text = '//@version={}\nstrategy("T", default_qty_type = strategy.percent_of_equity, default_qty_value = {})\n' \
-               "if close > open" + BUY
-        for version, size, want in ((6, 100, ["P0903"]), (6, 50, []), (5, 100, [])):
-            self.assertEqual([d.code for d in pine.translate(text.format(version, size)).warnings], want)
+        text = '//@version={}\nstrategy("T"{})\nif close > open' + BUY
+        percent = ", default_qty_type = strategy.percent_of_equity, default_qty_value = "
+        for version, settings, want in (
+                (6, "", 1), (6, ", default_qty_value = 5", 1), (6, percent + "100", 1), (6, percent + "50", 1),
+                (6, ", margin_long = 0", 1), (6, ", margin_long = 0, margin_short = 0", 0),
+                (6, ", margin_long = 50, margin_short = 0", 1), (5, "", 0), (5, percent + "100", 0)):
+            t = pine.translate(text.format(version, settings))
+            self.assertEqual([d.code for d in t.warnings], ["P0903"] * want, settings)
 
 
 class Partial(unittest.TestCase):
@@ -284,16 +293,13 @@ class Hostile(unittest.TestCase):
 
 class Settings(unittest.TestCase):
     def codes(self, settings, version=6):
-        t = pine.translate(f'//@version={version}\nstrategy("T", {settings})\nif close > open{BUY}{SELL}')
+        t = pine.translate(f'//@version={version}\nstrategy("T", margin_long = 0, margin_short = 0, {settings})\nif close > open{BUY}{SELL}')
         self.assertTrue(t.ok, t.report())
         return [d.code for d in t.warnings]
 
     def test_what_changes_results_on_tradingview_is_said(self):
         self.assertEqual(self.codes("calc_bars_count = 500"), ["P0902"])
-        cash = "default_qty_type = strategy.cash, default_qty_value = "
-        self.assertEqual(self.codes(cash + "1000000"), ["P0903"])
-        self.assertEqual(self.codes(cash + "1000"), [])
-        self.assertEqual(self.codes(cash + "1000000", 5), [])
+        self.assertEqual(self.codes("default_qty_type = strategy.cash, default_qty_value = 1000"), [])
 
     def test_the_machines_own_time_zone(self):
         t = pine.translate(script('if hour(time, "localtime") == 9' + BUY + SELL))
@@ -312,6 +318,267 @@ class StandingPrice(unittest.TestCase):
             for engine in tools.ENGINES:
                 with self.subTest(price=price, engine=engine):
                     self.assertEqual(len(t.make().backtest(df, engine=engine).trades), 0)
+
+
+class Gaps(unittest.TestCase):
+    """What is na again after it has begun, though every bar has prices (second review, finding 1)."""
+
+    def test_a_window_over_it(self):
+        ranges = "(close - open) / (high - low)"
+        cases = {
+            f"ta.highest({ranges}, 5)": "refused", f"ta.sma({ranges}, 5)": "refused",
+            "ta.sma(math.sqrt(close - open), 3)": "refused", "ta.sma(math.log(close / open - 1), 3)": "refused",
+            "ta.sma(math.pow(close / open - 1, 0.5), 3)": "refused", "ta.sma(math.pow(close - open, -1), 3)": "refused",
+            "ta.ema(ta.roc(close - open, 2), 3)": "refused", "ta.stdev(close / ta.atr(3), 5)": "refused",
+            "ta.sma(volume / ta.sma(volume, 5), 3)": "refused",
+            "ta.sma(ta.stoch(close, high, low, 14), 3)": "warned", "ta.ema(ta.cci(close, 14), 3)": "warned",
+            "ta.sma(ta.sma(ta.stoch(close, high, low, 14), 3), 3)": "warned", "ta.rsi(ta.stoch(close, high, low, 5), 3)": "warned",
+            "ta.sma(nz(ta.stoch(close, high, low, 14)), 3)": "fine", f"ta.sma(nz({ranges}), 3)": "refused",
+            f"ta.sma(high == low ? 0 : {ranges}, 3)": "fine", f"ta.sma(high > low ? {ranges} : 0, 3)": "fine",
+            f"ta.sma(not (high - low != 0) ? 0 : {ranges}, 3)": "fine", f"ta.sma(high < low ? {ranges} : 0, 3)": "fine",
+            f"ta.sma(high >= low ? {ranges} : 0, 3)": "refused", f"ta.sma(high == low ? {ranges} : 0, 3)": "refused",
+            "ta.sma((close - open) / math.max(high - low, 0.01), 3)": "fine", "ta.sma(close / ta.sma(close, 5), 3)": "fine",
+            "ta.sma(math.sqrt(math.abs(close - open)), 3)": "fine", "ta.sma(math.log(close / close[1]), 3)": "fine",
+            "ta.sma(ta.roc(close, 2), 3)": "fine", "ta.sma(ta.rsi(close, 5), 3)": "fine", "ta.sma(ta.change(close), 3)": "fine"}
+        for text, want in cases.items():
+            with self.subTest(text):
+                t = pine.translate(script(f"x = {text}\nif x > 0.2" + BUY + SELL))
+                found = {d.severity for d in t.diagnostics if d.code == "P0109"}
+                self.assertEqual(found, {"refused": {"error"}, "warned": {"warning"}, "fine": set()}[want], t.report())
+                self.assertEqual(t.ok, want != "refused")
+
+    def test_through_variables_and_branches(self):
+        for body, ok in (("r = high - low\nx = r == 0 ? 0 : (close - open) / r", True),
+                         ("r = high - low\nx = 0.0\nif r > 0\n    x := (close - open) / r", True),
+                         ("r = high - low\nx = 0.0\nif r > 0\n    x := 1\nelse\n    x := (close - open) / r", False),
+                         ("r = high - low\nflat = r == 0\nx = flat ? 0 : (close - open) / r", True),
+                         ("r = high - low\nflat = r == 0\nr := close - open\nx = flat ? 0 : (close - open) / r", False),
+                         ("up = ta.rma(math.max(ta.change(close), 0), 5)\ndn = ta.rma(-math.min(ta.change(close), 0), 5)\n"
+                          "x = dn == 0 ? 100 : up == 0 ? 0 : 100 - 100 / (1 + up / dn)", True),
+                         ("x = 0.0\nx := nz(x[1]) + (close - open) / (high - low)", False)):
+            with self.subTest(body):
+                t = pine.translate(script(body + "\nif ta.sma(x, 3) > 0.2" + BUY + SELL, 5))
+                self.assertEqual(t.ok, ok, t.report())
+
+    def test_what_counts_as_certain_is(self):
+        """Random formulas on prices that stand still now and then: a value the importer holds for certain never goes
+        back to na, and one it holds for above or at least 0 is."""
+        checked, sure = 0, 0
+        for seed in range(int(os.environ.get("WEIR_PROPTEST_N", 300))):
+            source = script(Formula(seed).text(4) + "\nif x > 0" + BUY + SELL, 5)
+            seen = {}
+
+            def gaps(program):
+                facts = ssa.Facts(program)
+                facts.solve()
+                for vs in program.versions.values():
+                    if vs[-1].var.pine == "x" and vs[-1].node.kind == "set":
+                        seen["x"] = facts.levels.get(id(vs[-1]), ssa.BEST)[0], facts.sign(vs[-1].node.expr)
+                return []
+
+            with mock.patch.object(ssa.Program, "gaps", gaps):
+                t = pine.translate(source)
+            if not t.ok or "x" not in seen:
+                continue
+            values = tools.weir_values(t, standing(seed), "python").get("x")
+            if values is None:
+                continue
+            checked += 1
+            begun = np.flatnonzero(~np.isnan(values))
+            level, sign = seen["x"]
+            if level == ssa.SURE and len(begun):
+                sure += 1
+                self.assertFalse(np.isnan(values[begun[0]:]).any(), f"seed {seed}: {source}")
+            real = values[np.isfinite(values)]
+            if sign:
+                self.assertTrue((real > 0).all() if sign == ssa.POSITIVE else (real >= -1e-12).all(), f"seed {seed}: {source}")
+        self.assertGreater(checked, 0.5 * int(os.environ.get("WEIR_PROPTEST_N", 300)))
+        self.assertGreater(sure, 0.2 * checked)
+
+
+def standing(seed):
+    """Prices that stand still for one bar, or for a dozen, now and then."""
+    r = np.random.default_rng(seed)
+    rows, last = [], 100.0
+    while len(rows) < 240:
+        if r.random() < 0.12:
+            rows += [(last,) * 4] * int(r.choice((1, 2, 14)))
+            continue
+        o, c = last + r.integers(-4, 5) / 4, last + r.integers(-8, 9) / 4
+        rows.append((o, max(o, c) + r.integers(0, 3) / 4, min(o, c) - r.integers(0, 3) / 4, c))
+        last = max(c, 5.0)
+    df = pd.DataFrame(rows, columns=["open", "high", "low", "close"])
+    return df.assign(volume=r.choice((0.0, 10.0, 25.0), len(df)))
+
+
+class Formula:
+    """Random formulas, each step a variable of its own, all without a unit."""
+
+    ATOMS = ("close / high[1]", "(high - low) / close", "(close - open) / close", "2.0", "0.5", "ta.change(close) / close",
+             "ta.atr(3) / close", "math.sign(volume)", "math.sign(close - open)", "close / close[1] - 1")
+
+    def __init__(self, seed):
+        self.r, self.lines = random.Random(seed), []
+
+    def text(self, steps) -> str:
+        r, names = self.r, []
+        for i in range(steps + 3):
+            a, b, n = (r.choice(names) if names else "", r.choice(names) if names else "", r.randint(2, 6))
+            e = r.choice(self.ATOMS) if i < 3 else r.choice((
+                f"{a} + {b}", f"{a} - {b}", f"{a} * {b}", f"{a} / {b}", f"{a} / {b}", f"{a} == 0 ? 0 : {b} / {a}",
+                f"{a} > 0 ? {b} / {a} : 1", f"{a} > {b} ? 1 / ({a} - {b}) : 0", f"{a} < 1 ? {b} : {b} / {a}",
+                f"{a} != 0 and {b} > 0 ? {a} / {b} + {b} / {a} : {b}", f"{a} == 0 or {b} == 0 ? 0 : 1 / ({a} * {b})",
+                f"math.abs({a})", f"math.sqrt({a})", f"math.sqrt(math.abs({a}))", f"math.max({a}, {b})", f"math.min({a}, {b})",
+                f"-math.min({a}, 0)", f"math.log({a} / {b})", f"math.pow({a} / {b}, {r.choice(('2', '0.5', '-1', '3'))})",
+                f"nz({a})", f"nz({a}, {b})", f"ta.roc({a}, {n})", f"ta.valuewhen({a} > {b}, {b}, 0)", f"fixnan({a} / {b})",
+                f"-{a}", f"na({a}) ? na : {a} + 1", f"{a}[{n}]", f"ta.sma({a}, {n})", f"ta.highest({a}, {n})"))
+            names.append(f"v{i}")
+            self.lines.append(f"v{i} = {e}")
+            if i > 3 and r.random() < 0.3:
+                self.lines.append(f"if {b} {r.choice(('> 0', '== 0', '!= 0'))}\n    v{i} := 1 / {b}")
+            if r.random() < 0.25:            # one that keeps its last value, or its own past
+                first = r.choice(("na", "0.0", "1.0"))
+                self.lines.append(r.choice((
+                    f"var float k{i} = {first}\nif {b} {r.choice(('> 0', '< 0.1'))}\n    k{i} := v{i}",
+                    f"float k{i} = na\nk{i} := {b} > 0 ? v{i} : k{i}[1]", f"float k{i} = na\nk{i} := {b} > 0 ? v{i} : nz(k{i}[1], {a})",
+                    f"float k{i} = 0.0\nk{i} := nz(k{i}[1]) * 0.5 + v{i}")))
+                names.append(f"k{i}")
+        return "\n".join([*self.lines, f"x = {names[-1]} + 0"])
+
+
+class Unread(unittest.TestCase):
+    """No argument is accepted and then ignored, unless `tables.NO_EFFECT` says that it changes nothing (finding 2)."""
+
+    OF = {"strategy": ("strategy", T.STRATEGY_ARGS), **{k: (k, v) for k, v in T.ORDER_ARGS.items()},
+          **{"input" + (f".{k}" if k else ""): ("input", v) for k, v in T.INPUT_ARGS.items() if k != "color"}}
+    GIVEN = {"strategy": 'title = "T"', "strategy.entry": 'id = "L", direction = strategy.long', "strategy.exit":
+             'id = "X", from_entry = "L", stop = low', "strategy.close": 'id = "L"', "strategy.close_all": "",
+             "input": "defval = 3", "input.int": "defval = 3", "input.float": "defval = 3.0", "input.bool": "defval = true",
+             "input.string": 'defval = "a"', "input.source": "defval = close", "input.timeframe": 'defval = "D"',
+             "input.session": 'defval = "a"', "input.time": 'defval = timestamp("2020-01-01")', "input.price": "defval = 3.0",
+             "input.text_area": 'defval = "a"'}
+
+    def source(self, name, given) -> str:
+        lines = {"strategy": f"strategy({given})", "strategy.entry": f"    strategy.entry({given})",
+                 "strategy.exit": f"    strategy.exit({given})", "strategy.close": f"    strategy.close({given})",
+                 "strategy.close_all": f"    strategy.close_all({given})"}
+        used = ""
+        if name.startswith("input"):
+            how = {"input.bool": "x", "input.string": 'x == "a"', "input.text_area": 'x == "a"', "input.session": 'x == "a"',
+                   "input.time": "time >= x",
+                   "input.timeframe": "close > request.security(syminfo.tickerid, x, close)"}.get(name, "close > x")
+            used = f"x = {name}({given})\nok = {how}\n"
+        go = "open < close and strategy.position_size == 0" + (" and ok" if used else "")
+        return "\n".join(["//@version=6", lines["strategy"] if name == "strategy" else 'strategy("T")', used + f"if {go}",
+                          lines["strategy.entry"] if name == "strategy.entry" else '    strategy.entry("L", strategy.long)',
+                          *([lines[name]] if name == "strategy.exit" else []), "if close < open",
+                          lines[name] if name.startswith("strategy.close") else '    strategy.close("L")'])
+
+    def refused(self, source) -> set:
+        t = pine.translate(source, bar="1h", calendar="24/7", tz="UTC", tick=0.25)
+        return {d.code for d in t.errors}
+
+    def test_the_tables(self):
+        for name, (table, arguments) in self.OF.items():
+            given = self.GIVEN[name]
+            self.assertEqual(self.refused(self.source(name, given)), set(), name)
+            for a in arguments:
+                with self.subTest(name, argument=a):
+                    rest = ", ".join(x for x in given.split(", ") if x and not x.startswith(f"{a} ="))
+                    unknown = self.source(name, f"{rest}{', ' if rest else ''}{a} = no_such_name")
+                    found = self.refused(unknown)
+                    self.assertEqual(not found, a in T.NO_EFFECT[table], f"{unknown}\n{found}")
+            with self.subTest(name, argument="one that isn't Pine's"):
+                self.assertTrue(self.refused(self.source(name, f"{given}{', ' if given else ''}foo = 3")))
+
+    def test_every_function(self):
+        for name, rows in T.FUNCTIONS.items():
+            for row in rows:
+                for i, (a, kind, *_) in enumerate(row.args):
+                    with self.subTest(name, argument=a):
+                        values = {T.S: "close", T.C: "close > open", T.N: "3", T.F: "2.0", T.B: "true"}
+                        given = ["0" if b == "occurrence" else values[k] for b, k, *_ in row.args]
+                        given[i] = "no_such_name"
+                        call = f"{name}({', '.join(given)})"
+                        used = call if row.outputs == 1 else "one"
+                        before = f"[one{', _' * (row.outputs - 1)}] = {call}\n" if row.outputs > 1 else ""
+                        test = used if row.unit == "Bool" else f"{used} > 1"
+                        self.assertTrue(self.refused(script(f"{before}ok = {test}\nif ok" + BUY + SELL)), call)
+        for name in T.VARIADIC:
+            self.assertTrue(self.refused(script(f"ok = {name}(close, open, no_such_name) > 1\nif ok" + BUY + SELL)), name)
+
+    def test_requests(self):
+        def x(more, first='syminfo.tickerid, "D", close'):
+            return script(f"x = request.security({first}{more})\nif close > x" + BUY + SELL)
+
+        self.assertEqual(self.refused(x("")), set())
+        for a in ("gaps", "lookahead", "ignore_invalid_symbol", "currency", "calc_bars_count", "foo"):
+            self.assertTrue(self.refused(x(f", {a} = no_such_name")), a)
+        for i in range(3):
+            first = ["syminfo.tickerid", '"D"', "close"]
+            first[i] = "no_such_name"
+            self.assertTrue(self.refused(x("", ", ".join(first))), first)
+        for given, want in (('currency = "EUR"', {"P0403"}), ("currency = currency.USD", {"P0403"}), ("currency = na", set()),
+                            ("currency = syminfo.currency", set()), ("currency = currency.NONE", set()),
+                            ("ignore_invalid_symbol = true", set()), ("ignore_invalid_symbol = close > open", {"P0403"}),
+                            ("calc_bars_count = 100", set()), ("calc_bars_count = bar_index", {"P0403"})):
+            with self.subTest(given):
+                self.assertEqual(self.refused(x(", " + given)), want)
+        t = pine.translate(x(", calc_bars_count = 100"), bar="1h", calendar="24/7", tz="UTC")
+        self.assertIn("P0902", {d.code for d in t.warnings})
+
+    def test_an_inputs_own_limits(self):
+        for given, ok in (("5, minval = 1, maxval = 9", True), ("5, minval = 10", False), ("5, maxval = 3", False),
+                          ("5, options = [1, 5]", True), ("5, options = [1, 2]", False), ('5, "n", 1, 9, 2, "tip"', True),
+                          ('5, "n", 6', False), ('5, "n", [1, 5]', True), ('5, "n", [1, 2]', False), ("5, step = 0", False),
+                          ('5, "n", 1, 9, 1, "a", "b", "c", true, true, true, 8', False), ("5, defval = 6", False),
+                          ("5, minval = close", False), ("5, type = 3", False)):
+            with self.subTest(given):
+                found = self.refused(script(f"n = input.int({given})\nif close > close[n]" + BUY + SELL))
+                self.assertEqual(found, set() if ok else {"P0002"})
+
+
+class Sizes(unittest.TestCase):
+    def test_a_point_value_with_a_size_in_money(self):
+        for kind, value in (("strategy.percent_of_equity", 10), ("strategy.cash", 1000), ("strategy.fixed", 2)):
+            source = f'//@version=6\nstrategy("T", default_qty_type = {kind}, default_qty_value = {value})\nif close > open{BUY}{SELL}'
+            for point in (None, 1, 20):
+                with self.subTest(kind, point=point):
+                    t = pine.translate(source, point_value=point)
+                    self.assertEqual({d.code for d in t.errors}, {"P0302"} if point == 20 and kind != "strategy.fixed" else set())
+
+
+class Chain(unittest.TestCase):
+    def test_a_long_else_if(self):
+        def source(n, guard=""):
+            return script("x = close\nif close > 200\n    x := 1.0\n" + "".join(
+                f"else if close > {200 - i}\n    x := {i % 7}.0\n" for i in range(1, n)) + "else\n    x := 9.0\n"
+                + f"if x > 3{guard}" + BUY + SELL)
+
+        started = time.perf_counter()
+        t = pine.translate(source(250))
+        self.assertLess(time.perf_counter() - started, 20)      # 116 s for 200 branches before
+        self.assertTrue(t.ok, t.report())
+        for n in (7, 8, 9, 10, 17, 40, 180):
+            text = source(n)
+            t = pine.translate(text)
+            for seed, rate in ((1, 0), (2, 0.03)):
+                df = tools.bars(200, seed, rate)
+                run = pine_interp.run(text, df)
+                for engine in tools.ENGINES:
+                    self.assertEqual(tools.weir_trades(t.make(), df, engine), (run.trades, run.open), f"{n} branches")
+
+    def test_a_guard_and_history_in_it(self):
+        rows = "".join(f"else if close > {150 - i}\n    y := y[1] + {i}\n    if y > 40\n        z = close * {i}\n        y := z > 900 ? 0 : y\n"
+                       for i in range(1, 30))
+        text = script("var y = 0.0\nif close > 150\n    y := 1.0\n" + rows + "if y > 20 and strategy.position_size == 0" + BUY
+                      + "if y < 9\n    strategy.close(\"L\")\n", 5)
+        t, df = pine.translate(text), tools.bars(250, 4, 0.02)
+        self.assertTrue(t.ok, t.report())
+        run = pine_interp.run(text, df)
+        self.assertGreater(len(run.trades), 3)
+        for engine in tools.ENGINES:
+            self.assertEqual(tools.weir_trades(t.make(), df, engine), (run.trades, run.open))
 
 
 if __name__ == "__main__":

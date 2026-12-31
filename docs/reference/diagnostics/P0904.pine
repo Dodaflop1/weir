@@ -1,6 +1,6 @@
 // A switch that is off.
 //@version=6
-strategy("Example")
+strategy("Example", margin_long = 0, margin_short = 0)
 useTrend = input.bool(false, "Trend filter")
 ready = ta.crossover(close, ta.sma(close, 20))
 trend = close > ta.sma(close, 200)

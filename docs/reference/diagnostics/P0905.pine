@@ -1,6 +1,6 @@
 // A tall green bar is both.
 //@version=6
-strategy("Example")
+strategy("Example", margin_long = 0, margin_short = 0)
 if close > open
     strategy.entry("Long", strategy.long)
 if high - low > 2

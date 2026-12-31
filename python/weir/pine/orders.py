@@ -21,7 +21,7 @@ SIZE, AVERAGE, OPEN = "strategy.position_size", "strategy.position_avg_price", "
 CLOCK = ("time", "bar_index")
 FORMS = ["Weir's rules can't read their position (design 0014, D1). The importer recognises a flat or in-position "
          "guard on an order,", "the position's side, and exit levels relative to the entry price"]
-MARGIN = "v6 needs the full price of a position as margin: TradingView cuts or refuses orders above the equity"
+MARGIN = "v6 asks for 100% margin by default: TradingView cuts or refuses what the account can't cover, Weir doesn't"
 
 
 class Refusal(Exception):
@@ -142,7 +142,8 @@ def settings(an: Analyzer) -> Settings:
         an.warn("P0923", "with the bar magnifier, fills on bars that touch both levels may differ",
                 given["use_bar_magnifier"].span)
     for name in ("margin_long", "margin_short", "currency", "risk_free_rate"):
-        if name in given:
+        if name in given and not (name.startswith("margin") and value(name, (int, float)) == 0):     # 0: no margin rule
+            value(name, str if name == "currency" else (int, float))
             an.warn("P0903", f"`{name}` has no effect in Weir", given[name].span, "ignored")
 
     if value("calc_bars_count", number, 0) > 0:
@@ -156,14 +157,16 @@ def settings(an: Analyzer) -> Settings:
     if not qty > 0:
         refuse("P0307", "`default_qty_value` must be above 0", given["default_qty_value"].span, "here")
     point = an.options.point_value
+    if point not in (None, 1.0) and kind in ("strategy.cash", "strategy.percent_of_equity"):
+        refuse("P0302", f"a size in money, with a point worth {point:g}", given["default_qty_type"].span, "this size",
+               ["TradingView divides by the value of a contract; Weir's sizes in money count one unit as its price",
+                "set a fixed number of contracts (`strategy.fixed`)"])
     if kind == "strategy.percent_of_equity":
         out.size = f"percent_of_equity({qty!r})"
     elif kind == "strategy.cash":
         out.size = f"notional({qty!r})"
     else:
         out.size = f"contracts({qty!r}, point_value=POINT_VALUE)" if point is not None else f"units({qty!r})"
-    if an.version == 6 and kind == "strategy.percent_of_equity" and qty >= 100 and "margin_long" not in given:
-        an.warn("P0903", MARGIN, given["default_qty_value"].span, "Weir places them")
     if "default_qty_type" in given or "default_qty_value" in given:
         out.size_note = "default_qty_type, default_qty_value"
 
@@ -191,8 +194,9 @@ def settings(an: Analyzer) -> Settings:
             out.capital, out.capital_note = float(capital), "initial_capital"
         else:
             refuse("P0307", "`initial_capital` must be above 0", given["initial_capital"].span, "here")
-    if an.version == 6 and out.size.startswith("notional(") and qty >= out.capital and "margin_long" not in given:
-        an.warn("P0903", MARGIN, given["default_qty_value"].span, "Weir places them")
+    if an.version == 6 and not {"margin_long", "margin_short"} <= set(given):
+        an.warn("P0903", MARGIN, c.func.span, "sets no margin", [
+            "add `margin_long = 0, margin_short = 0` to compare the two without it"])
     return out
 
 

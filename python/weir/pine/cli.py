@@ -11,6 +11,8 @@ import os
 import sys
 import tempfile
 
+from .validate import KEPT, record_text
+
 BODY = "# Body: sha256 "
 FIRST = "# Imported by `weir import-pine` "
 EXIT_CODES = ("Exit codes: 0 translated; 1 refused; 2 translated, but its trades differ from TradingView's; 4 a bad "
@@ -78,6 +80,29 @@ def edited(path: str) -> str | None:
     if hashlib.sha256(body.encode()).hexdigest() != digest.strip():
         return "was edited by hand since it was imported"
     return None
+
+
+def foreign(path: str, kind: str) -> str | None:
+    """Why the file beside the output shouldn't be overwritten, or None: it isn't there, or is one that this command
+    wrote (``kind`` is "map" or "validation")."""
+    try:
+        with open(path, encoding="utf-8", newline="") as f:
+            text = f.read()
+        found = json.loads(text)
+        if kind == "map":
+            ours = isinstance(found, dict) and text == map_text(found) and all(
+                k.isdigit() and isinstance(v, list) and all(isinstance(x, int) for x in v) for k, v in found.items())
+        else:
+            ours = isinstance(found, dict) and list(found) == list(KEPT) and text == record_text(found)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, RecursionError):
+        ours = False
+    return None if ours else "exists, and was not written by import-pine"
+
+
+def map_text(at: dict) -> str:
+    return json.dumps(at, indent=1) + "\n"
 
 
 def write(path: str, text: str) -> None:
@@ -161,13 +186,16 @@ def cmd_import(args) -> int:
         return done
     if not args.force and (why := edited(out)):
         return fail(f"{out} {why}; give another file with -o, or --force to overwrite it")
+    stem = os.path.splitext(out)[0]
+    for wanted, kind in ((args.map, "map"), (result is not None, "validation")):
+        if wanted and not args.force and (why := foreign(f"{stem}.{kind}.json", kind)):
+            return fail(f"{stem}.{kind}.json {why}; give another file with -o, or --force to overwrite it")
     try:
         write(out, source)
         if args.map:
-            write(os.path.splitext(out)[0] + ".map.json",
-                  json.dumps({str(k): v for k, v in sorted(t.line_map.items())}, indent=1) + "\n")
+            write(f"{stem}.map.json", map_text({str(k): v for k, v in sorted(t.line_map.items())}))
         if result is not None:
-            write(os.path.splitext(out)[0] + ".validation.json", result.record())
+            write(f"{stem}.validation.json", result.record())
     except OSError as ex:
         return fail(f"can't write {out}: {ex.strerror}")
     print(f"weir: wrote {out}", file=sys.stderr)

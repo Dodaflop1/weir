@@ -5,4 +5,12 @@ warning[P0903]: `margin_long` has no effect in Weir
   |                                   ^^ ignored
   |
 
+warning[P0903]: v6 asks for 100% margin by default: TradingView cuts or refuses what the account can't cover, Weir doesn't
+ --> P0903.pine:3:1
+  |
+3 | strategy("Example", margin_long = 50)
+  | ^^^^^^^^ sets no margin
+  |
+  = help: add `margin_long = 0, margin_short = 0` to compare the two without it
+
 weir: imported. 1 of 1 statements that reach an order translate; 0 display statements dropped.

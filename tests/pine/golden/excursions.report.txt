@@ -33,4 +33,12 @@ warning[P0101]: `array.percentile_linear_interpolation` works on an object Weir 
    |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this value
    |
 
+warning[P0903]: v6 asks for 100% margin by default: TradingView cuts or refuses what the account can't cover, Weir doesn't
+ --> excursions.pine:2:1
+  |
+2 | strategy("Arrays for a level", overlay=true)
+  | ^^^^^^^^ sets no margin
+  |
+  = help: add `margin_long = 0, margin_short = 0` to compare the two without it
+
 weir: imported in part: the file says what is missing. 5 of 9 statements that reach an order translate; 1 display statements dropped.

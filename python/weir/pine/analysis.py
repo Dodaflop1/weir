@@ -23,6 +23,7 @@ MAX_STATEMENTS = 5000   # after functions are written out
 MAX_CALLS = 20000       # of the script's own functions
 MAX_SIZE = 20000        # names, numbers and operators of one expression, with what it stands for written out
 MAX_TEXT = 10000        # characters of one text
+CHAIN = 8               # conditions of an `else if` chain before they get one name
 MAX_PASSES = 1000       # of one loop at the inputs' defaults, nested loops multiplied
 
 RANK = {None: 9, "lit": 0, "input": 1, "loop": 2}
@@ -48,6 +49,7 @@ class Var:
     fixed: bool = False            # an input that is never an argument of `make` (a name, a series)
     loop_only: bool = False        # a condition on a loop's variable: Python's own, not a series
     name: str = ""                 # its name in the output
+    problem: object = None         # why an input was refused
 
 
 @dataclass(eq=False)
@@ -566,7 +568,17 @@ class Analyzer:
                 self.set(var, value if value is not None else nan(node.span), last.span)
             self.origin = outer
 
+        chain: list = []                         # the conditions that didn't hold, since the last `otherwise`
         for i, (cond, block) in enumerate(node.branches):
+            if len(chain) == CHAIN:              # one name for them, or each branch would repeat all those before it
+                e = E("var", data=self.path[len(path)][0], span=cond.span) if len(self.path) > len(path) + CHAIN else None
+                for c in chain:
+                    e_ = E("not", (E("var", data=c, span=c.span),), span=c.span)
+                    e = e_ if e is None else E("and", (e, e_), span=c.span)
+                left = Var("otherwise", cond.span, always=chain[0].always, depth=len(path), loop=self.loops, made=True,
+                           is_cond=True)
+                self.set(left, e, cond.span, declares=True, origin=node)
+                self.path, chain = (*path, (left, False)), []
             origin, self.origin = self.origin, node
             c = self.ex(cond)
             self.origin = origin
@@ -587,6 +599,8 @@ class Analyzer:
                 self.reason = (words, cond.span)
             run(block)
             self.path = (*before, (cv, True))
+            if not cv.loop_only:
+                chain.append(cv)
         else:
             if node.other is not None:
                 run(node.other)
@@ -717,10 +731,9 @@ class Analyzer:
             if k not in names and not (k == "when" and self.version == 5):
                 return refuse(bad("P0002", f"`{name}` has no argument `{k}`", v.span, "unknown argument"))
             given[k] = v
-        skip = ("comment", "alert", "disable_alert")
         args = {}
         for k, v in given.items():
-            if k.startswith(skip):
+            if k in T.NO_EFFECT[name]:
                 continue
             e = self.ex(v)
             if e.op == "nan" and k not in ("id", "direction", "stop", "limit"):
@@ -744,12 +757,30 @@ class Analyzer:
             v.current, v.expr, v.fixed = ("input", e.val), e, True
         elif e.op != "bad":
             v.fixed = True
+        else:
+            v.problem = e
         self.emit(Set(v, e, self.path, self.origin, s.span, True))
         return self.read(v, s.span)
 
     def input_value(self, c: P.Call) -> E:
         kind = c.func.id.partition(".")[2]
-        d = c.kwargs.get("defval") or (c.args[0] if c.args else None)
+        names = T.INPUT_ARGS.get(kind)
+        if names is None:
+            return bad("P0105", f"`{c.func.id}` doesn't translate", c.span, "this input")
+        if len(c.args) > 2 and isinstance(c.args[2], P.Tuple) and "options" in names:
+            names = tuple(n for n in names if n not in ("minval", "maxval", "step"))
+        elif kind in ("int", "float"):
+            names = tuple(n for n in names if n != "options" or n in c.kwargs)
+        if len(c.args) > len(names):
+            return bad("P0002", f"`{c.func.id}` has no more than {len(names)} arguments", c.args[len(names)].span,
+                       "one too many")
+        given = dict(zip(names, c.args))
+        for k, v in c.kwargs.items():
+            if k in given or k not in T.INPUT_ARGS[kind]:
+                return bad("P0002", f"`{k}` is given twice" if k in given else f"`{c.func.id}` has no argument `{k}`",
+                           v.span, "given again" if k in given else "unknown argument")
+            given[k] = v
+        d = given.get("defval")
         if d is None or kind in ("symbol", "enum"):
             return bad("P0105", f"`{c.func.id}` doesn't translate", c.span, "this input")
         e = self.ex(d)
@@ -757,17 +788,44 @@ class Analyzer:
             return e
         if e.cls is None and e.op != "bad":
             return bad("P0002", "an input's default must be a constant", d.span, "changes from bar to bar")
+        if e.op != "bad" and (wrong := self.outside(e, given)) is not None:
+            return wrong
         if kind == "float" and isinstance(e.val, int) and not isinstance(e.val, bool):
             return num(float(e.val), e.span)
         if kind == "color":
             return bad("P0105", "a colour", c.span, "this input")
         return e
 
+    def outside(self, e: E, given: dict) -> E | None:
+        """The refusal of a default that the input's own limits leave out, which TradingView refuses too."""
+        for name, fits in (("minval", lambda v: v <= e.val), ("maxval", lambda v: v >= e.val), ("step", lambda v: v > 0)):
+            if name in given:
+                x = self.ex(given[name])
+                if x.op == "bad":
+                    return x
+                if x.cls is None or any(isinstance(v, (bool, str)) for v in (x.val, e.val)):
+                    return bad("P0002", f"`{name}` must be a constant number", given[name].span, "here")
+                if not fits(x.val):
+                    return bad("P0002", "an input's default is outside its own limits" if name != "step" else
+                               "`step` must be above 0", given[name].span, f"`{name}`")
+        if "options" in given:
+            x = self.ex(given["options"])
+            found = [y for y in x.args if y.op == "bad"] if x.op == "tuple" else [x] if x.op == "bad" else []
+            if found:
+                return found[0]
+            if x.op != "tuple" or any(y.cls is None for y in x.args):
+                return bad("P0002", "`options` must be a list of constants", given["options"].span, "here")
+            if all(y.val != e.val or isinstance(y.val, bool) != isinstance(e.val, bool) for y in x.args):
+                return bad("P0002", "an input's default isn't one of its options", given["options"].span, "`options`")
+        return None
+
     # --- expressions -----------------------------------------------------------------------
     def warn(self, code, message, span, label="", help_=()) -> None:
         self.warnings.append(PineDiagnostic(code, message, span, label, list(help_), severity="warning"))
 
     def read(self, v: Var, span: Span) -> E:
+        if v.problem is not None:                # an input that was refused: the reason is there, not where it is read
+            return v.problem
         cls, val = v.current or (None, None)
         return E("var", data=v, span=span, cls=cls, val=val)
 
@@ -1262,6 +1320,19 @@ class Analyzer:
             return bad("P0403", "`request.security` in a form the importer doesn't read", n.span, "this request")
         if self.reason is not None or self.loops:
             return self.conditional("`request.security`", n.span)
+        for name, ok in (("currency", lambda e: e.op == "nan" or e.val in ("currency.NONE", "syminfo.currency", "")),
+                         ("ignore_invalid_symbol", lambda e: isinstance(e.val, bool)),
+                         ("calc_bars_count", lambda e: isinstance(e.val, int) and not isinstance(e.val, bool))):
+            if name in given:
+                e = self.ex(given[name])
+                if e.op == "bad":
+                    return e
+                if not ok(e):
+                    return bad("P0403", f"`{name}` of `request.security`", given[name].span, "converts the prices" if
+                               name == "currency" else "must be a constant")
+                if name == "calc_bars_count":    # an invalid symbol isn't the chart's own, so that one has no effect
+                    self.warn("P0902", "`calc_bars_count` is left out: TradingView computes the request on its last bars "
+                                       "only", given[name].span, "Weir uses all the bars it is given")
         o = self.options
         if o.bar is None and spec:
             return self.missing("a higher timeframe", "--bar", given["timeframe"].span)

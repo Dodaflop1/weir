@@ -471,7 +471,7 @@ class _Import:
         writer = Writer(program, self.plan, self.settings, {v for v, _ in pinned.values()}, self.options)
         writer.script = {v.pine for s in an.statements if isinstance(s, Set) for v in [s.var]
                          if not v.is_cond and not v.made}
-        t.diagnostics += self.given_up + self.relevant(an.warnings) + self.plan.warnings + extra
+        t.diagnostics += self.given_up + self.relevant(an.warnings) + self.plan.warnings + program.cautions + extra
         columns = self.column_units(program)
         writer.columns, writer.comments = columns, self.comments
         for v, name, *_ in self.columns:           # a column's name is its variable's, and nobody else's

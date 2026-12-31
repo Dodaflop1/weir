@@ -1,1 +1,17 @@
+warning[P0903]: v6 asks for 100% margin by default: TradingView cuts or refuses what the account can't cover, Weir doesn't
+ --> indicators.pine:2:1
+  |
+2 | strategy("Every indicator", overlay=true, slippage=0)
+  | ^^^^^^^^ sets no margin
+  |
+  = help: add `margin_long = 0, margin_short = 0` to compare the two without it
+
+warning[P0109]: `ta.sma` of `ta.stoch`, which is `na` while the price stands still
+ --> indicators.pine:7:5
+  |
+7 | k = ta.sma(ta.stoch(close, high, low, 9), 3)
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ Pine leaves those bars out, Weir doesn't
+  |
+  = help: after such bars, signals can come later here than on TradingView, or not at all
+
 weir: imported. 24 of 24 statements that reach an order translate; 0 display statements dropped.

@@ -87,8 +87,14 @@ class Validation:
 
     def record(self) -> str:
         """The sidecar file: the verdict and the table of trades, as JSON."""
-        keep = ("verdict", "matched", "total", "message", "notes", "first", "last", "bars_sha256", "trades_sha256", "trades")
-        return json.dumps({k: getattr(self, k) for k in keep}, indent=1, ensure_ascii=False) + "\n"
+        return record_text({k: getattr(self, k) for k in KEPT})
+
+
+KEPT = ("verdict", "matched", "total", "message", "notes", "first", "last", "bars_sha256", "trades_sha256", "trades")
+
+
+def record_text(found: dict) -> str:
+    return json.dumps(found, indent=1, ensure_ascii=False) + "\n"
 
 
 # --- reading the two files ---------------------------------------------------------------------
@@ -205,6 +211,9 @@ def read_trades(source, index, tz=None) -> tuple[list, str]:
     by_day = {}
     for i, d in enumerate(local.date):
         by_day.setdefault(d, i)
+    gaps = np.diff(index.as_unit("s").asi8)
+    length = int(np.bincount(np.unique(gaps, return_inverse=True)[1]).argmax()) if len(gaps) else None
+    length = int(np.unique(gaps)[length]) if length is not None else 0      # of a bar, in seconds: the usual distance
     found: dict[str, dict] = {}
     for k, (r, t, day) in enumerate(zip(rows, times, days), 2):
         text = r[kind].strip().lower()
@@ -212,11 +221,14 @@ def read_trades(source, index, tz=None) -> tuple[list, str]:
         if m is None:
             raise ExportError(f"row {k} of the trades file: column `{head[kind]}` holds {r[kind]!r}, not `Entry Long`, "
                               "`Exit Long`, `Entry Short` or `Exit Short`")
+        early = t < index[0]                     # a mismatch that says so, not an error
         if day:
-            bar = by_day.get((t.tz_convert(tz) if tz else t).date())
+            at = (t.tz_convert(tz) if tz else t).date()
+            bar, early = by_day.get(at), at < local[0].date()
         else:
             i = int(index.searchsorted(t, side="right")) - 1
-            bar = i if i >= 0 else None
+            late = (t - index[i]).total_seconds() if i >= 0 else math.inf
+            bar = i if late < max(length, 1) else None
         name = r[signal].strip() if signal is not None else ""
         trade = found.setdefault(r[number].strip(), {})
         if m.group(1) in trade:
@@ -225,6 +237,10 @@ def read_trades(source, index, tz=None) -> tuple[list, str]:
         if blank and m.group(1) == "entry":
             raise ExportError(f"row {k} of the trades file: column `{head[price]}` is empty")
         still = m.group(1) == "exit" and (blank or name.lower() == "open")
+        if bar is None and not early and not still:
+            raise ExportError(f"row {k} of the trades file: no bar of the bars file holds {r[when]!r}; it has bars from "
+                              f"{local[0]:%Y-%m-%d %H:%M} to {local[-1]:%Y-%m-%d %H:%M}. Export both files from the same "
+                              "chart, with the whole history loaded, and check --trades-tz")
         leg = None if still else Leg(bar, _number(r[price], head[price], k, "trades")[0], name)
         trade[m.group(1)] = leg
         trade.setdefault("side", 1 if m.group(2) == "long" else -1)

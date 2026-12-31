@@ -99,7 +99,7 @@ class Requests(unittest.TestCase):
                     df = crypto(24 * 200)
                 for expression, form in FORMS:
                     with self.subTest(market, spec=spec, expression=expression + form):
-                        t = pine.translate(f'//@version=6\nstrategy("T")\n{PRELUDE}\nx = request.security(syminfo.tickerid, '
+                        t = pine.translate(f'//@version=6\nstrategy("T", margin_long = 0, margin_short = 0)\n{PRELUDE}\nx = request.security(syminfo.tickerid, '
                                            f'"{spec}", {expression}{form})\nif close > x\n{BUY}', **options)
                         self.assertTrue(t.ok, t.report())
                         self.assertEqual({d.code for d in t.warnings}, set() if form == ON else {"P0921"})
@@ -144,7 +144,7 @@ class Requests(unittest.TestCase):
         self.assertGreater(trades, 5 * count)
 
     def test_planted_bugs(self):
-        source = ('//@version=6\nstrategy("T")\nd = request.security(syminfo.tickerid, "D", close)\n'
+        source = ('//@version=6\nstrategy("T", margin_long = 0, margin_short = 0)\nd = request.security(syminfo.tickerid, "D", close)\n'
                   'p = request.security(syminfo.tickerid, "D", high[1], lookahead = barmerge.lookahead_on)\n'
                   'm = ta.sma(d, 5)\nvar float held = 0\nheld := d > d[1] ? held + 1 : held * 0.9\ncross = ta.crossover(d, m)\n'
                   f'if cross or p != p[1]\n{BUY}if close < m or held > 2\n    strategy.close("L")')
@@ -165,13 +165,13 @@ class Requests(unittest.TestCase):
 
     def test_the_charts_own_timeframe(self):
         for spec in ('"60"', "timeframe.period", '""'):
-            t = pine.translate(f'//@version=6\nstrategy("T")\nx = request.security(syminfo.tickerid, {spec}, ta.sma(close, 3))\n'
+            t = pine.translate(f'//@version=6\nstrategy("T", margin_long = 0, margin_short = 0)\nx = request.security(syminfo.tickerid, {spec}, ta.sma(close, 3))\n'
                                f"if close > x\n{BUY}", bar="1h")
             self.assertIn("x = ta.sma(close, 3)", t.source)
             self.assertEqual(t.warnings, [])
 
     def test_live_equals_the_backtest(self):
-        t = pine.translate(f'//@version=6\nstrategy("T")\nd = request.security(syminfo.tickerid, "D", ta.ema(close, 3))\n'
+        t = pine.translate(f'//@version=6\nstrategy("T", margin_long = 0, margin_short = 0)\nd = request.security(syminfo.tickerid, "D", ta.ema(close, 3))\n'
                            f'if ta.crossover(close, d)\n{BUY}if ta.crossunder(close, d)\n    strategy.close("L")', **CRYPTO)
         df = crypto(24 * 15)
         s = t.make()
@@ -186,7 +186,7 @@ class Requests(unittest.TestCase):
 
 class Refused(unittest.TestCase):
     def check(self, code, call, before="", **options):
-        t = pine.translate(f'//@version=6\nstrategy("T")\n{before}\nx = {call}\nif close > x\n{BUY}', **{**CRYPTO, **options})
+        t = pine.translate(f'//@version=6\nstrategy("T", margin_long = 0, margin_short = 0)\n{before}\nx = {call}\nif close > x\n{BUY}', **{**CRYPTO, **options})
         self.assertEqual({d.code for d in t.errors}, {code}, t.report())
         return t
 
@@ -215,7 +215,7 @@ class Refused(unittest.TestCase):
             self.assertIn(name, self.check("P0501", call, **options).report())
         for name, options, want in (("session.isfirstbar_regular", {}, "--session"),
                                     ("session.islastbar_regular", {"bar": None}, "--bar")):
-            t = pine.translate(f'//@version=6\nstrategy("T")\nif {name}\n{BUY}', **{**CRYPTO, **options})
+            t = pine.translate(f'//@version=6\nstrategy("T", margin_long = 0, margin_short = 0)\nif {name}\n{BUY}', **{**CRYPTO, **options})
             self.assertEqual([d.code for d in t.errors], ["P0501"])
             self.assertIn(want, t.report())
 
@@ -230,7 +230,7 @@ class Refused(unittest.TestCase):
 class Session(unittest.TestCase):
     def test_first_and_last_bar(self):
         df = stock(12)
-        source = (f'//@version=6\nstrategy("T")\nif session.isfirstbar_regular\n{BUY}'
+        source = (f'//@version=6\nstrategy("T", margin_long = 0, margin_short = 0)\nif session.isfirstbar_regular\n{BUY}'
                   'if session.islastbar_regular\n    strategy.close_all(immediately = true)')
         t = pine.translate(source, **STOCK)
         self.assertTrue(t.ok, t.report())

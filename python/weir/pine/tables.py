@@ -169,6 +169,31 @@ ORDER_ARGS = {
     "strategy.close_all": ("comment", "alert_message", "immediately", "disable_alert"),
 }
 
+_WORDS = ("comment", "alert_message", "disable_alert")
+# arguments that change nothing about the trades, by function: read past, and nothing else is (tests/test_pine_review.py)
+NO_EFFECT = {
+    "strategy": {"title", "shorttitle", "overlay", "format", "precision", "scale", "max_bars_back", "explicit_plot_zorder",
+                 "max_lines_count", "max_labels_count", "max_boxes_count", "max_polylines_count", "dynamic_requests",
+                 "behind_chart", "fill_orders_on_standard_ohlc"},      # the last matters on Heikin Ashi charts only
+    "strategy.entry": {*_WORDS}, "strategy.close": {*_WORDS}, "strategy.close_all": {*_WORDS},
+    "strategy.exit": {*_WORDS, "comment_profit", "comment_loss", "comment_trailing", "alert_profit", "alert_loss",
+                      "alert_trailing"},
+    "input": {"title", "tooltip", "inline", "group", "confirm", "display", "active"},
+}
+_LOOKS = ("tooltip", "inline", "group", "confirm", "display", "active")
+# input.*'s arguments, in Pine's positional order (as remembered, not read in the manual)
+INPUT_ARGS = {
+    "": ("defval", "title", "tooltip", "inline", "group", "display", "active"),
+    "bool": ("defval", "title", *_LOOKS), "color": ("defval", "title", *_LOOKS),
+    "int": ("defval", "title", "minval", "maxval", "step", "options", *_LOOKS),
+    "float": ("defval", "title", "minval", "maxval", "step", "options", *_LOOKS),
+    "string": ("defval", "title", "options", *_LOOKS), "timeframe": ("defval", "title", "options", *_LOOKS),
+    "session": ("defval", "title", "options", *_LOOKS),
+    "source": ("defval", "title", "tooltip", "inline", "group", "display", "active", "confirm"),
+    "time": ("defval", "title", *_LOOKS), "price": ("defval", "title", *_LOOKS),
+    "text_area": ("defval", "title", "tooltip", "group", "confirm", "display", "active"),
+}
+
 # Python's and Weir's own names when the importer was written: a script's variable of that name gets a `_`. A fixed list,
 # so that a later Weir or Python writes the same file for the same script; a name the importer starts to write must be
 # added.

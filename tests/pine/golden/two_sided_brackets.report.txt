@@ -1,3 +1,11 @@
+warning[P0903]: v6 asks for 100% margin by default: TradingView cuts or refuses what the account can't cover, Weir doesn't
+ --> two_sided_brackets.pine:2:1
+  |
+2 | strategy("Fixed brackets", overlay=true)
+  | ^^^^^^^^ sets no margin
+  |
+  = help: add `margin_long = 0, margin_short = 0` to compare the two without it
+
 warning[P0905]: a buy and a sell can come on the same bar
   --> two_sided_brackets.pine:12:5
    |
