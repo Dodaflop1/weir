@@ -2120,8 +2120,8 @@ class ChunkedResult:
       ``counts``, as ``PortfolioResult`` has them;
     - ``stats()`` and ``period_equity()``.
 
-    A portfolio's ``turnover`` has one value, with its time, per rebalance: about 16 bytes each, on every bar for one
-    that always rebalances.
+    A portfolio's ``turnover`` has one value, with its time, per rebalance: about 16 bytes each, and more than
+    twice that while the result is put together. One that rebalances on every bar has as many as there are bars.
 
     **Nothing per row is kept**, equity included, unless you ask. ``backtest(source, out="run.parquet")`` writes
     every per-row output to a Parquet file as it runs, with the index of the data: ``pd.read_parquet(res.out)`` is
