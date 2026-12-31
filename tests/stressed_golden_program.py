@@ -1,14 +1,14 @@
-"""The programs and data of ``tests/golden/v29_*`` (IR 29: design 0026's delay and worst fill). Imported by
+"""The programs and data of ``tests/golden/v33_*`` (IR 33: design 0026's delay and worst fill). Imported by
 ``tests/test_stressed_broker.py``, which checks that the golden files still describe them; the files themselves were
 written by the Python engine (``write``) before the design was merged, and are never regenerated after it.
 
-- ``v29_delay`` (``.golden``): one instrument on a cent grid, every order three bars late: stop-limit entries that
+- ``v33_delay`` (``.golden``): one instrument on a cent grid, every order three bars late: stop-limit entries that
   expire or are cancelled, a trailing stop with an activation level, targets, a breakeven that moves the stop with an
   offset, brackets on the entry's bar, exits, market-on-close exits (not late); six splits, orders waiting across each,
   one on a bar without prices.
-- ``v29_delay_panel`` (``.panel-golden``): stop-and-reverse rules with sleeves on four instruments, two bars late, one
+- ``v33_delay_panel`` (``.panel-golden``): stop-and-reverse rules with sleeves on four instruments, two bars late, one
   listing late, one delisting with a position open (its close isn't late), gaps, each instrument's own splits.
-- ``v29_worst_fill`` (``.golden``): one instrument on a cent grid that fills at the worst price, with capacity: stop
+- ``v33_worst_fill`` (``.golden``): one instrument on a cent grid that fills at the worst price, with capacity: stop
   entries, brackets on the entry's bar, rests carried to later opens, market-on-close exits. ``save()`` refuses such a
   program, so its file is written from the same text without it.
 
@@ -52,17 +52,17 @@ def _worst(open: CENT, high: CENT, low: CENT, close: CENT, volume: Volume, sig: 
 
 
 def strategy() -> Strategy:
-    return Strategy(_late, "v29_delay", size=units(100), costs=Costs(commission_pct=0.02, slippage_ticks=1),
+    return Strategy(_late, "v33_delay", size=units(100), costs=Costs(commission_pct=0.02, slippage_ticks=1),
                     capital=1_000_000.0, splits=True)._stressed(delay=3)
 
 
 def panel_strategy() -> Strategy:
-    return Strategy(_reversing, "v29_delay_panel", size=units(100), costs=Costs(commission_pct=0.02),
+    return Strategy(_reversing, "v33_delay_panel", size=units(100), costs=Costs(commission_pct=0.02),
                     capital=100_000.0 * sg.LANES, sleeves=sg.LANES, splits=True)._stressed(delay=2)
 
 
 def worst_strategy() -> Strategy:
-    return Strategy(_worst, "v29_worst_fill", size=units(300), costs=Costs(commission_pct=0.02, slippage_ticks=1),
+    return Strategy(_worst, "v33_worst_fill", size=units(300), costs=Costs(commission_pct=0.02, slippage_ticks=1),
                     capital=1_000_000.0, capacity=Capacity(0.2, impact=0.01))._stressed(worst_fill=True)
 
 
@@ -115,16 +115,16 @@ def write(golden_dir):  # pragma: no cover - run once, by hand
     warnings.simplefilter("ignore")
     s, cols = columns()
     sg._write_one(os.path.join(golden_dir, s.name), saved_text(s), s, cols,
-                  "# design 0026's delay (IR 29, flag bit 6) with splits, entry orders and trade management, on a cent grid\n",
+                  "# design 0026's delay (IR 33, flag bit 6) with splits, entry orders and trade management, on a cent grid\n",
                   "Every order three bars late, six splits, one on a bar without prices.")
     s, cols = worst_columns()
     sg._write_one(os.path.join(golden_dir, s.name), saved_text(s), s, cols,
-                  "# design 0026's worst fill (IR 29, flag bit 5) with capacity and entry orders, on a cent grid\n",
+                  "# design 0026's worst fill (IR 33, flag bit 5) with capacity and entry orders, on a cent grid\n",
                   "Stop entries, fill-bar brackets, rests carried to later opens.")
     p, grids, presence = panel_columns()
     path = os.path.join(golden_dir, p.name)
     with open(path + ".weir-ir", "w") as f:
-        f.write("# design 0026's delay (IR 29, flag bit 6) with sleeves and splits, on a cent grid\n")
+        f.write("# design 0026's delay (IR 33, flag bit 6) with sleeves and splits, on a cent grid\n")
         f.write(saved_text(p))
     sg._write_panel(path, p, grids, presence, "Four instruments two bars late, one listing late, one delisting.")
 

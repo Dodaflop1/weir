@@ -1,7 +1,7 @@
-# design 0026's delay (IR 29, flag bit 6) with splits, entry orders and trade management, on a cent grid
-weir-ir 29
+# design 0026's delay (IR 33, flag bit 6) with splits, entry orders and trade management, on a cent grid
+weir-ir 33
 writer weir-signals 0.9.0
-signal v29_delay
+signal v33_delay
 input 0 open Price tick=1/100
 input 1 high Price tick=1/100
 input 2 low Price tick=1/100

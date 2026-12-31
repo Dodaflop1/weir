@@ -146,11 +146,11 @@ pub enum Kind {
     /// percent costs and trade management now and then. Not on panels: sleeves with account rules are refused
     /// (W0238, phase 3).
     Account,
-    /// A strategy whose broker has design 0026's stresses (IR 29): bits 5 (the worst fill) and 6 (the delay, 1 to 64
+    /// A strategy whose broker has design 0026's stresses (IR 33): bits 5 (the worst fill) and 6 (the delay, 1 to 64
     /// bars) of the flag word, one or both, and capacity, splits, margin, financing, entry orders, percent costs and
     /// trade management now and then.
     Stressed,
-    /// A panel strategy with a stressed broker per lane and the account totals (IR 29).
+    /// A panel strategy with a stressed broker per lane and the account totals (IR 33).
     PanelStressed,
 }
 
@@ -216,7 +216,7 @@ struct Gen<'a> {
     series: bool,
     /// Brokers have account rules (IR 25, design 0037 phase 2).
     account: bool,
-    /// Brokers have a delay or the worst fill (IR 29, design 0026 phase 2).
+    /// Brokers have a delay or the worst fill (IR 33, design 0026 phase 2).
     stressed: bool,
 }
 
@@ -515,7 +515,7 @@ impl Gen<'_> {
             stress | [0, 0, 1, 2, 4, 8, 12, 128, 131, 256, 512, 640, 642, 513][self.rng.below(14)]
         } else if self.account {
             // never with capacity (refused) or cost series (their timetable would come before the calendar table)
-            // design 0026's stresses now and then: then the program is IR 29
+            // design 0026's stresses now and then: then the program is IR 33
             let stress = [0, 0, 0, 32, 64, 96][self.rng.below(6)];
             self.stressed |= stress != 0; // the program may have two brokers
             2048 | stress | [0, 0, 4, 8, 12, 128, 256, 512, 640, 136][self.rng.below(10)]
@@ -951,7 +951,7 @@ impl Gen<'_> {
 }
 
 /// A random valid program of `kind` (IR 7, IR 8 for a panel strategy, IR 9
-/// for a portfolio, IR 10 with a broker that has two exit slots, IR 11 with a portfolio on a tick grid, IR 12 or 13 with timeframes, IR 14 with design 0019's rolling ops, IR 15 with capacity brokers, IR 16 with margin and financing brokers, IR 19 with entry-orders brokers, IR 20 with design 0040's operators, IR 21 with percent-costs brokers, IR 22 with trade-management brokers, IR 29 with stressed brokers). Its inputs are numbered values, then a timestamp `t`; a
+/// for a portfolio, IR 10 with a broker that has two exit slots, IR 11 with a portfolio on a tick grid, IR 12 or 13 with timeframes, IR 14 with design 0019's rolling ops, IR 15 with capacity brokers, IR 16 with margin and financing brokers, IR 19 with entry-orders brokers, IR 20 with design 0040's operators, IR 21 with percent-costs brokers, IR 22 with trade-management brokers, IR 33 with stressed brokers). Its inputs are numbered values, then a timestamp `t`; a
 /// strategy's and a portfolio's are `open`, `high`, `low`, `close`, then `t`.
 pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
     let capacity = matches!(kind, Kind::Capacity | Kind::PanelCapacity);
@@ -1013,8 +1013,8 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
         outs
     };
     let version = match kind {
-        Kind::Stressed | Kind::PanelStressed => 29,
-        Kind::Account if g.stressed => 29,
+        Kind::Stressed | Kind::PanelStressed => 33,
+        Kind::Account if g.stressed => 33,
         Kind::Account => 25,
         Kind::Management | Kind::PanelManagement => 22,
         Kind::CostSeries | Kind::PanelCostSeries => 23,

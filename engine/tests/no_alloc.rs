@@ -482,7 +482,7 @@ fn each_kind_is_covered() {
         series += usize::from(text.starts_with("weir-ir 23\n")); // cost series (design 0039, IR 23)
         timetables += usize::from(text.contains("\ntimetable 0 ")); // and their timetables
         management += usize::from(text.starts_with("weir-ir 22\n")); // trade management (design 0036, IR 22)
-        let late = text.starts_with("weir-ir 29\n"); // a delay or the worst fill (design 0026, IR 29)
+        let late = text.starts_with("weir-ir 33\n"); // a delay or the worst fill (design 0026, IR 33)
         stressed += usize::from(late);
         // account rules (design 0037, IR 25), under design 0026's stresses now and then
         account += usize::from(text.starts_with("weir-ir 25\n") || (late && text.contains("\ncalendar ")));

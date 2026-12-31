@@ -457,12 +457,12 @@ class Format(_Saved):
         out = subprocess.run([weir_run_path(), "--version"], capture_output=True, text=True, check=True).stdout
         # IR 20 adds design 0040's operators, IR 21 percent costs (0039), IR 22 trade management (0036, phase 2),
         # IR 23 cost series (0039, phase 2), IR 24 calendar fields (LUC-119), IR 25 account rules (0037, phase 2)
-        # and IR 26 futures chains (0038, phase 3), IR 27 the two corrections (LUC-176, LUC-178), IR 29 the delay and
+        # and IR 26 futures chains (0038, phase 3), IR 27 the two corrections (LUC-176, LUC-178), IR 33 the delay and
         # the worst fill (0026, phase 2); IR 28 is another design's, and refused until it is built;
         # IR 17 is design 0023's event inputs and IR 18 design 0020's adjusted prices (phase 2), so every other
         # version in the range is read
         self.assertIn(f"reads IR 1 to {STRESSED_IR_VERSION} except 28\n", out)
-        self.assertEqual(STRESSED_IR_VERSION, 29)
+        self.assertEqual(STRESSED_IR_VERSION, 33)
         self.assertEqual(CORRECTED_IR_VERSION, 27)
         self.assertEqual(FUTURES_IR_VERSION, 26)
         self.assertEqual(CALENDAR_IR_VERSION, 24)

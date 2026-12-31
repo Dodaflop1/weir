@@ -1,7 +1,7 @@
-# design 0026's worst fill (IR 29, flag bit 5) with capacity and entry orders, on a cent grid
-weir-ir 29
+# design 0026's worst fill (IR 33, flag bit 5) with capacity and entry orders, on a cent grid
+weir-ir 33
 writer weir-signals 0.9.0
-signal v29_worst_fill
+signal v33_worst_fill
 input 0 open Price tick=1/100
 input 1 high Price tick=1/100
 input 2 low Price tick=1/100
