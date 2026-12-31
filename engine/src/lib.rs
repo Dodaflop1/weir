@@ -1943,13 +1943,14 @@ pub enum TickError {
     },
     /// An action pushed to, or in the table of, the `actions` input of a program with adjusted prices has an
     /// invalid field (design 0020): `effective` must be whole microseconds of at most 2^53 in magnitude, `split`
-    /// and `roll` finite and positive, `cash` finite and at least 0.
+    /// and `roll` finite and positive, `cash` finite and at least 0, `gap` (a program with back-adjusted prices)
+    /// finite.
     ActionValue {
         /// The `actions` event input.
         input: usize,
         /// For a table, the row; `None` for a push.
         row: Option<usize>,
-        /// The field: 0 `effective`, 1 `split`, 2 `cash`, 3 `roll`.
+        /// The field: 0 `effective`, 1 `split`, 2 `cash`, 3 `roll`, 4 `gap`.
         field: usize,
         /// The value given.
         value: f64,
@@ -2197,6 +2198,7 @@ impl fmt::Display for TickError {
                     0 => ("effective", "whole microseconds of at most 2^53"),
                     1 => ("split", "finite and positive"),
                     2 => ("cash", "finite and at least 0"),
+                    4 => ("gap", "finite"),
                     _ => ("roll", "finite and positive"),
                 };
                 write!(f, "event input {input} (actions)")?;

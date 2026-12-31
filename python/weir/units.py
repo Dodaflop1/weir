@@ -26,6 +26,12 @@ later events). A value with a non-zero adjustment exponent is not a price that
 traded: it may meet only values of the same type (W0214), never the broker
 (W0215).
 
+Back-adjusted futures prices (design 0020, phase 5) are the ``point`` kind: a
+price plus an offset nobody knew (a vendor's) or that depends on where the data
+starts (Weir's). Like instants, two of them subtract to a price and compare,
+and one shifts by a price; they are never added, scaled or divided. ``adj_diff``
+and ``adj_level`` name whose offset it is.
+
 **Private** (design 0042, D2): this path, and what is here, may change in any release. Use ``from weir import ...``.
 """
 
@@ -35,7 +41,7 @@ from fractions import Fraction
 
 _BASE = ("price", "volume", "time")
 # design 0020: the adjustment dimensions (splits, cash dividends, futures rolls, a vendor's own adjustment)
-ADJ_BASE = ("adj_split", "adj_cash", "adj_roll", "adj_vendor")
+ADJ_BASE = ("adj_split", "adj_cash", "adj_roll", "adj_vendor", "adj_diff", "adj_level")
 
 # A tick size p/q must have p and q at most 2^53 (W0210): both engines then
 # convert between prices and ticks in fixed-size integers.
@@ -72,7 +78,7 @@ class Type:
     def __init__(self, kind: str, dims: tuple = (), *, tick: Fraction | None = None):
         if tick is not None and (kind != "num" or dims != (("price", 1),) or tick <= 0):
             raise ValueError("a positive tick is only valid on Price")
-        self.kind = kind  # "num" | "bool" | "time" | "category" | "error"
+        self.kind = kind  # "num" | "bool" | "time" | "category" | "point" | "error"
         self.dims = dims  # tuple of (base, Fraction) with non-zero exponents, sorted
         self.tick = tick
 
@@ -118,6 +124,11 @@ class Type:
         return self.kind == "category"
 
     @property
+    def is_point(self) -> bool:
+        """A back-adjusted price (design 0020, §4.6): a price up to an unknown offset."""
+        return self.kind == "point"
+
+    @property
     def has_time(self) -> bool:
         """A duration, or any unit with a time dimension (e.g. price / duration)."""
         return any(b == "time" for b, _ in self.dims)
@@ -137,15 +148,18 @@ class Type:
 
     @property
     def vendor(self) -> bool:
-        """Whether the value carries a vendor's adjustment (``AdjustedPrice`` as supplied, design 0020)."""
-        return any(b == "adj_vendor" for b, _ in self.dims)
+        """Whether the value carries a vendor's adjustment (``AdjustedPrice`` or ``BackAdjustedPrice`` as supplied, design
+        0020)."""
+        return any(b in ("adj_vendor", "adj_level") for b, _ in self.dims)
 
     def adj(self) -> dict:
         """The adjustment exponents, ``{base: exponent}``."""
         return {b: v for b, v in self.dims if b in ADJ_BASE}
 
     def unadjusted(self) -> "Type":
-        """The same unit without its adjustment exponents."""
+        """The same unit without its adjustment (a back-adjusted price's is ``Price``)."""
+        if self.kind == "point":
+            return Price
         return Type.unit(**{b: v for b, v in self.dims if b not in ADJ_BASE}) if self.kind == "num" else self
 
     # --- algebra ----------------------------------------------------------
@@ -181,6 +195,8 @@ class Type:
 
     @property
     def name(self) -> str:
+        if self.kind == "point":
+            return "back-adjusted price (as supplied)" if self.vendor else "back-adjusted price"
         if self.kind != "num":
             return self.kind
         if self.tick is not None:
@@ -248,6 +264,10 @@ AdjustedPrice = Type.unit(price=1, adj_vendor=1)
 AdjustedVolume = Type.unit(volume=1, adj_vendor=-1)
 SPLIT_ADJ = Type.unit(adj_split=1, adj_roll=1)          # what `adjusted(close)` multiplies `price` by
 CASH_ADJ = Type.unit(adj_split=1, adj_roll=1, adj_cash=1)
+# design 0020, phase 5: futures prices adjusted by the rolls' price differences (Panama). As supplied by a vendor,
+# annotated ``close: BackAdjustedPrice``, and what ``adjusted(close, method="difference")`` gives
+BackAdjustedPrice = Type("point", (("adj_level", Fraction(1)),))
+BACK_ADJUSTED = Type("point", (("adj_diff", Fraction(1)),))
 
 _NAMES = {
     Price.dims: "price",
@@ -259,4 +279,5 @@ _NAMES = {
 
 ANNOTATION_TYPES = {"Price": Price, "Volume": Volume, "Notional": Notional, "Ratio": Ratio, "Bool": Bool,
                     "Time": Time, "Duration": Duration, "Category": Category,
-                    "AdjustedPrice": AdjustedPrice, "AdjustedVolume": AdjustedVolume}
+                    "AdjustedPrice": AdjustedPrice, "AdjustedVolume": AdjustedVolume,
+                    "BackAdjustedPrice": BackAdjustedPrice}

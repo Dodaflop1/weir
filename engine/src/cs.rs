@@ -288,6 +288,11 @@ pub(crate) enum Bug {
     PendingActionsNotSaved,
     /// The batch's adjust kernel applies an action as soon as it is visible, not at its effective time.
     ActionAppliedWhenVisible,
+    // back-adjusted prices (design 0020, phase 5)
+    /// The sum of the difference rolls' gaps left out of a snapshot (a restore reads 0).
+    GapsNotSaved,
+    /// A late difference roll moves the row before it is due (its gap added when taken).
+    GapAddedWhenTaken,
     // percent costs (design 0039, §8)
     /// A percent taken of the signed price (a negative price pays the trader).
     PercentOfSignedPrice,

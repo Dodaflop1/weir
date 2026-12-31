@@ -409,6 +409,13 @@ adds margin and financing to the capacity broker; `v28_dividends_panel`
 `engine/src/dividend_tests.rs` plants the broker's dividend bugs and requires
 `v28_dividends` to catch them. `v28_future` became `v29_future`.
 
+`v28_back_adjusted` (`.golden`) and `v28_back_adjusted_panel`
+(`.panel-golden`) are design 0020's back-adjusted futures prices (phase 5):
+IR 28, whose `actions` input has a fifth field, `gap` (a roll's new price
+minus the old one), and whose `adjust` op reads channel 4, the sum of the
+gaps. Program and data in `tests/back_adjusted_golden_program.py`; their
+`.events` lines have five fields after `known_at`.
+
 `snapshots/rolling_phase1.weir-state` was written by the Python engine of
 design 0019's phase 1 (main before LUC-103, when only Python ran these ops)
 after 230 rows of `v14_rolling`'s data; `rolling_phase1.ticks` holds the rows
