@@ -1,5 +1,5 @@
 """Design 0032, §5: a backtest read from Parquet in chunks adds about the memory its chunk needs, however long the
-history is, through both of pyarrow's readers (D10): at most 1.5 times ``chunked.about`` (§9, awaiting the owner's yes).
+history is, through both of pyarrow's readers (D10): at most 1.5 times ``chunked.about`` (§9).
 What a run trades comes on top: a portfolio's fills and rebalances, and the turnover alone of one that rebalances on
 every bar and trades nothing. Each run has a process of its own, whose peak RSS is read from
 Linux's ``VmHWM``."""

@@ -2343,6 +2343,8 @@ class ChunkedResult:
         else:
             what = "`outputs`" if name == "bars" else f"the column `{column}` of `outputs`"
             how = f"it is {what}" + ("" if self.outputs is not None else
+                                     ", which `backtest(source, keep=True)` keeps in memory, or the file that `out=` "
+                                     "writes" if name == "bars" else
                                      ", which `backtest(source, keep=True)` keeps in memory, or of the file `out=` "
                                      "writes")
             if name == "equity" and self.outputs is None:
