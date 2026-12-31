@@ -39,8 +39,8 @@ from test_sizing import live_bars, perturb  # noqa: E402
 import test_trade_state as ts  # noqa: E402
 import weir  # noqa: E402
 from weir import (Breakeven, Capacity, Costs, Margin, Orders, Price, Ratio, Time, Trade, WeirError,  # noqa: E402
-                  WeirWarning, adjusted, as_float, contracts, cumsum, engine_py, from_entry, lag, leg, limit, load_state, part,
-                  percent_of_equity, risk, stop, units, where)
+                  WeirWarning, adjusted, as_float, contracts, cs_rank, cumsum, engine_py, from_entry, lag, leg, limit, load_state, part,
+                  percent_of_equity, risk, stop, stop_limit, trail, units, where)
 from weir.orders import Strategy  # noqa: E402
 
 from weir.account_rules import AccountRules, DailyLoss, MaxDrawdown  # noqa: E402
@@ -1180,6 +1180,16 @@ class Hand(unittest.TestCase):
         self.assertEqual(r.bars["trade_pnl"].tolist()[3:], [-1.0, -3.0])
         self.assertEqual(r.trades["pnl"].tolist(), [-4.0])
 
+    def test_the_open_pnl_after_a_part_keeps_the_whole_entry_commission(self):
+        """What ``Trade.open_pnl`` says: 100 at 10, half sold at 11, the close at 12; the entry cost 1."""
+        rows = [flat(10.0, 1.0), flat(10.0, 0.0, 0.5), flat(11.0), (12.0, 12.0, 12.0, 12.0, 0.0, 0.0)]
+        r = hand(rows, lambda c, sig, x, trade: Orders(entry=sig, exit=part(where(trade.in_position, x, 0.0))), trade=True,
+                 costs=Costs(commission_per_order=1.0))
+        self.assertEqual(r.bars["trade_pnl"].iloc[2], 50.0 - 1.0)  # the sale's own commission, not the entry's
+        f = ts.trade_fields(r.strategy, pd.DataFrame(rows, columns=["open", "high", "low", "close", "sig", "x"], dtype=float,
+                                                     index=pd.date_range("2024-01-01", periods=4, freq="1h")))
+        self.assertEqual(f["open_pnl"].tolist()[1:], [-1.0, 50.0 - 1.0, 100.0 - 1.0])
+
     def test_the_trade_as_the_rules_read_it(self):
         def orders(close, sig, x, trade):
             return Orders(entry=sig, stop=from_entry(-0.1), pyramiding=2, exit=trade.entry_price > 10.4)
@@ -1492,6 +1502,133 @@ class Checks(unittest.TestCase):
             for engine in ENGINES:
                 with self.assertRaises(weir.CorruptSnapshotError):
                     load_state(s, data, engine=engine)
+
+
+# --- a rule may read the trade in any one place ---------------------------------------------------------------------
+def _scaled(open, high, low, close, sig, **kw):
+    """Orders whose legs and part are given, but for the one that ``kw`` replaces."""
+    return dict(entry=sig, stop=from_entry(-0.02), pyramiding=3,
+                target=[leg(from_entry(0.01), 0.3), leg(from_entry(0.02), 0.5), leg(from_entry(0.03))]) | kw
+
+
+# name -> (the orders' arguments, the strategy's). ``r(a, b)`` is ``a`` while a position is open, else ``b``: with
+# ``r = lambda a, b: b`` nothing reads the trade. Nothing else in the orders does
+PLACES = {
+    "entry": (lambda r, o, h, l, c, sig: dict(entry=r(0.0, 1.0) * sig, pyramiding=3), {}),
+    "exit": (lambda r, o, h, l, c, sig: dict(entry=sig, exit=r(1.0, 0.0) > 0.5), {}),
+    "part": (lambda r, o, h, l, c, sig: dict(entry=sig, exit=part(r(0.5, 0.2))), {}),
+    "stop": (lambda r, o, h, l, c, sig: dict(entry=sig, stop=from_entry(-r(0.01, 0.03))), {}),
+    "stop as a price": (lambda r, o, h, l, c, sig: dict(entry=where(sig > 0.0, sig, 0.0), stop=l * (1.0 - r(0.01, 0.03))), {}),
+    "target": (lambda r, o, h, l, c, sig: dict(entry=sig, target=from_entry(r(0.01, 0.03))), {}),
+    "first leg's level": (lambda r, *a: _scaled(*a, target=[leg(from_entry(r(0.005, 0.01)), 0.5), leg(from_entry(0.03))]), {}),
+    "first leg's fraction": (lambda r, *a: _scaled(*a, target=[leg(from_entry(0.01), r(0.5, 0.2)), leg(from_entry(0.02))]),
+                             {}),
+    "second leg's level": (lambda r, *a: _scaled(*a, target=[leg(from_entry(0.01), 0.5), leg(from_entry(r(0.02, 0.04)))]), {}),
+    "second leg's fraction": (lambda r, *a: _scaled(*a, target=[leg(from_entry(0.01), 0.3), leg(from_entry(0.02), r(0.5, 0.2)),
+                                                                leg(from_entry(0.03))]), {}),
+    "third leg's level": (lambda r, *a: _scaled(*a, target=[leg(from_entry(0.01), 0.3), leg(from_entry(0.02), 0.5),
+                                                            leg(from_entry(r(0.025, 0.05)))]), {}),
+    "trail": (lambda r, o, h, l, c, sig: dict(entry=sig, stop=trail(c * r(0.01, 0.03))), {}),
+    "trail(activate=)": (lambda r, o, h, l, c, sig: dict(
+        entry=sig, stop=trail(c * 0.01, activate=from_entry(r(0.005, 0.02)))), {}),
+    "breakeven": (lambda r, o, h, l, c, sig: dict(entry=sig, breakeven=Breakeven(from_entry(r(0.005, 0.02)), moves="stop")), {}),
+    "breakeven's offset": (lambda r, o, h, l, c, sig: dict(
+        entry=sig, breakeven=Breakeven(from_entry(0.008), moves="stop", offset=from_entry(r(0.004, 0.001)))), {}),
+    "limit()": (lambda r, o, h, l, c, sig: dict(entry=sig, entry_type=limit(c * (1.0 - sig * r(0.002, 0.006))), pyramiding=3), {}),
+    "stop()": (lambda r, o, h, l, c, sig: dict(entry=sig, entry_type=stop(c * (1.0 + sig * r(0.002, 0.006))), pyramiding=3), {}),
+    "stop_limit()'s stop": (lambda r, o, h, l, c, sig: dict(
+        entry=sig, entry_type=stop_limit(c * (1.0 + sig * r(0.002, 0.004)), c * (1.0 + sig * 0.006)), pyramiding=3), {}),
+    "stop_limit()'s limit": (lambda r, o, h, l, c, sig: dict(
+        entry=sig, entry_type=stop_limit(c * (1.0 + sig * 0.002), c * (1.0 + sig * r(0.002, 0.006))), pyramiding=3), {}),
+    "cancel": (lambda r, o, h, l, c, sig: dict(
+        entry=where(lag(sig, 1) != 0.0, 0.0, sig), entry_type=limit(c * (1.0 - sig * 0.004)), cancel=r(1.0, 0.0) > 0.5,
+        pyramiding=3), {}),
+    "units()": (lambda r, o, h, l, c, sig: dict(entry=sig, size=units(r(2.0, 5.0)), pyramiding=3), {}),
+    "risk()": (lambda r, o, h, l, c, sig: dict(entry=sig, size=risk(r(20.0, 50.0)), stop=from_entry(-0.02), pyramiding=3), {}),
+    "percent_of_equity(), at the decision": (
+        lambda r, o, h, l, c, sig: dict(entry=sig, size=percent_of_equity(r(5.0, 10.0)), pyramiding=3), {"size_at": "decision"}),
+    "initial_margin": (lambda r, o, h, l, c, sig: dict(entry=sig, initial_margin=r(1.0, 0.2) * 0.9, when_in_position="reverse"),
+                       {"margin": Margin(0.5, 0.05, 0.5), "size": percent_of_equity(300)}),
+    "maintenance_margin": (lambda r, o, h, l, c, sig: dict(entry=sig, maintenance_margin=r(0.3, 0.05)),
+                           {"margin": Margin(0.4, 0.05, 0.5), "size": percent_of_equity(200)}),
+    "slippage": (lambda r, o, h, l, c, sig: dict(entry=sig, costs=Costs(slippage=c * r(0.002, 0.001))), {}),
+    "half_spread_pct": (lambda r, o, h, l, c, sig: dict(entry=sig, costs=Costs(half_spread_pct=r(0.2, 0.1))), {}),
+}
+
+
+def place(name, read, sleeves=None) -> Strategy:
+    """The strategy that reads the trade in place ``name`` alone, by ``read(trade)``: a condition, or None for no read."""
+    orders, kw = PLACES[name]
+
+    def rules(open: Price, high: Price, low: Price, close: Price, sig: Ratio, trade: Trade) -> Orders:
+        r = (lambda a, b: b) if read is None else (lambda a, b: where(read(trade), a, b))
+        return Orders(**({"exit": lag(sig, 3) != 0.0} if name in ("stop", "stop as a price", "target") else {})
+                      | orders(r, open, high, low, close, sig))
+    size = {} if name.startswith(("units()", "risk()", "percent_of_equity()")) else {"size": units(5)}
+    return Strategy(rules, "s", **{"capital": 10_000.0} | size | kw, sleeves=sleeves)
+
+
+def place_frame(seed, n=400) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    c = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.006, n)))
+    o = np.r_[100.0, c[:-1]] * np.exp(rng.normal(0.0, 0.001, n))
+    return pd.DataFrame({"open": o, "high": np.maximum(o, c) * (1.0 + 0.004 * rng.random(n)),
+                         "low": np.minimum(o, c) * (1.0 - 0.004 * rng.random(n)), "close": c,
+                         "sig": rng.choice([1.0, -1.0, 0.0], n, p=[0.3, 0.1, 0.6])})
+
+
+class EveryPlaceThatReadsTheTrade(unittest.TestCase):
+    """The trade read in one place of the orders and nowhere else: each is seen when the trade is given to its rules."""
+
+    def test_each_runs_the_same_everywhere(self):
+        """Python == Rust, live == backtest, the saved program == its source; and the read changes the orders."""
+        df = place_frame(1)
+        cols = [df[k].to_numpy() for k in ("open", "high", "low", "close", "sig")]
+        for name in PLACES:
+            with self.subTest(place=name):
+                s = place(name, lambda t: t.in_position)
+                self.assertTrue(s.ir.trade_state)
+                want = matrix(quiet(s.backtest, df, engine="python"))
+                self.assertFalse(same(want, matrix(quiet(place(name, None).backtest, df, engine="python"))))
+                for engine in ENGINES:
+                    self.assertTrue(same(want, matrix(quiet(s.backtest, df, engine=engine))), engine)
+                    self.assertTrue(same(want, quiet(live_bars, s, df, engine)[2]), engine)
+                if "rust" in ENGINES:
+                    from weir.engine_rust import RustProgram
+                    saved = quiet(RustProgram(s.ir, s.saved_ir()).batch, cols)
+                    self.assertTrue(same(saved, np.asarray(quiet(s._program(None).batch, cols))))
+
+    def test_each_on_a_panel(self):
+        dfs = [place_frame(k, 150).assign(instrument=x, t=range(150)) for k, x in ((2, "A"), (3, "B"))]
+        df = pd.concat(dfs).set_index(["t", "instrument"]).sort_index()
+        for name in PLACES:
+            s = place(name, lambda t: t.in_position, sleeves=2)
+            for engine in ENGINES:
+                with self.subTest(place=name, engine=engine):
+                    self.assertTrue(same(matrix(quiet(s.backtest, df, engine="python")), matrix(quiet(s.backtest, df, engine=engine))))
+                    self.assertEqual(quiet(check_live, [(name, s, df)], engine), [])
+
+    def test_a_comparison_across_instruments_is_refused_in_each(self):
+        """W0231, whatever the place: no engine is given the program."""
+        for name in PLACES:
+            with self.subTest(place=name), self.assertRaises(WeirError) as e:
+                place(name, lambda t: cs_rank(t.open_pnl, pct=True) > 0.5, sleeves=2)
+            self.assertEqual([d.code for d in e.exception.diagnostics], ["W0231"])
+
+    def test_the_two_programs_that_were_refused(self):
+        """A leg alone reads the trade; and beside an exit that does, a leg compares it across instruments."""
+        def one(open: Price, high: Price, low: Price, close: Price, sig: Ratio, trade: Trade) -> Orders:
+            return Orders(entry=sig, target=[leg(from_entry(0.01), where(trade.bars > 2, 0.5, 0.2)), leg(from_entry(0.02))])
+        s, df = Strategy(one, "one"), place_frame(4)
+        for engine in ENGINES:
+            self.assertTrue(same(matrix(quiet(s.backtest, df, engine="python")), matrix(quiet(s.backtest, df, engine=engine))))
+
+        def ranked(open: Price, high: Price, low: Price, close: Price, sig: Ratio, trade: Trade) -> Orders:
+            return Orders(entry=sig, exit=trade.bars > 8, target=[leg(from_entry(0.01), cs_rank(trade.open_pnl, pct=True)),
+                                                                  leg(from_entry(0.02))])
+        with self.assertRaises(WeirError) as e:
+            Strategy(ranked, "ranked", sleeves=2)
+        self.assertIn("reads `trade.open_pnl`", str(e.exception))
 
 
 class Goldens(unittest.TestCase):
