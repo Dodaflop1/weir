@@ -1,4 +1,4 @@
-//! Design 0024's cross-sectional research ops (IR 28): the golden panel
+//! Design 0024's cross-sectional research ops (IR 32): the golden panel
 //! through both schedules, random programs, the parser's checks of the ops'
 //! params, hand cases, and the planted bugs, each of which these must catch.
 
@@ -6,7 +6,7 @@ use crate::cs::{plant, Bug};
 use crate::panel_tests::{assert_caught, batch, golden_mismatch, live, read_golden, same, Panel};
 use crate::Program;
 
-const GOLDEN: &str = "v28_panel_cs_research";
+const GOLDEN: &str = "v32_panel_cs_research";
 
 /// Where a schedule differs from the golden panel, if anywhere.
 fn golden() -> Option<String> {
@@ -16,7 +16,7 @@ fn golden() -> Option<String> {
 
 /// A panel program over `inputs` columns whose one output is `node`, its first empty slot `inputs`.
 fn program(inputs: usize, node: &str) -> Result<Program, String> {
-    let mut text = String::from("weir-ir 28\nwriter weir-tests 0\nsignal one\n");
+    let mut text = String::from("weir-ir 32\nwriter weir-tests 0\nsignal one\n");
     for i in 0..inputs {
         text += &format!("input {i} x{i} Ratio\n");
     }
@@ -158,11 +158,11 @@ fn the_parser_checks_the_params() {
 
 #[test]
 fn the_ops_need_ir_28_and_a_panel() {
-    let text = "weir-ir 28\ninput 0 x Ratio\noutput 0 y Ratio\ninputs 1\nlanes 1\nnodes 3\ninput 0 1 0.0\nconst 0 1 nan\n\
+    let text = "weir-ir 32\ninput 0 x Ratio\noutput 0 y Ratio\ninputs 1\nlanes 1\nnodes 3\ninput 0 1 0.0\nconst 0 1 nan\n\
                 cs_std 3 0 1 1 1 1.0\noutput 2\n";
     assert!(Program::from_ir(text).is_ok());
-    let old = Program::from_ir(&text.replace("weir-ir 28", "weir-ir 27")).unwrap_err().to_string();
-    assert!(old.contains("`cs_std` needs IR 28 or later (this file is IR 27)"), "{old}");
+    let old = Program::from_ir(&text.replace("weir-ir 32", "weir-ir 27")).unwrap_err().to_string();
+    assert!(old.contains("`cs_std` needs IR 32 or later (this file is IR 27)"), "{old}");
     let one = Program::from_ir(&text.replace("lanes 1\n", "")).unwrap_err().to_string();
     assert!(one.contains("`lanes 1` line"), "{one}");
 }

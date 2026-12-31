@@ -1,6 +1,6 @@
 """Digests of programs without an operator of design 0024: saved text, IR
 text, fingerprint and outputs, for its compatibility check
-(``tests/test_cs_research.py``, ``Compatibility``): adding IR 28
+(``tests/test_cs_research.py``, ``Compatibility``): adding IR 32
 (``cs_quantile``, ``cs_std``, ``cs_winsorize``, ``cs_bucket`` and ``cs_reg``)
 and ``min_count=`` must leave every older program exactly as it was: its
 version, its texts, its fingerprint and its output bits, on both engines.

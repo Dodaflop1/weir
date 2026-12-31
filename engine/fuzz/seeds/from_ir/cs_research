@@ -1,7 +1,7 @@
-# design 0024's cross-sectional research ops (IR 28): cs_quantile, cs_std, cs_winsorize, cs_bucket and cs_reg
-weir-ir 28
+# design 0024's cross-sectional research ops (IR 32): cs_quantile, cs_std, cs_winsorize, cs_bucket and cs_reg
+weir-ir 32
 writer weir-signals 0.9.0
-signal v28_panel_cs_research
+signal v32_panel_cs_research
 input 0 a Ratio
 input 1 x Ratio
 input 2 size Ratio

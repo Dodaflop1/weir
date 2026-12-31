@@ -1115,7 +1115,7 @@ rep.breaks            # ["costs_x2", "shift_1/3", ...]
 A production system written in Rust (or C, C++ or Java through the C ABI) can run a signal with no Python in the process. Compile and check it in Python, then save it:
 
 ```python
-mean_rev.save("mean_rev.weir-ir")   # IR 7 text (IR 8 for sleeves, IR 27 for a portfolio, or IR 9 with `absent="last_close"`, IR 10 for a stop-and-reverse broker with a market-on-close, IR 11 for such a portfolio on a tick grid, IR 12 with a timeframe, IR 13 with `fresh`, IR 14 with design 0019's rolling operators, IR 15 with `capacity=`, IR 16 with `margin=` or financing, IR 27 with `capacity=`, funding and a stop, target or breakeven, IR 28 with `cs_bucket`, `cs_regression` or another of design 0024's cross-sectional operators): the program, its inputs and outputs, with units
+mean_rev.save("mean_rev.weir-ir")   # IR 7 text (IR 8 for sleeves, IR 27 for a portfolio, or IR 9 with `absent="last_close"`, IR 10 for a stop-and-reverse broker with a market-on-close, IR 11 for such a portfolio on a tick grid, IR 12 with a timeframe, IR 13 with `fresh`, IR 14 with design 0019's rolling operators, IR 15 with `capacity=`, IR 16 with `margin=` or financing, IR 27 with `capacity=`, funding and a stop, target or breakeven, IR 32 with `cs_bucket`, `cs_regression` or another of design 0024's cross-sectional operators): the program, its inputs and outputs, with units
 ```
 
 and load it with the [`weir-signals`](https://crates.io/crates/weir-signals) crate ([source](engine/)), which has the same version as the Python package:

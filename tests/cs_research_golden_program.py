@@ -1,9 +1,9 @@
-"""The program and data of ``tests/golden/v28_panel_cs_research`` (design 0024,
+"""The program and data of ``tests/golden/v32_panel_cs_research`` (design 0024,
 phase 3). Imported by ``tests/test_cs_research.py`` (``Goldens``), which checks
 that the golden files still describe them; the files themselves were written
 once by the Python engine (``write``) and are never regenerated.
 
-One panel program with every op of IR 28: ``cs_quantile`` with each
+One panel program with every op of IR 32: ``cs_quantile`` with each
 interpolation and as the median, ``cs_std``, ``cs_winsorize`` on both tails and
 on one, ``cs_bucket`` (also as a group, ``by=``), and ``cs_reg`` with every
 output, on one and on three exposures, per group, with absorbed groups and
@@ -38,7 +38,7 @@ ORDERED = ((1.5, 201326592.0, -0.75, 1.5, 2.0 ** 53), (-0.75, 0.5, 1.5 * 2.0 ** 
 
 
 @signal
-def v28_panel_cs_research(a: Ratio, x: Ratio, size: Ratio, z: Ratio, s: Category, f: Bool):
+def v32_panel_cs_research(a: Ratio, x: Ratio, size: Ratio, z: Ratio, s: Category, f: Bool):
     q = {f"q_{m}": cs_quantile(a, 0.3, m) for m in INTERPOLATIONS}
     third = cs_bucket(a, 3, among=f, min_count=2)
     one = cs_regression(a, x)
@@ -103,10 +103,10 @@ def single():
 
 def write(golden_dir):  # pragma: no cover - run once, by hand
     from weir import engine_py
-    sig = v28_panel_cs_research
+    sig = v32_panel_cs_research
     path = os.path.join(golden_dir, sig.name)
     with open(path + ".weir-ir", "w") as f:
-        f.write("# design 0024's cross-sectional research ops (IR 28): cs_quantile, cs_std, cs_winsorize, cs_bucket and "
+        f.write("# design 0024's cross-sectional research ops (IR 32): cs_quantile, cs_std, cs_winsorize, cs_bucket and "
                 "cs_reg\n" + sig.saved_ir())
     cols, presence = panel()
     prog = engine_py.PyProgram(sig.ir, sig.program_text)

@@ -2922,7 +2922,7 @@ def scan(init, step, *, unit=None, on=None):
 # filter (`among=`). An empty `by` or `among` slot is a constant NaN.
 CS_OPS = ("cs_rank", "cs_mean", "cs_demean", "cs_zscore", "cs_count", "cs_top", "cs_bottom", "cs_sum",
           "cs_quantile", "cs_std", "cs_winsorize", "cs_bucket", "cs_reg")
-# The ops design 0024 added: IR 28.
+# The ops design 0024 added: IR 32.
 CS_0024 = frozenset({"cs_quantile", "cs_std", "cs_winsorize", "cs_bucket", "cs_reg"})
 # Ops that only compare values: on a ticked price they read the tick counts,
 # which order exactly like the prices. The others do arithmetic, so they
