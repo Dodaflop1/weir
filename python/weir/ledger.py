@@ -2273,7 +2273,9 @@ def recognise(on: bool) -> None:
     its rows passed to ``backtest`` or ``weir.sweep`` (the file read with
     pandas, or ``ds.frame()``) is recorded as a run on it, and one that holds
     rows of its locked holdout warns W0927 and is recorded as an untracked
-    look. Each switch writes a line in the ledger of every tracked dataset
+    look. Its rows in chunks (``weir.chunks``, or a copy of its file with
+    ``weir.read_parquet``) are refused, since a run in chunks can't be
+    recorded. Each switch writes a line in the ledger of every tracked dataset
     that is open, or is opened while it is off, so the record shows when it
     was off."""
     if not isinstance(on, bool):
@@ -2374,17 +2376,129 @@ def _given(data, cols) -> tuple:
     return None, None
 
 
-def refuse_files(program, paths) -> None:
-    """REHEARSAL: refuse a backtest read in chunks (design 0032) from a tracked dataset's file. The run keeps neither the
-    rows nor the returns a ledger line is made of, and nothing would hold back the locked holdout's rows. A dataset is
-    known by the ledger beside its file, or because it is open."""
-    if _skipped(program) or not _LOOKING[0]:
-        return
-    known = {ds._file for ds in _still_open()}
+IN_CHUNKS = ("a backtest in chunks can't be recorded in its ledger, nor keep a holdout locked. Give the dataset itself, "
+             "which is loaded whole: `backtest(weir.dataset(...))`")
+
+
+def refuse_files(paths) -> None:
+    """Refuse a backtest read in chunks (design 0032) of a tracked dataset's file. The run keeps neither the rows nor the
+    returns a ledger line is made of, and nothing would hold back the locked holdout's rows. The dataset is known by the
+    ledger beside its file, whatever link leads there, or because it is open. A file in a folder that is a dataset is
+    the dataset's too."""
+    known = {ds._file: ds._name for ds in _still_open()}
+    looked: dict = {}
     for path in paths:
-        if os.path.realpath(path) in known or os.path.exists(os.path.join(path + ".weir", "ledger.jsonl")):
-            raise ValueError(f"{os.path.basename(path)} is a tracked dataset, and a backtest in chunks can't be recorded in its "
-                             "ledger, nor keep its holdout locked: use `weir.dataset(...)`, which loads it whole")
+        for at in dict.fromkeys((os.path.abspath(path), os.path.realpath(path))):
+            while at not in looked:  # the file, then each folder it is in
+                looked[at] = known.get(os.path.realpath(at)) or _tracked_at(at)
+                at = os.path.dirname(at)
+    name = next(filter(None, looked.values()), None)
+    if name is None:
+        beside = {os.path.dirname(way(p)) for p in paths for way in (os.path.realpath, os.path.abspath)}
+        for other in (f for folder in beside for f in _tracked_in(folder)):  # another name of the file: a hard link
+            if any(os.path.samefile(other, p) for p in paths):
+                name = os.path.basename(other)
+    if name is not None:
+        raise ValueError(f"{name} is a tracked dataset: {IN_CHUNKS}")
+
+
+def _tracked_at(path) -> str | None:
+    """The name of the dataset whose ledger is beside ``path``, or in it (a folder given with a slash at its end)."""
+    return next((os.path.basename(path) for d in (path + ".weir", os.path.join(path, ".weir")) if _is_record(d)), None)
+
+
+def _is_record(folder) -> bool:
+    """Whether a folder holds a ledger, or what is left of one."""
+    if not os.path.isdir(folder):
+        return False
+    store = _Store(folder)
+    return any(map(os.path.exists, (store.manifest_path, store.pending_path, store.last_path))) or any(
+        _parse(line) is not None for line in store._raw().split(b"\n"))
+
+
+def _tracked_in(folder) -> list:
+    """The files of a folder that have a ledger beside them."""
+    names = [n[:-5] for n in os.listdir(folder) if n.endswith(".weir")]
+    paths = [os.path.join(folder, n) for n in names if n]
+    return [p for p in paths if os.path.isfile(p) and _tracked_at(p)]
+
+
+class ChunkWatch:
+    """Refuses a backtest in chunks whose rows are an open dataset's, wherever they come from: its own frames, or a copy
+    of its file. It compares them with the samples that recognise a plain frame (§4.7), added up over the chunks, since
+    a small chunk has few of the sampled rows. ``take`` each chunk, then ``end`` before the result is made."""
+
+    def __init__(self):
+        self.of = [(ds, [[x, 0, 0] for x in ds._samples]) for ds in _still_open()] if _LOOKING[0] else []
+        self.rows = 0
+
+    def take(self, piece) -> None:
+        if not self.of or not piece.n:
+            return
+        us, untimed = self._us(piece), None
+        for ds, counts in self.of:
+            at = us
+            if at is None and piece.inst is None and ds._times is not None:  # no times: the dataset's own, row by row
+                at = untimed = ds._times[self.rows:self.rows + piece.n]
+            if at is None or not len(at):
+                continue
+            for count in counts:
+                found, same = _matches(self._sampled(piece, at, count[0]), count[0], ds._manifest["id"], telling=True)
+                count[1] += found
+                count[2] += same
+                if count[1] >= COMPARED:
+                    self._judge(ds, count)
+        self.rows += piece.n
+
+    def end(self) -> None:
+        for ds, counts in self.of:
+            for count in counts:
+                self._judge(ds, count)
+
+    @staticmethod
+    def _judge(ds, count) -> None:
+        _, found, same = count
+        if found and 2 * same >= found:
+            raise ValueError(f"these chunks hold rows of {ds._name}, a tracked dataset: {IN_CHUNKS}")
+
+    @staticmethod
+    def _us(piece) -> np.ndarray | None:
+        """The rows' times: the index's, or those of the only column of times."""
+        with contextlib.suppress(ValueError, TypeError):
+            if piece.time is not None:
+                return _index_us(piece.time, "the chunk")
+            times = [t for t in map(_times, piece.cols.values()) if t is not None]
+            if len(times) == 1:
+                return clock.to_us(times[0], "the chunk").astype(np.int64)
+        return None
+
+    @staticmethod
+    def _sampled(piece, us, sample) -> _Rows:
+        """The chunk's rows at the sampled times, so that no column is converted whole."""
+        import pandas as pd
+        at = np.flatnonzero(np.isin(us, np.asarray(sample["t"], dtype=np.int64)))
+        inst = None
+        if piece.inst is not None:
+            codes, labels = piece.inst
+            names = np.array([str(x) for x in labels], dtype=object)
+            if "instrument" in sample:
+                at = at[np.isin(names[codes[at]].astype(str), sample["instrument"])] if len(at) else at
+            inst = np.asarray(labels, dtype=object)[codes[at]]
+        cols = {str(n): _at(c, at) for n, c in piece.cols.items()} if len(at) else {}
+        return _Rows(pd.DataFrame({n: c for n, c in cols.items() if c is not None}, index=range(len(at))), us[at], inst)
+
+
+def _at(column, at):
+    """The numbers of a column at some of its rows, or None when they aren't numbers."""
+    if isinstance(column, frames.Repeated) or getattr(column, "ndim", 1) != 1:
+        return None
+    if hasattr(column, "iloc"):
+        column = column.iloc[at]
+    elif hasattr(column, "take"):
+        column = column.take(at)
+    else:
+        column = column.gather(at) if hasattr(column, "gather") else np.asarray(column)[at]
+    return None if _times(column) is not None else _values(column)
 
 
 def _holds(rows, sample, salt) -> bool:

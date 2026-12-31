@@ -1,9 +1,11 @@
 """Features of different designs in one program: what each design's own tests can't see (written for the rehearsal
 of the merges after 0.9.0)."""
 
+import contextlib
 import functools
 import os
 import random
+import shutil
 import sys
 import tempfile
 import unittest
@@ -522,24 +524,107 @@ class TrackedDatasets(unittest.TestCase):
             reconcile(held, log[:200], fills)
             self.assertEqual(len(ds.ledger.entries()), n)  # a check of what traded, not a trial
 
-    def test_a_tracked_file_is_not_read_in_chunks(self):
-        """REHEARSAL: 0032's result has no returns to record, and nothing would keep the holdout's rows out."""
-        @strategy(size=units(10))
+    @staticmethod
+    def held():
+        @strategy(size=units(10), sleeves=2)
         def held(open: Price, high: Price, low: Price, close: Price):
             return Orders(entry=where(close > rolling_mean(close, 5), 1.0, -1.0))
+        return held
+
+    def refused(self, ds, name, *sources):
+        """Each source is refused by name, whatever the chunks' size, and leaves no line in the ledger."""
+        n = len(ds.ledger.entries())
+        for source in sources:
+            with tempfile.TemporaryDirectory() as d:
+                with self.assertRaisesRegex(ValueError, f"{name}.* a tracked dataset"):
+                    quiet(self.held().backtest, source, out=os.path.join(d, "out.parquet"))
+                self.assertEqual(os.listdir(d), [])
+        self.assertEqual(len(ds.ledger.entries()), n)
+
+    def test_a_tracked_file_is_not_read_in_chunks(self):
+        """0032's result has no returns to record, and nothing would keep the holdout's rows out."""
         for beside in (True, False):
             with self.subTest(beside=beside), tempfile.TemporaryDirectory() as d:
                 path = os.path.join(d, "bars.parquet")
                 bars(300).drop(columns="t").to_parquet(path)
-                self.assertGreater(held.backtest(weir.read_parquet(path)).rows, 0)
+                self.assertGreater(self.held().backtest(weir.read_parquet(path)).rows, 0)
                 ds = weir.dataset(path, track=True, holdout="2026-09-01", who="x",
                                   **({} if beside else {"ledger_dir": os.path.join(d, "records")}))
-                n = len(ds.ledger.entries())
-                for source in (weir.read_parquet(path), weir.read_parquet([path]),
-                               weir.chunks(weir.read_parquet(path))):
+                self.refused(ds, "bars.parquet", weir.read_parquet(path), weir.read_parquet([path]), weir.read_parquet(d),
+                             weir.chunks(weir.read_parquet(path)), weir.read_parquet(path, filters=[("close", ">", 0.0)]))
+
+    def test_a_datasets_rows_are_not_read_in_chunks(self):
+        """Frames of an open dataset, whole or only the locked rows, and a copy of its file: one instrument's and a
+        panel's, in chunks of a timestamp and in large ones, of pandas, Arrow and Polars."""
+        for many in (False, True):
+            with self.subTest(many=many), tempfile.TemporaryDirectory() as d:
+                path = os.path.join(d, "bars.parquet")
+                df = bars(3000 if not many else 700).drop(columns="t")
+                other = bars(len(df), seed=2).drop(columns="t")
+                if many:
+                    df, other = (pd.concat({"a": x, "b": x * 1.5}, names=["i", "t"]).swaplevel().sort_index()
+                                 for x in (df, other))
+                df.to_parquet(path)
+                start = df.index.get_level_values(-2 if many else 0)[-len(df) // 5]
+                ds = weir.dataset(path, track=True, holdout=start, who="x")
+                step = 2 if many else 1
+                cut = lambda x, k: weir.chunks([x[i:i + k] for i in range(0, len(x), k)])  # noqa: E731
+                locked = df[df.index.get_level_values(-2 if many else 0) >= start]
+                copy = os.path.join(d, "copy.parquet")
+                shutil.copy(path, copy)
+                sources = [cut(df, 500), cut(ds.frame(), 500), cut(locked, 100), cut(locked[-60:], step),
+                           cut(pd.concat([df[:-200], other[-200:]]), 500), cut(df.astype(object), 1000),
+                           weir.chunks(list(weir.read_parquet(path, chunk_rows=400))),
+                           weir.read_parquet(copy, chunk_rows=70)]
+                if not many:
+                    sources += [cut(df.reset_index(names="when"), 500), cut(df.reset_index(drop=True), 500),
+                                cut(ds.frame().reset_index(drop=True), 7)]
+                    with contextlib.suppress(ImportError):
+                        import polars as pl
+                        sources.append(weir.chunks([pl.from_pandas(df.reset_index(names="when"))]))
+                self.refused(ds, "bars.parquet", *sources)
+                # other data at the same times is no dataset's, nor is a run after recognition was turned off, which the
+                # ledger says
+                self.assertEqual(quiet(self.held().backtest, cut(other, 500)).rows, len(df))
+                weir.ledger.recognise(False)
+                try:
+                    self.assertEqual(quiet(self.held().backtest, cut(df, 500)).rows, len(df))
+                    self.refused(ds, "bars.parquet", weir.read_parquet(path))
+                finally:
+                    weir.ledger.recognise(True)
+
+    def test_other_names_of_a_tracked_file(self):
+        """A link of either kind and a folder that is a dataset, in a process that hasn't opened it."""
+        with tempfile.TemporaryDirectory() as d:
+            path, folder = os.path.join(d, "bars.parquet"), os.path.join(d, "many")
+            os.makedirs(folder)
+            df = bars(300).drop(columns="t")
+            df.to_parquet(path)
+            os.link(path, os.path.join(d, "hard.parquet"))
+            os.makedirs(os.path.join(d, "links"))
+            links = [os.path.join(d, "links", "soft.parquet"), os.path.join(d, "links", "folder")]
+            for target, link in ((path, links[0]), (d, links[1])):
+                try:
+                    os.symlink(target, link)
+                except OSError:  # Windows without the right to
+                    links.remove(link)
+            df[:150].to_parquet(os.path.join(folder, "1.parquet"))
+            df[150:].to_parquet(os.path.join(folder, "2.parquet"))
+            ds = weir.dataset(path, track=True, holdout="2026-09-01", who="x")
+            two = weir.dataset(folder, track=True, holdout="2026-09-01", who="x", loader=pd.read_parquet)
+            with mock.patch.dict(weir.ledger._OPEN, clear=True):
+                self.refused(ds, "bars.parquet", weir.read_parquet(os.path.join(d, "hard.parquet")),
+                             weir.read_parquet(os.path.join(folder, "..", "bars.parquet")),
+                             *(weir.read_parquet(x if x.endswith(".parquet") else os.path.join(x, "bars.parquet"))
+                               for x in links))
+                self.refused(two, "many", weir.read_parquet(folder), weir.read_parquet(folder + os.sep),
+                             weir.read_parquet(os.path.join(folder, "2.parquet")))
+                for lost in ("ledger.jsonl", "manifest.json", "ledger-last.json"):  # one file of the record taken away
+                    at = os.path.join(path + ".weir", lost)
+                    os.rename(at, at + ".away")
                     with self.assertRaisesRegex(ValueError, "bars.parquet is a tracked dataset"):
-                        held.backtest(source)
-                self.assertEqual(len(ds.ledger.entries()), n)
+                        self.held().backtest(weir.read_parquet(path))
+                    os.rename(at + ".away", at)
 
 
 class ImportedFromPine(unittest.TestCase):

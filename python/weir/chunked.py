@@ -100,6 +100,8 @@ def read_parquet(path, *, columns=None, chunk_rows=CHUNK_ROWS, filters=None, mem
     (timestamp, instrument) MultiIndex for a panel, gives the backtest ``pd.read_parquet(path)`` would. A file
     without one is a frame without an index.
 
+    A tracked dataset's file (``weir.dataset``) is refused: a run in chunks can't be recorded in its ledger.
+
     The folders of a partitioned dataset, such as ``day=1/x.parquet``, give a column each (``day``), as they do for
     ``pd.read_parquet``.
 
@@ -1781,7 +1783,7 @@ def backtest(prog, source, engine, cols):
     _refuse(prog, cols)
     file = _parquet(source)
     if file is not None:
-        ledger.refuse_files(prog, [*file._files, *([file._path] if isinstance(file._path, str) else [])])
+        ledger.refuse_files([*file._files, *([file._path] if isinstance(file._path, str) else [])])
     program = prog._program(_engine(engine, prog.ir))
     run = _Run(prog, program, source, cols.get("actions"), out, bool(keep))
     return run.backtest()
@@ -1807,6 +1809,7 @@ class _Run:
         self.splits = bool(getattr(prog, "splits", False))
         self.times = _Times()
         self.before = None  # what the pass before this one read (`_Pass`)
+        self.watch = ledger.ChunkWatch()  # design 0027: these may be a tracked dataset's rows
         self.placed = False  # whether a panel's splits come from `actions=`
 
     def _actions(self, table):
@@ -1856,6 +1859,7 @@ class _Run:
             for chunk in pieces:
                 self._step(chunk)
                 chunk.let_go()
+            self.watch.end()
             done = True
         finally:
             self.rows_out.close(failed=not done)
@@ -1928,6 +1932,7 @@ class _Run:
             elif dated != (piece.time is not None) and piece.n:
                 raise ValueError("some chunks have an index of times and others have none")
             seen.take(piece)
+            self.watch.take(piece)
             self.times.take(piece)
             if self.fills:
                 self.times.fit(piece)
@@ -2063,6 +2068,7 @@ class _Run:
         time_last = {n: np.full(self.lanes, -np.inf) for n, ty in prog.inputs if ty.is_time}
         for piece, us, base in _whole_timestamps(self.source, prog, self._wanted(), seen, None, self.lanes):
             n = len(us)
+            self.watch.take(piece)
             pre.times.fit(piece)
             codes, labels = piece.inst
             table = np.array([lane_of.get(v, -1) for v in labels], dtype=np.intp)

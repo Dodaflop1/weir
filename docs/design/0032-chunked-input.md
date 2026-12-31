@@ -205,6 +205,7 @@ Every question was accepted as recommended.
 - **Partitioned folders** (`day=1/x.parquet`) give their columns as `pd.read_parquet` does. Hidden files and folders are left out, as pyarrow leaves them out, and so are the folders in which Weir keeps something beside a data file (`a.parquet.weir`).
 - **`out=`** can't name a file that is being read, a file in the folder that is read, or a folder. A folder's files are listed once, when the source is made. Another file that is there is replaced once the run is complete. `out=` and `keep=` on a whole table are refused, and sweeps and `check_data` say that they need one.
 - **Warnings** are the whole backtest's, given once at the end, with its counts and first rows. An error inside a chunk that names a row says where the chunk starts; the order, spacing and duplicate checks name the whole run's row.
+- **Tracked datasets** (design 0027, §4.7) are refused in chunks: their file, a copy of it, and their frames (proposed wording).
 - **Not carried over:** `ChunkedResult` has no `by_year`, `costs()`, `excursions()`, `margin`, `capacity` or `evaluation`, and `stats()` takes no `benchmark=`. Asking for one of them, or for `bars`, `equity`, `cash` or `weights`, says where to find it. Event inputs, adjusted prices and sweeps are phase 4; futures chains are refused.
 
 **What 0.9.0 added, and how it is read in chunks.** The first version was built on 0.8.1. 0.9.0 then added checks and reports that look at the whole table:
