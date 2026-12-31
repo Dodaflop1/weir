@@ -139,6 +139,41 @@ class NoStop(unittest.TestCase):
             entry=s, exit=x > 0.0, stop=where(both(t.in_position, t.open_r > 1.0), c * 0.95, c * 0.9))), frame([1, 0, 0, 0], exit_=out(4))), [])
 
 
+    def test_against_a_bar_by_bar_count(self):
+        """``without_stop`` on random columns, with and without a close that held a trade without a stop."""
+        from weir.order_checks import without_stop
+        rng, bare = np.random.default_rng(7), set()
+        for k in range(400):
+            n = int(rng.integers(0, 40))
+            col = {"position": np.zeros(n), "entry_price": np.full(n, nan), "entries": np.zeros(n), "equity": np.full(n, 1.0),
+                   "stop": np.full(n, nan), "next_exit": rng.integers(0, 2, n).astype(float)}
+            trades, now = [], None  # each: its first bar, whether a close counted, whether one had a stop, still held
+            scaled, capped, gaps = bool(k % 2), bool(k % 3 == 0), [0.0, 0.3][k % 4 // 2]
+            for t in range(n):
+                if now is None and rng.random() < 0.3 or now is not None and scaled and rng.random() < 0.2:
+                    col["entry_price"][t] = 1.0
+                    if now is None:
+                        now = [t, False, False]
+                        trades.append(now)
+                    col["entries"][t] = 1.0 if now[0] == t else 2.0
+                if now is not None:
+                    if rng.random() < 0.05:
+                        col["equity"][t] = nan
+                    if rng.random() >= gaps:
+                        col["stop"][t], now[2] = 0.5, True
+                    else:
+                        bare.add(k)
+                    col["position"][t] = 1.0
+                    if col["equity"][t] == 1.0 and not (capped and col["next_exit"][t] == 1.0):
+                        now[1] = True
+                    if rng.random() < 0.3 and t + 1 < n:
+                        now = None
+            closed = trades[:-1] if now is not None else trades
+            at, none = without_stop(col.__getitem__, scaled, capped)
+            self.assertEqual(at.tolist(), [x[0] for x in closed])
+            self.assertEqual(none.tolist(), [x[1] and not x[2] for x in closed])
+        self.assertTrue(100 < len(bare) < 300)
+
 class DeadEntry(unittest.TestCase):
     DEAD = {
         "a comparison": (lambda c, s, t: Orders(entry=~(t.bars >= 3.0)), "`entry=`"),

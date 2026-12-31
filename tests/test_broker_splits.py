@@ -1070,6 +1070,8 @@ UNCHANGED = {
     # design 0038's roll block (bit 12): money, counts, flags and params; a futures chain has no splits (q = 1)
     "roll", "o_roll", "roll_cash", "rolls", "expired", "last_c", "_fill_bar_roll", "rc_given", "rc_spread", "rc",
     "r_arg", "rc_per_contract", "points",
+    # set once from the flags (design 0036, phases 3 to 5)
+    "extended", "walks", "tracks",
     # design 0036's sizing (bit 14): params, and the lot, which is the venue's (100 shares stay 100 shares)
     "sizing", "size_series", "at_decision", "o_size", "z_arg", "pend_lot",
     # design 0036's trade state (bit 15): a count, a side, a reason code, and what one bar's fills hand to its orders
