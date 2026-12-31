@@ -5,7 +5,7 @@ recursive-include engine/src *.rs
 # engine/Cargo.toml declares this bench target, so cargo can't parse the manifest without it
 include engine/benches/tick.rs
 recursive-include engine-capi/src *.rs
-include scripts/build_engine.py
+include scripts/build_engine.py scripts/pypi_readme.py
 include LICENSE README.md
 prune target
 prune engine/target
