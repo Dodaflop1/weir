@@ -35,6 +35,7 @@ ZERO = Decimal(0)
 SAME = Decimal("1e-9")  # quantities closer than this, relative to the largest held, are one (design 0031, D9)
 TELL_US = 3_600_000_000  # how often the clocks are compared
 AGAIN_US = 1_000_000  # how long after a call that failed the next one is tried
+NEAR_US = 1_000_000  # how exactly a venue's times are compared with each other
 AGAIN = 3  # how often within one bar a stop or target the venue dropped is placed again
 
 
@@ -72,7 +73,7 @@ class _Instrument:
     ever: bool = False            # whether it was ever in sync
     aside: bool = False           # whether it was told that it can't be yet
     bare: set = field(default_factory=set)  # bases told as not placed since that step
-    odd: tuple | None = None      # a difference from a dedicated account that late reports may explain: (step, its, ours)
+    odd: tuple | None = None      # a difference from a dedicated account that late reports may explain: when it was seen
     fresh: list = field(default_factory=list)  # (base, time, signed quantity) of the executions since that step's bar
 
     def flat(self, q: Decimal) -> bool:
@@ -386,9 +387,12 @@ class Desk:
                 self._over(i)
             elif i not in self.told_of:
                 self.told_of.add(i)
-                self.run._event("waiting", x.t, x.name, f"NOTHING NEW IS OPENED: the venue doesn't list the order {i} any "
-                                f"more and hasn't said how it ended. It holds {_text(q)} of {x.name}, and by this record "
-                                f"the run holds {_text(x.book)}")
+                o = self.open[i]
+                what = "THE STOP MAY HAVE FILLED, AND ISN'T PUT BACK" if o.type == "stop" and o.reduce_only else (
+                    "THE ORDER MAY HAVE FILLED" if o.reduce_only else f"NOTHING NEW IS OPENED IN {x.name}")
+                self.run._event("untold", x.t, x.name, f"{what}, until the venue says how the {o.reason} order {i} ended, "
+                                f"which it doesn't list any more. It holds {_text(q)} of {x.name}, and by this record "
+                                f"the run holds {_text(x.book)}. With other positions on the account the run can't tell")
 
     def _failed(self, e) -> None:
         if str(e) != self.failed:  # told once, however often it is tried
@@ -432,7 +436,8 @@ class Desk:
         if x.joined:
             if not self._agree(x) and not (self.portfolio and x.rebalancing):
                 self._leave(x, "")
-        elif not self.portfolio and x.flat(x.model) and x.flat(x.book) and not self._pending(x) and not any(
+        elif not self.portfolio and x.flat(x.model) and x.flat(x.book) and not self._mine(x) and not any(
+                not self.open[i].reduce_only for i in self._pending(x)) and not any(
                 o["reason"] == "entry" for o in x.wants):
             self._join(x, "the model and the book are flat")
         if not x.joined and not x.ever and not x.aside and (x.wants or not x.flat(x.model)):
@@ -456,22 +461,46 @@ class Desk:
     def _compare(self) -> None:
         """With an account of the run's own, the venue's positions must be the book. A difference that the run's own
         orders can make, whose reports are on their way, may stay for a step; any other halts the run."""
+        start = call("time", self.broker.time)
         there = call("positions", self.broker.positions)
+        end = call("time", self.broker.time)
         for name in dict.fromkeys([*self.instruments, *there]):
             x, q = self.of(name), there.get(name, ZERO)
+            if self._odd(x):
+                return
             more = q - x.book
             if abs(more) <= SAME * max(x.most, abs(q)):
-                x.odd = None
                 continue
             ours = sum((max(self.total[i] - self.filled.get(i, ZERO), ZERO) for i in self._pending(x)
                         if (self.open[i].side == "buy") == (more > 0)), ZERO)
-            again = x.odd is not None and x.odd[0] != x.t and x.odd[1:] == (q, x.book)
-            if abs(more) > ours + SAME * x.most or again:
-                self.run._halt("divergence", f"divergence: the account holds {_text(q)} of {name} and this run's book "
-                               f"{_text(x.book)}, so something else trades on it", x.t)
+            if abs(more) > ours + SAME * x.most:
+                self._stranger(x, q, x.book)
                 return
-            if x.odd is None or x.odd[1:] != (q, x.book):
-                x.odd = (x.t, q, x.book)  # its report comes, and is dealt with then
+            x.odd = x.odd or (x.t, start, end, q)
+
+    def _odd(self, x) -> bool:
+        """Whether a difference that a late report could have explained was none of the run's: a step later, what the
+        venue held is still not what the executions told by now add up to at that moment."""
+        if x.odd is None or x.odd[0] == x.t:
+            return False
+        (_, start, end, q), x.odd = x.odd, None
+        fills = sorted((said[2], n, said[4] if said[3] == "buy" else -said[4])
+                       for n, said in enumerate(self.executions.values())
+                       if said[0] in self.sent and self.sent[said[0]].instrument == x.name)
+        held = sum((n for at, _, n in fills if at < start - NEAR_US), ZERO)
+        could = [held]
+        for at, _, n in fills:  # one from just then may be in what the venue said, or not
+            if start - NEAR_US <= at <= end + NEAR_US:
+                held += n
+                could.append(held)
+        if any(abs(q - h) <= SAME * max(x.most, abs(q)) for h in could):
+            return False
+        self._stranger(x, q, held)
+        return True
+
+    def _stranger(self, x, q, held) -> None:
+        self.run._halt("divergence", f"divergence: the account holds {_text(q)} of {x.name} and this run's book "
+                       f"{_text(held)}, so something else trades on it", x.t)
 
     # --- what should be at the venue -----------------------------------------------------------
     def _wanted(self, x) -> list:
@@ -520,10 +549,16 @@ class Desk:
             if not any(self._sendable(x, o) for o in closing) and abs(x.book) - keeps > SAME * x.most:
                 closing = [self._sync(x, abs(x.book) - keeps)]
         if x.guard is not None and not flat and (ends or _sign(x.model) != held) and not any(
-                o.type == "stop" for o in resting):  # it stays until the position is closed
+                o.type == "stop" for o in resting) and not self._stop_untold(x):  # it stays until that is closed
             base, n = x.guard.id.split(".")[:2]
             resting.append(replace(x.guard, id=f"{base}.{n}", qty=_text(abs(x.book)), link=None))
         return closing + resting + opening
+
+    def _stop_untold(self, x) -> bool:
+        """Whether an older stop was cancelled, or isn't listed, and its end isn't told: it may still fill, or have
+        filled. Another beside it could sell what isn't the run's, on an account with other positions."""
+        return any(self.open[i].type == "stop" and self.open[i].reduce_only and (
+            i in self.cancelled or i not in self.working and i not in self.unsure) for i in self._pending(x))
 
     def _ended(self, x, wanted) -> bool:
         """Whether the order that was to close the position is over, and a position is left: an entry filled on after

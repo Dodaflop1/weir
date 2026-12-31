@@ -101,7 +101,8 @@ class Reversals(Safety):
             sim.pass_time("2min")
             self.go(turned, sim, d)
             self.assertEqual(sim._units["A"], 0)
-            self.assertEqual([o.reason for o in sim.received], ["entry", "stop", "sync", "stop"])  # it is put back
+            self.assertEqual([o.reason for o in sim.received], ["entry", "stop", "sync"] + ["stop"] * (
+                died == "submit"))  # it is put back, unless the position is closed as its cancel is told
             self.assertGreaterEqual(float(sim.executed[-1].price), 95.0)
             self.assertLess(sim.executed[-1].time_us, T0 + 6.2 * QUARTER)  # at once, not a bar later
 
@@ -461,6 +462,82 @@ class TheAccount(Safety):
                                                     "else trades on it"):
                     quiet(run.until_end)
                 self.assertEqual(len(sim.received), n)
+
+    def test_somebody_who_buys_a_little_at_every_bar(self):
+        """An entry of the run's own rests, which could explain it, and the difference is another at every step."""
+        @strategy(size=units(100))
+        def rests(open: Price, high: Price, low: Price, close: Price, go: weir.Ratio) -> Orders:
+            return Orders(entry=go, entry_type=weir.limit(90.0))
+        sim = SimExchange(told_bars(20, {2: 1}), bar=BAR)
+        run = self.begin(rests, sim, dedicated=True)
+        for _ in range(4):
+            quiet(run.step)
+        sim._price["A"] = 100.0
+        with self.assertRaisesRegex(Halted, "the account holds 5 of A and this run's book 0"):
+            for n in range(1, 14):
+                sim._units["A"] = sim._units.get("A", Decimal(0)) + 5
+                quiet(run.step)
+        self.assertEqual(n, 2)
+
+    def shared(self, bars, **kw):
+        """An exchange on whose account others hold 500 of A."""
+        cls = kw.pop("cls", SimExchange)
+        sim = cls(bars, bar=BAR, **kw)
+        sim._units["A"], sim._price["A"] = Decimal(500), 100.0
+        return sim
+
+    def test_a_stop_put_back_beside_others(self):
+        """The old stop's cancel takes ten minutes. Until its end is told there is no second one, which would sell what
+        the others hold."""
+        sim = self.shared(told_bars(16, {1: 1, 5: -1}, sl={0: 95.0, 5: 110.0}, prices=LOW))
+        run = self.begin(turned, sim)
+        for _ in range(5):
+            quiet(run.step)
+        sim._latency, real, seen = 600_000_000, SimExchange.submit, []
+
+        def submit(self_, order):
+            seen.append((order.reason, [i for i, o in self_._orders.items() if o.order.type == "stop"]))
+            real(self_, order)
+        with mock.patch.object(SimExchange, "submit", submit):
+            for _ in range(3):
+                quiet(run.step)
+        self.assertEqual(seen[0][0], "sync")
+        self.assertFalse([1 for reason, stops in seen if reason == "stop" and stops], seen)
+        sold = sum(Decimal(x.qty) for x in sim.executed if x.side == "sell")
+        self.assertLessEqual(sold, 200)  # the close and the old stop: reduce-only is the whole account's
+
+    def test_a_lost_report_beside_others(self):
+        """The end of an order is never told. An entry's: nothing opens any more, and the record says so at once. A
+        stop's: once flat the run goes on."""
+        class Loses(SimExchange):
+            lose = ""
+
+            def _end(self, o, kind, note=""):
+                if o.order.reason != self.lose:
+                    super()._end(o, kind, note)
+
+        @strategy(size=units(100), capital=100_000.0)
+        def rests(open: Price, high: Price, low: Price, close: Price, go: weir.Ratio, sl: Price) -> Orders:
+            return Orders(entry=go, entry_type=weir.limit(sl))
+        for others in (True, False):
+            df = told_bars(20, {2: 1}, sl={0: 90.0})
+            df["go"] = [float(2 <= i < 5 or i >= 9) for i in range(20)]
+            sim = self.shared(df, cls=Loses) if others else Loses(df, bar=BAR)
+            sim.lose = "entry"
+            blind = mock.patch.object(desk_module.Desk, "_check_equity", lambda desk: setattr(
+                desk, "unchecked", T0 + 5 * QUARTER <= sim.now < T0 + 7 * QUARTER))
+            with blind:
+                run = self.go(rests, sim)
+            told_ = events_of(run.run_dir, "untold")
+            self.assertEqual(len(told_), others)
+            self.assertEqual(len(sim.received), 1 if others else 2)
+            if others:
+                self.assertIn("NOTHING NEW IS OPENED IN A, until the venue says how the entry order", told_[0]["detail"])
+            sim = self.shared(told_bars(24, {1: 1, 12: 1}, out=[5, 16], sl=90.0), cls=Loses) if others else Loses(
+                told_bars(24, {1: 1, 12: 1}, out=[5, 16], sl=90.0), bar=BAR)
+            sim.lose = "stop"
+            run = self.go(guarded, sim)
+            self.assertEqual([o.reason for o in sim.received], ["entry", "stop", "exit"] * 2)
 
     def test_a_late_report_is_not_somebody_else(self):
         """The stop filled and its report comes a minute late: no halt. One that never comes halts the next step."""

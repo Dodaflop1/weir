@@ -418,6 +418,40 @@ class TheKit(unittest.TestCase):
             f"NOT CHECKED, for the rig has no `cut` and `mend`: {names[-1]}"])
         conformance(lambda: self.rig(capabilities=Capabilities(amend=False, order_types=("market",))))
 
+    def test_an_end_told_before_a_fill(self):
+        """An order that filled in part and was cancelled, on a fake that does that: its end comes last."""
+        class Parts(SimExchange):
+            """Fills one of three, and takes the rest back."""
+            def _pieces(self, o):
+                return [1] if o.order.type == "market" and not o.order.reduce_only else []
+
+            def _pause(self):
+                self._at(self.now, 3, ("cancel", self.received[-1].id))
+                return 1000
+
+        class EndFirst(Parts):
+            held, late = (), ()
+
+            def poll(self, timeout=0.0):
+                got, late = super().poll(timeout), self.late
+                fills = [x for x in got if isinstance(x, weir.run.Execution)]
+                self.held, self.late = [*self.held, *fills], ()
+                if any(isinstance(x, weir.run.OrderUpdate) for x in got):
+                    self.held, self.late = (), self.held
+                return [x for x in got if x not in fills] + list(late)
+        from weir.run.testing import _Timed
+        for cls in (Parts, EndFirst):
+            sim = cls(panel_bars(10, freq="1min"), bar="1min")
+            timed = _Timed(sim, [])
+            timed.connect({}, "paper")
+            timed.submit(weir.run.Order("w0000000000000.0", "A", "buy", "3"))
+            with contextlib.nullcontext() if cls is Parts else self.assertRaisesRegex(
+                    AssertionError, "an order's end comes last"):
+                got = [x for _ in range(8) for x in timed.poll(20.0)]
+            if cls is Parts:
+                self.assertEqual([type(x).__name__ for x in got if not isinstance(x, weir.run.Bar)],
+                                 ["Execution", "OrderUpdate"])
+
     def test_connectors_with_a_fault(self):
         real = SimExchange
 

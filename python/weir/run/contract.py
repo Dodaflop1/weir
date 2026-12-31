@@ -88,7 +88,8 @@ class Execution:
 
 @dataclass(frozen=True)
 class OrderUpdate:
-    """An order's end without a fill, or before all of it filled. ``kind``: ``cancel``, ``reject`` or ``expire``."""
+    """An order's end without a fill, or before all of it filled. ``kind``: ``cancel``, ``reject`` or ``expire``. It is
+    told after every execution of the order: the run takes it as the last word on what filled."""
     order_id: str
     kind: str
     instrument: str

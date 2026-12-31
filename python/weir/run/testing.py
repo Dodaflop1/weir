@@ -59,6 +59,7 @@ class _Timed:
 
     def __init__(self, broker, seen):
         self._broker, self._seen = broker, seen
+        self._ended, self._made = set(), set()  # order ids whose end was told, executions told
 
     def __getattr__(self, name):
         x = getattr(self._broker, name)
@@ -76,6 +77,13 @@ class _Timed:
                 took = time.monotonic() - start
                 assert took < CALL_TIMEOUT_S, f"{name}() took {took:.1f} s: every call ends within {CALL_TIMEOUT_S:g} s"
             self._seen.append(repr(out))
+            for e in out if name == "poll" else ():
+                if isinstance(e, OrderUpdate):
+                    self._ended.add(e.order_id)
+                elif isinstance(e, Execution):
+                    assert e.order_id not in self._ended or e.exec_id in self._made, (
+                        f"the execution {e.exec_id} was told after the end of its order: an order's end comes last")
+                    self._made.add(e.exec_id)
             return out
         return timed
 

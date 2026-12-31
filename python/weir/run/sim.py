@@ -153,6 +153,7 @@ class SimExchange:
         self._ids: set = set()
         self._units: dict = {}       # instrument -> Decimal
         self._reports: list = []     # every execution and outcome so far
+        self._told_at: dict = {}     # order id -> when the last of its executions is told
         self._out: list = []         # what the next poll gives
         self._told: set = set()      # the bars given, by poll or history: (instrument, index)
         self._point: dict = {i: 0 for i in self.instruments}  # the points of each path so far
@@ -516,6 +517,10 @@ class SimExchange:
         wait = self._report_latency
         if self._chance("reorder"):
             wait += self._random.randint(1, max(1, self._bar_us // 2))
+        if isinstance(x, OrderUpdate):  # an end is told after the executions before it (the contract)
+            wait = max(wait, self._told_at.get(x.order_id, 0) - self.now)
+        else:
+            self._told_at[x.order_id] = max(self._told_at.get(x.order_id, 0), self.now + wait)
         if wait:
             self._at(self.now + wait, LATER, ("told", x))
         else:
