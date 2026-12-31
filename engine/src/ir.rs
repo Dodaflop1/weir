@@ -77,16 +77,12 @@ use crate::stream::run_row;
 /// `_expire`) and four outputs. IR 27 marks two corrections, so that a
 /// program saved before keeps its results (design 0042, D9): a portfolio's
 /// absent rule 2 (LUC-176, `portfolio::HOLD_WHOLE_VERSION`) and bit 13 of the
-/// broker's flag word (LUC-178, `broker::REST_FUNDING_VERSION`). IR 33 adds
+/// broker's flag word (LUC-178, `broker::REST_FUNDING_VERSION`). IR 28 adds
 /// cash dividends (design 0020, phase 4, `broker::DIVIDEND_VERSION`): bit 4 of
 /// the `broker` and `portfolio` flag words, no params and one arg (the bar's
-/// `_cash`). The numbers between are not read (`RESERVED_VERSIONS`).
+/// `_cash`).
 pub(crate) const MIN_VERSION: u32 = 1;
-// Design 0020's number (cash dividends) is provisional: the feature takes the next free one when it merges. To
-// renumber it, change this line and `DIVIDENDS_IR_VERSION` in `python/weir/compiler.py` (everything in the engines
-// follows, `RESERVED` too), rename the golden files `v33_*` (and `v34_future`) with the version in their first line,
-// which no fingerprint reads, and the number in `docs/rust.md` and `CHANGELOG.md`.
-pub(crate) const MAX_VERSION: u32 = 33;
+pub(crate) const MAX_VERSION: u32 = 28;
 
 /// The first version with futures chains (design 0038, phase 3): the `chain` section and the broker's roll block
 /// (bit 12 of its flag word, `broker::ROLL_VERSION`).
@@ -95,8 +91,7 @@ pub(crate) const CHAIN_VERSION: u32 = 26;
 /// The first version whose saved files carry calendar fields (LUC-119): `derived`, `zone` and `sessions`
 /// declaration lines, and `label` lines naming the outputs.
 pub(crate) const CALENDAR_VERSION: u32 = 24;
-/// Versions between `MIN_VERSION` and `MAX_VERSION` this engine doesn't read: those between IR 27 and design 0020's
-/// provisional number, which it doesn't know (none once that number is 28).
+/// Versions between `MIN_VERSION` and `MAX_VERSION` this engine doesn't read (none now).
 pub(crate) const RESERVED_VERSIONS: std::ops::Range<u32> = broker::REST_FUNDING_VERSION + 1..broker::DIVIDEND_VERSION;
 
 /// The first version with adjusted prices: `adjust` and the `actions` input (design 0020, phase 2).
@@ -778,7 +773,7 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, versio
                 Op::Portfolio(Box::new(p))
             } else if head == "portfolio" && np == portfolio::N_PARAMS + 3 {
                 // design 0020, phase 3: design 0022's flag word on the portfolio line, after the tick pair (`0 0` off
-                // a grid); a portfolio takes bit 1 (splits, IR 18) and bit 4 (phase 4's cash dividends, IR 33), each
+                // a grid); a portfolio takes bit 1 (splits, IR 18) and bit 4 (phase 4's cash dividends, IR 28), each
                 // with no params and one more arg
                 if depth > 0 {
                     return Err(perr(ln, "`portfolio` inside a scan body: a scan steps per lane"));
@@ -1583,7 +1578,7 @@ fn tick_scale(op: &str, p: &str, q: &str, ln: usize) -> Res<TickScale> {
 /// fee, the deficit rule) and 2 more args (the initial and maintenance
 /// series); and bit 3, financing (IR 16): 5 more params (borrow, carry,
 /// funding, the funding interval and the bar length) and 3 more args (`t`, the
-/// borrow and funding series); bit 4, cash dividends (design 0020 phase 4, IR 33): no params and 1 more arg (the
+/// borrow and funding series); bit 4, cash dividends (design 0020 phase 4, IR 28): no params and 1 more arg (the
 /// bar's `_cash`); bit 7, entry orders (design 0036, IR 19): 2
 /// more params (the stop type and `expire`) and 2 more args (the stop level
 /// and `cancel`); bit 8, percent costs (design 0039, IR 21): 4 more params

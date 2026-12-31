@@ -2,7 +2,7 @@
 //!
 //! Signals are written and compiled in Python, which checks units and
 //! lookahead, and saved with `signal.save("name.weir-ir")`. That file (text,
-//! IR 7 to 33, which names every input and output) loads here with
+//! IR 7 to 28, which names every input and output) loads here with
 //! [`Program::load`] as a [`Program`];
 //! a [`Stream`] runs it one tick at a time for live trading, and
 //! [`Program::backtest`] runs it over whole columns. Both produce the same
@@ -334,7 +334,7 @@ pub struct PanelOverflows {
 
 impl Program {
     /// Parse IR text: a file saved by Python's `signal.save(path)` (IR 7
-    /// to 33: a higher number has more features, and a file's is that of the
+    /// to 28: a higher number has more features, and a file's is that of the
     /// newest feature its program uses), or the text of
     /// `signal.ir.to_text()` (IR 1–6).
     ///

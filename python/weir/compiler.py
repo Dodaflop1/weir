@@ -176,12 +176,12 @@ FUTURES_IR_VERSION = 26
 # of an exit part-filled at the open pays the bar's funding (LUC-178). Such a program is IR 27 by `save()` and
 # `to_text()` alike, whatever else it has; every other program keeps its version and its text.
 CORRECTED_IR_VERSION = 27
-# IR 33 adds cash dividends in the broker (design 0020, phase 4): bit 4 of the `broker` and `portfolio` lines' flag
-# word, no params and one arg (the bar's `_cash`, the dividend per share on its ex-date's bar). Such a program is IR 33
+# IR 28 adds cash dividends in the broker (design 0020, phase 4): bit 4 of the `broker` and `portfolio` lines' flag
+# word, no params and one arg (the bar's `_cash`, the dividend per share on its ex-date's bar). Such a program is IR 28
 # by `save()` and `to_text()` alike, whatever else it has; every other program keeps its version and its text. (Design
 # 0022 had given the bit IR 18's slot, but released engines read IR 18 without it.) The number is provisional: the feature takes the next free one when it
 # merges. Here and `ir::MAX_VERSION` in Rust are the only places that set it (that comment lists the files to rename).
-DIVIDENDS_IR_VERSION = 33
+DIVIDENDS_IR_VERSION = 28
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
@@ -424,7 +424,7 @@ class IR:
         ``absent="hold"`` (LUC-176) and a strategy with capacity, funding and
         a stop, target or breakeven (LUC-178) are IR 27, whatever else they
         have. A broker or portfolio paid cash dividends (design 0020, phase
-        4) is IR 33, whatever else it has."""
+        4) is IR 28, whatever else it has."""
         if self.dividends:  # design 0020, phase 4
             lines = [f"weir-ir {DIVIDENDS_IR_VERSION}", *self.declarations()]
         elif self.corrected:  # LUC-176, LUC-178
@@ -652,7 +652,7 @@ class IR:
     @cached_property
     def dividends(self) -> bool:
         """Whether the program has a broker or portfolio paid cash dividends (design 0020, phase 4: flag bit 4; IR
-        33)."""
+        28)."""
         return any((n.op == "broker" and engine_py.broker_dividends(n.params))
                    or (n.op == "portfolio" and engine_py.portfolio_dividends(n.params)) for n in self.walk())
 
@@ -2204,7 +2204,7 @@ class Signal:
         calendar. A portfolio with ``absent="hold"`` (LUC-176) and a strategy
         with capacity, funding and a stop, target or breakeven (LUC-178) are
         IR 27, whatever else they have. A strategy or portfolio with
-        ``dividends="cash"`` (design 0020, phase 4) is IR 33, whatever else
+        ``dividends="cash"`` (design 0020, phase 4) is IR 28, whatever else
         it has."""
         self._check_saveable()
         table = self._saved_table(contracts)
@@ -2269,7 +2269,7 @@ class Signal:
         ``derived``) among the declarations, where the fingerprint doesn't read them."""
         from . import __version__
         from . import calendars as cals
-        version = (DIVIDENDS_IR_VERSION if self.ir.dividends  # design 0020, phase 4: IR 33
+        version = (DIVIDENDS_IR_VERSION if self.ir.dividends  # design 0020, phase 4: IR 28
                    else CORRECTED_IR_VERSION if self.ir.corrected  # LUC-176, LUC-178: IR 27
                    else FUTURES_IR_VERSION if self.ir.futures is not None  # design 0038: IR 26
                    else ACCOUNT_RULES_IR_VERSION if self.ir.account_rules else CALENDAR_IR_VERSION)  # 0037: IR 25

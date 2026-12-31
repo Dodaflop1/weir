@@ -3225,7 +3225,7 @@ FLAG_COST_SERIES = 1024
 FLAG_ACCOUNT = 2048  # bit 11: design 0037's account rules
 FLAG_SPLIT = 2  # bit 1: design 0020's splits (phase 3): one arg, the bar's `_split` (q new shares per old, else 1)
 SPLIT_VERSION = 18  # the first IR with bit 1 (design 0020, §6.1 and §6.3)
-FLAG_DIVIDEND = 16  # bit 4: design 0020's cash dividends (phase 4, IR 33): one arg, the bar's `_cash` (per share, else 0)
+FLAG_DIVIDEND = 16  # bit 4: design 0020's cash dividends (phase 4, IR 28): one arg, the bar's `_cash` (per share, else 0)
 # bit 12: design 0038's roll block (phase 2, the Python engine only: phase 3 gives it an IR version and Rust). Its
 # params: whether `roll_costs` is given, then its adverse move (slippage + half spread: a price, whole ticks on a
 # grid), commission rate, per unit and per order, percent fractions summed and the off-grid constants a grid rounds
