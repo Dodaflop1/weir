@@ -16,7 +16,7 @@ At the close of each Monday, rank the liquid coins by their past return, buy the
 
 [fetch_data.py](fetch_data.py) downloads Binance's public archive ([data.binance.vision](https://data.binance.vision)), which keeps the files of pairs that have since been delisted. LUNAUSDT is there up to its collapse.
 
-- **Universe:** every `*USDT` spot pair, January 2020 to October 2026. October 2026 is the archive's last published month; November 2026 wasn't up yet when the data was first downloaded, on 5 December 2026. It was downloaded again on 25 December 2026, stopped at October so that the period is the same, and every number of the first run came out the same (proposed wording).
+- **Universe:** every `*USDT` spot pair, January 2020 to October 2026. October 2026 is the archive's last published month; November 2026 wasn't up yet when the data was first downloaded, on 5 December 2026. It was downloaded again on 25 December 2026, stopped at October so that the period is the same, and every number of the first run came out the same.
   - That gives 697 symbols, 26,148 monthly files and 784,024 coin-days.
   - Symbols are listed with the archive's S3 API, following its pagination.
 - **Excluded pairs.** The full list is in `fetch_data.py`.
@@ -50,7 +50,7 @@ def momentum(close: Price, quote_volume: Notional) -> {"liquid": Bool, "q7": Cat
   - The filter leaves a median of 254 liquid pairs per week (at least 34, at most 366).
   - The 60-day rule keeps out brand-new listings, whose first weeks are mostly listing hype.
 - **Momentum:** the log return over the past 7, 14 or 28 days, skipping the most recent day. Short-horizon crypto returns tend to reverse the next day, and the skip keeps that reversal out of the momentum measure, as the standard "12-1" equity momentum does.
-- **Quintiles:** `cs_bucket` cuts the liquid pairs into fifths by momentum. The first version of the study compared `cs_rank(pct=True)` with 0.8 and 0.2; the two give the same portfolios, bit for bit, on all 79,872 equity rows of this data (both sets of rules, with and without costs) (proposed wording).
+- **Quintiles:** `cs_bucket` cuts the liquid pairs into fifths by momentum. The first version of the study compared `cs_rank(pct=True)` with 0.8 and 0.2; the two give the same portfolios, bit for bit, on all 79,872 equity rows of this data (both sets of rules, with and without costs).
 - **Weir's checks:**
   - The signal compiles, so it has no time-axis lookahead.
   - The survivor-only warning **W0901 is quiet on the full universe and fires on the survivors-only one.** Both are shown in [results.txt](results.txt).
@@ -152,8 +152,6 @@ The table above uses the published rules: fills at Monday's close, the fee on th
 - **The 1% cash buffer is the largest effect,** and it helps the losing books: 1% less exposure to a portfolio that loses 15–30% a year. For BTC, which rose, it costs 0.88%. Without it, a fully invested cash account is short of cash at the next open on 155–165 of the 348 rebalances (W0906), because quantities are fixed at Monday's close; with it, on none.
 
 ## What each quintile earned
-
-*(Proposed wording, this whole section.)*
 
 The portfolios above only trade the outer quintiles. Section D of [results.txt](results.txt) looks at all five, with `weir.factor.quantile_report`: the mean return of each quintile from one Monday's close to the next, delisted coins included. It also tests two common refinements:
 
