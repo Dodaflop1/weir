@@ -177,7 +177,8 @@ class Book:
                     self._trades[inst] = StrategyTrades(inst, self.program)
                 q = engine_py.split_ratio(bars[inst]["_split"]) if self.program.splits else 1.0
                 new, done = self._orders[inst].step(t, s, bars[inst], q)
-                orders += [{"instrument": inst, **o} for o in new]
+                waits = len(getattr(s, "_waiting", ()))  # the first ones: on the record, and not to be sent
+                orders += [{"instrument": inst, **o, "waiting": k < waits} for k, o in enumerate(new)]
                 fills += [{"instrument": inst, **f} for f in done]
                 trades += self._trades[inst].step(t, s.values, q)
         at = str(t)

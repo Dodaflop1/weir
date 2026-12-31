@@ -164,8 +164,7 @@ class StrategyOrders:
         if any(u["kind"] != "entry" for u in step.unfilled):
             self.resting = True
         # an entry that waits for a newer cost (`Costs(max_age=)`) isn't in the intents: the record goes on listing it
-        waiting = getattr(step, "_waiting", ())
-        for it in [*waiting, *step.intents]:
+        for it in [*getattr(step, "_waiting", ()), *step.intents]:
             reason, typ = it["reason"], it["type"]
             if reason == "entry":
                 was = self.entry[1] if self.entry is not None else None
@@ -183,7 +182,6 @@ class StrategyOrders:
             out.append({"id": self._id(anchor, reason, self.i), "reason": it["reason"], "type": typ,
                         "side": side(it["side"]), "qty": it.get("qty"), "price": it.get("price"),
                         "limit": it.get("limit"), "link": order_id(self.fp, anchor[0], self.instrument, "entry")[:-2],
-                        "waiting": any(it is w for w in waiting),  # on the record, and not to be sent
                         "more": {k: v for k, v in it.items() if k not in INTENT_FIELDS}})
         for it in step.on_close:
             out.append({"id": self._id(now, it["reason"], self.i), "reason": it["reason"], "type": it["type"],

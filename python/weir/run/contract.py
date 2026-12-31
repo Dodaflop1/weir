@@ -151,9 +151,10 @@ class Broker(Protocol):
     the venue raises ``ConnectionError`` or ``TimeoutError``, and the runner tries again; any other error stops the run.
 
     ``submit`` does nothing for an id the venue already has, whatever became of that order. ``cancel`` and ``amend`` do
-    nothing for an order that isn't working any more. ``amend``'s ``qty`` is what is still to fill. After ``connect``, and after a ``reconnected`` notice, ``poll`` reports again the executions
-    and outcomes that the last connection may not have delivered; the runner drops the ones it has. ``positions`` is
-    signed. An object that is a ``BarSource`` too gives its bars and its events from one ``poll``."""
+    nothing for an order that isn't working any more. ``amend``'s ``qty`` is what is still to fill. ``cancel_all`` is
+    for the whole account, so the runner calls it only with ``dedicated=True``. After ``connect``, and after a
+    ``reconnected`` notice, ``poll`` reports again the executions and outcomes that the last connection may not have
+    delivered; the runner drops the ones it has. ``positions`` is signed. An object that is a ``BarSource`` too gives its bars and its events from one ``poll``."""
     name: str
     secrets: tuple[str, ...]
     capabilities: Capabilities

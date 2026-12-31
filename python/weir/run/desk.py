@@ -18,6 +18,7 @@ Use ``from weir.run import ...``.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal
 
@@ -104,6 +105,7 @@ class Desk:
                  dead_man: int | None = None):
         self.broker, self.run, self.fp = broker, run, fingerprint
         self.size = None if size is None or size.mode != 0.0 else Decimal(decimal_text(abs(size.value)))
+        self.point_value = 1.0 if size is None else size.point_value
         self.portfolio, self.cutoff, self.dedicated = portfolio, cutoff, dedicated
         self.halt_on_divergence, self.tolerance, self.dead_man = halt_on_divergence, tolerance, dead_man
         self.book_name = "sim" if broker.name == "sim" else "paper"
@@ -115,6 +117,8 @@ class Desk:
         self.unsent: set = set()  # ids that were too late to send
         self.cancelled: set = set()  # ids the run asked to cancel
         self.executions: dict = {}  # exec_id -> what it said
+        self.filled: dict = {}      # id -> what has filled of it
+        self.most_of: dict = {}     # id -> the most that can have, of an order that was amended
         self.outcomes: set = set()
         self.charges: set = set()
         self.again = False        # a call failed: look at the venue and try once more,
@@ -122,7 +126,11 @@ class Desk:
         self.failed = None        # how it failed, once it was told
         self.behind = False       # older bars are still coming: nothing is sent for them
         self.beat = self.told = None
-        self.first_equity = self.session_equity = self.session = None
+        self.first_equity = self.session_equity = self.session = self.last_equity = None
+        self.limits = None        # the run's, for what is really sent and for the venue's equity
+        self.closes: dict = {}    # instrument -> its last close, which an order's value is worked out at
+        self.unchecked = False    # a loss limit couldn't be read at the venue: nothing that opens is sent
+        self.next_end = lambda t, end: end  # when the bar after the one that ended at ``end`` is over
 
     def of(self, name) -> _Instrument:
         x = self.instruments.get(name)
@@ -167,16 +175,16 @@ class Desk:
         return [cells.get(c, self.book_name if c == "book" else "") or "" for c in FILL_COLUMNS]
 
     def _execution(self, e, rows, touched, again) -> None:
-        said = (e.order_id, e.instrument, int(e.time_us), e.side, Decimal(e.qty), Decimal(e.price),
-                None if not e.commission else Decimal(e.commission), e.currency)
+        said = self._read(e, rows)
         before = self.executions.get(e.exec_id)
         if before is not None:
             if before == said:
                 again.append(e.exec_id)
                 return
             self.run._record(rows)
-            self.run._halt("executions", f"executions: the venue reported {e.exec_id} again with other values, so the "
-                           "book can't be trusted", e.time_us)
+            rows.clear()
+            self._distrust(e, " again with other values")
+            return  # it is halting already
         order = self.sent.get(e.order_id)
         rows.append(self._row(kind="fill", time=iso(e.time_us), instrument=e.instrument, order_id=e.order_id,
                               exec_id=e.exec_id, side=e.side, qty=e.qty, price=e.price, commission=e.commission,
@@ -189,11 +197,37 @@ class Desk:
         x = self.of(order.instrument)
         self._fill(x, e.order_id, said)
         touched[x.name] = x
+        if self.filled[e.order_id] > self.most_of.get(e.order_id, Decimal(order.qty)) * (1 + SAME):
+            self.run._record(rows)
+            rows.clear()
+            self._distrust(e, f", which makes {_text(self.filled[e.order_id])} of the order {e.order_id} for "
+                              f"{order.qty}")
+
+    def _read(self, e, rows) -> tuple:
+        """What an execution says, if it can be true: a quantity and a price that are numbers, of the order it names."""
+        try:
+            qty, price = Decimal(e.qty), Decimal(e.price)
+            fee = None if not e.commission else Decimal(e.commission)
+            fine = qty.is_finite() and price.is_finite() and qty > 0 and (fee is None or fee.is_finite())
+        except (ArithmeticError, TypeError, ValueError):
+            fine = False
+        order = self.sent.get(e.order_id)
+        if not fine or order is not None and (order.side != e.side or order.instrument != e.instrument):
+            self.run._record(rows)
+            rows.clear()
+            self._distrust(e, f": {e.side} {e.qty} of {e.instrument} at {e.price}, which can't be of the order "
+                              f"{e.order_id}")
+        return (e.order_id, e.instrument, int(e.time_us), e.side, qty, price, fee, e.currency)
+
+    def _distrust(self, e, why) -> None:
+        self.run._halt("executions", f"executions: the venue reported {e.exec_id}{why}, so the book can't be trusted",
+                       None)
 
     def _fill(self, x, oid, said) -> None:
         q = said[4]
         signed = q if said[3] == "buy" else -q
         x.book += signed
+        self.filled[oid] = self.filled.get(oid, ZERO) + q
         x.fresh.append((oid.partition(".")[0], said[2], signed))
         x.most = max(x.most, abs(x.book))
         self.unsure.discard(oid)
@@ -256,10 +290,18 @@ class Desk:
         for o in orders:
             self.of(o["instrument"]).wants.append(o)
 
+    def let_go(self) -> None:
+        """After a halt is cleared: the step it halted at is over, so what it wanted to open is not sent."""
+        for x in self.instruments.values():
+            x.rebalancing = False
+            for o in x.wants:
+                o["waiting"] = o.get("waiting") or o["reason"] in ("entry", "rebalance")
+
     def settle(self) -> None:
         """Send what the latest step wants, and cancel the rest. Called again after a call that failed: what was done
         isn't done twice."""
         self.again = False
+        self._check_equity()
         try:
             if self.dedicated:
                 self._compare()
@@ -268,10 +310,29 @@ class Desk:
                     self._judge(x)
             todo = [x for x in self.instruments.values() if x.t is not None]
             # what makes positions smaller goes first
-            for x in sorted(todo, key=lambda x: any(o["reason"] in ("entry", "rebalance") for o in x.wants)):
+            for x in sorted(todo, key=self._opens):
                 self._arrange(x, between=bool(x.since()))
         except (ConnectionError, TimeoutError) as e:
             self._failed(e)
+
+    @staticmethod
+    def _opens(x) -> bool:
+        """Whether the latest step makes the position of ``x`` larger, or turns it."""
+        return any(o["reason"] == "entry" or o["reason"] == "rebalance" and (
+            x.model == 0 or (o["side"] == "buy") == (x.model > 0)) for o in x.wants)
+
+    def _check_equity(self) -> None:
+        """The venue's own equity against the loss limits. While it can't be read, nothing that opens is sent."""
+        limits, self.unchecked = self.limits, False
+        if limits is None or not (limits.max_loss or limits.max_session_loss):
+            return
+        t = max((x.t for x in self.instruments.values() if x.t is not None), default=None)
+        if t is None:
+            return
+        self.unchecked = True
+        trip = self.equity(self.run._sessions.of(t), limits)
+        if trip is not None:
+            self.run._halt(trip[0], f"{trip[2]} (read from the venue)", flatten=True)
 
     def retry(self) -> None:
         """After a call that failed, or a reconnection: ask the venue what it has, then settle."""
@@ -400,7 +461,7 @@ class Desk:
 
     def _portfolio(self, x) -> list:
         flat, held = x.flat(x.book), _sign(x.book)
-        o = next(iter(x.wants), None)
+        o = next((o for o in x.wants if not o.get("waiting")), None)
         if o is not None and o["reason"] == "liquidation":
             return [] if flat else [self._order(o, x, -held, abs(x.book), reduce_only=True)]
         if x.rebalancing:
@@ -424,8 +485,8 @@ class Desk:
     def _order(self, o, x, side, q, reduce_only=False) -> Order:
         typ = o["type"]
         return Order(o["id"], x.name, _side(side), _text(q), typ, _price(o["price"]),
-                     self.run._tif(x.t) if typ == "market" else "gtc", reduce_only, o["link"] if reduce_only and typ != "market" else None, o["reason"],
-                     _price(o["limit"]))
+                     self.run._tif(x.t) if typ == "market" else "gtc", reduce_only,
+                     o["link"] if reduce_only and typ != "market" else None, o["reason"], _price(o["limit"]))
 
     def _sync(self, x, q) -> Order:
         return Order(order_id(self.fp, x.t, x.name, "sync"), x.name, _side(-_sign(x.book)), _text(q), "market",
@@ -514,8 +575,35 @@ class Desk:
         once = o.type == "market" and o.reason != "sync" or not o.reduce_only
         if once and o.id in self.sent and o.id not in self.unsure:
             return  # an entry, or an exit at the open, is sent once for a bar
+        if not o.reduce_only:
+            if self.unchecked or not self._fresh(x, o):
+                return
+            self._within(x, o)
         oid = self._next_id(o)
         self._send(replace(o, id=oid))
+
+    def _fresh(self, x, o) -> bool:
+        """Whether an entry that rests may still be placed. It is for the bar after its step: once that is over, a step
+        is missing, and the order may be one the strategy no longer wants."""
+        if o.type == "market" or self.run._time() <= self.next_end(x.t, x.end) + self.cutoff:
+            return True
+        if o.id not in self.unsent:
+            self.unsent.add(o.id)
+            self.run._event("not_sent", x.t, x.name, json.dumps({"id": o.id, "reason": o.reason, "qty": o.qty}))
+        return False
+
+    def _within(self, x, o) -> None:
+        """``max_order`` on what is really sent. The strategy's own orders were checked as it decided them; an order
+        of the runner's, such as a portfolio's first one, can be larger."""
+        if self.limits is None:
+            return
+        q = Decimal(o.qty)
+        value = float(q) * abs(self.closes.get(x.name, math.nan)) * self.point_value
+        for name, much, most in (("max_order", float(q), self.limits.max_order),
+                                 ("max_order_notional", value, self.limits.max_order_notional)):
+            if most is not None and not much <= most:  # one without a price can't be checked, so it isn't sent
+                self.run._halt(name, f"{name}: the order to bring the account to what the strategy holds, {o.side} "
+                               f"{o.qty} of {x.name}, is {much!r}, above {most!r}", None)
 
     def _next_id(self, o) -> str:
         """The id of the next send in this bar: ``base.N``, then ``base.N.1``. One that was sent without an answer, and
@@ -561,6 +649,9 @@ class Desk:
                   if not same}
         self.run._event("amended", x.t, x.name, json.dumps({"id": w.order.id, **change}))
         call("amend", self.broker.amend, w.order.id, qty=change.get("qty"), price=change.get("price"))
+        # what filled before the change reached the venue comes on top of the new quantity
+        self.most_of[w.order.id] = max(self.most_of.get(w.order.id, ZERO), self.filled.get(w.order.id, ZERO)
+                                       + w.left + Decimal(o.qty))
         w.left = Decimal(o.qty)
         w.order = self.sent[w.order.id] = replace(w.order, price=o.price)
 
@@ -585,7 +676,7 @@ class Desk:
         """Refuse to trade by a clock that isn't the venue's. Replayed bars have no clock to compare."""
         if self.tolerance is None:
             return
-        there, here = call("time", self.broker.time), self.run._time()
+        there, here = call("time", self.broker.time), self.run._clock()
         if abs(there - here) > self.tolerance:
             raise BrokerError(f"this computer's clock and the venue's are {abs(there - here) / 1e6:.3f} s apart, more "
                               f"than `clock_tolerance` ({self.tolerance / 1e6:g} s): set the clock right")
@@ -599,11 +690,16 @@ class Desk:
         except (ConnectionError, TimeoutError) as e:
             self._failed(e)
             return None
-        value = float(equity)
-        if self.first_equity is None or session != self.session:
-            self.first_equity = value if self.first_equity is None else self.first_equity
-            self.session, self.session_equity = session, value
-            self.run._event("account", detail=json.dumps({"session": session, "equity": equity}))
+        try:
+            value = float(equity)
+        except (TypeError, ValueError):
+            value = math.nan
+        if not math.isfinite(value):
+            self._failed(ConnectionError(f"the venue gives its equity as {equity!r}"))
+            return None
+        self.unchecked = False
+        self._equity_was(session, value)
+        self.run._event("account", detail=json.dumps({"session": session, "equity": equity}))
         for name, most, start in (("max_loss", limits.max_loss, self.first_equity),
                                   ("max_session_loss", limits.max_session_loss, self.session_equity)):
             if most is not None and lost(start, value, most):
@@ -611,46 +707,54 @@ class Desk:
                                              f"{start!r}; the limit is {most!r}")
         return None
 
+    def _equity_was(self, session, value) -> None:
+        """A reading of the venue's equity. A session begins with the last one before it, so a night counts."""
+        if self.first_equity is None:
+            self.first_equity = value
+        if self.session_equity is None or session != self.session:
+            self.session, self.session_equity = session, value if self.last_equity is None else self.last_equity
+        self.last_equity = value
+
     # --- the halt (§3.4) -----------------------------------------------------------------------
     def halt(self, flatten: bool, wait_s: float, events, t: int) -> tuple:
         """Cancel the entries, or with ``flatten`` everything, and close the book. Gives what became of it in words, and
         whether it was all done; if not, the next start or ``weir halt`` tries again.
         ``events(seconds)`` is the broker's next events. One instrument's failure doesn't keep the others open."""
-        problems, until = [], self.run._time() + int(wait_s * 1e6)
-        self.behind = True  # nothing follows what comes back
-        ended = False
+        problems: dict = {}      # what a failure was about -> its words
+        until, quiet = self.run._time() + int(wait_s * 1e6), int(wait_s / 0.2) + 1  # polls without a word
+        self.behind = True       # nothing follows what comes back
+        gone: set = set()        # the orders whose cancel the venue took
+        absent: set = set()      # those it doesn't list any more
         for x in self.instruments.values():
             x.t = t if x.t is None else x.t
-        for _ in range(int(wait_s / 0.2) + 1):
-            try:
-                call("cancel_all", self.broker.cancel_all, keep_reduce_only=not flatten)
-                ended = True
-            except (ConnectionError, TimeoutError, BrokerError) as e:
-                problems = [str(e)]
-            self.cancelled |= {i for i, w in self.working.items() if flatten or not w.order.reduce_only}
-            if ended or self.run._time() >= until:
-                break
-            self.take(events(0.2))
-        self.take(events(0.0))
-        quiet = int(wait_s / 0.2) + 1  # polls without a word, for a clock that stands still
-        while flatten and self.run._time() <= until and quiet:
-            open_ = [x for x in self.instruments.values() if not x.flat(x.book)]
-            if not open_:
-                break
+        while True:
+            waiting = self._to_cancel(flatten)
+            for oid in [i for i in waiting if i not in gone]:
+                self.cancelled.add(oid)
+                self._try(problems, oid, "cancel", self.broker.cancel, oid) and gone.add(oid)
+            if self.dedicated and "all" not in gone:  # also what the run doesn't know of
+                self._try(problems, "all", "cancel_all", self.broker.cancel_all,
+                          keep_reduce_only=not flatten) and gone.add("all")
+            open_ = [x for x in self.instruments.values() if not x.flat(x.book)] if flatten else []
             for x in open_:
-                if any(w.order.reason == "sync" and not w.cancelling for w in self._mine(x)):
+                if any(w.order.reason == "sync" for w in self._mine(x)):
                     continue
                 order = self._sync(x, abs(x.book))
                 if order.id.partition(".")[0] in x.refused:
+                    x.refused.clear()  # tried again after the next word from the venue
                     continue
-                try:
-                    self._send(replace(order, id=self._next_id(order)))
-                    problems = [p for p in problems if not p.startswith(x.name)]
-                except (ConnectionError, TimeoutError, BrokerError) as e:
-                    problems = [p for p in problems if not p.startswith(x.name)] + [f"{x.name}: {e}"]
+                self._try(problems, x.name, "submit", self._send, replace(order, id=self._next_id(order)))
+            if not waiting and not open_ or not quiet or self.run._time() > until:
+                break
             got = events(0.2)
             quiet -= not got
             self.take(got)
+            listed: list = []
+            if self._try(problems, "open_orders", "open_orders", lambda: listed.append(self.broker.open_orders())):
+                absent = {*self.sent} - {s.order.id for s in listed[0]}
+        # one that was sent without an answer, and that the venue doesn't have, never got there. One it took and doesn't
+        # list any more may have filled: only its own report ends it
+        ended = not [i for i in self._to_cancel(flatten) if i not in absent or i in self.working]
         held = {x.name: x.book for x in self.instruments.values() if not x.flat(x.book)}
         out = ["the entries are cancelled" if not flatten else "every order is cancelled"] if ended else [
             "THE ORDERS COULDN'T BE CANCELLED"]
@@ -662,7 +766,24 @@ class Desk:
                 for i, q in held.items()))
         else:
             out.append("the book is flat")
-        return "; ".join(out + problems), ended and not (flatten and held)
+        return "; ".join(out + sorted(set(problems.values()))), ended and not (flatten and held)
+
+    def _to_cancel(self, flatten) -> list:
+        """The run's own orders that may still be working and must not be: the entries, or with ``flatten`` all but those
+        that close the book. Another run on the same account keeps its own."""
+        return [i for i, o in self.sent.items() if (i in self.working or i in self.unsure) and i not in self.done
+                and (o.reason != "sync" if flatten else not o.reduce_only)]
+
+    @staticmethod
+    def _try(problems, about, what, fn, *args, **kwargs) -> bool:
+        """One call while halting: a failure is told, and doesn't keep the others from being made."""
+        try:
+            call(what, fn, *args, **kwargs)
+        except (ConnectionError, TimeoutError, BrokerError) as e:
+            problems[about] = str(e)
+            return False
+        problems.pop(about, None)
+        return True
 
     # --- a restart (§3.3) -----------------------------------------------------------------------
     def restore(self, events: list, fills: list) -> None:
@@ -675,6 +796,8 @@ class Desk:
                 self.unsure.add(order.id)  # until the venue shows it, or a report of it
             elif kind == "amended":
                 change = json.loads(e["detail"])
+                if "qty" in change:
+                    self.most_of[change["id"]] = Decimal("Infinity")  # what had filled then isn't known now
                 if "price" in change:
                     self.sent[change["id"]] = replace(self.sent[change["id"]], price=change["price"])
             elif kind == "cancel":
@@ -685,8 +808,7 @@ class Desk:
                 self.of(e["instrument"]).joined = kind == "joined"
             elif kind == "account":
                 was = json.loads(e["detail"])
-                self.session, self.session_equity = was["session"], float(was["equity"])
-                self.first_equity = self.session_equity if self.first_equity is None else self.first_equity
+                self._equity_was(was["session"], float(was["equity"]))
         for r in fills:
             row = dict(zip(FILL_COLUMNS, r))
             oid = row["order_id"]

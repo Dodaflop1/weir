@@ -120,7 +120,9 @@ class Limits:
         for t, step in Rebuild(program, None if panel else program.name).steps(bars, 0, len(bars)):
             equity = step.account["equity"] if portfolio else step[1]
             present = step.values if portfolio else step[0]
-            for trip in watch.step(t, step, {i: closes.get((t, i), math.nan) for i in present}, equity):
+            now = {i: v["mark"] for i, v in step.values.items()} if portfolio else {
+                i: closes.get((t, i), math.nan) for i in present}
+            for trip in watch.step(t, step, now, equity):
                 first.setdefault(trip.limit, trip)
         import pandas as pd
         return [Trip(pd.Timestamp(x.t, unit="us", tz="UTC"), x.limit, x.value, x.detail)
@@ -208,15 +210,21 @@ class Watch:
         self.portfolio = hasattr(program, "long_only")
         self.last = self.session_start = start  # the equity at the step before, and as the session began
         self.session = None
+        self.closes: dict = {}  # instrument -> its last close that is a number
+
+    def saw(self, closes: dict) -> None:
+        self.closes.update({i: c for i, c in closes.items() if not math.isnan(c)})
 
     def step(self, t: int, step, closes: dict, equity: float) -> list:
         limits, out = self.limits, []
+        self.saw(closes)
         if limits.max_order or limits.max_order_notional:
             for inst, reason, q, close in self._orders(step, closes):
                 for name, x, most in (("max_order", q, limits.max_order),
                                       ("max_order_notional", q * abs(close) * self._point_value(),
                                        limits.max_order_notional)):
-                    if most is not None and x > most and not any(o.limit == name for o in out):
+                    # an order without any price so far can't be checked, so it isn't let through
+                    if most is not None and not x <= most and not any(o.limit == name for o in out):
                         out.append(Trip(t, name, x, f"{name}: the {reason} order of {inst} decided at {iso(t)} is "
                                                     f"{x!r}, above {most!r}"))
         self._session(t)
@@ -233,7 +241,9 @@ class Watch:
 
     def begun_at(self, equity: float) -> "Watch":
         """The same limits, counted from here on: a run begins at the end of its warm-up."""
-        return Watch(self.limits, self.program, equity, self.sessions)
+        out = Watch(self.limits, self.program, equity, self.sessions)
+        out.closes = self.closes
+        return out
 
     def _session(self, t) -> None:
         session = self.sessions.of(t)
@@ -253,11 +263,11 @@ class Watch:
         them in another order than a run."""
         if self.portfolio:
             for inst, it in sorted(step.intents.items()):
-                close = step.values[inst]["mark"] if inst in step.values else math.nan
+                close = self.closes.get(inst, math.nan)
                 yield inst, it.reason, abs(it.qty), close
             return
         for inst, s in sorted(step[0].items()):
-            close = closes[inst]
+            close = self.closes.get(inst, math.nan)
             # an entry that waits for a newer cost counts: a backtest's columns don't say that it waits
             for it in [*getattr(s, "_waiting", ()), *s.intents]:
                 q = it.get("qty")
@@ -269,7 +279,7 @@ class Watch:
                     q = abs(s.values["position"])
                 elif "max_qty" in it:
                     q = min(q, it["max_qty"])
-                if not math.isnan(q):
+                if q > 0.0 or math.isnan(q):
                     yield inst, it["reason"], q, close
 
 

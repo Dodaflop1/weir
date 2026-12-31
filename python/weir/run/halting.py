@@ -17,7 +17,7 @@ import time
 
 from .. import durations
 from .contract import Broker
-from .errors import DataError, Locked, Refused
+from .errors import DataError, Locked, Refused, WriteError
 from .feed import Feed, call
 from .journal import (BARS_VERSION, EVENT_COLUMNS, FILLS_VERSION, HALT, Lock, Reader, _File, begun, born, holder,
                       hostname, read_manifest)
@@ -25,6 +25,7 @@ from .paper import FILL_COLUMNS
 
 STEP_S = 0.05     # how often the record is looked at for an answer
 CLOSING_S = 10.0  # how long to wait for the venue to cancel and close
+CLOSING = ("max_loss", "max_session_loss")  # the limits that also close the book
 
 
 # --- the request ----------------------------------------------------------------------
@@ -62,6 +63,16 @@ def halted(events) -> str | None:
     return last["detail"] if last is not None and last["event"] == "halt" else None
 
 
+def unfinished(events, run_dir) -> bool | None:
+    """Whether the last halt closes the book, when it was said and never carried out: its process died, perhaps before
+    it could write ``flatten``. None when there is no such halt."""
+    i = max((k for k, e in enumerate(events) if e["event"] in ("halt", "clear_halt")), default=None)
+    if i is None or events[i]["event"] != "halt" or any(e["event"] == "halted" for e in events[i:]):
+        return None
+    return (any(e["event"] == "flatten" for e in events[i:]) or (asked(run_dir) or {"flatten": False})["flatten"]
+            or events[i]["detail"].partition(":")[0] in CLOSING)
+
+
 def _events(run_dir) -> list:
     rows = Reader(os.path.join(run_dir, "events.csv"), EVENT_COLUMNS).read()
     return [dict(zip(EVENT_COLUMNS, r)) for r in rows]
@@ -85,7 +96,10 @@ def halt(run_dir, *, flatten: bool = False, broker=None, secrets=None, wait="10s
         raise DataError(f"no run has begun in {run_dir}, so there is nothing to halt")
     patience = durations.parse(wait, zero=True) / 1e6
     before = sum(e["event"] == "halt" for e in _events(run_dir))
-    ask(run_dir, flatten)
+    try:
+        ask(run_dir, flatten)
+    except OSError:  # a full disk: the runner can't be asked, only stopped
+        patience = 0.0
     lock, said = _wait(run_dir, before, patience)
     if lock is None and said is not None:
         return f"the runner halted itself: {said}"
@@ -171,9 +185,11 @@ class _Hand:
         self.events = _File(os.path.join(run_dir, "events.csv"), EVENT_COLUMNS, again=True)
         self.fills = _File(os.path.join(run_dir, "fills.csv"), FILL_COLUMNS, FILLS_VERSION, again=True)
         self.clock = None
+        self.unwritten = None  # the first error of the run's files: what is open at the venue goes first
 
     def act(self, flatten, broker, secrets) -> str:
         name = self.manifest["broker"]["name"]
+        flatten = flatten or bool(unfinished([dict(zip(EVENT_COLUMNS, r)) for r in self.events.rows], self.dir))
         why = (asked(self.dir) or {"why": "operator: `weir halt`"})["why"]
         self._event("halt", detail=why)
         if flatten and name != "paper":
@@ -189,6 +205,8 @@ class _Hand:
             else:
                 done, finished = self._at_the_broker(name, flatten, broker, secrets)
             self._event("halted" if finished else "notice", detail=done)
+            if self.unwritten is not None:
+                raise type(self.unwritten)(f"{self.unwritten}. The halt was carried out all the same: {done}")
             return done
         finally:
             self.events.close()
@@ -211,7 +229,8 @@ class _Hand:
         source = Feed(broker)
         source._names, source._wanted = [], []  # its bars aren't used
         self.clock = source.clock
-        desk = Desk(broker, self, int(self.manifest["program"]["fingerprint"], 16))
+        desk = Desk(broker, self, int(self.manifest["program"]["fingerprint"], 16),
+                    dedicated=self.manifest["broker"].get("dedicated", False))
         desk.behind = True
         events = [dict(zip(EVENT_COLUMNS, r)) for r in self.events.rows]
         desk.restore(events, self.fills.rows)
@@ -238,10 +257,16 @@ class _Hand:
         return "day"
 
     def _event(self, event, t=None, instrument="", detail="") -> None:
-        self.events.write([[str(self._time()), event, "" if t is None else str(t), instrument, detail]])
+        self._write(self.events, [[str(self._time()), event, "" if t is None else str(t), instrument, detail]])
 
     def _record(self, rows) -> None:
-        self.fills.write(rows)
+        self._write(self.fills, rows)
+
+    def _write(self, file, rows) -> None:
+        try:
+            file.write(rows)
+        except WriteError as e:
+            self.unwritten = self.unwritten or e
 
     def _halt(self, limit, detail, t=None) -> None:  # it is halting already
         self._event("notice", t, "", detail)

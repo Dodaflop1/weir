@@ -111,8 +111,14 @@ class SimExchange:
 
     An order that reaches it between two bars fills at the next one's open; inside a bar, at the last price of the
     bar's path: open, the extreme nearer the open, the other one, close, at even times. ``received`` is every order it
-    was sent, ``executed`` every ``Execution`` it made, and ``pass_time("1h")`` lets time pass with nobody listening, as while a runner is down. It outlives the
-    runner: a new one on the same object finds its orders and positions there.
+    was sent, ``executed`` every ``Execution`` it made, and ``pass_time("1h")`` lets time pass with nobody listening, as
+    while a runner is down. It outlives the runner: a new one on the same object finds its orders and positions there.
+
+    **It is kinder than a real venue,** also with every fault on. Any quantity fills at any price of the path, with no
+    queue: a limit order as soon as its price is touched, a stop exactly at its level unless the price jumps past it.
+    There is no spread, and no slippage unless you give it. It never refuses for lack of margin, liquidates, halts
+    trading, limits how often it is called or checks ticks, lots and smallest orders. It charges no funding, borrow or
+    interest. Its list of open orders is always right, and a late report always comes in the end.
 
     ``instruments`` and ``inputs`` name what its bars are of. The attribute ``connected`` and ``clock()`` are private."""
 

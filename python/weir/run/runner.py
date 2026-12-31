@@ -32,7 +32,7 @@ from .contract import BarSource, Broker
 from .follow import FollowBars
 from .errors import BrokerError, DataError, Halted, ParityError, Refused, WriteError
 from .feed import Feed, call
-from .halting import answered, asked, halted, positions
+from .halting import CLOSING, answered, asked, halted, positions, unfinished
 from .journal import (BARS_VERSION, FORMAT, MANIFEST, OURS, OVER, Journal, Lock, Reader, begun, day_of, in_warmup,
                       read_manifest, writing)
 from .limits import PURE, Limits, Sessions, Watch
@@ -152,6 +152,7 @@ class Runner:
         self.broker = PaperBroker() if broker is None else broker
         self._paper = isinstance(self.broker, PaperBroker)
         self._connected = False
+        self._latest_time = -1    # the latest the runner's clock has said
         self.source = bars if isinstance(bars, (CsvBars, FollowBars)) else Feed(bars) if isinstance(
             bars, BarSource) else CsvBars(
             bars, **({} if old is None else {"tz": old["bars"].get("tz"), "time": old["bars"].get("time")}))
@@ -294,6 +295,7 @@ class Runner:
                           programs.is_portfolio(self.strategy), cutoff, dedicated, on_divergence == "halt",
                           self.tolerance if self.source.live else None,
                           None if self.limits is None else self.limits._dead_man_us)
+        self._desk.limits, self._desk.next_end = self.limits, self._next_end
         if not isinstance(self.source, Feed) or self.source.bars is not self.broker:
             if hasattr(self.broker, "clock"):
                 raise ValueError("a simulated exchange keeps its own time, so its bars must be the run's too: give the "
@@ -585,6 +587,7 @@ class Runner:
         self._unchecked = False  # a step written since the open day was last checked
         self._new_watch(self.strategy.capital)
         self._halting = False
+        self._unwritten = None   # the first error of a file while the run was halting
         self._stepped_at = None  # when the last step was taken, for the dead man's timer
         self._dead_at = None     # and when that runs out
         self._dog = None
@@ -593,8 +596,19 @@ class Runner:
         self._closed_run = False
 
     def _event(self, event, t=None, instrument="", detail="") -> None:
-        self._journal.events.write([["" if self.now == -math.inf else str(int(self.now)), event,
-                                     "" if t is None else str(t), instrument, detail]])
+        with self._heeding():
+            self._journal.events.write([["" if self.now == -math.inf else str(int(self.now)), event,
+                                         "" if t is None else str(t), instrument, detail]])
+
+    @contextlib.contextmanager
+    def _heeding(self):
+        """A file that can't be written ends the run, but for one that is halting: closing a position goes first."""
+        try:
+            yield
+        except WriteError as e:
+            if not self._halting:
+                raise
+            self._unwritten = self._unwritten or e
 
     # --- continuing a run -----------------------------------------------------------------
     def _resume(self, skip_refused, clear_halt=False) -> None:
@@ -688,6 +702,8 @@ class Runner:
             answered(d)
         if not self._paper:
             self._back_at_the_broker(events)
+            if clear_halt:
+                self._desk.let_go()
         if self._tripped is not None:  # before anything of that step is sent
             trip = self._tripped
             self._halt(trip.limit, trip.detail, trip.t)
@@ -701,12 +717,16 @@ class Runner:
 
     def _finish_the_halt(self, events) -> None:
         """A runner killed while it halted may have left entries at the venue."""
-        i = max(k for k, e in enumerate(events) if e["event"] == "halt")
-        if not self._paper and not any(e["event"] == "halted" for e in events[i:]):
+        flatten = unfinished(events, self.run_dir)
+        if not self._paper and flatten is not None:
+            self._halting = True  # nothing that comes back now halts it another way
             self._desk.restore(events, self._journal.fills.rows)
             self._desk.behind = True
             self._desk.take(self._events_from.drain())
-            self._act(any(e["event"] == "flatten" for e in events[i:]), int(events[i]["t"] or 0))
+            with contextlib.suppress(ConnectionError, TimeoutError):  # what can't be reached is told by the halt
+                self._desk.refresh()
+            self._act(flatten, max((int(e["t"]) for e in events if e["event"] in ("halt", "sent") and e["t"]),
+                                   default=0))
 
     def _back_at_the_broker(self, events) -> None:
         """§3.3, step 3: the broker's side as the record has it, then what the venue says. The latest step's orders are
@@ -716,11 +736,22 @@ class Runner:
         desk.restore(events, self._journal.fills.rows)
         if self._latest is not None:
             self._tell_desk(*self._latest)
+            self._doubt_old_costs(*self._latest[:2])
         desk.take(self._events_from.drain())
         try:
             desk.refresh()
         except (ConnectionError, TimeoutError) as e:
             desk._failed(e)
+
+    def _doubt_old_costs(self, t, booked) -> None:
+        """A step read back from its columns doesn't say whether a resting entry waits for a newer cost
+        (``Costs(max_age=)``): one that may is not sent. It is, at the next step, if its cost was valid."""
+        if self._book.portfolio or self.strategy.costs_used.max_age is None:
+            return
+        for inst, s in booked[0].items():
+            if s.values["cost_held"] != 0.0 or math.isnan(s.values["equity"]):
+                for o in self._desk.of(inst).wants:
+                    o["waiting"] = o.get("waiting") or o["reason"] == "entry" and o["type"] != "market"
 
     def _ask_for_missed(self, events) -> None:
         """§3.3, step 4: the bars that closed while the run was down, from a connector's history."""
@@ -832,8 +863,9 @@ class Runner:
             last_day = day == days[-1]
             bars = self._bars_of(day, days)
             if snapshot is not None and day < snapshot.day:
-                for _ in self._cross_sections(bars):
-                    pass
+                for _, rows in self._cross_sections(bars):
+                    if self._watch is not None:
+                        self._watch.saw(_closes(rows))
                 for r in Reader(j.path("steps", f"{day}.csv"), STEP_COLUMNS).read():
                     if r[1] == "step":
                         self._stepped(int(r[0]), float(r[10]), float(r[11]))
@@ -1047,6 +1079,11 @@ class Runner:
         """The runner's clock: the time of day; on replayed bars, when the last one arrived; or a simulated source's."""
         if not self.source.live:
             return _clock_us() if self.now == -math.inf else int(self.now)
+        self._latest_time = max(self._latest_time, self._clock())  # one set back makes no old order timely
+        return self._latest_time
+
+    def _clock(self) -> int:
+        """The clock itself, also after it was set back."""
         clock = getattr(self.source, "clock", None)
         return _clock_us() if clock is None else clock()
 
@@ -1356,6 +1393,12 @@ class Runner:
         return step
 
     # --- the broker's side ----------------------------------------------------------------
+    def _next_end(self, t, end) -> int:
+        """When the bar after the one at ``t`` is over."""
+        after = None if self.grid is None else next(self.grid.after(self.grid.bar(t)[0],
+                                                                    self.grid.sessions.bounds()[1]), None)
+        return end + self.bar_us if after is None else after[1]
+
     def _tell_desk(self, t, booked, rows, out) -> None:
         if self._book.portfolio:
             models = {i: float(q) for i, q in self.live._held.items()}
@@ -1363,6 +1406,7 @@ class Runner:
         else:
             models, rebalancing = {i: s.values["position"] for i, s in booked[0].items()}, False
         orders = [{"instrument": o.get("instrument", self.name), **o} for o in out.orders]
+        self._desk.closes.update({i: c for i, c in _closes(rows).items() if not math.isnan(c)})
         self._desk.step(t, {i: self._end_of(t, i) for i in rows}, orders, models, rebalancing)
 
     def _end_of(self, t, instrument) -> int:
@@ -1376,10 +1420,6 @@ class Runner:
         self._tell_desk(t, booked, rows, out)
         if desk.behind:
             return
-        if self.limits is not None and (self.limits.max_loss or self.limits.max_session_loss):
-            trip = desk.equity(self._sessions.of(t), self.limits)
-            if trip is not None:
-                self._halt(trip[0], f"{trip[2]} (read from the venue)", flatten=True)
         desk.settle()
         desk.beat = None  # renewed at every step
         desk.look()
@@ -1393,7 +1433,8 @@ class Runner:
         return "opg" if after is None or after[2] != bar[2] and after[0] > bar[1] else "day"
 
     def _record(self, rows) -> None:
-        self._journal.fills.write(rows)
+        with self._heeding():
+            self._journal.fills.write(rows)
 
     # --- the halt (§3.4) ---------------------------------------------------------------------
     def _say_halt(self, detail, t=None, flatten=False) -> None:
@@ -1408,7 +1449,7 @@ class Runner:
             self._event("notice", t, "", detail)
             return
         self._halting = True
-        flatten = flatten or limit in ("max_loss", "max_session_loss")
+        flatten = flatten or limit in CLOSING
         try:
             if not said:
                 self._say_halt(detail, t, flatten)
@@ -1422,8 +1463,8 @@ class Runner:
         answered(self.run_dir)
         warnings.warn(f"W0947: the run was halted by {detail}" + (f". At the broker: {done}" if done else ""),
                       _warning(), stacklevel=2)
-        if failure is not None:
-            raise failure
+        if failure or self._unwritten:
+            raise failure or self._unwritten
         self._finish("halted")
         raise Halted(f"the run in {self.run_dir} was halted by {detail}" + (f". At the broker: {done}" if done else "")
                      + ". `clear_halt=True` (`--clear-halt`) goes on with it")
@@ -1439,8 +1480,7 @@ class Runner:
             self._events_from.poll(seconds)
             return self._events_from.take()
         done, finished = self._desk.halt(flatten, CLOSING_S, next_events, t)
-        with contextlib.suppress(WriteError):  # what was said before it stands
-            self._event("halted" if finished else "notice", detail=done)
+        self._event("halted" if finished else "notice", detail=done)
         return done
 
     def _booked(self, t, rows, booked):

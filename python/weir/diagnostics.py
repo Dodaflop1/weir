@@ -1123,9 +1123,11 @@ with `weir halt`. The warning names the limit, the step and the value:
 - `operator`: `weir halt`;
 - `divergence`: with `on_divergence="halt"`, the account no longer held what the
   strategy holds;
-- `executions`: the broker reported one execution twice with different values.
+- `executions`: the broker reported an execution that can't be true: more than
+  was ordered, on the wrong side, without a proper quantity or price, or twice
+  with different values.
 
-Nothing more is sent. At a broker the resting entries are cancelled, and stops
+Nothing more is sent. At a broker the run's resting entries are cancelled, and stops
 and targets are left working. After a loss limit, or `weir halt --flatten`,
 every order is cancelled and every position closed. On paper there is nothing to
 close: `events.csv` lists the positions the strategy had.

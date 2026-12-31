@@ -546,11 +546,33 @@ Technical choices, not owner decisions:
 12. **The closing orders of a halt have `sync` ids,** the reason 0031 has for orders that are the runner's own.
 13. **Equality of the book and the model is to 1e-9** of the largest position held, as 0031's D9 has it: a portfolio's units are sums of floats.
 14. **`Limits`:** below 1 a loss is a fraction, above 1 an amount, and exactly 1 is refused. `check(result, data)` needs the bars for `max_order`, since a backtest doesn't keep its closes.
+15. **A halt cancels the run's own orders one by one,** so another run on the account keeps its own. `cancel_all` is for `dedicated=True`. The halt waits for the venue's word, and closes what fills meanwhile.
+16. **The venue's equity is read at every step** when a loss limit is set, and each reading is written down (`account`). A session starts from the last reading before it, so a night's loss counts. While the equity can't be read, or isn't a number, nothing that opens is sent.
+17. **`max_order` and `max_order_notional` are checked again on what is really sent,** since a portfolio's first order at a venue is its whole position. A replay can't find such a halt and reads it from the record.
+18. **An execution that can't be true halts the run** (`executions`): more than was ordered, another side or instrument, or a quantity or price that isn't a number.
+19. **After `--clear-halt` the entries of the step it halted at are not sent.** The next step decides again.
+20. **An entry that rests is placed only while the bar after its step isn't over,** so a run that was down doesn't place an old one. One that waits for a newer cost (`Costs(max_age=)`) isn't at the venue while it waits.
+21. **A halt goes on when its files can't be written.** The error is raised once the orders are cancelled and, if asked, the book closed.
+
+### What the limits don't stop
+
+1. **A loss inside a bar.** Limits are looked at when a bar closes.
+2. **A position without a stop after a halt that doesn't close it.** `max_order`, `executions`, `dead_man` and `on_divergence="halt"` cancel entries only, and a step that trips a limit sends none of its orders. An exit another instrument wanted at that step isn't sent either.
+3. **Several runs on one account.** Limits are per run. Reduce-only orders and a venue's own dead man's timer are per account, so one run's stop can close another's position. Two runs of the same program on the same instrument even share order ids.
+4. **An entry that fills far from the close it was decided on.** Its value is worked out at that close.
+5. **A connector that fails with an error other than a lost connection.** The process ends, not halted, with its stops still at the venue.
 
 ### The simulated exchange
+
+It is kinder than a real venue, also with every fault on:
+
+- **Fills.** Any quantity fills at any price of the path. A limit order fills as soon as its price is touched, with no queue. A stop fills exactly at its level unless the price jumps past it. There is no spread, and no slippage unless given. A bar is only four prices.
+- **Refusals.** It never refuses for lack of margin or buying power, never liquidates, never halts trading and never limits how often it is called. It doesn't check ticks, lots or smallest orders, only whole units where the venue says so.
+- **Reports.** A late report always comes in the end, the delays are the same for every order, and the list of open orders is always right.
+- **Protection.** Reduce-only and linked orders work perfectly. It charges no funding, borrow or interest.
 
 One object is both the source and the broker, with a clock of its own that moves only while it is polled, so no test waits. A bar is four prices at even times: the open, the extreme nearer the open, the other one, the close. With every fault off, its fills equal the model's exactly, in quantity and price, on random strategies of every entry type, sleeves and portfolios. It outlives a runner that dies, and `pass_time` lets time go by without one.
 
 ### What the events of a broker's run are
 
-`sent` (the order, written before it goes out), `amended`, `cancel`, `not_sent`, `joined`, `apart`, `duplicate`, `unexpected`, `notice` and `account` (the venue's equity as a session began). `halt`, `flatten`, `open` (a position of the model at the halt), `halted` (what became of it) and `clear_halt` are written by any run. The columns of `events.csv` and `fills.csv` haven't changed.
+`sent` (the order, written before it goes out), `amended`, `cancel`, `not_sent`, `joined`, `apart`, `duplicate`, `unexpected`, `notice` and `account` (the venue's equity, read at each step when a loss limit is set). `halt`, `flatten`, `open` (a position of the model at the halt), `halted` (what became of it) and `clear_halt` are written by any run. The columns of `events.csv` and `fills.csv` haven't changed.
