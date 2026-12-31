@@ -3019,6 +3019,26 @@ weir.limit: function
 weir.limit(): gives weir.limit()
 weir.limit().price: attribute
 weir.limit(price): argument 1, required
+weir.lint: module [provisional]
+weir.lint.Finding: class [provisional]
+weir.lint.Finding.cell: attribute [provisional]
+weir.lint.Finding.code: attribute, str [provisional]
+weir.lint.Finding.col: attribute, number [provisional]
+weir.lint.Finding.end_col: attribute, number [provisional]
+weir.lint.Finding.end_line: attribute, number [provisional]
+weir.lint.Finding.help: attribute, tuple [provisional]
+weir.lint.Finding.label: attribute, str [provisional]
+weir.lint.Finding.line: attribute, number [provisional]
+weir.lint.Finding.message: attribute, str [provisional]
+weir.lint.Finding.path: attribute, str [provisional]
+weir.lint.Finding.severity: attribute, str [provisional]
+weir.lint.lint_paths: function [provisional]
+weir.lint.lint_paths(): gives list [provisional]
+weir.lint.lint_paths(paths): argument 1, required [provisional]
+weir.lint.lint_source: function [provisional]
+weir.lint.lint_source(): gives list [provisional]
+weir.lint.lint_source(filename): argument 2, default '<source>' [provisional]
+weir.lint.lint_source(source): argument 1, required [provisional]
 weir.load_state: function
 weir.load_state(): gives weir.LiveSignal or weir.Portfolio.live(universe=...) or weir.Signal.live(universe=...) or weir.Strategy.live() or weir.Strategy.live(contracts=...) or weir.Strategy.live(universe=...)
 weir.load_state(clock): keyword, default None
@@ -4264,6 +4284,14 @@ weir check: command
 weir check argument 1: argument, one or more, required
 weir explain: command
 weir explain argument 1: argument, required
+weir lint: command [provisional]
+weir lint --format: option, one of text, sarif, default 'text' [provisional]
+weir lint --ignore: option, default None [provisional]
+weir lint --no-notes: option, no value [provisional]
+weir lint --output: option, default None [provisional]
+weir lint --select: option, default None [provisional]
+weir lint --strict: option, no value [provisional]
+weir lint argument 1: argument, one or more, required [provisional]
 weir replay: command [provisional]
 weir replay --against: option, default None [provisional]
 weir replay --engine: option, one of rust, python, default None [provisional]

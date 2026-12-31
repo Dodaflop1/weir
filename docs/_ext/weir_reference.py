@@ -3,12 +3,14 @@
 Four parts of the site are written from the code each time it is built, and
 are not committed, so they can't go stale:
 
-* **Diagnostics:** one page per code in ``weir.diagnostics.EXPLANATIONS``. The
+* **Diagnostics:** one page per code in ``weir.diagnostics.EXPLANATIONS`` and,
+  for ``weir lint`` (design 0029), in ``weir.lint.EXPLANATIONS``. The
   page holds the explanation verbatim (the text ``weir explain`` prints) and an
   example: the file ``docs/reference/diagnostics/<code>.py``, run as the site
   is built, with the report it produced. An example must raise ``WeirError``
   with exactly its code, or (a run-time or compile-time warning) warn with it;
-  anything else fails the build. A code whose explanation begins "No longer
+  anything else fails the build. An ``L`` code's example is linted, never
+  run, and must give that code and no other. A code whose explanation begins "No longer
   raised" is retired and needs no example. A live code without an example
   fails the build unless it is in ``NO_EXAMPLE`` with a reason.
 * **Operators:** one entry per name in ``weir.__all__``, in the groups of
@@ -61,6 +63,7 @@ RETIRED = "No longer raised"
 NO_EXAMPLE: dict[str, str] = {
     "W0920": "no `weir.ta` definition has been found wrong yet, so no program can produce this warning; "
              "the first entry in `weir.ta`'s table of superseded definitions brings its example.",
+    "L0100": "it is never a finding.",
 }
 
 FAMILIES = [
@@ -70,6 +73,7 @@ FAMILIES = [
     ("W04", "Signal and strategy definitions"),
     ("W05", "Saving and sweeping"),
     ("W09", "Warnings"),
+    ("L01", "`weir lint`, lookahead in pandas code"),
 ]
 
 # The operator reference's groups, in page order: (title, intro, names). Every
@@ -151,6 +155,8 @@ SUBMODULES: list[tuple[str, str, list[str] | None]] = [
      "`weir.reconcile.reconcile`.", None),
     ("reconcile_adapters", PROVISIONAL + "Files exported from a broker, as a fill record for `weir.reconcile`; it "
      "may change in a 1.x feature release, with a changelog entry.", None),
+    ("lint", PROVISIONAL + "What `weir lint` finds in pandas code, as objects. It reads files and never runs them. The names "
+     "below and `weir lint` may change in a 1.x feature release, with a changelog entry.", None),
 ]
 
 # How a private module's docstring says so.
@@ -543,8 +549,22 @@ class ExampleError(Exception):
     """An example that doesn't produce its code."""
 
 
+def lint_example(path: str, code: str) -> tuple[str, str]:
+    """Lint an example file, without running it; return ("lint", the report)."""
+    import_weir()
+    from weir import lint
+    name = os.path.basename(path)
+    with open(path, encoding="utf-8") as f:
+        source = f.read()
+    findings = lint.lint_source(source, name)
+    if {f.code for f in findings} != {code}:
+        raise ExampleError(f"{name} gives {', '.join(str(f.code) for f in findings) or 'nothing'}, not {code}")
+    lines = source.split("\n")
+    return "lint", "\n\n".join(lint._render(f, lines[f.line - 1], color=False) for f in findings)
+
+
 def run_example(path: str, code: str) -> tuple[str, str]:
-    """Run an example file; return ("error" | "warning" | "check", the report it produced).
+    """Run an example file; return ("error" | "warning" | "check", the report it produced). An ``L`` code's is linted instead.
 
     The file runs in this process under its own name (``W0101.py``), so a
     report's location line reads ``--> W0101.py:5:12``. Raises ``ExampleError``
@@ -552,6 +572,8 @@ def run_example(path: str, code: str) -> tuple[str, str]:
     or stops at a ``weir.check_data(..., strict=True)`` that finds exactly
     ``code``. Its printed output is discarded.
     """
+    if code.startswith("L"):
+        return lint_example(path, code)
     weir = import_weir()
     from weir.diagnostics import WeirError, render_all
 
@@ -596,6 +618,13 @@ def example_path(code: str, examples_dir: str = EXAMPLES) -> str:
     return os.path.join(examples_dir, f"{code}.py")
 
 
+def all_explanations() -> dict:
+    """The compiler's and the linter's."""
+    import_weir()
+    from weir import diagnostics, lint
+    return {**diagnostics.EXPLANATIONS, **lint.EXPLANATIONS}
+
+
 def is_retired(explanation: str) -> bool:
     return explanation.startswith(RETIRED)
 
@@ -607,7 +636,7 @@ def family_of(code: str) -> str:
 def check_examples(explanations: dict, examples_dir: str = EXAMPLES, no_example: dict | None = None) -> None:
     """Every live code has an example or a reason; every example and reason names a code."""
     no_example = NO_EXAMPLE if no_example is None else no_example
-    files = {f[:-3] for f in os.listdir(examples_dir) if re.fullmatch(r"W\d{4}\.py", f)}
+    files = {f[:-3] for f in os.listdir(examples_dir) if re.fullmatch(r"[WL]\d{4}\.py", f)}
     problems = []
     for code, text in sorted(explanations.items()):
         if is_retired(text):
@@ -617,7 +646,7 @@ def check_examples(explanations: dict, examples_dir: str = EXAMPLES, no_example:
         if code in files and code in no_example:
             problems.append(f"{code} has an example and a NO_EXAMPLE reason: remove the reason")
     for code in sorted((files | set(no_example)) - set(explanations)):
-        problems.append(f"{code} has an example or a reason but no explanation in weir.diagnostics")
+        problems.append(f"{code} has an example or a reason but no explanation in weir.diagnostics or weir.lint")
     if problems:
         raise ValueError("the diagnostics reference: " + "; ".join(problems))
 
@@ -632,7 +661,7 @@ def diagnostic_page(code: str, explanation: str, example: tuple[str, str, str] |
     if example is not None:
         source, kind, report = example
         out += ["## Example", "", "```python", source.rstrip("\n"), "```", "",
-                {"error": "fails to compile with:", "check": "raises:"}.get(kind, "warns:"), "",
+                {"error": "fails to compile with:", "check": "raises:", "lint": "`weir lint` reports:"}.get(kind, "warns:"), "",
                 "```text", report, "```", ""]
     elif no_example:
         out += ["## Example", "", f"None yet: {no_example}", ""]
@@ -643,7 +672,7 @@ def diagnostics_index(explanations: dict) -> str:
     out = ["# Diagnostics", "",
            "Every code Weir reports, with the explanation `weir explain` prints and a small program that "
            "produces it. Errors stop a signal compiling; warnings (`W09`, and a few others) are raised while "
-           "it runs. Generated from the code when the site is built; an address such as "
+           "it runs; `L` codes come from `weir lint`, which reads pandas code. Generated from the code when the site is built; an address such as "
            "`diagnostics/W0101/` is permanent.", ""]
     for prefix, name in FAMILIES:
         codes = [c for c in sorted(explanations) if c.startswith(prefix)]
@@ -680,7 +709,7 @@ def write_if_changed(path: str, text: str) -> None:
 def generate(site_dir: str = SITE, examples_dir: str = EXAMPLES) -> list[str]:
     """Write every generated page under ``site_dir``; return their paths relative to it."""
     weir = import_weir()
-    from weir.diagnostics import EXPLANATIONS
+    EXPLANATIONS = all_explanations()
     os.environ.setdefault("NO_COLOR", "1")
     check_examples(EXPLANATIONS, examples_dir)
     written = {OPERATORS_PAGE: operators_page(weir), SUBMODULES_PAGE: submodules_page(weir), CLI_PAGE: cli_page(),
@@ -722,7 +751,7 @@ def main(argv=None) -> int:
         print(f"the Rust engine is required (WEIR_REQUIRE_RUST=1), but Weir runs on {weir.engine()}",
               file=sys.stderr)
         return 1
-    codes = args.codes or sorted(f[:-3] for f in os.listdir(EXAMPLES) if re.fullmatch(r"W\d{4}\.py", f))
+    codes = args.codes or sorted(f[:-3] for f in os.listdir(EXAMPLES) if re.fullmatch(r"[WL]\d{4}\.py", f))
     failed = 0
     for code in codes:
         try:
