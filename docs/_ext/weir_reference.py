@@ -16,7 +16,7 @@ are not committed, so they can't go stale:
   export in no group, a name in two groups, or a group naming something that
   isn't exported fails the build. Each entry has a permanent anchor, its name
   (``/reference/operators/#ema``, D14).
-* **Submodules:** the public names of the ten public submodules
+* **Submodules:** the public names of the public submodules
   (``SUBMODULES``), and what is private (``PRIVATE_ATTRIBUTES``; design
   0042, D1 and D2). A name that is gone, a module whose
   ``__all__`` says otherwise, or a module of the package that is neither public
@@ -476,7 +476,7 @@ def private_section() -> list[str]:
            "Everything else is private, and may change in any release:", "",
            "- **Other modules**, such as `weir.orders` or `weir.engine_py`. Write `from weir import Costs`, not "
            "`from weir.orders import Costs`.",
-           "- **Other names in the eight submodules**, and any other name that starts with an underscore.",
+           "- **Other names in the public submodules**, and any other name that starts with an underscore.",
            "- **The class of an object Weir returns, when `weir` doesn't export it** (`weir.live.LivePanel`, for one). "
            "The object's attributes are public.",
            "- **Text:** the wording of warnings and errors, `repr`, what `explain()` prints, and pickles.",
@@ -492,7 +492,7 @@ def private_section() -> list[str]:
 def submodules_page(weir) -> str:
     check_submodules(weir)
     out = ["# Submodules", "",
-           "`weir` exports most of what you need: see [Operators](operators.md). These eight submodules hold the rest "
+           "`weir` exports most of what you need: see [Operators](operators.md). These submodules hold the rest "
            "of the public API. Each public name is here with its signature and docstring, generated from the code when "
            "the site is built. An entry's address is permanent: `submodules/#research.stats`.", ""]
     out += [f"- [`weir.{mod}`](#weir{mod})" + (" (provisional)" if intro.startswith(PROVISIONAL) else "")

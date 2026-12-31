@@ -8,7 +8,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use crate::cs::{plant, Bug};
-use crate::ir::MAX_VERSION;
+use crate::ir::GAP_VERSION;
 use crate::panel_tests::same;
 use crate::{EventColumns, Program, Stream, TickError};
 
@@ -301,7 +301,7 @@ fn gap_text(version: u32) -> String {
 
 #[test]
 fn hand_case_of_the_gaps() {
-    let p = Program::from_ir(&gap_text(MAX_VERSION)).unwrap();
+    let p = Program::from_ir(&gap_text(GAP_VERSION)).unwrap();
     let mut s = p.stream();
     s.push_event(0, T0 + D, &[T0 - D, 1.0, 0.0, 1.0, 9.0]).unwrap(); // before the data: absorbed
     s.push_event(0, T0 + D, &[T0 + 3.0 * D, 1.0, 0.0, 1.0, 2.5]).unwrap();
@@ -324,13 +324,13 @@ fn hand_case_of_the_gaps() {
 
 #[test]
 fn a_gap_field_needs_its_ir_and_its_channel_the_field() {
-    let needs = format!("needs IR {MAX_VERSION}");
+    let needs = format!("needs IR {GAP_VERSION}");
     for (text, want) in [
         (gap_text(27), "unknown channel 4"),
         (gap_text(27).replace("0.0 4.0", "0.0 1.0"), &needs),
-        (gap_text(MAX_VERSION).replace("fields 5", "fields 4").replace("field 0 4 gap Price\n", ""), "has no `gap` field"),
-        (gap_text(MAX_VERSION).replace("0.0 4.0", "0.0 5.0"), "unknown channel 5 (0 to 4)"),
-        (gap_text(MAX_VERSION).replace("gap Price", "gap Ratio"), "isn't an `actions` input"),
+        (gap_text(GAP_VERSION).replace("fields 5", "fields 4").replace("field 0 4 gap Price\n", ""), "has no `gap` field"),
+        (gap_text(GAP_VERSION).replace("0.0 4.0", "0.0 5.0"), "unknown channel 5 (0 to 4)"),
+        (gap_text(GAP_VERSION).replace("gap Price", "gap Ratio"), "isn't an `actions` input"),
     ] {
         let e = Program::from_ir(&text).unwrap_err().to_string();
         assert!(e.contains(want), "{want}: {e}");
@@ -354,7 +354,7 @@ fn planted_gap_bugs_are_caught() {
 
 #[test]
 fn a_chain_with_gaps_is_refused() {
-    let text = golden("v26_futures_legs.weir-ir").replace("weir-ir 26", &format!("weir-ir {MAX_VERSION}"));
+    let text = golden("v26_futures_legs.weir-ir").replace("weir-ir 26", &format!("weir-ir {GAP_VERSION}"));
     Program::from_ir(&text).unwrap();
     let gaps = text.replace("fields 4\n", "fields 5\n")
         .replace("field 0 3 roll Ratio\n", "field 0 3 roll Ratio\nfield 0 4 gap Price\n");
