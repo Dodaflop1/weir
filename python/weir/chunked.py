@@ -104,8 +104,9 @@ def read_parquet(path, *, columns=None, chunk_rows=CHUNK_ROWS, filters=None, mem
     ``pd.read_parquet``.
 
     ``memory``, such as ``"2GB"``, picks ``chunk_rows`` for the program instead, so that the backtest adds about that
-    much. It is planned from an estimate, with half as much again to spare, and is not a limit: what the trades
-    (about 900 bytes each) and a portfolio's ``turnover`` (about 40 bytes a rebalance) take isn't known before.
+    much. It is planned from an estimate, with half as much again to spare, and is not a limit. The estimate assumes few
+    trades, because their number isn't known before: a trade takes about 900 bytes more, each fill beyond its first two
+    another 900, a portfolio's fill about 1,200 and its rebalance about 40. A million fills are about 1 GB.
     pyarrow reads a row group's columns at a time, so a file written in row groups much larger than a chunk needs
     more."""
     return _Parquet(path, columns, chunk_rows, filters, memory)
@@ -143,7 +144,8 @@ class _Parquet(Chunks):
         if self._file is None:
             # `day=1/x.parquet`: a column `day`, as `pd.read_parquet` reads it
             hive = ds.HivePartitioning.discover(infer_dictionary=True)
-            found = ds.dataset(self._path, format="parquet", partitioning=hive)
+            found = (_folder(self._path, hive) if one else
+                     ds.dataset(self._path, format="parquet", partitioning=hive))
             values = {f.path: f.partition_expression for f in found.get_fragments()}
             files = sorted(values) if one else list(found.files)
             if not files:
@@ -249,6 +251,25 @@ class _Parquet(Chunks):
         return f"<weir chunks of {what}{'' if self.num_rows is None else f', {self.num_rows:,} rows'}>"
 
 
+def _folder(path, partitioning):
+    """The dataset of a folder's files. Hidden files and folders are left out, as pyarrow leaves them out, and so is what
+    Weir keeps beside a data file, in a folder such as ``a.parquet.weir``."""
+    import pyarrow.dataset as ds
+    import pyarrow.fs as fs
+    disk = fs.LocalFileSystem()
+    base = path.rstrip("/" if os.sep == "/" else "/\\") or path
+    files = []
+    for f in disk.get_file_info(fs.FileSelector(base, recursive=True)):
+        parts = os.path.relpath(f.path, base).replace(os.sep, "/").split("/")
+        if f.type == fs.FileType.File and not any(p.startswith((".", "_")) for p in parts) and not any(
+                p.endswith(".weir") for p in parts[:-1]):
+            files.append(f.path)
+    if not files:
+        raise FileNotFoundError(f"no Parquet file in {path!r}")
+    options = ds.FileSystemFactoryOptions(partition_base_dir=base, partitioning=partitioning)
+    return ds.FileSystemDatasetFactory(disk, sorted(files), ds.ParquetFileFormat(), options).finish()
+
+
 def _joined(pa, batches):
     """Record batches as one."""
     if len(batches) == 1:
@@ -284,10 +305,17 @@ MARGIN = 1.5  # how much more than `about` a run may take
 LEAST_ROWS = 1_000  # the smallest chunk `memory=` picks
 
 
-def about(prog, rows, panel_, lanes=0, trades=0) -> float:
-    """About how many bytes a backtest in chunks of ``rows`` rows adds to the process (design 0032, §9). An estimate,
-    from runs on one machine, whose peak was between 0.4 and 1.25 times it: not a limit."""
-    return 40e6 + rows * (8 * _columns_per_row(prog) + (230 if panel_ else 70)) + lanes * 60e3 + trades * 900
+def about(prog, rows, panel_, lanes=0, trades=0, fills=0, rebalances=0) -> float:
+    """About how many bytes a backtest in chunks of ``rows`` rows adds to the process (design 0032, §9): an estimate
+    from runs on one machine, not a limit.
+
+    Before a run only the first part is known: a fixed one, the chunk's columns and the instruments' state. The rest
+    grows with what the program trades, and the result of this function leaves out what isn't given: ``trades``,
+    ``fills`` (all of a portfolio's; of a strategy those beyond two a trade, which its trades count) and a portfolio's
+    ``rebalances``."""
+    fixed, row = (100e6, 140) if panel_ else (40e6, 70)
+    return (fixed + rows * (8 * _columns_per_row(prog) + row) + lanes * 60e3
+            + trades * 900 + fills * (900 if isinstance(prog, orders.Strategy) else 1200) + rebalances * 40)
 
 
 def _columns_per_row(prog) -> int:
@@ -1650,6 +1678,13 @@ def not_in_chunks(prog, cols) -> None:
                         "outputs: save them with `to_parquet`")
 
 
+def _parquet(source):
+    """The Parquet dataset a source reads, one given through ``weir.chunks`` too, or None."""
+    while isinstance(source, (_Opened, Chunks)) and not isinstance(source, _Parquet):
+        source = source.source if isinstance(source, _Opened) else source._iterable
+    return source if isinstance(source, _Parquet) else None
+
+
 def _check_out(out, source) -> None:
     """Refuse an ``out=`` that can't be written, or that would replace the data being read."""
     folder = os.path.dirname(os.path.abspath(out))
@@ -1657,9 +1692,8 @@ def _check_out(out, source) -> None:
         raise IsADirectoryError(f"out= names a folder, {out!r}: give the path of the file to write in it")
     if not os.path.isdir(folder):
         raise FileNotFoundError(f"out= names a file in a folder that doesn't exist: {folder!r}")
-    while isinstance(source, Chunks) and not isinstance(source, _Parquet):  # `weir.chunks(weir.read_parquet(f))`
-        source = source._iterable
-    if not isinstance(source, _Parquet):
+    source = _parquet(source)
+    if source is None:
         return
     for path in (out, out + ".partial"):
         if os.path.exists(path) and any(os.path.samefile(path, f) for f in source._files):
@@ -1897,8 +1931,11 @@ class _Run:
                                        else None, piece.cols, piece.time)
         if c.bar_clock is not None:
             c.bar_us = by_name[c.bar_clock]
-            c.names_of = getattr(frames.time_values(piece.cols[c.bar_clock]), "array",
-                                 frames.time_values(piece.cols[c.bar_clock]))
+            times = piece.cols[c.bar_clock]
+            if _parquet(self.source) is not None and frames._lib(times) == frames.ARROW:
+                times = times.to_pandas()  # with its time zone, as `pd.read_parquet` has it
+            times = frames.time_values(times)
+            c.names_of = getattr(times, "array", times)
         elif piece.time is not None:
             c.names_of = piece.time
             c.bar_us = piece.time.asi8 if piece.dated else None
@@ -2169,6 +2206,22 @@ def _at_users_call(fn) -> None:
         warnings.warn(str(w.message), w.category, stacklevel=engine_py._user_stacklevel())
 
 
+def _whole_attributes(prog, several) -> dict:
+    """The public names of a whole backtest's result, each with the output column that holds it, or None."""
+    from .portfolio import Portfolio, PortfolioResult
+    if isinstance(prog, Portfolio):
+        cls, columns = PortfolioResult, {"bars": "bars", "equity": "equity", "cash": "cash", "weights": "weight",
+                                        "carried_in": None}
+    elif isinstance(prog, orders.Strategy):
+        cls = orders.PanelResult if several else orders.Result
+        columns = {"bars": "bars", "equity": "account_equity" if several else "equity"}
+        if several:
+            columns["cash"] = "account_cash"
+    else:
+        return {}
+    return {**{n: None for n in dir(cls) if not n.startswith("_")}, **columns}
+
+
 # --- the result (D5) ----------------------------------------------------------------------------------------
 class ChunkedResult:
     """The backtest of a source read in chunks (``weir.read_parquet``, ``weir.chunks``; design 0032). Every number is
@@ -2205,6 +2258,25 @@ class ChunkedResult:
             turnover = bars.turnovers()
             self.fills, self.counts = inner.fills, inner.counts
             self.turnover = inner.turnover if turnover is None else turnover
+
+    def __getattr__(self, name):
+        """What a whole backtest's result has and this one doesn't says how to get it."""
+        prog = self.__dict__.get("program")
+        whole = _whole_attributes(prog, self.__dict__.get("instruments") is not None) if prog is not None else {}
+        if name.startswith("_") or name not in whole:
+            raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}", name=name, obj=self)
+        column = whole[name]
+        if column is None:
+            how = ("it needs every bar. Run the backtest on the whole data, such as "
+                   f"`{prog.name}.backtest(pd.read_parquet(path)).{name}`")
+        else:
+            what = "`outputs`" if name == "bars" else f"the column `{column}` of `outputs`"
+            how = f"it is {what}" + ("" if self.outputs is not None else
+                                     ", which `backtest(source, keep=True)` keeps in memory, or of the file `out=` "
+                                     "writes")
+            if name == "equity" and self.outputs is None:
+                how += ". For the end of each period, use `period_equity()`"
+        raise AttributeError(f"a backtest read in chunks has no `{name}`: {how}", name=name, obj=self)
 
     def period_equity(self, freq="B"):
         """Equity at the end of each period of ``freq`` (a pandas offset of one or more whole days), as ``stats()``

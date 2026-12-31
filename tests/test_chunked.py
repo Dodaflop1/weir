@@ -599,6 +599,9 @@ class Parquet(unittest.TestCase):
     def test_memory_picks_the_chunk(self):
         columns = chunked._columns_per_row(self.s)
         self.assertEqual(chunked.about(self.s, 1000, False), 40e6 + 1000 * (8 * columns + 70))
+        self.assertEqual(chunked.about(self.s, 1000, True, 5) - chunked.about(self.s, 0, True),
+                         1000 * (8 * columns + 140) + 5 * 60e3)
+        self.assertEqual(chunked.about(self.s, 0, False, 0, 10, 3) - chunked.about(self.s, 0, False), 13 * 900)
         source = weir.read_parquet(self.path, memory="61MB")
         rows = source._rows_for(self.s, 0)
         self.assertEqual(rows, int((61e6 / 1.5 - 40e6) / (8 * columns + 70)))

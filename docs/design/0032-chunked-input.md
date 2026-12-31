@@ -202,10 +202,10 @@ Every question was accepted as recommended.
 - **A source read twice must give the same rows.** An object whose `__iter__` returns the same iterator each time counts as one that can be read once. Every pass counts its rows and takes a checksum of their times, and a source that differs from one pass to the next is refused.
 - **One index from many chunks.** Chunks can have their times in different units: they are compared as times and joined in the unit pandas gives one frame made of them. Times with a zone beside times without are refused, and so is a row without a time (NaT), since the order could not be checked. (A whole backtest runs such a row.)
 - **Periods.** `"24h"` is not a day on bars across a clock change, because pandas counts the hours that pass: there it reads every bar's equity, from `out=` or `keep=True`.
-- **Partitioned folders** (`day=1/x.parquet`) give their columns as `pd.read_parquet` does.
+- **Partitioned folders** (`day=1/x.parquet`) give their columns as `pd.read_parquet` does. Hidden files and folders are left out, as pyarrow leaves them out, and so are the folders in which Weir keeps something beside a data file (`a.parquet.weir`).
 - **`out=`** can't name a file that is being read, a file in the folder that is read, or a folder. A folder's files are listed once, when the source is made. Another file that is there is replaced once the run is complete. `out=` and `keep=` on a whole table are refused, and sweeps and `check_data` say that they need one.
 - **Warnings** are the whole backtest's, given once at the end, with its counts and first rows. An error inside a chunk that names a row says where the chunk starts; the order, spacing and duplicate checks name the whole run's row.
-- **Not carried over:** `ChunkedResult` has no `by_year`, `costs()`, `excursions()`, `margin`, `capacity` or `evaluation`, and `stats()` takes no `benchmark=`. Event inputs, adjusted prices and sweeps are phase 4; futures chains are refused.
+- **Not carried over:** `ChunkedResult` has no `by_year`, `costs()`, `excursions()`, `margin`, `capacity` or `evaluation`, and `stats()` takes no `benchmark=`. Asking for one of them, or for `bars`, `equity`, `cash` or `weights`, says where to find it. Event inputs, adjusted prices and sweeps are phase 4; futures chains are refused.
 
 **What 0.9.0 added, and how it is read in chunks.** The first version was built on 0.8.1. 0.9.0 then added checks and reports that look at the whole table:
 
@@ -321,7 +321,32 @@ Two terms are too small. A panel's fixed part is nearer 100 MB than 40 MB: it sh
 
 **So the formula is an estimate, not a limit.** Over all 35 runs the peak was between 0.43 and 1.23 times it. A third fit to the same runs would only look better.
 
-**Built from it, and awaiting the owner's yes:** `chunked.about` is the formula, and the docs say "about", never "at most". The memory test in CI fails above 1.5 times it. `memory=` picks `chunk_rows` so that 1.5 times the formula, without the trades, fits, and it refuses a size too small for chunks of 1,000 rows. Before, `memory=` allowed twice D6's columns, and nothing for lanes or trades.
+**What was still missing: fills** (31 December 2026). The runs above had few fills for each trade. A review found portfolios at up to 2.4 times the formula, and runs made to check it went up to 7.5 times. A fill keeps its bar's columns, then a row of the table of fills, then what it adds to its trade. So the formula now is
+
+`fixed + chunk_rows × (8 B × (inputs + live buffers + outputs) + r) + lanes × 60 kB + trades × 900 B + fills × f + rebalances × 40 B`
+
+with a fixed part of 40 MB and `r` = 70 B for one instrument, 100 MB and 140 B for a panel (where 40 MB and 230 B were too low for small chunks), and `f` = 1,200 B for each of a portfolio's fills, or 900 B for each fill of a strategy beyond the first two of its trade. The fixed parts and `f` were fitted to the first nine runs below; the last five were not used for it.
+
+| run | rows | trades | fills | measured | before | now |
+|---|---:|---:|---:|---:|---:|---:|
+| portfolio, 50 instruments, chunks of 100k | 0.4M | 21,717 | 191,455 | 331 MB | 2.52 | 0.80 |
+| the same, chunks of 20k | 0.4M | 21,922 | 194,028 | 286 MB | 3.74 | 0.78 |
+| portfolio, 10 instruments, chunks of 2k | 0.4M | 22,864 | 203,810 | 309 MB | 4.94 | 0.84 |
+| portfolio, one instrument, chunks of 100k | 2M | 40,397 | 140,515 | 271 MB | 2.10 | 0.89 |
+| the same, more rebalances | 2M | 73,551 | 407,340 | 704 MB | 4.43 | 1.04 |
+| strategy, `capacity=`, 1,000 fills a trade | 2M | 1,000 | 1.0M | 716 MB | 7.46 | 0.72 |
+| strategy, one instrument, chunks of 100k | 2M | 500,000 | | 471 MB | 0.89 | 0.89 |
+| signal, 200 instruments, 1 output, chunks of 200k | 1.4M | | | 76 MB | 0.71 | 0.51 |
+| the same, 60 outputs | 1.4M | | | 331 MB | 1.12 | 0.98 |
+| *new:* portfolio, 300 instruments, chunks of 150k | 1.3M | 78,396 | 698,005 | 1,042 MB | 4.50 | 0.93 |
+| *new:* portfolio, 20 instruments, chunks of 60k | 0.4M | 16,950 | 112,112 | 205 MB | 2.10 | 0.71 |
+| *new:* portfolio, one instrument, chunks of 400k | 6M | 74,869 | 224,923 | 436 MB | 1.37 | 0.73 |
+| *new:* strategy, 1,000 instruments, chunks of 50k | 1.8M | 35,096 | | 107 MB | 0.66 | 0.49 |
+| *new:* signal, 1,000 instruments, 20 outputs, chunks of 100k | 1.8M | | | 116 MB | 0.74 | 0.56 |
+
+("Before" and "now" are the measured memory divided by the formula, before and after.) A million fills take about 1 GB, whatever the chunk.
+
+**Built from it, and awaiting the owner's yes:** `chunked.about` is the formula, and the docs say "about", never "at most". The memory test in CI fails above 1.5 times it, on a strategy with few trades and on portfolios with many fills. `memory=` picks `chunk_rows` so that 1.5 times the formula fits, and it refuses a size too small for chunks of 1,000 rows. The numbers of trades, fills and rebalances aren't known before a run, so `memory=` leaves them out and its docs say what each adds.
 
 ### PROPOSAL, not approved and not built: event tables for a batch run (phase 4)
 
