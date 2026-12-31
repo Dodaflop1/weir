@@ -4146,6 +4146,11 @@ class Broker:
             self.o_scale = names.index("entries")
             self.o_slot = names.index("exit_qty")
             self.slot_step = 5 if self.costbits else 4
+        # what a bar asks of a plain broker, once: whether any of design 0036's phases 3 to 5 is on, whether the bar's
+        # path is needed, and whether the best price since the fill is kept
+        self.extended = self.sizing or self.trade or self.scaling
+        self.walks = self.management or self.acct or self.trade or self.scaling
+        self.tracks = self.management or self.trade
 
     def _price(self, px):
         return count_to_price(px, *self.tick) if self.tick else px
@@ -4488,7 +4493,7 @@ class Broker:
         if mode == 1.0:
             return self._round_level(v, up)
         if mode == 2.0:
-            p = self._price(px) if px is not None else self._avg_price()
+            p = self._price(px) if px is not None else self.avg if self.scaling else self._price(self.avg)
             # LUC-175's rule for `from_entry`: a fraction of the fill price's size, so below 0 the sign turns
             return self._round_level(p * (1.0 - side * v) if p < 0.0 else p * (1.0 + side * v), up)
         return NAN
@@ -5357,11 +5362,15 @@ class Broker:
         roll_r, old_open, expire = 1.0, NAN, False
         if self.roll:  # design 0038: the roll's legs, its costs, an entry rounded to 0 contracts
             out += [NAN, NAN, 0.0, 0.0]
-        if self.sizing:  # design 0036, phase 3: entry_size, size_invalid, size_zero, cash_short
-            out += [self._entry_size(), 0.0, 0.0, 0.0]
-        self.added = False
-        if self.scaling:  # design 0036, phase 5
-            out += self._scaling_outputs()
+        if self.extended:
+            if self.sizing:  # design 0036, phase 3: entry_size, size_invalid, size_zero, cash_short
+                out += [self._entry_size(), 0.0, 0.0, 0.0]
+            self.added = False
+            if self.scaling:  # design 0036, phase 5
+                out += self._scaling_outputs()
+            self.t_reason = 0.0
+            if self.trade and not (_isnan(o) or _isnan(h) or _isnan(l) or _isnan(c)):
+                self.t_pend = self.pend  # the entry the last close left pending or resting
         if self.roll:
             roll_r, old_open = args[self.r_arg], args[self.r_arg + 1]
             expire = args[self.r_arg + 2] == 1.0
@@ -5372,9 +5381,6 @@ class Broker:
             else:
                 self._fill_bar_roll = roll_r != 1.0
         self.exits = 0
-        self.t_reason = 0.0
-        if self.trade and not (_isnan(o) or _isnan(h) or _isnan(l) or _isnan(c)):
-            self.t_pend = self.pend  # the entry the last close left pending or resting
         if _isnan(o) or _isnan(h) or _isnan(l) or _isnan(c):
             if self.roll:
                 self._roll_skipped(roll_r, old_open, o, expire, out)
@@ -5436,8 +5442,7 @@ class Broker:
         start = o  # design 0022: where the path after the fills starts (a limit filled inside the bar: there)
         # design 0036, phase 2: the bar's intrabar path, and the segment of it where this bar's entry filled (-1: no
         # entry filled on this bar)
-        walks = self.management or self.acct or self.trade or self.scaling
-        path = tv_path(o, h, l, c, bool(self.tick)) if walks else ()
+        path = tv_path(o, h, l, c, bool(self.tick)) if self.walks else ()
         seg = -1
         if self.expired and self.pend != 0.0 and not self._rests():
             self.pend = 0.0  # design 0038: no entry from an expiry until the next contract is held
@@ -5584,7 +5589,7 @@ class Broker:
             self.last_eq = equity_c
         # design 0036, §3.5: the best (and worst) price since the fill (on the fill bar, the path after the fill)
         bar_best = NAN
-        if (self.management or self.trade) and self.qty != 0.0:
+        if self.tracks and self.qty != 0.0:
             side = 1.0 if self.qty > 0.0 else -1.0
             bar_best = path_best(side, path, seg, start) if seg >= 0 else (h if side > 0.0 else l)
             self.best = self._tighter(side, self.best, bar_best)  # the more favourable of the two
@@ -5629,7 +5634,7 @@ class Broker:
             s_on, t_on = self.stop_mode != 0.0, self.target_mode != 0.0
             # a leg that has filled has no level left to move (design 0036, D14)
             t1 = t_on and not (self.scaling and self.leg_done[0])
-            any_nan = (s_on and _isnan(stop_in)) or (t1 and _isnan(target_in)) or self._legs_nan(args)
+            any_nan = (s_on and _isnan(stop_in)) or (t1 and _isnan(target_in)) or (self.legs > 1 and self._legs_nan(args))
             if (s_on or t_on) and not any_nan:  # levels are replaced together
                 if self.trail:  # the ratchet (D7): a trail level that is NaN keeps the stop, and blocks nothing
                     stop = self._trailed(side, stop_in)
@@ -5637,8 +5642,10 @@ class Broker:
                     stop = self._level(self.stop_mode, stop_in, side, None, self._stop_up(side))
                 target = (self._level(self.target_mode, target_in, side, None, self._target_up(side))
                           if not self.pinned and t1 else self.target)
-                levels = self._leg_targets(args, side) if self.legs > 1 else ()
-                bad_leg = any(_isnan(x) and not done for x, done in zip(levels, self.leg_done[1:]))
+                levels, bad_leg = (), False
+                if self.legs > 1:
+                    levels = self._leg_targets(args, side)
+                    bad_leg = any(_isnan(x) and not done for x, done in zip(levels, self.leg_done[1:]))
                 if not self.tick or not (bad_leg or (s_on and not self.trail and _isnan(stop))
                                          or (t1 and not self.pinned and _isnan(target))):
                     if s_on:
@@ -5690,7 +5697,7 @@ class Broker:
         if not _isnan(entry) and entry != 0.0 and not self.exiting:  # an exit in progress finishes first (D5)
             side = 1.0 if entry > 0.0 else -1.0
             held = 0.0 if self.qty == 0.0 else (1.0 if self.qty > 0.0 else -1.0)
-            if self._adding(side) and not (wants_exit and not resting_type):
+            if self.scaling and self._adding(side) and not (wants_exit and not resting_type):
                 held = 0.0  # design 0036, D13: an add is placed as an entry from flat is, but not over a market exit
             if side < 0.0 and self.financing and _isnan(args[self.blocks[FLAG_FINANCING][1] + 1]) and (
                     resting_type or held == 0.0 or (self.policy == 1.0 and held != side)):
@@ -5748,10 +5755,11 @@ class Broker:
             out[self.o_best], out[self.o_best + 1] = self.best, self.floor
         if self.acct:
             out[self.o_acct:self.o_acct + len(ACCOUNT_OUTPUT_NAMES)] = self._account_outputs(equity)
-        if self.sizing:
-            out[self.o_size] = self._entry_size()
-        if self.scaling:
-            self._show_scaling(out)
+        if self.extended:
+            if self.sizing:
+                out[self.o_size] = self._entry_size()
+            if self.scaling:
+                self._show_scaling(out)
         return out
 
     def _fill_bar_exits(self, path, seg, start, o, h, l, out, w_open, w_bar, u_open):
@@ -8433,18 +8441,19 @@ class PyProgram:
         if node.gate is not None:
             PyProgram._gated_column(i, node, cols, T, overflow, label)
             return
-        if node.n_out > 1 or node.op == "scan":
+        n_out = node.n_out  # once: a broker counts its outputs from its params
+        if n_out > 1 or node.op == "scan":
             # multi-output kernels (e.g. a scan's recurrence) step row by row
             k = make_multi(node, overflow)
             args = [cols[a] for a in node.args]
-            outs = [[NAN] * T for _ in range(node.n_out)]
+            outs = [[NAN] * T for _ in range(n_out)]
             for t in range(T):
                 if overflow is not None:
                     overflow.row = label(t)
                 r = k.step([c[t] for c in args])
-                for j in range(node.n_out):
+                for j in range(n_out):
                     outs[j][t] = r[j]
-            cols[i:i + node.n_out] = outs
+            cols[i:i + n_out] = outs
             return
         if node.op == "slot":
             return  # filled in by the multi-output node before it

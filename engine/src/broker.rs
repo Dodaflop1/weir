@@ -3507,7 +3507,7 @@ impl Broker {
     }
 
     /// The first half of a bar, its args at their fixed positions (`A_*`): its split, then its fills.
-    #[inline]
+    #[inline(always)]
     fn fills_after_split(&mut self, a: &[f64; N_ARGS_MAX], overflow: &mut Overflow, row: usize) -> Carry {
         let q = if self.split { split_ratio(a[A_SPLIT]) } else { 1.0 };
         if q != 1.0 && !planted(Bug::SplitAfterTheOpen) {
@@ -3545,7 +3545,7 @@ impl Broker {
 
     /// The first half of a bar (§3.1 of design 0036, steps 1 to 4): every fill, the financing and the trade's
     /// running values, from the args known by then (`fill_args`; a `trade` node has no other).
-    #[inline]
+    #[inline(always)]
     fn fills(&mut self, a: &[f64; N_ARGS_MAX], overflow: &mut Overflow, row: usize) -> Carry {
         let [o, h, l, c, _, _, _, _, _, on_close, _, open_ref, volume, delisting, _, _, t, borrow_in, funding_in, _, _,
              _, _, s0, s1, s2, s3, t_cost, _, t_acct, roll_r, old_open, expire_in, _, _, _,

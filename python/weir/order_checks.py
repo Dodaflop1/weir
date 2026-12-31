@@ -43,13 +43,18 @@ def without_stop(col, scaled=False, capped=False) -> tuple:
     new = ~np.isnan(col("entry_price"))
     if scaled:  # an add belongs to the trade it joins
         new &= col("entries") <= 1.0
+    bare = held & np.isnan(col("stop"))
+    if not bare.any():  # nearly every backtest: no close held a trade without a stop
+        starts = np.flatnonzero(new)
+        closed = len(starts) - int(len(starts) > 0 and held[-1])
+        return starts[:closed], np.zeros(closed, dtype=bool)
     trade = np.cumsum(new)
     seen = held & (trade > 0) & ~np.isnan(col("equity"))
     if capped:
         seen &= col("next_exit") != 1.0
     n = int(trade[-1]) if len(trade) else 0
     counted = np.bincount(trade[seen], minlength=n + 1) > 0
-    had = np.bincount(trade[held & ~np.isnan(col("stop"))], minlength=n + 1) > 0
+    had = np.bincount(trade[held & ~bare], minlength=n + 1) > 0
     closed = n - int(n > 0 and held[-1])
     return np.flatnonzero(new)[:closed], (counted & ~had)[1:closed + 1]
 
