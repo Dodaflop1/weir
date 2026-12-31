@@ -659,7 +659,7 @@ class Facts:
         if e.op == "*":
             return max(min(of), AT_LEAST_0 if self.key(e.args[0]) == self.key(e.args[1]) else 0)
         if e.op == "/":
-            return of[0] if of[1] == POSITIVE else 0
+            return 0 if of[1] != POSITIVE else min(of[0], AT_LEAST_0) if self.infinite(e.args[1], known) else of[0]
         if e.op == "minmax":
             return max(of) if e.data == "maximum" else min(of)
         if e.op in ("if", "pyif"):
@@ -698,16 +698,7 @@ class Facts:
             v = e.ver
             if not isinstance(v, Version):
                 return False
-            if id(v) not in self.endless:
-                self.endless[id(v)] = False      # one that reads itself is infinite if something else in it is
-                n = v.node
-                at = self.of(n.conds)
-                found = [(x, NOTHING) for b in self.inside(n) for x in b.all_exprs()] if n.kind == "loop" else [(n.expr, at)]
-                before = [*n.entering.values(), *([n.old] if n.old is not None else []),
-                          *([self.program.versions[id(n.var)][-1]] if n.kind == "start" else [])]
-                found += [(E("var", data=x.var, ver=x), NOTHING) for x in before]
-                self.endless[id(v)] = any(self.infinite(x, k, depth + 1) for x, k in found)
-            return self.endless[id(v)]
+            return self.endless.get(id(v), False)
         if e.op in ("if", "pyif"):
             c, a, b = e.args
             return self.infinite(a, known | self.says(c, True), depth + 1) or \
@@ -750,10 +741,15 @@ class Facts:
             f = self.formula(c)
             return self.begins(f, holds, depth + 1) if f is not None else NOW
         if holds and (c.op in COMPARE or c.op == "fn" and c.data[0] in ("ta.crossover", "ta.crossunder")):
-            return self.level(c.args[0], NOTHING)[2] | self.level(c.args[1], NOTHING)[2]
+            return self.first(c.args[0]) | self.first(c.args[1])
         if not holds and c.op == "fn" and c.data[0] == "na":
-            return self.level(c.args[0], NOTHING)[2]
+            return self.first(c.args[0])
         return NOW
+
+    def first(self, e: E) -> frozenset:
+        """No later than the first bar on which ``e`` has a value: one that comes and goes can have it at once."""
+        level, _, start = self.level(e, NOTHING)
+        return NOW if level == LOOSE else start
 
     def level(self, e: E, known, var=None) -> tuple:
         """(LOOSE, RARELY or SURE, why, when it begins) of a value where ``known`` holds. ``var`` is what it is assigned
@@ -873,8 +869,33 @@ class Facts:
         low = min(found, default=BEST, key=lambda r: r[0])
         return low[0], low[1], frozenset().union(*(r[2] for r in found))
 
+    def find_endless(self) -> None:
+        """The variables that can be infinite: more of them until nothing changes."""
+        more = True
+        while more:
+            more = False
+            for n in self.program.nodes:
+                made = list(n.leaving.values()) if n.kind == "loop" else [n.version] if n.version is not None else []
+                if not made or self.endless.get(id(made[0])):
+                    continue
+                before = [*n.entering.values(), *([n.old] if n.old is not None else []),
+                          *([self.program.versions[id(n.var)][-1]] if n.kind == "start" else [])]
+                if any(self.endless.get(id(x)) for x in before) or (
+                        any(self.infinite(x) for b in self.inside(n) for x in b.all_exprs()) if n.kind == "loop" else
+                        self.infinite(n.expr, self.of(n.conds))):
+                    self.endless.update((id(v), True) for v in made)
+                    more = True
+
     def solve(self) -> None:
         """Every variable's level: from the best there is, lowered until nothing changes."""
+        before = None
+        while before != len(self.endless):       # 1 over an infinite value is 0, and over 0 infinite again
+            before = len(self.endless)
+            self.signs.clear()
+            for n in self.program.nodes:         # in order, so that each finds those before it done
+                if n.kind == "set" and n.version is not None:
+                    self.sign(E("var", data=n.var, ver=n.version))
+            self.find_endless()
         for passes in range(len(self.program.nodes) + 60):
             before = dict(self.levels)
             for n in self.program.nodes:

@@ -365,6 +365,8 @@ class Gaps(unittest.TestCase):
                          ("x = if high != low\n    (close - open) / (high - low)", False),
                          ("var float x = na\nx := close > open ? close : x", True),
                          ("var float x = na\nx := close > open ? close / (high - low) : x", False),
+                         ("v = math.sign(volume)\nq = math.pow(ta.atr(3) / close / v, 2)\nif v == 0\n    q := 1 / v\n"
+                          "x = math.sqrt(ta.atr(3) / close)\nif q > 0\n    x := 1 / q", False),       # `q` can come first
                          ("x = 0.0\nx := nz(x[1]) + (close - open) / (high - low)", False)):
             with self.subTest(body):
                 t = pine.translate(script(body + "\nif ta.sma(x, 3) > 0.2" + BUY + SELL, 5))
@@ -651,6 +653,14 @@ class Chain(unittest.TestCase):
                 run = pine_interp.run(text, df)
                 for engine in tools.ENGINES:
                     self.assertEqual(tools.weir_trades(t.make(), df, engine), (run.trades, run.open), f"{n} branches")
+
+    def test_a_window_over_a_long_one(self):
+        for last, ok in (("close", True), ("close / (close - open)", False)):
+            for n in (20, 60, 260):
+                rows = "".join(f"else if close > {300 - k}\n    x := {k}.0\n" for k in range(n))
+                t = pine.translate(script(f"x = close\nif close > 400\n    x := 1.0\n{rows}else\n    x := {last}\n"
+                                          f"y = ta.sma(x, 3)\nif y > 5" + BUY + SELL))
+                self.assertEqual(t.ok, ok, f"{n}: {t.report()}")
 
     def test_every_length_says_the_same(self):
         """Chains in loops, inside each other and as values: the short forms, the long one and the interpreter agree."""
