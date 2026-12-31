@@ -22,6 +22,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "python"))
 
 from weir import pine  # noqa: E402
+from weir.pine.lexer import normal  # noqa: E402
 
 MANIFEST = os.path.join(HERE, "pine", "real_corpus.json")
 # facts the scripts don't state, the same for every one: what is measured is the importer, not the market
@@ -53,7 +54,8 @@ def held() -> dict:
         if name.endswith((".pine", ".txt")):
             with open(os.path.join(folder, name), "rb") as f:
                 data = f.read()
-            out[hashlib.sha256(data).hexdigest()] = data.decode("utf-8")
+            text = normal(data.decode("utf-8"))        # the same script, however it was saved
+            out[hashlib.sha256(text.encode()).hexdigest()] = text
     return out
 
 

@@ -526,6 +526,45 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(main(["check", self.path("a b.py")]), 0)
         self.assertEqual(weir(self.script)[0], 0)          # again: nobody edited it
 
+    def test_line_endings_change_nothing(self):
+        """The same script saved on Windows, on an old Mac or with a byte-order mark: the same file, hash and messages."""
+        text = tools.corpus()["reversal.pine"].replace("\r\n", "\n").removeprefix("\ufeff")
+        wrong = text + 'if close > open\n\tstrategy.cancel("Long")\n'
+        want = pine.translate(text, name="a b.pine")
+        refused = pine.translate(wrong, name="a b.pine").report()
+        self.assertIn(f"sha256 {hashlib.sha256(text.encode()).hexdigest()}", want.source)
+        for start, end in (("", "\r\n"), ("", "\r"), ("\ufeff", "\n"), ("\ufeff", "\r\n")):
+            with self.subTest(start=start, end=end):
+                saved, bad = start + text.replace("\n", end), start + wrong.replace("\n", end)
+                self.assertEqual(pine.translate(saved, name="a b.pine").source, want.source)
+                self.assertEqual(pine.translate(bad, name="a b.pine").report(), refused)
+                with open(self.script, "w", encoding="utf-8", newline="") as f:
+                    f.write(saved)
+                self.assertEqual(weir(self.script)[0], 0)
+                with open(self.path("a b.py"), "rb") as f:
+                    self.assertEqual(f.read(), want.source.encode())
+                self.assertEqual(weir("-", stdin=saved.encode())[1].split("\n")[1:], want.source.split("\n")[1:])
+                with open(self.script, "w", encoding="utf-8", newline="") as f:
+                    f.write(bad)
+                self.assertEqual(weir(self.script)[2], refused + "\n")
+
+    def test_an_output_whose_line_endings_changed_is_not_an_edit(self):
+        self.assertEqual(weir(self.script, "--map")[0], 0)
+        for name in ("a b.py", "a b.map.json"):
+            with open(self.path(name), "rb") as f:
+                data = f.read()
+            self.assertNotIn(b"\r", data)
+            with open(self.path(name), "wb") as f:
+                f.write(data.replace(b"\n", b"\r\n"))
+        self.assertEqual(weir(self.script, "--map")[0], 0)
+
+    def test_standard_output_is_the_file(self):
+        env = {**os.environ, "PYTHONPATH": os.path.join(HERE, "..", "python"), "PYTHONIOENCODING": "cp1252"}
+        self.assertEqual(weir(self.script)[0], 0)
+        run = subprocess.run([sys.executable, "-m", "weir", "import-pine", self.script, "-o", "-"], capture_output=True, env=env)
+        with open(self.path("a b.py"), "rb") as f:
+            self.assertEqual(run.stdout, f.read())
+
     def test_a_file_edited_by_hand_is_kept(self):
         weir(self.script)
         for text in (self.read("a b.py") + "# mine\n", "print('something else')\n"):

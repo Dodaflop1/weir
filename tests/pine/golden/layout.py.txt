@@ -1,5 +1,5 @@
 # Imported by `weir import-pine` 1 from layout.pine
-# (Pine v5, sha256 6448721ceac1948569250837379a32b08c1b3a2d8b9b2dc8765a6f2477f5ca06).
+# (Pine v5, sha256 8faa341be4a67e4444f1aaa34133416376485eebbf9224ff73e476aff69f8c15).
 # Options: none.
 # Translated: 5 of 5 statements that reach an order; 0 display statements dropped.
 # Validated against TradingView: no (run with --bars and --trades).

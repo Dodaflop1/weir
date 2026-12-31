@@ -54,11 +54,15 @@ class PineSyntaxError(Exception):
         self.message, self.span, self.label, self.code = message, span, label, code
 
 
+def normal(source: str) -> str:
+    """The script's text as every system and editor means it: ``\\n`` line endings and no byte-order mark."""
+    return source.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+
+
 def source_lines(source: str) -> list[str]:
     """The script's lines as the lexer and the reports number them: any line ending, no byte-order mark, a tab
     as four spaces."""
-    text = source.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
-    return text.replace("\t", "    ").split("\n")
+    return normal(source).replace("\t", "    ").split("\n")
 
 
 def find_version(lines: list[str]) -> tuple[int | None, int]:
