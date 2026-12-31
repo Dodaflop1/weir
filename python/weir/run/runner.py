@@ -1225,6 +1225,8 @@ class Runner:
         due = [now + (PATIENCE_US if not self._simulated else 86_400_000_000)]
         if self._dead_man() is not None:
             due.append(max(now, self._dead_man()) + 1)
+        if self._simulated and not self._paper and self._desk.due() is not None:
+            due.append(max(now, self._desk.due()) + 1)
         if self._held:
             due.append(self._held[0][0])
         a = self.assembler

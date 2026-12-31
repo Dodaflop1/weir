@@ -567,6 +567,9 @@ Technical choices, not owner decisions:
 32. **`positions()` may lag.** The contract gives a venue five seconds to have an execution in its positions. The run allows for its own latest executions as it does for late reports, and a step later what the account held must still add up.
 33. **An entry's size is what it was sent with.** `amend` takes what is still to fill, so it is only used for the price of an entry, never to bring back what a late report hasn't told yet. A stop or a target is compared with that in mind.
 34. **An order without an answer isn't taken for one at the venue.** A stop that was written down and perhaps never sent is sent again, under its id, also by a halt.
+35. **One question decides whether a position is protected:** do the stops in the venue's own list cover it? The run asks at every step, after every change of a stop, and as a halt begins. What is on its way (a late position, a closing order, a report) explains a gap for five seconds. Then the stop is placed again, and if the venue doesn't list it after that, decision 5 applies. A position whose strategy gives it no stop isn't asked about.
+36. **An amendment is looked up right after it is sent.** One for an order the venue hasn't accepted yet does nothing, so the order is replaced. One for an order that was over by then changes nothing in the record.
+37. **Beside other positions on the account a stop that filled can't be told from one that is gone.** It isn't put back, since it could close what others hold. The run says so once (`untold`), and warns with W0985 that the position may be without its stop. It doesn't halt: decision 6 closes nothing in doubt.
 
 ### Owner's decisions, 31 December 2026
 
@@ -594,6 +597,7 @@ An order is *open* from the moment it is written down until its end is told: all
 | The stop rests | the stop, for the whole book | the position is closed |
 | The stop's level or size changes, the venue can amend | the stop, before and after | |
 | The same, and it can't | the old stop until the new one is sent; both can only make the position smaller | the old one's cancel |
+| The stop is gone from the venue's list, or covers a part only | what is left of it, for up to five seconds after the run sees it; then a new one. If the venue doesn't list that either, the run halts and closes the position | |
 | An exit, the closing half of a reversal, or a `sync` order is sent | that order, and the stop | the position is closed |
 | That order is refused, too late, or over with a position left | the stop, and a new `sync` order: at once, or at the next step after a refusal | |
 | The venue refuses the stop, or ends it four times in a bar | the stop before it, if there was one, is placed again. The run halts and closes the position. **If the venue takes neither: nothing.** The halt says so in capitals, with W0985, and the next start or `weir halt` tries again | |
@@ -606,7 +610,7 @@ The last stop sent for a position is kept with its level, also over a restart, a
 1. **A loss inside a bar.** Limits are looked at when a bar closes.
 2. **A position whose stop the venue won't take, and that it won't let the run close.** The halt says `WITHOUT A STOP AT THE VENUE`.
 3. **A venue that refuses a stop only after the run is over.** A halt listens for about a second after it placed one.
-4. **An entry that fills just as an ordinary stop cancels it.** It has no stop until the run goes on, and the record says so.
+4. **An entry that fills just as an ordinary stop cancels it,** or as the run halts. It has no stop until the run goes on, and the record says so; a halt also warns (W0985).
 5. **Anything else in the run's instruments, with `dedicated=False`.** Positions and reduce-only orders are the whole account's: an order that closes the run's position and its stop can both fill, and sell what others hold. A lost report can keep an instrument from opening anything (`untold`). Two runs of the same program on the same instrument even share order ids. A venue's own dead man's timer is the account's in any case, and so is the equity the loss limits read.
 6. **An entry that fills far from the close it was decided on.** Its value is worked out at that close.
 7. **A connector that fails with an error other than a lost connection.** The process ends, not halted, with its stops still at the venue.

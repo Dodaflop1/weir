@@ -1145,9 +1145,15 @@ would have been halted."""
 EXPLANATIONS["W0985"] = """Runtime warning: a position at the broker has no stop.
 
 The strategy gives the position a stop, and the broker doesn't have it. Either
-the broker refused the stop, or ended it four times within one bar. The run then
-halts (W0947) and closes that position. Or the run halted for another reason and
-couldn't place the stop.
+the broker refused the stop, or ended it four times within one bar, or its list
+of open orders lacked the stop, or a part of it, for five seconds and placing it
+again didn't help. The run then halts (W0947) and closes that position. Or the
+run halted for another reason and couldn't place the stop, or doesn't know its
+level yet.
+
+With other positions on the account (`dedicated=False`) the run can't tell a stop
+that filled from one that is gone. It then says that the position *may* be
+without its stop, and goes on.
 
 The warning names the position, and says what the broker did. Look at the
 account now: if the position is still open, close it or place a stop yourself.

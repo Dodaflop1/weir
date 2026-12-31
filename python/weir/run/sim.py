@@ -38,7 +38,8 @@ class Faults:
 
     * Orders: ``latency`` (an order's way there), ``partial`` (filled in two or three pieces, up to bars apart),
       ``reject``, ``cancel`` (the venue ends an order by itself).
-    * Reports: ``positions_lag`` (how long ``positions`` is without an execution), ``report_latency``, ``duplicate`` (told twice), ``reorder`` (told after later ones).
+    * Reports: ``positions_lag`` (how long ``positions`` is without an execution), ``report_latency``, ``duplicate``
+      (told twice), ``reorder`` (told after later ones).
     * Bars: ``late`` (after the next one), ``repeat``, ``missing`` (the venue traded, and the bar never comes),
       ``revised`` (told again with another close).
     * The connection: ``disconnect`` (a chance per bar) for ``disconnect_for``; ``hang`` names a call that never gives

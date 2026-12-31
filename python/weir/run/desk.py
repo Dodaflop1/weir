@@ -71,6 +71,8 @@ class _Instrument:
     refused: set = field(default_factory=set)    # bases it refused since then
     trouble: tuple = ()           # why an order couldn't be placed, and the side of one that closes
     naked: str = ""               # why the stop couldn't be
+    lacking: int | None = None    # when the position was first seen to be short of its stop
+    mended: bool = False          # whether the stop was placed again since then
     queued: bool = False          # an order that opens waits for older ones to be over: it is sent between two steps
     closes: bool = False          # a halt closes it
     guard: Order | None = None    # the last stop sent for the position the book holds
@@ -141,6 +143,7 @@ class Desk:
         self.again = False        # a call failed: look at the venue and try once more,
         self.again_at = 0         # not before this time
         self.failed = None        # how it failed, once it was told
+        self.watch_at = None      # when to see whether a position still lacks its stop
         self.behind = False       # older bars are still coming: nothing is sent for them
         self.beat = self.told = None
         self.first_equity = self.session_equity = self.session = self.last_equity = None
@@ -326,25 +329,107 @@ class Desk:
                            "stop, and is closed", x.t, flatten=frozenset([x.name]))
 
     def _bared(self, x) -> str:
-        """Why a position has no stop, if the venue didn't take it, once it is told."""
-        why, x.naked = x.naked, ""
-        if not why or x.flat(x.book):
+        """Why a position lacks its stop, or a part of it, once that is told. The question is always the same: do the
+        stops the venue lists cover the position? What is on its way explains a gap for ``LAG_US``, and no longer. Then
+        the stop is placed again, and if that can't be done either, the position is bare."""
+        if x.flat(x.book) or not (x.naked or not self.behind and self._short(x)):
+            x.naked, x.lacking, x.mended = "", None, False
+            return ""
+        now = self.run._time()
+        x.lacking = now if x.lacking is None else x.lacking
+        late = now - x.lacking >= LAG_US
+        if not x.naked and not late:
+            self._watch(x.lacking + LAG_US)
             return ""
         try:
-            q = call("positions", self.broker.positions).get(x.name, ZERO)
+            q, needs = self._needs(x)
+            if x.naked and not late and self._moving(x):  # what the venue says may be of a moment ago
+                self._watch(now + AGAIN_US)
+                return ""
+            if needs <= (ZERO if x.naked else self._there(x)) + SAME * x.most:  # what filled is told soon
+                x.naked = ""
+                self._watch(now + LAG_US)
+                return ""
         except (ConnectionError, TimeoutError) as e:
-            x.naked = why  # asked again
             self._failed(e)
             return ""
-        if self._moving(x):  # what the venue says may be of a moment ago
-            x.naked = why
-            self.again, self.again_at = True, max(self.again_at, self.run._time() + AGAIN_US)
-            return ""
-        if _sign(q) != _sign(x.book):
-            return ""
+        why = x.naked
+        if not why:
+            if self._unclear(x, q):
+                return ""
+            first, x.mended = not x.mended, True
+            self._recount(x)
+            self._arrange(x, between=True)
+            try:
+                self.refresh()
+            except (ConnectionError, TimeoutError) as e:
+                self._failed(e)
+            there = self._there(x)
+            if self.again or there >= abs(x.book) - SAME * x.most:
+                return ""
+            if first and self._doubts(x):  # one just sent that isn't listed may have filled at once
+                self._watch(now + LAG_US)
+                return ""
+            why = f"the venue lists a stop for {_text(there)} of it alone" if there else "the venue doesn't list one"
+        x.naked = ""
         self.run._warn(f"W0985: {_text(x.book)} of {x.name} is without its stop: {why}")
         self.run._event("unprotected", x.t, x.name, f"{_text(x.book)} of {x.name} IS WITHOUT ITS STOP: {why}")
         return why
+
+    def _watch(self, at) -> None:
+        self.watch_at = at if self.watch_at is None else min(at, self.watch_at)
+
+    def due(self) -> int | None:
+        """When the desk has to look again, if nothing comes before."""
+        return None if self.behind or self.again else self.watch_at
+
+    def _guarding(self, x) -> list:
+        """The ids of its stops that may be at the venue, of the side that closes the position."""
+        return [i for i, o in self.open.items() if o.instrument == x.name and o.type == "stop" and o.reduce_only
+                and i not in self.cancelled and i not in self.unsure and (o.side == "sell") == (x.book > 0)]
+
+    def _there(self, x) -> Decimal:
+        """How much of the position the stops at the venue close, by its own list."""
+        return sum((self.working[i].left for i in self._guarding(x) if i in self.working), ZERO)
+
+    def _short(self, x) -> bool:
+        """Whether the position should have a stop, and the venue's don't cover it."""
+        return self.stops and x.t is not None and self._there(x) < abs(x.book) - SAME * x.most and any(
+            o.type == "stop" and o.reduce_only for o in self._wanted(x))
+
+    def _needs(self, x) -> tuple:
+        """The venue's position, and how much of the book is still held there: a stop may have filled, and its report be
+        on the way. The run's latest executions may not be in it yet."""
+        now, side = call("time", self.broker.time), _sign(x.book)
+        q = call("positions", self.broker.positions).get(x.name, ZERO)
+        late = sum((n * side for at, n in self._own(x) if at >= now - LAG_US and n * side > 0), ZERO)
+        return q, min(abs(x.book), max(q * side, ZERO) + late)
+
+    def _doubts(self, x) -> list:
+        """Its stops that may have filled without a word: the venue doesn't list them, or lists less than is left."""
+        return [i for i in self._guarding(x) if i not in self.working or self._untold(self.working[i]) > 0]
+
+    def _unclear(self, x, q) -> bool:
+        """Beside other positions on the account, a stop that filled can't be told from one that is gone. It isn't put
+        back, since it could close what others hold. That is told once."""
+        doubts = self._doubts(x)
+        if self.dedicated or not doubts or abs(q - x.book) <= SAME * max(x.most, abs(q)):
+            return False
+        for i in doubts:
+            if i not in self.told_of:
+                self._tell_untold(x, i, q)
+                self.run._warn(f"W0985: {_text(x.book)} of {x.name} may be without its stop: the venue doesn't say how "
+                               f"the stop order {i} ended")
+        return True
+
+    def _recount(self, x) -> None:
+        """The venue still holds the position, so what it doesn't list of a stop didn't fill: it is gone, or an
+        amendment was lost."""
+        for i in self._doubts(x):
+            if i in self.working:
+                self.total[i] = self.filled.get(i, ZERO) + self.working[i].left
+            else:
+                self._over(i)
 
     # --- a step (§3.1, steps 5 and 7) ----------------------------------------------------------
     def step(self, t: int, ends: dict, orders: list, models: dict, rebalancing: bool = False) -> None:
@@ -437,8 +522,9 @@ class Desk:
     def _forget(self) -> None:
         """An order the venue doesn't list, and whose end wasn't told, may have filled: nothing opens while it may. If a
         step later the venue's position is the book, it did nothing that isn't told, and is over."""
-        if any(i in self.unsure or i in self.cancelled for i in self.open):
-            self.refresh()  # one sent, or a cancel, still without an answer
+        if any(i in self.unsure or i in self.cancelled for i in self.open) or self.stops and any(
+                not x.flat(x.book) for x in self.instruments.values()):
+            self.refresh()  # one sent, or a cancel, still without an answer; or a stop, to see that it is there
         now = call("time", self.broker.time) if self.absent else 0
         old = [i for i, (t, at) in self.absent.items()
                if t != self.of(self.open[i].instrument).t and now - at > LAG_US]
@@ -451,13 +537,17 @@ class Desk:
             if abs(q - x.book) <= SAME * max(x.most, abs(q)):
                 self._over(i)
             elif i not in self.told_of:
-                self.told_of.add(i)
-                o = self.open[i]
-                what = "THE STOP MAY HAVE FILLED, AND ISN'T PUT BACK" if o.type == "stop" and o.reduce_only else (
-                    "THE ORDER MAY HAVE FILLED" if o.reduce_only else f"NOTHING NEW IS OPENED IN {x.name}")
-                self.run._event("untold", x.t, x.name, f"{what}, until the venue says how the {o.reason} order {i} ended, "
-                                f"which it doesn't list any more. It holds {_text(q)} of {x.name}, and by this record "
-                                f"the run holds {_text(x.book)}. With other positions on the account the run can't tell")
+                self._tell_untold(x, i, q)
+
+    def _tell_untold(self, x, i, q) -> None:
+        self.told_of.add(i)
+        o = self.open[i]
+        what = "THE STOP MAY HAVE FILLED, AND ISN'T PUT BACK" if o.type == "stop" and o.reduce_only else (
+            "THE ORDER MAY HAVE FILLED" if o.reduce_only else f"NOTHING NEW IS OPENED IN {x.name}")
+        self.run._event("untold", x.t, x.name, f"{what}, until the venue says how the {o.reason} order {i} ended, "
+                        f"which it doesn't list {'in full' if i in self.working else 'any more'}. It holds {_text(q)} of "
+                        f"{x.name}, and by this record the run holds {_text(x.book)}. With other positions on the "
+                        "account the run can't tell")
 
     def _failed(self, e) -> None:
         if str(e) != self.failed:  # told once, however often it is tried
@@ -764,7 +854,10 @@ class Desk:
                     continue
                 w = next((w for w in self._mine(x) if (w.base, w.order.reduce_only) == (base, reduces)
                           and not w.cancelling), None)
-                if w is None:
+                if w is None and o.type == "stop" and o.reduce_only and any(
+                        i not in self.working for i in self._doubts(x)):
+                    self._watch(self.run._time() + LAG_US)  # one may just have filled: `_bared` finds out
+                elif w is None:
                     self._place(x, base, o)
                 elif w.order.type != "market" and not self._same(w, o):
                     self._change(x, base, w, o)
@@ -920,11 +1013,7 @@ class Desk:
         """A working order whose level or quantity moved: amended where the venue can, else cancelled and placed
         under the next id."""
         if not (self.broker.capabilities.amend and w.order.type == o.type and o.type != "stop_limit"):
-            if not o.reduce_only:  # the new one waits for the cancel
-                self._cancel(w)
-            self._place(x, base, o)
-            if o.reduce_only and base not in x.refused:  # never without one; two of them can't open anything
-                self._cancel(w)
+            self._replace(x, base, w, o)
             return
         untold = self._untold(w)
         left = w.left if not o.reduce_only else max(Decimal(o.qty) - untold, ZERO)
@@ -938,10 +1027,24 @@ class Desk:
         # what filled before the change reached the venue comes on top of the new quantity
         self.most_of[w.order.id] = max(self.most_of.get(w.order.id, ZERO), self.filled.get(w.order.id, ZERO)
                                        + untold + w.left + left)
-        self.total[w.order.id] = self.filled.get(w.order.id, ZERO) + untold + left
-        w.left = left
+        now = next((s for s in call("open_orders", self.broker.open_orders) if s.order.id == w.order.id), None)
+        if now is not None:  # else it was over by then, which is told soon: nothing of it is left to count on
+            if ("qty" in change and Decimal(now.left) == w.left
+                    or "price" in change and Decimal(now.order.price) != Decimal(o.price)):
+                self._replace(x, base, w, o)  # it did nothing: the order hasn't arrived there yet
+                return
+            self.total[w.order.id] = self.filled.get(w.order.id, ZERO) + untold + left
+            w.left = left
         w.order = self.sent[w.order.id] = self.open[w.order.id] = replace(w.order, price=o.price)
         self._guards(w.order)
+
+    def _replace(self, x, base, w, o) -> None:
+        if not o.reduce_only:  # the new one waits for the cancel
+            self._cancel(w)
+        self._place(x, base, o)
+        if o.reduce_only and any(v is not w and (v.base, v.order.reduce_only) == (base, True) and not v.cancelling
+                                 for v in self._mine(x)):  # never without one; two of them can't open anything
+            self._cancel(w)
 
     # --- between steps -------------------------------------------------------------------------
     def look(self) -> None:
@@ -959,6 +1062,15 @@ class Desk:
             self._failed(e)
         if self.again and not self.behind and now >= self.again_at:
             self.retry()
+        elif self.due() is not None and now >= self.watch_at:
+            self.watch_at = None
+            try:
+                self.refresh()
+            except (ConnectionError, TimeoutError) as e:
+                self._failed(e)
+                return
+            for x in list(self.instruments.values()):
+                self._naked(x)
 
     def clocks(self) -> None:
         """Refuse to trade by a clock that isn't the venue's. Replayed bars have no clock to compare."""
@@ -1053,9 +1165,8 @@ class Desk:
                                 "on: an entry filled as it was being cancelled")
 
     def _stop(self, x) -> bool:
-        """Whether the position has a stop at the venue. One without an answer isn't known to be there."""
-        return any(o.type == "stop" and o.reduce_only and i in self.working and i not in self.cancelled
-                   and (o.side == "sell") == (x.book > 0) for i, o in self.open.items() if o.instrument == x.name)
+        """Whether the stops at the venue cover the position. One without an answer isn't known to be there."""
+        return self._there(x) >= abs(x.book) - SAME * x.most
 
     def left_working(self) -> str:
         """The entries that may still fill at the venue once nobody follows them, in words."""
@@ -1085,6 +1196,8 @@ class Desk:
                 x.refused, x.dropped = set(), {}
             elif step:
                 self._trying(problems, x.name, self._judge, x)
+
+        self._trying(problems, "venue", self.refresh)  # the stops that are there, not those the run remembers
 
         def left():
             return [i for i, o in self.open.items() if not o.reduce_only or self.of(o.instrument).closes]
@@ -1139,12 +1252,14 @@ class Desk:
         if any(o.type == "market" and o.reduce_only and i not in self.cancelled and i not in self.unsure for i, o in self.open.items()
                if o.instrument == x.name):
             return ", which an order on its way closes"
-        if x.guard is not None or any(o["type"] == "stop" and o["reason"] != "entry" for o in x.wants):
+        if self.stops or x.guard is not None or any(o["type"] == "stop" and o["reason"] != "entry" for o in x.wants):
             self.bare.append(x.name)
-        return " WITHOUT A STOP AT THE VENUE"
+        there = self._there(x)
+        return f" WITH A STOP FOR {_text(there)} OF IT ALONE" if there else " WITHOUT A STOP AT THE VENUE"
 
     def _protect(self, x) -> None:
-        """Place the stop of a position that has none: the latest step's, or the last one there was."""
+        """Place the stop of a position that has none, or one for a part of it: the latest step's, or the last one there
+        was."""
         if x.flat(x.book) or self._stop(x):
             return
         side = -_sign(x.book)
@@ -1154,10 +1269,18 @@ class Desk:
                     self.cancelled and Decimal(o.qty) == abs(x.book):
                 self._send(o)
                 return
+        if self._doubts(x):
+            q, needs = self._needs(x)
+            if needs <= self._there(x) + SAME * x.most or self._unclear(x, q):
+                return
+            self._recount(x)
+        old = [self.working[i] for i in self._guarding(x) if i in self.working]
         stops = [self._order(o, x, side, abs(x.book), reduce_only=True) for o in x.wants
                  if o["type"] == "stop" and o["reason"] != "entry" and o["side"] == _side(side)]
         for o in (stops or self._kept(x))[:1]:
             self._place(x, o.id.partition(".")[0], replace(o, link=None))
+            for w in old if self._there(x) - sum((w.left for w in old), ZERO) >= abs(x.book) else ():
+                self._cancel(w)
 
     @staticmethod
     def _trying(problems, about, fn, *args) -> bool:

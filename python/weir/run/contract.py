@@ -153,10 +153,11 @@ class Broker(Protocol):
     the venue raises ``ConnectionError`` or ``TimeoutError``, and the runner tries again; any other error stops the run.
 
     ``submit`` does nothing for an id the venue already has, whatever became of that order. ``cancel`` and ``amend`` do
-    nothing for an order that isn't working any more. ``amend``'s ``qty`` is what is still to fill,
-    never the whole order with what has filled already; None leaves it as it is. ``positions`` has every execution
-    within ``POSITIONS_LAG_S`` (5 seconds). After
-    ``connect``, and after a ``reconnected`` notice, ``poll`` reports the executions and outcomes again, also those it
+    nothing for an order that isn't working any more, and ``amend`` nothing for one the venue hasn't accepted yet: the
+    run looks at ``open_orders`` right after, and sends another order if nothing changed. So ``open_orders`` has an
+    order once ``submit`` gave back, and what ``amend`` changed once that did. ``amend``'s ``qty`` is what is still to
+    fill, never the whole order with what has filled already; None leaves it as it is. ``positions`` has every
+    execution within ``POSITIONS_LAG_S`` (5 seconds). After ``connect``, and after a ``reconnected`` notice, ``poll`` reports the executions and outcomes again, also those it
     gave before, since the runner may have died before it wrote them down; it drops the ones it has. ``positions`` is
     signed, and it and ``open_orders`` are the whole account's: with what isn't the run's own, under the ids the venue
     has for it. An object that is a ``BarSource`` too gives its bars and its events from one ``poll``."""
