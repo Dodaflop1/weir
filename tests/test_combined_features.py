@@ -1,21 +1,28 @@
 """Features of different designs in one program: what each design's own tests can't see (written for the rehearsal
 of the merges after 0.9.0)."""
 
+import functools
 import os
 import sys
 import tempfile
 import unittest
-import warnings
+from unittest import mock
 
 import numpy as np
 import pandas as pd
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import test_scaling as sc  # noqa: E402
+import test_trade_state as ts  # noqa: E402
 import weir  # noqa: E402
+from test_broker_dividends import ENGINES, quiet, same, swept, with_dividends  # noqa: E402
 from weir import (Orders, Price, Time, TrainingSet, Weights, lag, portfolio, rolling_mean, strategy,  # noqa: E402
                   training_set, units, where)
+from weir import from_entry, leg  # noqa: E402
 from weir.labels import fwd_return  # noqa: E402
+from weir.orders import Strategy  # noqa: E402
 from weir.reconcile import SimBroker, reconcile  # noqa: E402
 
 
@@ -47,6 +54,81 @@ class ReconcileRefuses(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "`pf` is paid cash dividends"):
             SimBroker().fills(pf, log.assign(symbol="A"))
+
+
+    def test_scaling(self):
+        @strategy(size=units(10))
+        def legs(t: Time, open: Price, high: Price, low: Price, close: Price):
+            return Orders(entry=where(close > rolling_mean(close, 5), 1.0, -1.0), stop=from_entry(-0.05),
+                          target=[leg(from_entry(0.01), 0.5), leg(from_entry(0.02))])
+
+        with self.assertRaisesRegex(ValueError, "`legs` adds to its trades or closes them in parts"):
+            SimBroker().fills(legs, bars())
+
+
+def dividend_cases():
+    """0036's random strategies (sizes, lots, rules that read the trade, adds, parts and legs), paid 0020's dividends."""
+    for module, base, seeds in ((sc, 7_000, range(48)), (ts, 5_000, range(24))):
+        for seed in seeds:
+            sp = module.draw(base + seed)
+            with mock.patch.object(ts, "Strategy", functools.partial(Strategy, dividends="cash")):
+                s = ts.build(sp, "read" if seed % 3 else "none")
+            rng = np.random.default_rng(seed)
+            df = ts.frame(np.random.default_rng(base + seed + 7), 260, sp)
+            df.index = pd.date_range("2024-01-01", periods=len(df), freq="1h", tz="UTC")
+            df = with_dividends(ts.with_time(s, df if "_split" in df else df.assign(_split=1.0)), rng)
+            yield (module.__name__, seed), sp, s, df
+
+
+class DividendsOnTheOrderLayer(unittest.TestCase):
+    """0020's phase 4 with 0036's phases 3 to 5: neither design's text says how they meet."""
+
+    def test_engines_tables_and_states(self):
+        paid = parts = 0
+        for label, sp, s, df in dividend_cases():
+            with self.subTest(label):
+                out = [quiet(s.backtest, df, engine=e) for e in ENGINES]
+                for r in out[1:]:
+                    self.assertTrue(same(r.bars.to_numpy(dtype=float), out[0].bars.to_numpy(dtype=float)))
+                r, t = out[-1], out[-1].trades
+                r.costs()
+                self.assertEqual(len(quiet(r.excursions, df)), len(t))
+                self.assertEqual(int(swept(s, df)["trades"]), len(t))
+                paid += int((t["dividends"] != 0.0).sum())
+                # closed trades' P&L is the change of the cash while flat, their dividends in it
+                b = r.bars
+                pnl = sum(b[c].fillna(0.0) for c in b if c == "trade_pnl" or c.startswith("exit") and c.endswith("_pnl"))
+                flat = (b["position"] == 0.0).to_numpy()
+                if sp["block"] != "financing":
+                    np.testing.assert_allclose(b["cash"][flat], s.capital + pnl.cumsum()[flat], atol=1e-6)
+                if "entries" in t:
+                    parts += int(((t["exit_fills"] > 1) & (t["dividends"] != 0.0)).sum())
+                    if sp["block"] not in ("financing", "split"):  # what no entry owns (0036, D13) is left out of these
+                        pieces = r.trades_by_entry().groupby("trade")["pnl"].sum()
+                        np.testing.assert_allclose(pieces + t["dividends"], t["pnl"], atol=1e-6)
+                for k in (97, 180):
+                    states = []
+                    for a, z in zip(ENGINES, reversed(ENGINES)):
+                        live = s.live(engine=a)
+                        quiet(live.warmup, df.iloc[:k])
+                        states.append(live.state_bytes())
+                        rest = quiet(weir.load_state(s, states[-1], engine=z).warmup, df.iloc[k:])
+                        self.assertTrue(same(sc.matrix(rest), sc.matrix(r)[k:]))
+                    self.assertEqual(states[0], states[-1])
+        self.assertGreater(min(paid, parts), 100, (paid, parts))
+
+    def test_the_trade_reads_its_dividends(self):
+        """``trade.open_pnl`` has the dividends paid, so on every bar the closed P&L and it are the equity's change."""
+        for label, sp, s, df in dividend_cases():
+            if sp["block"] == "financing" or not any(n.op == "trade" for n in s.ir.nodes) or "scale" in sp:
+                continue
+            with self.subTest(label):
+                f = ts.trade_fields(s, df)
+                b = quiet(s.backtest, df, engine="python").bars
+                held = (b["position"] != 0.0) & f["open_pnl"].notna().to_numpy()
+                closed = sum(b[c].fillna(0.0) for c in b if c == "trade_pnl" or c.startswith("exit") and c.endswith("_pnl"))
+                got = s.capital + closed.cumsum()[held] + f["open_pnl"].to_numpy()[held.to_numpy()]
+                np.testing.assert_allclose(got, b["equity"][held], atol=1e-6)
 
 
 class TrackedDatasets(unittest.TestCase):

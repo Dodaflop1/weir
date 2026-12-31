@@ -762,6 +762,21 @@ class _ScaledWalker(_Walker):
         px, adverse = self.units(px), (self.br.adv if adverse != adverse else self.units(adverse))
         raw = px - (1.0 if q > 0.0 else -1.0) * adverse
         self.check_fill(t, min(max(raw, self.l[t]), self.h[t]) if abs(raw - px) < math.inf else raw)
+        return self._first_touch(points, raw)
+
+    def _account_until(self, points, t, slot, side):
+        """As the base class's; but a leg's exit can break a rule by what it books (a short's dividends or its costs, on
+        a segment in the position's favour): the rest is then flattened there, at the leg's price."""
+        fills = [f for f in self.events if f.bar == t]
+        if len(fills) > 1 and fills[-2].slot >= 0 and fills[-2].reason in (engine_py.STOP, engine_py.TARGET):
+            raw = self.units(self.col("rule_fill")[t])
+            if abs(self._raw(fills[-2]) - raw) <= 1e-9 * max(abs(raw), 1.0):
+                self.check_fill(t, raw)
+                return self._first_touch(points, raw)
+        return super()._account_until(points, t, slot, side)
+
+    @staticmethod
+    def _first_touch(points, raw) -> tuple:
         near = 1e-9 * max(abs(raw), 1.0)
         for k in range(len(points)):
             if abs(points[k] - raw) <= near:
