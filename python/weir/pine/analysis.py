@@ -569,17 +569,19 @@ class Analyzer:
                 self.set(var, value if value is not None else nan(node.span), last.span)
             self.origin = outer
 
-        chain: list = []                         # the conditions that didn't hold, since the last `otherwise`
+        chain: list = []                         # the series conditions that didn't hold, since the last `otherwise`
+        counters: list = []                      # those on a loop's variable: Python's own, never part of an `otherwise`
+        left: Var | None = None                  # the last `otherwise`
         for i, (cond, block) in enumerate(node.branches):
             if len(chain) == CHAIN:              # one name for them, or each branch would repeat all those before it
-                e = E("var", data=self.path[len(path)][0], span=cond.span) if len(self.path) > len(path) + CHAIN else None
+                e = E("var", data=left, span=cond.span) if left is not None else None
                 for c in chain:
                     e_ = E("not", (E("var", data=c, span=c.span),), span=c.span)
                     e = e_ if e is None else E("and", (e, e_), span=c.span)
                 left = Var("otherwise", cond.span, always=chain[0].always, depth=len(path), loop=self.loops, made=True,
                            is_cond=True)
                 self.set(left, e, cond.span, declares=True, origin=node)
-                self.path, chain = (*path, (left, False)), []
+                self.path, chain = (*path, *((c, True) for c in counters), (left, False)), []
             origin, self.origin = self.origin, node
             c = self.ex(cond)
             self.origin = origin
@@ -600,9 +602,8 @@ class Analyzer:
                 self.reason = (words, cond.span)
             run(block)
             self.path = (*before, (cv, True))
-            if not cv.loop_only:
-                chain.append(cv)
-            elif len(self.path) - len(path) > MAX_CHAIN:       # each becomes Python's own, inside the one before
+            (counters if cv.loop_only else chain).append(cv)
+            if len(counters) > MAX_CHAIN:        # each becomes Python's own, inside the one before
                 raise PineSyntaxError(f"more than {MAX_CHAIN} `else if` on a loop's variable", cond.span,
                                       "too long to write out", "P0106")
         else:

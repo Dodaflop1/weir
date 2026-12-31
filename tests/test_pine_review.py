@@ -21,7 +21,7 @@ import pandas as pd  # noqa: E402
 import pine_interp  # noqa: E402
 import pine_tools as tools  # noqa: E402
 from weir import pine  # noqa: E402
-from weir.pine import ssa  # noqa: E402
+from weir.pine import analysis, ssa  # noqa: E402
 from weir.pine import tables as T  # noqa: E402
 from weir.pine.importer import BROKEN  # noqa: E402
 
@@ -339,6 +339,9 @@ class Gaps(unittest.TestCase):
             f"ta.sma(high >= low ? {ranges} : 0, 3)": "refused", f"ta.sma(high == low ? {ranges} : 0, 3)": "refused",
             "ta.sma((close - open) / math.max(high - low, 0.01), 3)": "fine", "ta.sma(close / ta.sma(close, 5), 3)": "fine",
             "ta.sma(math.sqrt(math.abs(close - open)), 3)": "fine", "ta.sma(math.log(close / close[1]), 3)": "fine",
+            "ta.sma(close / (high - low + 0.01), 3)": "fine", "ta.sma(close / (close - open + 0.01), 3)": "refused",
+            "ta.sma((close - ta.lowest(9)) / (ta.highest(9) - ta.lowest(9) + 0.01), 3)": "fine",
+            "ta.sma(nz(ta.stoch(close, high, low, 14), 50), 3)": "fine",
             "ta.sma(ta.roc(close, 2), 3)": "fine", "ta.sma(ta.rsi(close, 5), 3)": "fine", "ta.sma(ta.change(close), 3)": "fine"}
         for text, want in cases.items():
             with self.subTest(text):
@@ -355,10 +358,27 @@ class Gaps(unittest.TestCase):
                          ("r = high - low\nflat = r == 0\nr := close - open\nx = flat ? 0 : (close - open) / r", False),
                          ("up = ta.rma(math.max(ta.change(close), 0), 5)\ndn = ta.rma(-math.min(ta.change(close), 0), 5)\n"
                           "x = dn == 0 ? 100 : up == 0 ? 0 : 100 - 100 / (1 + up / dn)", True),
+                         ("[m, u, l] = ta.bb(close, 20, 2)\nw = (u - l) / m\nx = w - ta.lowest(w, 50)", True),
+                         ("[m, u, l] = ta.kc(close, 20, 2)\nw = (u - l) / m\nx = w - ta.lowest(w, 50)", True),
+                         ("x = if high == low\n    0\nelse\n    (close - open) / (high - low)", True),
+                         ("x = if high == low\n    (close - open) / (high - low)\nelse\n    0", False),
+                         ("x = if high != low\n    (close - open) / (high - low)", False),
+                         ("var float x = na\nx := close > open ? close : x", True),
+                         ("var float x = na\nx := close > open ? close / (high - low) : x", False),
                          ("x = 0.0\nx := nz(x[1]) + (close - open) / (high - low)", False)):
             with self.subTest(body):
                 t = pine.translate(script(body + "\nif ta.sma(x, 3) > 0.2" + BUY + SELL, 5))
                 self.assertEqual(t.ok, ok, t.report())
+
+    def test_requests_that_begin_on_different_days(self):
+        ask = "request.security(syminfo.tickerid, 'D', {})"
+        for other, ok in (("ta.sma(close, 10)", False), ("open", True)):
+            text = script(f"a = {ask.format('close')}\nb = {ask.format(other)}\nx = close > open ? a : b\nif ta.highest(x, 50) > 0"
+                          + BUY + SELL)
+            t = pine.translate(text, bar="1h", calendar="24/7", tz="UTC")
+            self.assertEqual(t.ok, ok, t.report())
+        self.assertTrue(pine.translate(text.replace("open ? a : b", "open ? nz(a, close) : nz(b, close)"),
+                                       bar="1h", calendar="24/7", tz="UTC").ok)
 
     def test_what_counts_as_certain_is(self):
         """Random formulas on prices that stand still now and then: a value the importer holds for certain never goes
@@ -399,7 +419,7 @@ class Gaps(unittest.TestCase):
 def standing(seed):
     """Prices that stand still for one bar, or for a dozen, now and then."""
     r = np.random.default_rng(seed)
-    rows, last = [], 100.0
+    rows, last = [(100.0,) * 4] * int(r.choice((0, 0, 9))), 100.0
     while len(rows) < 240:
         if r.random() < 0.12:
             rows += [(last,) * 4] * int(r.choice((1, 2, 14)))
@@ -431,6 +451,9 @@ class Formula:
                 f"math.abs({a})", f"math.sqrt({a})", f"math.sqrt(math.abs({a}))", f"math.max({a}, {b})", f"math.min({a}, {b})",
                 f"-math.min({a}, 0)", f"math.log({a} / {b})", f"math.pow({a} / {b}, {r.choice(('2', '0.5', '-1', '3'))})",
                 f"nz({a})", f"nz({a}, {b})", f"ta.roc({a}, {n})", f"ta.valuewhen({a} > {b}, {b}, 0)", f"fixnan({a} / {b})",
+                f"math.abs({a}) + 0.01", f"{b} / (math.abs({a}) + 0.01)", f"({b}) / (close / open + (high - low) / close)",
+                f"if {a} == 0\n    0\nelse\n    {b} / {a}", f"if {a} > 0\n    {b} / {a}\nelse if {b} > 0\n    {a} / {b}\nelse\n    0",
+                f"if {a} > 0\n    {b}\nelse if {b} > 0\n    {a}", f"if {a} != 0\n    {b}\nelse\n    1 / {a}",
                 f"-{a}", f"na({a}) ? na : {a} + 1", f"{a}[{n}]", f"ta.sma({a}, {n})", f"ta.highest({a}, {n})"))
             names.append(f"v{i}")
             self.lines.append(f"v{i} = {e}")
@@ -441,7 +464,9 @@ class Formula:
                 self.lines.append(r.choice((
                     f"var float k{i} = {first}\nif {b} {r.choice(('> 0', '< 0.1'))}\n    k{i} := v{i}",
                     f"float k{i} = na\nk{i} := {b} > 0 ? v{i} : k{i}[1]", f"float k{i} = na\nk{i} := {b} > 0 ? v{i} : nz(k{i}[1], {a})",
-                    f"float k{i} = 0.0\nk{i} := nz(k{i}[1]) * 0.5 + v{i}")))
+                    f"float k{i} = 0.0\nk{i} := nz(k{i}[1]) * 0.5 + v{i}",
+                    f"var float k{i} = {first}\nk{i} := {b} > 0 ? v{i} : k{i}",
+                    f"[k{i}, m{i}, l{i}] = ta.dmi({n}, 3)", f"[m{i}, l{i}, k{i}] = ta.dmi({n}, 3)")))
                 names.append(f"k{i}")
         return "\n".join([*self.lines, f"x = {names[-1]} + 0"])
 
@@ -548,6 +573,65 @@ class Sizes(unittest.TestCase):
                     self.assertEqual({d.code for d in t.errors}, {"P0302"} if point == 20 and kind != "strategy.fixed" else set())
 
 
+class Chains:
+    """Random `else if` chains over `x` and `y`: on their own, in loops, inside each other and as values."""
+
+    def __init__(self, r):
+        self.r, self.lines, self.counters = r, [], []
+
+    def put(self, indent, text) -> None:
+        self.lines.append("    " * indent + text)
+
+    def condition(self) -> str:
+        r, i = self.r, self.r.choice(self.counters) if self.counters else None
+        level = r.randint(-6, 6) / 4
+        if i and r.random() < 0.3:
+            return f"{i} {r.choice(('==', '>', '<', '!='))} {r.randint(0, 3)}"
+        at = f"[{i}]" if i and r.random() < 0.8 else r.choice(("", "[1]"))
+        text = f"close{at} > open{at} + {level}" if r.random() < 0.7 else f"high{at} - low{at} < {abs(level) + 0.5}"
+        return f"{text} and {i} > 0" if i and r.random() < 0.15 else text
+
+    def chain(self, indent, depth) -> None:
+        r = self.r
+        for k in range(r.choice((2, 3, 9, 10, 13))):
+            self.put(indent, f"{'else ' if k else ''}if {self.condition()}")
+            if depth and r.random() < 0.12:
+                self.chain(indent + 1, depth - 1)
+            else:
+                self.put(indent + 1, r.choice((f"x := x + {k}", f"y := y + {k + 1}", f"x := {k}", "y := x + 1")))
+        if r.random() < 0.6:
+            self.put(indent, "else")
+            self.put(indent + 1, r.choice(("x := x - 1", "y := 2")))
+
+    def loop(self, indent, depth) -> None:
+        i = f"i{len(self.counters)}"
+        self.put(indent, f"for {i} = 0 to {self.r.randint(1, 2)}")
+        self.counters.append(i)
+        self.chain(indent + 1, 1)
+        if depth and self.r.random() < 0.4:
+            self.loop(indent + 1, depth - 1)
+        self.counters.pop()
+
+    def text(self) -> str:
+        self.put(0, "x = 0.0")
+        self.put(0, "y = 0.0")
+        for _ in range(self.r.randint(1, 2)):
+            kind = self.r.random()
+            if kind < 0.55:
+                self.loop(0, 1)
+            elif kind < 0.8:
+                self.chain(0, 1)
+            else:
+                name = f"v{len(self.lines)}"
+                for k in range(self.r.choice((3, 9, 11))):
+                    self.put(0, f"{f'{name} = ' if not k else 'else '}if {self.condition()}")
+                    self.put(1, f"{k}.0")
+                self.put(0, "else")
+                self.put(1, "1.0")
+                self.put(0, f"x := x + {name}")
+        return "\n".join([*self.lines, "if x > y + 1" + BUY + "if y > x\n    strategy.close(\"L\")\n"])
+
+
 class Chain(unittest.TestCase):
     def test_a_long_else_if(self):
         def source(n, guard=""):
@@ -567,6 +651,52 @@ class Chain(unittest.TestCase):
                 run = pine_interp.run(text, df)
                 for engine in tools.ENGINES:
                     self.assertEqual(tools.weir_trades(t.make(), df, engine), (run.trades, run.open), f"{n} branches")
+
+    def test_every_length_says_the_same(self):
+        """Chains in loops, inside each other and as values: the short forms, the long one and the interpreter agree."""
+        before, longest = analysis.CHAIN, 0
+        self.addCleanup(setattr, analysis, "CHAIN", before)
+        checked = 0
+        for seed in range(int(os.environ.get("WEIR_PROPTEST_N", 300)) // 14):
+            r = random.Random(seed)
+            text = script(Chains(r).text(), r.choice((5, 6)))
+            df = tools.bars(90, seed, r.choice((0, 0.03)))
+            run, outputs = pine_interp.run(text, df), {}
+            for length in (2, before, 10 ** 6):
+                analysis.CHAIN = length
+                t = pine.translate(text)
+                if not t.ok:
+                    self.assertLessEqual({d.code for d in t.errors}, {"P0109"}, f"{text}\n{t.report()}")
+                    break
+                outputs[length] = t.source
+                with self.subTest(seed=seed, length=length):
+                    values = tools.weir_values(t, df, "python")
+                    for name in ("x", "y"):
+                        if name in values:
+                            np.testing.assert_array_equal(values[name], np.asarray(run.values[name], dtype=float), text)
+                    self.assertEqual(tools.weir_trades(t.make(), df, tools.ENGINES[-1]), (run.trades, run.open), text)
+            else:
+                checked += 1
+                longest += outputs[before] != outputs[10 ** 6]
+        n = int(os.environ.get("WEIR_PROPTEST_N", 300)) // 14
+        self.assertGreater(checked, 0.6 * n)
+        self.assertGreater(longest, 0.4 * n)        # those that the short form changes
+
+    def test_a_first_condition_on_the_counter(self):
+        """Third review: it was taken for the conditions before it, and the later branches ran only where it held."""
+        for first in ("i == 0", "i > 2", "close[i] > open[i] + 3"):
+            for n in (7, 8, 9, 12, 20):
+                rows = "".join(f"    else if close[i] > open[i] + {(n - k) / 4}\n        x := x + {k}\n" for k in range(n))
+                text = script(f"x = 0.0\nfor i = 0 to 4\n    if {first}\n        x := x + 1\n{rows}if x > {n}" + BUY + FLIP)
+                t, df = pine.translate(text), tools.bars(299, 3)
+                run = pine_interp.run(text, df)
+                np.testing.assert_array_equal(tools.weir_values(t, df, "python")["x"], run.values["x"], f"{first}, {n}")
+
+    def test_break_and_continue_are_still_refused(self):
+        for word in ("break", "continue"):
+            rows = "".join(f"    else if close[i] > {k}\n        {word if k == 9 else f'x := {k}.0'}\n" for k in range(1, 12))
+            t = pine.translate(script(f"x = 0.0\nfor i = 0 to 4\n    if i == 0\n        x := 1.0\n{rows}if x > 2" + BUY + SELL))
+            self.assertEqual({d.code for d in t.errors}, {"P0103"}, t.report())
 
     def test_a_long_one_on_a_loops_variable(self):
         for n, code in ((40, None), (200, "P0106")):

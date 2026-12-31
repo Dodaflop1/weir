@@ -59,7 +59,7 @@ Import it again after a change to the script. The importer won't overwrite a fil
 
 Arrays, `while`, `switch`, pyramiding, partial exits, stop entries, trailing stops, exits in ticks, other symbols and indicators (`indicator(...)`) are refused. 
 
-**An average or another window over a value that is `na` on some bars is refused** too: Pine skips those bars and Weir doesn't. That includes a division whose divisor can be 0, as in `ta.sma((close - open) / (high - low), 5)` on a bar without a range. Say what the value is there, `high == low ? 0 : (close - open) / (high - low)`, and the script translates. The smoothed stochastic, `ta.sma(ta.stoch(...), 3)`, and a smoothed `ta.cci` translate with a warning: they are `na` only while every price in their window is equal, as in a halted market.
+**An average or another window over a value that is `na` on some bars is refused** too: Pine skips those bars and Weir doesn't. That includes a division whose divisor can be 0, as in `ta.sma((close - open) / (high - low), 5)` on a bar without a range. Say what the value is there, `high == low ? 0 : (close - open) / (high - low)`, and the script translates. The smoothed stochastic, `ta.sma(ta.stoch(...), 3)`, and a smoothed `ta.cci` translate with a warning: they are `na` only while every price in their window is equal, as in a halted market. With a value for that case, `ta.sma(nz(ta.stoch(...), 50), 3)`, there is nothing to warn about.
 
 ## When a script needs more than its text
 

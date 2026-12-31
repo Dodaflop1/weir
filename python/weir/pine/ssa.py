@@ -420,13 +420,16 @@ class Program:
                         d = bad("P0109", f"`{e.data[0]}` of `{why}`, which is `na` while its values are all equal", e.span,
                                 "Pine leaves those bars out, Weir doesn't",
                                 ["after such bars (a halted or barely traded market), signals can come later here than on "
-                                 "TradingView, or not at all"]).data
+                                 "TradingView, or not at all; to trade the same on both, give it a value there: "
+                                 f"`nz({why}(...), {50 if why == 'ta.stoch' else 0})`"]).data
                         d.severity = "warning"
                         if all(c.span != d.span for c in self.cautions):
                             self.cautions.append(d)
                     elif level == LOOSE:
-                        help_ = ["give it a value on every bar, such as `nz(x)`, if that is what you mean"]
-                        if why:
+                        help_ = [f"{why}: give it one, such as `nz(x)`, if that is what you mean"]
+                        if why in LATE:
+                            help_ = [f"{why}: give the later one a value until then, such as `nz(x, close)`"]
+                        elif why and why != EMPTY:
                             help_ = [f"{why}; choose a value for that case" + (
                                 ", such as `b == 0 ? 0 : a / b`" if why in (DIVIDES, ENDLESS) else "")]
                         out.append((bad("P0109", f"`{e.data[0]}` of a value that is `na` on some bars", e.span,
@@ -498,8 +501,12 @@ class Program:
         return False
 
 
+SPLITS = 200                       # conditions looked at one by one for one variable
 LOOSE, RARELY, SURE = 0, 1, 2      # can be na again; only while the price stands still; never, once it has begun
 NOW = NOTHING = frozenset()
+LATE = ("one branch has its first value later than the other", "it can be set before the value has begun",
+        "the replacement in `nz` begins later", "a branch in the loop can begin later than the rest")
+EMPTY = "it is `na` on the bars where the script gives it no value"
 DIVIDES = "a division has no value where both sides are 0"
 ENDLESS = "a division by 0, or the logarithm of 0, is infinite"
 BEST = (SURE, "", NOW)
@@ -519,6 +526,8 @@ class Facts:
         self.program = program
         self.levels: dict[int, tuple] = {}       # version -> (level, why, when it begins)
         self.signs: dict[int, int] = {}
+        self.wanted = {id(e.ver) for n in program.nodes for x in n.all_exprs() for e in walk(x) if e.op == "var"} | {
+            id(vs[-1]) for vs in program.versions.values()}      # not only kept by the next branch
         self.endless: dict[int, bool] = {}       # version -> whether it can be infinite
 
     def key(self, e: E):
@@ -597,6 +606,28 @@ class Facts:
         s = self._sign(e, known, depth)
         return POSITIVE if s == AT_LEAST_0 and known and self.key(e) in known else s
 
+    def bounds(self, e: E, below: bool, depth=0) -> set:
+        """The prices of the same bar that ``e`` is never below, or never above."""
+        if depth > 50:
+            return set()
+        if e.op == "src":
+            spec, name = e.data if isinstance(e.data, tuple) else ("", e.data)
+            if T.SERIES.get(name) != "Price":
+                return set()
+            names = T.SERIES if name == ("high" if below else "low") else (name, "low" if below else "high")
+            return {(spec, x) for x in names if T.SERIES[x] == "Price"}
+        if e.op == "var":
+            f = self.formula(e)
+            return self.bounds(f, below, depth + 1) if f is not None else set()
+        if e.op == "fn" and e.data[0] == ("ta.highest" if below else "ta.lowest"):
+            if len(e.args) == 1:                 # of the high or the low by itself
+                return self.bounds(E("src", data=(e.data[1].timeframe, "high" if below else "low")
+                                     if e.data[1].timeframe else "high" if below else "low"), below)
+            return self.bounds(e.args[0], below, depth + 1)
+        if e.op == "minmax" and e.data == ("maximum" if below else "minimum"):
+            return self.bounds(e.args[0], below, depth + 1) | self.bounds(e.args[1], below, depth + 1)
+        return set()
+
     def _sign(self, e: E, known, depth) -> int:
         if e.cls is not None:
             v = e.val
@@ -635,6 +666,12 @@ class Facts:
             return min(of[1:])
         if e.op in ("hist", "tf"):
             return of[0]
+        if e.op == "-":
+            return AT_LEAST_0 if self.bounds(e.args[0], True) & self.bounds(e.args[1], False) else 0
+        if e.op == "item":
+            name = e.args[0].data[0] if e.args[0].op == "fn" else ""
+            return self.sign(e.args[0].args[0], known, depth + 1) if name in ("ta.bb", "ta.kc") and e.data == 0 else \
+                AT_LEAST_0 if name == "ta.dmi" else 0
         if e.op != "fn":
             return 0
         name = e.data[0]
@@ -724,17 +761,20 @@ class Facts:
         if e.cls is not None or ("has a value", self.key(e)) in known:
             return SURE, "", NOW
         if e.op == "nan":
-            return LOOSE, "", NOW
+            return LOOSE, EMPTY, NOW
         if e.op == "var":
             return self.levels.get(id(e.ver), BEST)
         if e.op == "tf":
             if e.data[1] == "gaps":
                 return LOOSE, "`barmerge.gaps_on` leaves the bars between empty", NOW
-            return *self.level(e.args[0], known)[:2], frozenset({(("?", repr(e.data)), 0)})
+            level, why, start = self.level(e.args[0], known)       # on its own bars: how many is part of the name
+            return level, why, frozenset({(("?", repr(e.data), repr(sorted(start))), 0)})
         if e.op in ("if", "pyif"):
             c, a, b = e.args
             yes, no = known | self.says(c, True), known | self.says(c, False)
-            keeps = [var is not None and x.op == "hist" and x.args[0].op == "var" and x.args[0].data is var for x in (a, b)]
+            keeps = [var is not None and (x.op == "hist" and x.args[0].op == "var" and x.args[0].data is var or x.op == "var"
+                                          and x.data is var and isinstance(x.ver, Version) and x.ver.node.kind == "start")
+                     for x in (a, b)]
             if c.op == "fn" and c.data[0] == "na" and a.op == "nan":     # na(x) ? na : ..., x's own first bars
                 return self.least([self.level(c.args[0], known), self.level(b, known)])
             if c.op == "not" and c.args[0].op == "fn" and c.args[0].data[0] == "na" and b.op == "nan":
@@ -742,7 +782,7 @@ class Facts:
             if any(keeps):                       # its last value, until the other branch gives another
                 x, at, facts = (b, self.begins(c, False), no) if keeps[0] else (a, self.begins(c, True), yes)
                 return self.kept(self.level(x, facts), at, var)
-            return self.either(self.begins(c, True), self.level(a, yes), self.level(b, no))
+            return self.either(self.begins(c, True), self.level(a, yes), self.level(b, no), self.begins(c, False))
         if e.op in ("and", "or", "not") or e.op in COMPARE:
             return BEST
         if e.op == "hist":
@@ -754,7 +794,7 @@ class Facts:
             if name == "ta.kc" and e.data == 0:  # its middle line begins at once, the bands one bar later
                 start = self.level(e.args[0].args[0], known)[2]
             elif name == "ta.dmi" and e.data < 2:
-                start = self.later(NOW, self.bars(e.args[0].args[0]))
+                start = self.ranges(e.args[0])
             return level, why, start
         if e.op == "fn":
             return self.function(e, known)
@@ -800,7 +840,7 @@ class Facts:
         if name == "ta.rsi" or name in ("ta.change", "ta.mom", "ta.roc"):
             start = self.later(start, self.bars(length))
         elif name == "ta.dmi":
-            start = self.later(self.later(start, self.bars(e.args[0])), self.bars(e.args[1], 1))
+            start = self.later(self.ranges(e), self.bars(e.args[1], 1))
         elif name == "ta.tr":
             start = self.later(start, 0 if e.args[0].val else 1)
         elif name == "ta.kc":
@@ -809,8 +849,14 @@ class Facts:
             start = self.later(start, self.bars(length, 1))
         return level, why, start
 
-    def either(self, at, a: tuple, b: tuple) -> tuple:
-        """``a`` on the bars where a condition that can't hold before ``at`` does, else ``b``."""
+    def ranges(self, e: E) -> frozenset:
+        """When ``ta.dmi``'s two lines begin: a true range above 0 has to come first."""
+        return frozenset({(("?", repr(self.key(e))), 0)})
+
+    def either(self, at, a: tuple, b: tuple, other=NOW) -> tuple:
+        """``a`` on the bars where a condition that can't hold before ``at`` does, else ``b``; the condition can't fail
+        before ``other``."""
+        a, b = (*a[:2], NOW if self.by(a[2], at) else a[2]), (*b[:2], NOW if self.by(b[2], other) else b[2])
         low = self.least([a, b])
         if low[0] != LOOSE and not (self.by(b[2], at | a[2]) and self.by(a[2], at | b[2])):
             return LOOSE, "one branch has its first value later than the other", NOW
@@ -855,7 +901,9 @@ class Facts:
                     level = level[0], level[1], frozenset({(("?", str(id(n.var))), 0)})
             else:
                 level = self.level(n.expr, self.of(n.conds), n.var)
-                if n.old is not None:
+                if n.old is not None and id(n.version) in self.wanted and (found := self.branches(n.version, {}, [SPLITS])) is not None:
+                    level = found
+                elif n.old is not None:
                     old, at = self.levels.get(id(n.old), BEST), NOW
                     for c, neg in n.conds:
                         at = at | self.begins(c, not neg)
@@ -871,6 +919,52 @@ class Facts:
             if stop and level[2] != old[2]:      # it begins later each time it is looked at
                 level = level[0], level[1], frozenset({(("?", str(id(v))), 0)})
             self.levels[id(v)] = level if level[0] <= old[0] else (*old[:2], level[2])
+
+    def truth(self, c: E, held: dict, depth=0):
+        """Whether ``c`` holds where the conditions in ``held`` do or don't; None if they don't say."""
+        k = self.key(c)
+        if k in held:
+            return held[k][1]
+        if depth > 50:
+            return None
+        if c.op == "not":
+            t = self.truth(c.args[0], held, depth + 1)
+            return None if t is None else not t
+        if c.op in ("and", "or"):
+            found = [self.truth(a, held, depth + 1) for a in c.args]
+            absorbing = c.op == "or"
+            return absorbing if absorbing in found else None if None in found else not absorbing
+        f = self.formula(c) if c.op == "var" else None
+        return self.truth(f, held, depth + 1) if f is not None else None
+
+    def branches(self, v: Version, held: dict, left: list) -> tuple | None:
+        """The level of a variable that some branches set, one condition at a time, so that a value no branch leaves
+        isn't counted. None when that takes too long."""
+        n = v.node
+        while n.kind == "set" and n.old is not None and any(self.truth(c, held) is neg for c, neg in n.conds):
+            v = n.old                            # this branch isn't taken
+            n = v.node
+        if n.kind != "set":
+            return self.levels.get(id(v), BEST)
+        open_ = next((c for c, neg in n.conds if self.truth(c, held) is None), None)
+        if open_ is None:
+            known, at = NOTHING, NOW
+            for c, holds in held.values():
+                known, at = known | self.says(c, holds), at | self.begins(c, holds)
+            level = self.level(n.expr, known, n.var)
+            return level if not self.by(level[2], at) else (*level[:2], NOW)
+        left[0] -= 1
+        if left[0] < 0 or open_.cls is not None:
+            return None
+        k = self.key(open_)
+        yes, no = self.branches(v, {**held, k: (open_, True)}, left), self.branches(v, {**held, k: (open_, False)}, left)
+        if yes is None or no is None:
+            return None
+        kept = frozenset({(("?", str(id(n.var))), 0)})
+        if kept in (yes[2], no[2]):              # one keeps the last value: each other one must be there when it is set
+            low = self.least([yes, no])
+            return low if low[0] == LOOSE or low[2] == kept else (LOOSE, "it can be set before the value has begun", NOW)
+        return self.either(self.begins(open_, True), yes, no, self.begins(open_, False))
 
     def inside(self, n: Node):
         for b in n.body:

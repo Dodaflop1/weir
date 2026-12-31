@@ -12,6 +12,6 @@ warning[P0109]: `ta.sma` of `ta.stoch`, which is `na` while its values are all e
 7 | k = ta.sma(ta.stoch(close, high, low, 9), 3)
   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ Pine leaves those bars out, Weir doesn't
   |
-  = help: after such bars (a halted or barely traded market), signals can come later here than on TradingView, or not at all
+  = help: after such bars (a halted or barely traded market), signals can come later here than on TradingView, or not at all; to trade the same on both, give it a value there: `nz(ta.stoch(...), 50)`
 
 weir: imported. 24 of 24 statements that reach an order translate; 0 display statements dropped.
