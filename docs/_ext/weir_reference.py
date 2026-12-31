@@ -748,7 +748,7 @@ def write_if_changed(path: str, text: str) -> None:
 def generate(site_dir: str = SITE, examples_dir: str = EXAMPLES) -> list[str]:
     """Write every generated page under ``site_dir``; return their paths relative to it."""
     weir = import_weir()
-    EXPLANATIONS = all_explanations()
+    explanations = all_explanations()
     os.environ.setdefault("NO_COLOR", "1")
     check_examples(explanations, examples_dir)
     written = {OPERATORS_PAGE: operators_page(weir), SUBMODULES_PAGE: submodules_page(weir), CLI_PAGE: cli_page(),
