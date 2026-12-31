@@ -351,13 +351,13 @@
   "warned": "5b8d0878c74f8fd7"
  },
  "acct_3": {
-  "bars": "013602ade90d2b34",
-  "evaluation": "abdef7f74411e46b",
-  "live": "9f1bb5b9fe9953cc",
-  "live_warned": "e3b0c44298fc1c14",
-  "reasons": "f063c82156adb9df",
+  "bars": "465db850ce2eaee4",
   "trades": "c70fafa05abe5547",
-  "warned": "72caf31624783cf6"
+  "reasons": "f063c82156adb9df",
+  "evaluation": "abdef7f74411e46b",
+  "warned": "72caf31624783cf6",
+  "live": "886925d15dad8cde",
+  "live_warned": "e3b0c44298fc1c14"
  },
  "acct_30": {
   "bars": "c55e2c8a51f6a7d1",
@@ -369,13 +369,13 @@
   "warned": "2e711017e5266582"
  },
  "acct_31": {
-  "bars": "4a356afb92a20903",
-  "evaluation": "d329cfd6cad14562",
-  "live": "2bd9e494de0bc73d",
-  "live_warned": "e3b0c44298fc1c14",
-  "reasons": "de634de6f4db5181",
+  "bars": "1d1553b26bb76d10",
   "trades": "8719f9ca3fb9743f",
-  "warned": "b15314d8f1e29626"
+  "reasons": "de634de6f4db5181",
+  "evaluation": "d329cfd6cad14562",
+  "warned": "b15314d8f1e29626",
+  "live": "c1bb3061ce786cc2",
+  "live_warned": "e3b0c44298fc1c14"
  },
  "acct_32": {
   "bars": "d1b35c733a6479ea",
@@ -486,13 +486,13 @@
   "warned": "6b1749066bf50972"
  },
  "acct_43": {
-  "bars": "6569bcbbdbf159f5",
-  "evaluation": "e6a56966461cb7fa",
-  "live": "96a352f54c21bb73",
-  "live_warned": "e3b0c44298fc1c14",
-  "reasons": "6938321def043c1b",
+  "bars": "97a56fd60f4aacac",
   "trades": "6df1ac34cee2d627",
-  "warned": "e2d18788e9f57faf"
+  "reasons": "6938321def043c1b",
+  "evaluation": "e6a56966461cb7fa",
+  "warned": "e2d18788e9f57faf",
+  "live": "73f9838bc2f3946d",
+  "live_warned": "e3b0c44298fc1c14"
  },
  "acct_44": {
   "bars": "5bd3cd50ab9c627d",
@@ -522,22 +522,22 @@
   "warned": "18c5f25672b36428"
  },
  "acct_47": {
-  "bars": "02c8d3a4bf2d8438",
-  "evaluation": "e7c49bc3fa79653b",
-  "live": "369d10f50fda6a40",
-  "live_warned": "e3b0c44298fc1c14",
-  "reasons": "36265ab0552288f3",
+  "bars": "4aecddc579302955",
   "trades": "e7c3ae840b3af669",
-  "warned": "cef7dd39412666ab"
+  "reasons": "36265ab0552288f3",
+  "evaluation": "e7c49bc3fa79653b",
+  "warned": "cef7dd39412666ab",
+  "live": "f7fa6c2cfe9c8c70",
+  "live_warned": "e3b0c44298fc1c14"
  },
  "acct_5": {
-  "bars": "e37b53d6782bbbc5",
-  "evaluation": "c0cb5f26d57abd4d",
-  "live": "fdf3c64e2163f459",
-  "live_warned": "e3b0c44298fc1c14",
-  "reasons": "a2b644a3c5f0f592",
+  "bars": "38f6aae1f8ac19ab",
   "trades": "073311b2cce4e6a2",
-  "warned": "ad93c49bf70403d4"
+  "reasons": "a2b644a3c5f0f592",
+  "evaluation": "c0cb5f26d57abd4d",
+  "warned": "ad93c49bf70403d4",
+  "live": "330e43d856d27fab",
+  "live_warned": "e3b0c44298fc1c14"
  },
  "acct_6": {
   "bars": "239d92c63b1124b5",
@@ -3202,8 +3202,8 @@
   "version": "weir-ir 7"
  },
  "p1_costs6_0_program6": {
-  "bars_python": "bc3559053d89f009f30e1c8a38d6dea18f1d881367197d333435da38db751791",
-  "bars_rust": "bc3559053d89f009f30e1c8a38d6dea18f1d881367197d333435da38db751791",
+  "bars_python": "1b3b9cd10827feaeaac23fe7e16788cf339de310407abc47493255dbd9dcb448",
+  "bars_rust": "1b3b9cd10827feaeaac23fe7e16788cf339de310407abc47493255dbd9dcb448",
   "fingerprint": "e84b337c065ba392",
   "saved": "f6e75a05a203848a4931a4b1bf5a17240dfa03ed2cfa4def7c174a01a7bcb05c",
   "snapshot_python": "71477a3a71ac1a5111d6bb53132175b60ac8276f32b07a26038c063280bc5f36",
@@ -3214,8 +3214,8 @@
   "version": "weir-ir 7"
  },
  "p1_costs6_1_program6": {
-  "bars_python": "a956247363848bd922b25189b9e83953df9e9ae1791600b434bd3e5795415840",
-  "bars_rust": "a956247363848bd922b25189b9e83953df9e9ae1791600b434bd3e5795415840",
+  "bars_python": "22c2251093f4b66d66a0b2016aad17ca24765fad56124b1ccc08388f79409694",
+  "bars_rust": "22c2251093f4b66d66a0b2016aad17ca24765fad56124b1ccc08388f79409694",
   "fingerprint": "7e580671f2f40925",
   "saved": "68cb3c415e67c0b3df032f8ab94ff7024e5729923fc44fea73d8813f28779c38",
   "snapshot_python": "df4c1e47bec97bd6ed5251b3b8c849cc0a3501a61a97bd4b9b43d58170dac441",
@@ -3226,8 +3226,8 @@
   "version": "weir-ir 7"
  },
  "p1_costs6_2_program6": {
-  "bars_python": "155bb43d9d376a7aa9e49c08c7c01e6f6604810873b05cac83d040e2784c480c",
-  "bars_rust": "155bb43d9d376a7aa9e49c08c7c01e6f6604810873b05cac83d040e2784c480c",
+  "bars_python": "b7ad81f305cba484c6f010bde7083d84d4973146eeadf5dd144abef96d6a1c1d",
+  "bars_rust": "b7ad81f305cba484c6f010bde7083d84d4973146eeadf5dd144abef96d6a1c1d",
   "fingerprint": "e9d58f531954ccd3",
   "saved": "d47164529f48e5f1d17244811f2203544acca1b65c4eba4d8837fa4837cd8851",
   "snapshot_python": "2a7380cf284124af0daabb3349972120170e35782348179fca40d3a31ac133f8",
@@ -3238,8 +3238,8 @@
   "version": "weir-ir 7"
  },
  "p1_costs6_4_program6": {
-  "bars_python": "cc99ec82c4530ada89232bc7e15e947a369b617d652d4df7165896787af5a7a9",
-  "bars_rust": "cc99ec82c4530ada89232bc7e15e947a369b617d652d4df7165896787af5a7a9",
+  "bars_python": "e9b2eacf9878485df24e9d981c01f85aeff669ab1ac79b557f5cddae7eb68a4a",
+  "bars_rust": "e9b2eacf9878485df24e9d981c01f85aeff669ab1ac79b557f5cddae7eb68a4a",
   "fingerprint": "d45b2016bea60b46",
   "saved": "deb869b3b86400057f10196bbf1ff1031469d6897c7b3ade87ed0bf82555bff6",
   "snapshot_python": "a62d72ec7c6f1a428fd9f6c745f9a952bbd37abb6030ecfe4b4421df8686038e",
@@ -5960,8 +5960,8 @@
   "version": "weir-ir 21"
  },
  "p1_pct6_0_program6": {
-  "bars_python": "02d9d1c7a435fdf7320f672173f1dc0ca707bd408fde58f3334719a67c7e00cc",
-  "bars_rust": "02d9d1c7a435fdf7320f672173f1dc0ca707bd408fde58f3334719a67c7e00cc",
+  "bars_python": "57d71dc19b155a4662402dd8120c962a63de3ab96a228ce2ffe7615850d7cdae",
+  "bars_rust": "57d71dc19b155a4662402dd8120c962a63de3ab96a228ce2ffe7615850d7cdae",
   "fingerprint": "ba9958b70b3edbb3",
   "saved": "cbeac69705e9e97e0ca613196fd4d5186632c64bd728cd13a7e8abf1a035d30e",
   "snapshot_python": "1c28375b114df86a2a54aba32fcfaf62db4b2f28ec6301f87ce41ee7efecc4ac",
@@ -5972,8 +5972,8 @@
   "version": "weir-ir 21"
  },
  "p1_pct6_1_program6": {
-  "bars_python": "abead1b848b954d8088efd6916c3f63cf6bf12b57d176a7004755143453ca990",
-  "bars_rust": "abead1b848b954d8088efd6916c3f63cf6bf12b57d176a7004755143453ca990",
+  "bars_python": "125cde57bfaebe5268f931072988e7fa0924a78628b84f14e225067ffaabd573",
+  "bars_rust": "125cde57bfaebe5268f931072988e7fa0924a78628b84f14e225067ffaabd573",
   "fingerprint": "68d9891b6f37a0e1",
   "saved": "3b90be85697256a96c862212c0c28e40bc70e3ecb62bac363fafb04582f5924d",
   "snapshot_python": "454c95fe3b27b7468ccb3910cf9464dbbd017d5227c4ffea0a3b7c2441eed8d5",
@@ -5984,8 +5984,8 @@
   "version": "weir-ir 21"
  },
  "p1_pct6_3_program6": {
-  "bars_python": "d9501442539634c02bee38ec3028b045e7f843658c2d7ed7aae8b82e816a26b0",
-  "bars_rust": "d9501442539634c02bee38ec3028b045e7f843658c2d7ed7aae8b82e816a26b0",
+  "bars_python": "9e20ef41141a7f161d449597784afc0e9539f508bd0b7a60c96a5466c22e289e",
+  "bars_rust": "9e20ef41141a7f161d449597784afc0e9539f508bd0b7a60c96a5466c22e289e",
   "fingerprint": "473197b10ecea4bf",
   "saved": "ab122972c0186bf472135a845f8edd12ddb0e817f09113197c4b8b434a51cdcd",
   "snapshot_python": "876d86806f4228165298510d3e17309cc30ac8972ff920e741f012db780c5311",
@@ -6422,8 +6422,8 @@
   "version": "weir-ir 7"
  },
  "p1_program4": {
-  "bars_python": "f8d6b29047a12793658280b6e6ca051e954dd0289e49ce5f188e20522ad7c33b",
-  "bars_rust": "f8d6b29047a12793658280b6e6ca051e954dd0289e49ce5f188e20522ad7c33b",
+  "bars_python": "a89a7b2ecda209a06835454c8b3f9819c98fbc95199ccaf4b65486d6578df7ed",
+  "bars_rust": "a89a7b2ecda209a06835454c8b3f9819c98fbc95199ccaf4b65486d6578df7ed",
   "fingerprint": "60b9a39a0c878fa6",
   "saved": "ae8eb0bb2e6b0d2d4f057396b81b32757d3ff715edcb77b0c06bfb50cb94a538",
   "snapshot_python": "9ed9b12fadbf12f1885f8267d33031e858ffd70fedbe1c124ec67737f50642ee",
@@ -6512,15 +6512,15 @@
   "version": "weir-ir 7"
  },
  "p1_program47": {
-  "bars_python": "02411fe652473a90deea70069281f1985c1f5e4f0a24b071995811333023e6b9",
-  "bars_rust": "02411fe652473a90deea70069281f1985c1f5e4f0a24b071995811333023e6b9",
+  "bars_python": "94f403ef2171529d5f59740d5d960e49e2790a5bc5c60f059807d241bbd243f3",
+  "bars_rust": "94f403ef2171529d5f59740d5d960e49e2790a5bc5c60f059807d241bbd243f3",
   "fingerprint": "5845111dbcaa1b44",
   "saved": "ac542a76ff3e46abdef6a3f432e95076bbc60d7a7da5ebd4b8daa0fcc4583051",
-  "snapshot_python": "678165f32853db29fd011d6759e922f2e4218f435dc477361ae0cf9bd89a81b6",
-  "snapshot_rust": "678165f32853db29fd011d6759e922f2e4218f435dc477361ae0cf9bd89a81b6",
+  "snapshot_python": "dc709abcf46c4628c6a661e00ae219b254dbefa4420812199f2c9553262cbf45",
+  "snapshot_rust": "dc709abcf46c4628c6a661e00ae219b254dbefa4420812199f2c9553262cbf45",
   "text": "ca140b068497e7fd5c7b07056bb65ae0a61700a187e603bb74cd8e07a414055c",
-  "trades_python": "ee823d450368cd1dff1cd5087dfc2ad9cf4566d52a4eb3469f069ed0a73ee5b7",
-  "trades_rust": "ee823d450368cd1dff1cd5087dfc2ad9cf4566d52a4eb3469f069ed0a73ee5b7",
+  "trades_python": "c4fd146f5be2832b15ce0c86933ecf3956fde3a16fb765e98b74d29928a942cd",
+  "trades_rust": "c4fd146f5be2832b15ce0c86933ecf3956fde3a16fb765e98b74d29928a942cd",
   "version": "weir-ir 7"
  },
  "p1_program48": {
@@ -6662,8 +6662,8 @@
   "version": "weir-ir 7"
  },
  "p1_program6": {
-  "bars_python": "3fbc44b68a979b624a86efb4dcc6b10d427ddedb55ccb91f54ae2a856ea675cf",
-  "bars_rust": "3fbc44b68a979b624a86efb4dcc6b10d427ddedb55ccb91f54ae2a856ea675cf",
+  "bars_python": "043cce137e3abdeecaf353da499d386e4c61d0b26cc8c3bdba25e45e0196592c",
+  "bars_rust": "043cce137e3abdeecaf353da499d386e4c61d0b26cc8c3bdba25e45e0196592c",
   "fingerprint": "8c133e71c730436f",
   "saved": "d8aa3c053b00edadce3cb994daac07674e6e96ba62b1b43f9f7675d5ad12a3c3",
   "snapshot_python": "bb30273834e324d401fa1fbba72ff28affe15ed921a804ba57ea31160f1d43bd",
@@ -7572,10 +7572,10 @@
  },
  "p1_signal_cal_noxc40": {
   "fingerprint": "4066bbeb2248f7cb",
-  "out_python": "d1dc6c2175add419d0e80496e5fa4bcee3493c2d69f4b51f51ceedfaa89f0b64",
-  "out_rust": "d1dc6c2175add419d0e80496e5fa4bcee3493c2d69f4b51f51ceedfaa89f0b64",
-  "panel_python": "356154d1cd6f52f9cdad1ac84221f42b04374bce847b46426fe7dd20f461ef70",
-  "panel_rust": "356154d1cd6f52f9cdad1ac84221f42b04374bce847b46426fe7dd20f461ef70",
+  "out_python": "188f0277e9aeaa4a4e299dceafc97202d1d0326be7b5d15a7181319aff561465",
+  "out_rust": "188f0277e9aeaa4a4e299dceafc97202d1d0326be7b5d15a7181319aff561465",
+  "panel_python": "7fda4d3cb417e5a5755589e1e07ad5ca2e0e6a97ae4ef4d7f6fb076421f49e2e",
+  "panel_rust": "7fda4d3cb417e5a5755589e1e07ad5ca2e0e6a97ae4ef4d7f6fb076421f49e2e",
   "saved": "52798877c7f5e8397f82026c149ab50702bd633d634e183fd91cb54f30dae1ae",
   "text": "b985454f7d0156fb231e9df215cb7061c9f3ab6e9b5d645402d60b85d7e62feb"
  },
@@ -8102,10 +8102,10 @@
   "text": "4d4319e25aa8d032205089bb1a80885364ad0f5f77a158c84e724323c4850197"
  },
  "p1_signal_cal_xc40": {
-  "out_python": "df7967235589dba1f9e5a96c7394c6c9aca68b8abf8ab68c8829fb8c2f8821dc",
-  "out_rust": "df7967235589dba1f9e5a96c7394c6c9aca68b8abf8ab68c8829fb8c2f8821dc",
-  "panel_python": "b8f3e56ea3c62e9fed37f461e3ee7632360a3a8c46587144848d32204c3b1372",
-  "panel_rust": "b8f3e56ea3c62e9fed37f461e3ee7632360a3a8c46587144848d32204c3b1372"
+  "out_python": "5065f90239fd8d8aca2c8b6662bc6da4aceff8ec5e2b57677c9908e02036c662",
+  "out_rust": "5065f90239fd8d8aca2c8b6662bc6da4aceff8ec5e2b57677c9908e02036c662",
+  "panel_python": "fbd8e1b755d9ebc8b8214ea7408cd89c1e888637e4acf6639b082f5ac740be1b",
+  "panel_rust": "fbd8e1b755d9ebc8b8214ea7408cd89c1e888637e4acf6639b082f5ac740be1b"
  },
  "p1_signal_cal_xc41": {
   "fingerprint": "df7d28679a2163c5",
@@ -8634,10 +8634,10 @@
  },
  "p1_signal_utc40": {
   "fingerprint": "e3382db5c30161a8",
-  "out_python": "b3219d9014006d6cc32ef82e8e3366027e7e5eb290471bd8a63b08c95d9ab12c",
-  "out_rust": "b3219d9014006d6cc32ef82e8e3366027e7e5eb290471bd8a63b08c95d9ab12c",
-  "panel_python": "4553415133e05081808d286db4dcc3cb342cff24d6be421c1cd5e87696320318",
-  "panel_rust": "4553415133e05081808d286db4dcc3cb342cff24d6be421c1cd5e87696320318",
+  "out_python": "fba35ae1912d24a541c64b7f7418ef802110c38f93112abb7886c4338c8a5117",
+  "out_rust": "fba35ae1912d24a541c64b7f7418ef802110c38f93112abb7886c4338c8a5117",
+  "panel_python": "28711dac32f6afdbd16128ea8bb6aec46b3cfaed37314654674e546c17123c2f",
+  "panel_rust": "28711dac32f6afdbd16128ea8bb6aec46b3cfaed37314654674e546c17123c2f",
   "saved": "e1889789f3aed1aa262b1c07566047bae04c8b74aa44535cdfef9561e1d1b369",
   "text": "6d314ffcd13b5ea332920a981cfa41e8e8bd507a176c19333bdb068f52a08677"
  },

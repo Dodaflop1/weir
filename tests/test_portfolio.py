@@ -1052,6 +1052,25 @@ def random_mismatch(check, cases=None) -> str | None:
     return None
 
 
+class EmptyTables(unittest.TestCase):
+    def test_the_types_of_a_table_with_rows(self):
+        """A portfolio that never trades has the columns of one that does, type for type: times are times."""
+        @portfolio(capital=1000.0)
+        def pf(open: Price, close: Price, w: Ratio) -> Weights:
+            return Weights(w)
+        for names in (["A", "B"], [1, 2], None):
+            for tz in (None, "UTC", "America/New_York"):
+                days = pd.date_range("2024-01-01", periods=6, tz=tz)
+                index = days if names is None else pd.MultiIndex.from_product([days, names])
+                df = pd.DataFrame({"open": 10.0, "close": 10.0, "w": 0.0}, index=index)
+                some = df.assign(w=np.where(np.arange(len(df)) < len(df) // 2, 0.4, 0.0))
+                none, some = (pf.backtest(x, engine="python") for x in (df, some))
+                for table in ("fills", "trades"):
+                    a, b = getattr(none, table), getattr(some, table)
+                    self.assertEqual((len(a), len(b) > 0), (0, True))
+                    pd.testing.assert_series_equal(a.dtypes, b.dtypes)
+
+
 class PlantedBugs(unittest.TestCase):
     """Each bug of §8 that phase 1 covers (lots are phase 3's) is planted in
     the Python engine, caught, and reverted."""

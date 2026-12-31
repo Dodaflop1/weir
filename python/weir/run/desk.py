@@ -354,7 +354,7 @@ class Desk:
         opening, closing, resting = [], [], []
         ends = False  # the model's position is over at the next open
         for o in x.wants:
-            if o["side"] is None:  # a market-on-close, already over
+            if o["side"] is None or o.get("waiting"):  # a market-on-close, already over; an entry with an old cost
                 continue
             side = 1 if o["side"] == "buy" else -1
             most = o["more"].get("max_qty")

@@ -92,6 +92,10 @@ class Feed:
         self.events += [x for x in got if not isinstance(x, Bar)]
         return [b for b in map(self._read, (x for x in got if isinstance(x, Bar))) if b is not None]
 
+    def _unused(self, left) -> tuple:
+        """What no later start can read, at a stop: nothing, since the source has a history."""
+        return [], True
+
     def take(self) -> list:
         """The broker's events since the last call."""
         out, self.events = self.events, []

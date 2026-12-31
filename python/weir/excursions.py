@@ -164,6 +164,7 @@ class _Walker:
         broker = next(n for n in strategy.ir.nodes if n.op == "broker")
         self.same_stop = strategy.ir.nodes[broker.args[6]].op == "const"  # every close reads the same stop value
         self.roll = None if inputs.get("roll") is None else _Rolls(inputs["roll"], col("roll_old_price"))
+        self.seed = seed
         self.prior = None if seed is None else seed.row()  # the broker's state at the last close before the bars
 
     def units(self, x):
@@ -232,9 +233,14 @@ class _Walker:
 
     def check_marks(self) -> None:
         """The data is the result's: every bar the broker stepped has prices here, and every position's mark at a
-        close, ``cash + money_move(position, close)`` in the broker's arithmetic, is the result's equity."""
+        close, ``cash + money_move(position, close)`` in the broker's arithmetic, is the result's equity. A futures
+        position closed on a row without prices (an expiry, or an exit where its contract rolls) leaves its cash as
+        the equity there."""
         eq, pos, cash, avg = (self.col(k) for k in ("equity", "position", "cash", "avg_price"))
-        missing = np.flatnonzero(~self.stepped & ~np.isnan(eq))
+        missing = ~self.stepped & ~np.isnan(eq)
+        if self.roll is not None:
+            missing &= ~((self.roll.expires | self.roll.fills) & (pos == 0.0) & ~np.isnan(self.exit_px) & (eq == cash))
+        missing = np.flatnonzero(missing)
         if len(missing):
             raise ValueError(f"the data doesn't match the result: bar {int(missing[0])} has no prices here, but the "
                              "result traded it")
@@ -370,9 +376,12 @@ class _Walker:
         if why in (engine_py.EXIT, engine_py.REVERSE, engine_py.REST):
             return points[:1]
         if why == engine_py.FLAT_TIME:  # design 0037: at the close, or at the open after a gap
-            return points[:1] if self.col("flat_gap")[t] != 0.0 else points
+            # (no entry fills on that open's bar; a late reversal marks the gap too, and this is its new position's)
+            return points[:1] if self.col("flat_gap")[t] != 0.0 and self.entry_px[t] != self.entry_px[t] else points
         if why == engine_py.ACCOUNT_EXIT:
-            return self._account_until(points, t, side)
+            if slot == 0 and self.entry_px[t] == self.entry_px[t] and not self._earlier_fills(t, slot):
+                return points[:1]  # at the open, before the bar's entry (`rule_fill` can be a later flatten's)
+            return self._account_until(points, t, slot, side)
         lv = self.levels(t)
         earlier = self._earlier_fills(t, slot)
         if why == engine_py.LIQUIDATION and (earlier or not lv[4] > 0.0):  # `liq_price` may not show one at or below 0
@@ -381,30 +390,80 @@ class _Walker:
             # design 0036, D6: a bracket on its entry's bar acts at the levels decided with the entry, priced from
             # the fill, which no column holds (the last close's are the previous trade's or none)
             lv[0], lv[1] = self._entry_levels(t, side, points[0])
+        before = ()
+        first = self.col("exit_reason")[t]
+        if (why == engine_py.LIQUIDATION and first in (engine_py.STOP, engine_py.TARGET)
+                and any(s != 1 for s, _, _ in earlier)):
+            # after a stop or target the volume cap cut: the path to that exit, then the level on the rest of it (the
+            # exit's costs move the level, so the path before it may cross it)
+            if any(s == 1 for s, _, _ in earlier):
+                lv[0], lv[1] = self._entry_levels(t, side, points[0])
+            cut = orders._raw_price(0, first, -side, points[0], self.c[t], lv)
+            held = _held_until(points, cut)
+            before, points, earlier = held[:-1], (cut, *points[len(held) - 1:]) if len(held) > 1 else points, ()
         raw = orders._raw_price(slot, why, -side, points[0], self.c[t], lv)
         if raw != raw:
             raise ValueError(f"excursions: no level for the exit on bar {t}; this is a bug in Weir")
         self.check_fill(t, raw)
         # a liquidation after the bar's entry may have fired on an extreme from before the fill (0022's rule)
-        return _held_until(points, raw, past=why == engine_py.LIQUIDATION and bool(earlier))
+        return before + _held_until(points, raw, past=why == engine_py.LIQUIDATION and bool(earlier))
 
-    def _account_until(self, points, t, side):
+    def _account_until(self, points, t, slot, side):
         """An account rule's flatten (design 0037) at its price before costs (``rule_fill``): at the path's start,
         else on the first segment that moves against the position through it, or at a segment's start (a level
-        an intraday trail raised past it)."""
+        an intraday trail raised past it). An intraday trail's level rises along the path, so there the segment is
+        the first that reached the level in force on it (``_trail_crossing``)."""
         raw = self.units(self.col("rule_fill")[t])
         self.check_fill(t, raw)
-        if raw == points[0]:
+        at = [0] if raw == points[0] else []  # the points it can be at: the start, or the end of an adverse segment
+        for k in range(1, len(points)):
+            a, b = points[k - 1], points[k]
+            if (b < a and b <= raw <= a) if side > 0.0 else (b > a and a <= raw <= b):
+                at.append(k)
+        if not at:
+            raise ValueError(f"excursions: the path {_plain(points)} never reaches the account flatten at "
+                             f"{float(raw)!r}; this is a bug in Weir")
+        k = at[0] if len(at) == 1 or self.br.a_trail != 2.0 else self._trail_crossing(points, t, slot, side, raw, at)
+        if k == 0:
             return tuple(points[:1])
-        for k in range(len(points) - 1):
-            a, b = points[k], points[k + 1]
-            if (b < a) if side > 0.0 else (b > a):
-                if raw == a:
-                    return tuple(points[:k + 1])
-                if (b <= raw <= a) if side > 0.0 else (a <= raw <= b):
-                    return tuple(points[:k + 1]) + (raw,)
-        raise ValueError(f"excursions: the path {_plain(points)} never reaches the account flatten at {float(raw)!r}; "
-                         "this is a bug in Weir")
+        return tuple(points[:k]) if raw == points[k - 1] else tuple(points[:k]) + (raw,)
+
+    def _trail_crossing(self, points, t, slot, side, raw, at) -> int:
+        """Which of the points ``at`` of bar ``t``'s path ends the segment on which an intraday trail's level flattened
+        the position at ``raw`` (0: the start), by moving the level along the path as the broker does
+        (``Broker._account_event``): each favourable point can raise it for what follows."""
+        earlier = self._earlier_fills(t, slot)
+        if at[0] == 0 and not earlier and t > 0 and self.col("eval_state")[t - 1] != engine_py.S_ACTIVE:
+            return 0  # a breach at the close before, flattened at this open wherever its level is
+        dd, lock = self.br.dd, self.br.lock
+        floor = math.nan if self.br.realized else self.col("daily_floor")[t]
+        br, equities = self._broker_at(t, earlier)
+        threshold = self._threshold_before(t)
+        for eq in equities:  # after an exit or a roll at the open, the equity there
+            threshold = max(threshold, min(eq - dd, lock))
+        level, _ = br._a_nearer(threshold, floor)
+        if br._passed(side, points[0], level):
+            return 0
+        for k in range(1, len(points)):
+            a, b = points[k - 1], points[k]
+            if (b > a) if side > 0.0 else (b < a):
+                threshold = max(threshold, min(br._equity_at(b) - dd, lock))
+                level, _ = br._a_nearer(threshold, floor)
+            elif k in at and (br._passed(side, a, level) or br._passed(side, b, level)):
+                return k
+        return at[0] if at[0] == 0 else at[-1]  # a roll's costs at the open; or a level reached within a rounding
+
+    def _threshold_before(self, t) -> float:
+        """The drawdown threshold in force when bar ``t`` began: the last row's (``dd_threshold``), or where the
+        evaluation starts on ``t``, the one from the balance there."""
+        if t > 0:
+            last, cash = self.col("dd_threshold")[t - 1], self.col("cash")[t - 1]
+        elif self.seed is not None:
+            br = self.seed.broker()
+            last, cash = br._T(), br.cash
+        else:
+            last, cash = math.nan, self.br.cash
+        return last if last == last else min(cash - self.br.dd, self.br.lock)
 
     def _entry_levels(self, e, side, raw) -> tuple:
         """The stop and target a position filled at bar ``e`` (``raw`` before costs) starts with, as the broker
@@ -510,11 +569,20 @@ class _Walker:
         """The liquidation level after bar ``t``'s earlier fills, as ``_Impacts.bar`` rebuilds it: the position,
         average and cash of the last close, the earlier fills replayed, at the margin rates read at the last close
         with prices (before the first, the constants)."""
+        br, _ = self._broker_at(t, earlier)
+        return br._liq_check(br.m_l, br.m_s)
+
+    def _broker_at(self, t, earlier) -> tuple:
+        """A scratch broker with the position, average, cash and margin rates after bar ``t``'s ``earlier`` fills, and
+        the equities the broker checked on the way (after a roll's legs and after each exit)."""
         from . import orders
 
+        equities = []
         br = engine_py.Broker(self.params, overflow=engine_py._Overflow())
         scratch = [0.0] * len(engine_py.broker_output_names(self.params))
-        if self.constants is not None:
+        if not br.margin:
+            pass
+        elif self.constants is not None:
             br._rates(*self.constants, scratch)
         else:
             j = np.flatnonzero(self.stepped[:t])
@@ -542,11 +610,14 @@ class _Walker:
                 br._roll_rates(br._no_factor_ratio(self.o[i]) if r != r else r)
             if self.roll.fills[t] and self.roll.held[t]:
                 br._roll_legs(self.roll.ratio(t), self.roll.old_open[t], self.o[t], scratch)
+                equities.append(br._equity_at(self.o[t]))
         for s, q, px in earlier:
             if s != 1 and q != q:  # an exit without a quantity closes the whole position
                 q = -br.qty
             orders._replay_fill(br, s, q, self.units(px))
-        return br._liq_check(br.m_l, br.m_s)
+            if s != 1:
+                equities.append(br.cash)
+        return br, equities
 
 
 def summary(excursions):

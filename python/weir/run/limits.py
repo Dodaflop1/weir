@@ -258,7 +258,8 @@ class Watch:
             return
         for inst, s in sorted(step[0].items()):
             close = closes[inst]
-            for it in s.intents:
+            # an entry that waits for a newer cost counts: a backtest's columns don't say that it waits
+            for it in [*getattr(s, "_waiting", ()), *s.intents]:
                 q = it.get("qty")
                 if it["reason"] == "entry":
                     q = entry_quantity(self.program.size, s.values["equity"], close)

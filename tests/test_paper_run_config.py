@@ -70,6 +70,19 @@ class Config(_CommandLine):
         self.assertEqual(x, self.manifest(b).replace('time = "when"\n', ""))
         self.assertIn("(0 new)", self.ok("--config", path))  # and the same command continues it
 
+    def test_a_byte_order_mark(self):
+        """At the file's beginning, as Windows programs write it, and in a bars file; anywhere else it is refused."""
+        with open(self.bars, encoding="utf-8") as f:
+            text = f.read()
+        with open(self.bars, "w", encoding="utf-8") as f:
+            f.write("\ufeff" + text)
+        d = self.dir()
+        settings = f'strategy = "mine.py:cross"\nrun = "{os.path.basename(d)}"\nbar = "15min"\n[bars]\npath = "bars.csv"\n'
+        self.ok("--config", self.write("\ufeff" + settings))
+        code, _, err = self.weir("run", "--config", self.write(settings + "\ufeff"))
+        self.assertEqual(code, 4)
+        self.assertIn("isn't valid TOML", err)
+
     def test_an_option_wins_and_paths_are_the_files(self):
         d = self.dir()
         path = self.write(f"""
