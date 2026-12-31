@@ -41,6 +41,7 @@ from .expr import (bars_since_highest, bars_since_lowest, both, ceil, crossover,
                    highest, lowest, rolling_kurt, rolling_skew, valuewhen)
 from .expr import (cs_bottom, cs_count, cs_demean, cs_mean, cs_rank, cs_sum, cs_top, cs_zscore, has_next, is_last_bar,
                    will_delist)
+from .expr import cs_bucket, cs_median, cs_quantile, cs_regression, cs_residual, cs_std, cs_winsorize
 from .expr import (day_of_month, days, hour, hours, local_date, microseconds, milliseconds, minute, minute_of_day,
                    minutes, month, seconds, session_close, session_open, weekday, year)
 from .orders import (Breakeven, Capacity, Costs, Margin, Orders, PanelResult, Result, Strategy, Trade, contracts,
@@ -57,6 +58,7 @@ from .units import AdjustedPrice, AdjustedVolume, BackAdjustedPrice, Bool, Categ
 from . import ta  # noqa: E402  (a submodule: `from weir import ta`, then `ta.rsi(...)`)
 from .labels import TrainingSet, training_set
 from . import labels, ml  # noqa: E402  (design 0030: `weir.labels.fwd_return`, `weir.ml.PurgedKFold`)
+from . import factor  # noqa: E402  (design 0024: `weir.factor.quantile_report`)
 from . import actions  # noqa: E402  (design 0020: `weir.actions.events`, `unadjust`, `from_factor`)
 
 __version__ = "0.9.0"
@@ -93,6 +95,7 @@ __all__ = [
     "year", "month", "day_of_month", "weekday", "hour", "minute", "minute_of_day", "local_date",
     "session_open", "session_close", "timeframe", "Timeframe", "Calendar", "TimeTable", "by_time", "Events",
     "cs_rank", "cs_mean", "cs_demean", "cs_zscore", "cs_count", "cs_sum", "cs_top", "cs_bottom",
+    "cs_quantile", "cs_median", "cs_std", "cs_winsorize", "cs_bucket", "cs_regression", "cs_residual",
     "has_next", "is_last_bar", "will_delist",
     "strategy", "Strategy", "Orders", "Trade", "Costs", "Capacity", "Margin", "Result", "PanelResult", "from_entry",
     "limit", "stop", "stop_limit", "trail", "Breakeven", "part", "leg", "units", "contracts", "notional", "percent_of_equity",

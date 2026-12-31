@@ -32,7 +32,7 @@ sys.path.insert(0, os.path.join(ROOT, "python"))
 import weir  # noqa: E402
 from weir import (Bool, Category, Orders, Price, Ratio, Time, WeirError, cs_demean, cs_rank, cs_zscore,  # noqa: E402
                   ema, hour, lag, minutes, panel, rolling_mean, rolling_std, session_open, signal, strategy, units)
-from weir.compiler import (ACCOUNT_IR_VERSION, ACCOUNT_RULES_IR_VERSION, CALENDAR_IR_VERSION, CORRECTED_IR_VERSION, DIVIDENDS_IR_VERSION,  # noqa: E402
+from weir.compiler import (ACCOUNT_IR_VERSION, ACCOUNT_RULES_IR_VERSION, CALENDAR_IR_VERSION, CORRECTED_IR_VERSION, CS_RESEARCH_IR_VERSION, DIVIDENDS_IR_VERSION,  # noqa: E402
                            COST_SERIES_IR_VERSION, CS_OPS, FUTURES_IR_VERSION, MANAGEMENT_IR_VERSION, OPERATORS_IR_VERSION,
                            PERCENT_COSTS_IR_VERSION, SAVED_IR_VERSION, SCALING_IR_VERSION)
 from weir.orders import Strategy, delist_flags  # noqa: E402
@@ -460,10 +460,12 @@ class Format(_Saved):
         # and IR 26 futures chains (0038, phase 3), IR 27 the two corrections (LUC-176, LUC-178), IR 28 the broker's cash dividends and
         # back-adjusted prices (0020, phases 4 and 5);
         # IR 17 is design 0023's event inputs and IR 18 design 0020's adjusted prices (phase 2);
-        # IR 29 is sizing, IR 30 the trade state and IR 31 scaling (0036, phases 3 to 5)
-        self.assertIn(f"reads IR 1 to {SCALING_IR_VERSION}\n", out)
+        # IR 29 is sizing, IR 30 the trade state and IR 31 scaling (0036, phases 3 to 5), IR 32
+        # design 0024's cross-sectional operators
+        self.assertIn(f"reads IR 1 to {CS_RESEARCH_IR_VERSION}\n", out)
         self.assertGreater(DIVIDENDS_IR_VERSION, CORRECTED_IR_VERSION)
         self.assertEqual(SCALING_IR_VERSION, 31)
+        self.assertEqual(CS_RESEARCH_IR_VERSION, 32)
         self.assertEqual(CORRECTED_IR_VERSION, 27)
         self.assertEqual(FUTURES_IR_VERSION, 26)
         self.assertEqual(CALENDAR_IR_VERSION, 24)

@@ -131,10 +131,10 @@ fn random_bytes_and_token_soup_are_survived() {
         exercise(&bytes, "random bytes", &mut rng).ok();
     }
     // plausible-looking files: a header, then lines of IR words and numbers
-    const WORDS: [&str; 40] = [
+    const WORDS: [&str; 42] = [
         "weir-ir", "inputs", "nodes", "input", "output", "outputs", "const", "add", "div", "lag", "rmean", "rstd",
         "rmin", "ema", "scan", "{", "}", "yield", "slot", "where", "trsum", "tema", "broker", "iadd", "imul",
-        "irsum", "t2p", "p2t", "lanes", "cs_rank", "signal", "writer", "derived", "time", "tick=1/100", "Price",
+        "irsum", "t2p", "p2t", "lanes", "cs_rank", "cs_bucket", "cs_reg", "signal", "writer", "derived", "time", "tick=1/100", "Price",
         "nan", "-1", "1e308", "18446744073709551616",
     ];
     for _ in 0..20_000 {
@@ -170,7 +170,8 @@ fn generated_programs_load_and_run() {
     let mut rng = Rng::new(4);
     let (mut capacity, mut margin, mut entry_orders, mut percent, mut management, mut series) = (0, 0, 0, 0, 0, 0);
     let (mut sizing, mut trade, mut scaling) = (0, 0, 0);
-    for i in 0..930 {
+    let mut regressions = 0;
+    for i in 0..32 * KINDS.len() {
         let kind = KINDS[i % KINDS.len()];
         let text = random_program(&mut rng, kind);
         // design 0021: the shared generator draws capacity brokers (IR 15), which the no-allocation, snapshot
@@ -192,6 +193,8 @@ fn generated_programs_load_and_run() {
         trade += usize::from(text.starts_with("weir-ir 30\n"));
         // design 0036, phase 5: and brokers that add to a position or close it in parts (IR 31), a trade among them
         scaling += usize::from(text.starts_with("weir-ir 31\n"));
+        // design 0024: and regressions across the lanes (IR 32)
+        regressions += usize::from(text.contains("\ncs_reg "));
         let program = Program::from_ir(&text).unwrap_or_else(|e| panic!("{kind:?} program {i}: {e}\n{text}"));
         let rows = random_rows(&mut rng, &program, 50, 0.0);
         let n = program.inputs().len();
@@ -211,6 +214,7 @@ fn generated_programs_load_and_run() {
     assert!(sizing >= 60, "only {sizing} sizing programs");
     assert!(trade >= 60, "only {trade} trade-state programs");
     assert!(scaling >= 60, "only {scaling} scaling programs");
+    assert!(regressions >= 10, "only {regressions} programs with a cross-sectional regression");
 }
 
 /// Counts that would size an allocation are bounded before anything is allocated: an `inputs` count far

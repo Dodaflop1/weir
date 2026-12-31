@@ -813,6 +813,7 @@ weir.Portfolio.live(universe=...).assembler(clock): keyword, default None
 weir.Portfolio.live(universe=...).assembler(deadline): argument 2, default None
 weir.Portfolio.live(universe=...).assembler(expect): argument 1, default 'universe'
 weir.Portfolio.live(universe=...).assembler(on_late): keyword, default None
+weir.Portfolio.live(universe=...).collinear: attribute, number
 weir.Portfolio.live(universe=...).event: method
 weir.Portfolio.live(universe=...).event(**fields): any more keywords
 weir.Portfolio.live(universe=...).event(instrument): argument 2, by place only, default None
@@ -838,6 +839,7 @@ weir.Portfolio.live(universe=...).reserve_actions(n): argument 1, required
 weir.Portfolio.live(universe=...).save_state: method
 weir.Portfolio.live(universe=...).save_state(): gives nothing
 weir.Portfolio.live(universe=...).save_state(file): argument 1, required
+weir.Portfolio.live(universe=...).short_groups: attribute, number
 weir.Portfolio.live(universe=...).signal: attribute, weir.Portfolio
 weir.Portfolio.live(universe=...).state_bytes: method
 weir.Portfolio.live(universe=...).state_bytes(): gives bytes
@@ -1511,6 +1513,7 @@ weir.Signal.live(universe=...).assembler(clock): keyword, default None
 weir.Signal.live(universe=...).assembler(deadline): argument 2, default None
 weir.Signal.live(universe=...).assembler(expect): argument 1, default 'universe'
 weir.Signal.live(universe=...).assembler(on_late): keyword, default None
+weir.Signal.live(universe=...).collinear: attribute, number
 weir.Signal.live(universe=...).event: method
 weir.Signal.live(universe=...).event(): gives nothing
 weir.Signal.live(universe=...).event(**fields): any more keywords
@@ -1537,6 +1540,7 @@ weir.Signal.live(universe=...).reserve_actions(n): argument 1, required
 weir.Signal.live(universe=...).save_state: method
 weir.Signal.live(universe=...).save_state(): gives nothing
 weir.Signal.live(universe=...).save_state(file): argument 1, required
+weir.Signal.live(universe=...).short_groups: attribute, number
 weir.Signal.live(universe=...).signal: attribute, weir.Signal
 weir.Signal.live(universe=...).state_bytes: method
 weir.Signal.live(universe=...).state_bytes(): gives bytes
@@ -2146,6 +2150,7 @@ weir.Strategy.live(universe=...).assembler(clock): keyword, default None
 weir.Strategy.live(universe=...).assembler(deadline): argument 2, default None
 weir.Strategy.live(universe=...).assembler(expect): argument 1, default 'universe'
 weir.Strategy.live(universe=...).assembler(on_late): keyword, default None
+weir.Strategy.live(universe=...).collinear: attribute, number
 weir.Strategy.live(universe=...).event: method
 weir.Strategy.live(universe=...).event(**fields): any more keywords
 weir.Strategy.live(universe=...).event(instrument): argument 2, by place only, default None
@@ -2171,6 +2176,7 @@ weir.Strategy.live(universe=...).reserve_actions(n): argument 1, required
 weir.Strategy.live(universe=...).save_state: method
 weir.Strategy.live(universe=...).save_state(): gives nothing
 weir.Strategy.live(universe=...).save_state(file): argument 1, required
+weir.Strategy.live(universe=...).short_groups: attribute, number
 weir.Strategy.live(universe=...).signal: attribute, weir.Strategy
 weir.Strategy.live(universe=...).state_bytes: method
 weir.Strategy.live(universe=...).state_bytes(): gives bytes
@@ -2722,44 +2728,110 @@ weir.cs_bottom: function
 weir.cs_bottom(): gives weir.Expr
 weir.cs_bottom(among): keyword, default None
 weir.cs_bottom(by): keyword, default None
+weir.cs_bottom(min_count): keyword, default None
 weir.cs_bottom(n): argument 2, required
 weir.cs_bottom(x): argument 1, required
+weir.cs_bucket: function
+weir.cs_bucket(): gives weir.Expr
+weir.cs_bucket(among): keyword, default None
+weir.cs_bucket(by): keyword, default None
+weir.cs_bucket(k): argument 2, default 5
+weir.cs_bucket(min_count): keyword, default None
+weir.cs_bucket(x): argument 1, required
 weir.cs_count: function
 weir.cs_count(): gives weir.Expr
 weir.cs_count(among): keyword, default None
 weir.cs_count(by): keyword, default None
+weir.cs_count(min_count): keyword, default None
 weir.cs_count(x): argument 1, required
 weir.cs_demean: function
 weir.cs_demean(): gives weir.Expr
 weir.cs_demean(among): keyword, default None
 weir.cs_demean(by): keyword, default None
+weir.cs_demean(min_count): keyword, default None
 weir.cs_demean(x): argument 1, required
 weir.cs_mean: function
 weir.cs_mean(): gives weir.Expr
 weir.cs_mean(among): keyword, default None
 weir.cs_mean(by): keyword, default None
+weir.cs_mean(min_count): keyword, default None
 weir.cs_mean(x): argument 1, required
+weir.cs_median: function
+weir.cs_median(): gives weir.Expr
+weir.cs_median(among): keyword, default None
+weir.cs_median(by): keyword, default None
+weir.cs_median(min_count): keyword, default None
+weir.cs_median(x): argument 1, required
+weir.cs_quantile: function
+weir.cs_quantile(): gives weir.Expr
+weir.cs_quantile(among): keyword, default None
+weir.cs_quantile(by): keyword, default None
+weir.cs_quantile(interpolation): argument 3, default 'linear'
+weir.cs_quantile(min_count): keyword, default None
+weir.cs_quantile(q): argument 2, required
+weir.cs_quantile(x): argument 1, required
 weir.cs_rank: function
 weir.cs_rank(): gives weir.Expr
 weir.cs_rank(among): keyword, default None
 weir.cs_rank(by): keyword, default None
+weir.cs_rank(min_count): keyword, default None
 weir.cs_rank(pct): keyword, default False
 weir.cs_rank(x): argument 1, required
+weir.cs_regression: function
+weir.cs_regression(): gives weir.cs_regression()
+weir.cs_regression().fitted: attribute, weir.Expr
+weir.cs_regression().intercept: attribute, weir.Expr
+weir.cs_regression().r2: attribute, weir.Expr
+weir.cs_regression().residual: attribute, weir.Expr
+weir.cs_regression().slope: attribute, weir.Expr
+weir.cs_regression().slopes: attribute, tuple
+weir.cs_regression(absorb): keyword, default None
+weir.cs_regression(among): keyword, default None
+weir.cs_regression(by): keyword, default None
+weir.cs_regression(min_count): keyword, default None
+weir.cs_regression(x): argument 2, required
+weir.cs_regression(y): argument 1, required
+weir.cs_residual: function
+weir.cs_residual(): gives weir.Expr
+weir.cs_residual(absorb): keyword, default None
+weir.cs_residual(among): keyword, default None
+weir.cs_residual(by): keyword, default None
+weir.cs_residual(min_count): keyword, default None
+weir.cs_residual(x): argument 2, required
+weir.cs_residual(y): argument 1, required
+weir.cs_std: function
+weir.cs_std(): gives weir.Expr
+weir.cs_std(among): keyword, default None
+weir.cs_std(by): keyword, default None
+weir.cs_std(min_count): keyword, default None
+weir.cs_std(x): argument 1, required
 weir.cs_sum: function
 weir.cs_sum(): gives weir.Expr
 weir.cs_sum(among): keyword, default None
 weir.cs_sum(by): keyword, default None
+weir.cs_sum(min_count): keyword, default None
 weir.cs_sum(x): argument 1, required
 weir.cs_top: function
 weir.cs_top(): gives weir.Expr
 weir.cs_top(among): keyword, default None
 weir.cs_top(by): keyword, default None
+weir.cs_top(min_count): keyword, default None
 weir.cs_top(n): argument 2, required
 weir.cs_top(x): argument 1, required
+weir.cs_winsorize: function
+weir.cs_winsorize(): gives weir.Expr
+weir.cs_winsorize(among): keyword, default None
+weir.cs_winsorize(by): keyword, default None
+weir.cs_winsorize(lower): keyword, default None
+weir.cs_winsorize(min_count): keyword, default None
+weir.cs_winsorize(q): argument 2, default 0.01
+weir.cs_winsorize(upper): keyword, default None
+weir.cs_winsorize(x): argument 1, required
 weir.cs_zscore: function
 weir.cs_zscore(): gives weir.Expr
 weir.cs_zscore(among): keyword, default None
 weir.cs_zscore(by): keyword, default None
+weir.cs_zscore(min_count): keyword, default None
 weir.cs_zscore(x): argument 1, required
 weir.cummax: function
 weir.cummax(): gives weir.Expr
@@ -2819,6 +2891,68 @@ weir.expanding_std(x): argument 1, required
 weir.explain_error: function
 weir.explain_error(): gives str
 weir.explain_error(code): argument 1, required
+weir.factor: module
+weir.factor.QuantileReport: class
+weir.factor.QuantileReport(counts): keyword, required
+weir.factor.QuantileReport(delisted): keyword, required
+weir.factor.QuantileReport(entry): keyword, required
+weir.factor.QuantileReport(ic): keyword, required
+weir.factor.QuantileReport(k): keyword, required
+weir.factor.QuantileReport(missed): keyword, required
+weir.factor.QuantileReport(net_spread): keyword, required
+weir.factor.QuantileReport(periods): keyword, required
+weir.factor.QuantileReport(returns): keyword, required
+weir.factor.QuantileReport(spread): keyword, required
+weir.factor.QuantileReport(spread_turnover): keyword, required
+weir.factor.QuantileReport(turnover): keyword, required
+weir.factor.QuantileReport.counts: attribute
+weir.factor.QuantileReport.counts[1]: column
+weir.factor.QuantileReport.counts[2]: column
+weir.factor.QuantileReport.cumulative: method
+weir.factor.QuantileReport.cumulative(): gives DataFrame
+weir.factor.QuantileReport.cumulative()[1]: column
+weir.factor.QuantileReport.cumulative()[2]: column
+weir.factor.QuantileReport.cumulative()[spread]: column
+weir.factor.QuantileReport.delisted: attribute
+weir.factor.QuantileReport.delisted[1]: column
+weir.factor.QuantileReport.delisted[2]: column
+weir.factor.QuantileReport.entry: attribute
+weir.factor.QuantileReport.ic: attribute
+weir.factor.QuantileReport.k: attribute
+weir.factor.QuantileReport.missed: attribute
+weir.factor.QuantileReport.missed[1]: column
+weir.factor.QuantileReport.missed[2]: column
+weir.factor.QuantileReport.net_spread: attribute
+weir.factor.QuantileReport.periods: attribute
+weir.factor.QuantileReport.returns: attribute
+weir.factor.QuantileReport.returns[1]: column
+weir.factor.QuantileReport.returns[2]: column
+weir.factor.QuantileReport.spread: attribute
+weir.factor.QuantileReport.spread_turnover: attribute
+weir.factor.QuantileReport.summary: method
+weir.factor.QuantileReport.summary(): gives DataFrame
+weir.factor.QuantileReport.summary()[annualised]: column
+weir.factor.QuantileReport.summary()[mean]: column
+weir.factor.QuantileReport.summary()[monotonicity]: column
+weir.factor.QuantileReport.summary()[periods]: column
+weir.factor.QuantileReport.summary()[sharpe]: column
+weir.factor.QuantileReport.summary()[sharpe_hi]: column
+weir.factor.QuantileReport.summary()[sharpe_lo]: column
+weir.factor.QuantileReport.summary()[t]: column
+weir.factor.QuantileReport.turnover: attribute
+weir.factor.QuantileReport.turnover[1]: column
+weir.factor.QuantileReport.turnover[2]: column
+weir.factor.quantile_report: function
+weir.factor.quantile_report(): gives weir.factor.QuantileReport
+weir.factor.quantile_report(actions): keyword, default None
+weir.factor.quantile_report(buckets): argument 1, required
+weir.factor.quantile_report(cost): keyword, default 0.0
+weir.factor.quantile_report(entry): keyword, default 'next_open'
+weir.factor.quantile_report(k): keyword, default None
+weir.factor.quantile_report(periods): keyword, default None
+weir.factor.quantile_report(prices): argument 2, required
+weir.factor.quantile_report(rebalance): keyword, default None
+weir.factor.quantile_report(signal): keyword, default None
 weir.ffill: function
 weir.ffill(): gives weir.Expr
 weir.ffill(x): argument 1, required

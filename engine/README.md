@@ -27,7 +27,7 @@ def mean_rev(close: Price, t: Time) -> Ratio:
 mean_rev.save("mean_rev.weir-ir")
 ```
 
-The file is text (IR 7 to 31): it names every input and output, gives their units, and says which inputs are timestamps.
+The file is text (IR 7 to 32): it names every input and output, gives their units, and says which inputs are timestamps.
 
 ## Loading it (Rust)
 
