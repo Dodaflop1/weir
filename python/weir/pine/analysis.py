@@ -20,6 +20,9 @@ from .diagnostics import REALTIME, PineDiagnostic
 from .lexer import PineSyntaxError, Span
 
 MAX_STATEMENTS = 5000   # after functions are written out
+MAX_CALLS = 20000       # of the script's own functions
+MAX_SIZE = 20000        # names, numbers and operators of one expression, with what it stands for written out
+MAX_TEXT = 10000        # characters of one text
 MAX_PASSES = 1000       # of one loop at the inputs' defaults, nested loops multiplied
 
 RANK = {None: 9, "lit": 0, "input": 1, "loop": 2}
@@ -57,6 +60,18 @@ class E:
     cls: str | None = None
     val: object = None
     ver: object = None             # of a variable: which assignment it reads (ssa.py)
+    size: int = field(default=1, init=False, repr=False)
+
+    def __post_init__(self):
+        """Every tree is built here, so none can grow past what the passes over it can walk: a few lines that each use
+        the one before twice would double it each time."""
+        for a in self.args:
+            self.size += a.size
+        if self.op == "hist":
+            self.size += self.data.size
+        if self.size > MAX_SIZE:
+            raise PineSyntaxError(f"a calculation of more than {MAX_SIZE:,} parts, once the functions and variables it "
+                                  "uses are written out", self.span or Span(1, 0, 1, 1), "too large to write out", "P0106")
 
 
 @dataclass(eq=False)
@@ -117,8 +132,6 @@ def bad(code, message, span, label="", help_=(), notes=()) -> E:
 
 def num(value, span=None, cls="lit") -> E:
     return E("num", data=value, span=span, cls=cls, val=value)
-
-
 
 
 def nan(span=None) -> E:
@@ -249,6 +262,8 @@ class _Fold(Exception):
 def _constant(op, a, b=None, truncate=False):
     try:
         if op == "+":
+            if isinstance(a, str) and len(a) + len(b) > MAX_TEXT:
+                raise _Fold(f"a text of more than {MAX_TEXT:,} characters")
             r = a + b
         elif op == "-":
             r = a - b
@@ -289,6 +304,7 @@ class Analyzer:
         self.path: tuple = ()
         self.reason: tuple | None = None    # (words, span): why this code runs only on some bars
         self.loops = 0
+        self.calls = 0
         self.uncompiled: list = []          # what Pine's own compiler refuses, whether or not an order needs it
         self.passes = 1
         self.stack: list[str] = []          # the functions being written out
@@ -321,8 +337,8 @@ class Analyzer:
     def emit(self, stmt) -> None:
         self.count += 1
         if self.count > MAX_STATEMENTS:
-            raise PineSyntaxError(f"the script's functions expand to more than {MAX_STATEMENTS} statements",
-                                  stmt.span, "too large to write out")
+            raise PineSyntaxError(f"a script of more than {MAX_STATEMENTS:,} statements, once its functions are written "
+                                  "out", stmt.span, "too large to write out", "P0106")
         self.out.append(stmt)
 
     def body(self, body: list, wanted=False) -> E | None:
@@ -1148,6 +1164,10 @@ class Analyzer:
         if f.name in self.overloaded:
             return bad("P0106", f"the function `{f.name}` is defined more than once", n.span, "called here",
                        ["give each version its own name"])
+        self.calls += 1
+        if self.calls > MAX_CALLS:
+            raise PineSyntaxError(f"more than {MAX_CALLS:,} calls of the script's functions, once they are written out",
+                                  n.span, "too large to write out", "P0106")
         given = [self.ex(a) for a in n.args]
         named = {k: self.ex(v) for k, v in n.kwargs.items()}
         names = [p.name for p in f.params]
@@ -1190,6 +1210,8 @@ class Analyzer:
             return bad("P0109", f"`{name}(...)` of another time than the bar's", n.span, "arithmetic on `time`")
         if tz == "syminfo.timezone":
             tz = None
+        if tz in ("localtime", "posixrules"):       # the machine's own, to Python
+            return bad("P0002", f"{tz!r} is not a time zone", n.args[1].span, "here")
         return self.calendar(name, tz, n.span)
 
     def ticker(self, name, n) -> E:

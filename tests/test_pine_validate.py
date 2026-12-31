@@ -250,6 +250,11 @@ class Formats(Files):
             with self.subTest(words), self.assertRaises(pine.ExportError) as caught:
                 self.compare(source, df, bars=text)
             self.assertIn(words, str(caught.exception))
+        for text in ('time,"' + "x" * 200_000, "time,op\x1b[2Jen\n1,2\n"):       # too long a value; a title to print
+            with self.assertRaises(pine.ExportError) as caught:
+                self.compare(source, df, bars=text)
+            self.assertTrue(str(caught.exception).isprintable())
+            self.assertLess(len(str(caught.exception)), 700)
         volume = '//@version=6\nstrategy("T")\nif volume > volume[1]\n    strategy.entry("L", strategy.long)'
         with self.assertRaisesRegex(pine.ExportError, "Volume"):
             self.compare(volume, df, bars=bars_csv(df.drop(columns="volume")))

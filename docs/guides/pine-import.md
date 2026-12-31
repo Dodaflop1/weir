@@ -74,6 +74,8 @@ Some facts are in TradingView's chart, not in the script. The importer asks for 
 
 The calendar matters: a stock's daily bar is the exchange's session, and a coin's is the day in UTC.
 
+**There are limits on size,** so that a hostile or broken file fails at once: 1,000,000 characters, 5,000 statements once functions are written out, loops of 1,000 passes, and 5,000 lines of output. Ordinary scripts are far below them (P0106).
+
 ## Part of a script
 
 `--partial` writes what translates. An order that doesn't is left out. A value that doesn't (say, a percentile over an array) becomes an input column that you compute yourself and pass to the backtest. The file's header lists what is missing. It is not the script's strategy, so don't judge the script by it.
@@ -111,6 +113,7 @@ What nobody has checked yet is TradingView itself. These points follow Pine's ma
 - a size in percent of equity: TradingView computes the quantity at the close that decides the trade and rounds it to the symbol's smallest step, and Weir computes it at the fill, so quantities can differ slightly;
 - an entry on the bar that also closes the position, on the same side: Weir closes and doesn't enter again;
 - the bar on which `request.security` first shows a completed value;
+- comparisons: Pine's manual says they round both sides to nine decimal places. Weir compares the values as they are. The two differ only when the sides are closer than about 0.000000001, as two averages can be, or a price and its average while the price stands still. `==` between calculated values, and prices that need more than nine decimal places, are the most exposed;
 - division by zero, which gives infinity in Weir (and no value for `0 / 0`);
 - margin: a v6 script needs the full price of a position by default, so TradingView can cut or refuse an order for the whole account. Weir places it, and a warning says so (P0903).
 

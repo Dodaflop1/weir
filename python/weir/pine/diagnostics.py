@@ -30,15 +30,42 @@ class PineDiagnostic:
         return self.span.line if self.span else None
 
 
+WIDTH = 160             # characters of a script's line that a report shows
+LONGEST = 600           # characters of one message
+
+
+def _shown(text: str, limit: int = LONGEST) -> str:
+    """Text that may hold some of the script's own: no control characters, which a terminal would act on."""
+    text = "".join(c if c.isprintable() else "\ufffd" for c in text)
+    return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
+def _window(text: str, s: Span) -> tuple[str, Span]:
+    """A line as the report shows it, and the place in it: a very long one is cut around what the report is about."""
+    end = s.end_col if s.end_line == s.line else len(text)
+    if len(text) <= 2 * WIDTH:
+        return text, s
+    first = max(0, min(s.col - WIDTH // 4, len(text) - WIDTH))
+    cut = ("..." if first else "") + text[first:first + WIDTH] + ("..." if first + WIDTH < len(text) else "")
+    shift = first - (3 if first else 0)
+    return cut, Span(s.line, s.col - shift, s.line, max(s.col - shift + 1, min(end - shift, len(cut))))
+
+
 def render_pine(d: PineDiagnostic, lines: list[str], filename: str, color: bool | None = None) -> str:
     """The report, in the format of Weir's own, over the script's text (which may be no file)."""
     color = _use_color() if color is None else color
     s = d.span
+    if s is not None and s.line <= len(lines):
+        text, s = _window(lines[s.line - 1], s)
+        lines = {s.line: "".join(c if c.isprintable() else "\ufffd" for c in text)}
+    else:
+        lines = {}
     loc = Loc(filename, s.line, s.end_line, s.col, s.end_col) if s else None
     before = linecache.cache.get(filename)
-    linecache.cache[filename] = (0, None, [x + "\n" for x in lines], filename)
+    shown = [lines.get(i + 1, "") + "\n" for i in range(s.line)] if lines else []
+    linecache.cache[filename] = (0, None, shown, filename)
     try:
-        text = render(Diagnostic(d.code, d.message, loc, d.label, d.help), color)
+        text = render(Diagnostic(d.code, _shown(d.message), loc, _shown(d.label), [_shown(h) for h in d.help]), color)
     finally:
         if before is None:
             linecache.cache.pop(filename, None)
@@ -47,7 +74,7 @@ def render_pine(d: PineDiagnostic, lines: list[str], filename: str, color: bool 
     if d.severity == "warning":
         text = text.replace(f"error[{d.code}]", f"warning[{d.code}]", 1)
     gutter = " " * len(str(s.line)) if s else " "
-    return "\n".join([text, *(f"{gutter} = note: {n}" for n in d.notes)])
+    return "\n".join([text, *(f"{gutter} = note: {_shown(n)}" for n in d.notes)])
 
 
 EXPLANATIONS = {
@@ -114,8 +141,9 @@ meant to run on any chart.""",
 
 A user function is copied into each place that calls it. That isn't possible
 for a function that calls itself, keeps a `var` of its own, places orders, or is
-defined more than once with other arguments, nor for a script whose functions
-expand to thousands of statements.""",
+defined more than once with other arguments, nor for a script that becomes too large when its functions and
+variables are written out (5,000 statements or lines, or 20,000 parts in one
+calculation).""",
     "P0107": """An imported library.
 
 `import` brings in code from another published script. The importer doesn't

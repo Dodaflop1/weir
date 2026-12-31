@@ -13,11 +13,12 @@ import tempfile
 
 BODY = "# Body: sha256 "
 FIRST = "# Imported by `weir import-pine` "
-EXIT_CODES = ("Exit codes: 0 translated; 1 refused; 2 translated, but its trades differ from TradingView's; 4 a bad argument, or a file that can't be read or would be "
-              "overwritten.")
+EXIT_CODES = ("Exit codes: 0 translated; 1 refused; 2 translated, but its trades differ from TradingView's; 4 a bad "
+              "argument, or a file that can't be read or would be overwritten.")
 
 
 def add_parser(sub) -> None:
+    from ..run.cli import exits_with_4
     p = sub.add_parser(
         "import-pine", help="Translate a Pine Script strategy (v5 or v6) into a Weir one.",
         description=("Read a TradingView strategy written in Pine Script and write the same strategy as a Weir file. What "
@@ -47,6 +48,7 @@ def add_parser(sub) -> None:
                    "data, to compare the translation with TradingView's own trades. The files stay on your machine.")
     p.add_argument("--trades", metavar="TRADES.csv", help="With --bars and --tick: the Strategy Tester's list of trades.")
     p.add_argument("--trades-tz", metavar="ZONE", help="The chart's time zone, which the list of trades doesn't name.")
+    exits_with_4(p)          # argparse's own code is 2, which here means trades that differ
 
 
 def positive(text: str) -> float:
@@ -94,7 +96,11 @@ def write(path: str, text: str) -> None:
 
 def cmd_import(args) -> int:
     from ..clock import check_timezone
-    from .importer import translate
+    from .importer import MAX_LENGTH, translate
+
+    for stream in (sys.stdout, sys.stderr):     # a script's character that the console can't show must not end the import
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
 
     def fail(message) -> int:
         print(f"weir: {message}", file=sys.stderr)
@@ -113,10 +119,12 @@ def cmd_import(args) -> int:
         name = "pasted.pine" if args.script == "-" else os.path.basename(args.script)
         try:
             if args.script == "-":
-                data = sys.stdin.buffer.read()
+                data = sys.stdin.buffer.read(4 * MAX_LENGTH + 1)
             else:
                 with open(args.script, "rb") as f:
-                    data = f.read()
+                    data = f.read(4 * MAX_LENGTH + 1)       # what a longer script needs to be refused, and no more
+            if len(data) > 4 * MAX_LENGTH:
+                return fail(f"{args.script} is too long for a script (over {MAX_LENGTH:,} characters)")
             source = data.decode("utf-8")
         except UnicodeDecodeError:
             return fail(f"{args.script} is not UTF-8 text")
@@ -147,6 +155,8 @@ def cmd_import(args) -> int:
         return done
     out = args.output or ("-" if args.script == "-" else os.path.splitext(args.script)[0] + ".py")
     if out == "-":
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8")        # as Python reads the file
         sys.stdout.write(source)
         return done
     if not args.force and (why := edited(out)):

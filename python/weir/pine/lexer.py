@@ -49,9 +49,9 @@ class Token:
 class PineSyntaxError(Exception):
     """The script isn't Pine this parser reads: a message and where (P0002)."""
 
-    def __init__(self, message: str, span: Span, label: str = ""):
+    def __init__(self, message: str, span: Span, label: str = "", code: str = "P0002"):
         super().__init__(message)
-        self.message, self.span, self.label = message, span, label
+        self.message, self.span, self.label, self.code = message, span, label, code
 
 
 def source_lines(source: str) -> list[str]:

@@ -5,12 +5,15 @@ place."""
 import os
 import re
 import sys
+import time
 import unittest
 import warnings
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "python"))
 sys.path.insert(0, HERE)
+
+import pandas as pd  # noqa: E402
 
 import pine_interp  # noqa: E402
 import pine_tools as tools  # noqa: E402
@@ -212,6 +215,103 @@ class Partial(unittest.TestCase):
         text = self.translate("f(k) =>\n    y = ta.linreg(k, 5, 0)\n    y + 1\nif f(close) > f(open)" + BUY)
         names = re.search(r"close: Price, (\w+): \w+, (\w+): \w+\)", text).groups()
         self.assertEqual(len(set(names)), 2)
+
+
+class Hostile(unittest.TestCase):
+    """Input made to hurt: it fails with a message, fast, and nothing of it reaches the terminal or the code."""
+
+    def twice(self, first, line, last) -> str:
+        lines = "\n".join(line.format(i=i, j=i + 1) for i in range(60))
+        return script(f"{first}\n{lines}\nif {last}{BUY}{SELL}")
+
+    def test_it_fails_fast(self):
+        many = "\n".join(f"var v{i} = 0.0\nv{i} := v{i} + close" for i in range(1500))
+        cases = {
+            "a guard that doubles": (self.twice("b0 = strategy.position_size == 0", "b{j} = b{i} and b{i}",
+                                                "b60 and close > open"), "P0106"),
+            "a function that doubles": (self.twice("f0(x) => x + 1", "f{j}(x) => f{i}(x) + f{i}(x)", "close > f60(1)"),
+                                        "P0106"),
+            "a number that squares": (self.twice("a0 = 99", "a{j} = a{i} * a{i}", "close > a60"), "P0109"),
+            "a text that doubles": (self.twice('a0 = "xx"', "a{j} = a{i} + a{i}", 'a60 == "x"'), "P0105"),
+            "a level that doubles": (script(
+                "b0 = strategy.position_avg_price\n" + "\n".join(f"b{i + 1} = b{i} + b{i}" for i in range(60))
+                + "\nif close > open" + BUY + 'if strategy.position_size > 0\n    strategy.exit("X", "L", stop = b60)'), "P0106"),
+            "many variables": (script(many + "\ns = 0.0\n" + "\n".join(f"s := s + v{i}" for i in range(1500))
+                                      + "\nif s > 1" + BUY + SELL), "P0106"),
+            "a chain of lines": (script("v0 = close\n" + "\n".join(f"v{i + 1} = v{i} * 0.5" for i in range(3000))
+                                        + "\nif v3000 > 1" + BUY + SELL), "P0106"),
+            "brackets": (script("if " + "(" * 100_000 + "close > 1" + ")" * 100_000 + BUY), "P0002"),
+            "operators": (script("if close > 1" + " and close > 1" * 50_000 + BUY), "P0002"),
+            "a line of errors": (script("a = 1" + ", a = 1" * 20_000 + "\nif close > open" + BUY), "P0002"),
+            "a huge number": (script("if close > " + "9" * 5000 + BUY), "P0002"),
+            "a loop without end": (script("s = 0.0\nfor i = 1 to 999999999999\n    s := s + 1\nif s > 1" + BUY), "P0103"),
+            "too long": (script("//" + "a" * 1_000_000 + "\nif close > open" + BUY), "P0002")}
+        for name, (source, code) in cases.items():
+            for partial in (False, True):
+                with self.subTest(name, partial=partial):
+                    started = time.perf_counter()
+                    t = pine.translate(source, partial=partial)
+                    text = t.report()
+                    self.assertLess(time.perf_counter() - started, 20)      # exponential time would never end
+                    self.assertNotIn(BROKEN, text)
+                    self.assertLess(len(text), 100_000)
+                    if not partial:
+                        self.assertFalse(t.ok)
+                        self.assertIn(code, {d.code for d in t.errors}, text)
+
+    def test_what_doubles_without_growing_translates(self):
+        t = pine.translate(self.twice("a0 = close", "a{j} = a{i} + a{i}", "a60 > 1"))
+        self.assertTrue(t.ok, t.report())
+
+    def test_nothing_reaches_the_terminal_or_the_code(self):
+        bad = "\x1b[2J\x00\u202e\u2028\x0c"
+        source = (f"// {bad} Copyright import os\n//@version=6\nstrategy(\"T{bad}\")\nx = input.int(3, \"{bad}\\nimport os\")\n"
+                  f"if close > close[x]{BUY}{SELL}")
+        t = pine.translate(source, name=f"{bad}.pine")
+        self.assertTrue(t.ok, t.report())
+        report = pine.translate(source + f"y = \"{bad}\" ? {bad}").report()
+        self.assertIn("P0002", report)
+        for text in (t.source, report):
+            self.assertTrue(all(c == "\n" or c.isprintable() for c in text), ascii(text))
+        self.assertFalse([x for x in t.source.split("\n") if "import os" in x and not x.lstrip().startswith("#")])
+
+    def test_a_long_line_is_cut_around_the_error(self):
+        report = pine.translate(script("x = " + "close + " * 100 + "$ + " + "close + " * 100 + "1")).report()
+        line, marks = [x for x in report.split("\n") if "$" in x and "|" in x or "^" in x]
+        self.assertLess(len(line), 200)
+        self.assertEqual(line.index("$"), marks.index("^"))
+
+
+class Settings(unittest.TestCase):
+    def codes(self, settings, version=6):
+        t = pine.translate(f'//@version={version}\nstrategy("T", {settings})\nif close > open{BUY}{SELL}')
+        self.assertTrue(t.ok, t.report())
+        return [d.code for d in t.warnings]
+
+    def test_what_changes_results_on_tradingview_is_said(self):
+        self.assertEqual(self.codes("calc_bars_count = 500"), ["P0902"])
+        cash = "default_qty_type = strategy.cash, default_qty_value = "
+        self.assertEqual(self.codes(cash + "1000000"), ["P0903"])
+        self.assertEqual(self.codes(cash + "1000"), [])
+        self.assertEqual(self.codes(cash + "1000000", 5), [])
+
+    def test_the_machines_own_time_zone(self):
+        t = pine.translate(script('if hour(time, "localtime") == 9' + BUY + SELL))
+        self.assertEqual({d.code for d in t.errors}, {"P0002"}, t.report())
+
+
+class StandingPrice(unittest.TestCase):
+    def test_a_price_equal_to_its_average_is_not_above_it(self):
+        """0.9.0's exact average of equal values: on 28.35 and 14 bars it was one last digit off before."""
+        t = pine.translate(script(
+            "a = ta.sma(close, 14)\nif close > a or close < a or ta.stdev(close, 14) > 0 or ta.cci(close, 14) > 50" + BUY
+            + SELL, 5))
+        self.assertTrue(t.ok, t.report())
+        for price in (28.35, 0.1, 1.1, 4321.07, 19.99):
+            df = pd.DataFrame({k: [price] * 60 for k in ("open", "high", "low", "close")})
+            for engine in tools.ENGINES:
+                with self.subTest(price=price, engine=engine):
+                    self.assertEqual(len(t.make().backtest(df, engine=engine).trades), 0)
 
 
 if __name__ == "__main__":

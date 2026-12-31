@@ -28,6 +28,8 @@ from .ssa import Program
 
 LICENCE = re.compile(r"licen[cs]e|copyright|©|\(c\)|mozilla|\bMPL\b|creative commons|\bCC[ -]BY", re.IGNORECASE)
 MAX_LENGTH = 1_000_000
+MAX_LINES = 5000        # of the output: Weir's compiler takes time with the square of them
+MAX_SHOWN = 100         # diagnostics in one report
 BROKEN = "the importer wrote a file that doesn't run"
 
 
@@ -75,7 +77,9 @@ class Translation:
 
     def report(self, color: bool | None = False) -> str:
         """Every diagnostic, then the coverage line."""
-        out = [d._weir or render_pine(d, self._lines, self._name, color) for d in self.diagnostics]
+        out = [d._weir or render_pine(d, self._lines, self._name, color) for d in self.diagnostics[:MAX_SHOWN]]
+        if len(self.diagnostics) > MAX_SHOWN:
+            out.append(f"... and {len(self.diagnostics) - MAX_SHOWN:,} more")
         n = len(self.errors)
         head = ("imported in part: the file says what is missing" if self.partial else "imported") if self.ok else f"import refused ({n} error{'s' if n != 1 else ''})"
         tail = f"weir: {head}." + (f" {self.coverage}." if self.coverage.total else "")
@@ -116,9 +120,9 @@ class _Import:
         except (PineSyntaxError, RecursionError) as ex:
             t.source = t.make = None
             if isinstance(ex, RecursionError):
-                ex = PineSyntaxError("the script is nested too deeply to translate", Span(1, 0, 1, 1))
-            code = "P0106" if "expand to more" in ex.message else "P0002"
-            t.diagnostics.append(PineDiagnostic(code, ex.message, ex.span, ex.label))
+                ex = PineSyntaxError("a script whose lines build on each other in too long a chain", Span(1, 0, 1, 1),
+                                     code="P0106")
+            t.diagnostics.append(PineDiagnostic(ex.code, ex.message, ex.span, ex.label))
         except Exception as ex:                    # a fault of the importer refuses the script; it never escapes
             t.source = t.make = None
             t.diagnostics.append(PineDiagnostic("P0109", f"{BROKEN}: {type(ex).__name__}: {plain(str(ex))}", None, "", [
@@ -478,6 +482,9 @@ class _Import:
         except UnitError as ex:
             self.refuse([PineDiagnostic("P0108", f"`{ex.name}` keeps a value in a unit Weir can't name: {ex.unit.name}",
                                         ex.span, "here")], [])
+        if text.count("\n") > MAX_LINES:
+            raise PineSyntaxError(f"a translation of more than {MAX_LINES:,} lines", self.an.declaration.span,
+                                  "too large to write out", "P0106")
         t.line_map = at
         t.make = self.compile(text)
         t.source, t.partial, t._ids = text, bool(self.given_up), self.order_names()

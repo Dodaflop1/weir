@@ -21,6 +21,7 @@ SIZE, AVERAGE, OPEN = "strategy.position_size", "strategy.position_avg_price", "
 CLOCK = ("time", "bar_index")
 FORMS = ["Weir's rules can't read their position (design 0014, D1). The importer recognises a flat or in-position "
          "guard on an order,", "the position's side, and exit levels relative to the entry price"]
+MARGIN = "v6 needs the full price of a position as margin: TradingView cuts or refuses orders above the equity"
 
 
 class Refusal(Exception):
@@ -144,6 +145,10 @@ def settings(an: Analyzer) -> Settings:
         if name in given:
             an.warn("P0903", f"`{name}` has no effect in Weir", given[name].span, "ignored")
 
+    if value("calc_bars_count", number, 0) > 0:
+        an.warn("P0902", "`calc_bars_count` is left out: TradingView runs the script on the last bars only",
+                given["calc_bars_count"].span, "run the strategy on those bars")
+
     kind = value("default_qty_type", str, "strategy.fixed")
     if kind not in ("strategy.fixed", "strategy.cash", "strategy.percent_of_equity"):
         refuse("P0307", "`default_qty_type` isn't one of Pine's", given["default_qty_type"].span, "here")
@@ -158,8 +163,7 @@ def settings(an: Analyzer) -> Settings:
     else:
         out.size = f"contracts({qty!r}, point_value=POINT_VALUE)" if point is not None else f"units({qty!r})"
     if an.version == 6 and kind == "strategy.percent_of_equity" and qty >= 100 and "margin_long" not in given:
-        an.warn("P0903", "v6 needs the full price of a position as margin: TradingView cuts or refuses orders above the "
-                "equity", given["default_qty_value"].span, "Weir places them")
+        an.warn("P0903", MARGIN, given["default_qty_value"].span, "Weir places them")
     if "default_qty_type" in given or "default_qty_value" in given:
         out.size_note = "default_qty_type, default_qty_value"
 
@@ -187,6 +191,8 @@ def settings(an: Analyzer) -> Settings:
             out.capital, out.capital_note = float(capital), "initial_capital"
         else:
             refuse("P0307", "`initial_capital` must be above 0", given["initial_capital"].span, "here")
+    if an.version == 6 and out.size.startswith("notional(") and qty >= out.capital and "margin_long" not in given:
+        an.warn("P0903", MARGIN, given["default_qty_value"].span, "Weir places them")
     return out
 
 

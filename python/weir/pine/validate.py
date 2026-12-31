@@ -20,6 +20,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from .diagnostics import _shown
+
 HEADER = "# Validated against TradingView: "
 RELATIVE = 1e-6    # of a quantity or a P&L, after the rounding TradingView prints
 _DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -28,6 +30,9 @@ _TIME = re.compile(r"\d{4}-\d{2}-\d{2}[ T]\d{1,2}:\d{2}(:\d{2}(\.\d+)?)?\s*(Z|[+
 
 class ExportError(ValueError):
     """A file that isn't in the format TradingView's help pages describe; the message names the column."""
+
+    def __init__(self, message: str):
+        super().__init__(_shown(message))
 
 
 @dataclass
@@ -99,7 +104,10 @@ def _table(source, what: str) -> tuple[list, list, str]:
         except UnicodeDecodeError:
             raise ExportError(f"the {what} file is not UTF-8 text") from None
     digest = hashlib.sha256(text.encode() if hasattr(source, "columns") else data).hexdigest()
-    rows = [r for r in csv.reader(io.StringIO(text)) if any(c.strip() for c in r)]
+    try:
+        rows = [r for r in csv.reader(io.StringIO(text)) if any(c.strip() for c in r)]
+    except csv.Error as ex:
+        raise ExportError(f"the {what} file is not a table of comma-separated values: {ex}") from None
     if not rows:
         raise ExportError(f"the {what} file is empty")
     head = [c.strip() for c in rows[0]]

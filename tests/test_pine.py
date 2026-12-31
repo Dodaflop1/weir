@@ -565,9 +565,15 @@ class CommandLine(unittest.TestCase):
         code, _, err = weir("https://www.tradingview.com/script/abc/")
         self.assertEqual(code, 1)
         self.assertIn("P0005", err)
-        for args in (("--tick", "0"), ("--tick", "x"), ("--point-value", "-1")):
-            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+        for args in (("--tick", "0"), ("--tick", "x"), ("--point-value", "-1"), ("--no-such-option",), ("a", "second")):
+            with self.assertRaises(SystemExit) as caught, contextlib.redirect_stderr(io.StringIO()):
                 weir(self.script, *args)
+            self.assertEqual(caught.exception.code, 4)      # 2 says that the trades differ
+
+    def test_input_without_end(self):
+        code, _, err = weir("-", stdin=b"x" * 5_000_000)
+        self.assertEqual(code, 4)
+        self.assertIn("too long for a script", err)
 
     def test_the_line_map(self):
         self.assertEqual(weir(self.script, "--map")[0], 0)

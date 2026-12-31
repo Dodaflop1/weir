@@ -67,6 +67,8 @@ class Writer:
         self.higher = False                      # inside a request: Weir's own inference steps on its bars
         self.market: set[str] = set()            # BAR and CALENDAR, when they are read
         self.taken: set[str] = set()
+        self.readers: dict | None = None         # version -> the groups that read it
+        self.tried: dict[str, int] = {}          # the numbers a name already has
         self.script: set[str] = set()            # the script's own names, which no other value gets
         self.args: list[Var] = []
         self.lines: list[tuple[str, list]] = []  # (text, the script's lines it comes from)
@@ -86,9 +88,13 @@ class Writer:
         base = wanted + "_" if wanted in RESERVED else wanted
         if base.startswith("__"):
             base = "v" + base
-        name, k = base, 2
+        name, k = base, self.tried.get(base, 2)
+        if base in self.taken and k > 2:
+            name = f"{base}_{k - 1}"
         while name in self.taken or name in RESERVED or name in self.inside or name in self.script and not script:
             name, k = f"{base}_{k}", k + 1
+            if not self.inside:
+                self.tried[base] = k
         self.taken.add(name)
         return name
 
@@ -482,7 +488,13 @@ class Writer:
         self.on_name, begun = self.own("on"), self.own("started")
         saved, self.lines = self.lines, []
         program = self.program
-        outer = {id(v) for n in program.nodes if n.group is not g for v in n.reads}
+        if self.readers is None:
+            self.readers = {}
+            for n in program.nodes:
+                for v in n.reads:
+                    self.readers.setdefault(id(v), set()).add(id(n.group))
+        outer = {id(v) for vs in (program.versions.get(id(n.var), ()) for n in g.nodes) for v in vs
+                 if self.readers.get(id(v), set()) - {id(g)}}
         starts = [n for n in g.nodes if n.kind == "start"]
         exposed = []                                     # versions read outside, the last ones apart
         body = []
