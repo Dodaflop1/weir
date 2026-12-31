@@ -20,7 +20,7 @@ import weir  # noqa: E402
 from test_broker_dividends import ENGINES, quiet, same, swept, with_dividends  # noqa: E402
 from weir import (Orders, Price, Time, TrainingSet, Weights, lag, portfolio, rolling_mean, strategy,  # noqa: E402
                   training_set, units, where)
-from weir import from_entry, leg  # noqa: E402
+from weir import Category, Ratio, from_entry, leg  # noqa: E402
 from weir.labels import fwd_return  # noqa: E402
 from weir.orders import Strategy  # noqa: E402
 from weir.reconcile import SimBroker, reconcile  # noqa: E402
@@ -129,6 +129,65 @@ class DividendsOnTheOrderLayer(unittest.TestCase):
                 closed = sum(b[c].fillna(0.0) for c in b if c == "trade_pnl" or c.startswith("exit") and c.endswith("_pnl"))
                 got = s.capital + closed.cumsum()[held] + f["open_pnl"].to_numpy()[held.to_numpy()]
                 np.testing.assert_allclose(got, b["equity"][held], atol=1e-6)
+
+
+class CrossSectionsOfLabels(unittest.TestCase):
+    """0030's labels through 0024's operators: a residual forward return is what factor research trains on."""
+
+    def panel(self, n=40, lanes=9):
+        rng = np.random.default_rng(4)
+        frames = []
+        for j in range(lanes):
+            f = bars(n if j else n - 9, seed=10 + j).assign(symbol=f"S{j}", sector=1 + j % 2)
+            f["size"] = np.round(rng.uniform(1.0, 9.0, len(f)), 3)
+            frames.append(f)
+        df = pd.concat(frames)
+        return df.set_index([df["t"], "symbol"]).sort_index()
+
+    def test_a_residual_return_and_a_bucket(self):
+        df = self.panel()
+
+        @training_set
+        def model(t: Time, close: Price, size: Ratio, sector: Category):
+            fwd = fwd_return(close, 3)
+            return TrainingSet(
+                features={"mom": weir.cs_winsorize(close / lag(close, 2) - 1.0, 0.1), "size": weir.cs_bucket(size, 3) == 3},
+                labels={"resid": weir.cs_residual(fwd, size, absorb=sector), "top": where(weir.cs_bucket(fwd, 3) == 3, 1.0, 0.0),
+                        "ranked": weir.cs_rank(fwd, by=weir.cs_bucket(size, 2))})
+        got = [model.frame(df, engine=e, bar="1D") for e in ENGINES]
+        self.assertEqual([*got[0].X.columns], ["mom", "size"])  # no hidden count among them
+        c = df["close"].unstack()
+        fwd = (c.shift(-3) / c - 1.0).where(c.notna())
+        size, sector = df["size"].unstack(), df["sector"].unstack()
+        seen = 0
+        for g in got:
+            y = g.y["resid"].dropna()
+            for day, part in y.groupby(level=0):
+                use = fwd.loc[day].dropna().index
+                self.assertEqual([*part.index.get_level_values(1)], [*use])
+                X = np.c_[size.loc[day, use], sector.loc[day, use] == 1, sector.loc[day, use] == 2].astype(float)
+                fit = X @ np.linalg.lstsq(X, fwd.loc[day, use].to_numpy(), rcond=None)[0]
+                np.testing.assert_allclose(part, fwd.loc[day, use] - fit, atol=1e-10)
+                seen += 1
+            top = g.y["top"].dropna().unstack()
+            for day in top.index:
+                use = fwd.loc[day].dropna()
+                rank = use.rank()
+                np.testing.assert_array_equal(top.loc[day, use.index], np.ceil(3 * rank / len(use)) == 3)
+        self.assertGreater(seen, 40)
+
+    def test_what_a_group_or_a_filter_may_not_be(self):
+        for what in ("by", "absorb", "among"):
+            def make():
+                @training_set
+                def leaky(t: Time, close: Price, size: Ratio):
+                    fwd = fwd_return(close, 3)
+                    key = weir.cs_bucket(fwd, 3) if what != "among" else fwd > 0.0
+                    return TrainingSet(features={"f": weir.cs_residual(size, close / lag(close, 1), **{what: key})},
+                                       labels={"y": fwd})
+            with self.subTest(what), self.assertRaises(weir.WeirError) as e:
+                make()
+            self.assertEqual({d.code for d in e.exception.diagnostics}, {"W0108"})
 
 
 class TrackedDatasets(unittest.TestCase):

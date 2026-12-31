@@ -142,6 +142,10 @@ def _tf_free(t, close, x, c, g):
         "cs_rank": cs_rank(x), "cs_mean": cs_mean(x), "cs_demean": weir.cs_demean(r), "cs_zscore": cs_zscore(r),
         "cs_count": weir.cs_count(x), "cs_sum": weir.cs_sum(x), "cs_top": weir.cs_top(x, 1),
         "cs_bottom": weir.cs_bottom(x, 1), "cs by": cs_rank(x, by=g), "cs of mean": cs_rank(rolling_mean(x, 3)),
+        # design 0024's
+        "cs_quantile": weir.cs_quantile(x, 0.3), "cs_std": weir.cs_std(r), "cs_winsorize": weir.cs_winsorize(r, 0.2),
+        "cs_bucket": where(weir.cs_bucket(x, 2) == 2, 1.0, 0.0), "cs_reg": weir.cs_residual(r, close),
+        "cs_reg slot": weir.cs_regression(close, r).fitted, "cs by bucket": cs_rank(x, by=weir.cs_bucket(close, 2)),
         "lead": lead(x, 2), "hour": weir.hour(t) * r, "rolling obj": x.rolling(3).mean(),
         "ewm obj": x.ewm(span=3, adjust=False).mean(), "rsi": weir.ta.rsi(x, 5), "sma": weir.ta.sma(x, 5),
     }

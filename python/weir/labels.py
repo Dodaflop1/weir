@@ -1055,17 +1055,23 @@ class _KnownAt:
         """A cross-section's: on the rows compared (``among=``, with a group in ``by=``), when every one of their labels is
         settled, those that turn out missing included. ``own``: when the row's own inputs are known."""
         rows = self.rows
-        x, by, among = e.args
+        x, by, among = e.args[:3]
+        # a regression across instruments (design 0024's `cs_reg`: y, by, among, absorb, x1 .. xp) uses every exposure of
+        # the rows it fits, and only the rows with a group to absorb
+        read = [a for a in (x, *e.args[4:]) if a.op != "const"]
         compared = np.ones(rows.R, dtype=bool) if among.op == "const" else self._value(among) == 1.0
-        settled = np.maximum(rows.end, self.settled.of(x)) if x.op != "const" else rows.end
+        settled = functools.reduce(np.maximum, [self.settled.of(a) for a in read], rows.end)
         _, key = np.unique(rows.t, return_inverse=True)
         if by.op != "const":
             group = self._value(by)  # a `Category` input, known on its row
             _, codes = np.unique(np.where(np.isnan(group), -np.inf, group), return_inverse=True)
             _, key = np.unique(key * (int(codes.max(initial=0)) + 1) + codes, return_inverse=True)
             compared &= ~np.isnan(group)
-        if self.settled is self and x.op != "const":
-            self.waiting.append(np.flatnonzero(compared & np.isinf(self.of(x))))
+        if len(e.args) > 3 and e.args[3].op != "const":
+            compared &= ~np.isnan(self._value(e.args[3]))
+        if self.settled is self:
+            for a in read:
+                self.waiting.append(np.flatnonzero(compared & np.isinf(self.of(a))))
         return np.where(compared, np.maximum(own, self._latest(key, settled, compared)[key]), own)
 
     def _value(self, e) -> np.ndarray:

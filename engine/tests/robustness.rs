@@ -171,7 +171,7 @@ fn generated_programs_load_and_run() {
     let (mut capacity, mut margin, mut entry_orders, mut percent, mut management, mut series) = (0, 0, 0, 0, 0, 0);
     let (mut sizing, mut trade, mut scaling) = (0, 0, 0);
     let mut regressions = 0;
-    for i in 0..32 * KINDS.len() {
+    for i in 0..48 * KINDS.len() {
         let kind = KINDS[i % KINDS.len()];
         let text = random_program(&mut rng, kind);
         // design 0021: the shared generator draws capacity brokers (IR 15), which the no-allocation, snapshot
