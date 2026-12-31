@@ -1,0 +1,9 @@
+warning[P0903]: v6 asks for 100% margin by default: TradingView cuts or refuses what the account can't cover, Weir doesn't
+ --> armed_crossover.pine:2:1
+  |
+2 | strategy("Armed crossover", overlay = true, initial_capital = 10000, default_qty_type = strategy.percent_of_equity,
+  | ^^^^^^^^ sets no margin
+  |
+  = help: add `margin_long = 0, margin_short = 0` to compare the two without it
+
+weir: imported. 10 of 10 statements that reach an order translate; 3 display statements dropped.

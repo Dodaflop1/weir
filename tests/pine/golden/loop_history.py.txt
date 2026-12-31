@@ -1,0 +1,36 @@
+# Imported by `weir import-pine` 1 from loop_history.pine
+# (Pine v6, sha256 b5b952a3ccffa3bf07ee3808e17da9c490c9f2e6ba184cb4bb10763509e8079b).
+# Options: none.
+# Translated: 6 of 6 statements that reach an order; 0 display statements dropped.
+# Validated against TradingView: no (run with --bars and --trades).
+# Licence: the script carries no licence line; its author holds the rights to it.
+# Body: sha256 b19369605059e2db6d58a4611bd57df1571ea6cfb01773853c5191a41dd25cd6
+from weir import Costs, Orders, Price, strategy, units, where
+from weir.pine import hist, known
+
+SIZE = units(1)  # default_qty_type, default_qty_value
+COSTS = Costs()  # TradingView's default: none
+CAPITAL = 1000000.0  # TradingView's default
+
+
+def make(n=3, rr=1.5):
+    # n: Bars in a row
+    # rr: Reward to risk
+    @strategy(size=SIZE, costs=COSTS, capital=CAPITAL)
+    def rising_run(open: Price, high: Price, low: Price, close: Price) -> Orders:
+        mainLow = hist(low, n)  # pine:5
+        ok = hist(close, n) < hist(open, n)  # pine:6
+        if 0 > n - 1:  # pine:7-10
+            raise ValueError("Pine counts this loop the other way when its start is above its end: line 7")
+        for i in range(0, n - 1 + 1):  # pine:7
+            ok = ok & (hist(close, i) > hist(open, i)) & (hist(low, i) > mainLow - 5.0)  # pine:8
+            cond = i < n - 1  # pine:9
+            ok = ok & (hist(close, i) > hist(close, i + 1)) if (cond) else ok  # pine:10
+        return Orders(entry=where(known(ok), 1.0, 0.0),  # pine:11-12
+                      when_in_position="ignore",
+                      stop=mainLow,  # pine:13
+                      target=close + (close - mainLow) * rr,
+                      frozen=True,
+                      exits_on_fill_bar=True)
+
+    return rising_run

@@ -1,0 +1,8 @@
+warning[P0902]: a limit on the dates the script trades is left out
+ --> P0902.pine:5:47
+  |
+5 | if ta.crossover(close, ta.sma(close, 20)) and time >= start
+  |                                               ^^^^^^^^^^^^^ run the strategy on these dates
+  |
+
+weir: imported. 1 of 1 statements that reach an order translate; 0 display statements dropped.

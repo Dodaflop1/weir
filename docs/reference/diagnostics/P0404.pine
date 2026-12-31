@@ -1,0 +1,6 @@
+// Bars of three days.
+//@version=6
+strategy("Example")
+threeDays = request.security(syminfo.tickerid, "3D", close)
+if close > threeDays
+    strategy.entry("Long", strategy.long)

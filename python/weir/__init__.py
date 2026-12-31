@@ -60,6 +60,7 @@ from . import ta  # noqa: E402  (a submodule: `from weir import ta`, then `ta.rs
 from .labels import TrainingSet, training_set
 from . import labels, ml  # noqa: E402  (design 0030: `weir.labels.fwd_return`, `weir.ml.PurgedKFold`)
 from . import factor  # noqa: E402  (design 0024: `weir.factor.quantile_report`)
+from . import pine  # noqa: E402  (design 0033: `weir.pine.translate`, `known`, `hist`)
 from . import actions  # noqa: E402  (design 0020: `weir.actions.events`, `unadjust`, `from_factor`)
 
 __version__ = "0.9.0"
@@ -79,7 +80,7 @@ def engine() -> str:
 
 
 __all__ = [
-    "research", "margin", "ta", "actions", "signal", "Signal", "LiveSignal", "IR", "load_state",
+    "research", "margin", "ta", "pine", "actions", "signal", "Signal", "LiveSignal", "IR", "load_state",
     "SnapshotError", "WrongProgramError", "WrongKindError", "UnsupportedVersionError", "CorruptSnapshotError",
     "TruncatedSnapshotError", "WeirError", "WeirWarning", "EngineWarning", "explain_error", "engine", "Expr",
     "Price", "Volume", "Notional", "Ratio", "Bool", "Category", "AdjustedPrice", "AdjustedVolume", "BackAdjustedPrice",

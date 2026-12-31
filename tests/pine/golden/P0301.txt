@@ -1,0 +1,12 @@
+error[P0301]: a variable is computed from the strategy's own position
+ --> P0301.pine:7:14
+  |
+7 | justFilled = inTrade and not inTrade[1]
+  |              ^^^^^^^^^^^^^^^^^^^^^^^^^^ `inTrade` is `strategy.position_size > 0` (line 6)
+  |
+  = help: Weir's rules can't read their position (design 0014, D1). The importer recognises a flat or in-position guard on an order,
+          the position's side, and exit levels relative to the entry price
+  = note: 2 more statements depend on this one (lines 8-9) and are refused with it
+
+weir: import refused (1 error). 2 of 4 statements that reach an order translate; 0 display statements dropped.
+      `weir explain P0301` says more. `--partial` writes the part that translates.

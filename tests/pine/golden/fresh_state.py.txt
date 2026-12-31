@@ -1,0 +1,45 @@
+# Imported by `weir import-pine` 1 from fresh_state.pine
+# (Pine v6, sha256 8c820b99684a941c2428c10973ad598b5412173b60e535f04af1a6aca8a89043).
+# Options: none.
+# Translated: 9 of 9 statements that reach an order; 0 display statements dropped.
+# Validated against TradingView: no (run with --bars and --trades).
+# Licence: the script carries no licence line; its author holds the rights to it.
+# Body: sha256 1c427fa38ae04e252dadc0d256caa7a2f495dfc58ded056294577df6944b0aa9
+from weir import Bool, Costs, Orders, Price, Ratio, fillna, isnan, lag, scan, strategy, units, where
+from weir.pine import known
+
+NAN = float("nan")
+SIZE = units(1)  # TradingView's default: 1 unit
+COSTS = Costs()  # TradingView's default: none
+CAPITAL = 1000000.0  # TradingView's default
+
+
+def make():
+    @strategy(size=SIZE, costs=COSTS, capital=CAPITAL)
+    def set_anew(open: Price, high: Price, low: Price, close: Price) -> Orders:
+        side = where(known(close > open), 1.0, -1.0)  # pine:8
+        scale_2 = where(known(close > open), 1.01, 0.99)  # pine:9
+        scale_2_ok, scale_2_0 = ~isnan(scale_2), fillna(scale_2, 0.0)
+
+        def step_scale(scale_prev, _scale_1, on):  # pine:3
+            scale_2_in = where(scale_2_ok & on, scale_2_0, NAN)  # pine:9
+            scale = scale_prev  # pine:3
+            scale_1 = scale
+            return scale_2_in, scale_1, on
+
+        _, scale_1, _ = scan((1.0, NAN, True), step_scale, unit=(Ratio, Ratio, Bool))
+        calm_2 = high - low < 4.0  # pine:10
+        calm_2_now = known(calm_2)
+
+        def step_calm(calm_prev, _calm_1):  # pine:4
+            calm = calm_prev
+            calm_1 = calm
+            return calm_2_now, calm_1
+
+        _, calm_1 = scan((True, False), step_calm, unit=(Bool, Bool))
+        go = (close > open * scale_1) & calm_1  # pine:6
+        return Orders(entry=where(known(go & (lag(side, 1) == 1.0)), 1.0, 0.0),  # pine:11-12
+                      when_in_position="ignore",
+                      exit=(side == -1.0) & ~known(calm_2))  # pine:13
+
+    return set_anew

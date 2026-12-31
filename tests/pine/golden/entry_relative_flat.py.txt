@@ -1,0 +1,29 @@
+# Imported by `weir import-pine` 1 from entry_relative_flat.pine
+# (Pine v6, sha256 c0c196c44a83b6e698353e304ed36db47cb32dae5bfce3da206872fab7ac855e).
+# Options: none.
+# Translated: 7 of 7 statements that reach an order; 0 display statements dropped.
+# Validated against TradingView: no (run with --bars and --trades).
+# Licence: the script carries no licence line; its author holds the rights to it.
+# Body: sha256 b0115c45c931726024dc837543e90747efc4bcc66dcaa7c7d0e4ce977da2aa37
+from weir import Costs, Orders, Price, crossover, crossunder, from_entry, isnan, strategy, ta, units, where
+from weir.pine import known
+
+NAN = float("nan")
+SIZE = units(1)  # TradingView's default: 1 unit
+COSTS = Costs()  # TradingView's default: none
+CAPITAL = 1000000.0  # TradingView's default
+
+
+def make(slPct=1.0):
+    # slPct: Stop %
+    @strategy(size=SIZE, costs=COSTS, capital=CAPITAL)
+    def percent_brackets(open: Price, high: Price, low: Price, close: Price) -> Orders:
+        fast = ta.ema(close, 5)  # pine:4
+        slow = ta.ema(close, 15)  # pine:5
+        dist = ta.atr(high, low, close, 7) / close  # pine:6
+        return Orders(entry=where(known(crossunder(fast, slow)), -1.0, where(known(crossover(fast, slow)), 1.0, 0.0)),  # pine:7-10
+                      when_in_position="ignore",
+                      stop=from_entry(where(~isnan(dist), -(slPct / 100.0), NAN)),  # pine:12-13
+                      target=from_entry(where(~isnan(dist), 2.0 * dist, NAN)))
+
+    return percent_brackets

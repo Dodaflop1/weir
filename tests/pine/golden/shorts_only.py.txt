@@ -1,0 +1,28 @@
+# Imported by `weir import-pine` 1 from shorts_only.pine
+# (Pine v6, sha256 6ed4f2c611d62e5cdfa8162b14ee9fa5f0423580fe8a08dd68dd3f66f73157ac).
+# Options: none.
+# Translated: 5 of 5 statements that reach an order; 0 display statements dropped.
+# Validated against TradingView: no (run with --bars and --trades).
+# Licence: the script carries no licence line; its author holds the rights to it.
+# Body: sha256 fc205bdd6785fad5f6cb9b9994c2eb4528f354faab91b73ad70b6ea4788ca2fb
+from weir import Costs, Orders, Price, percent_of_equity, strategy, ta, where
+from weir.pine import known
+
+SIZE = percent_of_equity(50)  # default_qty_type, default_qty_value
+COSTS = Costs()  # TradingView's default: none
+CAPITAL = 1000000.0  # TradingView's default
+
+
+def make():
+    @strategy(size=SIZE, costs=COSTS, capital=CAPITAL)
+    def fade(open: Price, high: Price, low: Price, close: Price) -> Orders:
+        range10 = ta.atr(high, low, close, 10)  # pine:3
+        stretch = (close - ta.sma(close, 10)) / range10  # pine:4
+        return Orders(entry=where(known(stretch > 1.2), -1.0, 0.0),  # pine:6-7
+                      when_in_position="ignore",
+                      exit=known(stretch < -0.5),  # pine:9
+                      stop=close + 2.0 * range10,  # pine:8
+                      frozen=True,
+                      exits_on_fill_bar=True)
+
+    return fade

@@ -1,0 +1,11 @@
+//@version=5
+strategy("Always in", overlay=true)
+len = input.int(8, "Length", minval=1)
+basis = ta.sma(hl2, len)
+longCondition = ta.crossover(close, basis)
+shortCondition = ta.crossunder(close, basis)
+if longCondition
+    strategy.entry("Long", strategy.long)
+if shortCondition
+    strategy.entry("Short", strategy.short)
+plot(basis)

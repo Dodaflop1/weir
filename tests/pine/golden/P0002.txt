@@ -1,0 +1,9 @@
+error[P0002]: `(` is never closed
+ --> P0002.pine:4:14
+  |
+4 | fast = ta.ema(close, 12
+  |              ^ opened here
+  |
+
+weir: import refused (1 error).
+      `weir explain P0002` says more.

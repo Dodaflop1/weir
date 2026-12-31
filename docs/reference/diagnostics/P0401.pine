@@ -1,0 +1,6 @@
+// A filter on another market.
+//@version=6
+strategy("Example")
+spy = request.security("AMEX:SPY", timeframe.period, close)
+if spy > ta.sma(spy, 50)
+    strategy.entry("Long", strategy.long)
