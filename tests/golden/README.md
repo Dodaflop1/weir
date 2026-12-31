@@ -436,6 +436,13 @@ the owner's approval (design 0019, §12). After that release, only a diff in a
 compiler lowers or numbers nodes), may be re-pinned with the owner's approval. A
 changed output never may.
 
+**One exception, on 25 December 2026,** allowed by the owner for this case alone; the
+rule stands for everything else. The two output digests of
+`stoch_kd.tradingview.golden` changed. In each series, 8 of the 2,400 values moved by
+one unit in the last digit, to the exact value correctly rounded. Five are averages of
+equal values, which are now that value (design 0019, §13); the other three are %D,
+averaging a %K that moved. The definition and its program (`.weir-ir`) are as they were.
+
 `v1_` to `v6_` files are the node format of IR 1 to 6 (what
 `signal.ir.to_text()` writes, with the header set to the version); `v7_`,
 `v8_`, `v9_`, `v10_`, `v11_`, `v12_`, `v13_`, `v14_` and `v15_` files were written by `signal.save()` (after a

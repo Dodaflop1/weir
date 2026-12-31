@@ -1978,8 +1978,8 @@
   "version": "weir-ir 7"
  },
  "costs6_0_program6": {
-  "bars_python": "bc3559053d89f009f30e1c8a38d6dea18f1d881367197d333435da38db751791",
-  "bars_rust": "bc3559053d89f009f30e1c8a38d6dea18f1d881367197d333435da38db751791",
+  "bars_python": "1b3b9cd10827feaeaac23fe7e16788cf339de310407abc47493255dbd9dcb448",
+  "bars_rust": "1b3b9cd10827feaeaac23fe7e16788cf339de310407abc47493255dbd9dcb448",
   "fingerprint": "e84b337c065ba392",
   "saved": "f6e75a05a203848a4931a4b1bf5a17240dfa03ed2cfa4def7c174a01a7bcb05c",
   "snapshot_python": "71477a3a71ac1a5111d6bb53132175b60ac8276f32b07a26038c063280bc5f36",
@@ -1990,8 +1990,8 @@
   "version": "weir-ir 7"
  },
  "costs6_1_program6": {
-  "bars_python": "a956247363848bd922b25189b9e83953df9e9ae1791600b434bd3e5795415840",
-  "bars_rust": "a956247363848bd922b25189b9e83953df9e9ae1791600b434bd3e5795415840",
+  "bars_python": "22c2251093f4b66d66a0b2016aad17ca24765fad56124b1ccc08388f79409694",
+  "bars_rust": "22c2251093f4b66d66a0b2016aad17ca24765fad56124b1ccc08388f79409694",
   "fingerprint": "7e580671f2f40925",
   "saved": "68cb3c415e67c0b3df032f8ab94ff7024e5729923fc44fea73d8813f28779c38",
   "snapshot_python": "df4c1e47bec97bd6ed5251b3b8c849cc0a3501a61a97bd4b9b43d58170dac441",
@@ -2002,8 +2002,8 @@
   "version": "weir-ir 7"
  },
  "costs6_2_program6": {
-  "bars_python": "155bb43d9d376a7aa9e49c08c7c01e6f6604810873b05cac83d040e2784c480c",
-  "bars_rust": "155bb43d9d376a7aa9e49c08c7c01e6f6604810873b05cac83d040e2784c480c",
+  "bars_python": "b7ad81f305cba484c6f010bde7083d84d4973146eeadf5dd144abef96d6a1c1d",
+  "bars_rust": "b7ad81f305cba484c6f010bde7083d84d4973146eeadf5dd144abef96d6a1c1d",
   "fingerprint": "e9d58f531954ccd3",
   "saved": "d47164529f48e5f1d17244811f2203544acca1b65c4eba4d8837fa4837cd8851",
   "snapshot_python": "2a7380cf284124af0daabb3349972120170e35782348179fca40d3a31ac133f8",
@@ -2014,8 +2014,8 @@
   "version": "weir-ir 7"
  },
  "costs6_4_program6": {
-  "bars_python": "cc99ec82c4530ada89232bc7e15e947a369b617d652d4df7165896787af5a7a9",
-  "bars_rust": "cc99ec82c4530ada89232bc7e15e947a369b617d652d4df7165896787af5a7a9",
+  "bars_python": "e9b2eacf9878485df24e9d981c01f85aeff669ab1ac79b557f5cddae7eb68a4a",
+  "bars_rust": "e9b2eacf9878485df24e9d981c01f85aeff669ab1ac79b557f5cddae7eb68a4a",
   "fingerprint": "d45b2016bea60b46",
   "saved": "deb869b3b86400057f10196bbf1ff1031469d6897c7b3ade87ed0bf82555bff6",
   "snapshot_python": "a62d72ec7c6f1a428fd9f6c745f9a952bbd37abb6030ecfe4b4421df8686038e",
@@ -5412,8 +5412,8 @@
   "version": "weir-ir 21"
  },
  "pct6_0_program6": {
-  "bars_python": "02d9d1c7a435fdf7320f672173f1dc0ca707bd408fde58f3334719a67c7e00cc",
-  "bars_rust": "02d9d1c7a435fdf7320f672173f1dc0ca707bd408fde58f3334719a67c7e00cc",
+  "bars_python": "57d71dc19b155a4662402dd8120c962a63de3ab96a228ce2ffe7615850d7cdae",
+  "bars_rust": "57d71dc19b155a4662402dd8120c962a63de3ab96a228ce2ffe7615850d7cdae",
   "fingerprint": "ba9958b70b3edbb3",
   "saved": "cbeac69705e9e97e0ca613196fd4d5186632c64bd728cd13a7e8abf1a035d30e",
   "snapshot_python": "1c28375b114df86a2a54aba32fcfaf62db4b2f28ec6301f87ce41ee7efecc4ac",
@@ -5424,8 +5424,8 @@
   "version": "weir-ir 21"
  },
  "pct6_1_program6": {
-  "bars_python": "abead1b848b954d8088efd6916c3f63cf6bf12b57d176a7004755143453ca990",
-  "bars_rust": "abead1b848b954d8088efd6916c3f63cf6bf12b57d176a7004755143453ca990",
+  "bars_python": "125cde57bfaebe5268f931072988e7fa0924a78628b84f14e225067ffaabd573",
+  "bars_rust": "125cde57bfaebe5268f931072988e7fa0924a78628b84f14e225067ffaabd573",
   "fingerprint": "68d9891b6f37a0e1",
   "saved": "3b90be85697256a96c862212c0c28e40bc70e3ecb62bac363fafb04582f5924d",
   "snapshot_python": "454c95fe3b27b7468ccb3910cf9464dbbd017d5227c4ffea0a3b7c2441eed8d5",
@@ -5436,8 +5436,8 @@
   "version": "weir-ir 21"
  },
  "pct6_3_program6": {
-  "bars_python": "d9501442539634c02bee38ec3028b045e7f843658c2d7ed7aae8b82e816a26b0",
-  "bars_rust": "d9501442539634c02bee38ec3028b045e7f843658c2d7ed7aae8b82e816a26b0",
+  "bars_python": "9e20ef41141a7f161d449597784afc0e9539f508bd0b7a60c96a5466c22e289e",
+  "bars_rust": "9e20ef41141a7f161d449597784afc0e9539f508bd0b7a60c96a5466c22e289e",
   "fingerprint": "473197b10ecea4bf",
   "saved": "ab122972c0186bf472135a845f8edd12ddb0e817f09113197c4b8b434a51cdcd",
   "snapshot_python": "876d86806f4228165298510d3e17309cc30ac8972ff920e741f012db780c5311",
@@ -5874,8 +5874,8 @@
   "version": "weir-ir 7"
  },
  "program4": {
-  "bars_python": "f8d6b29047a12793658280b6e6ca051e954dd0289e49ce5f188e20522ad7c33b",
-  "bars_rust": "f8d6b29047a12793658280b6e6ca051e954dd0289e49ce5f188e20522ad7c33b",
+  "bars_python": "a89a7b2ecda209a06835454c8b3f9819c98fbc95199ccaf4b65486d6578df7ed",
+  "bars_rust": "a89a7b2ecda209a06835454c8b3f9819c98fbc95199ccaf4b65486d6578df7ed",
   "fingerprint": "60b9a39a0c878fa6",
   "saved": "ae8eb0bb2e6b0d2d4f057396b81b32757d3ff715edcb77b0c06bfb50cb94a538",
   "snapshot_python": "9ed9b12fadbf12f1885f8267d33031e858ffd70fedbe1c124ec67737f50642ee",
@@ -5964,15 +5964,15 @@
   "version": "weir-ir 7"
  },
  "program47": {
-  "bars_python": "02411fe652473a90deea70069281f1985c1f5e4f0a24b071995811333023e6b9",
-  "bars_rust": "02411fe652473a90deea70069281f1985c1f5e4f0a24b071995811333023e6b9",
+  "bars_python": "94f403ef2171529d5f59740d5d960e49e2790a5bc5c60f059807d241bbd243f3",
+  "bars_rust": "94f403ef2171529d5f59740d5d960e49e2790a5bc5c60f059807d241bbd243f3",
   "fingerprint": "5845111dbcaa1b44",
   "saved": "ac542a76ff3e46abdef6a3f432e95076bbc60d7a7da5ebd4b8daa0fcc4583051",
-  "snapshot_python": "678165f32853db29fd011d6759e922f2e4218f435dc477361ae0cf9bd89a81b6",
-  "snapshot_rust": "678165f32853db29fd011d6759e922f2e4218f435dc477361ae0cf9bd89a81b6",
+  "snapshot_python": "dc709abcf46c4628c6a661e00ae219b254dbefa4420812199f2c9553262cbf45",
+  "snapshot_rust": "dc709abcf46c4628c6a661e00ae219b254dbefa4420812199f2c9553262cbf45",
   "text": "ca140b068497e7fd5c7b07056bb65ae0a61700a187e603bb74cd8e07a414055c",
-  "trades_python": "ee823d450368cd1dff1cd5087dfc2ad9cf4566d52a4eb3469f069ed0a73ee5b7",
-  "trades_rust": "ee823d450368cd1dff1cd5087dfc2ad9cf4566d52a4eb3469f069ed0a73ee5b7",
+  "trades_python": "c4fd146f5be2832b15ce0c86933ecf3956fde3a16fb765e98b74d29928a942cd",
+  "trades_rust": "c4fd146f5be2832b15ce0c86933ecf3956fde3a16fb765e98b74d29928a942cd",
   "version": "weir-ir 7"
  },
  "program48": {
@@ -6114,8 +6114,8 @@
   "version": "weir-ir 7"
  },
  "program6": {
-  "bars_python": "3fbc44b68a979b624a86efb4dcc6b10d427ddedb55ccb91f54ae2a856ea675cf",
-  "bars_rust": "3fbc44b68a979b624a86efb4dcc6b10d427ddedb55ccb91f54ae2a856ea675cf",
+  "bars_python": "043cce137e3abdeecaf353da499d386e4c61d0b26cc8c3bdba25e45e0196592c",
+  "bars_rust": "043cce137e3abdeecaf353da499d386e4c61d0b26cc8c3bdba25e45e0196592c",
   "fingerprint": "8c133e71c730436f",
   "saved": "d8aa3c053b00edadce3cb994daac07674e6e96ba62b1b43f9f7675d5ad12a3c3",
   "snapshot_python": "bb30273834e324d401fa1fbba72ff28affe15ed921a804ba57ea31160f1d43bd",

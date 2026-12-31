@@ -732,13 +732,15 @@ class CheckData(unittest.TestCase):
         df = single_frame(15)
         unsorted = pd.concat([df.iloc[:100], df.iloc[[10]], df.iloc[100:]]).iloc[::-1]
         rep = weir.check_data(unsorted)
-        self.assertEqual(rep.codes, ["W0930"])
+        self.assertEqual(rep.codes, ["W0930", "W0937"])  # W0937: the rows also step back in time (0028 §11)
+        self.assertEqual(rep["W0937"].count, len(unsorted) - 2)  # every row but the first and the one put out of place
         self.assertEqual(rep["W0930"].count, 1)
         self.assertIn(f"first at {df.index[10]}", rep["W0930"].summary)
         flat = pd.concat([df.iloc[:100], df.iloc[[10]], df.iloc[100:]]).reset_index(names="when")
         rep = weir.check_data(flat, columns={"time": "when"})
-        self.assertEqual(rep.codes, ["W0930"])
+        self.assertEqual(rep.codes, ["W0930", "W0937"])
         self.assertEqual(rep["W0930"].rows.tolist(), [100])
+        self.assertEqual(rep["W0937"].rows.tolist(), [100])
         self.assertIn("in `when`", rep["W0930"].summary)
         self.assertTrue(weir.check_data(flat).ok)  # no clock named, no index: nothing to compare
         p = panel_frame(16, n=4, T=60)
@@ -763,8 +765,9 @@ class CheckData(unittest.TestCase):
         flat = pd.concat([df.iloc[:50], df.iloc[[10]], df.iloc[50:]]).reset_index(names="when")
         flat.loc[[3, 4], "when"] = pd.NaT
         rep = weir.check_data(flat, columns={"time": "when"})
-        self.assertEqual(rep.codes, ["W0930"])
+        self.assertEqual(rep.codes, ["W0930", "W0937"])
         self.assertEqual(rep["W0930"].rows.tolist(), [50])
+        self.assertEqual(rep["W0937"].rows.tolist(), [50])
         self.assertEqual(rep.facts["missing_times"], 2)
         self.assertIn("2 rows have no timestamp", repr(rep))
         bad = plant(df.reset_index(drop=True), [7], DEFECTS["a negative low"][1])

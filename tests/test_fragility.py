@@ -527,6 +527,37 @@ class Shifts(unittest.TestCase):
                                                             t.at[n, "sharpe"], t.at[n, "sharpe_lo"]))
         self.assertIsNone(t.at["shift_0", "verdict"])
 
+    def test_every_row_has_its_own_name(self):
+        """Shifts under 1/128 of a bar were all named shift_0, and costs=(2, 2) gave two rows costs_x2: printing the
+        report raised "The truth value of a Series is ambiguous", and a small shift took shift_0's place."""
+        s = ema_cross()
+        with self.subTest("shifts"):
+            hour = resample(self.m, "1h")
+            rep = quiet(fragility, s, hour, base=self.m, periods=365, freq="D", shifts=(1 / 60, 0.005, 0.0051, 0.33, 0.1 + 0.2),
+                        costs=(), drop_best=(), workers=1)
+            names = ["shift_0", "shift_1/60", "shift_1/200", "shift_51/10000", "shift_33/100",
+                     "shift_0.30000000000000004"]
+            self.assertEqual([n for n in rep.table.index if n.startswith("shift")], names)
+            self.assertTrue(rep.table.index.is_unique)
+            self.assertTrue(same(rep.result("shift_0").equity, rep.result("baseline").equity))
+            self.assertEqual(rep.result("shift_1/60").bars.index[0], hour.index[0] + pd.Timedelta("1min"))
+            for n in names:
+                self.assertIn(f"\n{n} ", str(rep))
+        with self.subTest("repeated"):
+            once = quiet(fragility, s, self.bars, base=self.m, periods=365, freq="D", costs=(3, 2), shifts=(0.25,),
+                         drop_best=(3, 1), control=2, workers=1)
+            twice = quiet(fragility, s, self.bars, base=self.m, periods=365, freq="D", costs=(3, 2, 2.0, 3),
+                          shifts=(0.25, 1 / 4), drop_best=(3, 1, 3), control=2, workers=1)
+            pd.testing.assert_frame_equal(once.table, twice.table)
+            self.assertEqual(str(once), str(twice))
+            self.assertEqual(once.breaks, twice.breaks)
+
+    def test_names_of_shifts(self):
+        for f, name in ((1 / 3, "1/3"), (2 / 3, "2/3"), (0.5, "1/2"), (0.7, "7/10"), (1 / 64, "1/64"), (0.01, "1/100"),
+                        (0.3333, "3333/10000"), (1e-3, "1/1000"), (0.1 + 0.2, "0.30000000000000004"),
+                        (1e-9, "1e-09"), (np.float64(1 / 7), "1/7")):
+            self.assertEqual(fr.shift_name(f), f"shift_{name}")
+
     def test_not_run_and_refused(self):
         s = ema_cross()
         rep, msgs = caught(fragility, s, self.bars, periods=365, freq="D", workers=1)
