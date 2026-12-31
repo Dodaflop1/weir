@@ -8,6 +8,7 @@ real code needs the network, so it isn't a test: the design's "as built" section
 import ast
 import contextlib
 import dataclasses
+import gc
 import inspect
 import io
 import json
@@ -747,6 +748,30 @@ class Library(unittest.TestCase):
         self.assertEqual([n for _, n in runs], ["2000"] * 3, res.stderr)
         best = min(float(seconds) for seconds, _ in runs)
         self.assertLess(best, 1.0)
+
+    def test_the_quick_ways_give_what_ast_gives(self):
+        source = ("class A(B, k=1):\n    x: int = df.a['b'].c[u'd'][\"it's\"][0][-1:].T\n    y = {**a, 'k': f'{b!r:>{w}}'}\n"
+                  "async def f(p, *q, r=1, **s) -> t:\n    global g\n    with a as b, c: del b[0]\n"
+                  "    try: assert not x, (yield)\n    except* E as e: raise e from None\n    return 1 < x.y(k=2) <= z\n"
+                  "match m:\n    case {'a': [1, *_], **rest} | P(q=None) if n: x += (lambda v: v)(3).real\n"
+                  "z = [i for i in (1).imag['a'] if i], (a + b).c, (a := 2), df['\\n'], df['\\\\'], df[('a')]\n")
+        operators = (ast.expr_context, ast.operator, ast.unaryop, ast.boolop, ast.cmpop)
+        for text in (source, inspect.getsource(lint)):
+            tree = ast.parse(text)
+            self.assertEqual(lint._walk(tree), [n for n in ast.walk(tree) if not isinstance(n, operators)])
+            plain = [n for n in ast.walk(tree) if isinstance(n, ast.expr) and lint._plain(n) is not None]
+            self.assertEqual([lint._plain(n) for n in plain], [ast.unparse(n) for n in plain])
+            self.assertGreater(len(plain), 20)
+
+    def test_the_garbage_collector_is_as_it_was(self):
+        self.addCleanup(gc.enable)
+        for on in (True, False):
+            (gc.enable if on else gc.disable)()
+            lint_source("x.shift(-1)\n")
+            self.assertEqual(gc.isenabled(), on)
+            with self.assertRaises(Exception):
+                lint._File("a.ipynb", "not a notebook", True)
+            self.assertEqual(gc.isenabled(), on)
 
 
 if __name__ == "__main__":
