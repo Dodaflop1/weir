@@ -586,6 +586,88 @@ class Sources(unittest.TestCase):
             self.assertEqual(told(swing.backtest, weir.read_parquet(f"{d}/instrument"))[1], whole)
 
     @unittest.skipUnless(pa is not None, "needs pyarrow")
+    def test_what_is_kept_beside_the_data_is_not_data(self):
+        """Hidden files and folders, as for pyarrow, and what Weir keeps in a folder such as ``a.parquet.weir``."""
+        with tempfile.TemporaryDirectory() as d:
+            for k, part in enumerate(self.parts):
+                os.makedirs(f"{d}/day={k}")
+                part.to_parquet(f"{d}/day={k}/x.parquet")
+                os.makedirs(f"{d}/day={k}/x.parquet.weir/runs")
+                for name in ("x.parquet.weir/ledger.jsonl", "x.parquet.weir/runs/1.json", "x.parquet.weir/n.parquet"):
+                    with open(f"{d}/day={k}/{name}", "w") as f:
+                        f.write("{}")
+            for folder in (".weir", "_tmp"):
+                os.makedirs(f"{d}/{folder}")
+                with open(f"{d}/{folder}/ledger.json", "w") as f:
+                    f.write("{}")
+            with open(f"{d}/_SUCCESS", "w"), open(f"{d}/.crc", "w"):
+                pass
+            for path in (d, d + "/"):
+                source = weir.read_parquet(path)
+                self.assertEqual(source.num_rows, len(self.df))
+                self.assertIn("day", source.schema.names)
+                exact(self, drift.backtest(source, keep=True).outputs, drift.backtest(self.df), "folder")
+            hidden = os.path.join(d, ".cache")  # the folder that is asked for may be hidden itself
+            os.makedirs(hidden)
+            self.df.to_parquet(os.path.join(hidden, "x.parquet"))
+            self.assertEqual(weir.read_parquet(hidden).num_rows, len(self.df))
+            os.makedirs(os.path.join(d, "none", "a.weir"))
+            with self.assertRaisesRegex(FileNotFoundError, "no Parquet file in"):
+                weir.read_parquet(os.path.join(d, "none"))
+
+    @unittest.skipUnless(pa is not None, "needs pyarrow")
+    def test_dates_in_a_column_are_named_with_their_zone(self):
+        """In the texts about bad bars, whether the file has an index or not."""
+        @weir.strategy(size=weir.units(1))
+        def timed(t: Time, open: Price, high: Price, low: Price, close: Price, volume: weir.Volume) -> weir.Orders:
+            return weir.Orders(entry=weir.where(close > weir.rolling_mean(close, 3), 1.0, -1.0))
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.parquet")
+            for zone in ("America/New_York", "UTC", None):
+                at = pd.date_range("2024-03-08", periods=100, freq="1h", tz=zone)
+                at = at[:41].append(at[40:-1])  # a repeated time
+                df = bars(pd.RangeIndex(100)).assign(t=at, volume=0.0)
+                df.loc[[12, 60], "high"], df.loc[[30, 70], "close"] = 1.0, -1.0
+                for table in (df, df.set_axis(pd.date_range("2024", periods=100, freq="D"))):
+                    table.to_parquet(path)
+                    whole = told(timed.backtest, pd.read_parquet(path))[1]
+                    codes = {"W0931", "W0933", "W0934"} | ({"W0930"} if table is df else set())  # else the index's
+                    self.assertLessEqual(codes, {w[:5] for w in whole})
+                    self.assertEqual(any("-05:00" in w for w in whole), zone == "America/New_York" and table is df)
+                    for source in (weir.read_parquet(path, chunk_rows=7),
+                                   weir.chunks(weir.read_parquet(path, chunk_rows=7))):
+                        self.assertEqual(told(timed.backtest, source)[1], whole)
+
+    def test_what_a_result_in_chunks_does_not_have(self):
+        panel = bars(pd.MultiIndex.from_product([self.df.index, ["a", "b"]]))
+        for prog, df in ((swing, self.df), (swing, panel), (hold, self.df), (hold, panel)):
+            whole = told(prog.backtest, df)[0]
+            for keep in (False, True):
+                res = told(prog.backtest, weir.chunks([df[:40], df[40:]]), keep=keep)[0]
+                names = {n for n in dir(whole) if not n.startswith("_")} - set(dir(res))
+                self.assertLessEqual({"bars", "equity", "by_year"}, names)
+                for name in names - {"strategy", "portfolio", "sleeve"}:
+                    with self.assertRaisesRegex(AttributeError, f"read in chunks has no `{name}`: ") as e:
+                        getattr(res, name)
+                    held = name in ("bars", "equity", "cash", "weights")
+                    self.assertEqual("on the whole data" in str(e.exception), not held)
+                    self.assertEqual("keep=True" in str(e.exception), held and not keep)
+                if keep:
+                    column = "account_equity" if prog is swing and df is panel else "equity"
+                    self.assertIn(f"the column `{column}` of `outputs`", str(self.error(res, "equity")))
+                    self.assertIn(column, res.outputs)
+                self.assertFalse(hasattr(res, "nonsense"))
+                self.assertEqual(str(self.error(res, "nonsense")), "'ChunkedResult' object has no attribute 'nonsense'")
+        self.assertIn("no attribute 'bars'", str(self.error(drift.backtest(weir.chunks([self.df])), "bars")))
+        import copy
+        self.assertEqual(copy.copy(res).rows, res.rows)
+
+    def error(self, res, name):
+        with self.assertRaises(AttributeError) as e:
+            getattr(res, name)
+        return e.exception
+
+    @unittest.skipUnless(pa is not None, "needs pyarrow")
     def test_where_the_outputs_go(self):
         with tempfile.TemporaryDirectory() as d:
             path, other = os.path.join(d, "a.parquet"), os.path.join(d, "b.parquet")

@@ -1,6 +1,7 @@
 """Design 0032, §5: a backtest read from Parquet in chunks adds about the memory its chunk needs, however long the
 history is, through both of pyarrow's readers (D10): at most 1.5 times ``chunked.about`` (§9, awaiting the owner's yes).
-A portfolio that rebalances on every bar keeps its turnover alone, on one instrument and on a panel. Each run has a process of its own, whose peak RSS is read from
+What a run trades comes on top: a portfolio's fills and rebalances, and the turnover alone of one that rebalances on
+every bar and trades nothing. Each run has a process of its own, whose peak RSS is read from
 Linux's ``VmHWM``."""
 
 import os
@@ -37,20 +38,26 @@ def rare(open: Price, high: Price, low: Price, close: Price) -> Orders:
 def always(open: Price, close: Price) -> weir.Weights:     # a rebalance on every bar, and nothing to trade
     return weir.Weights(where(close > 0.0, 0.0, 1.0))
 
+@weir.portfolio
+def busy(open: Price, close: Price) -> weir.Weights:       # a fill on most rebalances
+    return weir.Weights(where(close > lag(close, 5), 0.04, 0.0), rebalance=cumsum(close / close) % 8.0 == 0.0)
+
 def peak():
     with open("/proc/self/status") as f:
         return next(int(x.split()[1]) * 1024 for x in f if x.startswith("VmHWM"))
 
 warnings.simplefilter("ignore")
 path = sys.argv[1].split(",") if "," in sys.argv[1] else sys.argv[1]
-prog = always if sys.argv[5] == "portfolio" else rare
+prog = {"portfolio": always, "busy": busy, "strategy": rare}[sys.argv[5]]
 prog.backtest(weir.read_parquet([sys.argv[4]] if isinstance(path, list) else sys.argv[4]))   # what every run loads
 before = peak()
 res = prog.backtest(weir.read_parquet(path, chunk_rows=int(sys.argv[2])))
 added = peak() - before
 lanes = 0 if res.instruments is None else len(res.instruments)
-about = chunked.about(prog, int(sys.argv[2]), lanes > 0, lanes, len(res.trades))
-print(added, int(about), res.rows, len(res.turnover) if prog is always else len(res.trades))
+traded = {} if prog is rare else {"fills": len(res.fills), "rebalances": len(res.turnover)}
+about = chunked.about(prog, int(sys.argv[2]), lanes > 0, lanes, len(res.trades), **traded)
+print(added, int(about), res.rows, {always: len(res.turnover) if prog is always else 0, rare: len(res.trades),
+                                    busy: len(res.fills) if prog is busy else 0}[prog])
 """
 
 
@@ -100,7 +107,10 @@ class Memory(unittest.TestCase):
         self.assertEqual(got.returncode, 0, got.stderr)
         added, about, rows, trades = map(int, got.stdout.split())
         self.assertEqual(rows, ROWS // (1 if "," in path else 2))
-        self.assertEqual(trades, rebalances or rows // CHUNK)
+        if prog == "busy":
+            self.assertGreater(trades, 50_000)
+        else:
+            self.assertEqual(trades, rebalances or rows // CHUNK)
         return added, about
 
     def test_a_file(self):
@@ -114,11 +124,16 @@ class Memory(unittest.TestCase):
     def test_a_portfolio_on_one_instrument(self):
         half = ROWS // 2
         added, about = self.added(self.paths[0], prog="portfolio", rebalances=half)
-        self.assertLess(added, MARGIN * about + 32 * half, f"{added / 1e6:.0f} MB for about {about / 1e6:.0f} MB")
+        self.assertLess(added, MARGIN * about, f"{added / 1e6:.0f} MB for about {about / 1e6:.0f} MB")
 
     def test_a_portfolio_on_a_panel(self):
         added, about = self.added(self.panel, prog="portfolio", rebalances=ROWS // 40)
         self.assertLess(added, MARGIN * about, f"{added / 1e6:.0f} MB for about {about / 1e6:.0f} MB")
+
+    def test_a_portfolio_with_many_fills(self):
+        for path in (self.paths[0], self.panel):
+            added, about = self.added(path, prog="busy")
+            self.assertLess(added, MARGIN * about, f"{added / 1e6:.0f} MB for about {about / 1e6:.0f} MB")
 
     def test_pyarrows_default_is_caught(self):
         """The planted regression of D10: `pre_buffer` left on. (The scanner reads a row group at a time, so there it
