@@ -125,7 +125,7 @@ fn programs() -> Vec<(String, Program)> {
         .filter_map(|(name, bytes)| Program::from_bytes(&bytes).ok().map(|p| (name, p)))
         .collect();
     let mut rng = Rng::new(37);
-    for i in 0..160 {
+    for i in 0..7 * KINDS.len() {
         let kind = KINDS[i % KINDS.len()];
         let text = random_program(&mut rng, kind);
         let p = Program::from_ir(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
@@ -471,7 +471,7 @@ fn each_kind_is_covered() {
     let (mut two_exits, mut fresh, mut capacity, mut margin, mut entry_orders, mut percent, mut management) =
         (0, 0, 0, 0, 0, 0, 0);
     let (mut series, mut timetables, mut account, mut flatby) = (0, 0, 0, 0);
-    for i in 0..520 {
+    for i in 0..22 * KINDS.len() {
         let text = random_program(&mut rng, KINDS[i % KINDS.len()]);
         two_exits += usize::from(text.starts_with("weir-ir 10\n")); // brokers with two exit slots (design 0016)
         fresh += usize::from(text.starts_with("weir-ir 13\n")); // `fresh` (design 0018, phase 4)

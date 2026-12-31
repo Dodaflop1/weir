@@ -7109,6 +7109,9 @@ def cs_row(op, params, x, by, among, present) -> list:
 # --- cross-sectional regression (design 0024, §3.4) -------------------------------
 REG_SLOPE, REG_INTERCEPT, REG_FITTED, REG_RESIDUAL, REG_R2, REG_STATUS = range(6)
 PIVOT_TOL = 2.0 ** -26  # a pivot at or below this share of its exposure's variation is collinear
+# and so is an exposure whose variation is at or below this share of its own squares, about 1e-12 of its size: rounding
+# around a constant, not a spread
+LEVEL_TOL = 2.0 ** -80
 
 
 def cs_reg_row(params, y, by, among, absorb, xs, present) -> list:
@@ -7175,7 +7178,8 @@ def _cs_reg_group(params, y, absorb, xs, lanes, out) -> None:
         for k in range(j):
             s += L[j][k] * L[j][k] * D[k]
         D[j] = C[j][j] - s
-        if not (D[j] > PIVOT_TOL * C[j][j]):  # collinear (or an infinite exposure)
+        level = LEVEL_TOL * _lane_dot(xs[j], xs[j], lanes)
+        if not (D[j] > PIVOT_TOL * C[j][j] and C[j][j] > level):  # collinear, or constant, or infinite
             if kind == REG_STATUS:
                 for m in lanes:
                     out[m] = 0.0

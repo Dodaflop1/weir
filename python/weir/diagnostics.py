@@ -1481,8 +1481,8 @@ larger tail, or a lower `min_count=`. A live panel doesn't warn: it counts them 
 EXPLANATIONS["W0922"] = """Runtime warning: a cross-sectional regression with collinear exposures.
 
 On some timestamps the exposures of `cs_regression` or `cs_residual` don't
-determine their slopes: one is the same for every instrument of the group, or
-(almost) a combination of the others. Every instrument of the group gets NaN,
+determine their slopes: one is the same for every instrument of the group (to
+about 1e-12 of its size, which is rounding), or (almost) a combination of the others. Every instrument of the group gets NaN,
 rather than huge slopes fitted to rounding errors. An infinite exposure is
 counted here too. The warning gives the number of groups and the first
 timestamp, once per backtest; a live panel counts them in `live.collinear`.

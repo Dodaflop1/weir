@@ -717,6 +717,35 @@ class ShortGroups(unittest.TestCase):
         return pd.DataFrame({"a": np.arange(8.0), "s": [0, 0, 0, 1, 0, 0, 1, 1.0], "f": 1.0},
                             index=pd.MultiIndex.from_arrays([t, list("ABCD") * 2]))
 
+    def test_the_hidden_outputs_names_are_taken(self):
+        def prog(a: Ratio):
+            return {"_cs_check0": cs_mean(a, min_count=2)}
+
+        def free(a: Ratio):  # no hidden output, so the name is the program's to use
+            return {"_cs_check0": cs_mean(a)}
+
+        with self.assertRaisesRegex(weir.WeirError, r"W0401.*can't have an output named `_cs_check0`"):
+            Signal(prog, name="prog")
+        self.assertEqual(list(Signal(free, name="free").backtest(self.two_days()[["a"]])), ["_cs_check0"])
+
+    def test_one_instruments_warning_names_the_function(self):
+        """W0938 says what the signal calls, not the op it compiles to."""
+        df = pd.DataFrame({"a": [1.0, 2.0], "b": [2.0, 5.0]}, index=pd.to_datetime(["2024-01-01", "2024-01-02"]))
+        for name, body in {"cs_bucket": lambda a, b: weir.where(cs_bucket(a, 2) == 2, 1.0, 0.0),
+                           "cs_zscore": lambda a, b: cs_zscore(a, min_count=3), "cs_median": lambda a, b: cs_median(a),
+                           "cs_regression": lambda a, b: weir.cs_regression(a, b).slope,
+                           "cs_residual": lambda a, b: weir.cs_residual(a, b), "cs_count": lambda a, b: cs_count(a),
+                           "cs_winsorize": lambda a, b: cs_winsorize(a, 0.1)}.items():
+            def prog(a: Ratio, b: Ratio):
+                return body(a, b)
+
+            with self.subTest(name), warnings.catch_warnings(record=True) as got:
+                warnings.simplefilter("always")
+                Signal(prog, name="prog").backtest(df)
+                text = [str(w.message) for w in got if "W0938" in str(w.message)]
+                self.assertEqual(len(text), 1)
+                self.assertIn(f"compares instruments (`{name}`)", text[0])
+
     def test_min_count_counts_groups_not_rows(self):
         out, said = self.warned(lambda a, s, f: cs_rank(a, by=s, min_count=3), self.two_days())
         self.assertEqual(len(said), 1)

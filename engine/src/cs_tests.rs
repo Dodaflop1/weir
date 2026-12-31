@@ -100,9 +100,18 @@ fn collinear() -> Option<String> {
     (status != 0.0 || !slope.is_nan()).then(|| format!("status {status}, slope {slope}"))
 }
 
+/// A constant computed in two ways, a rounding apart: no spread, so no slope (its size would be about 1e16).
+fn nearly_constant() -> Option<String> {
+    let y = [0.3, -1.2, 0.4, 0.8, -0.5];
+    let up = f64::from_bits(0.1f64.to_bits() + 1);
+    let (status, slope) = fit(&[&y, &[0.1, up, 0.1, 0.1, up]], false);
+    (status != 0.0 || !slope.is_nan()).then(|| format!("status {status}, slope {slope}"))
+}
+
 #[test]
 fn regressions_say_when_they_cannot_be_solved() {
     assert_eq!(collinear(), None);
+    assert_eq!(nearly_constant(), None);
     let (y, x) = ([0.3, -1.2, 0.4, 0.8, -0.5], [1.0, 2.5, 0.5, 4.0, 3.0]);
     assert_eq!(fit(&[&y, &x], false).0, 1.0);
     assert!(fit(&[&y[..1], &x[..1]], false).0.is_nan(), "too few members have no status");
@@ -193,6 +202,7 @@ fn planted_regression_bugs_are_caught() {
     assert_caught(Bug::RegUncentred, golden);
     assert_caught(Bug::RegNoPivotTest, collinear);
     assert_caught(Bug::RegNoPivotTest, golden);
+    assert_caught(Bug::RegNoLevelTest, nearly_constant);
     assert_caught(Bug::RegPooledMean, golden);
     assert_caught(Bug::RegIgnoresAmong, golden);
     assert_caught(Bug::RegValueOrder, golden);

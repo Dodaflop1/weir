@@ -2628,6 +2628,7 @@ weir.factor.QuantileReport.turnover[1]: column
 weir.factor.QuantileReport.turnover[2]: column
 weir.factor.quantile_report: function
 weir.factor.quantile_report(): gives weir.factor.QuantileReport
+weir.factor.quantile_report(actions): keyword, default None
 weir.factor.quantile_report(buckets): argument 1, required
 weir.factor.quantile_report(cost): keyword, default 0.0
 weir.factor.quantile_report(entry): keyword, default 'next_open'

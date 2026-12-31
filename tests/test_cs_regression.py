@@ -451,6 +451,19 @@ class HandCases(unittest.TestCase):
         rho = 1 - 1e-6
         self.assertFalse(fit(y, x, rho * x + math.sqrt(1 - rho * rho) * z).isna().any().any())
 
+    def test_a_constant_up_to_rounding(self):
+        """A constant computed row by row differs in its last digit: a slope fitted to that would be about 1e16."""
+        y = np.random.default_rng(0).normal(size=30)
+        for level in (0.1, -3e8, 7e-9):
+            x = np.where(np.arange(30) % 3 == 0, level, np.nextafter(level, np.inf))
+            self.assertNotEqual(x[0], x[1])
+            for engine in ("python", "rust"):
+                sig = SIGNALS[1, False, False, False]
+                self.assertTrue(quiet(sig.backtest, section(y, x), engine=engine)["b0"].isna().all())
+                # a small spread around a large level is one: here a billionth of it
+                wide = quiet(sig.backtest, section(y, level * (1 + 1e-9 * (np.arange(30) % 3))), engine=engine)
+                self.assertFalse(wide["b0"].isna().any())
+
     def test_groups_named_by_text(self):
         """``absorb=`` and ``by=`` only ask which instruments share a group, so labels do as well as codes."""
         rng = np.random.default_rng(3)
@@ -642,12 +655,17 @@ class PlantedBugs(unittest.TestCase):
             self.assertGreater(check_accuracy(200), 1.0)
 
     def test_no_pivot_test(self):
-        with planted("_cs_reg_group", "if not (D[j] > PIVOT_TOL * C[j][j]):", "if D[j] == 0.0:"):
+        with planted("_cs_reg_group", "if not (D[j] > PIVOT_TOL * C[j][j] and C[j][j] > level):", "if D[j] == 0.0:"):
             rng = np.random.default_rng(0)
             y, x, z = rng.normal(size=(3, 30))
             rho = 1 - 1e-9
             out = fit(y, x, rho * x + math.sqrt(1 - rho * rho) * z)
             self.assertGreater(np.abs(out["b0"]).max(), 1e2)
+
+    def test_no_level_test(self):
+        with planted("_cs_reg_group", " and C[j][j] > level):", "):"):
+            out = fit(np.arange(5.0), np.array([0.1, 0.1, 0.1, np.nextafter(0.1, 1), np.nextafter(0.1, 1)]))
+            self.assertGreater(np.abs(out["b0"]).max(), 1e15)
 
     def test_absorb_demeaned_by_the_pooled_mean(self):
         with planted("_cs_reg_group", "mx = _shifted_mean(x, px, part)", "mx = _shifted_mean(x, px, lanes)"):
@@ -655,7 +673,9 @@ class PlantedBugs(unittest.TestCase):
 
     def test_absorb_not_shifted(self):
         with planted("_cs_reg_group", "px = x[part[0]]", "px = 0.0"):
-            with self.assertRaises(AssertionError):
+            self.assertFalse(check_one_exposure())
+            # the level test turns the rounding this leaves into NaN too, so it is off here
+            with mock.patch.object(engine_py, "LEVEL_TOL", 0.0), self.assertRaises(AssertionError):
                 HandCases("test_an_exposure_constant_in_every_absorbed_group").\
                     test_an_exposure_constant_in_every_absorbed_group()
 

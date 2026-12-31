@@ -2977,16 +2977,17 @@ class CsCheck(NamedTuple):
     group's member count and, for each kind, its bound: ``CHECK_SHORT``, the ``min_count``; ``CHECK_CLIP``, the
     ``min_count`` of a ``cs_winsorize`` and its non-zero tails; ``CHECK_FIT``, a regression's least number of members,
     its exposures and whether it absorbs groups, with its ``status`` node: 1 for a fit, 0 for collinear exposures
-    (W0922), NaN for a group below its floor."""
+    (W0922), NaN for a group below its floor. ``CHECK_NAME`` counts nothing: it only says which function was called
+    (W0938)."""
     result: Expr
     name: str
     kind: int
-    count: Expr
-    bound: tuple
+    count: Expr | None = None
+    bound: tuple = ()
     status: Expr | None = None
 
 
-CHECK_SHORT, CHECK_CLIP, CHECK_FIT = 0, 1, 2
+CHECK_SHORT, CHECK_CLIP, CHECK_FIT, CHECK_NAME = 0, 1, 2, 3
 
 
 def _add_check(check: CsCheck) -> None:
@@ -3076,6 +3077,7 @@ def _cs(op: str, x, by, among, params: tuple, loc, min_count=None, name: str | N
         return Expr("const", (), (float("nan"),), ty, loc)
     slots = _cs_slots(by, among, loc)
     out = Expr(op, (x, *slots), params, ty, loc)
+    _add_check(CsCheck(out, fname, CHECK_NAME))
     short = min_count is not None and min_count > 1  # a group always has a member
     clips = tuple(t for t in params if t > 0.0) if op == "cs_winsorize" else ()
     if not (short or clips):
@@ -3369,6 +3371,7 @@ class CsRegression:
                 params = (float(REG_KINDS.index(kind)), float(i), float(len(xs)), float(self._least))
                 out = Expr("cs_reg", (y, *self._slots, *xs), params, ty, loc)
                 if kind != "status":
+                    _add_check(CsCheck(out, self._name, CHECK_NAME))
                     _add_check(CsCheck(out, self._name, CHECK_FIT, self._members(),
                                        (self._least, len(xs), self._absorbs), self._node("status")))
         self._nodes[kind, i] = out

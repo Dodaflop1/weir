@@ -51,6 +51,10 @@ pub(crate) const REG_STATUS: u8 = 5;
 /// A pivot at or below this share of its exposure's variation is collinear: 2^-26 (§3.4).
 const PIVOT_TOL: f64 = 1.0 / (1u64 << 26) as f64;
 
+/// An exposure whose variation is at or below this share of its own squares, about 1e-12 of its size, is rounding
+/// around a constant, not a spread: 2^-80.
+const LEVEL_TOL: f64 = 1.0 / (1u128 << 80) as f64;
+
 /// Which cross-sectional op, with its parameters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CsOp {
@@ -434,6 +438,8 @@ pub(crate) enum Bug {
     RegUncentred,
     /// `cs_reg` solves whatever its pivots are.
     RegNoPivotTest,
+    /// `cs_reg` fits a slope to the rounding of a constant exposure.
+    RegNoLevelTest,
     /// `cs_reg` demeans each absorbed group by the pooled mean.
     RegPooledMean,
     /// `cs_reg` writes a residual for lanes outside `among`.
@@ -872,7 +878,10 @@ impl Fit {
                 s += l[j][k] * l[j][k] * d[k];
             }
             d[j] = cc[j][j] - s;
-            let solvable = d[j] > PIVOT_TOL * cc[j][j]; // false for a NaN: an infinite exposure
+            let x = &e.xs[j * nl..(j + 1) * nl];
+            let level = LEVEL_TOL * lane_dot(x, x, lanes);
+            // false for a constant, and for a NaN: an infinite exposure
+            let solvable = d[j] > PIVOT_TOL * cc[j][j] && (cc[j][j] > level || planted(Bug::RegNoLevelTest));
             if !solvable && !planted(Bug::RegNoPivotTest) {
                 if self.kind == REG_STATUS {
                     for &m in lanes {

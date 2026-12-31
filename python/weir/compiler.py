@@ -30,7 +30,7 @@ import numpy as np
 from . import categories, checks, clock, engine_py, events, frames, panel, ticks
 from .diagnostics import _PKG_DIR, Diagnostic, Loc, WeirError, WeirWarning
 from .live import EventsMixin
-from .expr import (_CS_CHECKS, _TA_USES, _TIME_INPUTS, _TRACES, CALENDAR_FIELDS, CO_KINDS, CS_0024,
+from .expr import (_CS_CHECKS, _TA_USES, _TIME_INPUTS, _TRACES, CALENDAR_FIELDS, CHECK_NAME, CO_KINDS, CS_0024,
                    INTERPOLATIONS, OPERATORS_0040,
                    RANK_METHODS, ROLLING_0019, TIMEZONES, Expr, _as_float, _poison, _public_name, _tick_mismatch,
                    _tick_size_error, report)
@@ -381,6 +381,7 @@ class IR:
     # and what each check of a cross-sectional op reads among them (a `ShortGroups`)
     hidden: int = 0
     cs_checks: list = field(default_factory=list)
+    cs_name: str | None = None  # the first cross-sectional function the signal calls, as written (W0938)
 
     @property
     def output(self) -> int:
@@ -996,7 +997,11 @@ def lower(outputs, n_inputs: int, events=None, checks=()) -> IR:
     lw = _Lowerer(n_inputs, events=list(events) if events else None)
     outs = lw.run(roots)
     n_own, hidden, found = len(outs), [], []
+    called = None  # the first cross-sectional function, as the user wrote it
     for c in _cs_checks(roots, checks):
+        if c.kind == CHECK_NAME:
+            called = called or c.name
+            continue
         nodes = lw.run([c.count] if c.status is None else [c.count, c.status])
         hidden += [n for n in nodes if n not in hidden]
         check = ShortGroups(c.name, c.kind, n_own + hidden.index(nodes[0]), c.bound,
@@ -1004,7 +1009,7 @@ def lower(outputs, n_inputs: int, events=None, checks=()) -> IR:
         if check not in found:  # one call lowered twice, or two calls that say the same
             found.append(check)
     ir = IR([], lw.nodes, outs + hidden, lw.derived, lw.cs_loc, lw.tf_loc, lw.rolling_loc)
-    ir.hidden, ir.cs_checks = len(hidden), found
+    ir.hidden, ir.cs_checks, ir.cs_name = len(hidden), found, called
     if events:
         ir.events = [EventSpec(d, tuple(lw.subs[k].nodes) if k in lw.subs else ()) for k, d in enumerate(events)]
     return ir
@@ -1412,6 +1417,13 @@ class Signal:
             ty = {name: v.ty for name, v in out.items()}
         else:
             ir, ty = lower(_as_float(out), len(inputs), decls, self._cs_uses), out.ty
+        taken = set(ir.output_labels(())).intersection(out if isinstance(out, dict) else ())
+        if taken:  # design 0024, D9
+            name = min(taken)
+            raise WeirError([Diagnostic("W0401", f"`{self.name}` can't have an output named `{name}`", out[name].loc,
+                                        "a name Weir uses", [f"this program has an output of its own called `{name}`, "
+                                        "which counts the instruments behind a `cs_*` function (W0921): choose "
+                                        "another name"])])
         ir.inputs = inputs + [(f"{f}({inputs[src][0]}, {tz})", Ratio) for f, tz, src in ir.derived]
         ir.futures = self.futures
         ir.ta = self._ta_uses

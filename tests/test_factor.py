@@ -234,12 +234,71 @@ class Report(unittest.TestCase):
         self.assertAlmostEqual(s.loc["Q2", "mean"], r.mean())
         self.assertAlmostEqual(s.loc["Q2", "t"], r.mean() / r.sem())
         self.assertAlmostEqual(s.loc["Q2", "annualised"], (1 + r).prod() ** (52 / len(r)) - 1)
-        spread = rep.spread.fillna(0.0)
+        spread = rep.spread.dropna()
         self.assertAlmostEqual(s.loc["Q3-Q1", "sharpe"], spread.mean() / spread.std() * math.sqrt(52))
         self.assertLess(s.loc["Q3-Q1", "sharpe_lo"], s.loc["Q3-Q1", "sharpe"])
         b, prices, _ = small()
         up = quantile_report(b[:3], prices, entry="close", periods=100)
         self.assertEqual((up.periods, up.summary().loc["Q2-Q1", "monotonicity"]), (100, 1.0))
+
+    def test_rebalances_per_year(self):
+        def periods(days):
+            index = pd.MultiIndex.from_product([days, ["A", "B"]])
+            px = pd.DataFrame({"open": 1.0, "close": 1.0}, index=index)
+            return quantile_report(pd.Series([1.0, 2.0] * len(days), index=index), px).periods
+
+        weekdays = pd.bdate_range("2021-01-01", "2024-12-31")
+        self.assertEqual(periods(weekdays), 261)
+        self.assertEqual(periods(weekdays[weekdays.weekday == 0]), 52)
+        self.assertEqual(periods(pd.date_range("2021-01-01", "2024-12-31")), 365)
+        session = pd.DatetimeIndex([d + pd.Timedelta(hours=h) for d in weekdays for h in range(10, 17)])
+        self.assertAlmostEqual(periods(session), 261 * 7, delta=5)
+        self.assertEqual(periods(pd.to_datetime(["2024-01-01", "2024-01-08"])), 52)  # one period
+
+    def test_the_summary_leaves_out_empty_periods(self):
+        """Before a signal has warmed up its buckets are empty: no return, not a return of 0."""
+        df = panel(1, T=120)
+        b, flag = assigned(df), mondays(df)
+        warm = b.where(df.index.get_level_values(0) >= pd.Timestamp("2024-03-01", tz="UTC"))
+        s = quiet(quantile_report, warm, df, rebalance=flag, k=K)
+        self.assertGreater(int(s.spread.isna().sum()), 5)
+        short = quiet(quantile_report, warm, df, k=K, periods=52,
+                      rebalance=flag & (df.index.get_level_values(0) >= pd.Timestamp("2024-03-01", tz="UTC")))
+        pd.testing.assert_frame_equal(s.summary(), short.summary())
+        self.assertEqual(s.summary().loc["Q3-Q1", "periods"], s.spread.notna().sum())
+
+    def test_splits(self):
+        """Prices as they traded and the splits give the report on split-adjusted prices."""
+        df = panel(2)
+        b, flag = assigned(df), mondays(df)
+        times = df.index.get_level_values(0).unique()
+        splits = [("I0", times[9], 2.0), ("I0", times[20], 0.1), ("I3", times[14], 3.0), ("I2", times[7], 2.0)]
+        raw = df.copy()
+        for inst, at, q in splits:
+            raw.loc[(raw.index.get_level_values(1) == inst) & (raw.index.get_level_values(0) >= at), ["open", "close"]] /= q
+        table = pd.DataFrame({"instrument": [i for i, _, _ in splits], "effective": [t for _, t, _ in splits],
+                              "kind": "split", "value": [q for *_, q in splits]})
+        for entry in factor.ENTRIES:
+            want = quiet(quantile_report, b, df, rebalance=flag, entry=entry, k=K, signal=df["x"])
+            got = quiet(quantile_report, b, raw.sample(frac=1, random_state=0), rebalance=flag, entry=entry, k=K,
+                        signal=df["x"], actions=table)
+            np.testing.assert_allclose(got.returns, want.returns, atol=1e-12)
+            np.testing.assert_allclose(got.ic, want.ic, atol=1e-12)
+            unaware = quiet(quantile_report, b, raw, rebalance=flag, entry=entry, k=K)
+            self.assertGreater(np.nanmax(np.abs(unaware.returns.to_numpy() - want.returns.to_numpy())), 0.05)
+
+    def test_an_entry_price_that_is_none(self):
+        """An infinite, zero or negative open is no price: missed, and out of the rank correlation too."""
+        days = pd.date_range("2024-01-01", periods=3)
+        index = pd.MultiIndex.from_product([days, list("ABCD")])
+        px = pd.DataFrame({"open": 10.0, "close": [10.0] * 8 + [11.0, 12.0, 13.0, 99.0]}, index=index)
+        b, score = (pd.Series(v, index=index[:4]) for v in ([1.0, 1.0, 2.0, 2.0], [1.0, 2.0, 3.0, -9.0]))
+        for bad in (np.inf, -np.inf, 0.0, -5.0, np.nan):
+            px.loc[(days[1], "D"), "open"] = bad
+            rep = quantile_report(b, px, signal=score)
+            self.assertEqual((rep.missed.iloc[0, 1], rep.counts.iloc[0, 1]), (1, 1))
+            np.testing.assert_allclose(rep.returns.iloc[0], [0.15, 0.3])
+            self.assertAlmostEqual(rep.ic.iloc[0], 1.0)  # of A, B and C
 
     def test_a_ruined_spread(self):
         b, df, days = small()
@@ -297,7 +356,7 @@ def planted(owner, name, old, new):
 
 class PlantedBugs(unittest.TestCase):
     def test_delisted_members_dropped(self):
-        with planted(factor._Grid, "returns", "missed = ~(E > 0.0)", "missed = ~(E > 0.0) | delisted"):
+        with planted(factor._Grid, "returns", "missed = ~((E > 0.0) & np.isfinite(E))", "missed = ~(E > 0.0) | delisted"):
             self.assertIn("returns", check_oracle())
             self.assertGreater(check_portfolios(), 1e-10)
 

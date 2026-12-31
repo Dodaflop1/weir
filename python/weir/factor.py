@@ -21,7 +21,8 @@ ENTRIES = ("next_open", "close")
 EMPTY_SHARE = 0.05  # W0921: a bucket empty in more than this share of the periods
 
 
-def quantile_report(buckets, prices, *, rebalance=None, entry="next_open", signal=None, cost=0.0, k=None, periods=None):
+def quantile_report(buckets, prices, *, rebalance=None, entry="next_open", signal=None, cost=0.0, k=None, periods=None,
+                    actions=None):
     """The return of each quantile bucket from one rebalance to the next, and of the top one minus the bottom one.
 
     ``buckets``: a Series indexed by (timestamp, instrument) with whole numbers
@@ -39,7 +40,11 @@ def quantile_report(buckets, prices, *, rebalance=None, entry="next_open", signa
     ``cost``: a fraction of what the top-minus-bottom book trades, for
     ``net_spread``: an estimate. Real costs come from a ``@portfolio``.
     ``k``: the number of buckets, the largest one seen unless given.
-    ``periods``: rebalances per year, from the median time between them unless given.
+    ``periods``: rebalances per year, counted from the first one to the last unless given: about 52 for weekly
+    ones, 261 for every weekday.
+    ``actions``: the splits, if ``prices`` are the ones that traded: the table that ``backtest(actions=)`` takes.
+    Without it the prices must be split-adjusted, or a 2-for-1 split reads as a loss of half. Dividends aren't
+    added to the returns.
 
     A period runs from one rebalance to the next, the last one to the panel's
     last timestamp. An instrument without a price to enter at is counted in
@@ -63,6 +68,8 @@ def quantile_report(buckets, prices, *, rebalance=None, entry="next_open", signa
         raise ValueError("`prices` has two rows for one instrument at one timestamp")
     for index, name in ((b.index, "buckets"), (prices.index, "prices")):
         checks.index_way(index, name)
+    if actions is not None:
+        prices = _in_first_shares(prices[need], actions)
     if not cost >= 0.0 or math.isinf(cost):
         raise ValueError(f"cost={cost!r}: use a fraction of the turnover, such as 0.001")
     values = b.to_numpy()
@@ -168,9 +175,10 @@ class QuantileReport:
 
     def summary(self):
         """One row per bucket and one for the spread: ``mean`` (per period), ``annualised`` (compounded), ``t``
-        (the mean over its standard error; the periods don't overlap) and ``periods``. For the spread also its
-        Sharpe ratio with Lo's 95% interval (``weir.research.stats`` on the compounded spread) and
-        ``monotonicity``, the rank correlation of the buckets' numbers and their mean returns: 1 when every bucket
+        (the mean over its standard error; the periods don't overlap) and ``periods``, how many it counts: those in
+        which the bucket held something, and for the spread those in which both its buckets did. For the spread also
+        its Sharpe ratio with Lo's 95% interval, over the same periods (``weir.research.stats`` on the compounded
+        spread), and ``monotonicity``, the rank correlation of the buckets' numbers and their mean returns: 1 when every bucket
         earned more than the one below it."""
         import pandas as pd
 
@@ -185,7 +193,10 @@ class QuantileReport:
                           "annualised": growth ** (self.periods / n) - 1.0 if n else math.nan,
                           "t": r.mean() / (sd / math.sqrt(n)) if sd > 0 else math.nan, "periods": n}
         out = pd.DataFrame(rows).T.astype({"periods": int})
-        st = stats(self.cumulative()["spread"], [], 1.0, periods=self.periods, freq=None)
+        both = self.spread.notna().to_numpy()  # an empty period is cash in `cumulative`, but no return to judge
+        times = self.spread.index[:1].append(self._ends[both])
+        grown = pd.Series(np.cumprod([1.0, *(1.0 + self.spread[both])]), index=times)
+        st = stats(grown, [], 1.0, periods=self.periods, freq=None)
         last = out.index[-1]
         for c in ("sharpe", "sharpe_lo", "sharpe_hi"):
             out.loc[last, c] = st[c]
@@ -228,10 +239,18 @@ class _Grid:
             X = np.where(np.isnan(opened), self.held[np.where(final, x, x - 1), j], opened)
         E = np.where(known & (i >= 0), self.trade[i, j], np.nan)
         delisted = known & (self.last[j] < x)
-        missed = ~(E > 0.0)
+        missed = ~((E > 0.0) & np.isfinite(E))
         with np.errstate(invalid="ignore", divide="ignore"):
-            ret = X / E - 1.0
+            ret = np.where(missed, np.nan, X / E - 1.0)
         return ret, missed, delisted & ~missed
+
+
+def _in_first_shares(prices, actions):
+    """``prices`` times the shares that one share at the instrument's first row has become, so a split is no return."""
+    from .actions import split_column
+    split = split_column(prices, actions).unstack().sort_index().fillna(1.0)
+    shares = split.cumprod().stack().reindex(prices.index)
+    return prices.mul(shares, axis=0)
 
 
 def _panel_series(x, name):
@@ -259,8 +278,9 @@ def _periods_per_year(starts, ends):
     import pandas as pd
     if not isinstance(starts, pd.DatetimeIndex):
         raise ValueError("pass `periods=`, the rebalances per year: these timestamps aren't dates")
-    gaps = (starts[1:] - starts[:-1]) if len(starts) > 1 else (ends - starts)
-    return max(1, round(pd.Timedelta(days=365.25) / pd.Series(gaps).median()))
+    # the last period may be cut short by the panel's end, so it counts only when it is the only one
+    n, span = (len(starts) - 1, starts[-1] - starts[0]) if len(starts) > 1 else (1, ends[0] - starts[0])
+    return max(1, round(n * (pd.Timedelta(days=365.25) / span)))
 
 
 def _by_period(period, P):
