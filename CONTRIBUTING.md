@@ -13,6 +13,8 @@
 | `python/weir/timeframes.py` | Higher timeframes (design 0018): `timeframe()`, its accessors and clocks |
 | `python/weir/events.py` | Event inputs (design 0023): `Events`, the event clock and its accessors, event tables and the rows' ends |
 | `python/weir/run/` | Paper trading (design 0034): the runner's loop, the run directory and `weir replay`; Python around the live objects, no engine code |
+| `python/weir/reconcile.py`, `reconcile_adapters.py` | Real fills against the model's (design 0031): the fill record, the matching, the report, and brokers' exported files. No network, no keys |
+| `python/weir/order_ids.py` | The client order ids on a live object's intents and fills; the rules are in `run/orders.py`, and `engine/src/client_order_id.rs` gives the same ids |
 | `python/weir/calendars.py` | Calendars for timeframes (design 0018): `Calendar`, `"FX"`, the `exchange_calendars` adapter, and the bucket tables both engines read |
 | `engine/src/lib.rs` | `weir-signals`, the engine's public Rust API: `Program`, `Stream`, `LoadError`, `TickError` (design 0006) |
 | `engine/src/kernels.rs` | Rust kernels, mirroring `engine_py.py` operation for operation (private, like every module below) |
@@ -46,7 +48,7 @@ The files in `tests/api/` record what is public, and the `api` workflow compares
 | C | `include/weir.h`: the header as it was frozen; `smoke.c`: the test program as it was then | `python scripts/c_api.py` | `--add` | `--rerecord` |
 
 - **You added something public:** run `--add` and commit the record with the change. A new Python argument that must be given counts as a break, since every call without it stops working.
-- **You removed or changed something public:** before 1.0, or for something marked provisional (futures and paper trading), write a changelog entry, then accept the change with the command in the last column. The record's diff shows the reviewer what breaks. From 1.0 on, keep the old name working beside the new one instead.
+- **You removed or changed something public:** before 1.0, or for something marked provisional (futures, paper trading and reconciling fills), write a changelog entry, then accept the change with the command in the last column. The record's diff shows the reviewer what breaks. From 1.0 on, keep the old name working beside the new one instead.
 - **A new feature with columns or attributes of its own** needs a small run of it in `tests/api_specimens.py`: that is where the listing reads them from. So does a new function, for what it gives back.
 - **What the checks don't see:** any changed number or behaviour. In Python, also the types of arguments, the type of a column, what is inside a list or a tuple, and which strings an argument accepts; and a function that no specimen calls is listed without what it gives back. In Rust, whether an item newer than the last release can still be sent between threads (`Send`, `Sync`).
 - **The C interface is frozen at 1.0.** Until then the frozen header follows `weir.h`. In the pull request that releases 1.0.0, run `python scripts/c_api.py --rerecord` one last time before you change the version. From then on the command refuses anything but a provisional change, and never replaces `smoke.c`.

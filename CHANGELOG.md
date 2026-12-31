@@ -4,9 +4,12 @@ What changed in each release of Weir (`weir-signals` on PyPI and crates.io), wri
 
 ## Unreleased
 
-### New
+### Added
 
 - **`weir.check_data` compares your bars with a calendar** ([design 0028](docs/design/0028-data-checks.md), phase 2). Give the bars' length and a calendar, `weir.check_data(data, bar="30min", calendar="XNYS")`, and the report also has **W0935**, bars missing between an instrument's first and last row, and **W0936**, rows that are not a bar of the calendar: after an early close, on a holiday, or off the bar grid. `rep.gaps` lists each run of missing bars, the longest first. Time zones, daylight saving, half days, breaks and extended hours follow the calendar, as in `timeframe()`. Backtests don't run these checks. `check_data` also reads dates written as text in the index, such as `2026-01-05`, so it now reports the ones that repeat (W0930) or go back in time (W0937).
+- **Real fills against the model's** ([design 0031](docs/design/0031-fill-reconciliation.md), phases 1 to 4; [guide](docs/guides/reconciliation.md)). `weir.reconcile` compares a broker's executions, from a CSV file on your computer, with the backtest of the bars the strategy traded on. It gives the slippage by instrument, time of day and kind of order with its interval, the orders that filled in part or not at all, and the difference between the model's account and yours, split exactly into price, commission, quantity and financing. It warns W0946 when the account isn't trading the model. `rec.costs()` proposes the measured slippage as a new `Costs`, and refuses with W0945 when there are too few fills. It is provisional. Nothing is changed for you, nothing connects to a broker, and no key is needed. `weir.reconcile_adapters` reads exports from Alpaca, OANDA, Binance and IBKR; it was tested on made-up files only.
+- **Every live intent and expected fill has an `id`**, the client order id to send the order under: a new key in a strategy's dicts, and a new field of a portfolio's `Intent` and `Fill`. A strategy on a single instrument has it when it has a `Time` input; `live(instrument="EUR_USD")` and `load_state(instrument=)` put the market's name in it, so that one strategy on two markets doesn't give both the same ids. After `load_state`, an order that was already working has the id `None`; after `warmup` they all have one.
+- **Rust:** `weir_signals::order_id` gives the same ids.
 
 ## 0.9.0 (January 2027)
 
