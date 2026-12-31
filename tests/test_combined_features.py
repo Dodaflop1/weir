@@ -72,6 +72,26 @@ class ReconcileRefuses(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "`legs` adds to its trades or closes them in parts"):
             SimBroker().fills(legs, bars())
 
+    def test_what_an_entry_asks_for_with_the_rules_size(self):
+        """``requested`` of an entry that neither side filled, sized in ``Orders(size=)`` (0036, D4)."""
+        def rules(**more):
+            def f(t: Time, open: Price, high: Price, low: Price, close: Price):
+                return Orders(entry=where(close > lag(close, 1), 1.0, 0.0), exit=close < lag(close, 3),
+                              entry_type=weir.limit(close * 0.985), expire=2, **more)
+            return f
+
+        def series(t: Time, open: Price, high: Price, low: Price, close: Price):
+            return Orders(entry=where(close > lag(close, 1), 1.0, 0.0), exit=close < lag(close, 3),
+                          entry_type=weir.limit(close * 0.985), expire=2, size=units(where(close > 100.0, 10.0, 20.0)))
+
+        for s, asked in ((Strategy(rules(), "s", size=units(10)), {10.0}),
+                         (Strategy(rules(size=units(10)), "s"), {10.0}),
+                         (Strategy(rules(size=weir.notional(5000)), "s"), {None}), (Strategy(series, "s"), {None})):
+            o = quiet(reconcile, s, bars(), SimBroker().fills(s, bars())).orders
+            missed = o[(o["reason"] == "entry") & (o["status"] == "both_missed")]["requested"]
+            self.assertGreaterEqual(len(missed), 2)
+            self.assertEqual({None if np.isnan(x) else x for x in missed}, asked)
+
     def test_the_fragility_stresses(self):
         """0026: a delayed strategy's orders reconcile; the worst fill is a bound, not a price to compare with."""
         @strategy(size=units(10))

@@ -546,8 +546,8 @@ class _Model:
 
     def _entry_size(self) -> float:
         """What an entry asks for before it fills, when that is one number: not a series', nor what a lot rounds."""
-        size = self.program.size
-        fixed = size is not None and size.mode == 0.0 and self.program.lot is None
+        size = self.program.size_used  # the rules' `Orders(size=)`, or the decorator's
+        fixed = size.mode == 0.0 and isinstance(size.value, (int, float)) and self.program.lot is None
         return float(size.value) if fixed else NAN
 
     def _lots(self, inputs, labels) -> None:
