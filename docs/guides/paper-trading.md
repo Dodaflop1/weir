@@ -198,9 +198,9 @@ dead_man = "15min"       # the longest time without a finished bar while the mar
 
 - **No limit has a default.** If you set some of `max_order`, `max_loss` and `dead_man`, `weir run` tells you which you left out.
 - **An order is checked before any order of its step is sent,** at the close it is decided on. That includes exits, so an exit whose value has grown past `max_order_notional` halts the run too. A strategy that sizes with `risk()` can't have `max_order`: its quantity isn't known until it fills.
-- **Losses are looked at when a bar closes,** not inside a bar, so a loss can be larger than its limit by the time the run halts. A limit doesn't replace a stop.
+- **Losses are looked at when a bar closes,** not inside a bar, so a loss can be larger than its limit by the time the run halts. A limit doesn't replace a stop. A bar without a close gives no equity to check: `events.csv` says `unchecked`, and the loss is checked again at the next step that has one.
 - **A session is a UTC day,** or with `--calendar` a session of that calendar.
-- **`dead_man` needs `--calendar`,** and must be longer than a bar. Nights and weekends don't count. If the run itself hangs for that long, a watchdog ends its process, and the next start finds it halted.
+- **`dead_man` needs `--calendar`,** and must be longer than a bar. Nights and weekends don't count. If the run itself hangs for that long, a watchdog ends its process, and the next start finds it halted. The watchdog works while a run starts and in `until_end()` and `forever()`, not in a loop of your own around `step()`, and not on bars from a file. It is a thread of the same process, so it can't end a connector that is stuck inside compiled code which keeps other threads from running; `weir halt` can.
 - **A halted run stays halted** until you continue it with `--clear-halt`, which is recorded. A loss counts from where the run began, so after `max_loss` a run halts again at its next step: start a new one instead.
 - **`weir replay` finds the halts again** from the bars alone. Those of the clock or the operator it reads from the record.
 - **On paper there is nothing to close.** `events.csv` lists the positions the strategy had and their last closes.
@@ -243,15 +243,18 @@ bad 35 trades of the strategy; 112 orders sent; out of step 15 times
 
 The strategy never sees what the broker did, so the run is still its backtest. These rules decide what is sent, and will be the same for a real broker:
 
-- **An instrument is in step** while the account holds what the strategy holds, or a part of it. Only then are its entries sent. It starts out of step, and joins when both are flat and the strategy has no entry waiting. A portfolio joins at a rebalance.
+- **An instrument is in step** while the account holds what the strategy holds, or a part of it. Only then are its entries sent. It starts out of step, and joins when both are flat and the strategy has no entry waiting. A portfolio joins at a rebalance. Until then nothing is sent, and `events.csv` says so (`waiting`). **A strategy that is never flat, such as one that always reverses, never trades at a broker.**
 - **Out of step, nothing is opened.** What the account holds and the strategy doesn't is closed at the market. A trade that was missed is not entered late. `events.csv` has a line for each change, `apart` and `joined`. With `on_divergence="halt"` the run halts instead.
-- **Exits, stops and targets have the size of the account's position,** not the strategy's. When an order fills in pieces, the stop follows each piece at once. They can only make a position smaller, and a stop and a target are linked, so that one cancels the other.
+- **Exits, stops and targets have the size of the account's position,** not the strategy's. When an order fills in pieces, the stop follows each piece at once. They can only make a position smaller, and a stop and a target are linked, so that one cancels the other. They stay at the broker until the position they protect is closed. If the broker refuses one, or ends it four times within a bar, the position is without it until the next bar, and `events.csv` says so in capitals (`unprotected`).
+- **A reversal waits until the old stop is cancelled,** since a stop that fills on the way would make the new position too large. If the broker doesn't confirm in time, or the reversal can't be sent, the old position is closed and no new one is opened.
 - **A market order is sent only shortly after its bar's close:** a tenth of a bar, at most 30 seconds (`send_cutoff=`). After a longer break it is noted as `not_sent`. A stop is placed again after any break.
 - **`fills.csv` holds what the broker reported,** each execution once, however often it is told. The strategy's own fills are in `steps/`.
 - **Every order is written down before it is sent,** so a run that was killed goes on without sending one twice.
-- **The loss limits also watch the broker's own equity,** read at each step. While it can't be read, nothing new is opened; exits, stops and targets are still sent.
+- **The loss limits also watch the broker's own equity,** read at each step. While it can't be read, nothing new is opened and entries that rest at the broker are cancelled; exits, stops and targets are still sent.
 - **A report that can't be true halts the run:** an execution for more than was ordered, on the wrong side, without a proper quantity or price, or told twice with different values.
-- **Give each run an account of its own.** A run's limits count only its own orders, and at most brokers two runs that trade one instrument share one position, so one run's stop can close the other's. With an account of its own, `dedicated=True` also halts the run when the account holds something the run doesn't know of.
+- **Give each run an account of its own.** A run's limits count only its own orders, and at most brokers two runs that trade one instrument share one position, so one run's stop can close the other's. With an account of its own, `dedicated=True` also halts the run when the account holds something the run doesn't know of, in any instrument.
+- **An ordinary stop cancels nothing.** Ctrl-C, `stop()` and `close()` leave the run's orders at the broker. That is what you want of a stop or a target. But an entry that rests there can still fill, and nobody places its stop until the run goes on. `events.csv` lists such entries (`still_working`). `weir halt` cancels them.
+- **At every stop and halt the run compares its record with the broker's positions,** and `events.csv` says so where they differ (`differs`).
 - **After a halt** the run's own entries at the broker are cancelled, and stops and targets are left working. After a loss limit, or `weir.run.halt(..., flatten=True)`, everything is cancelled and closed. A step that reaches a limit sends nothing, so a trade opened on that very bar has no stop at the broker yet: the halt's message says `WITHOUT A STOP AT THE VENUE`.
 
 A strategy that a broker can't be sent exactly is refused before the run starts: one that sizes by money, percent or risk (its quantity depends on the next open; use `units(n)` or `contracts(n)`), one that exits at a close (`exit_on_close=`, `flat_by=`, `_delist`), one with `exits_on_fill_bar=True` and one that applies splits. A portfolio is fine. All of them run on paper.
@@ -264,7 +267,7 @@ On paper, the backtest's own broker does. An order decided at a bar's close fill
 
 ## The record
 
-A run needs a directory of its own. The files are plain text, and nothing in them depends on when the run was made: the same strategy on the same bars, with the same settings and the same Weir, gives the same files. Only the paths of the strategy and the bars in `run.toml` can differ, and, for a run that was continued, the lines about its restarts. The paths are written relative to the run's directory, so they name your home folder only when the two are far apart. Move the run or the strategy, and you tell `weir replay` where it is with `--strategy`.
+A run needs a directory of its own. The files are plain text, and nothing in them but `.lock` depends on when the run was made: the same strategy on the same bars, with the same settings and the same Weir, gives the same files. Only the paths of the strategy and the bars in `run.toml` can differ, and, for a run that was continued, the lines about its restarts. The paths are written relative to the run's directory, so they name your home folder only when the two are far apart. Move the run or the strategy, and you tell `weir replay` where it is with `--strategy`.
 
 | File | What it holds |
 |---|---|
@@ -276,6 +279,7 @@ A run needs a directory of its own. The files are plain text, and nothing in the
 | `fills.csv` | every fill; its `commission` is empty for a strategy, which means not given, not zero (below) |
 | `closes.csv` | when each cross-section of a panel closed and why, and the late bars |
 | `events.csv` | the starts, restarts, stops and halts, the end of the warm-up, and bars that were missing, repeated, revised, early, refused or not used; at a broker also every order sent, changed or cancelled |
+| `.lock` | who is writing the run: its computer, process and a time. The only file that differs between two runs of the same bars from a file |
 | `days.csv` | one row per finished day, with the lengths and hashes of its files |
 | `state.json`, `state-day.json` | what a restart goes on from; only there to save time |
 

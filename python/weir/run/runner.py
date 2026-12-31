@@ -151,7 +151,8 @@ class Runner:
                               f"{now}. A changed strategy needs a new directory")
         self.broker = PaperBroker() if broker is None else broker
         self._paper = isinstance(self.broker, PaperBroker)
-        self._connected = False
+        self._connected = self._subscribed = False
+        self._lock = self._dog = None
         self._latest_time = -1    # the latest the runner's clock has said
         self.source = bars if isinstance(bars, (CsvBars, FollowBars)) else Feed(bars) if isinstance(
             bars, BarSource) else CsvBars(
@@ -212,10 +213,29 @@ class Runner:
         self.inputs = self.source.given(strategy.inputs)
         if old is not None:
             self._agree("the bars' inputs", old["bars"]["inputs"], self.inputs)
+        try:
+            self._prepare(send_cutoff, on_divergence, dedicated, secrets, instrument, engine, due)
+            self._start(due, source, skip_refused, clear_halt)
+        except BaseException:
+            if self._lock is not None:
+                self._lock.release()
+            self._disconnect()
+            raise
+        finally:
+            if self._dog is not None:
+                self._dog.stop()  # the loop has one of its own
+            self._dog = None
+
+    def _prepare(self, send_cutoff, on_divergence, dedicated, secrets, instrument, engine, due) -> None:
+        """What the run is made of. A connector is only called once the run's directory is this process's own."""
+        strategy = self.strategy
         if not self._paper:
             self._at_a_broker(send_cutoff, on_divergence, dedicated, secrets, instrument)
         types = dict(strategy.inputs)
         self._categories = [n for n in self.inputs if types[n].is_category]
+        if isinstance(self.source, Feed):
+            self._take_lock()
+            self._subscribed = True
         self.source.subscribe(strategy.inputs, self.universe if self.source.instrument is not None else None,
                               self.bar_us or 0, self.name, now=self._time())
         try:
@@ -230,11 +250,29 @@ class Runner:
                 self.assembler.deadline = float(due)
         elif due is not None:
             raise TypeError("`deadline=` closes a cross-section of several instruments; this run has one")
-        try:
-            self._start(due, source, skip_refused, clear_halt)
-        except BaseException:
-            self._disconnect()
-            raise
+
+    def _take_lock(self) -> None:
+        """Make the run's directory this process's own, and say so in it, so that `weir halt` finds who to stop. From
+        here on a watchdog ends a connector's call that never comes back."""
+        if self._lock is not None:
+            return
+        d = self.run_dir
+        with writing(d):
+            os.makedirs(d, exist_ok=True)
+        others = set(os.listdir(d)) - OURS
+        if others and not {MANIFEST, OVER} & others:
+            raise Refused(f"{d} has files that aren't a run's ({sorted(others)[0]}): give the run a directory of its "
+                          "own")
+        with writing(d):
+            self._lock = Lock(d)
+        self._lock.beat()
+        self._watched()
+
+    def _watched(self) -> None:
+        if (self.limits is not None and self.limits._dead_man_us is not None and self.source.live
+                and getattr(self.source, "clock", None) is None):
+            from .watchdog import Watchdog
+            self._dog = Watchdog(self.run_dir, self.limits._dead_man_us)
 
     def _limits_of(self, limits, calendar) -> None:
         """The run's limits: a continued run's are its own."""
@@ -304,9 +342,10 @@ class Runner:
             self._events_from._names, self._events_from._wanted = [], []
         else:
             self._events_from = self.source
+        self._take_lock()
         try:
-            call("connect", self.broker.connect, keys, "paper")
             self._connected = True
+            call("connect", self.broker.connect, keys, "paper")
             infos = {i: call("instrument", self.broker.instrument, i) for i in self.universe}
             checks.venue(self.strategy, self.broker, infos, self.grid)
             self._desk.clocks()
@@ -318,12 +357,13 @@ class Runner:
             raise
 
     def _disconnect(self) -> None:
-        if self._connected:
-            self._connected = False
-            try:
-                call("close", self.broker.close)
-            except (ConnectionError, TimeoutError, BrokerError):
-                pass  # the run is over either way
+        both = [self.broker] if self._connected else []
+        if self._subscribed and self.source.bars is not self.broker:
+            both.append(self.source.bars)
+        self._connected = self._subscribed = False
+        for one in both:
+            with contextlib.suppress(ConnectionError, TimeoutError, BrokerError):  # the run is over either way
+                call("close", one.close)
 
     # --- the start -----------------------------------------------------------------------
     def _holds_a_run(self) -> bool:
@@ -391,14 +431,7 @@ class Runner:
 
     def _start(self, deadline, source, skip_refused, clear_halt) -> None:
         d = self.run_dir
-        with writing(d):
-            os.makedirs(d, exist_ok=True)
-        others = set(os.listdir(d)) - OURS
-        if others and not {MANIFEST, OVER} & others:
-            raise Refused(f"{d} has files that aren't a run's ({sorted(others)[0]}): give the run a directory of its "
-                          "own")
-        with writing(d):
-            self._lock = Lock(d)
+        self._take_lock()
         try:
             if self._holds_a_run() != (self._old is not None):
                 raise Locked(f"another process has just started a run in {d}")
@@ -446,7 +479,8 @@ class Runner:
                 self.now = self._time()
             self._event("start", detail=f"{self.strategy.name} on the {self.engine} engine, broker {self.broker.name}")
             if history is not None:
-                self._warm_up(history)
+                with self._dog or contextlib.nullcontext():
+                    self._warm_up(history)
                 self._say_left_out(history, "the warm-up")
             self._say_left_out(self.source)
             if not self._paper:
@@ -484,7 +518,8 @@ class Runner:
                             "other bar is sure to come before it. Add a line break at its end if the file is finished"))
         t, equity, _ = self._account
         self._warm = self._check.warm = t
-        self._new_watch(equity)
+        if self._watch is not None:
+            self._watch = self._watch.begun_at(equity)
         n = self._warm_steps
         self._steps.clear()
         self._journal.sync(True)
@@ -557,8 +592,13 @@ class Runner:
         return Check(self.strategy, self.run_dir, inputs=self.inputs, instrument=self.name if self.single else None,
                      engine=self.engine, paper=self._paper)
 
-    def _new_watch(self, equity) -> None:
-        self._watch = None if self.limits is None else Watch(self.limits, self.strategy, float(equity), self._sessions)
+    def _warmed(self, t, rows, equity) -> None:
+        """What the limits keep of a step of the warm-up. They count from its end, also after a restart."""
+        if self._watch is not None and t <= self._warm:
+            self._watch.saw(_closes(rows))
+            self._watch.note(t, equity)
+            if t == self._warm:
+                self._watch = self._watch.begun_at(equity)
 
     def _reset(self) -> None:
         self._missing = None if self.grid is None else Missing(self.grid, self.universe)
@@ -581,16 +621,18 @@ class Runner:
         self._account = None       # (t, equity, cash) of the last step
         self._warm = -math.inf     # the last step of the warm-up: infinity while it runs
         self._warm_account = None  # the account then
+        self._warm_equity = float(self.strategy.capital)  # its last equity that is a number
         self._warm_steps = 0
         self._days: set = set()
         self._day_start = None   # the book as the open day began, until the day's first step is written
         self._unchecked = False  # a step written since the open day was last checked
-        self._new_watch(self.strategy.capital)
+        self._watch = None if self.limits is None else Watch(self.limits, self.strategy, float(self.strategy.capital),
+                                                             self._sessions)
+        self._blind = False      # the last step had no equity to check
         self._halting = False
         self._unwritten = None   # the first error of a file while the run was halting
         self._stepped_at = None  # when the last step was taken, for the dead man's timer
         self._dead_at = None     # and when that runs out
-        self._dog = None
         self._behind = 0         # bars of the source's history still to take
         self._known: dict = {}     # (instrument, start) -> what the record had of it when the run was continued
         self._closed_run = False
@@ -668,14 +710,15 @@ class Runner:
         version = next((e["detail"].partition(",")[0] for e in reversed(events) if e["event"] == "restart"),
                        f"Weir {self._old['run']['weir']}")
         snapshot, why = None, ""
-        if days:
-            try:
-                snapshot = self._snapshot(days)
-                self._go_on(snapshot[0])
-            except state.Unusable as e:
-                snapshot, why = None, f"; from the first bar, because {e}"
         try:
-            steps, refusal = self._run_again(days, snapshot)
+            with self._dog or contextlib.nullcontext():  # the run's own work, which may take longer
+                if days:
+                    try:
+                        snapshot = self._snapshot(days)
+                        self._go_on(snapshot[0])
+                    except state.Unusable as e:
+                        snapshot, why = None, f"; from the first bar, because {e}"
+                steps, refusal = self._run_again(days, snapshot)
         except ParityError as e:
             if version != f"Weir {__version__}":
                 raise ParityError(f"{e}. The run was made with {version} and this is Weir {__version__}: go on with "
@@ -863,14 +906,17 @@ class Runner:
             last_day = day == days[-1]
             bars = self._bars_of(day, days)
             if snapshot is not None and day < snapshot.day:
-                for _, rows in self._cross_sections(bars):
-                    if self._watch is not None:
-                        self._watch.saw(_closes(rows))
+                closes = {}
+                for t, rows in self._cross_sections(bars):
+                    closes[t] = rows
                 for r in Reader(j.path("steps", f"{day}.csv"), STEP_COLUMNS).read():
                     if r[1] == "step":
-                        self._stepped(int(r[0]), float(r[10]), float(r[11]))
-                        if self._watch is not None and int(r[0]) > self._warm:
-                            self._watch.note(int(r[0]), float(r[10]))
+                        t, equity = int(r[0]), float(r[10])
+                        self._stepped(t, equity, float(r[11]))
+                        self._warmed(t, closes[t], equity)
+                        if self._watch is not None and t > self._warm:
+                            self._watch.saw(_closes(closes[t]))
+                            self._watch.note(t, equity)
                 continue
             held, written = before.get(day, ({}, {}))
             if last_day:  # the live object may be past the day's start already
@@ -919,6 +965,7 @@ class Runner:
         """A step run again at a restart: its limits, and its orders, which are the broker's if it is the last."""
         if self._tripped is not None:
             raise ParityError(f"the run went on after {self._tripped.detail}, which should have halted it")
+        self._warmed(t, rows, out.equity)
         if self._watch is not None and t > self._warm:
             trips = self._watch.step(t, booked, _closes(rows), out.equity)
             if trips and (t, trips[0].limit) not in self._halts:
@@ -1167,6 +1214,8 @@ class Runner:
             due.append(max(now, self._dead_man()) + 1)
         if self._held:
             due.append(self._held[0][0])
+        if not self._paper and self._desk.due() is not None:
+            due.append(max(now, self._desk.due()))
         a = self.assembler
         if a is not None and a.deadline is not None and a._open is not None:
             due.append(a._open.opened + a.deadline + 1)
@@ -1182,10 +1231,7 @@ class Runner:
         return self._run(wait=True)
 
     def _run(self, wait) -> "Runner":
-        if (self.limits is not None and self.limits._dead_man_us is not None and self.source.live
-                and not self._simulated):
-            from .watchdog import Watchdog
-            self._dog = Watchdog(self.run_dir, self.limits._dead_man_us)
+        self._watched()
         try:
             while self._step(wait) is not None:
                 pass
@@ -1369,6 +1415,7 @@ class Runner:
         booked = self._as_booked(step)
         out = self._booked(t, rows, booked)
         self._unchecked = True
+        self._warmed(t, rows, out.equity)
         trips = () if self._watch is None or t <= self._warm else self._watch.step(t, booked, _closes(rows), out.equity)
         try:
             if trips:  # said before anything else, so that a crash here can't lose it
@@ -1382,6 +1429,7 @@ class Runner:
                 self._halt(trips[0].limit, trips[0].detail, t, said=True, failure=e)
             raise
         if self._warm < t:
+            self._say_blind(t, out.equity)
             if trips:
                 self._halt(trips[0].limit, trips[0].detail, t, said=True)
             self._asked()
@@ -1391,6 +1439,14 @@ class Runner:
             self._stepped_at, self._dead_at = self.now, None
         self._steps.append(RunStep(_timestamp(t), reason, step))
         return step
+
+    def _say_blind(self, t, equity) -> None:
+        """A step without an equity can't be checked against a loss limit: said once, until there is one again."""
+        was, self._blind = self._blind, math.isnan(equity)
+        if self._blind and not was and self.limits is not None and (self.limits.max_loss
+                                                                    or self.limits.max_session_loss):
+            self._event("unchecked", t, "", "THE LOSS LIMITS AREN'T CHECKED: the strategy's equity isn't known without "
+                        "the close of what it holds. They are again at the next step that has it")
 
     # --- the broker's side ----------------------------------------------------------------
     def _next_end(self, t, end) -> int:
@@ -1449,15 +1505,22 @@ class Runner:
             self._event("notice", t, "", detail)
             return
         self._halting = True
-        flatten = flatten or limit in CLOSING
+        request = asked(self.run_dir) or {"flatten": False}  # one that wasn't read yet: it may ask for more
+        told = said and limit in CLOSING
+        flatten = flatten or limit in CLOSING or request["flatten"]
         try:
             if not said:
                 self._say_halt(detail, t, flatten)
+            elif flatten and not told and not self._paper:
+                self._event("flatten")
             for at, inst, words in positions(self.run_dir, self._halt_table()):
                 self._event("open", at, inst, words)
         except (WriteError, DataError) as e:  # a full disk must not keep the entries at the venue
             failure = e
         done = "" if self._paper else self._act(flatten, self._account[0] if self._account is not None else 0)
+        if not self._paper and not flatten and (asked(self.run_dir) or request)["flatten"]:  # it came meanwhile
+            self._event("flatten")
+            done = self._act(True, self._account[0] if self._account is not None else 0)
         if self._paper and failure is None:
             self._event("halted", detail="a paper run: nothing to cancel or close")
         answered(self.run_dir)
@@ -1480,6 +1543,7 @@ class Runner:
             self._events_from.poll(seconds)
             return self._events_from.take()
         done, finished = self._desk.halt(flatten, CLOSING_S, next_events, t)
+        self._desk.compared()
         self._event("halted" if finished else "notice", detail=done)
         return done
 
@@ -1500,6 +1564,7 @@ class Runner:
         else:
             self._warm_steps += 1
             self._warm_account = self._account
+            self._warm_equity = self._warm_equity if math.isnan(equity) else equity
 
     def _refuse(self, t, e) -> DataError:
         """Record that the strategy refused a bar. Its bars are in the journal: this is what readers skip them by."""
@@ -1555,12 +1620,20 @@ class Runner:
 
     def _finish(self, how: str) -> None:
         try:
+            if not self._paper and not self._halting:  # what came since the last look, and nothing more is sent
+                self._desk.behind = True
+                self._desk.take(self._events_from.drain())
+                self._desk.compared()
             if self._missing is not None:
                 self._tell_missing(self._missing.report())
             with self._dog or contextlib.nullcontext():
                 self._end_day()
             if self.source.live:
                 self._say_lost()
+            left = "" if self._paper or self._halting else self._desk.left_working()
+            if left:
+                self._event("still_working", detail=f"THESE ENTRIES STAY AT THE BROKER AND CAN STILL FILL, and nobody "
+                            f"places a stop until the run goes on: {left}. `weir halt` cancels them")
             self._event("stop", detail=f"{len(self._days)} days, {len(self._equity)} steps; {how}")
         finally:
             self._abandon()
@@ -1597,8 +1670,9 @@ class Runner:
 
     @property
     def start_equity(self) -> float:
-        """The account's equity when the run began: at the end of its warm-up, or the capital without one."""
-        return float(self.strategy.capital) if self._warm_account is None else self._warm_account[1]
+        """The account's equity when the run began: at the end of its warm-up, or the capital without one. If the
+        warm-up's last bar has no close, the last equity before it."""
+        return self._warm_equity
 
     @property
     def ledger(self):

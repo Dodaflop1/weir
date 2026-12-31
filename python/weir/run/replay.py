@@ -154,8 +154,11 @@ class Check:
                 at += 1
             rows = self.book.step(t, step, given)
             n_steps += 1
-            if self.watch is not None and t == self.warm:  # the limits count from the warm-up's end
-                self.watch = self.watch.begun_at(rows.equity)
+            if self.watch is not None and t <= self.warm:  # the limits count from the warm-up's end
+                self.watch.saw({i: v["close"] for i, v in given.items()})
+                self.watch.note(t, rows.equity)
+                if t == self.warm:
+                    self.watch = self.watch.begun_at(rows.equity)
             if self.watch is not None and t > self.warm:
                 self.trips += self.watch.step(t, step, {i: v["close"] for i, v in given.items()}, rows.equity)[:1]
             if t <= self.warm:

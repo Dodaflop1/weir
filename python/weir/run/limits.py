@@ -240,8 +240,9 @@ class Watch:
         return out
 
     def begun_at(self, equity: float) -> "Watch":
-        """The same limits, counted from here on: a run begins at the end of its warm-up."""
-        out = Watch(self.limits, self.program, equity, self.sessions)
+        """The same limits, counted from here on: a run begins at the end of its warm-up. The last step may have no
+        equity (a bar without a close): then from the last one that had."""
+        out = Watch(self.limits, self.program, self.last if math.isnan(equity) else equity, self.sessions)
         out.closes = self.closes
         return out
 

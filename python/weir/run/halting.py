@@ -11,13 +11,14 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import signal
 import time
 
 from .. import durations
 from .contract import Broker
-from .errors import DataError, Locked, Refused, WriteError
+from .errors import BrokerError, DataError, Locked, Refused, WriteError
 from .feed import Feed, call
 from .journal import (BARS_VERSION, EVENT_COLUMNS, FILLS_VERSION, HALT, Lock, Reader, _File, begun, born, holder,
                       hostname, read_manifest)
@@ -102,17 +103,32 @@ def halt(run_dir, *, flatten: bool = False, broker=None, secrets=None, wait="10s
         patience = 0.0
     lock, said = _wait(run_dir, before, patience)
     if lock is None and said is not None:
-        return f"the runner halted itself: {said}"
+        if not flatten or manifest["broker"]["name"] == "paper" or _flattened(run_dir):
+            return _itself(run_dir)
+        lock = _wait(run_dir, math.inf, patience)[0]  # it was halting already when it was asked to close too
     if lock is None:
         lock = _take_over(run_dir)
     try:
         now = _events(run_dir)
         if sum(e["event"] == "halt" for e in now) > before and any(
                 e["event"] == "halted" for e in now[_last(now, "halt"):]):  # it did, just as it was given up
-            return f"the runner halted itself: {halted(now)}"
+            if not flatten or manifest["broker"]["name"] == "paper" or _flattened(run_dir):
+                return _itself(run_dir)
         return _Hand(run_dir, manifest).act(flatten, broker, secrets)
     finally:
         lock.release()
+
+
+def _itself(run_dir) -> str:
+    """What a runner that answered did."""
+    events = _events(run_dir)
+    done = next((e["detail"] for e in reversed(events) if e["event"] in ("halted", "notice")), "")
+    return f"the runner halted itself: {halted(events)}" + (f". {done}" if done else "")
+
+
+def _flattened(run_dir) -> bool:
+    events = _events(run_dir)
+    return any(e["event"] == "flatten" for e in events[_last(events, "halt"):])
 
 
 def _last(events, kind) -> int:
@@ -246,8 +262,19 @@ class _Hand:
             with contextlib.suppress(ConnectionError, TimeoutError):
                 desk.refresh()
         except (ConnectionError, TimeoutError) as e:
+            self._hang_up(broker)
             raise Refused(f"`{name}` can't be reached: {e}. {nothing}. Give the command again") from None
-        return desk.halt(flatten, CLOSING_S, next_events, steps if steps is not None else last)
+        try:
+            done = desk.halt(flatten, CLOSING_S, next_events, steps if steps is not None else last)
+            desk.compared()
+            return done
+        finally:
+            self._hang_up(broker)
+
+    @staticmethod
+    def _hang_up(broker) -> None:
+        with contextlib.suppress(ConnectionError, TimeoutError, BrokerError):  # it is halted either way
+            call("close", broker.close)
 
     # what a desk asks of a run
     def _time(self) -> int:

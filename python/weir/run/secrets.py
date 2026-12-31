@@ -6,6 +6,8 @@ Use ``from weir.run import ...``.
 
 from __future__ import annotations
 
+import base64
+import json
 import logging
 import os
 import stat
@@ -46,9 +48,23 @@ class Secret:
         raise TypeError("a Secret can't be pickled or copied")
 
 
+def spellings(value: str) -> set:
+    """The ways a secret is likely to be written: as it is, escaped, in a URL, in hexadecimal and in base64, also as
+    part of a longer text, such as ``user:key`` in a header."""
+    raw = value.encode("utf-8")
+    out = {value, repr(value)[1:-1], json.dumps(value)[1:-1], urllib.parse.quote(value, safe=""),
+           urllib.parse.quote_plus(value), raw.hex(), raw.hex().upper()}
+    for before in range(3):  # what stands before it shifts its base64
+        whole = 3 * ((before + len(raw)) // 3)
+        text = base64.b64encode((b"\0" * before + raw)[:whole]).decode()[0 if not before else 4:]
+        out |= {text, text.replace("+", "-").replace("/", "_")}
+    # a few letters may be part of any word
+    return {x for x in out if len(x) >= 8 or x in (value, repr(value)[1:-1])}
+
+
 def _hide(value: str) -> None:
     with _lock:
-        _values.update({value, repr(value)[1:-1], urllib.parse.quote(value, safe=""), urllib.parse.quote_plus(value)})
+        _values.update(spellings(value))
         if not getattr(logging.getLogRecordFactory(), "hides_secrets", False):
             logging.setLogRecordFactory(_hiding(logging.getLogRecordFactory()))
 

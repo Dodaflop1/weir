@@ -15,8 +15,11 @@ from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Callable
 
-from .contract import (CALL_TIMEOUT_S, Bar, BarSource, Broker, Capabilities, Execution, Order, OrderUpdate)
-from .secrets import Secret
+from .contract import (CALL_TIMEOUT_S, Bar, BarSource, Broker, Capabilities, Execution, Notice, Order,
+                       OrderUpdate)
+from .secrets import Secret, spellings
+
+SLACK_US = 2_000_000  # how far apart the clocks may be: `clock_tolerance`'s default
 
 __all__ = ["Rig", "conformance"]
 
@@ -26,7 +29,8 @@ class Rig:
     """A connector on its fake venue. ``received()`` gives every ``Order`` the fake was sent, and ``executed()`` every
     ``Execution`` it made, both as the fake itself saw them. ``instrument``, ``qty`` and ``price`` are what to trade;
     ``secrets`` the values to connect with, which must turn up nowhere. ``patience`` is how long, in the connector's
-    time, a market order may take to fill. ``bar`` is the length of the bars, for a connector that has them."""
+    time, a market order may take to fill. ``bar`` is the length of the bars, for a connector that has them. ``cut()``
+    makes the fake unreachable and ``mend()`` brings it back; without them that rule isn't checked, and the list says so."""
     broker: object
     received: Callable
     executed: Callable
@@ -36,6 +40,8 @@ class Rig:
     secrets: dict = field(default_factory=dict)
     patience: float = 5.0
     bar: str = "1min"
+    cut: Callable | None = None
+    mend: Callable | None = None
 
 
 class _Seen(logging.Handler):
@@ -78,7 +84,8 @@ def conformance(make: Callable) -> list:
     """Run every check, each on a rig of its own from ``make()``. Gives their names; raises ``AssertionError`` with the
     rule that was broken."""
     done = []
-    for check in (_contract, _once, _untouched, _executions, _unknown, _cancels, _outcomes, _capabilities, _bars):
+    for check in (_contract, _once, _untouched, _executions, _unknown, _cancels, _outcomes, _capabilities, _bars,
+                  _account, _reduces, _lost):
         rig = make()
         seen, log = [], _Seen()
         root, level = logging.getLogger(), logging.getLogger().level
@@ -94,8 +101,10 @@ def conformance(make: Callable) -> list:
             root.setLevel(level)
         told = "\n".join([*seen, *log.text, repr(rig.broker), repr(vars(rig.broker))])
         for name, value in rig.secrets.items():
-            assert value not in told, f"the secret {name!r} shows in what the connector says, logs or raises"
-        done.append(check.__doc__.partition(".")[0])
+            assert not any(x in told for x in spellings(value)), f"the secret {name!r} shows in what the connector says, logs or raises"
+        said = check.__doc__.partition(".")[0]
+        done.append(f"NOT CHECKED, for the rig has no `cut` and `mend`: {said}" if check is _lost and None in (
+            rig.cut, rig.mend) else said)
     return done
 
 
@@ -110,6 +119,18 @@ def _events(rig, broker, enough) -> list:
         assert time.monotonic() - real < rig.patience + CALL_TIMEOUT_S, "the connector's time() stands still"
         out += [x for x in broker.poll(0.2) if not isinstance(x, Bar)]
     return out
+
+
+def _again(rig, broker) -> None:
+    broker.connect({k: Secret(v) for k, v in rig.secrets.items()}, "paper")
+
+
+def _filled(rig, broker, order) -> bool:
+    """Send a market order and wait for all of it. False on a fake that fills nothing."""
+    broker.submit(order)
+    _events(rig, broker, lambda got: sum(Decimal(x.qty) for x in got if isinstance(x, Execution) and x.order_id
+                                         == order.id) >= Decimal(order.qty))
+    return any(x.order_id == order.id for x in rig.executed())
 
 
 def _contract(rig, broker) -> None:
@@ -130,6 +151,8 @@ def _once(rig, broker) -> None:
     broker.submit(order)
     _events(rig, broker, lambda got: any(isinstance(x, Execution) for x in got))
     broker.submit(order)
+    _again(rig, broker)
+    broker.submit(order)
     assert [o.id for o in rig.received()] == [order.id], "`submit` must do nothing for an id the venue already has"
 
 
@@ -143,16 +166,27 @@ def _untouched(rig, broker) -> None:
             sent.append(_order(rig, n, type=typ, side=side, qty=qty, price=price,
                                tif=broker.capabilities.tifs[0] if typ == "market" else "gtc"))
             broker.submit(sent[-1])
+    caps = broker.capabilities
+    more = []
+    if "stop_limit" in types:
+        more.append({"type": "stop_limit", "price": rig.price, "limit": rig.price + "1"})
+    if caps.reduce_only and "stop" in types:
+        more.append({"type": "stop", "side": "sell", "price": "0.01", "reduce_only": True,
+                     "link": "w0000000000000" if caps.linked else None})
+    for n, kw in enumerate(more, 5):
+        sent.append(_order(rig, n, tif="gtc", **kw))
+        broker.submit(sent[-1])
     got = {o.id: o for o in rig.received()}
     for o in sent:
         assert o.id in got, f"the order {o} never reached the venue"
-        for what in ("instrument", "side", "type", "qty", "price", "tif", "reduce_only"):
+        for what in ("instrument", "side", "type", "qty", "price", "limit", "tif", "reduce_only", "link"):
             a, b = getattr(o, what), getattr(got[o.id], what)
             assert a == b, f"the {what} {a!r} reached the venue as {b!r}: a connector changes nothing"
 
 
 def _executions(rig, broker) -> None:
     """Every execution is told, whole, with the venue's own words, and again after a new connection."""
+    before = broker.time()
     broker.submit(_order(rig))
 
     def whole(got):
@@ -161,9 +195,14 @@ def _executions(rig, broker) -> None:
     want = {x.exec_id: x for x in rig.executed()}
     assert {x.exec_id: x for x in got} == want, "`poll` gives each execution as the venue made it, none left out"
     if want:
-        broker.connect({k: Secret(v) for k, v in rig.secrets.items()}, "paper")
-        again = [x for x in broker.poll(0.0) if isinstance(x, Execution)]
+        for x in want.values():
+            assert before - SLACK_US <= x.time_us <= broker.time() + SLACK_US, (
+                "the connector's time() isn't the venue's: an execution was made before it was ordered, or later than now")
+        _again(rig, broker)
+        again = [x for x in _events(rig, broker, whole) if isinstance(x, Execution)]
         assert all(want.get(x.exec_id) == x for x in again), "an execution told again must be the same, id included"
+        assert {x.exec_id for x in again} == set(want), (
+            "after `connect` the executions are told again: a run that died may have missed them")
 
 
 def _unknown(rig, broker) -> None:
@@ -193,6 +232,10 @@ def _cancels(rig, broker) -> None:
     if broker.capabilities.amend:
         broker.amend(order.id, qty="2", price=None)
         assert Decimal({s.order.id: s for s in broker.open_orders()}[order.id].left) == 2
+        broker.amend(order.id, qty=None, price="0.02")
+        now = {s.order.id: s for s in broker.open_orders()}[order.id]
+        assert Decimal(now.order.price) == Decimal("0.02"), "`amend` with a `price` changes the order's price"
+        assert Decimal(now.left) == 2, "`amend` without a `qty` leaves the quantity"
     broker.cancel(order.id)
     broker.cancel(order.id)
     got = _events(rig, broker, lambda got: any(isinstance(x, OrderUpdate) for x in got))
@@ -236,7 +279,79 @@ def _bars(rig, broker) -> None:
             if isinstance(b, Bar):
                 assert b.t_us + length <= broker.time(), f"{b} was told before it closed"
                 bars.append(b)
+    assert bars, "no bar came: the fake must give some"
     if bars:
-        known = {b.t_us: b for b in broker.history(rig.instrument, bars[0].t_us, broker.time(), rig.bar)}
+        told = list(broker.history(rig.instrument, bars[0].t_us, broker.time() + 10 * length, rig.bar))
+        for b in told:
+            assert b.t_us + length <= broker.time(), f"the history has a bar that hasn't closed: {b}"
+        known = {b.t_us: b for b in told}
         for b in bars:
             assert known.get(b.t_us) == replace(b), f"the history has another bar than the one told: {b}"
+
+
+def _account(rig, broker) -> None:
+    """The account's equity is a number, and positions have their sign."""
+    account = broker.account()
+    for what in ("equity", "cash"):
+        x = getattr(account, what)
+        assert isinstance(x, str) and Decimal(x).is_finite(), f"the account's {what} is {x!r}, which isn't a number"
+    if not _filled(rig, broker, _order(rig)):
+        return
+    _holds(rig, broker, Decimal(rig.qty))
+    if broker.capabilities.short:
+        _filled(rig, broker, _order(rig, 1, side="sell", qty=str(2 * Decimal(rig.qty))))
+        _holds(rig, broker, -Decimal(rig.qty))
+
+
+def _holds(rig, broker, want) -> None:
+    got = {i: Decimal(q) for i, q in broker.positions().items() if q}
+    assert got == ({rig.instrument: want} if want else {}), (
+        f"`positions` gives {got}, and the executions add up to {want} of {rig.instrument}")
+
+
+def _reduces(rig, broker) -> None:
+    """A reduce-only order opens nothing, and stays when only the entries are cancelled."""
+    caps = broker.capabilities
+    if not caps.reduce_only or not _filled(rig, broker, _order(rig)):
+        return
+    entry = _resting(rig, broker, 1)
+    stop = None
+    if "stop" in caps.order_types:
+        stop = _order(rig, 2, type="stop", side="sell", price="0.01", tif="gtc", reduce_only=True)
+        broker.submit(stop)
+    broker.cancel_all(keep_reduce_only=True)
+    if entry is not None:
+        _events(rig, broker, lambda got: any(isinstance(x, OrderUpdate) and x.order_id == entry.id for x in got))
+    assert [s.order.id for s in broker.open_orders()] == ([] if stop is None else [stop.id]), (
+        "`cancel_all(keep_reduce_only=True)` cancels every entry and no reduce-only order")
+    broker.cancel_all()
+    broker.submit(_order(rig, 3, side="sell", qty=str(2 * Decimal(rig.qty)), reduce_only=True))
+    _events(rig, broker, lambda got: sum(isinstance(x, (Execution, OrderUpdate)) and x.order_id.endswith(".3")
+                                         for x in got) >= 2)
+    _holds(rig, broker, Decimal(0))
+
+
+def _lost(rig, broker) -> None:
+    """A venue that can't be reached is an error, never an empty answer."""
+    if rig.cut is None or rig.mend is None:
+        return
+    order = _order(rig)
+    rig.cut()
+    for name, args in (("submit", (order,)), ("cancel", (order.id,)), ("open_orders", ()), ("positions", ()),
+                       ("account", ())):
+        try:
+            getattr(broker, name)(*args)
+        except (ConnectionError, TimeoutError):
+            continue
+        raise AssertionError(f"{name}() must raise `ConnectionError` or `TimeoutError` while the venue is out of reach")
+    try:
+        got = broker.poll(0.0)
+        assert any(isinstance(x, Notice) and x.kind == "disconnected" for x in got), (
+            "poll() must raise `ConnectionError` or `TimeoutError`, or give a `disconnected` notice, while the venue is "
+            "out of reach")
+    except (ConnectionError, TimeoutError):
+        pass
+    rig.mend()
+    _again(rig, broker)
+    broker.submit(order)
+    assert [o.id for o in rig.received()] == [order.id], "an order that failed can be sent again, and is one order"

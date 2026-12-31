@@ -21,8 +21,8 @@ It says what the venue can do in `capabilities`, and what each instrument's tick
 
 - **Quantities and prices are decimal text,** in both directions. Pass them on as they are.
 - **`submit` does nothing for an id the venue already has.** After a crash the run may send an order again under its id, and that must never make a second one.
-- **Every call ends within 10 seconds,** also when the venue doesn't answer. When it can't be reached, raise `ConnectionError` or `TimeoutError`: the run tries again. Any other error stops the run with exit code 3.
-- **`poll` gives what happened since the last call:** closed bars as `Bar`, and from a broker `Execution`, `OrderUpdate` (an order cancelled, refused or expired), `Charge` and `Notice`. After `connect`, and after a `reconnected` notice, give again the executions the last connection may have missed. The run drops the ones it has, by `exec_id`.
+- **Every call ends within 10 seconds,** also when the venue doesn't answer. When it can't be reached, raise `ConnectionError` or `TimeoutError`: the run tries again. Never answer with an empty list instead: the run would take it for the truth. Any other error stops the run with exit code 3.
+- **`poll` gives what happened since the last call:** closed bars as `Bar`, and from a broker `Execution`, `OrderUpdate` (an order cancelled, refused or expired), `Charge` and `Notice`. After `connect`, and after a `reconnected` notice, give the executions again, also those you have given before: the run may have died before it wrote them down. It drops the ones it has, by `exec_id`.
 - **`history` gives the closed bars of the past.** A run that was down asks for the ones it missed.
 - **`link` names a group** in which a fill of one order cancels the others. A venue that attaches a stop and a target to the trade can use that instead.
 
@@ -39,7 +39,7 @@ The file is refused inside a git work tree or the run's directory, or if others 
 
 ## Check it
 
-`weir.run.testing.conformance` runs these rules against your connector on a fake of the venue, never on the real one. `make` builds a new connector on a new fake, and says what the fake saw:
+`weir.run.testing.conformance` runs these rules against your connector on a fake of the venue, never on the real one. `make` builds a new connector on a new fake, and says what the fake saw. `cut` and `mend` make the fake unreachable and bring it back:
 
 ```python
 import pandas as pd
@@ -52,7 +52,8 @@ bars = pd.DataFrame({"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0},
 
 def make():
     venue = SimExchange(bars, bar="1min")   # your connector, on your fake venue
-    return Rig(broker=venue, received=lambda: venue.received, executed=lambda: venue.executed, patience=300)
+    return Rig(broker=venue, received=lambda: venue.received, executed=lambda: venue.executed, patience=300,
+               cut=venue._on_drop, mend=venue._on_back)   # your fake's own way to lose its connection
 
 for rule in conformance(make):
     print(rule)
@@ -68,4 +69,7 @@ A resting order is listed until it is cancelled
 Every order's end is told when all are cancelled
 The venue takes the orders the capabilities name
 Bars are told once they have closed, and the history has the same ones
+The account's equity is a number, and positions have their sign
+A reduce-only order opens nothing, and stays when only the entries are cancelled
+A venue that can't be reached is an error, never an empty answer
 ```

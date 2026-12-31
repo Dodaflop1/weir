@@ -7,6 +7,7 @@
 * **No network**: ``weir.run`` imports no client and opens no socket.
 """
 
+import base64
 import contextlib
 import copy
 import io
@@ -389,17 +390,19 @@ class TheKit(unittest.TestCase):
         sim = cls(panel_bars(60, freq="1min"), bar="1min", **kw)
         return Rig(broker=sim, received=lambda: sim.received, executed=lambda: [
             x for x in sim._reports if isinstance(x, weir.run.Execution)], price="900.25", patience=300,
-            secrets={k: CANARY for k in sim.secrets})
+            secrets={k: CANARY for k in sim.secrets}, cut=sim._on_drop, mend=sim._on_back)
 
     def test_ours_pass(self):
         names = conformance(self.rig)
-        self.assertEqual(len(names), 9)
+        self.assertEqual(len(names), 12)
+        self.assertFalse([n for n in names if "NOT CHECKED" in n])
         self.assertIsInstance(SimExchange(panel_bars(5), bar=BAR), (BarSource, Broker))
 
         def paper():
             broker = PaperBroker()
             return Rig(broker=broker, received=lambda: broker.received, executed=list, patience=0.3)
-        self.assertEqual(conformance(paper), names)
+        self.assertEqual(conformance(paper), names[:-1] + [  # it has no venue to lose
+            f"NOT CHECKED, for the rig has no `cut` and `mend`: {names[-1]}"])
         conformance(lambda: self.rig(capabilities=Capabilities(amend=False, order_types=("market",))))
 
     def test_connectors_with_a_fault(self):
@@ -446,7 +449,93 @@ class TheKit(unittest.TestCase):
         class NoCancel(real):
             def cancel(self, order_id):
                 pass
-        for cls, says in ((Rounds, "changes nothing"), (NewIds, "already has"), (Drops, "none left out"),
+
+        def change(**kw):
+            return lambda self, order: real.submit(self, weir.run.desk.replace(order, **{
+                k: v for k, v in kw.items() if getattr(order, k) is not None}))
+        executions = (weir.run.Execution, weir.run.OrderUpdate)
+
+        class TellsOnce(real):
+            def connect(self, secrets, endpoint):
+                real.connect(self, secrets, endpoint)
+                self._out = [x for x in self._out if not isinstance(x, executions)]
+
+        class Forgets(real):
+            """It keeps the ids it sent itself, and no longer than its connection."""
+            def connect(self, secrets, endpoint):
+                real.connect(self, secrets, endpoint)
+                self._ids = set()
+
+        class Unlinked(real):
+            submit = change(link=None)
+
+        class OtherLimit(real):
+            submit = change(limit="1")
+
+        class NotReduceOnly(real):
+            submit = change(reduce_only=False)
+
+        class IgnoresReduceOnly(real):
+            """It passes the word on, to a venue that doesn't know it."""
+            def _fill(self, o, raw):
+                o.order = weir.run.desk.replace(o.order, reduce_only=False)
+                real._fill(self, o, raw)
+
+        class Unsigned(real):
+            def positions(self):
+                return {i: abs(q) for i, q in real.positions(self).items()}
+
+        class NoPositions(real):
+            def positions(self):
+                return {}
+
+        class NoEquity(real):
+            def account(self):
+                return weir.run.Account("nan", "0")
+
+        class CancelsStops(real):
+            def cancel_all(self, *, keep_reduce_only=False):
+                real.cancel_all(self)
+
+        class KeepsPrice(real):
+            def amend(self, order_id, *, qty=None, price=None):
+                real.amend(self, order_id, qty=qty)
+
+        class Ahead(real):
+            def time(self):
+                return real.time(self) + 3_600_000_000
+
+        class Swallows(real):
+            def positions(self):
+                try:
+                    return real.positions(self)
+                except ConnectionError:
+                    return {}
+
+        class Quiet(real):
+            def poll(self, timeout=0.0):
+                return [x for x in real.poll(self, timeout) if not isinstance(x, weir.run.Notice)]
+
+        class LogsBase64(real):
+            secrets = ("token",)
+
+            def connect(self, secrets, endpoint):
+                real.connect(self, secrets, endpoint)
+                key = base64.b64encode(b"user:" + secrets["token"].reveal().encode()).decode()
+                self.header = f"Authorization: Basic {key}"
+
+        class OpenBar(real):
+            def history(self, instrument, start_us, end_us, bar):
+                return [self._bar(instrument, i) for i, (t, _, _) in enumerate(self._bars[instrument])
+                        if start_us <= t < end_us and t <= self.now]
+        for cls, says in ((TellsOnce, "told again"), (Forgets, "already has"), (Unlinked, "the link"),
+                          (OtherLimit, "the limit"), (NotReduceOnly, "the reduce_only"),
+                          (IgnoresReduceOnly, "`positions` gives"), (Unsigned, "`positions` gives"),
+                          (NoPositions, "`positions` gives"), (NoEquity, "isn't a number"),
+                          (CancelsStops, "no reduce-only order"), (KeepsPrice, "changes the order's price"),
+                          (Ahead, "isn't the venue's"), (Swallows, "positions.. must raise"),
+                          (Quiet, "poll.. must raise"), (LogsBase64, "secret"), (OpenBar, "hasn't closed"),
+                          (Rounds, "changes nothing"), (NewIds, "already has"), (Drops, "none left out"),
                           (Merges, "as the venue made it"), (TooSoon, "before it closed"), (Tells, "secret"),
                           (Boasts, "its capabilities name"), (NoCancel, "told once")):
             with self.subTest(cls=cls.__name__), self.assertRaisesRegex(AssertionError, says):

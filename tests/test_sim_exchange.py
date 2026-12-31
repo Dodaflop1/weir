@@ -619,7 +619,9 @@ class TheSyncRule(AtTheExchange):
             run = self.begin(told, sim, dedicated=dedicated)
             run.step(), run.step()
             sim._units["A"], sim._price["A"] = D(7), 100.0
-            quiet(run.until_end)
+            with self.assertRaisesRegex(Halted, "holds 7 of A and this run's book 0") if dedicated else \
+                    contextlib.nullcontext():
+                quiet(run.until_end)
             self.assertEqual(self.reasons(sim), [] if dedicated else ["entry"])
 
     def test_a_portfolio_joins_at_a_rebalance(self):

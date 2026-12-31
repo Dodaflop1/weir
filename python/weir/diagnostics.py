@@ -1122,7 +1122,8 @@ with `weir halt`. The warning names the limit, the step and the value:
 - `dead_man`: the market was open for too long without a finished bar;
 - `operator`: `weir halt`;
 - `divergence`: with `on_divergence="halt"`, the account no longer held what the
-  strategy holds;
+  strategy holds; or with `dedicated=True`, it held something the run didn't
+  know of;
 - `executions`: the broker reported an execution that can't be true: more than
   was ordered, on the wrong side, without a proper quantity or price, or twice
   with different values.

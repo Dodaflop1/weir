@@ -153,8 +153,8 @@ class Broker(Protocol):
     ``submit`` does nothing for an id the venue already has, whatever became of that order. ``cancel`` and ``amend`` do
     nothing for an order that isn't working any more. ``amend``'s ``qty`` is what is still to fill. ``cancel_all`` is
     for the whole account, so the runner calls it only with ``dedicated=True``. After ``connect``, and after a
-    ``reconnected`` notice, ``poll`` reports again the executions and outcomes that the last connection may not have
-    delivered; the runner drops the ones it has. ``positions`` is signed. An object that is a ``BarSource`` too gives its bars and its events from one ``poll``."""
+    ``reconnected`` notice, ``poll`` reports the executions and outcomes again, also those it gave before, since the runner
+    may have died before it wrote them down; it drops the ones it has. ``positions`` is signed. An object that is a ``BarSource`` too gives its bars and its events from one ``poll``."""
     name: str
     secrets: tuple[str, ...]
     capabilities: Capabilities
