@@ -6241,7 +6241,8 @@ class Broker:
                     "a broker's roll count out of range")
         if self.delay:
             at = r.f64()
-            r.check(0.0 <= at < self.delay and at == math.floor(at), "a broker's delay line out of range")
+            r.check(0.0 <= at < self.delay and at == math.floor(at) and math.copysign(1.0, at) > 0.0,  # as Rust: not -0.0
+                    "a broker's delay line out of range")
             self.d_at = int(at)
             self.line = [[r.f64() for _ in self.d_pos] for _ in range(self.delay)]
 

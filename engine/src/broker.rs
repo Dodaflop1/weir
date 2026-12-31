@@ -3133,7 +3133,8 @@ impl Broker {
         let has: [bool; N_ORDER_ARGS] = std::array::from_fn(|j| self.has_order_arg(j));
         if let Some(line) = &mut self.line {
             let at = r.f64()?;
-            r.check((0.0..line.rows.len() as f64).contains(&at) && at.fract() == 0.0,
+            // -0.0 too: it would be saved back as 0.0
+            r.check((0.0..line.rows.len() as f64).contains(&at) && at.fract() == 0.0 && at.is_sign_positive(),
                     "a broker's delay line out of range")?;
             line.at = at as usize;
             for waiting in line.rows.iter_mut() {
@@ -6151,10 +6152,17 @@ mod tests {
                 let args = [[1.0, 0.0, -1.0, 0.0, 0.0][t % 5], f64::from(u8::from(t % 7 == 3)), c - 4.0, c + 3.0];
                 ([c - 1.0, if t % 13 == 12 { NAN } else { c + 2.0 }, c - 2.0, c], args, f64::from(u8::from(t % 9 == 8)))
             };
+            let mut priced = Vec::new(); // the bars with prices so far: those the delay counts
             for t in 0..60 {
                 let (bar, [e, x, s, g], moc) = row(t);
                 let got = xbar(&mut late, bar, e, x, s, g, moc);
-                let [e, x, s, g] = if t < d { [0.0, 0.0, NAN, NAN] } else { row(t - d).1 };
+                if !bar[1].is_nan() {
+                    priced.push(t);
+                }
+                let [e, x, s, g] = match priced.len().checked_sub(d + 1) {
+                    Some(k) => row(priced[k]).1,
+                    None => [0.0, 0.0, NAN, NAN],
+                };
                 let want = xbar(&mut plain, bar, e, x, s, g, moc);
                 if let Some(j) = (0..N_OUT).find(|&j| !crate::panel_tests::same(got[j], want[j])) {
                     return Some(format!("delay {d}, output {j} on bar {t}: {} != {}", got[j], want[j]));

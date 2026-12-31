@@ -886,7 +886,7 @@ class Guarantees(unittest.TestCase):
             live.update(**r)
         br = next(f for f in live._stream.rows.fns if isinstance(getattr(f, "__self__", f), ep.Broker))
         br = getattr(br, "__self__", br)
-        for at in (3, -1):
+        for at in (3, -1, -0.0):
             br.d_at = at
             state = live.state_bytes()
             for engine in ENGINES:
