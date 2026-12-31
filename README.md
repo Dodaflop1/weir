@@ -12,6 +12,7 @@ def mean_rev(close: Price, vol: Volume) -> Ratio:
     z = (close - ema(close, 20)) / rolling_std(close, 20)
     return z.where(vol > rolling_mean(vol, 50))
 
+# df is your own data: a pandas DataFrame with the columns "close" and "vol", one row per bar
 history = mean_rev.backtest(df)        # full history, column at a time
 live = mean_rev.live()                 # one tick at a time, O(1) work
 live.update(close=101.25, vol=300)
@@ -19,11 +20,11 @@ live.update(close=101.25, vol=300)
 
 Weir is a small compiled language for streaming time-series signals. It is embedded in Python, so you write ordinary Python and need no new syntax, and it runs on a Rust engine bundled in the wheel.
 
-**New to Weir?** Start with [docs/getting-started.md](docs/getting-started.md): a 15-minute guide from `pip install weir-signals` to a backtested strategy, then a chapter on [many instruments](docs/getting-started.md#9-many-instruments): panels, `cs_*` operators, sleeves and live panels.
+**New to Weir?** Start with [docs/getting-started.md](docs/getting-started.md): a 15-minute guide from `pip install weir-signals` to a backtested strategy, then a chapter on [many instruments](docs/getting-started.md#9-many-instruments): panels, `cs_*` operators, sleeves and live panels. Every example there runs as it stands. The ones on this page show one piece each, and most need data of your own.
 
 ## See it in 30 seconds
 
-`python examples/demo.py` reproduces everything below in about a second, using seeded synthetic data.
+In a copy of this repository, `python examples/demo.py` reproduces everything below in about a second, using seeded synthetic data.
 
 ### 1. The backtest that lies
 
@@ -777,7 +778,7 @@ res["BTC"].trades, res["BTC"].equity    # one instrument's sleeve
 - **Sleeves are fixed at the start.** `sleeves=n` is a parameter rather than the panel's instrument count, which would read instruments that only list later. A panel may hold at most `n` instruments. A sleeve that no instrument has used yet counts as cash.
 - **Each instrument trades on its own bars.** An absent bar leaves its broker untouched, so an order placed at a close waits for the instrument's next bar, however many timestamps it misses. Each sleeve gives exactly what the strategy gives alone on that instrument with `capital / n`. An instrument that lists late starts fresh, with its own sleeve.
 - **The account** at each timestamp sums every sleeve's latest equity in instrument order, with the same compensated summation as the `cs_*` operators, so it is the same bits in both engines and live.
-- **Delisting.** When an instrument's last row comes before the panel's end, a position still open on that row is closed at its close, with costs (exit reason `"close"`). The delisting wins over the strategy's own `exit_on_close`: the position closes whatever the rule says on that bar, NaN included. Pass a `_delist` column to mark delistings yourself; live, pass `_delist=True` on the last bar. A reversing strategy (`when_in_position="reverse"`) can reverse at the delisting bar's open and be closed at its close: that bar's second exit is in `exit2_price`, `exit2_reason` and `exit2_pnl` ([design 0016](docs/design/0016-two-exits-per-bar.md); the Python engine runs these until its phase 2).
+- **Delisting.** When an instrument's last row comes before the panel's end, a position still open on that row is closed at its close, with costs (exit reason `"close"`). The delisting wins over the strategy's own `exit_on_close`: the position closes whatever the rule says on that bar, NaN included. Pass a `_delist` column to mark delistings yourself; live, pass `_delist=True` on the last bar. A reversing strategy (`when_in_position="reverse"`) can reverse at the delisting bar's open and be closed at its close: that bar's second exit is in `exit2_price`, `exit2_reason` and `exit2_pnl` ([design 0016](docs/design/0016-two-exits-per-bar.md); both engines run these).
 - **Tested** like single-instrument strategies: Rust == Python, backtest == live (the cross-sections fed one at a time), and a one-instrument panel equals the plain strategy, bit for bit, on random strategies and random panels with listings, delistings and gaps. `random_entry_control` works on panels, and a panel strategy saves and runs from Rust. See [`examples/panel_momentum.py`](examples/panel_momentum.py) and [design 0004, §10](docs/design/0004-cross-sectional.md#10-phase-5-as-built).
 
 ### Portfolios: target weights and shared cash
