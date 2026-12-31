@@ -483,9 +483,9 @@ fn each_kind_is_covered() {
         timetables += usize::from(text.contains("\ntimetable 0 ")); // and their timetables
         management += usize::from(text.starts_with("weir-ir 22\n")); // trade management (design 0036, IR 22)
         account += usize::from(text.starts_with("weir-ir 25\n")); // account rules (design 0037, IR 25)
-        sizing += usize::from(text.starts_with("weir-ir 30\n")); // sizing (design 0036, IR 30)
-        trade += usize::from(text.starts_with("weir-ir 31\n")); // trade state (design 0036, IR 31)
-        scaling += usize::from(text.starts_with("weir-ir 32\n")); // scaling (design 0036, IR 32)
+        sizing += usize::from(text.starts_with("weir-ir 29\n")); // sizing (design 0036, IR 29)
+        trade += usize::from(text.starts_with("weir-ir 30\n")); // trade state (design 0036, IR 30)
+        scaling += usize::from(text.starts_with("weir-ir 31\n")); // scaling (design 0036, IR 31)
         flatby += usize::from(text.contains("\nflatby 0 ")); // and their flat-by tables (`flat_by="HH:MM"`)
         for line in text.lines() {
             if let Some(op) = line.split_whitespace().next() {

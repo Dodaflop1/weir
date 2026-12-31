@@ -1,7 +1,7 @@
-# design 0036's sizing (IR 30): stops good for three bars on a quarter grid, sized by risk() of a series at the decision, in lots of 5
-weir-ir 30
+# design 0036's sizing (IR 29): stops good for three bars on a quarter grid, sized by risk() of a series at the decision, in lots of 5
+weir-ir 29
 writer weir-signals 0.9.0
-signal v30_sizing
+signal v29_sizing
 input 0 open Price tick=1/4
 input 1 high Price tick=1/4
 input 2 low Price tick=1/4

@@ -1,5 +1,5 @@
-//! Design 0036, phase 5: pyramiding and partial exits (IR 32, §3.7, §3.8). Hand cases on the broker, the goldens
-//! (`v32_scaling*`, which the Python engine wrote) in every block size and through snapshots, what the block refuses,
+//! Design 0036, phase 5: pyramiding and partial exits (IR 31, §3.7, §3.8). Hand cases on the broker, the goldens
+//! (`v31_scaling*`, which the Python engine wrote) in every block size and through snapshots, what the block refuses,
 //! and the planted bugs of §8 that phase 5 can hold, each caught. (The Python suite checks random strategies bit for bit
 //! against the Python engine, and the shared generator draws scaling brokers for the no-allocation, snapshot and
 //! robustness tests.)
@@ -124,7 +124,7 @@ fn hand_mismatch() -> Option<String> {
 /// The golden's strategy with a daily loss limit of 20 on closed trades only, on its data: the exit that reaches the
 /// limit may be a part or a leg, and what it left is closed at the same price (design 0037, §3.2).
 fn realized_limit() -> Option<String> {
-    let text = std::fs::read_to_string(golden_dir().join("v32_scaling.weir-ir")).unwrap();
+    let text = std::fs::read_to_string(golden_dir().join("v31_scaling.weir-ir")).unwrap();
     let edited: Vec<String> = text.lines().map(|l| {
         if !l.starts_with("broker ") {
             return l.to_string();
@@ -139,7 +139,7 @@ fn realized_limit() -> Option<String> {
     let p = Program::from_ir(&edited.join("\n")).unwrap();
     let at = |name: &str| p.outputs().iter().position(|o| o.name == name).unwrap();
     let (event, position, second) = (at("eval_event"), at("position"), at("exit2_reason"));
-    let golden = std::fs::read_to_string(golden_dir().join("v32_scaling.golden")).unwrap();
+    let golden = std::fs::read_to_string(golden_dir().join("v31_scaling.golden")).unwrap();
     let (mut s, mut out, mut seen) = (p.stream(), vec![0.0; p.outputs().len()], 0);
     for (r, l) in golden.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()).enumerate() {
         let row: Vec<f64> = l.split_once("->").unwrap().0.split_whitespace()
@@ -156,7 +156,7 @@ fn realized_limit() -> Option<String> {
 }
 
 fn goldens_mismatch() -> Option<String> {
-    replay_mismatch("v32_scaling").or_else(check_goldens)
+    replay_mismatch("v31_scaling").or_else(check_goldens)
 }
 
 #[test]
@@ -205,9 +205,9 @@ fn the_scaling_block_is_checked() {
     pins[13] = 1.0; // a breakeven that moves the target
     assert!(refused(pins, legs).contains("no breakeven that moves it"));
     // an older file can't have the bit
-    let text = std::fs::read_to_string(golden_dir().join("v32_scaling.weir-ir")).unwrap();
-    let e = Program::from_ir(&text.replace("weir-ir 32", "weir-ir 31")).unwrap_err().to_string();
-    assert!(e.contains("scaling (design 0036), needs IR 32 or later"), "{e}");
+    let text = std::fs::read_to_string(golden_dir().join("v31_scaling.weir-ir")).unwrap();
+    let e = Program::from_ir(&text.replace("weir-ir 31", "weir-ir 30")).unwrap_err().to_string();
+    assert!(e.contains("scaling (design 0036), needs IR 31 or later"), "{e}");
 }
 
 #[test]

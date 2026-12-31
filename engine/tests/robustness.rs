@@ -186,12 +186,12 @@ fn generated_programs_load_and_run() {
         management += usize::from(text.starts_with("weir-ir 22\n"));
         // design 0039, phase 2: and cost-series brokers (IR 23), timetables among them
         series += usize::from(text.starts_with("weir-ir 23\n"));
-        // design 0036, phase 3: and sizing brokers (IR 30), with the other blocks now and then
-        sizing += usize::from(text.starts_with("weir-ir 30\n"));
-        // design 0036, phase 4: and brokers whose rules read their trade (IR 31), with the other blocks now and then
-        trade += usize::from(text.starts_with("weir-ir 31\n"));
-        // design 0036, phase 5: and brokers that add to a position or close it in parts (IR 32), a trade among them
-        scaling += usize::from(text.starts_with("weir-ir 32\n"));
+        // design 0036, phase 3: and sizing brokers (IR 29), with the other blocks now and then
+        sizing += usize::from(text.starts_with("weir-ir 29\n"));
+        // design 0036, phase 4: and brokers whose rules read their trade (IR 30), with the other blocks now and then
+        trade += usize::from(text.starts_with("weir-ir 30\n"));
+        // design 0036, phase 5: and brokers that add to a position or close it in parts (IR 31), a trade among them
+        scaling += usize::from(text.starts_with("weir-ir 31\n"));
         let program = Program::from_ir(&text).unwrap_or_else(|e| panic!("{kind:?} program {i}: {e}\n{text}"));
         let rows = random_rows(&mut rng, &program, 50, 0.0);
         let n = program.inputs().len();

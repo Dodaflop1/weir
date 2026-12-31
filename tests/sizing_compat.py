@@ -152,10 +152,23 @@ def futures_cases():
                                             costs=Costs(commission_per_unit=2.0, slippage_ticks=1)), ch
 
 
+# The file format's numbers of design 0036 when these fixtures were recorded, before it was merged. Only a text's first
+# line has the number, so the recorded hashes still say that nothing else of it changed.
+PROVISIONAL = {29: 30, 30: 31, 31: 32}
+
+
+def _recorded(text: str) -> str:
+    """``text`` with the file format's number it was recorded with."""
+    head, rest = text.split("\n", 1)
+    n = int(head.removeprefix("weir-ir "))
+    return f"weir-ir {PROVISIONAL.get(n, n)}\n{rest}"
+
+
 def _digest(s, df, engines, single) -> dict:
     saved = "".join(line for line in s.saved_ir().splitlines(True) if not line.startswith("writer "))
+    saved = _recorded(saved)
     try:
-        text = _sha(s.ir.to_text())
+        text = _sha(_recorded(s.ir.to_text()))
     except ValueError:
         text = None
     d = {"saved": _sha(saved), "text": text, "version": saved.split("\n", 1)[0],

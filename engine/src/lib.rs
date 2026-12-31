@@ -2,7 +2,7 @@
 //!
 //! Signals are written and compiled in Python, which checks units and
 //! lookahead, and saved with `signal.save("name.weir-ir")`. That file (text,
-//! IR 7 to 32, which names every input and output) loads here with
+//! IR 7 to 31, which names every input and output) loads here with
 //! [`Program::load`] as a [`Program`];
 //! a [`Stream`] runs it one tick at a time for live trading, and
 //! [`Program::backtest`] runs it over whole columns. Both produce the same
@@ -105,20 +105,20 @@
 //! the flag word; the broker reads the activation level and the offset as
 //! inputs, and appends 2 outputs (`best_price`, `stop_floor`).
 //!
-//! **Sizing** (IR 30, design 0036 phase 3): a strategy's size may be a series,
+//! **Sizing** (IR 29, design 0036 phase 3): a strategy's size may be a series,
 //! read at the close that decides the entry; `size_at="decision"` fixes the
 //! quantity there, and `lot=` rounds it toward zero to whole lots. Bit 14 of
 //! the flag word; the broker reads the size and the lot as inputs, and appends
 //! 4 outputs (`entry_size`, `size_invalid`, `size_zero`, `cash_short`).
 //!
-//! **Trade state** (IR 31, design 0036 phase 4): a strategy's rules may read
+//! **Trade state** (IR 30, design 0036 phase 4): a strategy's rules may read
 //! their own trade (its side, entry price, bars, open profit, R, best price,
 //! ...). The `trade` op runs its broker's fills and gives the trade at the
 //! bar's close; the broker then places the orders the rules return. Bit 15 of
 //! the flag word; no inputs or outputs of its own. A backtest runs the nodes
 //! between the two row by row, and every other node as before.
 //!
-//! **Scaling** (IR 32, design 0036 phase 5): a strategy may add to its position
+//! **Scaling** (IR 31, design 0036 phase 5): a strategy may add to its position
 //! (`pyramiding=`), close a fraction of it at the next open (`part()`), and
 //! have up to three targets that each close a part (`leg()`). Bit 16 of the
 //! flag word; the broker reads the legs' fractions and levels as inputs, and
@@ -354,7 +354,7 @@ pub struct PanelOverflows {
 
 impl Program {
     /// Parse IR text: a file saved by Python's `signal.save(path)` (IR 7
-    /// to 32: a higher number has more features, and a file's is that of the
+    /// to 31: a higher number has more features, and a file's is that of the
     /// newest feature its program uses), or the text of
     /// `signal.ir.to_text()` (IR 1–6).
     ///
@@ -482,15 +482,14 @@ impl Program {
         self.inner.ir.version
     }
 
-    /// The lowest and highest IR versions this engine reads: `(min, max)`. A version between them that a
-    /// design holds before this engine has it would be refused (none is now: IR 18, adjusted prices, was the
-    /// last); [`Program::reads_ir_version`] says which are read.
+    /// The lowest and highest IR versions this engine reads: `(min, max)`. [`Program::reads_ir_version`] says
+    /// which of them are read (all, now).
     pub fn supported_ir_versions() -> (u32, u32) {
         (ir::MIN_VERSION, ir::MAX_VERSION)
     }
 
     /// Whether this engine reads files of IR `version`: one from [`Program::supported_ir_versions`]'s range that
-    /// isn't reserved for a design this engine doesn't have yet (IR 28 and 29 are).
+    /// isn't reserved for a design this engine doesn't have yet (none is, now).
     pub fn reads_ir_version(version: u32) -> bool {
         (ir::MIN_VERSION..=ir::MAX_VERSION).contains(&version) && !ir::RESERVED_VERSIONS.contains(&version)
     }

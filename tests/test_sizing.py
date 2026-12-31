@@ -1,4 +1,4 @@
-"""Design 0036, phase 3: sizing (the sizing bit, IR 30): size series (D4), ``size_at="decision"`` and lots (D5).
+"""Design 0036, phase 3: sizing (the sizing bit, IR 29): size series (D4), ``size_at="decision"`` and lots (D5).
 
 - Compatibility: strategies that don't use them keep their IR version, text,
   fingerprint, outputs, trades and snapshots (``sizing_compat.py``, a fixture
@@ -16,7 +16,7 @@
   snapshots split while a sized entry waits; the replay of the live intents,
   whose ``qty`` is the only size the matcher has.
 - Hand cases, the compile-time checks (W0233, W0405, W0215), the warnings
-  (W0952, W0953, W0954), IR 30, the goldens, and the planted bugs of §8 that
+  (W0952, W0953, W0954), IR 29, the goldens, and the planted bugs of §8 that
   phase 3 can hold, each caught, then reverted (Rust's are in
   ``engine/src/broker.rs``).
 """
@@ -720,7 +720,7 @@ class Checks(unittest.TestCase):
             with self.subTest(lot=lot):
                 self.assertEqual(self.codes(rules, lot=lot), ["W0233"])
         for lot in (1, 0.001, 100.0, np.float64(0.5), "lots"):
-            self.assertEqual(Strategy(rules, "c", lot=lot).ir.to_text().split("\n", 1)[0], "weir-ir 30")
+            self.assertEqual(Strategy(rules, "c", lot=lot).ir.to_text().split("\n", 1)[0], "weir-ir 29")
 
     def test_w0233_on_futures(self):
         import weir.futures as wf
@@ -784,7 +784,7 @@ class Checks(unittest.TestCase):
             Strategy(rules, "s", size_at="close")
         self.assertFalse(Strategy(rules, "s", size_at="fill").ir.sizing)
         x = Strategy(rules, "s", size_at="decision")
-        self.assertEqual(x.saved_ir().split("\n", 1)[0], "weir-ir 30")
+        self.assertEqual(x.saved_ir().split("\n", 1)[0], "weir-ir 29")
 
     def test_copies_keep_the_sizing(self):
         def rules(open: Price, high: Price, low: Price, close: Price, x: Ratio) -> Orders:
@@ -1038,7 +1038,7 @@ class Guarantees(unittest.TestCase):
 
 
 class Goldens(unittest.TestCase):
-    """``tests/golden/v30_sizing*`` (IR 30) were written once from ``sizing_golden_program`` by the Python engine: its
+    """``tests/golden/v29_sizing*`` (IR 29) were written once from ``sizing_golden_program`` by the Python engine: its
     programs and data still match them. (``cargo test`` checks that Rust reproduces them.)"""
 
     def lines(self, name):
@@ -1052,10 +1052,10 @@ class Goldens(unittest.TestCase):
         import sizing_golden_program as g
         from test_margin_rust import _unhex
         s, cols = g.columns()
-        with open(os.path.join(HERE, "golden", "v30_sizing.weir-ir"), encoding="utf-8") as f:
+        with open(os.path.join(HERE, "golden", "v29_sizing.weir-ir"), encoding="utf-8") as f:
             self.assertEqual(self.strip(f.read()), self.strip(s.saved_ir()))
         out = np.asarray(quiet(s._program(None).batch, cols))
-        golden = self.lines("v30_sizing.golden")
+        golden = self.lines("v29_sizing.golden")
         self.assertEqual(len(golden), g.ROWS)
         for i, line in enumerate(golden):
             ins, outs = line.split("->")
@@ -1069,10 +1069,10 @@ class Goldens(unittest.TestCase):
         import sizing_golden_program as g
         from test_margin_rust import _unhex
         s, grids, presence = g.panel_columns()
-        with open(os.path.join(HERE, "golden", "v30_sizing_panel.weir-ir"), encoding="utf-8") as f:
+        with open(os.path.join(HERE, "golden", "v29_sizing_panel.weir-ir"), encoding="utf-8") as f:
             self.assertEqual(self.strip(f.read()), self.strip(s.saved_ir()))
         cube = np.asarray(quiet(s._program(None).batch_panel, grids, presence))
-        golden = self.lines("v30_sizing_panel.panel-golden")
+        golden = self.lines("v29_sizing_panel.panel-golden")
         self.assertEqual(golden[0].split(), ["lanes", str(g.LANES), "rows", str(presence.shape[0])])
         self.assertEqual(len(golden) - 1, int(presence.sum()))
         for line in golden[1:]:

@@ -77,16 +77,15 @@ use crate::stream::run_row;
 /// `_expire`) and four outputs. IR 27 marks two corrections, so that a
 /// program saved before keeps its results (design 0042, D9): a portfolio's
 /// absent rule 2 (LUC-176, `portfolio::HOLD_WHOLE_VERSION`) and bit 13 of the
-/// broker's flag word (LUC-178, `broker::REST_FUNDING_VERSION`). IR 28 and 29 belong to other designs
-/// (`RESERVED_VERSIONS`). IR 30 adds brokers with sizing (design 0036, phase 3, `broker::SIZING_VERSION`): bit 14 of
+/// broker's flag word (LUC-178, `broker::REST_FUNDING_VERSION`). IR 29 adds brokers with sizing (design 0036, phase 3, `broker::SIZING_VERSION`): bit 14 of
 /// the flag word, two more params (whether the size is a series, whether the quantity is fixed at the decision), two
-/// more args (the size, the lot) and four more outputs. IR 31 adds the trade state (design 0036, phase 4,
+/// more args (the size, the lot) and four more outputs. IR 30 adds the trade state (design 0036, phase 4,
 /// `broker::TRADE_VERSION`): the `trade` op, whose args are those its broker reads during a bar's fills and whose 17
 /// outputs are the trade at the bar's close, and bit 15 of the flag word, one more arg (the `trade` node).
-/// IR 32 adds brokers with scaling (design 0036, phase 5, `broker::SCALING_VERSION`): bit 16 of the flag word, five more
+/// IR 31 adds brokers with scaling (design 0036, phase 5, `broker::SCALING_VERSION`): bit 16 of the flag word, five more
 /// params, four more args and up to 24 more outputs.
 pub(crate) const MIN_VERSION: u32 = 1;
-pub(crate) const MAX_VERSION: u32 = 32;
+pub(crate) const MAX_VERSION: u32 = 31;
 
 /// The first version with futures chains (design 0038, phase 3): the `chain` section and the broker's roll block
 /// (bit 12 of its flag word, `broker::ROLL_VERSION`).
@@ -95,8 +94,9 @@ pub(crate) const CHAIN_VERSION: u32 = 26;
 /// The first version whose saved files carry calendar fields (LUC-119): `derived`, `zone` and `sessions`
 /// declaration lines, and `label` lines naming the outputs.
 pub(crate) const CALENDAR_VERSION: u32 = 24;
-/// Versions between `MIN_VERSION` and `MAX_VERSION` this engine doesn't read: numbers other designs hold.
-pub(crate) const RESERVED_VERSIONS: [u32; 2] = [28, 29];
+/// Versions between `MIN_VERSION` and `MAX_VERSION` this engine doesn't read: numbers other designs hold
+/// (none now).
+pub(crate) const RESERVED_VERSIONS: [u32; 0] = [];
 
 /// The first version with adjusted prices: `adjust` and the `actions` input (design 0020, phase 2).
 pub(crate) const ADJUSTED_VERSION: u32 = 18;
@@ -1641,10 +1641,10 @@ fn tick_scale(op: &str, p: &str, q: &str, ln: usize) -> Res<TickScale> {
 /// timetable, which names one of `timetables`) and one arg per series field,
 /// then `t` with a timetable; and bit 11, account rules (design 0037 phase 2,
 /// IR 25): 18 more params (`tables` holds the calendar table they name, and
-/// `extra` a `flatby` table) and one arg (the bar's time); and bit 14, sizing (design 0036 phase 3, IR 30): 2 more
+/// `extra` a `flatby` table) and one arg (the bar's time); and bit 14, sizing (design 0036 phase 3, IR 29): 2 more
 /// params (whether the size is a series, whether the quantity is fixed at the decision) and 2 more args (the size,
-/// the lot); and bit 15, trade state (design 0036 phase 4, IR 31): no params and 1 more arg (the `trade` node); and
-/// bit 16, scaling (design 0036 phase 5, IR 32): 5 more params (`broker::Scaling`) and 4 more args (the legs' fractions
+/// the lot); and bit 15, trade state (design 0036 phase 4, IR 30): no params and 1 more arg (the `trade` node); and
+/// bit 16, scaling (design 0036 phase 5, IR 31): 5 more params (`broker::Scaling`) and 4 more args (the legs' fractions
 /// and levels). Any other bit is refused: one this file's IR can't have
 /// says which IR it needs, a reserved one is refused as such.
 fn make_flagged_broker(args: &[usize], tokens: &[&str], version: u32, ln: usize, tables: &[Table], extra: &Sections)

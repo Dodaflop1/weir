@@ -1,4 +1,4 @@
-"""Design 0036, phase 4: a strategy's rules read their own trade (``Trade``, D9 to D12; the trade-state bit, IR 31).
+"""Design 0036, phase 4: a strategy's rules read their own trade (``Trade``, D9 to D12; the trade-state bit, IR 30).
 
 - Compatibility: strategies without a ``Trade`` keep their IR version, text,
   fingerprint, outputs, trades and snapshots (``trade_state_compat.py``, a
@@ -14,7 +14,7 @@
   windows, scans and timeframes over it), on one instrument and on panels;
   causality; snapshots split inside trades, across the two engines; a futures
   chain.
-- Hand cases, the compile-time checks (W0230, W0231), IR 31, the goldens, and
+- Hand cases, the compile-time checks (W0230, W0231), IR 30, the goldens, and
   §8's planted bugs that phase 4 can hold, each caught, then reverted (Rust's
   are in ``engine/src/panel_tests.rs``).
 """
@@ -963,8 +963,8 @@ class Checks(unittest.TestCase):
 
     def test_ir_31(self):
         s = readers()[0][1]
-        self.assertTrue(s.saved_ir().startswith("weir-ir 31\n"))
-        self.assertTrue(s.ir.to_text().startswith("weir-ir 31\n"))
+        self.assertTrue(s.saved_ir().startswith("weir-ir 30\n"))
+        self.assertTrue(s.ir.to_text().startswith("weir-ir 30\n"))
         line = next(ln for ln in s.saved_ir().splitlines() if ln.startswith("broker "))
         self.assertTrue(int(line.split()[3 + int(line.split()[1]) + 17]) & engine_py.FLAG_TRADE)
 
@@ -996,7 +996,7 @@ class Checks(unittest.TestCase):
 
 
 class Goldens(unittest.TestCase):
-    """``tests/golden/v31_trade_state*`` (IR 31) were written once from ``trade_state_golden_program`` by the Python
+    """``tests/golden/v30_trade_state*`` (IR 30) were written once from ``trade_state_golden_program`` by the Python
     engine: its programs and data still match them. (``cargo test`` checks that Rust reproduces them.)"""
 
     def lines(self, name):
@@ -1010,10 +1010,10 @@ class Goldens(unittest.TestCase):
         import trade_state_golden_program as g
         from test_margin_rust import _unhex
         s, cols = g.columns()
-        with open(os.path.join(HERE, "golden", "v31_trade_state.weir-ir"), encoding="utf-8") as f:
+        with open(os.path.join(HERE, "golden", "v30_trade_state.weir-ir"), encoding="utf-8") as f:
             self.assertEqual(self.strip(f.read()), self.strip(s.saved_ir()))
         out = np.asarray(quiet(s._program(None).batch, cols))
-        golden = self.lines("v31_trade_state.golden")
+        golden = self.lines("v30_trade_state.golden")
         self.assertEqual(len(golden), g.ROWS)
         for i, line in enumerate(golden):
             ins, outs = line.split("->")
@@ -1030,10 +1030,10 @@ class Goldens(unittest.TestCase):
         import trade_state_golden_program as g
         from test_margin_rust import _unhex
         s, grids, presence = g.panel_columns()
-        with open(os.path.join(HERE, "golden", "v31_trade_state_panel.weir-ir"), encoding="utf-8") as f:
+        with open(os.path.join(HERE, "golden", "v30_trade_state_panel.weir-ir"), encoding="utf-8") as f:
             self.assertEqual(self.strip(f.read()), self.strip(s.saved_ir()))
         cube = np.asarray(quiet(s._program(None).batch_panel, grids, presence))
-        golden = self.lines("v31_trade_state_panel.panel-golden")
+        golden = self.lines("v30_trade_state_panel.panel-golden")
         self.assertEqual(golden[0].split(), ["lanes", str(g.LANES), "rows", str(presence.shape[0])])
         self.assertEqual(len(golden) - 1, int(presence.sum()))
         for line in golden[1:]:

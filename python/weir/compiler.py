@@ -176,23 +176,23 @@ FUTURES_IR_VERSION = 26
 # of an exit part-filled at the open pays the bar's funding (LUC-178). Such a program is IR 27 by `save()` and
 # `to_text()` alike, whatever else it has; every other program keeps its version and its text.
 CORRECTED_IR_VERSION = 27
-# IR 28 and 29 belong to other designs. IR 30 adds brokers with sizing (design 0036, phase 3): bit 14 of the flag word,
+# IR 29 adds brokers with sizing (design 0036, phase 3): bit 14 of the flag word,
 # two params (whether the size is a series, whether the quantity is fixed at the decision), two args (the size, the
-# lot) and four outputs (`entry_size`, `size_invalid`, `size_zero`, `cash_short`). Such a program is IR 30 by `save()`
+# lot) and four outputs (`entry_size`, `size_invalid`, `size_zero`, `cash_short`). Such a program is IR 29 by `save()`
 # and `to_text()` alike, whatever else it has; every other program keeps its version and its text.
-SIZING_IR_VERSION = 30
-# IR 31 adds the trade state (design 0036, phase 4): the `trade` op, whose args are those its broker reads during the
+SIZING_IR_VERSION = 29
+# IR 30 adds the trade state (design 0036, phase 4): the `trade` op, whose args are those its broker reads during the
 # bar's fills (`engine_py.broker_fill_args`) and whose 17 outputs are the trade at the bar's close
 # (`engine_py.TRADE_FIELDS`), and bit 15 of the broker's flag word: no params, no outputs, one last arg, the `trade`
-# node. A program has at most one, read by exactly one broker. Such a program is IR 31 by `save()` and `to_text()`
+# node. A program has at most one, read by exactly one broker. Such a program is IR 30 by `save()` and `to_text()`
 # alike, whatever else it has; every other program keeps its version and its text.
-TRADE_IR_VERSION = 31
-# IR 32 adds brokers with scaling (design 0036, phase 5): bit 16 of the flag word, five params (the most entries of a
+TRADE_IR_VERSION = 30
+# IR 31 adds brokers with scaling (design 0036, phase 5): bit 16 of the flag word, five params (the most entries of a
 # position, whether the exit arg is a fraction, the number of target legs, the second and third leg's level modes),
 # four args (the first and second leg's fractions, the second and third leg's levels) and the outputs of
-# `engine_py.scaling_output_names`. Such a program is IR 32 by `save()` and `to_text()` alike, whatever else it has;
+# `engine_py.scaling_output_names`. Such a program is IR 31 by `save()` and `to_text()` alike, whatever else it has;
 # every other program keeps its version and its text.
-SCALING_IR_VERSION = 32
+SCALING_IR_VERSION = 31
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
@@ -435,9 +435,9 @@ class IR:
         ``absent="hold"`` (LUC-176) and a strategy with capacity, funding and
         a stop, target or breakeven (LUC-178) are IR 27, whatever else they
         have. A strategy with a size series, ``size_at="decision"`` or
-        ``lot=`` (design 0036, phase 3) is IR 30, and one whose rules read
-        their ``Trade`` (its phase 4) IR 31. One that adds to a position or
-        closes it in parts (its phase 5) is IR 32, whatever else it has."""
+        ``lot=`` (design 0036, phase 3) is IR 29, and one whose rules read
+        their ``Trade`` (its phase 4) IR 30. One that adds to a position or
+        closes it in parts (its phase 5) is IR 31, whatever else it has."""
         if self.scaling:
             lines = [f"weir-ir {SCALING_IR_VERSION}", *self.declarations()]
         elif self.trade_state:
@@ -705,17 +705,17 @@ class IR:
 
     @cached_property
     def sizing(self) -> bool:
-        """Whether the program has a broker with design 0036's sizing block (phase 3; IR 30)."""
+        """Whether the program has a broker with design 0036's sizing block (phase 3; IR 29)."""
         return any(n.op == "broker" and engine_py.broker_sizing(n.params) for n in self.walk())
 
     @cached_property
     def scaling(self) -> bool:
-        """Whether the program has a broker with design 0036's scaling block (phase 5; IR 32)."""
+        """Whether the program has a broker with design 0036's scaling block (phase 5; IR 31)."""
         return any(n.op == "broker" and engine_py.broker_scaling(n.params) for n in self.walk())
 
     @cached_property
     def trade_state(self) -> bool:
-        """Whether the program's rules read their trade: a ``trade`` node (design 0036, phase 4; IR 31)."""
+        """Whether the program's rules read their trade: a ``trade`` node (design 0036, phase 4; IR 30)."""
         return any(n.op == engine_py.TRADE for n in self.nodes)
 
     @cached_property
@@ -2254,9 +2254,9 @@ class Signal:
         calendar. A portfolio with ``absent="hold"`` (LUC-176) and a strategy
         with capacity, funding and a stop, target or breakeven (LUC-178) are
         IR 27, and a strategy with a size series, ``size_at="decision"`` or
-        ``lot=`` (design 0036, phase 3) is IR 30, and one whose rules read
-        their ``Trade`` (its phase 4) IR 31. One that adds to a position or
-        closes it in parts (its phase 5) is IR 32, whatever else they have."""
+        ``lot=`` (design 0036, phase 3) is IR 29, and one whose rules read
+        their ``Trade`` (its phase 4) IR 30. One that adds to a position or
+        closes it in parts (its phase 5) is IR 31, whatever else they have."""
         self._check_saveable()
         table = self._saved_table(contracts)
         if self.ir.derived:
@@ -2322,9 +2322,9 @@ class Signal:
         ``derived``) among the declarations, where the fingerprint doesn't read them."""
         from . import __version__
         from . import calendars as cals
-        version = (SCALING_IR_VERSION if self.ir.scaling  # design 0036, phase 5: IR 32
-                   else TRADE_IR_VERSION if self.ir.trade_state  # design 0036, phase 4: IR 31
-                   else SIZING_IR_VERSION if self.ir.sizing  # its phase 3: IR 30
+        version = (SCALING_IR_VERSION if self.ir.scaling  # design 0036, phase 5: IR 31
+                   else TRADE_IR_VERSION if self.ir.trade_state  # design 0036, phase 4: IR 30
+                   else SIZING_IR_VERSION if self.ir.sizing  # its phase 3: IR 29
                    else CORRECTED_IR_VERSION if self.ir.corrected  # LUC-176, LUC-178: IR 27
                    else FUTURES_IR_VERSION if self.ir.futures is not None  # design 0038: IR 26
                    else ACCOUNT_RULES_IR_VERSION if self.ir.account_rules else CALENDAR_IR_VERSION)  # 0037: IR 25

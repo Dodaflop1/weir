@@ -3237,15 +3237,15 @@ FLAG_ROLL = 4096
 # bit 13: a stop or target that fills only in part at the open leaves the rest paying the bar's funding (LUC-178, IR
 # 27). No params, args or outputs. Without it (a program saved before) that bar charges the rest nothing.
 FLAG_REST_FUNDING = 8192
-# bit 14: design 0036's sizing (phase 3, IR 30): two params (whether the size is a series, read from the block's
+# bit 14: design 0036's sizing (phase 3, IR 29): two params (whether the size is a series, read from the block's
 # first arg in place of param 2; whether the quantity is fixed at the decision close, D5), two args (the size, the
 # lot: a constant NaN without one) and four outputs (`SIZING_OUTPUT_NAMES`).
 FLAG_SIZING = 16384
-# bit 15: design 0036's trade state (phase 4, IR 31): the broker's step is split between two nodes over its one state.
+# bit 15: design 0036's trade state (phase 4, IR 30): the broker's step is split between two nodes over its one state.
 # The `trade` node runs the bar's fills and gives the rules the trade as it stands at the close (`TRADE_FIELDS`); the
 # broker node then places the orders they return. No params, no outputs, one arg: the `trade` node.
 FLAG_TRADE = 32768
-# bit 16: design 0036's scaling (phase 5, IR 32): several entries in one position and exits in parts. Five params: the
+# bit 16: design 0036's scaling (phase 5, IR 31): several entries in one position and exits in parts. Five params: the
 # most entries a position takes (`pyramiding`, 1 to 16), whether the exit arg is `part(x)`'s fraction, the number of
 # target legs (1: the plain target), and the level modes of the second and third leg (0 none). Four args: the first
 # and second leg's fractions, the second and third leg's levels. The outputs are `scaling_output_names`.

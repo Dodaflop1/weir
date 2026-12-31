@@ -1,7 +1,7 @@
-# design 0036's sizing (IR 30) with sleeves: stop-and-reverse sized by a percent of equity series at the decision, a lot per instrument, margin, on five instruments with late listings, delistings and gaps
-weir-ir 30
+# design 0036's sizing (IR 29) with sleeves: stop-and-reverse sized by a percent of equity series at the decision, a lot per instrument, margin, on five instruments with late listings, delistings and gaps
+weir-ir 29
 writer weir-signals 0.9.0
-signal v30_sizing_panel
+signal v29_sizing_panel
 input 0 open Price
 input 1 high Price
 input 2 low Price

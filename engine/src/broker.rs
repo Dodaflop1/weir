@@ -51,13 +51,13 @@
 //! limits, and the pass (`account`, a child module): eighteen more params (the calendar table and flat-by table
 //! they name among them), one more arg (the bar's time), sixteen more outputs and the evaluation's state.
 //!
-//! A broker with trade state (bit 15, design 0036 phase 4, IR 31) has its step split between two nodes: the program's
+//! A broker with trade state (bit 15, design 0036 phase 4, IR 30) has its step split between two nodes: the program's
 //! `trade` node (`Trade`, `ir::Op::Trade`) runs the bar's fills (`Broker::fill`) and gives the rules the trade as it
 //! stands at the close, and the broker's own node then places the orders they return. No params and no outputs of its
 //! own, one more arg (the `trade` node) and seven more state values. Every broker's step is those two halves
 //! (`fills`, `orders`), called one after the other without the bit.
 //!
-//! A broker with scaling (bit 16, design 0036 phase 5, IR 32) adds to its position and closes it in parts (`scaling`, a
+//! A broker with scaling (bit 16, design 0036 phase 5, IR 31) adds to its position and closes it in parts (`scaling`, a
 //! child module): five more params, four more args, up to twenty-four more outputs, and the entries and legs as state.
 //!
 //! On the tick path (design 0006, §4.2): no `unwrap`, `expect`, `panic!` or
@@ -240,13 +240,12 @@ pub(crate) const ACCOUNT_RULES_VERSION: u32 = 25;
 pub(crate) const ROLL_VERSION: u32 = 26;
 /// The first IR version with funding on a part-filled exit's rest (LUC-178): bit 13 of the flag word.
 pub(crate) const REST_FUNDING_VERSION: u32 = 27;
-/// The first IR version with sizing (design 0036, phase 3): bit 14 of the flag word. IR 28 and 29 belong to other
-/// designs.
-pub(crate) const SIZING_VERSION: u32 = 30;
+/// The first IR version with sizing (design 0036, phase 3): bit 14 of the flag word.
+pub(crate) const SIZING_VERSION: u32 = 29;
 /// The first IR version with trade state (design 0036, phase 4): bit 15 of the flag word and the `trade` op.
-pub(crate) const TRADE_VERSION: u32 = 31;
+pub(crate) const TRADE_VERSION: u32 = 30;
 /// The first IR version with scaling (design 0036, phase 5): bit 16 of the flag word.
-pub(crate) const SCALING_VERSION: u32 = 32;
+pub(crate) const SCALING_VERSION: u32 = 31;
 
 /// Bit 0 of the broker flag word (design 0022, §5.1): capacity (design 0021).
 pub(crate) const FLAG_CAPACITY: u64 = 1;
@@ -4899,7 +4898,7 @@ mod tests {
             .contains("bit 11, account rules (design 0037), needs IR 25 or later (this file is IR 24)"));
         assert!(err("8193", 26).contains(
             "bit 13, funding on a part-filled exit's rest (LUC-178), needs IR 27 or later (this file is IR 26)"));
-        assert!(err("16385", 27).contains("flag bit 14, sizing (design 0036), needs IR 30"));
+        assert!(err("16385", 27).contains("flag bit 14, sizing (design 0036), needs IR 29"));
         assert!(err("131073", 27).contains("reserved bits (0x20000)"));
         assert!(err(&format!("{}", (1u64 << 52) + 1), 15).contains("reserved"));
         for bad in ["0", "-1", "0.5", "9007199254740992", "1e300", "inf", "nan", "", "one"] {
@@ -5445,7 +5444,7 @@ mod tests {
         assert!(err("1036", 16).contains("bit 10, cost series (design 0039), needs IR 23"));
         assert!(err("2060", 16).contains("bit 11, account rules (design 0037), needs IR 25"));
         assert!(err("8204", 16).contains("bit 13, funding on a part-filled exit's rest (LUC-178), needs IR 27"));
-        assert!(err("16396", 16).contains("flag bit 14, sizing (design 0036), needs IR 30"));
+        assert!(err("16396", 16).contains("flag bit 14, sizing (design 0036), needs IR 29"));
         assert!(err("131084", 16).contains("reserved bits (0x20000)"));
         assert_eq!(flagged_params(1), N_PARAMS_CAPACITY);
         assert_eq!((flagged_params(4), flagged_params(8), flagged_params(13)), (24, 23, 32));
@@ -6097,12 +6096,12 @@ mod tests {
         assert!(parse_flag_word("512", 21).unwrap_err().contains("needs IR 22"));
         assert!(parse_flag_word("1024", 22).unwrap_err().contains("needs IR 23"));
         assert!(parse_flag_word("2048", 23).unwrap_err().contains("needs IR 25"));
-        assert!(parse_flag_word("16384", 27).unwrap_err().contains("needs IR 30"));
-        assert_eq!(parse_flag_word("16384", 30), Ok(FLAG_SIZING));
-        assert!(parse_flag_word("32768", 30).unwrap_err().contains("needs IR 31"));
-        assert_eq!(parse_flag_word("32768", 31), Ok(32768));
+        assert!(parse_flag_word("16384", 27).unwrap_err().contains("needs IR 29"));
+        assert_eq!(parse_flag_word("16384", 29), Ok(FLAG_SIZING));
+        assert!(parse_flag_word("32768", 29).unwrap_err().contains("needs IR 30"));
+        assert_eq!(parse_flag_word("32768", 30), Ok(32768));
         assert_eq!(flagged_params(32768), N_PARAMS + 3); // trade state adds no params
-        assert!(parse_flag_word("131072", 32).unwrap_err().contains("bits 17 to 52"));
+        assert!(parse_flag_word("131072", 31).unwrap_err().contains("bits 17 to 52"));
         assert!(parse_flag_word("4096", 25).unwrap_err().contains("needs IR 26"));
         assert_eq!(flagged_params(256), N_PARAMS + 3 + 4);
     }
@@ -6110,7 +6109,7 @@ mod tests {
     #[test]
     fn the_flag_word_at_ir_23() {
         // IR 24: calendar fields, no broker bit; IR 25: account rules, bit 11
-        assert_eq!(crate::ir::MAX_VERSION, SCALING_VERSION); // IR 32: scaling, bit 16; IR 31: trade state, bit 15; IR 30: sizing, bit 14; IR 27: LUC-178, bit 13; IR 26: rolls, bit 12
+        assert_eq!(crate::ir::MAX_VERSION, SCALING_VERSION); // IR 31: scaling, bit 16; IR 30: trade state, bit 15; IR 29: sizing, bit 14; IR 27: LUC-178, bit 13; IR 26: rolls, bit 12
         assert_eq!(parse_flag_word("8201", 27), Ok(8201));
         assert_eq!(flagged_params(8201), flagged_params(9)); // the bit adds no params
         assert_eq!(parse_flag_word("4096", 26), Ok(4096));
@@ -6373,8 +6372,8 @@ mod tests {
     }
 
     fn sizing_goldens_mismatch() -> Option<String> {
-        golden_mismatch("v30_sizing")
-            .or_else(|| golden_split_mismatch("v30_sizing", 7))
+        golden_mismatch("v29_sizing")
+            .or_else(|| golden_split_mismatch("v29_sizing", 7))
             .or_else(crate::panel_tests::check_goldens)
     }
 
@@ -6405,7 +6404,7 @@ mod tests {
         }
         assert_eq!(Sizing::new(&[1.0, 1.0]), Ok(Sizing { series: true, at_decision: true }));
         let b = zbroker(0.0, 0.0, Sizing { series: true, at_decision: true });
-        assert!(b.check_version(29).unwrap_err().contains("needs IR 30"));
+        assert!(b.check_version(29).unwrap_err().contains("needs IR 29"));
         assert_eq!((b.n_out(), b.args().len()), (N_OUT_ONE_EXIT + 4, N_ARGS + 2));
     }
 
