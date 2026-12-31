@@ -4,8 +4,6 @@ What changed in each release of Weir (`weir-signals` on PyPI and crates.io), wri
 
 ## Unreleased
 
-(Proposed wording)
-
 ### New
 
 - **Backtests over data larger than memory** ([design 0032](docs/design/0032-chunked-input.md)). `my_strategy.backtest(weir.read_parquet("bars.parquet"))` reads a Parquet file, a directory or a list of files a chunk at a time, for signals, strategies and portfolios, on one instrument or a panel. The numbers are the ones a backtest of the whole frame gives, bit for bit. `weir.chunks(...)` does the same for any iterable of pandas, Polars or Arrow frames. The data must be sorted by time.

@@ -265,7 +265,7 @@ The time blocks also run every ordinary panel backtest (`backtest_panel`, `backt
 | A panel of 288,609 cells, which crosses a block end at the shipped size: a signal against the Python engine, and a strategy (53,822 trades) and a portfolio (24,015 fills) against hashes recorded with the engine before the change (9557bd8). Fresh state from the block's end on gives other bits | the shipped block size, on every run of the suite | `tests/test_panel_blocks.py` |
 | Fresh kernels per call, and lanes renumbered per call, planted | the checks above can fail | `planted_fresh_kernels_per_chunk_are_caught`, `planted_lanes_renumbered_per_chunk_are_caught` |
 
-### PROPOSAL, not approved: an honest memory estimate for D6
+### An honest memory estimate for D6 (approved by the owner, 31 December 2026)
 
 D6's formula leaves out what the measurements show: pyarrow's buffers, the copies between it, pandas and the engine, a panel's keys and positions, and the real size of a trade and of a lane's state. Proposed in its place, for a plain backtest (one worker, one setting):
 
@@ -346,9 +346,9 @@ with a fixed part of 40 MB and `r` = 70 B for one instrument, 100 MB and 140 B f
 
 ("Before" and "now" are the measured memory divided by the formula, before and after.) A million fills take about 1 GB, whatever the chunk.
 
-**Built from it, and awaiting the owner's yes:** `chunked.about` is the formula, and the docs say "about", never "at most". The memory test in CI fails above 1.5 times it, on a strategy with few trades and on portfolios with many fills. `memory=` picks `chunk_rows` so that 1.5 times the formula fits, and it refuses a size too small for chunks of 1,000 rows. The numbers of trades, fills and rebalances aren't known before a run, so `memory=` leaves them out and its docs say what each adds.
+**Built from it** (approved by the owner, 31 December 2026): `chunked.about` is the formula, and the docs say "about", never "at most". The memory test in CI fails above 1.5 times it, on a strategy with few trades and on portfolios with many fills. `memory=` picks `chunk_rows` so that 1.5 times the formula fits, and it refuses a size too small for chunks of 1,000 rows. The numbers of trades, fills and rebalances aren't known before a run, so `memory=` leaves them out and its docs say what each adds.
 
-### PROPOSAL, not approved and not built: event tables for a batch run (phase 4)
+### Not built yet: event tables for a batch run (phase 4; approved by the owner, 31 December 2026)
 
 D8 says the event pass runs once up front and the cursor becomes part of the run's state, but names no signature. Proposed, from the types `backtest_events_with_actions` already takes:
 

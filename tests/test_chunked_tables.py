@@ -652,6 +652,9 @@ class Sources(unittest.TestCase):
                     held = name in ("bars", "equity", "cash", "weights")
                     self.assertEqual("on the whole data" in str(e.exception), not held)
                     self.assertEqual("keep=True" in str(e.exception), held and not keep)
+                if not keep:
+                    self.assertTrue(str(self.error(res, "bars")).endswith(
+                        "it is `outputs`, which `backtest(source, keep=True)` keeps in memory, or the file that `out=` writes"))
                 if keep:
                     column = "account_equity" if prog is swing and df is panel else "equity"
                     self.assertIn(f"the column `{column}` of `outputs`", str(self.error(res, "equity")))
