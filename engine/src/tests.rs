@@ -164,7 +164,7 @@ fn load_errors() {
         other => panic!("{other:?}"),
     }
     // the numbers between IR 27 and design 0020's dividends, which is the newest
-    for v in 28..MAX_VERSION {
+    for v in crate::ir::RESERVED_VERSIONS {
         assert!(!Program::reads_ir_version(v));
         assert!(matches!(Program::from_ir(&format!("weir-ir {v}\ninputs 0\n")),
                          Err(LoadError::UnsupportedVersion { found, .. }) if found == v));

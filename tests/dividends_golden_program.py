@@ -1,12 +1,12 @@
-"""The programs and data of ``tests/golden/v33_dividends*`` and ``v33_portfolio_dividends*`` (design 0020, phase 4).
+"""The programs and data of ``tests/golden/v28_dividends*`` and ``v28_portfolio_dividends*`` (design 0020, phase 4).
 Imported by the tests (``tests/test_broker_dividends.py``, ``Goldens``), which check that the golden files still
 describe them; the files themselves were written once by the Python engine (``write``) and are never regenerated.
 
-- ``v33_dividends`` (``.golden``): ``v18_splits``' rules and data (one instrument on a cent grid, capacity, splits)
+- ``v28_dividends`` (``.golden``): ``v18_splits``' rules and data (one instrument on a cent grid, capacity, splits)
   with cash dividends (flag bit 4), margin and financing: dividends on longs and shorts, on entry, exit and flat
   bars, on a split's bar, on a bar without prices, and on exits' rests.
-- ``v33_dividends_panel`` (``.panel-golden``): ``v18_splits_panel``'s rules and data with dividends per instrument.
-- ``v33_portfolio_dividends`` (``.golden``, lane ``P0`` alone, and ``.panel-golden``): ``v18_portfolio_splits``'
+- ``v28_dividends_panel`` (``.panel-golden``): ``v18_splits_panel``'s rules and data with dividends per instrument.
+- ``v28_portfolio_dividends`` (``.golden``, lane ``P0`` alone, and ``.panel-golden``): ``v18_portfolio_splits``'
   long/short portfolio and data with dividends, some on a split's bar.
 
 The data come from integer draws only (prices and dividends in whole cents), so the module gives the same bits on
@@ -29,18 +29,18 @@ from weir.orders import Strategy  # noqa: E402
 
 
 def strategy() -> Strategy:
-    return Strategy(g._rules, "v33_dividends", size=units(300), costs=Costs(commission_pct=0.02, slippage_ticks=1),
+    return Strategy(g._rules, "v28_dividends", size=units(300), costs=Costs(commission_pct=0.02, slippage_ticks=1),
                     capital=6_000.0, capacity=Capacity(0.2, impact=0.01), margin=Margin(0.5, 0.25, liquidation_fee_pct=0.1),
                     borrow_pct=3.0, cash_pct=5.0, dividends="cash")
 
 
 def panel_strategy() -> Strategy:
-    return Strategy(g._rules, "v33_dividends_panel", size=units(300),
+    return Strategy(g._rules, "v28_dividends_panel", size=units(300),
                     costs=Costs(commission_pct=0.02, slippage_ticks=1), capital=250_000.0 * g.LANES, sleeves=g.LANES,
                     capacity=Capacity(0.2, impact=0.01), dividends="cash")
 
 
-pf = portfolio(name="v33_portfolio_dividends", capital=100_000.0, long_only=False, max_gross=1.5, cash_buffer=0.0,
+pf = portfolio(name="v28_portfolio_dividends", capital=100_000.0, long_only=False, max_gross=1.5, cash_buffer=0.0,
                min_notional=200.0, costs=Costs(commission_per_order=1.0, slippage_ticks=1), dividends="cash")(g.pf.fn)
 
 
@@ -85,23 +85,23 @@ def write(golden_dir):  # pragma: no cover - run once, by hand
     import warnings
     warnings.simplefilter("ignore")
     s, cols = columns()
-    g._write_one(os.path.join(golden_dir, "v33_dividends"), s.saved_ir(), s, cols,
-                 "# design 0020's broker paid cash dividends (IR 33, flag bit 4) across splits, with capacity, margin "
+    g._write_one(os.path.join(golden_dir, "v28_dividends"), s.saved_ir(), s, cols,
+                 "# design 0020's broker paid cash dividends (IR 28, flag bit 4) across splits, with capacity, margin "
                  "and financing, on a cent grid\n",
                  "Dividends on longs, shorts, entry, exit and flat bars, on splits' bars and on bars without prices.")
     p = panel_strategy()
     _, grids, presence = g.panel_columns(p, panel_frame())
-    path = os.path.join(golden_dir, "v33_dividends_panel")
+    path = os.path.join(golden_dir, "v28_dividends_panel")
     with open(path + ".weir-ir", "w") as f:
-        f.write("# design 0020's broker paid cash dividends (IR 33, flag bit 4) with sleeves and capacity, on a cent "
+        f.write("# design 0020's broker paid cash dividends (IR 28, flag bit 4) with sleeves and capacity, on a cent "
                 "grid\n")
         f.write(p.saved_ir())
     g._write_panel(path, p, grids, presence, "Four instruments, one listing late, one delisting, each with its "
                    "own splits and dividends.")
     _, cols = portfolio_one()
-    path = os.path.join(golden_dir, "v33_portfolio_dividends")
+    path = os.path.join(golden_dir, "v28_portfolio_dividends")
     g._write_one(path, pf.saved_ir(), pf, cols,
-                 "# design 0020's portfolio paid cash dividends (IR 33, flag bit 4) across splits: lots, a cent grid\n",
+                 "# design 0020's portfolio paid cash dividends (IR 28, flag bit 4) across splits: lots, a cent grid\n",
                  "Lane P0 alone, delisting on its last bar.")
     _, grids, presence = g.panel_columns(pf, portfolio_frame())
     g._write_panel(path, pf, grids, presence, "Five instruments with lots of 1, 5 and 0.5 and fractional units, "

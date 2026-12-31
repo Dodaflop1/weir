@@ -1220,8 +1220,8 @@ Weir 0.9 is a working core, not a finished product. The priorities below come fr
 - [x] **Paper trading, phases 1 and 2**, released in 0.9.0 ([design 0034](docs/design/0034-paper-trading-and-connectors.md)): `weir run` feeds a strategy or a portfolio one closed bar at a time, from a file or a live feed, fills its orders on paper and keeps a record; a run can be stopped and continued, and `weir replay` checks that the backtest of its bars gives the same run, bit for bit. It is provisional (see [the guide](docs/guides/paper-trading.md)).
 
 **On `main`, not yet released**
-- [x] **Cash dividends in the broker**, phase 4 of [design 0020](docs/design/0020-adjusted-prices.md): `dividends="cash"` on a strategy or portfolio pays each dividend on the shares held into its ex-date, and charges it to a short, on both engines, live and in saved programs (IR 33), bit for bit the same in each (see [Adjusted prices](#adjusted-prices-splits-dividends-and-rolls)).
-- [x] **Back-adjusted futures prices**, phase 5 of the same design: `adjusted(close, method="difference")` and the type `BackAdjustedPrice`, whose differences, averages and comparisons compile and whose ratios and fixed levels don't, on both engines, live and in saved programs (IR 33).
+- [x] **Cash dividends in the broker**, phase 4 of [design 0020](docs/design/0020-adjusted-prices.md): `dividends="cash"` on a strategy or portfolio pays each dividend on the shares held into its ex-date, and charges it to a short, on both engines, live and in saved programs (IR 28), bit for bit the same in each (see [Adjusted prices](#adjusted-prices-splits-dividends-and-rolls)).
+- [x] **Back-adjusted futures prices**, phase 5 of the same design: `adjusted(close, method="difference")` and the type `BackAdjustedPrice`, whose differences, averages and comparisons compile and whose ratios and fixed levels don't, on both engines, live and in saved programs (IR 28).
 
 **Later**
 - [ ] **Parameter sweeps'** last phase ([design 0017](docs/design/0017-parameter-sweeps.md), phase 6): shared parameter-invariant work, if a profile shows it matters.

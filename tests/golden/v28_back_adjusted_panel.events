@@ -1,4 +1,4 @@
-# The actions of v33_back_adjusted_panel.panel-golden, one line per action in the table's order: `0 lane:`, then known_at, effective, split, cash, roll and gap, as f64 bits.
+# The actions of v28_back_adjusted_panel.panel-golden, one line per action in the table's order: `0 lane:`, then known_at, effective, split, cash, roll and gap, as f64 bits.
 # Never regenerate it: a change to these bits is a change to what saved programs compute.
 0 2: 431836ebef3ca800 4318382dccb2a800 3ff0000000000000 0000000000000000 3ff0000000000000 bfe1800000000000
 0 1: 4318375084718800 431838e2d9450800 3ff0000000000000 0000000000000000 3ff0000000000000 3fd6000000000000

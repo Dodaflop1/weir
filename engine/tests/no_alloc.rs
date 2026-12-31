@@ -1093,7 +1093,7 @@ fn adjusted_prices_do_not_allocate() {
         .filter_map(|(name, bytes)| Program::from_bytes(&bytes).ok().map(|p| (name, p)))
         .filter(|(_, p)| p.event_input("actions").is_some() && p.contracts().is_none())
         .collect();
-    assert_eq!(golden.len(), 4); // `v18_adjusted*` and `v33_back_adjusted*`; a futures chain's actions are its stage's: `chain_rows_do_not_allocate`
+    assert_eq!(golden.len(), 4); // `v18_adjusted*` and `v28_back_adjusted*`; a futures chain's actions are its stage's: `chain_rows_do_not_allocate`
     for (name, program) in &golden {
         let (n, k) = (program.inputs().len(), program.outputs().len());
         let actions = program.event_input("actions").unwrap();

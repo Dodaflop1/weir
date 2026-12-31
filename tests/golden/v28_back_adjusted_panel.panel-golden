@@ -1,4 +1,4 @@
-# Expected output of v33_back_adjusted_panel.weir-ir on a panel, written once by Weir's Python reference engine (the Rust engine agreed), with the actions in v33_back_adjusted_panel.events.
+# Expected output of v28_back_adjusted_panel.weir-ir on a panel, written once by Weir's Python reference engine (the Rust engine agreed), with the actions in v28_back_adjusted_panel.events.
 # Never regenerate it: a change to these bits is a change to what saved programs compute.
 # `lanes N rows T`, then one line per present cell, by row then lane:
 # `row lane: each input's f64 bits -> each output's f64 bits` (16 hex digits). Outputs match bit for bit, NaNs included.

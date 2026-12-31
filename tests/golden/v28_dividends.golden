@@ -1,4 +1,4 @@
-# Expected output of v33_dividends.weir-ir, written once by Weir's Python reference engine (the Rust engine agreed).
+# Expected output of v28_dividends.weir-ir, written once by Weir's Python reference engine (the Rust engine agreed).
 # Dividends on longs, shorts, entry, exit and flat bars, on splits' bars and on bars without prices.
 # Never regenerate it: a change to these bits is a change to what saved programs compute.
 # One row per tick: each input's f64 bits, `->`, each output's f64 bits (16 hex digits). Outputs match bit for bit, NaNs included.

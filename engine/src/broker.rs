@@ -187,7 +187,7 @@ pub(crate) const MARGIN_VERSION: u32 = 16;
 /// broker flag word. IR 17 is event inputs (design 0023); IR 18 is adjusted
 /// prices (design 0020): the signal's in phase 2, the broker's bit 1 (splits)
 /// in phase 3 (`SPLIT_VERSION`), and its bit 4 (cash dividends, phase 4) came
-/// with IR 33 (`DIVIDEND_VERSION`).
+/// with IR 28 (`DIVIDEND_VERSION`).
 pub(crate) const ENTRY_ORDERS_VERSION: u32 = 19;
 
 /// The first IR version with splits in the broker (design 0020, phase 3): bit 1 of the broker flag word, which
@@ -5489,8 +5489,8 @@ mod tests {
     #[test]
     fn the_flag_word_at_ir_23() {
         // IR 24: calendar fields, no broker bit; IR 25: account rules, bit 11
-        assert_eq!(crate::ir::MAX_VERSION, DIVIDEND_VERSION); // IR 33: design 0020's dividends, bit 4
-        assert_eq!(parse_flag_word("18", 33), Ok(18));
+        assert_eq!(crate::ir::MAX_VERSION, DIVIDEND_VERSION); // IR 28: design 0020's dividends, bit 4
+        assert_eq!(parse_flag_word("18", 28), Ok(18));
         assert_eq!(flagged_params(18), flagged_params(2)); // no params
         assert_eq!(parse_flag_word("8201", 27), Ok(8201));
         assert_eq!(flagged_params(8201), flagged_params(9)); // the bit adds no params

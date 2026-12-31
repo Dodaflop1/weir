@@ -1,7 +1,7 @@
-# design 0020's portfolio paid cash dividends (IR 33, flag bit 4) across splits: lots, a cent grid
-weir-ir 33
+# design 0020's portfolio paid cash dividends (IR 28, flag bit 4) across splits: lots, a cent grid
+weir-ir 28
 writer weir-signals 0.9.0
-signal v33_portfolio_dividends
+signal v28_portfolio_dividends
 input 0 open Price tick=1/100
 input 1 close Price tick=1/100
 input 2 x Ratio

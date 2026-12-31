@@ -177,7 +177,7 @@ pub(crate) struct Need {
 /// with `*`, `/` and `+` only. Every factor starts at 1 on the lane's first row (its start `first`): an action
 /// effective at or before it is absorbed, whenever it becomes visible.
 ///
-/// With `gaps` (phase 5, IR 33) an action has a fifth field, a roll's `gap` in price (new - old, 0 when none), added
+/// With `gaps` (phase 5, IR 28) an action has a fifth field, a roll's `gap` in price (new - old, 0 when none), added
 /// into `g`, the offset of the back-adjusted prices; without it `g` stays 0 and a snapshot doesn't hold it.
 ///
 /// `prev` and `exposed` are the memory of the live checks Weir's Python package makes (W0217, W0218): the last raw
