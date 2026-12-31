@@ -747,6 +747,8 @@ _LABEL_WORD = re.compile(r"(?:fwd|forward|future|fut|target|label|outcome).*|y|l
 # `target_position` is what to hold, not what to predict.
 _HOLDING_WORDS = {"position", "positions", "weight", "weights", "size", "sizes", "allocation", "allocations",
                   "exposure", "quantity", "qty", "shares", "leverage"}
+_POSITION_WORDS = {"signal", "signals", "position", "positions", "pos", "weight", "weights", "holding", "holdings", "side",
+                   "direction", "exposure"}
 _PROFIT_WORDS = {"pnl", "profit", "profits", "strategy", "strat", "equity", "performance", "perf"}
 
 
@@ -932,11 +934,10 @@ class _Rules:
             if text in back:
                 ahead.remove(text)
                 back.remove(text)
-        if back or not ahead and number <= 0:       # x.shift(n).shift(-1): back, for any n from 1
+        if not ahead and number <= (1 if back else 0):      # x.shift(n).shift(-1): back, for any n from 1
             return None
-        if not ahead:
-            return _digits(number)
-        return " + ".join(ahead) + (f" {'+' if number > 0 else '-'} {_digits(abs(number))}" if number else "")
+        text = " + ".join([*ahead, *([_digits(number)] if number > 0 else [])])
+        return " - ".join([text, *back, *([_digits(-number)] if number < 0 else [])])
 
     def around(self, node):
         """The ``shift``, ``diff`` or ``pct_change`` called on this value; None if something else is done to it first."""
@@ -996,7 +997,7 @@ class _Rules:
         rows = f"{k} row{'' if k == '1' else 's'}"
         of = call.func.value
         ignore = "`# weir: ignore[{}]`"
-        if isinstance(of, ast.Attribute) and of.attr == "index" or self.is_time(of) and _kw(call, "freq") is not None:
+        if self.is_index(of):
             return                                  # it moves the timestamps themselves, and reads no other row
         if self.is_time(of):
             self.report(call, "L0105", "lookahead bias: this reads the next row's timestamp",
@@ -1019,6 +1020,14 @@ class _Rules:
                      f"`{_text(of)}.{method}({digits})`",
                      f"in Weir: {_weir('lag', x, digits)}; to judge a signal, {judge}",
                      "if this is a label or is intended: " + ignore.format("L0101")])
+
+    def is_index(self, node, depth=0) -> bool:
+        """``df.index``, ``pd.date_range(...)``, or a name given one."""
+        if isinstance(node, ast.Name) and depth < 4:
+            given = self.file.binding(node)
+            return given is not None and given[0] == "=" and self.is_index(given[1], depth + 1)
+        return isinstance(node, ast.Attribute) and node.attr == "index" or isinstance(node, ast.Call) and (
+            _method(node) or getattr(node.func, "id", None)) in ("date_range", "bdate_range", "DatetimeIndex")
 
     def is_time(self, node) -> bool:
         """Whether the value is a date or a time by its spelling."""
@@ -1065,7 +1074,8 @@ class _Rules:
 
     def is_profit(self, call) -> bool:
         """``df["pnl"] = df["signal"] * df["ret"].shift(-1)``: this row's position times the next return, which judges
-        the signal. Only for something named like a return, multiplied, and stored under a name that says profit."""
+        the signal. Only for something named like a return, times something named like a position, stored under a name
+        that says profit and doesn't say signal or feature."""
         node, up = call, self.file.parent.get(call)
         while isinstance(up, ast.Attribute) and up.attr in _SAME_VALUES:
             node = self.file.parent.get(up)
@@ -1073,10 +1083,12 @@ class _Rules:
         if not (isinstance(up, ast.BinOp) and isinstance(up.op, ast.Mult)):
             return False
         named = _words(_short(call.func.value))
+        stored = {w for name in self.stored_under(call) for w in _words(name)}
         other = up.right if up.left is node else up.left
         return any(w in ("ret", "rets", "return", "returns") for w in named) and \
             not any(isinstance(n, ast.Call) and self.reach(n) is not None for n in ast.walk(other)) and \
-            any(w in _PROFIT_WORDS for name in self.stored_under(call) for w in _words(name))
+            not _POSITION_WORDS.isdisjoint(self.said_in(other)) and \
+            not stored.isdisjoint(_PROFIT_WORDS) and stored.isdisjoint(_POSITION_WORDS | {"feature", "features"})
 
     def stored_under(self, node) -> list:
         """The names a value is given: an assignment's target, a column's key, a keyword, an alias."""
@@ -1110,7 +1122,10 @@ class _Rules:
             return [n for t in target.elts for n in _Rules.names_in_target(t)]
         if isinstance(target, ast.Subscript):
             keys = target.slice.elts if isinstance(target.slice, (ast.Tuple, ast.List)) else [target.slice]
-            return [_root(target), *(_string_key(k) for k in keys)]
+            keys, frame = [_string_key(k) for k in keys], _root(target)
+            if any(keys) and set(_words(frame or "")) <= {"fut", "future"}:
+                frame = None                        # fut["signal"]: a future's bars, and the key says what is stored
+            return [frame, *keys]
         if isinstance(target, ast.Attribute):
             return [target.attr]
         return [target.id] if isinstance(target, ast.Name) else []
@@ -2182,7 +2197,8 @@ def _files(paths, excluded=lambda path: False, problem=None) -> list:
     for path in paths:
         if os.path.isdir(path):
             for folder, dirs, names in os.walk(path, onerror=unread):
-                dirs[:] = sorted(d for d in dirs if d not in _SKIPPED and not d.startswith("."))
+                dirs[:] = sorted(d for d in dirs if d not in _SKIPPED and not d.startswith(".") and
+                                 not excluded(os.path.normpath(os.path.join(folder, d))))
                 for name in names:
                     full = os.path.normpath(os.path.join(folder, name))
                     if name.endswith((".py", ".ipynb")) and not excluded(full) and os.path.isfile(full):
@@ -2442,7 +2458,7 @@ def _sarif(findings, files) -> str:
         "columnKind": "unicodeCodePoints",
         "invocations": [{"executionSuccessful": True, "toolExecutionNotifications": not_checked}],
         "results": results}]}
-    return json.dumps(log, indent=2, ensure_ascii=False) + "\n"
+    return json.dumps(log, indent=2) + "\n"      # ASCII: right in any encoding the output has
 
 
 # --------------------------------------------------------------------------

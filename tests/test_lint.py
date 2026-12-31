@@ -154,6 +154,13 @@ class Names(unittest.TestCase):
     def test_a_name_that_refers_to_itself(self):
         self.assertEqual(codes("close = close\ny = close\nx = y\nz = (close - close.mean()) / close.std()"), ["L0102 note"])
 
+    def test_how_far_a_chain_reaches(self):
+        for chain, reach in ((".shift(-5).shift(2)", "3 rows"), (".shift(1).shift(-2)", "1 row"),
+                             (".shift(lag).shift(-20)", "20 - lag rows"), (".shift(-h).shift(1)", "h - 1 rows"),
+                             (".shift(-h).shift(-1)", "h + 1 rows"), (".shift(a).shift(-b)", "b - a rows")):
+            f, = lint_source("s = close" + chain)
+            self.assertEqual(f.label, f"value from {reach} in the future")
+
     def test_modules_are_not_frames(self):
         self.assertEqual(codes("import scipy.ndimage as nd\na = nd.shift(x, -1)\nfrom data import prices\n"
                                "b = prices.shift(-1)"), ["L0101"])
@@ -346,6 +353,10 @@ class OneBadFile(unittest.TestCase):
             self.others_are_reported(2, r"^weir lint: .*shut: Permission denied\n$")
             with self.assertRaisesRegex(ValueError, "shut: Permission denied"):
                 lint_paths(["."])
+            for name in ("shut", "./shut/", "sh*"):             # not to be read, so nothing is wrong
+                with open("pyproject.toml", "w") as f:
+                    f.write(f'[tool.weir.lint]\nexclude = ["{name.removeprefix("./")}"]')
+                self.others_are_reported(1)
 
     def test_escape_codes_stay_text(self):
         source = "s = x.shift(-1)  # \x1b[31mred \u202e\x9b\n"
@@ -544,6 +555,16 @@ class Sarif(unittest.TestCase):
         file.text = "{"
         r, = json.loads(lint._sarif(findings, [file]))["runs"][0]["results"]
         self.assertEqual(r["locations"], [{"physicalLocation": {"artifactLocation": {"uri": "a.ipynb"}}}])
+
+    def test_any_encoding_of_the_output(self):
+        env = {**os.environ, "PYTHONIOENCODING": "ascii",
+               "PYTHONPATH": os.path.dirname(os.path.dirname(os.path.abspath(weir.__file__)))}
+        with folder(a_py="é = close.shift(-1)\nz = (é - é.mean()) / é.std()\n"):
+            res = subprocess.run([sys.executable, "-m", "weir", "lint", ".", "--format", "sarif"], capture_output=True,
+                                 env=env)
+            text = json.dumps(json.loads(res.stdout.decode("ascii")), ensure_ascii=False)
+        self.assertEqual((res.returncode, res.stderr), (1, b""))
+        self.assertIn("`é.rolling(n).mean()`", text)
 
     def test_an_odd_file_name(self):
         with folder():

@@ -254,7 +254,7 @@ Phase 1 is `python/weir/lint.py`, a `lint` parser and two small changes to `weir
 
 **A second list, for the final linter:** the pandas and polars files, tests left out, of 24 other repositories, mostly libraries and textbooks, ordered the same way and read until 40 different warnings (508 files). **30 of 40 were correct (75%; 59–87%)** and 13 actionable (32%; 19–49%). The wrong ones were made-up rows with no time order in textbooks (5), a `bfill()` that only looks up the first price (2), a `bfill()` that fills a row with its own value, a shuffled price generator, and an index of integer sizes. **This misses the gate's 80%.**
 
-What was sampled, with commits, is in [`0029-evidence-files.txt`](0029-evidence-files.txt): 11.1 is corpus C and 11.2 the second list. Their SHA-256 are `05f6164f4182cf1c57d1cda39c3bca737d97e755b61d789fed79a599ddbbd3fc` and `8f461941458acfe37920c72947d75f0661c86d998e639137350f043254717aac`.
+What was sampled, with commits, is in [`0029-evidence-files.txt`](0029-evidence-files.txt): 11.1 is the 379 files of corpus C that were read, the first of its 570, and 11.2 the 508 read of the second list. The SHA-256 of the two whole lists are `05f6164f4182cf1c57d1cda39c3bca737d97e755b61d789fed79a599ddbbd3fc` and `8f461941458acfe37920c72947d75f0661c86d998e639137350f043254717aac`.
 
 ## 12. Phase 2 as built
 
@@ -391,9 +391,9 @@ A review of `6f95dfd7` found faults, all reproduced and fixed, each with a test:
 
 - **One bad file stopped the whole run:** an encoding that refuses to decode, a number with thousands of digits, a notebook whose cells are null, a file name that isn't text. Each now costs its own findings. So does a fault of the linter's own, which is reported on the error stream with exit status 2. Pipes and links to nothing are skipped. A directory that can't be read is reported, with exit status 2.
 - **Exponential time.** Following a value through a frame filtered nine times over took 49 seconds. Each value is now followed once.
-- **L0101 and L0105 were wrong on common code.** All the shifts of a chain count together, so `x.shift(-1).shift(1)` is silent. The last sort of the rows decides which way they run, in place and by several keys too; rows reversed twice run forwards again. A date shifted with `freq=`, or an index, moves the timestamps and reads no other row. A price shifted with `freq=` is still L0101: it puts a later value on an earlier date.
-- **A signal times the next return, stored as a profit,** is a note: `df["pnl"] = df["signal"] * df["ret"].shift(-1)` judges the signal. It takes all three: a factor named like a return, a product, and a name that says profit. Without them it stays a warning.
-- **Names that hid a warning:** `futures` (the contracts) and `target_position` (what to hold) no longer count as labels.
+- **L0101 and L0105 were wrong on common code.** All the shifts of a chain count together, so `x.shift(-1).shift(1)` is silent. With a name among the amounts it is silent only if they cancel, or for `x.shift(n).shift(-1)`. The last sort of the rows decides which way they run, in place and by several keys too; rows reversed twice run forwards again. An index that is shifted moves its timestamps and reads no other row. A column shifted with `freq=`, of dates or of prices, still warns: assigned back, it puts a later row's value on an earlier date.
+- **A signal times the next return, stored as a profit,** is a note: `df["pnl"] = df["signal"] * df["ret"].shift(-1)` judges the signal. It takes all of these: a factor named like a return, times one named like a signal or a position, stored under a name that says profit and doesn't say signal, position or feature. Otherwise it stays a warning.
+- **Names that hid a warning:** `futures` (the contracts) and `target_position` (what to hold) no longer count as labels, and a frame called `fut` doesn't make its columns labels.
 - **Notes:** L0103 is silent only after a `dropna()` without arguments; L0104 only where the shift covers half the window; L0153 also sees `s = StandardScaler().fit(x)`, and trusts targets that are training rows.
 - **Output:** escape codes in a source are shown as text, and `--select ""` is refused.
 

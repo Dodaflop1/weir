@@ -27,9 +27,15 @@ df["signal"] = df["close"].shift(-1, freq="D")  # expect: L0101
 
 df["signal"] = df["close"].shift(1).shift(-3)  # expect: L0101
 df["signal"] = df["close"].shift(-h).shift(1)  # expect: L0101
+df["signal"] = df["close"].shift(lag).shift(-20)  # expect: L0101
+df["signal"] = df["close"].shift(-20).shift(lag)  # expect: L0101
+df["signal"] = df["close"].shift(lag).shift(-h)  # expect: L0101
 df["signal"] = df["close"][::-1].cumsum()[::-1].shift(-1)  # expect: L0101
 futures = pd.read_csv("futures.csv")
 futures["signal"] = futures["close"].shift(-1) > futures["open"]  # expect: L0101
+fut = pd.read_csv("nq.csv")
+fut["signal"] = fut["close"].shift(-1) > fut["open"]  # expect: L0101
+fut["target"] = fut["close"].shift(-1)  # expect: L0101 note
 target_position = np.sign(df["close"].shift(-1) - df["open"])  # expect: L0101
 df["target_weight"] = df["close"].shift(-1) > df["close"]  # expect: L0101
 again = df.sort_values("date", ascending=False)
@@ -42,8 +48,14 @@ tickers_down = df.sort_values(["ticker", "date"], ascending=[False, True])
 df["signal"] = tickers_down["close"].shift(-1)  # expect: L0101
 df["signal"] = df["size"] * df["ret"].shift(-1)  # expect: L0101
 df["pnl"] = df["signal"] * df["close"].shift(-1)  # expect: L0101
+df["strategy_signal"] = 1 * df["ret"].shift(-1)  # expect: L0101
+df["strategy_signal"] = df["signal"] * df["ret"].shift(-1)  # expect: L0101
+df["performance_feature"] = df["ret"].shift(-1) * df["volume"]  # expect: L0101
+df["performance_feature"] = df["ret"].shift(-1) * df["position"]  # expect: L0101
+df["pnl"] = df["ret"].shift(-1) * df["volume"]  # expect: L0101
 
 # --- this row's position times the next return
+df["pnl"] = np.sign(df["position"]) * df["ret"].shift(-1)  # expect: L0101 note
 df["pnl"] = df["signal"] * df["ret"].shift(-1)  # expect: L0101 note
 df["strategy_return"] = df["ret"].shift(-1) * df["signal"]  # expect: L0101 note
 
@@ -85,6 +97,7 @@ df["same"] = df["close"].shift(-1).shift(1)  # expect: none
 df["lag"] = df["close"].shift(2).shift(-1)  # expect: none
 df["same"] = df["close"].shift(-h).shift(h)  # expect: none
 df["lag"] = df["close"].shift(h).shift(-1)  # expect: none
+df["lag"] = df["close"].shift(-1).shift(h)  # expect: none
 df["change"] = df["close"].diff(-1).shift(1)  # expect: none
 down = pd.read_csv("down.csv")
 down.sort_values("date", ascending=False, inplace=True)
