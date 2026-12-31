@@ -26,7 +26,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from . import categories, checks, clock, engine_py, frames, index_order, orders, panel, ticks
+from . import categories, checks, clock, cs_checks, engine_py, frames, index_order, ledger, order_checks, orders, panel, scaling, ticks
 from .diagnostics import WeirWarning
 from .relative import from_opening, resampled, stats
 
@@ -1033,9 +1033,10 @@ class _Bars:
         self.written = list(written)
         self.empty = {n: orders.COLUMN_EMPTY[n] for n in self.names if n not in self.written}
         self.lanes = _Lanes(lanes)
+        self.paid = getattr(prog, "dividends", None) is not None
         reads = self._reads()
         self.shown_names = [n for n in self.names if n in reads]
-        more = ["volume", "delist"] + (["split", "open"] if prog.splits else [])
+        more = ["volume", "delist"] + (["split", "open"] if prog.splits else []) + (["dividend"] if self.paid else [])
         self.kept = _Kept([n for n in self.written if n in reads], more, single)
         self.previous = None  # each lane's last row: kept when the next one needs it
         self.equity = None if ends is None else _Equity(ends)
@@ -1043,9 +1044,11 @@ class _Bars:
         self.last_t = -1
         self.dc = _BarChecks(prog)
         self.is_strategy = isinstance(prog, orders.Strategy)
+        self.slots = max(2, scaling.slot_count(self.written)) if self.is_strategy else 0  # a bar's exits
         self.column = "equity" if single or not self.is_strategy else "account_equity"
         self.facts = _BrokerFacts(prog, lanes, labels) if self.is_strategy else None
-        self.needs_previous = prog.splits and not self.is_strategy  # a lot's price without an open
+        # a portfolio's: a lot's price without an open; a strategy's: the units a dividend is paid on
+        self.needs_previous = self.paid if self.is_strategy else prog.splits
         self.due = np.zeros(lanes, dtype=bool)
         self.counted = np.zeros(3, dtype=bool)  # which of a portfolio's counters have moved
         self.turnover, self.rebalances = [], []  # its turnover at each rebalance, and the times
@@ -1061,6 +1064,10 @@ class _Bars:
                     "delist_price", "delist_cost", "equity", "cash", "turnover", "rebalanced", "scaled", "clipped",
                     "shortfalls"}
         reads = {*orders._TRADE_COLUMNS, *orders._EXIT_QTY_COLUMNS, *orders.ACCOUNT_OUTPUTS}
+        if self.prog.ir.scaling:
+            reads |= {*orders.SCALED_FILL_COLUMNS}
+        if self.paid:
+            reads.add("position")
         if self.prog._account_params is not None:
             reads |= {*engine_py.ACCOUNT_OUTPUT_NAMES, "equity", "cash", "position"}
         return reads
@@ -1071,11 +1078,12 @@ class _Bars:
         cols |= {n: np.broadcast_to(np.float64(v), chunk.n) for n, v in self.empty.items()}
         bar, before = self.lanes.take(chunk.lane)
         row = chunk.base + np.arange(chunk.n)
-        extra = {"volume": chunk.volume, "delist": chunk.delist, "split": chunk.split, "open": chunk.open}
+        extra = {"volume": chunk.volume, "delist": chunk.delist, "split": chunk.split, "open": chunk.open,
+                 "dividend": chunk.dividend}
         extra = {k: np.full(chunk.n, np.nan) if v is None else v for k, v in extra.items()}
         mask = self._strategy_rows(cols, extra, chunk) if self.is_strategy else self._portfolio_rows(cols, extra, chunk)
         if self.needs_previous:
-            hit = np.flatnonzero(mask)
+            hit = np.flatnonzero(extra["dividend"] != 0.0) if self.is_strategy else np.flatnonzero(mask)
             mask[before[hit][before[hit] >= 0]] = True
             self._keep_previous(chunk.lane[hit[before[hit] < 0]])
         at = np.flatnonzero(mask)
@@ -1099,8 +1107,12 @@ class _Bars:
     def _strategy_rows(self, cols, extra, chunk) -> np.ndarray:
         """A strategy's: its fills, exits that were due and filled nothing, splits, and what the account rules' report
         reads. Flags that can be set on every row (an entry refused, say) are counted by ``_BrokerFacts`` instead."""
-        fill = ~(np.isnan(cols["entry_price"]) & np.isnan(cols["exit_price"]) & np.isnan(cols["exit2_price"]))
+        fill = ~np.isnan(cols["entry_price"])
+        for i in range(self.slots):
+            fill |= ~np.isnan(cols[scaling.slot_names(i)[0]])
         mask = fill | (extra["split"] != 1.0) if self.prog.splits else fill
+        if self.paid:
+            mask |= extra["dividend"] != 0.0
         due = ((cols["exit_qty"] == 0.0) | (cols["exit2_qty"] == 0.0)) & ~mask
         if due.any():
             due = self._first_due(due, mask, chunk.lane)
@@ -1149,6 +1161,8 @@ class _Bars:
         mask = ~(np.isnan(cols["fill_qty"]) & np.isnan(cols["delist_qty"]))
         if self.prog.splits:
             mask |= extra["split"] != 1.0
+        if self.paid:
+            mask |= extra["dividend"] != 0.0
         if chunk.n:
             at = chunk.first_rows
             keep = np.zeros(len(at), dtype=bool)
@@ -1218,9 +1232,10 @@ class _Bars:
         k, prog = self.kept.done(), self.prog
         k.cols |= {n: np.full(len(k.row), v) for n, v in self.empty.items() if n in self.shown_names}
         split = k.extra["split"] if prog.splits else None
+        paid = {"dividend": k.extra["dividend"]} if self.paid else {}
         if self.is_strategy and self.single:
             bars = pd.DataFrame(k.cols, columns=self.shown_names, index=k.time)
-            res = orders.Result(bars, prog, split=split)
+            res = orders.Result(bars, prog, split=split, **paid)
             res.trades["entry_bar"] = k.bar[res.trades["entry_bar"].to_numpy(dtype=np.intp)]
             res.trades["exit_bar"] = k.bar[res.trades["exit_bar"].to_numpy(dtype=np.intp)]
             if res.open_trade is not None:
@@ -1246,10 +1261,11 @@ class _Bars:
             from .portfolio import PortfolioResult
             absent = [(int(np.searchsorted(times, f[0])), *f[1:]) for f in absent]
             more = {} if split is None else {"split": split, "open_": k.extra["open"]}
-            self.shown = PortfolioResult(bars, prog, t, k.lane, labels, time, absent_fills=absent, **more)
+            self.shown = PortfolioResult(bars, prog, t, k.lane, labels, time, absent_fills=absent, **more, **paid)
             return self.shown
         g = panel.Grid(t, k.lane, labels, times.astype(np.float64))
-        res = self.shown = orders.PanelResult(bars, prog, SimpleNamespace(level0=time, index=index), g, split=split)
+        res = self.shown = orders.PanelResult(bars, prog, SimpleNamespace(level0=time, index=index), g, split=split,
+                                             **paid)
         lane = {label: j for j, label in enumerate(labels)}
         if len(res.trades):
             of = np.array([lane[v] for v in res.trades["instrument"]], dtype=np.intp)
@@ -1327,6 +1343,10 @@ class _BrokerFacts:
         self.gaps: dict = {}
         self.stop_limits = [0, None]
         self.capacity = {"starved": 0, "over_cap": 0}
+        self.flags = {n: [0, None] for n in (*(orders.SIZING_WARNINGS if strategy.ir.sizing else ()),
+                                             *(("leg_merged",) if strategy.ir.scaling else ()))}
+        self.entered, self.rows = False, 0
+        self.stops = order_checks.Stops(strategy, lanes)
         self.last_open = np.full(lanes, np.nan)  # each lane's last `open_volume`, which caps its next open
         self.rules = None
         self.last_us = np.full(lanes, np.nan)
@@ -1345,9 +1365,17 @@ class _BrokerFacts:
             return
         label = lambda i: int(row[i]) if chunk.time is None else chunk.time[i]  # noqa: E731
         s = self.s
+        full = label if self.labels is None else lambda i: (chunk.time[i], self.labels[chunk.lane[i]])
         hit = np.flatnonzero(cols["stop_limit_refused"] != 0.0)
         if len(hit):
-            self.stop_limits = [self.stop_limits[0] + len(hit), self.stop_limits[1] if self.stop_limits[0] else label(hit[0])]
+            self.stop_limits = [self.stop_limits[0] + len(hit), self.stop_limits[1] if self.stop_limits[0] else full(hit[0])]
+        for name, was in self.flags.items():
+            hit = np.flatnonzero(cols[name] != 0.0)
+            if len(hit):
+                was[:] = was[0] + len(hit), was[1] if was[0] else full(hit[0])
+        self.rows += chunk.n
+        self.entered = self.entered or bool((~np.isnan(cols["entry_price"])).any())
+        self.stops.take(cols, chunk.lane, row, label)
         if s.capacity is not None:
             self._capacity(chunk, cols, before)
         if s._account_params is not None:
@@ -1424,6 +1452,14 @@ class _BrokerFacts:
         s, level = self.s, engine_py._user_stacklevel()
         if self.stop_limits[0]:
             orders._say_stop_limits(s, *self.stop_limits, level + 1)
+        self.stops.warn(level + 1)
+        if self.rows and not self.entered:
+            order_checks.warn_dead_entry(s, level + 1)
+        for name, (count, first) in self.flags.items():
+            if count and name == "leg_merged":
+                scaling.say_merged(s, count, first, level + 1)
+            elif count:
+                orders._say_sizing(s, name, count, first, level + 1)
         if self.series:
             facts = {**self.cost, "held": sum(h[0] for h in self.held.values()),
                      "longest": max((h[2] for h in self.held.values()), default=0),
@@ -1498,6 +1534,30 @@ class _TfChecks:
             if count:
                 engine_py.say_straddling(params, count, first, engine_py._user_stacklevel() + 1)
                 return
+
+
+class _Groups:
+    """W0921 and W0922 (design 0024, D11) from chunk to chunk: no chunk splits a timestamp, so none splits a group."""
+
+    def __init__(self, prog):
+        self.prog = prog
+        self.found, self.names = {}, {}
+
+    def take(self, chunk, hidden) -> None:
+        row = chunk.base + np.arange(chunk.n) if chunk.labels is None else chunk.t
+        for case, (groups, first) in cs_checks.tally(self.prog.ir, hidden, row).items():
+            was = self.found.get(case)
+            if was is None:
+                self.found[case] = groups, first
+                r = int(np.flatnonzero(row == first)[0])
+                self.names[first] = f"row {first}" if chunk.time is None else str(chunk.time[r])
+            else:
+                for k, n in groups.items():
+                    was[0][k] = was[0].get(k, 0) + n
+
+    def warn(self, level) -> None:
+        for message in cs_checks.texts(self.prog.name, self.prog.ir, self.found, self.names.__getitem__):
+            warnings.warn(message, WeirWarning, stacklevel=level)
 
 
 # --- the outputs, row by row --------------------------------------------------------------------------------
@@ -1612,7 +1672,7 @@ class _Chunk:
     what its outputs are indexed by."""
 
     __slots__ = ("n", "base", "t", "lane", "time", "own", "us", "cols", "arrays", "checks", "volume", "delist", "split",
-                 "open", "bar_us", "bar_clock", "labels", "kind", "level_names", "absent", "first_rows", "names_of")
+                 "dividend", "open", "bar_us", "bar_clock", "labels", "kind", "level_names", "absent", "first_rows", "names_of")
 
     def let_go(self) -> None:
         for slot in self.__slots__:
@@ -1650,6 +1710,13 @@ def not_in_chunks(prog, cols) -> None:
                         "outputs: save them with `to_parquet`")
 
 
+def _file_source(source) -> _Parquet | None:
+    """The files a source reads, also as ``weir.chunks(weir.read_parquet(f))``; None for frames."""
+    while isinstance(source, Chunks) and not isinstance(source, _Parquet):
+        source = source._iterable
+    return source if isinstance(source, _Parquet) else None
+
+
 def _check_out(out, source) -> None:
     """Refuse an ``out=`` that can't be written, or that would replace the data being read."""
     folder = os.path.dirname(os.path.abspath(out))
@@ -1657,9 +1724,8 @@ def _check_out(out, source) -> None:
         raise IsADirectoryError(f"out= names a folder, {out!r}: give the path of the file to write in it")
     if not os.path.isdir(folder):
         raise FileNotFoundError(f"out= names a file in a folder that doesn't exist: {folder!r}")
-    while isinstance(source, Chunks) and not isinstance(source, _Parquet):  # `weir.chunks(weir.read_parquet(f))`
-        source = source._iterable
-    if not isinstance(source, _Parquet):
+    source = _file_source(source)
+    if source is None:
         return
     for path in (out, out + ".partial"):
         if os.path.exists(path) and any(os.path.samefile(path, f) for f in source._files):
@@ -1685,6 +1751,9 @@ def backtest(prog, source, engine, cols):
     if out is not None and not isinstance(source, _Parquet):
         import pyarrow.parquet  # noqa: F401  (a missing pyarrow says so before anything runs)
     _refuse(prog, cols)
+    file = _file_source(source)
+    if file is not None:
+        ledger.refuse_files(prog, [*file._files, *([file._path] if isinstance(file._path, str) else [])])
     program = prog._program(_engine(engine, prog.ir))
     run = _Run(prog, program, source, cols.get("actions"), out, bool(keep))
     return run.backtest()
@@ -1713,7 +1782,7 @@ class _Run:
         self.placed = False  # whether a panel's splits come from `actions=`
 
     def _actions(self, table):
-        """``actions=`` of a program whose broker splits, read whole (D8): each split's effective time, ratio and
+        """``actions=`` of a program whose broker splits, read whole (D8): each event's effective time and
         instrument."""
         self.split_events = None
         if table is None:
@@ -1721,8 +1790,7 @@ class _Run:
         from . import actions
         actions.events(table)  # the checks and W0911, once
         self.split_events = ev = orders._quiet_events(table)
-        return (actions.effective_us(ev), np.asarray(ev["split"], dtype=np.float64),
-                ev["instrument"].to_numpy() if "instrument" in ev else None)
+        return actions.effective_us(ev), ev["instrument"].to_numpy() if "instrument" in ev else None
 
     # --- reading ---------------------------------------------------------------------------------------------
     def _wanted(self) -> set | None:
@@ -1730,11 +1798,11 @@ class _Run:
         names = {n for n, _ in self.prog.inputs}
         schema = self.source.schema
         if schema is not None and any(n not in schema.names for n, ty in self.prog.inputs
-                                      if not ty.is_time and n not in (orders.SPLIT_INPUT, "_delist")):
+                                      if not ty.is_time and n not in (*orders.action_inputs(self.prog), "_delist")):
             return None  # read everything, so that the error lists what there is
         if not self.panel:
             names.add("instrument")  # W0939 counts them
-        return names | {checks.VOLUME, orders.SPLIT_INPUT, "_delist"} if self.fills else names
+        return names | {checks.VOLUME, orders.SPLIT_INPUT, orders.CASH_INPUT, "_delist"} if self.fills else names
 
     def backtest(self):
         if isinstance(self.source, _Parquet):
@@ -1856,9 +1924,9 @@ class _Run:
                     if name in piece.cols and not _is_numbers(piece.cols[name]):
                         _read_twice(self.source, prog, LABELS_TWICE)
             cols = _coded(piece, _category_columns(prog), self.categories)
-            if self.splits and orders.SPLIT_INPUT not in piece.cols:
-                at = self._bar_us(piece, us)
-                cols[orders.SPLIT_INPUT] = self._split(at, split_last, None)
+            if missing := [n for n in orders.action_inputs(prog) if n not in piece.cols]:
+                at = self._bar_us(piece, us, missing[0])
+                cols |= {n: self._derived(n, at, split_last, None) for n in missing}
                 split_last = float(at[-1]) if len(at) else split_last
             with _counted_from(base):
                 layout = prog._prepare_single(piece.frame, cols)
@@ -1883,11 +1951,11 @@ class _Run:
         """What the bar checks and the trades read of one instrument's inputs."""
         prog = self.prog
         c.checks = layout.cache.get("checks")
-        c.volume = c.delist = c.split = c.open = c.bar_us = c.bar_clock = c.names_of = None
+        c.volume = c.delist = c.split = c.dividend = c.open = c.bar_us = c.bar_clock = c.names_of = None
         if not self.fills:
             return
         by_name = dict(zip([n for n, _ in prog.inputs], layout.arrays))
-        c.split = by_name.get(orders.SPLIT_INPUT)
+        c.split, c.dividend = by_name.get(orders.SPLIT_INPUT), by_name.get(orders.CASH_INPUT)
         if self.is_portfolio and c.split is not None:
             c.open = _in_prices(by_name["open"], dict(prog.inputs)["open"].tick)
         if c.checks is None:
@@ -1903,25 +1971,21 @@ class _Run:
             c.names_of = piece.time
             c.bar_us = piece.time.asi8 if piece.dated else None
 
-    def _bar_us(self, piece, us):
+    def _bar_us(self, piece, us, missing):
         from . import actions
         if self.actions is None:
-            raise orders.MissingActionsError(f"`{self.prog.name}` rescales across splits (design 0020): "
-                                             f"{orders.SPLIT_NEEDED}")
+            raise orders._missing_actions(self.prog, missing)
         actions.of_one(self.split_events)
         return us if us is not None else orders._bar_times_us(self.prog, piece.frame, {})
 
-    def _split(self, us, last, lane):
-        """Each row's split from ``actions=``, on one lane's rows at ``us``, the one before them at ``last``
-        (``actions.split_rows``: an action in a gap goes to the next row)."""
-        from . import actions
-        eff, q, inst = self.actions
-        if lane is not None and inst is not None:
-            mine = panel.named(inst, lane)
-            eff, q = eff[mine], q[mine]
+    def _derived(self, name, us, last, lane):
+        """The broker's input ``name`` (``_split`` or ``_cash``) from ``actions=``, on one lane's rows at ``us``, the
+        one before them at ``last`` (``actions.split_rows``: an action in a gap goes to the next row)."""
+        eff, inst = self.actions
+        mine = slice(None) if lane is None or inst is None else panel.named(inst, lane)
         if last is None:
-            return actions.split_rows(us, eff, q)
-        return actions.split_rows(np.r_[last, us], eff, q)[1:]
+            return orders._derived_rows(name, us, eff, self.split_events, mine)
+        return orders._derived_rows(name, np.r_[last, us], eff, self.split_events, mine)[1:]
 
     def _start_panel(self, first):
         prog = self.prog
@@ -1986,8 +2050,8 @@ class _Run:
             for name, _ in prog.inputs:
                 if name in long.src:
                     long.src[name] = frames.one_column(long.src[name], name)
-            if self.splits and orders.SPLIT_INPUT not in long.src:
-                long.src[orders.SPLIT_INPUT] = self._panel_splits(us, lane, last)
+            if missing := [name for name in orders.action_inputs(prog) if name not in long.src]:
+                long.src.update(self._panel_actions(missing, us, lane, last))
                 last[lane] = us
             with _counted_from(base):
                 for name, was in time_last.items():  # the rows' checks, before `_panel_arrays`' own on this chunk
@@ -2003,13 +2067,15 @@ class _Run:
             dates = checks._is_datetime(piece.own)  # with the unit of the whole index
             c.own = piece.time if self.fills or dates else piece.own
             c.labels, c.kind, c.level_names = pre.labels, piece.kind, piece.names
-            c.checks = c.volume = c.delist = c.split = c.open = c.bar_us = c.bar_clock = c.names_of = None
+            c.checks = c.volume = c.delist = c.split = c.dividend = c.open = c.bar_us = c.bar_clock = c.names_of = None
             if self.fills:
                 if prog._fills_bars:
                     c.checks = checks.DataChecks(long.src, prog._price_inputs(), checks.Where.of_panel(long, g))
                     c.volume, c.delist = c.checks.volume, c.checks.delist
                 if self.splits:
                     c.split = np.asarray(long.src[orders.SPLIT_INPUT], dtype=np.float64)
+                    if orders.CASH_INPUT in orders.action_inputs(prog):
+                        c.dividend = np.asarray(long.src[orders.CASH_INPUT], dtype=np.float64)
                     c.open = np.asarray(frames.as_float64(long.src["open"], "open"))
             rows += int(new.sum())
             piece = long = g = arrays = us = lane = codes = t = None
@@ -2019,21 +2085,21 @@ class _Run:
             self.before.rows = -1
         self._same_rows(seen)
 
-    def _panel_splits(self, us, lane, last):
+    def _panel_actions(self, names, us, lane, last) -> dict:
         if self.actions is None:
-            raise orders.MissingActionsError(f"`{self.prog.name}` rescales across splits (design 0020): "
-                                             f"{orders.SPLIT_NEEDED}")
+            raise orders._missing_actions(self.prog, names[0])
         if not self.placed:
             from . import actions
             self.placed = True
             actions.of_many(self.split_events)
             actions.strangers(self.split_events, self.labels)
-        out = np.ones(len(us))
-        inst = self.actions[2]
+        out = {n: np.full(len(us), 1.0 if n == orders.SPLIT_INPUT else 0.0) for n in names}
+        inst = self.actions[1]
         for j in np.unique(lane).tolist():
             if inst is None or panel.named(inst, self.labels[j]).any():
                 at = np.flatnonzero(lane == j)
-                out[at] = self._split(us[at], None if np.isnan(last[j]) else last[j], self.labels[j])
+                for n in names:
+                    out[n][at] = self._derived(n, us[at], None if np.isnan(last[j]) else last[j], self.labels[j])
         return out
 
     def _lane_order(self, us, lane, was, base, name) -> None:
@@ -2057,6 +2123,7 @@ class _Run:
         if self.fills:
             self.bars = _Bars(self.prog, self.names, self.written, max(self.lanes, 1), self.labels, not self.panel, ends)
         self.count = 0
+        self.groups = _Groups(self.prog)
 
     def _step(self, chunk) -> None:
         if self.tf.any:
@@ -2071,6 +2138,9 @@ class _Run:
         else:
             out = self.run.run(chunk.arrays)
         chunk.arrays = None
+        if self.prog.ir.hidden:  # design 0024: the group sizes, after the program's own outputs
+            self.groups.take(chunk, out[self.prog.ir.n_outputs:])
+            out = out[:self.prog.ir.n_outputs]
         if self.rows_out.keep or self.rows_out.path is not None:
             self.rows_out.take(chunk, self.prog._pad(out) if self.is_strategy else out)
         if self.bars is not None:
@@ -2087,6 +2157,7 @@ class _Run:
                 warnings.simplefilter("always")
                 ticks.warn_overflow(count, first, prog.ir.lots)
             warnings.warn(str(got[0].message), RuntimeWarning, stacklevel=level)
+        self.groups.warn(level)
         res = ChunkedResult.__new__(ChunkedResult)
         res.program, res.rows, res.overflows = prog, self.count, count
         res.instruments = None if self.labels is None else list(self.labels)
@@ -2135,7 +2206,7 @@ class _Run:
                              delist=k.extra["delist"] if not np.isnan(k.extra["delist"]).any() else None)
         if self.is_strategy:
             return checks.strategy_fills(k.cols.__getitem__, dc, self.prog.capacity,
-                                         exit2="exit2_price" in self.prog._broker_names)
+                                         slots=scaling.slot_count(self.prog._broker_names))
         return checks.portfolio_fills(res._inner.bars, dc)
 
     def _first_kept(self, rows) -> int:

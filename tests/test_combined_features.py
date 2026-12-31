@@ -3,6 +3,7 @@ of the merges after 0.9.0)."""
 
 import functools
 import os
+import random
 import sys
 import tempfile
 import unittest
@@ -15,7 +16,11 @@ import pandas as pd
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import test_broker_dividends as dv  # noqa: E402
+import test_chunked as tc  # noqa: E402
 import test_scaling as sc  # noqa: E402
+import test_sizing as sz  # noqa: E402
+import test_stressed_broker as sb  # noqa: E402
 import test_trade_state as ts  # noqa: E402
 import weir  # noqa: E402
 from test_broker_dividends import ENGINES, quiet, same, swept, with_dividends  # noqa: E402
@@ -260,6 +265,155 @@ class CrossSectionsOfLabels(unittest.TestCase):
             self.assertEqual({d.code for d in e.exception.diagnostics}, {"W0108"})
 
 
+class InChunks(unittest.TestCase):
+    """0032: whatever the other designs keep (a delay's line, a resting part or leg, the trade's own values, a dividend
+    due in a gap between two chunks) goes on in the next chunk, and what they write is in the ``ChunkedResult``: the
+    whole backtest's bits and warnings, on both engines."""
+
+    def corpus(self, cases, codes=(), most=(1, 9, 80), engines=ENGINES):
+        rng, said, trades, programs = random.Random(3), set(), 0, []
+        for k, (label, s, df) in enumerate(cases):
+            e, df = engines[k % len(engines)], tc.by_time(df) if isinstance(df.index, pd.MultiIndex) else df
+            with self.subTest(label, engine=e):
+                said |= {w[:5] for w in tc.told(s.backtest, df, engine=e)[1]}
+                whole = tc.compare(self, s, df, rng, e, freqs=("B",), most=most[k % len(most)])
+                trades += len(getattr(whole, "trades", ()))
+            programs.append(s)
+        self.assertLessEqual(set(codes), said)
+        return trades, programs
+
+    def test_dividends_with_sizes_trades_parts_and_legs(self):
+        n, _ = self.corpus([(label, s, df) for label, _, s, df in dividend_cases()], {"W0953", "W0956"})
+        self.assertGreater(n, 500)
+
+    def test_scaling_and_the_trade(self):
+        n, made = self.corpus([(sp["seed"], s, df) for sp, s, df, _ in sc.corpus()[:36] + sc.panel_corpus()[:10]])
+        self.assertGreater(n, 500)
+        self.assertGreater(sum("exit3_price" in s.bar_columns for s in made), 5)
+        self.corpus([(sp["seed"], *runs["read"][:2]) for sp, _, runs in ts.corpus()[:20]])
+        self.corpus([(sp["seed"], runs["read"], df) for sp, df, runs in ts.panel_corpus()[:8]])
+
+    def test_sizes(self):
+        self.corpus([(sp["seed"], s, df) for sp, s, df, _ in sz.single_corpus()[:20]]
+                    + [(seed, s, df) for seed, s, df, _ in sz.wide_corpus()[:20] + sz.panel_corpus()[:10]],
+                    {"W0952", "W0953", "W0954"})
+
+    def test_dividends_and_splits(self):
+        self.corpus([c[:3] for c in dv.corpus()])
+        rng = np.random.default_rng(6)
+        for seed in range(12):
+            df, r = dv.pf_panel(6_500 + seed, False)
+            df = with_dividends(dv.pf_split(df, r, n=3, qs=(2.0, 3.0, 0.25, 1.0 / 3.0)), rng)
+            self.corpus([(seed, dv.paying_pf(seed, lots=seed % 3 != 2, tick=None), df)])
+
+    def test_dividends_from_an_actions_table(self):
+        """The first row of a chunk takes the dividends and splits due since the last row of the one before."""
+        def rules(t: Time, open: Price, high: Price, low: Price, close: Price):
+            return Orders(entry=where(close > rolling_mean(close, 5), 1.0, -1.0), when_in_position="reverse")
+
+        def held(open: Price, close: Price):
+            return Weights(where(close > rolling_mean(close, 5), 0.5, 0.0))
+        one = weir.Strategy(rules, "one", size=units(100), dividends="cash", capital=1e6)
+        many = weir.Strategy(rules, "many", size=units(100), dividends="cash", capital=1e6, sleeves=2)
+        pf = portfolio(dividends="cash")(held)
+        rng = np.random.default_rng(2)
+        for seed in range(6):
+            a, b = (bars(80, seed=seed + j)[rng.random(80) > 0.4] for j in (0, 50))
+            days = pd.date_range("2026-01-03", periods=90, freq="D", tz="UTC")
+            table = pd.concat([pd.DataFrame({"effective": days[np.sort(rng.choice(90, 14, replace=False))],
+                                             "kind": ["dividend", "dividend", "split", "dividend", "dividend"] * 2 + ["dividend"] * 4,
+                                             "value": [0.5, 0.25, 2.0, 1.0, 0.75] * 2 + [0.5] * 4, "instrument": name})
+                               for name in "AB"], ignore_index=True)
+            long = pd.concat([a.assign(symbol="A"), b.assign(symbol="B")])
+            long = long.set_index([long.index, "symbol"]).sort_index()
+            for e in ENGINES:
+                for s, df, acts in ((one, a, table[table["instrument"] == "A"].drop(columns="instrument")),
+                                    (many, long, table), (pf, long, table)):
+                    with self.subTest(seed=seed, engine=e, name=s.name):
+                        whole = tc.compare(self, s, df, random.Random(seed), e, most=3, cols={"actions": acts})
+                        self.assertGreater((whole.trades["dividends"] != 0.0).sum(), 1)
+
+    def test_a_cut_inside_a_delay_and_a_worst_fill(self):
+        def late(cases):
+            for k, (name, s, df) in enumerate(cases):
+                for how in ({"delay": 1 + k % 5}, {"worst_fill": True}, {"delay": 2, "worst_fill": True}):
+                    try:
+                        yield (name, *how.items()), quiet(s._stressed, **how), df
+                    except ValueError:  # what no stress takes
+                        continue
+        made = [*late(sb.cases()[::3] + sb.panel_cases() + sb.account_cases()[::3] + sb.margin_cases()[::3])]
+        self.assertGreater(len(made), 40)
+        self.corpus(made, most=(1, 3, 40))
+        paid = [(label, s, df) for label, s, df, _ in dv.corpus()][::4]
+        self.corpus(late(paid), most=(1, 3))
+
+    def test_every_cut_of_a_trade_in_parts(self):
+        """Two chunks, cut at every row: inside the legs, the part, the add, the exit that waits for volume and the pay
+        date."""
+        def rules(t: Time, open: Price, high: Price, low: Price, close: Price, trade: weir.Trade):
+            return Orders(entry=where(close > lag(close, 2), 1.0, 0.0), pyramiding=3, stop=from_entry(-0.04),
+                          exit=weir.part(where(trade.bars == 4.0, 0.5, 0.0)),
+                          target=[leg(from_entry(0.01), 0.5), leg(from_entry(0.03))])
+
+        def thin(t: Time, open: Price, high: Price, low: Price, close: Price, volume: weir.Volume, trade: weir.Trade):
+            return Orders(entry=where(close > lag(close, 2), 1.0, 0.0), exit=trade.bars >= 5.0)
+        df = bars(40, seed=8, volume=np.where(np.arange(40) % 5 < 2, 2000.0, 300.0), _split=1.0, _cash=0.0)
+        df.iloc[10::7, -1] = 0.5
+        df.iloc[23, -2] = 2.0
+        for name, make, opts in (("parts", rules, {}), ("thin", thin, {"capacity": weir.Capacity(0.1, impact=0.1)})):
+            s = weir.Strategy(make, name, size=units(100), dividends="cash", **opts)
+            for e in ENGINES:
+                whole, said = tc.told(s.backtest, df, engine=e)
+                self.assertTrue(((whole.trades["exit_fills"] > 1) & (whole.trades["dividends"] != 0.0)).any())
+                for k in range(1, len(df)):
+                    with self.subTest(k, name=name, engine=e):
+                        res, got = tc.told(s.backtest, weir.chunks([df.iloc[:k], df.iloc[k:]]), engine=e, keep=True)
+                        self.assertEqual(got, said)
+                        tc.exact(self, res.outputs, whole.bars, "bars")
+                        tc.exact(self, res.trades, whole.trades, "trades")
+                        self.assertEqual(repr(res.open_trade), repr(whole.open_trade))
+
+    def test_research_operators(self):
+        """0024's operators, whose hidden group sizes are counted chunk by chunk and are in no output."""
+        import test_cross_section as cross
+        import test_cs_research as cr
+        self.corpus([(seed, cr.random_signal(seed), cross.program_panel(seed)) for seed in range(60)
+                     if len(cross.program_panel(seed))], {"W0921"})
+
+        def resid(close: Price, size: Ratio, sector: Category):
+            return weir.cs_winsorize(weir.cs_residual(close / lag(close, 1) - 1.0, size, absorb=sector), 0.1)
+
+        def book(open: Price, close: Price, size: Ratio, sector: Category):
+            r = weir.cs_residual(close / lag(close, 1) - 1.0, size, absorb=sector)
+            return Weights(where(weir.cs_bucket(r, 3) == 3, 0.2, 0.0))
+        df = CrossSectionsOfLabels().panel()
+        df.loc[df.index.get_level_values(0) == df.index[90][0], "size"] = 1.0  # collinear with the constant
+        for e in ENGINES:
+            self.corpus([("signal", weir.Signal(resid, "resid"), df), ("book", portfolio(book), df)], {"W0922"},
+                        engines=[e])
+
+    def test_the_order_checks(self):
+        """W0949 and W0957 on their own tests' strategies."""
+        import test_order_checks as oc
+        seen, plain = [], oc.told
+
+        def told(s, df, engine=None):
+            out = plain(s, df, engine)
+            for most in (1, 2, 5):
+                with warnings.catch_warnings(record=True) as w:
+                    warnings.simplefilter("always")
+                    s.backtest(weir.chunks(tc.cut(df, random.Random(most), most)), engine=engine)
+                self.assertEqual([str(x.message) for x in w if str(x.message)[:5] in ("W0949", "W0957")], out)
+            seen.extend(m[:5] for m in out)
+            return out
+        with mock.patch.object(oc, "told", told):
+            suite = unittest.defaultTestLoader.loadTestsFromModule(oc)
+            got = unittest.TestResult()
+            suite.run(got)
+        self.assertEqual([e[1][-900:] for e in got.failures + got.errors], [])
+        self.assertGreater(min(seen.count("W0949"), seen.count("W0957")), 5)
+
+
 class TrackedDatasets(unittest.TestCase):
     """0027's ledger and locked holdout with the runs that 0030 and 0031 add."""
 
@@ -288,6 +442,25 @@ class TrackedDatasets(unittest.TestCase):
             fills = SimBroker().fills(held, log[:200])
             reconcile(held, log[:200], fills)
             self.assertEqual(len(ds.ledger.entries()), n)  # a check of what traded, not a trial
+
+    def test_a_tracked_file_is_not_read_in_chunks(self):
+        """REHEARSAL: 0032's result has no returns to record, and nothing would keep the holdout's rows out."""
+        @strategy(size=units(10))
+        def held(open: Price, high: Price, low: Price, close: Price):
+            return Orders(entry=where(close > rolling_mean(close, 5), 1.0, -1.0))
+        for beside in (True, False):
+            with self.subTest(beside=beside), tempfile.TemporaryDirectory() as d:
+                path = os.path.join(d, "bars.parquet")
+                bars(300).drop(columns="t").to_parquet(path)
+                self.assertGreater(held.backtest(weir.read_parquet(path)).rows, 0)
+                ds = weir.dataset(path, track=True, holdout="2026-09-01", who="x",
+                                  **({} if beside else {"ledger_dir": os.path.join(d, "records")}))
+                n = len(ds.ledger.entries())
+                for source in (weir.read_parquet(path), weir.read_parquet([path]),
+                               weir.chunks(weir.read_parquet(path))):
+                    with self.assertRaisesRegex(ValueError, "bars.parquet is a tracked dataset"):
+                        held.backtest(source)
+                self.assertEqual(len(ds.ledger.entries()), n)
 
 
 if __name__ == "__main__":

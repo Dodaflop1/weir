@@ -4360,27 +4360,35 @@ def _say_stop_limits(strategy, count, first, stacklevel) -> None:
                   WeirWarning, stacklevel=stacklevel)
 
 
+# W0952 to W0954 (design 0036, phase 3): the broker's column that counts each, its code and what it says
+SIZING_WARNINGS = {
+    "size_invalid": ("W0952", "not placed because the size was NaN, zero, negative or infinite, or the lot wasn't a "
+                              "positive decimal, when it was decided (design 0036, D4)"),
+    "size_zero": ("W0953", "whose size rounded to 0 lots: each placed nothing (design 0036, D5)"),
+    "cash_short": ("W0954", "sized at the decision that cost more at the fill than the account's cash: the price moved "
+                            "up after the size was fixed, or the size is larger than the account (design 0036, D5)")}
+
+
 def _warn_sizing(strategy, bars, stacklevel=3) -> None:
     """Design 0036, phase 3's runtime warnings, each once per backtest with the count and the first bar: W0952 (entries
     not placed because their size was NaN, 0, negative or infinite), W0953 (entries rounded to 0 lots), W0954
     (decision-sized buys that cost more than the cash)."""
+    index = bars.index
+    for col in SIZING_WARNINGS:
+        hit = np.flatnonzero(bars[col].to_numpy(dtype=float) != 0.0)
+        if len(hit):
+            first = index[hit[0]] if index is not None and type(index).__name__ != "RangeIndex" else int(hit[0])
+            _say_sizing(strategy, col, len(hit), first, stacklevel + 1)
+
+
+def _say_sizing(strategy, col, count, first, stacklevel) -> None:
+    """One of ``_warn_sizing``'s, from the number of entries and the first one's bar."""
     import warnings
 
     from .diagnostics import WeirWarning
-    index = bars.index
-    for col, code, text in (
-            ("size_invalid", "W0952", "not placed because the size was NaN, zero, negative or infinite, or the lot "
-                                      "wasn't a positive decimal, when it was decided (design 0036, D4)"),
-            ("size_zero", "W0953", "whose size rounded to 0 lots: each placed nothing (design 0036, D5)"),
-            ("cash_short", "W0954", "sized at the decision that cost more at the fill than the account's cash: the "
-                                    "price moved up after the size was fixed, or the size is larger than the "
-                                    "account (design 0036, D5)")):
-        hit = np.flatnonzero(bars[col].to_numpy(dtype=float) != 0.0)
-        if not len(hit):
-            continue
-        first = index[hit[0]] if index is not None and type(index).__name__ != "RangeIndex" else int(hit[0])
-        warnings.warn(f"{code}: `{strategy.name}` had {len(hit)} entr{'y' if len(hit) == 1 else 'ies'} (the first at "
-                      f"{first}) {text}", WeirWarning, stacklevel=stacklevel)
+    code, text = SIZING_WARNINGS[col]
+    warnings.warn(f"{code}: `{strategy.name}` had {count} entr{'y' if count == 1 else 'ies'} (the first at {first}) {text}",
+                  WeirWarning, stacklevel=stacklevel)
 
 
 def _held_runs(held) -> tuple:

@@ -2257,6 +2257,7 @@ def _register(ds, everything) -> None:
     parts = [everything.cut(keep) for keep in (seen, ~seen, everything.us > _us(m["to"])) if keep.any()]
     entry._samples = [_sample(part, m["id"]) for part in parts]
     entry._times = None if everything.instruments is not None else everything.us
+    entry._file = os.path.realpath(getattr(ds._read, "path", key))
     if not _LOOKING[0] and not known:
         ds._store.append(_switched(False))
 
@@ -2371,6 +2372,19 @@ def _given(data, cols) -> tuple:
             return _Rows(frame, us, time_column=times[0], untimed=True), None
         return None, frame
     return None, None
+
+
+def refuse_files(program, paths) -> None:
+    """REHEARSAL: refuse a backtest read in chunks (design 0032) from a tracked dataset's file. The run keeps neither the
+    rows nor the returns a ledger line is made of, and nothing would hold back the locked holdout's rows. A dataset is
+    known by the ledger beside its file, or because it is open."""
+    if _skipped(program) or not _LOOKING[0]:
+        return
+    known = {ds._file for ds in _still_open()}
+    for path in paths:
+        if os.path.realpath(path) in known or os.path.exists(os.path.join(path + ".weir", "ledger.jsonl")):
+            raise ValueError(f"{os.path.basename(path)} is a tracked dataset, and a backtest in chunks can't be recorded in its "
+                             "ledger, nor keep its holdout locked: use `weir.dataset(...)`, which loads it whole")
 
 
 def _holds(rows, sample, salt) -> bool:
