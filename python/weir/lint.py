@@ -19,6 +19,7 @@ import ast
 import bisect
 import fnmatch
 import functools
+import gc
 import io
 import json
 import os
@@ -392,9 +393,25 @@ def _language(book) -> str:
     return "python"
 
 
+def _without_gc(function):
+    """Python's garbage collector looks through a long file's tree again and again as it grows, a fifth of the time, and
+    finds nothing: it waits until the file is done."""
+    @functools.wraps(function)
+    def run(*args):
+        if not gc.isenabled():
+            return function(*args)
+        gc.disable()
+        try:
+            return function(*args)
+        finally:
+            gc.enable()
+    return run
+
+
 class _File:
     """A file's units and, for its rules, what its names are."""
 
+    @_without_gc
     def __init__(self, path: str, text: str, notebook: bool):
         self.path, self.text, self.notebook = path, text, notebook
         self.other_language = None
@@ -416,6 +433,13 @@ class _File:
         for u in self.units:
             _parse(u, notebook)
         self._read_names()
+        self.calls = [(u, n, _method(n)) for u, n in self.nodes if type(n) is ast.Call]
+        # (scope, name) of what the file shifts, rolls, resamples...: its rows are in order
+        self.ordered = {(self.scope(n), _root(n.func.value)) for _, n, name in self.calls if name in _ORDERED}
+        self.sorted_in_place: dict = {}     # (scope, name) -> its `x.sort_values(..., inplace=True)` calls
+        for _, n, name in self.calls:
+            if name in _SORTS and _const(_kw(n, "inplace")) is True and isinstance(n.func.value, ast.Name):
+                self.sorted_in_place.setdefault((self.scope(n), n.func.value.id), []).append(n)
 
     @classmethod
     def read(cls, path: str) -> "_File":
@@ -446,35 +470,37 @@ class _File:
         for unit in self.units:
             if unit.tree is None:
                 continue
-            stack, parent, uses = [(unit.tree, None)], self.parent, self.uses
-            while stack:
-                node, scope = stack.pop()
+            stack, parent, uses, nodes = [unit.tree], self.parent, self.uses, self.nodes
+            pop, push = stack.pop, stack.append
+            while stack:                    # depth first, so in file order: 100,000 nodes in a long file
+                node = pop()
                 kind = type(node)
                 if kind is ast.Name:
                     if type(node.ctx) is ast.Load:
-                        uses.setdefault(node.id, []).append(node)
-                    continue
-                if kind is ast.Constant:
+                        if node.id in uses:
+                            uses[node.id].append(node)
+                        else:
+                            uses[node.id] = [node]
                     continue
                 if kind in _CHECKED:
-                    self.nodes.append((unit, node))
-                if kind in _BINDING:
-                    self._note(unit, node, scope)
-                    if kind in _FUNCTIONS:
-                        scope = node
-                children = []
-                for name in kind._fields:
+                    nodes.append((unit, node))
+                if kind in _BINDING or kind is ast.Call and _method(node) == "set_index":
+                    self._note(unit, node)
+                for name in _CHILDREN[kind][1]:
                     value = getattr(node, name, None)
                     if type(value) is list:
-                        children += [v for v in value if isinstance(v, ast.AST)]
-                    elif isinstance(value, ast.AST) and not isinstance(value, (ast.expr_context, ast.operator)):
-                        children.append(value)
-                for child in reversed(children):
-                    parent[child] = node
-                    stack.append((child, scope))
+                        for child in reversed(value):
+                            if isinstance(child, ast.AST):
+                                parent[child] = node
+                                push(child)
+                    elif type(value) is ast.Constant:       # nothing below it
+                        parent[value] = node
+                    elif isinstance(value, ast.AST):
+                        parent[value] = node
+                        push(value)
 
-    def _note(self, unit, node, scope) -> None:
-        at = (unit.index, getattr(node, "lineno", 0))
+    def _note(self, unit, node) -> None:
+        at, scope = (unit.index, getattr(node, "lineno", 0)), self.scope(node)
         if isinstance(node, ast.Import):
             for a in node.names:
                 self.modules[a.asname or a.name.split(".")[0]] = a.name if a.asname else a.name.split(".")[0]
@@ -524,9 +550,10 @@ class _File:
 
     def scope(self, node):
         """The function or lambda a node is in, or None."""
-        node = self.parent.get(node)
-        while node is not None and not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-            node = self.parent.get(node)
+        parent = self.parent.get
+        node = parent(node)
+        while node is not None and type(node) not in _FUNCTIONS:
+            node = parent(node)
         return node
 
     def binding(self, name: ast.Name):
@@ -535,8 +562,8 @@ class _File:
         scope, position, own = self.scope(name), self.position(name), True
         while True:
             given = self.bound.get((scope, name.id), ())
-            last = bisect.bisect_right(given, position, key=lambda b: b[0]) if own else len(given)
-            for _, kind, value in (given[i] for i in range(last - 1, -1, -1)):
+            last = bisect.bisect_right(given, position, key=lambda b: b[0]) if own and given else len(given)
+            for _, kind, value in (given[i] for i in range(last - 1, -1, -1)) if last else ():
                 # `x = x.rolling(5)`: the x on the right is the one before it
                 if not own or isinstance(kind, tuple) or not self.inside(name, value):
                     return kind, value
@@ -549,6 +576,8 @@ class _File:
 
     def position(self, node) -> tuple:
         """Where it is: the cell's place in the file, and the line."""
+        if not self.notebook:
+            return 0, node.lineno
         return self.places.get(id(self.top(node)), 0), node.lineno
 
     def top(self, node):
@@ -590,8 +619,37 @@ class _File:
 
 _FUNCTIONS = frozenset((ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
 _BINDING = _FUNCTIONS | {ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign, ast.NamedExpr, ast.For, ast.AsyncFor,
-                         ast.comprehension, ast.Call}
+                         ast.comprehension}
 _CHECKED = frozenset((ast.Call, ast.BinOp, ast.Compare))
+
+
+class _Children(dict):
+    """A node's type -> the fields that can hold nodes, first to last and last to first. Without the operators and
+    ``ctx``, which no rule looks for."""
+
+    _NO_NODES = frozenset(("ctx", "op", "ops", "id", "attr", "arg", "kind", "type_comment"))
+
+    def __missing__(self, kind):
+        fields = () if kind is ast.Constant else tuple(f for f in kind._fields if f not in self._NO_NODES)
+        self[kind] = fields, fields[::-1]
+        return self[kind]
+
+
+_CHILDREN = _Children()
+
+
+def _walk(node) -> list:
+    """The nodes of ``ast.walk``, in its order, without the operators."""
+    out = [node]
+    for node in out:                        # it grows on the way
+        for name in _CHILDREN[type(node)][0]:
+            value = getattr(node, name, None)
+            if type(value) is list:
+                out += [v for v in value if isinstance(v, ast.AST)]
+            elif isinstance(value, ast.AST):
+                out.append(value)
+    return out
+
 
 _KNOWN_MODULES = {"scipy.stats", "scipy.ndimage", "scipy.interpolate", "scipy.signal", "torch.nn.functional",
                   "torch.nn", "sklearn.preprocessing", "scipy.ndimage.interpolation"}
@@ -601,8 +659,25 @@ _KNOWN_MODULES = {"scipy.stats", "scipy.ndimage", "scipy.interpolate", "scipy.si
 # Small questions about expressions
 # --------------------------------------------------------------------------
 
+def _plain(node) -> str | None:
+    """What ``ast.unparse`` gives for ``x``, ``df.x`` and ``df["x"]``, at a tenth of the time; None for the rest."""
+    kind = type(node)
+    if kind is ast.Name:
+        return node.id
+    if kind is ast.Attribute:
+        of = _plain(node.value)
+        return of and f"{of}.{node.attr}"
+    if kind is ast.Subscript and type(node.slice) is ast.Constant and type(node.slice.value) is str and not node.slice.kind:
+        of = _plain(node.value)
+        return of and f"{of}[{node.slice.value!r}]"
+    return None
+
+
 def _unparse(node) -> str:
     """``ast.unparse``, also for a number too long to write in decimal."""
+    plain = _plain(node)
+    if plain is not None:
+        return plain
     try:
         return ast.unparse(node)
     except ValueError:
@@ -611,7 +686,7 @@ def _unparse(node) -> str:
 
 def _method(node) -> str | None:
     """``"shift"`` for ``anything.shift(...)``."""
-    return node.func.attr if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) else None
+    return node.func.attr if type(node) is ast.Call and type(node.func) is ast.Attribute else None
 
 
 def _kw(call: ast.Call, name: str):
@@ -619,10 +694,12 @@ def _kw(call: ast.Call, name: str):
 
 
 def _const(node):
+    if type(node) is ast.Constant:
+        return node.value
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub) and isinstance(node.operand, ast.Constant) \
             and isinstance(node.operand.value, (int, float)):
         return -node.operand.value
-    return node.value if isinstance(node, ast.Constant) else None
+    return None
 
 
 def _digits(number) -> str:
@@ -736,9 +813,10 @@ def _text(node) -> str:
 _WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
 
 
-def _words(name: str) -> list:
-    """``["fwd", "ret", "5"]`` for ``fwd_ret5`` and ``FwdRet5``."""
-    return [w.lower() for w in _WORD.findall(name)]
+@functools.lru_cache(maxsize=4096)
+def _words(name: str) -> tuple:
+    """``("fwd", "ret", "5")`` for ``fwd_ret5`` and ``FwdRet5``."""
+    return tuple(w.lower() for w in _WORD.findall(name))
 
 
 _LABEL_WORD = re.compile(r"(?:fwd|forward|future|fut|target|label|outcome).*|y|lead|leads|next|tomorrow|ahead")
@@ -752,6 +830,7 @@ _POSITION_WORDS = {"signal", "signals", "position", "positions", "pos", "weight"
 _PROFIT_WORDS = {"pnl", "profit", "profits", "strategy", "strat", "equity", "performance", "perf"}
 
 
+@functools.lru_cache(maxsize=4096)
 def _is_label_name(name: str) -> bool:
     words = _words(name)
     return _HOLDING_WORDS.isdisjoint(words) and any(
@@ -761,6 +840,7 @@ def _is_label_name(name: str) -> bool:
 _TIME_WORDS = {"date", "dates", "datetime", "time", "times", "timestamp", "timestamps"}
 
 
+@functools.lru_cache(maxsize=4096)
 def _is_date_key(name: str) -> bool:
     """A `groupby` key that puts the rows of one time together."""
     words = _words(name)
@@ -770,6 +850,7 @@ def _is_date_key(name: str) -> bool:
                for w in words)
 
 
+@functools.lru_cache(maxsize=4096)
 def _is_time_name(name: str) -> bool:
     """A column that holds a date or a time: its last word says so."""
     words = [w for w in _words(name) if not w.isdigit()]
@@ -780,6 +861,7 @@ def _is_time_name(name: str) -> bool:
 _TRAIN = re.compile(r"(?:x|y|df|data)?train(?:ing)?(?:val|valid)?|tr|insample|calibration")
 
 
+@functools.lru_cache(maxsize=4096)
 def _is_train_name(name: str | None) -> bool:
     if not name:
         return False
@@ -818,6 +900,7 @@ _MARKET = {"close", "open", "high", "low", "price", "prices", "px", "ret", "rets
            "volatility", "volume", "drawdown", "yield", "yields", "features", "indicators", "signals"}
 _ORDERED = {"shift", "rolling", "pct_change", "diff", "ewm", "expanding", "resample", "ffill", "bfill", "cumsum", "cumprod",
             "interpolate", "asfreq", "merge_asof", "tz_localize", "tz_convert"}
+_SORTS = ("sort_index", "sort_values", "sort")
 
 _Stat = namedtuple("_Stat", "node name shown of")        # `.mean()` as shown; `of`: what it is taken over
 
@@ -842,33 +925,29 @@ class _Rules:
         self.found: list = []           # (unit, node, code, severity, message, label, help)
         self.answers: dict = {}         # what `_remembered` has answered
         self.done: set = set()          # statistics already in a finding
-        # (scope, name) of what the file shifts, rolls, resamples...: its rows are in order
-        self.sorted_in_place: dict = {}     # (scope, name) -> its `x.sort_values(..., inplace=True)` calls
-        for _, n in file.nodes:
-            if isinstance(n, ast.Call) and _method(n) in self._SORTS and _const(_kw(n, "inplace")) is True and \
-                    isinstance(n.func.value, ast.Name):
-                self.sorted_in_place.setdefault((file.scope(n), n.func.value.id), []).append(n)
-        self.ordered = {(file.scope(n), _root(n.func.value)) for _, n in file.nodes
-                        if isinstance(n, ast.Call) and _method(n) in _ORDERED}
 
     def run(self) -> list:
+        names, compared = {"merge_asof", *self.file.imported, *self.file.modules}, []
         for unit, node in self.file.nodes:
             self.unit = unit
-            if isinstance(node, ast.Call):
-                self.passed_zscore(node)
-                self.shift(node)
-                self.fill(node)
-                self.centred(node)
+            kind = type(node)
+            if kind is ast.Compare:
+                compared.append((unit, node))
+            elif kind is ast.BinOp:
+                if type(node.op) is ast.Div:
+                    self.standardised(node)
+            elif type(node.func) is ast.Attribute:
+                name = node.func.attr
+                for rule in self._BY_METHOD.get(name, ()):
+                    rule(self, node)
+                if name.startswith("rolling_"):
+                    self.centred(node)
+            elif type(node.func) is ast.Name and node.func.id in names:
                 self.asof(node)
                 self.scaled(node)
-                self.standardised(node)
-                self.filled_with_statistic(node)
-            elif isinstance(node, ast.BinOp):
-                self.standardised(node)
-        for unit, node in self.file.nodes:          # after the z-scores: `(x - x.mean()) / x.std() > 2` is one finding
+        for unit, node in compared:         # after the z-scores: `(x - x.mean()) / x.std() > 2` is one finding
             self.unit = unit
-            if isinstance(node, ast.Compare):
-                self.compared(node)
+            self.compared(node)
         return self.found
 
     def report(self, node, code, message, label, help, severity="warning") -> None:
@@ -960,21 +1039,19 @@ class _Rules:
             if isinstance(part, ast.Subscript) and isinstance(part.slice, ast.Slice) and part.slice.step is not None \
                     and _number(part.slice.step) and _const(part.slice.step) < 0:
                 turned = not turned
-            elif _method(part) in self._SORTS:
+            elif _method(part) in _SORTS:
                 return self.descending(part) != turned
             elif isinstance(part, ast.Name) and depth < 4:
                 given = self.file.binding(part)
                 here = self.file.position(part)
                 made = self.file.position(given[1]) if given and given[0] == "=" and hasattr(given[1], "lineno") else (-1, 0)
-                sorts = [c for c in self.sorted_in_place.get((self.file.scope(part), part.id), ())
+                sorts = [c for c in self.file.sorted_in_place.get((self.file.scope(part), part.id), ())
                          if made <= self.file.position(c) < here]
                 if sorts:
                     return self.descending(sorts[-1]) != turned
                 if given and given[0] == "=":
                     return self.newest_first(given[1], depth + 1) != turned
         return turned
-
-    _SORTS = ("sort_index", "sort_values", "sort")
 
     @staticmethod
     def descending(sort) -> bool:
@@ -1070,7 +1147,7 @@ class _Rules:
             return _root(other) == _root(of)
         return isinstance(up.op, ast.Div) and any(      # (x.shift(-2) - x.shift(-1)) / x.shift(-1)
             isinstance(n, ast.Call) and self.reach(n) is not None and _root(n) == _root(of)
-            for n in ast.walk(other))
+            for n in _walk(other))
 
     def is_profit(self, call) -> bool:
         """``df["pnl"] = df["signal"] * df["ret"].shift(-1)``: this row's position times the next return, which judges
@@ -1086,7 +1163,7 @@ class _Rules:
         stored = {w for name in self.stored_under(call) for w in _words(name)}
         other = up.right if up.left is node else up.left
         return any(w in ("ret", "rets", "return", "returns") for w in named) and \
-            not any(isinstance(n, ast.Call) and self.reach(n) is not None for n in ast.walk(other)) and \
+            not any(isinstance(n, ast.Call) and self.reach(n) is not None for n in _walk(other)) and \
             not _POSITION_WORDS.isdisjoint(self.said_in(other)) and \
             not stored.isdisjoint(_PROFIT_WORDS) and stored.isdisjoint(_POSITION_WORDS | {"feature", "features"})
 
@@ -1211,7 +1288,7 @@ class _Rules:
     def said_in(node) -> set:
         """The words of the names and column keys in an expression."""
         names = [n.id if isinstance(n, ast.Name) else n.attr if isinstance(n, ast.Attribute) else
-                 n.value for n in ast.walk(node) if isinstance(n, (ast.Name, ast.Attribute)) or
+                 n.value for n in _walk(node) if isinstance(n, (ast.Name, ast.Attribute)) or
                  isinstance(n, ast.Constant) and isinstance(n.value, str)]
         return {w for name in names for w in _words(name)}
 
@@ -1247,6 +1324,8 @@ class _Rules:
         if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
             return None
         name, base = node.func.attr, node.func.value
+        if name not in _NP_STATS:                   # which has the names of _STATS too
+            return None
         if self.file.is_module(base) or isinstance(base, ast.Name) and base.id in ("np", "numpy"):
             name = _NP_STATS.get(name)
             if name is None or not node.args or _across(node, 2 if name == "quantile" else 1):
@@ -1257,6 +1336,10 @@ class _Rules:
                 return None
             stat = _Stat(node, name, f".{name}()", base)
         return None if self.is_part(stat.of) else stat
+
+    def statistics(self, node) -> list:
+        """Those anywhere in an expression."""
+        return [s for s in (self.statistic(n) for n in _walk(node) if type(n) is ast.Call) if s]
 
     @_remembered
     def is_part(self, node, depth=0) -> bool:
@@ -1423,7 +1506,7 @@ class _Rules:
         seen.add(id(node))
         if self.said_in(node) & (_MARKET | _TIME_WORDS):
             return True
-        for name in ast.walk(node):
+        for name in _walk(node):
             if isinstance(name, ast.Call) and (_method(name) in _ORDERED or any(
                     k.arg in ("parse_dates", "index_col") and _const(k.value) is not None and _const(k.value) is not False
                     and (k.arg == "parse_dates" or _is_time_name(str(_const(k.value)))) for k in name.keywords)):
@@ -1433,7 +1516,7 @@ class _Rules:
             key = self.file.indexed.get(name.id)
             if key is not None and _is_time_name(_string_key(key) or ""):
                 return True
-            if (self.file.scope(name), name.id) in self.ordered:
+            if (self.file.scope(name), name.id) in self.file.ordered:
                 return True
             given = self.file.binding(name)
             if given is None:
@@ -1497,7 +1580,7 @@ class _Rules:
         stat = self.demeaned(top)
         if stat is None or stat.node in self.done:
             return
-        below = [s for s in (self.statistic(n) for n in ast.walk(bottom)) if s]
+        below = self.statistics(bottom)
         if _number(bottom) or stat.name == "min" and not below:     # minutes since the first one, divided by 60
             return
         x, text = _short(stat.of), _text(stat.of)
@@ -1517,7 +1600,7 @@ class _Rules:
         x = _column(call.func.value)
         if value is None or x is None:
             return
-        for node in ast.walk(value):
+        for node in _walk(value):
             stat = self.statistic(node)
             of = stat and _column(stat.of)
             if of and of[0] == x[0]:
@@ -1533,7 +1616,7 @@ class _Rules:
         if len(node.ops) != 1 or not isinstance(node.ops[0], (ast.Lt, ast.LtE, ast.Gt, ast.GtE)):
             return
         for side, other in ((node.left, node.comparators[0]), (node.comparators[0], node.left)):
-            stats = [s for s in (self.statistic(n) for n in ast.walk(other)) if s]
+            stats = self.statistics(other)
             columns = self.columns(side)
             for stat in stats:
                 of = _column(stat.of)
@@ -1616,6 +1699,13 @@ class _Rules:
         if name and not _across(call, 1) and not self.is_part(call.func.value):
             self.flag_function(call, name, _unparse(node), None)
 
+    # The only rules that can find something in a call of a method, by its name. Each checks the rest itself.
+    _BY_METHOD = {
+        **dict.fromkeys(("apply", "transform", "pipe"), (passed_zscore,)), **dict.fromkeys(_MOVES, (shift,)),
+        **dict.fromkeys(_FILLERS, (fill,)), "fillna": (fill, filled_with_statistic), "rolling": (centred,),
+        "merge_asof": (asof,), **dict.fromkeys(("zscore", *_SCALERS), (scaled,)),
+        **dict.fromkeys(("div", "divide", "truediv"), (standardised,))}
+
 
 # --------------------------------------------------------------------------
 # The rules that follow a value through names
@@ -1623,6 +1713,7 @@ class _Rules:
 _TEST_WORDS = {"test", "testing", "valid", "validation", "val", "oos", "holdout"}
 
 
+@functools.lru_cache(maxsize=4096)
 def _is_test_name(name: str | None) -> bool:
     words = _words(name or "")
     return any(w in _TEST_WORDS or w in ("xtest", "ytest") for w in words) or \
@@ -1654,27 +1745,26 @@ class _Flow(_Rules):
                         ((unit.index, node.lineno), self.file.scope(node), node.value))
                 elif isinstance(t, ast.Attribute) and t.attr == "index" and _root(t):
                     self.reindexed.add(_root(t))
-        calls = [(u, n) for u, n in self.file.nodes if isinstance(n, ast.Call)]
-        self.calls = calls
-        if any(_method(n) == "resample" for _, n in calls):
-            for unit, node in calls:
+        calls = self.file.calls
+        if any(name == "resample" for _, _, name in calls):
+            for unit, node, _ in calls:
                 self.unit = unit
                 self.joined(node)
             for unit, node in assigned:
                 self.unit = unit
                 self.stored(node)
         self.fits: dict = {}                # (scope, object) -> [(position, unit, `m.fit(x)`)]
-        for unit, node in calls:
-            if _method(node) in ("fit", "fit_transform") and node.args and not self.file.is_module(node.func.value):
+        for unit, node, name in calls:
+            if name in ("fit", "fit_transform") and node.args and not self.file.is_module(node.func.value):
                 self.fits.setdefault((self.file.scope(node), _key(node.func.value)), []).append(
                     (self.at(node), unit, node))
-        self.units = {id(n): u for u, n in calls}
+        self.units = {id(n): u for u, n, _ in calls}
         self.reported: set = set()
-        for unit, node in calls:
-            if (_method(node) or getattr(node.func, "id", None)) == "train_test_split":
+        for unit, node, name in calls:
+            if (name or getattr(node.func, "id", None)) == "train_test_split":
                 for a in node.args:
                     self.split(a, node)
-            elif _method(node) in ("predict", "transform", "predict_proba", "score") and node.args:
+            elif name in ("predict", "transform", "predict_proba", "score") and node.args:
                 self.scored(node)
         for unit, node in assigned:
             for t in node.targets:
@@ -1788,7 +1878,7 @@ class _Flow(_Rules):
             child = self.file.parent[child]
         names = {stored} if stored else {n for t in getattr(child, "targets", ()) for n in self.names_in_target(t)[:1]}
         here = self.at(node)
-        return any(self.fills(n) and self.at(n) > here and _root(n) in names for _, n in self.calls)
+        return any(self.fills(n) and self.at(n) > here and _root(n) in names for _, n, _ in self.file.calls)
 
     def join(self, node, bins) -> None:
         rule = self.rule_of(bins)
@@ -1895,7 +1985,7 @@ class _Flow(_Rules):
         return []
 
     def returns(self, function) -> list:
-        return [n for n in ast.walk(function) if isinstance(n, ast.Return) and n.value is not None and
+        return [n for n in _walk(function) if isinstance(n, ast.Return) and n.value is not None and
                 self.file.scope(n) is function]
 
     def sources(self, name) -> list:
@@ -2027,7 +2117,7 @@ class _Flow(_Rules):
         out, level = set(), [node] if node is not None else []
         for _ in range(self.DEPTH + 1):             # each value once: `df = df[df.a > df.b]`, over and over
             after = []
-            for name in (n for value in level for n in ast.walk(value) if isinstance(n, ast.Name)):
+            for name in (n for value in level for n in _walk(value) if isinstance(n, ast.Name)):
                 if name.id in self.file.modules or name.id in self.file.imported or name.id in self.file.defs:
                     continue
                 given = self.file.binding(name)
@@ -2121,6 +2211,7 @@ class _Options:
     notes: bool = True
 
 
+@_without_gc
 def _check(file: _File, options: _Options) -> list:
     """The file's findings, in order, and a note for each cell that didn't parse."""
     out = []
