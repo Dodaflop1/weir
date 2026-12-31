@@ -105,8 +105,9 @@ def read_parquet(path, *, columns=None, chunk_rows=CHUNK_ROWS, filters=None, mem
 
     ``memory``, such as ``"2GB"``, picks ``chunk_rows`` for the program instead, so that the backtest adds about that
     much. It is planned from an estimate, with half as much again to spare, and is not a limit: what the trades
-    (about 900 bytes each) and a portfolio's ``turnover`` (about 40 bytes a rebalance) take isn't known before. pyarrow reads a row group's columns at a time, so a file written in row
-    groups much larger than a chunk needs more."""
+    (about 900 bytes each) and a portfolio's ``turnover`` (about 40 bytes a rebalance) take isn't known before.
+    pyarrow reads a row group's columns at a time, so a file written in row groups much larger than a chunk needs
+    more."""
     return _Parquet(path, columns, chunk_rows, filters, memory)
 
 
@@ -2029,7 +2030,7 @@ class _Run:
         back = np.flatnonzero(at < prev)
         if len(back):
             k = back[np.argmin(order[back])]
-            raise ValueError(f"the timestamp input `{name}` of instrument {self.labels[of[k]]!r} go backwards at row "
+            raise ValueError(f"the timestamp input `{name}` of instrument {self.labels[of[k]]!r} goes backwards at row "
                              f"{base + int(order[k])} ({at[k]:.0f} us after {prev[k]:.0f} us); {SORT_HINT}")
         was[lane] = us
 
@@ -2171,8 +2172,8 @@ class ChunkedResult:
 
     **Nothing per row is kept**, equity included, unless you ask. ``backtest(source, out="run.parquet")`` writes
     every per-row output to a Parquet file as it runs, with the index of the data: ``pd.read_parquet(res.out)`` is
-    the signal's output, or a result's ``bars``. A file that is there already is replaced, once the run is complete. ``backtest(source, keep=True)`` keeps them in memory, in
-    ``outputs``, which costs what a whole backtest's do."""
+    the signal's output, or a result's ``bars``. A file that is there already is replaced, once the run is complete.
+    ``backtest(source, keep=True)`` keeps them in memory, in ``outputs``, which costs what a whole backtest's do."""
 
     def _fill(self, bars, absent) -> None:
         prog = self.program
@@ -2223,9 +2224,10 @@ class ChunkedResult:
 
     def stats(self, periods=252, freq="B") -> dict:
         """The statistics ``Result.stats()`` gives on the same rows, exactly. They come from each day's closing
-        equity, so ``freq`` must be made of whole days. ``freq=None`` (one period per bar), a shorter one such as
-        ``"h"``, hours that make days (``"24h"``) on bars across a clock change, and bars without dates need every bar's equity: they read it back from the ``out=`` file, a column
-        at a time, or from ``keep=True``."""
+        equity, so ``freq`` must be made of whole days. Four cases need every bar's equity: ``freq=None`` (one
+        period per bar), a shorter one such as ``"h"``, hours that make days (``"24h"``) on bars across a clock
+        change, and bars without dates. They read it back from the ``out=`` file, a column at a time, or from
+        ``keep=True``."""
         e = self._points(freq, "stats()")
         out = stats(e, self.trades["pnl"].to_numpy(dtype=float), self.capital, periods=periods, freq=freq)
         out = from_opening(out, e, self.capital, freq)
