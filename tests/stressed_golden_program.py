@@ -1,6 +1,6 @@
 """The programs and data of ``tests/golden/v29_*`` (IR 29: design 0026's delay and worst fill). Imported by
 ``tests/test_stressed_broker.py``, which checks that the golden files still describe them; the files themselves were
-written once by the Python engine (``write``) and are never regenerated.
+written by the Python engine (``write``) before the design was merged, and are never regenerated after it.
 
 - ``v29_delay`` (``.golden``): one instrument on a cent grid, every order three bars late: stop-limit entries that
   expire or are cancelled, a trailing stop with an activation level, targets, a breakeven that moves the stop with an

@@ -675,7 +675,7 @@ pub(crate) const MAX_DELAY: usize = 64;
 /// The most order args a broker has (`DelayLine::PLACES`).
 const N_ORDER_ARGS: usize = 10;
 
-/// Design 0026, §3.2: the order args of the last `d` bars, allocated with the broker and never again. A step swaps this
+/// Design 0026, §3.2: the order args of the last `d` bars with prices, allocated with the broker and never again. A step swaps this
 /// bar's for those of `d` bars before; before the first of them there is no entry, no exit and no level.
 #[derive(Clone, Debug)]
 pub(crate) struct DelayLine {
@@ -1535,9 +1535,7 @@ impl Broker {
         self.ref_q *= q;
         if let Some(mut line) = self.line.take() {
             if !planted(Bug::SplitKeepsDelayed) {
-                for waiting in line.rows.iter_mut() {
-                    self.split_row(waiting, q, overflow, row);
-                }
+                self.split_line(&mut line, q, overflow, row);
             }
             self.line = Some(line);
         }
@@ -1545,17 +1543,44 @@ impl Broker {
 
     // --- design 0026: the delay (§3.2) and the worst fill (§3.3) ---------------------------
 
-    /// A waiting row of the delay across a split (design 0020, §6.3): its prices as `split` rescales the pending ones,
-    /// on the side of the row's own entry, else the position's. Mirrors `Broker._split_row`.
-    fn split_row(&self, v: &mut [f64; N_ORDER_ARGS], q: f64, overflow: &mut Overflow, row: usize) {
-        let own = if v[0] != 0.0 && !v[0].is_nan() {
-            v[0]
-        } else if self.qty != 0.0 {
-            self.qty
+    /// The delay's waiting rows across a split, in the order their turns come. A row's levels are its own entry's, else
+    /// those of the position held when its turn comes, as far as the orders ahead of it say: a market entry placed or
+    /// waiting ahead (one the policy ignores isn't), else the position unless an exit is, else a resting entry, which
+    /// fills only once flat. Mirrors `Broker._split_line`.
+    fn split_line(&self, line: &mut DelayLine, q: f64, overflow: &mut Overflow, row: usize) {
+        let sign = |x: f64| if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 }; // 0 for a NaN too
+        let resting = self.entry_type != 0.0 || self.stop_type != 0.0;
+        let mut rest = if self.rests() { self.pend } else { 0.0 };
+        let mut held = if self.pend != 0.0 && rest == 0.0 {
+            self.pend
+        } else if self.pend_exit {
+            0.0
         } else {
-            1.0
+            sign(self.qty)
         };
-        let (su, tu) = (stop_up(if own > 0.0 { 1.0 } else { -1.0 }), target_up(if own > 0.0 { 1.0 } else { -1.0 }));
+        let at = line.at.min(line.rows.len());
+        let (later, next) = line.rows.split_at_mut(at);
+        for v in next.iter_mut().chain(later) {
+            let own = sign(v[0]);
+            let side = [own, held, rest].into_iter().find(|s| *s != 0.0).unwrap_or(1.0);
+            self.split_row(v, q, side, overflow, row);
+            if own != 0.0 && !resting && (held == 0.0 || (self.policy == 1.0 && held != own)) {
+                held = own;
+                continue;
+            }
+            if own != 0.0 && resting {
+                rest = own;
+            }
+            if !v[1].is_nan() && v[1] != 0.0 {
+                held = 0.0;
+            }
+        }
+    }
+
+    /// A waiting row of the delay across a split (design 0020, §6.3): its prices as `split` rescales the pending ones,
+    /// for a trade on `own`. Mirrors `Broker._split_row`.
+    fn split_row(&self, v: &mut [f64; N_ORDER_ARGS], q: f64, own: f64, overflow: &mut Overflow, row: usize) {
+        let (su, tu) = (stop_up(own), target_up(own));
         // the entry's own levels count their modes 1 (a price) and 2 (ticks)
         let resting = |kind: f64| if kind == 2.0 { 3.0 } else { kind };
         v[2] = self.split_arg(v[2], self.stop_mode, q, self.mgmt.trail || su, overflow, row);
@@ -3167,8 +3192,9 @@ impl Broker {
             // design 0020, §6.3: before anything else on the row, a bar with NaN prices included
             self.split(q, overflow, row);
         }
-        if let Some(line) = &mut self.line {
-            // design 0026, §3.2: on every row, a bar with NaN prices included
+        if let Some(line) = self.line.as_mut().filter(|_| !a[..4].iter().any(|x| x.is_nan())) {
+            // design 0026, §3.2: on every bar with prices. The broker places no order on a row without them, so the
+            // orders waiting keep their turn
             let mut x = *a;
             line.swap(&mut x);
             self.step_bar(&x, overflow, row);

@@ -3807,9 +3807,9 @@ class Broker:
     they read, don't change.
 
     The delay (design 0026, D4, flag bit 6): the order args
-    (``broker_order_args``) are the ones the rules gave ``d`` bars before, and
-    before the first of those no entry, no exit and no levels. Every other
-    arg is this bar's. A split in between rescales the waiting prices as it
+    (``broker_order_args``) are the ones the rules gave ``d`` bars before,
+    counting the bars with prices, and before the first of those no entry, no
+    exit and no levels. Every other arg is this bar's. A split in between rescales the waiting prices as it
     does the pending ones.
 
     The arithmetic order (``gross = (qty * pv) * (px - avg)``, ``pnl = gross -
@@ -4110,8 +4110,8 @@ class Broker:
                     self.latched[j] = self._split_level(self.latched[j], q, True)
         self.g_skip = self.g_skip / q  # design 0022: funding per unit, carried from skipped bars
         self.ref_q = self.ref_q * q
-        for row in self.line:
-            self._split_row(row, q)
+        if self.delay:
+            self._split_line(q)
 
     # --- design 0026: the delay (§3.2) ------------------------------------------------------
     @staticmethod
@@ -4120,11 +4120,33 @@ class Broker:
         return (tuple(range(6)) + ((6, 7) if flags & FLAG_ENTRY_ORDERS else ())
                 + ((8, 9) if flags & FLAG_MANAGEMENT else ()))
 
-    def _split_row(self, row, q) -> None:
+    def _split_line(self, q) -> None:
+        """The delay's waiting rows across a split, in the order their turns come. A row's levels are its own
+        entry's, else those of the position held when its turn comes, as far as the orders ahead of it say: a market
+        entry placed or waiting ahead (one the policy ignores isn't), else the position unless an exit is, else a
+        resting entry, which fills only once flat."""
+        resting = self.entry_type != 0.0 or self.stop_type != 0.0
+        held = 0.0 if self.qty == 0.0 else (1.0 if self.qty > 0.0 else -1.0)
+        rest = self.pend if self._rests() else 0.0
+        if self.pend != 0.0 and rest == 0.0:
+            held = self.pend
+        elif self.pend_exit:
+            held = 0.0
+        for k in range(self.delay):
+            row = self.line[(self.d_at + k) % self.delay]
+            own = 0.0 if row[0] == 0.0 or _isnan(row[0]) else (1.0 if row[0] > 0.0 else -1.0)
+            self._split_row(row, q, own or held or rest or 1.0)
+            if own != 0.0 and not resting and (held == 0.0 or (self.policy == 1.0 and held != own)):
+                held = own
+                continue
+            if own != 0.0 and resting:
+                rest = own
+            if not _isnan(row[1]) and row[1] != 0.0:
+                held = 0.0
+
+    def _split_row(self, row, q, side) -> None:
         """A waiting row of the delay across a split (design 0020, §6.3): its prices as ``_split`` rescales the
-        pending ones, on the side of the row's own entry, else the position's."""
-        side = row[0] if row[0] != 0.0 and not _isnan(row[0]) else (self.qty if self.qty != 0.0 else 1.0)
-        side = 1.0 if side > 0.0 else -1.0
+        pending ones, for a trade on ``side``."""
         stop_up, target_up = self._stop_up(side), self._target_up(side)
         row[2] = self._split_arg(row[2], self.stop_mode, q, True if self.trail else stop_up)
         row[3] = self._split_arg(row[3], self.target_mode, q, target_up)
@@ -4151,7 +4173,11 @@ class Broker:
         return l_px < s_px if side > 0.0 else l_px > s_px
 
     def _delayed(self, args) -> list:
-        """The bar's args with the order args the rules gave ``delay`` bars before; keeps this bar's in the line."""
+        """The bar's args with the order args the rules gave ``delay`` bars before; keeps this bar's in the line. A
+        row without prices leaves the line as it is: the broker places no order on one, so the orders waiting keep
+        their turn for the bars with prices."""
+        if any(_isnan(x) for x in args[:4]):
+            return args
         args = list(args)
         waiting = self.line[self.d_at]
         self.line[self.d_at] = [args[p] for p in self.d_pos]
@@ -5063,7 +5089,7 @@ class Broker:
             q = split_ratio(args[self.q_arg])
             if q != 1.0:
                 self._split(q)
-        if self.delay:  # design 0026, §3.2: on every row, a bar with NaN prices included
+        if self.delay:  # design 0026, §3.2: on every bar with prices
             args = self._delayed(args)
         o, h, l, c, entry, exit_, stop_in, target_in, limit_in, on_close, be_in = args[:11]
         out = [self.qty, self.avg, self.cash, NAN, NAN, NAN, 0.0, NAN, self.pend, 0.0, self.stop, self.target,

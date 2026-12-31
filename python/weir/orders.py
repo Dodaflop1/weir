@@ -3436,9 +3436,9 @@ def _excursion_inputs(strategy, layout, bars, seed=None, feed=None) -> dict:
     delay = engine_py.FLAG_DELAY in blocks
     if delay:  # design 0026: the order args as the rules give them, and the split the waiting ones cross
         params = next(n for n in ir.nodes if n.op == "broker").params
-        held = engine_py.broker_order_args(params) + ((blocks[engine_py.FLAG_SPLIT][1],)
-                                                      if engine_py.FLAG_SPLIT in blocks else ())
-        positions += held
+        waits = (0, 1, 2, 3) + engine_py.broker_order_args(params) + ((blocks[engine_py.FLAG_SPLIT][1],)
+                                                                      if engine_py.FLAG_SPLIT in blocks else ())
+        positions += waits
     cols, sub = _broker_arg_values(ir, layout, tuple(positions))
     index = layout.index if layout.long is None else layout.long.index
     if cols.shape[1] != len(bars):
@@ -3460,7 +3460,7 @@ def _excursion_inputs(strategy, layout, bars, seed=None, feed=None) -> dict:
                  else [(name, layout.g.lane_rows(j)) for j, name in enumerate(layout.g.lanes)])
         for name, rows in lanes:
             start = seed if seed is None or name is None else seed.lane(name)
-            late = _delayed_args(ir, cols[n_rolled:, rows], held, bars["position"].to_numpy()[rows], start)
+            late = _delayed_args(ir, cols[n_rolled:, rows], waits, bars.iloc[rows], start)
             for k, p in enumerate(positions[:n_own]):
                 if p in late:
                     cols[k, rows] = late[p]
@@ -3472,15 +3472,21 @@ def _excursion_inputs(strategy, layout, bars, seed=None, feed=None) -> dict:
     return out
 
 
-def _delayed_args(ir, values, positions, position, seed) -> dict:
+def _delayed_args(ir, values, positions, bars, seed) -> dict:
     """The order args a delayed broker (design 0026, §3.2) read on each row of one instrument, by their position in
     its arg list, from what the rules gave (``values``, a row per one of ``positions``): the broker's own delay line,
-    from the state a warmup started from (``seed``). ``position``: the units held at each close."""
+    from the state a warmup started from (``seed``). ``bars``: the instrument's result, whose position and orders at
+    each close say on which side a waiting level goes back on a tick grid after a split."""
     bi = next(i for i, n in enumerate(ir.nodes) if n.op == "broker")
     br = engine_py.Broker(ir.nodes[bi].params, overflow=engine_py._Overflow())
     if seed is not None:
         was = seed.kernels()[bi]
-        br.line, br.d_at, br.qty = [list(row) for row in was.line], was.d_at, was.qty
+        br.line, br.d_at = [list(row) for row in was.line], was.d_at
+        br.qty, br.pend, br.pend_exit = was.qty, was.pend, was.pend_exit
+        br.pend_limit, br.pend_trigger = was.pend_limit, was.pend_trigger
+    qty, pend, out_next, limit_, trigger = (
+        bars[k].to_numpy(dtype=float) if k in bars else np.full(len(bars), math.nan)
+        for k in ("position", "next_entry", "next_exit", "entry_limit", "entry_stop"))
     args = [math.nan] * (max(positions) + 1)
     out = {p: np.empty(values.shape[1]) for p in br.d_pos}
     for t in range(values.shape[1]):
@@ -3489,12 +3495,12 @@ def _delayed_args(ir, values, positions, position, seed) -> dict:
         if br.split:
             q = engine_py.split_ratio(args[br.q_arg])
             if q != 1.0:
-                for row in br.line:
-                    br._split_row(row, q)
+                br._split_line(q)
         read = br._delayed(args)
         for p, column in out.items():
             column[t] = read[p]
-        br.qty = position[t]
+        br.qty, br.pend, br.pend_exit = qty[t], pend[t], out_next[t] != 0.0
+        br.pend_limit, br.pend_trigger = limit_[t], trigger[t]
     return out
 
 

@@ -584,7 +584,8 @@ def fragility(strategy, data=None, *, base=None, prepare=None, periods: int = 25
     strategies and programs with event inputs are refused). ``data`` and ``**cols``: what ``backtest`` takes.
 
     The rows, in order: ``baseline``; ``delay_1`` (every order reaches the broker one bar later, a market entry
-    filling at the open after next; a market-on-close isn't late: ``delay=``, 0 turns it off); ``costs_x2`` and
+    filling at the open after next; a market-on-close and a delisting aren't late: ``delay=``, 0 turns it off, and
+    one over 64 bars, the most the broker keeps, is listed as not run); ``costs_x2`` and
     ``costs_x3`` (every constant cost multiplied, whole ticks kept whole, and cost series through the broker's
     scale: ``costs=``, ``()`` turns them off); ``worst_fill`` (every market order and stop fills at the bar's worst
     price, its high for a buy and its low for a sell, and a bar that reaches both the stop and the target fills

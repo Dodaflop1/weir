@@ -16,6 +16,7 @@ import sys
 import tempfile
 import unittest
 import warnings
+from fractions import Fraction
 from unittest import mock
 
 import numpy as np
@@ -34,7 +35,7 @@ import test_snapshots as ts  # noqa: E402
 import test_trade_management as tm  # noqa: E402
 import weir  # noqa: E402
 from weir import (Breakeven, Capacity, Costs, Orders, Price, Ratio, Volume, WeirError, from_entry, isnan,  # noqa: E402
-                  lag, limit, load_state, stop, stop_limit, trail, units, where)
+                  lag, limit, load_state, stop, stop_limit, trail, units, valuewhen, where)
 from weir import engine_py as ep  # noqa: E402
 from weir.expr import Expr  # noqa: E402
 from weir.orders import FromEntry, Limit, Stop, StopLimit, Strategy, Trail  # noqa: E402
@@ -61,12 +62,16 @@ def matrix(res):
 
 
 class Lagged(Strategy):
-    """The test oracle (D3a): the same rules with their order args lagged ``bars`` in the compiler."""
+    """The test oracle (D3a): the same rules with their order args lagged ``bars`` bars with prices in the compiler."""
 
     bars = 0
 
     def _broker(self, ohlc, o, *rest, **kw):
         d, close = self.bars, ohlc[3]
+        priced = ~(isnan(ohlc[0]) | isnan(ohlc[1]) | isnan(ohlc[2]) | isnan(close))
+
+        def lag(x, d):  # the value on the bar `d` bars with prices before
+            return valuewhen(priced, x, d)
 
         def series(x):  # a constant decided at every close, so that it is lagged too
             return x if isinstance(x, Expr) else where(isnan(close), float(x), float(x))
@@ -139,10 +144,25 @@ def margin_cases():
     return both[:12] + [c for c in out if c not in both][:6]
 
 
-def oracle_failures(all_cases, engine, delays=(1, 2, 5)) -> list:
+def with_gaps(df, seed):
+    """``df`` with a tenth of its rows without prices, alone and in runs: all four gone, or only one."""
+    rng = np.random.default_rng(seed)
+    out = df.copy()
+    gone = rng.random(len(df)) < 0.06
+    gone |= np.r_[False, gone[:-1]] & (rng.random(len(df)) < 0.5)
+    one = gone & (rng.random(len(df)) < 0.3)
+    which = rng.integers(0, 4, len(df))
+    for j, k in enumerate(("open", "high", "low", "close")):
+        out.loc[gone & (~one | (which == j)), k] = NAN
+    return out
+
+
+def oracle_failures(all_cases, engine, delays=(1, 2, 5), gaps=False) -> list:
     out = []
     for i, (name, s, df) in enumerate(all_cases):
         d = delays[i % len(delays)]
+        if gaps:
+            df = with_gaps(df, i)
         a = quiet(s._stressed(delay=d).backtest, df, engine=engine)
         b = quiet(lagged(s, d).backtest, df, engine=engine)
         if not same(matrix(a), matrix(b)):
@@ -240,6 +260,79 @@ class Delay(unittest.TestCase):
         for engine in ENGINES:
             self.assertEqual(oracle_failures(margin_cases(), engine), [])
 
+    def test_the_lagged_rules_with_gaps(self):
+        """Rows without prices: the delay counts the bars with prices, as the oracle does."""
+        for corpus in (cases, panel_cases, account_cases, margin_cases):
+            for engine in ENGINES:
+                with self.subTest(corpus=corpus.__name__, engine=engine):
+                    self.assertEqual(oracle_failures(corpus(), engine, gaps=True), [])
+
+    def test_a_bar_without_prices_loses_no_order(self):
+        """By hand: an exit, an entry or a cancel given on one row only, whose turn would come on a row without prices,
+        comes on the next bar with prices."""
+        gap = {k: {4: NAN} for k in ("open", "high", "low", "close")}
+        gap2 = {k: {4: NAN, 5: NAN} for k in ("open", "high", "low", "close")}
+        one = {k: {4: NAN} for k in ("high",)}
+        for engine in ENGINES:
+            # (delay, the rows without prices) -> the bar of a fill decided on row 3
+            for d, holes, at in ((0, gap, 5), (1, {}, 5), (1, gap, 6), (1, one, 6), (1, gap2, 7), (2, gap, 7),
+                                 (2, gap2, 8)):
+                with self.subTest(engine=engine, d=d, holes=holes):
+                    b = self.hand(d, engine, sig={0: 1.0}, out={3: 1.0}, **holes)
+                    self.assertEqual(b["exit_price"].first_valid_index(), at)
+                    self.assertEqual(b["exit_price"][at], 100.0 + at)
+                    b = self.hand(d, engine, sig={3: 1.0}, **holes)
+                    self.assertEqual(b["entry_price"].first_valid_index(), at)
+                    self.assertEqual(b["next_entry"].to_numpy().nonzero()[0][-1], at - 1)
+
+    def test_a_cancel_waits_too(self):
+        def rules(open: Price, high: Price, low: Price, close: Price, sig: Ratio, drop: Bool) -> Orders:
+            return Orders(entry=sig, entry_type=limit(50.0), cancel=drop)
+        px = np.full(9, 100.0)
+        px[4] = NAN
+        df = pd.DataFrame({"open": px, "high": px, "low": px, "close": px, "sig": 0.0, "drop": 0.0})
+        df.loc[0, "sig"], df.loc[3, "drop"] = 1.0, 1.0
+        for engine in ENGINES:
+            for d, first, last in ((1, 1, 4), (2, 2, 5)):  # placed at the close of `first`; cancelled after `last`
+                b = quiet(Strategy(rules, "c")._stressed(delay=d).backtest, df, engine=engine).bars
+                self.assertEqual(list(b["next_entry"].to_numpy().nonzero()[0]), list(range(first, last + 1)))
+
+    def test_rows_without_prices_change_nothing(self):
+        """The delayed strategy on data with rows without prices, orders on them too, is itself without those rows: what
+        the broker does without a delay."""
+        def rules(open: Price, high: Price, low: Price, close: Price, sig: Ratio, sl: Price, tp: Price, lv: Price,
+                  out: Bool, drop: Bool) -> Orders:
+            return Orders(entry=sig, exit=out, stop=sl, target=tp, entry_type=stop(lv), cancel=drop, expire=3)
+
+        def market(open: Price, high: Price, low: Price, close: Price, sig: Ratio, sl: Price, tp: Price,
+                   out: Bool) -> Orders:
+            return Orders(entry=sig, exit=out, stop=sl, target=tp, when_in_position="reverse")
+        trades = 0
+        for seed in range(12):
+            rng = np.random.default_rng(seed)
+            df = with_gaps(sf.single(T=300, seed=seed)[["open", "high", "low", "close"]], seed)
+            c = sf.single(T=300, seed=seed)["close"].to_numpy()
+            df = df.assign(sig=rng.choice([0.0, 0.0, 1.0, -1.0], 300), out=(rng.random(300) < 0.15).astype(float),
+                           drop=(rng.random(300) < 0.1).astype(float), lv=c * (1.0 + rng.normal(0.0, 0.004, 300)))
+            df["sl"] = np.where(df["sig"] < 0, c * 1.02, c * 0.98)
+            df["tp"] = np.where(df["sig"] < 0, c * 0.97, c * 1.03)
+            priced = df[["open", "high", "low", "close"]].notna().all(axis=1).to_numpy()
+            self.assertGreater((~priced).sum(), 5)
+            for fn in (rules, market):
+                for d in (0, 1, 2, 5):
+                    s = Strategy(fn, "gaps")
+                    s = s._stressed(delay=d) if d else s
+                    whole = {}
+                    for engine in ENGINES:
+                        cols = [k for k in df if k not in ("lv", "drop")] if fn is market else list(df)
+                        a = quiet(s.backtest, df[cols], engine=engine)
+                        b = quiet(s.backtest, df[cols][priced], engine=engine)
+                        whole[engine] = a
+                        trades += len(a.trades)
+                        with self.subTest(seed=seed, fn=fn.__name__, d=d, engine=engine):
+                            self.assertTrue(same(matrix(a)[priced], matrix(b)))
+        self.assertGreater(trades, 1000)
+
     def test_the_live_orders_give_the_fills(self):
         """backtest == live as an executor sees it: a matcher that knows only each step's intents and the next bar
         makes the fills of the delayed strategy."""
@@ -263,7 +356,8 @@ class Delay(unittest.TestCase):
         def late(open: Price, high: Price, low: Price, close: Price, sig: Ratio, sl: Price) -> Orders:
             return Orders(entry=where(isnan(lag(sig, 2)), 0.0, lag(sig, 2)), stop=lag(sl, 2), target=from_entry(0.02),
                           when_in_position="reverse")
-        df = sf.single(T=300, seed=8)
+        df = sf.single(T=320, seed=8)
+        df = df[df[["open", "high", "low", "close"]].notna().all(axis=1)].iloc[:300]  # `lag` counts every row
         rng = np.random.default_rng(8)
         df = df.assign(sig=rng.integers(-1, 2, 300).astype(float), sl=df["close"] * 0.99)
         for engine in ENGINES:
@@ -387,7 +481,7 @@ class AcrossASplit(unittest.TestCase):
             self.assertEqual(self.failures(engine), [])
 
     def test_waiting_prices_left_in_the_old_shares(self):
-        with mock.patch.object(ep.Broker, "_split_row", lambda self, row, q: None):
+        with mock.patch.object(ep.Broker, "_split_row", lambda self, row, q, side: None):
             self.assertNotEqual(self.failures("python"), [])
 
     def test_levels_go_back_on_a_tick_grid_by_direction(self):
@@ -404,6 +498,71 @@ class AcrossASplit(unittest.TestCase):
                 b = quiet(s.backtest, df, engine=engine).bars
                 self.assertEqual((b["stop"][3], b["target"][3]), (stop_, target))
 
+
+    def test_the_side_of_a_waiting_level(self):
+        """110.00 / 3 is 36.666...: a short's stop is reached by a rise, so it goes to 36.67, a long's to 36.66. A row
+        without its own entry takes the side of the trade its levels will act on. By hand."""
+        P = Price(tick=0.01)
+
+        def first_stop(policy, d, sig, out=(), level=3, split=4, resting=None, lv=100.0):
+            def fn(open: P, high: P, low: P, close: P, sig: Ratio, out: Bool, sl: P, lv: P) -> Orders:
+                return Orders(entry=sig, exit=out, stop=sl, when_in_position=policy,
+                              entry_type="market" if resting is None else resting(lv))
+            n = 12
+            df = pd.DataFrame({k: np.where(np.arange(n) < split, 100.0, 33.0) for k in ("open", "high", "low", "close")})
+            df = df.assign(sig=0.0, out=0.0, lv=lv, sl=NAN, _split=1.0)
+            for t, v in sig.items():
+                df.loc[t, "sig"] = v
+            df.loc[list(out), "out"] = 1.0
+            df.loc[level, "sl"], df.loc[split, "_split"] = 110.0, 3.0  # one row has a level
+            got = {quiet(Strategy(fn, "side", splits=True)._stressed(delay=d).backtest, df, engine=e).bars["stop"]
+                   .dropna().iloc[0] for e in ENGINES}
+            self.assertEqual(len(got), 1)
+            return got.pop()
+        short, long_ = 36.67, 36.66
+        for policy, d, sig, more, want in (
+                ("ignore", 1, {0: -1.0}, {}, short), ("ignore", 1, {0: 1.0}, {}, long_),  # the position's side
+                ("ignore", 1, {2: -1.0}, {}, short), ("ignore", 1, {2: 1.0}, {}, long_),  # the pending order's
+                ("ignore", 2, {2: -1.0}, {}, short), ("ignore", 3, {1: -1.0}, {}, short),  # an entry's ahead of it
+                ("ignore", 2, {2: 1.0}, {}, long_),
+                ("reverse", 1, {0: 1.0, 2: -1.0}, {}, short), ("reverse", 1, {0: -1.0, 2: 1.0}, {}, long_),  # reversals,
+                ("reverse", 2, {0: 1.0, 2: -1.0}, {}, short), ("reverse", 3, {0: 1.0, 2: -1.0}, {}, short),  # and waiting
+                ("ignore", 2, {0: 1.0, 2: -1.0}, {}, long_),  # an entry the policy ignores changes no side
+                # an exit ahead of the entry: the long is closed, and the short taken
+                ("ignore", 3, {0: 1.0, 3: -1.0}, {"out": (2,), "level": 4, "split": 5}, short),
+                ("ignore", 1, {2: -1.0}, {"resting": limit, "lv": 90.0}, short), ("ignore", 2, {2: -1.0}, {"resting": stop}, short)):
+            with self.subTest(policy=policy, d=d, sig=sig, **more):
+                self.assertEqual(first_stop(policy, d, sig, **more), want)
+
+    def test_the_side_of_a_waiting_level_at_random(self):
+        """On random reversing rules with splits, each stop is the level given `d` bars before in the new shares, back
+        on the grid by the side of the position it protects."""
+        P = Price(tick=0.01)
+
+        def fn(open: P, high: P, low: P, close: P, sig: Ratio, out: Bool, sl: P) -> Orders:
+            return Orders(entry=sig, exit=out, stop=sl, when_in_position="reverse")
+        checked = 0
+        for seed in range(12):
+            rng, T, d = np.random.default_rng(seed), 300, 1 + seed % 4
+            q = np.where(rng.random(T) < 0.12, rng.choice([3.0, 1.5, 7.0, 1.0 / 3.0], T), 1.0)
+            cents = np.round(20000.0 / np.cumprod(q) + 500.0)
+            px = cents / 100.0
+            df = pd.DataFrame({"open": px, "high": px, "low": px, "close": px, "_split": q,
+                               "sig": rng.choice([0.0] * 6 + [1.0, -1.0], T), "out": (rng.random(T) < 0.06) * 1.0})
+            sl = np.round(cents * rng.uniform(0.8, 1.2, T))
+            df["sl"] = sl / 100.0
+            for engine in ENGINES:
+                b = quiet(Strategy(fn, "r", splits=True)._stressed(delay=d).backtest, df, engine=engine).bars
+                for t in range(d, T):
+                    side, qs = b["position"][t], q[t - d + 1:t + 1]
+                    if side == 0.0 or b["next_entry"][t] != 0.0 or (qs != 1.0).sum() != 1:  # one split: one rounding
+                        continue
+                    exact = Fraction(int(sl[t - d])) / Fraction(qs.prod()).limit_denominator(100)
+                    want = math.floor(exact) if side > 0.0 else math.ceil(exact)
+                    checked += 1
+                    with self.subTest(seed=seed, t=t, engine=engine):
+                        self.assertEqual(round(b["stop"][t] * 100.0), want)
+        self.assertGreater(checked, 300)
 
     def test_a_stop_limits_rounding_cannot_cross_it(self):
         """A stop-limit with both levels at one price: a split's rounding keeps the limit on its stop's side, as it does
@@ -863,6 +1022,20 @@ class PlantedBugs(unittest.TestCase):
             return args
         with mock.patch.object(ep.Broker, "_delayed", bug):
             self.assertTrue(self.delay_failures())
+
+    def test_a_line_that_moves_without_prices(self):
+        """The review's first finding: an order whose turn comes on a row without prices was lost."""
+        def bug(self, args):
+            args = list(args)
+            waiting, self.line[self.d_at] = self.line[self.d_at], [args[p] for p in self.d_pos]
+            self.d_at = (self.d_at + 1) % self.delay
+            for p, v in zip(self.d_pos, waiting):
+                args[p] = v
+            return args
+        with mock.patch.object(ep.Broker, "_delayed", bug):
+            self.assertTrue(oracle_failures(cases()[:12], "python", gaps=True))
+            self.assertEqual(oracle_failures([(n, s, df.dropna(subset=["open", "high", "low", "close"]))
+                                              for n, s, df in cases()[:12]], "python"), [])
 
     def test_the_market_on_close_delayed(self):
         real = ep.broker_order_args
