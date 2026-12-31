@@ -204,6 +204,11 @@ SCALING_IR_VERSION = 31
 # one is IR 32 by `save()` and `to_text()` alike, whatever else it has; every other program keeps its version and its
 # text (`min_count=` compiles to older ops).
 CS_RESEARCH_IR_VERSION = 32
+# IR 33 adds design 0026's stresses to the broker's flag word: bit 5, the worst fill (no params, args or outputs; a
+# program with it runs but is never saved), and bit 6, the delay (one param, its bars from 1 to 64; no args or
+# outputs). Such a program is IR 33 by `save()` and `to_text()` alike, whatever else it has; every other program keeps
+# its version and its text.
+STRESSED_IR_VERSION = 33
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
@@ -475,8 +480,11 @@ class IR:
         cash dividends (design 0020, phase 4) and a program with back-adjusted
         prices (its phase 5) are IR 28. A program with a cross-sectional
         operator of design 0024 (``cs_bucket``, ``cs_winsorize``, ...) is
-        IR 32. Each has the newest of what it uses."""
-        if self.cs_research:  # design 0024
+        IR 32. A strategy whose orders are delayed or fill at the worst price
+        (design 0026's stresses) is IR 33. Each has the newest of what it uses."""
+        if self.stressed:  # design 0026
+            lines = [f"weir-ir {STRESSED_IR_VERSION}", *self.declarations()]
+        elif self.cs_research:  # design 0024
             lines = [f"weir-ir {CS_RESEARCH_IR_VERSION}", *self.declarations()]
         elif self.scaling:
             lines = [f"weir-ir {SCALING_IR_VERSION}", *self.declarations()]
@@ -762,6 +770,12 @@ class IR:
     def account_rules(self) -> bool:
         """Whether the program has a broker with account rules (design 0037; IR 25 since its phase 2)."""
         return any(n.op == "broker" and engine_py.broker_account(n.params) for n in self.walk())
+
+    @cached_property
+    def stressed(self) -> bool:
+        """Whether the program has a broker with a delay or the worst fill (design 0026, phase 2; IR 33)."""
+        return any(n.op == "broker" and (engine_py.broker_delay(n.params) or engine_py.broker_worst_fill(n.params))
+                   for n in self.walk())
 
     @cached_property
     def sizing(self) -> bool:
@@ -2416,7 +2430,9 @@ class Signal:
         closes it in parts (its phase 5) is IR 31, whatever else they have. A strategy or
         portfolio with ``dividends="cash"`` (design 0020, phase 4) is IR 28
         unless it has one of these. A program with a cross-sectional
-        operator of design 0024 (``cs_bucket``, ...) is IR 32. A program with
+        operator of design 0024 (``cs_bucket``, ...) is IR 32. A strategy whose
+        orders are delayed (design 0026's stress) is IR 33, whatever else it has;
+        one that fills at the worst price is refused (W0501). A program with
         ``min_count=`` or one of those operators has outputs named
         ``_cs_check0``, ... after its own: the group sizes, and whether each
         regression was solved, which a backtest here reads for its warnings
@@ -2425,7 +2441,8 @@ class Signal:
         table = self._saved_table(contracts)
         if self.ir.derived:
             return self._calendar_saved_text(table)
-        version = (CS_RESEARCH_IR_VERSION if self.ir.cs_research
+        version = (STRESSED_IR_VERSION if self.ir.stressed
+                   else CS_RESEARCH_IR_VERSION if self.ir.cs_research
                    else SCALING_IR_VERSION if self.ir.scaling
                    else TRADE_IR_VERSION if self.ir.trade_state
                    else SIZING_IR_VERSION if self.ir.sizing
@@ -2490,7 +2507,8 @@ class Signal:
         ``derived``) among the declarations, where the fingerprint doesn't read them."""
         from . import __version__
         from . import calendars as cals
-        version = (CS_RESEARCH_IR_VERSION if self.ir.cs_research  # design 0024: IR 32
+        version = (STRESSED_IR_VERSION if self.ir.stressed  # design 0026: IR 33
+                   else CS_RESEARCH_IR_VERSION if self.ir.cs_research  # design 0024: IR 32
                    else SCALING_IR_VERSION if self.ir.scaling  # design 0036, phase 5: IR 31
                    else TRADE_IR_VERSION if self.ir.trade_state  # design 0036, phase 4: IR 30
                    else SIZING_IR_VERSION if self.ir.sizing  # its phase 3: IR 29
@@ -2548,6 +2566,12 @@ class Signal:
                 ["`open_from=\"fill_bar\"` caps fills at the open by the fill bar's own volume, traded after the "
                  "open: a lookahead that only a backtest may measure (design 0021, D1), so it is never saved",
                  "save the strategy with the default `open_from=\"decision\"`"])])
+        if any(n.op == "broker" and engine_py.broker_worst_fill(n.params) for n in self.ir.walk()):
+            raise WeirError([Diagnostic(  # design 0026, D6: as above, a saved file runs live from Rust and C
+                "W0501", f"`{self.name}` can't be saved: it fills at each bar's worst price", None, "backtest only",
+                ["the worst fill is a bound that only a backtest may measure: it reads the fill bar's high and low, "
+                 "known only when the bar has closed (design 0026, D6)",
+                 "save the strategy itself, not its stressed copy"])])
 
     def explain(self) -> str:
         """Human-readable IR with units and the live state footprint."""

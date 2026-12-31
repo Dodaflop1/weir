@@ -492,6 +492,17 @@ pub(crate) enum Bug {
     RegIgnoresAmong,
     /// `cs_reg`'s moments summed smallest first instead of in lane order.
     RegValueOrder,
+    // design 0026, phase 2: the delay and the worst fill
+    /// The delay's line is read at `t - d + 1`.
+    DelayReadEarly,
+    /// Before the first decision, a delayed broker reads an exit.
+    DelayedExitStartsTrue,
+    /// A split leaves the waiting order args in the old shares.
+    SplitKeepsDelayed,
+    /// The worst fill prices a target at the bar's extreme too.
+    WorstFillOnTarget,
+    /// With the worst fill, a bar that reaches both brackets still fills the one nearer the open.
+    WorstNearerTheOpen,
 }
 
 #[cfg(test)]

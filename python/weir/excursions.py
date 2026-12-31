@@ -107,6 +107,9 @@ def table(b, inputs, strategy, trades, split=None, seed=None, dividend=None):
     result's: a bar it traded that has no prices here, a position's mark at a close that isn't the result's equity,
     or a fill outside its bar's low and high (other differences can't be seen)."""
     params = next(n for n in strategy.ir.nodes if n.op == "broker").params
+    if engine_py.broker_worst_fill(params):
+        raise ValueError("excursions() isn't defined for the worst fill (design 0026): its prices are a bound, not "
+                         "points of the bar's path. Take the excursions of the strategy itself")
     tick = engine_py.broker_costs(params)["tick"]
     o, h, l, c = (np.asarray(x, dtype=float) for x in inputs["ohlc"])
     n = len(o)

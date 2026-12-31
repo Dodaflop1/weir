@@ -170,7 +170,7 @@ fn generated_programs_load_and_run() {
     let mut rng = Rng::new(4);
     let (mut capacity, mut margin, mut entry_orders, mut percent, mut management, mut series) = (0, 0, 0, 0, 0, 0);
     let (mut sizing, mut trade, mut scaling) = (0, 0, 0);
-    let mut regressions = 0;
+    let (mut regressions, mut stressed) = (0, 0);
     for i in 0..48 * KINDS.len() {
         let kind = KINDS[i % KINDS.len()];
         let text = random_program(&mut rng, kind);
@@ -195,6 +195,8 @@ fn generated_programs_load_and_run() {
         scaling += usize::from(text.starts_with("weir-ir 31\n"));
         // design 0024: and regressions across the lanes (IR 32)
         regressions += usize::from(text.contains("\ncs_reg "));
+        // design 0026: and brokers with a delay or the worst fill (IR 33), with the other blocks now and then
+        stressed += usize::from(text.starts_with("weir-ir 33\n"));
         let program = Program::from_ir(&text).unwrap_or_else(|e| panic!("{kind:?} program {i}: {e}\n{text}"));
         let rows = random_rows(&mut rng, &program, 50, 0.0);
         let n = program.inputs().len();
@@ -215,6 +217,7 @@ fn generated_programs_load_and_run() {
     assert!(trade >= 60, "only {trade} trade-state programs");
     assert!(scaling >= 60, "only {scaling} scaling programs");
     assert!(regressions >= 10, "only {regressions} programs with a cross-sectional regression");
+    assert!(stressed >= 60, "only {stressed} stressed programs");
 }
 
 /// Counts that would size an allocation are bounded before anything is allocated: an `inputs` count far
