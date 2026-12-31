@@ -900,7 +900,7 @@ instrument. The backtest warns once with the count and the first row; live
 warns on each row it happens. (Code from design 0020's W0214-W0219.)"""
 
 
-EXPLANATIONS["W0219"] = """Runtime warning: a split pushed live that is already pending or applied.
+EXPLANATIONS["W0219"] = """Runtime warning: a split or dividend pushed live that is already pending or applied.
 
 A strategy or portfolio whose broker rescales across splits (design 0020's
 phase 3) derives each bar's `_split` live from the actions pushed with
@@ -911,8 +911,15 @@ ignored, and this warns. It happens when an action is pushed again after
 `load_state` (a snapshot keeps the actions pushed before it), or after a
 `warmup(..., actions=table)` whose table had it. Push each action once. A
 backtest's table is not affected: a row it gives twice applies twice, as
-before, and so does a warmup with that table. (Code from design 0020's
-W0214-W0219.)"""
+before, and so does a warmup with that table.
+
+With `dividends="cash"`, a dividend pushed again (the same instrument,
+effective time and cash) is ignored in the same way: it would be paid twice.
+Push two equal dividends on one date as one, of their sum. A dividend of
+another amount for the same date isn't a repeat: both are paid, with no
+warning, because a company can pay two on one day. So don't correct an
+amount by pushing the right one: give the right `_cash=` on the ex-date's own
+`update`, which is then what is paid. (Code from design 0020's W0214-W0219.)"""
 
 
 EXPLANATIONS["W0977"] = """Runtime warning: a statistic needs more periods, or periods that don't overlap.

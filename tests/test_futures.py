@@ -223,6 +223,8 @@ class Compatibility(unittest.TestCase):
                 continue
             if name in {f"p1_explain_W0{c}" for c in (930, 931, 932, 933)}:  # and the data checks' say that a signal skips them
                 continue
+            if name == "p1_explain_W0219":  # design 0020's phase 4, merged since: a dividend pushed twice too
+                continue
             with self.subTest(name=name):
                 self.assertEqual(now[name], before[name])
 

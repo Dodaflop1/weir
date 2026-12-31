@@ -2,7 +2,7 @@
 //!
 //! Signals are written and compiled in Python, which checks units and
 //! lookahead, and saved with `signal.save("name.weir-ir")`. That file (text,
-//! IR 7 to 27, which names every input and output) loads here with
+//! IR 7 to 28, which names every input and output) loads here with
 //! [`Program::load`] as a [`Program`];
 //! a [`Stream`] runs it one tick at a time for live trading, and
 //! [`Program::backtest`] runs it over whole columns. Both produce the same
@@ -336,7 +336,7 @@ pub struct PanelOverflows {
 
 impl Program {
     /// Parse IR text: a file saved by Python's `signal.save(path)` (IR 7
-    /// to 27: a higher number has more features, and a file's is that of the
+    /// to 28: a higher number has more features, and a file's is that of the
     /// newest feature its program uses), or the text of
     /// `signal.ir.to_text()` (IR 1–6).
     ///
@@ -465,14 +465,14 @@ impl Program {
     }
 
     /// The lowest and highest IR versions this engine reads: `(min, max)`. A version between them that a
-    /// design holds before this engine has it would be refused (none is now: IR 18, adjusted prices, was the
-    /// last); [`Program::reads_ir_version`] says which are read.
+    /// design holds before this engine has it is refused (those between IR 27 and the newest, now); [`Program::reads_ir_version`] says which
+    /// are read.
     pub fn supported_ir_versions() -> (u32, u32) {
         (ir::MIN_VERSION, ir::MAX_VERSION)
     }
 
     /// Whether this engine reads files of IR `version`: one from [`Program::supported_ir_versions`]'s range that
-    /// isn't reserved for a design this engine doesn't have yet (none is, since IR 18 became adjusted prices).
+    /// isn't reserved for a design this engine doesn't have yet (those between IR 27 and the newest are).
     pub fn reads_ir_version(version: u32) -> bool {
         (ir::MIN_VERSION..=ir::MAX_VERSION).contains(&version) && !ir::RESERVED_VERSIONS.contains(&version)
     }
@@ -1664,7 +1664,7 @@ impl fmt::Display for LoadError {
                 if let Some(w) = writer {
                     write!(f, "; the file was written by {w}")?;
                 }
-                if found > max {
+                if found > max || ir::RESERVED_VERSIONS.contains(found) {
                     f.write_str("; upgrade weir-signals")?;
                 }
                 Ok(())
@@ -2314,3 +2314,5 @@ mod events_tests;
 mod adjust_tests;
 #[cfg(test)]
 mod split_tests;
+#[cfg(test)]
+mod dividend_tests;
