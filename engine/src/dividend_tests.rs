@@ -1,5 +1,5 @@
 //! Design 0020, phase 4: cash dividends in the broker (§6.3). Hand cases on the broker itself, then each planted bug
-//! caught by them and by the `v33_dividends` golden (the Python suite checks the same runs bit for bit against the
+//! caught by them and by the `v28_dividends` golden (the Python suite checks the same runs bit for bit against the
 //! Python engine).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -79,18 +79,18 @@ fn a_value_that_is_no_dividend_pays_nothing() {
     }
 }
 
-/// `v33_dividends` through a stream, restored from a snapshot every seven rows: whether it matches the golden file.
+/// `v28_dividends` through a stream, restored from a snapshot every seven rows: whether it matches the golden file.
 fn golden_matches() -> bool {
     let read = |name: &str| {
         let p: PathBuf = [env!("CARGO_MANIFEST_DIR"), "..", "tests", "golden", name].iter().collect();
         fs::read_to_string(p).unwrap()
     };
     let hex = |s: &str| f64::from_bits(u64::from_str_radix(s, 16).unwrap());
-    let p = Program::from_ir(&read("v33_dividends.weir-ir")).unwrap();
+    let p = Program::from_ir(&read("v28_dividends.weir-ir")).unwrap();
     assert_eq!(p.ir_version(), crate::ir::MAX_VERSION);
     let mut s = p.stream();
     let mut out = vec![0.0; p.outputs().len()];
-    for (i, line) in read("v33_dividends.golden").lines().filter(|l| !l.starts_with('#')).enumerate() {
+    for (i, line) in read("v28_dividends.golden").lines().filter(|l| !l.starts_with('#')).enumerate() {
         let (ins, outs) = line.split_once("->").unwrap();
         let ins: Vec<f64> = ins.split_whitespace().map(hex).collect();
         s.update_into(&ins, &mut out).unwrap();
@@ -114,6 +114,6 @@ fn every_planted_bug_is_caught() {
         let (got, golden) = ((round_trip(1.0), round_trip(-1.0)), golden_matches());
         plant(None);
         assert_ne!(got, good, "{bug:?} not caught by the hand cases");
-        assert!(!golden, "{bug:?} not caught by v33_dividends");
+        assert!(!golden, "{bug:?} not caught by v28_dividends");
     }
 }
