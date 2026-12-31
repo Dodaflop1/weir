@@ -19,8 +19,8 @@ OPPOSITE = {FLAT: IN, IN: FLAT, LONG: NOT_LONG, NOT_LONG: LONG, SHORT: NOT_SHORT
 MIRROR = {"<": ">", ">": "<", "<=": ">=", ">=": "<=", "==": "==", "!=": "!="}
 SIZE, AVERAGE, OPEN = "strategy.position_size", "strategy.position_avg_price", "strategy.opentrades"
 CLOCK = ("time", "bar_index")
-FORMS = ["Weir's rules can't read their position (design 0014, D1). The importer recognises a flat or in-position "
-         "guard on an order,", "the position's side, and exit levels relative to the entry price"]
+FORMS = ["the importer recognises a flat or in-position guard on an order, the position's side, and exit levels relative",
+         "to the entry price. To write other rules by hand, give the strategy a `Trade` parameter"]
 MARGIN = "v6 asks for 100% margin by default: TradingView cuts or refuses what the account can't cover, Weir doesn't"
 
 

@@ -219,8 +219,7 @@ from the real ones. Orders filled at such prices get prices nobody could have
 traded at. Compute the signal from the chart's own prices.""",
     "P0301": """A rule that looks at the strategy's own position.
 
-Weir's rules can't read the position they lead to (design 0014, D1); what
-depends on it is the broker's job. The importer recognises four forms:
+The importer translates four forms, which Weir's broker carries out itself:
 
 - a flat guard on an entry: `strategy.position_size == 0`;
 - an in-position guard on an exit: `strategy.position_size != 0`, or `> 0`
@@ -232,7 +231,10 @@ depends on it is the broker's job. The importer recognises four forms:
 
 Anything else computed from the position is refused, with everything that
 depends on it: a counter of bars in the trade, a flag for "just filled", a stop
-moved to the entry price, the strategy's equity or its closed trades.""",
+moved to the entry price, the strategy's equity or its closed trades. In Weir,
+rules can read the open trade through a `trade: Trade` parameter
+(`trade.bars`, `trade.filled`, `trade.entry_price`): write such a rule by hand.
+Nothing gives them the strategy's equity or its closed trades.""",
     "P0302": """A broker setting that the importer doesn't translate.
 
 It translates strategies that hold one entry at a time. `pyramiding` above 0,
@@ -279,8 +281,9 @@ What it translates:
   `strategy.position_avg_price`: they follow the script from bar to bar.
 - `strategy.close` in a script that trades one side, and `strategy.close_all`.
 
-Other shapes act differently on TradingView in ways that Weir's order layer
-can't follow.""",
+Other shapes act differently on TradingView, and the importer doesn't translate
+them. Some can be written by hand in Weir, such as several exits, each for a
+part of the position, with `target=[leg(...), leg(...)]`.""",
     "P0401": """Another symbol's data.
 
 `request.security` for another symbol needs that symbol's bars, and a rule for

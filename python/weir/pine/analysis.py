@@ -931,7 +931,7 @@ class Analyzer:
             if name.startswith(("strategy.commission.", "strategy.oca.")) or name in (
                     "strategy.fixed", "strategy.cash", "strategy.percent_of_equity"):
                 return num(Fact(name), span)
-            return bad("P0301", f"`{name}` is the strategy's own result", span, "Weir's rules can't read it")
+            return bad("P0301", f"`{name}` is the strategy's own result", span, "the importer doesn't translate it")
         if name.startswith(("session.isfirstbar", "session.islastbar")):
             return self.session(name, span)
         if name.startswith("barmerge.") or name.startswith("adjustment.") or name.startswith("currency."):
@@ -1136,7 +1136,7 @@ class Analyzer:
         if first in T.DISPLAY_NAMESPACES or name in T.DISPLAY_CALLS:
             return self.no_objects(name, n.span)
         if name.startswith("strategy."):
-            return bad("P0301", f"`{name}` is the strategy's own result", n.span, "Weir's rules can't read it")
+            return bad("P0301", f"`{name}` is the strategy's own result", n.span, "the importer doesn't translate it")
         args = [self.ex(a) for a in n.args]
         kwargs = {k: self.ex(v) for k, v in n.kwargs.items()}
         if name in T.CONSTANT and args and not kwargs and all(a.cls is not None for a in args):

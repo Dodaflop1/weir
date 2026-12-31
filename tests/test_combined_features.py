@@ -683,8 +683,15 @@ class ImportedFromPine(unittest.TestCase):
             self.assertTrue(self.translate(body, settings).ok)
 
     def test_the_explanations_name_what_weir_has(self):
-        for code, option in (("P0302", "Orders(pyramiding=)"), ("P0303", "exit=part(")):
+        for code, option in (("P0301", "trade: Trade"), ("P0302", "Orders(pyramiding=)"), ("P0303", "exit=part("),
+                             ("P0307", "target=[leg(")):
             self.assertIn(option, weir.explain_error(code))
+            self.assertNotIn("can't read", weir.explain_error(code))
+        for body, code in (("n = strategy.position_size * 2\nif n > 3\n    strategy.close(\"L\")", "P0301"),
+                           ("if strategy.openprofit > 5\n    strategy.close(\"L\")", "P0301")):
+            said = str(self.translate(body))
+            self.assertIn(code, said)
+            self.assertNotIn("Weir's rules", said)
         self.assertNotIn("P0302", lint.EXPLANATIONS)
 
     def test_the_translations_in_chunks_and_under_a_stress(self):
