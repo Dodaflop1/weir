@@ -2768,11 +2768,16 @@ def load_state(signal, state, *, universe=None, instruments=None, t=None, engine
 
 
 def _explained(signal, e: "WrongProgramError") -> "WrongProgramError":
-    """``e``, explained when the snapshot is this program's as 0.6.0 named it: from before a program's
-    calendar fields (their time zone or calendar) were part of its identity (LUC-115)."""
+    """``e``, with what to do about it. A snapshot of this program as 0.6.0 named it is told apart: from before a
+    program's calendar fields (their time zone or calendar) were part of its identity (LUC-115)."""
     legacy = signal.ir.legacy_fingerprint()
     if legacy is None or e.found != legacy:
-        return e
+        if e.found == e.expected:
+            return e
+        return WrongProgramError(e.expected, e.found, (
+            f"{e}. If the signal and its parameters are the same and you upgraded Weir, the new version compiles it to "
+            f"another program: restart the stream by replaying its history, `live = signal.live(...)`, then "
+            f"`live.warmup(log)`"))
     return WrongProgramError(e.expected, e.found, (
         f"the snapshot was saved by Weir 0.6.0, before a program's calendar fields (which ones it reads, and their "
         f"time zone) were part of its identity: 0.6.0 couldn't tell this program from one reading other fields "
