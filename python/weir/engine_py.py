@@ -4000,7 +4000,7 @@ class Broker:
             raise ValueError("broker flag bit 13 (funding on a part-filled exit's rest) needs capacity and financing")
         # design 0026: the worst fill, and the delay's line, the order args of the last `d` bars
         self.worst_fill = bool(flags & FLAG_WORST_FILL)
-        self.delay, self.d_pos, self.d_at, self.line = 0, (), 0, []
+        self.delay, self.d_pos, self.d_at, self.line, self._late = 0, (), 0, [], None
         if flags & (FLAG_WORST_FILL | FLAG_DELAY) and flags & FLAG_ROLL:
             raise ValueError(STRESSED_ROLL)
         if flags & (FLAG_WORST_FILL | FLAG_DELAY) and flags & (FLAG_SIZING | FLAG_TRADE | FLAG_SCALING):
@@ -5565,6 +5565,9 @@ class Broker:
             d = dividend_cash(args[self.d_arg])
             if d != 0.0:
                 self._pay_dividend(d)
+        if self.delay:  # design 0026, §3.2: on every bar with prices (``_place`` reads them)
+            args = self._late = self._delayed(args)
+            on_close = args[9]
         out = [self.qty, self.avg, self.cash, NAN, NAN, NAN, 0.0, NAN, self.pend, 0.0, self.stop, self.target,
                NAN, self.pend_limit, 0.0]
         if self.two_exits:
@@ -5848,8 +5851,8 @@ class Broker:
         out, priced, moc, resting, bar_best, _ = filled
         if not priced:
             return out
-        if self.delay:  # design 0026, §3.2: on every bar with prices; the fills read none of the order args
-            args = self._delayed(args)
+        if self.delay:
+            args = self._late
         _, h, l, c, entry, exit_, stop_in, target_in, limit_in, _, be_in = args[:11]
 
         # 3. the rest (design 0021, D5): an exit due on this bar, or a rest that was pending, that left a

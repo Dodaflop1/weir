@@ -1078,7 +1078,7 @@ UNCHANGED = {
     "scaling", "pyramiding", "legs", "part", "leg_modes", "entries", "added", "leg_done", "pend_x", "first", "leg_lot",
     "part_lot", "g_arg", "o_scale", "o_slot", "slot_step",
     # design 0026's stresses (bits 5 and 6): the flag, the delay in bars, where its args and its next row are
-    "worst_fill", "delay", "d_pos", "d_at",
+    "worst_fill", "delay", "d_pos", "d_at", "_late",
 }
 
 

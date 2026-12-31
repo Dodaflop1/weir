@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import unittest
+import warnings
 from unittest import mock
 
 import numpy as np
@@ -21,6 +22,7 @@ from test_broker_dividends import ENGINES, quiet, same, swept, with_dividends  #
 from weir import (Orders, Price, Time, TrainingSet, Weights, lag, portfolio, rolling_mean, strategy,  # noqa: E402
                   training_set, units, where)
 from weir import Category, Ratio, from_entry, leg  # noqa: E402
+from weir import fragility  # noqa: E402
 from weir.labels import fwd_return  # noqa: E402
 from weir.orders import Strategy  # noqa: E402
 from weir.reconcile import SimBroker, reconcile  # noqa: E402
@@ -129,6 +131,62 @@ class DividendsOnTheOrderLayer(unittest.TestCase):
                 closed = sum(b[c].fillna(0.0) for c in b if c == "trade_pnl" or c.startswith("exit") and c.endswith("_pnl"))
                 got = s.capital + closed.cumsum()[held] + f["open_pnl"].to_numpy()[held.to_numpy()]
                 np.testing.assert_allclose(got, b["equity"][held], atol=1e-6)
+
+
+class StressesOfTheOrderLayer(unittest.TestCase):
+    """0026's delay and worst fill on 0020's and 0036's brokers."""
+
+    def test_dividends_under_every_stress(self):
+        """A dividend is the market's, not an order: it is paid on the shares held when it comes, whatever the delay."""
+        df = bars(80, seed=3)
+        cash = pd.DataFrame({"effective": df.index[8::6], "kind": "dividend", "value": 0.4})
+        for how in ({"delay": 1}, {"delay": 3}, {"worst_fill": True}, {"delay": 2, "worst_fill": True, "costs_x": 2}):
+            @strategy(size=weir.units(100), costs=weir.Costs(commission_pct=0.02), capital=100_000, dividends="cash")
+            def paid(t: Time, open: Price, high: Price, low: Price, close: Price):
+                up = close > rolling_mean(close, 5)
+                return Orders(entry=where(up, 1.0, -1.0), exit=lag(close, 4) > close, stop=from_entry(-0.08))
+            with self.subTest(how=how):
+                late = paid._stressed(**how)
+                self.assertTrue(late.ir.to_text().startswith("weir-ir 33\n"))
+                got = [late.backtest(df, actions=cash, engine=e) for e in ENGINES]
+                pd.testing.assert_frame_equal(got[0].bars, got[1].bars, check_exact=True)
+                pd.testing.assert_frame_equal(got[0].trades, got[1].trades, check_exact=True)
+                with_cash = got[0].bars
+                bare = weir.Strategy(paid.fn, "bare", size=weir.units(100), costs=weir.Costs(commission_pct=0.02),
+                                     capital=100_000)._stressed(**how).backtest(df).bars
+                np.testing.assert_array_equal(with_cash["position"], bare["position"])
+                held = bare["position"].shift(1).fillna(0.0).to_numpy()
+                paid_out = np.zeros(len(df))
+                paid_out[8::6] = held[8::6] * 0.4
+                self.assertGreater(np.count_nonzero(paid_out), 3)
+                np.testing.assert_allclose(with_cash["equity"] - bare["equity"], np.cumsum(paid_out), atol=1e-6)
+                if not how.get("worst_fill"):
+                    self.assertEqual(len(got[0].excursions(df, actions=cash)), len(got[0].trades))
+
+    def test_the_rest_is_refused(self):
+        """REHEARSAL: what a late order's size, trade and legs are is a design's to say."""
+        def rules(make, **opts):
+            return weir.Strategy(make, "r", size=weir.units(100), **opts)
+
+        def plain(t: Time, open: Price, high: Price, low: Price, close: Price):
+            return Orders(entry=where(close > lag(close, 1), 1.0, 0.0), exit=close < lag(close, 1))
+
+        def adds(t: Time, open: Price, high: Price, low: Price, close: Price):
+            return Orders(entry=where(close > lag(close, 1), 1.0, 0.0), exit=close < lag(close, 1), pyramiding=2)
+
+        def reads(t: Time, open: Price, high: Price, low: Price, close: Price, trade: weir.Trade):
+            return Orders(entry=where(close > lag(close, 1), 1.0, 0.0), exit=trade.bars > 3.0)
+        for name, s in {"lot": rules(plain, lot=5), "decision": rules(plain, size_at="decision"), "adds": rules(adds),
+                        "trade": rules(reads)}.items():
+            for how in ({"delay": 1}, {"worst_fill": True}):
+                with self.subTest(name, how=how), self.assertRaisesRegex(ValueError, "design 0036's sizing"):
+                    s._stressed(**how)
+            with self.subTest(name), warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                rep = fragility.fragility(s, bars(120, seed=5), control=0, shifts=())
+                table = rep.table
+                self.assertIn("design 0036's sizing", table.loc["delay_1", "note"])
+                self.assertEqual(table.loc["drop_best_1", "status"], "ran")
 
 
 class CrossSectionsOfLabels(unittest.TestCase):
