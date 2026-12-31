@@ -4515,7 +4515,7 @@ class Result(Tables):
                                             else trades_from_bars(bars))
         if self._dividend is not None:
             add_dividends(self.trades, self.open_trade, dividends_paid(
-                bars["position"].to_numpy(dtype=float), self._split, self._dividend, float(strategy.size.point_value)))
+                bars["position"].to_numpy(dtype=float), self._split, self._dividend, float(strategy.size_used.point_value)))
 
     @property
     def equity(self):
@@ -4758,7 +4758,7 @@ class PanelResult(Tables):
             if self._dividend is not None:
                 add_dividends(trades, open_trade, dividends_paid(
                     bars["position"].to_numpy(dtype=float)[rows], None if self._split is None else self._split[rows],
-                    self._dividend[rows], float(strategy.size.point_value)))
+                    self._dividend[rows], float(strategy.size_used.point_value)))
             if len(trades):
                 frames.append(panel.with_instrument(trades, name))
             elif empty is None:

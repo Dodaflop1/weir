@@ -136,6 +136,32 @@ class DividendsOnTheOrderLayer(unittest.TestCase):
                     self.assertEqual(states[0], states[-1])
         self.assertGreater(min(paid, parts), 100, (paid, parts))
 
+    def test_the_dividends_count_the_rules_point_value(self):
+        """``trades.dividends`` with a size given in ``Orders(size=)``, as with one in the decorator: alone, in a panel,
+        in parts and in chunks."""
+        n = 8
+        df = pd.DataFrame({"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "_split": 1.0, "_cash": 0.0},
+                          index=pd.date_range("2026-01-05", periods=n, freq="D", tz="UTC"))
+        df.iloc[3, -1] = 0.5
+        panel = pd.concat({k: df for k in "AB"}, names=["symbol", "t"]).swaplevel().sort_index()
+        size = weir.contracts(2, point_value=50)
+
+        def rules(more, parts):
+            def f(open: Price, high: Price, low: Price, close: Price):
+                k = weir.cumsum(close / close)
+                out = where(k == 5.0, 0.5, where(k == 6.0, 1.0, 0.0))
+                return Orders(entry=where(k == 1.0, 1.0, 0.0), exit=weir.part(out) if parts else k == 5.0, **more)
+            return f
+
+        for parts in (False, True):
+            for sleeves, data in ((None, df), (2, panel)):
+                kw = dict(capital=1e5, dividends="cash", **({} if sleeves is None else {"sleeves": sleeves}))
+                for s in (Strategy(rules({}, parts), "s", size=size, **kw), Strategy(rules({"size": size}, parts), "s", **kw)):
+                    for source in (data, weir.chunks([data[:6], data[6:]])):
+                        t = quiet(s.backtest, source).trades
+                        self.assertEqual(t["dividends"].tolist(), [50.0] * (sleeves or 1))
+                        self.assertEqual(t["pnl"].tolist(), [50.0] * (sleeves or 1))
+
     def test_the_trade_reads_its_dividends(self):
         """``trade.open_pnl`` has the dividends paid, so on every bar the closed P&L and it are the equity's change."""
         for label, sp, s, df in dividend_cases():
