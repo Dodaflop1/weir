@@ -27,10 +27,11 @@ from test_sim_exchange import T0, Pieces, cases, flips, guarded, some_faults, to
 from venue_cases import BAR, QUARTER, book_of, events_of, fills_of  # noqa: E402
 import weir  # noqa: E402
 from weir import Orders, Price, strategy, units  # noqa: E402
-from weir.run import (Capabilities, Execution, Faults, Halted, Limits, Refused, Runner, SimCrash,  # noqa: E402
+from weir.run import (Capabilities, Execution, Faults, Halted, Limits, Notice, OrderUpdate, Refused, Runner, SimCrash,  # noqa: E402
                       SimExchange, halt, replay)
 from weir.run import desk as desk_module, halting, journal, runner as runner_module  # noqa: E402
 
+SEEDS = (*range(50), 1086, 1137, 1150, 1193, 1278)  # the last ones each found a fault of their own
 LOW = {6: (100.0, 101.0, 60.0, 70.0)}  # the bar after the reversal's step falls through a stop at 95
 
 
@@ -100,7 +101,7 @@ class Reversals(Safety):
             sim.pass_time("2min")
             self.go(turned, sim, d)
             self.assertEqual(sim._units["A"], 0)
-            self.assertEqual([o.reason for o in sim.received], ["entry", "stop", "sync"])
+            self.assertEqual([o.reason for o in sim.received], ["entry", "stop", "sync", "stop"])  # it is put back
             self.assertGreaterEqual(float(sim.executed[-1].price), 95.0)
             self.assertLess(sim.executed[-1].time_us, T0 + 6.2 * QUARTER)  # at once, not a bar later
 
@@ -135,7 +136,7 @@ class Reversals(Safety):
         with mock.patch.object(SimExchange, "_fill", fill):
             quiet(run.until_end)
         self.assertEqual(most, [100, 0])
-        self.assertEqual([o.reason for o in sim.received], ["entry", "stop", "sync"])
+        self.assertEqual([o.reason for o in sim.received], ["entry", "stop", "sync", "stop"])
 
     def test_no_more_than_the_strategys_size(self):
         """Random reversing strategies with slow orders: never more than the size, on either side."""
@@ -177,6 +178,191 @@ class Reversals(Safety):
         self.assertEqual([t for t in self.bare(run, sim) if t > T0 + 3 * QUARTER], [])
         self.assertEqual((sim._units["A"], float(sim.executed[-1].price)), (0, 95.0))
         self.assertEqual(len(sim._orders), 0)
+
+
+class OrderStates(Safety):
+    """Design 0034, §15: what protects a position in each state of its orders."""
+
+    def test_a_report_after_a_reconnect(self):
+        """The entry fills, the connection is lost and back, and the venue lists the order no more. Its execution is
+        told a little later. The run waits for it: no halt on its own account, and the stop is placed."""
+        class Slow(SimExchange):
+            """What it tells again after a new connection takes five seconds, too."""
+            def _on_back(self):
+                self.connected = True
+                self._later([Notice("reconnected", self.now)])
+
+            def connect(self, secrets, endpoint):
+                super().connect(secrets, endpoint)
+                self._later([])
+
+            def _later(self, now):
+                self._out = [x for x in self._out if not isinstance(x, (Execution, OrderUpdate))] + now
+                for x in self._reports:
+                    self._at(self.now + 5_000_000, 3, ("told", x))
+        for how in ("reconnect", "restart"):
+            sim, d = Slow(told_bars(14, {1: 1}, sl=90.0), bar=BAR, faults=Faults(report_latency="6s")), self.dir()
+            run = self.begin(guarded, sim, d, dedicated=True)
+            for _ in range(2):
+                quiet(run.step)
+            at = T0 + 2 * QUARTER
+            if how == "restart":
+                run._abandon()
+                sim.pass_time("2s")
+            else:
+                sim._at(at + 1_000_000, 3, ("drop",))
+                sim._at(at + 2_000_000, 3, ("back",))
+            self.go(guarded, sim, d) if how == "restart" else quiet(run.until_end)
+            self.assertEqual(events_of(d, "halt"), [])
+            self.assertEqual([o.order.reason for o in sim._orders.values()], ["stop"])
+
+    def test_an_order_that_opens_waits_for_the_one_before(self):
+        """A resting entry is cancelled, for the equity can't be read or its price moved, and the cancel takes 11
+        minutes. The next one isn't sent beside it."""
+        @strategy(size=units(100))
+        def rests(open: Price, high: Price, low: Price, close: Price, go: weir.Ratio, sl: Price) -> Orders:
+            return Orders(entry=go, entry_type=weir.limit(sl), when_in_position="ignore", exit=go < 0.0)
+        for why, low in (("equity", 96.0), ("price", 96.0), ("equity", 99.0), ("price", 99.0)):
+            level = {0: 97.0, **({5: 96.9} if why == "price" else {})}
+            df = told_bars(14, {i: 1 for i in range(2, 14)}, sl=level, prices={
+                5 if why == "equity" else 6: (100.0, 100.0, low, 99.0)})
+            sim = Blind(df, bar=BAR, capabilities=Capabilities(amend=False))
+            sim.at, sim.bars = 5, 0.003 if why == "equity" else 0
+            run = self.begin(rests, sim, limits=Limits(max_loss=0.5))
+            for _ in range(4):
+                quiet(run.step)
+            sim._latency = 11 * 60_000_000
+            most, real = [], SimExchange._fill
+
+            def fill(self_, o, raw):
+                real(self_, o, raw)
+                most.append(self_._units["A"])
+            with mock.patch.object(SimExchange, "_fill", fill):
+                quiet(run.until_end)
+            self.assertEqual(most, [100] if low == 96.0 else [], why)
+            self.assertEqual(len(sim.received), 1 if low == 96.0 else 2)  # once the first is over
+
+    def test_a_reversal_out_of_time_whose_close_is_refused(self):
+        """The stop's cancel is told too late, and the venue refuses the closing order: the stop is there again."""
+        sim = Pieces(told_bars(14, {1: 1, 5: -1}, sl={0: 95.0, 5: 110.0}, prices=LOW), bar=BAR, refuse=["sync"] * 9)
+        run = self.begin(turned, sim)
+        for _ in range(5):
+            quiet(run.step)
+        sim._latency = 40_000_000
+        quiet(run.until_end)
+        self.assertEqual((sim._units["A"], float(sim.executed[-1].price)), (0, 95.0))
+
+    def test_an_entry_that_fills_on_after_the_exit(self):
+        """60 of 100 were bought and are sold; then the other 40 fill, before their cancel is there. They are sold too,
+        within the bar, and by an order that can't open anything."""
+        class Late(Pieces):
+            def _on_arrive(self, o):
+                super()._on_arrive(o)
+                if o.order.reason == "exit":
+                    self._at(self.now + 120_000_000, 3, ("more",))
+
+            def _on_more(self):
+                self._fill(next(o for o in self._orders.values() if o.order.reason == "entry"), 100.0)
+
+            def cancel(self, order_id):
+                if self.sent[order_id] == "entry":
+                    self._at(self.now + 600_000_000, 3, ("cancel", order_id))
+                else:
+                    super().cancel(order_id)
+
+            @property
+            def sent(self):
+                return {o.id: o.reason for o in self.received}
+        sim = Late(told_bars(12, {1: 1}, out=[5], sl=90.0), bar=BAR, pieces={"entry": [60]}, wait=1000)
+        self.go(guarded, sim)
+        self.assertEqual([(x.side, Decimal(x.qty)) for x in sim.executed], [
+            ("buy", 60), ("sell", 60), ("buy", 40), ("sell", 40)])
+        self.assertLess(sim.executed[-1].time_us, T0 + 7 * QUARTER)
+        self.assertEqual((sim._units["A"], sim._orders), (0, {}))
+
+    def test_whatever_happens(self):
+        """At every moment a position that had a stop has one at the venue, or an order that closes it is under way, or
+        the record says that it has none; and there is never more of it than the strategy's size. With slow cancels,
+        pieces, refusals, lost connections, restarts, an equity that can't be read, and an account of its own or not."""
+        looks, seen = 0, set()
+        for seed in SEEDS:
+            rng = random.Random(seed)
+            n = 60
+            go = {i: rng.choice((-1, 1)) for i in range(1, n) if rng.random() < 0.35}
+            prices = {i: (100.0, 100.0 + rng.random() * 7, 100.0 - rng.random() * 7, 100.0) for i in range(n)}
+            turns, rests = rng.random() < 0.7, rng.random() < 0.4
+            dedicated, rough = rng.random() < 0.5, rng.random() < 0.7
+
+            @strategy(size=units(100), capital=100_000.0, name=f"any{seed}")
+            def goes(open: Price, high: Price, low: Price, close: Price, go: weir.Ratio, out: weir.Bool) -> Orders:
+                more = {"when_in_position": "reverse"} if turns else {}
+                if rests and not turns:
+                    more["entry_type"] = weir.limit(close * (1.0 - go * 0.01))
+                return Orders(entry=go, stop=weir.from_entry(-0.04), exit=out, **more)
+            faults = dict(seed=seed, latency=rng.choice(["0s", "3s", "20s", "40s", "11min"]),
+                          report_latency=rng.choice(["0s", "0s", "5s", "50s"]), partial=rng.choice([0, 0.4]),
+                          reject=rng.choice([0, 0.1]) if rough else 0, cancel=rng.choice([0, 0.05]) if rough else 0,
+                          disconnect=rng.choice([0, 0.05]))
+            sim = Blind(told_bars(n, go, out=[i for i in range(n) if rng.random() < 0.1], prices=prices), bar=BAR,
+                        faults=Faults(**faults), capabilities=Capabilities(amend=rng.random() < 0.5))
+            sim.at, sim.bars = rng.randrange(n), rng.choice([0, 0.003, 2])
+            sim.said = rng.choice(["nan", None])
+            d, real_look, real_fill, kills = self.dir(), desk_module.Desk.look, SimExchange._fill, rng.randrange(3)
+
+            def fill(self_, o, raw):
+                real_fill(self_, o, raw)
+                self.assertLessEqual(abs(self_._units["A"]), 100, (seed, o.order))
+
+            def look(desk):
+                nonlocal looks
+                real_look(desk)
+                if desk.behind or desk.again or not sim.connected:
+                    return  # nothing can be sent
+                for x in desk.instruments.values():
+                    had = x.guard is not None or any(o["type"] == "stop" and o["reason"] == "stop" for o in x.wants)
+                    if x.flat(x.book) or not had:
+                        continue
+                    looks += 1
+                    mine = [o for i, o in desk.open.items() if o.instrument == x.name and i not in desk.cancelled]
+                    away = [o for o in mine if (o.side == "sell") == (x.book > 0)]
+                    state = "stop" if any(o.type == "stop" for o in away) else "closing" if any(
+                        o.type == "market" for o in away) else "turning" if x.waits and desk._in_time(
+                        x) else "told" if x.bare else None
+                    seen.add(state)
+                    self.assertIsNotNone(state, (seed, desk.run._time(), x))
+            limits = Limits(max_loss=0.5)
+            with mock.patch.object(SimExchange, "_fill", fill), mock.patch.object(desk_module.Desk, "look", look):
+                while True:
+                    sim.faults = Faults(**faults, crash=sim._calls + rng.randint(20, 200) if kills else None)
+                    try:
+                        self.go(goes, sim, d, limits=limits, dedicated=dedicated)
+                        break
+                    except SimCrash:
+                        kills -= 1
+                        if rng.random() < 0.5:
+                            sim.pass_time(rng.choice(["20s", "2min", "40min"]))
+            self.assertEqual(events_of(d, "halt"), [], seed)  # nobody else trades on it
+            quiet(replay, d, goes)
+        self.assertGreater(looks, 1000)
+        self.assertEqual(seen, {"stop", "closing", "turning", "told"})
+
+
+    def test_whatever_happens_finds_faults(self):
+        """Each of the rules, left out, is found."""
+        desk, module = desk_module.Desk, sys.modules[__name__]
+
+        def none_open(self_, x):
+            return []
+
+        def only_working(self_, x):
+            return [w.order.id for w in self_._mine(x) if not w.order.reduce_only]
+        for name, change in (("_guards", lambda self_, order: None), ("_pending", none_open),
+                             ("_pending", only_working)):
+            with self.subTest(name), mock.patch.object(desk, name, change), mock.patch.object(
+                    module, "SEEDS", range(50)):
+                result = unittest.TestResult()
+                OrderStates("test_whatever_happens").run(result)
+                self.assertTrue(result.failures or result.errors, "not caught")
 
 
 class Limited(Safety):
@@ -479,6 +665,22 @@ class Stopping(Safety):
         out, err = p.communicate(timeout=60)
         self.assertEqual(p.returncode, 7, err[-800:])
         self.assertIn("its watchdog ended it", err)
+
+    def test_a_start_that_takes_long_but_moves(self):
+        """Each of the connector's calls comes back: together they may take longer than ``dead_man``."""
+        path, d, _ = self.hanging(Limits(dead_man="1s"))
+        body = self.HANGS.format(path=path, d=d, more=', calendar="24/7"').replace("time.sleep(1000)", """time.sleep(0.6)
+                return super().open_orders()
+            def connect(self, *args):
+                time.sleep(0.6)
+                super().connect(*args)
+            def instrument(self, name):
+                time.sleep(0.6)
+                return super().instrument(name)""")
+        p = self.child(body + "        print('started')\n")
+        out, err = p.communicate(timeout=60)
+        self.assertIn("started", out, err[-800:])
+        self.assertFalse(os.path.exists(os.path.join(d, "HALT")))
 
 
 class Small(Safety):

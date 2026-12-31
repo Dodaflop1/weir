@@ -59,7 +59,17 @@ def spellings(value: str) -> set:
         text = base64.b64encode((b"\0" * before + raw)[:whole]).decode()[0 if not before else 4:]
         out |= {text, text.replace("+", "-").replace("/", "_")}
     # a few letters may be part of any word
-    return {x for x in out if len(x) >= 8 or x in (value, repr(value)[1:-1])}
+    return {x for x in out if len(x) >= 8 or x in (value, repr(value)[1:-1])} | _quoted(value)
+
+
+def _quoted(value: str) -> set:
+    """As ``repr`` writes it inside a longer text, whose own quotes decide which ones it escapes; and once more, as in
+    the message of a ``KeyError``."""
+    out = {value}
+    for _ in range(2):
+        for quote in ("'", "\\'"):
+            out |= {quote.join(repr('"' + part)[2:-1] for part in x.split("'")) for x in out}
+    return out
 
 
 def _hide(value: str) -> None:

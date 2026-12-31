@@ -31,7 +31,7 @@ from .expected import Grid, Missing, day_name, name_of
 from .contract import BarSource, Broker
 from .follow import FollowBars
 from .errors import BrokerError, DataError, Halted, ParityError, Refused, WriteError
-from .feed import Feed, call
+from .feed import Feed, call, came_back
 from .halting import CLOSING, answered, asked, halted, positions, unfinished
 from .journal import (BARS_VERSION, FORMAT, MANIFEST, OURS, OVER, Journal, Lock, Reader, begun, day_of, in_warmup,
                       read_manifest, writing)
@@ -223,6 +223,7 @@ class Runner:
             raise
         finally:
             if self._dog is not None:
+                came_back.__dict__.pop("tell", None)
                 self._dog.stop()  # the loop has one of its own
             self._dog = None
 
@@ -239,7 +240,8 @@ class Runner:
         self.source.subscribe(strategy.inputs, self.universe if self.source.instrument is not None else None,
                               self.bar_us or 0, self.name, now=self._time())
         try:
-            self.live = strategy.live(engine=engine, **({} if self.single else {"universe": self.universe}))
+            with self._dog or contextlib.nullcontext():
+                self.live = strategy.live(engine=engine, **({} if self.single else {"universe": self.universe}))
         except ValueError as e:
             raise Refused(str(e)) from None
         self.engine = engine or _default_engine()
@@ -267,6 +269,8 @@ class Runner:
             self._lock = Lock(d)
         self._lock.beat()
         self._watched()
+        if self._dog is not None:
+            came_back.tell = self._dog.beat  # the loop, which does it later, hasn't begun
 
     def _watched(self) -> None:
         if (self.limits is not None and self.limits._dead_man_us is not None and self.source.live

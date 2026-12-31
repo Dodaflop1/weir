@@ -124,6 +124,19 @@ class Secrets(AtTheExchange):
                 Secret(bad)
         self.assertEqual(secrets_module.redact(f"x{CANARY}y canary%2F7f3a%2B91%3Dx"), "x***y ***")
 
+    def test_a_key_with_quotes(self):
+        """However an error writes it: ``repr`` inside a longer text, and the message of a ``KeyError``, which is a
+        ``repr`` too."""
+        for key in ("pa'ss\\word\"x9", "a'b'c12345", "back\\slash\\99", 'dq"dq"12345', "tab\tand\nline"):
+            Secret(key)
+            for before in ("no ", "it's ", 'say "x" ', "both ' and \" "):
+                m = before + key
+                for said in (str(KeyError(m)), repr(m), repr(KeyError(m)), repr(str(KeyError(m))), repr({"a": key}),
+                             str(KeyError(repr(key))), repr([m])):
+                    got = secrets_module.redact(said)
+                    self.assertIn("***", got)
+                    self.assertNotIn(key[-3:], got)
+
     def file(self, text, mode=0o600, folder=None):
         path = os.path.join(folder or self.tmp, "secrets.toml")
         with open(path, "w") as f:

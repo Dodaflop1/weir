@@ -553,12 +553,35 @@ Technical choices, not owner decisions:
 19. **After `--clear-halt` the entries of the step it halted at are not sent.** The next step decides again.
 20. **An entry that rests is placed only while the bar after its step isn't over,** so a run that was down doesn't place an old one. One that waits for a newer cost (`Costs(max_age=)`) isn't at the venue while it waits.
 21. **A halt goes on when its files can't be written.** The error is raised once the orders are cancelled and, if asked, the book closed.
-22. **A reversal waits for the old orders to be over.** It is one order (§13), for the old position and the new one, so a stop that filled on the way would make it too large. The old orders are cancelled first, and it is sent when the venue says that they are over, within `send_cutoff`. If it can't be sent, the old position is closed with a `sync` order, and nothing is opened.
+22. **A reversal waits for the old orders to be over.** It is one order (§13), for the old position and the new one, so a stop that filled on the way would make it too large. The old orders are cancelled first, and it is sent when the venue says that they are over, within `send_cutoff`. If it can't be sent, the old position is closed with a `sync` order, its stop is placed again until that has filled, and nothing is opened.
 23. **A stop or a target stays until its position is closed,** also after the order that closes it is sent. Being reduce-only, it can't open anything.
-24. **`dedicated=True` halts on any position that isn't the run's,** in any instrument. A difference that the run's own orders can explain, because their report is late, may stay for one step.
+24. **`dedicated=True` halts on any position that isn't the run's,** in any instrument. A difference that the run's own orders can explain, because their report is late, may stay for one step. Every order counts whose end hasn't been told, also one the venue doesn't list any more.
 25. **A loss limit counts from the last equity that is a number,** where the warm-up ends on a bar without a close. It counts from there after a restart too.
 26. **A request to flatten that comes as another limit halts the run is carried out.**
 27. **A connector is called only once the run holds its lock,** and the watchdog runs from then on, so a restart that hangs can be ended.
+
+28. **An order that opens waits until every older one that opens is over.** A cancel that was sent isn't one that was carried out. An order the venue doesn't list any more, and whose end it hasn't told, may have filled: it is over once the venue's position, a step later, is the book.
+
+### What protects a position, state by state
+
+An order is *open* from the moment it is written down until its end is told: all of it filled, cancelled, refused or expired.
+
+| The orders of an instrument | What protects the position | Until |
+|---|---|---|
+| The entry is sent, or filled in part, on its own bar | nothing at the venue: the model's stop acts from the bar after the fill | the next step, which places the stop |
+| The stop rests | the stop, for the whole book | the position is closed |
+| The stop's level or size changes, the venue can amend | the stop, before and after | |
+| The same, and it can't | the old stop until the new one is sent; both can only make the position smaller | the old one's cancel |
+| An exit or a `sync` order is sent | that order, and the stop | both are over, or the position is |
+| That order is refused, too late, or over with a position left | the stop, and a new `sync` order: at once, or at the next step after a refusal | |
+| A reversal waits, because the equity can't be read | the stop | it can be read, or `send_cutoff` is over |
+| A reversal waits for the stop's cancel | the stop, until the venue cancels it. **From then until the cancel is told: nothing** | the reversal is sent, at most `send_cutoff` |
+| The reversal is sent | the reversal itself | it fills |
+| `send_cutoff` is over and it wasn't sent, or it was refused | the stop, placed again, and a `sync` order | |
+| The venue refuses the stop, or ends it four times in a bar | an order that closes the position, if one is under way; else nothing, and the record says `unprotected` | the next step |
+| The connection is lost, or the runner is dead | what is at the venue. In the wait for a stop's cancel that can be nothing | the run is back: it places the stop, or closes |
+
+The last stop sent for a position is kept with its level, also over a restart, and forgotten once the position is over.
 
 ### What the limits don't stop
 

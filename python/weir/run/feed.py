@@ -6,11 +6,20 @@ Use ``from weir.run import ...``.
 
 from __future__ import annotations
 
+import threading
+
 from . import follow as _follow
 from .contract import Notice
 from .errors import BrokerError, DataError
 from .secrets import redact
 from .sources import DAY_US, DEFAULTS, Bar
+
+
+def _nothing() -> None:
+    pass
+
+
+came_back = threading.local()  # ``.tell``: what to do after each call of this thread, while a run starts
 
 
 def call(what: str, fn, *args, **kwargs):
@@ -23,6 +32,8 @@ def call(what: str, fn, *args, **kwargs):
         failure = again(redact(f"{what}: {e}"))
     except Exception as e:  # noqa: BLE001 - whatever a connector raises
         failure = BrokerError(redact(f"the connector failed in {what}: {type(e).__name__}: {e}"))
+    finally:
+        getattr(came_back, "tell", _nothing)()
     raise failure  # out here, so that the first error isn't its context
 
 
