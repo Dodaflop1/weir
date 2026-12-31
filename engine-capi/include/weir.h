@@ -577,7 +577,8 @@ int weir_batch_run_rows(WeirBatchRun *r, const double *const *cols, size_t n_col
 WeirPanelBatchRun *weir_panel_batch_run_new(const WeirProgram *p, size_t lanes);
 /* Free a panel batch run. NULL is a no-op. */
 void weir_panel_batch_run_free(WeirPanelBatchRun *r);
-/* Add `lanes` lanes after the ones it has, each with fresh state. Returns WEIR_OK, or WEIR_REJECTED for NULL. */
+/* Add `lanes` lanes after the ones it has, each with fresh state. Returns WEIR_OK, or WEIR_REJECTED for NULL
+   or more lanes than a size_t counts. */
 int weir_panel_batch_run_add_lanes(WeirPanelBatchRun *r, size_t lanes);
 /* The number of lanes (0 for NULL). */
 size_t weir_panel_batch_run_lanes(const WeirPanelBatchRun *r);

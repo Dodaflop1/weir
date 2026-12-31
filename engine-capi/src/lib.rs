@@ -1819,6 +1819,10 @@ pub unsafe extern "C" fn weir_panel_batch_run_add_lanes(r: *mut CPanelBatchRun, 
     if r.is_null() {
         return null_pointer();
     }
+    if unsafe { &*r }.run.lanes().checked_add(lanes).is_none() {
+        set_last(Last::Static("more lanes than a size_t counts"));
+        return 1;
+    }
     match catch_unwind(AssertUnwindSafe(|| unsafe { &mut *r }.run.add_lanes(lanes))) {
         Ok(()) => 0,
         Err(_) => panicked(),

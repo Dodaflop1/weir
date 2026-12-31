@@ -3688,14 +3688,18 @@ def _warn_stop_limits(strategy, bars, stacklevel=3) -> None:
     nothing (design 0036, D2), with the count and the first bar."""
     flags = bars["stop_limit_refused"].to_numpy(dtype=float)
     hit = np.flatnonzero(flags != 0.0)
-    if not len(hit):
-        return
+    if len(hit):
+        index = bars.index
+        _say_stop_limits(strategy, len(hit), index[hit[0]] if index is not None and type(index).__name__ != "RangeIndex"
+                         else int(hit[0]), stacklevel + 1)
+
+
+def _say_stop_limits(strategy, count, first, stacklevel) -> None:
+    """``_warn_stop_limits`` from the number of requests refused and the first one's bar."""
     import warnings
 
     from .diagnostics import WeirWarning
-    index = bars.index
-    first = index[hit[0]] if index is not None and type(index).__name__ != "RangeIndex" else int(hit[0])
-    warnings.warn(f"{STOP_LIMIT_REFUSED_CODE}: `{strategy.name}` had {len(hit)} stop-limit request(s) with the limit "
+    warnings.warn(f"{STOP_LIMIT_REFUSED_CODE}: `{strategy.name}` had {count} stop-limit request(s) with the limit "
                   f"on the wrong side of the stop (the first at {first}): each placed nothing. A buy stop-limit's "
                   "limit must be at or above its stop, a sell's at or below it (design 0036, D2)",
                   WeirWarning, stacklevel=stacklevel)

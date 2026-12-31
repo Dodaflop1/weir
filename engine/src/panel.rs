@@ -242,7 +242,7 @@ impl Run {
 
     /// `more` lanes after the others, each with fresh state.
     pub(crate) fn add_lanes(&mut self, more: usize) {
-        let n = self.lanes() + more;
+        let n = self.lanes().saturating_add(more); // never fewer lanes: past a usize, there is no memory for them
         self.lane_ops.resize_with(n, || self.fresh.clone());
         for c in &mut self.cross {
             match c {

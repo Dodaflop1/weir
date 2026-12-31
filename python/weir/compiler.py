@@ -1657,7 +1657,9 @@ class Signal:
         """Design 0032: the backtest of a source read in chunks (``weir.read_parquet``, ``weir.chunks``), a
         ``ChunkedResult``; None for any other data."""
         from . import chunked
-        return chunked.backtest(self, data, engine, cols) if isinstance(data, chunked.Chunks) else None
+        if isinstance(data, chunked.Chunks):
+            return chunked.backtest(self, data, engine, cols)
+        return chunked.not_in_chunks(self, cols)
 
     def _chain_backtest(self, data, engine, cols):
         """Design 0038: a futures program runs on a `weir.futures.Chain` (``(result,)``), and a chain needs a

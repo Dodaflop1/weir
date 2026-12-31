@@ -15,6 +15,7 @@ from test_chunked import compare, cut, exact, told
 
 import weir
 from weir import Category, Price, Ratio, Time
+from weir import account_rules as rules
 from weir.engine_py import ACCOUNT_EXIT
 
 try:
@@ -366,6 +367,229 @@ class Overflows(unittest.TestCase):
         for engine in ENGINES:
             for most in (1, 2, 8):
                 compare(self, prog, df, random.Random(1), engine, freqs=("B",), most=most)
+
+
+class Units(unittest.TestCase):
+    """Chunks whose times are in different units: as one frame made of them."""
+
+    def setUp(self):
+        self.index = pd.date_range("2024-01-01", periods=100, freq="1h", name="t")
+
+    def split(self, df, *units):
+        out, n = [], len(df) // len(units)
+        for k, unit in enumerate(units):
+            part = df.iloc[k * n:(k + 1) * n if k + 1 < len(units) else None]
+            t = part.index.levels[0].as_unit(unit) if part.index.nlevels == 2 else part.index.as_unit(unit)
+            out.append(part.set_axis(part.index.set_levels(t, level=0) if part.index.nlevels == 2 else t))
+        return out
+
+    def test_going_back_is_refused_and_going_on_is_not(self):
+        for one, two in (("us", "ns"), ("ns", "us"), ("s", "ms"), ("ms", "s")):
+            a, b = self.split(bars(self.index), one, two)
+            for prog in (drift, swing, hold):
+                told(prog.backtest, weir.chunks([a, b]))
+                with self.assertRaisesRegex(ValueError, "goes backwards at row 50 .*sort"):
+                    told(prog.backtest, weir.chunks([b, a]))
+
+    def test_results(self):
+        panel = pd.MultiIndex.from_product([self.index, ["a", "b"]], names=["t", "i"])
+        twice = self.index.insert(50, self.index[49])  # a time that ends one chunk and starts the next
+        for at in (self.index, twice, panel):
+            for units in (("us", "ns", "s"), ("s", "us", "ms"), ("ns", "us", "us")):
+                parts = self.split(bars(at), *units)
+                if at is twice:
+                    parts = self.split(bars(at).iloc[:50], units[0]) + self.split(bars(at).iloc[50:], *units[1:])
+                for prog in (drift, swing, hold):
+                    whole, said = told(prog.backtest, pd.concat(parts))
+                    res, chunk_said = told(prog.backtest, weir.chunks(parts), keep=True)
+                    self.assertEqual(chunk_said, said)
+                    if prog is drift:
+                        exact(self, res.outputs, whole, "outputs")
+                    else:
+                        exact(self, res.outputs, whole.bars, "bars")
+                        exact(self, res.trades, whole.trades, "trades")
+                        self.assertEqual(repr(told(res.stats)), repr(told(whole.stats)))
+
+    def test_times_with_and_without_a_zone(self):
+        df = bars(self.index)
+        for prog in (drift, swing):
+            with self.assertRaisesRegex(ValueError, "some chunks have times with a time zone and others without"):
+                prog.backtest(weir.chunks([df[:50], df[50:].tz_localize("UTC")]))
+
+    def test_a_row_without_a_time(self):
+        for at in (0, 7, 99):
+            df = bars(self.index.where(np.arange(100) != at))
+            for prog in (drift, swing):
+                with self.assertRaisesRegex(ValueError, f"row {at} has no timestamp"):
+                    told(prog.backtest, weir.chunks([df[:5], df[5:]]))
+
+
+class Periods(unittest.TestCase):
+    def test_every_frequency(self):
+        """`stats()` and `period_equity()` where the clocks change: the whole backtest's, or refused."""
+        freqs = ["24h", "48h", "72h", "1440min", "36h", "h", "D", "2D", "3D", "B", "2B", "C", "W", "W-WED", "2W", "MS",
+                 "SMS", "QS", "QS-FEB", "YS", "BMS", "BQS", "BYS", "WOM-3FRI", "CBMS", pd.offsets.BusinessDay(offset=pd.Timedelta("3h")),
+                 pd.offsets.MonthEnd(), pd.offsets.QuarterEnd(), pd.offsets.YearEnd(), pd.offsets.BusinessMonthEnd(),
+                 pd.offsets.SemiMonthEnd(), pd.offsets.CustomBusinessMonthEnd(), pd.offsets.DateOffset(hours=24),
+                 pd.Timedelta("1D"), pd.Timedelta("24h")]
+        read = refused = 0
+        for tz, start in ((None, "2024-01-30"), ("UTC", "2024-02-28 05:00"), ("America/New_York", "2024-02-27 09:00"),
+                          ("Europe/London", "2024-10-20"), ("America/Havana", "2024-10-31 07:00")):
+            df = bars(pd.date_range(start, periods=1500, freq="83min", tz=tz))
+            whole = told(swing.backtest, df)[0]
+            res = told(swing.backtest, weir.chunks(cut(df, random.Random(1), 200)))[0]
+            for freq in freqs:
+                with self.subTest(tz=tz, freq=str(freq)):
+                    try:
+                        want = told(whole.stats, freq=freq)
+                    except Exception:  # noqa: BLE001 - pandas doesn't take it
+                        continue
+                    try:
+                        got = told(res.stats, freq=freq)
+                    except ValueError as e:
+                        self.assertIn("reads the equity of every bar", str(e))
+                        refused += 1
+                        continue
+                    read += 1
+                    self.assertEqual(repr(got), repr(want))
+                    exact(self, res.period_equity(freq), base.resampled(whole.equity, freq, "last"), "period equity")
+        self.assertGreater(read, 100)
+        self.assertGreater(refused, 20)
+
+
+class Sources(unittest.TestCase):
+    def setUp(self):
+        self.df = bars(pd.date_range("2024-01-01", periods=100, freq="1D", name="t"))
+        self.parts = [self.df[:30], self.df[30:60], self.df[60:]]
+
+    def object(self, iterate):
+        return weir.chunks(type("Source", (), {"__iter__": lambda _: iterate()})())
+
+    def test_an_object_that_keeps_its_iterator(self):
+        for prog in (drift, swing):
+            kept = iter(self.parts)
+            source = self.object(lambda: kept)
+            self.assertFalse(source._again)
+        source = weir.chunks(iter(self.parts))
+        exact(self, drift.backtest(source, keep=True).outputs, drift.backtest(self.df), "outputs")
+        with self.assertRaisesRegex(ValueError, "an iterator can be read only once"):
+            kept = iter(self.parts)
+            swing.backtest(self.object(lambda: kept))
+
+    def test_iterators_that_share_one_generator(self):
+        """They are different objects, but the second goes on where the first stopped."""
+        for df in (self.df, self.df.reset_index(drop=True),
+                   bars(pd.MultiIndex.from_product([self.df.index, ["a", "b"]]))):
+            for size in (30, 40, 100):
+                for prog in (drift, swing, hold):
+                    kept = iter([df[i:i + size] for i in range(0, len(df), size)])
+                    with self.assertRaisesRegex(ValueError, "gave other rows|source has no chunks|KeyError") as e:
+                        told(prog.backtest, self.object(lambda: (x for x in kept)))
+                    self.assertNotIn("KeyError", str(e.exception))
+
+    def test_rows_that_change_between_two_readings(self):
+        panel = bars(pd.MultiIndex.from_product([self.df.index, ["a", "b"]]))
+        for df, other in ((self.df, self.df.shift(1, freq="1h")), (panel, panel.rename({"b": "c"}, level=1)),
+                          (panel, panel.iloc[:-1])):
+            count = [0]
+
+            def read():
+                count[0] += 1
+                return iter([df] if count[0] <= 4 else [other])
+            source = self.object(read)
+            count[0] = 2
+            with self.assertRaisesRegex(ValueError, "gave other rows"):
+                told(swing.backtest, source)
+
+    @unittest.skipUnless(pa is not None, "needs pyarrow")
+    def test_partitioned_folders(self):
+        """Their columns are those of ``pd.read_parquet``."""
+        @weir.signal
+        def by_day(close: Price, day: Ratio) -> Ratio:
+            return close / close + day
+        with tempfile.TemporaryDirectory() as d:
+            for k, part in enumerate(self.parts):
+                for name, value in (("day", k + 1), ("instrument", "ABC"[k])):
+                    os.makedirs(f"{d}/{name}/{name}={value}")
+                    part.to_parquet(f"{d}/{name}/{name}={value}/x.parquet")
+            exact(self, by_day.backtest(weir.read_parquet(f"{d}/day", chunk_rows=7), keep=True).outputs,
+                  by_day.backtest(pd.read_parquet(f"{d}/day")), "day")
+            exact(self, by_day.backtest(weir.read_parquet(f"{d}/day", filters=[("day", ">", 1)]), keep=True).outputs,
+                  by_day.backtest(pd.read_parquet(f"{d}/day", filters=[("day", ">", 1)])), "filtered")
+            whole = told(swing.backtest, pd.read_parquet(f"{d}/instrument"))[1]
+            self.assertTrue(any(w.startswith("W0939") for w in whole))
+            self.assertEqual(told(swing.backtest, weir.read_parquet(f"{d}/instrument"))[1], whole)
+
+    @unittest.skipUnless(pa is not None, "needs pyarrow")
+    def test_where_the_outputs_go(self):
+        with tempfile.TemporaryDirectory() as d:
+            path, other = os.path.join(d, "a.parquet"), os.path.join(d, "b.parquet")
+            self.df.to_parquet(path)
+            os.symlink(path, os.path.join(d, "link.parquet")) if hasattr(os, "symlink") and os.name != "nt" else None
+            before = open(path, "rb").read()
+            for out in [path] + [os.path.join(d, x) for x in os.listdir(d) if x == "link.parquet"]:
+                for source in (path, d + os.sep, [path]):
+                    with self.assertRaisesRegex(ValueError, "would replace the data"):
+                        drift.backtest(weir.read_parquet(source), out=out)
+            self.assertEqual(open(path, "rb").read(), before)
+            with self.assertRaisesRegex(IsADirectoryError, "names a folder"):
+                drift.backtest(weir.read_parquet(path), out=d)
+            with self.assertRaisesRegex(FileNotFoundError, "a folder that doesn't exist"):
+                drift.backtest(weir.read_parquet(path), out=os.path.join(d, "no", "b.parquet"))
+            for _ in range(2):  # one that is there is replaced
+                exact(self, pd.read_parquet(drift.backtest(weir.read_parquet(path), out=other).out)["drift"],
+                      drift.backtest(self.df), "out")
+            with self.assertRaisesRegex(ValueError, "no row of the data matches filters="):
+                swing.backtest(weir.read_parquet(path, filters=[("close", ">", 1e9)]))
+
+    def test_a_whole_table_takes_neither_out_nor_keep(self):
+        @weir.signal
+        def own(close: Price, keep: Ratio) -> Ratio:
+            return keep
+        for prog in (drift, swing, hold):
+            for cols in ({"out": "x.parquet"}, {"keep": True}):
+                with self.assertRaisesRegex(TypeError, "for data read in chunks"):
+                    prog.backtest(self.df, **cols)
+        self.assertEqual(own.backtest(self.df, keep=np.ones(100)).sum(), 100.0)  # an input of that name
+
+    def test_what_needs_the_whole_table_says_so(self):
+        with self.assertRaisesRegex(TypeError, "a sweep needs the whole table"):
+            weir.sweep(lambda n: swing, weir.chunks(self.parts), grid={"n": [1]})
+        with self.assertRaisesRegex(TypeError, "needs the whole table"):
+            weir.check_data(weir.chunks(self.parts))
+
+
+class Kept(unittest.TestCase):
+    """Nothing that can come on every bar is kept but what the result shows of it."""
+
+    def rows(self, prog, df):
+        from unittest import mock
+        seen = []
+        real = weir.chunked._Kept.done
+        with mock.patch.object(weir.chunked._Kept, "done", lambda k: seen.append(len(real(k).row)) or k):
+            compare(self, prog, df, random.Random(1), most=50, freqs=("B",))
+        return seen[0]
+
+    def test_rows(self):
+        n = 2000
+        df = bars(pd.date_range("2024-01-01", periods=n, freq="1min", tz="UTC"))
+
+        @weir.portfolio(max_gross=0.1)
+        def every(open: Price, close: Price) -> weir.Weights:  # over the cap and clipped on every bar, nothing traded
+            return weir.Weights(weir.where(close > 0.0, -5.0, 0.0))
+
+        @weir.strategy(size=weir.units(100), capacity=weir.Capacity(0.1))
+        def dry(open: Price, high: Price, low: Price, close: Price, volume: weir.Volume) -> weir.Orders:
+            return weir.Orders(entry=1.0, exit=weir.cumsum(close / close) > 20.0)
+
+        @weir.strategy(bar="1min", account_rules=rules.AccountRules(calendar="24/7", max_trades_per_day=1))
+        def refused(open: Price, high: Price, low: Price, close: Price) -> weir.Orders:
+            n = weir.cumsum(close / close)
+            return weir.Orders(entry=weir.where(n % 2.0 == 1.0, 1.0, 0.0), exit=n % 2.0 == 0.0)
+        volume = np.where(np.arange(n) < 10, 1e5, 0.0)
+        for prog, data in ((every, df), (dry, df.assign(volume=volume)), (refused, df)):
+            with self.subTest(prog.name):
+                self.assertLess(self.rows(prog, data), 250)  # two or three of each of about 80 chunks
 
 
 if __name__ == "__main__":

@@ -874,6 +874,7 @@ def sweep(make, data=None, *, grid=None, settings=None, reference=None, score=No
 
     Returns a :class:`SweepResult`. Every row equals its setting run alone,
     ``make(**s).backtest(data).stats(periods, freq)``, bit for bit (D13)."""
+    frames.whole_table(data, "a sweep")
     import pandas as pd
 
     if errors not in ("record", "raise"):

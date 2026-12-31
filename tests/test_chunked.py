@@ -598,9 +598,13 @@ class Parquet(unittest.TestCase):
 
     def test_memory_picks_the_chunk(self):
         columns = chunked._columns_per_row(self.s)
-        source = weir.read_parquet(self.path, memory="100KB")
-        rows = 100_000 // (16 * columns)
-        self.assertEqual(next(source._frames(self.s)).num_rows, rows)
+        self.assertEqual(chunked.about(self.s, 1000, False), 40e6 + 1000 * (8 * columns + 70))
+        source = weir.read_parquet(self.path, memory="61MB")
+        rows = source._rows_for(self.s, 0)
+        self.assertEqual(rows, int((61e6 / 1.5 - 40e6) / (8 * columns + 70)))
+        self.assertEqual(next(source._frames(self.s)).num_rows, min(rows, len(self.df)))
+        with self.assertRaisesRegex(ValueError, "memory= is too little .* at least \"6.MB\""):
+            self.s.backtest(weir.read_parquet(self.path, memory="50MB"))
         exact(self, self.s.backtest(source).trades, self.s.backtest(self.df).trades, "trades")
 
     def test_arrow_and_polars_frames(self):
