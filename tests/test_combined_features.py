@@ -26,13 +26,16 @@ import test_stressed_broker as sb  # noqa: E402
 import test_trade_state as ts  # noqa: E402
 import weir  # noqa: E402
 from test_broker_dividends import ENGINES, quiet, same, swept, with_dividends  # noqa: E402
+from venue_cases import BAR, by_order, events_of, fills_of, panel_bars, steps_of  # noqa: E402
 from weir import (Orders, Price, Time, TrainingSet, Weights, lag, portfolio, rolling_mean, signal,  # noqa: E402
                   strategy, training_set, units, where)
-from weir import Category, Ratio, from_entry, leg  # noqa: E402
+from weir import Category, Ratio, Trade, ema, from_entry, leg, notional, part  # noqa: E402
 from weir import fragility, lint  # noqa: E402
+from weir.account_rules import AccountRules  # noqa: E402
 from weir.labels import fwd_return  # noqa: E402
 from weir.orders import Strategy  # noqa: E402
-from weir.reconcile import SimBroker, reconcile  # noqa: E402
+from weir.reconcile import SimBroker, read_fills, reconcile  # noqa: E402
+from weir.run import CsvBars, Refused, Runner, SimExchange, replay  # noqa: E402
 
 
 def bars(n=60, seed=1, **more):
@@ -676,6 +679,96 @@ class TrackedDatasets(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "bars.parquet is a tracked dataset"):
                         self.held().backtest(weir.read_parquet(path))
                     os.rename(at + ".away", at)
+
+
+class RunsAtABroker(unittest.TestCase):
+    """0034's broker runs and limits with the sizes, parts and adds of 0036, the delay of 0026 and the dividends of
+    0020: sent as the model decides them, or refused by name."""
+
+    @staticmethod
+    def rules(**more):
+        def p(open: Price, high: Price, low: Price, close: Price) -> Orders:
+            fast, slow = ema(close, 3), ema(close, 9)
+            up, down = (fast > slow) & (lag(fast, 1) <= lag(slow, 1)), (fast < slow) & (lag(fast, 1) >= lag(slow, 1))
+            given = {k: v(close, slow) if callable(v) else v for k, v in more.items()}
+            return Orders(**{"entry": where(up, 1.0, where(down, -1.0, 0.0)), "stop": from_entry(-0.01), **given})
+        return p
+
+    @classmethod
+    def make(cls, rules=None, **kw):
+        return Strategy(cls.rules(**(rules or {})), "p", capital=100_000.0, **kw)
+
+    @staticmethod
+    def bars():
+        return panel_bars(300, "A", 7)
+
+    def run_it(self, s, df, **kw):
+        """A run on paper, or at the simulated exchange with ``sim=True``: its directory."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        at = os.path.join(d, "run")
+        if kw.pop("sim", False):
+            sim = SimExchange(df, bar=BAR)
+            run = Runner(s, bars=sim, broker=sim, run_dir=at, bar=BAR, **kw)
+        else:
+            df.to_csv(os.path.join(d, "bars.csv"))
+            run = Runner(s, bars=CsvBars(os.path.join(d, "bars.csv")), run_dir=at, bar=BAR, **kw)
+        quiet(run.until_end)
+        return at
+
+    def test_the_exchange_fills_what_the_model_fills(self):
+        def traded(open: Price, high: Price, low: Price, close: Price, trade: Trade) -> Orders:
+            fast, slow = ema(close, 3), ema(close, 9)
+            return Orders(entry=where((fast > slow) & (lag(fast, 1) <= lag(slow, 1)), 1.0, 0.0),
+                          exit=(trade.bars > 6) | (trade.open_r > 1.0), stop=from_entry(-0.01))
+        plain = self.make(size=units(10))
+        programs = {"the rules' size": self.make({"size": units(20)}),
+                    "decided at the close": self.make(size=units(10), size_at="decision"),
+                    "whole lots": self.make(size=units(10), lot=5),
+                    "all that max_contracts= allows": self.make({"size": units(20)}, lot=5, bar=BAR, account_rules=AccountRules(
+                        "24/7", max_contracts=20)),
+                    "one leg": self.make({"target": [leg(from_entry(0.005))]}, size=units(10)),
+                    "trade state": Strategy(traded, "traded", size=units(10), capital=100_000.0),
+                    "a bar late": plain._stressed(delay=1), "three bars late": plain._stressed(delay=3)}
+        df = self.bars()
+        for name, s in programs.items():
+            with self.subTest(name):
+                d = self.run_it(s, df, sim=True)
+                want, got = by_order(steps_of(d, "fill")), by_order(fills_of(d))
+                self.assertGreater(len(want), 4)
+                self.assertEqual(got, want)
+                self.assertEqual(events_of(d, "apart"), [])
+                rec = quiet(reconcile, s, df.drop(columns="instrument"), read_fills(os.path.join(d, "fills.csv")),
+                            instrument="A")
+                self.assertEqual((len(rec.unexpected), len(rec.divergence)), (0, 0))
+                quiet(replay, d, s)
+
+    def test_what_a_broker_cannot_be_sent_is_refused(self):
+        def ruled(most):
+            return dict(bar=BAR, account_rules=AccountRules("24/7", max_contracts=most))
+
+        parts, series = "in parts .*`pyramiding=`, `part", "a size that changes from bar to bar"
+        for why, rules, kw in (
+                (parts, {"pyramiding": 3}, dict(size=units(10))),
+                (parts, {"exit": part(0.5)}, dict(size=units(10))),
+                (parts, {"target": [leg(from_entry(0.005), 0.5), leg(from_entry(0.01))]}, dict(size=units(10))),
+                (series, {"size": lambda close, slow: units(where(close > slow, 10.0, 20.0))}, {}),
+                (series, {"size": lambda close, slow: notional(where(close > slow, 3000.0, 5000.0))}, {}),
+                ("sizes with `notional.*depends on the next open", {"size": notional(5000)}, {}),
+                ("sizes with `notional.*, and a run at a real broker sends one fixed quantity",
+                 {"size": notional(5000)}, dict(size_at="decision")),
+                (r"to whole lots \(`lot=3", {}, dict(size=units(10), lot=3)),
+                ("across splits", {}, dict(size=units(10), dividends="cash")),
+                ("sizes with 20 and its account rules hold 5 at most", {"size": units(20)}, ruled(5)),
+                ("sizes with 10 and its account rules hold 7 at most", {}, dict(size=units(10), lot=5, **ruled(7))),
+                ("sizes with 10 and its account rules hold 5 at most", {},
+                 dict(size=units(10), size_at="decision", **ruled(5)))):
+            with self.subTest(why, **{k: str(v) for k, v in kw.items()}):
+                s = self.make(rules, **kw)
+                df = self.bars().assign(_split=1.0, _cash=0.0) if kw.get("dividends") else self.bars()
+                with self.assertRaisesRegex(Refused, why):
+                    self.run_it(s, df, sim=True)
+                self.run_it(s, df)  # on paper it runs
 
 
 class ImportedFromPine(unittest.TestCase):

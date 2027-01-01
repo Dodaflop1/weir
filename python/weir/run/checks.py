@@ -59,10 +59,22 @@ def program_at_a_broker(program, given) -> None:
                       "yet: run it on paper")
     if hasattr(program, "long_only"):
         return
-    if program.size.mode != 0.0:
-        rule = {1.0: "notional()", 2.0: "percent_of_equity()", 3.0: "risk()"}[program.size.mode]
-        raise Refused(f"{name} sizes with `{rule}`, so an entry's quantity depends on the next open, and a real broker "
-                      "needs it when the order is sent: size with `units(n)` or `contracts(n)`, or run it on paper")
+    if program.ir.scaling:  # design 0036, phase 5
+        raise Refused(f"{name} adds to its position or closes it in parts (`pyramiding=`, `part()` or several `leg()` "
+                      "targets), and a run at a real broker sends one entry and closes all of it: run it on paper")
+    size = program.size_used  # the rules' `Orders(size=)`, or the decorator's
+    if not isinstance(size.value, (int, float)):
+        raise Refused(f"{name} has a size that changes from bar to bar (`Orders(size=)`), and a run at a real broker "
+                      "sends one fixed quantity: size with `units(n)` or `contracts(n)` of a number, or run it on paper")
+    if size.mode != 0.0:
+        rule = {1.0: "notional()", 2.0: "percent_of_equity()", 3.0: "risk()"}[size.mode]
+        why = ("and a run at a real broker sends one fixed quantity" if program.size_at == "decision" else
+               "so an entry's quantity depends on the next open, and a real broker needs it when the order is sent")
+        raise Refused(f"{name} sizes with `{rule}`, {why}: size with `units(n)` or `contracts(n)`, or run it on paper")
+    lot = program.lot
+    if lot is not None and (isinstance(lot, str) or Fraction(repr(float(size.value))) % Fraction(repr(float(lot))) != 0):
+        raise Refused(f"{name} rounds its {size.value:g} units to whole lots (`lot={lot!r}`), and a run at a real broker "
+                      "sends the quantity as it is: give a number of units that is a multiple of a fixed lot, or run it on paper")
     if _has_its_own_exit_on_close(program):
         raise Refused(f"{name} exits at the close (`exit_on_close=`), and a run only sees a bar once it has closed: "
                       "run it on paper")
@@ -80,9 +92,9 @@ def program_at_a_broker(program, given) -> None:
 
 def _account_rules(program, name) -> None:
     """Refuse the account rules that change what an order does after it was sent."""
-    rules = program.account_rules
-    if rules.max_contracts is not None and abs(program.size.value) > rules.max_contracts:
-        raise Refused(f"{name} sizes with {abs(program.size.value):g} and its account rules hold {rules.max_contracts:g} "
+    rules, size = program.account_rules, program.size_used  # the quantity that is sent, in whole lots (checked before)
+    if rules.max_contracts is not None and abs(size.value) > rules.max_contracts:
+        raise Refused(f"{name} sizes with {abs(size.value):g} and its account rules hold {rules.max_contracts:g} "
                       "at most (`max_contracts=`), so the strategy cuts an entry that a real broker would fill whole: "
                       f"size with {rules.max_contracts:g}, or run it on paper")
     daily = rules.daily_loss
@@ -154,8 +166,8 @@ def _quantities(program, broker, infos, portfolio) -> None:
             if info.min_notional is not None and least < float(info.min_notional):
                 raise Refused(f"`{broker.name}` takes no order of {inst} below {info.min_notional}: give {name} "
                               f"`min_notional={info.min_notional}` or more")
-        elif lot is not None and Fraction(repr(program.size.value)) % lot != 0:
-            raise Refused(f"{name} trades {program.size.value:g} of {inst}, and `{broker.name}` takes multiples of "
+        elif lot is not None and Fraction(repr(program.size_used.value)) % lot != 0:
+            raise Refused(f"{name} trades {program.size_used.value:g} of {inst}, and `{broker.name}` takes multiples of "
                           f"{float(lot):g}")
 
 

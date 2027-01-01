@@ -336,7 +336,7 @@ class Runner:
             cutoff = min(self.bar_us // 10, CUTOFF_US)
         self._broker_table = {"send_cutoff_us": cutoff, "on_divergence": on_divergence, "dedicated": dedicated}
         keys = find(self.broker.name, self.broker.secrets, secrets, self.run_dir)
-        self._desk = Desk(self.broker, self, self.fingerprint, getattr(self.strategy, "size", None),
+        self._desk = Desk(self.broker, self, self.fingerprint, getattr(self.strategy, "size_used", None),
                           programs.is_portfolio(self.strategy), cutoff, dedicated, on_divergence == "halt",
                           self.tolerance if self.source.live else None,
                           None if self.limits is None else self.limits._dead_man_us)
