@@ -1,6 +1,6 @@
 # Design: cross-sectional research operators and a quantile-spread report (LUC-85)
 
-Status: **Approved (owner, 11 Dec 2026)**, with every recommended answer to §8's questions accepted; the answers are recorded there. Proposed in LUC-85 (8 December 2026) and revised the same day after review. Nothing here is built yet. A throwaway prototype (§9, not committed) checked the bucket rule against case study 2 and pandas, compared three winsorising rules on outliers, and measured the regression solve against exact arithmetic.
+Status: **Approved (owner, 11 Dec 2026)**, with every recommended answer to §8's questions accepted; the answers are recorded there. Proposed in LUC-85 (8 December 2026) and revised the same day after review. **Phases 1 to 3 are built** (IR 32; [§11](#11-phases-1-to-3-as-built)), and phase 4, the report and case study 2 ([§12](#12-phase-4-as-built)). A throwaway prototype (§9, not committed) checked the bucket rule against case study 2 and pandas, compared three winsorising rules on outliers, and measured the regression solve against exact arithmetic.
 
 It extends [design 0004](0004-cross-sectional.md) (`cs_*`, `Category`, `by=`, `among=`), feeds [design 0015](0015-portfolio-broker.md)'s `@portfolio`, and shares the regression conventions of the approved [design 0019](0019-indicators.md) (§3.2 there; on branch `luc-80-indicators-design` until it merges).
 
@@ -429,3 +429,41 @@ The error grows like 1 / min(Dⱼ/Cⱼⱼ), as the last column shows. The pivot 
 - **Pooled panel regressions over a rolling window** (time × instruments).
 - **Point-in-time sector or index-membership data.** Weir takes it as an input and doesn't supply it (0004 §7).
 - **`cs_*` inside `scan` steps** (W0306, as today), and "as of" cross-sections with stale values (0004 D3).
+
+## 11. Phases 1 to 3 as built
+
+The operators, the regression, their Rust kernels and IR 32. IR N is 32, and the codes are the ones §2's D11 names. What the text above left open, or what the build made concrete:
+
+- **The hidden outputs (D9)** come after the signal's own, in the program and so in a saved file: a Rust or C user sees them, named `_cs_check0`, `_cs_check1`, and so on. *(Approved by the owner, 31 December 2026.)* A program has them when it uses `min_count=` above 1, `cs_bucket`, `cs_winsorize` with a tail above 0, or a regression, and an output reads the result. `min_count=1` compiles to the operator alone.
+- **Groups are counted from their members' rows.** Every member's row holds its group's size *n*, so the rows holding *n*, over *n*, are the number of groups. No group key is needed.
+- **A group below a regression's floor has the status NaN**, a collinear one 0, a fitted one 1. That is how W0921 and W0922 are told apart.
+- **An infinite exposure fails the pivot test** (its variation is NaN), so its group is counted under W0922, whose message says so. *(Approved by the owner, 31 December 2026.)* An infinite *y* gives NaN outputs with status 1, and no warning.
+- **An exposure that is constant up to rounding is collinear too.** §3.4's pivot is a share of the exposure's own variation, which rounding alone can make: a constant 0.1 computed row by row gave slopes of about 1e16. So a variation at or below 2⁻⁸⁰ of the exposure's sum of squares, about 1e-12 of its size, gives NaN and W0922. For one exposure this is stricter than 0019's `Cxx ≤ 0`; every fit it lets through keeps 0019's bits. With `absorb=`, a group in which the exposure is constant (one member, say) is left out of the sum: it adds no variation. *(Approved by the owner, 31 December 2026.)*
+- **`"nearest"` halfway between two values** takes the even position, as pandas' `Series.quantile` and `rolling().quantile` do in every version. Before pandas 3, its `groupby(...).quantile` takes the odd one, so §6.1's oracle for this mode is written in the test and compared with `Series.quantile`.
+- **W0938 names the function the signal calls** (`cs_bucket`), not the op it compiles to.
+- **An output can't be named `_cs_check0`,** or as any other hidden output of its program (W0401). A program without hidden outputs may use the name, so none that ran before stops.
+- **r² with one exposure is clamped to at most 1**, as design 0019's amendment does for `rolling_regression`: on an exact fit the unclamped value can be 1 + 1 ulp.
+- **`cs_std` of members that are all the same infinity is NaN,** as in pandas: an infinity has no distance to itself (`inf - inf`). "Exactly 0.0 when every member is equal" (§3.1) holds for finite values. *(Approved by the owner, 31 December 2026.)*
+- **`absorb=` takes text labels, as `by=` does:** both only ask which instruments share a group, so a backtest reads a column of names.
+- **W0228 also covers a bucket passed to any function that takes numbers** (`rolling_mean(bucket, 3)`, a branch of `where`), and an ordering against a series. A bucket's type equals `Category`, so it can be returned as one and a sweep can vary `k`.
+- **`live.short_groups` and `live.collinear`** are on a live panel and start at 0 again after a restore: they are not in the snapshot. Live doesn't warn.
+- **The regression's oracle** (§6.1) scales its tolerance by the group's largest residual. A group with as many members as the fit has coefficients has none, so there the spread of *y* is the scale.
+- **Planted bugs** also cover the shift of an absorbed group, the r² clamp and the floor with groups. "Members summed in value order" is caught by cross-sections made for `cs_std`'s squares and the regression's moments, in the golden panel and in the Python tests.
+- **Speed** is in [`bench/results.md`](../../bench/results.md).
+
+## 12. Phase 4 as built
+
+`quantile_report` and `QuantileReport` in `weir/factor.py`, and case study 2 rewritten on `cs_bucket`. What §3.6 left open, or what the build made concrete:
+
+- **The last period** ends at the panel's last close in both `entry` modes: there is no open after it. A rebalance on the panel's last timestamp starts no period.
+- **An empty bucket's return is NaN,** and the period is cash in `cumulative()`. So is a spread with an empty side, and the book behind `spread_turnover` holds nothing then.
+- **Rebalances per year** are counted: the periods between the first and the last rebalance, over the years between them, rounded from 1 up. §3.6's median gap gives 365 for weekdays, which have 261, and 8,766 for the hourly bars of a session.
+- **The spread's mean, t, Sharpe ratio and `periods` cover the same periods,** those in which both its buckets held something. `cumulative()` still holds cash in the others, so the Sharpe ratio is of the compounded spread without them.
+- **Splits:** the prices must be split-adjusted, or `actions=` takes the table that `backtest(actions=)` does and puts the prices on the first row's shares with `weir.actions.split_column`. The table's dividends and rolls are ignored, and so is W0911, which is about what a signal knew. *(Approved by the owner, 31 December 2026.)*
+- **An entry price must be finite and above 0.** Otherwise the instrument is `missed`, and is left out of `ic`.
+- **A panel indexed (instrument, time)** is refused, or warned of where it isn't certain (W0984), as in the functions of 0.9.0.
+- **An instrument in `buckets` that `prices` doesn't have** is `missed`.
+- **`QuantileReport` also holds** `k`, `entry` and `periods`, the rebalances per year it used.
+- **The study's size exposure is `log(volume / cs_mean(volume))`,** with *volume* the 30-day mean quote volume. The logarithm of the volume itself, as §4 sketches it, is an amount of money and doesn't compile (W0203). Dividing by the cross-section's mean adds the same constant to every member's logarithm, which the regression's intercept absorbs, so the residual is the same.
+- **Winsorising the momentum alone can't change its quintiles.** It keeps the order, and the values it makes equal, 2% on each side, lie inside the outer quintiles. The study winsorises before the regression, where it changes the fit, and shows both.
+- **Sectors aren't in the study.** The archive has none, so `by=` and `absorb=` on real groups are covered by synthetic panels only (§8, question 3).

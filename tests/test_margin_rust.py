@@ -42,6 +42,7 @@ import test_margin as tm  # noqa: E402
 from test_guarantees import same  # noqa: E402
 import weir  # noqa: E402
 from weir import WeirWarning, WrongProgramError, engine_py, load_state  # noqa: E402
+from weir.compiler import DIVIDENDS_IR_VERSION  # noqa: E402
 from weir.orders import Strategy  # noqa: E402
 
 RUST = weir.engine() == "rust"
@@ -299,7 +300,7 @@ class FlagWord(unittest.TestCase):
 
     def test_bits_this_engine_doesnt_run(self):
         for word, needs in (("14", "bit 1, split adjustment (design 0020), needs IR 18"),
-                            ("28", "bit 4, cash dividends (design 0020), needs IR 18"),
+                            ("28", f"bit 4, cash dividends (design 0020), needs IR {DIVIDENDS_IR_VERSION}"),
                             ("44", "bit 5, worst fill (design 0026), needs IR 33"),
                             ("76", "bit 6, delay (design 0026), needs IR 33"),
                             ("140", "bit 7, entry orders (design 0036), needs IR 19"),
@@ -311,7 +312,8 @@ class FlagWord(unittest.TestCase):
         self.assertIn("bit 11, account rules (design 0037), needs IR 25", self.refused(self.edited(17, "2060")))
         self.assertIn("bit 13, funding on a part-filled exit's rest (LUC-178), needs IR 27",
                       self.refused(self.edited(17, "8204")))
-        self.assertIn("reserved bits (0x4000)", self.refused(self.edited(17, "16396")))
+        self.assertIn("needs IR 29", self.refused(self.edited(17, "16396")))  # sizing (design 0036, phase 3)
+        self.assertIn("reserved bits (0x20000)", self.refused(self.edited(17, "131084")))
 
     def test_counts_follow_the_word(self):
         # the word says margin and financing (11 more params): margin alone would need 6, so the line is wrong

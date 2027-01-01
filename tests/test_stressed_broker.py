@@ -221,7 +221,7 @@ class Programs(unittest.TestCase):
         from weir import engine_rust
         p = sf.orders_factory(2)._stressed(delay=1)
         text = p.ir.to_text()
-        for v, says in ((27, "needs IR 33"), (28, "unsupported IR version 28")):
+        for v, says in ((27, "needs IR 33"), (32, "needs IR 33")):
             with self.subTest(v), self.assertRaisesRegex(Exception, says):
                 engine_rust.RustProgram(p.ir, text.replace("weir-ir 33", f"weir-ir {v}", 1))
 

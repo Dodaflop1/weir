@@ -7,7 +7,8 @@ build-backend = "setuptools.build_meta"
 name = "weir-signals"
 version = "0.9.0"
 description = "Compiled streaming signals: one definition for backtest and live, with lookahead and unit errors caught at compile time."
-readme = "README.md"
+# setup.py gives PyPI the README with links that work there (scripts/pypi_readme.py).
+dynamic = ["readme"]
 requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -16,6 +17,7 @@ dependencies = ["numpy>=1.24", "pandas>=2.0"]
 
 [project.urls]
 Homepage = "https://github.com/Dodaflop1/weir"
+Documentation = "https://dodaflop1.github.io/weir/"
 Issues = "https://github.com/Dodaflop1/weir/issues"
 
 [project.scripts]

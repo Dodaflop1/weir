@@ -125,7 +125,7 @@ fn programs() -> Vec<(String, Program)> {
         .filter_map(|(name, bytes)| Program::from_bytes(&bytes).ok().map(|p| (name, p)))
         .collect();
     let mut rng = Rng::new(37);
-    for i in 0..160 {
+    for i in 0..7 * KINDS.len() {
         let kind = KINDS[i % KINDS.len()];
         let text = random_program(&mut rng, kind);
         let p = Program::from_ir(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
@@ -470,8 +470,8 @@ fn each_kind_is_covered() {
     let mut seen = std::collections::BTreeSet::new();
     let (mut two_exits, mut fresh, mut capacity, mut margin, mut entry_orders, mut percent, mut management) =
         (0, 0, 0, 0, 0, 0, 0);
-    let (mut series, mut timetables, mut account, mut flatby, mut stressed) = (0, 0, 0, 0, 0);
-    for i in 0..520 {
+    let (mut series, mut timetables, mut account, mut flatby, mut sizing, mut trade, mut scaling, mut stressed) = (0, 0, 0, 0, 0, 0, 0, 0);
+    for i in 0..44 * KINDS.len() {
         let text = random_program(&mut rng, KINDS[i % KINDS.len()]);
         two_exits += usize::from(text.starts_with("weir-ir 10\n")); // brokers with two exit slots (design 0016)
         fresh += usize::from(text.starts_with("weir-ir 13\n")); // `fresh` (design 0018, phase 4)
@@ -482,6 +482,9 @@ fn each_kind_is_covered() {
         series += usize::from(text.starts_with("weir-ir 23\n")); // cost series (design 0039, IR 23)
         timetables += usize::from(text.contains("\ntimetable 0 ")); // and their timetables
         management += usize::from(text.starts_with("weir-ir 22\n")); // trade management (design 0036, IR 22)
+        sizing += usize::from(text.starts_with("weir-ir 29\n")); // sizing (design 0036, IR 29)
+        trade += usize::from(text.starts_with("weir-ir 30\n")); // trade state (design 0036, IR 30)
+        scaling += usize::from(text.starts_with("weir-ir 31\n")); // scaling (design 0036, IR 31)
         let late = text.starts_with("weir-ir 33\n"); // a delay or the worst fill (design 0026, IR 33)
         stressed += usize::from(late);
         // account rules (design 0037, IR 25), under design 0026's stresses now and then
@@ -493,6 +496,7 @@ fn each_kind_is_covered() {
             }
         }
     }
+    assert!(scaling >= 20, "only {scaling} generated programs have a scaling broker");
     assert!(two_exits >= 10, "only {two_exits} generated programs have a broker with two exit slots");
     assert!(fresh >= 5, "only {fresh} generated programs read `fresh`");
     assert!(capacity >= 20, "only {capacity} generated programs have a capacity broker");
@@ -503,10 +507,12 @@ fn each_kind_is_covered() {
     assert!(timetables >= 8, "only {timetables} generated programs have a cost timetable");
     assert!(management >= 20, "only {management} generated programs have a trade-management broker");
     assert!(account >= 20, "only {account} generated programs have a broker with account rules");
+    assert!(sizing >= 20, "only {sizing} generated programs have a sizing broker");
+    assert!(trade >= 20, "only {trade} generated programs have a `trade` node");
     assert!(stressed >= 40, "only {stressed} generated programs have a delay or the worst fill");
     assert!(flatby >= 5, "only {flatby} generated programs have a flat-by table");
     for op in ["scan", "trsum", "trstd", "trmax", "tema", "broker", "cs_rank", "cs_account", "portfolio", "irsum", "p2t", "lag",
-               "rstd", "rmin"] {
+               "rstd", "rmin", "cs_quantile", "cs_std", "cs_winsorize", "cs_bucket", "cs_reg"] {
         assert!(seen.contains(op), "no generated program uses `{op}`");
     }
 }
@@ -1097,11 +1103,12 @@ fn adjusted_prices_do_not_allocate() {
         .filter_map(|(name, bytes)| Program::from_bytes(&bytes).ok().map(|p| (name, p)))
         .filter(|(_, p)| p.event_input("actions").is_some() && p.contracts().is_none())
         .collect();
-    assert_eq!(golden.len(), 2); // a futures chain's actions are its stage's: `chain_rows_do_not_allocate`
+    assert_eq!(golden.len(), 4); // `v18_adjusted*` and `v28_back_adjusted*`; a futures chain's actions are its stage's: `chain_rows_do_not_allocate`
     for (name, program) in &golden {
         let (n, k) = (program.inputs().len(), program.outputs().len());
         let actions = program.event_input("actions").unwrap();
         let t_in = program.event_inputs()[actions].time_input();
+        let fields = program.event_inputs()[actions].fields().len(); // 5 with difference rolls (phase 5): the gap
         let rows = WARMUP + TICKS;
         let lanes = 3;
         let mut panel = program.panel_stream();
@@ -1134,10 +1141,11 @@ fn adjusted_prices_do_not_allocate() {
                 let split = [0.5, 1.0, 2.0][rng.below(3)];
                 let cash = [0.0, 0.01][rng.below(2)];
                 let roll = [0.99, 1.0, 1.01][rng.below(3)];
-                let v = [effective, split, cash, roll];
-                stream.push_event(actions, known, &v)?;
+                let gap = [-1.5, 0.0, 2.25][rng.below(3)];
+                let v = &[effective, split, cash, roll, gap][..fields];
+                stream.push_event(actions, known, v)?;
                 for lane in 0..lanes {
-                    panel.push_event(actions, Some(lane), known, &v)?;
+                    panel.push_event(actions, Some(lane), known, v)?;
                 }
             }
             for (i, x) in values.iter_mut().enumerate() {
@@ -1170,7 +1178,7 @@ fn adjusted_prices_do_not_allocate() {
         let mut small = program.stream();
         small.reserve_actions(2).unwrap();
         for i in 0..3 {
-            small.push_event(actions, 1.6e15, &[1.6e15 + 1e12 * (i + 1) as f64, 2.0, 0.0, 1.0]).unwrap();
+            small.push_event(actions, 1.6e15, &[1.6e15 + 1e12 * (i + 1) as f64, 2.0, 0.0, 1.0, 0.5][..fields]).unwrap();
         }
         for (i, x) in values.iter_mut().enumerate() {
             *x = if i == t_in { 1.6e15 } else { 1.0 };

@@ -1,4 +1,4 @@
-# Case study: the bull flag under four cost models (design 0039, phase 2)
+# Case study: the bull flag under four cost models
 
 The [bull-flag study](../bull-flag/) charges one cost for every trade: a cent a share as a fee, or 0.2% as a fee standing in for slippage. Real slippage is worse in the first minutes after the open, where the bull flag trades, and it moves the fill price, so the stops, targets and R should see it. [Design 0039](../../docs/design/0039-costs-over-time.md)'s phase 2 adds costs that change over time: a series, or a timetable by time of day (`by_time`). This study reruns the bull flag's headline pattern under four cost models (§9 of the design).
 

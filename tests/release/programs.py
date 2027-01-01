@@ -24,12 +24,14 @@ import pandas as pd
 import weir
 import weir.futures as wf
 from weir import (Bool, Breakeven, Calendar, Capacity, Category, Costs, Events, Margin, Orders, Price, Ratio, Time,
-                  Volume, Weights, actions, adjusted, as_float, as_traded, bars_since, bars_since_highest,
-                  bars_since_lowest, both, by_time, ceil, clip, contracts, crossover, crossunder, cs_bottom, cs_count,
-                  cs_demean, cs_mean, cs_rank, cs_sum, cs_top, cs_zscore, cummax, cummin, cumprod, cumsum,
+                  Trade, Volume, Weights, actions, adjusted, as_float, as_traded, bars_since, bars_since_highest,
+                  bars_since_lowest, both, by_time, ceil, clip, contracts, crossover, crossunder, cs_bottom, cs_bucket,
+                  cs_count, cs_demean, cs_mean, cs_median, cs_quantile, cs_rank, cs_regression,
+                  cs_residual, cs_std, cs_sum, cs_top, cs_winsorize,
+                  cs_zscore, cummax, cummin, cumprod, cumsum,
                   day_of_month, days, diff, either, ema, exp, expanding_mean, expanding_std, ffill, fillna, floor,
-                  from_entry, highest, hour, hours, isnan, lag, limit, local_date, log, log_return, lowest, maximum, microseconds,
-                  milliseconds, minimum, minute, minute_of_day, month, notional, pct_change, percent_of_equity, portfolio, retick, risk,
+                  from_entry, highest, hour, hours, isnan, lag, leg, limit, local_date, log, log_return, lowest, maximum, microseconds,
+                  milliseconds, minimum, minute, minute_of_day, month, notional, part, pct_change, percent_of_equity, portfolio, retick, risk,
                   rolling_corr, rolling_count, rolling_cov, rolling_kurt, rolling_max, rolling_mean, rolling_meandev,
                   rolling_median, rolling_min, rolling_quantile, rolling_rank, rolling_regression, rolling_skew,
                   rolling_std, rolling_sum, rolling_var, rolling_vwap, rolling_weighted, scan, seconds,
@@ -398,13 +400,13 @@ def panel_events(t: Time, close: Price, news: Events(score=Ratio, bar="1h"),
             "rank": cs_rank(news.score, among=news.age < hours(12)), "close": rolling_mean(close, 3)}
 
 
-def _actions(rows) -> pd.DataFrame:
+def _actions(rows, **columns) -> pd.DataFrame:
     """The actions table from ``(instrument or None, effective, kind, value, announced)`` rows, in the order they
     were announced."""
     rows = sorted(rows, key=lambda r: r[4])
     df = pd.DataFrame({"instrument": [r[0] for r in rows], "effective": pd.DatetimeIndex([r[1] for r in rows]),
                        "kind": [r[2] for r in rows], "value": [r[3] for r in rows],
-                       "announced": pd.DatetimeIndex([r[4] for r in rows])})
+                       "announced": pd.DatetimeIndex([r[4] for r in rows])}).assign(**columns)
     if rows[0][0] is None:
         df = df.drop(columns="instrument")
     with warnings.catch_warnings():
@@ -1235,9 +1237,123 @@ def trails_from_entries_below_zero(open: QUARTER, high: QUARTER, low: QUARTER, c
                   target=from_entry(0.3125))
 
 
+def _sized(seed, n):
+    def data():
+        w = Whole(seed)
+        bars = _blank(_bars(w, n), (23, 24))
+        side = _sides(w, n, 3)
+        size = [(v, 0, -4)[0 if k > 5 else k // 3] for v, k in zip(w.many(n, 20, 400), w.many(n, 0, 60))]
+        return pd.DataFrame({**bars, "side": side, "money": _column(size), "lots": _column([5] * n)},
+                            index=_times(n)), {}
+    return data
+
+
+@_add(_sized(401, 160))
+@strategy(size_at="decision", lot="lots", costs=Costs(slippage=0.03125), capital=10_000.0)
+def sized_at_the_decision(open: Price, high: Price, low: Price, close: Price, side: Ratio, money: Ratio,
+                          lots: Volume) -> Orders:
+    return Orders(entry=side, entry_type=stop(where(side > 0.0, high, low)), expire=2, stop=from_entry(-0.0625),
+                  target=from_entry(0.09375), size=risk(money))
+
+
+@_add(_sized(402, 160))
+@strategy(size=percent_of_equity(50), lot=1, costs=Costs(slippage=0.03125), capital=10_000.0)
+def whole_shares(open: Price, high: Price, low: Price, close: Price, side: Ratio) -> Orders:
+    return Orders(entry=side, when_in_position="reverse", stop=from_entry(-0.0625))
+
+
+@_add(_sized(403, 200))
+@strategy(size=units(10), costs=Costs(slippage=0.03125, commission_per_order=0.5), capital=10_000.0)
+def reads_its_trade(open: Price, high: Price, low: Price, close: Price, side: Ratio, trade: Trade) -> Orders:
+    return Orders(entry=where(trade.exited, 0.0, side), when_in_position="reverse", stop=from_entry(-0.0625),
+                  exit=(trade.bars >= 6.0) & (trade.open_r < 0.5) | (rolling_mean(trade.open_pnl, 2) > 40.0))
+
+
+@_add(_sized(404, 200))
+@strategy(size=units(40), lot=1, costs=Costs(slippage=0.03125, commission_per_order=0.5), capital=10_000.0)
+def scales_in_and_out(open: Price, high: Price, low: Price, close: Price, side: Ratio) -> Orders:
+    return Orders(entry=side, entry_type=stop(where(side > 0.0, high, low)), pyramiding=3, stop=from_entry(-0.0625),
+                  target=[leg(from_entry(0.03125), 0.25), leg(from_entry(0.0625), 0.5), leg(from_entry(0.125))],
+                  exit=part(where(lag(side, 5) != 0.0, 0.25, 0.0)))
+
+
 # Volume on bars that have no price: the averages leave both out (LUC-191)
 @_add(_prices(303, freq="1min", blank=(0, 17, 18, 40), more=lambda w, n, b: {"volume": _column(w.many(n, 100, 900))}))
 @signal
 def vwap_over_gaps(t: Time, close: Price, volume: Volume):
     return {"all": vwap(close, volume), "time": rolling_vwap(close, volume, "5min"),
             "equal_weights": vwap(close, 1)}
+# --- cash dividends in the broker -----------------------------------------------------------------------------------
+def _paid(w, n, bars):
+    """A dividend about every sixth bar, of up to a sixteenth of its close, on bars with a split too."""
+    cash = _column([w.one(0, 5) == 0 and w.one(1, 16) for _ in range(n)], 256) * np.floor(bars["close"])
+    return {**_split_columns(w, n, bars), "_cash": cash}
+
+
+@_add(_splits_while_waiting(3301, _paid))
+@strategy(size=units(60), costs=Costs(slippage=0.03125), capital=20_000.0, capacity=Capacity(0.2), dividends="cash",
+          borrow_pct=5.0, bar="1h", margin=Margin(0.5, 0.25, 0.5))
+def paid_dividends(t: Time, open: Price, high: Price, low: Price, close: Price, side: Ratio,
+                   volume: Volume) -> Orders:
+    return Orders(entry=side, stop=close * (1.0 - side / 48.0), target=from_entry(0.02), frozen=True)
+
+
+def _paid_portfolio():
+    df, tables = _portfolio_reports()
+    w = Whole(33_002)
+    cash = _column([w.one(0, 4) == 0 and w.one(1, 32) for _ in range(len(df))], 64)
+    return df.assign(_cash=cash), tables
+
+
+@_add(_paid_portfolio)
+@portfolio(capital=30_000.0, long_only=False, costs=Costs(commission_pct=0.05), dividends="cash")
+def paid_weights(t: Time, open: Price, close: Price, news: Events(score=Ratio, bar="1h")) -> Weights:
+    return Weights(where(news.age < hours(12), news.score / 4.0, 0.0), rebalance=news.arrived)
+
+
+# --- back-adjusted futures prices -----------------------------------------------------------------------------------
+def _rolled_bars():
+    """Daily bars of contracts joined by hand: each roll moves the price by its gap."""
+    w = Whole(33_003)
+    times = _times(70, freq="1D", start="2024-01-02 14:30")
+    bars = _bars(w, 70)
+    for row, gap in ((20, 6.25), (48, -3.5)):
+        for n in ("open", "high", "low", "close"):
+            bars[n][row:] += gap
+    bars["volume"] = _column(w.many(70, 1_000, 9_000))
+    return pd.DataFrame(bars, index=times), {"actions": _actions(
+        [(None, times[20], "roll", 6.25, times[12]), (None, times[48], "roll", -3.5, times[47])], method="difference")}
+
+
+@_add(_rolled_bars)
+@signal
+def back_adjusted(t: Time, high: Price, low: Price, close: Price, volume: Volume):
+    p, bottom = adjusted(close, method="difference"), adjusted(low, method="difference")
+    return {"move": p - lag(p, 1), "trend": ema(p, 5) - rolling_mean(p, 9), "stop": as_traded(rolling_min(bottom, 5)),
+            "atr": ta.atr(adjusted(high, method="difference"), bottom, p, 6), "z": zscore(p, 8),
+            "vwap": as_traded(rolling_vwap(p, volume, 4))}
+
+
+# --- cross-sectional research (design 0024) -----------------------------------------------------------------------
+@_add(_universe)
+@signal
+def cross_section_research(close: Price, volume: Volume, sector: Category):
+    r = close / lag(close, 3) - 1.0
+    big = volume > 350.0
+    half = cs_bucket(volume, 2)
+    return {"half": where(half == 2, 1.0, 0.0), "third": where(cs_bucket(r, 3, among=big, min_count=1) >= 2, 1.0, 0.0),
+            "median": cs_median(close, by=half), "low": cs_quantile(r, 0.3, by=sector),
+            "rank_type_1": cs_quantile(close, 0.7, "nearest_rank"), "spread": cs_std(close, among=big),
+            "tails": cs_winsorize(r, 0.3), "one_tail": cs_winsorize(close, lower=0.0, upper=0.45, by=sector),
+            "in_pairs": cs_rank(r, by=sector, min_count=2)}
+
+
+@_add(_universe)
+@signal
+def cross_section_fit(close: Price, volume: Volume, sector: Category):
+    r = close / lag(close, 3) - 1.0
+    fit = cs_regression(r, [volume, close > lag(close, 1)], min_count=4)
+    one = cs_regression(close, volume, among=volume > 250.0)
+    return {"residual": fit.residual, "volume_slope": fit.slopes[0], "up_slope": fit.slopes[1], "r2": fit.r2,
+            "level": one.intercept, "slope": one.slope, "fitted": one.fitted,
+            "in_sectors": cs_residual(r, volume, absorb=sector), "each": cs_residual(r, volume, by=sector)}

@@ -1,49 +1,76 @@
 name: pages
 
-# The lookahead replay case study's website (case-studies/lookahead-replay/site/), published with GitHub
-# Pages at https://<owner>.github.io/weir/lookahead-replay/. Runs on main only, when the site changes.
-# Needs Settings -> Pages -> Build and deployment -> Source: GitHub Actions. The site's data
-# (site/data.js) is written by study.py; tests/test_lookahead_replay.py fails if it drifts.
+# Publishes the website at https://dodaflop1.github.io/weir/ (design 0035, phase 4):
+# the newest release's docs at the root, main's at /dev/, and the lookahead replay
+# demo at /lookahead-replay/ (case-studies/lookahead-replay/site/, unchanged).
+#
+# A Pages deploy replaces the whole site, so this must stay the only workflow that
+# deploys, and it always builds every part (scripts/build_site.py, which also checks
+# the result). tests/test_build_site.py holds both. If the build or a check fails,
+# nothing is deployed and the site stays as it was.
+#
+# Runs on main only, never on a pull request (the docs workflow builds the same site
+# there, without deploying). After a release, the fixtures pull request
+# (tests/release/) moves the site to it; "Run workflow" does it at once.
+# Needs Settings -> Pages -> Build and deployment -> Source: GitHub Actions.
 on:
   push:
     branches: [main]
     paths:
-      - "case-studies/lookahead-replay/site/**"
+      - "docs/**"
+      - "python/weir/**"
+      - "case-studies/**"
+      - "tests/release/**"
+      - "README.md"
+      - "CONTRIBUTING.md"
+      - "scripts/build_site.py"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
-permissions:
-  contents: read
-  pages: write
-  id-token: write
+permissions: {}   # each job names its own
 
 concurrency:
   group: pages
   cancel-in-progress: false
 
 jobs:
-  deploy:
-    name: Publish the website
+  build:
+    name: Build the website
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}lookahead-replay/
+    permissions:
+      contents: read      # read this repository's code; nothing else
     steps:
       - uses: actions/checkout@v7
-      - name: Lay out the site
-        run: |
-          mkdir -p _site/lookahead-replay
-          cp -R case-studies/lookahead-replay/site/. _site/lookahead-replay/
-          cat > _site/index.html <<'EOF'
-          <!doctype html>
-          <meta charset="utf-8">
-          <title>Weir</title>
-          <meta http-equiv="refresh" content="0; url=lookahead-replay/">
-          <p><a href="lookahead-replay/">The lookahead replay-check case study</a> · <a href="https://github.com/Dodaflop1/weir">Weir on GitHub</a></p>
-          EOF
-      - uses: actions/configure-pages@v5
+        with:
+          persist-credentials: false   # the build runs a release tag's code: leave it no token
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: |
+            docs/requirements.txt
+            docs/constraints.txt
+      - name: Install the pinned docs toolchain
+        run: python -m pip install -r docs/requirements.txt -c docs/constraints.txt
+      - name: Build the whole website and check it
+        run: python scripts/build_site.py _site
       - uses: actions/upload-pages-artifact@v3
         with:
           path: _site
+
+  deploy:
+    # Runs none of the repository's code: it only publishes what `build` checked.
+    name: Publish the website
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write        # publish to GitHub Pages
+      id-token: write     # prove to Pages that this workflow is the one publishing
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - id: deployment
         uses: actions/deploy-pages@v4
