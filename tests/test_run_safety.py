@@ -31,6 +31,8 @@ import weir  # noqa: E402
 from weir import Orders, Price, strategy, units  # noqa: E402
 from weir.run import (Capabilities, Execution, Faults, Halted, Limits, Notice, OrderUpdate, Refused, Runner, SimCrash,  # noqa: E402
                       SimExchange, halt, replay)
+from weir.account_rules import AccountRules, DailyLoss, MaxDrawdown  # noqa: E402
+from weir.run import checks  # noqa: E402
 from weir.run import desk as desk_module, halting, journal, runner as runner_module  # noqa: E402
 
 SEEDS = (*range(50), 70, 210, 1086, 1137, 1150, 1193, 1278)  # the last ones each found a fault of their own
@@ -553,6 +555,82 @@ class OrderStates(Safety):
             self.assertEqual(sim._units["A"], 100 if until == 99 else 0)
             self.assertEqual(events_of(run.run_dir, "halt"), [])
 
+    def test_a_refused_closing_order_is_tried_again(self):
+        """It is no refused stop, also on a run's first trade: the run warns if the strategy gives stops, and closes the
+        position at the next bar. Account rules without a level are no stop."""
+        def made(**kw):
+            stop = kw.pop("stop", False)
+
+            @strategy(size=units(100), capital=100_000.0, bar=BAR, **kw)
+            def s(open: Price, high: Price, low: Price, close: Price, go: weir.Ratio, out: weir.Bool, sl: Price) -> Orders:
+                return Orders(entry=go, exit=out, **({"stop": sl} if stop else {}))
+            return s
+
+        def rules(**kw):
+            return {"account_rules": AccountRules("24/7", **kw)}
+        few = rules(max_contracts=1000, max_trades_per_day=5)
+        for kw, says in ((few, 0), ({"stop": True}, 1)):
+            for waits in (False, True):
+                sim = Pieces(told_bars(12, {1: 1}, out=[2], sl=90.0), bar=BAR, refuse=[] if waits else ["exit", "sync"])
+                run = self.begin(made(**kw), sim)
+                for _ in range(2):
+                    quiet(run.step)
+                sim._latency = 20_000_000 if waits else 0
+                with warnings.catch_warnings(record=True) as told_:
+                    warnings.simplefilter("always")
+                    run.until_end()
+                self.assertEqual(sum("W0985" in str(w.message) for w in told_), says, (kw, waits))
+                self.assertEqual((sim._units["A"], events_of(run.run_dir, "halt")), (0, []))
+                self.assertLess(sim.executed[-1].time_us, T0 + 5.1 * QUARTER)
+                if says:
+                    (e,) = events_of(run.run_dir, "unprotected")
+                    self.assertIn("hasn't filled yet" if waits else "no order that closes it is at the venue", e["detail"])
+        for kw, gives in (({}, False), (few, False), ({"stop": True}, True), ({"stop": True, **few}, True),
+                          (rules(daily_loss=DailyLoss(900)), True), (rules(max_drawdown=MaxDrawdown(900)), True)):
+            self.assertEqual(checks.gives_stops(made(**kw)), gives, kw)
+
+    def test_no_stop_is_said_once_over_a_restart(self):
+        class Closed(SimExchange):
+            def _match(self, inst, to):
+                if self.now < T0 + 3 * QUARTER:
+                    super()._match(inst, to)
+        sim = Closed(told_bars(12, {1: 1}, out=[2], sl=90.0), bar=BAR)
+        run = self.begin(guarded, sim)
+        for _ in range(5):
+            quiet(run.step)
+        run.close()
+        self.assertEqual(len(events_of(run.run_dir, "unprotected")), 1)
+        self.go(guarded, sim, run.run_dir)
+        self.assertEqual(len(events_of(run.run_dir, "unprotected")), 1)
+        self.assertEqual(sim._units["A"], 100)
+
+    def test_a_refusal_of_a_position_that_is_over(self):
+        """Reversals from the first trade on, in pieces, with reports three seconds late: the venue refuses an order as
+        there is nothing left for it to reduce, and by the record the book is on the other side. Nothing is wrong, and
+        the order that closes what there is now isn't held back for it."""
+        refused, real, wrong = 0, desk_module.Desk._outcome, []
+
+        def outcome(desk, e, *args):
+            real(desk, e, *args)
+            o = desk.sent[e.order_id]
+            x = desk.of(o.instrument)
+            if e.kind == "reject" and o.reduce_only and x.book * (1 if o.side == "buy" else -1) > 0:
+                wrong.append(e.order_id.partition(".")[0] in x.refused)
+        for seed in range(40):
+            rng = random.Random(seed)
+            sim = SimExchange(told_bars(14, {1: 1, 2: -1, 3: 1, 5: -1, 6: 1}, sl=np.nan), bar=BAR, faults=Faults(
+                seed=seed, partial=0.9, report_latency="3s", latency=rng.choice(["0s", "3s", "20s"])))
+
+            @strategy(size=units(100), capital=100_000.0)
+            def turns(open: Price, high: Price, low: Price, close: Price, go: weir.Ratio) -> Orders:
+                return Orders(entry=go, stop=weir.from_entry(-0.04), when_in_position="reverse")
+            with mock.patch.object(desk_module.Desk, "_outcome", outcome):
+                run = self.go(turns, sim)
+            self.assertEqual(events_of(run.run_dir, "halt"), [], seed)
+            refused += sum(isinstance(x, OrderUpdate) and "nothing to reduce" in x.note for x in sim._reports)
+        self.assertGreater(refused, 0)
+        self.assertEqual(set(wrong), {False})
+
     def test_a_gap_after_a_repair_has_its_own_time(self):
         """A stop vanished and was placed again. Then that one fills, and its report takes three seconds: the position
         is flat at the venue, whose positions come late too, and nothing is wrong."""
@@ -721,13 +799,19 @@ class OrderStates(Safety):
             dedicated, rough = rng.random() < 0.7, rng.random() < 0.7
             two = random.Random(seed + 5000)  # its own numbers, so the older cases stay as they are
             names, wild = ("A", "B")[:two.choice((1, 2))], two.choice((0.0, 0.5, 1.0))
+            stopless = random.Random(seed + 9000).random() < 0.15  # with account rules, none of which gives a stop
+            rules = {"account_rules": AccountRules("24/7", max_contracts=1000, max_trades_per_day=50), "bar": BAR
+                     } if stopless and len(names) == 1 else {}
 
-            @strategy(size=units(100), capital=100_000.0, name=f"any{seed}", **({"sleeves": 2} if len(names) > 1 else {}))
+            @strategy(size=units(100), capital=100_000.0, name=f"any{seed}", **rules,
+                      **({"sleeves": 2} if len(names) > 1 else {}))
             def goes(open: Price, high: Price, low: Price, close: Price, go: weir.Ratio, out: weir.Bool) -> Orders:
                 more = {"when_in_position": "reverse"} if turns else {}
                 if rests and not turns:
                     more["entry_type"] = weir.limit(close * (1.0 - go * 0.01))
-                return Orders(entry=go, stop=weir.from_entry(-0.04), exit=out, **more)
+                if not stopless:
+                    more["stop"] = weir.from_entry(-0.04)
+                return Orders(entry=go, exit=out, **more)
             faults = dict(seed=seed, latency=rng.choice(["0s", "3s", "20s", "40s", "11min"]),
                           report_latency=rng.choice(["0s", "0s", "5s", "50s"]), partial=rng.choice([0, 0.4]),
                           reject=rng.choice([0, 0.1]) if rough else 0, cancel=rng.choice([0, 0.05]) if rough else 0,
@@ -762,7 +846,7 @@ class OrderStates(Safety):
                 held, side = sim._units.get(x.name, Decimal(0)), 1 if x.book > 0 else -1
                 since = [e.time_us for e in sim.executed if e.instrument == x.name and e.time_us < x.end]
                 before = x.then() * side > 0 and since  # it was there as the latest step came
-                if not (before and x.guard is None and held * side > 0 and not x.flat(x.book) and any(
+                if stopless or not (before and x.guard is None and held * side > 0 and not x.flat(x.book) and any(
                         o.type == "market" and o.reduce_only for o in desk._wanted(x))):
                     levelless.pop(x.name, None)
                 elif x.unknown != 0:  # it has no stop, as nobody knows its level, and that wasn't said
@@ -799,7 +883,8 @@ class OrderStates(Safety):
                     away = [o for o in mine if (o.side == "sell") == (x.book > 0)]
                     state = "stop" if any(o.type == "stop" for o in away) else "closing" if any(
                         o.type == "market" and o.reduce_only for o in away) else "refused" if (
-                            x.naked or x.lacking is not None) else None
+                            x.naked or x.lacking is not None) else "no level" if (  # `covered` sees that it is said
+                                x.guard is None and x.unknown is not None) else None
                     seen.add(state)
                     self.assertIsNotNone(state, (seed, desk.run._time(), x))
             limits = Limits(max_loss=0.5)
@@ -838,6 +923,7 @@ class OrderStates(Safety):
                         clear = {"clear_halt": True}
                     except Halted as e:
                         self.assertIn("unprotected", str(e), seed)  # nobody else trades on it
+                        self.assertTrue(faults["reject"] or faults["cancel"] or wild, (seed, str(e)))  # it did nothing
                         ends["halt"] += 1
                         clear = {"clear_halt": True}
                         last = events_of(d, "halt", "flatten", "halted", "notice")
@@ -852,9 +938,13 @@ class OrderStates(Safety):
                         if any(map(sim.closed, names)):  # nobody goes on while the venue is
                             sim.pass_time("40min")
             quiet(replay, d, goes)
+            if stopless:
+                self.assertEqual(events_of(d, "unprotected"), [], seed)
+                ends["stopless"] += 1
+            ends["healthy"] += not (faults["reject"] or faults["cancel"] or wild)
         self.assertGreater(looks, 1000)
         self.assertLessEqual({"stop", "closing"}, seen)
-        self.assertGreater(min(ends["stop"], ends["halt"], ends["by hand"], ends["no level"]), 3, ends)
+        self.assertGreater(min(ends["stop"], ends["halt"], ends["by hand"], ends["no level"], ends["stopless"], ends["healthy"]), 3, ends)
 
     def test_whatever_happens_finds_faults(self):
         """Each of the rules, left out, is found."""

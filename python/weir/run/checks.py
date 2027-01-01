@@ -30,6 +30,15 @@ def _has_its_own_exit_on_close(program) -> bool:
     return moc.op != "input" or program.inputs[int(moc.params[0])][0] != program.DELIST_INPUT
 
 
+def gives_stops(program) -> bool:
+    """Whether the program gives its positions a stop: its own, or the level of an account rule that has one."""
+    if hasattr(program, "long_only"):
+        return False
+    rules = program.account_rules
+    return next(n for n in program.ir.nodes if n.op == "broker").params[9] != 0.0 or rules is not None and (
+        rules.daily_loss is not None or rules.max_drawdown is not None)
+
+
 def _needs(program) -> tuple:
     """``(order types, whether it has a stop, whether it has a target)``."""
     if hasattr(program, "long_only"):

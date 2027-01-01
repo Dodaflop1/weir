@@ -1152,8 +1152,9 @@ run halted for another reason and couldn't place the stop, or doesn't know its
 level yet.
 
 The strategy may also have ended a position before it gave it a stop, and the
-order that closes it hasn't filled within five seconds. No level is known for a
-stop then. The run says so and goes on: the closing order is still waiting.
+order that closes it hasn't filled within five seconds, or the broker refused
+it. No level is known for a stop then. The run says so once and goes on: the
+closing order is still waiting, or is sent again at the next bar.
 
 With other positions on the account (`dedicated=False`) the run can't tell a stop
 that filled from one that is gone. It then says that the position *may* be

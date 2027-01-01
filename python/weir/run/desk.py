@@ -291,6 +291,8 @@ class Desk:
         x = self.of(order.instrument)
         touched[x.name] = x
         base = e.order_id.partition(".")[0]
+        if order.reduce_only and (x.flat(x.book) or _side(_sign(x.book)) == order.side):
+            return  # it was of a position that is over, and says nothing of the one there is
         stop = order.type == "stop" and order.reduce_only
         current = x.guard is not None and x.guard.id == e.order_id  # else it was of a position that is over
         if e.kind == "reject":
@@ -311,8 +313,6 @@ class Desk:
             x.naked = why + ("" if e.kind == "reject" else f", {x.dropped[base]} times in one bar")
         elif not stop:
             x.trouble = why, order.side if order.reduce_only else ""
-            if order.reason == "sync" and x.guard is None and self.stops:  # nothing else protects it
-                x.naked = why
 
     def _trouble(self, x) -> None:
         """An order couldn't be placed: the instrument leaves sync, unless nothing was left for it to do."""
@@ -391,8 +391,10 @@ class Desk:
         """A strategy that gives stops may be over with a position before it gave this one's, and the order that closes
         it may wait. Nobody knows a level for a stop, so that is only said. On the bar an entry fills on that is as it
         should be: its stop comes with the next step."""
+        if self.behind:
+            return
         side = _sign(ZERO if x.flat(x.book) else x.book)
-        if not side or not self.stops or self.behind or x.t is None or x.guard is not None or (
+        if not side or not self.stops or x.t is None or x.guard is not None or (
                 x.flat(x.then()) or _sign(x.then()) != side) or _sign(x.model) == side and not any(
                 o.type == "market" and o.reduce_only for o in self._wanted(x)):
             x.unknown = None
@@ -412,7 +414,10 @@ class Desk:
             self._failed(e)
             return
         x.unknown = 0
-        why = "the strategy ended it before it gave one, and the order that closes it hasn't filled yet"
+        closing = any(o.instrument == x.name and o.type == "market" and o.reduce_only for o in self.open.values())
+        why = "the strategy gave none before it was to be closed, and " + (
+            "the order that closes it hasn't filled yet" if closing else
+            "no order that closes it is at the venue: one is sent at the next bar")
         self.run._warn(f"W0985: {_text(x.book)} of {x.name} has no stop: {why}")
         self.run._event("unprotected", x.t, x.name, f"{_text(x.book)} of {x.name} HAS NO STOP: {why}")
 
@@ -1344,7 +1349,7 @@ class Desk:
     # --- a restart (§3.3) -----------------------------------------------------------------------
     def restore(self, events: list, fills: list) -> None:
         """What the record says: the orders sent, the executions, and which instruments were in sync."""
-        at, when, amended = 0, {}, {}
+        at, when, amended, bare = 0, {}, {}, {}
         for e in events:
             kind = e["event"]
             at = max(at, int(e["at"] or 0))
@@ -1369,6 +1374,8 @@ class Desk:
                 x.joined, x.ever = kind == "joined", True
             elif kind == "unprotected":
                 self.stops = True
+                if " HAS NO STOP: " in e["detail"]:
+                    bare[e["instrument"]] = at
             elif kind == "waiting":
                 self.of(e["instrument"]).aside = True
             elif kind == "account":
@@ -1400,6 +1407,10 @@ class Desk:
             self.total[oid] = before[oid] + qty
             if self.filled.get(oid, ZERO) >= self.total[oid]:
                 self._over(oid)
+        for name, at in bare.items():  # said once for a position, also over a restart
+            x = self.of(name)
+            if not x.flat(x.book) and at >= began.get(name, math.inf):
+                x.unknown = 0
         for oid, order in self.sent.items():  # the last stop of the position there is
             if when[oid] >= began.get(order.instrument, math.inf):
                 self._guards(order)
