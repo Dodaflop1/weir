@@ -1286,6 +1286,32 @@ class NoFaults(Safety):
                     self.assertEqual([(x.time_us, x.side, Decimal(x.qty)) for x in sim.executed],
                                      [(x.time_us, x.side, Decimal(x.qty)) for x in whole.executed])
 
+    def test_nothing_is_sent_for_no_volume(self):
+        """An exit or a reversal decided on a bar without volume: the cap is zero, and the strategy holds on for a bar.
+        Nothing is sent, so a venue that refuses what it can't do has nothing to refuse, and the stop stays."""
+        class Strict(SimExchange):
+            def _on_arrive(self, o):
+                if o.left <= 0:
+                    return self._end(o, "reject", "no quantity")
+                return super()._on_arrive(o)
+
+        @strategy(size=units(10), capital=100_000.0, capacity=weir.Capacity(0.1))
+        def leaves(open: Price, high: Price, low: Price, close: Price, volume: weir.Volume, go: weir.Ratio) -> Orders:
+            return Orders(entry=go > 0.0, exit=go < 0.0, stop=weir.from_entry(-0.5))
+        for s in (capped, leaves):
+            for engine in ("python", "rust"):
+                df = told_bars(12, {1: 1, 4: -1}).assign(volume=1000.0)
+                df.iloc[4, df.columns.get_loc("volume")] = 0.0
+                sim = Strict(df, bar=BAR)
+                run, bare = self.begin(s, sim, engine=engine), None
+                for _ in range(3):
+                    quiet(run.step)
+                bare = self.bare(run, sim)
+                with self.subTest(s=s.name, engine=engine):
+                    self.assertEqual([o for o in sim.received if Decimal(o.qty) <= 0], [])
+                    self.assertEqual((self.differ(run.run_dir), events_of(run.run_dir, "apart", "partial")), ([], []))
+                    self.assertEqual([t for t in bare if T0 + 3 * QUARTER < t < T0 + 6 * QUARTER], [])
+
     def test_the_venue_is_the_backtest_or_says_so(self):
         seen = Counter()
         for seed in range(250):
