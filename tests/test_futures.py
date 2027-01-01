@@ -202,6 +202,7 @@ class Compatibility(unittest.TestCase):
         new.add("p1_explain_W0243")  # design 0038's phase 3: a chain that disagrees with the program's table
         new.add("p1_explain_W0980")  # LUC-165: an old exchange_calendars closes the CME day late
         new.add("p1_explain_W0948")  # LUC-179: a paper run's bars that never came
+        new |= {"p1_explain_W0945", "p1_explain_W0946"}  # design 0031: real fills against the model's
         new |= {"p1_explain_W0917", "p1_explain_W0919"}  # the documentation check before 0.9.0: two live warnings had no explanation
         # the documentation check before 0.9.0 corrects these explanations
         reworded = {f"p1_explain_W{c:04}" for c in (105, 212, 301, 401, 402, 501, 934)}

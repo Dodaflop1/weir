@@ -126,7 +126,9 @@ class FlatBy(unittest.TestCase):
             with_prices = [s for s in steps if s is not None and not math.isnan(s.values["equity"])]
             self.assertEqual(len(with_prices), len(made))
             for i, (s, close) in enumerate(zip(with_prices, made)):
-                self.assertEqual(FLAT in s.on_close, close, (seed, i, kinds(s)))
+                # bars with a `Time` input have ids too (design 0031), chains don't
+                on_close = [{k: v for k, v in o.items() if k != "id"} for o in s.on_close]
+                self.assertEqual(FLAT in on_close, close, (seed, i, kinds(s)))
                 hidden += close and "unknown" in kinds(s)
             return hidden
         found, closes = [0, 0], 0  # hidden closes, on bars and on chains
