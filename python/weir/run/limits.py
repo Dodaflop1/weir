@@ -93,9 +93,11 @@ class Limits:
         if not (self.max_order or self.max_order_notional) or size is None or program.size_at == "decision":
             return  # one decided at the close is in the order (design 0036, phase 3)
         if not isinstance(size.value, (int, float)):
+            given = [f"`{n}`" for n in ("max_order", "max_order_notional") if getattr(self, n)]
             raise Refused(f"`{program.name}` has a size that changes from bar to bar (`Orders(size=)`) and is worked out "
-                          "at the fill, so `max_order` can't be checked before the order is sent: leave it out, or give "
-                          "the strategy `size_at=\"decision\"`")
+                          f"at the fill, so {' and '.join(given)} can't be checked before the order is sent: leave "
+                          f"{'it' if len(given) == 1 else 'them'} out, or run it on paper with `size_at=\"decision\"` "
+                          "(a run at a real broker needs a fixed size)")
         if size.mode == 3.0:
             raise Refused(f"`{program.name}` sizes with `risk()`, so an entry's quantity isn't known until it fills, and "
                           "`max_order` can't be checked before the order is sent: leave it out, or size another way")

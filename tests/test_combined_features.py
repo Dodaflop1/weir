@@ -781,7 +781,7 @@ class RunsAtABroker(unittest.TestCase):
                 ("sizes with `notional.*depends on the next open", {"size": notional(5000)}, {}),
                 ("sizes with `notional.*, and a run at a real broker sends one fixed quantity",
                  {"size": notional(5000)}, dict(size_at="decision")),
-                (r"to whole lots \(`lot=3", {}, dict(size=units(10), lot=3)),
+                (r"to whole lots \(`lot=3.*already whole lots", {}, dict(size=units(10), lot=3)),
                 ("across splits", {}, dict(size=units(10), dividends="cash")),
                 ("sizes with 20 and its account rules hold 5 at most", {"size": units(20)}, ruled(5)),
                 ("sizes with 10 and its account rules hold 7 at most", {}, dict(size=units(10), lot=5, **ruled(7))),
@@ -815,9 +815,13 @@ class RunsAtABroker(unittest.TestCase):
                     else:
                         self.run_it(s, df, limits=limits)
         s = self.make(changes)
-        for run in (lambda: self.run_it(s, df, limits=Limits(max_order=50)),
-                    lambda: Limits(max_order_notional=1e9).check(quiet(s.backtest, frame), frame)):
-            with self.assertRaisesRegex(Refused, "changes from bar to bar.*`max_order` can't be checked"):
+        res = quiet(s.backtest, frame)
+        for run, names in (
+                (lambda: self.run_it(s, df, limits=Limits(max_order=50)), "so `max_order` can't.*leave it out"),
+                (lambda: Limits(max_order_notional=1e9).check(res, frame), "so `max_order_notional` can't.*leave it out"),
+                (lambda: Limits(max_order=50, max_order_notional=1e9).check(res, frame),
+                 "so `max_order` and `max_order_notional` can't.*leave them out")):
+            with self.subTest(names), self.assertRaisesRegex(Refused, f"changes from bar to bar.*{names}.*on paper"):
                 run()
         self.run_it(s, df, limits=Limits(max_loss=0.9))
 

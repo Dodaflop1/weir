@@ -72,9 +72,12 @@ def program_at_a_broker(program, given) -> None:
                "so an entry's quantity depends on the next open, and a real broker needs it when the order is sent")
         raise Refused(f"{name} sizes with `{rule}`, {why}: size with `units(n)` or `contracts(n)`, or run it on paper")
     lot = program.lot
-    if lot is not None and (isinstance(lot, str) or Fraction(repr(float(size.value))) % Fraction(repr(float(lot))) != 0):
+    if isinstance(lot, str):
+        raise Refused(f"{name} rounds its {size.value:g} units to whole lots, and reads the lot from its input `{lot}`, "
+                      "while a run at a real broker sends one fixed quantity: give `lot=` a number, or run it on paper")
+    if lot is not None and Fraction(repr(float(size.value))) % Fraction(repr(float(lot))) != 0:
         raise Refused(f"{name} rounds its {size.value:g} units to whole lots (`lot={lot!r}`), and a run at a real broker "
-                      "sends the quantity as it is: give a number of units that is a multiple of a fixed lot, or run it on paper")
+                      "sends the quantity as it is: give a size that is already whole lots, or run it on paper")
     if _has_its_own_exit_on_close(program):
         raise Refused(f"{name} exits at the close (`exit_on_close=`), and a run only sees a bar once it has closed: "
                       "run it on paper")
