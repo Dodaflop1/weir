@@ -1168,7 +1168,9 @@ class TrainingSet:
         its last labels end at that bar's close. Without it they are unknown: rows that stop may mean anything. A label that
         compares instruments (``cs_rank``) is then unknown for all of them on those rows (W0979)."""
         self._need_compiled()
+        from . import ledger
         from .ml import TrainingFrame
+        data, recorder = ledger.enter(self.features, data, cols)  # a tracked dataset (design 0027): a run of the features
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             X, layout = self._outputs(self.features, data, cols, engine)
@@ -1196,7 +1198,7 @@ class TrainingSet:
         y, known = self._plan.run(rows, leaves, _engine(engine))
         if names is not None:
             checks.warn(checks.safely(_ends_early, self.name, rows, names, known, layout.long))
-        return TrainingFrame(self, layout, rows, labels, tz, X, y, (leaves_layout, leaves))
+        return ledger.done(recorder, TrainingFrame(self, layout, rows, labels, tz, X, y, (leaves_layout, leaves)))
 
     def _refuse_dates_alone(self, rows, times, zone, data) -> None:
         """One instrument's intraday bars that all carry their date alone: every bar of a day would be known ``bar`` after

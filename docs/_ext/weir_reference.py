@@ -111,7 +111,7 @@ GROUPS: list[tuple[str, str, list[str]]] = [
     ("Position sizing", "", ["units", "contracts", "notional", "percent_of_equity", "risk"]),
     ("Portfolios", "", ["portfolio", "Portfolio", "Weights", "PortfolioResult"]),
     ("Research and data checks", "",
-     ["sweep", "SweepResult", "Returns", "check_data", "CheckReport", "research"]),
+     ["sweep", "SweepResult", "dataset", "Dataset", "Returns", "check_data", "CheckReport", "research"]),
     ("Training sets", "Features and labels for a model, from one function that keeps them apart.",
      ["training_set", "TrainingSet"]),
     ("Errors and snapshots", "",
@@ -143,6 +143,7 @@ SUBMODULES: list[tuple[str, str, list[str] | None]] = [
      "futures programs and their snapshots keep working, with the same outputs.",
      ["Futures", "Spec", "Roll", "Chain", "Margin", "NQ", "MNQ", "ES", "MES", "cme_equity_index_expiry",
       "check_continuous"]),
+    ("ledger", "Tracked datasets (`weir.dataset`): whether a plain frame of their rows is recorded too.", ["recognise"]),
     ("run", PROVISIONAL + "Paper trading. The names below, `weir run` and `weir replay` may change in a 1.x feature "
      "release, with a changelog entry. So may the files a run writes.", None),
     ("reconcile", PROVISIONAL + "Real fills against the model's; it may change in a 1.x feature release, with a "

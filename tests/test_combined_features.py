@@ -3,6 +3,7 @@ of the merges after 0.9.0)."""
 
 import os
 import sys
+import tempfile
 import unittest
 import warnings
 
@@ -14,9 +15,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import weir  # noqa: E402
 from test_broker_dividends import ENGINES, quiet, same  # noqa: E402
-from weir import Orders, Price, Time, Weights, portfolio, rolling_mean, strategy, units, where  # noqa: E402
+from weir import (Orders, Price, Time, TrainingSet, Weights, lag, portfolio, rolling_mean, strategy,  # noqa: E402
+                  training_set, units, where)
+from weir.labels import fwd_return  # noqa: E402
 from weir.orders import Strategy  # noqa: E402
-from weir.reconcile import SimBroker  # noqa: E402
+from weir.reconcile import SimBroker, reconcile  # noqa: E402
 
 
 def bars(n=60, seed=1, **more):
@@ -72,6 +75,36 @@ class DividendsOnTheOrderLayer(unittest.TestCase):
                 self.assertEqual((r[0].trades["pnl"].tolist(), r[0].trades["dividends"].tolist()), ([paid], [paid]))
                 sold = r[0].bars["trade_pnl"].dropna()
                 np.testing.assert_allclose(sold[sold != 0.0], [paid * x for x in (0.3, 0.2, 0.5)], atol=1e-9)
+
+
+class TrackedDatasets(unittest.TestCase):
+    """0027's ledger and locked holdout with the runs that 0030 and 0031 add."""
+
+    def test_training_frames_and_reconciliations(self):
+        @strategy(size=units(10))
+        def held(t: Time, open: Price, high: Price, low: Price, close: Price):
+            return Orders(entry=where(close > rolling_mean(close, 5), 1.0, -1.0))
+
+        @training_set
+        def model(t: Time, close: Price):
+            return TrainingSet(features={"m": close / lag(close, 3)}, labels={"y": fwd_return(close, 5)})
+
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "bars.csv")
+            log = bars(300)
+            log.to_csv(path, index=False)
+            ds = weir.dataset(path, track=True, holdout="2026-09-01", freq="D", periods=365, who="x")
+            for data in (ds, ds.frame()):  # the dataset itself, and a plain frame of its rows, are recorded alike
+                n = len(ds.ledger.entries())
+                got = model.frame(data, bar="1D")
+                self.assertLess(got.y.index[-1], pd.Timestamp("2026-09-01", tz="UTC"))
+                self.assertEqual(len(ds.ledger.entries()), n + 1)
+            with self.assertWarnsRegex(weir.WeirWarning, "W0927: this frame holds rows of bars.csv's locked holdout"):
+                model.frame(log, bar="1D")
+            n = len(ds.ledger.entries())
+            fills = SimBroker().fills(held, log[:200])
+            reconcile(held, log[:200], fills)
+            self.assertEqual(len(ds.ledger.entries()), n)  # a check of what traded, not a trial
 
 
 if __name__ == "__main__":

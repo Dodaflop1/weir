@@ -1,6 +1,6 @@
 # Design: a locked holdout and a trial ledger (LUC-88)
 
-Status: **Approved (owner, 11 Dec 2026)**, with the recommended answer to each of §11's four questions. Nothing here is built. The measurements in §5 come from throwaway scripts run on the current `main` (a 4-vCPU cloud VM, numpy with OpenBLAS); they are described where they are used and are not committed. Revised after a review from another session: per-period multipliers keyed by time (D8), a late holdout refused (D6), the control's probes and a sweep's inner backtests not recorded (D3), the real cost of a tracked backtest (§4.3), float32-rounding equality (§5.1), one maxima file per pool, sha256 returns fingerprints, and §11's questions for the owner, since decided. Warning codes W0925–W0929 are this design's allocation. No IR version, op, input kind, FFI function or engine change is needed (D11). `python/weir/research.py` and `case-studies/bull-flag/` stay byte for byte the same (§6.3).
+Status: **Approved (owner, 11 Dec 2026)**, with the recommended answer to each of §11's four questions. **Phases 1 to 3 are built (§13); phase 4 is not.** The measurements in §5 come from throwaway scripts run on the current `main` (a 4-vCPU cloud VM, numpy with OpenBLAS); they are described where they are used and are not committed. Revised after a review from another session: per-period multipliers keyed by time (D8), a late holdout refused (D6), the control's probes and a sweep's inner backtests not recorded (D3), the real cost of a tracked backtest (§4.3), float32-rounding equality (§5.1), one maxima file per pool, sha256 returns fingerprints, and §11's questions for the owner, since decided. Warning codes W0925–W0929 are this design's allocation. No IR version, op, input kind, FFI function or engine change is needed (D11). `python/weir/research.py` and `case-studies/bull-flag/` stay byte for byte the same (§6.3).
 
 ## 1. Problem
 
@@ -368,3 +368,71 @@ The owner accepted the recommended answer to each of the four questions below (Q
 - J. P. Simmons, L. D. Nelson and U. Simonsohn (2011), "False-Positive Psychology: Undisclosed Flexibility in Data Collection and Analysis Allows Presenting Anything as Significant", *Psychological Science* 22(11).
 - A. Gelman and E. Loken (2013), "The Garden of Forking Paths: Why Multiple Comparisons Can Be a Problem, Even When There Is No 'Fishing Expedition' or 'p-Hacking' and the Research Hypothesis Was Posited Ahead of Time", working paper, Columbia University.
 - Design 0017 (parameter sweeps and overfitting statistics), D7–D9, §4.3, §10, §12 and §17; design 0006 §5.1 (program fingerprints); the bull-flag case study's pre-registration and shadow ledger.
+
+## 13. Phases 1 to 3 as built
+
+Built as designed, in `python/weir/ledger.py`. §7.1's tests are in `tests/test_ledger.py`, and each planted bug of §7.2 was planted and caught. What follows is where the design left something open, or the build differs from its text.
+
+**What the design left open**
+
+- **Tags (D4).** `weir.dataset(path, tag="trend")` labels the runs made through that object. `ds.ledger.stats(tag=)` gives the subset's count, variance and DSR. The pooled maxima can't be split by tag, so `p_max_ledger`, `n_eff_ledger` and `dsr_eff_ledger` are NaN there.
+- **`weir.research.fragility`** (design 0026, built after this design). Its baseline is one trial. Its stresses choose nothing, like the random-entry control's runs, and aren't counted.
+- **Signals can't unlock a holdout.** A signal has no equity, so `stats()` has nothing to read. `ds.unlock(signal)` is refused before anything is read.
+- **Programs that need more than the file** (an event table, or columns made by a sweep's factory) can't unlock a holdout yet, because `unlock` takes no extra inputs. The missing input is an error, and the holdout stays locked.
+- **`ledger_dir=` and other data (§11, Q3).** A revision and another file both change the fingerprint. The manifest's sampled rows tell them apart: if at least half of those found hold the same values it is a revision (W0925), otherwise the ledger is refused with both fingerprints. (Changed since: see "What the manifest keeps of the data" below.)
+- **Rows added at the end** of a dataset without a holdout change its fingerprint too, but nothing that was read has changed. The ledger records them on a `revise` line, without W0925.
+- **A score's horizon** (design 0030 D12, built after this design). The pool of a scored sweep is named after its score and its horizon (`ic_h5`), and its multipliers come in blocks of three horizons, as the sweep's own do. `ds.ledger.stats(measure="ic_h5")` reads it.
+- **Two counts.** `n_ledger` counts distinct returns. `n_all` counts distinct (program, rows) pairs, counted or not, so a repeated backtest adds to neither.
+- **`declare_next_holdout`** starts after the last row present at the unlock, or after the last row a recorded run has read since, if that is later. Both of D6's and D7's rules then hold.
+
+**What differs from the text**
+
+- **A setting takes about 110 bytes in `runs/`, not 50 (§5.4):** two sha256 hashes, and the skewness and kurtosis, which the DSR of a trial from an earlier run needs.
+- **Each line also holds its own sha256,** so an edited last line shows without waiting for the next one.
+- **The sweep keeps its own `freq` and `periods`.** If they aren't the dataset's, each setting's returns are resampled twice: once for the sweep, whose rows equal a sweep on the frame, and once for the ledger.
+- **A dataset object opened before a holdout was declared** still holds the rows. A run on it, if it holds locked ones, is refused.
+- **A holdout that starts inside a period** (at noon, with daily periods): that period is not one of the holdout's in the unlock's statistics.
+- **Recognition compares up to 64 of the sampled rows** it finds in a frame, and skips columns that are constant over the sample. It takes 4 ms per sampled part on 140,000 rows. A frame of the data that reaches past the holdout's start is an untracked look even if none of the holdout's own samples are in it.
+- **The memory guard:** a process keeps at most 6,500 periods of multipliers (260 MB). A longer grid draws the rest again on each run, on up to 8 threads: about 2 seconds at 30,000 periods on 4 cores. Weir prints this when tracking of such a grid starts.
+- **A new manifest is written before its ledger line,** as `manifest.json.next`, and takes the old one's place after it. So are a sweep's file and the pooled maxima. A run cut short before its line changes nothing, and a crash or a file in use after it loses nothing: the next read finishes the step. Once the line is written, an unlock always returns its result.
+- **`.gitattributes`** in the directory (`* -text`) keeps git on Windows from changing line ends, which would break every hash. A holdout is refused while any line of the ledger is missing or unreadable, acknowledged or not, because what those runs read isn't known. A file in `runs/` or `maxima/` that no line names, and maxima that aren't the recorded ones, are signs of missing lines. So does `ledger-last.json`, below.
+- **An unlock that fails says nothing of the holdout.** Each program first runs on the visible rows, where its own mistakes (a missing input) give their usual error. An error that comes only with the holdout's rows is raised without its text. Warnings from the run wait until the unlock is recorded, and are dropped if it isn't.
+- **Text in a fingerprint (§4.1)** is not joined with NULs, as two different columns could then have the same bytes. Each value, and each instrument's name, is written with its type and its length, and a missing one has a mark of its own.
+- **Recognition reads samples made when the dataset is opened,** not the manifest's, so it also knows the rows added since the declaration. Columns that come with no times (arrays in a dict, or as keywords) are matched by position, when there are as many as the dataset has rows. A file open under two ledgers is recorded in both, and if one can't be written the result is still given, with W0926. Of the columns a frame shares with the data, one must have mostly different values, such as a price: a flag or an hour of the day can agree by chance. Data whose every column takes few values isn't recognised.
+
+**Where 0.9.0's corrections met this design**
+
+- **Times.** A file's times have one fingerprint and one holdout boundary, whatever type holds them: timestamps, Arrow timestamps, Python dates or periods, in the index or in a column (`clock.time_index`). A panel indexed by instrument, then time is refused, as a backtest refuses it.
+- **Periods** are made by `relative.resampled`, clock changes included. Bins shorter than a day count from the dataset's first day, so a view's periods are the dataset's.
+- **Ties.** `ds.ledger.stats()` picks the first of the trials that only rounding tells apart. `sw.report()` judges the setting `sw.best()` picks, on the dataset's periods, instead of the sweep's highest ledger figure.
+- **Too few blocks.** Below ten blocks, `p_max_ledger`, `n_eff_ledger` and `dsr_eff_ledger` are NaN with W0977. Each line records its run's block.
+- **The unlock's statistics.** An account that was ruined before the holdout is ruined in it, even if its equity is above zero again. One with no price before the holdout opens it with its capital.
+
+**What the manifest keeps of the data (the owner's decision, 27 Dec 2026)**
+
+§4.7 stored a 64-bit hash of each sampled value, with its salt beside it. A price has few likely values, so trying them all gave the prices back, the holdout's too. Instead, the manifest now keeps for **at most 16 visible rows, at least 250 of the data's times apart**, the time, the instrument and **one mark of 4 bits**, from a salted hash of all the row's values together, and the names of the columns. It keeps none for the holdout.
+
+- **Why so few bits.** Whoever holds the file holds the salt, so a longer hash could still be tried against every likely price, however slow it is made. With 4 bits, one value in sixteen fits each mark.
+- **Why so few rows, so far apart.** A price moves little from one row to the next, so marks on neighbouring rows tell its path: the likeliest path through them is mostly the true one. The first build marked up to 1,024 rows. Measured on the hardest case to hide, one column of prices that moves a known number of ticks a row, with the level known within 2,000 ticks, this is the share of the marked prices that the best guess finds:
+
+| Rows | Marks | 0.5 ticks a row | 1 | 2 | 6 | 20 |
+|---|---|---|---|---|---|---|
+| 1,000, every row marked | 1,000 | 94% | 91% | 90% | 58% | 10% |
+| 400 | 1 | 0% | 0% | 0% | 0% | 0% |
+| 1,000 | 4 | 2% | 2% | 2% | 1% | 0% |
+| 2,500 | 10 | 10% | 3% | 2% | 1% | 1% |
+| 4,000 | 16 | 16% | 5% | 3% | 1% | 1% |
+| 20,000 | 16 | 5% | 1% | 1% | 1% | 0% |
+
+  With 64 marks 100 rows apart, 10,000 rows gave 4% at 2 ticks and 59% at half a tick. If one marked price is known exactly, the next ones are easier: about 14% at 2 ticks with 4 marks. The guesser isn't told which guesses are right. So the marks are too far apart to follow most prices, not all.
+- **What it is for.** With `ledger_dir=`, a file whose fingerprint changed is a revision if at least half of the marked rows it still has carry the same mark (W0925), and may be other data otherwise (refused). A row of other data has the same mark one time in sixteen. Values are marked as 32-bit floats, so a file rewritten in those, or with noise in its last digits, is still the same data. Columns that were added don't count. If a marked column was removed or renamed, the marks can't be made again, and at least half of the marked rows must be there by time and instrument: other data on the same days then passes for a revision, with W0925. One column in other units (a volume in thousands) changes every mark, and is refused. Recognition doesn't use the marks (it reads the open file).
+- **Short data has few marks,** one for each 250 rows and always at least one. With one, other data passes for a revision one time in sixteen, with two one time in eight, with four one time in fifty, and a revision that changed the marked row itself is refused. If none of the marked rows is left, the file is refused.
+- **The marks follow the data.** Each `revise` line marks the rows as they are now, so two revisions of a third of the rows each are both known. The same rows are marked again, and new ones only 250 away from all the others, so older manifests kept in git don't add up to a path.
+
+**No fingerprint of a few rows.** The sha256 of one day's close is found in under a second by trying every price. The files therefore keep none of rows that change fewer than 64 times from one to the next: not of a run's, a holdout's or a file's, nor one of all the rows when the holdout is that short. Each change is a bit or more to guess, so 64 are too many to try from the fingerprint alone. Their number and time range stand in for it. What is lost: at the unlock of so short a holdout, `as_declared` is None unless its number of rows changed, and in so short a file a changed value gives no W0925. The hash of a trial's returns isn't kept when there is a single return.
+
+**What someone who holds the directory can still learn.** The directory holds no prices, but its results can give them back, so it is as private as the data. In it are the times, instruments and column names; each trial's figures; 4 bits about each marked row, which narrow a value already known to within a few candidates; whether data they have is this data, from the fingerprints; and, if they have all of the data but one or two rows of few likely values, those rows, by trying them against a fingerprint. A trial over only a few periods, or with only a few returns that aren't zero, can give them away: the hash of its returns and its Sharpe ratio can be tried in the same way by someone who knows the program. They are what the counts are made of, so they stay.
+
+**The results themselves give prices back.** An always-long program was run again each day on a file that grew from 500 to 600 rows: from `ledger.jsonl` and the program, the Sharpe ratio, skewness and kurtosis of consecutive trials gave all 100 new closes to the cent, and rounding them to three digits barely helps. The ledger's statistics need those figures, so nothing is built against it; the README says to keep the directory private if the data is.
+
+**`ledger-last.json` (the owner's decision, 27 Dec 2026)** holds the number and the hash of the ledger's last line. It is made before the first line and replaced after each one, so it can be a line behind, after a crash or when it can't be written, and never ahead. If it is ahead, if its line isn't the one with that number, or if it is missing or unreadable, with or without the ledger itself, lines may have been cut: W0926 until acknowledged, and no holdout can be declared. The next run writes it again, and records what was found. A line cut while the file is behind leaves no sign, and someone who edits both files isn't caught: the ledger is a record against accidents and self-deception, not a lock. A reader that can't take the lock (a directory it can't write) reads this file before the ledger, and takes a problem for one only if a second look at the same lines finds it. Copy or commit the directory while nothing runs: a copy taken during a run can have files from before and after it.

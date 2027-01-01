@@ -466,6 +466,10 @@ PRELUDE = {
         hold_result = buy_and_hold.backtest(ohlcv(300, days))
         returns = pd.DataFrame(rng.normal(0.0002, 0.01, (1000, 40)),
                                index=pd.date_range("2021-01-01", periods=1000, freq="D"))   # 40 settings' returns
+
+        import os
+        os.makedirs("data", exist_ok=True)
+        ohlcv(12_000, pd.date_range("2025-01-01", periods=12_000, freq="15min")).to_csv("data/btc_15m.csv")
     """,
     "docs/rust.md": """
         import numpy as np
@@ -723,10 +727,10 @@ class Reference(unittest.TestCase):
         page = wr.submodules_page(self.weir)
         # each design that adds a submodule adds its name here, so none is lost in a merge: a count can't tell
         self.assertEqual({m for m, _, _ in wr.SUBMODULES},
-                         {"research", "ta", "margin", "actions", "account_rules", "calendars", "futures", "run",
+                         {"research", "ta", "margin", "actions", "account_rules", "calendars", "futures", "run", "ledger",
                           "labels", "ml", "reconcile", "reconcile_adapters"})
         for anchor in ("research.stats", "ta.rsi", "margin.funding_per_bar", "futures.NQ", "calendars.restamp_daily",
-                       "actions.split_column", "run.Runner", "reconcile.reconcile",
+                       "actions.split_column", "ledger.recognise", "run.Runner", "reconcile.reconcile",
                        "reconcile_adapters.ibkr_flex"):
             self.assertIn(f'<span id="{anchor}"></span>', page)
         self.assertIn("NQ = Spec('NQ'", page)

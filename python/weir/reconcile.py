@@ -379,7 +379,8 @@ class _Model:
         self._refuse()
         frame, inputs, single = _canonical(program, log, instrument)
         self.single = single
-        with warnings.catch_warnings():
+        from . import ledger
+        with ledger.inside(), warnings.catch_warnings():  # a check, not a trial (design 0027)
             warnings.simplefilter("ignore")  # its warnings are about the data, and the user's own backtest gives them
             self.res = program.backtest(frame)
         from .order_ids import program_fingerprint
