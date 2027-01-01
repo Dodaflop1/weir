@@ -110,10 +110,11 @@ class Compatibility(unittest.TestCase):
             now[k] = before[k]
         changed = [k for k in before if now[k] != before[k]]
         # LUC-150, merged since: W0220's and W0221's explanations name where `restated=` really is
+        # design 0020's phase 5: W0214 to W0216 say what a back-adjusted price may do
         # the documentation check before 0.9.0 corrects these explanations; W0209 says when a Category must hold codes
         # W0913 names liquidations too (0022 §13); W0903: a tick the live panel already had; W0930 to W0933, the data
         # checks', say that a signal skips them
-        reworded = {f"p1_explain_W{c:04}" for c in (105, 209, 212, 301, 401, 402, 501, 934, 903, 913, 930, 931, 932, 933)}
+        reworded = {f"p1_explain_W{c:04}" for c in (105, 209, 212, 214, 215, 216, 301, 401, 402, 501, 934, 903, 913, 930, 931, 932, 933)}
         self.assertEqual(sorted(changed), sorted({"p1_explain_W0217", "p1_explain_W0220", "p1_explain_W0221"} | reworded))
         self.assertTrue(any(k.startswith("adj_strategy") and v["warned"] != wsha("") for k, v in now.items()))
 

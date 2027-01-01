@@ -53,8 +53,11 @@ def _check_action(values, known, label) -> None:
     """A live action (design 0020): ``weir.actions.validate``'s checks, as a backtest's table passes them, and W0911
     when it was announced after it took effect. Raises before anything changes."""
     from . import actions
-    effective, split, cash, roll = values
-    actions.validate(effective, split, cash, roll, lambda _: f"an action of `{label}`")
+    effective, split, cash, roll, *gap = values
+    where = lambda _: f"an action of `{label}`"  # noqa: E731
+    actions.validate(effective, split, cash, roll, where, *gap)
+    if gap:
+        actions.only_gaps(split, cash, roll, where)
     if known > effective:
         warnings.warn(actions.late_warning(f"an action of `{label}` was"), _warning(), stacklevel=5)
 
@@ -201,10 +204,12 @@ class LiveEvents:
         decl = self.decls[k]
         declared = [f for f, _ in decl.fields]
         if decl.actions:  # design 0020: a split, a dividend or a roll; the other fields keep their defaults
-            from .actions import DEFAULTS
+            from .actions import DEFAULTS, GAP_DEFAULT, method_error
             _refuse_date(fields.get("effective"), "effective", name if instrument is None else f"{name}` of "
                          f"`{instrument}")
-            fields = {**DEFAULTS, **fields}
+            fields = {**DEFAULTS, **(GAP_DEFAULT if decl.gaps else {}), **fields}
+            if not decl.gaps and "gap" in fields:
+                raise TypeError(method_error(self.signal.name))
         unknown = [f for f in fields if f not in declared]
         if unknown:
             raise TypeError(f"event input `{name}` has no field {unknown[0]!r}; its fields: {declared}")
@@ -289,7 +294,8 @@ class LiveEvents:
     def pushed(self, k, instrument, known_at, values) -> None:
         """An action pushed (design 0020): ``event_log`` lists it from now on, so that a replay takes it too."""
         if self.decls[k].actions:
-            self._waiting[k].append([instrument, float(known_at), [float(v) for v in values[:4]], False])
+            self._waiting[k].append([instrument, float(known_at), [float(v) for v in values[:len(self.decls[k].fields)]],
+                                     False])
             self._cache = None
 
     def aside(self, k, end, rows) -> None:
@@ -298,10 +304,11 @@ class LiveEvents:
         ``_split`` reads them, so they are logged here: each once, however often a table lists it, and one that comes
         after a row whose ``end`` had reached it with the time after that row's, as the engine applies a late event."""
         log = self._log[k]
-        have = collections.Counter((r[0], *r[3][:4]) for r in log)
+        n = len(self.decls[k].fields)
+        have = collections.Counter((r[0], *r[3][:n]) for r in log)
         for inst, known, values in rows:
             values = [float(v) for v in values]
-            key = (inst, *values[:4])
+            key = (inst, *values[:n])
             if have[key]:
                 have[key] -= 1
                 continue
@@ -329,7 +336,7 @@ class LiveEvents:
             inst = instrument_of(k, lane)
             self._log[k].append((inst, e, seq, values))
             if self._waiting[k]:
-                mine = [inst, float(known), [float(v) for v in values[:4]]]
+                mine = [inst, float(known), [float(v) for v in values[:len(self.decls[k].fields)]]]
                 at = next((i for i, w in enumerate(self._waiting[k]) if w[:3] == mine), None)
                 if at is not None:
                     del self._waiting[k][at]
@@ -724,7 +731,7 @@ class LiveSplits:
         extra = state.q / math.prod(v for _, v in known)
         raise _applied_elsewhere(eff, q, label, extra, last)
 
-    def push(self, instrument, known_at, effective, split, cash, roll, label, checked=False):
+    def push(self, instrument, known_at, effective, split, cash, roll, label, checked=False, gap=None):
         """One action. ``checked``: the engine's event input has already parsed and checked it; if not, it is returned as
         ``LiveEvents.aside`` takes it."""
         stamp = lambda v: _pandas().Timestamp(v)  # noqa: E731
@@ -734,10 +741,11 @@ class LiveSplits:
             _refuse_date(known_at, "known_at", label)
             q, d, r = (_number(v, label, f) for v, f in ((split, "split"), (cash, "cash"), (roll, "roll")))
             known = _us(stamp(known_at) if isinstance(known_at, str) else known_at, f"known_at` of `{label}")
-            _check_action([eff, q, d, r], known, label)
+            g = [] if gap is None else [_number(gap, label, "gap")]  # phase 5: a difference roll's
+            _check_action([eff, q, d, r, *g], known, label)
             checks.pushed_unit(label, known_at, known, self.told)
         q = _number(split, label, "split")
-        row = None if checked else (instrument, known, [eff, q, d, r, NAN, NAN, known, NAN])
+        row = None if checked else (instrument, known, [eff, q, d, r, *g, NAN, NAN, known, NAN])
         d = 0.0 if self.cash is None else _number(cash, label, "cash")
         keep = self.cash.push(instrument, eff, d, label) if d != 0.0 else None  # warned; kept with the split
         if q == 1.0:
@@ -1590,7 +1598,11 @@ def untold(live, ev):
         sources = {**{inst: lane.sources[k] for inst, lane in zip(live._lanes, stream._lanes)},
                    **{inst: s[k] for inst, s in zip(live._listed, stream.listings)}}
     eff, known = effective_us(ev), known_us(ev)
-    values = np.column_stack([np.asarray(ev[f], dtype=np.float64) for f in FIELDS])
+    gaps = live.signal.ir.gaps  # phase 5: its rolls are gaps in price, in a fourth field, and add up
+    fields, nothing = (FIELDS, NOTHING) if gaps else (FIELDS[:3], NOTHING[:3])
+    if gaps and "gap" not in ev:
+        ev = ev.assign(gap=0.0)
+    values = np.column_stack([np.asarray(ev[f], dtype=np.float64) for f in fields])
     left = values.copy()  # a row's fields still to be told: none (1, 0 and 1) leaves the row out
     of: dict = {}  # instrument -> its rows of the table
     for i, inst in enumerate(ev["instrument"].tolist() if live._panel else [None] * len(ev)):
@@ -1604,7 +1616,7 @@ def untold(live, ev):
             continue
         until, given, before = live._events.restored_at(live, k, inst)
         label = "actions" if inst is None else f"actions` of `{inst}"
-        for j, none in enumerate(NOTHING):
+        for j, none in enumerate(nothing):
             parts = [i for i in rows if values[i, j] != none]
             if not parts:
                 continue
@@ -1629,8 +1641,8 @@ def untold(live, ev):
             else:
                 mine = [(v[0], v[j + 1]) for v in [*before, *log.get(inst, ())] if v[j + 1] != none]
             mine = _less([a for a in mine if a[0] > src.adjust.first], waiting)
-            total = (src.adjust.q, None, src.adjust.r)[j]
-            extra = None if total is None else total / math.prod(v for _, v in mine)
+            total = (src.adjust.q, None, src.adjust.r, src.adjust.g)[j]
+            extra = None if total is None else _beyond(total, mine, j)
             unknown = []
             for i, a in past:
                 told = mine if a in mine else held if a in held else None
@@ -1642,8 +1654,8 @@ def untold(live, ev):
             # what the restored state can have applied: the engine keeps no sum of the dividends to compare
             told = [(i, a) for i, a in unknown if max(a[0], known[i]) <= until and known[i] <= given]
             if told and extra is not None:
-                if math.isclose(extra, math.prod(v for _, (_, v) in told), rel_tol=1e-9):
-                    extra = 1.0
+                if _is_none(_beyond(extra, [a for _, a in told], j), told, j):
+                    extra = none
                 else:
                     told = []
             for i, _ in told:
@@ -1652,16 +1664,31 @@ def untold(live, ev):
                 sp.applied.setdefault(inst, []).extend(a for _, a in told)
             late = [a for i, a in unknown if left[i, j] != none]  # as a push is, if it isn't one applied, corrected
             _check_applied(mine, late, late if j == 1 else late + new, KINDS[j], label)
-            if late and extra is not None and not math.isclose(extra, 1.0, rel_tol=1e-9):
+            if late and extra is not None and not _is_none(extra, [*enumerate(mine), *enumerate(late)], j):
                 raise _applied_elsewhere(*late[0], label, extra, src.h, KINDS[j])
             _check_pending(held, late + new, KINDS[j], label)
     if np.array_equal(left, values):
         return ev
-    keep = ~(left == NOTHING).all(axis=1) | (values == NOTHING).all(axis=1)
-    return ev.assign(**dict(zip(FIELDS, left.T)))[keep]
+    keep = ~(left == nothing).all(axis=1) | (values == nothing).all(axis=1)
+    return ev.assign(**dict(zip(fields, left.T)))[keep]
 
 
-FIELDS, NOTHING, KINDS = ("split", "cash", "roll"), (1.0, 0.0, 1.0), ("split", "dividend", "roll")
+FIELDS, NOTHING = ("split", "cash", "roll", "gap"), (1.0, 0.0, 1.0, 0.0)  # an action's fields, and their values for none
+KINDS = ("split", "dividend", "roll", "roll")
+
+
+def _beyond(total, acts, j) -> float:
+    """What the engine's ``total`` of field ``j`` has beyond ``acts``: a product's factor, or of gaps a sum's rest."""
+    if FIELDS[j] == "gap":
+        return total - math.fsum(v for _, v in acts)
+    return total / math.prod(v for _, v in acts)
+
+
+def _is_none(extra, acts, j) -> bool:
+    """Whether ``extra`` is nothing but rounding: a factor of 1, or a sum of 0 next to the gaps of ``acts``."""
+    if FIELDS[j] == "gap":
+        return abs(extra) <= 1e-9 * max(1.0, math.fsum(abs(a[1]) for _, a in acts))
+    return math.isclose(extra, 1.0, rel_tol=1e-9)
 
 
 def _check_applied(applied, late, new, kind, label) -> None:
@@ -1774,7 +1801,7 @@ class _EventFeed:
             table = tables[name]
             if decl.actions:  # design 0020: the actions table in either form, as a backtest takes it
                 from . import actions
-                table = actions.events(table)
+                table = actions.for_program(actions.events(table), decl, sig.name)
             prepared.append(events.prepare(decl, table, single=False))
         from . import categories
         bars = {n: [math.nan] for n, _ in sig.inputs}  # a row's labels are refused one by one, as `update` does
@@ -2054,7 +2081,7 @@ class LivePanel(EventsMixin):
             presence[idx] = True
         # design 0020, phase 3: each lane's product of the rolls before the row (a broker that splits warns W0217 for
         # rolls alone); a new lane's is 1
-        r_before = ({inst: self._stream.adjust_state(self._lane[inst]).r for inst in present if inst in self._lane}
+        r_before = ({inst: self._stream.adjust_state(self._lane[inst]).rolled() for inst in present if inst in self._lane}
                     if self._watch and self.signal.ir.splits else {})
         if self._events is None:
             out = self._stream.update(values, presence)  # rejects a cross-section before changing anything
@@ -2092,7 +2119,7 @@ class LivePanel(EventsMixin):
             st = self._stream.adjust_state(lane)
             step = st.s
             if sig.ir.splits:  # design 0020, phase 3: the broker splits on its bar; only a roll is left (W0217)
-                step = float(actions.roll_steps(self._r_before.get(inst, 1.0), st.r)[0])
+                step = float(actions.roll_steps(self._r_before.get(inst, (1.0, 0.0)), st.rolled())[0])
             bad, across = actions.watch(st, st.d, step, c, e)
             at = f"`{inst}`'s row at {_iso_us(t_us)}"
             if bad:
@@ -2574,9 +2601,10 @@ class SplitsMixin:
                     return
             if adjusted:
                 super().event(name, instrument, known_at=known_at, period=period, revision=revision, **fields)
-            from .actions import DEFAULTS
-            f = {**DEFAULTS, **fields}
-            unknown = [k for k in f if k not in ("effective", "split", "cash", "roll")]
+            from .actions import DEFAULTS, GAP_DEFAULT
+            f = {**DEFAULTS, **(GAP_DEFAULT if self.signal.ir.gaps else {}), **fields}
+            unknown = [k for k in f if k not in ("effective", "split", "cash", "roll")
+                       and not (k == "gap" and self.signal.ir.gaps)]  # a back-adjusting program's difference roll
             if unknown or "effective" not in f:
                 raise TypeError(f"an action has the fields `effective`, `split`, `cash` and `roll`, not {sorted(f)}")
             if not adjusted and instrument not in self._universe:  # an adjusting program's push was refused above
@@ -2584,7 +2612,7 @@ class SplitsMixin:
                               "applied only if the instrument joins. Check the instrument labels", _warning(),
                               stacklevel=3)
             pushed = self._live_splits().push(instrument, known_at, f["effective"], f["split"], f["cash"], f["roll"],
-                                              label, checked=adjusted)
+                                              label, checked=adjusted, gap=f.get("gap"))
             if _only_splits(self.signal):
                 self._events.aside(self._events.input(name), float(self._stream.event_end), [pushed])
             return

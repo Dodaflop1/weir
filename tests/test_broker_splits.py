@@ -76,6 +76,8 @@ class Compatibility(unittest.TestCase):
                "p2_p1_explain_W0217": None}
     # LUC-150, merged since: W0220's and W0221's explanations name where `restated=` really is
     CHANGED |= {"p2_p1_explain_W0220": None, "p2_p1_explain_W0221": None}
+    # design 0020's phase 5: W0214 to W0216 say what a back-adjusted price may do
+    CHANGED |= {f"p2_p1_explain_W021{c}": None for c in (4, 5, 6)}
     CHANGED |= {"p2_p1_explain_W0913": None}  # W0913 names liquidations too (0022 §13)
     # the documentation check before 0.9.0 corrects these explanations
     CHANGED |= {f"p2_p1_explain_W{c:04}": None for c in (105, 212, 301, 401, 402, 501, 934)}

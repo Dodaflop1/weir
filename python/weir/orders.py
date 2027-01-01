@@ -4823,12 +4823,13 @@ class LiveStrategy(LiveSignal):
                                           fields.get("cash", 0.0)):
                 return
             super().event(name, known_at=known_at, period=period, revision=revision, **fields)
-        from .actions import DEFAULTS
-        f = {**DEFAULTS, **fields}
-        if set(f) - {"effective", "split", "cash", "roll"} or "effective" not in f:
+        from .actions import DEFAULTS, GAP_DEFAULT
+        f = {**DEFAULTS, **(GAP_DEFAULT if self.signal.ir.gaps else {}), **fields}
+        # (a back-adjusting program's difference roll has a `gap`, which the event input has checked)
+        if set(f) - {"effective", "split", "cash", "roll", *(["gap"] if self.signal.ir.gaps else [])} or "effective" not in f:
             raise TypeError(f"an action has the fields `effective`, `split`, `cash` and `roll`, not {sorted(f)}")
         pushed = live_splits(self).push(None, known_at, f["effective"], f["split"], f["cash"], f["roll"], "actions",
-                                        checked=adjusted)
+                                        checked=adjusted, gap=f.get("gap"))
         from .live import _only_splits
         if _only_splits(self.signal):
             self._events.aside(self._events.input(name), float(self._stream.event_end), [pushed])
