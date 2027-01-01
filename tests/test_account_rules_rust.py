@@ -72,6 +72,7 @@ class Compatibility(unittest.TestCase):
         new |= {"explain_W0945", "explain_W0946"}  # design 0031: real fills against the model's
         new |= {"explain_W0917", "explain_W0919"}  # the documentation check before 0.9.0: two live warnings had no explanation
         new |= {f"explain_W0{c}" for c in (937, 938, 939, 983, 984)}  # how a table is laid out
+        new |= {"explain_W0935", "explain_W0936"}  # design 0028's calendar checks (phase 2)
         self.assertEqual(sorted(set(now) ^ set(before)), sorted(new))
         now = {k: v for k, v in now.items() if k not in new}
         # and rewords W0217's (its warning now covers rolls only: the broker rescales across splits)
