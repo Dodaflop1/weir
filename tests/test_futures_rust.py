@@ -80,8 +80,10 @@ class Compatibility(unittest.TestCase):
     NEW = {"p1_explain_W0243"}  # this phase's: a chain that disagrees with the program's contract table
     NEW |= {"p1_explain_W0980"}  # LUC-165: an old exchange_calendars closes the CME day late
     NEW |= {"p1_explain_W0948"}  # LUC-179: a paper run's bars that never came
+    NEW |= {"p1_explain_W0945", "p1_explain_W0946"}  # design 0031: real fills against the model's
     NEW |= {"p1_explain_W0917", "p1_explain_W0919"}  # the documentation check before 0.9.0: two live warnings had no explanation
     NEW |= {f"p1_explain_W0{c}" for c in (937, 938, 939, 983, 984)}  # how a table is laid out
+    NEW |= {"p1_explain_W0935", "p1_explain_W0936"}  # design 0028's calendar checks (phase 2)
     CHANGED = {"p1_explain_W0220", "p1_explain_W0221"}  # LUC-150: they name where `restated=` really is
     CHANGED.add("p1_explain_W0219")  # design 0020's phase 4, merged since: a dividend pushed twice too
     CHANGED |= {f"p1_explain_W021{c}" for c in (4, 5, 6)}  # design 0020's phase 5: back-adjusted prices

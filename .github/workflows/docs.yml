@@ -1,9 +1,11 @@
 name: docs
 
 # The docs site (design 0035), built on every pull request and push to main.
-# Build and test only. Nothing is published; the built site is an artifact of
-# the run. Two Linux jobs (§7.1): the site, with pinned packages, and every
-# page's examples on both engines (phase 2, D6). Neither is a required check.
+# Build and test only: the pages workflow publishes. The site is built whole, as
+# it would be published (the newest release at its root, this commit at /dev/, the
+# replay demo), and is an artifact of the run. Two Linux jobs (§7.1): the site, with
+# pinned packages, and every page's examples on both engines (phase 2, D6). Neither
+# is a required check.
 on:
   push:
     branches: [main]
@@ -24,6 +26,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false   # the build runs a release tag's code: leave it no token
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
@@ -36,17 +40,16 @@ jobs:
       - name: Test the docs extension
         env:
           WEIR_ENGINE: python   # no engine is built in this job; the examples job runs both
-        run: python -m pytest tests/test_docs.py -p no:cacheprovider -ra -q
-      - name: Build, warnings as errors
+        run: python -m pytest tests/test_docs.py tests/test_build_site.py -p no:cacheprovider -ra -q
+      - name: Build the whole website and check it, warnings as errors
         env:
           # links to repository files point at the commit built (a pull request's head, not its merge commit)
           WEIR_DOCS_REF: ${{ github.event.pull_request.head.sha || github.sha }}
-          WEIR_ENGINE: python
-        run: python -m sphinx -W --keep-going -b dirhtml docs docs/_build/html
+        run: python scripts/build_site.py docs/_build/site
       - uses: actions/upload-artifact@v7
         with:
           name: docs-site
-          path: docs/_build/html
+          path: docs/_build/site
           retention-days: 14
 
   examples:

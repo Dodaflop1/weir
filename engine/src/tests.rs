@@ -163,13 +163,13 @@ fn load_errors() {
         }
         other => panic!("{other:?}"),
     }
-    // the numbers between IR 27 and design 0020's dividends, which is the newest
+    // none now: a design's provisional number is reserved until it merges
     for v in crate::ir::RESERVED_VERSIONS {
         assert!(!Program::reads_ir_version(v));
         assert!(matches!(Program::from_ir(&format!("weir-ir {v}\ninputs 0\n")),
                          Err(LoadError::UnsupportedVersion { found, .. }) if found == v));
     }
-    assert!(Program::reads_ir_version(MAX_VERSION));
+    assert!((1..=MAX_VERSION).all(Program::reads_ir_version));
     // IR 18 is adjusted prices (design 0020, phase 2)
     assert!(Program::reads_ir_version(18));
     assert!(Program::from_ir("weir-ir 18\nsignal one\noutput 0 value Ratio\ninputs 0\nnodes 1\nconst 0 1 1.0\noutput 0\n").is_ok());

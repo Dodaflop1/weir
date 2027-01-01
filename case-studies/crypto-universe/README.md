@@ -214,7 +214,7 @@ The general lesson is the momentum study's: survivorship bias doesn't point the 
 - **No lookahead:** every strategy compiled, so none of their rules reads a future bar.
 
 **Problems found in Weir:**
-- **Reversals weren't supported with sleeves** (W0405) when this study was first run, so UT Bot and EWO couldn't run as published on a panel. [Design 0016](../../docs/design/0016-two-exits-per-bar.md) lifted that, and the study now runs them. The re-run found that `weir.research.stats` reported a positive Sharpe for a sleeve whose equity had gone below zero, since returns computed below zero mean nothing. It now counts such an account as ruined at that bar (LUC-69, W0910).
+- **Reversals weren't supported with sleeves** (W0405) when this study was first run, so UT Bot and EWO couldn't run as published on a panel. [Design 0016](../../docs/design/0016-two-exits-per-bar.md) lifted that, and the study now runs them. The re-run found that `weir.research.stats` reported a positive Sharpe for a sleeve whose equity had gone below zero, since returns computed below zero mean nothing. It now counts such an account as ruined at that bar (W0910).
 - **Panel results were slow to build.** About 80% of a 709-coin backtest went into building the `PanelResult` in Python. That was fixed with this study, taking a 700-instrument panel backtest from 12.5 s to 4.6 s.
 
 ## Caveats
