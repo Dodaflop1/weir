@@ -874,6 +874,17 @@ class Integrity(Case):
         self.assertEqual(len(self.lines()), n + 1)
 
 
+def _dies_in_its_line(path):
+    ds = weir.dataset(path, loader=pd.read_pickle)
+    real = os.write
+
+    def write(fd, data):
+        real(fd, data[:len(data) // 2])
+        os._exit(9)
+    os.write = write
+    make().backtest(ds)
+
+
 def _writer(path, offset, n):
     ds = weir.dataset(path, loader=pd.read_pickle)
     for k in range(n):
@@ -1964,12 +1975,10 @@ class Checkout(Held):
         make(9).backtest(ds)
         self.assertEqual(json.loads(self.last())["line"], 3)
 
-    @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
     def test_killed_at_every_step(self):
         """A process that dies before any one of its writes, or halfway through the line: nothing is said to be wrong,
         what was locked stays locked, and a look that is recorded is the only one."""
         whole = bars()
-        start = os.path.join(self.dir, "start")
 
         def declare():
             self.open(whole, track=True, who="ab", freq="D")
@@ -1985,31 +1994,18 @@ class Checkout(Held):
                 "acknowledged": (lambda: self.track(whole), lambda: self.open().ledger.acknowledge(reason="x")),
                 "revised": (lambda: self.track(whole), lambda: self.open(bars(430)))}
         for name, (before, job) in jobs.items():
-            shutil.rmtree(self.side, True), shutil.rmtree(start, True)
+            shutil.rmtree(self.side, True)
             self.write(whole)
             if before is not None:
                 before()
-                shutil.copytree(self.side, start)
-            step = halves = 0
-            while True:
-                step += 1
+            n = len(self.lines()) if before is not None else 0
+            left = self.left_at_every_step(job)
+            halves = 0
+            for step, there in enumerate(left, 1):
                 shutil.rmtree(self.side, True)
-                self.write(whole)
-                if before is not None:
-                    shutil.copytree(start, self.side)
-                n = len(self.lines()) if before is not None else 0
-                sys.stdout.flush(), sys.stderr.flush()
-                pid = os.fork()
-                if pid == 0:
-                    try:
-                        with open(os.devnull, "w") as null, contextlib.redirect_stdout(null), \
-                                contextlib.redirect_stderr(null):
-                            self.dies_at(step, job)
-                        os._exit(0)
-                    except BaseException:
-                        os._exit(1)
-                code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
-                self.assertIn(code, (0, 9))
+                if os.path.exists(there):
+                    shutil.copytree(there, self.side)
+                ledger._OPEN.clear()  # as in a new process
                 with self.subTest(name, step=step), seen() as said:
                     again = {"track": True, "who": "ab", "freq": "D"} if before is None else {}
                     ds = self.open(**again)
@@ -2028,30 +2024,62 @@ class Checkout(Held):
                     halves += 1
                 else:
                     self.assertEqual(bad, [], (name, step))
-                if code == 0:
-                    break
-            self.assertGreaterEqual(step, 5, name)
+            self.assertGreaterEqual(len(left), 5, name)
             self.assertEqual(halves, int(before is not None), name)
 
-    @staticmethod
-    def dies_at(step, job):
-        """``job``, in a process that ends at its ``step``-th write: at the call, or once half the line is written."""
-        count = [0]
+    def left_at_every_step(self, job) -> list:
+        """What a process that dies in ``job`` leaves of the directory: a copy of it just before each write, or once half
+        the line is written, and one when the job is done. What a process hasn't flushed is in neither. Copies, and not
+        processes that die: a forked one can crash on macOS in the libraries' own threads, and a new one for each step
+        takes minutes."""
+        copies = os.path.join(self.dir, "left")
+        shutil.rmtree(copies, True)
+        left, copying = [], [False]
 
-        def dying(real, half=False):
+        def copy():
+            left.append(os.path.join(copies, str(len(left) + 1)))
+            copying[0] = True  # the copy's own writes aren't steps
+            try:
+                if os.path.exists(self.side):  # Windows can't read a lock that is held, and an empty file says nothing
+                    shutil.copytree(self.side, left[-1], ignore=shutil.ignore_patterns(".lock"))
+            finally:
+                copying[0] = False
+
+        def watched(real, half):
             def call(*a, **k):
-                count[0] += 1
-                if count[0] == step:
+                if not copying[0]:
                     if half:
-                        real(a[0], a[1][:len(a[1]) // 2])
-                    os._exit(9)
+                        fd, data = a
+                        at = os.lseek(fd, 0, os.SEEK_CUR)
+                        real(fd, data[:len(data) // 2])
+                        copy()
+                        os.ftruncate(fd, at)
+                        os.lseek(fd, at, os.SEEK_SET)
+                    else:
+                        copy()
                 return real(*a, **k)
             return call
         names = [("replace", False), ("fsync", False), ("remove", False), ("write", True), ("makedirs", False)]
-        with contextlib.ExitStack() as stack:
+        with contextlib.ExitStack() as stack, contextlib.redirect_stdout(io.StringIO()):
             for name, half in names:
-                stack.enter_context(mock.patch.object(ledger.os, name, dying(getattr(os, name), half)))
+                stack.enter_context(mock.patch.object(ledger.os, name, watched(getattr(os, name), half)))
             job()
+        copy()
+        return left
+
+    def test_a_process_that_dies_drops_the_lock(self):
+        """Killed while it writes its line: the next one isn't kept waiting, and the half line is said."""
+        ds = self.track()
+        p = multiprocessing.get_context("spawn").Process(target=_dies_in_its_line, args=(self.path,))
+        p.start()
+        p.join(120)
+        self.assertEqual(p.exitcode, 9)
+        self.assertFalse(self.lines()[-1].endswith(b"\n"))
+        with seen("W0926") as said:
+            make().backtest(ds)
+        self.assertEqual(len(said), 1)
+        self.assertIn("was cut off", said[0])
+        self.assertEqual([json.loads(x)["id"] for x in self.lines()], [1, 2])
 
 
 class Copies(Held):
