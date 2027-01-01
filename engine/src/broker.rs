@@ -213,8 +213,7 @@ pub(crate) const ROLL_VERSION: u32 = 26;
 pub(crate) const REST_FUNDING_VERSION: u32 = 27;
 /// The first IR version with cash dividends in the broker and the portfolio (design 0020, phase 4): bit 4 of the flag
 /// word. Design 0022 had given the bit IR 18's slot, but the engines released since read IR 18 without it.
-/// The number is set in one place, `ir::MAX_VERSION`.
-pub(crate) const DIVIDEND_VERSION: u32 = crate::ir::MAX_VERSION;
+pub(crate) const DIVIDEND_VERSION: u32 = 28;
 
 /// Bit 0 of the broker flag word (design 0022, §5.1): capacity (design 0021).
 pub(crate) const FLAG_CAPACITY: u64 = 1;

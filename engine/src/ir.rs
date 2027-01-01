@@ -92,7 +92,7 @@ pub(crate) const CHAIN_VERSION: u32 = 26;
 /// declaration lines, and `label` lines naming the outputs.
 pub(crate) const CALENDAR_VERSION: u32 = 24;
 /// Versions between `MIN_VERSION` and `MAX_VERSION` this engine doesn't read (none now).
-pub(crate) const RESERVED_VERSIONS: std::ops::Range<u32> = broker::REST_FUNDING_VERSION + 1..broker::DIVIDEND_VERSION;
+pub(crate) const RESERVED_VERSIONS: [u32; 0] = [];
 
 /// The first version with adjusted prices: `adjust` and the `actions` input (design 0020, phase 2).
 pub(crate) const ADJUSTED_VERSION: u32 = 18;
