@@ -786,7 +786,7 @@ class Desk:
         if self.portfolio:
             return self._portfolio(x)
         opening, closing, resting = [], [], []
-        ends = False  # the model's position is over at the next open
+        ends = over = False  # the model's position ends at the next open; and some of it can, by its volume cap
         for o in x.wants:
             if o["side"] is None:  # a market-on-close, already over
                 continue
@@ -794,6 +794,7 @@ class Desk:
             most = o["more"].get("max_qty")
             most = Decimal("Infinity") if most is None or most == math.inf else Decimal(decimal_text(most))
             market, against = o["type"] == "market", not flat and side != held
+            over |= market and most > 0
             if o["reason"] == "entry":
                 first = self.sent.get(o["id"])
                 if first is not None and first.reduce_only:  # what a reversal closed is out of the same volume, also
@@ -806,7 +807,8 @@ class Desk:
                         continue
                     q = min(abs(x.book), most)
                     most -= q
-                    closing.append(self._order(o, x, side, q, reduce_only=True))
+                    if q > 0:
+                        closing.append(self._order(o, x, side, q, reduce_only=True))
                 if o.get("waiting") or not x.joined or not self._may(x, side):  # waiting: its cost is too old, or its
                     continue                                                    # step is over
                 if market:
@@ -819,14 +821,14 @@ class Desk:
                     opening.append(replace(self._order(o, x, side, min(q, most)), id=self._second(o["id"], against)))
             elif market:
                 ends = True
-                if against:
+                if against and most > 0:
                     closing.append(self._order(o, x, side, min(abs(x.book), most), reduce_only=True))
             elif o["type"] in ("stop", "limit") and against:
                 resting.append(self._order(o, x, side, abs(x.book), reduce_only=True))
         if len(resting) == 1:  # nothing to link it to
             resting = [replace(resting[0], link=None)]
         if not x.joined and not flat:
-            keeps = ZERO if ends or _sign(x.model) != held else min(abs(x.model), abs(x.book))
+            keeps = ZERO if over or _sign(x.model) != held else min(abs(x.model), abs(x.book))
             if keeps == 0:
                 resting = []
             if not any(self._sendable(x, o) for o in closing) and abs(x.book) - keeps > SAME * x.most:
