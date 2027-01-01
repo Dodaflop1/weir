@@ -162,7 +162,7 @@ SUBMODULES: list[tuple[str, str, list[str] | None]] = [
      ["Futures", "Spec", "Roll", "Chain", "Margin", "NQ", "MNQ", "ES", "MES", "cme_equity_index_expiry",
       "check_continuous"]),
     ("ledger", "Tracked datasets (`weir.dataset`): whether a plain frame of their rows is recorded too.", ["recognise"]),
-    ("run", PROVISIONAL + "Paper trading. The names below, `weir run` and `weir replay` may change in a 1.x feature "
+    ("run", PROVISIONAL + "Paper trading. The names below, `weir run`, `weir replay` and `weir halt` may change in a 1.x feature "
      "release, with a changelog entry. So may the files a run writes.", None),
     ("reconcile", PROVISIONAL + "Real fills against the model's; it may change in a 1.x feature release, with a "
      "changelog entry. `weir.reconcile` is the module: its function is "
@@ -171,6 +171,7 @@ SUBMODULES: list[tuple[str, str, list[str] | None]] = [
      "may change in a 1.x feature release, with a changelog entry.", None),
     ("lint", PROVISIONAL + "What `weir lint` finds in pandas code, as objects. It reads files and never runs them. The names "
      "below and `weir lint` may change in a 1.x feature release, with a changelog entry.", None),
+    ("run.testing", "The checks a connector to a broker must pass. Provisional, as `weir.run` is.", None),
 ]
 
 # How a private module's docstring says so.
@@ -218,7 +219,8 @@ PRIVATE_ATTRIBUTES: dict[str, tuple] = {
                     "subscribe", "t", "time", "time_given", "torn", "unfinished", "unsure", "waits", "zone"),
     "run.FollowBars": ("ended", "files", "format", "given", "grid", "instrument", "live", "name", "path", "poll",
                        "replaced", "subscribe", "time", "time_given", "torn", "unfinished", "unsure"),
-    "run.PaperBroker": ("book", "executions", "name"),
+    "run.PaperBroker": (ALL_BUT,),
+    "run.SimExchange": ("clock", "connected"),
     "reconcile.Fills": ("rows",),
     "reconcile.SimBroker": (ALL_BUT, "fills"),
 }
@@ -516,7 +518,7 @@ def submodules_page(weir) -> str:
            "`weir` exports most of what you need: see [Operators](operators.md). These submodules hold the rest "
            "of the public API. Each public name is here with its signature and docstring, generated from the code when "
            "the site is built. An entry's address is permanent: `submodules/#research.stats`.", ""]
-    out += [f"- [`weir.{mod}`](#weir{mod})" + (" (provisional)" if intro.startswith(PROVISIONAL) else "")
+    out += [f"- [`weir.{mod}`](#weir{mod.replace('.', '')})" + (" (provisional)" if intro.startswith(PROVISIONAL) else "")
             for mod, intro, _ in SUBMODULES]
     out += ["- [What is private](#what-is-private)", ""]
     for mod, intro, names in SUBMODULES:

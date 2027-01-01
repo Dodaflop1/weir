@@ -77,6 +77,9 @@ class Compatibility(unittest.TestCase):
         new |= {f"explain_{c}" for c in ("W0230", "W0231")}  # design 0036's phase 4: trade state
         new |= {f"explain_{c}" for c in ("W0956",)}  # design 0036's phase 5: scaling
         new |= {f"explain_{c}" for c in ("W0949", "W0957")}  # design 0036, §18: a trade without its stop, a dead entry
+        new.add("explain_W0947")  # design 0034, phase 3: a run that was halted
+        new.add("explain_W0985")  # design 0034, phase 3: a position without its stop
+        new.add("explain_W0986")  # design 0034, phase 3: the broker's position isn't the record's
         new |= {"explain_W0917", "explain_W0919"}  # the documentation check before 0.9.0: two live warnings had no explanation
         new |= {f"explain_W0{c}" for c in (937, 938, 939, 983, 984)}  # how a table is laid out
         new |= {"explain_W0935", "explain_W0936"}  # design 0028's calendar checks (phase 2)
