@@ -13,7 +13,7 @@ import bisect
 import math
 from dataclasses import dataclass
 
-from .. import calendars, durations
+from .. import calendars, durations, engine_py
 from .errors import Refused
 from .journal import day_of
 from .sources import DAY_US, iso
@@ -89,8 +89,14 @@ class Limits:
 
     def _fit(self, program) -> None:
         """Refuse a limit that can't be checked on ``program`` before its orders are sent."""
-        size = getattr(program, "size", None)
-        if (self.max_order or self.max_order_notional) and size is not None and size.mode == 3.0:
+        size = getattr(program, "size_used", None)  # the rules' `Orders(size=)`, or the decorator's
+        if not (self.max_order or self.max_order_notional) or size is None or program.size_at == "decision":
+            return  # one decided at the close is in the order (design 0036, phase 3)
+        if not isinstance(size.value, (int, float)):
+            raise Refused(f"`{program.name}` has a size that changes from bar to bar (`Orders(size=)`) and is worked out "
+                          "at the fill, so `max_order` can't be checked before the order is sent: leave it out, or give "
+                          "the strategy `size_at=\"decision\"`")
+        if size.mode == 3.0:
             raise Refused(f"`{program.name}` sizes with `risk()`, so an entry's quantity isn't known until it fills, and "
                           "`max_order` can't be checked before the order is sent: leave it out, or size another way")
 
@@ -258,7 +264,12 @@ class Watch:
         self.last = self.last if math.isnan(equity) else equity
 
     def _point_value(self) -> float:
-        return 1.0 if self.portfolio else self.program.size.point_value
+        return 1.0 if self.portfolio else self.program.size_used.point_value
+
+    def _rounded(self, q: float) -> float:
+        """In whole lots, where the lot is a number."""
+        lot = self.program.lot
+        return q if lot is None or isinstance(lot, str) else engine_py.lot_units(q, lot)
 
     def _orders(self, step, closes):
         """``(instrument, reason, quantity, close)`` of what each order of a step opens, by the instrument's name: a
@@ -275,11 +286,13 @@ class Watch:
             close = self.closes.get(inst, math.nan)
             # an entry that waits for a newer cost counts: a backtest's columns don't say that it waits
             for it in [*getattr(s, "_waiting", ()), *s.intents]:
-                if it["reason"] != "entry":
+                if it["reason"] not in ("entry", "add"):
                     continue
-                q = entry_quantity(self.program.size, s.values["equity"], close)
+                q = it["qty"] if "qty" in it else self._rounded(
+                    entry_quantity(self.program.size_used, s.values["equity"], close))
                 if it["type"] == "market":  # a reversal closes the old position first, out of the same capacity
-                    q = min(q, it.get("max_qty", math.inf) - abs(s.values["position"]))
+                    held = abs(s.values["position"]) if it["reason"] == "entry" else 0.0
+                    q = min(q, it.get("max_qty", math.inf) - held)
                 if q > 0.0 or math.isnan(q):
                     yield inst, it["reason"], q, close
 
