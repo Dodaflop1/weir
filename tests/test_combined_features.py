@@ -5,6 +5,7 @@ import contextlib
 import functools
 import glob
 import hashlib
+import itertools
 import json
 import os
 import random
@@ -33,7 +34,7 @@ from venue_cases import BAR, by_order, events_of, fills_of, panel_bars, steps_of
 from venue_cases import venue_portfolio, venue_strategy  # noqa: E402
 from weir import (Orders, Price, Time, TrainingSet, Weights, lag, portfolio, rolling_mean, signal,  # noqa: E402
                   strategy, training_set, units, where)
-from weir import Category, Ratio, Trade, ema, from_entry, leg, notional, part  # noqa: E402
+from weir import Capacity, Category, Ratio, Trade, Volume, ema, from_entry, leg, notional, part  # noqa: E402
 from weir import fragility, lint  # noqa: E402
 from weir.account_rules import AccountRules  # noqa: E402
 from weir.labels import fwd_return  # noqa: E402
@@ -720,6 +721,25 @@ class RunsAtABroker(unittest.TestCase):
         quiet(run.until_end)
         return at
 
+    def test_a_reversal_shares_one_cap_in_whole_lots(self):
+        """What closes takes of the bar's volume first, in any quantity; what is left of it opens whole lots."""
+        def turns(open: Price, high: Price, low: Price, close: Price, volume: Volume, go: Ratio) -> Orders:
+            return Orders(entry=go, when_in_position="reverse", stop=from_entry(-0.5))
+        for lot, size_at, (cap, after) in itertools.product((None, 5), ("fill", "decision"), (
+                (25, (-10.0, -10.0)), (17, (-7.0, -5.0)), (12, (-2.0, 0.0)), (9, (1.0, 1.0)), (4, (6.0, 6.0)))):
+            df = self.bars().iloc[:10].assign(open=100.0, high=101.0, low=99.0, close=100.0, volume=1000.0, go=0.0)
+            df.iloc[1, df.columns.get_loc("go")], df.iloc[4, df.columns.get_loc("go")] = 1.0, -1.0
+            df.iloc[4, df.columns.get_loc("volume")] = cap * 10.0
+            s = Strategy(turns, "turns", size=units(10), size_at=size_at, lot=lot, capital=100_000.0,
+                         capacity=Capacity(0.1))
+            with self.subTest(lot=lot, size_at=size_at, cap=cap):
+                at = self.run_it(s, df, sim=True)
+                model, venue = by_order(steps_of(at, "fill")), by_order(fills_of(at))
+                self.assertEqual(model, venue)
+                self.assertEqual(events_of(at, "apart", "partial", "doubt"), [])
+                held = s.backtest(df.drop(columns="instrument")).bars.position
+                self.assertAlmostEqual(held.iloc[5], after[lot is not None], 9)
+
     def test_the_exchange_fills_what_the_model_fills(self):
         def traded(open: Price, high: Price, low: Price, close: Price, trade: Trade) -> Orders:
             fast, slow = ema(close, 3), ema(close, 9)
@@ -729,8 +749,8 @@ class RunsAtABroker(unittest.TestCase):
         programs = {"the rules' size": self.make({"size": units(20)}),
                     "decided at the close": self.make(size=units(10), size_at="decision"),
                     "whole lots": self.make(size=units(10), lot=5),
-                    "all that max_contracts= allows": self.make({"size": units(20)}, lot=5, bar=BAR, account_rules=AccountRules(
-                        "24/7", max_contracts=20)),
+                    "all that max_contracts= allows": self.make({"size": units(20)}, lot=5, bar=BAR,
+                                                                account_rules=AccountRules("24/7", max_contracts=20)),
                     "one leg": self.make({"target": [leg(from_entry(0.005))]}, size=units(10)),
                     "trade state": Strategy(traded, "traded", size=units(10), capital=100_000.0),
                     "a bar late": plain._stressed(delay=1), "three bars late": plain._stressed(delay=3)}
