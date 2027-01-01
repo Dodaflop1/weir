@@ -85,11 +85,12 @@ def cleared(events) -> int | None:
 
 
 def doubtful(events) -> bool:
-    """Whether the run was halted, and not cleared since, because its own count of its positions may be wrong."""
+    """Whether the run was halted, and not cleared since, because its own count of its positions may be
+    wrong, or whether that came up as it halted for another reason."""
     for e in reversed(events):
         if e["event"] == "clear_halt":
             return False
-        if e["event"] == "halt" and e["detail"].partition(":")[0] in DOUBTFUL:
+        if e["event"] == "doubt" or e["event"] == "halt" and e["detail"].partition(":")[0] in DOUBTFUL:
             return True
     return False
 
@@ -272,6 +273,7 @@ class _Hand:
         events = [dict(zip(EVENT_COLUMNS, r)) for r in self.events.rows]
         desk.restore(events, self.fills.rows)
         desk.stops |= self.manifest["broker"].get("stops", False)
+        desk.unasked = self.manifest["program"]["kind"] != "portfolio" and "stops" not in self.manifest["broker"]
         desk.holds(models(self.dir, self.manifest))
         desk.doubt = doubtful(events)
         self.desk = desk
@@ -329,7 +331,7 @@ class _Hand:
             self.unwritten = self.unwritten or e
 
     def _halt(self, limit, detail, t=None, **_) -> None:  # it is halting already
-        self._event("notice", t, "", detail)
+        self._event("doubt" if limit in DOUBTFUL else "notice", t, "", detail)
         self.desk.doubt |= limit in DOUBTFUL
 
 

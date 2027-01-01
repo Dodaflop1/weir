@@ -151,6 +151,7 @@ class Desk:
         self.first_equity = self.session_equity = self.session = self.last_equity = None
         self.limits = None        # the run's, for what is really sent and for the venue's equity
         self.stops = False        # the strategy gives its positions stops
+        self.unasked = False      # whether it does isn't known, as the record is an older one
         self.doubt = False        # the run's own count of its positions can't be trusted: a halt closes none by itself
         self.cleared = None       # when the last halt was cleared
         self.shut = False         # a halt: nothing that opens is sent
@@ -206,6 +207,8 @@ class Desk:
 
     def _execution(self, e, rows, touched, again) -> None:
         said = self._read(e, rows)
+        if said is None:
+            return  # it is halting already, and the book is without it
         before = self.executions.get(e.exec_id)
         if before is not None:
             if before == said:
@@ -233,8 +236,9 @@ class Desk:
             self._distrust(e, f", which makes {_text(self.filled[e.order_id])} of the order {e.order_id} for "
                               f"{order.qty}")
 
-    def _read(self, e, rows) -> tuple:
-        """What an execution says, if it can be true: a quantity and a price that are numbers, of the order it names."""
+    def _read(self, e, rows) -> tuple | None:
+        """What an execution says, if it can be true, else None: a quantity and a price that are numbers, of the order
+        it names."""
         try:
             qty, price = Decimal(e.qty), Decimal(e.price)
             fee = None if not e.commission else Decimal(e.commission)
@@ -247,6 +251,7 @@ class Desk:
             rows.clear()
             self._distrust(e, f": {e.side} {e.qty} of {e.instrument} at {e.price}, which can't be of the order "
                               f"{e.order_id}")
+            return None
         return (e.order_id, e.instrument, int(e.time_us), e.side, qty, price, fee, e.currency or "")
 
     def _distrust(self, e, why) -> None:
@@ -1339,7 +1344,7 @@ class Desk:
         if any(o.type == "market" and o.reduce_only and i not in self.cancelled and i not in self.unsure for i, o in self.open.items()
                if o.instrument == x.name):
             return ", which an order on its way closes"
-        if self.stops or x.guard is not None or any(o["type"] == "stop" and o["reason"] != "entry" for o in x.wants):
+        if self.stops or self.unasked or x.guard is not None or any(o["type"] == "stop" and o["reason"] != "entry" for o in x.wants):
             self.bare.append(x.name)
         there = self._there(x)
         return f" WITH A STOP FOR {_text(there)} OF IT ALONE" if there else " WITHOUT A STOP AT THE VENUE"

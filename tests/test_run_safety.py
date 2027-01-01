@@ -698,6 +698,66 @@ class OrderStates(Safety):
                 self.go(guarded, sim, d)
             self.assertEqual(sim._units["A"], 0)
 
+    def test_a_doubt_that_comes_up_in_a_halt_lasts(self):
+        """The operator halts, the entry fills, and a report comes that can't be true. Nothing is closed, then or by the
+        next halt, where the venue doesn't repeat that report; also where the halt by hand heard it. An order to
+        flatten is carried out, and once the halt is cleared the doubt is over."""
+        for first, bad in (("asked", {"qty": "nan"}), ("by hand", {"qty": "nan"}), ("asked", {"side": "sell"}),
+                           ("asked", {"qty": "-100"}), ("by hand", {"price": "inf"})):
+            for after in ("by hand", "start", "flatten", "clear"):
+                sim = Pieces(told_bars(14, {1: 1}, sl=90.0), bar=BAR, faults=Faults(latency="1s"))
+                run = self.begin(guarded, sim)
+                for _ in range(2):
+                    quiet(run.step)
+                d, real = run.run_dir, SimExchange._fill
+
+                def fill(sim_, o, raw):
+                    real(sim_, o, raw)
+                    sim_._out.append(desk_module.replace(sim_.executed[0], exec_id="x9", **bad))
+                with mock.patch.object(SimExchange, "_fill", fill):
+                    if first == "asked":
+                        halting.ask(d, False)
+                        with self.assertRaises(Halted):
+                            quiet(run.until_end)
+                    else:
+                        with mock.patch.object(desk_module.Desk, "stand_down", lambda *a: None):
+                            run.close()
+                        quiet(halt, d, broker=sim)
+                with self.subTest(first=first, bad=bad, after=after):
+                    self.assertEqual(book_of(d), {"A": 100})
+                    self.assertEqual((sim._units["A"], events_of(d, "flatten")), (100, []))
+                    self.assertEqual(len(events_of(d, "doubt")), 1)
+                    self.assertTrue(halting.doubtful(halting._events(d)))
+                    if after == "start":
+                        with self.assertRaisesRegex(Refused, "is halted"):
+                            self.go(guarded, sim, d)
+                    elif after == "clear":
+                        quiet(lambda: self.begin(guarded, sim, d, clear_halt=True)).close()
+                        self.assertFalse(halting.doubtful(halting._events(d)))
+                    else:
+                        quiet(halt, d, broker=sim, flatten=after == "flatten")
+                    self.assertEqual(sim._units["A"], 0 if after == "flatten" else 100)
+
+    def test_a_halt_by_hand_of_an_older_record(self):
+        """Its manifest doesn't say whether the strategy gives stops: an entry that just filled is left, with W0985."""
+        sim = SimExchange(told_bars(14, {1: 1}, sl=90.0), bar=BAR, faults=Faults(latency="1s"))
+        run = self.begin(guarded, sim)
+        for _ in range(2):
+            quiet(run.step)
+        run.close()
+        sim.pass_time("2s")
+        path = os.path.join(run.run_dir, "run.toml")
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("stops = true\n", text)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text.replace("stops = true\n", ""))
+        with warnings.catch_warnings(record=True) as told_:
+            warnings.simplefilter("always")
+            self.assertIn("open: 100.0 of A WITHOUT A STOP", halt(run.run_dir, broker=sim))
+        self.assertEqual(sum("W0985" in str(w.message) for w in told_), 1)
+        self.assertEqual(sim._units["A"], 100)
+
     def test_an_entry_that_filled_as_the_run_halted_is_told_later(self):
         """Killed anywhere in the halt, and then a start, a halt by hand, or a start that clears the halt: the position
         is closed, and the run goes on once both are flat. One the strategy holds without a stop is left alone."""

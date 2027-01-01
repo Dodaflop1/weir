@@ -1530,7 +1530,7 @@ class Runner:
         error that kept the halt from being written. ``flatten`` names the instruments whose positions are closed (True:
         all), and ``step`` says that the latest step's orders aren't sent yet."""
         if self._halting:  # what comes back while it halts
-            self._event("notice", t, "", detail)
+            self._event("doubt" if limit in DOUBTFUL else "notice", t, "", detail)
             if not self._paper:
                 self._desk.doubt |= limit in DOUBTFUL
             return
