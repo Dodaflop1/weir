@@ -76,6 +76,8 @@ class Compatibility(unittest.TestCase):
                "p2_p1_explain_W0217": None}
     # LUC-150, merged since: W0220's and W0221's explanations name where `restated=` really is
     CHANGED |= {"p2_p1_explain_W0220": None, "p2_p1_explain_W0221": None}
+    # design 0020's phase 5: W0214 to W0216 say what a back-adjusted price may do
+    CHANGED |= {f"p2_p1_explain_W021{c}": None for c in (4, 5, 6)}
     CHANGED |= {"p2_p1_explain_W0913": None}  # W0913 names liquidations too (0022 §13)
     # the documentation check before 0.9.0 corrects these explanations
     CHANGED |= {f"p2_p1_explain_W{c:04}": None for c in (105, 212, 301, 401, 402, 501, 934)}
@@ -86,13 +88,16 @@ class Compatibility(unittest.TestCase):
     # design 0038's futures chains and rolls (phases 1 and 2), merged since, add their codes' explanations
     NEW |= {f"p2_p1_explain_W0{c}" for c in (240, 241, 242, 964, 965, 966, 967, 968, 969)}
     NEW.add("p2_p1_explain_W0977")  # design 0030's phase 2, merged since: a score's interval assumes independence
+    NEW |= {"p2_p1_explain_" + c for c in ("W0108", "W0109", "W0110", "W0978", "W0979", "W0981", "W0982")}  # design 0030: training sets
     NEW |= {"p2_p1_explain_W0923", "p2_p1_explain_W0924"}  # design 0026's fragility report (phase 1)
     NEW.add("p2_p1_explain_W0243")  # design 0038's phase 3: a chain that disagrees with the program's table
     NEW.add("p2_p1_explain_W0980")  # LUC-165: an old exchange_calendars closes the CME day late
     NEW.add("p2_p1_explain_W0948")  # LUC-179: a paper run's bars that never came
+    NEW |= {"p2_p1_explain_W0945", "p2_p1_explain_W0946"}  # design 0031: real fills against the model's
     NEW |= {f"p2_p1_explain_W0{c}" for c in (925, 926, 927, 928, 929)}  # design 0027's dataset ledger
     NEW |= {"p2_p1_explain_W0917", "p2_p1_explain_W0919"}  # the documentation check before 0.9.0: two live warnings had no explanation
     NEW |= {f"p2_p1_explain_W0{c}" for c in (937, 938, 939, 983, 984)}  # how a table is laid out
+    NEW |= {"p2_p1_explain_W0935", "p2_p1_explain_W0936"}  # design 0028's calendar checks (phase 2)
 
     def test_programs_without_the_bit_are_unchanged(self):
         """Every digest recorded on main before phase 3 (``broker_splits_compat.py``): IR versions, saved texts,
@@ -1027,6 +1032,7 @@ UNCHANGED = {
     # money and counts: a split changes the share count and the price, not the value
     "cash", "entry_comm", "fin", "cum_funding", "cum_borrow", "cum_carry", "age", "exits", "u", "due", "closed_slot",
     "liquidated", "t_prev", "seen", "ages",
+    "div", "dividend", "d_arg",  # design 0020, phase 4: dividends paid (money), the flag and its arg
     # flags and sides
     "pend", "pend_exit", "pinned", "exiting", "trail_on",
     # ratios (margin rates) and params
@@ -1087,7 +1093,7 @@ PF_RESCALED = {"units": "times q, rounded toward zero to the lot (cash in lieu)"
 PF_UNCHANGED = {
     "cash", "costs", "borrowed", "pend_comm", "pend_lot", "missed", "scaled", "clipped", "shortfalls", "stopped", "liquidating",
     "last_t", "n", "adv", "at_close", "borrow_rate", "buffer", "c_order", "c_rate", "c_unit", "cash_account",
-    "last_close", "whole", "long_only", "max_gross", "min_notional", "pre_trade", "tick", "split", "overflow", "row_of",
+    "last_close", "whole", "long_only", "max_gross", "min_notional", "pre_trade", "tick", "split", "dividend", "overflow", "row_of",
     # per-row scratch, rewritten before it is read
     "_c", "_comm", "_dust", "_idx", "_lot", "_px", "_q", "_w",
 }

@@ -53,8 +53,11 @@ def _check_action(values, known, label) -> None:
     """A live action (design 0020): ``weir.actions.validate``'s checks, as a backtest's table passes them, and W0911
     when it was announced after it took effect. Raises before anything changes."""
     from . import actions
-    effective, split, cash, roll = values
-    actions.validate(effective, split, cash, roll, lambda _: f"an action of `{label}`")
+    effective, split, cash, roll, *gap = values
+    where = lambda _: f"an action of `{label}`"  # noqa: E731
+    actions.validate(effective, split, cash, roll, where, *gap)
+    if gap:
+        actions.only_gaps(split, cash, roll, where)
     if known > effective:
         warnings.warn(actions.late_warning(f"an action of `{label}` was"), _warning(), stacklevel=5)
 
@@ -174,6 +177,19 @@ class LiveEvents:
         self._log = [[] for _ in self.names]  # per input: (instrument, e, seq, values)
         self._waiting = [[] for _ in self.names]  # an actions input's pushes no row has taken: [instrument, known, values, late]
         self._cache = None
+        self.restored = None  # the state this object was restored from (`load_state`), for `untold`; the log starts after it
+
+    def restored_at(self, live, k, instrument) -> tuple:
+        """What the state a live object was restored from had seen of ``instrument`` for the actions input ``k``: ``(the
+        end of its last row, the last known_at it was given, its actions announced and not yet effective)``; -inf and
+        none for one that wasn't restored."""
+        if isinstance(self.restored, bytes):  # read once, by the first warmup that needs it
+            program = live.signal._program(None)
+            stream = (program.restore_panel if live._panel else program.restore)(self.restored)
+            of = [lane.sources for lane in stream._lanes] if live._panel else [stream.sources]
+            names = live._lanes if live._panel else [None]  # lanes are only added: these are still the first
+            self.restored = {inst: (sources[k].h, sources[k].last_known, sources[k].adjust.pending) for inst, sources in zip(names, of)}
+        return (self.restored or {}).get(instrument, (-math.inf, -math.inf, []))
 
     # --- a push -------------------------------------------------------------------
     def input(self, name) -> int:
@@ -188,10 +204,12 @@ class LiveEvents:
         decl = self.decls[k]
         declared = [f for f, _ in decl.fields]
         if decl.actions:  # design 0020: a split, a dividend or a roll; the other fields keep their defaults
-            from .actions import DEFAULTS
+            from .actions import DEFAULTS, GAP_DEFAULT, method_error
             _refuse_date(fields.get("effective"), "effective", name if instrument is None else f"{name}` of "
                          f"`{instrument}")
-            fields = {**DEFAULTS, **fields}
+            fields = {**DEFAULTS, **(GAP_DEFAULT if decl.gaps else {}), **fields}
+            if not decl.gaps and "gap" in fields:
+                raise TypeError(method_error(self.signal.name))
         unknown = [f for f in fields if f not in declared]
         if unknown:
             raise TypeError(f"event input `{name}` has no field {unknown[0]!r}; its fields: {declared}")
@@ -276,7 +294,8 @@ class LiveEvents:
     def pushed(self, k, instrument, known_at, values) -> None:
         """An action pushed (design 0020): ``event_log`` lists it from now on, so that a replay takes it too."""
         if self.decls[k].actions:
-            self._waiting[k].append([instrument, float(known_at), [float(v) for v in values[:4]], False])
+            self._waiting[k].append([instrument, float(known_at), [float(v) for v in values[:len(self.decls[k].fields)]],
+                                     False])
             self._cache = None
 
     def aside(self, k, end, rows) -> None:
@@ -285,10 +304,11 @@ class LiveEvents:
         ``_split`` reads them, so they are logged here: each once, however often a table lists it, and one that comes
         after a row whose ``end`` had reached it with the time after that row's, as the engine applies a late event."""
         log = self._log[k]
-        have = collections.Counter((r[0], *r[3][:4]) for r in log)
+        n = len(self.decls[k].fields)
+        have = collections.Counter((r[0], *r[3][:n]) for r in log)
         for inst, known, values in rows:
             values = [float(v) for v in values]
-            key = (inst, *values[:4])
+            key = (inst, *values[:n])
             if have[key]:
                 have[key] -= 1
                 continue
@@ -316,7 +336,7 @@ class LiveEvents:
             inst = instrument_of(k, lane)
             self._log[k].append((inst, e, seq, values))
             if self._waiting[k]:
-                mine = [inst, float(known), [float(v) for v in values[:4]]]
+                mine = [inst, float(known), [float(v) for v in values[:len(self.decls[k].fields)]]]
                 at = next((i for i, w in enumerate(self._waiting[k]) if w[:3] == mine), None)
                 if at is not None:
                     del self._waiting[k][at]
@@ -508,9 +528,11 @@ class LiveSplits:
     until their next row. Their last row's time isn't known, so an action due on that row may have been applied
     already, and ``peek`` refuses to guess. ``gap`` is the time up to which an instrument had such rows: an action
     effective by then is never applied without asking, whenever it is pushed. A program that adjusts prices holds its
-    own actions and its last row's time in the engine: ``settle`` reads them, and nothing is unsure."""
+    own actions and its last row's time in the engine: ``settle`` reads them, and nothing is unsure.
 
-    def __init__(self, stream=None):
+    ``dividends`` (phase 4): ``cash`` keeps the same actions' dividends by the same rules (``LiveDividends``)."""
+
+    def __init__(self, stream=None, dividends=False):
         self.pending: dict = {}  # instrument (None for one) -> [(effective µs, push order, q)]
         self.applied: dict = {}  # instrument -> [(effective µs, q)]: split (or absorbed) on a row already processed
         self.prev: dict = {}     # instrument -> the time of its last row
@@ -530,6 +552,7 @@ class LiveSplits:
         self.replaying = False     # while a warmup feeds rows that give their own `_split` (a live log)
         self._n = 0
         self.told: set = set()  # W0983, once a push has shown it
+        self.cash = LiveDividends(self) if dividends else None
         self._stream = stream
         memo = stream.split_memo if stream is not None else b""
         if memo:
@@ -547,6 +570,8 @@ class LiveSplits:
                  "gap": [[k, t] for k, t in self.gap.items()], "first": [[k, t] for k, t in self.first.items()],
                  "given": [[k, a, b, q] for k, rows in self.given.items() for a, b, q in rows],
                  "settled": [[k, t] for k, t in self.settled.items()]}
+        if self.cash is not None:
+            state["cash"] = self.cash.state()
         self._stream.split_memo = json.dumps(state, separators=(",", ":"), default=_plain).encode()
 
     def _load(self, memo: bytes) -> None:
@@ -570,6 +595,8 @@ class LiveSplits:
             given: dict = {}
             for k, a, b, q in state.get("given", ()):
                 given.setdefault(_key(k), []).append((_finite(a), _finite(b), _finite(q)))
+            if self.cash is not None:
+                self.cash.load(state["cash"])
         except Exception as err:  # noqa: BLE001 - every malformed memo (overflow, recursion, types) is corrupt
             raise CorruptSnapshotError(0, f"the splits memo isn't readable ({type(err).__name__}: {err})") from None
         self._n, self.pending, self.applied, self.prev = n, pending, applied, prev
@@ -580,12 +607,15 @@ class LiveSplits:
         """What ``put_back`` returns to: a warmup that is refused leaves the splits as they were."""
         return ({k: list(v) for k, v in self.pending.items()}, {k: list(v) for k, v in self.applied.items()},
                 dict(self.prev), self._n, self.rows, dict(self.unsure), dict(self.gap), dict(self.first),
-                {k: list(v) for k, v in self.given.items()}, dict(self.settled))
+                {k: list(v) for k, v in self.given.items()}, dict(self.settled),
+                None if self.cash is None else self.cash.saved())
 
     def put_back(self, saved, stream) -> None:
         """Back to ``saved``, on ``stream``, restored from a snapshot of then (its memo with it)."""
         (self.pending, self.applied, self.prev, self._n, self.rows, self.unsure, self.gap, self.first,
-         self.given, self.settled) = saved
+         self.given, self.settled, cash) = saved
+        if self.cash is not None:
+            self.cash.put_back(cash)
         self._stream = stream
 
     def catch_up(self, rows, instruments) -> None:
@@ -601,7 +631,9 @@ class LiveSplits:
         """After rows these don't know of, in a program that adjusts prices: ``held``, ``{instrument: (its last row's
         time or None, its actions the engine still holds)}``, says what is left. A split kept here that the engine
         no longer holds was applied by those rows; one it holds is still to come."""
-        for k, (last, acts) in held.items():
+        for k, (last, acts, cash) in held.items():
+            if self.cash is not None:
+                self.cash.settle(k, last, cash)
             mine = [(e, q) for e, _, q in self.pending.pop(k, ())]
             left: list = []
             for a in acts:  # a table given twice is in the engine twice: no more of a split than were known here
@@ -622,7 +654,9 @@ class LiveSplits:
         """``held`` (as ``settle``'s), when these know of every row: a split the engine holds that isn't known here was
         pushed in another process that ran no row after it, and is still to come for the account as well. One
         effective by the last row may be in the `_split` that row was given: `peek` asks."""
-        for k, (_, acts) in held.items():
+        for k, (_, acts, cash) in held.items():
+            if self.cash is not None:
+                self.cash.announced(k, cash)
             known = [(e, q) for e, _, q in self.pending.get(k, ())] + list(self.applied.get(k, ()))
             for a in acts:
                 if a[1] != 1.0 and a not in known:  # not counted: a table given twice is in the engine twice
@@ -637,23 +671,22 @@ class LiveSplits:
         self.rows = rows
         self._dump()
 
-    def duplicate(self, instrument, effective, split, label) -> bool:
+    def duplicate(self, instrument, effective, split, label, cash=0.0) -> bool:
         """Whether an action pushed now repeats a split already pending or already applied (the same instrument,
         effective time and q): warned W0219, and ignored, so a split pushed twice (again after a restore, or after
-        a warmup whose table had it) never applies twice. Values that don't parse are left to the push's checks,
+        a warmup whose table had it) never applies twice; a dividend likewise. Values that don't parse are left to the push's checks,
         but for text that isn't a time: refused here, before the action is queued anywhere."""
         _refuse_date(effective, "effective", label)
         stamp = _pandas().Timestamp(effective) if isinstance(effective, str) else effective
         try:
             eff = _event_value(stamp, _time_type(), label, "effective")
             q = _number(split, label, "split")
+            d = 0.0 if self.cash is None else _number(cash, label, "cash")
         except (TypeError, ValueError):
             return False
-        if q == 1.0:
-            return False
         held = [(e, v) for e, _, v in self.pending.get(instrument, ())] + list(self.applied.get(instrument, ()))
-        if (eff, q) not in held:
-            return False
+        if q == 1.0 or (eff, q) not in held:
+            return d != 0.0 and self.cash.duplicate(instrument, eff, d, label)
         what = "is pending" if (eff, q) in [(e, v) for e, _, v in self.pending.get(instrument, ())] else \
             "was applied"
         warnings.warn(f"W0219: a split of {q:g} for `{label}` effective at {_iso_us(eff)} {what} already: this push "
@@ -661,7 +694,7 @@ class LiveSplits:
                       "restore or a warmup with its table)", _warning(), stacklevel=4)
         return True
 
-    def absorbed(self, instrument, effective, split, live, label) -> bool:
+    def absorbed(self, instrument, effective, split, live, label, cash=0.0) -> bool:
         """For a program that adjusts prices, before an action pushed now reaches the engine: whether it is a split the
         instrument's first row absorbs (then it is only kept as applied: the engine would ignore it). A split that
         may repeat one the engine has applied, unknown here, is refused: the engine's product of splits (``q``) isn't
@@ -670,17 +703,23 @@ class LiveSplits:
             stamp = _pandas().Timestamp(effective) if isinstance(effective, str) else effective
             eff = _event_value(stamp, _time_type(), label, "effective")
             q = _number(split, label, "split")
+            d = 0.0 if self.cash is None else _number(cash, label, "cash")
         except (TypeError, ValueError):
             return False  # the push's own checks say what is wrong
         last = self.prev.get(instrument)
-        if q == 1.0 or last is None or not eff <= last:  # still to come, whatever the engine has applied
+        if q == 1.0 and d == 0.0 or last is None or not eff <= last:  # still to come, whatever the engine has applied
             return False
         sources, k = _sources(live, instrument)
         state = sources[k].adjust
         if eff <= state.first:
-            self.applied.setdefault(instrument, []).append((eff, q))
+            if q != 1.0:
+                self.applied.setdefault(instrument, []).append((eff, q))
+            if d != 0.0:
+                self.cash.applied.setdefault(instrument, []).append((eff, d))
             self._dump()
             return True
+        if q == 1.0:
+            return False
         # one still pending for the account, late or asked about, is known here too, and the prices may have it
         known = [(e, v) for e, v in list(self.applied.get(instrument, ()))
                  + [(e, v) for e, _, v in self.pending.get(instrument, ())] if e > state.first]
@@ -692,7 +731,7 @@ class LiveSplits:
         extra = state.q / math.prod(v for _, v in known)
         raise _applied_elsewhere(eff, q, label, extra, last)
 
-    def push(self, instrument, known_at, effective, split, cash, roll, label, checked=False):
+    def push(self, instrument, known_at, effective, split, cash, roll, label, checked=False, gap=None):
         """One action. ``checked``: the engine's event input has already parsed and checked it; if not, it is returned as
         ``LiveEvents.aside`` takes it."""
         stamp = lambda v: _pandas().Timestamp(v)  # noqa: E731
@@ -702,14 +741,22 @@ class LiveSplits:
             _refuse_date(known_at, "known_at", label)
             q, d, r = (_number(v, label, f) for v, f in ((split, "split"), (cash, "cash"), (roll, "roll")))
             known = _us(stamp(known_at) if isinstance(known_at, str) else known_at, f"known_at` of `{label}")
-            _check_action([eff, q, d, r], known, label)
+            g = [] if gap is None else [_number(gap, label, "gap")]  # phase 5: a difference roll's
+            _check_action([eff, q, d, r, *g], known, label)
             checks.pushed_unit(label, known_at, known, self.told)
         q = _number(split, label, "split")
-        row = None if checked else (instrument, known, [eff, q, d, r, NAN, NAN, known, NAN])
+        row = None if checked else (instrument, known, [eff, q, d, r, *g, NAN, NAN, known, NAN])
+        d = 0.0 if self.cash is None else _number(cash, label, "cash")
+        keep = self.cash.push(instrument, eff, d, label) if d != 0.0 else None  # warned; kept with the split
         if q == 1.0:
+            if keep is not None:
+                keep()
+                self._dump()
             return row
         if eff <= self.first.get(instrument, -math.inf) or self._explains(instrument, eff, q):
             self.applied.setdefault(instrument, []).append((eff, q))  # absorbed, or in the `_split` its row gave
+            if keep is not None:
+                keep()
             self._dump()
             return row
         self._doubt(instrument, eff, q)
@@ -719,20 +766,25 @@ class LiveSplits:
             warnings.warn(f"W0917: a split of `{label}` effective at {_iso_us(eff)} was pushed after that row was "
                           "processed: the broker splits on the next row, and `live.log`'s `_split` says so (pass "
                           "`_split=` on the split's own update to split on its bar)", _warning(), stacklevel=4)
+        if keep is not None:
+            keep()
         self.pending.setdefault(instrument, []).append((eff, self._n, q))
         self._n += 1
         self._dump()
         return row
 
-    def contradicts(self, instrument, effective, split, label) -> None:
+    def contradicts(self, instrument, effective, split, label, cash=0.0) -> None:
         """Refuse a split pushed for a row that gave its own ``_split``, when that has no room for it: a row's ``_split``
-        is the product of all its splits. Before the engine or anything here changes."""
+        is the product of all its splits (and a dividend, for its ``_cash``). Before the engine or anything here changes."""
         try:
             stamp = _pandas().Timestamp(effective) if isinstance(effective, str) else effective
             eff = _event_value(stamp, _time_type(), label, "effective")
             q = _number(split, label, "split")
+            d = 0.0 if self.cash is None else _number(cash, label, "cash")
         except (TypeError, ValueError):
             return  # the push's own checks say what is wrong
+        if d != 0.0:
+            self.cash.contradicts(instrument, eff, d, label)
         for a, b, left in self.given.get(instrument, ()) if q != 1.0 else ():
             if a < eff <= b and b > self.gap.get(instrument, -math.inf) and not _part(q, left):  # not a row in doubt
                 raise ValueError(f"the split of {q:g} for `{label}` effective at {_iso_us(eff)} contradicts the `_split` "
@@ -870,6 +922,20 @@ class LiveSplits:
                         self.pending[None].remove(hit)
         self.unsure[None] = None
 
+    def check_table(self, instrument, effective, split, label) -> None:
+        """Refuse a warmup's table that corrects a split still to come, or one applied (``_check_pending``,
+        ``_check_applied``), for a program that doesn't adjust prices. A split from before the first row is neither;
+        state from before 0.9 doesn't say when that was, so its applied splits aren't compared."""
+        first, last = self.first.get(instrument), self.prev.get(instrument, -math.inf)
+        waiting = [(e, q) for e, _, q in self.pending.get(instrument, ())]
+        applied = list(self.applied.get(instrument, ()))
+        table = [(float(e), float(q)) for e, q in zip(effective, split) if q != 1.0]
+        new = [a for a in _less(table, waiting + applied) if first is None or a[0] > first]
+        if first is not None:
+            _check_applied(_less([a for a in applied if a[0] > first], table), [a for a in new if a[0] <= last], new,
+                           "split", label)
+        _check_pending(_less(waiting, table), new, "split", label)
+
     def seed(self, instrument, effective, split, known=None) -> None:
         """The actions of a warmup's table, kept as if pushed, in the table's order: all before the instrument's first
         row, and after it those not absorbed by that row, applied or pending. One effective by the last row that isn't
@@ -900,6 +966,10 @@ class LiveSplits:
             self._n += 1
         self._dump()
 
+    def derive(self, name, instrument, t_us, rows, reported, warmup=False) -> float:
+        """The broker's input ``name``, ``_split`` or ``_cash``, of ``instrument``'s row at ``t_us`` (``peek``)."""
+        return (self.cash if name == "_cash" else self).peek(instrument, t_us, rows, reported, warmup)
+
     def peek(self, instrument, t_us, rows, reported, warmup=False) -> float:
         """The ``_split`` of ``instrument``'s row at ``t_us``, without committing it: every split pushed and not yet
         applied that is effective by then (one pushed after its own row, late, on the next row); none on the
@@ -917,12 +987,15 @@ class LiveSplits:
             q = q * v
         return q
 
-    def commit(self, instrument, t_us, given=None, of=None) -> str:
+    def commit(self, instrument, t_us, given=None, of=None, cash=None, cash_of=None) -> str:
         """The row at ``t_us`` was accepted: what is now effective is applied (or absorbed, on the first row).
         ``given``: its ``_split``, which may hold splits these don't know of, pushed later or never. Returns the log's
         `_split_of` for the row, ``-`` for none: each split applied on it, ``effective:q``, after ``=`` one that the given
         ``_split`` says was applied before; ``?:q``, a factor given that nothing pushed explains; ``?``, a row copied
-        from an older log that leaves a split in doubt."""
+        from an older log that leaves a split in doubt. ``cash`` and ``cash_of``: its ``_cash``, if it
+        was given, and its `_cash_of`; the log's is then ``cash.said``."""
+        if self.cash is not None:
+            self.cash.commit(instrument, t_us, cash, cash_of)
         before = self.prev.get(instrument)
         if self.replaying and before is not None:
             return self._replay(instrument, before, t_us, given, of)
@@ -967,24 +1040,390 @@ class LiveSplits:
         return " ".join(words) or NONE
 
 
+class LiveDividends:
+    """Design 0020, phase 4: the dividends of ``LiveSplits``' actions, kept to derive the bar's ``_cash`` by the rules
+    of its ``_split``, with sums for products: those effective after the instrument's previous row and at or before
+    this one, as ``weir.actions.cash_rows`` sums a backtest's; the first row absorbs; one pushed after its row is paid
+    on the next; and a row where one may have been paid already is refused until it is given its ``_cash``. A dividend
+    counts on the shares of its own day: on a row it is divided by the splits that take effect after it by then,
+    applied on an earlier row or not. A log's `_cash_of` names the dividends each row paid (``commit``); without it
+    ``warmup`` matches each row's ``_cash`` with those due, as it does an older log's ``_split``."""
+
+    TABLES = ("pending", "applied", "given", "gap", "settled")
+
+    def __init__(self, splits):
+        self.splits = splits     # the instruments' last and first rows, and which are unsure, are the splits'
+        self.pending: dict = {}  # as LiveSplits' own, with the cash per share of the dividend's own day for ``q``
+        self.applied: dict = {}
+        self.given: dict = {}    # and here what of a row's given `_cash`, per share trading on it, nothing explains
+        self.gap: dict = {}
+        self.settled: dict = {}
+        self.replaying = False   # while a warmup feeds rows that give their own `_cash`
+        self.said = NONE         # the `_cash_of` of the last row committed
+        self.named: dict = {}    # as LiveSplits' own, while a log is replayed
+        self.guessed: dict = {}
+        self.unnamed: dict = {}  # and the time of an instrument's last row without a `_cash_of`
+
+    def state(self) -> dict:
+        lists = {n: [[k, *v] for k, vs in getattr(self, n).items() for v in vs] for n in self.TABLES[:3]}
+        return {**lists, **{n: [[k, t] for k, t in getattr(self, n).items()] for n in self.TABLES[3:]}}
+
+    def load(self, state) -> None:
+        for n, width in zip(self.TABLES[:3], (3, 2, 3)):
+            table: dict = {}
+            for k, *v in state[n]:
+                if len(v) != width:
+                    raise ValueError(f"{n} has a row of {len(v)}")
+                table.setdefault(_key(k), []).append(tuple(int(x) if n == "pending" and i == 1 else _finite(x)
+                                                           for i, x in enumerate(v)))
+            setattr(self, n, table)
+        for n in self.TABLES[3:]:
+            setattr(self, n, {_key(k): _finite(t) for k, t in state[n]})
+
+    def saved(self) -> tuple:
+        return tuple({k: list(v) if isinstance(v, list) else v for k, v in getattr(self, n).items()}
+                     for n in self.TABLES)
+
+    def put_back(self, saved) -> None:
+        for n, table in zip(self.TABLES, saved):
+            setattr(self, n, table)
+
+    def _keep(self, instrument, eff, d) -> None:
+        self.pending.setdefault(instrument, []).append((eff, self.splits._n, d))
+        self.splits._n += 1
+
+    def settle(self, instrument, last, acts) -> None:
+        """As ``LiveSplits.settle``: ``acts``, the dividends the engine still holds."""
+        mine = [(e, d) for e, _, d in self.pending.pop(instrument, ())]
+        left: list = []
+        for a in acts:
+            if left.count(a) < max(1, mine.count(a)):
+                left.append(a)
+        gone = [a for a in mine if a not in left]
+        if gone:
+            self.applied.setdefault(instrument, []).extend(gone)
+        for e, d in left:
+            self._keep(instrument, e, d)
+        if last is not None:
+            self.gap[instrument] = last
+
+    def announced(self, instrument, acts) -> None:
+        """As ``LiveSplits.announced``."""
+        known = [(e, d) for e, _, d in self.pending.get(instrument, ())] + list(self.applied.get(instrument, ()))
+        for a in acts:
+            if a not in known:
+                known.append(a)
+                self._keep(instrument, *a)
+                last = self.splits.prev.get(instrument, -math.inf)
+                if a[0] <= last:
+                    self.gap[instrument] = last
+
+    def _on(self, instrument, t_us, acts) -> list:
+        """The dividends ``acts``, ``[(effective, push order, d)]``, in the order they are summed on the row at
+        ``t_us``, each per share trading on it (``weir.actions.splits_later``)."""
+        from .actions import splits_later
+        sp = self.splits
+        due = sorted([(e, n, d, 1.0) for e, n, d in acts]
+                     + [(e, n, 0.0, q) for e, n, q in sp.pending.get(instrument, ()) if e <= t_us]
+                     + [(e, -1, 0.0, q) for e, q in sp.applied.get(instrument, ()) if e <= t_us])
+        later = splits_later([a[0] for a in due], [a[3] for a in due])
+        return [(e, n, d / q) for (e, n, d, _), q in zip(due, later) if d != 0.0]
+
+    def _due(self, instrument, t_us) -> list:
+        return self._on(instrument, t_us, [a for a in self.pending.get(instrument, ()) if a[0] <= t_us])
+
+    def duplicate(self, instrument, eff, d, label) -> bool:
+        pending = (eff, d) in [(e, v) for e, _, v in self.pending.get(instrument, ())]
+        if not pending and (eff, d) not in self.applied.get(instrument, ()):
+            return False
+        warnings.warn(f"W0219: a dividend of {d:g} for `{label}` effective at {_iso_us(eff)} "
+                      f"{'is pending' if pending else 'was paid'} already: this push repeats it and is "
+                      "ignored (a dividend is paid once; push an action only once, also after a restore or a warmup "
+                      "with its table, and two equal dividends on one date as one, of their sum)", _warning(),
+                      stacklevel=5)
+        return True
+
+    def push(self, instrument, eff, d, label):
+        """A dividend pushed: warned W0917 if it is late. Returns what keeps it, called once nothing can refuse it."""
+        sp = self.splits
+        if eff <= sp.first.get(instrument, -math.inf) or self._row_with(instrument, eff, d) is not None:
+            def keep():
+                self._explains(instrument, eff, d)
+                self.applied.setdefault(instrument, []).append((eff, d))  # absorbed, or in the `_cash` its row gave
+            return keep
+        prev = sp.prev.get(instrument)
+        if prev is not None and self.gap.get(instrument, -math.inf) < eff <= prev and not self._doubtful(
+                instrument, eff, d):
+            warnings.warn(f"W0917: a dividend of `{label}` effective at {_iso_us(eff)} was pushed after that row was "
+                          "processed: the broker pays it on the next row, on the position held then, counted in the "
+                          "shares of its own day, and `live.log`'s "
+                          "`_cash` says so (pass `_cash=` on the ex-date's own update to pay it on its bar)", _warning(),
+                          stacklevel=5)
+
+        def keep():
+            self._doubt(instrument, eff, d)
+            self._keep(instrument, eff, d)
+        return keep
+
+    def contradicts(self, instrument, eff, d, label) -> None:
+        for a, b, left in self.given.get(instrument, ()):
+            if a < eff <= b and b > self.gap.get(instrument, -math.inf) and not self._part(instrument, eff, d, b, left):
+                split = next((q for _, at, q in self.splits.given.get(instrument, ()) if at == b), None)
+                raise ValueError(f"the dividend of {d:g} for `{label}` effective at {_iso_us(eff)} contradicts the "
+                                 f"`_cash` given on its row, at {_iso_us(b)}: {left:g} of that isn't explained by the "
+                                 "dividends pushed, and this one is more. Nothing was changed" + (
+                                     "" if split is None else f". That row's `_split` has a split of {split:g} that "
+                                     "wasn't pushed: `_cash` is per share after it, so if the dividend came before the "
+                                     "split, push the split first, then the dividend"))
+
+    def _part(self, instrument, eff, d, b, left) -> bool:
+        """Whether a dividend can be one of those that make up ``left`` of the ``_cash`` given on the row at ``b``."""
+        paid = self._on(instrument, b, [(eff, 0, d)])[0][2]
+        return paid <= left or _same_sum(left, [(eff, paid)])
+
+    def _row_with(self, instrument, eff, d):
+        """The index of the row in whose given ``_cash`` a dividend is (``LiveSplits._explains``), or None."""
+        return next((i for i, (a, b, left) in enumerate(self.given.get(instrument, ())) if a < eff <= b
+                     and b > self.gap.get(instrument, -math.inf) and self._part(instrument, eff, d, b, left)), None)
+
+    def _explains(self, instrument, eff, d) -> bool:
+        i = self._row_with(instrument, eff, d)
+        if i is None:
+            return False
+        rows = self.given[instrument]
+        a, b, left = rows[i]
+        paid = self._on(instrument, b, [(eff, 0, d)])[0][2]
+        rows[i:i + 1] = [] if _same_sum(left, [(eff, paid)]) else [(a, b, left - paid)]
+        return True
+
+    def _doubtful(self, instrument, eff, d) -> bool:
+        """Whether a late dividend may have been paid already (``LiveSplits._doubt``)."""
+        last = self.splits.prev.get(instrument)
+        if last is None or eff > last:
+            return False
+        return instrument not in self.splits.first or any(
+            eff <= a and self._part(instrument, eff, d, b, left) for a, b, left in self.given.get(instrument, ()))
+
+    def _doubt(self, instrument, eff, d) -> None:
+        if self._doubtful(instrument, eff, d):
+            self.gap[instrument] = max(eff, self.gap.get(instrument, -math.inf))
+
+    def seed(self, instrument, effective, cash, known) -> None:
+        """The dividends of a warmup's table (``LiveSplits.seed``), after its splits."""
+        sp = self.splits
+        last, first = sp.prev.get(instrument, -math.inf), sp.first.get(instrument, -math.inf)
+        have: dict = {}
+        for a in [(e, d) for e, _, d in self.pending.get(instrument, ())] + list(self.applied.get(instrument, ())):
+            have[a] = have.get(a, 0) + 1
+        seen: dict = {}
+        for e, d, by in zip(map(float, effective), map(float, cash), map(float, known)):
+            if d == 0.0:
+                continue
+            seen[(e, d)] = seen.get((e, d), 0) + 1
+            if seen[(e, d)] <= have.get((e, d), 0):
+                continue
+            if e <= first or max(e, by) <= self.settled.get(instrument, -math.inf) or (
+                    e <= last and (e, d) not in self.named.get(instrument, ()) and self._explains(instrument, e, d)):
+                self.applied.setdefault(instrument, []).append((e, d))
+                continue
+            self._doubt(instrument, e, d)
+            sp.known[sp._n] = by
+            self._keep(instrument, e, d)
+        sp._dump()
+
+    def peek(self, instrument, t_us, rows, reported, warmup=False) -> float:
+        """The ``_cash`` of ``instrument``'s row at ``t_us`` (``LiveSplits.peek``)."""
+        sp = self.splits
+        unsure = instrument in sp.unsure or (reported and sp.rows != rows)
+        due = self._due(instrument, t_us)
+        if due and (unsure or due[0][0] <= self.gap.get(instrument, -math.inf)):
+            from .orders import MissingActionsError
+            raise MissingActionsError(_unsure_error(instrument, t_us, due, warmup, cash=True))
+        out = 0.0
+        if unsure or sp.prev.get(instrument) is None:
+            return out
+        for _, _, d in due:
+            out = out + d
+        return out
+
+    def commit(self, instrument, t_us, given, of=None) -> None:
+        """The row at ``t_us`` was accepted (``LiveSplits.commit``, which calls this before it moves on itself). ``said`` is
+        then the log's `_cash_of` for the row, in `_split_of`'s words: each dividend paid on it, ``effective:cash``, per
+        share of its own day; after ``=`` one that the given ``_cash`` left out, paid before or not to be paid; ``?:cash``,
+        what is given per share trading on the row that nothing pushed explains; ``?``, a row that leaves one in doubt."""
+        sp = self.splits
+        before, unsure = sp.prev.get(instrument), instrument in sp.unsure
+        due = self._due(instrument, t_us)
+        gap = self.gap.get(instrument, -math.inf)
+        if self.replaying and before is not None:
+            self.said = self._replay(instrument, before, t_us, given, due, of)
+            return
+        if given is not None and (unsure or before is not None and before <= gap):
+            self.settled[instrument] = t_us
+        asked = bool(due) and (unsure or due[0][0] <= gap)
+        if before is None and unsure:
+            before = -2.0 ** 53  # there were rows, at times not known
+        here, words, none = due, [], []
+        if before is not None and given is not None:
+            if not _same_sum(given, [(e, d) for e, _, d in due]):
+                if asked:  # the answer: the sum of those not paid yet
+                    here = _guess(due, given, math.inf, {}, _same_sum) if given != 0.0 else []
+                    left = 0.0 if here else given
+                else:  # it covers the dividends known, and what is left of it is for others
+                    left = given - math.fsum(d for _, _, d in due)
+                    if left < 0.0:  # it goes against them: a dividend pushed later is asked about
+                        self.gap[instrument] = t_us
+                        words.append("?")
+                        some = _guess(due, given, math.inf, {}, _same_sum) if given != 0.0 else []
+                        none = [a for a in due if a not in some]
+                if left > 0.0:
+                    self.given.setdefault(instrument, []).append((before, t_us, left))
+                    words.append(f"?:{left!r}")
+            for a in self.pending.get(instrument, ()):  # paid before: perhaps in a `_cash` given then
+                if a[0] <= t_us and a[1] not in [n for _, n, _ in here]:
+                    self._explains(instrument, a[0], a[2])
+            if asked and here and given != 0.0:
+                self.gap[instrument] = t_us  # the answer fits these, but may be for one not pushed yet
+                words.append("?")
+        if unsure:
+            self.gap[instrument] = t_us
+        if before is None:
+            self.said = NONE
+        else:
+            paid, name = [a[1] for a in here if a not in none], {n: _word(e, d) for e, n, d in self.pending.get(instrument, ())}
+            self.said = " ".join([name[n] for n in paid] + ["=" + name[n] for _, n, _ in due if n not in paid]
+                                 + words) or NONE
+        self._pay(instrument, due)
+
+    def _pay(self, instrument, done) -> None:
+        numbers = {n for _, n, _ in done}
+        if numbers:
+            acts = self.pending[instrument]
+            self.applied.setdefault(instrument, []).extend((e, d) for e, n, d in sorted(acts) if n in numbers)
+            self.pending[instrument] = [a for a in acts if a[1] not in numbers]
+
+    def _replay(self, instrument, before, t_us, given, due, of) -> str:
+        """A log's row. ``of``, its `_cash_of`, names the dividends it paid; an older log has none (None), and the
+        dividends due that its ``_cash`` is the sum of were paid on it. The others stay pending, as in the process that
+        wrote the log (one pushed after its row is paid on a later one). Money that fits none of them, or that an earlier
+        row may have paid, leaves them in doubt. Returns the `_cash_of`."""
+        later, words = self.named.get(instrument, []), []
+        rest = given or 0.0
+        if of is not None:
+            rest = 0.0
+            for word in of.split():
+                e, d = word.lstrip("=").split(":") if word != "?" else ("?", None)
+                if d is None:  # in doubt there, or an answer that may be for one not pushed yet
+                    self.gap[instrument] = t_us
+                    continue
+                if e == "?":
+                    rest = float(d)
+                    continue
+                a = float(e), float(d)
+                words.append(word)
+                if word[0] != "=" and a in later:
+                    later.remove(a)
+                hit = next((x for x in self.pending.get(instrument, ()) if (x[0], x[2]) == a), None)
+                if hit is not None:
+                    self.pending[instrument].remove(hit)
+                elif word[0] == "=" and a in self.applied.get(instrument, ()) or self._swapped(instrument, *a):
+                    continue
+                self.applied.setdefault(instrument, []).append(a)
+            due = [x for x in self._due(instrument, t_us) if x[0] > before]  # pushed later, for this row's `_cash`
+        names = {n: (e, d) for e, n, d in self.pending.get(instrument, ())}
+        free = [(e, n, names[n][1]) for e, n, _ in due]
+        free = [a[1] for a in _without(free, later)]  # not those that rows still to come name
+        due = [x for x in due if x[1] in free]
+        if rest and of is not None:  # what the row said nothing pushed explained: those pushed later are in it, as live
+            self.given.setdefault(instrument, []).append((before, t_us, rest))
+            done = [x for x in sorted(due, key=lambda x: x[1]) if self._explains(instrument, *names[x[1]])]
+            left = next((x for a, b, x in self.given[instrument] if b == t_us), 0.0)
+            if left and len(done) < len(due):
+                self.gap[instrument] = t_us
+            words += [_word(*names[n]) for _, n, _ in done] + ([f"?:{left!r}"] if left else [])
+        elif rest:
+            blocked = any(a[0] <= b and a[2] <= left for a in due for _, b, left in self.given.get(instrument, ()))
+            done = [] if blocked else _guess(due, rest, t_us, self.splits.known, _same_sum)
+            words = [_word(*names[n]) for _, n, _ in done] or [f"?:{rest!r}"]
+            if not done:
+                self.given.setdefault(instrument, []).append((before, t_us, rest))
+                if due:
+                    self.gap[instrument] = t_us
+        else:
+            done = []
+        self.guessed.setdefault(instrument, []).extend((before, t_us, *names[n]) for _, n, _ in done)
+        self._pay(instrument, done)
+        if of is None:
+            self.unnamed[instrument] = t_us
+            return " ".join(words) or NOT_SAID
+        return " ".join(words + ["?"] * ("?" in of.split())) or NONE
+
+    def _swapped(self, instrument, eff, d) -> bool:
+        """``LiveSplits._swapped``: a row names a dividend that an earlier row's given ``_cash`` was taken to hold."""
+        for i, (a, b, e, v) in enumerate(self.guessed.get(instrument, ())):
+            if (e, v) == (eff, d):
+                del self.guessed[instrument][i]
+                other = next((x for x in self.pending.get(instrument, ()) if x[2] == d and a < x[0] <= b), None)
+                if other is not None:
+                    self.pending[instrument].remove(other)
+                    self.applied[instrument].append((other[0], d))
+                else:
+                    self.given.setdefault(instrument, []).append((a, b, self._on(instrument, b, [(eff, 0, d)])[0][2]))
+                    self.gap[instrument] = max(b, self.gap.get(instrument, -math.inf))
+                return True
+        return False
+
+    def replay_untimed(self, of) -> None:
+        """``LiveSplits.replay_untimed``, after the table's dividends are seeded: ``of``, the rows' `_cash_of`."""
+        for word in (w for words in of for w in (words or "").split() if w[0] != "?"):
+            e, d = word.lstrip("=").split(":")
+            a = float(e), float(d)
+            if word[0] == "=" and a in self.applied.get(None, ()):
+                continue  # an earlier row had it
+            hit = next((x for x in self.pending.get(None, ()) if (x[0], x[2]) == a), None)
+            if hit is not None:
+                self.pending[None].remove(hit)
+            self.applied.setdefault(None, []).append(a)
+
+    def replayed(self, instrument) -> None:
+        """After a log's rows: a dividend that rows without a `_cash_of` passed over though it was known by then may have
+        been left out on purpose, or paid in a ``_cash`` nothing explains: asked. One announced after them is only late,
+        and so is one that no row names."""
+        last = self.unnamed.pop(instrument, -math.inf)
+        for e, n, d in self.pending.get(instrument, ()):
+            if max(e, self.splits.known.get(n, -math.inf)) <= last:
+                self.gap[instrument] = max(e, self.gap.get(instrument, -math.inf))
+            self._doubt(instrument, e, d)
+
+
+def _same_sum(given, paid) -> bool:
+    """Whether a row's ``_cash`` is the sum of the dividends ``paid``, added in any order."""
+    return math.isclose(given, math.fsum(d for _, d in paid), rel_tol=1e-9)
+
+
 NONE, NOT_SAID = "-", ""  # a log's `_split_of` for a row that applied no split, and for one of an older log
 _SPLIT_OF = re.compile(r"-|(=?-?\d+:\d[\d.e+-]*|\?:\d[\d.e+-]*|\?)( (=?-?\d+:\d[\d.e+-]*|\?:\d[\d.e+-]*|\?))*")
 
 
-def split_of(v) -> str | None:
-    """A cell of a log's `_split_of`: the splits it names, "" for none, and None for a blank, a row of an older log."""
+def split_of(v, name="_split_of", what="splits each row applied") -> str | None:
+    """A cell of a log's `_split_of`: the splits it names, "" for none, and None for a blank, a row of an older log.
+    Another ``name``: a cell of its `_cash_of`, in the same words."""
     if v is None or v is _pandas().NaT or v is _pandas().NA or (isinstance(v, float) and math.isnan(v)) or (
             isinstance(v, str) and not v.strip()):
         return None
     if not isinstance(v, str) or _SPLIT_OF.fullmatch(v) is None:
-        raise ValueError(f"`_split_of` is {v!r}: that column of a live log names the splits each row applied, as "
+        raise ValueError(f"`{name}` is {v!r}: that column of a live log names the {what}, as "
                          "`live.log` writes them, and is blank in a row of an older log. Give it as it was written, or "
                          "leave the column out")
     return "" if v == NONE else v
 
 
+def cash_of(v) -> str | None:
+    return split_of(v, "_cash_of", "dividends each row paid")
+
+
 def names_in(cells) -> list:
-    """The splits that cells of a log's `_split_of` say were applied, ``[(effective, q)]``."""
+    """The splits that cells of a log's `_split_of` say were applied, ``[(effective, q)]``, or its `_cash_of`'s dividends."""
     words = [w.split(":") for cell in cells if cell for w in cell.split() if w[0] not in "=?"]
     return [(float(e), float(q)) for e, q in words]
 
@@ -1016,38 +1455,43 @@ def _part(q, factor) -> bool:
     return math.isclose(left, 1.0, rel_tol=1e-9) or (left > 1.0 if q > 1.0 else left < 1.0)
 
 
-def _guess(due, q, t_us, known) -> list:
+def _guess(due, q, t_us, known, same=None) -> list:
     """Which of the splits ``due`` make up a row's ``_split`` of ``q``: the earliest, when only one set of ratios does and
-    they were all known by the row's time ``t_us`` (``known``: push number -> known_at); else none, and it is asked."""
+    they were all known by the row's time ``t_us`` (``known``: push number -> known_at); else none, and it is asked.
+    ``same``: how a set is compared with ``q``, by its product or, for dividends, its sum."""
     import itertools
+    same = same or _same_product
     due = sorted(due)
     sure = [a for a in due if known.get(a[1], -math.inf) <= t_us]
     if len(due) > 8:  # too many sets to try: only all of them
-        return sure if len(sure) == len(due) and _same_product(q, [(e, v) for e, _, v in due]) else []
+        return sure if len(sure) == len(due) and same(q, [(e, v) for e, _, v in due]) else []
     ratios, found = set(), []
     for n in range(1, len(due) + 1):
         for some in itertools.combinations(due, n):
-            if _same_product(q, [(e, v) for e, _, v in some]):
+            if same(q, [(e, v) for e, _, v in some]):
                 ratios.add(tuple(sorted(v for _, _, v in some)))
                 if not found and all(a in sure for a in some):
                     found = list(some)
     return found if len(ratios) == 1 else []
 
 
-def _unsure_error(instrument, t_us, due, warmup) -> str:
-    """Why a row with splits ``due`` is refused after rows Python didn't see, and what to pass (``LiveSplits.peek``)."""
-    from .orders import SPLIT_INPUT
+def _unsure_error(instrument, t_us, due, warmup, cash=False) -> str:
+    """Why a row with splits (``cash``: dividends) ``due`` is refused after rows Python didn't see, and what to pass
+    (``LiveSplits.peek``)."""
+    from .orders import CASH_INPUT, SPLIT_INPUT
+    name, kind, did, total, none = ((CASH_INPUT, "dividend", "paid", "sum", 0) if cash else
+                                    (SPLIT_INPUT, "split", "applied", "product", 1))
     row = f"the row{'' if instrument is None else f' of `{instrument}`'} at {_iso_us(t_us)}"
     each = [f"{q:g} (effective at {_iso_us(e)})" for e, _, q in due]
     if len(due) == 1:
-        what, value = f"whether the split of {each[0]} is still due on {row}", f"{due[0][2]:g} if it is, 1 if not"
+        what, value = f"whether the {kind} of {each[0]} is still due on {row}", f"{due[0][2]:g} if it is, {none} if not"
     else:
-        what = f"which of the splits of {', '.join(each[:-1])} and {each[-1]} are still due on {row}"
-        value = "the product of those not applied yet, 1 if all were"
-    how = (f"Feed this row first, with its time and `{SPLIT_INPUT}=`, through `update`, and warm up from the next one"
-           if warmup else f"Pass `{SPLIT_INPUT}=` with this row and its time")
+        what = f"which of the {kind}s of {', '.join(each[:-1])} and {each[-1]} are still due on {row}"
+        value = f"the {total} of those not {did} yet, {none} if all were"
+    how = (f"Feed this row first, with its time and `{name}=`, through `update`, and warm up from the next one"
+           if warmup else f"Pass `{name}=` with this row and its time")
     return (f"can't tell {what}: earlier rows went in without their time, or may have run in Rust or C, and may have "
-            f"applied {'it' if len(due) == 1 else 'some'} already. {how}: {value}")
+            f"{did} {'it' if len(due) == 1 else 'some'} already. {how}: {value}")
 
 
 def _same_product(q, splits) -> bool:
@@ -1070,6 +1514,12 @@ def _sources(live, instrument) -> tuple:
     """The event sources of an instrument that has reported, and which of them is the actions."""
     stream, k = _python_stream(live)
     return (stream._lanes[live._lane[instrument]].sources if live._panel else stream.sources), k
+
+
+def _held_cash(src) -> list:
+    """``_held`` for the dividends, ``(effective, cash)``."""
+    return [(float(e), float(d)) for e, d in [(a[0], a[2]) for a in src.adjust.pending]
+            + [(ev[3][0], ev[3][2]) for ev in src.queue] if d != 0.0 and not e <= src.adjust.first]
 
 
 def _held(src) -> list:
@@ -1108,7 +1558,7 @@ def held_actions(live) -> dict:
 
     def of(sources):
         src = sources[k]
-        return (src.h if math.isfinite(src.h) else None), _held(src)
+        return (src.h if math.isfinite(src.h) else None), _held(src), _held_cash(src)
     if not live._panel:
         return {None: of(stream.sources)}
     return {**{inst: of(lane.sources) for inst, lane in zip(live._lanes, stream._lanes)},
@@ -1117,7 +1567,7 @@ def held_actions(live) -> dict:
 
 def splits_of(live, rows) -> "LiveSplits":
     """A live object's ``LiveSplits``, from its stream's memo; ``rows`` is how many rows it has had."""
-    sp = LiveSplits(live._stream)
+    sp = LiveSplits(live._stream, getattr(live.signal, "dividends", None) is not None)
     if live.signal.ir.adjusted and not getattr(live.signal, "futures", None):
         held = held_actions(live)
         if sp.rows != rows:
@@ -1128,12 +1578,17 @@ def splits_of(live, rows) -> "LiveSplits":
 
 
 def untold(live, ev):
-    """For a warmup of a live object that splits and adjusts prices and has had rows, or pushes: its actions table
-    ``ev`` without the actions its engine already has, so that a whole table given again (in chunks, or after a
-    snapshot) applies each once. Those are the ones it still holds, and those known and effective by the
-    instrument's last row, when its product of splits says that they were applied. When it says that some were, but
-    not these, the table is refused, as such a push is (``LiveSplits.absorbed``)."""
-    from .actions import effective_us
+    """For a warmup of a live object that adjusts prices and has had rows, or pushes: its actions table ``ev`` without
+    the actions its engine already has, so that a whole table given again (in chunks, or after a snapshot) applies
+    each once. Those are the ones it still holds, and those known and effective by the instrument's last row that were
+    applied: the event log lists what this object applied (and ``LiveSplits`` the splits), and for what a restored
+    state had applied before, the engine's products of splits and of rolls say it, and for a dividend the last
+    ``known_at`` the state had been given. When a product says that some were applied, but not these, the table is
+    refused, as such a push is (``LiveSplits.absorbed``), and so is one that corrects an applied action. An action the
+    engine was never given is left in the table, and is late, as a push is. A split or a roll still to come that the
+    table gives with another value or date is refused (``_check_pending``)."""
+    from .actions import effective_us, of_many, of_one
+    (of_many if live._panel else of_one)(ev)
     if not len(ev):
         return ev
     stream, k = _python_stream(live)
@@ -1142,51 +1597,141 @@ def untold(live, ev):
     else:
         sources = {**{inst: lane.sources[k] for inst, lane in zip(live._lanes, stream._lanes)},
                    **{inst: s[k] for inst, s in zip(live._listed, stream.listings)}}
-    eff = effective_us(ev)
-    known = known_us(ev)
-    fields = np.column_stack([eff] + [np.asarray(ev[f], dtype=np.float64) for f in ("split", "cash", "roll")])
-    insts = ev["instrument"].to_numpy() if live._panel and "instrument" in ev else None
-    keep = np.ones(len(ev), dtype=bool)
+    eff, known = effective_us(ev), known_us(ev)
+    gaps = live.signal.ir.gaps  # phase 5: its rolls are gaps in price, in a fourth field, and add up
+    fields, nothing = (FIELDS, NOTHING) if gaps else (FIELDS[:3], NOTHING[:3])
+    if gaps and "gap" not in ev:
+        ev = ev.assign(gap=0.0)
+    values = np.column_stack([np.asarray(ev[f], dtype=np.float64) for f in fields])
+    left = values.copy()  # a row's fields still to be told: none (1, 0 and 1) leaves the row out
+    of: dict = {}  # instrument -> its rows of the table
+    for i, inst in enumerate(ev["instrument"].tolist() if live._panel else [None] * len(ev)):
+        of.setdefault(inst, []).append(i)
+    log: dict = {}  # instrument -> the actions this object's engine took, since it was made or restored
+    for inst, _, _, v in live._events._log[k]:
+        log.setdefault(inst, []).append(v)
     for inst, src in sources.items():
-        rows = np.arange(len(ev)) if insts is None else np.flatnonzero([v == inst for v in insts])
-        held = [tuple(a) for a in src.adjust.pending] + [tuple(q[3][:4]) for q in src.queue]
-        past = []
-        for i in rows.tolist():
-            a = tuple(fields[i])
-            if a in held:
-                held.remove(a)
-                keep[i] = False
-            elif a[0] <= src.adjust.first:  # the first row absorbed it, or would
-                keep[i] = False
-            elif known[i] <= src.h and a[0] <= src.h:
-                past.append(i)
-        splits = [i for i in past if fields[i, 1] != 1.0]
-        if not splits:
+        rows = of.get(inst)
+        if not rows:
             continue
-        sp = live._live_splits() if live._panel else _splits(live)
-        mine = [a for a in list(sp.applied.get(inst, ())) + [(e, q) for e, _, q in sp.pending.get(inst, ())]
-                if a[0] > src.adjust.first]  # known here, also when it is still to be asked about
-        for a in _held(src):
-            if a in mine:
-                mine.remove(a)
-        extra = src.adjust.q / math.prod(q for _, q in mine)
-        unknown = []
-        for i in splits:
-            a = (float(eff[i]), float(fields[i, 1]))
-            if a in mine:
-                mine.remove(a)
+        until, given, before = live._events.restored_at(live, k, inst)
+        label = "actions" if inst is None else f"actions` of `{inst}"
+        for j, none in enumerate(nothing):
+            parts = [i for i in rows if values[i, j] != none]
+            if not parts:
+                continue
+            waiting = [(a[0], a[j + 1]) for a in src.adjust.pending if a[j + 1] != none]
+            held = waiting + [(q[3][0], q[3][j + 1]) for q in src.queue if q[3][j + 1] != none]
+            past, new = [], []  # new: those the engine was never told of
+            for i in parts:
+                a = (eff[i], values[i, j])
+                if a[0] <= src.adjust.first:  # the first row absorbed it, or would
+                    left[i, j] = none
+                elif known[i] <= src.h and a[0] <= src.h:
+                    past.append((i, a))
+                elif a in held:
+                    held.remove(a)
+                    left[i, j] = none
+                else:
+                    new.append(a)
+            sp = (live._live_splits() if live._panel else _splits(live)) if j == 0 and _splitting(live) else None
+            if sp is not None:  # known here, also when it is still to be asked about
+                mine = list(sp.applied.get(inst, ())) + [(e, q) for e, _, q in sp.pending.get(inst, ())]
+                waiting = _held(src)
             else:
-                unknown.append((i, a))
-        if not unknown or math.isclose(extra, math.prod(q for _, (_, q) in unknown), rel_tol=1e-9):
-            keep[past] = False
-            if unknown:
-                sp.applied.setdefault(inst, []).extend(a for _, a in unknown)
-        elif math.isclose(extra, 1.0, rel_tol=1e-9):  # the engine was never told of them: late, as a push is
-            keep[[i for i in splits if i not in [j for j, _ in unknown]]] = False
-        else:
-            label = "actions" if inst is None else f"actions` of `{inst}"
-            raise _applied_elsewhere(*unknown[0][1], label, extra, src.h)
-    return ev if keep.all() else ev[keep]
+                mine = [(v[0], v[j + 1]) for v in [*before, *log.get(inst, ())] if v[j + 1] != none]
+            mine = _less([a for a in mine if a[0] > src.adjust.first], waiting)
+            total = (src.adjust.q, None, src.adjust.r, src.adjust.g)[j]
+            extra = None if total is None else _beyond(total, mine, j)
+            unknown = []
+            for i, a in past:
+                told = mine if a in mine else held if a in held else None
+                if told is None:
+                    unknown.append((i, a))
+                else:
+                    told.remove(a)
+                    left[i, j] = none
+            # what the restored state can have applied: the engine keeps no sum of the dividends to compare
+            told = [(i, a) for i, a in unknown if max(a[0], known[i]) <= until and known[i] <= given]
+            if told and extra is not None:
+                if _is_none(_beyond(extra, [a for _, a in told], j), told, j):
+                    extra = none
+                else:
+                    told = []
+            for i, _ in told:
+                left[i, j] = none
+            if sp is not None and told:
+                sp.applied.setdefault(inst, []).extend(a for _, a in told)
+            late = [a for i, a in unknown if left[i, j] != none]  # as a push is, if it isn't one applied, corrected
+            _check_applied(mine, late, late if j == 1 else late + new, KINDS[j], label)
+            if late and extra is not None and not _is_none(extra, [*enumerate(mine), *enumerate(late)], j):
+                raise _applied_elsewhere(*late[0], label, extra, src.h, KINDS[j])
+            _check_pending(held, late + new, KINDS[j], label)
+    if np.array_equal(left, values):
+        return ev
+    keep = ~(left == nothing).all(axis=1) | (values == nothing).all(axis=1)
+    return ev.assign(**dict(zip(fields, left.T)))[keep]
+
+
+FIELDS, NOTHING = ("split", "cash", "roll", "gap"), (1.0, 0.0, 1.0, 0.0)  # an action's fields, and their values for none
+KINDS = ("split", "dividend", "roll", "roll")
+
+
+def _beyond(total, acts, j) -> float:
+    """What the engine's ``total`` of field ``j`` has beyond ``acts``: a product's factor, or of gaps a sum's rest."""
+    if FIELDS[j] == "gap":
+        return total - math.fsum(v for _, v in acts)
+    return total / math.prod(v for _, v in acts)
+
+
+def _is_none(extra, acts, j) -> bool:
+    """Whether ``extra`` is nothing but rounding: a factor of 1, or a sum of 0 next to the gaps of ``acts``."""
+    if FIELDS[j] == "gap":
+        return abs(extra) <= 1e-9 * max(1.0, math.fsum(abs(a[1]) for _, a in acts))
+    return math.isclose(extra, 1.0, rel_tol=1e-9)
+
+
+def _check_applied(applied, late, new, kind, label) -> None:
+    """Refuse a table that corrects an action rows already processed applied: ``applied``, those known and not in the
+    table, next to one of its ``new`` ones with the same date, or a ``late`` one (effective by the last row) of the same
+    value. A later one of the same value is another action: a company can split 2-for-1 every year."""
+    for e, v in new if applied else ():
+        was = next((m for m in applied if m[0] == e or m[1] == v and (e, v) in late), None)
+        if was is not None:
+            raise ValueError(_corrected(kind, v, e, label, was))
+
+
+def _check_pending(waiting, new, kind, label) -> None:
+    """Refuse a table that corrects a split or a roll still to come: ``waiting``, those known and not in the table,
+    next to its ``new`` ones, of which one has the same date or the same value. Both would apply. Not a dividend: two
+    on one day, or two of one amount, are usual."""
+    for e, v in new if waiting and kind != "dividend" else ():
+        was = next((m for m in waiting if m[0] == e or m[1] == v), None)
+        if was is not None:
+            raise ValueError(f"the {kind} of {v:g} for `{label}` effective at {_iso_us(e)} isn't what was given before: one "
+                             f"of {was[1]:g} effective at {_iso_us(was[0])} is still to come, which the table doesn't have, "
+                             "and both would be applied. Nothing was changed. If the table corrects it, start a new live "
+                             "object and warm it up with all the history and this table; if it is another action, give the "
+                             "table both")
+
+
+def _less(acts, others) -> list:
+    """``acts`` without ``others``, each as many times as it is there."""
+    out = list(acts)
+    for a in others:
+        if a in out:
+            out.remove(a)
+    return out
+
+
+def _splitting(live) -> bool:
+    return bool(getattr(live.signal, "splits", False))
+
+
+def used(live) -> bool:
+    """Whether a live object has had a row or an action pushed, or was restored from a state that may have."""
+    rows = (live._lanes or live._listed) if live._panel else live._row
+    return bool(rows) or any(live._events._waiting) or live._events.restored is not None
 
 
 def _splits(live):
@@ -1194,10 +1739,17 @@ def _splits(live):
     return live_splits(live)
 
 
-def _applied_elsewhere(eff, q, label, extra, last) -> ValueError:
-    return ValueError(f"the split of {q:g} for `{label}` effective at {_iso_us(eff)} may have been applied already: "
-                      f"this state has already applied splits of {extra:g} in total that Python has no record of. Push "
-                      f"only actions effective after {_iso_us(last)}; those already announced are kept. If this split "
+def _corrected(kind, v, e, label, was) -> str:
+    return (f"the {kind} of {v:g} for `{label}` effective at {_iso_us(e)} isn't what was applied: rows already "
+            f"processed applied one of {was[1]:g} effective at {_iso_us(was[0])}, which the table doesn't have, and they "
+            "can't be adjusted again. Nothing was changed. If the table corrects it, start a new live object and warm it "
+            "up with all the history and this table; if it is another action, give the table both")
+
+
+def _applied_elsewhere(eff, q, label, extra, last, kind="split") -> ValueError:
+    return ValueError(f"the {kind} of {q:g} for `{label}` effective at {_iso_us(eff)} may have been applied already: "
+                      f"this state has already applied {kind}s of {extra:g} in total that Python has no record of. Push "
+                      f"only actions effective after {_iso_us(last)}; those already announced are kept. If this {kind} "
                       "was really missed, replay the history with `warmup()`")
 
 
@@ -1249,7 +1801,7 @@ class _EventFeed:
             table = tables[name]
             if decl.actions:  # design 0020: the actions table in either form, as a backtest takes it
                 from . import actions
-                table = actions.events(table)
+                table = actions.for_program(actions.events(table), decl, sig.name)
             prepared.append(events.prepare(decl, table, single=False))
         from . import categories
         bars = {n: [math.nan] for n, _ in sig.inputs}  # a row's labels are refused one by one, as `update` does
@@ -1529,7 +2081,7 @@ class LivePanel(EventsMixin):
             presence[idx] = True
         # design 0020, phase 3: each lane's product of the rolls before the row (a broker that splits warns W0217 for
         # rolls alone); a new lane's is 1
-        r_before = ({inst: self._stream.adjust_state(self._lane[inst]).r for inst in present if inst in self._lane}
+        r_before = ({inst: self._stream.adjust_state(self._lane[inst]).rolled() for inst in present if inst in self._lane}
                     if self._watch and self.signal.ir.splits else {})
         if self._events is None:
             out = self._stream.update(values, presence)  # rejects a cross-section before changing anything
@@ -1567,7 +2119,7 @@ class LivePanel(EventsMixin):
             st = self._stream.adjust_state(lane)
             step = st.s
             if sig.ir.splits:  # design 0020, phase 3: the broker splits on its bar; only a roll is left (W0217)
-                step = float(actions.roll_steps(self._r_before.get(inst, 1.0), st.r)[0])
+                step = float(actions.roll_steps(self._r_before.get(inst, (1.0, 0.0)), st.rolled())[0])
             bad, across = actions.watch(st, st.d, step, c, e)
             at = f"`{inst}`'s row at {_iso_us(t_us)}"
             if bad:
@@ -1687,8 +2239,9 @@ class LivePanel(EventsMixin):
     _splits_by_time = False  # while a warmup feeds: whether it derives the rows' splits from their times
 
     def _feed(self, data, events=None):
-        from . import panel
+        from . import frames, panel
         from .frames import one_column
+        frames.refuse_labels(self.signal.name, data, events or {})
         if panel.kind(data, {}) != panel.LONG:
             raise TypeError("`warmup` takes a long pandas DataFrame indexed by (timestamp, instrument), "
                             "such as a live panel's `log`")
@@ -1696,6 +2249,9 @@ class LivePanel(EventsMixin):
         for name, _ in self.signal.inputs:  # before any row is taken; a column the program doesn't read may repeat
             if name in long.src:
                 long.src[name] = one_column(long.src[name], name)
+        if self.signal.ir.adjusted and not _splitting(self) and "actions" in (events or {}) and used(self):
+            from .orders import _quiet_events  # one that splits did it with its splits (`SplitsMixin._feed`)
+            events = {**events, "actions": untold(self, _quiet_events(events["actions"]))}
         g = panel.grid(long)
         level0 = long.level0
         k = len(self.signal.ir.outputs)
@@ -1847,11 +2403,12 @@ def _replay_feed(signal, data, events):
 
 
 class SplitsMixin:
-    """Design 0020, phase 3: a live panel strategy's or portfolio's ``_split`` per instrument, derived from the
-    actions pushed (``LiveSplits``) when a row leaves it out."""
+    """Design 0020, phase 3: a live panel strategy's or portfolio's ``_split`` per instrument (and with phase 4's
+    dividends its ``_cash``), derived from the actions pushed (``LiveSplits``) when a row leaves it out."""
 
     def __init__(self, signal, stream, universe, clock=None):
         self._log_of: list = []  # each logged row's `_split_of`
+        self._log_cash_of: list = []  # and its `_cash_of`, with dividends
         super().__init__(signal, stream, universe, clock)
         self._check_names(self._universe)
 
@@ -1878,20 +2435,25 @@ class SplitsMixin:
                                  "them") from None
 
     # --- design 0020, phase 3: each instrument's `_split`, derived when a row leaves it out ----------------------
-    _split_used = None  # while a warmup feeds: (the row's time, instrument) -> the `_split` derived for it
+    _split_used = None  # while a warmup feeds: input name -> {(the row's time, instrument): the value derived for it}
 
     def _row(self, inst, row, t_us) -> tuple:
-        from .orders import SPLIT_INPUT, split_error
-        if self.signal.splits and hasattr(row, "keys") and SPLIT_INPUT not in row:
-            row = {**row, SPLIT_INPUT: self._live_splits().peek(inst, t_us, self._ticks, inst in self._lane,
-                                                                self._split_used is not None)}
-            if self._split_used is not None:
-                self._split_used[t_us, inst] = row[SPLIT_INPUT]
+        from .orders import CASH_INPUT, SPLIT_INPUT, action_inputs, cash_error, split_error
+        for name in action_inputs(self.signal) if hasattr(row, "keys") else ():
+            if name not in row:
+                row = {**row, name: self._live_splits().derive(name, inst, t_us, self._ticks, inst in self._lane,
+                                                               self._split_used is not None)}
+                if self._split_used is not None:
+                    self._split_used[name][t_us, inst] = row[name]
         values, logged = super()._row(inst, row, t_us)
         if self.signal.splits:
             q = values[self._names.index(SPLIT_INPUT)]
             if not 0.0 < q < math.inf:  # as `orders.check_split`, before anything changes
                 raise split_error(f" of `{inst}`", q)
+        if CASH_INPUT in action_inputs(self.signal):
+            d = values[self._names.index(CASH_INPUT)]
+            if not 0.0 <= d < math.inf:
+                raise cash_error(f" of `{inst}`", d)
         return values, logged
 
     def state_bytes(self) -> bytes:
@@ -1933,12 +2495,14 @@ class SplitsMixin:
         """``LivePanel._feed``; with splits and an actions table but no ``_split`` column, the table's actions are
         kept first (``LiveSplits.seed``), so each row's ``_split`` is the backtest's (``weir.actions.split_rows``),
         and the ones after the last row stay pending; a strategy that doesn't adjust takes the table only for it.
-        The ``_split`` derived for each row joins the long table's columns: the result's trades need it."""
-        from .orders import SPLIT_INPUT, SPLIT_OF, _quiet_events
+        The ``_split`` derived for each row joins the long table's columns: the result's trades need it. With
+        dividends, ``_cash`` the same way."""
+        from .orders import CASH_INPUT, CASH_OF, SPLIT_INPUT, SPLIT_OF, _quiet_events, action_inputs
         from .panel import named
         events = dict(events or {})
+        told = events.get("actions")  # with the dividends the engine has been told of: the account may not have been
         if self.signal.splits and "actions" in events:
-            if self.signal.ir.adjusted and (self._lanes or self._listed):
+            if self.signal.ir.adjusted and used(self):
                 events["actions"] = untold(self, _quiet_events(events["actions"]))
         given = SPLIT_INPUT in getattr(data, "columns", ())  # the rows say which splits they applied (a live log)
         if self.signal.splits and given and SPLIT_OF in data.columns:
@@ -1946,6 +2510,12 @@ class SplitsMixin:
             for inst, v in zip(data.index.get_level_values(1), data[SPLIT_OF]):
                 cells.setdefault(inst, []).append(split_of(v))
             self._live_splits().named = {inst: names_in(v) for inst, v in cells.items()}
+        pays = CASH_INPUT in action_inputs(self.signal) and CASH_INPUT in getattr(data, "columns", ())
+        if pays and CASH_OF in data.columns:
+            cells = {}
+            for inst, v in zip(data.index.get_level_values(1), data[CASH_OF]):
+                cells.setdefault(inst, []).append(cash_of(v))
+            self._live_splits().cash.named = {inst: names_in(v) for inst, v in cells.items()}
         if self.signal.splits and "actions" in events:
             table = events["actions"] if self.signal.ir.takes_actions else events.pop("actions")
             ev = _quiet_events(table)
@@ -1962,56 +2532,80 @@ class SplitsMixin:
             sp = self._live_splits()
             for inst in ([None] if insts is None else _pandas().unique(insts)):
                 mine = np.ones(len(eff), dtype=bool) if insts is None else named(insts, inst)
+                if not self.signal.ir.adjusted:  # `untold` did, for one that adjusts prices
+                    sp.check_table(inst, eff[mine], q[mine], f"actions` of `{inst}")
                 sp.seed(inst, eff[mine], q[mine], known[mine])
+            if sp.cash is not None:
+                ev = _quiet_events(told)
+                eff, d, known = effective_us(ev), np.asarray(ev["cash"], dtype=np.float64), known_us(ev)
+                insts = ev["instrument"].to_numpy() if "instrument" in ev else None
+                for inst in ([None] if insts is None else _pandas().unique(insts)):
+                    mine = np.ones(len(eff), dtype=bool) if insts is None else named(insts, inst)
+                    sp.cash.seed(inst, eff[mine], d[mine], known[mine])
         if not self.signal.splits:
             return super()._feed(data, events)
-        if given:
-            sp = self._live_splits()
-            sp.replaying = True
+        missing = [n for n in action_inputs(self.signal) if n not in getattr(data, "columns", ())]
+        if pays:
+            dividends = self._live_splits().cash
+            dividends.replaying = True
             try:
-                fed = super()._feed(data, events)
+                fed = self._feed_rows(data, events, given, missing)
             finally:
-                sp.replaying = False
+                dividends.replaying, dividends.named = False, {}
+            for inst in self._lanes:
+                dividends.replayed(inst)
+            self._live_splits()._dump()
+            return fed
+        return self._feed_rows(data, events, given, missing)
+
+    def _feed_rows(self, data, events, given, missing) -> tuple:
+        """The rows of ``_feed``. ``given``: they say their ``_split``; ``missing``: the broker's inputs they leave out."""
+        sp = self._live_splits()
+        self._split_used = {n: {} for n in missing} if missing else None
+        waiting = {} if given else sp.pending  # from the table, or pushed before
+        self._splits_by_time = bool(waiting.get(None)) or any(
+            waiting.get(inst) for inst in {*data.index.get_level_values(1)}) if waiting else False
+        sp.replaying = given
+        try:
+            res, long = super()._feed(data, events)
+            for n in missing:
+                long.src[n] = np.array([self._split_used[n][float(t), inst] for t, inst in
+                                        zip(long.us, long.instruments)], dtype=float)
+        finally:
+            self._split_used = None
+            self._splits_by_time = False
+            sp.replaying = False
+        if given:
             sp.named = {}
             for inst in self._lanes:
                 sp.replayed(inst)
             sp._dump()
-            return fed
-        self._split_used = {}
-        waiting = self._live_splits().pending  # from the table, or pushed before
-        self._splits_by_time = bool(waiting.get(None)) or any(
-            waiting.get(inst) for inst in {*data.index.get_level_values(1)}) if waiting else False
-        try:
-            res, long = super()._feed(data, events)
-            long.src[SPLIT_INPUT] = np.array([self._split_used[float(t), inst] for t, inst in
-                                              zip(long.us, long.instruments)], dtype=float)
-        finally:
-            self._split_used = None
-            self._splits_by_time = False
         return res, long
 
     def event(self, name, instrument=None, /, *, known_at, period=None, revision=None, **fields) -> None:
         """``LivePanel.event``; for a strategy or portfolio whose broker splits (design 0020), an ``"actions"`` push is also kept
-        to derive each instrument's ``_split`` (``LiveSplits``), and is accepted even when the strategy doesn't
-        adjust prices (then only ``_split`` reads it)."""
+        to derive each instrument's ``_split`` and ``_cash`` (``LiveSplits``), and is accepted even when the strategy
+        doesn't adjust prices (then only they read it)."""
         if name == "actions" and self.signal.splits:
             label = f"actions` of `{instrument}"
             adjusted = self.signal.ir.adjusted
             if instrument is None:
                 raise TypeError("event input `actions` is per instrument: `live.event('actions', instrument, ...)`")
-            if self._live_splits().duplicate(instrument, fields.get("effective"), fields.get("split", 1.0), label):
+            cash = fields.get("cash", 0.0)
+            if self._live_splits().duplicate(instrument, fields.get("effective"), fields.get("split", 1.0), label, cash):
                 return  # W0219: not pushed to the event input either, so `event_log` replays what live did
-            self._live_splits().contradicts(instrument, fields.get("effective"), fields.get("split", 1.0), label)
+            self._live_splits().contradicts(instrument, fields.get("effective"), fields.get("split", 1.0), label, cash)
             if adjusted and instrument in self._lane:
                 self._events.parse(name, instrument, known_at, period, revision, fields)  # its checks come first
                 if self._live_splits().absorbed(instrument, fields.get("effective"), fields.get("split", 1.0), self,
-                                                label):
+                                                label, cash):
                     return
             if adjusted:
                 super().event(name, instrument, known_at=known_at, period=period, revision=revision, **fields)
-            from .actions import DEFAULTS
-            f = {**DEFAULTS, **fields}
-            unknown = [k for k in f if k not in ("effective", "split", "cash", "roll")]
+            from .actions import DEFAULTS, GAP_DEFAULT
+            f = {**DEFAULTS, **(GAP_DEFAULT if self.signal.ir.gaps else {}), **fields}
+            unknown = [k for k in f if k not in ("effective", "split", "cash", "roll")
+                       and not (k == "gap" and self.signal.ir.gaps)]  # a back-adjusting program's difference roll
             if unknown or "effective" not in f:
                 raise TypeError(f"an action has the fields `effective`, `split`, `cash` and `roll`, not {sorted(f)}")
             if not adjusted and instrument not in self._universe:  # an adjusting program's push was refused above
@@ -2019,7 +2613,7 @@ class SplitsMixin:
                               "applied only if the instrument joins. Check the instrument labels", _warning(),
                               stacklevel=3)
             pushed = self._live_splits().push(instrument, known_at, f["effective"], f["split"], f["cash"], f["roll"],
-                                              label, checked=adjusted)
+                                              label, checked=adjusted, gap=f.get("gap"))
             if _only_splits(self.signal):
                 self._events.aside(self._events.input(name), float(self._stream.event_end), [pushed])
             return
@@ -2029,39 +2623,66 @@ class SplitsMixin:
         if self.signal.splits:  # the rows' `_split` are committed with them
             self._live_splits().catch_up(self._ticks - 1, self._lanes)
             self._live_splits().took(self._ticks)
-            from .orders import SPLIT_INPUT, SPLIT_OF
-            of = {}
+            from .orders import CASH_INPUT, CASH_OF, SPLIT_INPUT, SPLIT_OF
+            of, paid = {}, {}
             for inst, row in rows.items():
-                q = row.get(SPLIT_INPUT) if hasattr(row, "get") else None
+                q, d = (row.get(n) if hasattr(row, "get") else None for n in (SPLIT_INPUT, CASH_INPUT))
                 words = split_of(row[SPLIT_OF]) if hasattr(row, "keys") and SPLIT_OF in row else None
-                of[inst] = self._live_splits().commit(inst, self._last_us, None if q is None else float(q), words)
+                names = cash_of(row[CASH_OF]) if d is not None and CASH_OF in row else None
+                sp = self._live_splits()
+                of[inst] = sp.commit(inst, self._last_us, None if q is None else float(q), words,
+                                     None if d is None else float(d), names)
+                paid[inst] = None if sp.cash is None else sp.cash.said
+            if self.signal.dividends is not None:
+                self._log_cash_of += [paid[inst] for inst in self._log_inst[len(self._log_of):]]
             self._log_of += [of[inst] for inst in self._log_inst[len(self._log_of):]]
             self._log_cache = None
 
     @property
     def log(self):
         """``LivePanel.log``; for a program whose broker splits, with a column `_split_of` that names the splits each row
-        applied (``LiveSplits.commit``), so that ``warmup(live.log, actions=...)`` needn't guess. A backtest doesn't
-        read it."""
-        from .orders import SPLIT_OF
+        applied (``LiveSplits.commit``), and with dividends `_cash_of`, those each row paid, so that
+        ``warmup(live.log, actions=...)`` needn't guess. A backtest doesn't read them."""
+        from .orders import CASH_OF, SPLIT_OF
         out = super().log
         if self.signal.splits:
             out[SPLIT_OF] = np.array(self._log_of, dtype=object)
+        if self.signal.dividends is not None:
+            out[CASH_OF] = np.array(self._log_cash_of, dtype=object)
         return out
 
     def _warmup_state(self) -> tuple:
         logs, fields = super()._warmup_state()
-        return [*logs, self._log_of], fields
+        return [*logs, self._log_of, self._log_cash_of], fields
 
 
 class LivePanelStrategy(SplitsMixin, LivePanel):
     """A strategy with sleeves running live on many instruments (design 0004,
     D6/D7): one broker and sleeve per instrument, the account summed.
 
-    ``update`` returns a :class:`PanelStep`. A row may carry ``_delist=True``
+    ``update`` returns a :class:`PanelStep`; its intents and expected fills
+    carry the client order id (``id``; see ``weir.orders.Step``). A row may carry ``_delist=True``
     on an instrument's last bar (default False): its position is closed at
     that bar's close, and the instrument leaves the universe after the
     update. ``warmup`` returns a ``PanelResult``."""
+
+    def __init__(self, signal, stream, universe, clock=None):
+        super().__init__(signal, stream, universe, clock)
+        from .order_ids import program_fingerprint
+        self._fp = program_fingerprint(signal)
+        self._ids: dict = {}  # instrument -> its `order_ids.StrategyIds` (design 0031, D3)
+
+    def _ids_of(self, inst, known=True):
+        """The instrument's ids; not ``known`` once it took a bar whose step wasn't seen."""
+        if inst not in self._ids or not known:
+            from .order_ids import StrategyIds
+            self._ids[inst] = StrategyIds(self.signal, self._fp, inst, known)
+        return self._ids[inst]
+
+    def _restored(self, instruments, t, listing=None) -> None:
+        super()._restored(instruments, t, listing)
+        for inst in self._lanes:
+            self._ids_of(inst, known=False)
 
     def _check_sleeves(self) -> None:
         n = self.signal.sleeves
@@ -2082,7 +2703,14 @@ class LivePanelStrategy(SplitsMixin, LivePanel):
     def update(self, t, rows: dict) -> PanelStep:
         """One cross-section of finished bars; returns a :class:`PanelStep`."""
         from .orders import _step
-        out = self._checked_update(t, rows)
+        ticks_ = self._ticks
+        try:
+            out = self._checked_update(t, rows)
+        except BaseException:
+            if self._ticks != ticks_:  # a warning made an error, raised after the engine took the rows
+                for inst in rows:
+                    self._ids_of(inst, known=False)
+            raise
         names = self.signal.output_names
         steps, equity, cash = {}, NAN, NAN
         lanes = []
@@ -2097,10 +2725,14 @@ class LivePanelStrategy(SplitsMixin, LivePanel):
             nodes = self.signal.ir.nodes
             at = next(i for i, n in enumerate(nodes) if n.op == "broker")
             return lanes[0]._lanes[self._lane[inst]].kernels[at]._stale()
-        for inst, v in out.items():
+        n = len(out)
+        for k, (inst, v) in enumerate(out.items()):
             vals = self.signal._pad_values(dict(zip(names, map(float, v))))
             equity, cash = vals.pop("account_equity"), vals.pop("account_cash")
-            steps[inst] = _step(self.signal, vals, old=lambda inst=inst: old(inst))
+            steps[inst] = step = _step(self.signal, vals, old=lambda inst=inst: old(inst))
+            # the row's inputs as the log has them: its last rows are this cross-section's, in this order
+            self._ids_of(inst).step(int(self._last_us), step,
+                                    lambda k=k: {c: x[k - n] for c, x in self._log_cols.items()})
         return PanelStep(t, steps, equity, cash)
 
     def warmup(self, data, **events):
@@ -2119,8 +2751,17 @@ class LivePanelStrategy(SplitsMixin, LivePanel):
             bars = pd.DataFrame(s._pad(res).T, columns=s.bar_columns, index=long.index, copy=False)
             prices = long_prices(s, long, lambda: _quietly(s._prepare_panel, panel.LONG, data, dict(events)),
                                  _stream_engine(self._stream), seed, lambda: _replay_feed(s, data, events))
-            return PanelResult(bars, s, long, panel.grid(long), prices=prices,
-                               split=long.src.get(s.SPLIT_INPUT) if s.splits else None, seed=seed)
+            g = panel.grid(long)
+            result = PanelResult(bars, s, long, g, prices=prices,
+                                 split=long.src.get(s.SPLIT_INPUT) if s.splits else None, seed=seed,
+                                 dividend=long.src.get(s.CASH_INPUT) if s.dividends is not None else None)
+            for j, inst in enumerate(g.lanes):
+                rows = g.lane_rows(j)
+                self._ids_of(inst).feed(long.us[rows], {c: bars[c].to_numpy()[rows] for c in s.bar_columns
+                                                        if c not in ("account_equity", "account_cash")},
+                                        {c: np.asarray(long.src[c], dtype=float)[rows] for c, ty in s.inputs
+                                         if c in long.src and not ty.is_time and not ty.is_category})
+            return result
 
     def __repr__(self) -> str:
         return (f"<weir live panel strategy {self.signal.name}: {len(self._universe)} instruments in the universe, "
@@ -2133,21 +2774,26 @@ class Intent:
     """An order to send for the next open: ``qty`` signed units (positive
     buys), ``weight`` the target weight it came from (after the cap, the
     long-only clip and the cash buffer; 0 for a liquidation), and ``reason``
-    (``"rebalance"`` or ``"liquidation"``)."""
+    (``"rebalance"`` or ``"liquidation"``). ``id`` is the client order id to
+    send it under (design 0031, D3): the same in ``backtest(live.log)``. None
+    when it isn't known (an order from before ``load_state``)."""
     qty: float
     weight: float
     reason: str = "rebalance"
+    id: str | None = None
 
 
 @dataclass(frozen=True)
 class Fill:
     """A fill the backtest books: ``qty`` signed units at ``price`` (slippage
     and half spread included), ``cost`` its commission, and ``reason``
-    (``"rebalance"``, ``"liquidation"`` or ``"delist"``)."""
+    (``"rebalance"``, ``"liquidation"`` or ``"delist"``). ``id`` is the
+    client order id of the order it fills (``Intent.id``)."""
     qty: float
     price: float
     cost: float
     reason: str
+    id: str | None = None
 
 
 @dataclass
@@ -2214,6 +2860,8 @@ class LivePortfolio(SplitsMixin, LivePanel):
         self._held: dict = {}      # instrument -> units held after the last update (absent ones keep theirs)
         self._sent: dict = {}      # instrument -> Intent of the last update
         self._stopped = False
+        from .order_ids import PortfolioIds
+        self._ids = PortfolioIds(signal)  # design 0031, D3
 
     def _default(self, name):
         from .portfolio import Portfolio
@@ -2227,7 +2875,10 @@ class LivePortfolio(SplitsMixin, LivePanel):
             out = self._checked_update(t, rows)
         except BaseException:
             if self._ticks != ticks_:  # a warning made an error, raised after the engine took the rows
+                was = self._stopped
                 self._read_state()
+                at = int(self._last_us)
+                self._ids.go_on(at, self._sent, self._stopped, stopped_at=None if was else (at, 0))
             raise
         names = self.signal.output_names
         nl = len(PORTFOLIO_LANE_OUTPUTS)
@@ -2247,7 +2898,9 @@ class LivePortfolio(SplitsMixin, LivePanel):
             self._stopped = account["stopped"] == 1.0
         missed = [inst for inst in self._sent if inst not in fills]
         self._sent = self._intents(values)
-        return PortfolioStep(t, values, account, dict(self._sent), fills, delists, missed)
+        step = PortfolioStep(t, values, account, dict(self._sent), fills, delists, missed)
+        self._ids.step(int(self._last_us), step)
+        return step
 
     def _intents(self, values) -> dict:
         """The orders waiting for the next open: each present lane's ``order``,
@@ -2279,7 +2932,14 @@ class LivePortfolio(SplitsMixin, LivePanel):
             result = PortfolioResult(bars, self.signal, g.t, g.lane, list(g.lanes), long.level0, held=held,
                                      opening=opening,
                                      **self.signal._split_inputs(long.src))
+        was = self._stopped
         self._read_state()
+        steps, stopped_at = len(g.first_rows), None
+        if self._stopped and not was:  # it went bust in these rows: the first such step is its liquidation's
+            k = int(np.argmax(bars["stopped"].to_numpy()[g.first_rows] == 1.0))
+            stopped_at = (int(long.us[g.first_rows[k]]), steps - 1 - k)
+        if steps:
+            self._ids.go_on(int(self._last_us), self._sent, self._stopped, steps, stopped_at)
         return result
 
     def _restored(self, instruments, t, listing=None) -> None:
@@ -2288,6 +2948,7 @@ class LivePortfolio(SplitsMixin, LivePanel):
         the fills of the intents sent before it."""
         super()._restored(instruments, t, listing)
         self._read_state()
+        self._ids.go_on(None if t is None else int(self._last_us), self._sent, self._stopped)
 
     def _read_state(self) -> None:
         """The holdings and the intents waiting to fill, from the portfolio's
@@ -2482,11 +3143,11 @@ class Assembler:
                 self._drop(inst, o.t, row, now)
 
     def _with_split(self, row) -> dict:
-        """``row`` as ``push`` checks it: a program that splits may leave ``_split`` out."""
-        from .orders import SPLIT_INPUT
-        if not getattr(self.live.signal, "splits", False) or not hasattr(row, "keys") or SPLIT_INPUT in row:
+        """``row`` as ``push`` checks it: a program that splits may leave ``_split`` (and ``_cash``) out."""
+        from .orders import SPLIT_INPUT, action_inputs
+        if not hasattr(row, "keys"):
             return row
-        return {**row, SPLIT_INPUT: 1.0}
+        return {**{n: 1.0 if n == SPLIT_INPUT else 0.0 for n in action_inputs(self.live.signal)}, **row}
 
     def _due(self, now) -> bool:
         """Has the open timestamp's deadline passed? One that waits for a row's ``_split`` has no deadline."""
@@ -2589,7 +3250,7 @@ def _read_state(state) -> bytes:
 
 
 def load_state(signal, state, *, universe=None, instruments=None, t=None, engine: str | None = None, clock=None,
-               listing=None, contracts=None):
+               listing=None, contracts=None, instrument=None):
     """A live signal or strategy restored from a snapshot (design 0006, D7):
     the counterpart of ``live.save_state(...)``. It continues bit for bit as
     the live object that saved the state would have, without replaying history.
@@ -2619,7 +3280,10 @@ def load_state(signal, state, *, universe=None, instruments=None, t=None, engine
     A futures program's state (design 0038, phase 3) restores as a
     ``weir.futures.LiveChain`` on ``contracts``, the contract table the saved
     live object ran on (``live(contracts=)``; the program's own by default).
-    ``contracts`` is provisional, as ``futures=`` is."""
+    ``contracts`` is provisional, as ``futures=`` is.
+
+    ``instrument`` names a single instrument's strategy, as for ``live``: the
+    restored orders' ids are made with it."""
     from .compiler import _engine
     data = _read_state(state)
     if getattr(signal.ir, "futures", None) is not None:
@@ -2636,24 +3300,35 @@ def load_state(signal, state, *, universe=None, instruments=None, t=None, engine
             if instruments is not None or t is not None or listing is not None:
                 raise TypeError("`instruments=`, `t=` and `listing=` are for a live panel's state: pass `universe=` "
                                 "too")
-            live = signal.live(engine=engine, clock=clock)
+            live = signal.live(engine=engine, clock=clock, **({} if instrument is None else {"instrument": instrument}))
             live._stream = program.restore(data)
             live._row = int(live._stream.ticks)
+            if signal.ir.adjusted:
+                live._events.restored = data
             return live
+        if instrument is not None:
+            raise TypeError("`instrument=` names a single instrument's strategy; a live panel has `instruments=`")
         live = signal.live(universe=universe, engine=engine, clock=clock)
         live._stream = program.restore_panel(data)
     except WrongProgramError as e:
         raise _explained(signal, e) from None
     live._restored(instruments, t, listing)
+    if signal.ir.adjusted:
+        live._events.restored = data
     return live
 
 
 def _explained(signal, e: "WrongProgramError") -> "WrongProgramError":
-    """``e``, explained when the snapshot is this program's as 0.6.0 named it: from before a program's
-    calendar fields (their time zone or calendar) were part of its identity (LUC-115)."""
+    """``e``, with what to do about it. A snapshot of this program as 0.6.0 named it is told apart: from before a
+    program's calendar fields (their time zone or calendar) were part of its identity (LUC-115)."""
     legacy = signal.ir.legacy_fingerprint()
     if legacy is None or e.found != legacy:
-        return e
+        if e.found == e.expected:
+            return e
+        return WrongProgramError(e.expected, e.found, (
+            f"{e}. If the signal and its parameters are the same and you upgraded Weir, the new version compiles it to "
+            f"another program: restart the stream by replaying its history, `live = signal.live(...)`, then "
+            f"`live.warmup(log)`"))
     return WrongProgramError(e.expected, e.found, (
         f"the snapshot was saved by Weir 0.6.0, before a program's calendar fields (which ones it reads, and their "
         f"time zone) were part of its identity: 0.6.0 couldn't tell this program from one reading other fields "

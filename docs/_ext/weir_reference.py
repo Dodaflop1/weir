@@ -16,7 +16,7 @@ are not committed, so they can't go stale:
   export in no group, a name in two groups, or a group naming something that
   isn't exported fails the build. Each entry has a permanent anchor, its name
   (``/reference/operators/#ema``, D14).
-* **Submodules:** the public names of the nine public submodules
+* **Submodules:** the public names of the public submodules
   (``SUBMODULES``), and what is private (``PRIVATE_ATTRIBUTES``; design
   0042, D1 and D2). A name that is gone, a module whose
   ``__all__`` says otherwise, or a module of the package that is neither public
@@ -78,7 +78,8 @@ GROUPS: list[tuple[str, str, list[str]]] = [
     ("Defining signals", "The decorator, what it returns, and the program it compiles to.",
      ["signal", "Signal", "LiveSignal", "IR", "Expr", "engine", "load_state"]),
     ("Unit annotations", "The types a signal's inputs and output are annotated with.",
-     ["Price", "Volume", "Notional", "Ratio", "Bool", "Category", "AdjustedPrice", "AdjustedVolume", "Time",
+     ["Price", "Volume", "Notional", "Ratio", "Bool", "Category", "AdjustedPrice", "AdjustedVolume",
+      "BackAdjustedPrice", "Time",
       "Duration"]),
     ("Lags and changes", "", ["lag", "lead", "diff", "pct_change", "log_return"]),
     ("Rolling windows", "Statistics over the last `n` rows, or over a time window `t`.",
@@ -111,15 +112,17 @@ GROUPS: list[tuple[str, str, list[str]]] = [
     ("Portfolios", "", ["portfolio", "Portfolio", "Weights", "PortfolioResult"]),
     ("Research and data checks", "",
      ["sweep", "SweepResult", "dataset", "Dataset", "Returns", "check_data", "CheckReport", "research"]),
+    ("Training sets", "Features and labels for a model, from one function that keeps them apart.",
+     ["training_set", "TrainingSet"]),
     ("Errors and snapshots", "",
      ["WeirError", "WeirWarning", "EngineWarning", "explain_error", "SnapshotError", "WrongProgramError",
       "WrongKindError", "UnsupportedVersionError", "CorruptSnapshotError", "TruncatedSnapshotError"]),
-    ("Submodules", "Imported with the package: `from weir import ta`.", ["ta", "margin", "actions"]),
+    ("Submodules", "Imported with the package: `from weir import ta`.", ["ta", "margin", "actions", "labels", "ml"]),
 ]
 
 PROVISIONAL = "**Provisional.** "   # how a provisional submodule's intro starts
 
-# The nine public submodules (design 0042, Appendix A; `run` and `ledger` were added later): (module, intro, public names).
+# The public submodules (design 0042, Appendix A, and those added later): (module, intro, public names).
 # `None` means its `__all__`.
 SUBMODULES: list[tuple[str, str, list[str] | None]] = [
     ("research", "Judging a signal or a backtest, outside `@signal`.",
@@ -129,9 +132,11 @@ SUBMODULES: list[tuple[str, str, list[str] | None]] = [
     ("ta", "TradingView-style indicators.", None),
     ("margin", "Perpetual funding as a column of the bars.", ["funding_per_bar"]),
     ("actions", "Splits, dividends and rolls for adjusted prices.",
-     ["events", "unadjust", "split_column", "from_factor"]),
+     ["events", "unadjust", "split_column", "cash_column", "from_factor"]),
     ("account_rules", "A prop firm's evaluation rules, for `@strategy(account_rules=)`.",
      ["AccountRules", "DailyLoss", "MaxDrawdown", "before_close"]),
+    ("labels", "Labels for a `@training_set`.", None),
+    ("ml", "Training data for a model, and splits whose labels don't leak.", None),
     ("calendars", "Daily bars put on a calendar's sessions. `Calendar` itself is in `weir`.", ["restamp_daily"]),
     ("futures", PROVISIONAL + "The names below, `futures=` and what needs it (`roll_costs=`, `roll_fill=`, "
      "`contracts=`, `with_futures()`, `Margin.per_contract()`) may change in a 1.x feature release, with a changelog entry. Saved "
@@ -141,6 +146,11 @@ SUBMODULES: list[tuple[str, str, list[str] | None]] = [
     ("ledger", "Tracked datasets (`weir.dataset`): whether a plain frame of their rows is recorded too.", ["recognise"]),
     ("run", PROVISIONAL + "Paper trading. The names below, `weir run` and `weir replay` may change in a 1.x feature "
      "release, with a changelog entry. So may the files a run writes.", None),
+    ("reconcile", PROVISIONAL + "Real fills against the model's; it may change in a 1.x feature release, with a "
+     "changelog entry. `weir.reconcile` is the module: its function is "
+     "`weir.reconcile.reconcile`.", None),
+    ("reconcile_adapters", PROVISIONAL + "Files exported from a broker, as a fill record for `weir.reconcile`; it "
+     "may change in a 1.x feature release, with a changelog entry.", None),
 ]
 
 # How a private module's docstring says so.
@@ -154,11 +164,11 @@ _COMPILED = ("fn", "event_inputs", "output_type")
 PRIVATE_ATTRIBUTES: dict[str, tuple] = {
     "IR": (ALL_BUT, "to_text"),
     "Expr": ("op", "args", "params", "ty", "coef", "level", "dev", "gate", "in_step", "clocks", "loc", "out_types",
-             "restated", "scan"),
+             "restated", "scan", "horizon", "leads", "pinned"),
     "Signal": _COMPILED,
-    "Strategy": (*_COMPILED, "costs_used", "DELIST_INPUT", "ENTRY_INPUT", "MARGIN_CLOSE", "ROLL_INPUTS",
+    "Strategy": (*_COMPILED, "costs_used", "CASH_INPUT", "DELIST_INPUT", "ENTRY_INPUT", "MARGIN_CLOSE", "ROLL_INPUTS",
                  "SPLIT_INPUT", "TIME_INPUT"),
-    "Portfolio": (*_COMPILED, "DELIST_INPUT", "SPLIT_INPUT", "TIME_INPUT"),
+    "Portfolio": (*_COMPILED, "CASH_INPUT", "DELIST_INPUT", "SPLIT_INPUT", "TIME_INPUT"),
     "Calendar": (ALL_BUT, "session", "exchange"),   # its constructors, with Calendar(...) itself
     "TimeTable": (ALL_BUT,),                        # by_time(...) makes one
     "Capacity": ("params",),
@@ -189,6 +199,8 @@ PRIVATE_ATTRIBUTES: dict[str, tuple] = {
     "run.FollowBars": ("ended", "files", "format", "given", "grid", "instrument", "live", "name", "path", "poll",
                        "replaced", "subscribe", "time", "time_given", "torn", "unfinished", "unsure"),
     "run.PaperBroker": ("book", "executions", "name"),
+    "reconcile.Fills": ("rows",),
+    "reconcile.SimBroker": (ALL_BUT, "fills"),
 }
 SHOWN_AS = {
     "units.Type": "a unit, such as `Price` or `Price(tick=0.01)`",
@@ -465,7 +477,7 @@ def private_section() -> list[str]:
            "Everything else is private, and may change in any release:", "",
            "- **Other modules**, such as `weir.orders` or `weir.engine_py`. Write `from weir import Costs`, not "
            "`from weir.orders import Costs`.",
-           "- **Other names in the nine submodules**, and any other name that starts with an underscore.",
+           "- **Other names in the public submodules**, and any other name that starts with an underscore.",
            "- **The class of an object Weir returns, when `weir` doesn't export it** (`weir.live.LivePanel`, for one). "
            "The object's attributes are public.",
            "- **Text:** the wording of warnings and errors, `repr`, what `explain()` prints, and pickles.",
@@ -481,7 +493,7 @@ def private_section() -> list[str]:
 def submodules_page(weir) -> str:
     check_submodules(weir)
     out = ["# Submodules", "",
-           "`weir` exports most of what you need: see [Operators](operators.md). These nine submodules hold the rest "
+           "`weir` exports most of what you need: see [Operators](operators.md). These submodules hold the rest "
            "of the public API. Each public name is here with its signature and docstring, generated from the code when "
            "the site is built. An entry's address is permanent: `submodules/#research.stats`.", ""]
     out += [f"- [`weir.{mod}`](#weir{mod})" + (" (provisional)" if intro.startswith(PROVISIONAL) else "")
@@ -532,11 +544,12 @@ class ExampleError(Exception):
 
 
 def run_example(path: str, code: str) -> tuple[str, str]:
-    """Run an example file; return ("error" | "warning", the report it produced).
+    """Run an example file; return ("error" | "warning" | "check", the report it produced).
 
     The file runs in this process under its own name (``W0101.py``), so a
     report's location line reads ``--> W0101.py:5:12``. Raises ``ExampleError``
-    unless it raises ``WeirError`` with exactly ``code``, or warns with
+    unless it raises ``WeirError`` with exactly ``code``, warns with ``code``,
+    or stops at a ``weir.check_data(..., strict=True)`` that finds exactly
     ``code``. Its printed output is discarded.
     """
     weir = import_weir()
@@ -561,6 +574,9 @@ def run_example(path: str, code: str) -> tuple[str, str]:
                     raise ExampleError(f"{name} raised {', '.join(e.codes)}, not {code}:\n{e}") from None
                 return "error", render_all(e.diagnostics, color=False).strip("\n")
             except Exception as e:
+                if (isinstance(e, ValueError) and str(e).startswith("weir.check_data found:")
+                        and set(re.findall(r"^  (W\d{4}): ", str(e), re.M)) == {code}):
+                    return "check", f"ValueError: {e}"
                 raise ExampleError(f"{name} raised {type(e).__name__}, not WeirError {code}: {e}") from e
     finally:
         os.chdir(old_cwd)
@@ -616,7 +632,7 @@ def diagnostic_page(code: str, explanation: str, example: tuple[str, str, str] |
     if example is not None:
         source, kind, report = example
         out += ["## Example", "", "```python", source.rstrip("\n"), "```", "",
-                "fails to compile with:" if kind == "error" else "warns:", "",
+                {"error": "fails to compile with:", "check": "raises:"}.get(kind, "warns:"), "",
                 "```text", report, "```", ""]
     elif no_example:
         out += ["## Example", "", f"None yet: {no_example}", ""]

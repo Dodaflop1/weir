@@ -145,8 +145,9 @@ class Snapshot:
     held: dict
 
 
-def read(run_dir: str, strategy, fingerprint: int, engine: str, single: bool) -> Snapshot:
-    """The run's snapshot. Raises ``Unusable``, saying why."""
+def read(run_dir: str, strategy, fingerprint: int, engine: str, single: bool,
+         instrument: str | None = None) -> Snapshot:
+    """The run's snapshot, ``instrument`` a single one's name, else None. Raises ``Unusable``, saying why."""
     from ..live import load_state
     from ..snapshot import SnapshotError
     step, day = _read(os.path.join(run_dir, STEP)), _read(os.path.join(run_dir, DAY))
@@ -154,7 +155,8 @@ def read(run_dir: str, strategy, fingerprint: int, engine: str, single: bool) ->
         if sha256(os.path.join(run_dir, f"{name}.csv"), int(length)) != digest:
             raise Unusable(f"{name}.csv was changed since {day['day']} began")
     try:
-        panel = {} if single else {"universe": step["universe"], "instruments": step["instruments"], "t": step["t"]}
+        panel = {"instrument": instrument} if single else {
+            "universe": step["universe"], "instruments": step["instruments"], "t": step["t"]}
         live = load_state(strategy, base64.b64decode(step["engine_state"]), engine=engine, **panel)
     except SnapshotError as e:
         raise Unusable(f"{STEP} was refused: {e}") from None
