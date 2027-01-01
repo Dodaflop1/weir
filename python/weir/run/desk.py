@@ -74,6 +74,7 @@ class _Instrument:
     lacking: int | None = None    # when the position was first seen to be short of its stop
     mended: bool = False          # whether the stop was placed again since then
     unknown: int | None = None    # when it was first seen to need a stop whose level nobody gave; 0 once that is said
+    began: int | None = None      # when the position the book holds began
     queued: bool = False          # an order that opens waits for older ones to be over: it is sent between two steps
     closes: bool = False          # a halt closes it
     guard: Order | None = None    # the last stop sent for the position the book holds
@@ -150,6 +151,8 @@ class Desk:
         self.first_equity = self.session_equity = self.session = self.last_equity = None
         self.limits = None        # the run's, for what is really sent and for the venue's equity
         self.stops = False        # the strategy gives its positions stops
+        self.doubt = False        # the run's own count of its positions can't be trusted: a halt closes none by itself
+        self.cleared = None       # when the last halt was cleared
         self.shut = False         # a halt: nothing that opens is sent
         self.names: set = set()   # the run's instruments, which nothing else may trade on a dedicated account
         self.told_of: set = set()  # the absent orders that were told
@@ -194,6 +197,7 @@ class Desk:
             if not self.behind:
                 self._naked(x)
                 self._trouble(x)
+                self._orphaned(x)
                 self._arrange(x, between=True)
                 self._eased(x)
 
@@ -252,7 +256,10 @@ class Desk:
     def _fill(self, x, oid, said) -> None:
         q = said[4]
         signed = q if said[3] == "buy" else -q
+        side = _sign(ZERO if x.flat(x.book) else x.book)
         x.book += signed
+        if _sign(ZERO if x.flat(x.book) else x.book) != side:
+            x.began = said[2]
         self.filled[oid] = self.filled.get(oid, ZERO) + q
         x.fresh.append((oid.partition(".")[0], said[2], signed))
         x.most = max(x.most, abs(x.book))
@@ -382,8 +389,37 @@ class Desk:
         self.run._event("unprotected", x.t, x.name, f"{_text(x.book)} of {x.name} IS WITHOUT ITS STOP: {why}")
         return why
 
+    def _unkept(self, x) -> bool:
+        """Whether a strategy that gives stops never gave this position's, and nothing else is about to close it: its
+        entry filled as the run halted. One the strategy holds without a stop, by its latest step, has none to miss."""
+        side = _sign(ZERO if x.flat(x.book) else x.book)
+        if not side or not self.stops or x.guard is not None:
+            return False
+        away = [o for o in x.wants if o["side"] == _side(-side)]
+        return not any(o["type"] == "stop" and o["reason"] != "entry" for o in away) and (
+            _sign(x.model) != side or any(o["type"] == "market" for o in away)) and not any(
+            o.instrument == x.name and o.type == "market" and o.reduce_only and i not in self.cancelled
+            and i not in self.unsure for i, o in self.open.items())
+
+    def _close_unkept(self, x) -> None:
+        x.closes, x.refused, x.dropped = True, set(), {}
+        self.run._event("flatten", None, x.name)
+        self.run._event("unprotected", x.t, x.name, f"{_text(x.book)} of {x.name} HAS NO STOP YET: its entry filled as "
+                        "the run halted, so it is closed")
+
+    def _orphaned(self, x) -> None:
+        """A position that an entry opened before the last halt was cleared, told only now: it is closed as that halt
+        would have."""
+        if self.cleared is not None and not self.doubt and not x.closes and x.began is not None and (
+                x.began < self.cleared) and self._unkept(x):
+            self._close_unkept(x)
+            if x.joined:
+                self._leave(x, "its entry filled as the run halted")
+
     def _eased(self, x) -> None:
         """A gap that was closed before its time was up is over: a new one has its own."""
+        if x.closes and not self.shut and x.flat(x.book):
+            x.closes = False  # what a halt left is closed
         if not x.naked and not x.mended and self._there(x) >= abs(x.book) - SAME * x.most:
             x.lacking = None
 
@@ -1227,7 +1263,7 @@ class Desk:
     def halt(self, flatten, wait_s: float, events, t: int, step: bool = False,
              trust: bool = True) -> tuple:
         """Open nothing more: cancel the entries, see that each position has its stop, and close those that ``flatten``
-        names (True: all). ``step``: the latest step isn't dealt with yet, so what it closes is sent too.
+        names (True: all), or that have no stop yet, as their entry just filled. ``step``: the latest step isn't dealt with yet, so what it closes is sent too.
         ``trust``: the book is known to be right, so a position whose stop the venue doesn't take is closed. Gives what
         became of it in words, and whether it was all done; if not, the next start or ``weir halt`` tries again.
         ``events(seconds)`` is the broker's next events. One instrument's failure doesn't keep the others open."""
@@ -1252,6 +1288,7 @@ class Desk:
         while True:
             self.again, sent = False, len(self.sent)
             for x in self.instruments.values():
+                trust = trust and not self.doubt
                 if trust and not x.closes and self._bared(x):
                     x.closes, x.refused, x.dropped = True, set(), {}
                     self.run._event("flatten", None, x.name)
@@ -1259,6 +1296,9 @@ class Desk:
                     self._trying(problems, x.name, self._arrange, x)
                 else:
                     self._trying(problems, x.name, self._protect, x)
+                if trust and not x.closes and self._unkept(x):
+                    self._close_unkept(x)
+                    self._trying(problems, x.name, self._arrange, x)
             for i in left():
                 if i not in self.cancelled and not self.open[i].reduce_only:
                     self._trying(problems, i, self._cancel, self.working.get(i) or _Working(self.open[i], ZERO))
@@ -1345,6 +1385,11 @@ class Desk:
         """The orders of the last step, as the record has them, for a halt that is finished without the strategy."""
         for o in orders:
             self.of(o["instrument"]).wants.append(o)
+
+    def holds(self, models) -> None:
+        """The strategy's positions after the last step, likewise."""
+        for name, q in models.items():
+            self.of(name).model = Decimal(decimal_text(q))
 
     # --- a restart (§3.3) -----------------------------------------------------------------------
     def restore(self, events: list, fills: list) -> None:

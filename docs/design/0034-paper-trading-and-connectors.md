@@ -572,6 +572,7 @@ Technical choices, not owner decisions:
 37. **Beside other positions on the account a stop that filled can't be told from one that is gone.** It isn't put back, since it could close what others hold. The run says so once (`untold`), and warns with W0985 that the position may be without its stop. It doesn't halt: decision 6 closes nothing in doubt.
 38. **A position whose stop nobody knows is told, not closed.** A strategy that uses stops can end a position at the first step after its entry filled, before it gave the stop. If the order that closes it hasn't filled after five seconds, the run warns (W0985), once for a position, and goes on. So too when the venue refused that order. Of the account rules (0037) only `daily_loss` and `max_drawdown` give a stop.
 39. **A cancel is sent again after five seconds** if the venue still lists the order: one that came before its order did nothing.
+40. **What decision 10 covers.** A position of a strategy that gives stops, for which none is known as the run halts, and which no order on its way closes. That is an entry that filled a moment before the halt, during it, or is told only afterwards, to the next start, to one that clears the halt or to `weir halt`; what filled of it is closed and the rest cancelled. It is also one whose closing order the venue refused before the strategy gave a stop. A position that the strategy holds without a stop, by its latest step, is left alone. The manifest says whether the strategy gives stops (`stops`), for `weir halt`. A run that goes on after the halt stands aside in that instrument until the strategy is flat too.
 
 ### Owner's decisions, 31 December 2026
 
@@ -588,6 +589,7 @@ The choices are the owner's. How they are worded, here and in the guides, is sti
 | 7 | Other positions and orders on the account | One run per account and instrument, checked at the start. `dedicated=True` is the default, so something unexpected later halts the run. |
 | 8 | `unprotected` and `differs` | They are warnings too, W0985 and W0986. |
 | 9 | A reversal | Two orders, one that closes and one that opens. The old stop stays until the first has filled. |
+| 10 | An entry that fills while the run halts, before its stop is known | It is closed at once. Not after a halt of decision 6: then it stays open, with W0985. |
 
 ### What protects a position, state by state
 
@@ -612,7 +614,7 @@ The last stop sent for a position is kept with its level, also over a restart, a
 1. **A loss inside a bar.** Limits are looked at when a bar closes.
 2. **A position whose stop the venue won't take, and that it won't let the run close.** The halt says `WITHOUT A STOP AT THE VENUE`.
 3. **A venue that refuses a stop only after the run is over.** A halt listens for about a second after it placed one.
-4. **An entry that fills just as an ordinary stop cancels it,** or as the run halts. It has no stop until the run goes on, and the record says so; a halt also warns (W0985).
+4. **An entry that fills just as an ordinary stop cancels it.** It has no stop until the run goes on, and the record says so. One that fills as the run halts is closed (decision 10), unless the run's own count is in doubt: then it stays open, with W0985.
 5. **Anything else in the run's instruments, with `dedicated=False`.** Positions and reduce-only orders are the whole account's: an order that closes the run's position and its stop can both fill, and sell what others hold. A lost report can keep an instrument from opening anything (`untold`). Two runs of the same program on the same instrument even share order ids. A venue's own dead man's timer is the account's in any case, and so is the equity the loss limits read.
 6. **An entry that fills far from the close it was decided on.** Its value is worked out at that close.
 7. **A connector that fails with an error other than a lost connection.** The process ends, not halted, with its stops still at the venue.

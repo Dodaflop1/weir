@@ -1148,8 +1148,11 @@ The strategy gives the position a stop, and the broker doesn't have it. Either
 the broker refused the stop, or ended it four times within one bar, or its list
 of open orders lacked the stop, or a part of it, for five seconds and placing it
 again didn't help. The run then halts (W0947) and closes that position. Or the
-run halted for another reason and couldn't place the stop, or doesn't know its
-level yet.
+run halted for another reason and couldn't place the stop.
+
+An entry that fills while the run halts has no stop yet, and is closed at once.
+It is left open, with this warning, only if the broker refuses to close it, or
+if the run halted because the broker's reports or the account don't add up.
 
 The strategy may also have ended a position before it gave it a stop, and the
 order that closes it hasn't filled within five seconds, or the broker refused

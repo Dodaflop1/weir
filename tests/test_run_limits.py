@@ -573,7 +573,8 @@ class WaysPast(Halts):
                 self.assertEqual(sim._units["A"], 0 if flatten else 100)
 
     def test_a_fill_that_crosses_the_halt(self):
-        """The cancel is on its way as the entry fills: the halt waits for the venue's word, and closes what came."""
+        """The cancel is on its way as the entry fills: the halt waits for the venue's word, and closes what came. Its stop isn't
+        known yet, so it is closed without ``flatten`` too (the owner's decision 10; design 0034, §15)."""
         for flatten in (False, True):
             sim = Pieces(told_bars(12, {3: 1}), bar=BAR, pieces={"entry": [60]}, wait=1,
                          faults=weir.run.Faults(latency="6min"))
@@ -584,11 +585,9 @@ class WaysPast(Halts):
             with mock.patch.object(runner_module, "CLOSING_S", 3600.0), self.assertRaises(Halted) as e:
                 quiet(run.until_end)
             self.assertEqual([o for o in sim._orders.values() if not o.order.reduce_only], [])
-            if flatten:
-                self.assertEqual(sim._units["A"], 0, str(e.exception))
-            else:
-                self.assertIn("60 of A WITHOUT A STOP", str(e.exception))
-                self.assertEqual(sim._units["A"], 60)
+            self.assertEqual(sim._units["A"], 0, str(e.exception))
+            self.assertEqual([x.side for x in sim.executed], ["buy", "sell"])
+            self.assertEqual([x["instrument"] for x in events_of(run.run_dir, "flatten")], [""] if flatten else ["A"])
 
     def test_an_exit_on_its_way_is_left_alone(self):
         """A halt without ``flatten`` cancels nothing that makes a position smaller."""

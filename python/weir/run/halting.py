@@ -76,6 +76,24 @@ def unfinished(events, run_dir):
         0] in CLOSING or frozenset(names)
 
 
+def cleared(events) -> int | None:
+    """When the last halt was cleared. A start may write its first events before it knows the time: the next one has it."""
+    i = max((k for k, e in enumerate(events) if e["event"] == "clear_halt"), default=None)
+    if i is None:
+        return None
+    return next((int(e["at"]) for e in [*events[i:], *reversed(events[:i])] if e["at"]), None)
+
+
+def doubtful(events) -> bool:
+    """Whether the run was halted, and not cleared since, because its own count of its positions may be wrong."""
+    for e in reversed(events):
+        if e["event"] == "clear_halt":
+            return False
+        if e["event"] == "halt" and e["detail"].partition(":")[0] in DOUBTFUL:
+            return True
+    return False
+
+
 def _events(run_dir) -> list:
     rows = Reader(os.path.join(run_dir, "events.csv"), EVENT_COLUMNS).read()
     return [dict(zip(EVENT_COLUMNS, r)) for r in rows]
@@ -253,6 +271,10 @@ class _Hand:
         desk.recall(last_orders(self.dir, self.manifest["run"]["universe"]))
         events = [dict(zip(EVENT_COLUMNS, r)) for r in self.events.rows]
         desk.restore(events, self.fills.rows)
+        desk.stops |= self.manifest["broker"].get("stops", False)
+        desk.holds(models(self.dir, self.manifest))
+        desk.doubt = doubtful(events)
+        self.desk = desk
         last = max((int(e["t"]) for e in events if e["event"] == "sent"), default=0)
         steps = _last_step(self.dir)
 
@@ -308,6 +330,7 @@ class _Hand:
 
     def _halt(self, limit, detail, t=None, **_) -> None:  # it is halting already
         self._event("notice", t, "", detail)
+        self.desk.doubt |= limit in DOUBTFUL
 
 
 # --- the model's positions ---------------------------------------------------------------
@@ -338,6 +361,15 @@ def last_orders(run_dir, universe) -> list:
 
 def positions(run_dir, manifest) -> list:
     """The strategy's open positions after the last step, with each one's last close: ``[(t, instrument, words)]``."""
+    return [(t, inst, f"the model holds {q}" + close) for t, inst, q, close in _held(run_dir, manifest)]
+
+
+def models(run_dir, manifest) -> dict:
+    """The strategy's open positions after the last step, by instrument."""
+    return {inst: float(q) for _, inst, q, _ in _held(run_dir, manifest)}
+
+
+def _held(run_dir, manifest) -> list:
     column = "units" if manifest["program"]["kind"] == "portfolio" else "position"
     out, seen = [], set()
     folder = os.path.join(run_dir, "outputs")
@@ -360,7 +392,7 @@ def positions(run_dir, manifest) -> list:
                 closes = {(b[0], b[1]): b for b in bars.read()}
                 at = bars.header.index("close")
             bar = closes.get((r[0], r[1]))
-            out.append((int(r[0]), r[1], f"the model holds {r[i]}" + ("" if bar is None else f", last close {bar[at]}")))
+            out.append((int(r[0]), r[1], r[i], "" if bar is None else f", last close {bar[at]}"))
         if seen >= want:
             break
     return sorted(out)

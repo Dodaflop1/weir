@@ -32,7 +32,7 @@ from .contract import BarSource, Broker
 from .follow import FollowBars
 from .errors import BrokerError, DataError, Halted, ParityError, Refused, WriteError
 from .feed import Feed, call, came_back
-from .halting import CLOSING, DOUBTFUL, answered, asked, halted, last_orders, positions, unfinished
+from .halting import CLOSING, DOUBTFUL, answered, asked, cleared, doubtful, halted, last_orders, models, positions, unfinished
 from .journal import (BARS_VERSION, FORMAT, MANIFEST, OURS, OVER, Journal, Lock, Reader, begun, day_of, in_warmup,
                       read_manifest, writing)
 from .limits import PURE, Limits, Sessions, Watch
@@ -478,7 +478,8 @@ class Runner:
                          "tz": self.source.tz, "time": self.source.time_given,
                          "named": self.source.instrument is not None,
                          "instrument": self.name if self.single else None},
-                "broker": {"name": self.broker.name, **({} if self._paper else self._broker_table)},
+                "broker": {"name": self.broker.name, **({} if self._paper else {
+                    **self._broker_table, "stops": self._desk.stops})},
                 **({} if self.limits is None else {"limits": self.limits._table()}),
                 **({} if history is None else {"warmup": {
                     "bars": history.name,
@@ -756,8 +757,14 @@ class Runner:
             answered(d)
         if not self._paper:
             self._back_at_the_broker(events)
+            desk = self._desk
+            desk.cleared = self._time() if clear_halt else cleared(events)
+            desk.doubt = clear_halt and doubtful(events)
             if clear_halt:
-                self._desk.let_go()
+                desk.let_go()
+            for x in list(desk.instruments.values()):
+                desk._orphaned(x)
+            desk.doubt = False
         if self._tripped is not None:  # before anything of that step is sent
             trip = self._tripped
             self._halt(trip.limit, trip.detail, trip.t, step=not self._paper)
@@ -780,6 +787,8 @@ class Runner:
             with contextlib.suppress(ConnectionError, TimeoutError):  # what can't be reached is told by the halt
                 self._desk.refresh()
             self._desk.recall(last_orders(self.run_dir, self.universe))
+            self._desk.holds(models(self.run_dir, self._halt_table()))
+            self._desk.doubt = doubtful(events)
             self._act(flatten, max((int(e["t"]) for e in events if e["event"] in ("halt", "sent") and e["t"]),
                                    default=0))
 
@@ -1522,6 +1531,8 @@ class Runner:
         all), and ``step`` says that the latest step's orders aren't sent yet."""
         if self._halting:  # what comes back while it halts
             self._event("notice", t, "", detail)
+            if not self._paper:
+                self._desk.doubt |= limit in DOUBTFUL
             return
         self._halting = True
         request = asked(self.run_dir) or {"flatten": False}  # one that wasn't read yet: it may ask for more
