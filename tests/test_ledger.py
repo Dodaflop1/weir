@@ -1150,8 +1150,7 @@ class TypesOfTime(Held):
                     ds = self.track(bars(24 * 12).set_axis(index), freq=freq)
                     part = ds.between("2024-03-11 04:00", "2024-03-15")
                     got = [set(x._grid().labels(x._rows.us, index.tz)) for x in (part, ds)]
-                    if not (freq == "3D" and tz):  # several days with a zone: pandas' own calendar, from the first row
-                        self.assertLessEqual(*got)
+                    self.assertLessEqual(*got)
                     self.assertGreater(len(got[0]), 1)
                     shutil.rmtree(self.side)
 
@@ -1183,28 +1182,81 @@ class TypesOfTime(Held):
             self.assertEqual(kw, {"origin": origin})
             self.assertNotIsInstance(freq, pd.offsets.Day)
 
-    def test_several_days_a_period_from_a_part(self):
-        """A view's periods and an unlocked holdout's are the dataset's, so its figures are those of a run on the
-        whole, cut: the returns of the periods both have."""
-        df = bars(400)
-        whole = self.track(df, freq="3D", holdout="2021-01-05")
+    def clocks(self):
+        """Name -> 40 days of hourly times, around what the clocks do in them."""
+        for name, tz, start in (("no zone", None, "2024-02-25 05:00"), ("UTC", "UTC", "2024-02-25 05:00"),
+                                ("forward", "America/New_York", "2024-02-25 05:00"),
+                                ("back", "America/New_York", "2024-10-20 04:00"),
+                                ("no midnight", "America/Sao_Paulo", "2018-10-20 03:00"),
+                                ("it starts on a day without one", "America/Sao_Paulo", "2018-11-04 03:00"),
+                                ("midnight twice", "America/Havana", "2018-10-20 04:00"),
+                                ("half an hour off", "Asia/Kolkata", "2024-02-25 05:00")):
+            index = pd.date_range(start, periods=24 * 40, freq="h", tz="UTC")
+            yield name, index.tz_localize(None) if tz is None else index.tz_convert(tz)
+
+    @staticmethod
+    def periods_of(index, first, n):
+        """Each time's period, by hand: its date, in whole steps of ``n`` days from ``first``'s."""
+        return np.array([(t.date() - first.date()).days // n for t in index])
+
+    def test_local_days_count_from_the_datasets_first(self):
+        """From any row on, in any zone: the bins are the whole's, whatever the clocks do."""
+        from weir.relative import resampled
+        for name, index in self.clocks():
+            s = pd.Series(np.arange(float(len(index))), index=index)
+            origin = ledger._start_of_day(ledger._Rows(pd.DataFrame(index=index), ledger._index_us(index, "")).first, index.tz)
+            origin = pd.Timestamp(origin, unit="us")
+            for n in (2, 3, 7):
+                for at in (0, 1, 19, 24, 50, 200, 335, 342, 700):
+                    part = s.iloc[at:]
+                    by = self.periods_of(part.index, index[0], n)
+                    with self.subTest(name, n=n, at=at):
+                        for how in ("last", "min", "count"):
+                            got = resampled(part, f"{n}D", how, origin)
+                            self.assertEqual(got.tolist(), getattr(part.groupby(by), how)().tolist())
+                        days = [(x.date() - index[0].date()).days for x in got.index]
+                        self.assertEqual(days, (np.unique(by) * n).tolist())
+                        for x in got.index:  # the first instant of its day
+                            self.assertNotEqual((x - pd.Timedelta("1us")).date(), x.date())
+
+    def check_parts(self, df, start, view):
+        """A 3-day period's figures of a view and of an unlocked holdout, by hand from the equity."""
+        first = df.index[0]
+        whole = self.track(df, freq="3D", holdout=start)
         res = make().backtest(df)
-        days = (df.index - df.index[0]).days.to_numpy() // 3
-        ends = res.equity.groupby(days).last()
-        r = ends.pct_change().iloc[1:]
-        k = (pd.Timestamp("2021-01-05") - df.index[0]).days
-        r = r[r.index >= -(-k // 3)]  # the periods that begin in the holdout
+        by = self.periods_of(df.index, first, 3)
+        r = res.equity.groupby(by).last().pct_change()
+        r = r[r.index > by[df.index < start].max()]  # the periods that begin in the holdout
         h = whole.unlock(make(), reason="x", who="ab")
-        self.assertAlmostEqual(h.stats["sharpe"], r.mean() / r.std(ddof=1) * math.sqrt(365), places=9)
+        self.assertGreater(len(r), 3)
+        self.assertAlmostEqual(h.stats["sharpe"], r.mean() / r.std(ddof=1) * math.sqrt(365), places=8)
         shutil.rmtree(self.side)
         ds = self.track(df, freq="3D")
-        part = ds.between("2020-02-05", "2020-10-01")
+        part = ds.between(*view)
         res = make().backtest(part)
-        days = (part.frame().index - df.index[0]).days.to_numpy() // 3
-        r = res.equity.groupby(days).last().pct_change().iloc[1:]
+        r = res.equity.groupby(self.periods_of(part.frame().index, first, 3)).last().pct_change().iloc[1:]
         got = ds.ledger.trials().iloc[-1]
         self.assertEqual(got["periods"], len(r))
-        self.assertAlmostEqual(got["sharpe"], r.mean() / r.std(ddof=1), places=12)
+        self.assertAlmostEqual(got["sharpe"], r.mean() / r.std(ddof=1), places=10)
+        weir.sweep(make, part, grid={"fast": [5]}, workers=1, freq="3D")
+        self.assertEqual(ds.ledger.trials()["returns"].nunique(), 1)  # a sweep's setting has the same periods
+        shutil.rmtree(self.side)
+        return h.stats["sharpe"]
+
+    def test_several_days_a_period_from_a_part(self):
+        """A view's periods and an unlocked holdout's are the dataset's, wherever in one they start."""
+        sharpes = []
+        for tz in (None, "UTC", "America/New_York"):
+            df = bars(400) if tz is None else bars(400).tz_localize(tz)
+            with self.subTest("daily", tz=tz):
+                sharpes.append(self.check_parts(df, pd.Timestamp("2021-01-05", tz=tz),
+                                                [pd.Timestamp(x, tz=tz) for x in ("2020-02-05", "2020-10-01")]))
+        self.assertEqual(len(sharpes), 3)
+        self.assertEqual(len(set(sharpes)), 1)  # the same prices: the zone changes nothing
+        for name, index in self.clocks():
+            for at in (24 * 25, 24 * 25 + 24, 24 * 25 + 55):  # the start of a day, the next, the middle of a third
+                with self.subTest(name, at=at):
+                    self.check_parts(bars(len(index)).set_axis(index), index[at], (index[at - 24 * 20], index[at + 24 * 10]))
 
     def test_a_midnight_the_clocks_skip(self):
         """São Paulo's 4 November 2018 has no midnight: the ledger's periods are ``stats()``'s own there too."""
