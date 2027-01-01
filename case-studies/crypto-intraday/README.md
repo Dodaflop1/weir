@@ -240,7 +240,7 @@ Data: Binance Vision (data.binance.vision), CC BY-NC-SA 4.0. The table and [fund
 
 **A problem found in Weir, since fixed:**
 
-- **The dense panel grid.** Weir laid a panel out as (outputs × instruments × timestamps) float64 arrays. A 208-coin 15-minute panel is 239,464 timestamps × 208 instruments, of which 15% hold a bar, and one backtest needed about 12.7 GB, so the study first ran in groups of coins. LUC-57 made panel backtests run on the bars alone: one backtest now peaks at 3.7 GB, and the study runs each strategy as one panel.
+- **The dense panel grid.** Weir laid a panel out as (outputs × instruments × timestamps) float64 arrays. A 208-coin 15-minute panel is 239,464 timestamps × 208 instruments, of which 15% hold a bar, and one backtest needed about 12.7 GB, so the study first ran in groups of coins. Weir now runs panel backtests on the bars alone: one backtest now peaks at 3.7 GB, and the study runs each strategy as one panel.
 
 **Small fixes made with this study**, all in the case-study code, not Weir:
 
@@ -281,7 +281,7 @@ The tests run on synthetic data and need no download (`python -m pytest tests/te
 - warm-up, tails and merged episodes are cut correctly, and the `member` and `seg_exit` flags land on the right bars
 - entries happen only in member months, a coin that is never a member never trades, and no position is held across a gap
 - the BTC sleeve equals BTC run alone, bit for bit, and the Python and Rust engines agree bit for bit
-- one panel run equals the same panel run in groups of coins (how the study ran before LUC-57), with a delisting coin in it
+- one panel run equals the same panel run in groups of coins (how the study first ran), with a delisting coin in it
 - the random-entry control enters only in member months, and gives the same result with one or two worker processes
 - the sweeps' factories give the study's programs at the published settings, text for text, ATR Trend's stop and target columns are the study's, and a small sweep's published row equals the study's backtest
 
