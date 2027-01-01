@@ -1,0 +1,30 @@
+# Imported by `weir import-pine` 1 from excursions.pine
+# (Pine v6, sha256 cb0e4d00043cdbe91bec9dbf9deb9471339f83baa7f1a3fd39ba121683a4639d).
+# Options: none.
+# Translated: 5 of 9 statements that reach an order; 1 display statements dropped.
+# Validated against TradingView: no (run with --bars and --trades).
+# PARTIAL: this is not the whole script. Don't trade it, or judge the script by it.
+# INPUT COLUMN `typical` (price): you supply what line 11 computes (P0101: `array.percentile_linear_interpolation` works on an object Weir has no form for).
+# Licence: the script carries no licence line; its author holds the rights to it.
+# Body: sha256 11174a4d0dc1ea061fbac48c6523cd78044e73791ae35e298373b4f1e943d73d
+from weir import Costs, Orders, Price, crossover, from_entry, isnan, strategy, ta, units, where
+from weir.pine import known
+
+NAN = float("nan")
+SIZE = units(1)  # TradingView's default: 1 unit
+COSTS = Costs()  # TradingView's default: none
+CAPITAL = 1000000.0  # TradingView's default
+
+
+def make():
+    @strategy(size=SIZE, costs=COSTS, capital=CAPITAL)
+    def arrays_for_a_level(open: Price, high: Price, low: Price, close: Price, typical: Price) -> Orders:
+        fast = ta.ema(close, 6)  # pine:3
+        slow = ta.ema(close, 18)  # pine:4
+        takePct = typical / close  # pine:12
+        return Orders(entry=where(known(crossover(fast, slow)), 1.0, 0.0),  # pine:13-14
+                      when_in_position="ignore",
+                      stop=from_entry(where(~isnan(takePct), -0.03, NAN)),  # pine:15-16
+                      target=from_entry(where(~isnan(takePct), takePct, NAN)))
+
+    return arrays_for_a_level

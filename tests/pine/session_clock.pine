@@ -1,0 +1,8 @@
+//@version=6
+strategy("Clock", overlay=true, slippage=2)
+early = hour == 9 and minute == 30 and dayofweek != dayofweek.friday
+late = hour == 15 and minute == 45
+if early and close > open
+    strategy.entry("Day", strategy.long)
+if late or hour(time, "UTC") == 23
+    strategy.close_all(immediately = true)

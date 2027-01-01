@@ -1,0 +1,11 @@
+error[P0501]: `hour` needs a fact the script doesn't give
+ --> P0501.pine:4:4
+  |
+4 | if hour == 10 and close > open
+  |    ^^^^ give --tz
+  |
+  = help: run it again with `--tz`: see `weir import-pine --help`
+  = note: 1 more statement depends on this one (line 5) and is refused with it
+
+weir: import refused (1 error). 0 of 1 statements that reach an order translate; 0 display statements dropped.
+      `weir explain P0501` says more. `--partial` writes the part that translates.

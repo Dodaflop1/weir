@@ -1,0 +1,25 @@
+# Imported by `weir import-pine` 1 from date_range.pine
+# (Pine v5, sha256 fe93b3ed033b789effcb8a5df531c4bbcce5cab408b334e085e809b0fa5d6026).
+# Options: none.
+# Translated: 5 of 5 statements that reach an order; 0 display statements dropped.
+# Validated against TradingView: no (run with --bars and --trades).
+# Licence: the script carries no licence line; its author holds the rights to it.
+# Body: sha256 3bb5ecb7da3e40bcd772c53f5f8c2fd90d316093a971e13c7a63f54b58b6641f
+from weir import Costs, Orders, Price, crossover, crossunder, strategy, ta, units, where
+from weir.pine import known
+
+SIZE = units(1)  # TradingView's default: 1 unit
+COSTS = Costs()  # TradingView's default: none
+CAPITAL = 1000000.0  # TradingView's default
+
+
+def make():
+    @strategy(size=SIZE, costs=COSTS, capital=CAPITAL)
+    def dates(open: Price, high: Price, low: Price, close: Price) -> Orders:
+        go = crossover(ta.sma(close, 4), ta.sma(close, 9))  # pine:6
+        stopIt = crossunder(ta.sma(close, 4), ta.sma(close, 9))  # pine:7
+        return Orders(entry=where(known(go), 1.0, 0.0),  # pine:8-9
+                      when_in_position="ignore",
+                      exit=known(stopIt))  # pine:10
+
+    return dates

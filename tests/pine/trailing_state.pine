@@ -1,0 +1,24 @@
+//@version=5
+strategy("ATR trailing line", overlay=true, initial_capital=5000, default_qty_type=strategy.cash, default_qty_value=1000)
+key = input.float(1.0, "Key value")
+period = input(10, "ATR period")
+useHa = input(false, "Heikin Ashi")
+loss = key * ta.atr(period)
+src = useHa ? request.security(ticker.heikinashi(syminfo.tickerid), timeframe.period, close) : close
+stopLine = 0.0
+stopLine := src > nz(stopLine[1], 0) and src[1] > nz(stopLine[1], 0) ? math.max(nz(stopLine[1]), src - loss) :
+   src < nz(stopLine[1], 0) and src[1] < nz(stopLine[1], 0) ? math.min(nz(stopLine[1]), src + loss) :
+   src > nz(stopLine[1], 0) ? src - loss : src + loss
+pos = 0
+pos := src > stopLine ? 1 : src < stopLine ? -1 : nz(pos[1], 0)
+xcolor = pos == -1 ? color.red : pos == 1 ? color.green : color.blue
+above = ta.crossover(src, stopLine)
+below = ta.crossover(stopLine, src)
+buy = src > stopLine and above
+sell = src < stopLine and below
+if buy
+    strategy.entry("L", strategy.long)
+if sell
+    strategy.entry("S", strategy.short)
+plotshape(buy, "Buy", text="Buy")
+barcolor(xcolor)

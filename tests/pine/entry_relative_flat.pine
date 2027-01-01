@@ -1,0 +1,13 @@
+//@version=6
+strategy("Percent brackets", overlay=true)
+slPct = input.float(1.0, "Stop %")
+fast = ta.ema(close, 5)
+slow = ta.ema(close, 15)
+dist = ta.atr(7) / close
+if ta.crossover(fast, slow) and strategy.position_size == 0
+    strategy.entry("L", strategy.long)
+if ta.crossunder(fast, slow) and strategy.position_size == 0
+    strategy.entry("S", strategy.short)
+side = strategy.position_size > 0 ? 1 : -1
+if strategy.position_size != 0 and not na(dist)
+    strategy.exit("X", stop = strategy.position_avg_price * (1 - side * slPct / 100), limit = strategy.position_avg_price * (1 + side * 2 * dist))

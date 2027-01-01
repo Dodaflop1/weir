@@ -8,7 +8,9 @@ adds is listed ``with`` that option.
 
 from __future__ import annotations
 
+import contextlib
 import importlib
+import io
 
 import numpy as np
 import pandas as pd
@@ -21,7 +23,9 @@ from weir import (Bool, Calendar, Events, Orders, Price, Ratio, Time, Volume, We
 # option -> the golden program that uses it (tests/*_golden_program.py)
 FEATURES = {"capacity=": "capacity", "margin=": "margin", "account_rules=": "account_rules",
             "a resting entry": "entry_orders", "a trailing stop": "trade_management",
-            "percent costs": "percent_costs", "costs given over time": "cost_series", "splits=True": "splits"}
+            "percent costs": "percent_costs", "costs given over time": "cost_series", "splits=True": "splits",
+            "dividends=\"cash\"": "dividends",
+            "size_at=": "sizing", "trade: Trade": "trade_state", "pyramiding=": "scaling"}
 USER = dict.fromkeys   # `USER(["values"], True)`: attributes that hold the user's own names
 
 
@@ -43,6 +47,10 @@ def crossing(open: Price, high: Price, low: Price, close: Price) -> Orders:
     return Orders(entry=weir.where(fast, 1.0, 0.0), exit=close < lag(close, 8), stop=from_entry(-0.05))
 
 
+def volume_rules(open: Price, high: Price, low: Price, close: Price, volume: Volume) -> Orders:
+    return Orders(entry=weir.where(close > lag(close, 5), 1.0, 0.0), exit=close < lag(close, 8))
+
+
 def simple(n=5):
     @strategy(name="simple", size=units(10))
     def rules(open: Price, high: Price, low: Price, close: Price) -> Orders:
@@ -57,6 +65,13 @@ def momentum(n=5):
     return score
 
 
+def cross_portfolio():
+    @portfolio(name="top")
+    def weights(open: Price, close: Price) -> Weights:
+        return Weights(weir.where(weir.cs_top(close / lag(close, 5), 1), 1.0, 0.0))
+    return weights
+
+
 def cross_sections(df):
     """``[(time, {instrument: row})]`` of a long panel."""
     return [(t, {i[1]: row for i, row in zip(g.index, g.to_dict("records"))}) for t, g in df.groupby(level=0)]
@@ -67,8 +82,9 @@ class Specimens:
         self.list = listing
 
     def run(self):
-        for part in (self.expressions, self.values, self.signals, self.strategies, self.portfolios,
-                     self.events, self.futures, self.research, self.sweeps, self.data, self.paper, self.errors):
+        for part in (self.expressions, self.pine, self.values, self.signals, self.strategies, self.portfolios,
+                     self.events, self.futures, self.research, self.sweeps, self.training, self.datasets, self.data,
+                     self.paper, self.reconciling, self.errors):
             part()
 
     # --- results ------------------------------------------------------------------------
@@ -127,12 +143,12 @@ class Specimens:
             day = timeframe("1W", bar="1D")
             fit = weir.rolling_regression(close, 5)
             found.update(expr=close, rolling=close.rolling(5), ewm=close.ewm(span=5, adjust=False),
-                         day=day, so_far=day.so_far, fit=fit, eps=eps,
+                         day=day, so_far=day.so_far, fit=fit, across=weir.cs_regression(close, open), eps=eps,
                          bands=weir.ta.bb(close, 5), macd=weir.ta.macd(close), kd=weir.ta.stoch_kd(high, low, close),
                          dmi=weir.ta.dmi(high, low, close), ohlc=day.ohlc(open, high, low, close),
-                         sizes=[limit(close), stop(close), stop_limit(close, close), trail(close)])
+                         sizes=[limit(close), stop(close), stop_limit(close, close), trail(close), weir.part(0.5), weir.leg(close, 0.5)])
             return close / day.last(close) + eps.latest(eps.actual)
-        for key in ("expr", "rolling", "ewm", "day", "so_far", "fit", "eps", "bands", "macd", "kd", "dmi"):
+        for key in ("expr", "rolling", "ewm", "day", "so_far", "fit", "across", "eps", "bands", "macd", "kd", "dmi"):
             ls.object(found[key])
         for order_type in found["sizes"]:
             ls.object(order_type)
@@ -172,7 +188,8 @@ class Specimens:
                     w.month(t), w.day_of_month(t), w.weekday(t), w.hour(t), w.minute(t), w.minute_of_day(t), w.local_date(t),
                     w.session_open(t, "09:30"), w.session_close(t, "16:00", bar="1h"),
                     w.cs_rank(x), w.cs_mean(x), w.cs_demean(x), w.cs_zscore(x), w.cs_count(up), w.cs_sum(x), w.cs_top(x, 1),
-                    w.cs_bottom(x, 1), w.has_next(), w.is_last_bar(), w.will_delist(1),
+                    w.cs_bottom(x, 1), w.cs_quantile(x, 0.5), w.cs_median(x), w.cs_std(x), w.cs_winsorize(x, 0.1),
+                    w.cs_bucket(x, 5), w.cs_regression(x, raw).slope, w.cs_residual(x, raw), w.has_next(), w.is_last_bar(), w.will_delist(1),
                     x.diff(), raw.pct_change(), x.ewm(span=5, adjust=False).mean(), x.ffill(), x.fillna(0.0), x.isna(),
                     x.notna(), x.lag(), x.shift(1), x.round(), x.where(up),
                     five.corr(x), five.cov(x), five.kurt(), five.max(), five.mean(), five.median(), five.min(),
@@ -203,6 +220,13 @@ class Specimens:
                     research.loguniform(0.1, 1.0), wf.NQ, wf.Roll.before_expiry()):
             ls.object(obj)
         ls.object(Events(actual=Ratio, bar="1D"), fields=True)
+        read = {}
+
+        def reads(open: Price, high: Price, low: Price, close: Price, trade: weir.Trade) -> Orders:
+            read["trade"] = trade
+            return Orders(1.0, exit=trade.bars > 5.0)
+        strategy()(reads)
+        ls.object(read["trade"])   # design 0036, phase 4: a strategy's own trade, inside its rules
 
     # --- signals ------------------------------------------------------------------------------
     def signals(self):
@@ -322,11 +346,13 @@ class Specimens:
         weir.load_state(many, everyone.state_bytes(), universe=["A", "B", "C"], instruments=everyone.instruments)
         ls.object(everyone, log=True)
         ls.object(step, **USER(("steps", "values", "intents", "expected_fills", "on_close"), True))   # by instrument
-        for option, module in FEATURES.items():
-            g = importlib.import_module(f"{module}_golden_program")
-            self.feature(g.strategy(), g.frame(), "weir.Result", option)
-            if hasattr(g, "panel_strategy"):
-                self.feature(g.panel_strategy(), g.panel_frame(), "weir.PanelResult", option)
+        def features(options):
+            for option in options:
+                g = importlib.import_module(f"{FEATURES[option]}_golden_program")
+                self.feature(g.strategy(), g.frame(), "weir.Result", option)
+                if hasattr(g, "panel_strategy"):
+                    self.feature(g.panel_strategy(), g.panel_frame(), "weir.PanelResult", option)
+        features([x for x in FEATURES if x != "pyramiding="])
 
         slippage, spread = (weir.by_time([("09:30", "10:00", x)], x / 2, tz="UTC") for x in (0.02, 0.01))
         every_cost = strategy(crossing, sleeves=3, costs=weir.Costs(slippage=slippage, half_spread=spread,
@@ -334,6 +360,7 @@ class Specimens:
         self.result(every_cost.backtest(long), "weir.PanelResult", "with costs given over time", data=long)
 
         self.every_order()
+        features(["pyramiding="])   # last: it gives keys that older options give too
 
     def orders_of(self, step, name, note):
         for part in ("intents", "expected_fills", "on_close", "unfilled"):
@@ -565,6 +592,14 @@ class Specimens:
         ls.keys("weir.research.random_entry_control()", research.random_entry_control(simple(), df, runs=3))
         rng = np.random.default_rng(0)
         prices = df["close"].to_numpy()
+        days = pd.MultiIndex.from_product([pd.date_range("2024-01-01", periods=6), list("AB")])
+        px = pd.DataFrame({"open": np.arange(1.0, 13.0), "close": np.arange(2.0, 14.0)}, index=days)
+        report = weir.factor.quantile_report(pd.Series([1.0, 2.0] * 6, index=days), px, signal=px["close"])
+        ls.object(report)
+        for name in ("returns", "counts", "missed", "delisted", "turnover"):
+            ls.columns(f"weir.factor.QuantileReport.{name}", getattr(report, name).rename(columns=str))
+        ls.columns("weir.factor.QuantileReport.summary()", report.summary())
+        ls.columns("weir.factor.QuantileReport.cumulative()", report.cumulative().rename(columns=str))
         research.information_coefficient(prices, research.forward_returns(prices, 5))
         research.random_settings({"a": research.choice([1, 2]), "b": research.integers(1, 5),
                                   "c": research.uniform(0.0, 1.0), "d": research.loguniform(0.1, 1.0)}, 3)
@@ -590,6 +625,39 @@ class Specimens:
         frail.program("costs_x2"), frail.result("costs_x2"), frail.curve("costs_x2")
         for part in ("not_run", "control"):   # by the stress's name
             ls.held[f"{name}.{part}"] = True
+
+    def training(self):
+        """A training set, its export and its splits (design 0030)."""
+        from weir.labels import fwd_return, triple_barrier
+        from weir.ml import PurgedKFold, PurgedWalkForward, cross_validate, walk_forward_predict
+        ls = self.list
+
+        @weir.training_set(name="training")
+        def f(open: Price, high: Price, low: Price, close: Price):
+            barriers = triple_barrier(open, high, low, upper=0.02, lower=0.02, max_bars=10)
+            ls.object(barriers)
+            return weir.TrainingSet(features={"m": close / lag(close, 5) - 1.0},
+                                    labels={"y": fwd_return(open, 5, skip=1), "tb": barriers.label})
+        ls.held[f"{ls.object(f)}.horizons"] = True   # by the label's name
+        ts = f.frame(panel(), bar="1D")
+        name = ls.object(ts)
+        for part in ("X", "y", "t1", "X_all", "horizons"):   # the user's features and labels
+            ls.held[f"{name}.{part}"] = True
+        for part in ("censored",):
+            ls.columns(f"{name}.{part}", getattr(ts, part))
+        ls.keys(f"{name}.dropped", ts.dropped)
+        ts.to_numpy()   # `to_arrow()` needs pyarrow, which the listing's workflow doesn't install
+        for cv in (PurgedKFold(3, embargo="5D"), PurgedWalkForward("90D", "60D")):
+            ls.object(cv), ls.object(cv.bind(ts))
+        res = cross_validate(ts, lambda X, y: y.mean(), lambda m, X: np.full(len(X), m), cv=PurgedKFold(3), label="y",
+                             metric="mse")
+        ls.columns(f"{ls.object(res)}.scores", res.scores)
+        ls.columns(f"{ls.object(res.predictions)}.table", res.predictions.table)
+        pred = walk_forward_predict(ts, lambda X, y: y.mean(), lambda m, X: np.full(len(X), m),
+                                    cv=PurgedWalkForward("90D", "60D"), label="y")
+        name = ls.object(pred)
+        ls.columns(f"{name}.table", pred.table)
+        ls.columns(f"{name}.windows", pred.windows)
 
     def sweeps(self):
         ls = self.list
@@ -627,6 +695,34 @@ class Specimens:
             if f"{name}.walk_forward()[stats][{k}]" not in ls.facts:
                 ls.facts.put(f"{name}.walk_forward()[stats][{k}]", "key, for a signal")
 
+    def datasets(self):
+        ls = self.list
+        bars().to_csv("tracked.csv")
+        ds = weir.dataset("tracked.csv", track=True, freq="D", periods=365, who="ab")
+        ls.object(ds)
+        ds.frame(), ds.between("2023-12-01", "2024-03-01")
+        simple().backtest(ds)
+        sw = weir.sweep(simple, ds, grid={"n": [3, 8]}, workers=1)
+        plain = weir.sweep(simple, bars(seed=4), grid={"n": [3, 8]}, workers=1).report(draws=50, blocks=4)
+        report = sw.report(draws=50, blocks=4)
+        for k in report.index.difference(plain.index):
+            ls.facts.put(f"weir.SweepResult.report()[{k}]", "key, on a tracked dataset")
+        name = ls.object(ds.ledger)
+        ls.columns(f"{name}.entries()", ds.ledger.entries(), index=True)
+        ls.columns(f"{name}.trials()", ds.ledger.trials())
+        ls.keys(f"{name}.stats()", ds.ledger.stats())
+        ds.ledger.acknowledge(reason="a look")
+        with contextlib.redirect_stdout(io.StringIO()):   # a declaration prints the dataset
+            for file, programs in (("one.csv", simple()), ("three.csv", [simple(3), simple(5), simple(8)])):
+                df = bars()
+                df.to_csv(file)
+                ds = weir.dataset(file, track=True, holdout=df.index[200], who="ab")
+                found = ds.unlock(programs, reason="chosen", who="ab")
+                name = ls.object(found)
+                ls.keys(f"{name}.record", found.record)
+                ls.keys(f"{name}.stats", found.stats[0] if isinstance(found.stats, list) else found.stats)
+                ds.holdout_frame(), ds.declare_next_holdout(who="ab")
+
     # --- data --------------------------------------------------------------------------------------
     def data(self):
         ls = self.list
@@ -635,15 +731,24 @@ class Specimens:
         report = weir.check_data(bad)
         name = ls.object(report)
         report.rows(report.codes[0]), weir.explain_error("W0101"), weir.round_to_tick(df, {"close": 0.01})
+        from weir.lint import lint_paths, lint_source
+        ls.object(lint_source("s = x.shift(-1)")[0]), lint_paths([])
         weir.Costs().describe(), weir.Returns(pd.Series([np.nan, 0.01])).values()
         ls.keys(f"{name}.facts", report.facts)
         ls.keys(f"{name}.facts", weir.check_data(panel(30)).facts)
         gap = df.set_axis(df.index.where(np.arange(len(df)) != 4))
         ls.keys(f"{name}.facts", weir.check_data(gap).facts, "when a row has no timestamp")
+        holes = weir.check_data(df.drop(df.index[4]), bar="1D", calendar="24/7")
+        ls.keys(f"{name}.facts", holes.facts, "with bar=")
+        ls.columns(f"{name}.gaps", holes.gaps)
+        both = panel(30)
+        ls.columns(f"{name}.gaps", weir.check_data(both.drop(both.index[9]), bar="1D", calendar="24/7").gaps,
+                   "on a panel")
         splits = pd.DataFrame({"effective": [df.index[10]], "kind": ["split"], "value": [2.0]})
         ls.columns("weir.actions.events()", actions.events(splits))
         ls.columns("weir.actions.events()", actions.events(splits.assign(instrument="A")), "with an instrument")
         actions.unadjust(df, splits, df.index[-1]), actions.split_column(df, splits)
+        actions.cash_column(df, splits)
         funding = pd.DataFrame({"known_at": [df.index[5]], "rate": [0.0001]})
         weir.margin.funding_per_bar(funding, df, bar="1D")
         dates = df.set_axis(pd.bdate_range("2023-10-02", periods=len(df)))
@@ -652,6 +757,35 @@ class Specimens:
         ls.columns("weir.actions.from_factor()", actions.from_factor(factor))
         ls.columns("weir.actions.from_factor()", actions.from_factor(pd.concat({"A": factor}).swaplevel()),
                    "with an instrument")
+
+        ls.object(weir.chunks([df]))
+        for prog, frame in ((momentum(), df), (simple(), df), (cross_portfolio(), panel(60))):
+            res = prog.backtest(weir.chunks([frame.iloc[:9], frame.iloc[9:]]), keep=True)
+            name = ls.object(res)
+            if prog.name != "momentum":
+                res.period_equity()
+                if hasattr(res, "fills"):
+                    ls.columns(f"{name}.fills", res.fills)
+                else:
+                    ls.columns(f"{name}.trades", res.trades)
+                ls.keys(f"{name}.stats()", res.stats())
+        ls.keys(f"{name}.counts", res.counts)
+        ls.keys(f"{name}.open_trades[]", next(iter(res.open_trades.values())))
+        for held in ("open_trades", "outputs"):  # by instrument; the program's own outputs
+            ls.held[f"{name}.{held}"] = True
+
+    # --- the Pine importer ---------------------------------------------------------------------------
+    def pine(self):
+        ls = self.list
+        from weir import pine
+        t = pine.translate('//@version=6\nstrategy("T")\nif close > ta.sma(close, 5)\n    strategy.entry("L", strategy.long)')
+        ls.object(t, line_map=True)
+        ls.object(t.coverage)
+        ls.object(pine.translate("").diagnostics[0])
+        df = bars(40)
+        trades = pd.DataFrame([[1, "Entry Long", "2023-11-02", "L", 100.0]],
+                              columns=["Trade #", "Type", "Date/Time", "Signal", "Price"])
+        ls.object(pine.validate(t, bars=df, trades=trades, tick=0.25, tz="UTC"))
 
     # --- paper trading -------------------------------------------------------------------------------
     def paper(self):
@@ -702,6 +836,38 @@ class Specimens:
                                patience=864_000, bar="1D")
         ls.object(rig(), values=True)
         testing.conformance(rig)
+
+    # --- reconciling fills ---------------------------------------------------------------------------
+    def reconciling(self):
+        ls = self.list
+        from weir import reconcile as module
+        df = bars(60)[["open", "high", "low", "close"]]
+        broker = module.SimBroker(0.02, unexpected=0.2, partial=0.2)
+        fills = broker.fills(simple(), df)
+        fills.write("records/fills.csv")
+        rec = module.reconcile(simple(), df, module.read_fills("records/fills.csv"))
+        for obj in (broker, fills, rec):
+            ls.object(obj)
+        ls.columns("weir.reconcile.Fills.frame", fills.frame)
+        name = "weir.reconcile.Reconciliation"
+        for table in ("orders", "unexpected", "sync", "positions", "divergence"):
+            ls.columns(f"{name}.{table}", getattr(rec, table))
+        ls.columns(f"{name}.summary()", rec.summary())
+        ls.keys(f"{name}.outcomes", rec.outcomes.to_dict())
+        ls.object(rec.gap)
+        ls.columns("weir.reconcile.Reconciliation.commissions", rec.commissions)
+        ls.columns("weir.reconcile.Reconciliation.financing", rec.financing)
+        prop = rec.costs(min_sessions=2, min_fills=2)
+        ls.object(prop)
+        ls.columns("weir.reconcile.ProposedCosts.table", prop.table)
+        ls.columns("weir.reconcile.ProposedCosts.estimates", prop.estimates)
+        capped = strategy(size=units(10), capacity=weir.Capacity(0.1))(volume_rules)
+        volumes = bars(60)
+        ls.columns("weir.reconcile.Reconciliation.capacity",
+                   module.reconcile(capped, volumes, broker.fills(capped, volumes)).capacity)
+        ls.columns("weir.reconcile.Gap.bars", rec.gap.bars)
+        ls.columns("weir.reconcile.Gap.instruments", rec.gap.instruments)
+        ls.keys("weir.reconcile.Gap.total", rec.gap.total.to_dict())
 
     def errors(self):
         ls = self.list

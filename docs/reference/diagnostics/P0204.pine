@@ -1,0 +1,7 @@
+// Closing on the chart's last bar.
+//@version=6
+strategy("Example")
+if ta.crossover(close, ta.sma(close, 20))
+    strategy.entry("Long", strategy.long)
+if barstate.islast
+    strategy.close_all()

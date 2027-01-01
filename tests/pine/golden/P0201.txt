@@ -1,0 +1,12 @@
+error[P0201]: a higher timeframe's value before its bar has closed
+ --> P0201.pine:4:12
+  |
+4 | dayClose = request.security(syminfo.tickerid, "D", close, lookahead = barmerge.lookahead_on)
+  |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `lookahead_on` without `[1]`
+  |
+  = help: this is Weir's W0101: the chart's bars would read a close that hasn't happened
+          ask for the last completed bar: `close[1]` with `lookahead_on`
+  = note: 2 more statements depend on this one (lines 5-6) and are refused with it
+
+weir: import refused (1 error). 0 of 2 statements that reach an order translate; 0 display statements dropped.
+      `weir explain P0201` says more.

@@ -134,16 +134,16 @@ fn streams_mismatch(count: usize, seed: u64) -> Option<String> {
 #[test]
 #[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn the_programs_include_two_exit_brokers() {
-    // IR 10 is IR 9 plus brokers with two exit slots: the generator writes it only for them (one kind in 24 is a
-    // plain strategy since design 0037 added the account kind: 360 programs)
-    let n = programs(360, 42).iter().filter(|(_, p)| p.ir_version() == 10).count();
+    // IR 10 is IR 9 plus brokers with two exit slots: the generator writes it only for them (one kind is a
+    // plain strategy: 15 programs of each)
+    let n = programs(15 * KINDS.len(), 42).iter().filter(|(_, p)| p.ir_version() == 10).count();
     assert!(n >= 15, "only {n} programs with a broker with two exit slots");
 }
 
 #[test]
 #[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn a_restored_stream_continues_bit_for_bit() {
-    if let Some(m) = streams_mismatch(240, 42) {
+    if let Some(m) = streams_mismatch(10 * KINDS.len(), 42) {
         panic!("{m}");
     }
 }
@@ -234,7 +234,7 @@ fn panels_mismatch(count: usize, seed: u64) -> Option<String> {
 #[test]
 #[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn a_restored_panel_continues_bit_for_bit() {
-    if let Some(m) = panels_mismatch(200, 7) {
+    if let Some(m) = panels_mismatch(9 * KINDS.len(), 7) {
         panic!("{m}");
     }
 }
@@ -264,7 +264,7 @@ fn ir(body: &str) -> String {
 #[test]
 #[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
 fn a_snapshot_of_another_program_is_refused() {
-    let progs = programs(40, 3);
+    let progs = programs(2 * KINDS.len(), 3);
     for (i, (_, p)) in progs.iter().enumerate() {
         let snap = warmed(p, 30, i as u64).snapshot();
         for (j, (_, q)) in progs.iter().enumerate() {

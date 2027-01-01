@@ -1,0 +1,13 @@
+//@version=6
+strategy("Rising run", overlay=true, default_qty_type=strategy.fixed, default_qty_value=1)
+n = input.int(3, "Bars in a row", minval=1)
+rr = input.float(1.5, "Reward to risk")
+mainLow = low[n]
+ok = close[n] < open[n]
+for i = 0 to n - 1
+    ok := ok and close[i] > open[i] and low[i] > mainLow - 5
+    if i < n - 1
+        ok := ok and close[i] > close[i + 1]
+if ok and strategy.position_size == 0
+    strategy.entry("Run", strategy.long)
+    strategy.exit("TP/SL", "Run", stop = mainLow, limit = close + (close - mainLow) * rr)

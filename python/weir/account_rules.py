@@ -46,7 +46,8 @@ class DailyLoss:
     """The daily loss limit: the day's loss reaching ``amount`` (in the account's currency) flattens the position,
     cancels resting entries and refuses entries until the next trading day. ``basis="equity"`` (the default)
     counts open trades, measured from the equity at the previous day's close; ``basis="realized"`` counts closed
-    trades only, checked at exit fills; the costs of a futures roll count at the roll. ``fails=True``: reaching it fails the evaluation instead of pausing it."""
+    trades only, checked at exit fills; the costs of a futures roll count at the roll, and a cash dividend with its trade.
+    ``fails=True``: reaching it fails the evaluation instead of pausing it."""
 
     def __init__(self, amount, *, basis="equity", fails=False):
         self.amount, self.basis, self.fails = amount, basis, fails
@@ -377,6 +378,9 @@ class EvaluationReport:
         b["entry_price"] = bars["entry_price"].to_numpy(dtype=float)
         b["exit_reason"] = bars["exit_reason"].to_numpy(dtype=float)
         b["exit2_reason"] = bars["exit2_reason"].to_numpy(dtype=float)
+        for k in ("exit3_reason", "exit4_reason"):  # design 0036, phase 5
+            if k in bars:
+                b["exit2_reason"] = np.where(bars[k] == FLAT_TIME, FLAT_TIME, b["exit2_reason"])
         self._b = b
         self.verdict, self.day, self.date, self.rule, self.bar = "not started", None, None, None, None
         self.equity = self.threshold = self._late = None
@@ -520,14 +524,36 @@ def _first(index, hits):
     return i if isinstance(index, pd.RangeIndex) else index[i]
 
 
+FLAGS = ("rule_refused", "rule_cut", "flat_gap", "rule_ambiguous")
+
+
+def flag_facts(bars, label) -> dict:
+    """What the warnings read of some bars (``bars[name]``: a column): each flag's count and its first bar, named by
+    ``label(row)`` (None without one), then how many late closes were a reversal's own and how many breaches the bar's
+    path missed."""
+    col = {k: np.asarray(bars[k], dtype=float) for k in (*FLAGS, "exit_reason")}
+    out = {}
+    for k in FLAGS:
+        hits = np.flatnonzero(col[k] != 0.0)
+        out[k] = (len(hits), label(int(hits[0])) if len(hits) else None)
+    out["own"] = int(np.sum(col["exit_reason"][col["flat_gap"] != 0.0] == REVERSE))
+    out["missed"] = int(np.sum(col["rule_ambiguous"] == 2.0))
+    return out
+
+
 def warn(res, stacklevel=4) -> None:
     """W0958-W0963 for one backtest ``res`` of a strategy with account rules, each with the count and the first
     bar."""
+    bars = res.bars
+    say_flags(res.strategy, res.evaluation, flag_facts(bars, lambda i: _first(bars.index, [i])), stacklevel + 1)
+
+
+def say_flags(strategy, report, facts, stacklevel) -> None:
+    """``warn`` from the evaluation's ``report`` and what the bars showed (``flag_facts``)."""
     import warnings
 
     from .diagnostics import WeirWarning
-    bars, report = res.bars, res.evaluation
-    name, index = res.strategy.name, bars.index
+    name = strategy.name
 
     def say(code, text):
         warnings.warn(f"{code}: `{name}` {text}", WeirWarning, stacklevel=stacklevel + 1)
@@ -542,20 +568,18 @@ def warn(res, stacklevel=4) -> None:
             ("W0962", "flat_gap", "position", "positions", "flattened at the open by the flat-by rule because the "
                                                            "data had no bar ending at the flat-by time before it "
                                                            "(design 0037, D6)")):
-        hits = np.flatnonzero(bars[col].to_numpy(dtype=float) != 0.0)
-        if len(hits):
-            n = len(hits)
+        n, first = facts[col]
+        if n:
             more = ""
             if col == "flat_gap":  # a reversal waiting for that open closes the position itself
-                own = int(np.sum(bars["exit_reason"].to_numpy(dtype=float)[hits] == REVERSE))
+                own = facts["own"]
                 more = f". On {own} of them a waiting reversal closed the position itself, at that same open" if own else ""
-            say(code, f"had {n} bar(s) with {one if n == 1 else many} {why}; the first at {_first(index, hits)}{more}")
-    amb = bars["rule_ambiguous"].to_numpy(dtype=float)
-    hits = np.flatnonzero(amb != 0.0)
-    if len(hits):
-        missed = int(np.sum(amb == 2.0))
-        say("W0961", f"had {len(hits)} bar(s) where the other order of the high and low would change whether an "
-                     f"account rule is reached (the first at {_first(index, hits)}); on {missed} of them the bar's "
+            say(code, f"had {n} bar(s) with {one if n == 1 else many} {why}; the first at {first}{more}")
+    n, first = facts["rule_ambiguous"]
+    if n:
+        missed = facts["missed"]
+        say("W0961", f"had {n} bar(s) where the other order of the high and low would change whether an "
+                     f"account rule is reached (the first at {first}); on {missed} of them the bar's "
                      "path missed a breach the other order reaches, where a firm may say \"failed\": "
                      "`path=\"worst\"` takes the order that reaches a rule (design 0037, §3.4)")
     if report.verdict == "open":

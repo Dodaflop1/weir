@@ -1,6 +1,6 @@
 # Design: a docs site and a browser playground (LUC-98)
 
-Status: **Approved (owner, 11 Dec 2026)**, with the answers recorded in the next section. Phase 1 is built (LUC-126, §10), and phase 2 (LUC-146, §11); nothing later is. The measurements in §4 and §8 come from a throwaway prototype run on `main` at `c853f68` (Weir 0.5.0); the prototype is described in §8 and is not committed or published. Publishing a site is the owner's decision: §3.6 lists the hosts and what each needs from the owner. Revised after review (9 December 2026): the owner's questions below, the skip list and the engine check in §3.4, versions scoped down (D13), and the running cost (§7.1).
+Status: **Approved (owner, 11 Dec 2026)**, with the answers recorded in the next section. Phase 1 is built (LUC-126, §10), phase 2 (LUC-146, §11) and phase 4, publishing (§12); phases 3, 5 and 6 are not. The measurements in §4 and §8 come from a throwaway prototype run on `main` at `c853f68` (Weir 0.5.0); the prototype is described in §8 and is not committed or published. Publishing a site is the owner's decision: §3.6 lists the hosts and what each needs from the owner. Revised after review (9 December 2026): the owner's questions below, the skip list and the engine check in §3.4, versions scoped down (D13), and the running cost (§7.1).
 
 ## Owner's decisions, 11 Dec 2026
 
@@ -480,3 +480,32 @@ The generated reference, the diagnostics examples, every page's examples in CI o
 **Found on the way, not changed here** (they touch `python/weir/`): the explanations of `W0220` and `W0221` suggest `@signal(restated="allow")`, which `signal()` doesn't accept (only `@strategy`, `@portfolio` and `Signal(...)` do); `W0221` and `W0501` reports have no source location, and the costs errors (`W0245`, `W0247`) point at the strategy's `open` input rather than the `Costs(...)` call.
 
 **Not changed:** `README.md`, `docs/getting-started.md`, anything under `python/weir/`, `engine/` or `case-studies/`.
+
+## 12. Phase 4 as built
+
+Publishing on GitHub Pages at `https://dodaflop1.github.io/weir/`, as D2 and D13 approved. Pages already served one thing when this was built: the lookahead replay demo, at `/weir/lookahead-replay/`, from `pages.yml`. A deploy replaces the whole site (§3.5), so a second deploying workflow would have deleted the demo, and the demo's would have deleted the docs.
+
+**1. One workflow deploys, and always the whole site.** `pages.yml` was rewritten in place. `docs.yml` doesn't deploy (§3.6 had expected it to). `scripts/build_site.py` (§5 called it `build_docs.py`) builds every part into one directory:
+
+| Address | What | From |
+|---|---|---|
+| `/weir/` | the newest release's docs | its tag |
+| `/weir/dev/` | `main`'s docs, with a banner | the commit pushed |
+| `/weir/lookahead-replay/` | the demo, copied unchanged | `case-studies/lookahead-replay/site/` on `main` |
+| `/weir/404.html` | the page for a missing address | `docs/_publish/404.html` |
+
+**2. The newest release is the highest `vX.Y.Z` tag that PyPI has** and hasn't yanked. A tag is pushed before its upload is approved, and a failed release leaves a tag with no package; the front page must describe what `pip install weir-signals` gives. If PyPI can't be read, or no tag qualifies, the build fails; it never guesses a version.
+
+**3. A release is built from its tag, which needs nothing new in it.** The tag is checked out beside `main`, and its own docs, extension and package are built, in its own environment if its pinned tools differ from `main`'s. `docs/_publish/conf.py` runs the tag's `conf.py` and then adds what publishing needs: the site's address, the version label and the link to the other version. The oldest release built this way is 0.8.1.
+
+**4. When it runs.** On a push to `main` that changes the docs, the package, the case studies or the release fixtures, and by hand. Not on the tag: the `github-pages` environment by default accepts deploys from the default branch only, and PyPI doesn't have the release yet. The fixtures pull request that follows every release (CONTRIBUTING, "Each release", step 6) moves the site to it.
+
+**5. A failure leaves the site as it was.** The build and the deploy are two jobs. The build job, which runs the release tag's code, can only read the repository, and its checkout keeps no token; the deploy job has `pages: write` and `id-token: write`, checks out nothing, and starts only if the build job succeeded. Before the build job succeeds, the script checks the assembled site: the demo byte for byte; every link and anchor inside the site; nothing loaded from another host; every page labelled with its version. `docs.yml` runs the same script on pull requests, so a change that would break publishing fails there first.
+
+**6. Search engines.** Every page names the release's address as the one to list (`rel="canonical"`), the `/dev/` pages too. A page only `/dev/` has is marked `noindex` until a release has it.
+
+**7. Images.** The case study's chart, which §10's links pointed at GitHub, is copied into the site. The README's build badge is left out: it describes `main` at the moment of the visit, on pages that describe a release.
+
+**8. The demo is linked from the home page.** `/weir/` used to redirect to it. Both versions' home pages link to it after the opening, added at build time, since a tag's home page may not; the check requires the link.
+
+**Tests** (`tests/test_build_site.py`, no Sphinx needed): the assembled site holds the demo byte for byte, a site without it or with a changed file is refused, no other workflow can deploy, and the permissions are exactly the three above.

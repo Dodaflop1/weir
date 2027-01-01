@@ -20,7 +20,8 @@ of its bars at zero, so W0934 has fills to find. It times, best of ``--repeat``:
   what a backtest pays, against the design's budget of 1% (D10). Running the
   backtest with and without the checks and subtracting doesn't work: two
   runs of a 1-second backtest differ by more than 1% from noise alone;
-- ``weir.check_data`` on the panel (the load, W0901 and the bar checks);
+- ``weir.check_data`` on the panel (the load, W0901 and the bar checks), and
+  again with the calendar checks (W0935 and W0936);
 - one instrument: ``--rows`` 1-minute bars (2,000,000 by default), the bar
   checks alone (W0930 on the index and W0931-W0933), the strategy's
   backtest, and the time spent in the checks during it, on data with 1% of
@@ -149,6 +150,8 @@ def run(T: int, N: int, density: float, repeat: int, engine: str, rows_single: i
         add(f"{label} backtest", total)
         add(f"{label} backtest: inside the checks", inside, f"{100 * inside / total:.2f}% of the backtest")
     add("weir.check_data(df)", best(lambda: weir.check_data(df), repeat), f"{R:,} rows")
+    add("weir.check_data(df, bar=\"15min\", calendar=\"24/7\")",
+        best(lambda: weir.check_data(df, bar="15min", calendar="24/7"), repeat), "with W0935 and W0936")
     single(rows_single, repeat, engine, add)
     return rows, R
 

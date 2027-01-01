@@ -1,0 +1,9 @@
+warning[P0903]: v6 asks for 100% margin by default: TradingView cuts or refuses what the account can't cover, Weir doesn't
+ --> entry_relative_flat.pine:2:1
+  |
+2 | strategy("Percent brackets", overlay=true)
+  | ^^^^^^^^ sets no margin
+  |
+  = help: add `margin_long = 0, margin_short = 0` to compare the two without it
+
+weir: imported. 7 of 7 statements that reach an order translate; 0 display statements dropped.

@@ -1,0 +1,11 @@
+error[P0404]: the timeframe '3D'
+ --> P0404.pine:4:48
+  |
+4 | threeDays = request.security(syminfo.tickerid, "3D", close)
+  |                                                ^^^^ Weir can't build these bars
+  |
+  = help: Weir has periods that divide a day evenly, days, weeks and calendar months
+  = note: 2 more statements depend on this one (lines 5-6) and are refused with it
+
+weir: import refused (1 error). 0 of 2 statements that reach an order translate; 0 display statements dropped.
+      `weir explain P0404` says more. `--partial` writes the part that translates.

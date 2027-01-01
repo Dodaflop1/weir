@@ -25,7 +25,7 @@ and which strings an argument accepts.
 **The same on every supported Python, numpy and pandas.** So annotations are left out (they are not enforced, and Python
 versions print them differently), and so is everything a class inherits from Python itself.
 
-``[provisional]`` marks futures and paper trading (design 0042, D5), which may change in a 1.x feature release.
+``[provisional]`` marks futures, paper trading, reconciling fills and ``weir lint`` (design 0042, D5), which may change in a 1.x feature release.
 """
 
 from __future__ import annotations
@@ -58,11 +58,16 @@ PROVISIONAL = " [provisional]"
 
 # Objects Weir makes for you: their attributes are public, their constructors are not listed.
 MADE_BY_WEIR = {"Signal", "LiveSignal", "IR", "Expr", "Strategy", "Portfolio", "Result", "PanelResult", "PortfolioResult",
-                "SweepResult", "CheckReport", "Timeframe", "TimeTable", "Regression", "ta.Bands", "ta.MACD", "ta.Stoch",
-                "ta.DMI", "run.RunStep", "run.Replay", "run.Comparison"}
+                "SweepResult", "Dataset", "CheckReport", "Timeframe", "TimeTable", "Regression", "ta.Bands", "ta.MACD",
+                "ta.Stoch", "ta.DMI", "labels.TripleBarrier", "ml.TrainingFrame", "ml.CrossValidation", "ml.OutOfFold",
+                "run.RunStep", "run.Replay", "run.Comparison", "reconcile.Fills", "reconcile.Gap", "reconcile.ProposedCosts",
+                "reconcile.Reconciliation", "lint.Finding"}
 
 # How one gets an object whose class `weir` doesn't export.
 RETURNED = {
+    "expr.CsRegression": "weir.cs_regression()",
+    "pine.diagnostics.PineDiagnostic": "weir.pine.Translation.diagnostics[]",
+    "pine.lexer.Span": "weir.pine.Translation.diagnostics[].span",
     "live.LateEvent": "weir.LiveSignal.late_events[]",
     "live.LivePanel": "weir.Signal.live(universe=...)",
     "live.LivePanelStrategy": "weir.Strategy.live(universe=...)",
@@ -83,12 +88,17 @@ RETURNED = {
     "orders.Stop": "weir.stop()",
     "orders.StopLimit": "weir.stop_limit()",
     "orders.Trail": "weir.trail()",
+    "scaling.Part": "weir.part()",
+    "scaling.Leg": "weir.leg()",
     "orders.PerContractMargin": "weir.Margin.per_contract()",
     "futures.LiveChain": "weir.Strategy.live(contracts=...)",
     "futures.StageRun": "weir.Result.futures",
     "fragility.FragilityReport": "weir.research.fragility()",
     "account_rules.EvaluationReport": "weir.Result.evaluation",
+    "ledger.Ledger": "weir.Dataset.ledger",
+    "ledger.Unlock": "weir.Dataset.unlock()",
     "checks.Finding": "weir.CheckReport.findings[]",
+    "ml.BoundSplits": "weir.ml.PurgedKFold.bind()",
     "diagnostics.Diagnostic": "weir.WeirError.diagnostics[]",
     "diagnostics.Loc": "weir.WeirError.diagnostics[].loc",
     "expr.Rolling": "weir.Expr.rolling()",
@@ -105,7 +115,7 @@ UNIT = "units.Type"
 
 # What is provisional (design 0042, D5): these names, and everything under them.
 _PROVISIONAL = re.compile(
-    r"^weir\.(futures|run)\b|^weir (run|replay|halt)\b"
+    r"^weir\.(futures|run|reconcile|reconcile_adapters|lint)\b|^weir (run|replay|halt|lint)\b"
     r"|\.with_futures\b|\.per_contract\b"
     r"|[.(](futures|roll_costs|roll_fill)\b"              # an argument or an attribute
     r"|\((contracts)\)$|\(contracts=\.\.\.\)")            # `live(contracts=)`: a futures contract table

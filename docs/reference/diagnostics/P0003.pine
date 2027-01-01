@@ -1,0 +1,4 @@
+// An indicator: it draws a line and places no orders.
+//@version=6
+indicator("Moving average")
+plot(ta.sma(close, 20))

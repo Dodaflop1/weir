@@ -1,0 +1,7 @@
+//@version=5
+strategy("Dip buyer", overlay=true)
+rsi = ta.rsi(close, 5)
+if rsi < 40
+    strategy.entry("Dip", strategy.long, limit = close - 0.5)
+if rsi > 60 or ta.barssince(rsi < 40) > 12
+    strategy.close("Dip")

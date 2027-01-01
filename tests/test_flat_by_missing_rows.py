@@ -30,6 +30,7 @@ sys.path.insert(0, HERE)
 
 import weir  # noqa: E402
 import weir.futures as wf  # noqa: E402
+from lost_ids import besides_ids  # noqa: E402
 from test_futures import CME, nq, table, us  # noqa: E402
 from weir import Bool, Calendar, Costs, Orders, Price, Ratio, contracts, engine_py, load_state, strategy, where  # noqa: E402
 from weir.account_rules import AccountRules, DailyLoss, MaxDrawdown, before_close  # noqa: E402
@@ -310,7 +311,7 @@ class Live(Case):
             for r in rows_of(df):
                 if state:
                     live = load_state(s, live.state_bytes(), engine=engine)
-                got.append(quiet(live.update, **r).intents)
+                got.append(besides_ids(quiet(live.update, **r).intents))
             out.append(got)
         self.assertTrue(all(x == out[0] for x in out))
         return out[0]

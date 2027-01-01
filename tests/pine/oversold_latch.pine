@@ -1,0 +1,23 @@
+//@version=6
+strategy("Latch and leg", overlay=true)
+osc = ta.sma(hl2, 5) - ta.sma(hl2, 21)
+rsi = ta.rsi(close, 14)
+volOk = volume > 0.8 * ta.sma(volume, 20)
+breakout = close > ta.highest(high, 10)[1]
+var bool zone = false
+var int leg = 0
+if rsi < 35
+    zone := true
+buy = ta.crossover(rsi, 45) and osc > osc[1] and volOk and (breakout or zone)
+if buy
+    zone := false
+goLong = buy and leg != 1
+if goLong
+    leg := 1
+goShort = ta.crossunder(rsi, 55) and osc < osc[1] and leg != -1
+if goShort
+    leg := -1
+if goLong
+    strategy.entry("L", strategy.long)
+if goShort
+    strategy.entry("S", strategy.short)

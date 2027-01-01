@@ -1,0 +1,4 @@
+// A script written for an older Pine.
+//@version=4
+study("Moving average")
+plot(sma(close, 20))

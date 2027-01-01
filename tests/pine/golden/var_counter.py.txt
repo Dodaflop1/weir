@@ -1,0 +1,65 @@
+# Imported by `weir import-pine` 1 from var_counter.pine
+# (Pine v6, sha256 f5dbca66b4e3ecdaf4a57b93eeae54c67687fd08f530d154b99836ca79c0c32b).
+# Options: none.
+# Translated: 14 of 14 statements that reach an order; 0 display statements dropped.
+# Validated against TradingView: no (run with --bars and --trades).
+# Licence: the script carries no licence line; its author holds the rights to it.
+# Body: sha256 844aa8d5f13d93c826b9e434058b34d204c293e66028d9503a7bfe543bc7d68d
+from weir import Bool, Costs, Orders, Price, Ratio, fillna, isnan, lag, maximum, scan, strategy, units, where
+from weir.pine import known
+
+NAN = float("nan")
+SIZE = units(1)  # TradingView's default: 1 unit
+COSTS = Costs()  # TradingView's default: none
+CAPITAL = 1000000.0  # TradingView's default
+
+
+def make():
+    @strategy(size=SIZE, costs=COSTS, capital=CAPITAL)
+    def counters(open: Price, high: Price, low: Price, close: Price) -> Orders:
+        high_ok, high_0 = ~isnan(high), fillna(high, 0.0)  # pine:12
+
+        def step_best(best_prev, on):  # pine:4, 12
+            high_in = where(high_ok & on, high_0, NAN)  # pine:12
+            best = best_prev  # pine:4
+            best = where(isnan(best), high_in, maximum(best * 0.999, high_in))  # pine:12
+            return best, on
+
+        best, _ = scan((NAN, True), step_best, unit=(Price, Bool))
+        close_ok, close_0 = ~isnan(close), fillna(close, 0.0)  # pine:5
+
+        def step_first(first_prev, started, on):
+            close_in = where(close_ok & on, close_0, NAN)
+            first = where(started, first_prev, close_in)
+            return first, True, on
+
+        first, _, _ = scan((NAN, False, True), step_first, unit=(Price, Bool, Bool))
+        cond = known(close > lag(close, 1))  # pine:6
+        cond_2 = known(close < lag(close, 1))  # pine:8
+
+        def step_streak(streak_prev):  # pine:3, 7, 9, 11
+            streak = streak_prev  # pine:3
+            streak = where(cond, streak + 1.0, streak)  # pine:6-7
+            streak = where(~cond & cond_2, 0.0, streak)  # pine:6, 8-9
+            streak = where(~cond & ~cond_2, streak - 1.0, streak)  # pine:6, 8, 11
+            return streak
+
+        streak = scan(0.0, step_streak, unit=Ratio)
+        twoAgo = lag(streak, 2)  # pine:13
+        level = NAN  # pine:14
+        low_ok, low_0 = ~isnan(low), fillna(low, 0.0)  # pine:15
+        when = streak > 2.0
+
+        def step_level(level_prev, on):
+            low_in = where(low_ok & on, low_0, NAN)
+            level = where(when, low_in, level_prev)
+            return level, on
+
+        level, _ = scan((NAN, True), step_level, unit=(Price, Bool))
+        go = (streak == 3.0) & (fillna(twoAgo, 0.0) == 1.0) & (close > first * 0.5)  # pine:16
+        out = known(close < level - 1.0) | known(high < best - 4.0)  # pine:17
+        return Orders(entry=where(known(go), 1.0, 0.0),  # pine:18-19
+                      when_in_position="ignore",
+                      exit=out)  # pine:20
+
+    return counters

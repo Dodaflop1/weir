@@ -1,0 +1,5 @@
+error[P0005]: a web address, not a script
+  = help: the importer downloads nothing: open the script's page, copy its source and paste it into a file, or on standard input with `-`
+
+weir: import refused (1 error).
+      `weir explain P0005` says more.

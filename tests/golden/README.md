@@ -396,6 +396,85 @@ gap at the open on thin bars, so that a part of the position stays and pays.
 The portfolio and capacity files of earlier versions keep the results they had.
 `v27_future` became `v28_future`.
 
+`v28_dividends`, `v28_dividends_panel` and `v28_portfolio_dividends` are
+design 0020's cash dividends (phase 4): IR 28, whose `broker` and `portfolio`
+lines set bit 4 of design 0022's flag word beside bit 1 (one more arg per lane
+after the split's, the bar's `_cash`: the dividend per share on its ex-date's
+bar, 0 elsewhere). Programs and data in `tests/dividends_golden_program.py`:
+the rules and bars of the `v18_splits` files with dividends on a quarter of the
+bars, on splits' bars and on bars without prices. `v28_dividends` (`.golden`)
+adds margin and financing to the capacity broker; `v28_dividends_panel`
+(`.panel-golden`) has sleeves; `v28_portfolio_dividends` (`.golden` and
+`.panel-golden`) is the long/short portfolio with lots.
+`engine/src/dividend_tests.rs` plants the broker's dividend bugs and requires
+`v28_dividends` to catch them. `v28_future` became `v29_future`.
+
+`v28_back_adjusted` (`.golden`) and `v28_back_adjusted_panel`
+(`.panel-golden`) are design 0020's back-adjusted futures prices (phase 5):
+IR 28, whose `actions` input has a fifth field, `gap` (a roll's new price
+minus the old one), and whose `adjust` op reads channel 4, the sum of the
+gaps. Program and data in `tests/back_adjusted_golden_program.py`; their
+`.events` lines have five fields after `known_at`.
+
+`v29_sizing` and `v29_sizing_panel` hold design 0036's sizing (phase 3): IR 29,
+bit 14 of the flag word, two params, two args and four outputs. Both
+goldens were written once by the Python engine from
+`tests/sizing_golden_program.py`, and `tests/test_sizing.py` checks that the
+programs and data still describe them. `v29_sizing` is buy and sell stops good
+for three bars on a quarter grid, sized by `risk()` of a series at the
+decision, in lots of 5: sizes that round to 0, that are NaN, 0, negative or
+infinite, and buys that cost more than the cash. `v29_sizing_panel` is sleeves
+on five instruments, stop-and-reverse sized by a percent of equity series at
+the decision, a lot per instrument from an input (one has none), and margin
+cutting some at the fill.
+Before their release, `v29_sizing_panel`'s outputs were written again: an entry
+that margin cuts is whole lots now (design 0036, §18).
+
+`v30_trade_state` and `v30_trade_state_panel` hold design 0036's trade state
+(phase 4): IR 30, the `trade` op and bit 15 of the flag word. Both were written
+once by the Python engine from `tests/trade_state_golden_program.py`, and
+`tests/test_trade_state.py` checks that the programs and data still describe
+them. `v30_trade_state` is buy and sell stops with brackets on the fill bar on
+a quarter grid, whose exit, stop and size read the trade through a rolling
+mean, a lag and a scan, with bars without prices and splits inside trades.
+`v30_trade_state_panel` is sleeves on five instruments, stop-and-reverse
+entries whose exits read R and the bars in the trade, with margin.
+
+`v31_scaling` and `v31_scaling_panel` hold design 0036's scaling (phase 5): IR
+31, bit 16 of the flag word. Both were written once by the Python engine from
+`tests/scaling_golden_program.py`, and `tests/test_scaling.py` checks that the
+programs and data still describe them. `v31_scaling` is up to four stop entries
+a position on a quarter grid with three target legs, parts closed when the
+trade fades, lots of 5 and account rules on the bar's worst path, with bars
+without prices and splits inside trades. `v31_scaling_panel` is sleeves on five
+instruments, stop-and-reverse entries that add once, with two legs and percent
+costs. `v32_future` is the version past the newest.
+
+Before their release, five values of `v31_scaling.golden` changed when main was
+merged: `rule_level` on a trading day's last bar, with a position held, is now
+the next day's (design 0042, "the account stop after a day's last bar").
+
+`v32_panel_cs_research` holds every op of IR 32 (design 0024): `cs_quantile`,
+`cs_std`, `cs_winsorize`, `cs_bucket` and `cs_reg`, on twelve instruments that
+list, delist and miss bars, written by `tests/cs_research_golden_program.py`
+(`.panel-golden`), and on the first of them alone (`.golden`). Its last outputs, `_cs_check0` and so on, are the group sizes
+and the regressions' status that a Python backtest reads for W0921 and W0922.
+Every planted bug of `engine/src/cs_tests.rs` must be caught by it or by a hand
+case there. `v32_future` became `v33_future`.
+
+`v33_delay`, `v33_delay_panel` and `v33_worst_fill` are design 0026's stresses
+of the broker (phase 2): IR 33, bits 6 (the delay) and 5 (the worst fill) of
+the flag word. `tests/stressed_golden_program.py` holds their programs and data
+and wrote them once with the Python engine (the Rust engine agreed);
+`tests/test_stressed_broker.py` checks that the files still describe them.
+`v33_delay` has every order three bars late: stop-limit entries that expire or
+are cancelled, a trail with an activation level, a breakeven that moves the
+stop, brackets on the entry's bar, and orders waiting across six splits.
+`v33_delay_panel` is stop-and-reverse with sleeves, two bars late, one
+instrument delisting. `v33_worst_fill` has stop entries, brackets on the
+entry's bar and rests carried by capacity; `save()` refuses such a program, so
+its file was written without it. `v33_future` became `v34_future`.
+
 `snapshots/rolling_phase1.weir-state` was written by the Python engine of
 design 0019's phase 1 (main before LUC-103, when only Python ran these ops)
 after 230 rows of `v14_rolling`'s data; `rolling_phase1.ticks` holds the rows
