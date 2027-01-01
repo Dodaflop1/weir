@@ -3257,9 +3257,8 @@ REVERSING_LIMIT = ("a reversing limit entry is not supported: use when_in_positi
 REVERSING_STOP = ("a reversing stop entry is not supported: use when_in_position=\"ignore\", or a market entry "
                   "(design 0036, D1)")
 # REHEARSAL of the merges after 0.9.0: refused until a design says what a late order's size, trade and legs are
-STRESSED_PLACEMENT = ("the delay and the worst fill (design 0026) are not supported with design 0036's sizing (a size series, "
-                      "`size_at=\"decision\"`, `lot=`), its trade state (`Trade`) or its scaling (`pyramiding`, `part()`, "
-                      "legs)")
+STRESSED_PLACEMENT = ("the delay and the worst fill don't work yet with a size series, `size_at=\"decision\"`, `lot=`, `Trade`, "
+                      "`pyramiding=`, `part()` or several `leg()` targets")
 STRESSED_ROLL = "the delay and the worst fill (design 0026) are not supported with futures rolls"
 FILL_BAR_REVERSE_CAPACITY = ("fill-bar brackets with \"reverse\" are not supported with capacity: a reversal, a capped "
                              "stop on the new position and a market-on-close would be three exits in one bar (design "

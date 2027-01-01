@@ -285,13 +285,13 @@ class StressesOfTheOrderLayer(unittest.TestCase):
         for name, s in {"lot": rules(plain, lot=5), "decision": rules(plain, size_at="decision"), "adds": rules(adds),
                         "trade": rules(reads)}.items():
             for how in ({"delay": 1}, {"worst_fill": True}):
-                with self.subTest(name, how=how), self.assertRaisesRegex(ValueError, "design 0036's sizing"):
+                with self.subTest(name, how=how), self.assertRaisesRegex(ValueError, "don't work yet with a size series"):
                     s._stressed(**how)
             with self.subTest(name), warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 rep = fragility.fragility(s, bars(120, seed=5), control=0, shifts=())
                 table = rep.table
-                self.assertIn("design 0036's sizing", table.loc["delay_1", "note"])
+                self.assertIn("don't work yet with a size series", table.loc["delay_1", "note"])
                 self.assertEqual(table.loc["drop_best_1", "status"], "ran")
 
 
