@@ -20,11 +20,11 @@ live.update(close=101.25, vol=300)
 
 Weir is a small compiled language for streaming time-series signals. It is embedded in Python, so you write ordinary Python and need no new syntax, and it runs on a Rust engine bundled in the wheel.
 
-**New to Weir?** Start with [docs/getting-started.md](docs/getting-started.md): a 15-minute guide from `pip install weir-signals` to a backtested strategy, then a chapter on [many instruments](docs/getting-started.md#9-many-instruments): panels, `cs_*` operators, sleeves and live panels. Every example there runs as it stands. The ones on this page show one piece each, and most need data of your own.
+**New to Weir?** Start with [the tutorial](docs/getting-started.md): a 15-minute guide from `pip install weir-signals` to a backtested strategy, then a chapter on [many instruments](docs/getting-started.md#9-many-instruments): panels, `cs_*` operators, sleeves and live panels. Every example there runs as it stands. The ones on this page show one piece each, and most need data of your own. The full documentation is at **[dodaflop1.github.io/weir](https://dodaflop1.github.io/weir/)**.
 
 ## See it in 30 seconds
 
-In a copy of this repository, `python examples/demo.py` reproduces everything below in about a second, using seeded synthetic data.
+[`demo.py`](examples/demo.py) reproduces everything below in a few seconds, using seeded synthetic data. To run it, install Weir with `pip install weir-signals`, save that file and [`svgplot.py`](examples/svgplot.py) in one folder, and run `python demo.py`.
 
 ### 1. The backtest that lies
 
@@ -638,7 +638,7 @@ The table has a row per action: `kind` is `"split"` (`value` is new shares per o
 - **Both engines and saved programs.** Programs with adjusted prices run on the Rust engine as on the Python one, bit for bit, and `save()` writes them as IR 18 or later (the IR of the newest feature a program uses: `dividends=True` makes it IR 20), so they also run from Rust and C with no Python, in backtests and live.
 - **Pending actions.** Each instrument holds up to 8 actions that are announced but not yet effective. A live update that would leave more is refused and changes nothing, and a backtest stops at the same row; `live.reserve_actions(n)` and `backtest(..., reserve_actions=n)` allow more.
 - **The broker rescales across splits.** On the bar where a split of q new shares per old takes effect, a strategy or portfolio that uses the result of `adjusted()`, or has `splits=True`, holds q times the shares with its average price, stop, target and resting orders divided by q; cash and equity don't change, and trades get a `split_ratio` column. The bar's split is the input `_split`, which a backtest derives from `actions=` ([design 0020](docs/design/0020-adjusted-prices.md), §13). A futures strategy's broker rolls its own position into the next contract (see Futures below), so it never warns W0217.
-- **Cash dividends are not paid to the account.** When a share falls by the $5 it pays out, a strategy or portfolio that holds 100 shares shows a loss of $500, though a real account gets that money in cash; a short shows a gain that a real account has to pay. Use `adjusted(close, dividends=True)` in your rules, so that the drop isn't read as a real fall. It doesn't change the account: to include dividends in a result, multiply the units held before the day the price drops by the dividend per share, and add that yourself (take it off for a short).
+- **Cash dividends in the broker.** With `@strategy(dividends="cash")` or `@portfolio(dividends="cash")`, a long is paid each dividend in cash and a short pays it, on the ex-date's bar, on the shares held before that bar's open: shares bought at that open get nothing, and shares sold at it still do. The money counts in the trade's profit, and the trade list shows it in a `dividends` column; stops, targets and resting orders don't move. The dividends come from the same `actions=` table (it also turns `splits=True` on), or from a `_cash` column. Live, two pushes of different amounts for one ex-date are two dividends, and both are paid: to correct an amount, give the right `_cash=` on the ex-date's `update` instead of pushing again. Without it a dividend pays nothing, as on TradingView: when a share falls by the $5 it pays out, an account that holds 100 shares shows a loss of $500. Either way, use `adjusted(close, dividends=True)` in your rules, so that the drop isn't read as a real fall; that alone pays the account nothing ([design 0020](docs/design/0020-adjusted-prices.md), §14).
 
 ## Recursive state: `scan`
 
@@ -1131,7 +1131,7 @@ cargo run --release --example weir-run -- mean_rev.weir-ir data.cols    # one li
 cargo run --release --example weir-run -- --panel momentum.weir-ir data.panel   # many instruments
 ```
 
-Tests save random programs and strategies, run them through `weir-run` and require Python's bits exactly. See [Running signals from Rust](docs/rust.md) for the file format, the version policy and the error types, and [design 0006](docs/design/0006-rust-api.md).
+Tests save random programs and strategies, run them through `weir-run` and require Python's bits exactly. See [Rust and C in detail](docs/rust.md) for the file format, the version policy and the error types, and [design 0006](docs/design/0006-rust-api.md).
 
 **The tick path doesn't allocate or panic.** Once a stream exists, `update` allocates nothing and never panics, for any input bits, rejected calls included; the one exception, a time window holding more points than it ever has, moves to start-up with `stream.reserve_time_windows(n)`. A counting allocator checks this on random programs of every kind, and `cargo fuzz` targets search for panics and live/backtest mismatches. C and C++ programs use the same engine through [`weir.h`](engine-capi/include/weir.h), which CI compiles and runs against on Linux, macOS and Windows ([guarantees, the C header and fuzzing](docs/rust.md#guarantees-on-the-tick-path)).
 
@@ -1153,7 +1153,7 @@ Tests save random programs and strategies, run them through `weir-run` and requi
 Weir 0.9 is a working core, not a finished product. The priorities below come from porting real strategies (the [TradingView case study](case-studies/tradingview-strategies/) and an audit of a forex bot). Weir's guarantees held every time, but the same missing pieces blocked strategy after strategy. Speed never did.
 
 **Known limits**
-- **No cash dividends.** An account that holds shares over a dividend shows the price drop as a loss, because the dividend isn't paid to it ([what to do](#adjusted-prices-splits-dividends-and-rolls)).
+- **Cash dividends are paid only with `dividends="cash"`.** Without it, an account that holds shares over a dividend shows the price drop as a loss, because the dividend isn't paid to it ([what to do](#adjusted-prices-splits-dividends-and-rolls)).
 
 **Done**
 - [x] **Recursive state**, `scan` ([#13](https://github.com/Dodaflop1/weir/issues/13)): latches, trend states and trailing stops (UT Bot). It was the most common blocker.
@@ -1219,6 +1219,9 @@ Weir 0.9 is a working core, not a finished product. The priorities below come fr
 - [x] **The broker across splits**, phase 3 of [design 0020](docs/design/0020-adjusted-prices.md), released in 0.8.0: on the bar where a split of q new shares per old takes effect, the broker holds q times the shares, with its average price, stop, target and resting entry divided by q, and a portfolio's instruments likewise (rounded to `Weights(lot=)`, the remainder paid in cash); cash and equity don't change, so a 2-for-1 split no longer shows as a 50% loss or fills a stop set the bar before. It is on for every strategy and portfolio that uses `adjusted()`, and `splits=True` turns it on for others; trades get a `split_ratio` column. Both engines, live, on panels and in saved programs (IR 18), bit for bit the same in each.
 - [x] **Paper trading, phases 1 and 2**, released in 0.9.0 ([design 0034](docs/design/0034-paper-trading-and-connectors.md)): `weir run` feeds a strategy or a portfolio one closed bar at a time, from a file or a live feed, fills its orders on paper and keeps a record; a run can be stopped and continued, and `weir replay` checks that the backtest of its bars gives the same run, bit for bit. It is provisional (see [the guide](docs/guides/paper-trading.md)).
 - [x] **Real fills against the model's, phases 1 to 4**, on `main`, not yet released ([design 0031](docs/design/0031-fill-reconciliation.md)): every live intent carries a client order id, and `weir.reconcile` compares a broker's executions with the backtest of the same bars: what each order cost and which didn't fill, the difference between the two accounts split exactly into its causes, and the measured slippage as a new `Costs` for you to put in the strategy. It reads files on your computer only, and is provisional (see [the guide](docs/guides/reconciliation.md)).
+
+**On `main`, not yet released**
+- [x] **Cash dividends in the broker**, phase 4 of [design 0020](docs/design/0020-adjusted-prices.md): `dividends="cash"` on a strategy or portfolio pays each dividend on the shares held into its ex-date, and charges it to a short, on both engines, live and in saved programs (IR 28), bit for bit the same in each (see [Adjusted prices](#adjusted-prices-splits-dividends-and-rolls)).
 
 **Later**
 - [ ] **Parameter sweeps'** last phase ([design 0017](docs/design/0017-parameter-sweeps.md), phase 6): shared parameter-invariant work, if a profile shows it matters.

@@ -422,6 +422,9 @@ class _Model:
         if p.event_inputs:
             raise ValueError(f"`{p.name}` reads events ({', '.join(n for n, _ in p.event_inputs)}), so its log alone "
                              "doesn't give its backtest, and it can't be reconciled yet")
+        if p.dividends is not None:  # their cash is in no fill and no charge: the record would need a kind for it
+            raise ValueError(f"`{p.name}` is paid cash dividends (`dividends=\"cash\"`, design 0020): they can't be "
+                             "reconciled yet")
         if self.portfolio and (p.fills == "close" or p.absent == "last_close"):
             raise ValueError(f"`{p.name}` can't trade live (`fills=\"close\"` or `absent=\"last_close\"`), so there "
                              "are no real fills to reconcile")
