@@ -210,6 +210,9 @@ class Compatibility(unittest.TestCase):
         new |= {f"p1_explain_{c}" for c in ("W0230", "W0231")}  # design 0036's phase 4: trade state
         new |= {f"p1_explain_{c}" for c in ("W0956",)}  # design 0036's phase 5: scaling
         new |= {f"p1_explain_{c}" for c in ("W0949", "W0957")}  # design 0036, §18: a trade without its stop, a dead entry
+        new.add("p1_explain_W0947")  # design 0034, phase 3: a run that was halted
+        new.add("p1_explain_W0985")  # design 0034, phase 3: a position without its stop
+        new.add("p1_explain_W0986")  # design 0034, phase 3: the broker's position isn't the record's
         new |= {"p1_explain_W0917", "p1_explain_W0919"}  # the documentation check before 0.9.0: two live warnings had no explanation
         # the documentation check before 0.9.0 corrects these explanations
         reworded = {f"p1_explain_W{c:04}" for c in (105, 212, 301, 401, 402, 501, 934)}

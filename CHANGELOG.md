@@ -50,10 +50,15 @@ What changed in each release of Weir (`weir-signals` on PyPI and crates.io), wri
   - Not yet: event tables and adjusted prices, futures chains, and sweeps.
 - **Rust and C:** `Program::batch_run()` and `Program::panel_batch_run(lanes)`, a backtest in several calls (`weir_batch_run_*` and `weir_panel_batch_run_*` in C).
 - **Import a Pine Script strategy** ([design 0033](docs/design/0033-pine-import.md)). `weir import-pine script.pine` translates a TradingView strategy (Pine v5 or v6) into a Weir file: the same names, its inputs as arguments, its size and costs, and a note of the line each part comes from. What can't be translated faithfully is refused, with its line and the reason (the new `P` codes; `weir explain P0301`), and nothing is written. Higher timeframes (`request.security` on the chart's own symbol) need `--bar` and `--calendar`. `--check` only reports, and `--partial` writes what translates. With `--bars` and `--trades`, files you export from TradingView, it compares the translation with TradingView's own trades, one by one. From Python: `weir.pine.translate(source)` and `weir.pine.validate(...)`. The importer never downloads or runs a script. It follows Pine's manual and isn't yet checked against TradingView itself; [the guide](docs/guides/pine-import.md) lists what that leaves open.
+- **Limits on a run** ([design 0034](docs/design/0034-paper-trading-and-connectors.md), phase 3): `Limits(max_order=, max_order_notional=, max_loss=, max_session_loss=, dead_man=)`, or a table `[limits]` in the settings file. A limit never changes an order and never blocks one that only closes a position; when it is reached the run halts (W0947, exit code 7) and stays halted until `--clear-halt`. `Limits.check(result)` shows where a backtest would have been halted, and `weir replay` finds the halts again.
+- **`weir halt DIR`** halts a run from any process on its computer, also one that hangs or has died. `--flatten` closes its positions at a broker.
+- **A simulated exchange,** `weir.run.SimExchange`: rehearse a run against a broker that refuses orders, fills them in pieces, reports late or twice and loses its connection, all on request (`Faults`). The run keeps the account's side of every order, closes what the strategy doesn't hold, and never enters a trade late. It has its instruments to itself on the account, and refuses to start otherwise. If the broker doesn't take a position's stop, the run closes that position and halts (W0985). At its end it compares its record with the broker's positions (W0986).
+- **The contract for connectors,** `weir.run.BarSource` and `weir.run.Broker`, with `weir.run.testing.conformance` to check one and a lookup for keys that keeps them out of files and logs. There is no connector to a real venue yet. See [Writing a connector](docs/guides/connectors.md).
 
 ### Changed
 
 - **A panel backtest needs less memory.** The engine now works through a panel a block of timestamps at a time, instead of holding its working columns for the whole history. Results are the same bits.
+- `weir.run.Bar`'s `arrived_us` and `ends_us` can be left out.
 
 ## 0.9.0 (January 2027)
 

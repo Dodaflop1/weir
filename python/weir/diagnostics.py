@@ -1459,6 +1459,80 @@ instrument differs on and why, and at `rec.gap` for what it cost. Bringing the
 account back to the model's position is up to you."""
 
 
+EXPLANATIONS["W0947"] = """Runtime warning: a run was halted.
+
+A limit of the run was reached (`Limits`; design 0034, §3.4), or someone asked
+with `weir halt`. The warning names the limit, the step and the value:
+
+- `max_order`, `max_order_notional`: an order would have opened more than is
+  allowed, and wasn't sent;
+- `max_loss`, `max_session_loss`: the equity fell too far since the run, or the
+  session, began;
+- `dead_man`: the market was open for too long without a finished bar;
+- `operator`: `weir halt`;
+- `divergence`: with `on_divergence="halt"`, the account no longer held what the
+  strategy holds; or it held something in the run's instruments that isn't the
+  run's;
+- `unprotected`: the broker didn't take a position's stop (W0985), so that
+  position is closed;
+- `executions`: the broker reported an execution that can't be true: more than
+  was ordered, on the wrong side, without a proper quantity or price, or twice
+  with different values.
+
+Nothing more is opened. At a broker the run's entries are cancelled, stops and
+targets are left working, and a stop that is missing is placed. After a loss
+limit, or `weir halt --flatten`, every position is closed. On paper there is nothing to
+close: `events.csv` lists the positions the strategy had.
+
+The run stays halted until you continue it with `--clear-halt`
+(`clear_halt=True`), which is recorded. A loss is counted from where the run
+began, so a run that has reached `max_loss` halts again at its next step: start
+a new run instead. `Limits.check(result)` shows beforehand where a backtest
+would have been halted."""
+
+
+EXPLANATIONS["W0985"] = """Runtime warning: a position at the broker has no stop.
+
+The strategy gives the position a stop, and the broker doesn't have it. Either
+the broker refused the stop, or ended it four times within one bar, or its list
+of open orders lacked the stop, or a part of it, for five seconds and placing it
+again didn't help. The run then halts (W0947) and closes that position. Or the
+run halted for another reason and couldn't place the stop.
+
+An entry that fills while the run halts has no stop yet, and is closed at once.
+It is left open, with this warning, only if the broker refuses to close it, or
+if the run halted because the broker's reports or the account don't add up.
+
+The strategy may also have ended a position before it gave it a stop, and the
+order that closes it hasn't filled within five seconds, or the broker refused
+it. No level is known for a stop then. The run says so once and goes on: the
+closing order is still waiting, or is sent again at the next bar.
+
+With other positions on the account (`dedicated=False`) the run can't tell a stop
+that filled from one that is gone. It then says that the position *may* be
+without its stop, and goes on.
+
+The warning names the position, and says what the broker did. Look at the
+account now: if the position is still open, close it or place a stop yourself.
+`weir.run.halt(run_dir, flatten=True, broker=...)` closes all of the run's
+positions. A broker often refuses a stop because the price has already passed
+it."""
+
+
+EXPLANATIONS["W0986"] = """Runtime warning: the broker's position isn't the record's.
+
+As a run ended, by a stop or a halt, it compared the position the broker reports
+with the sum of the executions it was told of, and they differ. Or the broker
+couldn't be asked.
+
+- A report may still be on its way, such as that of an order that filled in the
+  last second. The next start takes it up, and the difference is gone.
+- Something else may trade the same instrument on the account. Give the run an
+  account, or at least its instruments, of its own.
+
+The warning names both quantities. `events.csv` has the same line, `differs`."""
+
+
 EXPLANATIONS["W0948"] = """Runtime warning: a paper run went on without bars that never came.
 
 With `bar=` and `calendar=`, a run (`weir run`, `weir.run.Runner`; design 0034,

@@ -64,7 +64,7 @@ class _Orders(StrategyOrders):
         return oid
 
     @staticmethod
-    def _order_row(it, oid):
+    def _order_row(it, oid, anchor=None):
         return oid
 
 
