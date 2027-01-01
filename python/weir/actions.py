@@ -23,11 +23,14 @@ The table has one row per action::
 - ``split_column(bars, actions)`` derives the broker's ``_split`` column (q on
   the bar where a split takes effect, 1 elsewhere): a strategy or portfolio
   whose broker splits (design 0020, phase 3) reads it.
+- ``cash_column(bars, actions)`` derives the broker's ``_cash`` column the same way (the dividend per share on its
+  ex-date's bar, 0 elsewhere): a strategy or portfolio with ``dividends="cash"`` (phase 4) reads it.
 - ``from_factor(factor, kind=...)`` turns a per-bar cumulative factor column
   (CRSP's ``cfacpr``, Yahoo's ``adjclose / close``) into actions. Only its
   ratios are used, so it doesn't matter what date it is anchored to.
 
-**Public** (design 0042): ``events``, ``unadjust``, ``split_column`` and ``from_factor``.
+**Public** (design 0042): ``events``, ``unadjust``, ``split_column``, ``cash_column``
+and ``from_factor``.
 Everything else in this module is private and may change in any release.
 """
 
@@ -45,11 +48,12 @@ from . import frames
 from .diagnostics import WeirWarning
 from .panel import named
 
-__all__ = ["events", "unadjust", "split_column", "from_factor"]
+__all__ = ["events", "unadjust", "split_column", "cash_column", "from_factor"]
 
 KINDS = ("split", "dividend", "roll")
 # the event input's fields an action doesn't set (a split's cash, a dividend's split, ...): no change
 DEFAULTS = {"split": 1.0, "cash": 0.0, "roll": 1.0}
+GAP_DEFAULT = {"gap": 0.0}  # phase 5: a difference roll's new - old, which only a back-adjusting program reads
 
 
 def _columns(table) -> dict:
@@ -187,10 +191,11 @@ def _instants(values, tz, what, at) -> np.ndarray:
     return out
 
 
-def validate(effective, split, cash, roll, where) -> None:
+def validate(effective, split, cash, roll, where, gap=None) -> None:
     """The checks every action passes, in a backtest's table and in a live push alike (design 0020, §4.2):
     ``effective`` is a time (whole µs within 2^53, as the Rust engine takes it), ``split`` and ``roll`` are finite and positive, and ``cash`` is finite
-    and at least 0 (0 is no dividend: a split's or a roll's cash). Arrays (or floats) of one length; ``where(i)``
+    and at least 0 (0 is no dividend: a split's or a roll's cash); ``gap``, when given (a difference roll's new - old),
+    is finite. Arrays (or floats) of one length; ``where(i)``
     names action ``i`` in the error. Raises ``ValueError`` at the first action that fails, before anything
     changes."""
     effective, split, cash, roll = (np.atleast_1d(np.asarray(v, dtype=np.float64)) for v in (effective, split, cash,
@@ -211,6 +216,45 @@ def validate(effective, split, cash, roll, where) -> None:
     bad = np.flatnonzero(~(np.isfinite(cash) & (cash >= 0.0)))
     if len(bad):
         raise ValueError(f"`cash` of {where(int(bad[0]))} must be finite and at least 0, not {float(cash[bad[0]])!r}")
+    if gap is not None:
+        gap = np.atleast_1d(np.asarray(gap, dtype=np.float64))
+        bad = np.flatnonzero(~np.isfinite(gap))
+        if len(bad):
+            raise ValueError(f"`gap` of {where(int(bad[0]))} must be finite, not {float(gap[bad[0]])!r}")
+
+
+def only_gaps(split, cash, roll, where) -> None:
+    """A program with back-adjusted prices (design 0020, phase 5) takes difference rolls only: a split, a dividend or a
+    ratio roll raises ``ValueError`` at the first one."""
+    split, cash, roll = (np.atleast_1d(np.asarray(v, dtype=np.float64)) for v in (split, cash, roll))
+    bad = np.flatnonzero((split != 1.0) | (cash != 0.0) | (roll != 1.0))
+    if len(bad):
+        i = int(bad[0])
+        what = "a split" if split[i] != 1.0 else "a dividend" if cash[i] != 0.0 else "a ratio roll (new / old)"
+        raise ValueError(f"{where(i)} is {what}, but `adjusted(..., method=\"difference\")` takes difference rolls only: "
+                         "a roll's gap `new - old`, with method \"difference\" in the actions table or `gap=` in a live "
+                         "push")
+
+
+def method_error(name: str) -> str:
+    return (f"a difference roll (`gap`, new - old) for `{name}`, which adjusts by ratio: give the roll's new / old, or "
+            "adjust with `adjusted(close, method=\"difference\")` (design 0020, phase 5)")
+
+
+def for_program(ev, decl, name: str):
+    """``events``' table as the ``actions`` input ``decl`` of the program ``name`` reads it: a program with
+    back-adjusted prices takes difference rolls only (``gap``, 0 in a table without them), every other program none.
+    ``ValueError`` otherwise."""
+    import pandas as pd
+    cols = _columns(ev)
+    if not decl.gaps:
+        if "gap" in cols and (np.asarray(_values(cols["gap"]), dtype=np.float64) != 0.0).any():
+            raise ValueError(method_error(name))
+        return ev
+    only_gaps(*(np.asarray(_values(cols[f]), dtype=np.float64) for f in ("split", "cash", "roll")), _table_row)
+    if "gap" in cols:
+        return ev
+    return pd.DataFrame({**{c: _values(v) for c, v in cols.items()}, "gap": np.zeros(len(_values(cols["effective"])))})
 
 
 def late_warning(what: str) -> str:
@@ -226,11 +270,13 @@ def _table_row(i: int) -> str:
 def events(table, *, tz: str | None = None):
     """The actions table as the ``actions`` event input (design 0020, §4.2): a pandas DataFrame with
     ``instrument`` (if the table has one), ``known_at`` (integer µs), ``effective`` (µs), ``split``, ``cash`` and
-    ``roll``, one row per action, in the table's order.
+    ``roll``, one row per action, in the table's order; and ``gap`` if the table has difference rolls: rolls whose
+    ``method`` is ``"difference"`` instead of ``"ratio"`` (or empty), and whose value is the gap ``new - old`` in price,
+    any finite number. Only a program with ``adjusted(..., method="difference")`` reads those.
 
     ``effective`` is a timestamp, or a date that means the start of that day in ``tz``; ``announced`` (optional)
     a timestamp, or a date that means the end of that day (design 0023, D2). ``known_at`` is ``announced``, or
-    ``effective`` when there is none. Every ``value`` is finite and positive. Each row is one action: two equal
+    ``effective`` when there is none. Every other ``value`` is finite and positive. Each row is one action: two equal
     dividends on one date are both paid, and a row given twice applies twice. An action announced after its
     effective time warns W0911: it applies late, when it was known.
 
@@ -249,7 +295,8 @@ def events(table, *, tz: str | None = None):
         known = _instants(_values(cols["known_at"]), tz, "known_at", "end")
         effective = _instants(_values(cols["effective"]), tz, "effective", "start")
         fields = [np.asarray(_values(cols[f]), dtype=np.float64) for f in ("split", "cash", "roll")]
-        validate(effective, *fields, _table_row)
+        validate(effective, *fields, _table_row,
+                 np.asarray(_values(cols["gap"]), dtype=np.float64) if "gap" in cols else None)
         _warn_late(known, effective)
         if "instrument" in cols:
             cols["instrument"]  # one column, or refused by name
@@ -266,13 +313,26 @@ def events(table, *, tz: str | None = None):
     bad = [k for k in kinds if k not in KINDS]
     if bad:
         raise ValueError(f"unknown action kind {bad[0]!r}: one of {list(KINDS)}")
-    if "method" in frame and (frame["method"].astype(str) == "difference").any():
-        raise ValueError("a roll with method=\"difference\" (Panama back-adjustment) is additive: it needs "
-                         "`BackAdjustedPrice`, design 0020's phase 5; give ratio rolls (new / old)")
+    diff = np.zeros(len(frame), dtype=bool)
+    if "method" in frame:
+        diff = (frame["method"].astype(str) == "difference").to_numpy(dtype=bool)
+        other = np.flatnonzero(diff & (np.array(kinds, dtype=object) != "roll"))
+        if len(other):
+            raise ValueError(f"{_table_row(int(other[0]))} is a {kinds[int(other[0])]} with method \"difference\": only a "
+                             "roll has one (its gap, new - old)")
+        named = frame["method"]
+        odd = np.flatnonzero(~diff & (np.array(kinds, dtype=object) == "roll") & named.notna().to_numpy()
+                             & ~named.astype(str).isin(("ratio", "")).to_numpy())
+        if len(odd):
+            raise ValueError(f"unknown method {named.iloc[int(odd[0])]!r} of {_table_row(int(odd[0]))}: \"ratio\" (new / "
+                             "old, the default) or \"difference\" (new - old)")
     value = pd.to_numeric(frame["value"], errors="coerce").to_numpy(dtype=np.float64)
-    wrong = np.flatnonzero(~np.isfinite(value) | (value <= 0.0))
+    wrong = np.flatnonzero(~np.isfinite(value) | (value <= 0.0) & ~diff)
     if len(wrong):
         i = int(wrong[0])
+        if diff[i]:
+            raise ValueError(f"{_table_row(i)} has value {frame['value'].iloc[i]!r}: a difference roll's gap (new - old) "
+                             "is a finite price difference")
         raise ValueError(f"{_table_row(i)} has value {frame['value'].iloc[i]!r}: every value is finite and positive "
                          "(a split's new shares per old, a dividend's cash per share, a roll's new / old)")
     effective = _instants(_values(cols["effective"], len(frame)), tz, "effective", "start")
@@ -286,7 +346,9 @@ def events(table, *, tz: str | None = None):
     out["known_at"] = known.astype(np.int64)
     out["effective"] = effective
     for field, kind in (("split", "split"), ("cash", "dividend"), ("roll", "roll")):
-        out[field] = np.where(np.array(kinds) == kind, value, DEFAULTS[field])
+        out[field] = np.where((np.array(kinds) == kind) & ~diff, value, DEFAULTS[field])
+    if diff.any():
+        out["gap"] = np.where(diff, value, 0.0)
     validate(effective, out["split"], out["cash"], out["roll"], _table_row)
     _warn_late(known, effective)
     return pd.DataFrame(out)
@@ -405,8 +467,10 @@ def unadjust(bars, actions, as_of, *, prices=("open", "high", "low", "close"), v
     dividend's factor ``1 - D / previous close``, with the previous close the raw one in the shares trading after
     the date's splits and rolls (as ``adjusted(close, dividends=True)`` computes it), so a split and a dividend on
     one date come back exactly. ``volumes`` names volume columns the vendor adjusted too (Yahoo's intraday volumes
-    are not), which are divided by the splits' ``q``. A table with several instruments is refused for one
-    instrument's bars, and one without an `instrument` column for a panel's. Returns a copy."""
+    are not), which are divided by the splits' ``q``. Prices back-adjusted by difference (rolls with method
+    ``"difference"``) are moved back by each later roll's gap, ``new - old``; such a table holds nothing else. A table
+    with several instruments is refused for one instrument's bars, and one without an `instrument` column for a
+    panel's. Returns a copy."""
     import pandas as pd
 
     from . import checks
@@ -418,6 +482,9 @@ def unadjust(bars, actions, as_of, *, prices=("open", "high", "low", "close"), v
     _whose(ev, long, single)
     _check_units(actions, long)
     out = long.copy()
+    gaps = "gap" in ev
+    if gaps:
+        only_gaps(ev["split"], ev["cash"], ev["roll"], _table_row)
     cutoff = float(_instants(pd.Series([as_of]), tz, "as_of", "end")[0])
     ev = ev[effective_us(ev, tz) <= cutoff]
     inst_level = long.index.get_level_values(1)
@@ -429,6 +496,15 @@ def unadjust(bars, actions, as_of, *, prices=("open", "high", "low", "close"), v
         rows, t = rows[order], t[order]
         mine = ev if single or "instrument" not in ev else ev[named(ev["instrument"].to_numpy(), inst)]
         if not len(mine):
+            continue
+        if gaps:  # a vendor's Panama series: each row is raw plus the gaps of the rolls after it
+            eff, gap = effective_us(mine, tz), np.asarray(mine["gap"], dtype=np.float64)
+            later = np.array([math.fsum(gap[eff > ti]) for ti in t])
+            for c in prices:
+                if c in out:
+                    v = out[c].to_numpy(dtype=np.float64).copy()
+                    v[rows] = v[rows] - later
+                    out[c] = v
             continue
         k_price = np.ones(len(rows))  # what the vendor multiplied each row's prices by, for the actions done so far
         k_vol = np.ones(len(rows))
@@ -496,6 +572,45 @@ def split_rows(t, effective, split) -> np.ndarray:
     return out
 
 
+def splits_later(effective, split) -> list:
+    """For actions due on one row, in the order they are folded (by ``effective``): the product of the ``q`` of those
+    that take effect after each one, which a dividend per share of its own day is divided by to be per share trading on
+    the row (design 0020, §11: the share basis), as the adjust kernel does it."""
+    out = [1.0] * len(effective)
+    later = at = 1.0  # the splits taking effect after the action, and those at its own time and after
+    for i in range(len(effective) - 1, -1, -1):
+        if i + 1 == len(effective) or effective[i] < effective[i + 1]:
+            later = at
+        at = at * split[i]
+        out[i] = later
+    return out
+
+
+def cash_rows(t, effective, cash, split) -> np.ndarray:
+    """The broker's cash dividend on each of one lane's present rows (design 0020, phase 4): the sum of the ``cash``
+    (D, per share) of the actions due on the row, by ``split_rows``' rule: those with ``effective`` after the lane's
+    previous present row and at or before this one, announced or not; 0 on a row with none. An action on a missing bar
+    is folded into the lane's next present row; one effective at or before the lane's first row is absorbed, and one
+    after its last row is never paid. Several on one row are added in order of ``effective``, then in the table's
+    order, as the adjust kernel sums them. The sum is per share trading on the row: a D is first divided by the
+    ``split`` of the actions due there that take effect after it, so it is paid on the shares of its own day."""
+    t = np.asarray(t, dtype=np.float64)
+    effective, cash, split = (np.asarray(v, dtype=np.float64) for v in (effective, cash, split))
+    out = np.zeros(len(t))
+    if not len(t):
+        return out
+    at = np.searchsorted(t, effective, side="left")  # the first present row with t >= effective
+    due: dict = {}
+    for j in np.argsort(effective, kind="stable"):
+        if 0 < at[j] < len(t):
+            due.setdefault(int(at[j]), []).append(j)
+    for i, rows in due.items():
+        for j, q in zip(rows, splits_later(effective[rows], split[rows])):
+            if cash[j] != 0.0:
+                out[i] = out[i] + cash[j] / q
+    return out
+
+
 def split_column(bars, actions, *, tz: str | None = None):
     """The broker's ``_split`` column derived from the actions table (design 0020, §4.2 and D7): a pandas Series
     aligned with ``bars`` (a frame indexed by time, or by (time, instrument)), ``q`` (new shares per old) on the
@@ -503,28 +618,42 @@ def split_column(bars, actions, *, tz: str | None = None):
     missing bar is folded into the instrument's next present row). ``backtest(..., actions=)`` derives it this way
     for a strategy or portfolio whose broker splits; a ``_split`` column in the data wins over it. A table with
     several instruments is refused for one instrument's bars, and one without an `instrument` column for a panel's."""
+    return _broker_column(bars, actions, tz, ("split",), split_rows, "_split")
+
+
+def cash_column(bars, actions, *, tz: str | None = None):
+    """The broker's ``_cash`` column derived from the actions table (design 0020, phase 4): a pandas Series aligned
+    with ``bars`` (a frame indexed by time, or by (time, instrument)), the cash dividend per share on its ex-date's
+    bar and 0.0 elsewhere, on each instrument's own rows (``cash_rows``: a dividend on a missing bar is paid on the
+    instrument's next present row). ``backtest(..., actions=)`` derives it this way for a strategy or portfolio with
+    ``dividends="cash"``; a ``_cash`` column in the data wins over it. Its table is checked as ``split_column``'s."""
+    return _broker_column(bars, actions, tz, ("cash", "split"), cash_rows, "_cash")
+
+
+def _broker_column(bars, actions, tz, fields, rows_of, name):
+    """``fields`` of the actions table on each instrument's own rows of ``bars``, by ``rows_of``."""
     import pandas as pd
 
     from . import checks
-    frames.pandas_table(bars, "split_column", "bars", BY_TIME)
+    frames.pandas_table(bars, f"{name[1:]}_column", "bars", BY_TIME)
     ev = events(actions, tz=tz)
-    checks.timed(bars.index, "`split_column` derives `_split` from `actions`")
+    checks.timed(bars.index, f"`{name[1:]}_column` derives `{name}` from `actions`")
     long, single = _long(bars)
     _whose(ev, long, single)
     _check_units(actions, long)
-    out = np.ones(len(long))
+    out = np.zeros(len(long))
     inst_level = long.index.get_level_values(1)
     t_all = _times_us(long.index.get_level_values(0))
     eff_all = effective_us(ev, tz)
-    q_all = np.asarray(ev["split"], dtype=np.float64)
+    values = [np.asarray(ev[f], dtype=np.float64) for f in fields]
     for inst in pd.unique(inst_level):
         rows = np.flatnonzero(named(inst_level, inst))
         order = np.argsort(t_all[rows], kind="stable")
         rows = rows[order]
         mine = (np.ones(len(ev), dtype=bool) if single or "instrument" not in ev
                 else named(ev["instrument"].to_numpy(), inst))
-        out[rows] = split_rows(t_all[rows], eff_all[mine], q_all[mine])
-    return pd.Series(out, index=bars.index, name="_split")
+        out[rows] = rows_of(t_all[rows], eff_all[mine], *(v[mine] for v in values))
+    return pd.Series(out, index=bars.index, name=name)
 
 
 def from_factor(factor, kind: str = "split", *, close=None, rtol: float = 1e-9):
@@ -585,16 +714,20 @@ def bad_dividends(cash, step, prev) -> np.ndarray:
 def roll_steps(r_before, r_after) -> np.ndarray:
     """The step a broker that splits (design 0020, phase 3: flag bit 1) is still exposed to on a row: the rolls'
     alone, ``R`` before the row over ``R`` after it (1 when the product of the rolls didn't move). The broker
-    rescales across a split on its bar (``_split``), so only a roll leaves a position in the old units (W0217)."""
-    r0, r1 = (np.atleast_1d(np.asarray(v, dtype=np.float64)) for v in (r_before, r_after))
+    rescales across a split on its bar (``_split``), so only a roll leaves a position in the old units (W0217).
+    ``r_before`` and ``r_after`` are ``(R, G)`` pairs, ``G`` the sum of the difference rolls' gaps (phase 5): where it
+    moved the step is NaN, which is not 1: a roll by difference has no ratio."""
+    (r0, g0), (r1, g1) = ((np.atleast_1d(np.asarray(v, dtype=np.float64)) for v in p) for p in (r_before, r_after))
     with np.errstate(all="ignore"):
-        return np.where(r0 == r1, 1.0, r0 / r1)
+        return np.where(g0 != g1, np.nan, np.where(r0 == r1, 1.0, r0 / r1))
 
 
-def lane_roll_steps(r) -> np.ndarray:
-    """``roll_steps`` over one lane's rows: ``R`` before the lane's first row is 1."""
+def lane_roll_steps(r, g=None) -> np.ndarray:
+    """``roll_steps`` over one lane's rows: ``R`` before the lane's first row is 1, and ``G`` 0 (always, without
+    ``g``)."""
     r = np.asarray(r, dtype=np.float64)
-    return roll_steps(np.r_[1.0, r[:-1]], r)
+    g = np.zeros(len(r)) if g is None else np.asarray(g, dtype=np.float64)
+    return roll_steps((np.r_[1.0, r[:-1]], np.r_[0.0, g[:-1]]), (r, g))
 
 
 def held_across(step, held) -> np.ndarray:

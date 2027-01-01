@@ -25,6 +25,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "python"))
 sys.path.insert(0, HERE)
 
 from test_trades_after_account_close import ENGINES, bar, frame, live_run, program, quiet  # noqa: E402
+from lost_ids import besides_ids  # noqa: E402
 from weir import (Bool, Capacity, Costs, Margin, Orders, Price, Ratio, Time, Volume, Weights, contracts,  # noqa: E402
                   from_entry, limit, load_state, portfolio, session_close, stop, units, where)
 from weir.account_rules import AccountRules, DailyLoss, MaxDrawdown  # noqa: E402
@@ -61,7 +62,7 @@ class Hand(unittest.TestCase):
                             live = load_state(s, live.state_bytes(), engine=e)
                         step = quiet(live.update, **r, _t=t)
                         if 1 <= i <= 4:
-                            self.assertEqual(step.intents, self.CLOSE, (name, e, restore, i))
+                            self.assertEqual(besides_ids(step.intents), self.CLOSE, (name, e, restore, i))
                     self.assertEqual(step.intents, [])
 
     def test_with_a_reversal_waiting_too(self):
@@ -70,7 +71,7 @@ class Hand(unittest.TestCase):
         s, df = waits(AccountRules(calendar="24/7", daily_loss=DailyLoss(1000)), sig=1)
         steps = live_run(s, df)
         for i in range(1, 5):
-            self.assertEqual(steps[i].intents, [{"type": "market", "side": 1, "reason": "entry"}])
+            self.assertEqual(besides_ids(steps[i].intents), [{"type": "market", "side": 1, "reason": "entry"}])
         self.assertEqual([f["kind"] for f in steps[5].expected_fills], ["account", "entry"])
 
     def test_past_the_flat_by_time(self):
@@ -78,7 +79,7 @@ class Hand(unittest.TestCase):
         s, df = waits(AccountRules(calendar="24/7", daily_loss=DailyLoss(1000), flat_by="12:00"))
         df.index = pd.date_range("2024-01-02 09:00", periods=len(df), freq="1h", tz="UTC")
         for step in live_run(s, df)[2:5]:
-            self.assertEqual(step.intents, self.CLOSE)
+            self.assertEqual(besides_ids(step.intents), self.CLOSE)
 
     def test_a_close_whose_price_overflows(self):
         """``test_account_rules``' case 23: it is tried again at the next open, so it is listed for it."""
@@ -93,7 +94,7 @@ class Hand(unittest.TestCase):
                 bar(M - 1050)]
         steps = live_run(s, frame(rows, "2024-01-02 20:00")[["open", "high", "low", "close", "sig"]])
         for step in steps[1:3]:  # the second row's open is too high to fill at, too
-            self.assertEqual(step.intents, [{"type": "market", "side": 1, "qty": 1.0, "reason": "account"}])
+            self.assertEqual(besides_ids(step.intents), [{"type": "market", "side": 1, "qty": 1.0, "reason": "account"}])
         self.assertEqual([[f["kind"] for f in step.expected_fills] for step in steps[2:]], [[], ["account"]])
 
     def test_a_paper_run(self):

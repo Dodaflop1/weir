@@ -21,7 +21,8 @@ from weir import (Bool, Calendar, Events, Orders, Price, Ratio, Time, Volume, We
 # option -> the golden program that uses it (tests/*_golden_program.py)
 FEATURES = {"capacity=": "capacity", "margin=": "margin", "account_rules=": "account_rules",
             "a resting entry": "entry_orders", "a trailing stop": "trade_management",
-            "percent costs": "percent_costs", "costs given over time": "cost_series", "splits=True": "splits"}
+            "percent costs": "percent_costs", "costs given over time": "cost_series", "splits=True": "splits",
+            "dividends=\"cash\"": "dividends"}
 USER = dict.fromkeys   # `USER(["values"], True)`: attributes that hold the user's own names
 
 
@@ -41,6 +42,10 @@ def panel(n=260, names=("A", "B", "C"), **kw):
 def crossing(open: Price, high: Price, low: Price, close: Price) -> Orders:
     fast = close > lag(close, 5)
     return Orders(entry=weir.where(fast, 1.0, 0.0), exit=close < lag(close, 8), stop=from_entry(-0.05))
+
+
+def volume_rules(open: Price, high: Price, low: Price, close: Price, volume: Volume) -> Orders:
+    return Orders(entry=weir.where(close > lag(close, 5), 1.0, 0.0), exit=close < lag(close, 8))
 
 
 def simple(n=5):
@@ -68,7 +73,8 @@ class Specimens:
 
     def run(self):
         for part in (self.expressions, self.values, self.signals, self.strategies, self.portfolios,
-                     self.events, self.futures, self.research, self.sweeps, self.training, self.data, self.paper, self.errors):
+                     self.events, self.futures, self.research, self.sweeps, self.training, self.data, self.paper,
+                     self.reconciling, self.errors):
             part()
 
     # --- results ------------------------------------------------------------------------
@@ -673,10 +679,17 @@ class Specimens:
         ls.keys(f"{name}.facts", weir.check_data(panel(30)).facts)
         gap = df.set_axis(df.index.where(np.arange(len(df)) != 4))
         ls.keys(f"{name}.facts", weir.check_data(gap).facts, "when a row has no timestamp")
+        holes = weir.check_data(df.drop(df.index[4]), bar="1D", calendar="24/7")
+        ls.keys(f"{name}.facts", holes.facts, "with bar=")
+        ls.columns(f"{name}.gaps", holes.gaps)
+        both = panel(30)
+        ls.columns(f"{name}.gaps", weir.check_data(both.drop(both.index[9]), bar="1D", calendar="24/7").gaps,
+                   "on a panel")
         splits = pd.DataFrame({"effective": [df.index[10]], "kind": ["split"], "value": [2.0]})
         ls.columns("weir.actions.events()", actions.events(splits))
         ls.columns("weir.actions.events()", actions.events(splits.assign(instrument="A")), "with an instrument")
         actions.unadjust(df, splits, df.index[-1]), actions.split_column(df, splits)
+        actions.cash_column(df, splits)
         funding = pd.DataFrame({"known_at": [df.index[5]], "rate": [0.0001]})
         weir.margin.funding_per_bar(funding, df, bar="1D")
         dates = df.set_axis(pd.bdate_range("2023-10-02", periods=len(df)))
@@ -714,6 +727,38 @@ class Specimens:
         for event in runner.events:
             ls.keys(f"{name}.events[]", event)
         runner.close()
+
+    # --- reconciling fills ---------------------------------------------------------------------------
+    def reconciling(self):
+        ls = self.list
+        from weir import reconcile as module
+        df = bars(60)[["open", "high", "low", "close"]]
+        broker = module.SimBroker(0.02, unexpected=0.2, partial=0.2)
+        fills = broker.fills(simple(), df)
+        fills.write("records/fills.csv")
+        rec = module.reconcile(simple(), df, module.read_fills("records/fills.csv"))
+        for obj in (broker, fills, rec):
+            ls.object(obj)
+        ls.columns("weir.reconcile.Fills.frame", fills.frame)
+        name = "weir.reconcile.Reconciliation"
+        for table in ("orders", "unexpected", "sync", "positions", "divergence"):
+            ls.columns(f"{name}.{table}", getattr(rec, table))
+        ls.columns(f"{name}.summary()", rec.summary())
+        ls.keys(f"{name}.outcomes", rec.outcomes.to_dict())
+        ls.object(rec.gap)
+        ls.columns("weir.reconcile.Reconciliation.commissions", rec.commissions)
+        ls.columns("weir.reconcile.Reconciliation.financing", rec.financing)
+        prop = rec.costs(min_sessions=2, min_fills=2)
+        ls.object(prop)
+        ls.columns("weir.reconcile.ProposedCosts.table", prop.table)
+        ls.columns("weir.reconcile.ProposedCosts.estimates", prop.estimates)
+        capped = strategy(size=units(10), capacity=weir.Capacity(0.1))(volume_rules)
+        volumes = bars(60)
+        ls.columns("weir.reconcile.Reconciliation.capacity",
+                   module.reconcile(capped, volumes, broker.fills(capped, volumes)).capacity)
+        ls.columns("weir.reconcile.Gap.bars", rec.gap.bars)
+        ls.columns("weir.reconcile.Gap.instruments", rec.gap.instruments)
+        ls.keys("weir.reconcile.Gap.total", rec.gap.total.to_dict())
 
     def errors(self):
         ls = self.list

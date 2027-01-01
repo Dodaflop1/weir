@@ -723,25 +723,26 @@ class Reference(unittest.TestCase):
         page = wr.submodules_page(self.weir)
         self.assertEqual(len(wr.SUBMODULES), 10)
         for anchor in ("research.stats", "ta.rsi", "margin.funding_per_bar", "futures.NQ", "calendars.restamp_daily",
-                       "actions.split_column", "run.Runner"):
+                       "actions.split_column", "run.Runner", "reconcile.reconcile",
+                       "reconcile_adapters.ibkr_flex"):
             self.assertIn(f'<span id="{anchor}"></span>', page)
         self.assertIn("NQ = Spec('NQ'", page)
         self.assertIn("| `IR` | everything but `to_text` |", page)
         self.assertIn("| `res.futures` | `names`, `oi_column`, ", page)
         self.assertLessEqual(set(wr.SHOWN_AS), set(wr.PRIVATE_ATTRIBUTES))
-        self.assertEqual(page.count(wr.PROVISIONAL), 2)   # futures and run
+        self.assertEqual(page.count(wr.PROVISIONAL), 4)   # futures, run, reconcile and its adapters
 
     def test_a_stale_submodule_list_fails(self):
         def changed(mod, names):
             return [(m, i, names if m == mod else n) for m, i, n in wr.SUBMODULES]
         for submodules, attributes, message in (
-                (changed("actions", ["events", "unadjust", "split_column"]), None,
+                (changed("actions", ["events", "unadjust", "split_column", "cash_column"]), None,
                  "weir.actions.__all__ and SUBMODULES differ: from_f"),
                 (changed("research", ["stats", "gone"]), None, "weir.research.gone doesn't exist"),
                 ([s for s in wr.SUBMODULES if s[0] != "margin"], None, "weir.margin is not in SUBMODULES"),
                 (wr.SUBMODULES, dict(wr.PRIVATE_ATTRIBUTES, Expr=("gone",)), "Expr.gone doesn't exist"),
                 (wr.SUBMODULES, {**wr.PRIVATE_ATTRIBUTES, "run.Runner": ("gone",)}, "run.Runner.gone doesn't exist"),
-                (wr.SUBMODULES, dict(wr.PRIVATE_ATTRIBUTES, Portfolio=("TIME_INPUT",)), "DELIST_INPUT, SPLIT_INPUT")):
+                (wr.SUBMODULES, dict(wr.PRIVATE_ATTRIBUTES, Portfolio=("TIME_INPUT",)), "CASH_INPUT, DELIST_INPUT, SPLIT_INPUT")):
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                 wr.check_submodules(self.weir, submodules, attributes)
 
@@ -789,6 +790,13 @@ class Reference(unittest.TestCase):
                 f.write("x = 1\n")
             with self.assertRaisesRegex(wr.ExampleError, "without raising or warning W0201"):
                 wr.run_example(path, "W0201")
+            shutil.copy(wr.example_path("W0935"), path)  # `strict=True` raises a ValueError naming its codes
+            with self.assertRaisesRegex(wr.ExampleError, "raised ValueError, not WeirError W0201"):
+                wr.run_example(path, "W0201")
+            kind, report = wr.run_example(wr.example_path("W0935"), "W0935")
+            self.assertEqual(kind, "check")
+            self.assertIn("W0935: 13 expected bars are missing", report)
+            self.assertIn("raises:", wr.diagnostic_page("W0935", self.explanations["W0935"], ("x", kind, report)))
             kind, report = wr.run_example(wr.example_path("W0101"), "W0101")
             self.assertEqual(kind, "error")
             self.assertIn("--> W0101.py:7:12", report)

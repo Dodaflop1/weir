@@ -203,10 +203,12 @@ class Compatibility(unittest.TestCase):
         new.add("p1_explain_W0243")  # design 0038's phase 3: a chain that disagrees with the program's table
         new.add("p1_explain_W0980")  # LUC-165: an old exchange_calendars closes the CME day late
         new.add("p1_explain_W0948")  # LUC-179: a paper run's bars that never came
+        new |= {"p1_explain_W0945", "p1_explain_W0946"}  # design 0031: real fills against the model's
         new |= {"p1_explain_W0917", "p1_explain_W0919"}  # the documentation check before 0.9.0: two live warnings had no explanation
         # the documentation check before 0.9.0 corrects these explanations
         reworded = {f"p1_explain_W{c:04}" for c in (105, 212, 301, 401, 402, 501, 934)}
         new |= {f"p1_explain_W0{c}" for c in (937, 938, 939, 983, 984)}  # how a table is laid out
+        new |= {"p1_explain_W0935", "p1_explain_W0936"}  # design 0028's calendar checks (phase 2)
         self.assertEqual(sorted(set(now) - set(before)), sorted(new))
         self.assertEqual(sorted(set(before) - set(now)), [])
         for name in before:
@@ -221,6 +223,10 @@ class Compatibility(unittest.TestCase):
                         "p1_explain_W0209"):
                 continue
             if name in {f"p1_explain_W0{c}" for c in (930, 931, 932, 933)}:  # and the data checks' say that a signal skips them
+                continue
+            if name == "p1_explain_W0219":  # design 0020's phase 4, merged since: a dividend pushed twice too
+                continue
+            if name in [f"p1_explain_W021{c}" for c in (4, 5, 6)]:  # design 0020's phase 5: back-adjusted prices
                 continue
             with self.subTest(name=name):
                 self.assertEqual(now[name], before[name])

@@ -51,13 +51,20 @@ from .ticks import round_to_tick
 from .calendars import Calendar, TimeTable, by_time
 from .events import Events
 from .timeframes import Timeframe, timeframe
-from .units import AdjustedPrice, AdjustedVolume, Bool, Category, Duration, Notional, Price, Ratio, Time, Volume
+from .units import AdjustedPrice, AdjustedVolume, BackAdjustedPrice, Bool, Category, Duration, Notional, Price, Ratio, Time, Volume
 from . import ta  # noqa: E402  (a submodule: `from weir import ta`, then `ta.rsi(...)`)
 from .labels import TrainingSet, training_set
 from . import labels, ml  # noqa: E402  (design 0030: `weir.labels.fwd_return`, `weir.ml.PurgedKFold`)
 from . import actions  # noqa: E402  (design 0020: `weir.actions.events`, `unadjust`, `from_factor`)
 
 __version__ = "0.9.0"
+
+
+def __getattr__(name):
+    if name == "reconcile":  # design 0031, §5: the module, made on first use, never a function of its name
+        import importlib
+        return importlib.import_module(".reconcile", __name__)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def engine() -> str:
@@ -70,7 +77,7 @@ __all__ = [
     "research", "margin", "ta", "actions", "signal", "Signal", "LiveSignal", "IR", "load_state",
     "SnapshotError", "WrongProgramError", "WrongKindError", "UnsupportedVersionError", "CorruptSnapshotError",
     "TruncatedSnapshotError", "WeirError", "WeirWarning", "EngineWarning", "explain_error", "engine", "Expr",
-    "Price", "Volume", "Notional", "Ratio", "Bool", "Category", "AdjustedPrice", "AdjustedVolume",
+    "Price", "Volume", "Notional", "Ratio", "Bool", "Category", "AdjustedPrice", "AdjustedVolume", "BackAdjustedPrice",
     "adjusted", "as_traded", "as_float", "retick", "round_to_tick",
     "lag", "lead", "diff", "pct_change", "log_return",
     "rolling_sum", "rolling_mean", "rolling_var", "rolling_std", "rolling_min", "rolling_max", "zscore",
