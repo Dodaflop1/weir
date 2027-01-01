@@ -4,6 +4,7 @@ GitHub). Each case here is worked out by hand in the comments, and runs on both 
 A tick of 2.5 is 5/2: prices are ``ticks * 5 / 2``. With a tick such as 0.25, 1/4, the numerator is 1, and a product
 with it can be swapped for a quotient unseen."""
 
+import ctypes
 import math
 import os
 import sys
@@ -19,6 +20,7 @@ sys.path.insert(0, HERE)
 
 import weir  # noqa: E402
 import weir.futures as wf  # noqa: E402
+from weir import Events, engine_rust  # noqa: E402
 from test_futures import US_H, grid, nq, table, us  # noqa: E402
 from weir import (Breakeven, Margin, Orders, Price, Ratio, Time, Weights, WeirWarning, contracts, hour, portfolio,  # noqa: E402
                   rolling_sum, signal, strategy, timeframe, trail, units, where)
@@ -257,6 +259,101 @@ class Overflow(unittest.TestCase):
                     self.assertEqual(len(said), 1)
                     self.assertIn(f"{count} result(s)", said[0])
                     self.assertIn(f"first at row {first})", said[0])
+
+
+class MoreGaps(unittest.TestCase):
+    """Four more places, from a later run. The last two checks are the engine's own, behind the Python package's: a
+    program in C or Rust meets them, so they are called here through the C interface."""
+    HOUR = 3_600_000_000.0
+    T0 = 1_704_067_200_000_000.0   # 2024-01-01 00:00 UTC
+
+    def test_9_a_buckets_date_before_1970(self):
+        """``h.date`` counts days since 1970-01-01, so 30 December 1969 is -2 and 31 December -1, also for a bucket that
+        starts at 18:00. Six-hour buckets of hourly bars from 30 December 18:00: each is complete on its sixth bar."""
+        @signal
+        def s(t: Time, close: Price) -> Ratio:
+            return timeframe("6h", bar="1h").date
+        data = pd.DataFrame({"close": 1.0}, index=pd.date_range("1969-12-30 18:00", periods=36, freq="h", tz="UTC"))
+        # starts: the 30th 18:00; the 31st 00:00, 06:00, 12:00, 18:00; 1 January 00:00, complete on the last bar
+        want = [nan] * 5 + [-2.0] * 6 + [-1.0] * 24 + [0.0]
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                np.testing.assert_array_equal(np.asarray(s.backtest(data, engine=engine)), want)
+
+    def test_10_a_shorts_liquidation_price_beyond_the_grid(self):
+        """A tick of 1e-8 goes up to 2^53 ticks, 90,071,992.55. Short 0.001 at 50,000 with 5% maintenance, the
+        liquidation price is ``(capital + 50) / (0.001 * 1.05)``: 76,238,095.24 on 80,000, and 95,285,714.29 on 100,000,
+        beyond the grid, where a short has none (design 0022, §12)."""
+        P = Price(tick=1e-8)
+        data = daily([[50_000.0] * 4 + [-1.0], [50_000.0] * 4 + [0.0]], ["open", "high", "low", "close", "sig"])
+        for capital, level in ((80_000, 80_050 / 0.00105), (100_000, nan)):
+            @strategy(size=units(0.001), capital=capital,
+                      margin=Margin(initial=0.1, maintenance=0.05, liquidation_fee_pct=0.0))
+            def s(open: P, high: P, low: P, close: P, sig: Ratio) -> Orders:
+                return Orders(entry=sig)
+            for engine, res in results(s, data):
+                with self.subTest(capital=capital, engine=engine):
+                    self.assertEqual(res.bars["position"].iat[1], -0.001)
+                    np.testing.assert_allclose(res.bars["liq_price"].iat[1], level, rtol=0, atol=1e-6)
+
+    def revised(self):
+        """The latest print of a figure, on hourly rows, that adds up the closes too: a state a row changes."""
+        @signal
+        def s(t: Time, close: Ratio, ev: Events(v=Ratio, bar="1h", period=True, revision=True,
+                                                vintage="pit")) -> Ratio:
+            return ev.latest(ev.v) + rolling_sum(close, 2)
+        return s
+
+    @staticmethod
+    def pointers(columns):
+        arrays = [np.ascontiguousarray(c, dtype=np.float64) for c in columns]
+        kind = ctypes.POINTER(ctypes.c_double)
+        return arrays, (kind * len(arrays))(*[a.ctypes.data_as(kind) for a in arrays])
+
+    @unittest.skipUnless("rust" in ENGINES, "the Rust engine isn't built")
+    def test_11_a_history_with_rows_closer_than_the_bar(self):
+        """An event input says its rows are an hour long. A history whose third row comes half an hour after the second,
+        or whose first comes half an hour after the last live one, is refused, and the stream is as it was."""
+        live = self.revised().live(engine="rust")
+        live.update(t=self.T0, close=1.0)
+        live.event("ev", known_at=int(self.T0 + 1.5 * self.HOUR), v=10.0, period=int(self.T0), revision=0)
+        stream, before = live._stream, live.state_bytes()
+        for hours, taken in (([1.0, 2.0, 2.5], False), ([0.5, 1.5, 2.5], False), ([1.0, 2.0, 3.0], True)):
+            with self.subTest(hours=hours):
+                rows, columns = self.pointers([self.T0 + self.HOUR * np.array(hours), [2.0, 3.0, 4.0]])
+                out = np.full(3, nan)
+                rc = stream._lib.weir_stream_feed(stream._h, columns, 2, 3,
+                                                  out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)))
+                self.assertEqual(rc == 0, taken)
+                if taken:
+                    self.assertEqual(out.tolist(), [10.0 + 1 + 2, 10.0 + 2 + 3, 10.0 + 3 + 4])
+                else:
+                    self.assertIn("closer than", str(stream._error("feeding")))
+                    self.assertEqual(live.state_bytes(), before)
+
+    @unittest.skipUnless("rust" in ENGINES, "the Rust engine isn't built")
+    def test_12_a_tables_revisions_going_down(self):
+        """Within a period a later print has a higher revision, or the same: 1 and then 0 is refused, in the order of
+        ``known_at`` and not of the table. Another period starts again."""
+        T0, H = self.T0, self.HOUR
+        program = self.revised().live(engine="rust")._stream._program
+        for known, period, revision, taken in (([0, 1], [0, 0], [1, 0], False), ([0, 1], [0, 0], [0, 1], True),
+                                               ([0, 1], [0, 0], [1, 1], True), ([0, 1], [0, 1], [1, 0], True),
+                                               ([1, 0], [0, 0], [0, 1], False), ([1, 0], [0, 0], [1, 0], True)):
+            with self.subTest(known=known, period=period, revision=revision):
+                held, tables = self.pointers([T0 + H * np.array(known), T0 - H * np.array(period), revision,
+                                              [1.0, 1.0]])
+                kind = ctypes.POINTER(ctypes.c_double)
+                fields = (kind * 1)(tables[3])
+                given = engine_rust._EventTable(known_at=tables[0], len=2, fields=fields, n_fields=1, period=tables[1],
+                                                revision=tables[2])
+                rows, columns = self.pointers([T0 + H * np.arange(2), [0.0, 0.0]])
+                out, err = np.empty(2), ctypes.create_string_buffer(512)
+                rc = program._lib.weir_batch_events(program._h, columns, 2, 2, ctypes.byref(given), 1,
+                                                    out.ctypes.data_as(kind), err, len(err), None)
+                self.assertEqual(rc == 0, taken, err.value)
+                if not taken:
+                    self.assertIn("`revision` goes down within the period", err.value.decode())
 
 
 if __name__ == "__main__":

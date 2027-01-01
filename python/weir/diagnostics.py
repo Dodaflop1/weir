@@ -1117,6 +1117,44 @@ data's most common spacing puts settlements on the wrong bars. Give the
 strategy the length of its bars (`bar="1h"`, `bar="1D"`)."""
 
 
+EXPLANATIONS["W0945"] = """Too few fills to estimate a cost.
+
+`Reconciliation.costs()` (`weir.reconcile`, design 0031) turns the slippage
+measured on real fills into a new `Costs`. It refuses below 20 sessions or 30
+fills. The fills of one day share its liquidity and its volatility, so a few
+days say little however many fills they have, and a cost that is too low makes
+every later backtest too good.
+
+Reconcile again when the record is longer. `costs(force=True)` gives the
+estimate anyway: it then warns with this code, and the comment to paste above
+the new `Costs` says that it was forced. `min_sessions=` and `min_fills=` set
+other limits. One session alone is always refused: it has no interval."""
+
+
+EXPLANATIONS["W0946"] = """Runtime warning: the account isn't trading the model.
+
+A reconciliation of real fills with a strategy's own (`weir.reconcile`, design
+0031) found one or both of these:
+
+- executions that match no order of the model: a trade made by hand, another
+  program on the same account, or an order sent without the client order id its
+  intent carries (`intent["id"]`);
+- a position that isn't the model's at a bar's close, by more than one lot: an
+  order the broker filled in part, didn't fill, or filled when the model didn't.
+
+The warning gives how many, and the first of each. It is raised once per
+reconciliation. When none of the record's order ids is the model's, it says so:
+the orders were probably sent under another name (`live(instrument=...)`), by
+another version of the strategy, or on other bars.
+
+Weir changes nothing: the model goes on as if its own fills had happened, so
+its backtest still equals its live run. But from the first such bar on, the
+account trades another position than the one the numbers are about. Look at
+`rec.unexpected` for the executions, at `rec.divergence` for the first bar each
+instrument differs on and why, and at `rec.gap` for what it cost. Bringing the
+account back to the model's position is up to you."""
+
+
 EXPLANATIONS["W0948"] = """Runtime warning: a paper run went on without bars that never came.
 
 With `bar=` and `calendar=`, a run (`weir run`, `weir.run.Runner`; design 0034,
@@ -1254,6 +1292,65 @@ there. Pre-market bars with volume 0 are normal; they matter only when a fill
 lands on one. Once per backtest; in a sweep, once per code with the settings
 that gave it. Silence it with
 `warnings.filterwarnings("ignore", message="W0934")`."""
+
+
+_CALENDAR_CHECKS = """Only `weir.check_data(data, bar=..., calendar=...)` reports this, in the report it
+returns (design 0028); a backtest doesn't check the calendar. `ignore={{"{code}"}}`
+leaves it out, and `strict=True` raises a `ValueError` listing every finding."""
+
+
+EXPLANATIONS["W0935"] = """Data check: bars missing against the calendar.
+
+The calendar says which bars to expect: every `bar=` from each session's open
+until its close (13:00 in New York on a half day), none in a break, on a
+holiday or at the weekend, and on "24/7" every one. An instrument is missing
+the expected bars it has no row for, between its first row and its last: the
+time before a listing or after a delisting is not a gap. A row whose prices are
+all missing (NaN) is still a row.
+
+`report.gaps` lists every run of missing bars, the longest first, with its
+first and last bar, how many bars it is and how many whole sessions. A session
+that every instrument is missing is usually a holiday that the calendar doesn't
+know; one that only some are missing is a hole in their data, or a day they
+didn't trade. Bars missing inside a session mean that nothing traded (thin
+stocks have such minutes, and many vendors send no bar for them) or that the
+data has a hole.
+
+""" + _CALENDAR_CHECKS.format(code="W0935")
+
+
+EXPLANATIONS["W0936"] = """Data check: rows that are not a bar of the calendar.
+
+A bar is stamped with its start, so on a calendar with sessions a row belongs
+at the open or a whole number of bars after it, before the close. The usual
+mistakes:
+
+- **Local times without a time zone.** Weir reads them as UTC, so 09:30 in New
+  York becomes 04:30 or 05:30 there. Give them their zone first:
+  `data.tz_localize("America/New_York")`.
+- **Bars stamped with their end.** A session's last bar is then at the close,
+  where no bar starts. Move the timestamps back by one bar.
+- **Bars on the clock hour.** Hourly bars at 10:00, 11:00, ... are not on New
+  York's grid, which starts at the open: 09:30, 10:30, ... Such bars are all
+  reported. Build them again from the open, or from shorter bars.
+
+The finding counts three kinds of rows:
+
+- **outside every session:** bars from before the open or after the close, on a
+  holiday, or after an early close. Data with pre- and post-market bars needs a
+  `Calendar` that has `extended=` sessions, and `hours="extended"`. Bars all
+  one hour off for part of the year were stamped with a fixed UTC offset, not
+  in the exchange's time zone.
+- **not on the bar grid:** 15-minute bars stamped at :07, or a `bar=` that isn't
+  the data's.
+- **a second row for a session:** daily bars only, one stamped with the date and
+  another with the open. Two rows at the same time are W0930's.
+
+A daily bar may be stamped with its session's open or with its date (midnight,
+UTC or in the calendar's time zone), but not with its close. On "24/7", daily
+bars start at midnight in `tz=`, which is UTC unless given.
+
+""" + _CALENDAR_CHECKS.format(code="W0936")
 
 
 EXPLANATIONS["W0917"] = """Runtime warning: an event or a split pushed live too late for its row.

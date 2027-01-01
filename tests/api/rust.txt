@@ -522,3 +522,4 @@ weir_signals::TickError::TooClose.input: usize
 weir_signals::TickError::TooClose.lane: Option<usize>
 weir_signals::TickError::TooClose.last: f64
 weir_signals::TickError::TooClose.row: Option<usize>
+weir_signals::order_id: fn(u64, i64, &str, &str, u32, &mut [u8; 21]) -> usize
