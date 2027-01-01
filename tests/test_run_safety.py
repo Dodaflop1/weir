@@ -35,7 +35,7 @@ from weir.account_rules import AccountRules, DailyLoss, MaxDrawdown  # noqa: E40
 from weir.run import checks  # noqa: E402
 from weir.run import desk as desk_module, halting, journal, runner as runner_module  # noqa: E402
 
-SEEDS = (*range(50), 70, 210, 1086, 1137, 1150, 1193, 1278)  # the last ones each found a fault of their own
+SEEDS = (*range(50), 70, 210, 6074, 6655, 1086, 1137, 1150, 1193, 1278)  # the last ones each found a fault of their own
 LOW = {6: (100.0, 101.0, 60.0, 70.0)}  # the bar after the reversal's step falls through a stop at 95
 
 
@@ -943,6 +943,50 @@ class OrderStates(Safety):
         quiet(halt, d, broker=sim)
         self.assertEqual([(o.order.type, o.left) for o in sim._orders.values()], [("stop", 100)])
 
+    def test_a_stop_that_ended_while_the_run_was_away(self):
+        """The runner is dead, and the stop is gone at the venue: nothing tells of it, or only much later. Sent again
+        under its id it does nothing there. A halt by hand, a halt the next start finishes, and a run that goes on
+        place another."""
+        for word in (False, True):
+            for how in ("by hand", "a halt of its own", "goes on"):
+                for amend in (False, True):
+                    sim = SimExchange(told_bars(14, {1: 1}, sl=90.0), bar=BAR, capabilities=Capabilities(amend=amend))
+                    d, real = self.dir(), SimExchange._call
+
+                    def call(sim_, name, *args, **kw):
+                        if sim_.now >= T0 + 4.3 * QUARTER:
+                            raise SimCrash
+                        return real(sim_, name, *args, **kw)
+                    with mock.patch.object(SimExchange, "_call", call), self.assertRaises(SimCrash):
+                        self.go(guarded, sim, d)
+                    (i,) = sim._orders
+                    if word:
+                        sim._report_latency = 3 * QUARTER
+                        sim._end(sim._orders[i], "expire")
+                    del sim._orders[i]
+                    at = sim.now
+                    if how == "by hand":
+                        said = quiet(halt, d, broker=sim)
+                        self.assertIn("open: 100.0 of A", said)
+                    elif how == "a halt of its own":
+                        halting.ask(d, False)
+                        with self.assertRaises(Halted):
+                            self.go(guarded, sim, d)
+                    else:
+                        real_submit, seen = SimExchange.submit, []
+
+                        def submit(sim_, order):
+                            real_submit(sim_, order)
+                            seen.append((order.reason, order.id in sim_._orders, sim_.now))
+                        with mock.patch.object(SimExchange, "submit", submit):
+                            self.go(guarded, sim, d)
+                        first = next(t for reason, there, t in seen if there)
+                        self.assertLessEqual(first, at + 7_000_000)
+                        self.assertEqual(events_of(d, "halt", "unprotected"), [])
+                    with self.subTest(word=word, how=how, amend=amend):
+                        self.assertEqual([(o.order.type, o.left) for o in sim._orders.values()], [("stop", 100)])
+                        self.assertEqual(sim._units["A"], 100)
+
     def dies_sending(self, s, sim, d, reason, nth=1):
         real, n = SimExchange.submit, [0]
 
@@ -1037,7 +1081,8 @@ class OrderStates(Safety):
                     known = sim.now
                 bare[x.name] = known, t
                 ends["bare"] += 1
-                self.assertLessEqual(sim.now - (known or sim.now), 6_000_000, (seed, x, sim.now))
+                most = 11_000_000 if x.mended and desk._doubts(x) else 6_000_000  # the new one may have filled at once
+                self.assertLessEqual(sim.now - (known or sim.now), most, (seed, x, sim.now))
 
             def look(desk):
                 nonlocal looks
@@ -1627,6 +1672,30 @@ class TheAccount(Safety):
             sim._report_latency = weir.durations.parse(late)
             with self.assertRaisesRegex(Halted, "divergence") if halts else contextlib.nullcontext():
                 quiet(run.until_end)
+
+    def test_a_late_report_just_before_a_step(self):
+        """The stop fills a second before a step, its report takes five, and the run looks at the venue in between: the
+        report has until the step after. A trade of somebody else's that looks the same is found then."""
+        for theirs in (False, True):
+            sim = SimExchange(told_bars(14, {1: 1}, sl=90.0), bar=BAR, faults=Faults(report_latency="5s"))
+
+            def filled(sim=sim, theirs=theirs):
+                if theirs:
+                    sim._units["A"] -= 100
+                else:
+                    sim._fill(next(o for o in sim._orders.values() if o.order.type == "stop"), 90.0)
+            sim._on_filled = filled
+            run = self.begin(guarded, sim)
+            for _ in range(4):
+                quiet(run.step)
+            sim._at(T0 + 6 * QUARTER - 1_000_000, 3, ("filled",))
+            sim._at(T0 + 6 * QUARTER - 500_000, 3, ("told", Notice("a look", sim.now)))
+            with self.assertRaisesRegex(Halted, "divergence") if theirs else contextlib.nullcontext():
+                quiet(run.until_end)
+            if theirs:
+                self.assertLessEqual(sim.now, T0 + 7.1 * QUARTER)
+            else:
+                self.assertEqual(events_of(run.run_dir, "halt"), [])
 
     def test_a_difference_is_written_at_the_end(self):
         """A run that stops, or halts, while the venue holds something else than its record says so."""

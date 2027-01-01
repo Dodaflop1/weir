@@ -720,7 +720,7 @@ class Desk:
         end = call("time", self.broker.time)
         for name in sorted(self.names):
             x, q = self.of(name), there.get(name, ZERO)
-            if self._odd(x):
+            if self._odd(x, start):
                 return
             if not self._explained(x, q, start):
                 self._stranger(x, q, x.book)
@@ -755,11 +755,11 @@ class Desk:
                 raise Refused(f"the account has the order {s.order.id} in {s.order.instrument}, which isn't this run's: "
                               f"{ALONE}")
 
-    def _odd(self, x) -> bool:
+    def _odd(self, x, now) -> bool:
         """Whether a difference that a late report could have explained was none of the run's: a step later, what the
         venue held is still not what the executions told by now add up to at that moment."""
-        if x.odd is None or x.odd[0] == x.t:
-            return False
+        if x.odd is None or x.odd[0] == x.t or now - x.odd[1] < (x.end - x.t) // 2:  # one seen just before a step
+            return False                                                            # waits for the next one
         (_, start, end, q), x.odd = x.odd, None
         fills = self._own(x)
         held = sum((n for at, n in fills if at < start - LAG_US), ZERO)
@@ -1081,10 +1081,14 @@ class Desk:
             self.run._event("sent", self.of(order.instrument).t, order.instrument,
                             json.dumps({k: v for k, v in asdict(order).items() if v not in (None, "", False)
                                         and k != "instrument"}))
+        again = order.id in self.unsure
         self._note(order)
         call("submit", self.broker.submit, order)
         self.unsure.discard(order.id)
-        self.working[order.id] = _Working(order, Decimal(order.qty))
+        if again:  # a venue that had it does nothing with it now, also where that order is over: it is looked up
+            self.refresh()
+        else:
+            self.working[order.id] = _Working(order, Decimal(order.qty))
 
     def _note(self, order) -> None:
         """An order that is about to be sent, or was."""
@@ -1108,6 +1112,8 @@ class Desk:
             self.run._event("cancel", self.of(w.order.instrument).t, w.order.instrument, oid)
         self.cancelled.add(oid)
         w.cancelling = True
+        if oid in self.working:  # as it was looked up since
+            self.working[oid].cancelling = True
         call("cancel", self.broker.cancel, oid)
         self._watch(self.run._time() + LAG_US)  # one that came before its order did nothing, and is sent again
 
@@ -1144,7 +1150,7 @@ class Desk:
         if not o.reduce_only:  # the new one waits for the cancel
             self._cancel(w)
         self._place(x, base, o)
-        if o.reduce_only and any(v is not w and (v.base, v.order.reduce_only) == (base, True) and not v.cancelling
+        if o.reduce_only and any(v.order.id != w.order.id and (v.base, v.order.reduce_only) == (base, True) and not v.cancelling
                                  for v in self._mine(x)):  # never without one; two of them can't open anything
             self._cancel(w)
 
@@ -1374,7 +1380,9 @@ class Desk:
             if o.type == "stop" and o.reduce_only and i in self.unsure and o.side == _side(side) and i not in \
                     self.cancelled and Decimal(o.qty) == abs(x.book):
                 self._send(o)
-                return
+                if self._stop(x):
+                    return
+                break  # the venue had it, and it is over
         if self._doubts(x):
             q, needs = self._needs(x)
             if needs <= self._there(x) + SAME * x.most or self._unclear(x, q):
