@@ -35,7 +35,7 @@ from weir.account_rules import AccountRules  # noqa: E402
 from weir.labels import fwd_return  # noqa: E402
 from weir.orders import Strategy  # noqa: E402
 from weir.reconcile import SimBroker, read_fills, reconcile  # noqa: E402
-from weir.run import CsvBars, Refused, Runner, SimExchange, replay  # noqa: E402
+from weir.run import CsvBars, Halted, Limits, Refused, Runner, SimExchange, replay  # noqa: E402
 
 
 def bars(n=60, seed=1, **more):
@@ -769,6 +769,46 @@ class RunsAtABroker(unittest.TestCase):
                 with self.assertRaisesRegex(Refused, why):
                     self.run_it(s, df, sim=True)
                 self.run_it(s, df)  # on paper it runs
+
+    def test_max_order_reads_the_size_that_is_used(self):
+        """In a run, and in ``check`` over a backtest: the rules' own size, whole lots, and a quantity decided at the
+        close."""
+        df = self.bars()
+        frame = df.drop(columns="instrument")
+        changes = {"size": lambda close, slow: units(where(close > slow, 10.0, 20.0))}
+        for rules, kw, passes, halts in (
+                ({"size": units(20)}, {}, 20, 19), ({}, dict(size=units(10), lot=3), 9, 8.5),
+                (changes, dict(size_at="decision"), 20, 9), ({"size": notional(5000)}, dict(size_at="decision"), 20, 1)):
+            s = self.make(rules, **kw)
+            res = quiet(s.backtest, frame)
+            for most, held in ((passes, False), (halts, True)):
+                with self.subTest(rules=str(rules), most=most):
+                    limits = Limits(max_order=most)
+                    self.assertEqual(bool(limits.check(res, frame)), held)
+                    if held:
+                        with self.assertRaisesRegex(Halted, "halted by max_order"):
+                            self.run_it(s, df, limits=limits)
+                    else:
+                        self.run_it(s, df, limits=limits)
+        s = self.make(changes)
+        for run in (lambda: self.run_it(s, df, limits=Limits(max_order=50)),
+                    lambda: Limits(max_order_notional=1e9).check(quiet(s.backtest, frame), frame)):
+            with self.assertRaisesRegex(Refused, "changes from bar to bar.*`max_order` can't be checked"):
+                run()
+        self.run_it(s, df, limits=Limits(max_loss=0.9))
+
+    def test_max_order_checks_each_add(self):
+        """The first entry is small enough, an add isn't."""
+        s = self.make({"entry": lambda close, slow: where(close > slow, 1.0, 0.0), "exit": lambda close, slow: close < slow,
+                       "pyramiding": 3, "size": lambda close, slow: units(where(lag(close, 1) > lag(slow, 1), 30.0, 5.0))},
+                      size_at="decision")
+        df = self.bars()
+        frame = df.drop(columns="instrument")
+        found, = Limits(max_order=20).check(quiet(s.backtest, frame), frame)
+        self.assertIn("the add order of p", found.detail)
+        self.assertEqual(found.value, 30.0)
+        with self.assertRaisesRegex(Halted, "max_order: the add order of A"):
+            self.run_it(s, df, limits=Limits(max_order=20))
 
 
 class ImportedFromPine(unittest.TestCase):
