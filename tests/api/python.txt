@@ -1531,7 +1531,7 @@ weir.Strategy.live().update().expected_fills[target][qty]: key, with capacity=: 
 weir.Strategy.live().update().expected_fills[target][requested]: key, with capacity=: number
 weir.Strategy.live().update().intents: attribute, list
 weir.Strategy.live().update().intents[limit entry][expires_after]: key, with a resting entry: number
-weir.Strategy.live().update().intents[limit entry][id]: key, sometimes: str
+weir.Strategy.live().update().intents[limit entry][id]: key, with dividends="cash": str
 weir.Strategy.live().update().intents[limit entry][participation]: key, with splits=True: number
 weir.Strategy.live().update().intents[limit entry][price]: key: number
 weir.Strategy.live().update().intents[limit entry][reason]: key: str
