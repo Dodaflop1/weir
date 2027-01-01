@@ -12,6 +12,7 @@ def mean_rev(close: Price, vol: Volume) -> Ratio:
     z = (close - ema(close, 20)) / rolling_std(close, 20)
     return z.where(vol > rolling_mean(vol, 50))
 
+# df is your own data: a pandas DataFrame with the columns "close" and "vol", one row per bar
 history = mean_rev.backtest(df)        # full history, column at a time
 live = mean_rev.live()                 # one tick at a time, O(1) work
 live.update(close=101.25, vol=300)
@@ -19,11 +20,11 @@ live.update(close=101.25, vol=300)
 
 Weir is a small compiled language for streaming time-series signals. It is embedded in Python, so you write ordinary Python and need no new syntax, and it runs on a Rust engine bundled in the wheel.
 
-**New to Weir?** Start with [docs/getting-started.md](docs/getting-started.md): a 15-minute guide from `pip install weir-signals` to a backtested strategy, then a chapter on [many instruments](docs/getting-started.md#9-many-instruments): panels, `cs_*` operators, sleeves and live panels.
+**New to Weir?** Start with [docs/getting-started.md](docs/getting-started.md): a 15-minute guide from `pip install weir-signals` to a backtested strategy, then a chapter on [many instruments](docs/getting-started.md#9-many-instruments): panels, `cs_*` operators, sleeves and live panels. Every example there runs as it stands. The ones on this page show one piece each, and most need data of your own.
 
 ## See it in 30 seconds
 
-`python examples/demo.py` reproduces everything below in about a second, using seeded synthetic data.
+In a copy of this repository, `python examples/demo.py` reproduces everything below in about a second, using seeded synthetic data.
 
 ### 1. The backtest that lies
 
@@ -589,6 +590,7 @@ step = live.update(t=bar_t, open=..., high=..., low=..., close=...)  # sees it i
 
 - Call `update` once the bar has ended; if the clock says it came early, Weir warns (W0919).
 - An event that arrives too late for its bar is applied at the next bar and reported (W0917), never dropped. For a strategy that reads `at_open`, an event pushed after its bar opened is late too.
+- Give each event once. If a second `warmup` gets an event that the live run already had, it counts again, sometimes without a warning, or the table is refused. Only the splits, dividends and rolls in an `actions` table can be given again.
 - `backtest(live.log, funding=live.event_log["funding"])` reproduces the live run exactly, and snapshots keep events still waiting.
 - With a `scope="global"` input, the instruments in one live update must end their bars at the same time, and also start them at the same time if the strategy reads `at_open`; otherwise that update is refused. A backtest has no such rule.
 
@@ -632,7 +634,7 @@ The table has a row per action: `kind` is `"split"` (`value` is new shares per o
 - **What it is refused for.** Comparing it with a fixed number (`adjusted(close) > 5`) or with a real price, ranking it across instruments, or handing it to the broker as a stop, target or limit. Each is a compile error (W0214, W0215) that says what to write instead.
 - **`as_traded(x)`** turns an adjusted value back into a price in the shares trading on that bar, as a chart drawn that day would show it, so a moving average across a split can be a stop.
 - **Vendor data.** Data that is already adjusted can be marked `close: AdjustedPrice`; then a fixed-price rule is refused as lookahead. `weir.actions.unadjust(bars, actions, as_of=...)` turns such data back into the prices that traded, and `weir.actions.from_factor(...)` reads a vendor's adjustment column into a table.
-- **Live.** `live.event("actions", "SXTC", known_at=..., effective=..., split=0.01)` adds a split as it is announced. One that arrives late is applied at the next bar and reported (W0917), and the replay of the live log gives the same results.
+- **Live.** `live.event("actions", "SXTC", known_at=..., effective=..., split=0.01)` adds a split as it is announced. One that arrives late is applied at the next bar and reported (W0917), and the replay of the live log gives the same results. You can give `warmup` the whole actions table each time: each action counts once. To correct an action you already gave, start a new live object with all the history. Weir refuses a corrected split or roll when it can tell, but not always, and it often can't tell a corrected dividend from a new one: both can then count. An action removed from the table still counts.
 - **Both engines and saved programs.** Programs with adjusted prices run on the Rust engine as on the Python one, bit for bit, and `save()` writes them as IR 18 or later (the IR of the newest feature a program uses: `dividends=True` makes it IR 20), so they also run from Rust and C with no Python, in backtests and live.
 - **Pending actions.** Each instrument holds up to 8 actions that are announced but not yet effective. A live update that would leave more is refused and changes nothing, and a backtest stops at the same row; `live.reserve_actions(n)` and `backtest(..., reserve_actions=n)` allow more.
 - **The broker rescales across splits.** On the bar where a split of q new shares per old takes effect, a strategy or portfolio that uses the result of `adjusted()`, or has `splits=True`, holds q times the shares with its average price, stop, target and resting orders divided by q; cash and equity don't change, and trades get a `split_ratio` column. The bar's split is the input `_split`, which a backtest derives from `actions=` ([design 0020](docs/design/0020-adjusted-prices.md), §13). A futures strategy's broker rolls its own position into the next contract (see Futures below), so it never warns W0217.
@@ -776,7 +778,7 @@ res["BTC"].trades, res["BTC"].equity    # one instrument's sleeve
 - **Sleeves are fixed at the start.** `sleeves=n` is a parameter rather than the panel's instrument count, which would read instruments that only list later. A panel may hold at most `n` instruments. A sleeve that no instrument has used yet counts as cash.
 - **Each instrument trades on its own bars.** An absent bar leaves its broker untouched, so an order placed at a close waits for the instrument's next bar, however many timestamps it misses. Each sleeve gives exactly what the strategy gives alone on that instrument with `capital / n`. An instrument that lists late starts fresh, with its own sleeve.
 - **The account** at each timestamp sums every sleeve's latest equity in instrument order, with the same compensated summation as the `cs_*` operators, so it is the same bits in both engines and live.
-- **Delisting.** When an instrument's last row comes before the panel's end, a position still open on that row is closed at its close, with costs (exit reason `"close"`). The delisting wins over the strategy's own `exit_on_close`: the position closes whatever the rule says on that bar, NaN included. Pass a `_delist` column to mark delistings yourself; live, pass `_delist=True` on the last bar. A reversing strategy (`when_in_position="reverse"`) can reverse at the delisting bar's open and be closed at its close: that bar's second exit is in `exit2_price`, `exit2_reason` and `exit2_pnl` ([design 0016](docs/design/0016-two-exits-per-bar.md); the Python engine runs these until its phase 2).
+- **Delisting.** When an instrument's last row comes before the panel's end, a position still open on that row is closed at its close, with costs (exit reason `"close"`). The delisting wins over the strategy's own `exit_on_close`: the position closes whatever the rule says on that bar, NaN included. Pass a `_delist` column to mark delistings yourself; live, pass `_delist=True` on the last bar. A reversing strategy (`when_in_position="reverse"`) can reverse at the delisting bar's open and be closed at its close: that bar's second exit is in `exit2_price`, `exit2_reason` and `exit2_pnl` ([design 0016](docs/design/0016-two-exits-per-bar.md); both engines run these).
 - **Tested** like single-instrument strategies: Rust == Python, backtest == live (the cross-sections fed one at a time), and a one-instrument panel equals the plain strategy, bit for bit, on random strategies and random panels with listings, delistings and gaps. `random_entry_control` works on panels, and a panel strategy saves and runs from Rust. See [`examples/panel_momentum.py`](examples/panel_momentum.py) and [design 0004, §10](docs/design/0004-cross-sectional.md#10-phase-5-as-built).
 
 ### Portfolios: target weights and shared cash
