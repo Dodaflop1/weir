@@ -42,12 +42,15 @@ sys.path.insert(0, os.path.join(HERE, "..", "python"))
 sys.path.insert(0, HERE)
 
 import weir  # noqa: E402
+from lost_ids import restarted  # noqa: E402
 from test_live_panel import FakeClock, arrivals  # noqa: E402
 from test_guarantees import same  # noqa: E402
 from test_portfolio import hand_panel, hand_portfolio, random_panel, random_portfolio  # noqa: E402
 from weir import Bool, Price, Ratio, Weights, WeirWarning, engine_py  # noqa: E402
 from weir.engine_py import FILL_REASONS, PORTFOLIO_ACCOUNT_OUTPUTS, PORTFOLIO_LANE_OUTPUTS  # noqa: E402
 from weir.live import Intent, LivePortfolio  # noqa: E402
+from weir.run import order_id  # noqa: E402
+from weir.run.program import fingerprint  # noqa: E402
 from weir.snapshot import WrongProgramError  # noqa: E402
 
 NAN = float("nan")
@@ -542,13 +545,14 @@ class HandCases(unittest.TestCase):
             held = {i: s1[i]["units"] for i in ("A", "B")}
             s2 = quiet(live.update, T(2), {"A": bar(10, 9, 1, 1), "B": bar(10, 22, -1, 1)})
             self.assertTrue(s2.stopped)
-            self.assertEqual(s2.intents, {"A": Intent(-held["A"], 0.0, "liquidation"),
-                                          "B": Intent(-held["B"], 0.0, "liquidation")})
+            oid = lambda i, n: order_id(fingerprint(pf), T(2).value // 1000, i, "liquidation", n)  # noqa: E731
+            self.assertEqual(s2.intents, {"A": Intent(-held["A"], 0.0, "liquidation", oid("A", 0)),
+                                          "B": Intent(-held["B"], 0.0, "liquidation", oid("B", 0))})
             s3 = quiet(live.update, T(3), {"A": bar(9, 9, 1, 1)})
             self.assertEqual(list(s3.expected_fills), ["A"])
             self.assertEqual(s3.expected_fills["A"].reason, "liquidation")
             self.assertEqual(s3.missed, ["B"])
-            self.assertEqual(s3.intents, {"B": Intent(-held["B"], 0.0, "liquidation")})  # absent, still held
+            self.assertEqual(s3.intents, {"B": Intent(-held["B"], 0.0, "liquidation", oid("B", 1))})  # absent, still held
             s4 = quiet(live.update, T(4), {"A": bar(9, 9, 1, 1), "B": bar(22, 22, -1, 1)})
             self.assertEqual(list(s4.expected_fills), ["B"])
             self.assertEqual(s4.intents, {})
@@ -657,7 +661,9 @@ class AfterAWarmup(unittest.TestCase):
             again = weir.load_state(prog, data, universe=members, instruments=lanes, engine=engine)
             for how, obj in (("warmup", warm), ("parts", parts), ("restart", again)):
                 for j in range(k, min(k + 3, len(secs))):
-                    self.assertEqual(repr(quiet(obj.update, *secs[j])), want[j], (how, engine, secs[k][0], secs[j][0]))
+                    got = repr(quiet(obj.update, *secs[j]))
+                    self.assertEqual(restarted(got, want[j]) if how == "restart" else got, want[j],
+                                     (how, engine, secs[k][0], secs[j][0]))
             if count is not None:
                 count(whole, want[k], secs[k][1])
 

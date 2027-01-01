@@ -241,19 +241,21 @@ fn push_error(input: usize, e: PushError) -> TickError {
 }
 
 /// An action's fields are valid (design 0020, `weir.actions.validate` and Python's time fields): `effective` whole
-/// microseconds of at most 2^53 in magnitude, `split` and `roll` finite and positive, `cash` finite and at least 0.
+/// microseconds of at most 2^53 in magnitude, `split` and `roll` finite and positive, `cash` finite and at
+/// least 0, and `gap` (phase 5, an input that has it) finite.
 ///
 /// A program that trades a futures chain (design 0038) takes its actions from the chain stage only, whose roll may
 /// have no factor (NaN, §3.4): `chain` allows that one value.
 fn check_action(input: usize, row: Option<usize>, fields: &mut dyn Iterator<Item = f64>, chain: bool)
                 -> Result<(), TickError> {
-    for (field, v) in fields.take(4).enumerate() {
+    for (field, v) in fields.enumerate() {
         if chain && field == 3 && v.is_nan() {
             continue;
         }
         let ok = v.is_finite() && match field {
             0 => v == v.floor() && v.abs() <= LIMIT,
             2 => v >= 0.0,
+            4 => true, // a difference roll's gap (phase 5): any finite price, 0 for none
             _ => v > 0.0,
         };
         if !ok {
@@ -449,8 +451,11 @@ fn input_of(program: &Program, input: usize) -> Result<&EventDecl, TickError> {
 /// Push a checked event: the input's next sequence number, and whether it is late.
 fn push_to(src: &mut Source, next_seq: &mut u64, input: usize, known_at: f64, values: &[f64], revisions: bool)
            -> Result<EventPush, TickError> {
-    if src.adjust().is_some() && values.len() >= 4 {
-        check_action(input, None, &mut values.iter().copied(), false)?; // design 0020: an action's fields
+    if let Some(adj) = src.adjust() {
+        let n = if adj.gaps { 5 } else { 4 }; // design 0020: an action's fields
+        if let Some(fields) = values.get(..n) {
+            check_action(input, None, &mut fields.iter().copied(), false)?;
+        }
     }
     src.check(known_at, values, revisions).map_err(|e| push_error(input, e))?;
     let seq = *next_seq;
@@ -582,7 +587,7 @@ impl Stream {
         let (Some(src), Some(seq)) = (sources.get_mut(input), next_seq.get_mut(input)) else {
             return Err(TickError::NoEventInput { input, inputs: 0 });
         };
-        check_action(input, None, &mut values.iter().copied(), true)?;
+        check_action(input, None, &mut values.iter().copied().take(4), true)?;
         src.check(known_at, values, false).map_err(|e| push_error(input, e))?;
         let prev = src.push_on_time(*seq, known_at, values);
         *seq += 1;
@@ -619,7 +624,7 @@ impl Stream {
     /// of the rolls, the row's cash, the row's step, the live checks' last close, their exposure, pending actions]`;
     /// `None` for a program that doesn't adjust. What Weir's Python package reads for its live checks.
     #[doc(hidden)]
-    pub fn adjust_state(&self) -> Option<[f64; 8]> {
+    pub fn adjust_state(&self) -> Option<[f64; 9]> {
         self.events.as_ref()?.sources.iter().find_map(Source::adjust).map(adjust_view)
     }
 
@@ -632,8 +637,8 @@ impl Stream {
     }
 }
 
-fn adjust_view(a: &Adjust) -> [f64; 8] {
-    [a.first, a.q, a.r, a.d, a.s, a.prev, a.exposed, a.pending() as f64]
+fn adjust_view(a: &Adjust) -> [f64; 9] {
+    [a.first, a.q, a.r, a.d, a.s, a.prev, a.exposed, a.pending() as f64, a.g]
 }
 
 fn set_memo(adj: Option<&mut Adjust>, prev: f64, exposed: f64) -> bool {
@@ -964,7 +969,7 @@ impl PanelStream {
 
     /// Lane `lane`'s adjust kernel after the last cross-section ([`Stream::adjust_state`]).
     #[doc(hidden)]
-    pub fn adjust_state(&self, lane: usize) -> Option<[f64; 8]> {
+    pub fn adjust_state(&self, lane: usize) -> Option<[f64; 9]> {
         self.events.as_ref()?.lanes.get(lane)?.iter().flatten().find_map(Source::adjust).map(adjust_view)
     }
 
@@ -1166,7 +1171,7 @@ struct LaneTable {
     e: Vec<f64>,
     cols: Vec<Vec<f64>>,
     /// For the `actions` input (design 0020), each event's fields `effective`, `split`, `cash`, `roll`.
-    acts: Vec<[f64; 4]>,
+    acts: Vec<[f64; 5]>,
 }
 
 /// The nodes of input `k`'s event program that its reads need columns of (`held`, `new_sum`), and each node's
@@ -1289,7 +1294,7 @@ fn lane_tables(ir: &Ir, k: usize, cols: &EventColumns, lanes: usize, panel: bool
             c.push(vals[l][node]);
         }
         if adjusts {
-            t.acts.push([inputs[0], inputs[1], inputs[2], inputs[3]]);
+            t.acts.push([inputs[0], inputs[1], inputs[2], inputs[3], if nf > 4 { inputs[4] } else { 0.0 }]);
         }
     }
     Ok(out)
@@ -1304,7 +1309,7 @@ fn lane_reads(ir: &Ir, n: usize, t: &dyn Fn(usize, usize) -> f64, rows: &dyn Fn(
     let n_ev = ir.events.len();
     // design 0020: the adjust kernel of each input it reads, stepped as a stream steps it (`EventReads` in Python)
     let mut adjust: Vec<Option<Adjust>> = ir.events.iter()
-        .map(|d| d.needs[0].as_ref().filter(|n| n.adjust).map(|_| Adjust::new(actions, 0)))
+        .map(|d| d.needs[0].as_ref().filter(|n| n.adjust).map(|n| Adjust::new(actions, 0, n.gaps)))
         .collect();
     let mut cursors: Vec<[ReadCursor; 2]> = ir.events.iter()
         .map(|d| {

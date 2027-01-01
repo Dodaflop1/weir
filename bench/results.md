@@ -581,3 +581,26 @@ accurate algorithm. `rolling_meandev` and `rolling_weighted` are O(n) per tick b
 | one instrument, 1% of the bars dry: inside the checks | 20.8 ms | 4.31% of the backtest |
 | one instrument, none dry: strategy backtest | 471.0 ms |  |
 | one instrument, none dry: inside the checks | 11.1 ms | 2.36% of the backtest |
+
+## Reading the trade (design 0036, phase 4)
+
+`python bench/trade_bench.py`: one bracketed strategy (an EMA cross, a stop and a target relative to the entry) without a `Trade`, with an exit that reads one field (`trade.bars`), and with one that reads five through a rolling mean and a lag (a feedback region of 13 nodes). The time is the engine's own, best of 3 for the Rust engine and 1 run for the Python engine, on a shared 4-core cloud machine.
+
+| Engine | Rows | Version | Trades | Time | ns a bar | Against none |
+|---|---|---|---|---|---|---|
+| rust | 1,000,000 | none | 3,382 | 171.5 ms | 171.5 | 1.00x |
+| rust | 1,000,000 | one read | 4,543 | 253.4 ms | 253.4 | 1.48x |
+| rust | 1,000,000 | five reads | 3,840 | 340.0 ms | 340.0 | 1.98x |
+| rust | 10,000,000 | none | 33,564 | 1,733.7 ms | 173.4 | 1.00x |
+| rust | 10,000,000 | one read | 45,564 | 2,578.2 ms | 257.8 | 1.49x |
+| rust | 10,000,000 | five reads | 38,418 | 3,418.7 ms | 341.9 | 1.97x |
+| rust, live rows | 200,000 | none | | 89.1 ms | 445.3 | 1.00x |
+| rust, live rows | 200,000 | one read | | 120.8 ms | 604.2 | 1.36x |
+| rust, live rows | 200,000 | five reads | | 131.6 ms | 658.2 | 1.48x |
+| python | 1,000,000 | none | 3,382 | 18,151.2 ms | 18,151.2 | 1.00x |
+| python | 1,000,000 | one read | 4,543 | 30,210.8 ms | 30,210.8 | 1.66x |
+| python | 1,000,000 | five reads | 3,840 | 41,087.5 ms | 41,087.5 | 2.26x |
+
+- The nodes between the trade and the broker run one bar at a time instead of a block at a time (design 0036, D11). The indicators still run as columns, so the cost is set by how much of the program reads the trade, not by its size.
+- The Python engine isn't timed at 10,000,000 rows: it holds every column as Python floats, about 20 GB by their count, more than the machine's memory.
+- A strategy without a `Trade` takes 2 to 3% longer than before the broker's step was split in two (168 ms against 173 ms at 1,000,000 rows, five runs of each in turn).

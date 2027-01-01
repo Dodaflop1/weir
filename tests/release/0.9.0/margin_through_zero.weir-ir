@@ -1,0 +1,143 @@
+weir-ir 26
+writer weir-signals 0.9.0
+signal margin_through_zero
+input 0 t Time time
+input 1 open Price tick=1/4
+input 2 high Price tick=1/4
+input 3 low Price tick=1/4
+input 4 close Price tick=1/4
+input 5 _roll Ratio
+input 6 _roll_old_open Price tick=1/4
+input 7 _expire Ratio
+input 8 _margin_close Ratio
+input 9 hour(t,_UTC) Ratio
+output 0 out0 Volume
+output 1 out1 Price
+output 2 out2 Notional
+output 3 out3 Notional
+output 4 out4 Price
+output 5 out5 Price
+output 6 out6 Ratio
+output 7 out7 Notional
+output 8 out8 Ratio
+output 9 out9 Bool
+output 10 out10 Price
+output 11 out11 Price
+output 12 out12 Volume
+output 13 out13 Price
+output 14 out14 Bool
+output 15 out15 Price
+output 16 out16 Notional
+output 17 out17 Ratio
+output 18 out18 Ratio
+output 19 out19 Notional
+output 20 out20 Price
+output 21 out21 Price
+output 22 out22 Notional
+output 23 out23 Ratio
+label 0 position
+label 1 avg_price
+label 2 cash
+label 3 equity
+label 4 entry_price
+label 5 exit_price
+label 6 exit_reason
+label 7 trade_pnl
+label 8 next_entry
+label 9 next_exit
+label 10 stop
+label 11 target
+label 12 entry_qty
+label 13 entry_limit
+label 14 on_close
+label 15 liq_price
+label 16 maintenance
+label 17 margin_capped
+label 18 margin_clamped
+label 19 forgiven
+label 20 roll_old_price
+label 21 roll_new_price
+label 22 roll_cost
+label 23 zero_size
+zone 0 UTC 0 4102444800000000 1
+offset 0 0
+derived 9 hour 0 zone 0
+inputs 10
+calendar 0 1 8
+shape 1 0 82800000000
+group 22 604800000000 7 1
+run 5 1748815200000000 86400000000 20241 1 0
+group 7 604800000000 7 1
+run 5 1762124400000000 86400000000 20395 1 0
+run 3 1766358000000000 86400000000 20444 1 0
+run 2 1766703600000000 259200000000 20448 3 0
+run 4 1767049200000000 86400000000 20452 1 0
+group 9 604800000000 7 1
+run 5 1767567600000000 86400000000 20458 1 0
+group 16 604800000000 7 1
+run 5 1773007200000000 86400000000 20521 1 0
+run 2 1782684000000000 86400000000 20633 1 0
+chain 1 3600000000 0 1 1 30600000000 1 4 2
+contract 0 NQZ25 1766154600000000 nan 1766095200000000 nan
+contract 1 NQH26 1774013400000000 nan 1773954000000000 nan
+nodes 59
+input 0 1 1.0
+input 0 1 2.0
+input 0 1 3.0
+input 0 1 4.0
+gt 2 3 0 0
+const 0 1 1.0
+const 0 1 -1.0
+where 3 4 5 6 0
+input 0 1 0.0
+input 0 1 9.0
+const 0 1 8.0
+mod 2 9 10 0
+lt 2 11 5 0
+const 0 1 nan
+const 0 1 nan
+const 0 1 nan
+const 0 1 0.0
+const 0 1 nan
+const 0 1 50.0
+input 0 1 8.0
+div 2 18 19 0
+const 0 1 40.0
+div 2 21 19 0
+input 0 1 5.0
+input 0 1 6.0
+input 0 1 7.0
+broker 16 0 1 2 3 7 12 13 14 15 16 17 20 22 23 24 25 33 0.0 0.0 1.0 20.0 1700.0 1.0 0.0 2.5 0.0 0.0 0.0 0.0 0.0 0.0 0.0 1 4 4100 1.0 0.5 nan nan 0.005 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 1.0
+slot 1 26 1 1.0
+slot 1 26 1 2.0
+slot 1 26 1 3.0
+slot 1 26 1 4.0
+slot 1 26 1 5.0
+slot 1 26 1 6.0
+slot 1 26 1 7.0
+slot 1 26 1 8.0
+slot 1 26 1 9.0
+slot 1 26 1 10.0
+slot 1 26 1 11.0
+slot 1 26 1 12.0
+slot 1 26 1 13.0
+slot 1 26 1 14.0
+slot 1 26 1 15.0
+slot 1 26 1 16.0
+slot 1 26 1 17.0
+slot 1 26 1 18.0
+slot 1 26 1 19.0
+slot 1 26 1 20.0
+slot 1 26 1 21.0
+slot 1 26 1 22.0
+slot 1 26 1 23.0
+t2p 1 27 2 1 4
+t2p 1 30 2 1 4
+t2p 1 31 2 1 4
+t2p 1 36 2 1 4
+t2p 1 37 2 1 4
+t2p 1 39 2 1 4
+t2p 1 41 2 1 4
+t2p 1 46 2 1 4
+t2p 1 47 2 1 4
+outputs 24 26 50 28 29 51 52 32 33 34 35 53 54 38 55 40 56 42 43 44 45 57 58 48 49

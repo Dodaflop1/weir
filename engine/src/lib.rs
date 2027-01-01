@@ -2,7 +2,7 @@
 //!
 //! Signals are written and compiled in Python, which checks units and
 //! lookahead, and saved with `signal.save("name.weir-ir")`. That file (text,
-//! IR 7 to 27, which names every input and output) loads here with
+//! IR 7 to 31, which names every input and output) loads here with
 //! [`Program::load`] as a [`Program`];
 //! a [`Stream`] runs it one tick at a time for live trading, and
 //! [`Program::backtest`] runs it over whole columns. Both produce the same
@@ -104,6 +104,26 @@
 //! the stop at the entry price once the trade has gone far enough. Bit 9 of
 //! the flag word; the broker reads the activation level and the offset as
 //! inputs, and appends 2 outputs (`best_price`, `stop_floor`).
+//!
+//! **Sizing** (IR 29, design 0036 phase 3): a strategy's size may be a series,
+//! read at the close that decides the entry; `size_at="decision"` fixes the
+//! quantity there, and `lot=` rounds it toward zero to whole lots. Bit 14 of
+//! the flag word; the broker reads the size and the lot as inputs, and appends
+//! 4 outputs (`entry_size`, `size_invalid`, `size_zero`, `cash_short`).
+//!
+//! **Trade state** (IR 30, design 0036 phase 4): a strategy's rules may read
+//! their own trade (its side, entry price, bars, open profit, R, best price,
+//! ...). The `trade` op runs its broker's fills and gives the trade at the
+//! bar's close; the broker then places the orders the rules return. Bit 15 of
+//! the flag word; no inputs or outputs of its own. A backtest runs the nodes
+//! between the two row by row, and every other node as before.
+//!
+//! **Scaling** (IR 31, design 0036 phase 5): a strategy may add to its position
+//! (`pyramiding=`), close a fraction of it at the next open (`part()`), and
+//! have up to three targets that each close a part (`leg()`). Bit 16 of the
+//! flag word; the broker reads the legs' fractions and levels as inputs, and
+//! appends 6 to 29 outputs: a slot for each exit a bar can have, the entries,
+//! and what each leg still has to close.
 //!
 //! **Restarts** (design 0006, D7): [`Stream::snapshot`] saves a stream's
 //! exact state as bytes and [`Stream::restore`] brings it back, continuing
@@ -209,6 +229,7 @@ mod broker;
 mod calendar;
 mod chain;
 mod chain_api;
+mod client_order_id;
 mod cs;
 mod event_api;
 mod events;
@@ -222,6 +243,7 @@ mod stream;
 
 pub use chain::{ContractBar, Refusal as ChainRefusal, Roll as ChainRoll, RollReason, STAGE_COLUMNS};
 pub use chain_api::{ChainBars, ChainOpenInterest, ChainRun, DEFAULT_CHAIN_BARS, DEFAULT_OPEN_INTEREST};
+pub use client_order_id::order_id;
 pub use event_api::{EventColumns, EventField, EventInput, EventPush, EventRowReason, GlobalEventReason, TakenEvent};
 pub use events::DEFAULT_EVENT_CAPACITY;
 #[doc(hidden)]
@@ -334,7 +356,7 @@ pub struct PanelOverflows {
 
 impl Program {
     /// Parse IR text: a file saved by Python's `signal.save(path)` (IR 7
-    /// to 27: a higher number has more features, and a file's is that of the
+    /// to 31: a higher number has more features, and a file's is that of the
     /// newest feature its program uses), or the text of
     /// `signal.ir.to_text()` (IR 1–6).
     ///
@@ -462,15 +484,14 @@ impl Program {
         self.inner.ir.version
     }
 
-    /// The lowest and highest IR versions this engine reads: `(min, max)`. A version between them that a
-    /// design holds before this engine has it would be refused (none is now: IR 18, adjusted prices, was the
-    /// last); [`Program::reads_ir_version`] says which are read.
+    /// The lowest and highest IR versions this engine reads: `(min, max)`. [`Program::reads_ir_version`] says
+    /// which of them are read (all, now).
     pub fn supported_ir_versions() -> (u32, u32) {
         (ir::MIN_VERSION, ir::MAX_VERSION)
     }
 
     /// Whether this engine reads files of IR `version`: one from [`Program::supported_ir_versions`]'s range that
-    /// isn't reserved for a design this engine doesn't have yet (none is, since IR 18 became adjusted prices).
+    /// isn't reserved for a design this engine doesn't have yet (none is, now).
     pub fn reads_ir_version(version: u32) -> bool {
         (ir::MIN_VERSION..=ir::MAX_VERSION).contains(&version) && !ir::RESERVED_VERSIONS.contains(&version)
     }
@@ -1659,10 +1680,15 @@ impl fmt::Display for LoadError {
             LoadError::Io(e) => write!(f, "cannot read the IR file: {e}"),
             LoadError::UnsupportedVersion { found, min, max, writer } => {
                 write!(f, "unsupported IR version {found}: this engine reads IR {min} to {max}")?;
+                if (*min..=*max).contains(found) && ir::RESERVED_VERSIONS.contains(found) {
+                    // numbers other designs hold: no released engine reads them yet
+                    write!(f, " except {}, which are reserved for designs this engine doesn't have yet",
+                           ir::RESERVED_VERSIONS.map(|v| v.to_string()).join(" and "))?;
+                }
                 if let Some(w) = writer {
                     write!(f, "; the file was written by {w}")?;
                 }
-                if found > max {
+                if found > max || ir::RESERVED_VERSIONS.contains(found) {
                     f.write_str("; upgrade weir-signals")?;
                 }
                 Ok(())
@@ -1942,13 +1968,14 @@ pub enum TickError {
     },
     /// An action pushed to, or in the table of, the `actions` input of a program with adjusted prices has an
     /// invalid field (design 0020): `effective` must be whole microseconds of at most 2^53 in magnitude, `split`
-    /// and `roll` finite and positive, `cash` finite and at least 0.
+    /// and `roll` finite and positive, `cash` finite and at least 0, `gap` (a program with back-adjusted prices)
+    /// finite.
     ActionValue {
         /// The `actions` event input.
         input: usize,
         /// For a table, the row; `None` for a push.
         row: Option<usize>,
-        /// The field: 0 `effective`, 1 `split`, 2 `cash`, 3 `roll`.
+        /// The field: 0 `effective`, 1 `split`, 2 `cash`, 3 `roll`, 4 `gap`.
         field: usize,
         /// The value given.
         value: f64,
@@ -2196,6 +2223,7 @@ impl fmt::Display for TickError {
                     0 => ("effective", "whole microseconds of at most 2^53"),
                     1 => ("split", "finite and positive"),
                     2 => ("cash", "finite and at least 0"),
+                    4 => ("gap", "finite"),
                     _ => ("roll", "finite and positive"),
                 };
                 write!(f, "event input {input} (actions)")?;
@@ -2312,3 +2340,9 @@ mod events_tests;
 mod adjust_tests;
 #[cfg(test)]
 mod split_tests;
+#[cfg(test)]
+mod dividend_tests;
+#[cfg(test)]
+mod trade_tests;
+#[cfg(test)]
+mod scaling_tests;
