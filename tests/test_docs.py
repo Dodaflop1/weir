@@ -721,7 +721,10 @@ class Reference(unittest.TestCase):
     def test_the_public_submodules_and_what_is_private(self):
         wr.check_submodules(self.weir)
         page = wr.submodules_page(self.weir)
-        self.assertEqual(len(wr.SUBMODULES), 10)
+        # each design that adds a submodule adds its name here, so none is lost in a merge: a count can't tell
+        self.assertEqual({m for m, _, _ in wr.SUBMODULES},
+                         {"research", "ta", "margin", "actions", "account_rules", "calendars", "futures", "run",
+                          "labels", "ml", "reconcile", "reconcile_adapters"})
         for anchor in ("research.stats", "ta.rsi", "margin.funding_per_bar", "futures.NQ", "calendars.restamp_daily",
                        "actions.split_column", "run.Runner", "reconcile.reconcile",
                        "reconcile_adapters.ibkr_flex"):
