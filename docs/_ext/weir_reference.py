@@ -531,11 +531,12 @@ class ExampleError(Exception):
 
 
 def run_example(path: str, code: str) -> tuple[str, str]:
-    """Run an example file; return ("error" | "warning", the report it produced).
+    """Run an example file; return ("error" | "warning" | "check", the report it produced).
 
     The file runs in this process under its own name (``W0101.py``), so a
     report's location line reads ``--> W0101.py:5:12``. Raises ``ExampleError``
-    unless it raises ``WeirError`` with exactly ``code``, or warns with
+    unless it raises ``WeirError`` with exactly ``code``, warns with ``code``,
+    or stops at a ``weir.check_data(..., strict=True)`` that finds exactly
     ``code``. Its printed output is discarded.
     """
     weir = import_weir()
@@ -560,6 +561,9 @@ def run_example(path: str, code: str) -> tuple[str, str]:
                     raise ExampleError(f"{name} raised {', '.join(e.codes)}, not {code}:\n{e}") from None
                 return "error", render_all(e.diagnostics, color=False).strip("\n")
             except Exception as e:
+                if (isinstance(e, ValueError) and str(e).startswith("weir.check_data found:")
+                        and set(re.findall(r"^  (W\d{4}): ", str(e), re.M)) == {code}):
+                    return "check", f"ValueError: {e}"
                 raise ExampleError(f"{name} raised {type(e).__name__}, not WeirError {code}: {e}") from e
     finally:
         os.chdir(old_cwd)
@@ -615,7 +619,7 @@ def diagnostic_page(code: str, explanation: str, example: tuple[str, str, str] |
     if example is not None:
         source, kind, report = example
         out += ["## Example", "", "```python", source.rstrip("\n"), "```", "",
-                "fails to compile with:" if kind == "error" else "warns:", "",
+                {"error": "fails to compile with:", "check": "raises:"}.get(kind, "warns:"), "",
                 "```text", report, "```", ""]
     elif no_example:
         out += ["## Example", "", f"None yet: {no_example}", ""]

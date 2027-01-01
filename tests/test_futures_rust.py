@@ -82,6 +82,7 @@ class Compatibility(unittest.TestCase):
     NEW |= {"p1_explain_W0948"}  # LUC-179: a paper run's bars that never came
     NEW |= {"p1_explain_W0917", "p1_explain_W0919"}  # the documentation check before 0.9.0: two live warnings had no explanation
     NEW |= {f"p1_explain_W0{c}" for c in (937, 938, 939, 983, 984)}  # how a table is laid out
+    NEW |= {"p1_explain_W0935", "p1_explain_W0936"}  # design 0028's calendar checks (phase 2)
     CHANGED = {"p1_explain_W0220", "p1_explain_W0221"}  # LUC-150: they name where `restated=` really is
     CHANGED |= {"p1_explain_W0913"}  # W0913 names liquidations too (0022 §13)
     # the documentation check before 0.9.0 corrects these explanations

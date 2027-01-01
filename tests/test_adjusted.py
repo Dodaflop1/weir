@@ -314,6 +314,7 @@ class Compatibility(unittest.TestCase):
         account += ["explain_W0948"]  # LUC-179: a paper run's bars that never came
         account += ["explain_W0917", "explain_W0919"]  # the documentation check before 0.9.0: two live warnings had no explanation
         account += [f"explain_W0{c}" for c in (937, 938, 939, 983, 984)]  # how a table is laid out
+        account += ["explain_W0935", "explain_W0936"]  # design 0028's calendar checks (phase 2)
         self.assertEqual(sorted(set(now) - set(before)),
                          sorted(["explain_W0214", "explain_W0215", "explain_W0216", "explain_W0217", "explain_W0218",
                                  "explain_W0219", "explain_W0911"] + account))  # W0219: phase 3
