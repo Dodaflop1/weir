@@ -182,6 +182,8 @@ def resampled(s, freq, how, origin=None):
         elif tz is not None:  # by the clock
             out = resampled(s.set_axis(s.index.tz_convert("UTC").tz_localize(None)), freq, how, origin)
             return out.set_axis(out.index.tz_localize("UTC").tz_convert(tz))
+        elif day:  # the same bins: pandas 3.0 takes no origin with days (2 and 3.1 do)
+            freq = pd.offsets.Hour(24 * step.n)
     try:
         return getattr(s.resample(freq, **({} if origin is None else {"origin": origin})), how)()
     except Exception as e:     # a ValueError, or pytz's own errors before pandas 3, which aren't

@@ -1155,6 +1155,57 @@ class TypesOfTime(Held):
                     self.assertGreater(len(got[0]), 1)
                     shutil.rmtree(self.side)
 
+    def test_days_count_from_the_origin(self):
+        """Several days a bin, by hand: whole steps from the origin, whatever day the rows start on. pandas 3.0 drops
+        an origin that comes with days, so it is only ever given one with a fixed length of time."""
+        from weir.relative import resampled
+        given, real = [], pd.Series.resample
+
+        def resample(s, freq, **kw):
+            given.append((pd.tseries.frequencies.to_offset(freq), kw))
+            return real(s, freq, **kw)
+        origin, day = pd.Timestamp("2024-03-07"), pd.Timedelta("1D")
+        for n in (1, 2, 3, 7):
+            for first in range(8):
+                index = pd.date_range(origin + first * day + pd.Timedelta("5h"), periods=24 * 20, freq="h")
+                s = pd.Series(np.arange(float(len(index))), index=index)
+                bins = origin + (index - origin) // (n * day) * (n * day)
+                with self.subTest(n=n, first=first), mock.patch.object(pd.Series, "resample", resample), \
+                        warnings.catch_warnings():
+                    warnings.simplefilter("error")
+                    for how in ("last", "min", "count"):
+                        got = resampled(s, f"{n}D", how, origin)
+                        want = getattr(s.groupby(bins), how)()
+                        self.assertEqual(list(got.index), list(want.index))
+                        self.assertEqual(got.tolist(), want.tolist())
+        self.assertEqual(len(given), 4 * 8 * 3)
+        for freq, kw in given:
+            self.assertEqual(kw, {"origin": origin})
+            self.assertNotIsInstance(freq, pd.offsets.Day)
+
+    def test_several_days_a_period_from_a_part(self):
+        """A view's periods and an unlocked holdout's are the dataset's, so its figures are those of a run on the
+        whole, cut: the returns of the periods both have."""
+        df = bars(400)
+        whole = self.track(df, freq="3D", holdout="2021-01-05")
+        res = make().backtest(df)
+        days = (df.index - df.index[0]).days.to_numpy() // 3
+        ends = res.equity.groupby(days).last()
+        r = ends.pct_change().iloc[1:]
+        k = (pd.Timestamp("2021-01-05") - df.index[0]).days
+        r = r[r.index >= -(-k // 3)]  # the periods that begin in the holdout
+        h = whole.unlock(make(), reason="x", who="ab")
+        self.assertAlmostEqual(h.stats["sharpe"], r.mean() / r.std(ddof=1) * math.sqrt(365), places=9)
+        shutil.rmtree(self.side)
+        ds = self.track(df, freq="3D")
+        part = ds.between("2020-02-05", "2020-10-01")
+        res = make().backtest(part)
+        days = (part.frame().index - df.index[0]).days.to_numpy() // 3
+        r = res.equity.groupby(days).last().pct_change().iloc[1:]
+        got = ds.ledger.trials().iloc[-1]
+        self.assertEqual(got["periods"], len(r))
+        self.assertAlmostEqual(got["sharpe"], r.mean() / r.std(ddof=1), places=12)
+
     def test_a_midnight_the_clocks_skip(self):
         """São Paulo's 4 November 2018 has no midnight: the ledger's periods are ``stats()``'s own there too."""
         from weir.sweep import period_returns
