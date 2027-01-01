@@ -27,7 +27,7 @@ from .journal import sha256
 from .orders import PortfolioOrders, StrategyOrders
 
 STEP, DAY = "state.json", "state-day.json"
-VERSION = 1  # of these two files
+VERSION = 2  # of these two files: 2 since design 0036, whose entries and trades have more to keep
 
 
 class Unusable(Exception):
@@ -111,7 +111,9 @@ def _read(path: str, any_version=False) -> dict:
     content = json.loads(body)
     if any_version:
         return content
-    if content["state"] != VERSION or content["weir"] != __version__:
+    if content["state"] != VERSION:
+        raise Unusable(f"{name} is in the format of another version of Weir")
+    if content["weir"] != __version__:
         raise Unusable(f"{name} is of Weir {content['weir']}")
     return content
 

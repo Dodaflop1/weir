@@ -3,6 +3,9 @@ of the merges after 0.9.0)."""
 
 import contextlib
 import functools
+import glob
+import hashlib
+import json
 import os
 import random
 import shutil
@@ -27,6 +30,7 @@ import test_trade_state as ts  # noqa: E402
 import weir  # noqa: E402
 from test_broker_dividends import ENGINES, quiet, same, swept, with_dividends  # noqa: E402
 from venue_cases import BAR, by_order, events_of, fills_of, panel_bars, steps_of  # noqa: E402
+from venue_cases import venue_portfolio, venue_strategy  # noqa: E402
 from weir import (Orders, Price, Time, TrainingSet, Weights, lag, portfolio, rolling_mean, signal,  # noqa: E402
                   strategy, training_set, units, where)
 from weir import Category, Ratio, Trade, ema, from_entry, leg, notional, part  # noqa: E402
@@ -809,6 +813,64 @@ class RunsAtABroker(unittest.TestCase):
         self.assertEqual(found.value, 30.0)
         with self.assertRaisesRegex(Halted, "max_order: the add order of A"):
             self.run_it(s, df, limits=Limits(max_order=20))
+
+
+class RunsBegunBefore(unittest.TestCase):
+    """A paper run that an earlier Weir began, under the same version number: its snapshot keeps the book without what
+    0020 and 0036 added to it."""
+
+    def test_it_goes_on_from_its_journal(self):
+        df = panel_bars(300, "AB", 7)
+        programs = {"portfolio": venue_portfolio(3), "entries that rest": venue_strategy(1, sleeves=2)}
+
+        def read(path):
+            with open(path, "rb") as f:
+                return f.read()
+
+        def older(path):
+            """The snapshot as it was written before: in version 1, a portfolio's trades without ``dividends``, and
+            an entry without its id's reason."""
+            with open(path, encoding="utf-8") as f:
+                body = json.loads(f.read().partition("\n")[2])
+            body["state"] = 1
+
+            def strip(x):
+                if isinstance(x, list):
+                    return [strip(v) for v in x]
+                if not isinstance(x, dict):
+                    return x
+                x = {k: strip(v) for k, v in x.items()}
+                if "object" in x:
+                    x["fields"]["dict"] = [
+                        [k, {"tuple": v["tuple"][:2]} if k == "entry" and v is not None else v]
+                        for k, v in x["fields"]["dict"] if k != "dividends"]
+                return x
+            text = json.dumps(strip(body), separators=(",", ":"))
+            with open(path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(f"{hashlib.sha256(text.encode()).hexdigest()}\n{text}\n")
+
+        for name, s in programs.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as d:
+                data = os.path.join(d, "bars.csv")
+                df.to_csv(data)
+                files = []
+                for cut in (False, True):
+                    at = os.path.join(d, str(cut))
+                    run = Runner(s, bars=CsvBars(data), run_dir=at, bar=BAR)
+                    if cut:
+                        for _ in range(170):
+                            quiet(run.step)
+                        run.close()
+                        for file in ("state.json", "state-day.json"):
+                            older(os.path.join(at, file))
+                        run = Runner(s, bars=CsvBars(data), run_dir=at, bar=BAR)
+                    quiet(run.until_end)
+                    quiet(replay, at, s)
+                    files.append({os.path.relpath(f, at): read(f) for part in (
+                        "steps/*", "outputs/*", "trades.csv", "fills.csv") for f in glob.glob(os.path.join(at, part))})
+                self.assertGreater(len(files[0]["trades.csv"].splitlines()), 10)
+                self.assertEqual(*files)
+                self.assertIn("because state.json is in the format of another version", events_of(at, "restart")[0]["detail"])
 
 
 class ImportedFromPine(unittest.TestCase):
