@@ -35,8 +35,8 @@ from weir import (Orders, Price, Weights, from_entry, limit, portfolio, strategy
                   units)
 from weir.run import (BarSource, Broker, BrokerError, Capabilities, CsvBars, InstrumentInfo, PaperBroker,  # noqa: E402
                       Refused, Runner, Secret, SimExchange)
-from weir.account_rules import AccountRules, DailyLoss  # noqa: E402
-from weir.run import config, secrets as secrets_module  # noqa: E402
+from weir.account_rules import AccountRules, DailyLoss, MaxDrawdown  # noqa: E402
+from weir.run import checks, config, secrets as secrets_module  # noqa: E402
 from weir.run.testing import Rig, conformance  # noqa: E402
 
 CANARY = "canary/7f3a+91=x"
@@ -240,6 +240,20 @@ class StartChecks(AtTheExchange):
         self.refused(moc, "exit_on_close")
         self.refused(sleeve, "exit_on_close")
         self.refused(fast, "exits_on_fill_bar")
+        for kw, policy, says in (
+                (dict(max_contracts=5), "ignore", "sizes with 10 and its account rules hold 5 at most"),
+                (dict(daily_loss=DailyLoss(50)), "ignore", "an account rule with a level .`daily_loss=`"),
+                (dict(max_drawdown=MaxDrawdown(50)), "ignore", "an account rule with a level .`max_drawdown=`"),
+                (dict(daily_loss=DailyLoss(50, basis="realized")), "reverse", "under a realized `daily_loss=`"),
+                (dict(daily_loss=DailyLoss(50, basis="realized")), "ignore", None),
+                (dict(max_contracts=10, max_trades_per_day=3), "reverse", None)):
+            @strategy(size=units(10), bar="15min", account_rules=AccountRules("24/7", **kw))
+            def ruled(open: Price, high: Price, low: Price, close: Price) -> Orders:
+                return Orders(entry=1.0, when_in_position=policy)
+            if says is None:
+                checks.program_at_a_broker(ruled, ())
+            else:
+                self.refused(ruled, says)
         self.refused(two_brackets(bar=BAR, account_rules=AccountRules(daily_loss=DailyLoss(500), flat_by="15:50",
                                                                      calendar="24/7", tz="UTC")), "flat_by")
         self.go(two_brackets(sleeves=1), SimExchange(panel_bars(20), bar=BAR))

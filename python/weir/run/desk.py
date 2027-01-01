@@ -74,6 +74,7 @@ class _Instrument:
     lacking: int | None = None    # when the position was first seen to be short of its stop
     mended: bool = False          # whether the stop was placed again since then
     unknown: int | None = None    # when it was first seen to need a stop whose level nobody gave; 0 once that is said
+    less: tuple = ()              # the model's position and the book's, as it was last told that the book holds less
     began: int | None = None      # when the position the book holds began
     queued: bool = False          # an order that opens waits for older ones to be over: it is sent between two steps
     closes: bool = False          # a halt closes it
@@ -679,6 +680,7 @@ class Desk:
         if x.joined:
             if not self._agree(x) and not (self.portfolio and x.rebalancing):
                 self._leave(x, "")
+            self._tell_less(x)
         elif not self.portfolio and x.flat(x.model) and x.flat(x.book) and not self._mine(x) and not any(
                 not self.open[i].reduce_only for i in self._pending(x)) and not any(
                 o["reason"] == "entry" for o in x.wants):
@@ -688,6 +690,15 @@ class Desk:
             self.run._event("waiting", x.t, x.name, "NOTHING IS SENT YET: the strategy isn't flat as the run begins. "
                             "Its orders go out " + ("from its next rebalance on" if self.portfolio else "once it has "
                             "no position and no entry waiting; one that never is never trades here"))
+
+    def _tell_less(self, x) -> None:
+        """A book that holds a part of what the model holds stays in sync, and is told."""
+        book = x.then()
+        if not x.joined or x.rebalancing or abs(x.model) - abs(book) <= SAME * x.most:
+            x.less = ()
+        elif x.less != (x.model, book):
+            x.less = x.model, book
+            self.run._event("partial", x.t, x.name, f"the model holds {_text(x.model)} and the book {_text(book)}")
 
     def _join(self, x, why) -> None:
         if not x.joined:
@@ -784,6 +795,9 @@ class Desk:
             most = Decimal("Infinity") if most is None or most == math.inf else Decimal(decimal_text(most))
             market, against = o["type"] == "market", not flat and side != held
             if o["reason"] == "entry":
+                first = self.sent.get(o["id"])
+                if first is not None and first.reduce_only:  # what a reversal closed is out of the same volume, also
+                    most = max(most - self.filled.get(o["id"], ZERO), ZERO)  # once the book is flat
                 if market and against:  # a reversal: one order closes the position, another opens the new one
                     ends = True
                     was = self.sent.get(o["id"])

@@ -31,12 +31,10 @@ def _has_its_own_exit_on_close(program) -> bool:
 
 
 def gives_stops(program) -> bool:
-    """Whether the program gives its positions a stop: its own, or the level of an account rule that has one."""
-    if hasattr(program, "long_only"):
-        return False
-    rules = program.account_rules
-    return next(n for n in program.ir.nodes if n.op == "broker").params[9] != 0.0 or rules is not None and (
-        rules.daily_loss is not None or rules.max_drawdown is not None)
+    """Whether the program gives its positions a stop. An account rule with a level would too: ``program_at_a_broker``
+    refuses it."""
+    return not hasattr(program, "long_only") and next(
+        n for n in program.ir.nodes if n.op == "broker").params[9] != 0.0
 
 
 def _needs(program) -> tuple:
@@ -71,11 +69,33 @@ def program_at_a_broker(program, given) -> None:
     if program.account_rules is not None and program.account_rules.flat_by is not None:
         raise Refused(f"{name} is flat by a time of day (`flat_by=`), which is an exit at a close, and a run only sees "
                       "a bar once it has closed: run it on paper")
+    if program.account_rules is not None:
+        _account_rules(program, name)
     blocks = engine_py.broker_blocks(next(n for n in program.ir.nodes if n.op == "broker").params)
     at = blocks.get(engine_py.FLAG_MANAGEMENT)
     if at is not None and next(n for n in program.ir.nodes if n.op == "broker").params[at[0]] != 0.0:
         raise Refused(f"{name} has `exits_on_fill_bar=True`: its stop acts on the bar the entry fills on, and its level "
                       "isn't known before the fill: run it on paper")
+
+
+def _account_rules(program, name) -> None:
+    """Refuse the account rules that change what an order does after it was sent."""
+    rules = program.account_rules
+    if rules.max_contracts is not None and abs(program.size.value) > rules.max_contracts:
+        raise Refused(f"{name} sizes with {abs(program.size.value):g} and its account rules hold {rules.max_contracts:g} "
+                      "at most (`max_contracts=`), so the strategy cuts an entry that a real broker would fill whole: "
+                      f"size with {rules.max_contracts:g}, or run it on paper")
+    daily = rules.daily_loss
+    level = "max_drawdown=" if rules.max_drawdown is not None else "daily_loss=" if (
+        daily is not None and daily.basis == "equity") else None
+    if level is not None:
+        raise Refused(f"{name} has an account rule with a level (`{level}`): it acts on the bar the entry fills on, and "
+                      "the level isn't known before the fill: run it on paper. `Limits(max_loss=, max_session_loss=)` "
+                      "halts a run at a loss")
+    if daily is not None and next(n for n in program.ir.nodes if n.op == "broker").params[0] == 1.0:
+        raise Refused(f'{name} turns its position (`when_in_position="reverse"`) under a realized `daily_loss=`: whether '
+                      "the other side is opened depends on what closing the first one lost, and a real broker gets both "
+                      "orders at once: run it on paper")
 
 
 def venue(program, broker, infos: dict, grid) -> None:

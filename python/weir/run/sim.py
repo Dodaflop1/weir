@@ -1,7 +1,7 @@
 """A simulated exchange (design 0034, D16): both roles of the contract in one process, on bars of the past.
 
 It fills from the bars by TradingView's rules, written here again without a line of the engine's, so with every fault
-off its fills are the backtest's. With faults it misbehaves the way a real venue does, always the same way for one
+off its fills are the backtest's, but for what a volume cap or margin takes from an order inside its bar. With faults it misbehaves the way a real venue does, always the same way for one
 seed. It has a clock of its own and never waits: time passes only while the runner polls.
 
 **Private** (design 0042, D2): this path, and what is here, may change in any release.

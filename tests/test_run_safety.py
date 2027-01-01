@@ -26,7 +26,7 @@ sys.path.insert(0, HERE)
 from test_paper_run import quiet  # noqa: E402
 from test_run_limits import HaltCommand, Halts, falling  # noqa: E402
 from test_sim_exchange import T0, Pieces, cases, flips, guarded, some_faults, told, told_bars  # noqa: E402
-from venue_cases import BAR, QUARTER, book_of, events_of, fills_of, panel_bars  # noqa: E402
+from venue_cases import BAR, QUARTER, book_of, by_order, events_of, fills_of, panel_bars, steps_of  # noqa: E402
 import weir  # noqa: E402
 from weir import Orders, Price, strategy, units  # noqa: E402
 from weir.run import (Capabilities, Execution, Faults, Halted, Limits, Notice, OrderUpdate, Refused, Runner, SimCrash,  # noqa: E402
@@ -557,7 +557,7 @@ class OrderStates(Safety):
 
     def test_a_refused_closing_order_is_tried_again(self):
         """It is no refused stop, also on a run's first trade: the run warns if the strategy gives stops, and closes the
-        position at the next bar. Account rules without a level are no stop."""
+        position at the next bar. Account rules are no stop."""
         def made(**kw):
             stop = kw.pop("stop", False)
 
@@ -585,8 +585,7 @@ class OrderStates(Safety):
                 if says:
                     (e,) = events_of(run.run_dir, "unprotected")
                     self.assertIn("hasn't filled yet" if waits else "no order that closes it is at the venue", e["detail"])
-        for kw, gives in (({}, False), (few, False), ({"stop": True}, True), ({"stop": True, **few}, True),
-                          (rules(daily_loss=DailyLoss(900)), True), (rules(max_drawdown=MaxDrawdown(900)), True)):
+        for kw, gives in (({}, False), (few, False), ({"stop": True}, True), ({"stop": True, **few}, True)):
             self.assertEqual(checks.gives_stops(made(**kw)), gives, kw)
 
     def test_no_stop_is_said_once_over_a_restart(self):
@@ -1156,6 +1155,122 @@ class OrderStates(Safety):
                 result = unittest.TestResult()
                 test.run(result)
                 self.assertTrue(result.failures or result.errors, "not caught")
+
+
+@strategy(size=units(10), capital=100_000.0, capacity=weir.Capacity(0.1))
+def capped(open: Price, high: Price, low: Price, close: Price, volume: weir.Volume, go: weir.Ratio) -> Orders:
+    return Orders(entry=go, when_in_position="reverse", stop=weir.from_entry(-0.5))
+
+
+def compared(seed):
+    """A random program with a volume cap, an account rule or margin, its bars, and its features: ``(program, bars,
+    {feature})``. ``certain``: nothing in it depends on what only the fill bar knows."""
+    rng = random.Random(seed)
+    what = rng.choice(["cap", "cap", "rule", "plain"])
+    kind, bracket = rng.choice(["market", "market", "limit", "stop"]), rng.choice(["none", "stop", "target", "both"])
+    if what == "cap" and rng.random() < 0.4:  # at the open only, within a volume that is known
+        kind, bracket = "market", "none"
+    turns, more, has, capital = kind == "market" and rng.random() < 0.6, {}, set(), 100_000.0
+    if what == "cap":
+        more["capacity"] = weir.Capacity(0.1)
+    elif what == "rule":
+        rule = rng.choice([dict(daily_loss=DailyLoss(25)), dict(daily_loss=DailyLoss(25, basis="realized")), dict(
+            max_drawdown=MaxDrawdown(60)), dict(max_contracts=5), dict(max_trades_per_day=3), dict(target=40)])
+        more.update(account_rules=AccountRules("24/7", **rule), bar=BAR)
+        has |= {*rule, "realized"} if "realized" in repr(rule) else {*rule}
+    if rng.random() < 0.3:
+        more["margin"], capital = weir.Margin(0.5, 0.3, 1.0), rng.choice([350.0, 450.0, 520.0, 1500.0])
+        has.add("margin")
+    has |= {what, *(("turns",) if turns else ())}
+    if "margin" not in has and not (what == "cap" and (kind != "market" or bracket != "none")):
+        has.add("certain")
+
+    @strategy(size=units(10), capital=capital, name=f"compared{seed}", **more)
+    def s(open: Price, high: Price, low: Price, close: Price, volume: weir.Volume, go: weir.Ratio,
+          out: weir.Bool) -> Orders:
+        kw = {"when_in_position": "reverse"} if turns else {}
+        if bracket in ("stop", "both"):
+            kw["stop"] = weir.from_entry(-0.02)
+        if bracket in ("target", "both"):
+            kw["target"] = weir.from_entry(0.02)
+        if kind == "limit":
+            kw["entry_type"] = weir.limit(close * (1.0 - go * 0.004))
+        elif kind == "stop":
+            kw["entry_type"] = weir.stop(close * (1.0 + go * 0.004))
+        return Orders(entry=go, exit=out, **kw)
+    n, last, prices = 120, 100.0, {}
+    for i in range(n):
+        o = last * (1 + rng.gauss(0, 0.001))
+        last = o * (1 + rng.gauss(0, 0.008))
+        prices[i] = o, max(o, last) * (1 + abs(rng.gauss(0, 0.005))), min(o, last) * (1 - abs(rng.gauss(0, 0.005))), last
+    df = told_bars(n, {i: rng.choice((-1, 1)) for i in range(3, n) if rng.random() < 0.3}, prices=prices,
+                   out=[i for i in range(n) if rng.random() < 0.1])
+    df["volume"] = [float(rng.choice((20, 45, 63, 90, 100, 150, 1000, 1000, 1000))) for _ in range(n)]
+    return s, df, has
+
+
+class NoFaults(Safety):
+    """With every fault off, what the venue fills is the backtest's, order by order; or the program is refused; or a
+    thing that only the fill bar knows made them differ, and the record says so."""
+
+    def differ(self, d) -> list:
+        want, got = by_order(steps_of(d, "fill")), by_order(fills_of(d))
+        return [k for k in {*want, *got} if k not in want or k not in got or want[k][1:] != got[k][1:]
+                or abs(want[k][0] - got[k][0]) > Decimal("1e-9")]
+
+    def test_a_reversal_within_the_volume(self):
+        """What closes and what opens share one cap: below the position held, equal to it, and above. Also when the run
+        is killed at any call around it."""
+        for volume, after in ((90, 1.0), (63, 3.7), (40, 6.0), (100, 0.0), (120, -2.0), (150, -5.0), (10_000, -10.0)):
+            df = told_bars(10, {1: 1, 4: -1}).assign(volume=1000.0)
+            df.iloc[4, df.columns.get_loc("volume")] = float(volume)
+            whole = SimExchange(df, bar=BAR)
+            run = self.go(capped, whole)
+            self.assertEqual(self.differ(run.run_dir), [], volume)
+            at = T0 + 6 * QUARTER
+            held = sum(Decimal(x.qty) * (1 if x.side == "buy" else -1) for x in whole.executed if x.time_us < at)
+            self.assertAlmostEqual(float(held), after, 9, volume)
+            self.assertEqual(events_of(run.run_dir, "apart", "partial"), [])
+            for k in range(1, whole._calls, 3):
+                sim, d = SimExchange(df, bar=BAR, faults=Faults(crash=k)), self.dir()
+                with contextlib.suppress(SimCrash):
+                    self.go(capped, sim, d)
+                sim.faults = Faults()
+                self.go(capped, sim, d)
+                with self.subTest(volume=volume, k=k):
+                    self.assertEqual([(x.time_us, x.side, Decimal(x.qty)) for x in sim.executed],
+                                     [(x.time_us, x.side, Decimal(x.qty)) for x in whole.executed])
+
+    def test_the_venue_is_the_backtest_or_says_so(self):
+        seen = Counter()
+        for seed in range(250):
+            s, df, has = compared(seed)
+            sim, d = SimExchange(df, bar=BAR), self.dir()
+            refused = has & {"max_contracts", "max_drawdown"} or "daily_loss" in has and (
+                "realized" not in has or "turns" in has)
+            with self.subTest(seed=seed, has=has):
+                if refused:
+                    with self.assertRaisesRegex(Refused, "max_contracts=|daily_loss=|max_drawdown="):
+                        self.go(s, sim, d)
+                    self.assertEqual(sim.received, [])
+                    seen["refused"] += 1
+                    continue
+                self.go(s, sim, d)
+                told_ = events_of(d, "apart", "partial")
+                if "certain" in has:
+                    self.assertEqual((self.differ(d), told_, events_of(d, "halt", "unprotected")), ([], [], []))
+                    seen[next(iter(has & {"cap", "rule", "plain"}))] += 1
+                else:
+                    self.assertFalse(self.differ(d) and not told_)
+                    seen["told" if told_ else "not certain, and the same"] += 1
+        self.assertGreater(min(seen[k] for k in ("refused", "cap", "rule", "plain", "told")), 10, seen)
+
+    def test_a_book_that_holds_less_is_told(self):
+        """Once for each difference: an entry of which 60 of 100 filled."""
+        sim = Pieces(told_bars(14, {1: 1}, sl=90.0), bar=BAR, pieces={"entry": [60]}, wait=1000)
+        run = self.go(guarded, sim)
+        self.assertEqual([e["detail"] for e in events_of(run.run_dir, "partial")], ["the model holds 100.0 and the book 60"])
+        self.assertEqual(events_of(run.run_dir, "apart"), [])
 
 
 class Choices(Safety):
