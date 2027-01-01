@@ -35,14 +35,17 @@ class StrategyTrades:
     rules = False
 
     def __init__(self, instrument, strategy):
-        from ..orders import _EXIT_QTY_COLUMNS, _TRADE_COLUMNS
+        from ..orders import _EXIT_QTY_COLUMNS, _TRADE_COLUMNS, SCALED_FILL_COLUMNS
         self.instrument = instrument
         self.capacity, self.splits = strategy.capacity is not None, strategy.splits
         self.columns = _TRADE_COLUMNS + _EXIT_QTY_COLUMNS
+        if strategy.ir.scaling:  # design 0036, phase 5
+            self.columns = tuple(c for c in SCALED_FILL_COLUMNS if c in strategy.bar_columns)
         self.bars = []  # (t, values, split) since the open trade's entry
         # with account rules the table also reads the position and the cash (``orders.roll_fills``): the cash when the
         # account was last flat (NaN: not seen yet), and the P&L booked since in trades whose bars are gone
-        if strategy._account_params is not None:
+        # (a scaling strategy's bars say the order of their fills: design 0036, phase 5)
+        if strategy._account_params is not None and not strategy.ir.scaling:
             self.rules, self.flat_cash, self.booked = True, NAN, 0.0
 
     def step(self, t, v, split) -> list:
@@ -105,12 +108,15 @@ class PortfolioTrades:
     def __init__(self, program):
         from ..portfolio import Episodes
         self.episodes, self.lots, self.splits = Episodes(), program._lots, program.splits
+        self.dividends = program.dividends is not None
         # instrument -> its last mark: what cash in lieu is paid at when a split's bar has no open
         self.marks: dict = {}
 
     def step(self, t, fills, step, bars) -> list:
         from ..portfolio import Split
         splits = []
+        paid = [(inst, d) for inst in (step.values if self.dividends else ())
+                if (d := engine_py.dividend_cash(bars[inst]["_cash"])) != 0.0]
         for inst, v in step.values.items() if self.splits else ():
             q = engine_py.split_ratio(bars[inst]["_split"])
             if q != 1.0:
@@ -121,7 +127,7 @@ class PortfolioTrades:
             self.marks[inst] = v["mark"]
         return [[e["instrument"], iso(e["entry_time"]), iso(t), "long" if e["side"] > 0 else "short", "",
                  number(e["entry_price"]), number(e["exit_price"]), number(e["pnl"]), e["reason"], "", "",
-                 str(e["n_fills"])] for e in self.episodes.step(t, fills, splits)]
+                 str(e["n_fills"])] for e in self.episodes.step(t, fills, splits, paid)]
 
 
 class Rows:

@@ -26,6 +26,7 @@ del _evaluation
 from .checks import CheckReport, check_data
 from .compiler import IR, LiveSignal, Signal, signal
 from .diagnostics import EngineWarning, WeirError, WeirWarning, explain_error
+from .ledger import Dataset, dataset
 from .live import load_state
 from .sweep import SweepResult, sweep
 from .snapshot import (CorruptSnapshotError, SnapshotError, TruncatedSnapshotError, UnsupportedVersionError,
@@ -43,8 +44,9 @@ from .expr import (cs_bottom, cs_count, cs_demean, cs_mean, cs_rank, cs_sum, cs_
 from .expr import cs_bucket, cs_median, cs_quantile, cs_regression, cs_residual, cs_std, cs_winsorize
 from .expr import (day_of_month, days, hour, hours, local_date, microseconds, milliseconds, minute, minute_of_day,
                    minutes, month, seconds, session_close, session_open, weekday, year)
-from .orders import (Breakeven, Capacity, Costs, Margin, Orders, PanelResult, Result, Strategy, contracts, from_entry,
-                     limit, notional, percent_of_equity, risk, stop, stop_limit, strategy, trail, units)
+from .orders import (Breakeven, Capacity, Costs, Margin, Orders, PanelResult, Result, Strategy, Trade, contracts,
+                     from_entry, limit, notional, percent_of_equity, risk, stop, stop_limit, strategy, trail, units)
+from .scaling import leg, part
 from . import margin
 from .portfolio import Portfolio, PortfolioResult, Weights, portfolio
 from .relative import Returns
@@ -52,12 +54,21 @@ from .ticks import round_to_tick
 from .calendars import Calendar, TimeTable, by_time
 from .events import Events
 from .timeframes import Timeframe, timeframe
-from .units import AdjustedPrice, AdjustedVolume, Bool, Category, Duration, Notional, Price, Ratio, Time, Volume
+from .units import AdjustedPrice, AdjustedVolume, BackAdjustedPrice, Bool, Category, Duration, Notional, Price, Ratio, Time, Volume
 from . import ta  # noqa: E402  (a submodule: `from weir import ta`, then `ta.rsi(...)`)
+from .labels import TrainingSet, training_set
+from . import labels, ml  # noqa: E402  (design 0030: `weir.labels.fwd_return`, `weir.ml.PurgedKFold`)
 from . import factor  # noqa: E402  (design 0024: `weir.factor.quantile_report`)
 from . import actions  # noqa: E402  (design 0020: `weir.actions.events`, `unadjust`, `from_factor`)
 
 __version__ = "0.9.0"
+
+
+def __getattr__(name):
+    if name == "reconcile":  # design 0031, §5: the module, made on first use, never a function of its name
+        import importlib
+        return importlib.import_module(".reconcile", __name__)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def engine() -> str:
@@ -70,7 +81,7 @@ __all__ = [
     "research", "margin", "ta", "actions", "signal", "Signal", "LiveSignal", "IR", "load_state",
     "SnapshotError", "WrongProgramError", "WrongKindError", "UnsupportedVersionError", "CorruptSnapshotError",
     "TruncatedSnapshotError", "WeirError", "WeirWarning", "EngineWarning", "explain_error", "engine", "Expr",
-    "Price", "Volume", "Notional", "Ratio", "Bool", "Category", "AdjustedPrice", "AdjustedVolume",
+    "Price", "Volume", "Notional", "Ratio", "Bool", "Category", "AdjustedPrice", "AdjustedVolume", "BackAdjustedPrice",
     "adjusted", "as_traded", "as_float", "retick", "round_to_tick",
     "lag", "lead", "diff", "pct_change", "log_return",
     "rolling_sum", "rolling_mean", "rolling_var", "rolling_std", "rolling_min", "rolling_max", "zscore",
@@ -86,9 +97,11 @@ __all__ = [
     "cs_rank", "cs_mean", "cs_demean", "cs_zscore", "cs_count", "cs_sum", "cs_top", "cs_bottom",
     "cs_quantile", "cs_median", "cs_std", "cs_winsorize", "cs_bucket", "cs_regression", "cs_residual",
     "has_next", "is_last_bar", "will_delist",
-    "strategy", "Strategy", "Orders", "Costs", "Capacity", "Margin", "Result", "PanelResult", "from_entry", "limit",
-    "stop", "stop_limit", "trail", "Breakeven", "units", "contracts", "notional", "percent_of_equity", "risk",
+    "strategy", "Strategy", "Orders", "Trade", "Costs", "Capacity", "Margin", "Result", "PanelResult", "from_entry",
+    "limit", "stop", "stop_limit", "trail", "Breakeven", "part", "leg", "units", "contracts", "notional", "percent_of_equity",
+    "risk",
     "portfolio", "Portfolio", "Weights", "PortfolioResult",
     "sweep", "SweepResult", "Returns",
-    "check_data", "CheckReport",
+    "check_data", "CheckReport", "dataset", "Dataset",
+    "training_set", "TrainingSet", "labels", "ml",
 ]

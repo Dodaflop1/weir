@@ -41,6 +41,7 @@ import test_capacity as tc  # noqa: E402
 from test_guarantees import same  # noqa: E402
 import weir  # noqa: E402
 from weir import engine_py, load_state, orders, units  # noqa: E402
+from weir.compiler import DIVIDENDS_IR_VERSION  # noqa: E402
 from weir.orders import Capacity, Strategy  # noqa: E402
 
 RUST = weir.engine() == "rust"
@@ -292,7 +293,7 @@ class FlagWord(unittest.TestCase):
         for word, needs in (("5", "bit 2, margin (design 0022), needs IR 16"),
                             ("9", "bit 3, financing (design 0022), needs IR 16"),
                             ("3", "bit 1, split adjustment (design 0020), needs IR 18"),
-                            ("17", "bit 4, cash dividends (design 0020), needs IR 18"),
+                            ("17", f"bit 4, cash dividends (design 0020), needs IR {DIVIDENDS_IR_VERSION}"),
                             ("33", "bit 5, worst fill (design 0026), isn't in any IR"),
                             ("65", "bit 6, delay (design 0026), isn't in any IR"),
                             ("129", "bit 7, entry orders (design 0036), needs IR 19")):
@@ -305,7 +306,9 @@ class FlagWord(unittest.TestCase):
         self.assertIn("bit 11, account rules (design 0037), needs IR 25", self.refused(self.edited(17, "2049")))
         self.assertIn("bit 13, funding on a part-filled exit's rest (LUC-178), needs IR 27",
                       self.refused(self.edited(17, "8193")))
-        self.assertIn("reserved bits (0x4000)", self.refused(self.edited(17, "16385")))
+        self.assertIn("needs IR 29", self.refused(self.edited(17, "16385")))  # sizing (design 0036, phase 3)
+        self.assertIn("needs IR 30", self.refused(self.edited(17, "32769")))  # trade state (design 0036, phase 4)
+        self.assertIn("reserved bits (0x20000)", self.refused(self.edited(17, "131073")))
         self.assertIn("bit 8, percent costs (design 0039), needs IR 21", self.refused(self.edited(17, "257")))
         self.assertIn("reserved bits", self.refused(self.edited(17, str(1 + (1 << 52)))))
         for bad in ("0", "-1", "1.5", "9007199254740992", "inf", "nan", "x"):

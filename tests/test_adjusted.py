@@ -308,13 +308,21 @@ class Compatibility(unittest.TestCase):
         # design 0038's futures chains and rolls (phases 1 and 2), merged since, add their codes' explanations
         account += [f"explain_W0{c}" for c in (240, 241, 242, 964, 965, 966, 967, 968, 969)]
         account += ["explain_W0977"]  # design 0030's phase 2, merged since: a score's interval assumes independence
+        account += ["explain_" + c for c in ("W0108", "W0109", "W0110", "W0978", "W0979", "W0981", "W0982")]  # design 0030: training sets
         account += [f"explain_W0{c}" for c in (226, 227, 228, 229, 921, 922)]  # design 0024: cross-sectional research
         account += ["explain_W0923", "explain_W0924"]  # design 0026's fragility report (phase 1)
         account += ["explain_W0243"]  # design 0038's phase 3: a chain that disagrees with the program's table
         account += ["explain_W0980"]  # LUC-165: an old exchange_calendars closes the CME day late
         account += ["explain_W0948"]  # LUC-179: a paper run's bars that never came
+        account += ["explain_W0945", "explain_W0946"]  # design 0031: real fills against the model's
+        account += [f"explain_W0{c}" for c in (925, 926, 927, 928, 929)]  # design 0027's dataset ledger
+        account += [f"explain_{c}" for c in ("W0233", "W0952", "W0953", "W0954")]  # design 0036's phase 3: sizing
+        account += [f"explain_{c}" for c in ("W0230", "W0231")]  # design 0036's phase 4: trade state
+        account += [f"explain_{c}" for c in ("W0956",)]  # design 0036's phase 5: scaling
+        account += [f"explain_{c}" for c in ("W0949", "W0957")]  # design 0036, §18: a trade without its stop, a dead entry
         account += ["explain_W0917", "explain_W0919"]  # the documentation check before 0.9.0: two live warnings had no explanation
         account += [f"explain_W0{c}" for c in (937, 938, 939, 983, 984)]  # how a table is laid out
+        account += ["explain_W0935", "explain_W0936"]  # design 0028's calendar checks (phase 2)
         self.assertEqual(sorted(set(now) - set(before)),
                          sorted(["explain_W0214", "explain_W0215", "explain_W0216", "explain_W0217", "explain_W0218",
                                  "explain_W0219", "explain_W0911"] + account))  # W0219: phase 3
@@ -335,6 +343,8 @@ class Compatibility(unittest.TestCase):
                    and k not in ("explain_W0220", "explain_W0221",  # LUC-150: they name the real `restated=`
                                  "explain_W0903",  # W0903: a tick the live panel already had
                                  "explain_W0209")  # W0209 says when a Category column must hold codes
+                   # design 0036's phase 5 adds a paragraph to each: test_scaling checks the rest
+                   and k not in ("explain_W0232", "explain_W0405")
                    and k not in [f"explain_W0{c}" for c in (930, 931, 932, 933)]]  # and the data checks' say that a signal skips them
         self.assertEqual(changed, [])
 
@@ -1294,8 +1304,8 @@ class PlantedBugs(unittest.TestCase):
 
     def test_the_anchor_dropped(self):
         """Actions effective before the first row applied instead of absorbed: the oracle."""
-        def init(self, capacity=None, real=engine_py.AdjustState.__init__):
-            real(self, capacity)
+        def init(self, capacity=None, gaps=False, real=engine_py.AdjustState.__init__):
+            real(self, capacity, gaps)
             self.first = -math.inf
         with mock.patch.object(engine_py.AdjustState, "__init__", init):
             self.assertNotEqual(kernel_mismatches(N_RANDOM), [])
@@ -1396,8 +1406,10 @@ class Actions(unittest.TestCase):
             wa.events(acts.assign(value=[0.01, -1, 0.05, 0.26, 0.05]), tz="UTC")
         with self.assertRaises(ValueError):
             wa.events(acts.assign(kind="merger"), tz="UTC")
-        with self.assertRaises(ValueError):
-            wa.events(acts.assign(kind="roll", method="difference"), tz="UTC")
+        with self.assertRaises(ValueError):  # a difference is a roll's (phase 5: tests/test_back_adjusted.py)
+            wa.events(acts.assign(method="difference"), tz="UTC")
+        self.assertEqual(list(wa.events(acts.assign(kind="roll", method="difference"), tz="UTC")["gap"]),
+                         [0.01, 0.05, 0.05, 0.26, 0.05])
         self.assertIs(wa.events(ev), ev)
 
     def test_w0911(self):

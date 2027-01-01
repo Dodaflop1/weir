@@ -46,7 +46,8 @@ class DailyLoss:
     """The daily loss limit: the day's loss reaching ``amount`` (in the account's currency) flattens the position,
     cancels resting entries and refuses entries until the next trading day. ``basis="equity"`` (the default)
     counts open trades, measured from the equity at the previous day's close; ``basis="realized"`` counts closed
-    trades only, checked at exit fills; the costs of a futures roll count at the roll. ``fails=True``: reaching it fails the evaluation instead of pausing it."""
+    trades only, checked at exit fills; the costs of a futures roll count at the roll, and a cash dividend with its trade.
+    ``fails=True``: reaching it fails the evaluation instead of pausing it."""
 
     def __init__(self, amount, *, basis="equity", fails=False):
         self.amount, self.basis, self.fails = amount, basis, fails
@@ -377,6 +378,9 @@ class EvaluationReport:
         b["entry_price"] = bars["entry_price"].to_numpy(dtype=float)
         b["exit_reason"] = bars["exit_reason"].to_numpy(dtype=float)
         b["exit2_reason"] = bars["exit2_reason"].to_numpy(dtype=float)
+        for k in ("exit3_reason", "exit4_reason"):  # design 0036, phase 5
+            if k in bars:
+                b["exit2_reason"] = np.where(bars[k] == FLAT_TIME, FLAT_TIME, b["exit2_reason"])
         self._b = b
         self.verdict, self.day, self.date, self.rule, self.bar = "not started", None, None, None, None
         self.equity = self.threshold = self._late = None

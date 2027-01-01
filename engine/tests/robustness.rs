@@ -169,8 +169,9 @@ fn generated_programs_load_and_run() {
     // valid programs of every kind, and running them must not panic
     let mut rng = Rng::new(4);
     let (mut capacity, mut margin, mut entry_orders, mut percent, mut management, mut series) = (0, 0, 0, 0, 0, 0);
+    let (mut sizing, mut trade, mut scaling) = (0, 0, 0);
     let mut regressions = 0;
-    for i in 0..32 * KINDS.len() {
+    for i in 0..48 * KINDS.len() {
         let kind = KINDS[i % KINDS.len()];
         let text = random_program(&mut rng, kind);
         // design 0021: the shared generator draws capacity brokers (IR 15), which the no-allocation, snapshot
@@ -186,6 +187,12 @@ fn generated_programs_load_and_run() {
         management += usize::from(text.starts_with("weir-ir 22\n"));
         // design 0039, phase 2: and cost-series brokers (IR 23), timetables among them
         series += usize::from(text.starts_with("weir-ir 23\n"));
+        // design 0036, phase 3: and sizing brokers (IR 29), with the other blocks now and then
+        sizing += usize::from(text.starts_with("weir-ir 29\n"));
+        // design 0036, phase 4: and brokers whose rules read their trade (IR 30), with the other blocks now and then
+        trade += usize::from(text.starts_with("weir-ir 30\n"));
+        // design 0036, phase 5: and brokers that add to a position or close it in parts (IR 31), a trade among them
+        scaling += usize::from(text.starts_with("weir-ir 31\n"));
         // design 0024: and regressions across the lanes (IR 32)
         regressions += usize::from(text.contains("\ncs_reg "));
         let program = Program::from_ir(&text).unwrap_or_else(|e| panic!("{kind:?} program {i}: {e}\n{text}"));
@@ -204,6 +211,9 @@ fn generated_programs_load_and_run() {
     assert!(percent >= 60, "only {percent} percent-costs programs");
     assert!(management >= 60, "only {management} trade-management programs");
     assert!(series >= 60, "only {series} cost-series programs");
+    assert!(sizing >= 60, "only {sizing} sizing programs");
+    assert!(trade >= 60, "only {trade} trade-state programs");
+    assert!(scaling >= 60, "only {scaling} scaling programs");
     assert!(regressions >= 10, "only {regressions} programs with a cross-sectional regression");
 }
 

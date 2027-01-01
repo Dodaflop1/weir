@@ -271,6 +271,21 @@ const char *weir_last_error(void);
  * weir_chain_backtest or, live, weir_stream_update_chain; a strategy's broker
  * then appends roll_old_price, roll_new_price, roll_cost and zero_size, and
  * exit reason 11 is `expiry`.
+ * With a size series, size_at="decision" or lot= (IR 29, design 0036 phase 3)
+ * it appends, after every other block, entry_size (the quantity decided for
+ * the entry waiting now: the one to send), size_invalid, size_zero and
+ * cash_short; the size and a lot input are inputs like any other.
+ * Rules that read their own trade (IR 30, design 0036 phase 4) add no input
+ * and no output.
+ * Several entries in one position, exits in parts and target legs (IR 31,
+ * design 0036 phase 5) append, after every other block, exit_qty and
+ * exit2_qty (the units each exit slot closed), for every leg after the first
+ * another exit slot (exit3_price, exit3_reason, exit3_pnl, exit3_qty, and
+ * exit3_adverse with a percent cost or a cost series), entries, entry_after
+ * (how many of the bar's exits came before its entry), exit_size and
+ * leg_merged, with legs each one's units and the second and third one's
+ * level and the leg that filled each slot, and with a futures chain roll_qty. Such a broker has the second exit
+ * slot always.
  * Count a program's outputs with
  * weir_program_outputs; nothing else differs. `ir` is a
  * NUL-terminated UTF-8 string. Returns a new program, which the caller frees
@@ -640,7 +655,7 @@ int weir_panel_stream_push_event_raw(WeirPanelStream *s, size_t input, int64_t l
 
 /* The adjust kernel (design 0020) after the last update: *_adjust_state writes [first row's start, product of the
  * splits, product of the rolls, the row's cash, the row's step, the live checks' last close, their exposure,
- * pending actions] (up to `len` values) and returns 1 if the program adjusts, else 0; *_set_adjust_memo writes the
+ * pending actions, sum of the difference rolls' gaps] (up to `len` values) and returns 1 if the program adjusts, else 0; *_set_adjust_memo writes the
  * live checks' memory, which snapshots keep. */
 int weir_stream_adjust_state(const WeirStream *s, double *out, size_t len);
 int weir_stream_set_adjust_memo(WeirStream *s, double prev, double exposed);
