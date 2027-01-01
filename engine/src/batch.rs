@@ -9,9 +9,10 @@
 use crate::broker;
 use crate::cs::cs_one;
 use crate::cs::{planted, Bug};
-use crate::ir::{args_of, one_lane, Gated, Ir, Op};
+use crate::ir::{args_of, one_lane, Gated, Ir, Op, Region};
 use crate::portfolio::{self, portfolio_row};
 use crate::kernels::{binary, gate_open, output, select, unary, BinOp, Overflow, UnOp, NAN};
+use crate::stream::run_node;
 
 /// Ticks per block, chosen by measurement (`bench/results.md`): blocks of
 /// 256 to 16,384 ticks all run within noise of each other, and much smaller
@@ -35,7 +36,20 @@ pub(crate) fn plan(ir: &Ir) -> (Vec<usize>, usize) {
             count - 1
         })
     };
-    for (i, op) in ir.ops.iter().enumerate() {
+    for i in schedule(ir) {
+        let op = &ir.ops[i];
+        if let (Op::Trade(_), Some(g)) = (op, &ir.region) {
+            // the feedback region runs as one node: its columns read later, then those it was the last to read
+            for &e in &g.exports {
+                slot[e] = alloc(&mut free);
+            }
+            for &a in &g.reads {
+                if ir.last_use[a] == i && slot[a] != NONE {
+                    free.push(slot[a]);
+                }
+            }
+            continue;
+        }
         match op {
             Op::Input(_) | Op::Slot(_) => continue, // a slot's buffer comes with its multi-output node
             _ => {
@@ -56,6 +70,50 @@ pub(crate) fn plan(ir: &Ir) -> (Vec<usize>, usize) {
     (slot, count)
 }
 
+/// The order the column schedule runs the nodes in: the program's, or the feedback region's (design 0036, D11).
+pub(crate) fn schedule(ir: &Ir) -> Vec<usize> {
+    ir.region.as_ref().map_or_else(|| (0..ir.ops.len()).collect(), |g| g.order.clone())
+}
+
+/// The feedback region over `len` rows of one instrument (design 0036, D11), row by row through the row schedule's own
+/// `run_node`: `cols` are the columns it reads (`Region::reads`), `outs` those read after it (`Region::exports`), `vals`
+/// one value per node of the program. `start` is the first row's number, for overflow reports.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_region(g: &Region, ops: &mut [Op], vals: &mut [f64], cols: &[&[f64]], outs: &mut [&mut [f64]],
+                         len: usize, overflow: &mut Overflow, start: usize) {
+    if planted(Bug::RegionColumnwise) {
+        // the bug: each node over every row before the next one, so the fills read no order of this block
+        let mut rows = vec![vals.to_vec(); len];
+        for (r, row) in rows.iter_mut().enumerate() {
+            for (&a, c) in g.reads.iter().zip(cols) {
+                row[a] = c[r];
+            }
+        }
+        for &i in &g.nodes {
+            for (r, row) in rows.iter_mut().enumerate() {
+                run_node(ops, i, row, &[], overflow, start + r);
+            }
+        }
+        for (o, &e) in outs.iter_mut().zip(&g.exports) {
+            for (x, row) in o.iter_mut().zip(&rows) {
+                *x = row[e];
+            }
+        }
+        return;
+    }
+    for r in 0..len {
+        for (&a, c) in g.reads.iter().zip(cols) {
+            vals[a] = c[r];
+        }
+        for &i in &g.nodes {
+            run_node(ops, i, vals, &[], overflow, start + r);
+        }
+        for (o, &e) in outs.iter_mut().zip(&g.exports) {
+            o[r] = vals[e];
+        }
+    }
+}
+
 /// The column schedule's state between two calls (design 0032, D3): the
 /// kernels, and the block buffers, which are only scratch. A call starts
 /// from the state the previous one left, so a history cut into chunks at any
@@ -65,6 +123,9 @@ pub(crate) struct Run {
     ops: Vec<Op>,
     slot: Vec<usize>,
     bufs: Vec<Vec<f64>>,
+    order: Vec<usize>,
+    /// The feedback region's node values (design 0036, D11), one per node; empty without one.
+    vals: Vec<f64>,
 }
 
 impl Run {
@@ -72,7 +133,8 @@ impl Run {
         let mut ops = ir.ops.clone(); // fresh kernel state for this run
         one_lane(&mut ops); // one instrument: a portfolio of one lane, always present
         let (slot, n_bufs) = plan(ir);
-        Run { ops, slot, bufs: vec![Vec::new(); n_bufs] }
+        let vals = vec![NAN; if ir.region.is_some() { ops.len() } else { 0 }];
+        Run { ops, slot, bufs: vec![Vec::new(); n_bufs], order: schedule(ir), vals }
     }
 
     /// The next `t` rows of `ir`, the program this run was made for. The
@@ -91,7 +153,7 @@ impl Run {
         }
         let mut overflow = Overflow::default();
         let block = block.clamp(1, t.max(1));
-        let Run { ops, slot, bufs } = self;
+        let Run { ops, slot, bufs, order, vals } = self;
         for b in bufs.iter_mut().filter(|b| b.len() < block) {
             b.resize(block, 0.0);
         }
@@ -99,9 +161,22 @@ impl Run {
         while start < t {
             let end = (start + block).min(t);
             let len = end - start;
-            for i in 0..ops.len() {
+            for &i in &*order {
                 if matches!(ops[i], Op::Input(_) | Op::Slot(_)) {
                     continue; // read in place / filled in by its multi-output node
+                }
+                if let (Op::Trade(_), Some(g)) = (&ops[i], &ir.region) {
+                    let mut mine: Vec<Vec<f64>> = g.exports.iter().map(|&e| std::mem::take(&mut bufs[slot[e]])).collect();
+                    let cols: Vec<&[f64]> = g.reads.iter().map(|&a| match &ir.ops[a] {
+                        Op::Input(c) => &inputs[*c][start..end],
+                        _ => &bufs[slot[a]][..len],
+                    }).collect();
+                    let mut outs: Vec<&mut [f64]> = mine.iter_mut().map(|o| &mut o[..len]).collect();
+                    run_region(g, ops, vals, &cols, &mut outs, len, &mut overflow, start);
+                    for (o, &e) in mine.into_iter().zip(&g.exports) {
+                        bufs[slot[e]] = o;
+                    }
+                    continue;
                 }
                 // Move this node's output buffers out of `bufs`, so the argument
                 // columns can be borrowed from it (they are never the same buffer).
@@ -163,7 +238,7 @@ pub(crate) fn take_outputs(op: &Op, i: usize, slot: &[usize], bufs: &mut [Vec<f6
 pub(crate) fn eval_node<'a>(op: &mut Op, col: &dyn Fn(usize) -> &'a [f64], mine: &mut [&mut [f64]], len: usize,
                             overflow: &mut Overflow, start: usize) {
     match op {
-        Op::Input(_) | Op::Slot(_) => unreachable!(),
+        Op::Input(_) | Op::Slot(_) | Op::Trade(_) => unreachable!(), // a `trade` node runs with its region
         Op::Gated(g) => eval_gated(g, col, mine, len, overflow, start),
         Op::Broker(b) => {
             // stateful across bars: stepped row by row through the same `step` live uses
@@ -202,7 +277,7 @@ pub(crate) fn eval_node<'a>(op: &mut Op, col: &dyn Fn(usize) -> &'a [f64], mine:
             let v = &mut mine[0][..len];
             match op {
                 Op::Input(_) | Op::Slot(_) | Op::Scan(_) | Op::Broker(_) | Op::Portfolio(_) | Op::Gated(_)
-                | Op::Cal(_) => {
+                | Op::Cal(_) | Op::Trade(_) => {
                     unreachable!()
                 }
                 Op::Const(c) => v.fill(*c),

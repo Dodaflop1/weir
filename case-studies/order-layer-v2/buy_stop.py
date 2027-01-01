@@ -1,4 +1,4 @@
-"""The bull flag with the video's buy-stop entry (design 0036, phases 1 and 2, §9).
+"""The bull flag with the video's buy-stop entry (design 0036, phases 1 to 3, §9).
 
     python ../bull-flag/fetch_data.py   # once: the bull-flag study's Yahoo bars (git-ignored, about 75 minutes)
     python buy_stop.py                  # prints the report and writes results.txt
@@ -26,8 +26,10 @@ data, and reruns both timeframes' headline variants with the order the video use
 Brackets act from the bar after the fill, as in the study (0014's rule). Phase 2 of design 0036 adds the same
 run with `exits_on_fill_bar=True`: the flag's low and the target then act on the breakout candle itself, from the
 fill on (the study's README: "a breakout candle that reverses through the flag's low"), and the report lists the
-trades whose exit that changes (TradingView acts on the fill bar too). The real-data run needs the study's data
-on the owner's machine; the tests run on synthetic candles (tests/test_order_layer_v2.py).
+trades whose exit that changes (TradingView acts on the fill bar too). Phase 3 adds the same run sized by risk, as
+the video does (the study's README: "Ross Cameron sizes by risk"): $100 at risk a trade (1% of the sleeve), in whole
+shares, the quantity fixed when the buy-stop is placed. The real-data run needs the study's data on the owner's
+machine; the tests run on synthetic candles (tests/test_order_layer_v2.py).
 """
 
 from __future__ import annotations
@@ -66,9 +68,11 @@ FS = _flag_study()
 P = FS.P
 
 from weir import (Bool, Orders, Price, Time, Volume, cummax, ema, fillna, isnan, lag,  # noqa: E402
-                  percent_of_equity, rolling_max, rolling_mean, rolling_min, rolling_sum, signal, stop, strategy, where)
+                  percent_of_equity, risk, rolling_max, rolling_mean, rolling_min, rolling_sum, signal, stop, strategy,
+                  where)
 
 EXPIRE = 1   # the buy-stop is good for the next candle only
+RISK = 100.0  # phase 3's run: the money at risk per trade, 1% of the study's $10,000 sleeve
 # the study's inputs but its random-entry control's stop distance (`ctl_stop`): the control isn't rerun here
 INPUTS = [c for c in FS.INPUTS if c != "ctl_stop"]
 
@@ -122,9 +126,13 @@ def _orders(t, open, high, low, close, volume, prev_close, base_vol, variant):
     return b, f, target, ready & f["ok"] & room
 
 
-def make_strategy(n: int, variant: str = "pattern", costs: str = "none", fill_bar: bool = False):
-    """The buy-stop strategy; with `fill_bar`, its stop and target act on the breakout candle too (phase 2, D6)."""
-    @strategy(size=percent_of_equity(100), costs=FS.COSTS[costs], capital=FS.SLEEVE * n, sleeves=n)
+def make_strategy(n: int, variant: str = "pattern", costs: str = "none", fill_bar: bool = False,
+                  by_risk: bool = False):
+    """The buy-stop strategy; with `fill_bar`, its stop and target act on the breakout candle too (phase 2, D6); with
+    `by_risk`, `RISK` dollars at risk per trade in whole shares, fixed when the buy-stop is placed (phase 3, D5)."""
+    sizing = {"size": risk(RISK), "size_at": "decision", "lot": 1} if by_risk else {"size": percent_of_equity(100)}
+
+    @strategy(**sizing, costs=FS.COSTS[costs], capital=FS.SLEEVE * n, sleeves=n)
     def bull_flag_buy_stop(t: Time, open: Price, high: Price, low: Price, close: Price, volume: Volume,
                            prev_close: Price, base_vol: Volume) -> Orders:
         b, f, target, place = _orders(t, open, high, low, close, volume, prev_close, base_vol, variant)
@@ -146,10 +154,11 @@ def make_scanner(variant: str = "pattern"):
     return bull_flag_buy_stop_scan
 
 
-def backtest(long: pd.DataFrame, variant: str, costs: str, engine: str = "auto", fill_bar: bool = False):
+def backtest(long: pd.DataFrame, variant: str, costs: str, engine: str = "auto", fill_bar: bool = False,
+             by_risk: bool = False):
     """The buy-stop strategy over the study's stacked stock-days (each closed at its last bar, `_delist`)."""
     n = long.index.get_level_values("instrument").nunique()
-    strat = make_strategy(n, variant, costs, fill_bar)
+    strat = make_strategy(n, variant, costs, fill_bar, by_risk)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         res = strat.backtest(long[INPUTS], engine=engine, **{strat.DELIST_INPUT: FS.delist_flags(long)})
@@ -225,6 +234,17 @@ def fill_bar_changes(off: pd.DataFrame, on: pd.DataFrame) -> dict:
             "only_on": on[[k not in both for k in zip(on["instrument"], on["entry_time"])]]}
 
 
+def risk_sizing(sleeve: pd.DataFrame, res, by_risk: pd.DataFrame) -> dict:
+    """What sizing by risk changes (phase 3, §9): the prices don't depend on the size, so both runs take the same
+    trades, but for a setup whose size rounds to 0 shares (`zero`). `short`: the entries that cost more than the
+    sleeve (a stop so close that $100 at risk is more than $10,000 of stock)."""
+    keys = ["instrument", "entry_time"]
+    m = sleeve.merge(by_risk, on=keys, suffixes=("", "_risk"))
+    same = (m["entry_price"] == m["entry_price_risk"]) & (m["exit_price"] == m["exit_price_risk"])
+    return {"pairs": m, "same": int(same.sum()), "zero": int(res.bars["size_zero"].sum()),
+            "short": int(res.bars["cash_short"].sum())}
+
+
 # =============================================================================
 # Report
 # =============================================================================
@@ -246,7 +266,7 @@ def main() -> None:
     b5 = FS.load("5m")
     splits = FS.Splits.load(os.path.join(FS.DATA, "splits.csv"))
     ses = FS.Sessions(b5, splits)
-    say("THE BULL FLAG WITH THE VIDEO'S BUY-STOP (design 0036, phases 1 and 2), on the bull-flag study's data")
+    say("THE BULL FLAG WITH THE VIDEO'S BUY-STOP (design 0036, phases 1 to 3), on the bull-flag study's data")
     say(f"   a buy stop at the last flag candle's high, decided at its close, good for {EXPIRE} candle; stop, target, "
         "sizing, costs and stock filter as the study's, read at the decision candle")
     heads = []
@@ -293,6 +313,14 @@ def main() -> None:
                         f"their R {ch['R'].sum():+.1f} before and {ch['R_fb'].sum():+.1f} after; trades only "
                         f"without it {len(fb['only_off'])}, only with it {len(fb['only_on'])}; "
                         f"{FS.fmt(on['stats'])}")
+                sized = backtest(long, variant, c, by_risk=True)
+                by = FS.summarize(sized, long, all_days, placed)
+                rs = risk_sizing(mine["trades"], sized, by["trades"])
+                shares = by["trades"]["qty"]
+                say(f"      ${RISK:,.0f} at risk a trade, in whole shares fixed at the decision: {rs['same']} trades "
+                    f"at the same prices, {rs['zero']} setups too small for a share, {rs['short']} entries dearer "
+                    f"than the sleeve; median {shares.median() if len(shares) else 0:,.0f} shares; "
+                    f"{FS.fmt(by['stats'])}")
             heads.append(row)
     say(f"\nWeir runtime warnings: {'; '.join(sorted(backtest.warnings)) or 'none'}")
     say("\nHEADLINE (Sharpe, no costs / 1c per share / 0.2% per side): the study's next open, then the buy-stop")

@@ -363,7 +363,10 @@ class SingleInstrument(unittest.TestCase):
                 with self.subTest(engine=engine, seed=seed):
                     self.assertEqual(list(res.bars.columns), list(BROKER_OUTPUTS))
                     self.assertTrue(same(pd.DataFrame([x.values for x in steps]).to_numpy(), res.bars.to_numpy()))
-                    self.assertEqual([x.expected_fills for x in steps],
+                    # a live fill has its order's id too (design 0031), which no column holds: test_order_ids.py checks it
+                    timed = any(ty.is_time for _, ty in s.inputs)
+                    self.assertTrue(all(("id" in f) == timed for x in steps for f in x.expected_fills))
+                    self.assertEqual([[{k: v for k, v in f.items() if k != "id"} for f in x.expected_fills] for x in steps],
                                      [orders.fills(v) for v in res.bars.to_dict("records")])
                     warm = s.live(engine=engine).warmup(df)
                     self.assertTrue(same(warm.bars.to_numpy(), res.bars.to_numpy()))
@@ -581,7 +584,8 @@ class Hand(unittest.TestCase):
             step = live.update(when, rows_)
             if when == t[2]:
                 self.assertEqual([f["kind"] for f in step["A"].expected_fills], ["reverse", "entry", "close"])
-                self.assertEqual(step["A"].on_close, [{"type": "market_on_close", "reason": "close"}])
+                self.assertEqual(step["A"].on_close, [{"type": "market_on_close", "reason": "close",
+                                                       "id": step["A"].expected_fills[2]["id"]}])
         pd.testing.assert_frame_equal(rev.backtest(live.log, engine=engine).trades, res.trades)
 
 

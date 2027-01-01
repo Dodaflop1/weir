@@ -254,8 +254,8 @@ static void check_panel_error(const WeirPanelStream *s, uint32_t kind, int64_t l
 static void load_errors(void) {
     CHECK(weir_program_load(path_of("no-such-file.weir-ir")) == NULL, "a missing file loaded");
     CHECK(contains(weir_last_error(), "cannot read"), "missing file");
-    CHECK_NOT_KEPT(weir_program_load(path_of("v28_future.weir-ir")) == NULL, "IR 28 loaded");
-    CHECK_NOT_KEPT(contains(weir_last_error(), "unsupported IR version 28"), "future version");
+    CHECK_NOT_KEPT(weir_program_load(path_of("v34_future.weir-ir")) == NULL, "IR 34 loaded");
+    CHECK_NOT_KEPT(contains(weir_last_error(), "unsupported IR version 34"), "future version");
     CHECK(weir_program_load(path_of("v17_adjust_too_early.weir-ir")) == NULL, "adjusted prices in IR 17 loaded");
     CHECK(contains(weir_last_error(), "line"), "adjusted prices need IR 18");
     CHECK(weir_program_load(path_of("v7_derived.weir-ir")) == NULL, "a calendar field loaded");

@@ -32,8 +32,8 @@
 //! parser's checks, noted where it matters).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
 
-use crate::batch::{eval_node, plan, take_outputs};
-use crate::cs::{account_sum, cs_row, planted, Bug, Cs, CsOp};
+use crate::batch::{eval_node, plan, run_region, schedule, take_outputs};
+use crate::cs::{account_sum, cs_reg_row, cs_row, planted, reg_work, Bug, Cs, CsOp, Exposures};
 use crate::ir::{reserve_time_windows, Ir, Op};
 use crate::kernels::{output, Overflow, NAN};
 use crate::portfolio::{self, portfolio_row, Portfolio};
@@ -71,17 +71,50 @@ pub struct AbsentFill {
 }
 
 /// Scratch space for one `cs` row over N lanes.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 struct Scratch {
+    /// The most `Cs::more` args of any node: a regression's `absorb` and exposures (design 0024).
+    cols: usize,
     x: Vec<f64>,
     by: Vec<f64>,
     among: Vec<f64>,
     present: Vec<bool>,
     out: Vec<f64>,
     members: Vec<usize>,
+    /// Sort keys, one per lane.
+    keys: Vec<f64>,
+    /// `Cs::more`'s values: arg `e`'s at `e * n..(e + 1) * n`.
+    more: Vec<f64>,
+    /// `cs_reg_row`'s work space.
+    work: Vec<f64>,
 }
 
 impl Scratch {
+    /// Empty, for the nodes of `ops`.
+    fn new(ops: &[Op]) -> Self {
+        let cols = ops.iter().map(|op| if let Op::Cs(c) = op { c.more.len() } else { 0 }).max().unwrap_or(0);
+        Scratch { cols, x: vec![], by: vec![], among: vec![], present: vec![], out: vec![], members: vec![],
+                  keys: vec![], more: vec![], work: vec![] }
+    }
+
+    /// The work space of `n` lanes: nothing unless a node is a regression, whose `cols` are one more than its
+    /// exposures.
+    fn work_len(&self, n: usize) -> usize {
+        if self.cols == 0 { 0 } else { reg_work(n, self.cols - 1) }
+    }
+
+    /// Room for `more` lanes beyond the present ones.
+    fn reserve(&mut self, more: usize) {
+        for v in [&mut self.x, &mut self.by, &mut self.among, &mut self.out, &mut self.keys] {
+            v.reserve(more);
+        }
+        self.present.reserve(more);
+        self.members.reserve(more);
+        self.more.reserve(more * self.cols);
+        let work = self.work_len(more);
+        self.work.reserve(work);
+    }
+
     fn resize(&mut self, n: usize) {
         self.x.resize(n, NAN);
         self.by.resize(n, NAN);
@@ -89,6 +122,9 @@ impl Scratch {
         self.present.resize(n, false);
         self.out.resize(n, NAN);
         self.members.resize(n, 0);
+        self.keys.resize(n, NAN);
+        self.more.resize(n * self.cols, NAN);
+        self.work.resize(self.work_len(n), NAN);
     }
 
     /// `cs_account` over `held` (one value per lane): the total, written to every present lane.
@@ -103,7 +139,14 @@ impl Scratch {
     fn row(&mut self, c: &Cs) {
         let by = c.by.map(|_| &self.by[..]);
         let among = c.among.map(|_| &self.among[..]);
-        cs_row(c.op, &self.x, by, among, &self.present, &mut self.out, &mut self.members);
+        if let CsOp::Reg { p, .. } = c.op {
+            let n = self.x.len();
+            let (absorb, xs) = self.more[..n * (p as usize + 1)].split_at(n);
+            let e = Exposures { absorb: c.absorbs.then_some(absorb), xs };
+            cs_reg_row(c.op, &self.x, by, among, e, &self.present, &mut self.out, &mut self.members, &mut self.work);
+            return;
+        }
+        cs_row(c.op, &self.x, by, among, &self.present, &mut self.out, &mut self.members, &mut self.keys);
     }
 }
 
@@ -210,6 +253,9 @@ pub(crate) struct Run {
     scratch: Scratch,
     block: CsBlock,
     folio: FolioBlock,
+    order: Vec<usize>,
+    /// By lane: the feedback region's node values (design 0036, D11), one per node; empty without one.
+    vals: Vec<Vec<f64>>,
 }
 
 /// A node's state that belongs to the panel, not to a lane.
@@ -230,8 +276,9 @@ impl Run {
             _ => CrossState::None,
         }).collect();
         let mut run = Run { fresh: ir.ops.clone(), lane_ops: Vec::new(), cross, slot, bufs: vec![Vec::new(); n_bufs],
-                            compact: vec![Vec::new(); ir.width()], scratch: Scratch::default(),
-                            block: CsBlock::new(0), folio: FolioBlock::default() };
+                            compact: vec![Vec::new(); ir.width()], scratch: Scratch::new(&ir.ops),
+                            block: CsBlock::new(0, 0), folio: FolioBlock::default(), order: schedule(ir),
+                            vals: Vec::new() };
         run.add_lanes(lanes);
         run
     }
@@ -244,6 +291,8 @@ impl Run {
     pub(crate) fn add_lanes(&mut self, more: usize) {
         let n = self.lanes().saturating_add(more); // never fewer lanes: past a usize, there is no memory for them
         self.lane_ops.resize_with(n, || self.fresh.clone());
+        let region = self.fresh.iter().any(|op| matches!(op, Op::Trade(_)));
+        self.vals.resize(n, vec![NAN; if region { self.fresh.len() } else { 0 }]);
         for c in &mut self.cross {
             match c {
                 CrossState::None => {}
@@ -252,7 +301,7 @@ impl Run {
             }
         }
         self.scratch.resize(n);
-        self.block = CsBlock::new(n);
+        self.block = CsBlock::new(n, self.scratch.cols);
         self.folio = FolioBlock::default(); // sized on use
     }
 
@@ -373,14 +422,34 @@ impl Run {
     fn execute(&mut self, ir: &Ir, layout: &Layout, r0: usize, t: usize, overflow: &mut PanelOverflow,
                mut absent: Option<&mut Vec<AbsentFill>>) {
         let (steps, off) = (&layout.steps[..], &layout.off[..]);
-        let Run { lane_ops, cross, slot, bufs, compact, scratch, block, folio, .. } = self;
+        let Run { lane_ops, cross, slot, bufs, compact, scratch, block, folio, order, vals, .. } = self;
         for b in bufs.iter_mut().filter(|b| b.len() < steps.len()) {
             b.clear();
             b.resize(steps.len(), 0.0);
         }
-        for i in 0..ir.ops.len() {
+        for &i in &*order {
             match &ir.ops[i] {
                 Op::Input(_) | Op::Slot(_) => continue,
+                Op::Trade(_) => {
+                    // design 0036, D11: the feedback region, each lane's row by row on its own steps
+                    let Some(g) = &ir.region else { continue };
+                    let mut mine: Vec<Vec<f64>> =
+                        g.exports.iter().map(|&e| std::mem::take(&mut bufs[slot[e]])).collect();
+                    for (l, (ops, vals)) in lane_ops.iter_mut().zip(vals.iter_mut()).enumerate() {
+                        let (a, b) = (off[l], off[l + 1]);
+                        let cols: Vec<&[f64]> =
+                            g.reads.iter().map(|&j| &column(ir, j, compact, bufs, slot)[a..b]).collect();
+                        let mut outs: Vec<&mut [f64]> = mine.iter_mut().map(|o| &mut o[a..b]).collect();
+                        let mut local = Overflow::default();
+                        run_region(g, ops, vals, &cols, &mut outs, b - a, &mut local, 0);
+                        if local.count > 0 {
+                            overflow.add(local.count, r0 + steps[a + local.first_row], l);
+                        }
+                    }
+                    for (o, &e) in mine.into_iter().zip(&g.exports) {
+                        bufs[slot[e]] = o;
+                    }
+                }
                 Op::Cal(c) => {
                     // a calendar field (LUC-119): its timestamp input's gathered column, cell by cell
                     let mut mine = std::mem::take(&mut bufs[slot[i]]);
@@ -391,7 +460,8 @@ impl Run {
                     let mut mine = std::mem::take(&mut bufs[slot[i]]);
                     {
                         let col = |j: usize| column(ir, j, compact, bufs, slot);
-                        let args = (col(c.x), c.by.map(col), c.among.map(col));
+                        let more: Vec<&[f64]> = c.more.iter().map(|&a| col(a)).collect();
+                        let args = CsArgs { x: col(c.x), by: c.by.map(col), among: c.among.map(col), more: &more };
                         let held = match &mut cross[i] {
                             CrossState::Held(h) => &mut h[..],
                             _ => &mut [],
@@ -579,9 +649,13 @@ const PORTFOLIO_BLOCK_ROWS: usize = 16;
 /// the lanes' values are transposed into row order a block of rows at a
 /// time, reading each lane's slice in order, so the gather and the scatter
 /// stay in cache however many lanes there are.
+///
+/// A regression's `absorb` and exposures (design 0024) go through `more`, a
+/// block of cells after another.
 #[derive(Clone, Debug)]
 struct CsBlock {
     n: usize,
+    more: Vec<f64>,
     x: Vec<f64>,
     by: Vec<f64>,
     among: Vec<f64>,
@@ -590,13 +664,23 @@ struct CsBlock {
     pos: Vec<usize>,
 }
 
+/// A `cs` node's gathered argument columns.
+struct CsArgs<'a> {
+    x: &'a [f64],
+    by: Option<&'a [f64]>,
+    among: Option<&'a [f64]>,
+    /// `Cs::more`'s.
+    more: &'a [&'a [f64]],
+}
+
 const BLOCK_ROWS: usize = 64;
 const ABSENT: usize = usize::MAX;
 
 impl CsBlock {
-    fn new(n: usize) -> Self {
+    /// For `n` lanes and nodes with up to `cols` args in `Cs::more`.
+    fn new(n: usize, cols: usize) -> Self {
         let cells = n * BLOCK_ROWS;
-        CsBlock { n, x: vec![NAN; cells], by: vec![NAN; cells], among: vec![NAN; cells], out: vec![NAN; cells],
+        CsBlock { n, more: vec![NAN; cells * cols], x: vec![NAN; cells], by: vec![NAN; cells], among: vec![NAN; cells], out: vec![NAN; cells],
                   pos: vec![ABSENT; cells] }
     }
 
@@ -605,9 +689,9 @@ impl CsBlock {
     /// the same layout. `held`: a `cs_account`'s, each lane's latest non-NaN
     /// value so far (NaN before its first), empty for the others.
     #[allow(clippy::too_many_arguments)]
-    fn run(&mut self, c: &Cs, args: (&[f64], Option<&[f64]>, Option<&[f64]>), mine: &mut [f64], layout: &Layout,
-           t: usize, scratch: &mut Scratch, held: &mut [f64]) {
-        let (x, by, among) = args;
+    fn run(&mut self, c: &Cs, args: CsArgs, mine: &mut [f64], layout: &Layout, t: usize, scratch: &mut Scratch,
+           held: &mut [f64]) {
+        let CsArgs { x, by, among, more } = args;
         let (steps, off) = (&layout.steps[..], &layout.off[..]);
         let other_row = planted(Bug::CsReadsOtherRow);
         let n = self.n;
@@ -636,6 +720,9 @@ impl CsBlock {
                         if let Some(v) = among {
                             self.among[b] = v[k];
                         }
+                        for (e, v) in more.iter().enumerate() {
+                            self.more[e * n * BLOCK_ROWS + b] = v[k];
+                        }
                         self.pos[b] = k;
                     }
                     k += 1;
@@ -654,6 +741,9 @@ impl CsBlock {
                         scratch.x[l] = self.x[b];
                         scratch.by[l] = self.by[b];
                         scratch.among[l] = self.among[b];
+                        for e in 0..more.len() {
+                            scratch.more[e * n + l] = self.more[e * n * BLOCK_ROWS + b];
+                        }
                     }
                 }
                 if !any {
@@ -741,14 +831,14 @@ impl Rows {
             fresh: ir.ops.clone(),
             lanes: Vec::new(),
             cross: ir.ops.iter().enumerate().filter_map(|(i, op)| match op {
-                Op::Cs(c) => Some((i, Cross::Cs(*c))),
+                Op::Cs(c) => Some((i, Cross::Cs(c.clone()))),
                 Op::Portfolio(p) => {
                     Some((i, Cross::Portfolio(Box::new(LivePortfolio { state: (**p).clone(), args: Vec::new(),
                                                                        out: Vec::new() }))))
                 }
                 _ => None,
             }).collect(),
-            scratch: Scratch::default(),
+            scratch: Scratch::new(&ir.ops),
             nan_row: vec![NAN; ir.width()],
             reserved: 0,
             overflow: Overflow::default(),
@@ -792,11 +882,7 @@ impl Rows {
     pub fn reserve(&mut self, n: usize) {
         let more = n.saturating_sub(self.lanes.len());
         self.lanes.reserve(more);
-        for v in [&mut self.scratch.x, &mut self.scratch.by, &mut self.scratch.among, &mut self.scratch.out] {
-            v.reserve(more);
-        }
-        self.scratch.present.reserve(more);
-        self.scratch.members.reserve(more);
+        self.scratch.reserve(more);
         for (_, c) in &mut self.cross {
             if let Cross::Portfolio(p) = c {
                 p.state.reserve(n);
@@ -835,7 +921,7 @@ impl Rows {
             }
             let c = match self.cross.get_mut(seg) {
                 None => break,
-                Some((_, Cross::Cs(c))) => *c,
+                Some((_, Cross::Cs(c))) => &*c,
                 Some((_, Cross::Portfolio(p))) => {
                     let n = self.lanes.len(); // the portfolio has as many lanes (`add_lane`)
                     for (l, lane) in self.lanes.iter().enumerate() {
@@ -878,9 +964,13 @@ impl Rows {
                 lo = hi + 1;
                 continue;
             }
+            let lanes = self.lanes.len();
             for (l, lane) in self.lanes.iter().enumerate() {
                 if presence[l] {
                     self.scratch.x[l] = lane.vals[c.x];
+                    for (e, &a) in c.more.iter().enumerate() {
+                        self.scratch.more[e * lanes + l] = lane.vals[a];
+                    }
                     if let Some(b) = c.by {
                         self.scratch.by[l] = lane.vals[b];
                     }
@@ -890,7 +980,7 @@ impl Rows {
                 }
                 self.scratch.present[l] = presence[l];
             }
-            self.scratch.row(&c);
+            self.scratch.row(c);
             for (l, lane) in self.lanes.iter_mut().enumerate() {
                 if presence[l] {
                     lane.vals[hi] = self.scratch.out[l];

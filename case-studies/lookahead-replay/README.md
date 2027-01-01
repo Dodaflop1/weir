@@ -4,7 +4,7 @@ A system that makes decisions over time should only use what it knew at the mome
 
 I planted one realistic lookahead bug in a small trading strategy, then found it the way I would if I didn't know it was there: notice the result is suspicious, run a test that isolates the cause, trace it to one line of code, fix it, and re-check on data that wasn't used along the way. Then I planted four more kinds of leak to see which checks catch which, and ran the first bug on a clock with daylight saving. It is not a strategy that makes money: on the data used here, none can.
 
-**[Explore it interactively →](https://dodaflop1.github.io/weir/lookahead-replay/)** Pick a cutoff and watch which past decisions change.
+**[Explore it interactively →](https://dodaflop1.github.io/weir/lookahead-replay/)** Pick a cutoff and watch which past decisions change. New to Weir? [Start here](https://dodaflop1.github.io/weir/tutorial/).
 
 - **The backtest looked convincing.** With the bug, the strategy returned **+94%** over two years, a Sharpe ratio of **1.79**, on prices where no strategy can win. After the fix: **−11%** and **−0.22**.
 - **The check found it.** Changing only the prices after a cutoff changed decisions made *before* the cutoff, but only for cutoffs between 19:00 and midnight local time.
