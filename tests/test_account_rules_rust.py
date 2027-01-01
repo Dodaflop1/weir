@@ -65,26 +65,31 @@ class Compatibility(unittest.TestCase):
         # design 0038's phases 1 (#172) and 2, merged since, add their codes' explanations (futures chains and rolls)
         new |= {f"explain_W0{c}" for c in (240, 241, 242, 964, 965, 966, 967, 968, 969)}
         new.add("explain_W0977")  # design 0030's phase 2, merged since: a score's interval assumes independence
+        new |= {"explain_" + c for c in ("W0108", "W0109", "W0110", "W0978", "W0979", "W0981", "W0982")}  # design 0030: training sets
         new |= {"explain_W0923", "explain_W0924"}  # design 0026's fragility report (phase 1)
         new.add("explain_W0243")  # design 0038's phase 3: a chain that disagrees with the program's table
         new.add("explain_W0980")  # LUC-165: an old exchange_calendars closes the CME day late
         new.add("explain_W0948")  # LUC-179: a paper run's bars that never came
+        new |= {"explain_W0945", "explain_W0946"}  # design 0031: real fills against the model's
+        new |= {f"explain_W0{c}" for c in (925, 926, 927, 928, 929)}  # design 0027's dataset ledger
         new |= {f"explain_{c}" for c in ("W0233", "W0952", "W0953", "W0954")}  # design 0036's phase 3: sizing
         new |= {f"explain_{c}" for c in ("W0230", "W0231")}  # design 0036's phase 4: trade state
         new |= {f"explain_{c}" for c in ("W0956",)}  # design 0036's phase 5: scaling
         new |= {f"explain_{c}" for c in ("W0949", "W0957")}  # design 0036, §18: a trade without its stop, a dead entry
         new |= {"explain_W0917", "explain_W0919"}  # the documentation check before 0.9.0: two live warnings had no explanation
         new |= {f"explain_W0{c}" for c in (937, 938, 939, 983, 984)}  # how a table is laid out
+        new |= {"explain_W0935", "explain_W0936"}  # design 0028's calendar checks (phase 2)
         self.assertEqual(sorted(set(now) ^ set(before)), sorted(new))
         now = {k: v for k, v in now.items() if k not in new}
         # and rewords W0217's (its warning now covers rolls only: the broker rescales across splits)
         changed = sorted(k for k in before if now[k] != before[k])
         # LUC-150, merged since: W0220's and W0221's explanations name where `restated=` really is
+        # design 0020's phase 5, merged since: W0214 to W0216 say what a back-adjusted price may do
         # W0232, W0405: design 0036's phase 5 adds a paragraph to each: test_scaling checks the rest
         # the documentation check before 0.9.0 corrects these explanations; W0209 says when a Category must hold codes
         # W0913 names liquidations too (0022 §13); W0903: a tick the live panel already had; W0930 to W0933, the data
         # checks', say that a signal skips them
-        reworded = {f"explain_W{c:04}" for c in (105, 209, 212, 301, 401, 402, 501, 934, 903, 913, 930, 931, 932, 933)}
+        reworded = {f"explain_W{c:04}" for c in (105, 209, 212, 214, 215, 216, 301, 401, 402, 501, 934, 903, 913, 930, 931, 932, 933)}
         self.assertEqual(changed, sorted({"explain_W0217", "explain_W0220", "explain_W0221", "explain_W0232", "explain_W0405"} | reworded))
         before = {k: v for k, v in before.items() if k not in changed}
         for k, d in before.items():

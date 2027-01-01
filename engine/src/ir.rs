@@ -4,7 +4,7 @@
 use crate::broker::{self, Broker};
 use crate::calendar::{self, CalField, FlatBy, Table, Timetable};
 use crate::cs::{Cs, CsOp};
-use crate::events::{Bar, EvRead, EventDecl, FieldDecl, Need, Periods, ADJUST, ADJUST_CHANNELS, AGE, ARRIVED, COUNT,
+use crate::events::{Bar, EvRead, EventDecl, FieldDecl, Need, Periods, ADJUST, ADJUST_CHANNELS, AGE, ARRIVED, COUNT, GAP,
                     HELD, LIMIT,
                     MAX_PERIODS_AGO, NEW_COUNT, NEW_SUM, TAG_PERIODS};
 use crate::kernels::{BarsSince, BinOp, CumExt, CumProd, CumSum, Ema, ExpStats, FFill, Fixed, IntRollSum, Lag,
@@ -77,7 +77,12 @@ use crate::stream::run_row;
 /// `_expire`) and four outputs. IR 27 marks two corrections, so that a
 /// program saved before keeps its results (design 0042, D9): a portfolio's
 /// absent rule 2 (LUC-176, `portfolio::HOLD_WHOLE_VERSION`) and bit 13 of the
-/// broker's flag word (LUC-178, `broker::REST_FUNDING_VERSION`). IR 29 adds brokers with sizing (design 0036, phase 3, `broker::SIZING_VERSION`): bit 14 of
+/// broker's flag word (LUC-178, `broker::REST_FUNDING_VERSION`). IR 28 adds
+/// cash dividends (design 0020, phase 4, `broker::DIVIDEND_VERSION`): bit 4 of
+/// the `broker` and `portfolio` flag words, no params and one arg (the bar's
+/// `_cash`); and back-adjusted prices (phase 5, `GAP_VERSION`): the `actions` input's fifth field `gap` and the
+/// `adjust` channel 4 that sums it.
+/// IR 29 adds brokers with sizing (design 0036, phase 3, `broker::SIZING_VERSION`): bit 14 of
 /// the flag word, two more params (whether the size is a series, whether the quantity is fixed at the decision), two
 /// more args (the size, the lot) and four more outputs. IR 30 adds the trade state (design 0036, phase 4,
 /// `broker::TRADE_VERSION`): the `trade` op, whose args are those its broker reads during a bar's fills and whose 17
@@ -94,12 +99,15 @@ pub(crate) const CHAIN_VERSION: u32 = 26;
 /// The first version whose saved files carry calendar fields (LUC-119): `derived`, `zone` and `sessions`
 /// declaration lines, and `label` lines naming the outputs.
 pub(crate) const CALENDAR_VERSION: u32 = 24;
-/// Versions between `MIN_VERSION` and `MAX_VERSION` this engine doesn't read: numbers other designs hold
-/// (none now).
+/// Versions between `MIN_VERSION` and `MAX_VERSION` this engine doesn't read (none now).
 pub(crate) const RESERVED_VERSIONS: [u32; 0] = [];
 
 /// The first version with adjusted prices: `adjust` and the `actions` input (design 0020, phase 2).
 pub(crate) const ADJUSTED_VERSION: u32 = 18;
+
+/// The first version with back-adjusted prices: difference rolls, the `actions` input's `gap` field (design 0020,
+/// phase 5).
+pub(crate) const GAP_VERSION: u32 = broker::DIVIDEND_VERSION; // with design 0020's phase 4: one number
 
 /// The first version with event inputs (design 0023, phase 3).
 pub(crate) const EVENTS_VERSION: u32 = 17;
@@ -509,10 +517,14 @@ fn save_op(op: &Op, w: &mut Writer) {
 }
 
 /// Load what `save_ops` wrote into `ops`, a fresh copy of the same program's nodes.
-/// Whether a program's broker or portfolio rescales across splits (design 0020, phase 3: flag bit 1); its streams'
-/// snapshots then end with the splits memo (`TAG_SPLITS`).
+/// Whether a program's broker or portfolio rescales across splits (design 0020, phase 3: flag bit 1) or is paid cash
+/// dividends (phase 4: bit 4); its streams' snapshots then end with the splits memo (`TAG_SPLITS`).
 pub(crate) fn splits(ops: &[Op]) -> bool {
-    ops.iter().any(|op| matches!(op, Op::Broker(b) if b.splits()) || matches!(op, Op::Portfolio(p) if p.splits()))
+    ops.iter().any(|op| match op {
+        Op::Broker(b) => b.splits() || b.dividends(),
+        Op::Portfolio(p) => p.splits() || p.dividends(),
+        _ => false,
+    })
 }
 
 /// The tag of a splits memo in a snapshot (design 0020, phase 3): what a live process derives a bar's `_split` from
@@ -808,7 +820,8 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, versio
                 Op::Portfolio(Box::new(p))
             } else if head == "portfolio" && np == portfolio::N_PARAMS + 3 {
                 // design 0020, phase 3: design 0022's flag word on the portfolio line, after the tick pair (`0 0` off
-                // a grid); bit 1 (splits, IR 18) is the only one a portfolio takes, with no params and one more arg
+                // a grid); a portfolio takes bit 1 (splits, IR 18) and bit 4 (phase 4's cash dividends, IR 28), each
+                // with no params and one more arg
                 if depth > 0 {
                     return Err(perr(ln, "`portfolio` inside a scan body: a scan steps per lane"));
                 }
@@ -818,11 +831,12 @@ fn parse_ops(lines: &mut Lines, n_inputs: usize, end: &str, depth: usize, versio
                     .collect::<Res<Vec<f64>>>()?;
                 let scale = if rest[..2] == ["0", "0"] { None } else { Some(tick_scale("portfolio", rest[0], rest[1], ln)?) };
                 let flags = broker::parse_flag_word(rest[2], version).map_err(|e| perr(ln, e.replace("`broker`", "`portfolio`")))?;
-                if flags != broker::FLAG_SPLIT {
-                    return Err(perr(ln, format!("`portfolio`: flag word {flags}: a portfolio takes only bit 1 (splits, \
-                                                 design 0020)")));
+                if flags & !(broker::FLAG_SPLIT | broker::FLAG_DIVIDEND) != 0 {
+                    return Err(perr(ln, format!("`portfolio`: flag word {flags}: a portfolio takes only bits 1 (splits) \
+                                                 and 4 (cash dividends, design 0020)")));
                 }
-                let p = Portfolio::with_flags(&args, &params, scale, true).map_err(|e| perr(ln, e))?;
+                let (split, dividend) = (flags & broker::FLAG_SPLIT != 0, flags & broker::FLAG_DIVIDEND != 0);
+                let p = Portfolio::with_flags(&args, &params, scale, split, dividend).map_err(|e| perr(ln, e))?;
                 Op::Portfolio(Box::new(p))
             } else if head == "broker" && np == broker::N_PARAMS + 2 {
                 // a broker on the tick grid: the usual params, then the tick's numerator and denominator
@@ -1054,7 +1068,7 @@ fn make_ev(a: &[usize], p: &[f64], evlens: &[usize], version: u32, ln: usize) ->
 
 /// An `adjust` read (design 0020, §6.1): no args; params `(input, channel)`: the `actions` event input whose
 /// adjust kernel it reads, and the channel, 0 the product of the splits, 1 of the rolls, 2 the cash due on the row,
-/// 3 the row's step. The input's shape is checked once the program is read (`check_adjust`).
+/// 3 the row's step and (phase 5, IR 28) 4 the sum of the difference rolls' gaps. The input's shape is checked once the program is read (`check_adjust`).
 fn make_adjust(a: &[usize], p: &[f64], evlens: &[usize], version: u32, ln: usize) -> Res<EvRead> {
     if version < ADJUSTED_VERSION {
         return Err(perr(ln, format!("`adjust` needs IR {ADJUSTED_VERSION} or later (this file is IR {version})")));
@@ -1066,33 +1080,47 @@ fn make_adjust(a: &[usize], p: &[f64], evlens: &[usize], version: u32, ln: usize
     if !(whole_us(k, 0.0) && (k as usize) < evlens.len()) {
         return Err(perr(ln, format!("`adjust`: event input {k} is not declared")));
     }
-    if !(whole_us(channel, 0.0) && channel < ADJUST_CHANNELS as f64) {
-        return Err(perr(ln, format!("`adjust`: unknown channel {channel} (0 to {})", ADJUST_CHANNELS - 1)));
+    let channels = if version < GAP_VERSION { ADJUST_CHANNELS } else { GAP as usize + 1 };
+    if !(whole_us(channel, 0.0) && channel < channels as f64) {
+        return Err(perr(ln, format!("`adjust`: unknown channel {channel} (0 to {})", channels - 1)));
     }
     Ok(EvRead { input: k as usize, kind: ADJUST, node: usize::MAX, n: channel, mode: 0 })
 }
 
-/// The fields of the `actions` input (design 0020, §4.2): name, unit, whether it is a time.
-const ACTION_FIELDS: [(&str, &str, bool); 4] =
-    [("effective", "Time", true), ("split", "Ratio", false), ("cash", "Price", false), ("roll", "Ratio", false)];
+/// The fields of the `actions` input (design 0020, §4.2): name, unit, whether it is a time. The last one, `gap`, is
+/// there only in a program with back-adjusted prices (phase 5).
+const ACTION_FIELDS: [(&str, &str, bool); 5] =
+    [("effective", "Time", true), ("split", "Ratio", false), ("cash", "Price", false), ("roll", "Ratio", false),
+     ("gap", "Price", false)];
 
 /// Whether an event input is the `actions` input the compiler adds for adjusted prices (design 0020): named
 /// `actions`, per instrument, `bar 0.0` (visible from the first row starting at or after `known_at`), no delay,
-/// period or revision, the four fields of §4.2 and an empty event program.
+/// period or revision, the four fields of §4.2 (and, with difference rolls, a fifth, `gap`) and an empty event program.
 pub(crate) fn is_actions(d: &EventDecl) -> bool {
     d.name == "actions" && !d.global && matches!(d.bar, Bar::Fixed(b) if b == 0.0) && d.delay == 0.0 && !d.period
-        && !d.revision && d.ops.is_empty() && d.fields.len() == ACTION_FIELDS.len()
+        && !d.revision && d.ops.is_empty()
+        && matches!(d.fields.len(), 4 | 5)
         && d.fields.iter().zip(ACTION_FIELDS).all(|(f, (n, u, t))| f.name == n && f.unit == u && f.time == t
                                                    && f.tick.is_none())
 }
 
 /// Every `adjust` read names an `actions` input, and only such an input has `bar 0.0` (design 0020).
-fn check_adjust(events: &[EventDecl], reads: &[EvRead]) -> Res<()> {
+fn check_adjust(events: &[EventDecl], reads: &[EvRead], version: u32) -> Res<()> {
+    for d in events.iter().filter(|d| is_actions(d) && d.fields.len() == 5) {
+        if version < GAP_VERSION {
+            return Err(perr(0, format!("the `{}` input's field `gap` (back-adjusted prices, design 0020) needs IR \
+                                        {GAP_VERSION} or later (this file is IR {version})", d.name)));
+        }
+    }
     for rd in reads.iter().filter(|rd| rd.kind == ADJUST) {
         if !is_actions(&events[rd.input]) {
             return Err(perr(0, format!("`adjust` reads event input {}, which isn't an `actions` input (`event <k> \
                                         actions scope instrument bar 0.0 delay 0.0 period 0 revision 0 fields 4`, \
                                         fields effective, split, cash and roll, and no event program)", rd.input)));
+        }
+        if rd.n == f64::from(GAP) && events[rd.input].fields.len() != 5 {
+            return Err(perr(0, format!("`adjust` reads channel {GAP} (the gaps of difference rolls) of event input {}, \
+                                        which has no `gap` field", rd.input)));
         }
     }
     for (k, d) in events.iter().enumerate() {
@@ -1251,12 +1279,14 @@ fn parse_event(ln: usize, line: &str, lines: &mut Lines, k: usize, version: u32,
 /// What each visibility of each event input keeps, from the main program's reads (`event_read_needs` in Python).
 fn event_needs(events: &mut [EventDecl], reads: &[EvRead]) {
     for rd in reads {
+        let gaps = events[rd.input].fields.len() == 5; // of the `actions` input (`check_adjust`)
         let need = events[rd.input].needs[rd.mode].get_or_insert_with(Need::default);
         if rd.kind == NEW_SUM && !need.sums.contains(&rd.node) {
             need.sums.push(rd.node);
             need.sums.sort_unstable();
         }
         need.adjust |= rd.kind == ADJUST;
+        need.gaps = need.adjust && gaps;
         if rd.kind == COUNT && rd.n != 0.0 && !need.windows.contains(&rd.n) {
             need.windows.push(rd.n);
             need.windows.sort_by(f64::total_cmp);
@@ -1629,7 +1659,8 @@ fn tick_scale(op: &str, p: &str, q: &str, ln: usize) -> Res<TickScale> {
 /// fee, the deficit rule) and 2 more args (the initial and maintenance
 /// series); and bit 3, financing (IR 16): 5 more params (borrow, carry,
 /// funding, the funding interval and the bar length) and 3 more args (`t`, the
-/// borrow and funding series); bit 7, entry orders (design 0036, IR 19): 2
+/// borrow and funding series); bit 4, cash dividends (design 0020 phase 4, IR 28): no params and 1 more arg (the
+/// bar's `_cash`); bit 7, entry orders (design 0036, IR 19): 2
 /// more params (the stop type and `expire`) and 2 more args (the stop level
 /// and `cancel`); bit 8, percent costs (design 0039, IR 21): 4 more params
 /// (the slippage and half-spread fractions, the off-grid constant slippage and
@@ -1677,6 +1708,7 @@ fn make_flagged_broker(args: &[usize], tokens: &[&str], version: u32, ln: usize,
         blocks.financing = Some(broker::Financing::new(mine).map_err(|e| perr(ln, e))?);
         rest = more;
     }
+    blocks.dividend = flags & broker::FLAG_DIVIDEND != 0; // design 0020, phase 4: no params, one arg (`_cash`)
     if flags & broker::FLAG_ENTRY_ORDERS != 0 {
         let (mine, more) = rest.split_at(broker::ENTRY_ORDERS_PARAMS);
         blocks.entry_orders = Some(broker::EntryOrders::new(mine).map_err(|e| perr(ln, e))?);
@@ -2419,7 +2451,7 @@ fn parse_body(lines: &mut Lines, version: u32) -> Res<Ir> {
     let mut scope = Scope { reads: Some(&mut reads), evlens: &evlens, event: false, limit: None };
     let extra = Sections { timetables, flats };
     let (mut ops, outputs) = parse_ops(lines, n_inputs, "output", 0, version, &tables, &extra, &mut scope)?;
-    check_adjust(&events, &reads)?;
+    check_adjust(&events, &reads, version)?;
     event_needs(&mut events, &reads);
     if let Some((ln, l)) = lines.next() {
         return Err(perr(ln + 1, format!("unexpected line after the output line: {:?}", l.trim())));
@@ -2486,6 +2518,9 @@ fn parse_body(lines: &mut Lines, version: u32) -> Res<Ir> {
         last_use[o] = usize::MAX;
     }
     let tf = tf_checks(&ops);
+    if chain.is_some() && events.iter().any(|d| is_actions(d) && d.fields.len() == 5) {
+        return Err(perr(0, "a futures chain (design 0038) rolls by ratio: its `actions` input can't have a `gap` field"));
+    }
     if chain.is_some() && lanes_line.is_some() {
         return Err(perr(0, "a futures chain (design 0038) runs on one instrument: a panel program can't have one"));
     }

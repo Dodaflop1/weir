@@ -1,4 +1,4 @@
-# Case study: the bull flag with the video's buy-stop (design 0036, phases 1 to 3)
+# Case study: the bull flag with the video's buy-stop
 
 Ross Cameron's bull flag enters with a **buy-stop at the previous candle's high**: the order fills the moment the price trades through that high, inside the breakout candle. When the [bull-flag study](../bull-flag/) was run, Weir couldn't place that order, so the study buys at the next candle's open instead. It measured what that costs: a median **0.21 R per trade on 1-minute bars and 0.08 R on 5-minute bars**, with a mean of about zero (some breakouts fall back, and the next open is then cheaper).
 

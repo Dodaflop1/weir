@@ -229,6 +229,7 @@ mod broker;
 mod calendar;
 mod chain;
 mod chain_api;
+mod client_order_id;
 mod cs;
 mod event_api;
 mod events;
@@ -242,6 +243,7 @@ mod stream;
 
 pub use chain::{ContractBar, Refusal as ChainRefusal, Roll as ChainRoll, RollReason, STAGE_COLUMNS};
 pub use chain_api::{ChainBars, ChainOpenInterest, ChainRun, DEFAULT_CHAIN_BARS, DEFAULT_OPEN_INTEREST};
+pub use client_order_id::order_id;
 pub use event_api::{EventColumns, EventField, EventInput, EventPush, EventRowReason, GlobalEventReason, TakenEvent};
 pub use events::DEFAULT_EVENT_CAPACITY;
 #[doc(hidden)]
@@ -1686,7 +1688,7 @@ impl fmt::Display for LoadError {
                 if let Some(w) = writer {
                     write!(f, "; the file was written by {w}")?;
                 }
-                if found > max {
+                if found > max || ir::RESERVED_VERSIONS.contains(found) {
                     f.write_str("; upgrade weir-signals")?;
                 }
                 Ok(())
@@ -1966,13 +1968,14 @@ pub enum TickError {
     },
     /// An action pushed to, or in the table of, the `actions` input of a program with adjusted prices has an
     /// invalid field (design 0020): `effective` must be whole microseconds of at most 2^53 in magnitude, `split`
-    /// and `roll` finite and positive, `cash` finite and at least 0.
+    /// and `roll` finite and positive, `cash` finite and at least 0, `gap` (a program with back-adjusted prices)
+    /// finite.
     ActionValue {
         /// The `actions` event input.
         input: usize,
         /// For a table, the row; `None` for a push.
         row: Option<usize>,
-        /// The field: 0 `effective`, 1 `split`, 2 `cash`, 3 `roll`.
+        /// The field: 0 `effective`, 1 `split`, 2 `cash`, 3 `roll`, 4 `gap`.
         field: usize,
         /// The value given.
         value: f64,
@@ -2220,6 +2223,7 @@ impl fmt::Display for TickError {
                     0 => ("effective", "whole microseconds of at most 2^53"),
                     1 => ("split", "finite and positive"),
                     2 => ("cash", "finite and at least 0"),
+                    4 => ("gap", "finite"),
                     _ => ("roll", "finite and positive"),
                 };
                 write!(f, "event input {input} (actions)")?;
@@ -2336,6 +2340,8 @@ mod events_tests;
 mod adjust_tests;
 #[cfg(test)]
 mod split_tests;
+#[cfg(test)]
+mod dividend_tests;
 #[cfg(test)]
 mod trade_tests;
 #[cfg(test)]

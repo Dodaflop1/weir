@@ -13,6 +13,7 @@ The tests skip when ``scripts/`` isn't here (``scripts/run_installed_tests.py``)
 """
 
 import contextlib
+import functools
 import io
 import os
 import re
@@ -165,11 +166,9 @@ class PlantedInPython(unittest.TestCase):
             if (order["type"], order["reason"]) == ("stop", "entry"):
                 order["level"] = order.pop("price")
 
-        def intents(v, cap=None, pyramiding=1):   # an order under another name for its level; one without its size
+        def intents(v, cap=None, pyramiding=1):   # an order without its size
             out = real_intents(v, cap, pyramiding)
             for o in out:
-                if "roll_old_price" not in v:   # a futures program reads these prices itself: `chain_step` has its orders
-                    level(o)
                 if (o["type"], o["reason"]) == ("market", "account"):
                     del o["qty"]
             return out
@@ -180,6 +179,13 @@ class PlantedInPython(unittest.TestCase):
                 if f["kind"] == "exit":
                     f.pop("adverse", None)
             return out
+
+        @functools.wraps(orders.LiveStrategy.update)
+        def update(self, *args, **kw):   # an order under another name for its level, once its id is made (0031)
+            step = real_update(self, *args, **kw)
+            for o in step.intents if self.signal.futures is None else ():   # a chain reads these itself: `chain_step`
+                level(o)
+            return step
 
         def chain_step(self, *args):   # the same edit in the orders a futures program lists
             step = real_chain_step(self, *args)
@@ -198,6 +204,7 @@ class PlantedInPython(unittest.TestCase):
             return view
 
         real_unfilled, real_warmup, real_view = orders.unfilled, orders.LiveStrategy.warmup, checks._single_view
+        real_update = orders.LiveStrategy.update
 
         def parser():
             p = real_parser()
@@ -210,6 +217,7 @@ class PlantedInPython(unittest.TestCase):
                           mock.patch.object(weir, "__all__", [n for n in weir.__all__ if n != "vwap"]),
                           mock.patch.object(weir, "bfill", bfill),
                           mock.patch.object(weir.Costs, "describe", property(lambda self: str)),
+                          mock.patch.object(orders.LiveStrategy, "update", update),
                           mock.patch.object(orders, "trades_from_bars", more),
                           mock.patch.object(research, "_stats", fewer),
                           mock.patch.object(orders, "unfilled", unfilled),

@@ -8,7 +8,9 @@ adds is listed ``with`` that option.
 
 from __future__ import annotations
 
+import contextlib
 import importlib
+import io
 
 import numpy as np
 import pandas as pd
@@ -22,6 +24,7 @@ from weir import (Bool, Calendar, Events, Orders, Price, Ratio, Time, Volume, We
 FEATURES = {"capacity=": "capacity", "margin=": "margin", "account_rules=": "account_rules",
             "a resting entry": "entry_orders", "a trailing stop": "trade_management",
             "percent costs": "percent_costs", "costs given over time": "cost_series", "splits=True": "splits",
+            "dividends=\"cash\"": "dividends",
             "size_at=": "sizing", "trade: Trade": "trade_state", "pyramiding=": "scaling"}
 USER = dict.fromkeys   # `USER(["values"], True)`: attributes that hold the user's own names
 
@@ -42,6 +45,10 @@ def panel(n=260, names=("A", "B", "C"), **kw):
 def crossing(open: Price, high: Price, low: Price, close: Price) -> Orders:
     fast = close > lag(close, 5)
     return Orders(entry=weir.where(fast, 1.0, 0.0), exit=close < lag(close, 8), stop=from_entry(-0.05))
+
+
+def volume_rules(open: Price, high: Price, low: Price, close: Price, volume: Volume) -> Orders:
+    return Orders(entry=weir.where(close > lag(close, 5), 1.0, 0.0), exit=close < lag(close, 8))
 
 
 def simple(n=5):
@@ -69,7 +76,8 @@ class Specimens:
 
     def run(self):
         for part in (self.expressions, self.values, self.signals, self.strategies, self.portfolios,
-                     self.events, self.futures, self.research, self.sweeps, self.data, self.paper, self.errors):
+                     self.events, self.futures, self.research, self.sweeps, self.training, self.datasets, self.data,
+                     self.paper, self.reconciling, self.errors):
             part()
 
     # --- results ------------------------------------------------------------------------
@@ -602,6 +610,39 @@ class Specimens:
         for part in ("not_run", "control"):   # by the stress's name
             ls.held[f"{name}.{part}"] = True
 
+    def training(self):
+        """A training set, its export and its splits (design 0030)."""
+        from weir.labels import fwd_return, triple_barrier
+        from weir.ml import PurgedKFold, PurgedWalkForward, cross_validate, walk_forward_predict
+        ls = self.list
+
+        @weir.training_set(name="training")
+        def f(open: Price, high: Price, low: Price, close: Price):
+            barriers = triple_barrier(open, high, low, upper=0.02, lower=0.02, max_bars=10)
+            ls.object(barriers)
+            return weir.TrainingSet(features={"m": close / lag(close, 5) - 1.0},
+                                    labels={"y": fwd_return(open, 5, skip=1), "tb": barriers.label})
+        ls.held[f"{ls.object(f)}.horizons"] = True   # by the label's name
+        ts = f.frame(panel(), bar="1D")
+        name = ls.object(ts)
+        for part in ("X", "y", "t1", "X_all", "horizons"):   # the user's features and labels
+            ls.held[f"{name}.{part}"] = True
+        for part in ("censored",):
+            ls.columns(f"{name}.{part}", getattr(ts, part))
+        ls.keys(f"{name}.dropped", ts.dropped)
+        ts.to_numpy()   # `to_arrow()` needs pyarrow, which the listing's workflow doesn't install
+        for cv in (PurgedKFold(3, embargo="5D"), PurgedWalkForward("90D", "60D")):
+            ls.object(cv), ls.object(cv.bind(ts))
+        res = cross_validate(ts, lambda X, y: y.mean(), lambda m, X: np.full(len(X), m), cv=PurgedKFold(3), label="y",
+                             metric="mse")
+        ls.columns(f"{ls.object(res)}.scores", res.scores)
+        ls.columns(f"{ls.object(res.predictions)}.table", res.predictions.table)
+        pred = walk_forward_predict(ts, lambda X, y: y.mean(), lambda m, X: np.full(len(X), m),
+                                    cv=PurgedWalkForward("90D", "60D"), label="y")
+        name = ls.object(pred)
+        ls.columns(f"{name}.table", pred.table)
+        ls.columns(f"{name}.windows", pred.windows)
+
     def sweeps(self):
         ls = self.list
         df = bars()
@@ -638,6 +679,34 @@ class Specimens:
             if f"{name}.walk_forward()[stats][{k}]" not in ls.facts:
                 ls.facts.put(f"{name}.walk_forward()[stats][{k}]", "key, for a signal")
 
+    def datasets(self):
+        ls = self.list
+        bars().to_csv("tracked.csv")
+        ds = weir.dataset("tracked.csv", track=True, freq="D", periods=365, who="ab")
+        ls.object(ds)
+        ds.frame(), ds.between("2023-12-01", "2024-03-01")
+        simple().backtest(ds)
+        sw = weir.sweep(simple, ds, grid={"n": [3, 8]}, workers=1)
+        plain = weir.sweep(simple, bars(seed=4), grid={"n": [3, 8]}, workers=1).report(draws=50, blocks=4)
+        report = sw.report(draws=50, blocks=4)
+        for k in report.index.difference(plain.index):
+            ls.facts.put(f"weir.SweepResult.report()[{k}]", "key, on a tracked dataset")
+        name = ls.object(ds.ledger)
+        ls.columns(f"{name}.entries()", ds.ledger.entries(), index=True)
+        ls.columns(f"{name}.trials()", ds.ledger.trials())
+        ls.keys(f"{name}.stats()", ds.ledger.stats())
+        ds.ledger.acknowledge(reason="a look")
+        with contextlib.redirect_stdout(io.StringIO()):   # a declaration prints the dataset
+            for file, programs in (("one.csv", simple()), ("three.csv", [simple(3), simple(5), simple(8)])):
+                df = bars()
+                df.to_csv(file)
+                ds = weir.dataset(file, track=True, holdout=df.index[200], who="ab")
+                found = ds.unlock(programs, reason="chosen", who="ab")
+                name = ls.object(found)
+                ls.keys(f"{name}.record", found.record)
+                ls.keys(f"{name}.stats", found.stats[0] if isinstance(found.stats, list) else found.stats)
+                ds.holdout_frame(), ds.declare_next_holdout(who="ab")
+
     # --- data --------------------------------------------------------------------------------------
     def data(self):
         ls = self.list
@@ -651,10 +720,17 @@ class Specimens:
         ls.keys(f"{name}.facts", weir.check_data(panel(30)).facts)
         gap = df.set_axis(df.index.where(np.arange(len(df)) != 4))
         ls.keys(f"{name}.facts", weir.check_data(gap).facts, "when a row has no timestamp")
+        holes = weir.check_data(df.drop(df.index[4]), bar="1D", calendar="24/7")
+        ls.keys(f"{name}.facts", holes.facts, "with bar=")
+        ls.columns(f"{name}.gaps", holes.gaps)
+        both = panel(30)
+        ls.columns(f"{name}.gaps", weir.check_data(both.drop(both.index[9]), bar="1D", calendar="24/7").gaps,
+                   "on a panel")
         splits = pd.DataFrame({"effective": [df.index[10]], "kind": ["split"], "value": [2.0]})
         ls.columns("weir.actions.events()", actions.events(splits))
         ls.columns("weir.actions.events()", actions.events(splits.assign(instrument="A")), "with an instrument")
         actions.unadjust(df, splits, df.index[-1]), actions.split_column(df, splits)
+        actions.cash_column(df, splits)
         funding = pd.DataFrame({"known_at": [df.index[5]], "rate": [0.0001]})
         weir.margin.funding_per_bar(funding, df, bar="1D")
         dates = df.set_axis(pd.bdate_range("2023-10-02", periods=len(df)))
@@ -692,6 +768,38 @@ class Specimens:
         for event in runner.events:
             ls.keys(f"{name}.events[]", event)
         runner.close()
+
+    # --- reconciling fills ---------------------------------------------------------------------------
+    def reconciling(self):
+        ls = self.list
+        from weir import reconcile as module
+        df = bars(60)[["open", "high", "low", "close"]]
+        broker = module.SimBroker(0.02, unexpected=0.2, partial=0.2)
+        fills = broker.fills(simple(), df)
+        fills.write("records/fills.csv")
+        rec = module.reconcile(simple(), df, module.read_fills("records/fills.csv"))
+        for obj in (broker, fills, rec):
+            ls.object(obj)
+        ls.columns("weir.reconcile.Fills.frame", fills.frame)
+        name = "weir.reconcile.Reconciliation"
+        for table in ("orders", "unexpected", "sync", "positions", "divergence"):
+            ls.columns(f"{name}.{table}", getattr(rec, table))
+        ls.columns(f"{name}.summary()", rec.summary())
+        ls.keys(f"{name}.outcomes", rec.outcomes.to_dict())
+        ls.object(rec.gap)
+        ls.columns("weir.reconcile.Reconciliation.commissions", rec.commissions)
+        ls.columns("weir.reconcile.Reconciliation.financing", rec.financing)
+        prop = rec.costs(min_sessions=2, min_fills=2)
+        ls.object(prop)
+        ls.columns("weir.reconcile.ProposedCosts.table", prop.table)
+        ls.columns("weir.reconcile.ProposedCosts.estimates", prop.estimates)
+        capped = strategy(size=units(10), capacity=weir.Capacity(0.1))(volume_rules)
+        volumes = bars(60)
+        ls.columns("weir.reconcile.Reconciliation.capacity",
+                   module.reconcile(capped, volumes, broker.fills(capped, volumes)).capacity)
+        ls.columns("weir.reconcile.Gap.bars", rec.gap.bars)
+        ls.columns("weir.reconcile.Gap.instruments", rec.gap.instruments)
+        ls.keys("weir.reconcile.Gap.total", rec.gap.total.to_dict())
 
     def errors(self):
         ls = self.list

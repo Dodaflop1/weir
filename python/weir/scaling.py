@@ -355,8 +355,8 @@ def carried_exit(col, names, units, split=None):
 def by_entry(col, names, params, at=None, split=None):
     """``Result.trades_by_entry``: each exit's units matched to the entries first in, first out, as TradingView lists
     trades (``close_entries_rule="FIFO"``). A row per matched piece: its P&L is the price difference on those units
-    less their share of each fill's commission. The pieces' P&Ls sum to the trade's, but for its financing and rolls,
-    to rounding."""
+    less their share of each fill's commission. The pieces' P&Ls sum to the trade's, but for its financing, rolls
+    and cash dividends, to rounding."""
     import pandas as pd
 
     from .orders import EXIT_REASONS, held_units

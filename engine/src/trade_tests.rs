@@ -170,8 +170,8 @@ fn what_the_parser_refuses() {
     // the halves of the step must read the same bar: another node for the market-on-close
     assert!(refused("trade 5", "trade 5 0 1 2 3 4 0").contains("must have the args its broker"));
     assert!(refused("trade 5", "trade 5 0 1 3 2 5 0").contains("must have the args its broker"));
-    assert!(refused("trade 5", "trade 4 0 1 2 3 0").contains("takes 5 to 17 args and no params"));
-    assert!(refused("trade 5", "trade 5 0 1 2 3 5 1 1.0").contains("takes 5 to 17 args and no params"));
+    assert!(refused("trade 5", "trade 4 0 1 2 3 0").contains("takes 5 to 18 args and no params"));
+    assert!(refused("trade 5", "trade 5 0 1 2 3 5 1 1.0").contains("takes 5 to 18 args and no params"));
     // a broker that names another node
     let e = program(|l| l.replace("29 6 18 0.0", "29 5 18 0.0")).unwrap_err().to_string();
     assert!(e.contains("doesn't name the `trade` node"), "{e}");

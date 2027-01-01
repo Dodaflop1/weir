@@ -316,6 +316,11 @@ pub(crate) enum Bug {
     PendingActionsNotSaved,
     /// The batch's adjust kernel applies an action as soon as it is visible, not at its effective time.
     ActionAppliedWhenVisible,
+    // back-adjusted prices (design 0020, phase 5)
+    /// The sum of the difference rolls' gaps left out of a snapshot (a restore reads 0).
+    GapsNotSaved,
+    /// A late difference roll moves the row before it is due (its gap added when taken).
+    GapAddedWhenTaken,
     // percent costs (design 0039, §8)
     /// A percent taken of the signed price (a negative price pays the trader).
     PercentOfSignedPrice,
@@ -415,6 +420,19 @@ pub(crate) enum Bug {
     SplitAfterTheOpen,
     /// A split's ticked levels re-rounded to the nearest tick instead of by direction.
     SplitRoundsNearest,
+    // cash dividends in the broker (design 0020 phase 4)
+    /// A dividend credited on a short as on a long.
+    DividendCreditsShorts,
+    /// A dividend paid on the shares held after the bar's fills, not on those held into it.
+    DividendAfterTheOpen,
+    /// A dividend paid on the shares before the same bar's split.
+    DividendBeforeSplit,
+    /// A dividend lowering the active stop and target.
+    DividendMovesLevels,
+    /// A dividend left out of its trade's P&L.
+    DividendNotInTrade,
+    /// The open trade's dividends left out of a snapshot.
+    DividendNotSaved,
 }
 
 #[cfg(test)]

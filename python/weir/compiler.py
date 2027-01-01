@@ -27,12 +27,12 @@ from functools import cached_property
 
 import numpy as np
 
-from . import categories, checks, clock, engine_py, events, frames, panel, ticks
+from . import categories, checks, clock, engine_py, events, frames, ledger, panel, ticks
 from .diagnostics import _PKG_DIR, Diagnostic, Loc, WeirError, WeirWarning
 from .live import EventsMixin
-from .expr import (_TA_USES, _TIME_INPUTS, _TRACES, CALENDAR_FIELDS, CO_KINDS, INTERPOLATIONS, OPERATORS_0040,
-                   RANK_METHODS, ROLLING_0019, TIMEZONES, Expr, _as_float, _poison, _public_name, _tick_mismatch,
-                   _tick_size_error, report)
+from .expr import (_TA_USES, _TIME_INPUTS, _TRACES, _TRAINING, CALENDAR_FIELDS, CO_KINDS, INTERPOLATIONS,
+                   OPERATORS_0040, RANK_METHODS, ROLLING_0019, TIMEZONES, Expr, _as_float, _poison, _public_name,
+                   _tick_mismatch, _tick_size_error, report)
 from .units import ANNOTATION_TYPES, Price, Ratio, Time, Type, tick_text
 
 IR_VERSION = 6  # 6: panel programs (cs_* ops, `lanes 1`); 5: fixed point; other programs still use v4
@@ -176,6 +176,12 @@ FUTURES_IR_VERSION = 26
 # of an exit part-filled at the open pays the bar's funding (LUC-178). Such a program is IR 27 by `save()` and
 # `to_text()` alike, whatever else it has; every other program keeps its version and its text.
 CORRECTED_IR_VERSION = 27
+# IR 28 adds cash dividends in the broker (design 0020, phase 4): bit 4 of the `broker` and `portfolio` lines' flag
+# word, no params and one arg (the bar's `_cash`, the dividend per share on its ex-date's bar). Such a program is IR 28
+# by `save()` and `to_text()` alike, whatever else it has; every other program keeps its version and its text. (Design
+# 0022 had given the bit IR 18's slot, but released engines read IR 18 without it.) The number is provisional: the feature takes the next free one when it
+# merges. Here and `ir::MAX_VERSION` in Rust are the only places that set it (that comment lists the files to rename).
+DIVIDENDS_IR_VERSION = 28
 # IR 29 adds brokers with sizing (design 0036, phase 3): bit 14 of the flag word,
 # two params (whether the size is a series, whether the quantity is fixed at the decision), two args (the size, the
 # lot) and four outputs (`entry_size`, `size_invalid`, `size_zero`, `cash_short`). Such a program is IR 29 by `save()`
@@ -398,6 +404,11 @@ class IR:
         from .events import ADJUST
         return any(n.op == "ev" and int(n.params[1]) == ADJUST for n in self.nodes)
 
+    @cached_property
+    def gaps(self) -> bool:
+        """Whether the `actions` input has a `gap` field, for back-adjusted prices (design 0020, phase 5): IR 28."""
+        return any(spec.decl.gaps for spec in self.events)
+
     @property
     def takes_actions(self) -> bool:
         """Whether the program has an actions table, which only IR 18 or later can declare: also when nothing reads it, because
@@ -437,13 +448,17 @@ class IR:
         have. A strategy with a size series, ``size_at="decision"`` or
         ``lot=`` (design 0036, phase 3) is IR 29, and one whose rules read
         their ``Trade`` (its phase 4) IR 30. One that adds to a position or
-        closes it in parts (its phase 5) is IR 31, whatever else it has."""
+        closes it in parts (its phase 5) is IR 31. A broker or portfolio paid
+        cash dividends (design 0020, phase 4) and a program with back-adjusted
+        prices (its phase 5) are IR 28. Each has the newest of what it uses."""
         if self.scaling:
             lines = [f"weir-ir {SCALING_IR_VERSION}", *self.declarations()]
         elif self.trade_state:
             lines = [f"weir-ir {TRADE_IR_VERSION}", *self.declarations()]
         elif self.sizing:
             lines = [f"weir-ir {SIZING_IR_VERSION}", *self.declarations()]
+        elif self.dividends or self.gaps:  # design 0020, phases 4 and 5
+            lines = [f"weir-ir {DIVIDENDS_IR_VERSION}", *self.declarations()]
         elif self.corrected:  # LUC-176, LUC-178
             lines = [f"weir-ir {CORRECTED_IR_VERSION}", *self.declarations()]
         elif self.futures is not None:  # design 0038, phase 3: a futures program is IR 26, whatever else it has
@@ -665,6 +680,18 @@ class IR:
         bit 1; IR 18)."""
         return any((n.op == "broker" and engine_py.broker_split(n.params))
                    or (n.op == "portfolio" and engine_py.portfolio_split(n.params)) for n in self.walk())
+
+    @cached_property
+    def dividends(self) -> bool:
+        """Whether the program has a broker or portfolio paid cash dividends (design 0020, phase 4: flag bit 4; IR
+        28)."""
+        return any((n.op == "broker" and engine_py.broker_dividends(n.params))
+                   or (n.op == "portfolio" and engine_py.portfolio_dividends(n.params)) for n in self.walk())
+
+    @property
+    def keeps_splits_memo(self) -> bool:
+        """Whether its snapshots end with the splits memo, which live derives `_split` and `_cash` from."""
+        return self.splits or self.dividends
 
     @cached_property
     def entry_orders(self) -> bool:
@@ -1086,6 +1113,7 @@ def _adjusted_return(name, ty, loc) -> Diagnostic:
 # design 0020: the event input a program that adjusts prices reads, and its fields (§4.2)
 ACTIONS = "actions"
 ACTION_FIELDS = (("effective", Time), ("split", Ratio), ("cash", Price), ("roll", Ratio))
+GAP_FIELD = ("gap", Price)  # phase 5: a difference roll's new - old, in a program with back-adjusted prices (IR 28)
 
 
 def _futures_arg(futures):
@@ -1277,6 +1305,7 @@ class Signal:
         # what a time window without `t=` reads (an event input's handle is not a series)
         _TIME_INPUTS.append([a for a in args if isinstance(a, Expr) and a.ty.is_time])
         _TA_USES.append(set())  # the `weir.ta` functions it calls, for `explain()`
+        _TRAINING.append(None)  # design 0030: `lead` is an error here, unless a training set's function is running
         try:
             out = self._run_fn(args)
         except WeirError as e:  # a fatal error (e.g. `if series:`) still reports earlier ones
@@ -1285,6 +1314,7 @@ class Signal:
         finally:
             _TRACES.pop()
             _TIME_INPUTS.pop()
+            _TRAINING.pop()
             self._ta_uses = sorted(_TA_USES.pop())
         fnode, start, indent, filename = where
         ret_loc = None
@@ -1390,7 +1420,7 @@ class Signal:
         from . import expr as _expr
         close = next((c for (n, ty), c in zip(inputs, columns) if n == "close" and (ty == Price or ty.tick is not None)),
                      None)
-        ctx = {"k": len(decls), "close": close, "uses": [], "cache": {}}
+        ctx = {"k": len(decls), "close": close, "uses": [], "cache": {}, "chain": self.futures is not None}
         _expr._ADJUST.append(ctx)
         try:
             out, trace_diags = self._trace(args, ret_ty, where)
@@ -1398,6 +1428,9 @@ class Signal:
             _expr._ADJUST.pop()
         if not trace_diags:
             trace_diags = self._check_adjusted(inputs, decls, ctx)
+        if not trace_diags:  # design 0030: no label, however it got here, is in a program
+            from .labels import check_program
+            trace_diags = check_program(self.name, out)
         if trace_diags:
             raise WeirError(trace_diags)
         if ctx["uses"] and ctx["cache"]:  # design 0020: the `actions` event input the adjust kernel reads
@@ -1440,10 +1473,12 @@ class Signal:
 
     def _actions_decl(self, inputs, ctx):
         """The `actions` event input (design 0020, §4.2): fields `effective`, `split`, `cash` and `roll`; visible
-        from the first row starting at or after `known_at` (`bar` 0), per instrument."""
-        from .events import EventDecl
+        from the first row starting at or after `known_at` (`bar` 0), per instrument. With back-adjusted prices
+        (phase 5) it has a fifth, `gap`."""
+        from .events import GAP, EventDecl
         t = next(i for i, (n, ty) in enumerate(inputs) if ty is not None and ty.is_time and not n.startswith("_"))
-        return EventDecl(ACTIONS, ACTION_FIELDS, 0.0, None, None, 0.0, "instrument", False, False, None, None, None,
+        fields = ACTION_FIELDS + ((GAP_FIELD,) if ("read", GAP) in ctx["cache"] else ())
+        return EventDecl(ACTIONS, fields, 0.0, None, None, 0.0, "instrument", False, False, None, None, None,
                          t, ctx["uses"][0], real_midnights=True, actions=True)
 
     def _event_decls(self, where, inputs) -> list:
@@ -1590,6 +1625,7 @@ class Signal:
 
     def _read(self, data, cols) -> tuple:
         """``(arrays, index, src)``: ``_columns``, with every column of the data by name."""
+        frames.refuse_labels(self.name, data, cols)
         if panel.kind(data, cols) is not None:
             raise TypeError(f"`{self.name}`: panel input (several instruments) goes to `backtest(panel)`, or "
                             "to a live panel: `live(universe=[...])` and its `warmup(panel)`")
@@ -1709,18 +1745,19 @@ class Signal:
         value). Each instrument runs on its own rows with its own state, and
         the result is indexed by (timestamp, instrument)."""
         self._reject_universe(cols)
+        data, recorder = ledger.enter(self, data, cols)  # a tracked dataset (design 0027)
         if (chain := self._chain_backtest(data, engine, cols)) is not None:
             return chain[0]
         kind = panel.kind(data, self._bar_cols(cols))
         if kind is not None:
-            return self._backtest_panel(kind, data, cols, engine)
+            return ledger.done(recorder, self._backtest_panel(kind, data, cols, engine))
         eng = _engine(engine, self.ir)
         self._program(eng)  # the program first, as before: an engine that rejects it says so before the data is read
         layout = self._prepare_single(data, cols)
         out = self._run(layout, eng)
         self._data_warnings(layout)
         self._adjust_warnings(layout, out)
-        return self._shape(out, layout.cache["labels"])
+        return ledger.done(recorder, self._shape(out, layout.cache["labels"]))
 
     def _chain_backtest(self, data, engine, cols):
         """Design 0038: a futures program runs on a `weir.futures.Chain` (``(result,)``), and a chain needs a
@@ -1774,7 +1811,7 @@ class Signal:
                 table = table.frame
             elif decl.actions:  # design 0020: the actions table, or the event input it becomes
                 from . import actions
-                table = actions.events(table)
+                table = actions.for_program(actions.events(table), decl, self.name)
             tables.append(events.prepare(decl, table, single=single))
         return cols, tables
 
@@ -1849,6 +1886,7 @@ class Signal:
 
     def _prepare_panel(self, kind, data, cols, warn_level: int = 4) -> "Layout":
         """A panel's layout; ``warn_level`` is the stack level W0901 / W0902 are reported at."""
+        frames.refuse_labels(self.name, data, cols)
         actions = self._actions(cols)
         cols, tables = self._split_events(cols, single=False)
         long = panel.long(data, cols) if kind == panel.LONG else panel.from_wide(data, cols)
@@ -1987,9 +2025,9 @@ class Signal:
         close = self._adjust_close()
         exposed = self._exposed_outputs()
         bad_rows, across_rows = [], []
-        for p, c, (_, roll, cash, step) in zip(present, cols, lanes):
+        for p, c, (_, roll, cash, step, gap) in zip(present, cols, lanes):
             if self.ir.splits:  # design 0020, phase 3: the broker splits on its bar; only a roll is left (W0217)
-                step = actions.lane_roll_steps(roll)
+                step = actions.lane_roll_steps(roll, gap)
             ccol = None if close is None else self._close_prices(c[close[0]], close[1])
             hcol = self._exposure([np.asarray(out[j])[out_of[p]] for j in exposed]) if exposed else None
             bad, across = actions.lane_checks(cash, step, ccol, hcol)
@@ -2041,11 +2079,11 @@ class Signal:
         return layout.cache["adjust"]
 
     def _rust_channels(self, layout: "Layout", present):
-        """Design 0020: each lane's adjust kernel channels from the Rust engine, ``[None, roll, cash, step]`` per
-        lane (what the checks read), from a backtest of a program of three `adjust` reads over the `actions` input
+        """Design 0020: each lane's adjust kernel channels from the Rust engine, ``[None, roll, cash, step, gap]``
+        per lane (what the checks read; ``gap`` None without a `gap` field), from a backtest of a program of `adjust` reads over the `actions` input
         and the time input it joins; None if the Rust engine refuses it (a row over the capacity)."""
         from . import engine_rust
-        from .events import ADJUST, CASH, ROLL, STEP
+        from .events import ADJUST, CASH, GAP, ROLL, STEP
         if self.ir.futures is not None:  # design 0038: a chain's roll may have no factor, which only a chain takes
             return None
         k = next(i for i, spec in enumerate(self.ir.events) if spec.decl.actions)
@@ -2056,8 +2094,9 @@ class Signal:
             decl = copy.copy(spec.decl)
             decl.t_input = 0
             nodes = [Node("ev", (), (0.0, float(ADJUST), -1.0, float(c), 0.0), ty)
-                     for c, ty in ((CASH, Price), (STEP, Ratio), (ROLL, Ratio))]
-            mini = IR([self.ir.inputs[spec.decl.t_input]], nodes, [0, 1, 2], events=[EventSpec(decl, spec.nodes)])
+                     for c, ty in ((CASH, Price), (STEP, Ratio), (ROLL, Ratio))
+                     + (((GAP, Price),) if decl.gaps else ())]
+            mini = IR([self.ir.inputs[spec.decl.t_input]], nodes, list(range(len(nodes))), events=[EventSpec(decl, spec.nodes)])
             prog = self.__dict__["_channels_program"] = engine_rust.RustProgram(mini)
         tcol = [layout.arrays[self.ir.events[k].decl.t_input]]
         ev = {"events": [layout.events[k]], "actions": layout.cache.get("actions")}
@@ -2072,7 +2111,7 @@ class Signal:
             if "reserve_actions" in str(e):
                 return None
             raise
-        return [[None, out[2][p], out[0][p], out[1][p]] for p in present]
+        return [[None, out[2][p], out[0][p], out[1][p], out[3][p] if len(out) > 3 else None] for p in present]
 
     def _run(self, layout: "Layout", eng, outputs=None, absent_fills=None) -> np.ndarray:
         """``backtest``'s second step: the engine's raw outputs, (k, T) for one
@@ -2256,7 +2295,9 @@ class Signal:
         IR 27, and a strategy with a size series, ``size_at="decision"`` or
         ``lot=`` (design 0036, phase 3) is IR 29, and one whose rules read
         their ``Trade`` (its phase 4) IR 30. One that adds to a position or
-        closes it in parts (its phase 5) is IR 31, whatever else they have."""
+        closes it in parts (its phase 5) is IR 31. A strategy or portfolio with
+        ``dividends="cash"`` (design 0020, phase 4) is IR 28. Each has the
+        newest of what it uses."""
         self._check_saveable()
         table = self._saved_table(contracts)
         if self.ir.derived:
@@ -2264,6 +2305,7 @@ class Signal:
         version = (SCALING_IR_VERSION if self.ir.scaling
                    else TRADE_IR_VERSION if self.ir.trade_state
                    else SIZING_IR_VERSION if self.ir.sizing
+                   else DIVIDENDS_IR_VERSION if self.ir.dividends or self.ir.gaps  # design 0020, phases 4 and 5
                    else CORRECTED_IR_VERSION if self.ir.corrected
                    else FUTURES_IR_VERSION if self.ir.futures is not None
                    else ACCOUNT_RULES_IR_VERSION if self.ir.account_rules
@@ -2325,6 +2367,7 @@ class Signal:
         version = (SCALING_IR_VERSION if self.ir.scaling  # design 0036, phase 5: IR 31
                    else TRADE_IR_VERSION if self.ir.trade_state  # design 0036, phase 4: IR 30
                    else SIZING_IR_VERSION if self.ir.sizing  # its phase 3: IR 29
+                   else DIVIDENDS_IR_VERSION if self.ir.dividends or self.ir.gaps  # design 0020, phases 4 and 5: IR 28
                    else CORRECTED_IR_VERSION if self.ir.corrected  # LUC-176, LUC-178: IR 27
                    else FUTURES_IR_VERSION if self.ir.futures is not None  # design 0038: IR 26
                    else ACCOUNT_RULES_IR_VERSION if self.ir.account_rules else CALENDAR_IR_VERSION)  # 0037: IR 25
@@ -2555,8 +2598,10 @@ class LiveSignal(EventsMixin):
         # the inputs whose values a backtest checks beyond being a number: each value's check, as (value, name, row)
         self._checked = [(i, panel.category_code) for i, (_, ty) in enumerate(signal.inputs) if ty.is_category]
         if signal.ir.splits:
-            from .orders import SPLIT_INPUT, split_value
+            from .orders import CASH_INPUT, SPLIT_INPUT, cash_value, split_value
             self._checked += [(i, split_value) for i, n in enumerate(self._names) if n == SPLIT_INPUT]
+            if signal.ir.dividends:
+                self._checked += [(i, cash_value) for i, n in enumerate(self._names) if n == CASH_INPUT]
         self._converts = bool(self._times or self._ticks or self._checked)
         self._told: set = set()  # the codes about how its data is laid out that a warmup has shown
         self._row = 0
@@ -2596,7 +2641,7 @@ class LiveSignal(EventsMixin):
         now = self._events.now() if self._events is not None else None
         # The engine rejects a timestamp older than the last one before any kernel runs (#3).
         outs = self.signal.output_names
-        r0 = self._stream.adjust_state().r if self._watch and self.signal.ir.splits else None
+        r0 = self._stream.adjust_state().rolled() if self._watch and self.signal.ir.splits else None
         run = self._stream.update if outs is None else self._stream.update_all
         try:
             out = run(values)
@@ -2613,7 +2658,7 @@ class LiveSignal(EventsMixin):
                 self._log[n].append(v)
         if self._watch:
             st = self._stream.adjust_state()
-            step = st.s if r0 is None else float(_actions().roll_steps(r0, st.r)[0])  # design 0020, phase 3
+            step = st.s if r0 is None else float(_actions().roll_steps(r0, st.rolled())[0])  # design 0020, phase 3
             self._watch_row(st, st.d, step, values, [out[self.signal.output_names[j]]
                                                      for j in self.signal._exposed_outputs()], self._row - 1)
         if self._events is not None:
@@ -2724,13 +2769,13 @@ class LiveSignal(EventsMixin):
         if self.signal.ir.splits:
             from .orders import check_split_column
             check_split_column(self.signal, arrays)
-        r0 = self._stream.adjust_state().r if self._watch and self.signal.ir.splits else None
+        r0 = self._stream.adjust_state().rolled() if self._watch and self.signal.ir.splits else None
         # the engine checks the timestamps continue from the last tick
         out = (self._stream.feed(arrays) if tables is None
                else self._stream.feed(arrays, [("global", tb) for tb in tables]))
         if self._watch:  # design 0020: each row fed, as `update` checks it
             st, exposed = self._stream.adjust_state(), self.signal._exposed_outputs()
-            for r, (d, step, roll) in enumerate(self._stream.adjust_fed):
+            for r, (d, step, *roll) in enumerate(self._stream.adjust_fed):
                 if r0 is not None:  # design 0020, phase 3: a broker that splits is exposed to the rolls alone
                     step, r0 = float(_actions().roll_steps(r0, roll)[0]), roll
                 self._watch_row(st, d, step, [c[r] for c in arrays], [out[j][r] for j in exposed], self._row)

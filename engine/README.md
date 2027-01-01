@@ -8,7 +8,7 @@ Weir is a small language for trading signals, embedded in Python. You write a si
 - **Backtest == live, bit for bit**: `Program::backtest` and `Stream::update` give the same `f64` bits, and the same bits as Weir's Python engines.
 - **The tick path never allocates and never panics**, for any input values (see [Guarantees](#guarantees)).
 
-The Python package, where signals are written and compiled, is [`weir-signals` on PyPI](https://pypi.org/project/weir-signals/) (imported as `weir`). The crate and the Python package share one version number.
+The Python package, where signals are written and compiled, is [`weir-signals` on PyPI](https://pypi.org/project/weir-signals/) (imported as `weir`). The crate and the Python package share one version number. Weir's documentation is at [dodaflop1.github.io/weir](https://dodaflop1.github.io/weir/).
 
 ```toml
 [dependencies]
@@ -156,7 +156,7 @@ Lane order matters: sums run in lane order and ties break by lane, so a backtest
 
 ## More
 
-- [Running signals from Rust](https://github.com/Dodaflop1/weir/blob/main/docs/rust.md): the full guide, the `weir-run` example binary, the C header and the file format.
+- [Rust and C in detail](https://github.com/Dodaflop1/weir/blob/main/docs/rust.md): the full guide, the `weir-run` example binary, the C header and the file format.
 - [Design 0006](https://github.com/Dodaflop1/weir/blob/main/docs/design/0006-rust-api.md): why the API looks the way it does.
 - [Weir on GitHub](https://github.com/Dodaflop1/weir), and on [PyPI](https://pypi.org/project/weir-signals/).
 

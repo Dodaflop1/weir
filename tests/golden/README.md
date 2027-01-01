@@ -396,10 +396,28 @@ gap at the open on thin bars, so that a part of the position stays and pays.
 The portfolio and capacity files of earlier versions keep the results they had.
 `v27_future` became `v28_future`.
 
+`v28_dividends`, `v28_dividends_panel` and `v28_portfolio_dividends` are
+design 0020's cash dividends (phase 4): IR 28, whose `broker` and `portfolio`
+lines set bit 4 of design 0022's flag word beside bit 1 (one more arg per lane
+after the split's, the bar's `_cash`: the dividend per share on its ex-date's
+bar, 0 elsewhere). Programs and data in `tests/dividends_golden_program.py`:
+the rules and bars of the `v18_splits` files with dividends on a quarter of the
+bars, on splits' bars and on bars without prices. `v28_dividends` (`.golden`)
+adds margin and financing to the capacity broker; `v28_dividends_panel`
+(`.panel-golden`) has sleeves; `v28_portfolio_dividends` (`.golden` and
+`.panel-golden`) is the long/short portfolio with lots.
+`engine/src/dividend_tests.rs` plants the broker's dividend bugs and requires
+`v28_dividends` to catch them. `v28_future` became `v29_future`.
+
+`v28_back_adjusted` (`.golden`) and `v28_back_adjusted_panel`
+(`.panel-golden`) are design 0020's back-adjusted futures prices (phase 5):
+IR 28, whose `actions` input has a fifth field, `gap` (a roll's new price
+minus the old one), and whose `adjust` op reads channel 4, the sum of the
+gaps. Program and data in `tests/back_adjusted_golden_program.py`; their
+`.events` lines have five fields after `known_at`.
+
 `v29_sizing` and `v29_sizing_panel` hold design 0036's sizing (phase 3): IR 29,
-bit 14 of the flag word, two params, two args and four outputs. IR 28 and 29
-belong to other designs, so the engine refuses them as reserved: `v28_future`
-stays and pins that. Both
+bit 14 of the flag word, two params, two args and four outputs. Both
 goldens were written once by the Python engine from
 `tests/sizing_golden_program.py`, and `tests/test_sizing.py` checks that the
 programs and data still describe them. `v29_sizing` is buy and sell stops good

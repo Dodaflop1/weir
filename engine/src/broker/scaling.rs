@@ -311,12 +311,24 @@ impl Broker {
                 value += self.roll_cash;
                 self.roll_cash = 0.0;
             }
+            if self.dividend {
+                value += self.div; // design 0020, phase 4
+                self.div = 0.0;
+            }
             self.closed_slot = slot;
-        } else if self.roll.is_some() {
-            // the part's share of what the rolls so far made
-            let share = self.roll_cash * (q.abs() / self.qty.abs());
-            value += share;
-            self.roll_cash -= share;
+        } else {
+            let part = q.abs() / self.qty.abs();
+            if self.roll.is_some() {
+                // the part's share of what the rolls so far made
+                let share = self.roll_cash * part;
+                value += share;
+                self.roll_cash -= share;
+            }
+            if self.dividend {
+                let share = self.div * part; // and of the dividends paid so far (design 0020, phase 4)
+                value += share;
+                self.div -= share;
+            }
         }
         if let Some(slot) = slot {
             self.out[slot] = px;
@@ -617,7 +629,7 @@ impl Broker {
         Before {
             floats: [self.cash, self.qty, self.avg, self.entry_comm, self.fin, self.roll_cash, self.rolls, self.pend,
                      self.pend_limit, self.pend_trigger, self.stop, self.target, self.best, self.trail_d, self.floor,
-                     self.t_bars, self.t_worst, self.r_unit, self.t_stop, self.t_target, self.t_reason, 0.0, 0.0, 0.0],
+                     self.t_bars, self.t_worst, self.r_unit, self.t_stop, self.t_target, self.t_reason, self.div, 0.0, 0.0],
             flags: [self.pend_exit, self.pinned, self.trail_on],
             exits: self.exits,
             closed_slot: self.closed_slot,
@@ -631,7 +643,7 @@ impl Broker {
     fn restore_scaling(&mut self, b: &Before, overflow: &mut Overflow) {
         [self.cash, self.qty, self.avg, self.entry_comm, self.fin, self.roll_cash, self.rolls, self.pend,
          self.pend_limit, self.pend_trigger, self.stop, self.target, self.best, self.trail_d, self.floor, self.t_bars,
-         self.t_worst, self.r_unit, self.t_stop, self.t_target, self.t_reason, _, _, _] = b.floats;
+         self.t_worst, self.r_unit, self.t_stop, self.t_target, self.t_reason, self.div, _, _] = b.floats;
         [self.pend_exit, self.pinned, self.trail_on] = b.flags;
         self.exits = b.exits;
         self.closed_slot = b.closed_slot;

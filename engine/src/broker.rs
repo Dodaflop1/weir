@@ -107,7 +107,7 @@ pub const N_ARGS_CAPACITY: usize = 14;
 /// The most args a broker can have (every block of design 0022's flag word
 /// that this engine runs): also the width of the row `step_with_overflow`
 /// reads, in the file's order.
-pub const N_ARGS_MAX: usize = N_ARGS + 3 + 1 + 2 + 3 + 2 + 2 + 5 + 1 + 3 + 2 + 1 + SCALING_ARGS;
+pub const N_ARGS_MAX: usize = N_ARGS + 3 + 1 + 2 + 3 + 2 + 2 + 5 + 1 + 3 + 2 + 1 + SCALING_ARGS + 1;
 pub const N_PARAMS: usize = 15;
 /// The params of a capacity broker (design 0021, D13): the 15, the tick pair
 /// (`0 0` off a grid), the flag word, then max participation, `k` and the open
@@ -173,13 +173,16 @@ const A_SIZING: usize = A_ROLL + 3;
 const A_TRADE: usize = A_SIZING + 2;
 /// Scaling (design 0036, phase 5): the legs' fractions and levels, after the `trade` node.
 const A_SCALING: usize = A_TRADE + 1;
+/// Cash dividends (design 0020, phase 4): the bar's `_cash`, after every other block's (its file position is after
+/// financing's, in bit order).
+const A_DIVIDEND: usize = A_SCALING + SCALING_ARGS;
 
 /// The `trade` node's outputs (`engine_py.TRADE_FIELDS`): position, side, in_position, entry_price, bars, entries,
 /// filled, exited, exit_reason, open_profit, open_pnl, open_r, best, worst, stop, target, pending.
 pub(crate) const N_TRADE: usize = 17;
 /// The most args a `trade` node can have: open, high, low, close, exit on close, then in bit order capacity's 3, the
-/// split, financing's 3, the cost timetables' clock, the account rules' clock and the roll's 3.
-pub(crate) const N_TRADE_ARGS_MAX: usize = 5 + 3 + 1 + 3 + 1 + 1 + 3;
+/// split, financing's 3, the bar's cash dividend, the cost timetables' clock, the account rules' clock and the roll's 3.
+pub(crate) const N_TRADE_ARGS_MAX: usize = 5 + 3 + 1 + 3 + 1 + 1 + 1 + 3;
 
 // exit_reason codes
 const STOP: f64 = 1.0;
@@ -215,8 +218,8 @@ pub(crate) const MARGIN_VERSION: u32 = 16;
 /// The first IR version with entry orders (design 0036, phase 1): bit 7 of the
 /// broker flag word. IR 17 is event inputs (design 0023); IR 18 is adjusted
 /// prices (design 0020): the signal's in phase 2, the broker's bit 1 (splits)
-/// in phase 3 (`SPLIT_VERSION`); bit 4 (cash dividends, phase 4) no engine
-/// runs yet.
+/// in phase 3 (`SPLIT_VERSION`), and its bit 4 (cash dividends, phase 4) came
+/// with IR 28 (`DIVIDEND_VERSION`).
 pub(crate) const ENTRY_ORDERS_VERSION: u32 = 19;
 
 /// The first IR version with splits in the broker (design 0020, phase 3): bit 1 of the broker flag word, which
@@ -240,6 +243,9 @@ pub(crate) const ACCOUNT_RULES_VERSION: u32 = 25;
 pub(crate) const ROLL_VERSION: u32 = 26;
 /// The first IR version with funding on a part-filled exit's rest (LUC-178): bit 13 of the flag word.
 pub(crate) const REST_FUNDING_VERSION: u32 = 27;
+/// The first IR version with cash dividends in the broker and the portfolio (design 0020, phase 4): bit 4 of the flag
+/// word. Design 0022 had given the bit IR 18's slot, but the engines released since read IR 18 without it.
+pub(crate) const DIVIDEND_VERSION: u32 = 28;
 /// The first IR version with sizing (design 0036, phase 3): bit 14 of the flag word.
 pub(crate) const SIZING_VERSION: u32 = 29;
 /// The first IR version with trade state (design 0036, phase 4): bit 15 of the flag word and the `trade` op.
@@ -255,6 +261,8 @@ pub(crate) const FLAG_SPLIT: u64 = 2;
 pub(crate) const FLAG_MARGIN: u64 = 4;
 /// Bit 3: financing (design 0022).
 pub(crate) const FLAG_FINANCING: u64 = 8;
+/// Bit 4: cash dividends (design 0020, phase 4): one arg, the bar's `_cash`, and no params.
+pub(crate) const FLAG_DIVIDEND: u64 = 16;
 /// Bit 7: entry orders (design 0036): stop and stop-limit entries, expiry and cancel.
 pub(crate) const FLAG_ENTRY_ORDERS: u64 = 128;
 /// Bit 8: percent costs (design 0039): `slippage_pct` and `half_spread_pct`.
@@ -277,7 +285,7 @@ pub(crate) const FLAG_TRADE: u64 = 32768;
 /// Bit 16: scaling (design 0036, phase 5): pyramiding, `part()` exits, target legs.
 pub(crate) const FLAG_SCALING: u64 = 65536;
 /// The bits this engine runs.
-const FLAG_RUN: u64 = FLAG_CAPACITY | FLAG_SPLIT | FLAG_MARGIN | FLAG_FINANCING | FLAG_ENTRY_ORDERS
+const FLAG_RUN: u64 = FLAG_CAPACITY | FLAG_SPLIT | FLAG_MARGIN | FLAG_FINANCING | FLAG_DIVIDEND | FLAG_ENTRY_ORDERS
     | FLAG_PERCENT_COSTS | FLAG_MANAGEMENT | FLAG_COST_SERIES | FLAG_ACCOUNT | FLAG_ROLL | FLAG_REST_FUNDING
     | FLAG_SIZING | FLAG_TRADE | FLAG_SCALING;
 
@@ -360,7 +368,7 @@ pub(crate) const FLAG_BITS: [(u32, &str, Option<u32>); 17] = [
     (1, "split adjustment (design 0020)", Some(SPLIT_VERSION)),
     (2, "margin (design 0022)", Some(MARGIN_VERSION)),
     (3, "financing (design 0022)", Some(MARGIN_VERSION)),
-    (4, "cash dividends (design 0020)", Some(18)),
+    (4, "cash dividends (design 0020)", Some(DIVIDEND_VERSION)),
     (5, "worst fill (design 0026)", None),
     (6, "delay (design 0026)", None),
     (7, "entry orders (design 0036)", Some(ENTRY_ORDERS_VERSION)),
@@ -731,6 +739,8 @@ pub(crate) struct Blocks {
     pub capacity: Option<Capacity>,
     /// Design 0020, phase 3: bit 1, splits (no params).
     pub split: bool,
+    /// Design 0020, phase 4: bit 4, cash dividends (no params).
+    pub dividend: bool,
     pub margin: Option<Margin>,
     pub financing: Option<Financing>,
     pub entry_orders: Option<EntryOrders>,
@@ -755,6 +765,13 @@ pub(crate) struct Blocks {
 #[inline]
 pub(crate) fn split_ratio(q: f64) -> f64 {
     if q > 0.0 && q < f64::INFINITY { q } else { 1.0 }
+}
+
+/// The dividend a bar's `_cash` arg gives the broker: the cash per share when finite and above 0, else 0 (none), as
+/// `split_ratio` reads `_split` (design 0020, phase 4).
+#[inline]
+pub(crate) fn dividend_cash(d: f64) -> f64 {
+    if d > 0.0 && d < f64::INFINITY { d } else { 0.0 }
 }
 
 /// Design 0021's §3.1 YEAR: borrow, carry accrue per year of 365.25 days (in µs).
@@ -816,6 +833,10 @@ pub struct Broker {
     /// Design 0020: the product of the splits since the last bar the broker stepped, which latched the open
     /// reference volume (design 0021, D2) in the shares before them (saved only with capacity).
     ref_q: f64,
+    /// Design 0020, phase 4: the position is paid the bar's cash dividend (`_cash`) after its split.
+    dividend: bool,
+    /// The dividends of the open trade so far (a short's below 0), added to its P&L when it closes.
+    div: f64,
     /// Design 0022: margin and liquidation.
     margin: Option<Margin>,
     /// Design 0022: funding, borrow and carry.
@@ -1151,12 +1172,12 @@ impl Broker {
     /// margin and 3 with financing, in that order.
     pub(crate) fn with_blocks(args: &[usize], p: &[f64], tick: Option<TickScale>, blocks: Blocks)
                               -> Result<Broker, String> {
-        let no_blocks = blocks.capacity.is_none() && !blocks.split && blocks.margin.is_none()
+        let no_blocks = blocks.capacity.is_none() && !blocks.split && !blocks.dividend && blocks.margin.is_none()
             && blocks.financing.is_none() && blocks.entry_orders.is_none() && blocks.percent_costs.is_none()
             && blocks.management.is_none() && blocks.cost_series.is_none() && blocks.account.is_none()
             && blocks.roll.is_none() && !blocks.rest_funding && blocks.sizing.is_none() && !blocks.trade
             && blocks.scaling.is_none();
-        let Blocks { capacity, split, margin, financing, entry_orders, percent_costs, management, cost_series,
+        let Blocks { capacity, split, dividend, margin, financing, entry_orders, percent_costs, management, cost_series,
                      account, roll, rest_funding, sizing, trade, scaling } =
             blocks;
         if rest_funding && (capacity.is_none() || financing.is_none()) {
@@ -1167,7 +1188,8 @@ impl Broker {
         let mut n_args = 0;
         for (on, first, count) in [(true, 0, N_ARGS), (capacity.is_some(), A_CAPACITY, 3), (split, A_SPLIT, 1),
                                    (margin.is_some(), A_MARGIN, 2),
-                                   (financing.is_some(), A_FINANCING, 3), (entry_orders.is_some(), A_ENTRY_ORDERS, 2),
+                                   (financing.is_some(), A_FINANCING, 3), (dividend, A_DIVIDEND, 1),
+                                   (entry_orders.is_some(), A_ENTRY_ORDERS, 2),
                                    (management.is_some(), A_MANAGEMENT, 2)] {
             if on {
                 for k in 0..count {
@@ -1250,6 +1272,7 @@ impl Broker {
         let mut n_fill = 0;
         for (on, first, count) in [(true, 0, 4), (true, A_ON_CLOSE, 1), (capacity.is_some(), A_CAPACITY, 3),
                                    (split, A_SPLIT, 1), (financing.is_some(), A_FINANCING, 3),
+                                   (dividend, A_DIVIDEND, 1),
                                    (cost_series.as_ref().map_or(false, CostSeries::timetabled), A_SERIES + 4, 1),
                                    (account.is_some(), A_ACCOUNT, 1), (roll.is_some(), A_ROLL, 3)] {
             if on {
@@ -1262,7 +1285,7 @@ impl Broker {
         if args.len() != n_args || p.len() != N_PARAMS {
             return Err(if no_blocks {
                 format!("`broker` takes {N_ARGS} args and {N_PARAMS} params")
-            } else if margin.is_none() && financing.is_none() && !split {
+            } else if margin.is_none() && financing.is_none() && !split && !dividend {
                 format!("a capacity `broker` takes {N_ARGS_CAPACITY} args and {N_PARAMS_CAPACITY} params")
             } else {
                 format!("this `broker` takes {n_args} args and {N_PARAMS} params before its tick pair")
@@ -1409,6 +1432,8 @@ impl Broker {
             capacity,
             split,
             ref_q: 1.0,
+            dividend,
+            div: 0.0,
             margin,
             financing,
             entry_orders: entry_orders.is_some(),
@@ -1499,6 +1524,12 @@ impl Broker {
         self.split
     }
 
+    /// Whether it is paid cash dividends (flag bit 4, design 0020 phase 4).
+    #[inline]
+    pub(crate) fn dividends(&self) -> bool {
+        self.dividend
+    }
+
     /// The node indices it reads, in the file's order: 11, then each set bit's.
     #[inline]
     pub(crate) fn args(&self) -> &[usize] {
@@ -1569,6 +1600,10 @@ impl Broker {
         if self.acct.is_some() && version < ACCOUNT_RULES_VERSION {
             return Err(format!("`broker`: a broker with account rules (design 0037) needs IR {ACCOUNT_RULES_VERSION} \
                                 or later (this file is IR {version})"));
+        }
+        if self.dividend && version < DIVIDEND_VERSION {
+            return Err(format!("`broker`: a broker with cash dividends (design 0020) needs IR {DIVIDEND_VERSION} or \
+                                later (this file is IR {version})"));
         }
         if self.split && version < SPLIT_VERSION {
             return Err(format!("`broker`: a broker with splits (design 0020) needs IR {SPLIT_VERSION} or later \
@@ -1691,6 +1726,25 @@ impl Broker {
         }
         self.g_skip /= q; // design 0022: funding per unit, carried from skipped bars
         self.ref_q *= q;
+    }
+
+    /// The bar's cash dividend, `d` per share now trading (not 0), after its split and before anything else on the row
+    /// (design 0020, phase 4): `d` times the position, credited on a long and debited on a short. Levels are not
+    /// moved (`engine_py.Broker._pay_dividend`, operation for operation).
+    fn pay_dividend(&mut self, d: f64) {
+        if self.qty == 0.0 {
+            return;
+        }
+        let qty = if planted(Bug::DividendCreditsShorts) { self.qty.abs() } else { self.qty };
+        let money = (qty * self.pv) * d;
+        if planted(Bug::DividendMovesLevels) {
+            self.stop -= d;
+            self.target -= d;
+        }
+        self.cash += money;
+        if !planted(Bug::DividendNotInTrade) {
+            self.div += money;
+        }
     }
 
     // --- design 0038: a futures roll (§4.1) ---------------------------------------------
@@ -3161,7 +3215,16 @@ impl Broker {
                 value += self.roll_cash;
                 self.roll_cash = 0.0;
             }
+            if self.dividend {
+                value += self.div; // design 0020, phase 4: and its dividends
+                self.div = 0.0;
+            }
             self.closed_slot = Some(slot);
+        } else if self.dividend {
+            // an exit cut by the volume cap takes its share of the dividends paid so far, as a part or a leg does
+            let share = self.div * (q.abs() / self.qty.abs());
+            value += share;
+            self.div -= share;
         }
         self.out[slot] = px;
         self.out[slot + 1] = reason;
@@ -3233,6 +3296,9 @@ impl Broker {
             if self.roll.is_some() {
                 pnl += self.roll_cash;
             }
+            if self.dividend {
+                pnl += self.div; // design 0020, phase 4
+            }
             if self.r_unit > 0.0 && self.r_unit < f64::INFINITY {
                 r = profit / self.r_unit;
             }
@@ -3286,6 +3352,9 @@ impl Broker {
             for v in [self.fin, self.t_prev, self.g_skip, self.cum_funding, self.cum_borrow, self.cum_carry] {
                 w.f64(v);
             }
+        }
+        if self.dividend && !planted(Bug::DividendNotSaved) {
+            w.f64(self.div); // design 0020, phase 4: the open trade's dividends
         }
         if self.entry_orders {
             w.f64(self.pend_trigger);
@@ -3383,6 +3452,9 @@ impl Broker {
                       &mut self.cum_carry] {
                 *v = r.f64()?;
             }
+        }
+        if self.dividend && !planted(Bug::DividendNotSaved) {
+            self.div = r.f64()?;
         }
         if self.entry_orders {
             self.pend_trigger = r.f64()?;
@@ -3495,6 +3567,10 @@ impl Broker {
             self.orders(&x, carry, overflow, row);
         }
         let q = if self.split { split_ratio(x[A_SPLIT]) } else { 1.0 };
+        let d = if self.dividend { dividend_cash(x[A_DIVIDEND]) } else { 0.0 };
+        if d != 0.0 && planted(Bug::DividendAfterTheOpen) {
+            self.pay_dividend(d);
+        }
         if q != 1.0 && planted(Bug::SplitAfterTheOpen) {
             self.split(q, overflow, row);
         }
@@ -3509,9 +3585,17 @@ impl Broker {
     #[inline(always)]
     fn fills_after_split(&mut self, a: &[f64; N_ARGS_MAX], overflow: &mut Overflow, row: usize) -> Carry {
         let q = if self.split { split_ratio(a[A_SPLIT]) } else { 1.0 };
+        let d = if self.dividend { dividend_cash(a[A_DIVIDEND]) } else { 0.0 };
+        if d != 0.0 && planted(Bug::DividendBeforeSplit) {
+            self.pay_dividend(d);
+        }
         if q != 1.0 && !planted(Bug::SplitAfterTheOpen) {
             // design 0020, §6.3: before anything else on the row, a bar with NaN prices included
             self.split(q, overflow, row);
+        }
+        if d != 0.0 && !planted(Bug::DividendBeforeSplit) && !planted(Bug::DividendAfterTheOpen) {
+            // phase 4: the ex-date's dividend, on the shares held into the bar, in the bar's shares
+            self.pay_dividend(d);
         }
         self.fills(a, overflow, row)
     }
@@ -3548,7 +3632,7 @@ impl Broker {
     fn fills(&mut self, a: &[f64; N_ARGS_MAX], overflow: &mut Overflow, row: usize) -> Carry {
         let [o, h, l, c, _, _, _, _, _, on_close, _, open_ref, volume, delisting, _, _, t, borrow_in, funding_in, _, _,
              _, _, s0, s1, s2, s3, t_cost, _, t_acct, roll_r, old_open, expire_in, _, _, _,
-             _, _, _, _] = *a;
+             _, _, _, _, _] = *a;
         #[rustfmt::skip]
         let base = [self.qty, self.avg, self.cash, NAN, NAN, NAN, 0.0, NAN, self.pend, 0.0, self.stop, self.target,
                     NAN, self.pend_limit, 0.0, NAN, 0.0, NAN, NAN, NAN, NAN, 0.0];
@@ -3907,7 +3991,7 @@ impl Broker {
     fn orders(&mut self, a: &[f64; N_ARGS_MAX], carry: Carry, overflow: &mut Overflow, row: usize) {
         let [_, h, l, c, entry, exit, stop_in, target_in, limit_in, _, be_in, _, _, _, i_series, m_series, _, borrow_in,
              _, trigger_in, cancel_in, act_in, off_in, s0, s1, s2, s3, t_cost, _, _, _, _, _, size, lot, _, _, _, _,
-             _] = *a;
+             _, _] = *a;
         let Carry { moc, resting, bar_best, .. } = carry;
         let acct = self.acct.is_some();
 
@@ -4885,7 +4969,7 @@ mod tests {
         assert!(err("4", 15).contains("bit 2, margin (design 0022), needs IR 16"));
         assert!(err("8", 15).contains("bit 3, financing (design 0022), needs IR 16"));
         assert!(err("2", 15).contains("bit 1, split adjustment (design 0020), needs IR 18"));
-        assert!(err("16", 15).contains("bit 4, cash dividends (design 0020), needs IR 18"));
+        assert!(err("16", 15).contains(&format!("bit 4, cash dividends (design 0020), needs IR {DIVIDEND_VERSION}")));
         assert!(err("32", 15).contains("bit 5, worst fill (design 0026), isn't in any IR version"));
         assert!(err("64", 15).contains("bit 6, delay (design 0026), isn't in any IR version"));
         assert!(err("129", 15).contains("bit 7, entry orders (design 0036), needs IR 19 or later (this file is IR 15)"));
@@ -5383,9 +5467,9 @@ mod tests {
         assert!(packed[15..20].iter().zip(&o[O_MARGIN..O_MARGIN + 5]).all(|(a, b)| crate::panel_tests::same(*a, *b)));
         assert_eq!(&packed[20..], &o[O_FINANCING..O_FINANCING + 4]);
         assert_eq!(packed[23], 1.0, "a NaN borrow rate refuses the short");
-        // capacity, splits, margin, financing, entry orders, percent costs and trade management: every output, in bit
-        // order (no packing)
-        let blocks = Blocks { capacity: Capacity::new(INF, 0.0, 0.0).ok(), split: true,
+        // capacity, splits, margin, financing, dividends, entry orders, percent costs and trade management: every
+        // output, in bit order (no packing)
+        let blocks = Blocks { capacity: Capacity::new(INF, 0.0, 0.0).ok(), split: true, dividend: true,
                               margin: m.map(|m| Margin::new(&m).unwrap()),
                               financing: f.map(|f| Financing::new(&f).unwrap()),
                               entry_orders: EntryOrders::new(&[1.0, 3.0]).ok(),
@@ -5435,7 +5519,7 @@ mod tests {
         assert!(err("4", 15).contains("bit 2, margin (design 0022), needs IR 16 or later (this file is IR 15)"));
         assert!(err("8", 15).contains("bit 3, financing (design 0022), needs IR 16 or later"));
         assert!(err("2", 16).contains("bit 1, split adjustment (design 0020), needs IR 18"));
-        assert!(err("16", 16).contains("bit 4, cash dividends (design 0020), needs IR 18"));
+        assert!(err("16", 16).contains(&format!("bit 4, cash dividends (design 0020), needs IR {DIVIDEND_VERSION}")));
         assert!(err("32", 16).contains("bit 5, worst fill (design 0026), isn't in any IR version"));
         assert!(err("64", 16).contains("bit 6, delay (design 0026), isn't in any IR version"));
         assert!(err("140", 16).contains("bit 7, entry orders (design 0036), needs IR 19"));
@@ -6110,6 +6194,8 @@ mod tests {
     fn the_flag_word_at_ir_23() {
         // IR 24: calendar fields, no broker bit; IR 25: account rules, bit 11
         assert_eq!(crate::ir::MAX_VERSION, SCALING_VERSION); // IR 31: scaling, bit 16; IR 30: trade state, bit 15; IR 29: sizing, bit 14; IR 27: LUC-178, bit 13; IR 26: rolls, bit 12
+        assert_eq!(parse_flag_word("18", 28), Ok(18));
+        assert_eq!(flagged_params(18), flagged_params(2)); // no params
         assert_eq!(parse_flag_word("8201", 27), Ok(8201));
         assert_eq!(flagged_params(8201), flagged_params(9)); // the bit adds no params
         assert_eq!(parse_flag_word("4096", 26), Ok(4096));
@@ -6404,7 +6490,7 @@ mod tests {
         }
         assert_eq!(Sizing::new(&[1.0, 1.0]), Ok(Sizing { series: true, at_decision: true }));
         let b = zbroker(0.0, 0.0, Sizing { series: true, at_decision: true });
-        assert!(b.check_version(29).unwrap_err().contains("needs IR 29"));
+        assert!(b.check_version(28).unwrap_err().contains("needs IR 29"));
         assert_eq!((b.n_out(), b.args().len()), (N_OUT_ONE_EXIT + 4, N_ARGS + 2));
     }
 

@@ -30,6 +30,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "python"))
 sys.path.insert(0, HERE)
 
 import weir  # noqa: E402
+from lost_ids import besides_ids  # noqa: E402
 from weir import (Bool, Calendar, Costs, Orders, Price, Ratio, contracts, from_entry, limit, load_state, orders,  # noqa: E402
                   stop as stop_entry, where)
 from weir.account_rules import AccountRules, DailyLoss  # noqa: E402
@@ -186,7 +187,7 @@ class LateReversal(unittest.TestCase):
             self.assertEqual((x["mae"].iloc[1], x["mfe"].iloc[1]), (120.0, 105.0))
         step = live_run(s, df)[3]
         self.assertEqual(kinds(step), ["reverse", "entry", "flat_time"])
-        self.assertEqual(step.on_close, [{"type": "market_on_close", "reason": "flat_time"}])
+        self.assertEqual(besides_ids(step.on_close), [{"type": "market_on_close", "reason": "flat_time"}])
         fills = paper(self, s, df)[0]
         self.assertEqual([f["order_type"] for f in fills], ["market", "market", "market", "moc"])
 

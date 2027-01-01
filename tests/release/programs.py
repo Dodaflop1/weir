@@ -398,13 +398,13 @@ def panel_events(t: Time, close: Price, news: Events(score=Ratio, bar="1h"),
             "rank": cs_rank(news.score, among=news.age < hours(12)), "close": rolling_mean(close, 3)}
 
 
-def _actions(rows) -> pd.DataFrame:
+def _actions(rows, **columns) -> pd.DataFrame:
     """The actions table from ``(instrument or None, effective, kind, value, announced)`` rows, in the order they
     were announced."""
     rows = sorted(rows, key=lambda r: r[4])
     df = pd.DataFrame({"instrument": [r[0] for r in rows], "effective": pd.DatetimeIndex([r[1] for r in rows]),
                        "kind": [r[2] for r in rows], "value": [r[3] for r in rows],
-                       "announced": pd.DatetimeIndex([r[4] for r in rows])})
+                       "announced": pd.DatetimeIndex([r[4] for r in rows])}).assign(**columns)
     if rows[0][0] is None:
         df = df.drop(columns="instrument")
     with warnings.catch_warnings():
@@ -1281,3 +1281,52 @@ def scales_in_and_out(open: Price, high: Price, low: Price, close: Price, side: 
 def vwap_over_gaps(t: Time, close: Price, volume: Volume):
     return {"all": vwap(close, volume), "time": rolling_vwap(close, volume, "5min"),
             "equal_weights": vwap(close, 1)}
+# --- cash dividends in the broker -----------------------------------------------------------------------------------
+def _paid(w, n, bars):
+    """A dividend about every sixth bar, of up to a sixteenth of its close, on bars with a split too."""
+    cash = _column([w.one(0, 5) == 0 and w.one(1, 16) for _ in range(n)], 256) * np.floor(bars["close"])
+    return {**_split_columns(w, n, bars), "_cash": cash}
+
+
+@_add(_splits_while_waiting(3301, _paid))
+@strategy(size=units(60), costs=Costs(slippage=0.03125), capital=20_000.0, capacity=Capacity(0.2), dividends="cash",
+          borrow_pct=5.0, bar="1h", margin=Margin(0.5, 0.25, 0.5))
+def paid_dividends(t: Time, open: Price, high: Price, low: Price, close: Price, side: Ratio,
+                   volume: Volume) -> Orders:
+    return Orders(entry=side, stop=close * (1.0 - side / 48.0), target=from_entry(0.02), frozen=True)
+
+
+def _paid_portfolio():
+    df, tables = _portfolio_reports()
+    w = Whole(33_002)
+    cash = _column([w.one(0, 4) == 0 and w.one(1, 32) for _ in range(len(df))], 64)
+    return df.assign(_cash=cash), tables
+
+
+@_add(_paid_portfolio)
+@portfolio(capital=30_000.0, long_only=False, costs=Costs(commission_pct=0.05), dividends="cash")
+def paid_weights(t: Time, open: Price, close: Price, news: Events(score=Ratio, bar="1h")) -> Weights:
+    return Weights(where(news.age < hours(12), news.score / 4.0, 0.0), rebalance=news.arrived)
+
+
+# --- back-adjusted futures prices -----------------------------------------------------------------------------------
+def _rolled_bars():
+    """Daily bars of contracts joined by hand: each roll moves the price by its gap."""
+    w = Whole(33_003)
+    times = _times(70, freq="1D", start="2024-01-02 14:30")
+    bars = _bars(w, 70)
+    for row, gap in ((20, 6.25), (48, -3.5)):
+        for n in ("open", "high", "low", "close"):
+            bars[n][row:] += gap
+    bars["volume"] = _column(w.many(70, 1_000, 9_000))
+    return pd.DataFrame(bars, index=times), {"actions": _actions(
+        [(None, times[20], "roll", 6.25, times[12]), (None, times[48], "roll", -3.5, times[47])], method="difference")}
+
+
+@_add(_rolled_bars)
+@signal
+def back_adjusted(t: Time, high: Price, low: Price, close: Price, volume: Volume):
+    p, bottom = adjusted(close, method="difference"), adjusted(low, method="difference")
+    return {"move": p - lag(p, 1), "trend": ema(p, 5) - rolling_mean(p, 9), "stop": as_traded(rolling_min(bottom, 5)),
+            "atr": ta.atr(adjusted(high, method="difference"), bottom, p, 6), "z": zscore(p, 8),
+            "vwap": as_traded(rolling_vwap(p, volume, 4))}

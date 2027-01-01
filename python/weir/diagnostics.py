@@ -346,7 +346,17 @@ Fix: compare the price that traded (`close > 5`), turn the adjusted value
 into the shares trading on that row first
 (`as_traded(ema(adjusted(close), 20)) > 5`), or use a ratio
 (`cs_rank(adjusted(close) / lag(adjusted(close), 252))`). For a vendor's
-series, load raw prices and an actions table (`weir.actions.unadjust`).""",
+series, load raw prices and an actions table (`weir.actions.unadjust`).
+
+A back-adjusted futures price (`adjusted(close, method="difference")`, or a
+vendor's `close: BackAdjustedPrice`) is a price moved by the sum of the rolls'
+gaps, an offset that depends on where the data starts (a vendor's: on later
+rolls). Two of them subtract to a price and compare, a price shifts one, and
+an average (`ema`, `rolling_mean`, `vwap`) is one again. This error is
+anything whose answer changes with the offset: a ratio or return, `log`, a
+multiple, a sum, and every fixed level, 0 included. Use a difference
+(`p - lag(p, 1)`), divide it by a price that traded
+(`(p - lag(p, 20)) / close`), or adjust by ratio (`adjusted(close)`).""",
     "W0215": """An adjusted quantity where a price that traded is needed (design 0020).
 
 The broker trades real prices and real share counts. An adjusted level is in
@@ -368,6 +378,9 @@ at an adjusted level fills at a price that never traded. Refused:
 - `as_traded(x)` of a vendor's series (`AdjustedPrice` as supplied): Weir
   doesn't know its factors; give raw prices and `actions=` instead.
 
+A back-adjusted futures price (`adjusted(close, method="difference")`, or a
+vendor's `BackAdjustedPrice`) is refused in the same places.
+
 Allowed: ratios built from adjusted values, which have no scale, anywhere a
 ratio is taken: `from_entry(r)`, `trail(from_entry(r))`, `entry=`.
 
@@ -381,6 +394,10 @@ is known at the row; or set the level relative to the fill, `from_entry(-0.02)`.
 - `dividends=` is `True` or `False`, and only for prices (a dividend doesn't
   change the share count). `adjusted(x, dividends=True)` needs the signal's
   raw `close: Price` input: a dividend's factor is `1 - D / previous close`.
+- `method=` is `"ratio"` (the default) or `"difference"`, which moves futures
+  prices by their rolls' gaps: not for a volume, with `dividends=True` or in a
+  program that trades a futures chain. One program uses one method: its
+  actions table holds one kind of roll.
 - `as_traded(x)` needs a value derived with `adjusted()`.
 - A signal that adjusts needs exactly one `Time` input (an action is applied on
   the first row at or after its effective time), and none of its inputs may be
@@ -944,7 +961,7 @@ instrument. The backtest warns once with the count and the first row; live
 warns on each row it happens. (Code from design 0020's W0214-W0219.)"""
 
 
-EXPLANATIONS["W0219"] = """Runtime warning: a split pushed live that is already pending or applied.
+EXPLANATIONS["W0219"] = """Runtime warning: a split or dividend pushed live that is already pending or applied.
 
 A strategy or portfolio whose broker rescales across splits (design 0020's
 phase 3) derives each bar's `_split` live from the actions pushed with
@@ -955,8 +972,15 @@ ignored, and this warns. It happens when an action is pushed again after
 `load_state` (a snapshot keeps the actions pushed before it), or after a
 `warmup(..., actions=table)` whose table had it. Push each action once. A
 backtest's table is not affected: a row it gives twice applies twice, as
-before, and so does a warmup with that table. (Code from design 0020's
-W0214-W0219.)"""
+before, and so does a warmup with that table.
+
+With `dividends="cash"`, a dividend pushed again (the same instrument,
+effective time and cash) is ignored in the same way: it would be paid twice.
+Push two equal dividends on one date as one, of their sum. A dividend of
+another amount for the same date isn't a repeat: both are paid, with no
+warning, because a company can pay two on one day. So don't correct an
+amount by pushing the right one: give the right `_cash=` on the ex-date's own
+`update`, which is then what is paid. (Code from design 0020's W0214-W0219.)"""
 
 
 EXPLANATIONS["W0977"] = """Runtime warning: a statistic needs more periods, or periods that don't overlap.
@@ -997,6 +1021,170 @@ below 5% in about 12% of the tests, and less so on more.
 A score function of your own can set
 `score.horizon = h` to say the same. (The design's working code was W0944;
 design 0025 uses that.)"""
+
+
+EXPLANATIONS["W0978"] = """Runtime warning: `bar=` looks too short for the data.
+
+`my_set.frame(data, bar="1h")` reads from `bar=` when each row, and so each
+label, is known. With daily bars and `bar="1h"`, a label counts as known 23
+hours too early, and a model can train on it before anyone could.
+
+**The rule.** Weir warns, once per call, when for one instrument
+- at least 90% of its rows, and at least 10, are followed by a gap longer than
+  the bar, and
+- one length of gap is usual: at least 20% of its gaps are exactly that long.
+
+So nights, weekends, holidays and half days don't warn, nor does a stock that
+trades in few of its minutes: its gaps are of many lengths. Daily bars stamped
+when the session opens, with the session's length (`bar="390min"`), don't
+either: a bar of 3 to 24 hours, rows a day apart, and none at midnight in the
+data's own time zone (in UTC without one, where Tokyo's open is midnight).
+
+**What it misses.** A bar that is a little short (`"30D"` for months of 31
+days); a few long bars among many short ones; irregular data, such as ticks;
+a wrong length of 3 hours or more for daily bars stamped at the open.
+
+**When it is wrong.** If every short bar really has a break after it, nothing
+in the data tells it from a wrong `bar=`: one closing auction a day given as
+`"1min"`, a morning and an afternoon bar with lunch between them (Shanghai's two
+bars of two hours, at 09:30 and 13:00), or weekly bars of five days. Then `bar=` is right: silence this code.
+
+The bar can also come from a timeframe or an event input that declares it.
+Give the real length, the longest one where lengths differ."""
+
+
+EXPLANATIONS["W0979"] = """Runtime warning: a label waits for an instrument that stopped.
+
+A label that compares instruments, such as `cs_rank(fwd_return(close, 5))`, is
+known at a timestamp only when the label of every instrument compared there is.
+Until then more data can change it, and a model refitted live would train on
+other ranks than a backtest does.
+
+When an instrument's rows stop before the data does, its last labels never
+come. The data doesn't say why: it delisted, it is halted, or the download
+missed it. So the ranks it takes part in stay unknown, for every instrument, at
+the last timestamps where it has rows: as many as the label looks ahead. The
+warning says how many instruments stop, which one stopped first, and at how many
+timestamps each label is lost.
+
+**A label computed from such a rank** can lose more:
+- `rolling_mean(rank, 3)` is lost while its window holds an unknown rank. So are
+  `rolling_sum`, `rolling_max`, `rolling_min`, `rolling_median`, `rolling_rank`,
+  `rolling_skew` and `rolling_count`;
+- `ffill(rank)` is lost until the next rank that is known;
+- `ema`, `cumsum`, `scan`, the expanding statistics, `rolling_std`,
+  `rolling_var`, `zscore`, `rolling_corr`, `rolling_cov` and
+  `rolling_regression` are lost from the first unknown rank to the end of the
+  data. The first four carry every rank before. The others are updated from row
+  to row and keep a trace of older ranks in their last digits, enough to turn a
+  tie into a place in another rank. Smooth with one of the first list instead,
+  or say what happened to the instrument.
+
+`ts.X` and `ts.y` hold the rows where every label is known, so one lost label
+costs the others their rows too. `cross_validate(label=)` and
+`walk_forward_predict(label=)` use all the rows of the label they are given.
+
+A label that is known doesn't change when more data comes. One exception is
+left: a `rolling_sum` or `rolling_mean` can move in its last digits if values a
+billion times larger have left its window.
+
+**What to do.**
+
+- **It delisted:** add a `_delist` column that is 1 on its last row and 0 on
+  every other. Its last labels then end at that row's close, and the ranks are
+  known.
+- **Rows are missing:** add them.
+- **It left a universe** that you chose by data: keep its rows, and leave it out
+  of the comparison with `among=`. An instrument left out isn't waited for.
+
+It warns once per `frame()` call, and only if a label compares instruments. An
+instrument counts as stopped when the data goes on after its last row for longer
+than it usually pauses: Weir takes the longest gap that ends on each day, and
+of these the 99th percentile. So a stock doesn't warn over a night, a weekend or
+a holiday while coins trade on, if its data holds a pause as long."""
+
+
+EXPLANATIONS["W0925"] = """Runtime warning: a tracked dataset's rows changed since they were last recorded.
+
+A dataset opened with `weir.dataset(path, track=True)` keeps the fingerprint
+of its rows in its ledger (design 0027, §4.1). The file now holds other rows:
+a vendor revised a value, a column was added or renamed, or the file was
+written in a format that rounds. The dataset opens all the same, and the
+ledger records the new fingerprint. Trials made on either version count,
+since they were tries at the same question.
+
+If the change is a surprise, find out what changed before you run anything.
+Rows added after the last one are not a revision and don't warn. A change of
+file format that keeps every value keeps the fingerprint. A file whose rows
+change fewer than 64 times has no fingerprint in the ledger, which would give
+its values away: there, only another number of rows or time range shows."""
+
+
+EXPLANATIONS["W0926"] = """Runtime warning: a dataset's ledger is damaged.
+
+Each line of a ledger holds the hash of the line before it, and of the
+files it speaks of (design 0027, D10). They no longer agree, or the last line
+was cut off, as when a process is killed or a disk fills up. The message says
+which: a line that was edited, removed or moved, a line cut off, the pooled
+maxima, the manifest, a sweep's file under `runs/`, or a file that no line
+names, which means lines were removed. `ledger-last.json` holds the number of
+the last line, so lines cut from the end show too, and so does that file's
+absence. A file open under two ledgers also
+gives it when a run could be written in one of them and not in the other.
+
+What was lost can't be counted, so the ledger's figures may be too
+favourable: they count fewer trials than were made. Restore the files from a
+backup or from git if you can. Otherwise `ds.ledger.acknowledge(reason=...)`
+writes down that you have seen it, and why it happened, and the warning stops
+until something else changes. The reason stays in the ledger."""
+
+
+EXPLANATIONS["W0927"] = """Runtime warning: a plain frame holds rows of a locked holdout.
+
+This process has a tracked dataset open whose holdout is locked, and the
+frame passed to `backtest` or `weir.sweep` holds rows of it: usually the same
+file read with pandas, instead of through `weir.dataset` (design 0027, §4.7).
+The run goes on, and its result has seen the holdout. So the ledger records it
+as an untracked look, and `ds.ledger.stats()` and `sw.report()` count those
+under `untracked` from now on.
+
+Pass the dataset itself, `strategy.backtest(ds)`: its rows end before the
+holdout. When you have chosen the program to test on it, use
+`ds.unlock(program, reason=...)`, which is what the holdout is for. If this
+look was an accident and nothing was decided from it, say so where you report
+the result; the ledger can't know. `weir.ledger.recognise(False)` turns the
+check off, and writes that in the ledger too."""
+
+
+EXPLANATIONS["W0928"] = """Runtime warning: a run read a holdout that has been unlocked.
+
+The dataset had a holdout, rows that no run could read until
+`ds.unlock(program, reason=...)` tested one program on them, once (design
+0027, §4.4). That has happened, so the rows are part of `ds.frame()` again.
+Whatever is chosen from now on was chosen by someone who could have seen
+them: results over those periods are in sample, like the rest.
+
+This is expected when you deploy the program and want its indicators warm, or
+study what went wrong. It is not a second test. For one, call
+`ds.declare_next_holdout()`, which locks the rows still to come. To research
+without reading the old holdout, use `ds.between(start, end)`. The warning is
+given once per process, and the ledger marks each such run."""
+
+
+EXPLANATIONS["W0929"] = """Runtime warning: the sweep's own statistics count only its settings.
+
+The sweep ran on a tracked dataset (`weir.dataset`), whose ledger holds more
+trials than this sweep made: earlier sweeps, or single backtests. The sweep's
+deflated Sharpe ratio, effective number of trials and max-statistic p-value
+count its own settings alone, as they always have, so they don't know about
+the rest of the search (design 0027, §1). In a simulation of ten sweeps on
+returns with no edge, stopping at the first one that looked good, 41% found a
+p-value below 0.05.
+
+`sw.report()` also gives the figures that count every trial on the data:
+`dsr_ledger`, `n_eff_ledger` and `p_max_ledger`. `ds.ledger.stats()` gives
+them for the best trial of all. They are valid for one look: a p-value read
+after every sweep, to decide when to stop, is still too favourable."""
 
 
 EXPLANATIONS["W0980"] = """Runtime warning: an old `exchange_calendars` ends the CME day an hour late.
@@ -1205,6 +1393,44 @@ data's most common spacing puts settlements on the wrong bars. Give the
 strategy the length of its bars (`bar="1h"`, `bar="1D"`)."""
 
 
+EXPLANATIONS["W0945"] = """Too few fills to estimate a cost.
+
+`Reconciliation.costs()` (`weir.reconcile`, design 0031) turns the slippage
+measured on real fills into a new `Costs`. It refuses below 20 sessions or 30
+fills. The fills of one day share its liquidity and its volatility, so a few
+days say little however many fills they have, and a cost that is too low makes
+every later backtest too good.
+
+Reconcile again when the record is longer. `costs(force=True)` gives the
+estimate anyway: it then warns with this code, and the comment to paste above
+the new `Costs` says that it was forced. `min_sessions=` and `min_fills=` set
+other limits. One session alone is always refused: it has no interval."""
+
+
+EXPLANATIONS["W0946"] = """Runtime warning: the account isn't trading the model.
+
+A reconciliation of real fills with a strategy's own (`weir.reconcile`, design
+0031) found one or both of these:
+
+- executions that match no order of the model: a trade made by hand, another
+  program on the same account, or an order sent without the client order id its
+  intent carries (`intent["id"]`);
+- a position that isn't the model's at a bar's close, by more than one lot: an
+  order the broker filled in part, didn't fill, or filled when the model didn't.
+
+The warning gives how many, and the first of each. It is raised once per
+reconciliation. When none of the record's order ids is the model's, it says so:
+the orders were probably sent under another name (`live(instrument=...)`), by
+another version of the strategy, or on other bars.
+
+Weir changes nothing: the model goes on as if its own fills had happened, so
+its backtest still equals its live run. But from the first such bar on, the
+account trades another position than the one the numbers are about. Look at
+`rec.unexpected` for the executions, at `rec.divergence` for the first bar each
+instrument differs on and why, and at `rec.gap` for what it cost. Bringing the
+account back to the model's position is up to you."""
+
+
 EXPLANATIONS["W0948"] = """Runtime warning: a paper run went on without bars that never came.
 
 With `bar=` and `calendar=`, a run (`weir run`, `weir.run.Runner`; design 0034,
@@ -1329,8 +1555,10 @@ Bars are intervals: two bars at one time are usually a file appended twice,
 or bars stamped in local time across a daylight-saving change (the hour
 repeats when the clocks go back). Ticks may share a microsecond (design 0003),
 so only programs that fill on bars check this, and only one instrument's
-data: a panel already refuses a duplicate (timestamp, instrument) pair. Drop
-the duplicates, or stamp the bars in UTC.
+data: a panel already refuses a duplicate (timestamp, instrument) pair. A
+training set's `frame()` gives it for one instrument's rows that repeat a
+whole earlier row, its time and every value. Drop the duplicates, or stamp
+the bars in UTC.
 
 """ + _DATA_CHECKS.format(code="W0930")
 
@@ -1386,6 +1614,65 @@ there. Pre-market bars with volume 0 are normal; they matter only when a fill
 lands on one. Once per backtest; in a sweep, once per code with the settings
 that gave it. Silence it with
 `warnings.filterwarnings("ignore", message="W0934")`."""
+
+
+_CALENDAR_CHECKS = """Only `weir.check_data(data, bar=..., calendar=...)` reports this, in the report it
+returns (design 0028); a backtest doesn't check the calendar. `ignore={{"{code}"}}`
+leaves it out, and `strict=True` raises a `ValueError` listing every finding."""
+
+
+EXPLANATIONS["W0935"] = """Data check: bars missing against the calendar.
+
+The calendar says which bars to expect: every `bar=` from each session's open
+until its close (13:00 in New York on a half day), none in a break, on a
+holiday or at the weekend, and on "24/7" every one. An instrument is missing
+the expected bars it has no row for, between its first row and its last: the
+time before a listing or after a delisting is not a gap. A row whose prices are
+all missing (NaN) is still a row.
+
+`report.gaps` lists every run of missing bars, the longest first, with its
+first and last bar, how many bars it is and how many whole sessions. A session
+that every instrument is missing is usually a holiday that the calendar doesn't
+know; one that only some are missing is a hole in their data, or a day they
+didn't trade. Bars missing inside a session mean that nothing traded (thin
+stocks have such minutes, and many vendors send no bar for them) or that the
+data has a hole.
+
+""" + _CALENDAR_CHECKS.format(code="W0935")
+
+
+EXPLANATIONS["W0936"] = """Data check: rows that are not a bar of the calendar.
+
+A bar is stamped with its start, so on a calendar with sessions a row belongs
+at the open or a whole number of bars after it, before the close. The usual
+mistakes:
+
+- **Local times without a time zone.** Weir reads them as UTC, so 09:30 in New
+  York becomes 04:30 or 05:30 there. Give them their zone first:
+  `data.tz_localize("America/New_York")`.
+- **Bars stamped with their end.** A session's last bar is then at the close,
+  where no bar starts. Move the timestamps back by one bar.
+- **Bars on the clock hour.** Hourly bars at 10:00, 11:00, ... are not on New
+  York's grid, which starts at the open: 09:30, 10:30, ... Such bars are all
+  reported. Build them again from the open, or from shorter bars.
+
+The finding counts three kinds of rows:
+
+- **outside every session:** bars from before the open or after the close, on a
+  holiday, or after an early close. Data with pre- and post-market bars needs a
+  `Calendar` that has `extended=` sessions, and `hours="extended"`. Bars all
+  one hour off for part of the year were stamped with a fixed UTC offset, not
+  in the exchange's time zone.
+- **not on the bar grid:** 15-minute bars stamped at :07, or a `bar=` that isn't
+  the data's.
+- **a second row for a session:** daily bars only, one stamped with the date and
+  another with the open. Two rows at the same time are W0930's.
+
+A daily bar may be stamped with its session's open or with its date (midnight,
+UTC or in the calendar's time zone), but not with its close. On "24/7", daily
+bars start at midnight in `tz=`, which is UTC unless given.
+
+""" + _CALENDAR_CHECKS.format(code="W0936")
 
 
 EXPLANATIONS["W0917"] = """Runtime warning: an event or a split pushed live too late for its row.
@@ -1813,3 +2100,70 @@ inputs, the broker checks its stops and targets on them, and the roll stays
 pending; live, the roll's legs are listed again on each of these bars. If the
 wait reaches the old contract's deadline, the position is closed there
 (W0967, reason `expiry`) and the chain moves on to the next contract."""
+
+
+# design 0030 (labels), phase 1: compile time W0108-W0110, runtime W0981 and W0982 (the design's working codes for
+# those two were W0942 and W0943, which design 0025 uses)
+EXPLANATIONS["W0108"] = """Label leak: a value that must be known now is computed from a label.
+
+A label looks ahead: `fwd_return(open, 5, skip=1)` is the return over the
+next rows, known 6 rows later. In a `@weir.training_set` a label is a type of
+its own, and everything computed from it is a label too. So it can't be a
+feature, a signal's output, an order, a portfolio's weight, a filter
+(`among=`), a clock (`on=`), or the width or side of a triple barrier. In a
+pandas frame, where features and labels are columns side by side, one such
+column trains the model on the answer.
+
+`lag` is the way back: `lag(fwd, 6)` of a label known 6 rows later is the
+past return, an ordinary value, and may be a feature. `lag(fwd, 5)` is still
+known one row too late. A label computed across instruments (`cs_rank(fwd)`)
+never becomes an ordinary value, because its rows count one instrument's
+bars and it reads the others': rank a past return instead. Nor does a
+triple-barrier label, which isn't computed by the engine that runs live."""
+
+EXPLANATIONS["W0109"] = """A label whose horizon isn't a fixed number of rows.
+
+Cross-validation drops the training rows whose labels overlap the test rows,
+so it must know how many rows ahead each label looks. That number is fixed
+when the training set is compiled: `lead(x, k)` takes a positive whole
+number, and `triple_barrier` needs `max_bars=`. "The next event"
+(`lead(eps.actual, 1)`) has no such number, and neither has a higher
+timeframe's next bar, whose rows vary with gaps and sessions. A higher
+timeframe can't aggregate a label either: its buckets are spans of time, and
+a label's horizon counts rows. Look ahead on the base rows:
+`lead(close, 5)`, `fwd_return(open, 5, skip=1)`."""
+
+EXPLANATIONS["W0110"] = """A value that can't exist live is used where live needs it.
+
+A training set's labels are known only after their horizon, so a training
+set can't be saved, run live, warmed up, backtested, swept or called inside a
+signal, and its labels (`ts.y`) can't be given to a program as data. Its
+features can: `my_set.features` is an ordinary signal, the one to save and
+to run live beside the model. `my_set.frame(data)` exports both, in separate
+frames.
+
+Predictions from k-fold cross-validation are refused as an event input for
+the same reason: the models that made them were trained on later data. Use
+`weir.ml.walk_forward_predict`, whose models are trained on the past alone."""
+
+EXPLANATIONS["W0981"] = """Runtime warning: a splitter that leaks labels.
+
+A 5-row label shares its prices with the labels of the rows around it. A
+splitter that only looks at positions, such as scikit-learn's `KFold` and
+`TimeSeriesSplit`, leaves rows in the training set whose labels overlap the
+test rows, so the model is scored on answers it has partly seen. On a random
+walk, shuffled k-fold reports about 75% accuracy where the truth is 50%
+(design 0030, §10). The warning counts those training rows, fold by fold;
+the run goes on. `weir.ml.PurgedKFold` and `weir.ml.PurgedWalkForward` drop
+them, and work with scikit-learn through `.bind(ts)`."""
+
+EXPLANATIONS["W0982"] = """Runtime warning: the embargo can't tell how far back a feature or label looks.
+
+`PurgedKFold(embargo="auto")` drops the training rows after each test block
+for as long as the features and the labels look back, which Weir reads from
+their programs (a return divided by a trailing volatility looks back over it).
+Some operators never forget: `ema`, `scan`, `cumsum`, the expanding
+statistics, `ffill`, and what reads an event input. An `ema` counts for the
+rows until a value's weight falls below 1%; the others count only what they
+read on the row itself. The warning names the features and labels, and
+the embargo used. Pass `embargo=` (`"30D"`, or 0 for none) to set it yourself."""

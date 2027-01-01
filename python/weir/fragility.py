@@ -39,7 +39,7 @@ from fractions import Fraction
 
 import numpy as np
 
-from . import engine_py, index_order, panel
+from . import engine_py, index_order, ledger, panel
 from .clock import time_index
 from .diagnostics import WeirWarning
 from .frames import one_column
@@ -440,7 +440,8 @@ class FragilityReport:
                              "run: use curve(name), or result('baseline')")
         prog = self.program(name)
         data, cols = self._shift_data.get(name, (self._data, self._cols))
-        return prog.backtest(data, engine=self._engine, **cols)
+        with ledger.inside():  # a rerun (design 0027)
+            return prog.backtest(data, engine=self._engine, **cols)
 
     def curve(self, name):
         """Row ``name``'s equity: the rebuilt curve of a drop row, else ``result(name).equity``."""
@@ -601,6 +602,7 @@ def fragility(strategy, data=None, *, base=None, prepare=None, periods: int = 25
     from .sweep import sweep
 
     _check_strategy(strategy)
+    data, recorder = ledger.enter(strategy, data, cols)
     multipliers = _multipliers(costs)
     drops = []
     for k in drop_best:
@@ -656,7 +658,7 @@ def fragility(strategy, data=None, *, base=None, prepare=None, periods: int = 25
         status["combined"], notes["combined"] = STATUS_NOT_RUN, NEEDS_DELAY
 
     caught: list = []
-    with warnings.catch_warnings(record=True) as caught:
+    with ledger.inside(), warnings.catch_warnings(record=True) as caught:  # on a tracked dataset (design 0027)
         warnings.simplefilter("always")
         # the rows that change the program, as one sweep (design 0026, D11)
         names = [n for n in order if status[n] == STATUS_RAN]
@@ -776,6 +778,8 @@ def fragility(strategy, data=None, *, base=None, prepare=None, periods: int = 25
         table[c] = pd.Series([r[c] for r in rows], index=table.index, dtype=object)
     table["trades"] = pd.array([None if (isinstance(v, float) and math.isnan(v)) else int(v)
                                 for v in table["trades"]], dtype="Int64")
+
+    ledger.done(recorder, res0)  # the baseline is a trial; its stresses choose nothing, so they are not
 
     rep = object.__new__(FragilityReport)
     rep.table, rep.sweep, rep.periods, rep.freq = table, sw, periods, freq
